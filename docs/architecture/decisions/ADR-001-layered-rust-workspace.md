@@ -1,6 +1,6 @@
 # ADR-001: 17-Crate Acyclic Workspace & Heavy-Dependency Isolation
 
-Status: Accepted
+Status: Accepted (topology amended by [ADR-006](ADR-006-orthogonal-primitives-and-vertical-workflows.md))
 
 ## Problem
 

@@ -20,7 +20,7 @@ Concise, role-oriented documentation for the `alfa.rs` quantitative research, op
 | [Workspace Architecture](architecture/overview.md) | 17-crate L0→L4 acyclic workspace DAG, dependency isolation, Python/Rust boundary, known trade-offs |
 | [Verification & Oracles](architecture/verification-and-oracles.md) | Independent Python mathematical oracles (`py-alfars/tests/oracles/`), external-library cross-checks, policy guard (`tools/check_policy.py`) |
 | [Engineering Workflow & Roadmap](architecture/engineering-workflow.md) | Human-in-the-loop (carbon-silicon) development discipline and Phase 2 subsystem ownership & refactoring roadmap |
-| [Architecture Decision Records (ADRs)](architecture/decisions/README.md) | Concise records of key architectural and financial trade-offs (`ADR-001`–`ADR-005`) |
+| [Architecture Decision Records (ADRs)](architecture/decisions/README.md) | Concise records of key architectural and financial trade-offs (`ADR-001`–`ADR-006`) |
 
 ## Reference
 
