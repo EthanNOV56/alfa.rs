@@ -10,7 +10,7 @@ While the initial 17-crate `v0.5.0-alpha.1` workspace established strict acyclic
 2. **Transitive C++ build pollution**: `alfars-opt` imports `alfars-strat` solely for pure `Signal` contract DTOs, dragging `lightgbm3` C++/CMake compilation into the entire `opt → portfolio → executor` pipeline.
 3. **Misplaced L1 imperative `audit` coupling**: Placing `alfars-audit` at L1 so L2 engines (`risk`, `opt`, `strat`) can imperatively append audit records mixed domain governance (`compliance`, `recon`, `rituals`, `factor_warehouse`) into L1 and led to raw-pointer workarounds (`*mut AuditEngine` in `PaperSession`).
 4. **L4 orchestration leakage**: The flagship `Pipeline` runtime (`run_pipeline`, `audit_truncation`, `predict_live`, `run_pseudo_prod`) resides in `crates/alfars-py/src/pipeline.rs` (11.4k LOC) instead of L3 `alfars-lab`, preventing pure-Rust consumers from calling it directly.
-5. **Cross-layer duplication**: Style neutralization (`neutral.rs`, `daily_styles.rs`) is duplicated across `data`/`risk`/`opt`, and corporate-action share exchanges (`share_exchange.rs`) are split across `data` and `executor`.
+5. **Naming ambiguity across layered modules**: Three distinct responsibilities (`data` PIT snapshots, `risk` covariance/style exposure, and `book` benchmark-neutral Clarabel QP) all share the filename `neutral.rs`, and `share_exchange.rs` spans `data` reference facts and `executor` accounting without a shared L0 `CorporateActionEvent` contract.
 
 ## Decision
 
@@ -28,7 +28,7 @@ flowchart TB
 
     subgraph L3["L3 · Vertical Business Workflows & Governance (Single Owner per Domain)"]
         lab_t["alfars-lab<br/>Sole Orchestrator · R/PP/P VisibilityCtx<br/>PipelineRunner · audit_truncation · predict_live"]
-        wh_t["alfars-warehouse [Passive Registry]<br/>Generalized Research Artifact & Lineage Store<br/>(Factor · Model · Signal · Run · TrialLedger · Package)"]
+        wh_t["alfars-warehouse [Passive Registry]<br/>Research (RW) / Prod (RO) Isolated Deployments<br/>Immutable Artifact Closures (Factor · Model · Alpha · Book · Run · TrialLedger)"]
         audit_t["alfars-audit [Promoted to L3]<br/>Compliance · Governance Rituals · Post-Trade Recon"]
         mine_t["alfars-mine [Promoted to L3]<br/>Factor Mining Workflows (GP / LLM / Deduplication)"]
         dist_t["alfars-distributed [Optional]<br/>Worker/Coordinator & Research Bundle Dispatch"]
@@ -41,14 +41,14 @@ flowchart TB
     subgraph L2A["L2 · Six Orthogonal Quant Domain Engines (Pure Value-Returning, Zero Audit Deps)"]
         expr_t["alfars-expr<br/>AST→DAG · 35-Limb Exact Sum · Batch & Incremental Kernels"]
         risk_t["alfars-risk [Ex-Ante Risk Foundation]<br/>Cov (Low-Rank/LW) · Canonical Neutral/Styles · Pre-Trade Gate"]
-        strat_t["alfars-strat<br/>Alpha Modeling (WF Linear / Hedge / Isolated LightGBM)"]
-        opt_t["alfars-opt (Concept: book / alloc)<br/>Single-Sleeve Target Weights (Rules · Clarabel · KKT · ERC)"]
+        strat_t["alfars-strat<br/>Alpha Modeling & E2E Policies (WF Linear / Hedge / Isolated LightGBM)"]
+        opt_t["alfars-book (Renamed from alfars-opt)<br/>Single-Sleeve Book Builder & Constraint Projection<br/>(Rules · Clarabel · KKT · ERC · Zero LightGBM)"]
         port_t["alfars-portfolio<br/>Multi-Book Netting · Cross-Asset Capital/Margin Pool · Sub-Books"]
         exec_t["alfars-executor<br/>Offline T+1 / L1 / LOB Simulation · Shared Order/Account FSM"]
         risk_t --> opt_t --> port_t --> exec_t
         risk_t --> port_t
         risk_t --> exec_t
-        strat_t -. "L0 Signal DTO" .-> opt_t
+        strat_t -. "L0 Aligned Matrix (Alpha / RawWeights)" .-> opt_t
     end
 
     subgraph L1["L1 · Foundational Facts & Storage Primitives (2 Crates Only)"]
@@ -57,7 +57,7 @@ flowchart TB
     end
 
     subgraph L0["L0 · Ontology & Pure Contracts (Zero Heavy Deps)"]
-        core_t["alfars-core<br/>Calendar · SessionClock · VisibilityCtx (R/PP/P)<br/>Signal · AccountSnapshot (settled/pending) · CorporateActionEvent"]
+        core_t["alfars-core<br/>Calendar · SessionClock · VisibilityCtx (R/PP/P) · Daily/Intraday TimeAxis<br/>AlignedMatrix (Factor/Alpha/Weight/Holding) · AccountSnapshot · DecisionFact · ArtifactClosure"]
     end
 
     alfars_out --> L3
@@ -105,13 +105,14 @@ flowchart TB
 3. **Strict Ex-Ante (`risk`) vs. Ex-Post (`diag`) & Facts vs. Analytics Boundaries**:
    - `alfars-risk` is strictly causal ($\le t$) and shapes trading decisions (covariance, canonical style exposures/neutralization, pre-trade constraints, and intraday kill-switch state machines); it serves `opt`, `portfolio`, `diag`, `executor`, and `mine`.
    - `alfars-diag` is strictly read-only ex-post analytics (Rank-IC, HAC, tearsheet metrics, attribution, BH-FDR/DSR/PBO) and is the **single source of metric truth**; upstream L2 crates never depend on `diag`.
-4. **Preserve Independent `portfolio` & Two-Stage Order Generation**:
-   - `opt` (conceptually single-sleeve `book`/`alloc`) produces per-sleeve target weights; `portfolio` owns multi-book internalization/netting, cross-asset capital/margin pools, global risk arbitration, and virtual sub-book accounting (`Parent Target Delta`).
-   - `executor` (or external `EMS`/`OMS` → `Broker Gateway` in live) translates `Parent Target Delta` into `Child Venue Orders`, keeping closed-source broker SDKs outside the core.
+4. **Rename `alfars-opt` → `alfars-book`, Unify L0 Matrix Contract & Preserve Two-Stage Order Generation**:
+   - `expr` and classic `strat` produce values only (`Factor` / `Alpha`) and never embed target-weight conversion; E2E policies inside `strat` may emit raw weights directly. All layers share one runtime-tagged L0 aligned matrix contract (`Factor` / `Alpha` / `Weight` / `Holding`, supporting both daily and intraday time axes across Rust and PyO3).
+   - `alfars-book` (renamed from `alfars-opt`, preserving `OptSpec` as a compatibility alias) is the single-sleeve book builder: it allocates weights from `Factor`/`Alpha` (via rules, Clarabel QP/SOCP, KKT, or ERC) or projects E2E raw weights onto feasible constraints with an auditable `RelaxLadder`.
+   - `alfars-portfolio` owns multi-book internalization/netting, cross-asset capital/margin pools, global risk arbitration, and virtual sub-book accounting (`Parent Target Delta`), while `alfars-executor` (or external L4 `VenueAdapter` in live) translates `Parent Target Delta` into `Child Venue Orders`, keeping closed-source broker SDKs outside the core.
 5. **Unified Market Data Semantics in `alfars-data` (Ports & Adapters)**:
-   - Batch (`Panel`) and streaming (`MarketFeed` / `FeedEvent`) share a single canonical source of truth for symbol normalization, session calendars (`SessionClock`), corporate actions (`CorporateActionEvent`), and gap/stale checks inside `alfars-data`; only closed-source vendor C++ SDKs sit in external adapters for crash isolation and portability.
-6. **Passive Generalized Research Artifact Registry (`alfars-warehouse`)**:
-   - Consolidates factor, model, signal, backtest, `TrialLedger`, and release-package lineage into one passive L3 registry (never a second compute scheduler).
+   - Batch (`Panel`) and streaming (`MarketFeed` / `FeedEvent`) share a single canonical source of truth for symbol normalization, session calendars (`SessionClock`), field arrival availability (`PreOpen` / `Intraday` / `PostClose`), corporate actions (`CorporateActionEvent`), and gap/stale checks inside `alfars-data`; only closed-source vendor C++ SDKs sit in external L4 adapters for dependency inversion, build hygiene, and crash isolation.
+6. **Passive Research/Production-Isolated Registry (`alfars-warehouse`)**:
+   - Consolidates factor, model, alpha, book, backtest, `TrialLedger`, and release-package lineage into one passive L3 registry (never a second compute scheduler), deployable as physically isolated **Research (RW)** and **Production (RO)** instances. Promotion from Research to Production transfers `audit`-signed, content-addressed immutable closures (recipes, frozen preprocessing params, and model weights), treating materialized tables strictly as cache.
 7. **Mid-High-Frequency (e.g., 5-minute Bar) Readiness Without Re-Layering**:
    - Scaling from daily to 5m bars preserves the L0–L4 topology while upgrading six localized mechanics: chunked sliding `Panel` + `SessionClock` overnight/lunch barriers (`data`), stateful $O(N)$ incremental rolling kernels (`expr`), slow-cadence low-rank factor covariance + warm-started `kkt.rs` (`risk`/`opt`), 3-tier `AccountSnapshot` (`settled`/`sellable`/`pending_buy`/`pending_sell`) (`core`/`portfolio`), L1/LOB fill modeling (`executor`), and event-driven child-order execution strictly below `Parent Intent`.
 
@@ -127,6 +128,7 @@ flowchart TB
 
 - **Benefit**: Every vertical feature has a single crate owner, L2 engines stay pure and testable against independent Python oracles, `alfars-opt`/`portfolio`/`executor` drop `lightgbm3` C++ builds, and `alfars-persistence` drops `datafusion`.
 - **Staged Migration Order (Phase 2)**:
-  1. **PR-1**: Sink pure `Signal` DTOs into `alfars-core` to sever `alfars-opt → alfars-strat` (`lightgbm3`).
-  2. **Subsystem PRs (M1–M5)**: Fix domain bugs, consolidate `neutral.rs` / `CorporateActionEvent`, and add independent Python oracles across `data`, `expr`, `risk`/`opt`, `executor`, and `strat`/`diag`/`mine`.
-  3. **Structural Consolidation (M6)**: Move `PipelineRunner` from `alfars-py` into `alfars-lab`, retire the 3 `DEBT` `unsafe` files, promote `audit`/`mine` and extract passive `alfars-warehouse` / optional `alfars-distributed`.
+  1. **Wave 1**: Rename `alfars-opt` → `alfars-book`, sink minimal L0 matrix & ID contracts into `alfars-core`, and sever `book → strat` (`lightgbm3`), `expr → persistence`, and `{strat,executor,diag} → audit`.
+  2. **Wave 2**: Convert L2 `risk`/`book` audit calls into pure value-returning `DecisionFact`s, retire `paper.rs` `*mut AuditEngine`, and promote `alfars-audit` from L1 to L3.
+  3. **Wave 3 (3a/3b)**: Extract passive L3 `alfars-warehouse` (stripping `datafusion`/`parquet`/`arrow`/`tokio` from L1 `alfars-persistence` and 11.6k LOC warehouse plumbing from `alfars-diag`).
+  4. **Wave 4–5**: Sink `PipelineRunner` from `alfars-py` into `alfars-lab`, promote `alfars-mine` to L3, extract optional `alfars-distributed`, clarify layered `neutral.rs` names, wire three-tier `AccountSnapshot`/streaming contracts, and retire the final 2 `DEBT` `unsafe` files.
