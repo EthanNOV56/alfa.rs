@@ -1,0 +1,20 @@
+version = 1
+
+[env]
+scope = "research"
+
+[[data.rule_catalogs]]
+name = "cn_public_share_exchange_v1"
+root = "."
+format = "alfars-cn-share-exchange-v1"
+relative_path = "terms.csv"
+
+[[data.rule_catalogs.documents]]
+url = "https://static.cninfo.com.cn/finalpage/2015-01-22/1200566719.PDF"
+sha256 = "a096cf010a5143cf6fac2c8be8b6c6039e95b8af36e347d296e965ce18262ebe"
+relative_path = "documents/hongyuan-2015-citation.txt"
+
+[[data.rule_catalogs.documents]]
+url = "https://file.finance.sina.com.cn/211.154.219.97:9494/MRGG/CNSESZ_STOCK/2015/2015-12/2015-12-28/2122941.PDF"
+sha256 = "2c359aa85013754585aea09bde31b5dc124017ffa082fb6aa4e04bcbfc2118e3"
+relative_path = "documents/merchants-2015-citation.txt"

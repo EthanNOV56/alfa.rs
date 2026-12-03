@@ -1,0 +1,72 @@
+[package]
+name = "alfars"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "High-performance quant workflow with Rust core and Python bindings."
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["quantitative-finance", "trading", "backtesting", "factor-investing", "pyo3"]
+categories = ["finance", "science"]
+
+[lib]
+name = "alfars"
+crate-type = ["rlib"]
+
+[dependencies]
+# Pure-Rust workspace facade re-exporting all domain crates (zero PyO3/NumPy deps)
+alfars-audit.workspace = true
+alfars-core.workspace = true
+alfars-data.workspace = true
+alfars-diag.workspace = true
+alfars-executor.workspace = true
+alfars-expr.workspace = true
+alfars-lab.workspace = true
+alfars-mine.workspace = true
+alfars-opt.workspace = true
+alfars-persistence.workspace = true
+alfars-portfolio.workspace = true
+alfars-risk.workspace = true
+alfars-strat.workspace = true
+
+[features]
+gpu = ["alfars-lab/gpu"]
+
+[dev-dependencies]
+alfars-data = { workspace = true, features = ["test-support"] }
+approx.workspace = true
+criterion.workspace = true
+flate2.workspace = true
+parquet.workspace = true
+proptest.workspace = true
+rand.workspace = true
+rand_distr.workspace = true
+
+[[bench]]
+name = "expr_eval"
+harness = false
+
+[[bench]]
+name = "data_slice"
+harness = false
+
+[[bench]]
+name = "opt_solve"
+harness = false
+
+[[bench]]
+name = "executor_matching"
+harness = false
+
+[[bench]]
+name = "executor_matrix_screen"
+harness = false
+
+[[bench]]
+name = "executor_matrix_screen_gpu"
+harness = false
+required-features = ["gpu"]
+
+[lints]
+workspace = true

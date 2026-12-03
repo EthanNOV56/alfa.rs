@@ -1,0 +1,5 @@
+Rule Provenance Citation Stub (Open-Source Distribution)
+Venue: SSE (Main, STAR)
+Effective Window: 2026-07-06 onwards
+Official Source URL: https://www.sse.com.cn/lawandrules/sselawsrules2025/stocks/exchange/c/c_20260424_10816482.shtml
+Note: Original third-party exchange document is omitted from this MIT/Apache-2.0 repository.

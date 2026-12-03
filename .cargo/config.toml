@@ -1,0 +1,12 @@
+# Portable workspace build settings for alfa.rs.
+# Machine-local compiler cache (sccache) belongs in ~/.cargo/config.toml
+# (see tools/setup_sccache.sh) so CI and fresh checkouts remain portable.
+
+[build]
+# Cap default parallelism to avoid OOM/swap thrashing during heavy C++/LLVM builds.
+# Override via CARGO_BUILD_JOBS when more RAM is available.
+jobs = 8
+
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]

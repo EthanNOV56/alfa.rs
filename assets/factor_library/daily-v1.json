@@ -1,0 +1,2120 @@
+{
+  "format_version": 1,
+  "library_version": "daily-public-curated-v1",
+  "sources": [
+    {
+      "source_id": "case-v1-e1e55d011bc3468dc653eb1380dea603ea4e74b14dd00e9bcede47ceb9805c49",
+      "source_file": "technical.md",
+      "source_ordinal": 160,
+      "name": "alpha81",
+      "source_set": "set:alpha101",
+      "frequency": "D1",
+      "source_reference": "benchmark:worldquant-alpha101#alpha81",
+      "authority_span": [
+        "13356",
+        "13536"
+      ],
+      "readiness": "blocked",
+      "blocking_reasons": [
+        "The selected zero-based rank profile produces log(0) on genuine daily inputs; Expr rejects infinite intermediates. A source-authorized numerical policy is unresolved."
+      ],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants.",
+        "receipt_profile_scope": "The retained positive_rank_coverage_20260914 receipt verifies the named local_positive_pct_rank_v1 alternative, not this materialized zero-based rank definition. Its qualification is evidence only; no production rank substitution is authorized.",
+        "production_execution": "Genuine CSI 300, 2023-01-03 through 2024-02-08: numerical rejection; native Python math confirms the captured domain/range failure."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha81:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "alpha101-product-log-profiles-v1",
+          "expression": "volume_mean=ts_mean(1d:volume,10);volume_sum=ts_sum(volume_mean,50);correlation_a=ts_corr(1d:vwap,volume_sum,8);rank_correlation=cs_rank(correlation_a);fourth_power=pow1(rank_correlation,4);rank_power=cs_rank(fourth_power);product=ts_product(rank_power,15);logarithm=log(product);rank_logarithm=cs_rank(logarithm);rank_vwap=cs_rank(1d:vwap);rank_volume=cs_rank(1d:volume);correlation_b=ts_corr(rank_vwap,rank_volume,5);rank_right=cs_rank(correlation_b);comparison=quesval2(rank_logarithm,rank_right,1,0);comparison*-1",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:volume",
+              "unit": "shares"
+            },
+            {
+              "name": "1d:vwap",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 80,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha81",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-fc987124bb3ca1daba4ed0d678f3b4a006f8daa2235887273259afbcd68bffba",
+      "source_file": "technical.md",
+      "source_ordinal": 162,
+      "name": "alpha84",
+      "source_set": "set:alpha101",
+      "frequency": "D1",
+      "source_reference": "benchmark:worldquant-alpha101#alpha84",
+      "authority_span": [
+        "13988",
+        "14050"
+      ],
+      "readiness": "blocked",
+      "blocking_reasons": [
+        "The selected zero-based temporal-rank profile produces 0 raised to a negative raw price change on genuine daily inputs; Expr rejects infinite intermediates. A source-authorized numerical policy is unresolved."
+      ],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants.",
+        "receipt_profile_scope": "The retained positive_rank_coverage_20260914 receipt verifies the named local_positive_pct_rank_v1 alternative, not this materialized zero-based rank definition. Its qualification is evidence only; no production rank substitution is authorized.",
+        "production_execution": "Genuine CSI 300, 2023-01-03 through 2024-02-08: numerical rejection; native Python math confirms the captured domain/range failure."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha84:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "next_daily",
+          "expression": "ts_rank(1d:vwap-ts_max(1d:vwap,15),21)^ts_delta(1d:close,5)",
+          "parameters": {
+            "family": "alpha84"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:vwap",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha84",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-19f15dd4284fed3513a24a3a097eaaf7a6fcb032dd0a1de9316bcbad613b3341",
+      "source_file": "technical.md",
+      "source_ordinal": 97,
+      "name": "alpha101",
+      "source_set": "set:alpha101",
+      "frequency": "D1",
+      "source_reference": "benchmark:worldquant-alpha101#alpha101",
+      "authority_span": [
+        "4976",
+        "5023"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha101:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "math_dossier",
+          "expression": "(1d:close-1d:open)/((1d:high-1d:low)+0.001)",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:high",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:low",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:open",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 1,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha101",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-232b598684887053d3ef8196b28de0dd50492409d342d46cbd396663dda27369",
+      "source_file": "momentum.md",
+      "source_ordinal": 65,
+      "name": "alpha12",
+      "source_set": "set:alpha101",
+      "frequency": "D1",
+      "source_reference": "benchmark:worldquant-alpha101#alpha12",
+      "authority_span": [
+        "1995",
+        "2050"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "current_mean_delta_log_technical_review",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "momentum.alpha12:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "mean-delta-log-v1",
+          "expression": "sign(ts_delta(1d:volume, 1)) * (-1 * ts_delta(1d:close, 1))",
+          "parameters": {
+            "family": "signed_delta"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:volume",
+              "unit": "shares"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha12",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-9caf09c814292397b9599928088b7ce3f00f3e77533617a374793942716549f6",
+      "source_file": "technical.md",
+      "source_ordinal": 108,
+      "name": "alpha23",
+      "source_set": "set:alpha101",
+      "frequency": "D1",
+      "source_reference": "benchmark:worldquant-alpha101#alpha23",
+      "authority_span": [
+        "3719",
+        "3780"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha23:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "cumulative-v1",
+          "expression": "if((lt(((ts_sum((1d:high),20))/20),(1d:high))),(-1*((1d:high)-(ts_delay((1d:high),2)))),0)",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:high",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha23",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-db705dc40d32b164e2203602e3b80daea7197222828bd191a7046a95da8ecc59",
+      "source_file": "technical.md",
+      "source_ordinal": 115,
+      "name": "alpha3",
+      "source_set": "set:alpha101",
+      "frequency": "D1",
+      "source_reference": "benchmark:worldquant-alpha101#alpha3",
+      "authority_span": [
+        "489",
+        "543"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "pending_independent_implementation_acceptance",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha3:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "alpha101-capitalized-profiles-v1",
+          "expression": "rank_open=cs_rank(1d:open);rank_volume=cs_rank(1d:volume);correlated=ts_corr(rank_open,rank_volume,10);-1*correlated",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:open",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:volume",
+              "unit": "shares"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 10,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha3",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-4b9ad4a486857f70a48fe909c6d811233c5f761a30bd05049d1d56149db9dfe2",
+      "source_file": "technical.md",
+      "source_ordinal": 119,
+      "name": "alpha33",
+      "source_set": "set:alpha101",
+      "frequency": "D1",
+      "source_reference": "benchmark:worldquant-alpha101#alpha33",
+      "authority_span": [
+        "3980",
+        "4017"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "pending_independent_implementation_acceptance",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha33:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "alpha101-capitalized-profiles-v1",
+          "expression": "relative=1d:open/1d:close;complement=1-relative;negative_complement=-1*complement;cs_rank(negative_complement)",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:open",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 1,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha33",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-17615d231eccaa47d30e6e3fedf71bb444e10ca9b45214f81157926722b5dd0c",
+      "source_file": "technical.md",
+      "source_ordinal": 126,
+      "name": "alpha4",
+      "source_set": "set:alpha101",
+      "frequency": "D1",
+      "source_reference": "benchmark:worldquant-alpha101#alpha4",
+      "authority_span": [
+        "631",
+        "665"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "pending_independent_implementation_acceptance",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha4:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "alpha101-capitalized-profiles-v1",
+          "expression": "rank_low=cs_rank(1d:low);temporal_rank=ts_rank(rank_low,9);-1*temporal_rank",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:low",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 9,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha4",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-9270d4b70dd2605ef859ef4a6de4fbe63913cae058bce50eaee8b496e348852e",
+      "source_file": "technical.md",
+      "source_ordinal": 127,
+      "name": "alpha40",
+      "source_set": "set:alpha101",
+      "frequency": "D1",
+      "source_reference": "benchmark:worldquant-alpha101#alpha40",
+      "authority_span": [
+        "5891",
+        "5953"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted_qualified_in_expr_reference_literal_core_20260908",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha40:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "alpha101-core-profiles-v1",
+          "expression": "deviation=ts_std(1d:high,10);ranked=cs_rank(deviation);negative_rank=-1*ranked;correlated=ts_corr(1d:high,1d:volume,10);negative_rank*correlated",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:high",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:volume",
+              "unit": "shares"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 10,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha40",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-cb06720c4e432622ee43847df334d48dba135738b6a492a3c33a607bd2f6295f",
+      "source_file": "technical.md",
+      "source_ordinal": 128,
+      "name": "alpha41",
+      "source_set": "set:alpha101",
+      "frequency": "D1",
+      "source_reference": "benchmark:worldquant-alpha101#alpha41",
+      "authority_span": [
+        "4250",
+        "4283"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "pending_independent_implementation_acceptance",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha41:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "alpha101-capitalized-next7-certified-half-profiles-v1",
+          "expression": "price_product=1d:high*1d:low;half_power=pow1(price_product,0.5);half_power-1d:vwap",
+          "parameters": {
+            "number": 41
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:high",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:low",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:vwap",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 1,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha41",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-10e488a7434136b2bc465ca4cc5d84532f5593aae5b214fd8afbe091ebdf4a77",
+      "source_file": "technical.md",
+      "source_ordinal": 129,
+      "name": "alpha42",
+      "source_set": "set:alpha101",
+      "frequency": "D1",
+      "source_reference": "benchmark:worldquant-alpha101#alpha42",
+      "authority_span": [
+        "6067",
+        "6116"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted_qualified_in_expr_reference_literal_core_20260908",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha42:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "alpha101-core-profiles-v1",
+          "expression": "spread=1d:vwap-1d:close;rank_spread=cs_rank(spread);total=1d:vwap+1d:close;rank_total=cs_rank(total);rank_spread/rank_total",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:vwap",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 1,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha42",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-61307d6e412a261c38a6657e43254302b096b617e20e45c56b08f716898bc42b",
+      "source_file": "technical.md",
+      "source_ordinal": 131,
+      "name": "alpha44",
+      "source_set": "set:alpha101",
+      "frequency": "D1",
+      "source_reference": "benchmark:worldquant-alpha101#alpha44",
+      "authority_span": [
+        "6283",
+        "6323"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted_qualified_in_expr_reference_literal_core_20260908",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha44:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "alpha101-core-profiles-v1",
+          "expression": "rank_volume=cs_rank(1d:volume);correlated=ts_corr(1d:high,rank_volume,5);-1*correlated",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:high",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:volume",
+              "unit": "shares"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 5,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha44",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-9daeda39b55f1322033a26e49c4385d345d703dbc27edbe48616c51423646472",
+      "source_file": "technical.md",
+      "source_ordinal": 144,
+      "name": "alpha6",
+      "source_set": "set:alpha101",
+      "frequency": "D1",
+      "source_reference": "benchmark:worldquant-alpha101#alpha6",
+      "authority_span": [
+        "919",
+        "961"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "pending_independent_implementation_acceptance",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha6:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "alpha101-capitalized-profiles-v1",
+          "expression": "correlated=ts_corr(1d:open,1d:volume,10);-1*correlated",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:open",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:volume",
+              "unit": "shares"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 10,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha6",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-53a915b4d21bbafe86dbe16bbcbc51c326753a5e839934eb2c775f2fb3fb8856",
+      "source_file": "technical.md",
+      "source_ordinal": 167,
+      "name": "alpha94",
+      "source_set": "set:alpha101",
+      "frequency": "D1",
+      "source_reference": "benchmark:worldquant-alpha101#alpha94",
+      "authority_span": [
+        "16113",
+        "16233"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha94:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "next_daily",
+          "expression": "(cs_rank(1d:vwap-ts_min(1d:vwap,12))^ts_rank(ts_corr(ts_rank(1d:vwap,20),ts_rank(ts_mean(1d:volume,60),4),18),3))*(-1)",
+          "parameters": {
+            "family": "alpha94"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:volume",
+              "unit": "shares"
+            },
+            {
+              "name": "1d:vwap",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha94",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-6ebfa00f4594af705205176397618ba95882e40e329f5c43578366781e708818",
+      "source_file": "technical.md",
+      "source_ordinal": 182,
+      "name": "high_0",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#high_0",
+      "authority_span": [
+        "638",
+        "653"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.high_0:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "math_dossier",
+          "expression": "1d:high/1d:close",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:high",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 1,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "high 0",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-1f245418cd15eddebb0341b5f4a9d0ed1cd39ad038dcf6f700be0a58a5be595a",
+      "source_file": "technical.md",
+      "source_ordinal": 197,
+      "name": "imxd_60",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#imxd_60",
+      "authority_span": [
+        "2006",
+        "2056"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.imxd_60:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "alpha158-rank-position-v1",
+          "expression": "s0000_raw_max = ts_max(1d:high,60)\ns0001_length = ts_count(1,60)\ns0002_missing_age = max(max(max(max(max(if(gt(s0001_length,0),if(eq(1d:high,1d:high),0,1),0),max(if(gt(s0001_length,1),if(eq(ts_delay(1d:high,1),ts_delay(1d:high,1)),0,2),0),if(gt(s0001_length,2),if(eq(ts_delay(1d:high,2),ts_delay(1d:high,2)),0,3),0))),max(max(if(gt(s0001_length,3),if(eq(ts_delay(1d:high,3),ts_delay(1d:high,3)),0,4),0),if(gt(s0001_length,4),if(eq(ts_delay(1d:high,4),ts_delay(1d:high,4)),0,5),0)),max(if(gt(s0001_length,5),if(eq(ts_delay(1d:high,5),ts_delay(1d:high,5)),0,6),0),if(gt(s0001_length,6),if(eq(ts_delay(1d:high,6),ts_delay(1d:high,6)),0,7),0)))),max(max(max(if(gt(s0001_length,7),if(eq(ts_delay(1d:high,7),ts_delay(1d:high,7)),0,8),0),if(gt(s0001_length,8),if(eq(ts_delay(1d:high,8),ts_delay(1d:high,8)),0,9),0)),max(if(gt(s0001_length,9),if(eq(ts_delay(1d:high,9),ts_delay(1d:high,9)),0,10),0),if(gt(s0001_length,10),if(eq(ts_delay(1d:high,10),ts_delay(1d:high,10)),0,11),0))),max(max(if(gt(s0001_length,11),if(eq(ts_delay(1d:high,11),ts_delay(1d:high,11)),0,12),0),if(gt(s0001_length,12),if(eq(ts_delay(1d:high,12),ts_delay(1d:high,12)),0,13),0)),max(if(gt(s0001_length,13),if(eq(ts_delay(1d:high,13),ts_delay(1d:high,13)),0,14),0),if(gt(s0001_length,14),if(eq(ts_delay(1d:high,14),ts_delay(1d:high,14)),0,15),0))))),max(max(max(if(gt(s0001_length,15),if(eq(ts_delay(1d:high,15),ts_delay(1d:high,15)),0,16),0),max(if(gt(s0001_length,16),if(eq(ts_delay(1d:high,16),ts_delay(1d:high,16)),0,17),0),if(gt(s0001_length,17),if(eq(ts_delay(1d:high,17),ts_delay(1d:high,17)),0,18),0))),max(max(if(gt(s0001_length,18),if(eq(ts_delay(1d:high,18),ts_delay(1d:high,18)),0,19),0),if(gt(s0001_length,19),if(eq(ts_delay(1d:high,19),ts_delay(1d:high,19)),0,20),0)),max(if(gt(s0001_length,20),if(eq(ts_delay(1d:high,20),ts_delay(1d:high,20)),0,21),0),if(gt(s0001_length,21),if(eq(ts_delay(1d:high,21),ts_delay(1d:high,21)),0,22),0)))),max(max(max(if(gt(s0001_length,22),if(eq(ts_delay(1d:high,22),ts_delay(1d:high,22)),0,23),0),if(gt(s0001_length,23),if(eq(ts_delay(1d:high,23),ts_delay(1d:high,23)),0,24),0)),max(if(gt(s0001_length,24),if(eq(ts_delay(1d:high,24),ts_delay(1d:high,24)),0,25),0),if(gt(s0001_length,25),if(eq(ts_delay(1d:high,25),ts_delay(1d:high,25)),0,26),0))),max(max(if(gt(s0001_length,26),if(eq(ts_delay(1d:high,26),ts_delay(1d:high,26)),0,27),0),if(gt(s0001_length,27),if(eq(ts_delay(1d:high,27),ts_delay(1d:high,27)),0,28),0)),max(if(gt(s0001_length,28),if(eq(ts_delay(1d:high,28),ts_delay(1d:high,28)),0,29),0),if(gt(s0001_length,29),if(eq(ts_delay(1d:high,29),ts_delay(1d:high,29)),0,30),0)))))),max(max(max(max(if(gt(s0001_length,30),if(eq(ts_delay(1d:high,30),ts_delay(1d:high,30)),0,31),0),max(if(gt(s0001_length,31),if(eq(ts_delay(1d:high,31),ts_delay(1d:high,31)),0,32),0),if(gt(s0001_length,32),if(eq(ts_delay(1d:high,32),ts_delay(1d:high,32)),0,33),0))),max(max(if(gt(s0001_length,33),if(eq(ts_delay(1d:high,33),ts_delay(1d:high,33)),0,34),0),if(gt(s0001_length,34),if(eq(ts_delay(1d:high,34),ts_delay(1d:high,34)),0,35),0)),max(if(gt(s0001_length,35),if(eq(ts_delay(1d:high,35),ts_delay(1d:high,35)),0,36),0),if(gt(s0001_length,36),if(eq(ts_delay(1d:high,36),ts_delay(1d:high,36)),0,37),0)))),max(max(max(if(gt(s0001_length,37),if(eq(ts_delay(1d:high,37),ts_delay(1d:high,37)),0,38),0),if(gt(s0001_length,38),if(eq(ts_delay(1d:high,38),ts_delay(1d:high,38)),0,39),0)),max(if(gt(s0001_length,39),if(eq(ts_delay(1d:high,39),ts_delay(1d:high,39)),0,40),0),if(gt(s0001_length,40),if(eq(ts_delay(1d:high,40),ts_delay(1d:high,40)),0,41),0))),max(max(if(gt(s0001_length,41),if(eq(ts_delay(1d:high,41),ts_delay(1d:high,41)),0,42),0),if(gt(s0001_length,42),if(eq(ts_delay(1d:high,42),ts_delay(1d:high,42)),0,43),0)),max(if(gt(s0001_length,43),if(eq(ts_delay(1d:high,43),ts_delay(1d:high,43)),0,44),0),if(gt(s0001_length,44),if(eq(ts_delay(1d:high,44),ts_delay(1d:high,44)),0,45),0))))),max(max(max(if(gt(s0001_length,45),if(eq(ts_delay(1d:high,45),ts_delay(1d:high,45)),0,46),0),max(if(gt(s0001_length,46),if(eq(ts_delay(1d:high,46),ts_delay(1d:high,46)),0,47),0),if(gt(s0001_length,47),if(eq(ts_delay(1d:high,47),ts_delay(1d:high,47)),0,48),0))),max(max(if(gt(s0001_length,48),if(eq(ts_delay(1d:high,48),ts_delay(1d:high,48)),0,49),0),if(gt(s0001_length,49),if(eq(ts_delay(1d:high,49),ts_delay(1d:high,49)),0,50),0)),max(if(gt(s0001_length,50),if(eq(ts_delay(1d:high,50),ts_delay(1d:high,50)),0,51),0),if(gt(s0001_length,51),if(eq(ts_delay(1d:high,51),ts_delay(1d:high,51)),0,52),0)))),max(max(max(if(gt(s0001_length,52),if(eq(ts_delay(1d:high,52),ts_delay(1d:high,52)),0,53),0),if(gt(s0001_length,53),if(eq(ts_delay(1d:high,53),ts_delay(1d:high,53)),0,54),0)),max(if(gt(s0001_length,54),if(eq(ts_delay(1d:high,54),ts_delay(1d:high,54)),0,55),0),if(gt(s0001_length,55),if(eq(ts_delay(1d:high,55),ts_delay(1d:high,55)),0,56),0))),max(max(if(gt(s0001_length,56),if(eq(ts_delay(1d:high,56),ts_delay(1d:high,56)),0,57),0),if(gt(s0001_length,57),if(eq(ts_delay(1d:high,57),ts_delay(1d:high,57)),0,58),0)),max(if(gt(s0001_length,58),if(eq(ts_delay(1d:high,58),ts_delay(1d:high,58)),0,59),0),if(gt(s0001_length,59),if(eq(ts_delay(1d:high,59),ts_delay(1d:high,59)),0,60),0)))))))\ns0003_extreme_age = max(max(max(max(max(if(eq(1d:high,s0000_raw_max),1,0),max(if(eq(ts_delay(1d:high,1),s0000_raw_max),2,0),if(eq(ts_delay(1d:high,2),s0000_raw_max),3,0))),max(max(if(eq(ts_delay(1d:high,3),s0000_raw_max),4,0),if(eq(ts_delay(1d:high,4),s0000_raw_max),5,0)),max(if(eq(ts_delay(1d:high,5),s0000_raw_max),6,0),if(eq(ts_delay(1d:high,6),s0000_raw_max),7,0)))),max(max(max(if(eq(ts_delay(1d:high,7),s0000_raw_max),8,0),if(eq(ts_delay(1d:high,8),s0000_raw_max),9,0)),max(if(eq(ts_delay(1d:high,9),s0000_raw_max),10,0),if(eq(ts_delay(1d:high,10),s0000_raw_max),11,0))),max(max(if(eq(ts_delay(1d:high,11),s0000_raw_max),12,0),if(eq(ts_delay(1d:high,12),s0000_raw_max),13,0)),max(if(eq(ts_delay(1d:high,13),s0000_raw_max),14,0),if(eq(ts_delay(1d:high,14),s0000_raw_max),15,0))))),max(max(max(if(eq(ts_delay(1d:high,15),s0000_raw_max),16,0),max(if(eq(ts_delay(1d:high,16),s0000_raw_max),17,0),if(eq(ts_delay(1d:high,17),s0000_raw_max),18,0))),max(max(if(eq(ts_delay(1d:high,18),s0000_raw_max),19,0),if(eq(ts_delay(1d:high,19),s0000_raw_max),20,0)),max(if(eq(ts_delay(1d:high,20),s0000_raw_max),21,0),if(eq(ts_delay(1d:high,21),s0000_raw_max),22,0)))),max(max(max(if(eq(ts_delay(1d:high,22),s0000_raw_max),23,0),if(eq(ts_delay(1d:high,23),s0000_raw_max),24,0)),max(if(eq(ts_delay(1d:high,24),s0000_raw_max),25,0),if(eq(ts_delay(1d:high,25),s0000_raw_max),26,0))),max(max(if(eq(ts_delay(1d:high,26),s0000_raw_max),27,0),if(eq(ts_delay(1d:high,27),s0000_raw_max),28,0)),max(if(eq(ts_delay(1d:high,28),s0000_raw_max),29,0),if(eq(ts_delay(1d:high,29),s0000_raw_max),30,0)))))),max(max(max(max(if(eq(ts_delay(1d:high,30),s0000_raw_max),31,0),max(if(eq(ts_delay(1d:high,31),s0000_raw_max),32,0),if(eq(ts_delay(1d:high,32),s0000_raw_max),33,0))),max(max(if(eq(ts_delay(1d:high,33),s0000_raw_max),34,0),if(eq(ts_delay(1d:high,34),s0000_raw_max),35,0)),max(if(eq(ts_delay(1d:high,35),s0000_raw_max),36,0),if(eq(ts_delay(1d:high,36),s0000_raw_max),37,0)))),max(max(max(if(eq(ts_delay(1d:high,37),s0000_raw_max),38,0),if(eq(ts_delay(1d:high,38),s0000_raw_max),39,0)),max(if(eq(ts_delay(1d:high,39),s0000_raw_max),40,0),if(eq(ts_delay(1d:high,40),s0000_raw_max),41,0))),max(max(if(eq(ts_delay(1d:high,41),s0000_raw_max),42,0),if(eq(ts_delay(1d:high,42),s0000_raw_max),43,0)),max(if(eq(ts_delay(1d:high,43),s0000_raw_max),44,0),if(eq(ts_delay(1d:high,44),s0000_raw_max),45,0))))),max(max(max(if(eq(ts_delay(1d:high,45),s0000_raw_max),46,0),max(if(eq(ts_delay(1d:high,46),s0000_raw_max),47,0),if(eq(ts_delay(1d:high,47),s0000_raw_max),48,0))),max(max(if(eq(ts_delay(1d:high,48),s0000_raw_max),49,0),if(eq(ts_delay(1d:high,49),s0000_raw_max),50,0)),max(if(eq(ts_delay(1d:high,50),s0000_raw_max),51,0),if(eq(ts_delay(1d:high,51),s0000_raw_max),52,0)))),max(max(max(if(eq(ts_delay(1d:high,52),s0000_raw_max),53,0),if(eq(ts_delay(1d:high,53),s0000_raw_max),54,0)),max(if(eq(ts_delay(1d:high,54),s0000_raw_max),55,0),if(eq(ts_delay(1d:high,55),s0000_raw_max),56,0))),max(max(if(eq(ts_delay(1d:high,56),s0000_raw_max),57,0),if(eq(ts_delay(1d:high,57),s0000_raw_max),58,0)),max(if(eq(ts_delay(1d:high,58),s0000_raw_max),59,0),if(eq(ts_delay(1d:high,59),s0000_raw_max),60,0)))))))\ns0004_has_missing = gt(s0002_missing_age,0)\ns0005_selected_age = if(s0004_has_missing,s0002_missing_age,s0003_extreme_age)\ns0006_sub = (s0001_length-s0005_selected_age)\ns0007_add = (s0006_sub+1)\ns0008_count = ts_count(1d:high,60)\ns0009_has_present = gt(s0008_count,0)\ns0010_div = (s0007_add/s0009_has_present)\ns0011_raw_min = ts_min(1d:low,60)\ns0012_length = ts_count(1,60)\ns0013_missing_age = max(max(max(max(max(if(gt(s0012_length,0),if(eq(1d:low,1d:low),0,1),0),max(if(gt(s0012_length,1),if(eq(ts_delay(1d:low,1),ts_delay(1d:low,1)),0,2),0),if(gt(s0012_length,2),if(eq(ts_delay(1d:low,2),ts_delay(1d:low,2)),0,3),0))),max(max(if(gt(s0012_length,3),if(eq(ts_delay(1d:low,3),ts_delay(1d:low,3)),0,4),0),if(gt(s0012_length,4),if(eq(ts_delay(1d:low,4),ts_delay(1d:low,4)),0,5),0)),max(if(gt(s0012_length,5),if(eq(ts_delay(1d:low,5),ts_delay(1d:low,5)),0,6),0),if(gt(s0012_length,6),if(eq(ts_delay(1d:low,6),ts_delay(1d:low,6)),0,7),0)))),max(max(max(if(gt(s0012_length,7),if(eq(ts_delay(1d:low,7),ts_delay(1d:low,7)),0,8),0),if(gt(s0012_length,8),if(eq(ts_delay(1d:low,8),ts_delay(1d:low,8)),0,9),0)),max(if(gt(s0012_length,9),if(eq(ts_delay(1d:low,9),ts_delay(1d:low,9)),0,10),0),if(gt(s0012_length,10),if(eq(ts_delay(1d:low,10),ts_delay(1d:low,10)),0,11),0))),max(max(if(gt(s0012_length,11),if(eq(ts_delay(1d:low,11),ts_delay(1d:low,11)),0,12),0),if(gt(s0012_length,12),if(eq(ts_delay(1d:low,12),ts_delay(1d:low,12)),0,13),0)),max(if(gt(s0012_length,13),if(eq(ts_delay(1d:low,13),ts_delay(1d:low,13)),0,14),0),if(gt(s0012_length,14),if(eq(ts_delay(1d:low,14),ts_delay(1d:low,14)),0,15),0))))),max(max(max(if(gt(s0012_length,15),if(eq(ts_delay(1d:low,15),ts_delay(1d:low,15)),0,16),0),max(if(gt(s0012_length,16),if(eq(ts_delay(1d:low,16),ts_delay(1d:low,16)),0,17),0),if(gt(s0012_length,17),if(eq(ts_delay(1d:low,17),ts_delay(1d:low,17)),0,18),0))),max(max(if(gt(s0012_length,18),if(eq(ts_delay(1d:low,18),ts_delay(1d:low,18)),0,19),0),if(gt(s0012_length,19),if(eq(ts_delay(1d:low,19),ts_delay(1d:low,19)),0,20),0)),max(if(gt(s0012_length,20),if(eq(ts_delay(1d:low,20),ts_delay(1d:low,20)),0,21),0),if(gt(s0012_length,21),if(eq(ts_delay(1d:low,21),ts_delay(1d:low,21)),0,22),0)))),max(max(max(if(gt(s0012_length,22),if(eq(ts_delay(1d:low,22),ts_delay(1d:low,22)),0,23),0),if(gt(s0012_length,23),if(eq(ts_delay(1d:low,23),ts_delay(1d:low,23)),0,24),0)),max(if(gt(s0012_length,24),if(eq(ts_delay(1d:low,24),ts_delay(1d:low,24)),0,25),0),if(gt(s0012_length,25),if(eq(ts_delay(1d:low,25),ts_delay(1d:low,25)),0,26),0))),max(max(if(gt(s0012_length,26),if(eq(ts_delay(1d:low,26),ts_delay(1d:low,26)),0,27),0),if(gt(s0012_length,27),if(eq(ts_delay(1d:low,27),ts_delay(1d:low,27)),0,28),0)),max(if(gt(s0012_length,28),if(eq(ts_delay(1d:low,28),ts_delay(1d:low,28)),0,29),0),if(gt(s0012_length,29),if(eq(ts_delay(1d:low,29),ts_delay(1d:low,29)),0,30),0)))))),max(max(max(max(if(gt(s0012_length,30),if(eq(ts_delay(1d:low,30),ts_delay(1d:low,30)),0,31),0),max(if(gt(s0012_length,31),if(eq(ts_delay(1d:low,31),ts_delay(1d:low,31)),0,32),0),if(gt(s0012_length,32),if(eq(ts_delay(1d:low,32),ts_delay(1d:low,32)),0,33),0))),max(max(if(gt(s0012_length,33),if(eq(ts_delay(1d:low,33),ts_delay(1d:low,33)),0,34),0),if(gt(s0012_length,34),if(eq(ts_delay(1d:low,34),ts_delay(1d:low,34)),0,35),0)),max(if(gt(s0012_length,35),if(eq(ts_delay(1d:low,35),ts_delay(1d:low,35)),0,36),0),if(gt(s0012_length,36),if(eq(ts_delay(1d:low,36),ts_delay(1d:low,36)),0,37),0)))),max(max(max(if(gt(s0012_length,37),if(eq(ts_delay(1d:low,37),ts_delay(1d:low,37)),0,38),0),if(gt(s0012_length,38),if(eq(ts_delay(1d:low,38),ts_delay(1d:low,38)),0,39),0)),max(if(gt(s0012_length,39),if(eq(ts_delay(1d:low,39),ts_delay(1d:low,39)),0,40),0),if(gt(s0012_length,40),if(eq(ts_delay(1d:low,40),ts_delay(1d:low,40)),0,41),0))),max(max(if(gt(s0012_length,41),if(eq(ts_delay(1d:low,41),ts_delay(1d:low,41)),0,42),0),if(gt(s0012_length,42),if(eq(ts_delay(1d:low,42),ts_delay(1d:low,42)),0,43),0)),max(if(gt(s0012_length,43),if(eq(ts_delay(1d:low,43),ts_delay(1d:low,43)),0,44),0),if(gt(s0012_length,44),if(eq(ts_delay(1d:low,44),ts_delay(1d:low,44)),0,45),0))))),max(max(max(if(gt(s0012_length,45),if(eq(ts_delay(1d:low,45),ts_delay(1d:low,45)),0,46),0),max(if(gt(s0012_length,46),if(eq(ts_delay(1d:low,46),ts_delay(1d:low,46)),0,47),0),if(gt(s0012_length,47),if(eq(ts_delay(1d:low,47),ts_delay(1d:low,47)),0,48),0))),max(max(if(gt(s0012_length,48),if(eq(ts_delay(1d:low,48),ts_delay(1d:low,48)),0,49),0),if(gt(s0012_length,49),if(eq(ts_delay(1d:low,49),ts_delay(1d:low,49)),0,50),0)),max(if(gt(s0012_length,50),if(eq(ts_delay(1d:low,50),ts_delay(1d:low,50)),0,51),0),if(gt(s0012_length,51),if(eq(ts_delay(1d:low,51),ts_delay(1d:low,51)),0,52),0)))),max(max(max(if(gt(s0012_length,52),if(eq(ts_delay(1d:low,52),ts_delay(1d:low,52)),0,53),0),if(gt(s0012_length,53),if(eq(ts_delay(1d:low,53),ts_delay(1d:low,53)),0,54),0)),max(if(gt(s0012_length,54),if(eq(ts_delay(1d:low,54),ts_delay(1d:low,54)),0,55),0),if(gt(s0012_length,55),if(eq(ts_delay(1d:low,55),ts_delay(1d:low,55)),0,56),0))),max(max(if(gt(s0012_length,56),if(eq(ts_delay(1d:low,56),ts_delay(1d:low,56)),0,57),0),if(gt(s0012_length,57),if(eq(ts_delay(1d:low,57),ts_delay(1d:low,57)),0,58),0)),max(if(gt(s0012_length,58),if(eq(ts_delay(1d:low,58),ts_delay(1d:low,58)),0,59),0),if(gt(s0012_length,59),if(eq(ts_delay(1d:low,59),ts_delay(1d:low,59)),0,60),0)))))))\ns0014_extreme_age = max(max(max(max(max(if(eq(1d:low,s0011_raw_min),1,0),max(if(eq(ts_delay(1d:low,1),s0011_raw_min),2,0),if(eq(ts_delay(1d:low,2),s0011_raw_min),3,0))),max(max(if(eq(ts_delay(1d:low,3),s0011_raw_min),4,0),if(eq(ts_delay(1d:low,4),s0011_raw_min),5,0)),max(if(eq(ts_delay(1d:low,5),s0011_raw_min),6,0),if(eq(ts_delay(1d:low,6),s0011_raw_min),7,0)))),max(max(max(if(eq(ts_delay(1d:low,7),s0011_raw_min),8,0),if(eq(ts_delay(1d:low,8),s0011_raw_min),9,0)),max(if(eq(ts_delay(1d:low,9),s0011_raw_min),10,0),if(eq(ts_delay(1d:low,10),s0011_raw_min),11,0))),max(max(if(eq(ts_delay(1d:low,11),s0011_raw_min),12,0),if(eq(ts_delay(1d:low,12),s0011_raw_min),13,0)),max(if(eq(ts_delay(1d:low,13),s0011_raw_min),14,0),if(eq(ts_delay(1d:low,14),s0011_raw_min),15,0))))),max(max(max(if(eq(ts_delay(1d:low,15),s0011_raw_min),16,0),max(if(eq(ts_delay(1d:low,16),s0011_raw_min),17,0),if(eq(ts_delay(1d:low,17),s0011_raw_min),18,0))),max(max(if(eq(ts_delay(1d:low,18),s0011_raw_min),19,0),if(eq(ts_delay(1d:low,19),s0011_raw_min),20,0)),max(if(eq(ts_delay(1d:low,20),s0011_raw_min),21,0),if(eq(ts_delay(1d:low,21),s0011_raw_min),22,0)))),max(max(max(if(eq(ts_delay(1d:low,22),s0011_raw_min),23,0),if(eq(ts_delay(1d:low,23),s0011_raw_min),24,0)),max(if(eq(ts_delay(1d:low,24),s0011_raw_min),25,0),if(eq(ts_delay(1d:low,25),s0011_raw_min),26,0))),max(max(if(eq(ts_delay(1d:low,26),s0011_raw_min),27,0),if(eq(ts_delay(1d:low,27),s0011_raw_min),28,0)),max(if(eq(ts_delay(1d:low,28),s0011_raw_min),29,0),if(eq(ts_delay(1d:low,29),s0011_raw_min),30,0)))))),max(max(max(max(if(eq(ts_delay(1d:low,30),s0011_raw_min),31,0),max(if(eq(ts_delay(1d:low,31),s0011_raw_min),32,0),if(eq(ts_delay(1d:low,32),s0011_raw_min),33,0))),max(max(if(eq(ts_delay(1d:low,33),s0011_raw_min),34,0),if(eq(ts_delay(1d:low,34),s0011_raw_min),35,0)),max(if(eq(ts_delay(1d:low,35),s0011_raw_min),36,0),if(eq(ts_delay(1d:low,36),s0011_raw_min),37,0)))),max(max(max(if(eq(ts_delay(1d:low,37),s0011_raw_min),38,0),if(eq(ts_delay(1d:low,38),s0011_raw_min),39,0)),max(if(eq(ts_delay(1d:low,39),s0011_raw_min),40,0),if(eq(ts_delay(1d:low,40),s0011_raw_min),41,0))),max(max(if(eq(ts_delay(1d:low,41),s0011_raw_min),42,0),if(eq(ts_delay(1d:low,42),s0011_raw_min),43,0)),max(if(eq(ts_delay(1d:low,43),s0011_raw_min),44,0),if(eq(ts_delay(1d:low,44),s0011_raw_min),45,0))))),max(max(max(if(eq(ts_delay(1d:low,45),s0011_raw_min),46,0),max(if(eq(ts_delay(1d:low,46),s0011_raw_min),47,0),if(eq(ts_delay(1d:low,47),s0011_raw_min),48,0))),max(max(if(eq(ts_delay(1d:low,48),s0011_raw_min),49,0),if(eq(ts_delay(1d:low,49),s0011_raw_min),50,0)),max(if(eq(ts_delay(1d:low,50),s0011_raw_min),51,0),if(eq(ts_delay(1d:low,51),s0011_raw_min),52,0)))),max(max(max(if(eq(ts_delay(1d:low,52),s0011_raw_min),53,0),if(eq(ts_delay(1d:low,53),s0011_raw_min),54,0)),max(if(eq(ts_delay(1d:low,54),s0011_raw_min),55,0),if(eq(ts_delay(1d:low,55),s0011_raw_min),56,0))),max(max(if(eq(ts_delay(1d:low,56),s0011_raw_min),57,0),if(eq(ts_delay(1d:low,57),s0011_raw_min),58,0)),max(if(eq(ts_delay(1d:low,58),s0011_raw_min),59,0),if(eq(ts_delay(1d:low,59),s0011_raw_min),60,0)))))))\ns0015_has_missing = gt(s0013_missing_age,0)\ns0016_selected_age = if(s0015_has_missing,s0013_missing_age,s0014_extreme_age)\ns0017_sub = (s0012_length-s0016_selected_age)\ns0018_add = (s0017_sub+1)\ns0019_count = ts_count(1d:low,60)\ns0020_has_present = gt(s0019_count,0)\ns0021_div = (s0018_add/s0020_has_present)\ns0022_sub = (s0010_div-s0021_div)\ns0023_div = (s0022_sub/60)\ns0023_div",
+          "parameters": {
+            "window": 60,
+            "family": "imxd"
+          },
+          "operator_profile": "qlib_reference_v1",
+          "required_fields": [
+            {
+              "name": "1d:high",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:low",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 1,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "imxd 60",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-0cbed493c2ef691a843287d2e0233e3f67f92ac4d0d8d3d63018a839d9312031",
+      "source_file": "technical.md",
+      "source_ordinal": 198,
+      "name": "klen",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#klen",
+      "authority_span": [
+        "58",
+        "77"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.klen:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "math_dossier",
+          "expression": "(1d:high-1d:low)/1d:open",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:high",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:low",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:open",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 1,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "klen",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-9b9832dd9623beb143031f8fce159b8b251b30ca3b52030ebef513b7f0791a02",
+      "source_file": "technical.md",
+      "source_ordinal": 201,
+      "name": "kmid",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#kmid",
+      "authority_span": [
+        "17",
+        "38"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.kmid:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "math_dossier",
+          "expression": "(1d:close-1d:open)/1d:open",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:open",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 1,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "kmid",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-4b320c97d63cdf28ab1b649743d66036f8750d9a844cf1548fa4ba6c1e1b4b6b",
+      "source_file": "technical.md",
+      "source_ordinal": 207,
+      "name": "low_0",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#low_0",
+      "authority_span": [
+        "638",
+        "653"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.low_0:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "math_dossier",
+          "expression": "1d:low/1d:close",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:low",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 1,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "low 0",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-ba8e8baaa2af1dca0f797ee5843d371eee690f0a8f3ca600ca2fe3aec778cc31",
+      "source_file": "technical.md",
+      "source_ordinal": 211,
+      "name": "ma_5",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#ma_5",
+      "authority_span": [
+        "873",
+        "900"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.ma_5:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "rolling-v1",
+          "expression": "ts_mean(1d:close,5)/1d:close",
+          "parameters": {
+            "window": 5,
+            "kind": "ma"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 5,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "ma 5",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-10b494293feae8f8bd96e5a9e34f69595a25a53e1c1d76d2a9125afc172492f6",
+      "source_file": "technical.md",
+      "source_ordinal": 223,
+      "name": "open_0",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#open_0",
+      "authority_span": [
+        "638",
+        "653"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.open_0:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "math_dossier",
+          "expression": "1d:open/1d:close",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:open",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 1,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "open 0",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-dfa0165c6e599646056a70839b958b1c35436348dfd14f2c74cd43f48dc2871f",
+      "source_file": "momentum.md",
+      "source_ordinal": 98,
+      "name": "roc_5",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#roc_5",
+      "authority_span": [
+        "790",
+        "818"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "momentum.roc_5:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "rolling-v1",
+          "expression": "ts_delay(1d:close,5)/1d:close",
+          "parameters": {
+            "window": 5,
+            "kind": "roc"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 6,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "roc 5",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-84ee37c5a6ee9557745348c8fafe55918c3b097c04acba229765d62099ff5585",
+      "source_file": "technical.md",
+      "source_ordinal": 239,
+      "name": "rsqr_10",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#rsqr_10",
+      "authority_span": [
+        "1124",
+        "1146"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.rsqr_10:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "regression-v1",
+          "expression": "ts_rsquare(1d:close,10)",
+          "parameters": {
+            "window": 10,
+            "kind": "rsqr"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 10,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "rsqr 10",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-5fd4ef9e7d5b1d590122c0bc0b1ddef18669d9593b8594c5e72d4c7f16d215f8",
+      "source_file": "technical.md",
+      "source_ordinal": 240,
+      "name": "rsqr_20",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#rsqr_20",
+      "authority_span": [
+        "1124",
+        "1146"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.rsqr_20:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "regression-v1",
+          "expression": "ts_rsquare(1d:close,20)",
+          "parameters": {
+            "window": 20,
+            "kind": "rsqr"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 20,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "rsqr 20",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-091038a86dc02373cbc073ff6022b6f90fef128762769c2f153ca3d64ddb23e8",
+      "source_file": "technical.md",
+      "source_ordinal": 241,
+      "name": "rsqr_30",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#rsqr_30",
+      "authority_span": [
+        "1124",
+        "1146"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.rsqr_30:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "regression-v1",
+          "expression": "ts_rsquare(1d:close,30)",
+          "parameters": {
+            "window": 30,
+            "kind": "rsqr"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 30,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "rsqr 30",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-05ecb933313393ee0b906cb5756e3de089433dbd74a2521746f1d9870903bd93",
+      "source_file": "technical.md",
+      "source_ordinal": 242,
+      "name": "rsqr_5",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#rsqr_5",
+      "authority_span": [
+        "1124",
+        "1146"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.rsqr_5:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "regression-v1",
+          "expression": "ts_rsquare(1d:close,5)",
+          "parameters": {
+            "window": 5,
+            "kind": "rsqr"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 5,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "rsqr 5",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-4a161bed3d56e8d395e754d994c165197106686b59b4024fbd85cbf736485005",
+      "source_file": "technical.md",
+      "source_ordinal": 243,
+      "name": "rsqr_60",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#rsqr_60",
+      "authority_span": [
+        "1124",
+        "1146"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.rsqr_60:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "regression-v1",
+          "expression": "ts_rsquare(1d:close,60)",
+          "parameters": {
+            "window": 60,
+            "kind": "rsqr"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 60,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "rsqr 60",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-27ab8a433f45108e76b4a49815606a651b835e869804c1cf60f792de49e09b40",
+      "source_file": "volatility.md",
+      "source_ordinal": 56,
+      "name": "std_5",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#std_5",
+      "authority_span": [
+        "956",
+        "982"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "volatility.std_5:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "rolling-v1",
+          "expression": "ts_std(1d:close,5)/1d:close",
+          "parameters": {
+            "window": 5,
+            "kind": "std"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 5,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "std 5",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-04445390083363af6be3c9f10953648a5ac37c7ad9e98e0d5d9ce9e92bf73272",
+      "source_file": "technical.md",
+      "source_ordinal": 249,
+      "name": "vwap_0",
+      "source_set": "set:alpha158",
+      "frequency": "D1",
+      "source_reference": "benchmark:qlib-alpha158#vwap_0",
+      "authority_span": [
+        "638",
+        "653"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "previously_accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.vwap_0:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "math_dossier",
+          "expression": "1d:vwap/1d:close",
+          "parameters": {},
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:vwap",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 1,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "vwap 0",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-45c6a4de656cbaae7bf9b0fc88f7d2cadbc0c6db2371ea4be450117a1d4643ed",
+      "source_file": "technical.md",
+      "source_ordinal": 266,
+      "name": "alpha017",
+      "source_set": "set:alpha191",
+      "frequency": "D1",
+      "source_reference": "benchmark:gtja-alpha191#alpha017",
+      "authority_span": [
+        "165574",
+        "165703"
+      ],
+      "readiness": "blocked",
+      "blocking_reasons": [
+        "Source minimum-percentile rank raised to the raw five-day CNY price change overflows binary64 on genuine daily inputs (rank 1/300, exponent -185.87). No source-authorized clipping, rescaling or Missing policy is available."
+      ],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants.",
+        "production_execution": "Genuine CSI 300, 2023-01-03 through 2024-02-08: numerical rejection; native Python math confirms the captured domain/range failure."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha017:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "alpha191-variable-power-v1",
+          "expression": "s0000_raw_max = ts_max(1d:vwap,15)\ns0001_count = ts_count(1d:vwap,15)\ns0002_eq = eq(s0001_count,15)\ns0003_div = (s0000_raw_max/s0002_eq)\ns0004_sub = (1d:vwap-s0003_div)\ns0005_cs_rank = cs_rank_min_percentile(s0004_sub)\ns0006_delay = ts_delay(1d:close,5)\ns0007_sub = (1d:close-s0006_delay)\ns0008_pow = pow(s0005_cs_rank,s0007_sub)\ns0008_pow",
+          "parameters": {
+            "number": 17,
+            "family": "alpha191_variable_power"
+          },
+          "operator_profile": "alpha191_source_helpers_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:vwap",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": 15,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha017",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-8379bec8e81df633c8c87c0cc647fae4aee354b6a6484cfc262463feaa02d896",
+      "source_file": "technical.md",
+      "source_ordinal": 262,
+      "name": "alpha013",
+      "source_set": "set:alpha191",
+      "frequency": "D1",
+      "source_reference": "benchmark:gtja-alpha191#alpha013",
+      "authority_span": [
+        "164438",
+        "164531"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha013:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "alpha191-compositions-v1",
+          "expression": "(sqrt(((1d:high)*(1d:low))))-(1d:vwap)",
+          "parameters": {
+            "periods": 1,
+            "family": "geometric_gap"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:high",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:low",
+              "unit": "CNY"
+            },
+            {
+              "name": "1d:vwap",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha013",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-bc5d786aa4925a57c37dfd9a6f4e7b94c5f049f86e1632f22ae3ac76e48cb220",
+      "source_file": "technical.md",
+      "source_ordinal": 263,
+      "name": "alpha014",
+      "source_set": "set:alpha191",
+      "frequency": "D1",
+      "source_reference": "benchmark:gtja-alpha191#alpha014",
+      "authority_span": [
+        "164662",
+        "164735"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha014:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "original-arithmetic-v1",
+          "expression": "(1d:close) - (ts_delay((1d:close),5))",
+          "parameters": {
+            "periods": 5,
+            "family": "difference"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha014",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-49dda2a26a131b4d0c7e98a7b474ae4567ab81e2743107dedecab1dd824c83b9",
+      "source_file": "technical.md",
+      "source_ordinal": 267,
+      "name": "alpha018",
+      "source_set": "set:alpha191",
+      "frequency": "D1",
+      "source_reference": "benchmark:gtja-alpha191#alpha018",
+      "authority_span": [
+        "165851",
+        "165924"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha018:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "original-arithmetic-v1",
+          "expression": "(1d:close) / (ts_delay((1d:close),5))",
+          "parameters": {
+            "periods": 5,
+            "family": "lag_ratio"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha018",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-53bfaab0e8d86b81da06be875d9cc04fc4b42ef0368620e3e848e1d63ca90f5f",
+      "source_file": "momentum.md",
+      "source_ordinal": 122,
+      "name": "alpha034",
+      "source_set": "set:alpha191",
+      "frequency": "D1",
+      "source_reference": "benchmark:gtja-alpha191#alpha034",
+      "authority_span": [
+        "131159",
+        "131232"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "momentum.alpha034:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "original-arithmetic-v1",
+          "expression": "(ts_mean((1d:close),12)) / (1d:close)",
+          "parameters": {
+            "periods": 12,
+            "family": "mean_ratio"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha034",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-696d53a843175164d3f4010238d3c18496a8377b80cc972d1cef59febf96e81f",
+      "source_file": "technical.md",
+      "source_ordinal": 300,
+      "name": "alpha065",
+      "source_set": "set:alpha191",
+      "frequency": "D1",
+      "source_reference": "benchmark:gtja-alpha191#alpha065",
+      "authority_span": [
+        "185697",
+        "185768"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha065:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "original-arithmetic-v1",
+          "expression": "(ts_mean((1d:close),6)) / (1d:close)",
+          "parameters": {
+            "periods": 6,
+            "family": "mean_ratio"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha065",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-8bfca32736b9e50a267813302e2600112e592cc1e74126686db2eb8fca59481a",
+      "source_file": "volatility.md",
+      "source_ordinal": 66,
+      "name": "alpha070",
+      "source_set": "set:alpha191",
+      "frequency": "D1",
+      "source_reference": "benchmark:gtja-alpha191#alpha070",
+      "authority_span": [
+        "98328",
+        "98382"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "volatility.alpha070:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "original-arithmetic-v1",
+          "expression": "ts_std((1d:amount),6)",
+          "parameters": {
+            "periods": 6,
+            "family": "std"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:amount",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha070",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-455b5995c8a8ff13d64b91b8408fdf18ad8a95a2b9fb3a7f437880bed7220e2b",
+      "source_file": "volatility.md",
+      "source_ordinal": 68,
+      "name": "alpha095",
+      "source_set": "set:alpha191",
+      "frequency": "D1",
+      "source_reference": "benchmark:gtja-alpha191#alpha095",
+      "authority_span": [
+        "98949",
+        "99005"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "volatility.alpha095:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "original-arithmetic-v1",
+          "expression": "ts_std((1d:amount),20)",
+          "parameters": {
+            "periods": 20,
+            "family": "std"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:amount",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha095",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-cfc5a9f5a5ca4ca70e22379deb5b877579398ab2c7a8bcf5474f3a01a2f6f563",
+      "source_file": "volatility.md",
+      "source_ordinal": 69,
+      "name": "alpha097",
+      "source_set": "set:alpha191",
+      "frequency": "D1",
+      "source_reference": "benchmark:gtja-alpha191#alpha097",
+      "authority_span": [
+        "99144",
+        "99200"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "volatility.alpha097:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "original-arithmetic-v1",
+          "expression": "ts_std((1d:volume),10)",
+          "parameters": {
+            "periods": 10,
+            "family": "std"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:volume",
+              "unit": "shares"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha097",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-edfda4c9885500b5337b0d8bc79607e3962830f313949dd9822808936682b99b",
+      "source_file": "volatility.md",
+      "source_ordinal": 70,
+      "name": "alpha100",
+      "source_set": "set:alpha191",
+      "frequency": "D1",
+      "source_reference": "benchmark:gtja-alpha191#alpha100",
+      "authority_span": [
+        "99339",
+        "99400"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "volatility.alpha100:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "original-arithmetic-v1",
+          "expression": "ts_std((1d:volume),20)",
+          "parameters": {
+            "periods": 20,
+            "family": "std"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:volume",
+              "unit": "shares"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha100",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-3ab03d27da9e7bb14ccaa7ba44bc46d767637b84e9b911351d1f7d70392ddf94",
+      "source_file": "liquidity.md",
+      "source_ordinal": 71,
+      "name": "alpha132",
+      "source_set": "set:alpha191",
+      "frequency": "D1",
+      "source_reference": "benchmark:gtja-alpha191#alpha132",
+      "authority_span": [
+        "72548",
+        "72606"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants."
+      },
+      "definitions": [
+        {
+          "name": "liquidity.alpha132:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "original-arithmetic-v1",
+          "expression": "ts_mean((1d:amount),20)",
+          "parameters": {
+            "periods": 20,
+            "family": "mean"
+          },
+          "operator_profile": "alfars_current_contract_v1",
+          "required_fields": [
+            {
+              "name": "1d:amount",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "source_original_no_added_epsilon",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha132",
+          "source_profile": {}
+        }
+      ]
+    },
+    {
+      "source_id": "case-v1-1022113ca3ed2423540e6ad6e26914ca7e4e86b4d29fd4c7c3083dbf1fb35b32",
+      "source_file": "technical.md",
+      "source_ordinal": 392,
+      "name": "alpha190",
+      "source_set": "set:alpha191",
+      "frequency": "D1",
+      "source_reference": "benchmark:gtja-alpha191#alpha190",
+      "authority_span": [
+        "230293",
+        "230712"
+      ],
+      "readiness": "ready",
+      "blocking_reasons": [],
+      "numerically_qualified": true,
+      "validation": {
+        "review_status": "accepted",
+        "qualification": "Public benchmark formula verified against expression AST and warmup invariants.",
+        "receipt_profile_scope": "The retained receipt verifies the original Alpha190 source policy. It is preserved evidence, not verification of the installed alpha190_nonpositive_log_missing_v1 policy; that policy requires its separate domain/mask and identity verification under CR-140."
+      },
+      "definitions": [
+        {
+          "name": "technical.alpha190:root",
+          "output": "root",
+          "output_role": "factor",
+          "adapter": "alpha190-primary",
+          "expression": "ref_builder_0=0;ref_builder_1=1;ref_builder_2=20;ref_builder_3=1d:close;ref_builder_6=((ref_builder_3/ts_delay(ref_builder_3,ref_builder_1))-ref_builder_1);ref_builder_11=((ref_builder_3/ts_delay(ref_builder_3,19))^0.05);ref_builder_12=(ref_builder_11-ref_builder_1);ref_builder_15=2;ref_builder_21=(ts_count(ref_builder_6,ref_builder_1)*ts_count(ref_builder_12,ref_builder_1));ref_builder_23=(lt(ref_builder_6,ref_builder_12)/ref_builder_21);ref_builder_25=(gt(ref_builder_6,ref_builder_12)/ref_builder_21);ref_builder_27=(if(ref_builder_23,(((ref_builder_6-ref_builder_11)-ref_builder_1)^ref_builder_15),ref_builder_0)/ref_builder_21);ref_builder_29=(if(ref_builder_25,((ref_builder_6-ref_builder_12)^ref_builder_15),ref_builder_0)/ref_builder_21);ref_builder_49=((((ts_sum(ref_builder_25,ref_builder_2)/eq(ts_count(ref_builder_25,ref_builder_2),ref_builder_2))-ref_builder_1)*(ts_sum(ref_builder_27,ref_builder_2)/eq(ts_count(ref_builder_27,ref_builder_2),ref_builder_2)))/((ts_sum(ref_builder_23,ref_builder_2)/eq(ts_count(ref_builder_23,ref_builder_2),ref_builder_2))*(ts_sum(ref_builder_29,ref_builder_2)/eq(ts_count(ref_builder_29,ref_builder_2),ref_builder_2))));log((ref_builder_49/gt(ref_builder_49,0)))",
+          "parameters": {},
+          "operator_profile": "alpha190_primary_asymmetric_delay1_complete20_v1",
+          "required_fields": [
+            {
+              "name": "1d:close",
+              "unit": "CNY"
+            }
+          ],
+          "price_basis": "backward_adjusted_cumulative",
+          "numerical_policy": "alpha190_nonpositive_log_missing_v1",
+          "warmup": {
+            "minimum_observations": null,
+            "recursive": false
+          },
+          "direction": "both",
+          "direction_evidence": "",
+          "financial_meaning": "alpha190",
+          "source_profile": {
+            "source_expression": "ref_builder_0=0;ref_builder_1=1;ref_builder_2=20;ref_builder_3=1d:close;ref_builder_6=((ref_builder_3/ts_delay(ref_builder_3,ref_builder_1))-ref_builder_1);ref_builder_11=((ref_builder_3/ts_delay(ref_builder_3,19))^0.05);ref_builder_12=(ref_builder_11-ref_builder_1);ref_builder_15=2;ref_builder_21=(ts_count(ref_builder_6,ref_builder_1)*ts_count(ref_builder_12,ref_builder_1));ref_builder_23=(lt(ref_builder_6,ref_builder_12)/ref_builder_21);ref_builder_25=(gt(ref_builder_6,ref_builder_12)/ref_builder_21);ref_builder_27=(if(ref_builder_23,(((ref_builder_6-ref_builder_11)-ref_builder_1)^ref_builder_15),ref_builder_0)/ref_builder_21);ref_builder_29=(if(ref_builder_25,((ref_builder_6-ref_builder_12)^ref_builder_15),ref_builder_0)/ref_builder_21);log(((((ts_sum(ref_builder_25,ref_builder_2)/eq(ts_count(ref_builder_25,ref_builder_2),ref_builder_2))-ref_builder_1)*(ts_sum(ref_builder_27,ref_builder_2)/eq(ts_count(ref_builder_27,ref_builder_2),ref_builder_2)))/((ts_sum(ref_builder_23,ref_builder_2)/eq(ts_count(ref_builder_23,ref_builder_2),ref_builder_2))*(ts_sum(ref_builder_29,ref_builder_2)/eq(ts_count(ref_builder_29,ref_builder_2),ref_builder_2)))))",
+            "source_numerical_policy": "source_original_no_added_epsilon"
+          }
+        }
+      ]
+    }
+  ]
+}

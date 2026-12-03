@@ -1,0 +1,1766 @@
+//! CR-082 owner-complete Strat orchestration.
+
+use std::borrow::Cow;
+
+use alfars_core::resource::{
+    AllocationLedger, BoundedJsonDeserializeError, BoundedJsonLimits, FixedNodeProbe,
+    parse_bounded_json,
+};
+use alfars_core::temporal::{DateRange, ResearchCutoff, Timestamp, TradingDate};
+use alfars_data::PanelCore;
+use alfars_diag::{DiagEngine, StratBenchmarkComparison, StratBenchmarkComparisonInput};
+use alfars_persistence::{Checkpoint, CheckpointInsert, PersistenceError};
+use alfars_strat::{
+    BuiltinMethod, LgbmArtifactSeries, ModelHyperparams, ModelParams, ModelPredictInput,
+    ModelSnapshot, ModelVersion, OwnerFactorPanel, SignalValues, StratCommonLabel,
+    StratInputSnapshot, StratOwnerSynthesisRecord, StratPreparation, StratRecord,
+    StratResourceDimensions, StratResourcePlan, StratRunRequest, StratStage, StratTrainingBatch,
+    StratTrainingLayout, SynthesisMethod, synthesize_owner_builtin, train_native_lightgbm_series,
+};
+use sha2::{Digest, Sha256};
+
+use super::{AlfarsLab, LabError};
+
+pub(super) const STRAT_RUN_KEY_PREFIX: &str = "lab.strat.run.";
+pub(super) const STRAT_INPUT_KEY_PREFIX: &str = "lab.strat.input.";
+pub(super) const STRAT_LABEL_KEY_PREFIX: &str = "lab.strat.label.";
+pub(super) const STRAT_COMPARISON_KEY_PREFIX: &str = "lab.strat.diag.";
+pub(super) const STRAT_REFERENCE_KEY_PREFIX: &str = "lab.strat.reference.";
+pub(super) const STRAT_MODEL_KEY_PREFIX: &str = "lab.strat.model.";
+pub(super) const STRAT_RUN_CODEC: &str = "alfars-strat-run-raw-json-v1";
+pub(super) const STRAT_INPUT_CODEC: &str = "alfars-strat-input-raw-json-v1";
+pub(super) const STRAT_LABEL_CODEC: &str = "alfars-strat-common-label-raw-json-v1";
+pub(super) const STRAT_COMPARISON_CODEC: &str = "alfars-strat-comparison-raw-json-v1";
+pub(super) const STRAT_REFERENCE_CODEC: &str = "alfars-strat-reference-raw-json-v1";
+pub(super) const STRAT_MODEL_CODEC: &str = "alfars-strat-model-raw-json-v1";
+
+struct ReplayedStratRequest {
+    snapshot: StratInputSnapshot,
+    common_label: StratCommonLabel,
+    panels: Vec<OwnerFactorPanel>,
+    decisions: Vec<alfars_audit::DecisionEventId>,
+}
+
+struct ReplayedBuiltinStrat {
+    equal_version: alfars_strat::WeightVersion,
+    equal_signal: SignalValues,
+    ic_version: alfars_strat::WeightVersion,
+    ic_signal: SignalValues,
+    inverse_version: alfars_strat::WeightVersion,
+    inverse_signal: SignalValues,
+}
+
+/// One fully validated, source-state-free Strat owner closure.
+///
+/// The bundle walker consumes this projection so the same exact owner bytes
+/// are not decoded a second time merely to derive checkpoint endpoints.
+pub(super) struct CommittedStratProjection {
+    pub(super) run: StratRecord,
+    pub(super) input: StratInputSnapshot,
+    pub(super) common_label: StratCommonLabel,
+    pub(super) comparison: StratBenchmarkComparison,
+    pub(super) reference: Option<StratTrainingBatch>,
+    pub(super) model: Option<LgbmArtifactSeries>,
+    pub(super) live_bytes: usize,
+    pub(super) replay_phase_bytes: usize,
+}
+
+impl CommittedStratProjection {
+    pub(super) fn visit_materialized_endpoints(
+        &self,
+        mut visit: impl FnMut(&'static str, &str, &'static str),
+    ) {
+        visit(
+            STRAT_RUN_KEY_PREFIX,
+            &self.run.deterministic_fingerprint,
+            STRAT_RUN_CODEC,
+        );
+        visit(
+            STRAT_INPUT_KEY_PREFIX,
+            &self.run.preparation_id,
+            STRAT_INPUT_CODEC,
+        );
+        visit(
+            STRAT_LABEL_KEY_PREFIX,
+            &self.common_label.deterministic_fingerprint,
+            STRAT_LABEL_CODEC,
+        );
+        visit(
+            STRAT_COMPARISON_KEY_PREFIX,
+            &self.comparison.deterministic_fingerprint,
+            STRAT_COMPARISON_CODEC,
+        );
+        if self.reference.is_some() {
+            visit(
+                STRAT_REFERENCE_KEY_PREFIX,
+                &self.run.preparation_id,
+                STRAT_REFERENCE_CODEC,
+            );
+        }
+        if let Some(model) = self.model.as_ref() {
+            visit(
+                STRAT_MODEL_KEY_PREFIX,
+                &model.deterministic_fingerprint,
+                STRAT_MODEL_CODEC,
+            );
+        }
+    }
+}
+
+type RecomputedStratSubject = (
+    SignalValues,
+    Vec<ModelVersion>,
+    Option<String>,
+    Option<(u64, String)>,
+);
+
+fn strat_error(error: alfars_strat::StratError) -> LabError {
+    LabError::Strat(error)
+}
+
+fn persistence_error(label: &str, error: PersistenceError) -> LabError {
+    AlfarsLab::map_persistence_error(error, |error| {
+        LabError::Internal(format!("{label}: {error}"))
+    })
+}
+
+fn put_exact<T: serde::Serialize>(lab: &AlfarsLab, key: String, value: &T) -> Result<(), LabError> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| LabError::Internal(format!("Strat owner encode failed: {error}")))?;
+    lab.checkpoint_store()
+        .insert_if_absent_exact(&Checkpoint::new(key), &bytes)
+        .map(|_: CheckpointInsert| ())
+        .map_err(|error| persistence_error("Strat immutable checkpoint", error))
+}
+
+fn load_owner<T: serde::de::DeserializeOwned>(lab: &AlfarsLab, key: String) -> Result<T, LabError> {
+    let bytes = lab
+        .checkpoint_store()
+        .load(&Checkpoint::new(key))
+        .map_err(|error| persistence_error("Strat owner load", error))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| LabError::Internal(format!("Strat owner decode failed: {error}")))
+}
+
+fn committed_strat_json_error(context: &'static str, error: impl std::fmt::Display) -> LabError {
+    LabError::ResourceLimit {
+        detail: format!("committed Strat {context}: {error}"),
+    }
+}
+
+fn decode_committed_strat_owner_bytes<T>(
+    bytes: Cow<'_, [u8]>,
+    artifact_cap: usize,
+    ledger: &mut AllocationLedger,
+    probe: &mut FixedNodeProbe,
+) -> Result<(T, usize), LabError>
+where
+    T: serde::de::DeserializeOwned + serde::Serialize,
+{
+    if bytes.len() > artifact_cap {
+        return Err(LabError::ResourceLimit {
+            detail: format!(
+                "committed Strat owner requires {} bytes above the {}-byte artifact cap",
+                bytes.len(),
+                artifact_cap
+            ),
+        });
+    }
+    let before = ledger.current();
+    let owned_capacity = match &bytes {
+        Cow::Borrowed(_) => 0,
+        Cow::Owned(value) => value.capacity(),
+    };
+    if owned_capacity != 0 {
+        ledger
+            .charge_capacity("committed Strat encoded owner", owned_capacity)
+            .map_err(|error| committed_strat_json_error("encoded owner admission", error))?;
+    }
+    let scalar_bound = bytes.len().max(1);
+    let proxy = parse_bounded_json(
+        bytes.as_ref(),
+        BoundedJsonLimits {
+            max_input_bytes: artifact_cap,
+            max_depth: scalar_bound,
+            max_string_bytes: scalar_bound,
+            max_number_bytes: scalar_bound,
+            max_container_entries: scalar_bound,
+            max_total_entries: scalar_bound,
+            max_total_values: scalar_bound,
+        },
+        ledger,
+    )
+    .map_err(|error| {
+        if error.allocation().is_some() {
+            committed_strat_json_error("bounded JSON preflight", error)
+        } else {
+            strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: format!("committed Strat owner is not exact JSON: {error}"),
+            })
+        }
+    })?;
+    let owner = proxy
+        .deserialize_owned::<T>(ledger, probe)
+        .map_err(|error| match error {
+            BoundedJsonDeserializeError::Allocation(_) => {
+                committed_strat_json_error("bounded owner decode", error)
+            }
+            BoundedJsonDeserializeError::Invalid(_) => {
+                strat_error(alfars_strat::StratError::OwnerMismatch {
+                    detail: format!("committed Strat bounded owner decode failed: {error}"),
+                })
+            }
+        })?;
+    if owned_capacity != 0 {
+        ledger.release(owned_capacity);
+    }
+    let logical_live = alfars_core::resource::live_bytes(&owner)
+        .map_err(|error| committed_strat_json_error("decoded-owner accounting failed", error))?;
+    let charged = ledger
+        .current()
+        .checked_sub(before)
+        .ok_or_else(|| LabError::ResourceLimit {
+            detail: "committed Strat decoded-owner ledger underflow".into(),
+        })?;
+    if charged < logical_live {
+        ledger
+            .charge_capacity("committed Strat decoded owner", logical_live - charged)
+            .map_err(|error| committed_strat_json_error("decoded owner admission", error))?;
+    }
+    Ok((owner, ledger.current() - before))
+}
+
+fn committed_strat_signal_fingerprint(signal: &SignalValues) -> Result<String, LabError> {
+    let bytes = serde_json::to_vec(signal)
+        .map_err(|error| LabError::Internal(format!("Strat signal encode failed: {error}")))?;
+    let mut hash = Sha256::new();
+    hash.update(b"alfars.strat-signal\0");
+    hash.update((bytes.len() as u64).to_be_bytes());
+    hash.update(bytes);
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn committed_json_string_map_matches(
+    value: Option<&serde_json::Value>,
+    expected: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let Some(object) = value.and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    object.len() == expected.len()
+        && expected.iter().all(|(key, expected_value)| {
+            object.get(key).and_then(serde_json::Value::as_str) == Some(expected_value.as_str())
+        })
+}
+
+fn selected_rows(dates: &[TradingDate], window: DateRange) -> Vec<usize> {
+    dates
+        .iter()
+        .enumerate()
+        .filter_map(|(index, date)| {
+            (date.date() >= window.start && date.date() <= window.end).then_some(index)
+        })
+        .collect()
+}
+
+fn derive_resource_plan(
+    replay: &ReplayedStratRequest,
+    request: &StratRunRequest,
+) -> Result<StratResourcePlan, LabError> {
+    let (fit_rows, inference_rows, window_count) =
+        resource_schedule_dimensions(&replay.snapshot.dates, request)?;
+    StratResourcePlan::derive(
+        StratResourceDimensions {
+            release_count: request.release_ids.len(),
+            date_count: replay.snapshot.dates.len(),
+            instrument_count: replay.snapshot.instruments.len(),
+            fit_rows,
+            inference_rows,
+            window_count,
+        },
+        request.lgbm.as_ref(),
+        request.max_task_allocation_bytes,
+    )
+    .map_err(strat_error)
+}
+
+fn resource_schedule_dimensions(
+    dates: &[TradingDate],
+    request: &StratRunRequest,
+) -> Result<(usize, usize, usize), LabError> {
+    let inference_rows = selected_rows(dates, request.inference_window).len();
+    let (fit_rows, window_count) = match &request.lgbm {
+        Some(training) => {
+            let windows = walk_forward_windows(
+                dates,
+                request.fit_window,
+                request.inference_window,
+                training.cadence_days,
+            )?;
+            let maximum_fit_rows = maximum_walk_forward_fit_rows(dates, &windows)?;
+            (maximum_fit_rows, windows.len())
+        }
+        None => (selected_rows(dates, request.fit_window).len(), 0),
+    };
+    Ok((fit_rows, inference_rows, window_count))
+}
+
+fn maximum_walk_forward_fit_rows(
+    dates: &[TradingDate],
+    windows: &[(DateRange, DateRange, usize)],
+) -> Result<usize, LabError> {
+    windows
+        .iter()
+        .map(|(training_window, _, _)| selected_rows(dates, *training_window).len())
+        .max()
+        .ok_or_else(|| {
+            strat_error(alfars_strat::StratError::InvalidRequest {
+                detail: "walk-forward schedule has no training window".into(),
+            })
+        })
+}
+
+fn materialize_training_batch(
+    replay: &ReplayedStratRequest,
+    request: &StratRunRequest,
+    plan: StratResourcePlan,
+) -> Result<Option<StratTrainingBatch>, LabError> {
+    request
+        .lgbm
+        .clone()
+        .map(|training| {
+            let mut factor_values = Vec::new();
+            let mut factor_missing = Vec::new();
+            for panel in &replay.panels {
+                factor_values.extend_from_slice(&panel.values);
+                factor_missing.extend_from_slice(&panel.missing);
+            }
+            let batch = StratTrainingBatch {
+                format_version: 1,
+                preparation_id: replay.snapshot.deterministic_fingerprint.clone(),
+                feature_release_ids: request.release_ids.clone(),
+                dates: replay.snapshot.dates.clone(),
+                instruments: replay.snapshot.instruments.clone(),
+                layout: StratTrainingLayout::FactorDateInstrumentC,
+                factor_values,
+                factor_missing,
+                labels: replay.common_label.values.clone(),
+                label_missing: replay.common_label.missing.clone(),
+                fit_window: request.fit_window,
+                inference_window: request.inference_window,
+                training,
+                resource_plan: plan,
+                deterministic_fingerprint: String::new(),
+            }
+            .seal()
+            .map_err(strat_error)?;
+            let encoded_len = serde_json::to_vec(&batch)
+                .map_err(|error| {
+                    LabError::Internal(format!("Strat reference encode failed: {error}"))
+                })?
+                .len();
+            if encoded_len > batch.resource_plan.maximum_reference_bytes as usize {
+                return Err(strat_error(alfars_strat::StratError::ResourceLimit {
+                    requested: encoded_len as u64,
+                    limit: batch.resource_plan.maximum_reference_bytes,
+                    stage: StratStage::OwnerEncoding,
+                }));
+            }
+            Ok(batch)
+        })
+        .transpose()
+}
+
+fn signal_values_exact(left: &SignalValues, right: &SignalValues) -> bool {
+    left.rows == right.rows
+        && left.instruments == right.instruments
+        && left.missing == right.missing
+        && left.values.len() == right.values.len()
+        && left
+            .values
+            .iter()
+            .zip(&right.values)
+            .all(|(left, right)| left.to_bits() == right.to_bits())
+}
+
+fn walk_forward_windows(
+    dates: &[TradingDate],
+    fit: DateRange,
+    inference: DateRange,
+    cadence: usize,
+) -> Result<Vec<(DateRange, DateRange, usize)>, LabError> {
+    let inference_rows = selected_rows(dates, inference);
+    if cadence == 0 || inference_rows.is_empty() {
+        return Err(strat_error(alfars_strat::StratError::InvalidRequest {
+            detail: "walk-forward cadence/window is empty".into(),
+        }));
+    }
+    let mut windows = Vec::new();
+    windows
+        .try_reserve_exact(inference_rows.len().div_ceil(cadence))
+        .map_err(|_| {
+            strat_error(alfars_strat::StratError::ResourceLimit {
+                requested: inference_rows.len() as u64,
+                limit: inference_rows.len().saturating_sub(1) as u64,
+                stage: StratStage::NativeTraining,
+            })
+        })?;
+    for chunk in inference_rows.chunks(cadence) {
+        let start = *chunk.first().ok_or_else(|| {
+            strat_error(alfars_strat::StratError::InvalidRequest {
+                detail: "empty walk-forward chunk".into(),
+            })
+        })?;
+        let end = *chunk.last().ok_or_else(|| {
+            strat_error(alfars_strat::StratError::InvalidRequest {
+                detail: "empty walk-forward chunk".into(),
+            })
+        })?;
+        if start == 0 {
+            return Err(strat_error(alfars_strat::StratError::InvalidRequest {
+                detail: "walk-forward training predecessor is absent".into(),
+            }));
+        }
+        windows.push((
+            DateRange::new(fit.start, dates[start - 1].date()).ok_or_else(|| {
+                strat_error(alfars_strat::StratError::InvalidRequest {
+                    detail: "walk-forward training range is invalid".into(),
+                })
+            })?,
+            DateRange::new(dates[start].date(), dates[end].date()).ok_or_else(|| {
+                strat_error(alfars_strat::StratError::InvalidRequest {
+                    detail: "walk-forward inference range is invalid".into(),
+                })
+            })?,
+            chunk.len(),
+        ));
+    }
+    Ok(windows)
+}
+
+fn feature_panel(panels: &[OwnerFactorPanel], window: DateRange) -> Result<PanelCore, LabError> {
+    let rows = selected_rows(&panels[0].dates, window);
+    let instruments = panels[0].instruments.clone();
+    let cells = rows
+        .len()
+        .checked_mul(instruments.len())
+        .and_then(|value| value.checked_mul(panels.len()))
+        .ok_or_else(|| {
+            strat_error(alfars_strat::StratError::ResourceLimit {
+                requested: u64::MAX,
+                limit: u64::MAX - 1,
+                stage: StratStage::SignalAssembly,
+            })
+        })?;
+    let mut values = Vec::new();
+    let mut missing = Vec::new();
+    values.try_reserve_exact(cells).map_err(|_| {
+        strat_error(alfars_strat::StratError::ResourceLimit {
+            requested: cells as u64,
+            limit: cells.saturating_sub(1) as u64,
+            stage: StratStage::SignalAssembly,
+        })
+    })?;
+    missing.try_reserve_exact(cells).map_err(|_| {
+        strat_error(alfars_strat::StratError::ResourceLimit {
+            requested: cells as u64,
+            limit: cells.saturating_sub(1) as u64,
+            stage: StratStage::SignalAssembly,
+        })
+    })?;
+    for panel in panels {
+        for row in &rows {
+            let start = row * instruments.len();
+            for cell in start..start + instruments.len() {
+                values.push(panel.values[cell].unwrap_or(f64::NAN));
+                missing.push(panel.missing[cell].clone());
+            }
+        }
+    }
+    PanelCore::try_new(
+        panels.len(),
+        rows.iter().map(|row| panels[0].dates[*row]).collect(),
+        instruments,
+        values,
+        missing,
+    )
+    .map_err(|error| LabError::Internal(format!("Strat feature panel failed: {error}")))
+}
+
+impl AlfarsLab {
+    pub fn strat_input_snapshot(
+        &self,
+        record: &StratRecord,
+    ) -> Result<StratInputSnapshot, LabError> {
+        record.validate().map_err(strat_error)?;
+        let snapshot: StratInputSnapshot =
+            load_owner(self, format!("lab.strat.input.{}", record.preparation_id))?;
+        snapshot.validate().map_err(strat_error)?;
+        if snapshot.request != record.request
+            || snapshot.research_scope_id != record.research_scope_id
+            || snapshot.inputs != record.inputs
+            || snapshot.deterministic_fingerprint != record.preparation_id
+        {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "StratRecord does not exact-join its immutable input snapshot".into(),
+            }));
+        }
+        Ok(snapshot)
+    }
+
+    fn replay_strat_request(
+        &self,
+        request: &StratRunRequest,
+    ) -> Result<ReplayedStratRequest, LabError> {
+        request.validate().map_err(strat_error)?;
+        let store = self
+            .factor_warehouse
+            .as_ref()
+            .ok_or_else(|| LabError::DependencyFailed {
+                task: "FactorWarehouse".into(),
+                reason: "not configured".into(),
+            })?;
+        let mut replayed = Vec::new();
+        replayed
+            .try_reserve_exact(request.release_ids.len())
+            .map_err(|_| LabError::ResourceLimit {
+                detail: "Strat owner replay roster allocation failed".into(),
+            })?;
+        for release in &request.release_ids {
+            replayed.push(super::factor_warehouse::replay_strat_factor(
+                store,
+                &self.registry,
+                release,
+            )?);
+        }
+        let first = &replayed[0];
+        if replayed.iter().any(|owner| {
+            owner.research_scope_id != first.research_scope_id
+                || owner.calendar_fingerprint != first.calendar_fingerprint
+                || owner.panel.dates != first.panel.dates
+                || owner.panel.instruments != first.panel.instruments
+        }) {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "Strat releases do not share exact scope/calendar/axes".into(),
+            }));
+        }
+        let fit_rows = selected_rows(&first.panel.dates, request.fit_window);
+        let inference_rows = selected_rows(&first.panel.dates, request.inference_window);
+        if fit_rows.is_empty()
+            || inference_rows.is_empty()
+            || fit_rows.last().copied().and_then(|row| row.checked_add(1))
+                != inference_rows.first().copied()
+            || first.panel.dates[*fit_rows.last().expect("nonempty")].date()
+                != request.fit_window.end
+            || first.panel.dates[*inference_rows.first().expect("nonempty")].date()
+                != request.inference_window.start
+        {
+            return Err(strat_error(alfars_strat::StratError::InvalidRequest {
+                detail: "fit_window.end must be the owner-calendar predecessor of inference_window.start".into(),
+            }));
+        }
+        let binding_fingerprints = replayed
+            .iter()
+            .map(|owner| owner.binding.deterministic_fingerprint.clone())
+            .collect::<Vec<_>>();
+        let labels = replayed
+            .iter()
+            .map(|owner| owner.binding.label.clone())
+            .collect::<Vec<_>>();
+        let common_label =
+            StratCommonLabel::derive(binding_fingerprints, &labels).map_err(strat_error)?;
+        let mut snapshot = StratInputSnapshot {
+            format_version: 1,
+            request: request.clone(),
+            research_scope_id: first.research_scope_id.clone(),
+            inputs: replayed.iter().map(|owner| owner.input.clone()).collect(),
+            common_label_fingerprint: common_label.deterministic_fingerprint.clone(),
+            dates: first.panel.dates.clone(),
+            instruments: first.panel.instruments.clone(),
+            calendar_fingerprint: first.calendar_fingerprint.clone(),
+            deterministic_fingerprint: String::new(),
+        };
+        snapshot = snapshot.seal().map_err(strat_error)?;
+        let decisions = replayed
+            .iter()
+            .map(|owner| owner.decision_event_id.clone())
+            .collect();
+        Ok(ReplayedStratRequest {
+            snapshot,
+            common_label,
+            panels: replayed.into_iter().map(|owner| owner.panel).collect(),
+            decisions,
+        })
+    }
+
+    pub fn prepare_strat(
+        &mut self,
+        request: StratRunRequest,
+    ) -> Result<StratPreparation, LabError> {
+        request.validate_submission().map_err(strat_error)?;
+        let replay = self.replay_strat_request(&request)?;
+        let plan = derive_resource_plan(&replay, &request)?;
+        let preparation_id = replay.snapshot.deterministic_fingerprint.clone();
+        put_exact(
+            self,
+            format!(
+                "lab.strat.label.{}",
+                replay.common_label.deterministic_fingerprint
+            ),
+            &replay.common_label,
+        )?;
+        put_exact(
+            self,
+            format!("lab.strat.input.{preparation_id}"),
+            &replay.snapshot,
+        )?;
+        let training_batch = materialize_training_batch(&replay, &request, plan)?;
+        if let Some(batch) = &training_batch {
+            put_exact(self, format!("lab.strat.reference.{preparation_id}"), batch)?;
+        }
+        Ok(StratPreparation {
+            preparation_id,
+            request_fingerprint: request.deterministic_fingerprint().map_err(strat_error)?,
+            reference_batch: training_batch,
+        })
+    }
+
+    pub fn complete_strat(&mut self, preparation_id: &str) -> Result<StratRecord, LabError> {
+        let expected: StratInputSnapshot =
+            load_owner(self, format!("lab.strat.input.{preparation_id}"))?;
+        expected.validate().map_err(strat_error)?;
+        expected
+            .request
+            .validate_submission()
+            .map_err(strat_error)?;
+        let replay = self.replay_strat_request(&expected.request)?;
+        if replay.snapshot != expected {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "Strat source owners changed since preparation".into(),
+            }));
+        }
+        let persisted_label: StratCommonLabel = load_owner(
+            self,
+            format!("lab.strat.label.{}", expected.common_label_fingerprint),
+        )?;
+        if persisted_label != replay.common_label {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "persisted common label differs from owner rederivation".into(),
+            }));
+        }
+        let effective_date = *selected_rows(&expected.dates, expected.request.inference_window)
+            .first()
+            .and_then(|row| expected.dates.get(*row))
+            .ok_or_else(|| {
+                strat_error(alfars_strat::StratError::InvalidRequest {
+                    detail: "inference effective date is absent".into(),
+                })
+            })?;
+        let governance = StratOwnerSynthesisRecord {
+            input_snapshot_fingerprint: expected.deterministic_fingerprint.clone(),
+            ordered_release_decision_event_ids: replay.decisions.clone(),
+            effective_date,
+            supersedes: None,
+            deterministic_fingerprint: String::new(),
+        }
+        .seal()
+        .map_err(strat_error)?;
+        let (equal_version, equal_signal) = synthesize_owner_builtin(
+            &BuiltinMethod::EqualWeight,
+            &replay.panels,
+            &replay.common_label,
+            expected.request.fit_window,
+            expected.request.inference_window,
+            governance.clone(),
+        )
+        .map_err(strat_error)?;
+        let (ic_version, ic_signal) = synthesize_owner_builtin(
+            &BuiltinMethod::ICWeighted {
+                lookback_days: None,
+            },
+            &replay.panels,
+            &replay.common_label,
+            expected.request.fit_window,
+            expected.request.inference_window,
+            governance.clone(),
+        )
+        .map_err(strat_error)?;
+        let inverse_method = BuiltinMethod::InverseVolatility {
+            lookback_days: expected.request.benchmark.inverse_volatility_lookback_days,
+            min_observations: expected
+                .request
+                .benchmark
+                .inverse_volatility_min_observations,
+            volatility_floor: expected.request.benchmark.inverse_volatility_floor,
+        };
+        let (inverse_version, inverse_signal) = synthesize_owner_builtin(
+            &inverse_method,
+            &replay.panels,
+            &replay.common_label,
+            expected.request.fit_window,
+            expected.request.inference_window,
+            governance.clone(),
+        )
+        .map_err(strat_error)?;
+
+        let mut parameter_version = None;
+        let mut model_versions = Vec::new();
+        let mut model_artifact_fingerprint = None;
+        let (subject, model_build): (SignalValues, Option<(u64, String)>) = match &expected
+            .request
+            .method
+        {
+            SynthesisMethod::Builtin(BuiltinMethod::EqualWeight) => {
+                parameter_version = Some(equal_version);
+                (equal_signal.clone(), None)
+            }
+            SynthesisMethod::Builtin(BuiltinMethod::ICWeighted { .. }) => {
+                parameter_version = Some(ic_version);
+                (ic_signal.clone(), None)
+            }
+            SynthesisMethod::Builtin(BuiltinMethod::InverseVolatility { .. }) => {
+                parameter_version = Some(inverse_version);
+                (inverse_signal.clone(), None)
+            }
+            SynthesisMethod::Model(model_id) => {
+                let training = expected.request.lgbm.as_ref().ok_or_else(|| {
+                    strat_error(alfars_strat::StratError::InvalidRequest {
+                        detail: "model request lacks LightGBM declaration".into(),
+                    })
+                })?;
+                let windows = walk_forward_windows(
+                    &expected.dates,
+                    expected.request.fit_window,
+                    expected.request.inference_window,
+                    training.cadence_days,
+                )?;
+                let plan = derive_resource_plan(&replay, &expected.request)?;
+                let training_batch = materialize_training_batch(&replay, &expected.request, plan)?
+                    .ok_or_else(|| {
+                        strat_error(alfars_strat::StratError::OwnerMismatch {
+                            detail: "native LightGBM owner batch is absent".into(),
+                        })
+                    })?;
+                let series =
+                    train_native_lightgbm_series(&training_batch, &windows).map_err(strat_error)?;
+                series
+                    .validate(
+                        preparation_id,
+                        training,
+                        replay.panels.len(),
+                        expected.instruments.len(),
+                        &windows,
+                    )
+                    .map_err(strat_error)?;
+                put_exact(
+                    self,
+                    format!("lab.strat.model.{}", series.deterministic_fingerprint),
+                    &series,
+                )?;
+                model_artifact_fingerprint = Some(series.deterministic_fingerprint.clone());
+                let mut combined_values = Vec::new();
+                let mut combined_missing = Vec::new();
+                let mut combined_dates = Vec::new();
+                let mut predecessor = None;
+                for (ordinal, ((training_window, inference_window, _), artifact)) in
+                    windows.iter().zip(&series.windows).enumerate()
+                {
+                    let mut hyperparams = ModelHyperparams::new();
+                    hyperparams.insert(
+                        "parameters",
+                        serde_json::to_value(&training.parameters).map_err(|error| {
+                            LabError::Internal(format!(
+                                "LightGBM parameters encode failed: {error}"
+                            ))
+                        })?,
+                    );
+                    hyperparams.insert("cadence_days", training.cadence_days.into());
+                    let mut params = ModelParams::new();
+                    params.insert(
+                        "series_fingerprint",
+                        series.deterministic_fingerprint.clone().into(),
+                    );
+                    params.insert("window_ordinal", (ordinal as u64).into());
+                    params.insert(
+                        "model_fingerprint",
+                        artifact.deterministic_fingerprint.clone().into(),
+                    );
+                    let snapshot = ModelSnapshot::new(
+                        &training.producer_code_hash,
+                        *training_window,
+                        hyperparams,
+                        training.seed,
+                        &training.package_version,
+                        params,
+                    );
+                    let window_governance = StratOwnerSynthesisRecord {
+                        input_snapshot_fingerprint: expected.deterministic_fingerprint.clone(),
+                        ordered_release_decision_event_ids: replay.decisions.clone(),
+                        effective_date,
+                        supersedes: predecessor.clone(),
+                        deterministic_fingerprint: String::new(),
+                    }
+                    .seal()
+                    .map_err(strat_error)?;
+                    let version = ModelVersion::from_native_artifact(
+                        model_id.clone(),
+                        snapshot,
+                        window_governance,
+                    )
+                    .map_err(strat_error)?;
+                    predecessor = Some(version.id.clone());
+                    self.strat_models
+                        .lock()
+                        .map_err(|_| LabError::Internal("Strat model registry poisoned".into()))?
+                        .append_version(version.clone())
+                        .map_err(strat_error)?;
+                    let features = feature_panel(&replay.panels, *inference_window)?;
+                    let registry = self
+                        .strat_models
+                        .lock()
+                        .map_err(|_| LabError::Internal("Strat model registry poisoned".into()))?;
+                    let predicted = registry
+                        .resolve(model_id)
+                        .map_err(strat_error)?
+                        .predict(
+                            &ModelPredictInput {
+                                features,
+                                window: *inference_window,
+                            },
+                            &version,
+                        )
+                        .map_err(strat_error)?;
+                    combined_dates.extend(predicted.rows);
+                    combined_values.extend(predicted.values);
+                    combined_missing.extend(predicted.missing);
+                    model_versions.push(version);
+                }
+                let signal = SignalValues::new(
+                    combined_dates,
+                    expected.instruments.clone(),
+                    combined_values,
+                    combined_missing,
+                )
+                .map_err(strat_error)?;
+                (
+                    signal,
+                    Some((training.seed, training.package_version.clone())),
+                )
+            }
+            _ => {
+                return Err(strat_error(alfars_strat::StratError::InvalidRequest {
+                    detail: "unsupported CR-082 synthesis method".into(),
+                }));
+            }
+        };
+        let cutoff = ResearchCutoff::at(
+            self.cutoff
+                .unwrap_or_else(|| Timestamp::from_micros(u64::MAX)),
+        );
+        let diag = DiagEngine::new(self.clock.as_ref(), cutoff);
+        let model_build_ref = model_build
+            .as_ref()
+            .map(|(seed, package)| (*seed, package.as_str()));
+        let comparison = diag
+            .strat_benchmark_compare(&StratBenchmarkComparisonInput {
+                preparation: &expected,
+                common_label: &replay.common_label,
+                subject: &subject,
+                equal_weight: &equal_signal,
+                ic_weighted: &ic_signal,
+                inverse_volatility: &inverse_signal,
+                declaration: &expected.request.benchmark,
+                model_build: model_build_ref,
+            })
+            .map_err(|error| {
+                LabError::Internal(format!("Strat Diag comparison failed: {error:?}"))
+            })?;
+        put_exact(
+            self,
+            format!("lab.strat.diag.{}", comparison.deterministic_fingerprint),
+            &comparison,
+        )?;
+        let record = StratRecord {
+            format_version: 1,
+            preparation_id: preparation_id.to_string(),
+            request: expected.request.clone(),
+            research_scope_id: expected.research_scope_id.clone(),
+            inputs: expected.inputs.clone(),
+            parameter_version,
+            model_versions,
+            model_artifact_fingerprint,
+            signal: subject,
+            benchmark_comparison_fingerprint: comparison.deterministic_fingerprint,
+            deterministic_fingerprint: String::new(),
+        }
+        .seal()
+        .map_err(strat_error)?;
+        put_exact(
+            self,
+            format!("lab.strat.run.{}", record.deterministic_fingerprint),
+            &record,
+        )?;
+        self.replay_strat_record(&record)?;
+        Ok(record)
+    }
+
+    fn recompute_strat_subject(
+        &self,
+        record: &StratRecord,
+        expected: &StratInputSnapshot,
+        replay: &ReplayedStratRequest,
+        effective_date: TradingDate,
+        builtins: &ReplayedBuiltinStrat,
+    ) -> Result<RecomputedStratSubject, LabError> {
+        match &expected.request.method {
+            SynthesisMethod::Builtin(BuiltinMethod::EqualWeight) => {
+                if record.parameter_version.as_ref() != Some(&builtins.equal_version) {
+                    return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                        detail: "equal-weight parameter version changed on restart".into(),
+                    }));
+                }
+                Ok((builtins.equal_signal.clone(), Vec::new(), None, None))
+            }
+            SynthesisMethod::Builtin(BuiltinMethod::ICWeighted { .. }) => {
+                if record.parameter_version.as_ref() != Some(&builtins.ic_version) {
+                    return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                        detail: "IC-weighted parameter version changed on restart".into(),
+                    }));
+                }
+                Ok((builtins.ic_signal.clone(), Vec::new(), None, None))
+            }
+            SynthesisMethod::Builtin(BuiltinMethod::InverseVolatility { .. }) => {
+                if record.parameter_version.as_ref() != Some(&builtins.inverse_version) {
+                    return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                        detail: "inverse-volatility parameter version changed on restart".into(),
+                    }));
+                }
+                Ok((builtins.inverse_signal.clone(), Vec::new(), None, None))
+            }
+            SynthesisMethod::Model(model_id) => {
+                let training = expected.request.lgbm.as_ref().ok_or_else(|| {
+                    strat_error(alfars_strat::StratError::OwnerMismatch {
+                        detail: "model restart lacks its training declaration".into(),
+                    })
+                })?;
+                let fingerprint = record.model_artifact_fingerprint.as_ref().ok_or_else(|| {
+                    strat_error(alfars_strat::StratError::OwnerMismatch {
+                        detail: "model restart lacks its artifact fingerprint".into(),
+                    })
+                })?;
+                let series: LgbmArtifactSeries =
+                    load_owner(self, format!("lab.strat.model.{fingerprint}"))?;
+                let windows = walk_forward_windows(
+                    &expected.dates,
+                    expected.request.fit_window,
+                    expected.request.inference_window,
+                    training.cadence_days,
+                )?;
+                series
+                    .validate(
+                        &record.preparation_id,
+                        training,
+                        replay.panels.len(),
+                        expected.instruments.len(),
+                        &windows,
+                    )
+                    .map_err(strat_error)?;
+                if series.deterministic_fingerprint != *fingerprint {
+                    return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                        detail: "model artifact key changed on restart".into(),
+                    }));
+                }
+                let mut versions = Vec::new();
+                let mut rows = Vec::new();
+                let mut values = Vec::new();
+                let mut missing = Vec::new();
+                let mut predecessor = None;
+                for (ordinal, ((training_window, inference_window, _), artifact)) in
+                    windows.iter().zip(&series.windows).enumerate()
+                {
+                    let mut hyperparams = ModelHyperparams::new();
+                    hyperparams.insert(
+                        "parameters",
+                        serde_json::to_value(&training.parameters).map_err(|error| {
+                            LabError::Internal(format!(
+                                "LightGBM parameters encode failed: {error}"
+                            ))
+                        })?,
+                    );
+                    hyperparams.insert("cadence_days", training.cadence_days.into());
+                    let mut params = ModelParams::new();
+                    params.insert(
+                        "series_fingerprint",
+                        series.deterministic_fingerprint.clone().into(),
+                    );
+                    params.insert("window_ordinal", (ordinal as u64).into());
+                    params.insert(
+                        "model_fingerprint",
+                        artifact.deterministic_fingerprint.clone().into(),
+                    );
+                    let snapshot = ModelSnapshot::new(
+                        &training.producer_code_hash,
+                        *training_window,
+                        hyperparams,
+                        training.seed,
+                        &training.package_version,
+                        params,
+                    );
+                    let governance = StratOwnerSynthesisRecord {
+                        input_snapshot_fingerprint: expected.deterministic_fingerprint.clone(),
+                        ordered_release_decision_event_ids: replay.decisions.clone(),
+                        effective_date,
+                        supersedes: predecessor.clone(),
+                        deterministic_fingerprint: String::new(),
+                    }
+                    .seal()
+                    .map_err(strat_error)?;
+                    let version =
+                        ModelVersion::from_native_artifact(model_id.clone(), snapshot, governance)
+                            .map_err(strat_error)?;
+                    predecessor = Some(version.id.clone());
+                    let mut registry = self
+                        .strat_models
+                        .lock()
+                        .map_err(|_| LabError::Internal("Strat model registry poisoned".into()))?;
+                    registry
+                        .restore_version(version.clone())
+                        .map_err(strat_error)?;
+                    let features = feature_panel(&replay.panels, *inference_window)?;
+                    let predicted = registry
+                        .resolve(model_id)
+                        .map_err(strat_error)?
+                        .predict(
+                            &ModelPredictInput {
+                                features,
+                                window: *inference_window,
+                            },
+                            &version,
+                        )
+                        .map_err(strat_error)?;
+                    drop(registry);
+                    rows.extend(predicted.rows);
+                    values.extend(predicted.values);
+                    missing.extend(predicted.missing);
+                    versions.push(version);
+                }
+                Ok((
+                    SignalValues::new(rows, expected.instruments.clone(), values, missing)
+                        .map_err(strat_error)?,
+                    versions,
+                    Some(fingerprint.clone()),
+                    Some((training.seed, training.package_version.clone())),
+                ))
+            }
+            _ => Err(strat_error(alfars_strat::StratError::InvalidRequest {
+                detail: "unsupported CR-082 synthesis method".into(),
+            })),
+        }
+    }
+
+    fn replay_strat_record(&self, record: &StratRecord) -> Result<(), LabError> {
+        record.validate().map_err(strat_error)?;
+        let expected: StratInputSnapshot =
+            load_owner(self, format!("lab.strat.input.{}", record.preparation_id))?;
+        let replay = self.replay_strat_request(&record.request)?;
+        if replay.snapshot != expected || expected.inputs != record.inputs {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "Strat restart input owner recomputation failed".into(),
+            }));
+        }
+        let persisted_label: StratCommonLabel = load_owner(
+            self,
+            format!("lab.strat.label.{}", expected.common_label_fingerprint),
+        )?;
+        if persisted_label != replay.common_label {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "Strat restart common-label recomputation failed".into(),
+            }));
+        }
+        let effective_date = *selected_rows(&expected.dates, expected.request.inference_window)
+            .first()
+            .and_then(|row| expected.dates.get(*row))
+            .ok_or_else(|| {
+                strat_error(alfars_strat::StratError::InvalidRequest {
+                    detail: "inference effective date is absent".into(),
+                })
+            })?;
+        let governance = StratOwnerSynthesisRecord {
+            input_snapshot_fingerprint: expected.deterministic_fingerprint.clone(),
+            ordered_release_decision_event_ids: replay.decisions.clone(),
+            effective_date,
+            supersedes: None,
+            deterministic_fingerprint: String::new(),
+        }
+        .seal()
+        .map_err(strat_error)?;
+        let (equal_version, equal_signal) = synthesize_owner_builtin(
+            &BuiltinMethod::EqualWeight,
+            &replay.panels,
+            &replay.common_label,
+            expected.request.fit_window,
+            expected.request.inference_window,
+            governance.clone(),
+        )
+        .map_err(strat_error)?;
+        let (ic_version, ic_signal) = synthesize_owner_builtin(
+            &BuiltinMethod::ICWeighted {
+                lookback_days: None,
+            },
+            &replay.panels,
+            &replay.common_label,
+            expected.request.fit_window,
+            expected.request.inference_window,
+            governance.clone(),
+        )
+        .map_err(strat_error)?;
+        let inverse_method = BuiltinMethod::InverseVolatility {
+            lookback_days: expected.request.benchmark.inverse_volatility_lookback_days,
+            min_observations: expected
+                .request
+                .benchmark
+                .inverse_volatility_min_observations,
+            volatility_floor: expected.request.benchmark.inverse_volatility_floor,
+        };
+        let (inverse_version, inverse_signal) = synthesize_owner_builtin(
+            &inverse_method,
+            &replay.panels,
+            &replay.common_label,
+            expected.request.fit_window,
+            expected.request.inference_window,
+            governance,
+        )
+        .map_err(strat_error)?;
+        let builtins = ReplayedBuiltinStrat {
+            equal_version,
+            equal_signal,
+            ic_version,
+            ic_signal,
+            inverse_version,
+            inverse_signal,
+        };
+        let (subject, model_versions, model_fingerprint, model_build) =
+            self.recompute_strat_subject(record, &expected, &replay, effective_date, &builtins)?;
+        if !signal_values_exact(&subject, &record.signal)
+            || model_versions != record.model_versions
+            || model_fingerprint != record.model_artifact_fingerprint
+        {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "Strat signal/model lineage changed on restart".into(),
+            }));
+        }
+        let comparison: StratBenchmarkComparison = load_owner(
+            self,
+            format!("lab.strat.diag.{}", record.benchmark_comparison_fingerprint),
+        )?;
+        comparison.validate().map_err(|error| {
+            LabError::Internal(format!("Strat comparison replay failed: {error:?}"))
+        })?;
+        let cutoff = ResearchCutoff::at(
+            self.cutoff
+                .unwrap_or_else(|| Timestamp::from_micros(u64::MAX)),
+        );
+        let diag = DiagEngine::new(self.clock.as_ref(), cutoff);
+        let model_build_ref = model_build
+            .as_ref()
+            .map(|(seed, package)| (*seed, package.as_str()));
+        let recomputed = diag
+            .strat_benchmark_compare(&StratBenchmarkComparisonInput {
+                preparation: &expected,
+                common_label: &replay.common_label,
+                subject: &subject,
+                equal_weight: &builtins.equal_signal,
+                ic_weighted: &builtins.ic_signal,
+                inverse_volatility: &builtins.inverse_signal,
+                declaration: &expected.request.benchmark,
+                model_build: model_build_ref,
+            })
+            .map_err(|error| {
+                LabError::Internal(format!("Strat comparison recompute failed: {error:?}"))
+            })?;
+        if recomputed != comparison {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "Strat comparison changed on restart".into(),
+            }));
+        }
+        Ok(())
+    }
+
+    pub fn get_strat(&self, fingerprint: &str) -> Result<StratRecord, LabError> {
+        let record: StratRecord = load_owner(self, format!("lab.strat.run.{fingerprint}"))?;
+        if record.deterministic_fingerprint != fingerprint {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "Strat run key/fingerprint mismatch".into(),
+            }));
+        }
+        self.replay_strat_record(&record)?;
+        Ok(record)
+    }
+
+    pub fn committed_strat(
+        &self,
+        fingerprint: &str,
+        max_artifact_bytes: usize,
+        max_task_allocation_bytes: usize,
+    ) -> Result<StratRecord, LabError> {
+        self.committed_strat_projection(
+            fingerprint,
+            max_artifact_bytes,
+            max_task_allocation_bytes,
+            0,
+        )
+        .map(|projection| projection.run)
+    }
+
+    pub fn reopen_strat_committed_for_portfolio(
+        &self,
+        fingerprint: &str,
+        artifact_cap: usize,
+        task_cap: usize,
+        retained_baseline_bytes: usize,
+    ) -> Result<(), LabError> {
+        self.committed_strat_projection(
+            fingerprint,
+            artifact_cap,
+            task_cap,
+            retained_baseline_bytes,
+        )
+        .map(|_| ())
+    }
+
+    pub(super) fn committed_strat_projection(
+        &self,
+        fingerprint: &str,
+        artifact_cap: usize,
+        task_cap: usize,
+        retained_baseline_bytes: usize,
+    ) -> Result<CommittedStratProjection, LabError> {
+        if artifact_cap == 0 || task_cap == 0 || retained_baseline_bytes > task_cap {
+            return Err(LabError::ResourceLimit {
+                detail: "committed Strat replay received invalid resource bounds".into(),
+            });
+        }
+        let mut ledger = AllocationLedger::new(task_cap);
+        ledger
+            .charge_capacity(
+                "committed Strat caller-retained baseline",
+                retained_baseline_bytes,
+            )
+            .map_err(|error| committed_strat_json_error("baseline admission", error))?;
+        let mut probe = FixedNodeProbe::disabled();
+        self.decode_committed_strat_projection(
+            fingerprint,
+            artifact_cap,
+            &mut ledger,
+            &mut probe,
+            |key, maximum_bytes| {
+                self.checkpoint_store()
+                    .load_bounded(&Checkpoint::new(key), maximum_bytes)
+                    .map(Cow::Owned)
+                    .map_err(|error| {
+                        AlfarsLab::map_persistence_error(error, |error| match error {
+                            PersistenceError::NotFound => {
+                                strat_error(alfars_strat::StratError::OwnerMismatch {
+                                    detail: format!("committed Strat owner {key:?} is missing"),
+                                })
+                            }
+                            PersistenceError::LimitExceeded(detail) => {
+                                LabError::ResourceLimit { detail }
+                            }
+                            other => persistence_error("committed Strat owner load", other),
+                        })
+                    })
+            },
+        )
+    }
+
+    /// Decode and validate one exact Strat owner closure from caller-provided
+    /// checkpoint bytes. Borrowed bytes support authoritative batch snapshots;
+    /// owned bytes support the normal committed lookup without a second codec.
+    pub(super) fn decode_committed_strat_projection<'a, F>(
+        &self,
+        fingerprint: &str,
+        artifact_cap: usize,
+        ledger: &mut AllocationLedger,
+        probe: &mut FixedNodeProbe,
+        mut source: F,
+    ) -> Result<CommittedStratProjection, LabError>
+    where
+        F: FnMut(&str, usize) -> Result<Cow<'a, [u8]>, LabError>,
+    {
+        if artifact_cap == 0 || ledger.limit() == 0 || ledger.current() > ledger.limit() {
+            return Err(LabError::ResourceLimit {
+                detail: "committed Strat decoder received invalid resource bounds".into(),
+            });
+        }
+        let starting_live = ledger.current();
+        macro_rules! reopen_owner {
+            ($owner:ty, $key:expr, $label:literal) => {{
+                let key = $key;
+                let available = ledger
+                    .limit()
+                    .checked_sub(ledger.current())
+                    .ok_or_else(|| LabError::ResourceLimit {
+                        detail: concat!("committed Strat ", $label, " has no task budget").into(),
+                    })?;
+                let bytes = source(&key, artifact_cap.min(available))?;
+                let (owner, _live): ($owner, _) =
+                    decode_committed_strat_owner_bytes(bytes, artifact_cap, ledger, probe)?;
+                owner
+            }};
+        }
+
+        let record = reopen_owner!(
+            StratRecord,
+            format!("{STRAT_RUN_KEY_PREFIX}{fingerprint}"),
+            "run"
+        );
+        record.validate().map_err(strat_error)?;
+        if record.deterministic_fingerprint != fingerprint {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "committed Strat run key/fingerprint mismatch".into(),
+            }));
+        }
+
+        let snapshot = reopen_owner!(
+            StratInputSnapshot,
+            format!("{STRAT_INPUT_KEY_PREFIX}{}", record.preparation_id),
+            "input snapshot"
+        );
+        snapshot.validate().map_err(strat_error)?;
+        if snapshot.deterministic_fingerprint != record.preparation_id
+            || snapshot.request != record.request
+            || snapshot.research_scope_id != record.research_scope_id
+            || snapshot.inputs != record.inputs
+        {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "committed Strat input snapshot does not exact-join its run".into(),
+            }));
+        }
+
+        let label = reopen_owner!(
+            StratCommonLabel,
+            format!(
+                "{STRAT_LABEL_KEY_PREFIX}{}",
+                snapshot.common_label_fingerprint
+            ),
+            "common label"
+        );
+        label.validate().map_err(strat_error)?;
+        if label.deterministic_fingerprint != snapshot.common_label_fingerprint
+            || label.dates != snapshot.dates
+            || label.instruments != snapshot.instruments
+            || label.ordered_binding_fingerprints.len() != snapshot.inputs.len()
+            || label
+                .ordered_binding_fingerprints
+                .iter()
+                .zip(&snapshot.inputs)
+                .any(|(binding, input)| binding != &input.strict_binding_fingerprint)
+        {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "committed Strat common-label endpoint does not exact-join its input"
+                    .into(),
+            }));
+        }
+
+        let signal_cells = record
+            .signal
+            .rows
+            .len()
+            .checked_mul(record.signal.instruments.len())
+            .ok_or_else(|| LabError::ResourceLimit {
+                detail: "committed Strat signal shape overflow".into(),
+            })?;
+        if record.signal.instruments != snapshot.instruments
+            || record.signal.values.len() != signal_cells
+            || record.signal.missing.len() != signal_cells
+            || record
+                .signal
+                .values
+                .iter()
+                .zip(&record.signal.missing)
+                .any(|(value, missing)| value.is_nan() && missing.is_none())
+        {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "committed Strat signal shape/provenance is invalid".into(),
+            }));
+        }
+
+        let comparison = reopen_owner!(
+            StratBenchmarkComparison,
+            format!(
+                "{STRAT_COMPARISON_KEY_PREFIX}{}",
+                record.benchmark_comparison_fingerprint
+            ),
+            "comparison"
+        );
+        comparison.validate().map_err(|_| {
+            strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "committed Strat comparison owner is invalid".into(),
+            })
+        })?;
+        let expected_seed = record.request.lgbm.as_ref().map(|training| training.seed);
+        let expected_package = record
+            .request
+            .lgbm
+            .as_ref()
+            .map(|training| training.package_version.as_str());
+        if comparison.deterministic_fingerprint != record.benchmark_comparison_fingerprint
+            || comparison.preparation_id != record.preparation_id
+            || comparison.research_scope_id != record.research_scope_id
+            || comparison.inference_window != record.request.inference_window
+            || comparison.dates != record.signal.rows
+            || comparison.instruments != record.signal.instruments
+            || comparison.common_label_fingerprint != snapshot.common_label_fingerprint
+            || comparison.subject.signal_fingerprint
+                != committed_strat_signal_fingerprint(&record.signal)?
+            || comparison.seed != expected_seed
+            || comparison.package_version.as_deref() != expected_package
+        {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "committed Strat comparison does not exact-join its run".into(),
+            }));
+        }
+
+        let mut reference_owner = None;
+        let mut model_owner = None;
+        if let Some(training) = record.request.lgbm.as_ref() {
+            let reference = reopen_owner!(
+                StratTrainingBatch,
+                format!("{STRAT_REFERENCE_KEY_PREFIX}{}", record.preparation_id),
+                "reference batch"
+            );
+            reference.validate().map_err(strat_error)?;
+            let (fit_rows, inference_rows, window_count) =
+                resource_schedule_dimensions(&snapshot.dates, &record.request)?;
+            let expected_plan = StratResourcePlan::derive(
+                StratResourceDimensions {
+                    release_count: record.request.release_ids.len(),
+                    date_count: snapshot.dates.len(),
+                    instrument_count: snapshot.instruments.len(),
+                    fit_rows,
+                    inference_rows,
+                    window_count,
+                },
+                Some(training),
+                record.request.max_task_allocation_bytes,
+            )
+            .map_err(strat_error)?;
+            if reference.preparation_id != record.preparation_id
+                || reference.feature_release_ids != record.request.release_ids
+                || reference.dates != snapshot.dates
+                || reference.instruments != snapshot.instruments
+                || reference.fit_window != record.request.fit_window
+                || reference.inference_window != record.request.inference_window
+                || reference.training != *training
+                || reference.resource_plan != expected_plan
+            {
+                return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                    detail: "committed Strat training batch does not exact-join its run".into(),
+                }));
+            }
+
+            let model_fingerprint =
+                record
+                    .model_artifact_fingerprint
+                    .as_deref()
+                    .ok_or_else(|| {
+                        strat_error(alfars_strat::StratError::OwnerMismatch {
+                            detail: "committed model Strat lacks its artifact fingerprint".into(),
+                        })
+                    })?;
+            let series = reopen_owner!(
+                LgbmArtifactSeries,
+                format!("{STRAT_MODEL_KEY_PREFIX}{model_fingerprint}"),
+                "model series"
+            );
+            let windows = walk_forward_windows(
+                &snapshot.dates,
+                record.request.fit_window,
+                record.request.inference_window,
+                training.cadence_days,
+            )?;
+            series
+                .validate(
+                    &record.preparation_id,
+                    training,
+                    record.request.release_ids.len(),
+                    snapshot.instruments.len(),
+                    &windows,
+                )
+                .map_err(strat_error)?;
+            if series.deterministic_fingerprint != model_fingerprint
+                || record.model_versions.len() != series.windows.len()
+            {
+                return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                    detail: "committed Strat model endpoint roster differs from its run".into(),
+                }));
+            }
+            let model = match &record.request.method {
+                SynthesisMethod::Model(model) => model,
+                SynthesisMethod::Builtin(_) => {
+                    return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                        detail: "committed Strat model endpoint has a builtin declaration".into(),
+                    }));
+                }
+            };
+            let mut previous = None;
+            for (ordinal, ((version, artifact), window)) in record
+                .model_versions
+                .iter()
+                .zip(&series.windows)
+                .zip(&windows)
+                .enumerate()
+            {
+                let governance = match &version.record {
+                    alfars_strat::SynthesisVersionGovernance::OwnerSynthesis(governance) => {
+                        governance
+                    }
+                    alfars_strat::SynthesisVersionGovernance::Adjustment(_) => {
+                        return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                            detail: "committed Strat model version has foreign governance".into(),
+                        }));
+                    }
+                };
+                governance.validate().map_err(strat_error)?;
+                if record.model_versions[..ordinal]
+                    .iter()
+                    .any(|seen| seen.id == version.id)
+                    || &version.model != model
+                    || version.snapshot.code_commit != training.producer_code_hash()
+                    || version.snapshot.data_window != window.0
+                    || version.snapshot.seed != training.seed
+                    || version.snapshot.framework_version != training.package_version
+                    || !committed_json_string_map_matches(
+                        version.snapshot.hyperparams.get("parameters"),
+                        &training.parameters,
+                    )
+                    || version
+                        .snapshot
+                        .hyperparams
+                        .get("cadence_days")
+                        .and_then(serde_json::Value::as_u64)
+                        != Some(training.cadence_days as u64)
+                    || version
+                        .snapshot
+                        .params
+                        .get("series_fingerprint")
+                        .and_then(serde_json::Value::as_str)
+                        != Some(model_fingerprint)
+                    || version
+                        .snapshot
+                        .params
+                        .get("window_ordinal")
+                        .and_then(serde_json::Value::as_u64)
+                        != Some(ordinal as u64)
+                    || version
+                        .snapshot
+                        .params
+                        .get("model_fingerprint")
+                        .and_then(serde_json::Value::as_str)
+                        != Some(artifact.deterministic_fingerprint.as_str())
+                    || governance.input_snapshot_fingerprint != record.preparation_id
+                    || governance.supersedes.as_ref() != previous
+                {
+                    return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                        detail: "committed Strat model version chain is foreign or cyclic".into(),
+                    }));
+                }
+                previous = Some(&version.id);
+            }
+            reference_owner = Some(reference);
+            model_owner = Some(series);
+        }
+
+        let live_bytes =
+            ledger
+                .current()
+                .checked_sub(starting_live)
+                .ok_or_else(|| LabError::ResourceLimit {
+                    detail: "committed Strat projection ledger underflow".into(),
+                })?;
+        let replay_phase_bytes = ledger.peak().saturating_sub(starting_live);
+        Ok(CommittedStratProjection {
+            run: record,
+            input: snapshot,
+            common_label: label,
+            comparison,
+            reference: reference_owner,
+            model: model_owner,
+            live_bytes,
+            replay_phase_bytes,
+        })
+    }
+
+    pub fn get_strat_comparison(
+        &self,
+        fingerprint: &str,
+    ) -> Result<StratBenchmarkComparison, LabError> {
+        let comparison: StratBenchmarkComparison =
+            load_owner(self, format!("lab.strat.diag.{fingerprint}"))?;
+        comparison
+            .validate()
+            .map_err(|error| LabError::Internal(format!("Strat comparison invalid: {error:?}")))?;
+        if comparison.deterministic_fingerprint != fingerprint {
+            return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                detail: "Strat comparison key/fingerprint mismatch".into(),
+            }));
+        }
+        Ok(comparison)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct StratDecodeProbe {
+        #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
+        cells: Vec<u64>,
+    }
+
+    #[test]
+    fn committed_strat_owner_decode_reservation_failure_is_typed() {
+        let bytes = serde_json::to_vec(&StratDecodeProbe { cells: vec![1] })
+            .expect("probe Strat owner encode");
+        alfars_core::resource::fail_next_owner_reservation_for_test();
+        let mut ledger = AllocationLedger::new(1024 * 1024);
+        let error = decode_committed_strat_owner_bytes::<StratDecodeProbe>(
+            Cow::Owned(bytes),
+            1024 * 1024,
+            &mut ledger,
+            &mut FixedNodeProbe::disabled(),
+        )
+        .expect_err("injected committed Strat reservation must fail");
+        assert!(matches!(error, LabError::ResourceLimit { .. }));
+    }
+
+    fn trading_dates() -> Vec<TradingDate> {
+        [1_u64, 2, 4, 5, 8, 9]
+            .into_iter()
+            .map(TradingDate::from_days)
+            .collect()
+    }
+
+    fn declaration() -> alfars_strat::LgbmTrainingDecl {
+        alfars_strat::LgbmTrainingDecl {
+            cadence_days: 2,
+            parameters: BTreeMap::from([
+                ("objective".into(), "regression".into()),
+                ("metric".into(), "l2".into()),
+                ("boosting_type".into(), "gbdt".into()),
+                ("num_leaves".into(), "4".into()),
+                ("max_depth".into(), "3".into()),
+                ("learning_rate".into(), "0.1".into()),
+                ("n_estimators".into(), "2".into()),
+                ("min_data_in_leaf".into(), "20".into()),
+                ("feature_fraction".into(), "1.0".into()),
+                ("bagging_fraction".into(), "1.0".into()),
+                ("bagging_freq".into(), "0".into()),
+                ("lambda_l1".into(), "0.0".into()),
+                ("lambda_l2".into(), "0.0".into()),
+                ("max_bin".into(), "255".into()),
+                ("deterministic".into(), "true".into()),
+                ("force_col_wise".into(), "true".into()),
+            ]),
+            seed: 7,
+            num_threads: 1,
+            histogram_pool_size_mb: 1,
+            package_version: alfars_strat::NATIVE_LGBM_PACKAGE_VERSION.into(),
+            producer_code_hash: "test-build".into(),
+            max_model_bytes_per_window: 1_000_000,
+            max_artifact_series_bytes: 2_000_000,
+        }
+    }
+
+    #[test]
+    fn strat_fit_window_calendar_predecessor_exact() {
+        let dates = trading_dates();
+        let windows = walk_forward_windows(
+            &dates,
+            DateRange::new(dates[0].date(), dates[2].date()).unwrap(),
+            DateRange::new(dates[3].date(), dates[5].date()).unwrap(),
+            2,
+        )
+        .unwrap();
+        assert_eq!(windows[0].0.end, dates[2].date());
+        assert_eq!(windows[0].1.start, dates[3].date());
+        assert_eq!(windows[1].0.end, dates[4].date());
+        assert_eq!(windows[1].1.start, dates[5].date());
+    }
+
+    #[test]
+    fn strat_lgbm_walk_forward_no_lookahead() {
+        let dates = trading_dates();
+        let windows = walk_forward_windows(
+            &dates,
+            DateRange::new(dates[0].date(), dates[2].date()).unwrap(),
+            DateRange::new(dates[3].date(), dates[5].date()).unwrap(),
+            2,
+        )
+        .unwrap();
+        assert!(
+            windows
+                .iter()
+                .all(|(fit, inference, _)| fit.end < inference.start)
+        );
+        assert_eq!(windows.iter().map(|(_, _, rows)| *rows).sum::<usize>(), 3);
+    }
+
+    #[test]
+    fn strat_lgbm_expanding_fit_resource_bound_exact() {
+        let dates = trading_dates();
+        let windows = walk_forward_windows(
+            &dates,
+            DateRange::new(dates[0].date(), dates[2].date()).unwrap(),
+            DateRange::new(dates[3].date(), dates[5].date()).unwrap(),
+            2,
+        )
+        .unwrap();
+        assert_eq!(selected_rows(&dates, windows[0].0).len(), 3);
+        assert_eq!(selected_rows(&dates, windows[1].0).len(), 5);
+        assert_eq!(maximum_walk_forward_fit_rows(&dates, &windows).unwrap(), 5);
+    }
+
+    #[test]
+    fn strat_lgbm_window_series_complete() {
+        let dates = trading_dates();
+        let windows = walk_forward_windows(
+            &dates,
+            DateRange::new(dates[0].date(), dates[2].date()).unwrap(),
+            DateRange::new(dates[3].date(), dates[5].date()).unwrap(),
+            2,
+        )
+        .unwrap();
+        let mut series = LgbmArtifactSeries {
+            format_version: 1,
+            preparation_id: "preparation".into(),
+            package_version: alfars_strat::NATIVE_LGBM_PACKAGE_VERSION.into(),
+            producer_code_hash: "test-build".into(),
+            windows: windows
+                .iter()
+                .enumerate()
+                .map(|(ordinal, (training_window, inference_window, rows))| {
+                    alfars_strat::LgbmWindowArtifact {
+                        ordinal,
+                        training_window: *training_window,
+                        inference_window: *inference_window,
+                        model_bytes: vec![ordinal as u8 + 1],
+                        predictions: vec![Some(ordinal as f64); rows * 2],
+                        feature_importance: vec![1.0, 2.0],
+                        deterministic_fingerprint: String::new(),
+                    }
+                })
+                .collect(),
+            deterministic_fingerprint: String::new(),
+        };
+        series = series.seal().unwrap();
+        series
+            .validate("preparation", &declaration(), 2, 2, &windows)
+            .unwrap();
+        assert_eq!(series.windows.len(), windows.len());
+    }
+}

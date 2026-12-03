@@ -1,0 +1,29 @@
+[package]
+name = "alfars-risk"
+version.workspace = true
+edition.workspace = true
+publish = false
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+alfars-audit.workspace = true
+alfars-core.workspace = true
+alfars-data.workspace = true
+chrono.workspace = true
+nalgebra.workspace = true
+ndarray.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+alfars-data = { workspace = true, features = ["test-support"] }
+alfars-persistence.workspace = true
+approx.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

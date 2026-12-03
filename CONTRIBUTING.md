@@ -1,0 +1,37 @@
+# Contributing to `alfa.rs`
+
+Thank you for your interest in contributing to `alfa.rs`!
+
+## Development Setup
+
+### Prerequisites
+- Rust toolchain (edition 2024, `cargo`, `rustfmt`, `clippy`)
+- Python 3.11+ and [`uv`](https://docs.astral.sh/uv/)
+- Optional: `cargo-deny` (`cargo install cargo-deny`) for supply-chain and license checks
+
+### Build & Test Locally
+
+```bash
+make sync    # install Python dev/interop/demo dependencies into py-alfars/.venv
+make build   # compile release PyO3 extension via maturin
+make check   # rustfmt, clippy, ruff, cargo-deny, tools/check_policy.py, cargo check
+make test    # Rust unit/integration suites + Python oracle/policy/contract tests
+```
+
+## Architecture & Engineering Standards
+
+1. **Strict Acyclic Workspace Layering (L0 → L4)**:
+   - Never introduce upward or cyclic crate dependencies.
+   - Keep heavy dependencies (`datafusion`, `lightgbm3`, `clarabel`, `pyo3`, `axum`, `cudarc`) isolated to their owning crates.
+2. **PIT & Causality Discipline**:
+   - No look-ahead bias, no survivorship bias, no silent forward-filling across unavailable disclosure timestamps.
+   - New statistical/financial algorithms should include independent oracle cross-checks (SciPy, NumPy, Polars, Clarabel, or LightGBM) with explicit numerical tolerances.
+3. **Production Safety**:
+   - Follow workspace lints (`unsafe_code = "deny"`, `unwrap_used = "deny"`, `panic = "deny"`).
+   - Never commit credentials, tokens, `.env` files, personal machine paths, or copyrighted third-party datasets/documents.
+
+## Licensing of Contributions
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in `alfa.rs`, as defined in the Apache-2.0 license, shall be dual
+licensed under **MIT OR Apache-2.0**, without any additional terms or conditions.

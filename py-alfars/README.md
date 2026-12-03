@@ -1,0 +1,117 @@
+<h1 align="center">
+  <img src="https://raw.githubusercontent.com/EthanNOV56/alfa.rs/master/assets/logo.png" alt="alfa.rs logo" width="156"/>
+  <br/>
+  alfa.rs — From Epsilon to Alpha
+</h1>
+
+<p align="center">
+  <em><strong>I</strong>nformed by data · <strong>E</strong>videnced by research · <strong>E</strong>ngineered with AI · <strong>E</strong>xecuted in Rust.</em>
+</p>
+
+<div align="center">
+  <a href="https://github.com/EthanNOV56/alfa.rs/actions/workflows/ci.yml">
+    <img src="https://github.com/EthanNOV56/alfa.rs/actions/workflows/ci.yml/badge.svg" alt="CI"/>
+  </a>
+  <a href="https://pypi.org/project/alfars/">
+    <img src="https://img.shields.io/pypi/v/alfars.svg" alt="PyPI"/>
+  </a>
+  <a href="https://pypi.org/project/alfars/">
+    <img src="https://img.shields.io/pypi/pyversions/alfars.svg" alt="Python versions"/>
+  </a>
+  <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/LICENSE-MIT">
+    <img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-yellow.svg" alt="License: MIT OR Apache-2.0"/>
+  </a>
+</div>
+
+<p align="center">
+  <b>Docs</b>:
+  <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/architecture/overview.md">Architecture</a> ·
+  <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/pit-and-causality.md">PIT &amp; Causality</a> ·
+  <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/expression-engine.md">Expressions</a> ·
+  <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/optimization-and-risk.md">Optimization</a> ·
+  <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/execution-and-backtest.md">Execution</a>
+  |
+  <b>Verification</b>:
+  <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/py-alfars/tests/oracles/README.md">Oracles</a> ·
+  <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/py-alfars/benches/README.md">Benchmarks</a>
+  |
+  <b>Source</b>:
+  <a href="https://github.com/EthanNOV56/alfa.rs">GitHub</a>
+</p>
+
+## Point-in-Time Quantitative Engine in Rust
+
+`alfars` (`alfa.rs`) is a quantitative research, portfolio optimization, and backtesting engine written in Rust with thin `PyO3` Python bindings. Write declarative factor expressions, optimization specs, and execution rules once in Python — they compile and execute through the same Rust core, eliminating backtest-to-research drift.
+
+- **PIT-by-construction**: backward `AsofJoin`, disclosure-date `FundamentalAsofJoin`, typed `MissingReason` masks, durable session `cutoff`, and mechanical `audit_truncation(..., tol=0.0)`
+- **Expression compiler**: checked AST → DAG parser with canonical CSE, warmup inference, and O(1)-amortized rolling & cross-sectional kernels
+- **Conic optimization**: Ledoit-Wolf shrinkage covariance, WLS style neutralization, and native Clarabel QP/SOCP solving with L1 turnover epigraph, hysteresis, and KKT checks
+- **Realistic execution**: date-serial cash-equity T+1 simulation (board lots, price-limit lockup, suspension freeze, sided fees) plus L1/L2 LOB replay
+- **Oracle-verified**: cross-checked against independent pure-Python mathematical reference oracles (`tests/oracles/`)
+- **Arrow & NumPy interop**: zero-friction ingestion from Parquet, Pandas, Polars, and PyArrow
+
+## Installation
+
+Pre-release alpha wheels (Python 3.11–3.14, Linux / macOS / Windows):
+
+```sh
+pip install --pre alfars
+# or with uv
+uv add --prerelease=allow alfars
+```
+
+Optional extras:
+
+```sh
+pip install --pre "alfars[interop]"  # polars, pandas, pyarrow
+```
+
+## Quickstart
+
+```python
+import alfars as al
+
+lab = al.AlfarsLab.from_data_spec(
+    al.DataSpec(primary=al.TableSource("etf_daily.parquet")),
+    cutoff="2025-12-31",
+    data_range=("2023-01-03", "2025-12-31"),
+)
+
+pipe = al.Pipeline(
+    name="mom_lowvol_rotation",
+    factors={
+        "mom_20d": "cs_zscore(ts_delta(close, 20) / ts_delay(close, 20))",
+        "low_vol_20d": "cs_zscore(-ts_std(ts_delta(close, 1) / ts_delay(close, 1), 20))",
+    },
+    blend=al.BlendSpec(method="rank_average", weights={"mom_20d": 0.6, "low_vol_20d": 0.4}),
+    optimizer=al.OptSpec(
+        solver="qp",
+        mode="long_only",
+        max_weight=0.35,
+        rebalance_every=5,
+        turnover_l1=0.002,
+        regularization_l2=0.05,
+    ),
+    execution=al.ExecutionSpec(
+        tier="t2",
+        sizing="nav",
+        execution="open",
+        fee=0.0005,
+        slippage=0.0002,
+        booksize=1_000_000.0,
+        tradable=True,
+    ),
+)
+
+run = lab.run_pipeline(pipe)
+audit = lab.audit_truncation(pipe, trunc_dates=["2024-06-28"], tol=0.0)
+assert audit.passed and audit.max_abs_diff == 0.0
+```
+
+> **Status (`0.5.0a1`)**: Early alpha release of the 17-crate Rust workspace architecture. See the [Engineering Workflow & Phase 2 Roadmap](https://github.com/EthanNOV56/alfa.rs/blob/master/docs/architecture/engineering-workflow.md) on GitHub.
+>
+> **Disclaimer**: Provided strictly for quantitative infrastructure engineering, academic research, and educational purposes. Nothing in this package constitutes investment advice or trading recommendations.
+
+## License
+
+Dual-licensed under either **MIT** or **Apache-2.0**, at your option. See [GitHub](https://github.com/EthanNOV56/alfa.rs) for `LICENSE-MIT`, `LICENSE-APACHE`, and `NOTICE`.

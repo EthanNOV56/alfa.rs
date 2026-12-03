@@ -1,0 +1,40 @@
+[package]
+name = "alfars-executor"
+version.workspace = true
+edition.workspace = true
+publish = false
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+gpu = ["dep:cudarc"]
+
+[dependencies]
+ahash.workspace = true
+alfars-audit.workspace = true
+alfars-core.workspace = true
+alfars-data.workspace = true
+alfars-expr.workspace = true
+alfars-portfolio.workspace = true
+chrono.workspace = true
+cudarc = { workspace = true, optional = true }
+ndarray.workspace = true
+num-bigint.workspace = true
+num-integer.workspace = true
+num-traits.workspace = true
+parquet.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+alfars-data = { workspace = true, features = ["test-support"] }
+approx.workspace = true
+proptest.workspace = true
+rand.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

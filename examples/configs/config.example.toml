@@ -1,0 +1,139 @@
+# alfars project configuration example (contains no private information).
+#
+# Usage: run `alfars init` to generate ~/.alfars/config.toml (or pass
+# --config PATH), then edit. `version` is mandatory and must be 1.
+# Each subsystem reads only its own domains and ignores the rest:
+#   [env]/[instrument]/[data]  -> data layer StartupConfig (from_config)
+#   [factor_warehouse]         -> local Parquet factor research store + policy
+#   [tushare]/[paths]          -> fetch-tushare
+#   [mine]                     -> external LLM provider config
+#
+# Never commit real tokens/API keys. Credentials stay in environment
+# variables or the project .env (already excluded by .gitignore).
+
+version = 1
+
+[env]
+# Data layer visibility scope: research | pseudo-prod | prod
+scope = "research"
+
+[instrument]
+# Optional master data source reference + instrument supply scope.
+# The whole block may be omitted — an empty declaration means whole-table
+# supply, and the research axis comes from per-run universe injection.
+# master_source = "stock_1d"
+# [[instrument.symbols]]
+# symbol = "000001.SZ"
+# asset_class = "equity"
+
+[data]
+# Declarative data environment: routes / sources / datasets / composites.
+# All keys below are optional; unknown keys inside known domains fail.
+# One (market, frequency) market input maps to one table; panel workflows
+# require an authoritative trading calendar source.
+# calendar_source = "tushare_daily"
+# [data.routes]
+# 1d = "stock_1d_pq"
+# [[data.sources]]
+# name = "tushare_daily"
+# kind = "tushare"
+# transport = "FileScan"
+# params = { root = "/path/to/tushare-lake" }
+# [[data.sources]]
+# name = "pq_1d"
+# kind = "parquet"
+# transport = "FileScan"
+# params = { root = "/path/to/hive" }
+# [[data.datasets]]
+# name = "stock_1d_pq"
+# source = "pq_1d"
+# frequency = "1d"
+# partition_keys = ["trade_date"]
+# [[data.market_inputs]]
+# market = "CN"
+# frequency = "1d"
+# dataset = "stock_1d_pq"
+# [[data.composites]]
+# name = "stock_1d"
+# frequency = "1d"
+# rule_version = "1"
+# fields = { close = "stock_1d_pq", volume = "stock_1d_pq" }
+
+# Optional versioned T3 account-execution rule catalog. This dedicated
+# catalog is not a panel dataset and never enters the Feed registry.
+# [[data.rule_catalogs]]
+# name = "cn_cash_equity_v1"
+# root = "assets/rules/cn_cash_equity_v1"
+# format = "alfars-cn-cash-equity-rules-v1"
+# relative_path = "cn_cash_equity_v1.csv"
+
+[tushare]
+# Tushare Pro API endpoint (default; normally no change needed)
+endpoint = "http://api.tushare.pro"
+# Token precedence: this file > env TUSHARE_API_KEY > project .env
+# token = "your_tushare_api_key"
+
+[paths]
+# Fetch product save directory (default: <cwd>/.data/tushare)
+# Product layout: <save_dir>/hive/<table>/<partition_key>=<value>/<value>.parquet
+# save_dir = "/absolute/path/to/.data/tushare"
+
+[mine]
+# Select one named profile explicitly when planning a local mining workflow.
+# Credentials come from the process environment, or the explicitly supplied
+# project-root .env file. They are never stored in the workflow or this file.
+# Add another named table to select another OpenAI-compatible JSON provider;
+# provider substitution and automatic paid retries are deliberately absent.
+# [mine.providers.deepseek]
+# transport = "deepseek_json"
+# endpoint = "https://api.deepseek.com/chat/completions"
+# model = "deepseek-flash"
+# expected_returned_model = "deepseek-flash"
+# api_key_env = "DEEPSEEK_API_KEY"
+# request_template = "Return distinct daily equity factor expressions as JSON using only the supplied fields and operators."
+# max_candidates = 4
+# timeout_micros = 60000000
+# temperature = 0.0
+# max_tokens = 2048
+# max_response_bytes = 1048576
+# max_requests = 1
+# thinking = "disabled"
+# For enabled DeepSeek thinking: omit temperature, set thinking = "enabled",
+# and set reasoning_effort explicitly to "low", "high", or "max".
+# For transport = "openai_json": omit thinking and reasoning_effort.
+
+# Optional Phase-Two factor warehouse. The root is local, immutable Parquet;
+# credentials and remote database endpoints are deliberately absent.
+# [factor_warehouse]
+# format_version = 1
+# research_namespace = "cn-daily-alpha"
+# root = "/absolute/path/to/factor-warehouse"
+# max_artifact_bytes = 1073741824
+# max_inline_metadata_bytes = 262144
+# max_batch_metadata_bytes = 16777216
+# max_batch_metadata_rows = 10000
+# max_batch_candidates = 256
+# max_query_rows = 1000
+# orphan_grace_micros = 86400000000
+#
+# [factor_warehouse.research]
+# family_alias = "cn-daily-alpha"
+# family_description = "Daily cross-sectional equity factors"
+# market = "CN"
+# universe = "liquid4000"
+# fdr_method = "bh"
+# fdr_alpha = 0.05
+# minimum_effect = 0.0
+# desired_power = 0.8
+# actor = "research"
+# window = ["2020-01-01", "2025-06-30"]
+# folds = [
+#   [["2020-01-01", "2022-12-30"], ["2023-01-03", "2023-12-29"]],
+#   [["2020-01-01", "2023-12-29"], ["2024-01-02", "2024-12-31"]],
+# ]
+# final_holdout = ["2025-01-02", "2025-06-30"]
+# bins = 10
+# booksize = 1000000.0
+# capacity_booksize = 1000000.0
+# participation_cap = 0.05
+# max_task_allocation_bytes = 4294967296

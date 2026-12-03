@@ -1,0 +1,3 @@
+event_id,revision,supersedes_revision,predecessor,successor,ratio_mantissa,ratio_scale,announced_on,conversion_after_close,available_from,source_url,source_sha256,source_pages
+hongyuan-2015,0,,000562.SZ,000166.SZ,2049382716,9,20150122,20150123,20150126,https://static.cninfo.com.cn/finalpage/2015-01-22/1200566719.PDF,a096cf010a5143cf6fac2c8be8b6c6039e95b8af36e347d296e965ce18262ebe,1;2
+merchants-a-2015,0,,000024.SZ,001979.SZ,16008,4,20151228,20151229,20151230,https://file.finance.sina.com.cn/211.154.219.97:9494/MRGG/CNSESZ_STOCK/2015/2015-12/2015-12-28/2122941.PDF,2c359aa85013754585aea09bde31b5dc124017ffa082fb6aa4e04bcbfc2118e3,1;2

@@ -1,0 +1,165 @@
+name: Release Python Wheels
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Wheels (Linux x86_64 manylinux_2_28, py3.11-3.14)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build manylinux_2_28 wheels for Python 3.11-3.14
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: py-alfars
+          target: x86_64
+          manylinux: 2_28
+          before-script-linux: "which cmake >/dev/null 2>&1 || dnf install -y cmake"
+          args: --release --out dist -i python3.11 python3.12 python3.13 python3.14
+          sccache: false
+
+      - name: Upload Linux wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-x86_64
+          path: py-alfars/dist/*.whl
+
+  build-macos:
+    name: Wheel (macOS arm64, py${{ matrix.python-version }})
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure cmake is installed
+        run: which cmake >/dev/null 2>&1 || brew install cmake
+
+      - name: Build macOS wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: py-alfars
+          target: aarch64-apple-darwin
+          args: --release --out dist
+
+      - name: Smoke-test wheel import
+        run: |
+          python -m venv .smoke-venv
+          .smoke-venv/bin/pip install --pre --find-links py-alfars/dist alfars
+          .smoke-venv/bin/python -c "import alfars; print('alfars', alfars.__version__)"
+
+      - name: Upload macOS wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-arm64-py${{ matrix.python-version }}
+          path: py-alfars/dist/*.whl
+
+  build-windows:
+    name: Wheel (Windows x64, py${{ matrix.python-version }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: py-alfars
+          target: x64
+          args: --release --out dist
+
+      - name: Smoke-test wheel import
+        shell: pwsh
+        run: |
+          python -m venv .smoke-venv
+          .smoke-venv\Scripts\pip install --pre --find-links py-alfars/dist alfars
+          .smoke-venv\Scripts\python -c "import alfars; print('alfars', alfars.__version__)"
+
+      - name: Upload Windows wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-x64-py${{ matrix.python-version }}
+          path: py-alfars/dist/*.whl
+
+  smoke-test-linux:
+    name: Smoke-test Linux wheels (py${{ matrix.python-version }})
+    needs: [build-linux]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-linux-x86_64
+          path: dist
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install wheel and verify import
+        run: |
+          pip install --pre --find-links dist alfars
+          python -c "import alfars; print('alfars', alfars.__version__)"
+
+  publish:
+    name: Publish to PyPI & GitHub Release
+    needs: [smoke-test-linux, build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/alfars
+    permissions:
+      id-token: write
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish wheels to PyPI (Trusted Publishing / OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.whl
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

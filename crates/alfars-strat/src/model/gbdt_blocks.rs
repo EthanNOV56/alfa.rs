@@ -1,0 +1,390 @@
+//! CR-160 sampled Dataset bridge, matching the pinned safe wrapper's defaults.
+//!
+//! The unsafe boundary removes 8*training_rows*features resident raw bytes.
+//! All buffers live through synchronous C calls; handles have single RAII owners.
+#![allow(unsafe_code)]
+
+use std::ffi::{CStr, CString};
+use std::ops::Range;
+use std::ptr;
+
+use lightgbm3_sys as ffi;
+
+use super::columns::{FEATURE_BLOCK_ROWS, FeatureColumns};
+use super::gbdt::{FittedLgbmPredictor, NativeLgbmFit, native_parameters};
+use crate::{LgbmTrainingDecl, StratError, StratStage};
+
+fn invalid(detail: impl std::fmt::Display) -> StratError {
+    StratError::Model {
+        detail: format!("bounded native LightGBM: {detail}"),
+    }
+}
+
+fn checked(code: i32) -> Result<(), StratError> {
+    if code == 0 {
+        return Ok(());
+    }
+    // SAFETY: `LGBM_GetLastError` returns a non-null NUL-terminated thread-local C string.
+    let ptr = unsafe { ffi::LGBM_GetLastError() };
+    // SAFETY: `ptr` is valid and NUL-terminated for the duration of this borrow on the current thread.
+    let error = unsafe { CStr::from_ptr(ptr) };
+    Err(invalid(error.to_string_lossy()))
+}
+
+struct Dataset(ffi::DatasetHandle);
+impl Drop for Dataset {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: this is the sole owner of a live Dataset handle.
+            unsafe {
+                ffi::LGBM_DatasetFree(self.0);
+            }
+        }
+    }
+}
+
+struct Training<'a> {
+    handle: ffi::BoosterHandle,
+    dataset: &'a Dataset,
+}
+impl Drop for Training<'_> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: sole owner; the borrowed Dataset necessarily outlives it.
+            unsafe {
+                ffi::LGBM_BoosterFree(self.handle);
+            }
+        }
+    }
+}
+
+/// Empty parameters reproduce Dataset::from_slice, independently of Booster seed.
+pub(super) fn sample_indices(rows: i32) -> Result<Vec<i32>, StratError> {
+    let mut count = 0;
+    // SAFETY: valid terminated parameters and writable count; no ownership transfer.
+    checked(unsafe { ffi::LGBM_GetSampleCount(rows, c"".as_ptr(), &mut count) })?;
+    if count <= 0 || count > rows || count > 200_000 {
+        return Err(invalid("unexpected default sample count"));
+    }
+    let mut result = vec![0_i32; count as usize];
+    let mut actual = 0;
+    // SAFETY: buffer has the exact capacity queried above and remains alive.
+    checked(unsafe {
+        ffi::LGBM_SampleIndices(rows, c"".as_ptr(), result.as_mut_ptr().cast(), &mut actual)
+    })?;
+    if actual != count
+        || result.iter().any(|row| *row < 0 || *row >= rows)
+        || result.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(invalid("native sample indices differ in shape or order"));
+    }
+    Ok(result)
+}
+
+fn dataset(
+    columns: &FeatureColumns,
+    rows: &[usize],
+    labels: &[f32],
+) -> Result<Dataset, StratError> {
+    let nrows = i32::try_from(rows.len()).map_err(invalid)?;
+    let width = i32::try_from(columns.features()).map_err(invalid)?;
+    if nrows == 0
+        || labels.len() != rows.len()
+        || labels.iter().any(|v| !v.is_finite())
+        || rows.last().is_some_and(|row| *row >= columns.rows())
+        || rows.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(invalid(
+            "training row/label shape, order or values are invalid",
+        ));
+    }
+    let samples = sample_indices(nrows)?;
+    let sampled_rows: Vec<_> = samples.iter().map(|row| rows[*row as usize]).collect();
+    let mut values = Vec::with_capacity(columns.features());
+    let mut indices = Vec::with_capacity(columns.features());
+    let mut counts = Vec::with_capacity(columns.features());
+    for feature in 0..columns.features() {
+        let mut column_values = Vec::new();
+        let mut column_indices = Vec::new();
+        column_values
+            .try_reserve_exact(samples.len())
+            .map_err(invalid)?;
+        column_indices
+            .try_reserve_exact(samples.len())
+            .map_err(invalid)?;
+        columns.gather_column(feature, &sampled_rows, |position, value| {
+            // Official CreateFromMat uses sampled-row-relative sparse indices.
+            if value.abs() > 1e-35 || value.is_nan() {
+                column_values.push(value);
+                column_indices.push(position as i32);
+            }
+        })?;
+        counts.push(i32::try_from(column_values.len()).map_err(invalid)?);
+        values.push(column_values);
+        indices.push(column_indices);
+    }
+    let mut value_pointers: Vec<_> = values.iter_mut().map(|v| v.as_mut_ptr()).collect();
+    let mut index_pointers: Vec<_> = indices.iter_mut().map(|v| v.as_mut_ptr()).collect();
+    let mut output = Dataset(ptr::null_mut());
+    // SAFETY: arrays have width entries, per-column lengths match counts, sample
+    // indices are bounded; synchronous construction copies into the owned Dataset.
+    checked(unsafe {
+        ffi::LGBM_DatasetCreateFromSampledColumn(
+            value_pointers.as_mut_ptr(),
+            index_pointers.as_mut_ptr(),
+            width,
+            counts.as_ptr(),
+            samples.len() as i32,
+            nrows,
+            i64::from(nrows),
+            c"".as_ptr(),
+            &mut output.0,
+        )
+    })?;
+    if output.0.is_null() {
+        return Err(invalid("Dataset construction returned null"));
+    }
+    drop((
+        values,
+        indices,
+        value_pointers,
+        index_pointers,
+        counts,
+        samples,
+        sampled_rows,
+    ));
+    let mut pushed = 0;
+    for rows_block in rows.chunks(FEATURE_BLOCK_ROWS) {
+        let block = columns.read_rows(rows_block)?;
+        // SAFETY: contiguous FLOAT64 row-major block has nrow*width cells;
+        // disjoint consecutive pushes fill exactly the allocated Dataset rows.
+        checked(unsafe {
+            ffi::LGBM_DatasetPushRows(
+                output.0,
+                block.as_ptr().cast(),
+                ffi::C_API_DTYPE_FLOAT64 as i32,
+                rows_block.len() as i32,
+                width,
+                pushed,
+            )
+        })?;
+        pushed += rows_block.len() as i32;
+    }
+    if pushed != nrows {
+        return Err(invalid("incomplete Dataset population"));
+    }
+    // SAFETY: labels are finite FLOAT32 and have exactly the Dataset row count.
+    checked(unsafe {
+        ffi::LGBM_DatasetSetField(
+            output.0,
+            c"label".as_ptr(),
+            labels.as_ptr().cast(),
+            nrows,
+            ffi::C_API_DTYPE_FLOAT32 as i32,
+        )
+    })?;
+    Ok(output)
+}
+
+fn train(
+    declaration: &LgbmTrainingDecl,
+    dataset: &Dataset,
+    features: usize,
+) -> Result<(Vec<u8>, Vec<f64>), StratError> {
+    let parameters = native_parameters(declaration)?;
+    let iterations = parameters["num_iterations"].as_i64().unwrap_or(100);
+    let encoded = parameters
+        .as_object()
+        .ok_or_else(|| invalid("native LightGBM parameters must be a JSON object"))?
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let encoded = CString::new(encoded).map_err(invalid)?;
+    let mut training = Training {
+        handle: ptr::null_mut(),
+        dataset,
+    };
+    // SAFETY: the borrowed Dataset stays alive; parameter string is terminated.
+    checked(unsafe {
+        ffi::LGBM_BoosterCreate(training.dataset.0, encoded.as_ptr(), &mut training.handle)
+    })?;
+    if training.handle.is_null() {
+        return Err(invalid("training returned a null Booster"));
+    }
+    for _ in 1..=iterations {
+        let mut finished = 0;
+        // SAFETY: live exclusive Booster and writable completion flag.
+        checked(unsafe { ffi::LGBM_BoosterUpdateOneIter(training.handle, &mut finished) })?;
+        if finished != 0 {
+            break;
+        }
+    }
+    let mut length = 0;
+    // SAFETY: the official size-query protocol writes only length for a zero buffer.
+    checked(unsafe {
+        ffi::LGBM_BoosterSaveModelToString(
+            training.handle,
+            0,
+            -1,
+            0,
+            0,
+            &mut length,
+            ptr::null_mut(),
+        )
+    })?;
+    let size = usize::try_from(length).map_err(invalid)?;
+    if size == 0 {
+        return Err(invalid("empty native model"));
+    }
+    if size - 1 > declaration.max_model_bytes_per_window {
+        return Err(StratError::ResourceLimit {
+            requested: (size - 1) as u64,
+            limit: declaration.max_model_bytes_per_window as u64,
+            stage: StratStage::ModelPersistence,
+        });
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(invalid)?;
+    bytes.resize(size, 0);
+    let mut actual = 0;
+    // SAFETY: buffer size is the native query result including trailing NUL.
+    checked(unsafe {
+        ffi::LGBM_BoosterSaveModelToString(
+            training.handle,
+            0,
+            -1,
+            0,
+            length,
+            &mut actual,
+            bytes.as_mut_ptr().cast(),
+        )
+    })?;
+    if actual != length || bytes.last() != Some(&0) {
+        return Err(invalid("native model length or terminator changed"));
+    }
+    bytes.pop();
+    std::str::from_utf8(&bytes).map_err(invalid)?;
+    if bytes.contains(&0) {
+        return Err(invalid("embedded model terminator"));
+    }
+    let mut width = 0;
+    // SAFETY: live owned Booster and writable feature-count output.
+    checked(unsafe { ffi::LGBM_BoosterGetNumFeature(training.handle, &mut width) })?;
+    if usize::try_from(width).ok() != Some(features) {
+        return Err(invalid("trained model feature count mismatch"));
+    }
+    let mut importance = Vec::new();
+    importance.try_reserve_exact(features).map_err(invalid)?;
+    importance.resize(features, 0.0_f64);
+    // SAFETY: exact-width writable f64 buffer; the live Booster owns the full
+    // precision gains. Iteration 0 matches the pinned safe wrapper. Restoring
+    // model text would round these gains, although predictions remain exact.
+    checked(unsafe {
+        ffi::LGBM_BoosterFeatureImportance(
+            training.handle,
+            0,
+            ffi::C_API_FEATURE_IMPORTANCE_GAIN as i32,
+            importance.as_mut_ptr(),
+        )
+    })?;
+    if importance.iter().any(|value| !value.is_finite()) {
+        return Err(invalid("trained model importance is nonfinite"));
+    }
+    Ok((bytes, importance))
+}
+
+pub fn fit_columns(
+    declaration: &LgbmTrainingDecl,
+    columns: &FeatureColumns,
+    rows: &[usize],
+    labels: &[f32],
+    inference: Range<usize>,
+) -> Result<NativeLgbmFit, StratError> {
+    columns.validate()?;
+    native_parameters(declaration)?;
+    if inference.is_empty() || inference.end > columns.rows() {
+        return Err(invalid("empty or out-of-bounds inference range"));
+    }
+    let dataset = dataset(columns, rows, labels)?;
+    let (model_bytes, feature_importance) = train(declaration, &dataset, columns.features())?;
+    // Release all training owners before restoring the small prediction model.
+    drop(dataset);
+    let predictor = FittedLgbmPredictor::new(&model_bytes, columns.features())?;
+    let serialized = predictor.model_text()?;
+    let restored = FittedLgbmPredictor::new(serialized.as_bytes(), columns.features())?;
+    let mut predictions = Vec::new();
+    predictions
+        .try_reserve_exact(inference.len())
+        .map_err(invalid)?;
+    for begin in (inference.start..inference.end).step_by(FEATURE_BLOCK_ROWS) {
+        let rows: Vec<_> = (begin..(begin + FEATURE_BLOCK_ROWS).min(inference.end)).collect();
+        let block = columns.read_rows(&rows)?;
+        let result = predictor.predict(&block)?;
+        let again = restored.predict(&block)?;
+        if result
+            .iter()
+            .zip(again)
+            .any(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            return Err(invalid("model/prediction restart mismatch"));
+        }
+        predictions.extend(result);
+    }
+    columns.validate()?;
+    Ok(NativeLgbmFit {
+        model_bytes,
+        predictions,
+        feature_importance,
+    })
+}
+
+/// Logical owned bytes, excluding undocumented native allocator overhead (A-33).
+/// Dataset bins use a conservative four bytes/cell. Learner vectors use 128/row.
+pub fn training_allocation(rows: usize, features: usize, histogram_mb: usize) -> Option<usize> {
+    if rows > i32::MAX as usize || features == 0 || features > i32::MAX as usize {
+        return None;
+    }
+    let bins = rows.checked_mul(features)?.checked_mul(4)?;
+    let sample = rows
+        .min(200_000)
+        .checked_mul(features)?
+        .checked_mul(12)?
+        .checked_add(features.checked_mul(80)?)?
+        .checked_add(rows.min(200_000).checked_mul(12)?)?;
+    let blocks = FEATURE_BLOCK_ROWS
+        .checked_mul(features)?
+        .checked_mul(8)?
+        .checked_add(FEATURE_BLOCK_ROWS * 32 + 64 * 1024)?;
+    let learner = rows
+        .checked_mul(128)?
+        .checked_add(histogram_mb.checked_mul(1024 * 1024)?)?;
+    bins.checked_add(sample.max(blocks).max(learner))?
+        .checked_add(rows.checked_mul(12)?)
+        .and_then(|owned| owned.checked_add(features.checked_mul(8)?))
+}
+
+#[cfg(test)]
+pub(super) fn verify_native_error_cleanup(
+    columns: &FeatureColumns,
+    rows: &[usize],
+    labels: &[f32],
+) {
+    let owned = dataset(columns, rows, labels).unwrap();
+    // The fault is an invalid C API field name, not a fabricated financial row.
+    // SAFETY: original finite labels and exact valid Dataset row count; the
+    // unsupported name must return a C error while both buffers remain owned.
+    let code = unsafe {
+        ffi::LGBM_DatasetSetField(
+            owned.0,
+            c"unsupported-field".as_ptr(),
+            labels.as_ptr().cast(),
+            labels.len() as i32,
+            ffi::C_API_DTYPE_FLOAT32 as i32,
+        )
+    };
+    assert!(checked(code).is_err());
+    drop(owned);
+    let successor = dataset(columns, rows, labels).unwrap();
+    drop(successor);
+}

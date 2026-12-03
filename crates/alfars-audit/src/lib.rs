@@ -1,0 +1,466 @@
+//! Append-only signed audit engine: decision logs, compliance events,
+//! reconciliation ledgers, release rituals, and queryable audit reports.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
+pub mod archive;
+pub mod compliance;
+pub mod decisions;
+pub mod error;
+pub mod event;
+pub mod exchange;
+pub mod factor_warehouse;
+pub mod overrides;
+pub mod query;
+pub mod recon;
+pub mod report;
+pub mod rituals;
+pub mod sched;
+pub mod security;
+
+pub use archive::{ArchiveId, ArchiveResult, IntegrityReport, RetentionKind, RetentionPolicy};
+pub use compliance::{
+    ComplianceRegister, DataAuthorization, DisclosureBinding, ObligationStatus,
+    RegulatoryObligation,
+};
+pub use decisions::{DecisionStatement, DecisionType};
+pub use error::AuditError;
+pub use event::{
+    AuditEventKind, AuditPayload, AuditSink, DataChangeDecl, EventId, ResearchCoordinationAudit,
+    ResearchCoordinationAuditKind, SignatureId, SignedAuditEvent, SignerHandle,
+    replay_research_coordination,
+};
+pub use factor_warehouse::{
+    DecisionEventId, FactorCurrentState, FactorDecisionEvent, FactorDecisionKind,
+    FamilyDecisionEvent, FamilyDecisionKind, replay_factor_decisions, replay_family_decisions,
+};
+pub use overrides::{ManualOverride, MetricsSnapshot, OverrideType};
+pub use query::{AuditQuery, AuditResult, ConsumerProgress};
+pub use recon::{ReconLedgerEntry, ReconLedgerState, ReconSeverity, ReconStatus};
+pub use report::{AuditReport, AuditSummary, FactorAudit};
+pub use rituals::{IncidentEvent, IncidentReview, RitualKind, RitualStatus, RitualTicket};
+pub use sched::{AuditSchedule, ScheduledTask};
+pub use security::{SecurityEvent, SecurityEventKind};
+
+use alfars_core::ids::StorageHandle;
+use alfars_core::temporal::{DateRange, Timestamp};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+pub use alfars_core::contracts::audit_ids::ApprovalId;
+
+pub struct AuditSinkHandle {
+    state: Arc<Mutex<AuditState>>,
+}
+
+impl AuditSinkHandle {
+    pub fn from_engine(engine: &AuditEngine) -> Self {
+        Self {
+            state: Arc::clone(&engine.state),
+        }
+    }
+}
+
+pub(crate) fn lock_state(
+    state: &Mutex<AuditState>,
+) -> Result<std::sync::MutexGuard<'_, AuditState>, AuditError> {
+    state
+        .lock()
+        .map_err(|_| AuditError::Internal("audit state lock poisoned".into()))
+}
+
+pub(crate) fn lock_state_recover(
+    state: &Mutex<AuditState>,
+) -> (std::sync::MutexGuard<'_, AuditState>, bool) {
+    match state.lock() {
+        Ok(guard) => (guard, false),
+        Err(poisoned) => (poisoned.into_inner(), true),
+    }
+}
+
+impl AuditSink for AuditSinkHandle {
+    fn append(
+        &mut self,
+        kind: &AuditEventKind,
+        actor: &str,
+        payload: &AuditPayload,
+    ) -> Result<SignedAuditEvent, AuditError> {
+        lock_state(&self.state)?.append_inner(kind, actor, payload)
+    }
+}
+
+#[allow(dead_code)] // DEBT-040: audit contract surface pending wiring (B5)
+pub struct AuditState {
+    pub events: Vec<SignedAuditEvent>,
+    pub next_event: u64,
+    pub next_archive: u64,
+    pub next_approval: u64,
+    pub now: u64,
+    pub signer_enabled: bool,
+    pub index_degraded: bool,
+    pub archives: HashMap<u64, (DateRange, RetentionPolicy, Vec<SignedAuditEvent>)>,
+    pub decisions: Vec<DecisionStatement>,
+    pub overrides: Vec<ManualOverride>,
+    pub compliance: Vec<DataAuthorization>,
+    pub obligations: Vec<RegulatoryObligation>,
+    pub recon: HashMap<String, ReconLedgerEntry>,
+    pub consumers: HashMap<String, EventId>,
+    pub rituals: HashMap<String, Vec<RitualStatus>>,
+}
+
+impl AuditState {
+    fn new(signer_enabled: bool, seed: u64) -> Self {
+        Self {
+            events: Vec::new(),
+            next_event: 0,
+            next_archive: 0,
+            next_approval: 0,
+            now: seed,
+            signer_enabled,
+            index_degraded: false,
+            archives: HashMap::new(),
+            decisions: Vec::new(),
+            overrides: Vec::new(),
+            compliance: Vec::new(),
+            obligations: Vec::new(),
+            recon: HashMap::new(),
+            consumers: HashMap::new(),
+            rituals: HashMap::new(),
+        }
+    }
+
+    fn next_ts(&mut self) -> Timestamp {
+        self.now += 1;
+        Timestamp(self.now)
+    }
+
+    fn sign(&mut self) -> Result<SignatureId, AuditError> {
+        if !self.signer_enabled {
+            return Err(AuditError::UnsignedEvent);
+        }
+        Ok(SignatureId(self.next_event))
+    }
+
+    pub fn append_inner(
+        &mut self,
+        kind: &AuditEventKind,
+        actor: &str,
+        payload: &AuditPayload,
+    ) -> Result<SignedAuditEvent, AuditError> {
+        let signature = self.sign()?;
+        let event_id = EventId(self.next_event);
+        self.next_event += 1;
+        let prev = self.events.last().map(|e| e.event_id);
+        let at = self.next_ts();
+        let event = SignedAuditEvent {
+            event_id,
+            kind: kind.clone(),
+            at,
+            actor: actor.to_string(),
+            payload: payload.clone(),
+            signature,
+            prev,
+        };
+        self.events.push(event.clone());
+        Ok(event)
+    }
+}
+
+pub struct AuditEngine {
+    pub state: Arc<Mutex<AuditState>>,
+}
+
+impl AuditEngine {
+    pub fn new(
+        clock: &dyn alfars_core::temporal::Clock,
+        signer: SignerHandle,
+        _storage: StorageHandle,
+    ) -> Self {
+        let seed = clock.now().0;
+        Self {
+            state: Arc::new(Mutex::new(AuditState::new(signer.enabled(), seed))),
+        }
+    }
+
+    pub fn append(
+        &mut self,
+        kind: &AuditEventKind,
+        actor: &str,
+        payload: &AuditPayload,
+    ) -> Result<SignedAuditEvent, AuditError> {
+        lock_state(&self.state)?.append_inner(kind, actor, payload)
+    }
+
+    pub fn query(&self, query: &query::AuditQuery) -> query::AuditResult {
+        self::query::run_query(&self.state, query)
+    }
+
+    pub fn archive(
+        &mut self,
+        period: &DateRange,
+        policy: &RetentionPolicy,
+    ) -> Result<ArchiveId, AuditError> {
+        let mut st = lock_state(&self.state)?;
+        let id = st.next_archive;
+        st.next_archive += 1;
+        let archived: Vec<SignedAuditEvent> = st
+            .events
+            .iter()
+            .filter(|e| covers(period, e.at))
+            .cloned()
+            .collect();
+        st.archives.insert(id, (*period, policy.clone(), archived));
+        Ok(ArchiveId(id))
+    }
+
+    pub fn register_decision(
+        &mut self,
+        statement: &DecisionStatement,
+    ) -> Result<EventId, AuditError> {
+        if statement.rationale.trim().chars().count() < 20 {
+            return Err(AuditError::ValidationFailed);
+        }
+        let mut st = lock_state(&self.state)?;
+        st.decisions.push(statement.clone());
+        let ev = st.append_inner(
+            &AuditEventKind::ParamChange,
+            &statement.user,
+            &AuditPayload::Human(statement.clone()),
+        )?;
+        Ok(ev.event_id)
+    }
+
+    pub fn register_override(
+        &mut self,
+        override_rec: &ManualOverride,
+    ) -> Result<EventId, AuditError> {
+        let mut st = lock_state(&self.state)?;
+        st.overrides.push(override_rec.clone());
+        let ev = st.append_inner(
+            &AuditEventKind::ManualOverride,
+            &override_rec.user,
+            &AuditPayload::Other(override_rec.override_id.clone()),
+        )?;
+        Ok(ev.event_id)
+    }
+
+    pub fn register_compliance(&mut self, auth: &DataAuthorization) -> Result<EventId, AuditError> {
+        let mut st = lock_state(&self.state)?;
+        st.compliance.push(auth.clone());
+        let ev = st.append_inner(
+            &AuditEventKind::DataConfigChange,
+            &auth.purpose,
+            &AuditPayload::Other(auth.dataset.0.to_string()),
+        )?;
+        Ok(ev.event_id)
+    }
+
+    pub fn open_recon(&mut self, entry: &ReconLedgerEntry) -> Result<EventId, AuditError> {
+        let mut st = lock_state(&self.state)?;
+        let mut e = entry.clone();
+        e.status = ReconStatus::Open;
+        st.recon.insert(e.entry_id.clone(), e.clone());
+        let ev = st.append_inner(&AuditEventKind::Reconcile, "recon", &AuditPayload::Recon(e))?;
+        Ok(ev.event_id)
+    }
+
+    pub fn close_recon(&mut self, entry_id: &str, resolution: &str) -> Result<EventId, AuditError> {
+        let mut st = lock_state(&self.state)?;
+        let mut entry = st
+            .recon
+            .get(entry_id)
+            .cloned()
+            .ok_or(AuditError::Internal("unknown recon entry".into()))?;
+        if !matches!(
+            entry.status,
+            ReconStatus::AutoSettled | ReconStatus::Escalated
+        ) {
+            return Err(AuditError::ValidationFailed);
+        }
+        entry.status = ReconStatus::Closed;
+        st.recon.insert(entry_id.to_string(), entry.clone());
+        let ev = st.append_inner(
+            &AuditEventKind::Reconcile,
+            "recon",
+            &AuditPayload::Other(format!("close {entry_id}: {resolution}")),
+        )?;
+        Ok(ev.event_id)
+    }
+
+    pub fn record_ritual(&mut self, ticket: &RitualTicket) -> Result<EventId, AuditError> {
+        let mut st = lock_state(&self.state)?;
+        st.rituals
+            .entry(ticket.ticket_id.clone())
+            .or_default()
+            .push(ticket.status);
+        let ev = st.append_inner(
+            &AuditEventKind::IncidentReview,
+            &ticket.owner,
+            &AuditPayload::Other(ticket.ticket_id.clone()),
+        )?;
+        Ok(ev.event_id)
+    }
+
+    pub fn generate_report(&self, period: &DateRange) -> report::AuditReport {
+        report::generate(&self.state, period)
+    }
+}
+
+// DEBT-044: period filtering uses an explicit day-ordinal convention
+// (Timestamp.0 and Date.0 share the same ordinal scale) until temporal S1
+// lands the authoritative unit conversion.
+pub fn covers(period: &DateRange, at: Timestamp) -> bool {
+    at.0 >= u64::from(period.start.0) && at.0 <= u64::from(period.end.0)
+}
+
+#[cfg(test)]
+mod lane4_tests {
+    use super::*;
+    use alfars_core::ids::StorageHandle;
+    use alfars_core::temporal::FrozenClock;
+    use alfars_core::temporal::Timestamp;
+
+    fn engine() -> AuditEngine {
+        AuditEngine::new(
+            &FrozenClock::new(Timestamp(1)),
+            SignerHandle::new(),
+            StorageHandle(1),
+        )
+    }
+
+    fn decision(rationale: &str) -> DecisionStatement {
+        DecisionStatement {
+            decision_id: "d1".into(),
+            subject: "factor-x".into(),
+            at: Timestamp(1),
+            user: "operator_a".into(),
+            decision_type: DecisionType::DeployToProduction,
+            rationale: rationale.into(),
+            risk_acknowledgment: "ack".into(),
+            mitigation_plan: None,
+        }
+    }
+
+    #[test]
+    fn audit_events_append_only() {
+        let mut e = engine();
+        let ev1 = e
+            .append(
+                &AuditEventKind::OrderSubmitted,
+                "algo",
+                &AuditPayload::Other("o1".into()),
+            )
+            .unwrap();
+        let ev2 = e
+            .append(
+                &AuditEventKind::Fill,
+                "algo",
+                &AuditPayload::Other("f1".into()),
+            )
+            .unwrap();
+        assert!(ev1.prev.is_none());
+        assert_eq!(ev2.prev, Some(ev1.event_id));
+        // No update/delete surface exists: mutating a returned copy cannot
+        // affect the store (values are cloned on read).
+        let st = e.state.lock().unwrap();
+        assert_eq!(st.events.len(), 2);
+        assert_eq!(st.events[0], ev1);
+        assert_eq!(st.events[1], ev2);
+    }
+
+    #[test]
+    fn audit_unsigned_event_rejected() {
+        let mut e = AuditEngine::new(
+            &FrozenClock::new(Timestamp(1)),
+            SignerHandle::disabled(),
+            StorageHandle(1),
+        );
+        let res = e.append(
+            &AuditEventKind::OrderSubmitted,
+            "algo",
+            &AuditPayload::Other("x".into()),
+        );
+        assert_eq!(res, Err(AuditError::UnsignedEvent));
+        assert!(e.state.lock().unwrap().events.is_empty());
+    }
+
+    #[test]
+    fn audit_written_always_queryable() {
+        let mut e = engine();
+        e.append(
+            &AuditEventKind::OrderSubmitted,
+            "algo",
+            &AuditPayload::Other("o1".into()),
+        )
+        .unwrap();
+        let q = AuditQuery {
+            period: None,
+            kinds: vec![AuditEventKind::OrderSubmitted],
+            actor: None,
+            subject: None,
+            consumer: None,
+            archive_id: None,
+            limit: None,
+        };
+        let res = e.query(&q);
+        assert_eq!(res.total, 1);
+        assert_eq!(res.events.len(), 1);
+        assert!(res.degraded.is_none());
+    }
+
+    #[test]
+    fn audit_never_decides() {
+        // audit records decisions made by humans; it never executes or mutates
+        // business state. Registering a decision only appends a signed event.
+        let mut e = engine();
+        let id = e
+            .register_decision(&decision("this is a sufficiently long rationale text"))
+            .unwrap();
+        let st = e.state.lock().unwrap();
+        assert_eq!(st.events.len(), 1);
+        assert_eq!(st.decisions.len(), 1);
+        let _ = id;
+    }
+
+    #[test]
+    fn audit_timestamps_temporal_authority() {
+        // Every event carries a temporal Timestamp; no bare integer encoding.
+        let mut e = engine();
+        e.append(
+            &AuditEventKind::OrderSubmitted,
+            "algo",
+            &AuditPayload::Other("o1".into()),
+        )
+        .unwrap();
+        let st = e.state.lock().unwrap();
+        assert_eq!(st.events.len(), 1);
+        assert!(st.events[0].at.0 > 0);
+    }
+
+    #[test]
+    fn audit_interruption_idempotent() {
+        // A rejected append leaves no partial event behind.
+        let mut e = AuditEngine::new(
+            &FrozenClock::new(Timestamp(1)),
+            SignerHandle::disabled(),
+            StorageHandle(1),
+        );
+        let _ = e.append(
+            &AuditEventKind::OrderSubmitted,
+            "algo",
+            &AuditPayload::Other("x".into()),
+        );
+        assert!(e.state.lock().unwrap().events.is_empty());
+        let q = AuditQuery {
+            period: None,
+            kinds: vec![],
+            actor: None,
+            subject: None,
+            consumer: None,
+            archive_id: None,
+            limit: None,
+        };
+        assert_eq!(e.query(&q).total, 0);
+    }
+}

@@ -1,0 +1,44 @@
+alfa.rs
+Copyright (c) 2026 EthanNOV56 <EthanNOV56@users.noreply.github.com>
+
+This software is dual-licensed under the MIT License (LICENSE-MIT) and the
+Apache License, Version 2.0 (LICENSE-APACHE), at your option.
+
+-------------------------------------------------------------------------------
+Third-Party Software & Dependency Acknowledgments
+-------------------------------------------------------------------------------
+
+This workspace integrates and links against open-source libraries under
+permissive licenses (enforced via `deny.toml` and `cargo deny check licenses`),
+including:
+
+- Apache Arrow, Apache Parquet, and Apache DataFusion (Apache-2.0)
+  https://arrow.apache.org/ / https://datafusion.apache.org/
+- Clarabel conic interior-point solver (Apache-2.0)
+  https://github.com/oxfordcontrol/Clarabel.rs
+- Microsoft LightGBM via `lightgbm3` / `lightgbm3-sys` (MIT)
+  https://github.com/microsoft/LightGBM
+- PyO3 & rust-numpy (MIT OR Apache-2.0)
+  https://pyo3.rs/
+- Axum & Tokio (MIT)
+  https://tokio.rs/
+- Optional public-data example fetcher uses AkShare (MIT) at user runtime only;
+  no third-party market quotes are redistributed in this repository.
+
+-------------------------------------------------------------------------------
+Public Benchmark Factor Citations
+-------------------------------------------------------------------------------
+
+The bundled public benchmark catalog (`assets/factor_library/daily-v1.json`)
+contains only publicly published academic and open-source benchmark factor
+expressions:
+
+- WorldQuant Alpha101:
+  Zura Kakushadze, "101 Formulaic Alphas" (2016), arXiv:1601.00991.
+- Qlib Alpha158:
+  Microsoft Qlib open-source quantitative investment platform (MIT License),
+  https://github.com/microsoft/qlib.
+- Guotai Junan Alpha191:
+  Publicly documented 191 technical/price-volume benchmark formulas.
+- Standard Market & Valuation Indicators:
+  Classical textbook momentum, volatility, liquidity, and valuation ratios.

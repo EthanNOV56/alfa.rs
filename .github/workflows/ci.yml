@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check-and-test:
+    name: Rust fmt, clippy, deny & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install native build deps (cmake for LightGBM)
+        run: sudo apt-get update && sudo apt-get install -y cmake clang lld
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Workspace check & production clippy (11/17 core crates)
+        run: |
+          cargo check --workspace
+          cargo check -p alfars --benches
+          cargo clippy -p alfars-core -p alfars-persistence -p alfars-audit -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-opt -p alfars-portfolio -p alfars-executor -p alfars-diag -p alfars --lib --no-deps -- -D warnings
+
+      - name: Install cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans sources licenses
+
+      - name: Workspace integration & core unit tests
+        run: |
+          cargo test -p alfars-core -p alfars-audit -p alfars-portfolio --lib
+          cargo test -p alfars-data -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-opt -p alfars-executor -p alfars-diag -p alfars-lab --test '*'
+
+  python-surface-and-demo:
+    name: Python bindings, pytest, ruff & offline demo
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install native build deps (cmake for LightGBM)
+        run: sudo apt-get update && sudo apt-get install -y cmake clang lld
+
+      - name: Set up uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Python dev dependencies
+        working-directory: py-alfars
+        run: uv sync --extra dev --extra interop
+
+      - name: Build PyO3 extension (maturin develop)
+        working-directory: py-alfars
+        run: uv run maturin develop
+
+      - name: Ruff lint
+        run: uv run --project py-alfars --no-sync ruff check --config py-alfars/pyproject.toml py-alfars/alfars/ py-alfars/tests/ py-alfars/benches/ examples/
+
+      - name: Python oracle, policy, surface-sync & contract tests
+        working-directory: py-alfars
+        run: |
+          uv run --no-sync pytest \
+            tests/test_policy_guard.py \
+            tests/test_human_oracles.py \
+            tests/test_expr_semantics.py \
+            tests/test_backtest_edge_cases.py \
+            tests/test_opt_portfolio_v1.py \
+            tests/test_execution_and_audit_contracts.py -q
+          uv run --no-sync pytest tests/test_lib_surface.py \
+            -k "test_three_place_sync or test_stub_member_and_signature_sync" -q
+
+      - name: Offline public showcase smoke test (synthetic fixture)
+        run: |
+          uv run --project py-alfars --no-sync python examples/fetch_public_etfs.py --synthetic
+          uv run --project py-alfars --no-sync python examples/01_public_factor_research.py --synthetic
+          uv run --project py-alfars --no-sync python examples/02_simple_etf_rotation_strategy.py --synthetic
+
+      - name: Workspace policy guard
+        run: uv run --project py-alfars --no-sync python tools/check_policy.py

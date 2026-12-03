@@ -1,0 +1,112 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "alfars"
+version = "0.5.0a1"
+description = "Point-in-time quantitative research, portfolio optimization, and backtesting engine in Rust with Python bindings."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT OR Apache-2.0"}
+authors = [{name = "EthanNOV56", email = "EthanNOV56@users.noreply.github.com"}]
+keywords = ["quantitative-finance", "backtesting", "factor-investing", "portfolio-optimization", "rust", "pyo3"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Office/Business :: Financial :: Investment",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Typing :: Typed",
+]
+
+dependencies = [
+    "numpy>=1.20",
+]
+
+[project.optional-dependencies]
+interop = [
+    "polars>=1.8.2",
+    "pandas>=1.3",
+    "pyarrow>=17.0.0",
+]
+notebook = [
+    "jupyter>=1.1.1",
+    "tqdm",
+]
+clickhouse = [
+    "clickhouse-connect",
+]
+# Optional external-provenance oracle for Strat correctness tests. Production
+# fitting and prediction use the Rust-owned lightgbm3 C-API path.
+oracle = [
+    "clarabel==0.11.1",
+    "lightgbm==4.6.0",
+    "scikit-learn==1.9.0",
+]
+expr-oracle = [
+    "numpy==2.5.2; python_version >= '3.12'",
+    "pandas==3.0.5; python_version >= '3.12'",
+    "polars==1.43.2; python_version >= '3.12'",
+    "scipy==1.17.0; python_version >= '3.12'",
+]
+dev = [
+    "maturin>=1.0,<2.0",
+    "pytest>=7.0",
+    "pytest-benchmark>=4.0",
+    "jupyter>=1.0",
+    "matplotlib>=3.5",
+    "ruff>=0.6",
+]
+demo = [
+    "akshare>=1.14.0",
+    "pandas>=2.0",
+    "pyarrow>=17.0.0",
+]
+
+# `alfars` is exposed as a Python library surface; CLI binaries live under `crates/alfars-cli`.
+
+[project.urls]
+Homepage = "https://github.com/EthanNOV56/alfa.rs"
+Documentation = "https://github.com/EthanNOV56/alfa.rs/tree/master/docs"
+Repository = "https://github.com/EthanNOV56/alfa.rs"
+Changelog = "https://github.com/EthanNOV56/alfa.rs/releases"
+
+[project.aliases]
+alfars = "alfars"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+python_functions = ["test_*", "lib_*"]
+markers = [
+    "slow: marks tests that require live data and are slow to run",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+# Format/lint Python only — never reformat Python code blocks inside Markdown
+# (docs are prose; several live in frozen layers and must not be machine-churned).
+extend-exclude = ["*.md", "*.ipynb", "vendor"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["alfars", "tests"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.maturin]
+manifest-path = "../crates/alfars-py/Cargo.toml"
+python-source = "."
+module-name = "alfars._core"
+features = ["pyo3/extension-module"]

@@ -1,0 +1,7 @@
+# Official PyPI wheel pinned by filename, version, and SHA-256. This is kept
+# outside alfars' runtime dependencies because it is an external verification
+# authority, not part of the library implementation.
+vectorbt @ https://files.pythonhosted.org/packages/d5/45/0e74e23845d5f1d48f33fca84ec7f01add3caad6d91af473cc8bcf946ca1/vectorbt-1.1.0-py3-none-any.whl#sha256=7fa055ccdb16a266b349e7b322410525c2923b119e13ac292b99bc4a9a5b2885
+# VectorBT 1.1.0 still registers the deprecated scattermapbox template;
+# Plotly 7 removes it at import time. Plotly is plotting-only in this anchor.
+plotly==6.9.0

@@ -1,0 +1,57 @@
+[package]
+name = "alfars-cli"
+version.workspace = true
+edition.workspace = true
+publish = false
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+alfars-audit.workspace = true
+alfars-core.workspace = true
+alfars-data.workspace = true
+alfars-executor.workspace = true
+alfars-expr.workspace = true
+alfars-lab.workspace = true
+alfars-persistence.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+dotenv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[[bin]]
+name = "alfars"
+path = "src/bin/alfars.rs"
+
+[[bin]]
+name = "alfars-worker"
+path = "src/bin/alfars_worker.rs"
+
+[[bin]]
+name = "alfars-coordinator"
+path = "src/bin/alfars_coordinator.rs"
+
+[[bin]]
+name = "fetch-tushare"
+path = "src/bin/fetch_tushare.rs"
+
+[[bin]]
+name = "migrate_lake"
+path = "src/bin/migrate_lake.rs"
+
+[[bin]]
+name = "lob_core"
+path = "src/bin/lob_core.rs"
+
+[[bin]]
+name = "lob_experiment"
+path = "src/bin/lob_experiment.rs"
+
+[lints]
+workspace = true

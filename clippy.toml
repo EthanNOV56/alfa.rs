@@ -1,0 +1,16 @@
+# Workspace-wide Clippy configuration for alfa.rs production checks.
+# Production code (`--lib --bins`) is strictly audited; tests keep ergonomic
+# assertion helpers (`unwrap`, `expect`, `panic`, `dbg`, `print`).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+
+# Block known runtime / process-wide footguns in library & service code.
+# (CLI binaries or audited boundaries must explicitly opt out with a reason.)
+disallowed-methods = [
+    { path = "std::process::exit", reason = "Library and server code must return errors cleanly instead of terminating the host process (breaks Python interpreter / RAII cleanup)." },
+    { path = "std::env::set_var", reason = "Mutating process environment is unsound in multi-threaded Rust/PyO3 runtimes." },
+    { path = "std::env::remove_var", reason = "Mutating process environment is unsound in multi-threaded Rust/PyO3 runtimes." },
+]

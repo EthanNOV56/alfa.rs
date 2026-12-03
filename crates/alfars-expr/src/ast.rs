@@ -1,0 +1,1260 @@
+//! Declarative factor-language AST and structural contract methods.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+
+use alfars_core::temporal::{Frequency, ResampleRule};
+use alfars_data::FieldName;
+use sha2::{Digest, Sha256};
+
+use super::error::{FactorError, ReferenceKind};
+use super::operator::{OperatorId, OperatorRegistry};
+
+pub const MAX_PROGRAM_NODES: usize = 10_000;
+pub const MAX_PROGRAM_EDGES: usize = 40_000;
+pub const MAX_PROGRAM_DEPTH: usize = 10_000;
+
+// ---------------------------------------------------------------------------
+// Value types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ValueType {
+    Scalar,
+    Vector,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VecReduceOp {
+    Std,
+    Mean,
+    Sum,
+    Min,
+    Max,
+    Count,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupKeyDecl {
+    Field(FieldName),
+    Frequency(Frequency),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Literal {
+    Boolean(bool),
+    Integer(i64),
+    Float(f64),
+    Null,
+}
+
+// ---------------------------------------------------------------------------
+// AST
+// ---------------------------------------------------------------------------
+
+pub enum Expr {
+    Literal(Literal),
+    /// Scalar data-field reference with frequency prefix (`1d:close`); the
+    /// parser guarantees a prefix (missing prefix defaults to `D1`).
+    Column(String),
+    /// Vector-channel field reference (V1).
+    VectorInput(String),
+    VectorReduce {
+        expr: Arc<Expr>,
+        op: VecReduceOp,
+    },
+    VectorIndex {
+        expr: Arc<Expr>,
+        index: usize,
+    },
+    Binary {
+        left: Arc<Expr>,
+        op: String,
+        right: Arc<Expr>,
+    },
+    Unary {
+        op: String,
+        expr: Arc<Expr>,
+    },
+    Call {
+        name: String,
+        args: Vec<Arc<Expr>>,
+    },
+    Let {
+        name: String,
+        binding: Arc<Expr>,
+        body: Arc<Expr>,
+    },
+    Align {
+        expr: Arc<Expr>,
+        rule: ResampleRule,
+        target: Frequency,
+    },
+    GroupBy {
+        expr: Arc<Expr>,
+        keys: Vec<GroupKeyDecl>,
+    },
+    Conditional {
+        condition: Arc<Expr>,
+        then_expr: Arc<Expr>,
+        else_expr: Arc<Expr>,
+    },
+}
+
+/// Result of the common I-48 structural-admission walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StructuralStats {
+    pub unique_nodes: usize,
+    pub edges: usize,
+    pub max_depth: usize,
+}
+
+/// Semantic identity key: `hex(SHA-256(canonical))` (cr-l2-005 A-02).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FactorKey(pub String);
+
+// ---------------------------------------------------------------------------
+// Frequency prefix vocabulary (language surface; cr-l2-005 §0)
+// ---------------------------------------------------------------------------
+
+pub fn freq_str(f: Frequency) -> &'static str {
+    match f {
+        Frequency::M1 => "1m",
+        Frequency::M5 => "5m",
+        Frequency::M15 => "15m",
+        Frequency::M30 => "30m",
+        Frequency::H1 => "1h",
+        Frequency::H8 => "8h",
+        Frequency::D1 => "1d",
+        Frequency::W1 => "1w",
+        Frequency::MN1 => "1mn",
+        Frequency::Q1 => "1q",
+    }
+}
+
+pub fn parse_freq(s: &str) -> Option<Frequency> {
+    alfars_core::ids::parse_freq(s)
+}
+
+pub(crate) fn is_reserved_binding_name(name: &str) -> bool {
+    matches!(
+        name,
+        "align"
+            | "group_by"
+            | "vec"
+            | "if"
+            | "not"
+            | "true"
+            | "false"
+            | "null"
+            | "nan"
+            | "NaN"
+            | "in_universe"
+            | "vec_std"
+            | "vec_mean"
+            | "vec_sum"
+            | "vec_min"
+            | "vec_max"
+            | "vec_count"
+            | "vec_index"
+    )
+}
+
+fn freq_rank(f: Frequency) -> u8 {
+    match f {
+        Frequency::M1 => 0,
+        Frequency::M5 => 1,
+        Frequency::M15 => 2,
+        Frequency::M30 => 3,
+        Frequency::H1 => 4,
+        Frequency::H8 => 5,
+        Frequency::D1 => 6,
+        Frequency::W1 => 7,
+        Frequency::MN1 => 8,
+        Frequency::Q1 => 9,
+    }
+}
+
+pub fn rule_str(r: ResampleRule) -> &'static str {
+    match r {
+        ResampleRule::DownFirst => "down_first",
+        ResampleRule::DownLast => "down_last",
+        ResampleRule::DownMean => "down_mean",
+        ResampleRule::DownSum => "down_sum",
+        ResampleRule::UpForwardFill => "up_ffill",
+        ResampleRule::UpForbidden => "up_forbidden",
+        ResampleRule::AsofPrevQuarterV1 => "asof_prev_quarter_v1",
+    }
+}
+
+pub fn parse_rule(s: &str) -> Option<ResampleRule> {
+    match s {
+        "down_first" => Some(ResampleRule::DownFirst),
+        "down_last" => Some(ResampleRule::DownLast),
+        "down_mean" => Some(ResampleRule::DownMean),
+        "down_sum" => Some(ResampleRule::DownSum),
+        "up_ffill" => Some(ResampleRule::UpForwardFill),
+        "up_forbidden" => Some(ResampleRule::UpForbidden),
+        "asof_prev_quarter_v1" => Some(ResampleRule::AsofPrevQuarterV1),
+        _ => None,
+    }
+}
+
+pub fn vec_reduce_name(op: VecReduceOp) -> &'static str {
+    match op {
+        VecReduceOp::Std => "vec_std",
+        VecReduceOp::Mean => "vec_mean",
+        VecReduceOp::Sum => "vec_sum",
+        VecReduceOp::Min => "vec_min",
+        VecReduceOp::Max => "vec_max",
+        VecReduceOp::Count => "vec_count",
+    }
+}
+
+pub use alfars_core::ids::split_field;
+
+pub fn field_to_string(f: &FieldName) -> String {
+    f.0.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Canonical / key
+// ---------------------------------------------------------------------------
+
+impl Expr {
+    /// Number of recursive child slots in canonical traversal order.
+    pub fn child_count(&self) -> usize {
+        match self {
+            Expr::Literal(_) | Expr::Column(_) | Expr::VectorInput(_) => 0,
+            Expr::VectorReduce { .. }
+            | Expr::VectorIndex { .. }
+            | Expr::Unary { .. }
+            | Expr::Align { .. }
+            | Expr::GroupBy { .. } => 1,
+            Expr::Binary { .. } | Expr::Let { .. } => 2,
+            Expr::Call { args, .. } => args.len(),
+            Expr::Conditional { .. } => 3,
+        }
+    }
+
+    /// Borrow one recursive child slot in canonical traversal order.
+    pub fn child_at(&self, index: usize) -> Option<&Arc<Expr>> {
+        match self {
+            Expr::VectorReduce { expr, .. }
+            | Expr::VectorIndex { expr, .. }
+            | Expr::Unary { expr, .. }
+            | Expr::Align { expr, .. }
+            | Expr::GroupBy { expr, .. } => (index == 0).then_some(expr),
+            Expr::Binary { left, right, .. } => [left, right].get(index).copied(),
+            Expr::Call { args, .. } => args.get(index),
+            Expr::Let { binding, body, .. } => [binding, body].get(index).copied(),
+            Expr::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => [condition, then_expr, else_expr].get(index).copied(),
+            Expr::Literal(_) | Expr::Column(_) | Expr::VectorInput(_) => None,
+        }
+    }
+
+    pub(crate) fn for_each_child_rev<'a>(&'a self, mut visit: impl FnMut(&'a Arc<Expr>)) {
+        match self {
+            Expr::Literal(_) | Expr::Column(_) | Expr::VectorInput(_) => {}
+            Expr::VectorReduce { expr, .. }
+            | Expr::VectorIndex { expr, .. }
+            | Expr::Unary { expr, .. }
+            | Expr::Align { expr, .. }
+            | Expr::GroupBy { expr, .. } => visit(expr),
+            Expr::Binary { left, right, .. } => {
+                visit(right);
+                visit(left);
+            }
+            Expr::Call { args, .. } => {
+                for arg in args.iter().rev() {
+                    visit(arg);
+                }
+            }
+            Expr::Let { binding, body, .. } => {
+                visit(body);
+                visit(binding);
+            }
+            Expr::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                visit(else_expr);
+                visit(then_expr);
+                visit(condition);
+            }
+        }
+    }
+
+    /// Common iterative admission for parser, programmatic, and wire trees.
+    pub fn admit(&self) -> Result<StructuralStats, FactorError> {
+        enum Frame<'a> {
+            Enter(&'a Expr, usize),
+            Exit(usize),
+            Activate(usize),
+            Deactivate(usize),
+        }
+
+        let mut frames = vec![Frame::Enter(self, 1)];
+        let mut active_path = HashSet::new();
+        let mut completed = HashSet::new();
+        let mut active_bindings = Vec::new();
+        let mut active_binding_counts = HashMap::new();
+        let mut stats = StructuralStats {
+            unique_nodes: 0,
+            edges: 0,
+            max_depth: 0,
+        };
+
+        while let Some(frame) = frames.pop() {
+            match frame {
+                Frame::Activate(ptr) => {
+                    active_bindings.push(ptr);
+                    *active_binding_counts.entry(ptr).or_insert(0usize) += 1;
+                }
+                Frame::Deactivate(ptr) => {
+                    if active_bindings.pop() != Some(ptr) {
+                        return Err(resource_error("malformed Let binding scope"));
+                    }
+                    let count = active_binding_counts
+                        .get_mut(&ptr)
+                        .ok_or_else(|| resource_error("missing active Let binding owner"))?;
+                    *count -= 1;
+                    if *count == 0 {
+                        active_binding_counts.remove(&ptr);
+                    }
+                }
+                Frame::Exit(ptr) => {
+                    active_path.remove(&ptr);
+                    completed.insert(ptr);
+                }
+                Frame::Enter(node, depth) => {
+                    let ptr = node_ptr(node);
+                    if active_path.contains(&ptr) {
+                        return Err(resource_error("expression graph contains a cycle"));
+                    }
+                    if completed.contains(&ptr) {
+                        if !active_binding_counts.contains_key(&ptr) {
+                            return Err(resource_error(
+                                "shared expression allocation has no active Let owner",
+                            ));
+                        }
+                        stats.max_depth = stats.max_depth.max(depth);
+                        if depth > MAX_PROGRAM_DEPTH {
+                            return Err(resource_error(
+                                "expression structural depth exceeds 10000",
+                            ));
+                        }
+                        continue;
+                    }
+
+                    stats.unique_nodes = stats
+                        .unique_nodes
+                        .checked_add(1)
+                        .ok_or_else(|| resource_error("expression node counter overflow"))?;
+                    if stats.unique_nodes > MAX_PROGRAM_NODES {
+                        return Err(resource_error("expression unique-node limit exceeds 10000"));
+                    }
+                    stats.max_depth = stats.max_depth.max(depth);
+                    if depth > MAX_PROGRAM_DEPTH {
+                        return Err(resource_error("expression structural depth exceeds 10000"));
+                    }
+                    let child_count = node.child_count();
+                    stats.edges = stats
+                        .edges
+                        .checked_add(child_count)
+                        .ok_or_else(|| resource_error("expression edge counter overflow"))?;
+                    if stats.edges > MAX_PROGRAM_EDGES {
+                        return Err(resource_error("expression child-edge limit exceeds 40000"));
+                    }
+
+                    active_path.insert(ptr);
+                    frames.push(Frame::Exit(ptr));
+                    if let Expr::Let { binding, body, .. } = node {
+                        let binding_ptr = node_ptr(binding);
+                        frames.push(Frame::Deactivate(binding_ptr));
+                        frames.push(Frame::Enter(body, checked_depth(depth)?));
+                        frames.push(Frame::Activate(binding_ptr));
+                        frames.push(Frame::Enter(binding, checked_depth(depth)?));
+                    } else {
+                        for index in (0..child_count).rev() {
+                            let child = node
+                                .child_at(index)
+                                .expect("child_count and child_at share one definition");
+                            frames.push(Frame::Enter(child, checked_depth(depth)?));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    pub fn canonical(&self) -> String {
+        self.canonical_for_version("expr-canonical-v2")
+            .expect("the built-in canonical version is valid")
+    }
+
+    /// Version-selected canonicalization. V1 exists only for historical replay.
+    pub fn canonical_for_version(&self, version: &str) -> Result<String, FactorError> {
+        let emit_refs = match version {
+            "expr-canonical-v1" => false,
+            "expr-canonical-v2" => true,
+            _ => {
+                return Err(FactorError::ContractViolation {
+                    detail: format!("unknown expression canonicalization version '{version}'"),
+                });
+            }
+        };
+        canonical_iterative(self, emit_refs)
+    }
+
+    pub fn key(&self) -> FactorKey {
+        let canonical = self.canonical();
+        let mut hasher = Sha256::new();
+        hasher.update(canonical.as_bytes());
+        let digest = hasher.finalize();
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        FactorKey(hex)
+    }
+
+    pub fn output_freq(&self) -> Frequency {
+        let mut values: HashMap<usize, (Frequency, bool)> = HashMap::new();
+        for node in postorder_nodes(self) {
+            let value = match node {
+                Expr::Literal(_) => (Frequency::D1, true),
+                Expr::VectorInput(_) => (Frequency::D1, false),
+                Expr::Column(field) => (split_field(field).0.unwrap_or(Frequency::D1), false),
+                Expr::VectorReduce { expr, .. }
+                | Expr::VectorIndex { expr, .. }
+                | Expr::Unary { expr, .. }
+                | Expr::GroupBy { expr, .. } => values
+                    .get(&node_ptr(expr))
+                    .copied()
+                    .unwrap_or((Frequency::D1, true)),
+                Expr::Binary { left, right, .. } => merge_output_freq(
+                    values
+                        .get(&node_ptr(left))
+                        .copied()
+                        .unwrap_or((Frequency::D1, true)),
+                    values
+                        .get(&node_ptr(right))
+                        .copied()
+                        .unwrap_or((Frequency::D1, true)),
+                ),
+                Expr::Call { args, .. } => args.iter().fold((Frequency::D1, true), |acc, arg| {
+                    merge_output_freq(
+                        acc,
+                        values
+                            .get(&node_ptr(arg))
+                            .copied()
+                            .unwrap_or((Frequency::D1, true)),
+                    )
+                }),
+                Expr::Let { body, .. } => values
+                    .get(&node_ptr(body))
+                    .copied()
+                    .unwrap_or((Frequency::D1, true)),
+                Expr::Align { target, .. } => (*target, false),
+                Expr::Conditional {
+                    condition,
+                    then_expr,
+                    else_expr,
+                } => merge_output_freq(
+                    merge_output_freq(
+                        values
+                            .get(&node_ptr(condition))
+                            .copied()
+                            .unwrap_or((Frequency::D1, true)),
+                        values
+                            .get(&node_ptr(then_expr))
+                            .copied()
+                            .unwrap_or((Frequency::D1, true)),
+                    ),
+                    values
+                        .get(&node_ptr(else_expr))
+                        .copied()
+                        .unwrap_or((Frequency::D1, true)),
+                ),
+            };
+            values.insert(node_ptr(node), value);
+        }
+        values
+            .get(&node_ptr(self))
+            .map_or(Frequency::D1, |&(freq, _)| freq)
+    }
+
+    pub fn value_type(&self) -> ValueType {
+        value_types(self)
+            .get(&node_ptr(self))
+            .copied()
+            .unwrap_or(ValueType::Scalar)
+    }
+
+    pub fn operators(&self) -> Vec<OperatorId> {
+        let mut names = Vec::new();
+        for node in preorder_nodes(self) {
+            match node {
+                Expr::VectorReduce { op, .. } => {
+                    push_unique(&mut names, vec_reduce_name(*op).to_string())
+                }
+                Expr::VectorIndex { .. } => push_unique(&mut names, "vec_index".to_string()),
+                Expr::Binary { op, .. } | Expr::Unary { op, .. } => {
+                    push_unique(&mut names, op.clone())
+                }
+                Expr::Call { name, .. } => push_unique(&mut names, name.clone()),
+                _ => {}
+            }
+        }
+        names.into_iter().map(OperatorId::from_name).collect()
+    }
+
+    pub fn inputs(&self) -> Vec<FieldName> {
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        for node in preorder_nodes(self) {
+            match node {
+                Expr::Column(field) => push_field(&mut seen, &mut out, FieldName(field.clone())),
+                Expr::VectorInput(name) => push_field(&mut seen, &mut out, FieldName(name.clone())),
+                Expr::GroupBy { keys, .. } => {
+                    for key in keys {
+                        if let GroupKeyDecl::Field(field) = key {
+                            push_field(&mut seen, &mut out, field.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[deprecated(note = "use OperatorRegistry::check_expr")]
+    pub fn validate(&self, registry: &OperatorRegistry) -> Result<(), FactorError> {
+        // The 0.5.x raw-AST compatibility entry must not maintain a weaker,
+        // parallel validator. A shallow clone preserves the admitted Arc DAG;
+        // the registry-bound checker performs the exact same construction
+        // pass used by checked parsing and production sinks.
+        registry.check_expr(self.clone()).map(|_| ())
+    }
+
+    pub fn require_scalar_top(&self) -> Result<(), FactorError> {
+        if self.value_type() != ValueType::Scalar {
+            return Err(FactorError::ContractViolation {
+                detail: "top-level expression must be Scalar (scalar termination)".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Clone for Expr {
+    fn clone(&self) -> Self {
+        match self {
+            Expr::Literal(value) => Expr::Literal(*value),
+            Expr::Column(field) => Expr::Column(field.clone()),
+            Expr::VectorInput(field) => Expr::VectorInput(field.clone()),
+            Expr::VectorReduce { expr, op } => Expr::VectorReduce {
+                expr: Arc::clone(expr),
+                op: *op,
+            },
+            Expr::VectorIndex { expr, index } => Expr::VectorIndex {
+                expr: Arc::clone(expr),
+                index: *index,
+            },
+            Expr::Binary { left, op, right } => Expr::Binary {
+                left: Arc::clone(left),
+                op: op.clone(),
+                right: Arc::clone(right),
+            },
+            Expr::Unary { op, expr } => Expr::Unary {
+                op: op.clone(),
+                expr: Arc::clone(expr),
+            },
+            Expr::Call { name, args } => Expr::Call {
+                name: name.clone(),
+                args: args.iter().map(Arc::clone).collect(),
+            },
+            Expr::Let {
+                name,
+                binding,
+                body,
+            } => Expr::Let {
+                name: name.clone(),
+                binding: Arc::clone(binding),
+                body: Arc::clone(body),
+            },
+            Expr::Align { expr, rule, target } => Expr::Align {
+                expr: Arc::clone(expr),
+                rule: *rule,
+                target: *target,
+            },
+            Expr::GroupBy { expr, keys } => Expr::GroupBy {
+                expr: Arc::clone(expr),
+                keys: keys.clone(),
+            },
+            Expr::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => Expr::Conditional {
+                condition: Arc::clone(condition),
+                then_expr: Arc::clone(then_expr),
+                else_expr: Arc::clone(else_expr),
+            },
+        }
+    }
+}
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Self) -> bool {
+        let mut work = vec![(self, other)];
+        let mut seen = HashSet::new();
+        while let Some((left, right)) = work.pop() {
+            let pair = (node_ptr(left), node_ptr(right));
+            if !seen.insert(pair) {
+                continue;
+            }
+            match (left, right) {
+                (Expr::Literal(a), Expr::Literal(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Expr::Column(a), Expr::Column(b))
+                | (Expr::VectorInput(a), Expr::VectorInput(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (
+                    Expr::VectorReduce { expr: ae, op: ao },
+                    Expr::VectorReduce { expr: be, op: bo },
+                ) => {
+                    if ao != bo {
+                        return false;
+                    }
+                    work.push((ae.as_ref(), be.as_ref()));
+                }
+                (
+                    Expr::VectorIndex {
+                        expr: ae,
+                        index: ai,
+                    },
+                    Expr::VectorIndex {
+                        expr: be,
+                        index: bi,
+                    },
+                ) => {
+                    if ai != bi {
+                        return false;
+                    }
+                    work.push((ae.as_ref(), be.as_ref()));
+                }
+                (
+                    Expr::Binary {
+                        left: al,
+                        op: ao,
+                        right: ar,
+                    },
+                    Expr::Binary {
+                        left: bl,
+                        op: bo,
+                        right: br,
+                    },
+                ) => {
+                    if ao != bo {
+                        return false;
+                    }
+                    work.push((ar.as_ref(), br.as_ref()));
+                    work.push((al.as_ref(), bl.as_ref()));
+                }
+                (Expr::Unary { op: ao, expr: ae }, Expr::Unary { op: bo, expr: be }) => {
+                    if ao != bo {
+                        return false;
+                    }
+                    work.push((ae.as_ref(), be.as_ref()));
+                }
+                (Expr::Call { name: an, args: aa }, Expr::Call { name: bn, args: ba }) => {
+                    if an != bn || aa.len() != ba.len() {
+                        return false;
+                    }
+                    for (ac, bc) in aa.iter().zip(ba.iter()).rev() {
+                        work.push((ac.as_ref(), bc.as_ref()));
+                    }
+                }
+                (
+                    Expr::Let {
+                        name: an,
+                        binding: ab,
+                        body: ad,
+                    },
+                    Expr::Let {
+                        name: bn,
+                        binding: bb,
+                        body: bd,
+                    },
+                ) => {
+                    if an != bn {
+                        return false;
+                    }
+                    work.push((ad.as_ref(), bd.as_ref()));
+                    work.push((ab.as_ref(), bb.as_ref()));
+                }
+                (
+                    Expr::Align {
+                        expr: ae,
+                        rule: ar,
+                        target: at,
+                    },
+                    Expr::Align {
+                        expr: be,
+                        rule: br,
+                        target: bt,
+                    },
+                ) => {
+                    if ar != br || at != bt {
+                        return false;
+                    }
+                    work.push((ae.as_ref(), be.as_ref()));
+                }
+                (Expr::GroupBy { expr: ae, keys: ak }, Expr::GroupBy { expr: be, keys: bk }) => {
+                    if ak != bk {
+                        return false;
+                    }
+                    work.push((ae.as_ref(), be.as_ref()));
+                }
+                (
+                    Expr::Conditional {
+                        condition: ac,
+                        then_expr: at,
+                        else_expr: ae,
+                    },
+                    Expr::Conditional {
+                        condition: bc,
+                        then_expr: bt,
+                        else_expr: be,
+                    },
+                ) => {
+                    work.push((ae.as_ref(), be.as_ref()));
+                    work.push((at.as_ref(), bt.as_ref()));
+                    work.push((ac.as_ref(), bc.as_ref()));
+                }
+                (
+                    Expr::Literal(_)
+                    | Expr::Column(_)
+                    | Expr::VectorInput(_)
+                    | Expr::VectorReduce { .. }
+                    | Expr::VectorIndex { .. }
+                    | Expr::Binary { .. }
+                    | Expr::Unary { .. }
+                    | Expr::Call { .. }
+                    | Expr::Let { .. }
+                    | Expr::Align { .. }
+                    | Expr::GroupBy { .. }
+                    | Expr::Conditional { .. },
+                    _,
+                ) => return false,
+            }
+        }
+        true
+    }
+}
+
+impl fmt::Debug for Expr {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("Expr")
+            .field(&self.canonical())
+            .finish()
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut work = Vec::new();
+        detach_children(self, &mut work);
+        while let Some(child) = work.pop() {
+            if let Some(mut node) = Arc::into_inner(child) {
+                detach_children(&mut node, &mut work);
+            }
+        }
+    }
+}
+
+fn leaf_sentinel() -> Arc<Expr> {
+    static LEAF: OnceLock<Arc<Expr>> = OnceLock::new();
+    Arc::clone(LEAF.get_or_init(|| Arc::new(Expr::Literal(Literal::Null))))
+}
+
+fn take_arc(slot: &mut Arc<Expr>) -> Arc<Expr> {
+    std::mem::replace(slot, leaf_sentinel())
+}
+
+fn detach_children(node: &mut Expr, out: &mut Vec<Arc<Expr>>) {
+    match node {
+        Expr::Literal(_) | Expr::Column(_) | Expr::VectorInput(_) => {}
+        Expr::VectorReduce { expr, .. }
+        | Expr::VectorIndex { expr, .. }
+        | Expr::Unary { expr, .. }
+        | Expr::Align { expr, .. }
+        | Expr::GroupBy { expr, .. } => out.push(take_arc(expr)),
+        Expr::Binary { left, right, .. }
+        | Expr::Let {
+            binding: left,
+            body: right,
+            ..
+        } => {
+            out.push(take_arc(left));
+            out.push(take_arc(right));
+        }
+        Expr::Call { args, .. } => out.extend(std::mem::take(args)),
+        Expr::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            out.push(take_arc(condition));
+            out.push(take_arc(then_expr));
+            out.push(take_arc(else_expr));
+        }
+    }
+}
+
+fn node_ptr(node: &Expr) -> usize {
+    std::ptr::from_ref(node) as usize
+}
+
+fn checked_depth(depth: usize) -> Result<usize, FactorError> {
+    depth
+        .checked_add(1)
+        .ok_or_else(|| resource_error("expression depth counter overflow"))
+}
+
+fn resource_error(detail: &str) -> FactorError {
+    FactorError::ResourceLimit {
+        detail: detail.to_string(),
+    }
+}
+
+fn preorder_nodes(root: &Expr) -> Vec<&Expr> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    let mut seen = HashSet::new();
+    while let Some(node) = stack.pop() {
+        if !seen.insert(node_ptr(node)) {
+            continue;
+        }
+        out.push(node);
+        node.for_each_child_rev(|child| stack.push(child));
+    }
+    out
+}
+
+fn postorder_nodes(root: &Expr) -> Vec<&Expr> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root, false)];
+    let mut seen = HashSet::new();
+    while let Some((node, exit)) = stack.pop() {
+        if exit {
+            out.push(node);
+            continue;
+        }
+        if !seen.insert(node_ptr(node)) {
+            continue;
+        }
+        stack.push((node, true));
+        node.for_each_child_rev(|child| stack.push((child, false)));
+    }
+    out
+}
+
+fn value_types(root: &Expr) -> HashMap<usize, ValueType> {
+    let mut values = HashMap::new();
+    for node in postorder_nodes(root) {
+        let value = match node {
+            Expr::Literal(_) | Expr::Column(_) => ValueType::Scalar,
+            Expr::VectorInput(_) => ValueType::Vector,
+            Expr::VectorReduce { .. } | Expr::VectorIndex { .. } | Expr::Call { .. } => {
+                ValueType::Scalar
+            }
+            Expr::Binary { left, right, .. } => {
+                if values.get(&node_ptr(left)).copied() == Some(ValueType::Scalar)
+                    && values.get(&node_ptr(right)).copied() == Some(ValueType::Scalar)
+                {
+                    ValueType::Scalar
+                } else {
+                    ValueType::Vector
+                }
+            }
+            Expr::Unary { expr, .. } | Expr::Align { expr, .. } | Expr::GroupBy { expr, .. } => {
+                values
+                    .get(&node_ptr(expr))
+                    .copied()
+                    .unwrap_or(ValueType::Scalar)
+            }
+            Expr::Let { body, .. } => values
+                .get(&node_ptr(body))
+                .copied()
+                .unwrap_or(ValueType::Scalar),
+            Expr::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let then_type = values
+                    .get(&node_ptr(then_expr))
+                    .copied()
+                    .unwrap_or(ValueType::Scalar);
+                if Some(then_type) == values.get(&node_ptr(else_expr)).copied() {
+                    then_type
+                } else {
+                    ValueType::Vector
+                }
+            }
+        };
+        values.insert(node_ptr(node), value);
+    }
+    values
+}
+
+#[derive(Clone)]
+struct CanonRope(Arc<CanonRopeNode>);
+
+enum CanonRopeNode {
+    Text(String),
+    Parts(Vec<CanonRope>),
+}
+
+impl Drop for CanonRope {
+    fn drop(&mut self) {
+        fn sentinel() -> Arc<CanonRopeNode> {
+            static LEAF: OnceLock<Arc<CanonRopeNode>> = OnceLock::new();
+            Arc::clone(LEAF.get_or_init(|| Arc::new(CanonRopeNode::Text(String::new()))))
+        }
+
+        let mut work = vec![std::mem::replace(&mut self.0, sentinel())];
+        while let Some(node) = work.pop() {
+            if let Some(mut node) = Arc::into_inner(node)
+                && let CanonRopeNode::Parts(parts) = &mut node
+            {
+                for mut part in std::mem::take(parts) {
+                    work.push(std::mem::replace(&mut part.0, sentinel()));
+                }
+            }
+        }
+    }
+}
+
+impl CanonRope {
+    fn text(text: impl Into<String>) -> Self {
+        Self(Arc::new(CanonRopeNode::Text(text.into())))
+    }
+
+    fn parts(parts: Vec<Self>) -> Self {
+        Self(Arc::new(CanonRopeNode::Parts(parts)))
+    }
+
+    fn flatten(&self) -> String {
+        let mut output = String::new();
+        let mut stack = vec![self];
+        while let Some(rope) = stack.pop() {
+            match rope.0.as_ref() {
+                CanonRopeNode::Text(text) => output.push_str(text),
+                CanonRopeNode::Parts(parts) => {
+                    for part in parts.iter().rev() {
+                        stack.push(part);
+                    }
+                }
+            }
+        }
+        output
+    }
+}
+
+struct RopeBytes<'a> {
+    stack: Vec<&'a CanonRope>,
+    current: Option<(&'a [u8], usize)>,
+}
+
+impl<'a> RopeBytes<'a> {
+    fn new(rope: &'a CanonRope) -> Self {
+        Self {
+            stack: vec![rope],
+            current: None,
+        }
+    }
+}
+
+impl Iterator for RopeBytes<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((bytes, index)) = &mut self.current {
+                if let Some(&byte) = bytes.get(*index) {
+                    *index += 1;
+                    return Some(byte);
+                }
+                self.current = None;
+            }
+            let rope = self.stack.pop()?;
+            match rope.0.as_ref() {
+                CanonRopeNode::Text(text) => self.current = Some((text.as_bytes(), 0)),
+                CanonRopeNode::Parts(parts) => {
+                    for part in parts.iter().rev() {
+                        self.stack.push(part);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn rope_le(left: &CanonRope, right: &CanonRope) -> bool {
+    RopeBytes::new(left).cmp(RopeBytes::new(right)).is_le()
+}
+
+fn canonical_iterative(root: &Expr, emit_refs: bool) -> Result<String, FactorError> {
+    enum Frame<'a> {
+        Enter(&'a Expr),
+        Finish(&'a Expr, Option<usize>),
+        Activate(usize, usize),
+        Deactivate(usize),
+    }
+
+    let mut frames = vec![Frame::Enter(root)];
+    let mut results = Vec::new();
+    let mut cache: HashMap<usize, CanonRope> = HashMap::new();
+    let mut active_bindings = Vec::new();
+    let mut active_slots: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut next_slot = 0usize;
+
+    while let Some(frame) = frames.pop() {
+        match frame {
+            Frame::Activate(ptr, slot) => {
+                active_bindings.push((ptr, slot));
+                active_slots.entry(ptr).or_default().push(slot);
+            }
+            Frame::Deactivate(ptr) => {
+                if active_bindings.pop().map(|entry| entry.0) != Some(ptr) {
+                    return Err(resource_error("malformed canonical Let scope"));
+                }
+                let slots = active_slots
+                    .get_mut(&ptr)
+                    .ok_or_else(|| resource_error("missing canonical Let scope"))?;
+                slots.pop();
+                if slots.is_empty() {
+                    active_slots.remove(&ptr);
+                }
+            }
+            Frame::Enter(node) => {
+                let ptr = node_ptr(node);
+                if emit_refs
+                    && let Some(slot) = active_slots.get(&ptr).and_then(|slots| slots.last())
+                {
+                    results.push(CanonRope::text(format!("ref(%{slot})")));
+                    continue;
+                }
+                if let Some(result) = cache.get(&ptr) {
+                    results.push(result.clone());
+                    continue;
+                }
+                if let Expr::Let { binding, body, .. } = node {
+                    next_slot = next_slot
+                        .checked_add(1)
+                        .ok_or_else(|| resource_error("canonical binding-slot counter overflow"))?;
+                    let slot = next_slot;
+                    let binding_ptr = node_ptr(binding);
+                    frames.push(Frame::Finish(node, Some(slot)));
+                    frames.push(Frame::Deactivate(binding_ptr));
+                    frames.push(Frame::Enter(body));
+                    frames.push(Frame::Activate(binding_ptr, slot));
+                    frames.push(Frame::Enter(binding));
+                } else {
+                    frames.push(Frame::Finish(node, None));
+                    node.for_each_child_rev(|child| frames.push(Frame::Enter(child)));
+                }
+            }
+            Frame::Finish(node, slot) => {
+                let child_count = node.child_count();
+                let children = results.split_off(results.len() - child_count);
+                let rope = canonical_node(node, slot, children, emit_refs);
+                cache.insert(node_ptr(node), rope.clone());
+                results.push(rope);
+            }
+        }
+    }
+    let Some(root) = results.pop() else {
+        return Err(resource_error(
+            "canonical worklist produced an invalid result stack",
+        ));
+    };
+    if !results.is_empty() {
+        return Err(resource_error(
+            "canonical worklist produced an invalid result stack",
+        ));
+    }
+    Ok(root.flatten())
+}
+
+fn canonical_node(
+    node: &Expr,
+    slot: Option<usize>,
+    mut children: Vec<CanonRope>,
+    emit_refs: bool,
+) -> CanonRope {
+    let wrapped = |head: String, children: Vec<CanonRope>| {
+        let mut parts = vec![CanonRope::text(head), CanonRope::text("(")];
+        for (index, child) in children.into_iter().enumerate() {
+            if index != 0 {
+                parts.push(CanonRope::text(","));
+            }
+            parts.push(child);
+        }
+        parts.push(CanonRope::text(")"));
+        CanonRope::parts(parts)
+    };
+
+    match node {
+        Expr::Literal(Literal::Boolean(value)) => CanonRope::text(format!("lit({value})")),
+        Expr::Literal(Literal::Integer(value)) if value.unsigned_abs() > (1u64 << 53) => {
+            CanonRope::text(format!("lit_int({value})"))
+        }
+        Expr::Literal(Literal::Integer(value)) => {
+            CanonRope::text(format!("lit({})", *value as f64))
+        }
+        Expr::Literal(Literal::Float(value)) => {
+            CanonRope::text(format!("lit({})", if *value == 0.0 { 0.0 } else { *value }))
+        }
+        Expr::Literal(Literal::Null) => CanonRope::text("lit(null)"),
+        Expr::Column(field) => {
+            let (prefix, name) = split_field(field);
+            CanonRope::text(match prefix {
+                Some(frequency) => format!("col({}:{name})", freq_str(frequency)),
+                None if emit_refs => format!("col(1d:{name})"),
+                None => format!("col({name})"),
+            })
+        }
+        Expr::VectorInput(name) => CanonRope::text(format!("vec({name})")),
+        Expr::VectorReduce { op, .. } => wrapped(
+            "vec_reduce".to_string(),
+            vec![CanonRope::text(vec_reduce_name(*op)), children.remove(0)],
+        ),
+        Expr::VectorIndex { index, .. } => wrapped(
+            "vec_index".to_string(),
+            vec![children.remove(0), CanonRope::text(index.to_string())],
+        ),
+        Expr::Binary { op, .. } => {
+            if (op == "add" || op == "mul")
+                && let [left, right] = children.as_slice()
+                && !rope_le(left, right)
+            {
+                children.swap(0, 1);
+            }
+            wrapped(op.clone(), children)
+        }
+        Expr::Unary { op, .. } => wrapped(op.clone(), children),
+        Expr::Call { name, .. } => {
+            if is_binary_name(name)
+                && (name == "add" || name == "mul")
+                && let [left, right] = children.as_slice()
+                && !rope_le(left, right)
+            {
+                children.swap(0, 1);
+            }
+            wrapped(name.clone(), children)
+        }
+        Expr::Let { .. } => wrapped(
+            "let".to_string(),
+            vec![
+                CanonRope::text(format!("%{}", slot.expect("Let has a slot"))),
+                children.remove(0),
+                children.remove(0),
+            ],
+        ),
+        Expr::Align { rule, target, .. } => wrapped(
+            "align".to_string(),
+            vec![
+                CanonRope::text(rule_str(*rule)),
+                CanonRope::text(freq_str(*target)),
+                children.remove(0),
+            ],
+        ),
+        Expr::GroupBy { keys, .. } => {
+            let key_text = keys
+                .iter()
+                .map(|key| match key {
+                    GroupKeyDecl::Field(field) => {
+                        let (prefix, name) = split_field(&field.0);
+                        match prefix {
+                            Some(frequency) => format!("{}:{name}", freq_str(frequency)),
+                            None if emit_refs => format!("1d:{name}"),
+                            None => name.to_string(),
+                        }
+                    }
+                    GroupKeyDecl::Frequency(frequency) => freq_str(*frequency).to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            wrapped(
+                "group_by".to_string(),
+                vec![CanonRope::text(format!("[{key_text}]")), children.remove(0)],
+            )
+        }
+        Expr::Conditional { .. } => wrapped("cond".to_string(), children),
+    }
+}
+
+fn push_unique(seen: &mut Vec<String>, s: String) {
+    if !seen.contains(&s) {
+        seen.push(s);
+    }
+}
+
+fn push_field(seen: &mut Vec<String>, out: &mut Vec<FieldName>, f: FieldName) {
+    if !seen.contains(&f.0) {
+        seen.push(f.0.clone());
+        out.push(f);
+    }
+}
+
+fn finer(a: Frequency, b: Frequency) -> Frequency {
+    if freq_rank(a) <= freq_rank(b) { a } else { b }
+}
+
+fn merge_output_freq(left: (Frequency, bool), right: (Frequency, bool)) -> (Frequency, bool) {
+    match (left, right) {
+        ((_, true), (_, true)) => (Frequency::D1, true),
+        ((_, true), (freq, false)) | ((freq, false), (_, true)) => (freq, false),
+        ((a, false), (b, false)) => (finer(a, b), false),
+    }
+}
+
+// Keep `ReferenceKind` import used by downstream code paths that report lookups.
+#[allow(unused_imports)]
+use ReferenceKind as _ReferenceKind;
+
+fn is_binary_name(name: &str) -> bool {
+    matches!(
+        name,
+        "add"
+            | "sub"
+            | "mul"
+            | "div"
+            | "pow"
+            | "gt"
+            | "ge"
+            | "lt"
+            | "le"
+            | "eq"
+            | "ne"
+            | "and"
+            | "or"
+    )
+}

@@ -1,0 +1,4 @@
+Corporate Action Provenance Citation Stub (Open-Source Distribution)
+Event ID: merchants-a-2015 (000024.SZ -> 001979.SZ)
+Official Source URL: https://file.finance.sina.com.cn/211.154.219.97:9494/MRGG/CNSESZ_STOCK/2015/2015-12/2015-12-28/2122941.PDF
+Note: Original third-party announcement PDF is omitted from this MIT/Apache-2.0 repository.

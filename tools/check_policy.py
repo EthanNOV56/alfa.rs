@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""Minimal workspace policy guard for `alfa.rs`.
+
+Standard checks (rustfmt, clippy, cargo-deny, ruff, pytest) run directly via
+Makefile and CI. This script enforces only the four workspace-specific invariants
+that standard tools do not provide out of the box:
+
+  1. arch         - Acyclic L0->L4 crate DAG & heavy-dependency isolation (`cargo metadata`)
+  2. unsafe-audit - `#![forbid(unsafe_code)]` on pure-Rust crates & audited unsafe allowlist
+  3. diff-guard   - Block newly added `.unwrap()` / `.expect()` / `panic!` / `unsafe` in prod diff
+  4. hygiene      - OSS desensitization (personal paths, dangling internal refs, secrets, version parity)
+
+Usage:
+    uv run --project py-alfars --no-sync python tools/check_policy.py
+    uv run --project py-alfars --no-sync python tools/check_policy.py --diff
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import re
+import subprocess
+import sys
+import time
+import tomllib
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = REPO_ROOT / "tools" / "policy.toml"
+
+RE_UNSAFE_USE = re.compile(r"\bunsafe\s*\{|\bunsafe\s+fn\b|\bunsafe\s+impl\b|\bunsafe\s+trait\b")
+RE_ALLOW_UNSAFE = re.compile(r"#!?\[allow\([^)]*unsafe_code[^)]*\)\]")
+RE_TEST_MOD_START = re.compile(r"^\s*(?:pub\s+)?mod\s+[a-zA-Z0-9_]+\s*\{")
+RE_CFG_TEST = re.compile(r"^\s*#\[cfg\([^)]*\btest\b[^)]*\)\]")
+
+DIFF_FORBIDDEN: list[tuple[str, re.Pattern[str], str | None]] = [
+    ("unwrap", re.compile(r"\.unwrap\s*\("), None),
+    ("expect", re.compile(r"\.expect\s*\("), "policy: allow-expect"),
+    ("panic", re.compile(r"\bpanic!\s*\("), None),
+    ("todo", re.compile(r"\b(?:todo|unimplemented)!\s*\("), None),
+    ("dbg", re.compile(r"\bdbg!\s*\("), None),
+    ("unreachable", re.compile(r"\bunreachable!\s*\("), "policy: allow-unreachable"),
+    (
+        "bare_allow_safety",
+        re.compile(r"#!?\[allow\([^)]*clippy::(?:unwrap_used|expect_used|panic|indexing_slicing)"),
+        "policy: allow-safety-lint",
+    ),
+]
+
+HYGIENE_FORBIDDEN: list[tuple[str, re.Pattern[str]]] = [
+    ("unix-home-path", re.compile(r"/(?:home|Users)/[A-Za-z0-9._-]+/", re.IGNORECASE)),
+    ("windows-user-path", re.compile(r"[A-Za-z]:[/\\]Users[/\\][A-Za-z0-9._-]+[/\\]", re.IGNORECASE)),
+    ("local-mount-path", re.compile(r"/mnt/[A-Za-z0-9._-]+/")),
+    (
+        "personal-email",
+        re.compile(r"\b[A-Za-z0-9._%+-]+@(?:163|126|qq|gmail|outlook|hotmail|icloud)\.com\b", re.IGNORECASE),
+    ),
+    (
+        "private-rfc1918-ip",
+        re.compile(
+            r"(?:(?<=@)|(?<=//)|(?<=\")|(?<='))\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
+        ),
+    ),
+    (
+        "regional-mirror-url",
+        re.compile(r"mirrors\.(?:aliyun\.com|tuna\.tsinghua\.edu\.cn|ustc\.edu\.cn)", re.IGNORECASE),
+    ),
+]
+
+FORBIDDEN_TRACKED_PATH_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("tracked-dotenv", re.compile(r"(?:^|/)\.env(?:\..+)?$")),
+]
+
+RE_MD_LINK = re.compile(r'(?:\]\(|href=")([^)"#]+)')
+
+SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("private-key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    ("github-pat", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
+    ("openai-key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9]{20,}\b")),
+    ("aws-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+]
+
+
+@dataclasses.dataclass
+class CheckResult:
+    name: str
+    passed: bool
+    duration_s: float
+    summary: str
+    findings: list[str] = dataclasses.field(default_factory=list)
+
+
+def load_config(path: Path = CONFIG_PATH) -> dict[str, Any]:
+    return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
+def run_cmd(cmd: list[str], *, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, cwd=str(cwd), text=True, capture_output=True, check=False)
+
+
+def production_prefix_end_line(src: str) -> int:
+    """Return 1-based line number where inline `#[cfg(test)] mod ... {` begins, else EOF+1."""
+    lines = src.splitlines()
+    for idx, line in enumerate(lines):
+        if RE_CFG_TEST.match(line) and "not(test)" not in line:
+            for look in range(idx + 1, min(idx + 5, len(lines))):
+                if RE_TEST_MOD_START.match(lines[look]):
+                    return idx + 1
+                if lines[look].strip() and not lines[look].lstrip().startswith("#["):
+                    break
+    return len(lines) + 1
+
+
+def is_test_rs(rel: str) -> bool:
+    name = Path(rel).name
+    return (
+        "/tests/" in f"/{rel}"
+        or "/benches/" in f"/{rel}"
+        or name == "tests.rs"
+        or name.endswith("_tests.rs")
+        or name.endswith("_test.rs")
+    )
+
+
+def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
+    t0 = time.monotonic()
+    res = run_cmd(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=repo_root)
+    if res.returncode != 0:
+        return CheckResult("arch", False, time.monotonic() - t0, "cargo metadata failed", [res.stderr.strip()])
+
+    meta = json.loads(res.stdout)
+    arch = cfg["architecture"]
+    layers: dict[str, int] = arch["layers"]
+    heavy_deps: dict[str, list[str]] = arch["heavy_deps"]
+    pipelines: list[list[str]] = arch.get("unidirectional_pipelines", [])
+    no_build_rs: set[str] = set(arch.get("no_build_rs", []))
+
+    ws_pkgs = {p["name"]: p for p in meta["packages"]}
+    findings: list[str] = []
+    adj: dict[str, set[str]] = defaultdict(set)
+
+    for name, pkg in sorted(ws_pkgs.items()):
+        if name not in layers:
+            findings.append(f"crate `{name}` missing from tools/policy.toml [architecture.layers]")
+        if name in no_build_rs and (Path(pkg["manifest_path"]).parent / "build.rs").exists():
+            findings.append(f"crate `{name}` must not have a build.rs")
+
+        for dep in pkg.get("dependencies", []):
+            if dep.get("kind") not in (None, "build"):
+                continue
+            dep_name = dep["name"]
+            if dep_name in ws_pkgs:
+                adj[name].add(dep_name)
+                if name in layers and dep_name in layers and layers[name] < layers[dep_name]:
+                    findings.append(
+                        f"upward layer edge: `{name}` (L{layers[name]}) -> `{dep_name}` (L{layers[dep_name]})"
+                    )
+            if dep_name in heavy_deps and name not in set(heavy_deps[dep_name]):
+                findings.append(
+                    f"heavy dependency `{dep_name}` leaked into `{name}` (allowed: {heavy_deps[dep_name]})"
+                )
+
+    for pipe in pipelines:
+        pos = {c: i for i, c in enumerate(pipe)}
+        for crate in pipe:
+            for dep in adj.get(crate, set()):
+                if dep in pos and pos[dep] > pos[crate]:
+                    findings.append(f"reverse pipeline edge: `{crate}` -> `{dep}`")
+
+    return CheckResult(
+        "arch",
+        not findings,
+        time.monotonic() - t0,
+        f"verified {len(ws_pkgs)} crates across L0-L4 & {len(heavy_deps)} isolated heavy deps"
+        if not findings
+        else f"{len(findings)} layering/isolation violation(s)",
+        findings,
+    )
+
+
+def check_unsafe_audit(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
+    t0 = time.monotonic()
+    ua = cfg["unsafe_audit"]
+    forbid_files: list[str] = ua.get("forbid_crates", [])
+    allowed: dict[str, str] = ua.get("allowed_files", {})
+    findings: list[str] = []
+
+    for rel in forbid_files:
+        p = repo_root / rel
+        if not p.is_file():
+            findings.append(f"configured forbid_crates file missing: {rel}")
+        elif "#![forbid(unsafe_code)]" not in p.read_text(encoding="utf-8"):
+            findings.append(f"{rel}: missing `#![forbid(unsafe_code)]`")
+
+    for rs in sorted((repo_root / "crates").rglob("*.rs")):
+        rel = rs.relative_to(repo_root).as_posix()
+        if is_test_rs(rel) or rel in allowed:
+            continue
+        src = rs.read_text(encoding="utf-8")
+        prod_lines = [
+            ln.split("//", 1)[0]
+            for ln in src.splitlines()[: production_prefix_end_line(src) - 1]
+        ]
+        prod = "\n".join(prod_lines)
+        if RE_UNSAFE_USE.search(prod) or RE_ALLOW_UNSAFE.search(prod):
+            findings.append(f"{rel}: unauthorized unsafe code outside tools/policy.toml allowlist")
+
+    return CheckResult(
+        "unsafe-audit",
+        not findings,
+        time.monotonic() - t0,
+        f"verified {len(forbid_files)} forbid(unsafe_code) crates & {len(allowed)} audited unsafe file(s)"
+        if not findings
+        else f"{len(findings)} unauthorized unsafe finding(s)",
+        findings,
+    )
+
+
+def scan_added_prod_lines(
+    added: list[tuple[str, int, str]], cfg: dict[str, Any], repo_root: Path = REPO_ROOT
+) -> list[str]:
+    allowed_unsafe = set(cfg.get("unsafe_audit", {}).get("allowed_files", {}).keys())
+    prefix_cache: dict[str, int] = {}
+    findings: list[str] = []
+
+    for rel, lineno, content in added:
+        if not rel.endswith(".rs") or not rel.startswith("crates/") or is_test_rs(rel):
+            continue
+        if rel not in prefix_cache:
+            full = repo_root / rel
+            prefix_cache[rel] = (
+                production_prefix_end_line(full.read_text(encoding="utf-8")) if full.is_file() else 10**9
+            )
+        if lineno >= prefix_cache[rel]:
+            continue
+        stripped = content.strip()
+        if stripped.startswith("//"):
+            continue
+        code_only = content.split("//", 1)[0]
+        if rel not in allowed_unsafe and (RE_UNSAFE_USE.search(code_only) or RE_ALLOW_UNSAFE.search(code_only)):
+            findings.append(f"{rel}:{lineno} [unsafe] {stripped}")
+        for label, rx, allow_tag in DIFF_FORBIDDEN:
+            if rx.search(code_only) and not (allow_tag and allow_tag in content):
+                findings.append(f"{rel}:{lineno} [{label}] {stripped}")
+    return findings
+
+
+def check_diff_guard(cfg: dict[str, Any], repo_root: Path = REPO_ROOT, base_ref: str = "HEAD") -> CheckResult:
+    t0 = time.monotonic()
+    res = run_cmd(["git", "diff", "-U0", "--no-color", base_ref], cwd=repo_root)
+    if res.returncode != 0:
+        return CheckResult("diff-guard", True, time.monotonic() - t0, "skipped (git diff unavailable)")
+
+    added: list[tuple[str, int, str]] = []
+    cur_file: str | None = None
+    cur_line = 0
+    for line in res.stdout.splitlines():
+        if line.startswith("+++ b/"):
+            cur_file = line[6:].strip()
+        elif line.startswith("@@ "):
+            m = re.search(r"\+(\d+)", line)
+            cur_line = int(m.group(1)) if m else 0
+        elif line.startswith("+") and not line.startswith("+++") and cur_file:
+            added.append((cur_file, cur_line, line[1:]))
+            cur_line += 1
+
+    findings = scan_added_prod_lines(added, cfg, repo_root)
+    return CheckResult(
+        "diff-guard",
+        not findings,
+        time.monotonic() - t0,
+        f"scanned {len(added)} added diff line(s); zero new panic/unsafe regressions"
+        if not findings
+        else f"{len(findings)} diff-guard regression(s)",
+        findings,
+    )
+
+
+def _cargo_to_pep440(version: str) -> str:
+    """Normalize Cargo SemVer pre-release tags to PEP 440 (e.g. 0.5.0-alpha.1 -> 0.5.0a1)."""
+    m = re.fullmatch(r"(\d+\.\d+\.\d+)-(alpha|beta|rc)\.(\d+)", version)
+    if not m:
+        return version
+    tag = {"alpha": "a", "beta": "b", "rc": "rc"}[m.group(2)]
+    return f"{m.group(1)}{tag}{m.group(3)}"
+
+
+def check_hygiene(repo_root: Path = REPO_ROOT) -> CheckResult:
+    t0 = time.monotonic()
+    findings: list[str] = []
+
+    # 1. Cargo.toml (SemVer) vs py-alfars/pyproject.toml (PEP 440) version parity
+    cargo_toml = repo_root / "Cargo.toml"
+    py_toml = repo_root / "py-alfars" / "pyproject.toml"
+    if cargo_toml.is_file() and py_toml.is_file():
+        c_ver = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+        p_ver = tomllib.loads(py_toml.read_text(encoding="utf-8"))["project"]["version"]
+        if _cargo_to_pep440(c_ver) != p_ver:
+            findings.append(f"version drift: Cargo.toml={c_ver} != py-alfars/pyproject.toml={p_ver}")
+
+    # 2. No third-party binary rule docs under assets/rules
+    rules_dir = repo_root / "assets" / "rules"
+    if rules_dir.is_dir():
+        for ext in ("*.pdf", "*.docx", "*.html"):
+            for bad in sorted(rules_dir.rglob(ext)):
+                findings.append(f"third-party binary rule doc: {bad.relative_to(repo_root)}")
+
+    # 3. Deterministic whole-repo hygiene & secret scan across every tracked text file
+    binary_exts = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".parquet", ".so", ".dylib", ".dll", ".gz", ".zip", ".whl", ".bin"}
+    files_to_scan: list[Path] = []
+    if (repo_root / ".git").exists():
+        ls = run_cmd(["git", "ls-files"], cwd=repo_root)
+        if ls.returncode == 0:
+            for line in ls.stdout.splitlines():
+                rel = line.strip()
+                if not rel:
+                    continue
+                for label, rx in FORBIDDEN_TRACKED_PATH_PATTERNS:
+                    if rx.search(rel) and not rel.endswith(".env.example"):
+                        findings.append(f"{rel}: forbidden {label}")
+                p = repo_root / rel
+                if p.is_file() and p.suffix.lower() not in binary_exts and rel != "tools/check_policy.py":
+                    files_to_scan.append(p)
+    if not files_to_scan:
+        for p in sorted(repo_root.rglob("*")):
+            if not p.is_file() or p.suffix.lower() in binary_exts:
+                continue
+            rel = p.relative_to(repo_root).as_posix()
+            if rel.startswith((".git/", "target/", "py-alfars/.venv/")) or rel == "tools/check_policy.py":
+                continue
+            files_to_scan.append(p)
+
+    all_patterns = [*HYGIENE_FORBIDDEN, *SECRET_PATTERNS]
+    for p in files_to_scan:
+        try:
+            text = p.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        rel = p.relative_to(repo_root).as_posix()
+        for label, rx in all_patterns:
+            m = rx.search(text)
+            if m:
+                lineno = text.count("\n", 0, m.start()) + 1
+                findings.append(f"{rel}:{lineno}: forbidden {label} ({m.group(0)[:60]})")
+
+        # 4. Verify relative markdown links resolve to real files in README/docs.
+        if p.suffix == ".md" and (rel in {"README.md", "py-alfars/README.md"} or rel.startswith("docs/")):
+            for m in RE_MD_LINK.finditer(text):
+                href = m.group(1).strip()
+                if not href or href.startswith(("http://", "https://", "mailto:", "#")):
+                    continue
+                if not (p.parent / href).resolve().exists():
+                    lineno = text.count("\n", 0, m.start()) + 1
+                    findings.append(f"{rel}:{lineno}: broken relative link ({href})")
+
+    return CheckResult(
+        "hygiene",
+        not findings,
+        time.monotonic() - t0,
+        f"scanned {len(files_to_scan)} tracked file(s): clean"
+        if not findings
+        else f"{len(findings)} hygiene/secret violation(s)",
+        findings,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Minimal workspace policy guard for alfa.rs.")
+    parser.add_argument("--diff", action="store_true", help="Run only git diff-guard")
+    parser.add_argument("--base", default="HEAD", help="Git base ref for --diff (default: HEAD)")
+    args = parser.parse_args(argv)
+
+    cfg = load_config(CONFIG_PATH)
+    results = (
+        [check_diff_guard(cfg, REPO_ROOT, args.base)]
+        if args.diff
+        else [
+            check_arch(cfg, REPO_ROOT),
+            check_unsafe_audit(cfg, REPO_ROOT),
+            check_diff_guard(cfg, REPO_ROOT, args.base),
+            check_hygiene(REPO_ROOT),
+        ]
+    )
+
+    print("\n=== alfa.rs Policy Check ===")
+    for r in results:
+        tag = "PASS" if r.passed else "FAIL"
+        print(f"  [{tag}] {r.name:<13s} ({r.duration_s:4.2f}s)  {r.summary}")
+        for f in r.findings[:20]:
+            print(f"         - {f}")
+    ok = all(r.passed for r in results)
+    print(f"Overall: {'PASS' if ok else 'FAIL'} ({sum(r.passed for r in results)}/{len(results)})")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,116 @@
+"""Unit tests for `tools/check_policy.py` workspace policy guards."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT_PATH = REPO_ROOT / "tools" / "check_policy.py"
+
+
+def _load_policy():
+    spec = importlib.util.spec_from_file_location("check_policy", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+cp = _load_policy()
+
+
+def test_production_prefix_skips_cfg_test_mod_only() -> None:
+    src = """\
+#[cfg(not(test))]
+pub fn prod_fn() {}
+
+#[cfg(test)]
+mod tests {
+    fn ok() { Some(1).unwrap(); }
+}
+"""
+    assert cp.production_prefix_end_line(src) == 4
+
+
+def test_diff_guard_catches_prod_panics_unwraps_and_unsafe(tmp_path: Path) -> None:
+    prod_file = tmp_path / "crates" / "alfars-core" / "src" / "demo.rs"
+    prod_file.parent.mkdir(parents=True)
+    prod_file.write_text(
+        """\
+pub fn bad(x: Option<i32>) -> i32 {
+    let a = x.unwrap();
+    let b = x.expect("boom");
+    let c = x.expect("ok"); // policy: allow-expect
+    unsafe { std::hint::unreachable_unchecked() }
+    panic!("no");
+    #[allow(clippy::unwrap_used)]
+    let d = a + b + c;
+    d
+}
+#[cfg(test)]
+mod tests {
+    fn helper() { Some(1).unwrap(); }
+}
+""",
+        encoding="utf-8",
+    )
+
+    cfg = {"unsafe_audit": {"allowed_files": {}}}
+    added = [
+        ("crates/alfars-core/src/demo.rs", 2, "    let a = x.unwrap();"),
+        ("crates/alfars-core/src/demo.rs", 3, '    let b = x.expect("boom");'),
+        ("crates/alfars-core/src/demo.rs", 4, '    let c = x.expect("ok"); // policy: allow-expect'),
+        ("crates/alfars-core/src/demo.rs", 5, "    unsafe { std::hint::unreachable_unchecked() }"),
+        ("crates/alfars-core/src/demo.rs", 6, '    panic!("no");'),
+        ("crates/alfars-core/src/demo.rs", 7, "    #[allow(clippy::unwrap_used)]"),
+        ("crates/alfars-core/src/demo.rs", 13, "    fn helper() { Some(1).unwrap(); }"),
+    ]
+    joined = "\n".join(cp.scan_added_prod_lines(added, cfg, tmp_path))
+    assert "[unwrap]" in joined
+    assert "[expect]" in joined
+    assert ":4 " not in joined
+    assert "[unsafe]" in joined
+    assert "[panic]" in joined
+    assert "[bare_allow_safety]" in joined
+    assert ":13 " not in joined
+
+
+def test_hygiene_catches_personal_paths_and_broken_links(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "crates").mkdir()
+    unix_sample = "/" + "home" + "/alice/work/repo"
+    win_sample = "C:/" + "Users" + "/bob/secret"
+    mount_sample = "/mnt/" + "external_disk/data"
+    mirror_sample = "https://mirrors." + "aliyun.com/pypi/simple/"
+    email_sample = "alice@" + "163.com"
+    (tmp_path / "docs" / "leaked.md").write_text(
+        f"see [missing](does_not_exist.md), {unix_sample}, {mount_sample}, {email_sample}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "crates" / "win.rs").write_text(
+        f'const P: &str = "{win_sample}";\n// {mirror_sample}\n', encoding="utf-8"
+    )
+    res = cp.check_hygiene(tmp_path)
+    assert not res.passed
+    joined = "\n".join(res.findings)
+    assert "unix-home-path" in joined
+    assert "windows-user-path" in joined
+    assert "local-mount-path" in joined
+    assert "personal-email" in joined
+    assert "regional-mirror-url" in joined
+    assert "broken relative link" in joined
+
+
+def test_repo_policy_covers_all_17_crates() -> None:
+    cfg = cp.load_config(REPO_ROOT / "tools" / "policy.toml")
+    assert len(cfg["architecture"]["layers"]) == 17
+
+
+def test_cargo_to_pep440_prerelease_mapping() -> None:
+    assert cp._cargo_to_pep440("0.5.0") == "0.5.0"
+    assert cp._cargo_to_pep440("0.5.0-alpha.1") == "0.5.0a1"
+    assert cp._cargo_to_pep440("0.5.0-beta.2") == "0.5.0b2"
+    assert cp._cargo_to_pep440("1.0.0-rc.3") == "1.0.0rc3"

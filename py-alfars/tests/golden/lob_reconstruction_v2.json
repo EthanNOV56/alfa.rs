@@ -1,0 +1,20 @@
+{
+  "profile_id": "cn-l2-assumptions-v2",
+  "anchor_class": "internal regression/lower-bound outputs pinned from independently inspected authentic source products before v2 implementation",
+  "source_fingerprints_and_matching_baseline": "tests/golden/lob_assumptions_v1.json",
+  "cases": [
+    {"date":"20170106","symbol":"000001.SZ","available":true,"literal_exact":4544,"compared":4626,"offset_interval_ms":[10,20],"fixed_exact":4626,"prefix_compatible":4626,"absent_execution_occurrences":0,"absent_cancel_occurrences":0,"absent_distinct_union":0},
+    {"date":"20170106","symbol":"600000.SH","available":false,"literal_exact":0,"compared":0,"offset_interval_ms":null,"fixed_exact":0,"prefix_compatible":0,"absent_execution_occurrences":0,"absent_cancel_occurrences":0,"absent_distinct_union":0},
+    {"date":"20251231","symbol":"000001.SZ","available":true,"literal_exact":2992,"compared":4738,"offset_interval_ms":[140,150],"fixed_exact":4738,"prefix_compatible":4738,"absent_execution_occurrences":0,"absent_cancel_occurrences":0,"absent_distinct_union":0},
+    {"date":"20251231","symbol":"600000.SH","available":true,"literal_exact":781,"compared":4733,"offset_interval_ms":null,"fixed_exact":0,"prefix_compatible":4733,"absent_execution_occurrences":0,"absent_cancel_occurrences":0,"absent_distinct_union":0},
+    {"date":"20260724","symbol":"000001.SZ","available":true,"literal_exact":0,"compared":4740,"offset_interval_ms":[140,150],"fixed_exact":0,"prefix_compatible":null,"absent_execution_occurrences":5041,"absent_cancel_occurrences":3318,"absent_distinct_union":5906},
+    {"date":"20260724","symbol":"600000.SH","available":true,"literal_exact":0,"compared":4720,"offset_interval_ms":null,"fixed_exact":0,"prefix_compatible":1,"absent_execution_occurrences":885,"absent_cancel_occurrences":299,"absent_distinct_union":823}
+  ],
+  "own_best": [
+    {"date":"20170106","symbol":"000001.SZ","order_row":9010,"order_id":3708803,"raw_price_ticks":100900,"derived_price_ticks":91200,"execution_rows":[5416],"executed_quantity":3000},
+    {"date":"20251231","symbol":"000001.SZ","order_row":9635,"order_id":5019934,"raw_price_ticks":126300,"derived_price_ticks":114700,"execution_rows":[],"executed_quantity":0},
+    {"date":"20251231","symbol":"000001.SZ","order_row":47677,"order_id":28110381,"raw_price_ticks":0,"derived_price_ticks":114200,"execution_rows":[39909,39910,39912],"executed_quantity":2400}
+  ],
+  "sh_same_timestamp_dependency": {"date":"20251231","symbol":"600000.SH","order_row":3120,"order_id":458521,"trade_row":187,"time_ms":34206150,"added_quantity":500,"executed_quantity":200,"price_ticks":123300},
+  "counter_cutoff": {"date":"20251231","symbol":"600000.SH","quote_row":182,"quote_time_ms":34201000,"cumulative_trade_count":149,"cumulative_volume":216200,"last_execution_time_ms":34201810}
+}

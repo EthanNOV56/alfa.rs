@@ -1,0 +1,38 @@
+[package]
+name = "alfars-diag"
+version.workspace = true
+edition.workspace = true
+publish = false
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+alfars-audit.workspace = true
+alfars-core.workspace = true
+alfars-data.workspace = true
+alfars-executor.workspace = true
+alfars-expr.workspace = true
+alfars-opt.workspace = true
+alfars-persistence.workspace = true
+alfars-portfolio.workspace = true
+alfars-risk.workspace = true
+alfars-strat.workspace = true
+chrono.workspace = true
+libm.workspace = true
+nalgebra.workspace = true
+ndarray.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+statrs.workspace = true
+
+[dev-dependencies]
+alfars-data = { workspace = true, features = ["test-support"] }
+approx.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

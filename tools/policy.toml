@@ -1,0 +1,63 @@
+# Workspace policy guard configuration for `tools/check_policy.py`.
+# Standard checks (fmt, clippy, cargo-deny, ruff, pytest) run directly via Makefile & CI.
+# This file covers only workspace-specific invariants that standard tools do not enforce.
+
+[architecture]
+no_build_rs = ["alfars-core"]
+unidirectional_pipelines = [
+    ["alfars-risk", "alfars-opt", "alfars-portfolio", "alfars-executor"],
+]
+
+[architecture.layers]
+alfars-core = 0
+alfars-data = 1
+alfars-persistence = 1
+alfars-audit = 1
+alfars-expr = 2
+alfars-risk = 2
+alfars-strat = 2
+alfars-opt = 2
+alfars-portfolio = 2
+alfars-executor = 2
+alfars-diag = 2
+alfars-mine = 2
+alfars-lab = 3
+alfars = 4
+alfars-py = 4
+alfars-server = 4
+alfars-cli = 4
+
+[architecture.heavy_deps]
+pyo3 = ["alfars-py"]
+numpy = ["alfars-py"]
+axum = ["alfars-server"]
+tower-http = ["alfars-server"]
+datafusion = ["alfars-data", "alfars-persistence"]
+lightgbm3 = ["alfars-strat"]
+lightgbm3-sys = ["alfars-strat"]
+clarabel = ["alfars-opt"]
+amd = ["alfars-opt"]
+cudarc = ["alfars-executor", "alfars-mine"]
+
+[unsafe_audit]
+forbid_crates = [
+    "crates/alfars/src/lib.rs",
+    "crates/alfars-core/src/lib.rs",
+    "crates/alfars-data/src/lib.rs",
+    "crates/alfars-persistence/src/lib.rs",
+    "crates/alfars-audit/src/lib.rs",
+    "crates/alfars-risk/src/lib.rs",
+    "crates/alfars-opt/src/lib.rs",
+    "crates/alfars-portfolio/src/lib.rs",
+    "crates/alfars-diag/src/lib.rs",
+    "crates/alfars-server/src/main.rs",
+]
+
+[unsafe_audit.allowed_files]
+"crates/alfars-strat/src/model/gbdt_blocks.rs" = "FFI: LightGBM C-API bridge with RAII handles"
+"crates/alfars-py/src/arrow_bridge.rs" = "FFI: Arrow C Stream PyCapsule ABI ownership transfer"
+"crates/alfars-executor/src/gpu_t1.rs" = "GPU: CUDA kernel launch via cudarc (optional feature)"
+"crates/alfars-mine/src/gpu_similarity.rs" = "GPU: CUDA kernel launch via cudarc (optional feature)"
+"crates/alfars-lab/src/paper.rs" = "DEBT: raw *mut AuditEngine; slated for safe Arc/Mutex refactor"
+"crates/alfars-mine/src/lib.rs" = "DEBT: lifetime erasure; slated for safe Arc refactor"
+"crates/alfars-strat/src/stream.rs" = "DEBT: raw *const registry pointer; slated for safe Arc refactor"

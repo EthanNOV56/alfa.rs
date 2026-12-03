@@ -1,0 +1,62 @@
+# Workspace Architecture
+
+`alfa.rs` organizes the quantitative research and backtesting stack into a pure virtual **17-crate Cargo workspace** (`crates/*`) paired with a dedicated Python subproject (`py-alfars/`), following the physical separation documented in [ADR-005](decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md).
+
+## Layering (L0 → L4 Acyclic DAG)
+
+Every workspace dependency strictly points downward (`L(n)` may depend only on `< L(n)`, plus the unidirectional L2 allocation pipeline). This constraint is verified mechanically by `tools/check_policy.py` against `tools/policy.toml`.
+
+```mermaid
+flowchart TB
+    L4["L4 Surfaces<br/>alfars · alfars-py (PyO3/NumPy) · alfars-server (Axum) · alfars-cli"]
+    L3["L3 Orchestration<br/>alfars-lab (AlfarsLab · Epoch Guard · Pipeline · Scheduler · Factor Catalog)"]
+    L2A["L2 Compute & Models<br/>alfars-expr (AST/DAG · Exact Kernels)<br/>alfars-strat (Linear WF · Hedge · LightGBM)<br/>alfars-diag · alfars-mine (optional GPU)"]
+    L2B["L2 Allocation & Execution Pipeline<br/>alfars-risk → alfars-opt (Clarabel · KKT) → alfars-portfolio → alfars-executor (T+1 · LOB · optional GPU)"]
+    L1["L1 Storage & Audit<br/>alfars-data (Arrow/Parquet/DataFusion/PIT Joins)<br/>alfars-persistence (LZ4 Atomic Checkpoints) · alfars-audit"]
+    L0["L0 Foundation (Zero heavy deps)<br/>alfars-core (Calendars · Contract IDs · Canonical Wire · Resource Caps)"]
+
+    L4 --> L3
+    L3 --> L2A
+    L3 --> L2B
+    L2A --> L1
+    L2B --> L1
+    L1 --> L0
+```
+
+## Crate Responsibilities & Heavy-Dependency Isolation
+
+Heavy native or compile-time-expensive dependencies are isolated to a single owning crate so incremental builds stay localized:
+
+| Layer | Crate | Responsibilities | Isolated Heavy Deps |
+|---|---|---|---|
+| **L0** | `alfars-core` | Trading calendars, canonical wire encoding, deterministic IDs/fingerprints, memory/resource limits | None (pure Rust) |
+| **L1** | `alfars-data` | Declarative `DataSpec`, Arrow/Parquet/DataFusion ingestion, PIT as-of/fundamental joins, universe masks | `arrow`, `parquet`, `datafusion`, `reqwest` |
+| **L1** | `alfars-persistence` | Atomic LZ4 checkpoints, content-addressed cache keys, factor warehouse storage | `lz4`, `datafusion` |
+| **L1** | `alfars-audit` | Append-only decision and execution audit trails | None |
+| **L2** | `alfars-expr` | Expression parser, checked AST→DAG compiler, CSE, 35-limb exact summation, rolling/CS kernels | None |
+| **L2** | `alfars-strat` | Walk-forward linear models, online Hedge experts, native GBDT integration | `lightgbm3` / C++ build |
+| **L2** | `alfars-risk` | Ledoit-Wolf shrinkage covariance, WLS style neutralization, pre-trade risk bounds | `nalgebra`, `ndarray` |
+| **L2** | `alfars-opt` | Conic QP/SOCP portfolio optimization, exact dual-bisection KKT solver, L1 turnover penalty, relax ladder | `clarabel`, `amd` |
+| **L2** | `alfars-portfolio` | Multi-sleeve book aggregation, position alignment, capital conservation | None |
+| **L2** | `alfars-executor` | T+1 cash-equity account backtesting, matrix screening, LOB replay & matching | `cudarc` (optional `gpu`) |
+| **L2** | `alfars-diag` | Factor IC/Rank-IC, quantile spread, FDR multiple-testing control, attribution | `statrs` |
+| **L2** | `alfars-mine` | GP and LLM-assisted expression mining with similarity deduplication | `reqwest`, `tokio`, `cudarc` (optional `gpu`) |
+| **L3** | `alfars-lab` | `AlfarsLab` session orchestrator, durable `cutoff` epoch guard, `Pipeline` runner, public factor catalog | Coordinates L1–L2 |
+| **L4** | `alfars` | Pure-Rust facade re-exporting workspace APIs (zero Python deps) | None |
+| **L4** | `alfars-py` | `PyO3` + `rust-numpy` extension compiled as `alfars._core` | `pyo3`, `numpy` |
+| **L4** | `alfars-server` | Lightweight HTTP factor-board server | `axum`, `tower-http` |
+| **L4** | `alfars-cli` | Diagnostic, migration, and worker CLI binaries (zero-dependency arg parsing) | None |
+
+## Python Surface Synchronization
+
+The Python package (`alfars/`) is intentionally a thin declarative facade over `alfars._core`. Three files are kept strictly synchronized and checked in CI (`tests/test_lib_surface.py`):
+
+1. `crates/alfars-py/src/lib.rs` (PyO3 module registration)
+2. `py-alfars/alfars/__init__.py` (`__all__` public exports & declarative wrappers)
+3. `py-alfars/alfars/__init__.pyi` (PEP 484 type stubs)
+
+## Explicit Trade-Offs & Current Technical Debt
+
+- **Compile-time vs. runtime separation**: Isolating `lightgbm3`, `clarabel`, `datafusion`, and `pyo3` into distinct crates keeps crate-scoped `cargo test -p <crate>` cycles fast, at the cost of explicit DTO translation across boundaries.
+- **Large legacy files slated for Phase 2 modularization**: Several modules (e.g., `crates/alfars-py/src/pipeline.rs`, `crates/alfars-lab/src/scheduler.rs`, `crates/alfars-persistence/src/factor_warehouse.rs`) accumulated heavy monolithic implementations and inline tests during rapid prototyping; splitting them into focused submodules is tracked in [engineering-workflow.md](engineering-workflow.md).
+- **Research-first scope**: Live brokerage order routing is intentionally out of scope. Execution fidelity targets offline research, pseudo-production bar/tick replay, and backtest-to-signal parity.

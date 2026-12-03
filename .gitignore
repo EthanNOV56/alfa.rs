@@ -1,0 +1,47 @@
+# Tool caches & local data (explicit instead of blanket dot-dir ignore)
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.benchmarks/
+.data/
+.artifacts/
+.claude/
+.codex/
+.gemini/
+
+# Rust
+target/
+/target
+**/*.rs.bk
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.env
+.venv/
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+dist/
+build/
+*.egg-info/
+.eggs/
+
+# Example sample data
+examples/.sample_data/

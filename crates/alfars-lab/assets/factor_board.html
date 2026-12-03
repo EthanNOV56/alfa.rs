@@ -1,0 +1,1722 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>alfars Factor Board — Train-Only Read-Only Governance</title>
+<style>
+:root {
+  --bg: #f4f6f9;
+  --surface: #ffffff;
+  --surface-alt: #f8fafc;
+  --ink: #0f172a;
+  --muted: #475569;
+  --border: #cbd5e1;
+  --border-soft: #e2e8f0;
+  --navy: #0b1f3a;
+  --navy-2: #143259;
+  --accent: #1d4ed8;
+  --accent-soft: #eff6ff;
+  --pass: #15803d;
+  --pass-bg: #dcfce7;
+  --warn: #b45309;
+  --warn-bg: #fef3c7;
+  --fail: #b91c1c;
+  --fail-bg: #fee2e2;
+  --ctx: #0f766e;
+  --ctx-bg: #ccfbf1;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.45;
+}
+.firewall-banner {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: var(--navy);
+  color: #f8fafc;
+  border-bottom: 3px solid #f59e0b;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.18);
+}
+.banner-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 10px 20px;
+}
+.brand-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.brand-title {
+  font-weight: 700;
+  font-size: 16px;
+  letter-spacing: 0.02em;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.pill-readonly {
+  background: rgba(148, 163, 184, 0.22);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.45);
+}
+.pill-firewall {
+  background: #78350f;
+  color: #fef3c7;
+  border: 1px solid #f59e0b;
+  font-family: var(--mono);
+}
+.asset-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.asset-controls label {
+  font-size: 12px;
+  color: #cbd5e1;
+  font-weight: 600;
+}
+.asset-controls select, .btn-refresh {
+  background: var(--navy-2);
+  color: #ffffff;
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn-refresh:hover { background: #1e4273; }
+.banner-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 18px;
+  padding: 7px 20px 9px;
+  background: rgba(15, 23, 42, 0.35);
+  border-top: 1px solid rgba(148, 163, 184, 0.2);
+  font-size: 12px;
+}
+.metric-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+}
+.metric-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  color: #cbd5e1;
+}
+.metric-chip strong {
+  color: #ffffff;
+  font-family: var(--mono);
+  font-size: 13px;
+}
+.policy-line {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #94a3b8;
+}
+.nav-bar {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.tabs {
+  display: flex;
+  gap: 4px;
+}
+.tab-btn {
+  appearance: none;
+  background: transparent;
+  border: none;
+  border-bottom: 3px solid transparent;
+  padding: 12px 16px 10px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.tab-btn:hover { color: var(--ink); }
+.tab-btn.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+.tab-count {
+  background: var(--border-soft);
+  color: var(--ink);
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 11px;
+  font-family: var(--mono);
+}
+.tab-btn.active .tab-count {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.governance-note {
+  font-size: 11px;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+.container {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 18px 20px 48px;
+}
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  padding: 11px 14px;
+  margin-bottom: 16px;
+}
+.filter-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.filter-field label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.filter-bar select, .filter-bar input[type="text"] {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 9px;
+  font-size: 13px;
+  background: #ffffff;
+  color: var(--ink);
+}
+.filter-bar input[type="text"] { min-width: 210px; }
+.role-toggle {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.role-toggle button {
+  border: none;
+  background: #ffffff;
+  color: var(--muted);
+  padding: 5px 11px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.role-toggle button.active {
+  background: var(--navy);
+  color: #ffffff;
+}
+.pillar-section {
+  margin-bottom: 22px;
+}
+.pillar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 2px solid var(--border);
+  padding-bottom: 5px;
+  margin-bottom: 12px;
+}
+.pillar-title {
+  font-size: 14px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--navy);
+}
+.pillar-meta {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(410px, 1fr));
+  gap: 12px;
+}
+.factor-card {
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-left: 4px solid var(--accent);
+  border-radius: 8px;
+  padding: 13px 15px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.factor-card:hover {
+  border-color: var(--accent);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
+}
+.factor-card.role-context { border-left-color: var(--ctx); }
+.factor-card.is-graveyard { border-left-color: var(--fail); }
+.card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+.card-name {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+  word-break: break-word;
+}
+.badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+.badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: var(--mono);
+}
+.badge-alpha { background: var(--accent-soft); color: var(--accent); }
+.badge-context { background: var(--ctx-bg); color: var(--ctx); }
+.badge-pillar { background: #f1f5f9; color: #334155; }
+.badge-pass { background: var(--pass-bg); color: var(--pass); }
+.badge-warn { background: var(--warn-bg); color: var(--warn); }
+.badge-fail { background: var(--fail-bg); color: var(--fail); }
+.badge-neutral { background: #e2e8f0; color: #334155; }
+.card-hypothesis {
+  font-size: 12.5px;
+  color: var(--muted);
+  margin: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.expr-preview {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  padding: 5px 8px;
+  color: #1e293b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.health-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+.context-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.axis-box {
+  background: var(--surface-alt);
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  padding: 5px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.axis-box.ok { border-color: #86efac; background: #f0fdf4; }
+.axis-box.warn { border-color: #fcd34d; background: #fffbeb; }
+.axis-box.bad { border-color: #fca5a5; background: #fef2f2; }
+.axis-label {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.axis-val {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.axis-sub {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+}
+.card-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--muted);
+}
+.rejection-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.empty-state {
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  padding: 36px 20px;
+  text-align: center;
+  color: var(--muted);
+}
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  padding: 16px;
+  margin-bottom: 16px;
+}
+.panel h3 {
+  margin: 0 0 10px;
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--navy);
+}
+.heatmap-wrap {
+  position: relative;
+  overflow: auto;
+  padding-bottom: 8px;
+}
+.heatmap-tooltip {
+  position: fixed;
+  pointer-events: none;
+  background: var(--navy);
+  color: #ffffff;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-family: var(--mono);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.35);
+  z-index: 90;
+  display: none;
+}
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.5);
+  z-index: 60;
+  display: none;
+  justify-content: flex-end;
+}
+.drawer-backdrop.open { display: flex; }
+.drawer {
+  width: min(920px, 96vw);
+  height: 100vh;
+  background: var(--bg);
+  overflow-y: auto;
+  box-shadow: -8px 0 28px rgba(15, 23, 42, 0.28);
+  display: flex;
+  flex-direction: column;
+}
+.drawer-header {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--navy);
+  color: #ffffff;
+  padding: 14px 20px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+.drawer-close {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  border-radius: 6px;
+  padding: 5px 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.drawer-close:hover { background: rgba(255, 255, 255, 0.26); }
+.drawer-body {
+  padding: 18px 20px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.dsl-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: #0f172a;
+  color: #e2e8f0;
+  border-radius: 6px;
+  padding: 10px 12px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  overflow-x: auto;
+}
+.btn-copy {
+  background: #2563eb;
+  color: #ffffff;
+  border: none;
+  border-radius: 5px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn-copy:hover { background: #1d4ed8; }
+.chart-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 12px;
+}
+.chart-card {
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+.chart-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 8px;
+  gap: 8px;
+}
+.chart-title strong { font-size: 13px; color: var(--navy); }
+.chart-title span { font-size: 11px; font-family: var(--mono); color: var(--muted); }
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.data-table th, .data-table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.data-table th {
+  font-size: 11px;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: var(--surface-alt);
+}
+.peer-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.peer-btn {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-family: var(--mono);
+  cursor: pointer;
+  color: var(--ink);
+}
+.peer-btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+.scissor-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header class="firewall-banner" id="firewall-banner">
+  <div class="banner-top">
+    <div class="brand-group">
+      <span class="brand-title">alfars Factor Board</span>
+      <span class="pill pill-readonly">READ-ONLY</span>
+      <span class="pill pill-firewall" id="firewall-badge">TRAIN-ONLY FIREWALL &middot; &lt;= loading...</span>
+    </div>
+    <div class="asset-controls">
+      <label for="asset-select">Asset Class</label>
+      <select id="asset-select" aria-label="Asset Class"></select>
+      <button class="btn-refresh" id="btn-refresh" type="button">Refresh</button>
+    </div>
+  </div>
+  <div class="banner-metrics">
+    <div class="metric-strip" id="summary-strip">
+      <span class="metric-chip">M_cum <strong id="m-cum-val">-</strong></span>
+      <span class="metric-chip">Admitted Alpha <strong id="cnt-alpha">-</strong></span>
+      <span class="metric-chip">Context <strong id="cnt-context">-</strong></span>
+      <span class="metric-chip">Falsified Graveyard <strong id="cnt-graveyard">-</strong></span>
+    </div>
+    <div class="policy-line" id="policy-line">Active Policy: loading...</div>
+  </div>
+</header>
+
+<nav class="nav-bar">
+  <div class="tabs" role="tablist">
+    <button class="tab-btn active" data-tab="catalog" type="button">
+      Catalog <span class="tab-count" id="tab-cnt-catalog">0</span>
+    </button>
+    <button class="tab-btn" data-tab="orthogonality" type="button">
+      Orthogonality
+    </button>
+    <button class="tab-btn" data-tab="graveyard" type="button">
+      Falsified Graveyard <span class="tab-count" id="tab-cnt-graveyard">0</span>
+    </button>
+  </div>
+  <div class="governance-note">
+    Anti-leaderboard order: pillar &rarr; name &middot; Train-only scope locked (zero OOS controls)
+  </div>
+</nav>
+
+<main class="container">
+  <section id="view-catalog">
+    <div class="filter-bar">
+      <div class="filter-field">
+        <label for="filter-pillar">Pillar</label>
+        <select id="filter-pillar"><option value="all">All Pillars</option></select>
+      </div>
+      <div class="filter-field">
+        <label>Role</label>
+        <div class="role-toggle" id="role-toggle">
+          <button type="button" data-role="all" class="active">All</button>
+          <button type="button" data-role="alpha">Alpha</button>
+          <button type="button" data-role="context">Context</button>
+        </div>
+      </div>
+      <div class="filter-field">
+        <label for="filter-tag">Tag</label>
+        <select id="filter-tag"><option value="">All Tags</option></select>
+      </div>
+      <div class="filter-field" style="flex:1">
+        <label for="filter-search">Search</label>
+        <input id="filter-search" type="text" placeholder="Filter by name, hypothesis, expression, or pillar...">
+      </div>
+    </div>
+    <div id="catalog-root"></div>
+  </section>
+
+  <section id="view-orthogonality" class="hidden">
+    <div class="filter-bar">
+      <div class="filter-field">
+        <label for="corr-role">Role</label>
+        <select id="corr-role">
+          <option value="alpha" selected>Alpha Only</option>
+          <option value="all">All Roles</option>
+          <option value="context">Context Only</option>
+        </select>
+      </div>
+      <div class="filter-field">
+        <label for="corr-status">Lifecycle</label>
+        <select id="corr-status">
+          <option value="registered" selected>Registered</option>
+          <option value="any">Any</option>
+        </select>
+      </div>
+      <div class="governance-note" id="corr-meta"></div>
+    </div>
+    <div class="panel">
+      <h3>Train-Only Spearman Correlation Heatmap (Flagged at |r| &gt;= 0.70)</h3>
+      <div class="heatmap-wrap" id="corr-root"></div>
+    </div>
+  </section>
+
+  <section id="view-graveyard" class="hidden">
+    <div class="filter-bar">
+      <div class="filter-field">
+        <label for="grave-search">Search Graveyard</label>
+        <input id="grave-search" type="text" placeholder="Search falsified hypotheses, rejection reasons, or DSL...">
+      </div>
+      <div class="governance-note">
+        Rejected hypotheses remain permanently recorded in M_cum so teams never re-mine falsified ideas.
+      </div>
+    </div>
+    <div id="graveyard-root"></div>
+  </section>
+</main>
+
+<div class="heatmap-tooltip" id="heatmap-tooltip"></div>
+
+<div class="drawer-backdrop" id="detail-backdrop">
+  <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <div class="drawer-header">
+      <div>
+        <div style="font-size:17px;font-weight:800" id="drawer-title">Factor Medical Checkup</div>
+        <div style="font-size:12px;color:#cbd5e1;font-family:var(--mono);margin-top:3px" id="drawer-subtitle"></div>
+      </div>
+      <button class="drawer-close" id="drawer-close" type="button">Close</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </div>
+</div>
+
+<script>
+(function() {
+  "use strict";
+
+  const state = {
+    assets: [],
+    asset: null,
+    tab: "catalog",
+    role: "all",
+    pillar: "all",
+    tag: "",
+    search: "",
+    graveSearch: "",
+    summary: null,
+    catalogRecords: [],
+    graveyardRecords: [],
+    corrData: null,
+    policy: null
+  };
+
+  function escHtml(v) {
+    if (v === null || v === undefined) return "";
+    return String(v)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtNum(v, digits) {
+    if (typeof v !== "number" || !Number.isFinite(v)) return "n/a";
+    return v.toFixed(digits);
+  }
+
+  function fmtPct(v, digits) {
+    if (typeof v !== "number" || !Number.isFinite(v)) return "n/a";
+    return (v * 100).toFixed(digits) + "%";
+  }
+
+  function fmtSci(v) {
+    if (typeof v !== "number" || !Number.isFinite(v)) return "n/a";
+    if (v === 0) return "0.0000";
+    if (Math.abs(v) < 0.001) return v.toExponential(2);
+    return v.toFixed(4);
+  }
+
+  async function apiJson(url) {
+    const resp = await fetch(url, { headers: { "Accept": "application/json" } });
+    const data = await resp.json().catch(function() { return {}; });
+    if (!resp.ok) {
+      throw new Error(data.error || ("HTTP " + resp.status));
+    }
+    return data;
+  }
+
+  function extractActivePolicy(summary) {
+    if (!summary || !summary.active_policies) return null;
+    const raw = summary.active_policies;
+    const list = Array.isArray(raw) ? raw : Object.values(raw);
+    return list.length > 0 ? list[0] : null;
+  }
+
+  function renderBanner(summary) {
+    state.summary = summary;
+    const policy = extractActivePolicy(summary);
+    state.policy = policy;
+
+    const maxDate = (summary && summary.is_val_max_date) ? summary.is_val_max_date : "UNBOUNDED_TRAIN";
+    document.getElementById("firewall-badge").textContent = "TRAIN-ONLY FIREWALL \u00b7 <= " + maxDate;
+    document.getElementById("m-cum-val").textContent = summary ? String(summary.m_cum ?? 0) : "-";
+    document.getElementById("cnt-alpha").textContent = summary ? String(summary.admitted_alpha_count ?? 0) : "-";
+    document.getElementById("cnt-context").textContent = summary ? String(summary.admitted_context_count ?? 0) : "-";
+    document.getElementById("cnt-graveyard").textContent = summary ? String(summary.graveyard_count ?? 0) : "-";
+    document.getElementById("tab-cnt-catalog").textContent = summary
+      ? String((summary.admitted_alpha_count || 0) + (summary.admitted_context_count || 0))
+      : "0";
+    document.getElementById("tab-cnt-graveyard").textContent = summary ? String(summary.graveyard_count || 0) : "0";
+
+    const policyEl = document.getElementById("policy-line");
+    if (policy) {
+      policyEl.textContent =
+        "Policy: " + String(policy.fdr_method || "bh").toUpperCase() +
+        " alpha=" + fmtNum(policy.fdr_alpha, 3) +
+        " | min_effect=" + fmtNum(policy.minimum_effect, 3) +
+        " | min_mono=" + fmtNum(policy.min_monotonicity, 2) +
+        " | trunc_tol=0.0";
+    } else {
+      policyEl.textContent = "Policy: default Train-only governance | trunc_tol=0.0";
+    }
+  }
+
+  function populateFilterOptions(records) {
+    const pillarSet = new Set();
+    const tagSet = new Set();
+    records.forEach(function(r) {
+      pillarSet.add((r.pillar && r.pillar.trim()) ? r.pillar.trim() : "uncategorized");
+      (r.tags || []).forEach(function(t) { if (t) tagSet.add(t); });
+    });
+
+    const pSel = document.getElementById("filter-pillar");
+    const prevP = state.pillar;
+    const pillars = Array.from(pillarSet).sort();
+    pSel.innerHTML = '<option value="all">All Pillars</option>' +
+      pillars.map(function(p) {
+        return '<option value="' + escHtml(p) + '">' + escHtml(p) + '</option>';
+      }).join("");
+    if (pillars.indexOf(prevP) >= 0) pSel.value = prevP;
+    else { pSel.value = "all"; state.pillar = "all"; }
+
+    const tSel = document.getElementById("filter-tag");
+    const prevT = state.tag;
+    const tags = Array.from(tagSet).sort();
+    tSel.innerHTML = '<option value="">All Tags</option>' +
+      tags.map(function(t) {
+        return '<option value="' + escHtml(t) + '">' + escHtml(t) + '</option>';
+      }).join("");
+    if (tags.indexOf(prevT) >= 0) tSel.value = prevT;
+    else { tSel.value = ""; state.tag = ""; }
+  }
+
+  function buildAlphaHealthStrip(r) {
+    const fdrAlpha = (state.policy && typeof state.policy.fdr_alpha === "number") ? state.policy.fdr_alpha : 0.05;
+    const minMono = (state.policy && typeof state.policy.min_monotonicity === "number") ? state.policy.min_monotonicity : 0.50;
+
+    const q = r.adjusted_q_value;
+    const qClass = (typeof q === "number" && Number.isFinite(q)) ? (q <= fdrAlpha ? "ok" : "bad") : "";
+
+    const trunc = r.truncation_max_diff;
+    const truncClass = (typeof trunc === "number" && Number.isFinite(trunc)) ? (trunc === 0 ? "ok" : "bad") : "warn";
+
+    const paper = r.paper_return_ann;
+    const live = r.live_return_ann;
+    const gap = r.paper_vs_live_gap;
+    let plVal = "n/a";
+    let plSub = "gap n/a";
+    let plClass = "";
+    if (typeof paper === "number" && typeof live === "number") {
+      plVal = fmtPct(paper, 1) + " -> " + fmtPct(live, 1);
+      plSub = "gap " + fmtPct(gap, 1);
+      plClass = (typeof gap === "number" && Math.abs(gap) <= 0.08) ? "ok" : "warn";
+    } else if (typeof gap === "number") {
+      plVal = "gap " + fmtPct(gap, 1);
+      plSub = "paper/live";
+      plClass = Math.abs(gap) <= 0.08 ? "ok" : "warn";
+    }
+
+    const mono = r.monotonicity;
+    const monoClass = (typeof mono === "number" && Number.isFinite(mono))
+      ? (Math.abs(mono) >= minMono ? "ok" : "bad")
+      : "";
+
+    const peer = r.max_peer_corr;
+    const peerClass = (typeof peer === "number" && Number.isFinite(peer))
+      ? (Math.abs(peer) < 0.70 ? "ok" : (Math.abs(peer) < 0.85 ? "warn" : "bad"))
+      : "";
+
+    return '<div class="health-strip">' +
+      '<div class="axis-box ' + qClass + '">' +
+        '<span class="axis-label">bh_q_cum</span>' +
+        '<span class="axis-val">' + escHtml(fmtSci(q)) + '</span>' +
+        '<span class="axis-sub">IC ' + escHtml(fmtNum(r.mean_ic, 4)) + '</span>' +
+      '</div>' +
+      '<div class="axis-box ' + truncClass + '">' +
+        '<span class="axis-label">trunc_diff==0</span>' +
+        '<span class="axis-val">' + escHtml(trunc === 0 ? "0.0 PASS" : fmtSci(trunc)) + '</span>' +
+        '<span class="axis-sub">PIT audit</span>' +
+      '</div>' +
+      '<div class="axis-box ' + plClass + '">' +
+        '<span class="axis-label">Paper &rarr; Live</span>' +
+        '<span class="axis-val">' + escHtml(plVal) + '</span>' +
+        '<span class="axis-sub">' + escHtml(plSub) + '</span>' +
+      '</div>' +
+      '<div class="axis-box ' + monoClass + '">' +
+        '<span class="axis-label">Monotonicity</span>' +
+        '<span class="axis-val">' + escHtml(fmtNum(mono, 3)) + '</span>' +
+        '<span class="axis-sub">HAC t ' + escHtml(fmtNum(r.hac_t, 2)) + '</span>' +
+      '</div>' +
+      '<div class="axis-box ' + peerClass + '">' +
+        '<span class="axis-label">Max Peer |r|</span>' +
+        '<span class="axis-val">' + escHtml(fmtNum(peer, 3)) + '</span>' +
+        '<span class="axis-sub">orthogonality</span>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function buildContextHealthStrip(r) {
+    const cov = r.coverage;
+    const fin = r.finite_ratio;
+    const trunc = r.truncation_max_diff;
+    const dist = r.distribution_summary || {};
+    const p05 = dist.p05;
+    const p50 = dist.p50;
+    const p95 = dist.p95;
+    const skew = (typeof dist.skew === "number") ? dist.skew : dist.skewness;
+
+    const covClass = (typeof cov === "number" && cov >= 0.5) ? "ok" : "warn";
+    const finClass = (typeof fin === "number" && fin >= 0.8) ? "ok" : "warn";
+    const truncClass = (typeof trunc === "number" && trunc === 0) ? "ok" : "bad";
+    const distText = (typeof p50 === "number")
+      ? (fmtNum(p05, 2) + " / " + fmtNum(p50, 2) + " / " + fmtNum(p95, 2))
+      : "n/a";
+
+    return '<div class="context-strip">' +
+      '<div class="axis-box ' + covClass + '">' +
+        '<span class="axis-label">Coverage</span>' +
+        '<span class="axis-val">' + escHtml(fmtPct(cov, 1)) + '</span>' +
+        '<span class="axis-sub">non-null share</span>' +
+      '</div>' +
+      '<div class="axis-box ' + finClass + '">' +
+        '<span class="axis-label">Finite Ratio</span>' +
+        '<span class="axis-val">' + escHtml(fmtPct(fin, 1)) + '</span>' +
+        '<span class="axis-sub">hygiene</span>' +
+      '</div>' +
+      '<div class="axis-box ' + truncClass + '">' +
+        '<span class="axis-label">trunc_diff==0</span>' +
+        '<span class="axis-val">' + escHtml(trunc === 0 ? "0.0 PASS" : fmtSci(trunc)) + '</span>' +
+        '<span class="axis-sub">PIT audit</span>' +
+      '</div>' +
+      '<div class="axis-box">' +
+        '<span class="axis-label">p05 / p50 / p95</span>' +
+        '<span class="axis-val">' + escHtml(distText) + '</span>' +
+        '<span class="axis-sub">skew ' + escHtml(fmtNum(skew, 2)) + '</span>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function renderFactorCard(r, isGraveyard) {
+    const isContext = r.role === "context";
+    const pillar = (r.pillar && r.pillar.trim()) ? r.pillar.trim() : "uncategorized";
+    const win = Array.isArray(r.eval_window) && r.eval_window.length === 2
+      ? (r.eval_window[0] + " .. " + r.eval_window[1])
+      : "untested";
+    const tagsHtml = (r.tags || []).slice(0, 4).map(function(t) {
+      return '<span class="badge badge-neutral">#' + escHtml(t) + '</span>';
+    }).join("");
+    const rejHtml = (isGraveyard && Array.isArray(r.admission_rejections) && r.admission_rejections.length > 0)
+      ? '<div class="rejection-list">' + r.admission_rejections.map(function(reason) {
+          return '<span class="badge badge-fail">' + escHtml(reason) + '</span>';
+        }).join("") + '</div>'
+      : "";
+
+    const bodyStrip = isContext ? buildContextHealthStrip(r) : buildAlphaHealthStrip(r);
+    const hyp = r.hypothesis ? escHtml(r.hypothesis) : '<span style="font-style:italic">No pre-registered hypothesis recorded.</span>';
+    const cardClasses = "factor-card" + (isContext ? " role-context" : "") + (isGraveyard ? " is-graveyard" : "");
+
+    return '<article class="' + cardClasses + '" data-release-id="' + escHtml(r.release_id) + '">' +
+      '<div class="card-head">' +
+        '<div class="card-name">' + escHtml(r.display_name) + '</div>' +
+        '<div class="badge-row">' +
+          '<span class="badge ' + (isContext ? "badge-context" : "badge-alpha") + '">' + escHtml(r.role) + '</span>' +
+          '<span class="badge badge-pillar">' + escHtml(pillar) + '</span>' +
+          '<span class="badge ' + (r.freshness === "valid" ? "badge-pass" : "badge-warn") + '">' + escHtml(r.freshness) + '</span>' +
+        '</div>' +
+      '</div>' +
+      '<p class="card-hypothesis">' + hyp + '</p>' +
+      '<div class="expr-preview" title="' + escHtml(r.expression) + '">' + escHtml(r.expression) + '</div>' +
+      rejHtml +
+      bodyStrip +
+      '<div class="card-foot">' +
+        '<span>Train ' + escHtml(win) + '</span>' +
+        '<span>' + tagsHtml + ' M_cum=' + escHtml(r.m_cum) + '</span>' +
+      '</div>' +
+    '</article>';
+  }
+
+  function renderCatalog() {
+    const root = document.getElementById("catalog-root");
+    const q = state.search.trim().toLowerCase();
+    const filtered = state.catalogRecords.filter(function(r) {
+      if (state.role !== "all" && r.role !== state.role) return false;
+      const p = (r.pillar && r.pillar.trim()) ? r.pillar.trim() : "uncategorized";
+      if (state.pillar !== "all" && p !== state.pillar) return false;
+      if (state.tag && !(r.tags || []).includes(state.tag)) return false;
+      if (q) {
+        const hay = [r.display_name, r.expression, r.hypothesis || "", p, (r.tags || []).join(" ")].join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      root.innerHTML = '<div class="empty-state">No admitted factors match the active filters in this asset class.</div>';
+      return;
+    }
+
+    const groups = new Map();
+    filtered.forEach(function(r) {
+      const p = (r.pillar && r.pillar.trim()) ? r.pillar.trim() : "uncategorized";
+      if (!groups.has(p)) groups.set(p, []);
+      groups.get(p).push(r);
+    });
+
+    const sortedPillars = Array.from(groups.keys()).sort();
+    root.innerHTML = sortedPillars.map(function(p) {
+      const items = groups.get(p);
+      items.sort(function(a, b) {
+        return a.display_name.localeCompare(b.display_name) || a.release_id.localeCompare(b.release_id);
+      });
+      const alphaCnt = items.filter(function(x) { return x.role === "alpha"; }).length;
+      const ctxCnt = items.filter(function(x) { return x.role === "context"; }).length;
+      return '<section class="pillar-section">' +
+        '<div class="pillar-header">' +
+          '<span class="pillar-title">Pillar: ' + escHtml(p) + '</span>' +
+          '<span class="pillar-meta">' + items.length + ' factor(s) &middot; ' + alphaCnt + ' alpha / ' + ctxCnt + ' context</span>' +
+        '</div>' +
+        '<div class="card-grid">' + items.map(function(r) { return renderFactorCard(r, false); }).join("") + '</div>' +
+      '</section>';
+    }).join("");
+  }
+
+  function renderGraveyard() {
+    const root = document.getElementById("graveyard-root");
+    const q = state.graveSearch.trim().toLowerCase();
+    const filtered = state.graveyardRecords.filter(function(r) {
+      if (!q) return true;
+      const hay = [
+        r.display_name,
+        r.expression,
+        r.hypothesis || "",
+        r.pillar || "",
+        (r.admission_rejections || []).join(" ")
+      ].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+
+    if (filtered.length === 0) {
+      root.innerHTML = '<div class="empty-state">No falsified/rejected factors recorded for this asset class.</div>';
+      return;
+    }
+
+    root.innerHTML = '<div class="card-grid">' +
+      filtered.map(function(r) { return renderFactorCard(r, true); }).join("") +
+      '</div>';
+  }
+
+  function corrColor(val) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return "#e2e8f0";
+    const clamped = Math.max(-1, Math.min(1, val));
+    if (clamped >= 0) {
+      const t = clamped;
+      const r = Math.round(248 - t * 48);
+      const g = Math.round(250 - t * 185);
+      const b = Math.round(252 - t * 195);
+      return "rgb(" + r + "," + g + "," + b + ")";
+    } else {
+      const t = -clamped;
+      const r = Math.round(248 - t * 210);
+      const g = Math.round(250 - t * 145);
+      const b = Math.round(252 - t * 22);
+      return "rgb(" + r + "," + g + "," + b + ")";
+    }
+  }
+
+  function renderOrthogonality(data) {
+    state.corrData = data;
+    const root = document.getElementById("corr-root");
+    const metaEl = document.getElementById("corr-meta");
+    if (!data || !Array.isArray(data.matrix) || data.matrix.length === 0) {
+      metaEl.textContent = "No persisted correlation matrix available yet.";
+      root.innerHTML = '<div class="empty-state">No persisted Train-only correlation snapshot available for this filter.</div>';
+      return;
+    }
+
+    const n = data.release_ids ? data.release_ids.length : data.matrix.length;
+    const names = data.display_names || data.release_ids || [];
+    const pillars = data.pillars || [];
+    const win = Array.isArray(data.computed_window) && data.computed_window.length === 2
+      ? (data.computed_window[0] + " .. " + data.computed_window[1])
+      : "Train";
+    let nObsText = "n/a";
+    if (typeof data.n_obs === "number") {
+      nObsText = String(data.n_obs);
+    } else if (Array.isArray(data.n_obs)) {
+      let minObs = Infinity;
+      let maxObs = -Infinity;
+      for (let i = 0; i < data.n_obs.length; i++) {
+        const row = data.n_obs[i];
+        if (!Array.isArray(row)) continue;
+        for (let j = 0; j < row.length; j++) {
+          if (i === j) continue;
+          const v = Number(row[j]);
+          if (Number.isFinite(v)) {
+            if (v < minObs) minObs = v;
+            if (v > maxObs) maxObs = v;
+          }
+        }
+      }
+      if (Number.isFinite(minObs) && Number.isFinite(maxObs)) {
+        nObsText = (minObs === maxObs) ? (String(minObs) + " days") : (minObs + ".." + maxObs + " days");
+      } else {
+        nObsText = n + "x" + n;
+      }
+    }
+    metaEl.textContent =
+      "Method: " + (data.method || "spearman") +
+      " | n_obs=" + nObsText +
+      " | window=" + win +
+      " | max |r| off-diag=" + fmtNum(data.max_abs_offdiag, 3);
+
+    const cell = Math.max(36, Math.min(54, Math.floor(680 / Math.max(1, n))));
+    const leftPad = 170;
+    const topPad = 120;
+    const width = leftPad + n * cell + 24;
+    const height = topPad + n * cell + 24;
+
+    const svgParts = ['<svg width="' + width + '" height="' + height + '" viewBox="0 0 ' + width + ' ' + height + '">'];
+    for (let j = 0; j < n; j++) {
+      const label = (names[j] || "").slice(0, 20);
+      const x = leftPad + j * cell + cell / 2;
+      const y = topPad - 8;
+      svgParts.push(
+        '<text x="' + x + '" y="' + y + '" transform="rotate(-40 ' + x + ' ' + y + ')" font-size="11" font-family="monospace" fill="#1e293b">' +
+        escHtml(label) + '</text>'
+      );
+    }
+    for (let i = 0; i < n; i++) {
+      const rName = (names[i] || "").slice(0, 22);
+      const yLabel = topPad + i * cell + cell / 2 + 4;
+      svgParts.push(
+        '<text x="' + (leftPad - 8) + '" y="' + yLabel + '" text-anchor="end" font-size="11" font-family="monospace" fill="#1e293b">' +
+        escHtml(rName) + '</text>'
+      );
+      const row = data.matrix[i] || [];
+      for (let j = 0; j < n; j++) {
+        const val = row[j];
+        const x = leftPad + j * cell;
+        const y = topPad + i * cell;
+        const high = (i !== j) && typeof val === "number" && Math.abs(val) >= 0.70;
+        const stroke = high ? "#b91c1c" : "#ffffff";
+        const sw = high ? 2.2 : 1;
+        const txtFill = (typeof val === "number" && Math.abs(val) > 0.55) ? "#ffffff" : "#0f172a";
+        const relA = (data.release_ids || [])[i] || "";
+        const relB = (data.release_ids || [])[j] || "";
+        svgParts.push(
+          '<g class="hm-cell" style="cursor:pointer" data-i="' + i + '" data-j="' + j + '" data-release-id="' + escHtml(relA) + '" data-peer-id="' + escHtml(relB) + '">' +
+            '<rect x="' + x + '" y="' + y + '" width="' + (cell - 2) + '" height="' + (cell - 2) + '" rx="3" fill="' + corrColor(val) + '" stroke="' + stroke + '" stroke-width="' + sw + '"/>' +
+            '<text x="' + (x + (cell - 2) / 2) + '" y="' + (y + (cell - 2) / 2 + 4) + '" text-anchor="middle" font-size="10.5" font-family="monospace" font-weight="700" fill="' + txtFill + '">' +
+              escHtml(fmtNum(val, 2)) +
+            '</text>' +
+          '</g>'
+        );
+      }
+    }
+    svgParts.push("</svg>");
+    root.innerHTML = svgParts.join("");
+
+    const tooltip = document.getElementById("heatmap-tooltip");
+    root.querySelectorAll(".hm-cell").forEach(function(cellEl) {
+      cellEl.addEventListener("mousemove", function(ev) {
+        const i = Number(cellEl.getAttribute("data-i"));
+        const j = Number(cellEl.getAttribute("data-j"));
+        const val = (data.matrix[i] || [])[j];
+        const flag = (i !== j && typeof val === "number" && Math.abs(val) >= 0.70) ? " [HIGH |r| >= 0.70]" : "";
+        tooltip.textContent = (names[i] || "") + " (" + (pillars[i] || "uncat") + ") vs " +
+          (names[j] || "") + " (" + (pillars[j] || "uncat") + "): r = " + fmtNum(val, 3) + flag;
+        tooltip.style.display = "block";
+        tooltip.style.left = (ev.clientX + 12) + "px";
+        tooltip.style.top = (ev.clientY + 12) + "px";
+      });
+      cellEl.addEventListener("mouseleave", function() {
+        tooltip.style.display = "none";
+      });
+      cellEl.addEventListener("click", function() {
+        const relId = cellEl.getAttribute("data-release-id");
+        if (relId) openDetail(relId);
+      });
+    });
+  }
+
+  function svgBarChart(items, opts) {
+    if (!items || items.length === 0) {
+      return '<div style="font-size:12px;color:#64748b;padding:12px 0">No Train-only series recorded.</div>';
+    }
+    const w = opts.width || 390;
+    const h = opts.height || 170;
+    const padL = 44;
+    const padR = 14;
+    const padT = 16;
+    const padB = 34;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+    const vals = items.map(function(x) { return x.value; }).filter(function(v) { return Number.isFinite(v); });
+    if (vals.length === 0) {
+      return '<div style="font-size:12px;color:#64748b;padding:12px 0">No finite values recorded.</div>';
+    }
+    let minV = Math.min(0, Math.min.apply(null, vals));
+    let maxV = Math.max(0, Math.max.apply(null, vals));
+    if (minV === maxV) { minV -= 0.01; maxV += 0.01; }
+    const span = maxV - minV;
+    const zeroY = padT + (maxV / span) * plotH;
+    const step = plotW / items.length;
+    const barW = Math.max(8, step * 0.64);
+
+    const out = ['<svg width="100%" viewBox="0 0 ' + w + ' ' + h + '">'];
+    out.push('<line x1="' + padL + '" y1="' + zeroY.toFixed(1) + '" x2="' + (w - padR) + '" y2="' + zeroY.toFixed(1) + '" stroke="#94a3b8" stroke-width="1"/>');
+    out.push('<text x="' + (padL - 5) + '" y="' + (padT + 9) + '" text-anchor="end" font-size="9.5" font-family="monospace" fill="#64748b">' + escHtml(opts.fmt ? opts.fmt(maxV) : fmtNum(maxV, 3)) + '</text>');
+    out.push('<text x="' + (padL - 5) + '" y="' + (h - padB) + '" text-anchor="end" font-size="9.5" font-family="monospace" fill="#64748b">' + escHtml(opts.fmt ? opts.fmt(minV) : fmtNum(minV, 3)) + '</text>');
+
+    items.forEach(function(it, idx) {
+      const cx = padL + idx * step + step / 2;
+      const v = Number.isFinite(it.value) ? it.value : 0;
+      const yVal = padT + ((maxV - v) / span) * plotH;
+      const rectY = Math.min(zeroY, yVal);
+      const rectH = Math.max(2, Math.abs(zeroY - yVal));
+      const color = v < 0 ? (opts.negColor || "#dc2626") : (opts.posColor || "#2563eb");
+      out.push('<rect x="' + (cx - barW / 2).toFixed(1) + '" y="' + rectY.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + rectH.toFixed(1) + '" rx="2" fill="' + color + '"/>');
+      out.push('<text x="' + cx.toFixed(1) + '" y="' + (h - 14) + '" text-anchor="middle" font-size="9.5" font-family="monospace" fill="#334155">' + escHtml(it.label) + '</text>');
+    });
+    out.push("</svg>");
+    return out.join("");
+  }
+
+  function svgLineChart(seriesList, labels, opts) {
+    const validSeries = (seriesList || []).filter(function(s) {
+      return Array.isArray(s.values) && s.values.some(function(v) { return typeof v === "number" && Number.isFinite(v); });
+    });
+    if (validSeries.length === 0) {
+      return '<div style="font-size:12px;color:#64748b;padding:12px 0">No Train-only curve recorded.</div>';
+    }
+    const w = opts.width || 390;
+    const h = opts.height || 175;
+    const padL = 46;
+    const padR = 14;
+    const padT = 16;
+    const padB = 30;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    let maxLen = 0;
+    validSeries.forEach(function(s) {
+      maxLen = Math.max(maxLen, s.values.length);
+      s.values.forEach(function(v) {
+        if (typeof v === "number" && Number.isFinite(v)) {
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }
+      });
+    });
+    if (!Number.isFinite(minV) || !Number.isFinite(maxV)) {
+      return '<div style="font-size:12px;color:#64748b;padding:12px 0">No finite curve values.</div>';
+    }
+    if (minV === maxV) { minV -= 0.05; maxV += 0.05; }
+    const span = maxV - minV;
+    const palette = ["#94a3b8", "#64748b", "#0284c7", "#2563eb", "#15803d", "#7c3aed"];
+
+    const out = ['<svg width="100%" viewBox="0 0 ' + w + ' ' + h + '">'];
+    out.push('<line x1="' + padL + '" y1="' + (h - padB) + '" x2="' + (w - padR) + '" y2="' + (h - padB) + '" stroke="#cbd5e1"/>');
+    out.push('<text x="' + (padL - 5) + '" y="' + (padT + 9) + '" text-anchor="end" font-size="9.5" font-family="monospace" fill="#64748b">' + escHtml(fmtNum(maxV, 2)) + '</text>');
+    out.push('<text x="' + (padL - 5) + '" y="' + (h - padB) + '" text-anchor="end" font-size="9.5" font-family="monospace" fill="#64748b">' + escHtml(fmtNum(minV, 2)) + '</text>');
+
+    validSeries.forEach(function(s, sIdx) {
+      const pts = [];
+      const n = Math.max(1, s.values.length - 1);
+      s.values.forEach(function(v, i) {
+        if (typeof v !== "number" || !Number.isFinite(v)) return;
+        const x = padL + (i / n) * plotW;
+        const y = padT + ((maxV - v) / span) * plotH;
+        pts.push(x.toFixed(1) + "," + y.toFixed(1));
+      });
+      if (pts.length > 1) {
+        const stroke = s.color || palette[sIdx % palette.length];
+        out.push('<polyline fill="none" stroke="' + stroke + '" stroke-width="1.8" points="' + pts.join(" ") + '"/>');
+      }
+    });
+
+    if (Array.isArray(labels) && labels.length > 0) {
+      out.push('<text x="' + padL + '" y="' + (h - 10) + '" font-size="9.5" font-family="monospace" fill="#64748b">' + escHtml(labels[0]) + '</text>');
+      out.push('<text x="' + (w - padR) + '" y="' + (h - 10) + '" text-anchor="end" font-size="9.5" font-family="monospace" fill="#64748b">' + escHtml(labels[labels.length - 1]) + '</text>');
+    }
+    out.push("</svg>");
+    return out.join("");
+  }
+
+  function normalizeDecay(raw) {
+    if (!raw) return [];
+    if (Array.isArray(raw)) {
+      return raw.map(function(item) {
+        if (Array.isArray(item)) return { label: "H" + item[0], value: Number(item[1]) };
+        const h = item.horizon ?? item.lag ?? item.days ?? "";
+        const v = item.mean_ic ?? item.ic ?? item.rank_ic ?? item.value;
+        return { label: "H" + h, value: Number(v) };
+      });
+    }
+    if (typeof raw === "object") {
+      return Object.keys(raw).sort(function(a, b) { return Number(a) - Number(b); }).map(function(k) {
+        const entry = raw[k];
+        const v = (entry && typeof entry === "object")
+          ? (entry.mean_ic ?? entry.ic ?? entry.rank_ic ?? entry.value)
+          : entry;
+        return { label: "H" + k, value: Number(v) };
+      });
+    }
+    return [];
+  }
+
+  function normalizeYearly(raw, valueKey) {
+    if (!raw) return [];
+    if (Array.isArray(raw)) {
+      return raw.map(function(item) {
+        if (Array.isArray(item)) return { label: String(item[0]), value: Number(item[1]) };
+        const yr = item.year ?? item.label ?? "";
+        const v = item[valueKey] ?? item.mean_ic ?? item.ic ?? item.coverage ?? item.value;
+        return { label: String(yr), value: Number(v) };
+      });
+    }
+    if (typeof raw === "object") {
+      return Object.keys(raw).sort().map(function(k) {
+        const entry = raw[k];
+        const v = (entry && typeof entry === "object")
+          ? (entry[valueKey] ?? entry.mean_ic ?? entry.ic ?? entry.coverage ?? entry.value)
+          : entry;
+        return { label: String(k), value: Number(v) };
+      });
+    }
+    return [];
+  }
+
+  function normalizeQuantileBars(qp) {
+    if (!qp) return [];
+    const arr = qp.buckets || qp.bucket_returns || qp.quantiles || qp.mean_returns || qp.group_returns || (Array.isArray(qp) ? qp : null);
+    if (!Array.isArray(arr)) return [];
+    return arr.map(function(item, idx) {
+      if (typeof item === "number") return { label: "Q" + (idx + 1), value: item };
+      const qNum = item.quantile ?? item.bucket ?? (idx + 1);
+      const val = item.ann_return ?? item.mean_return ?? item.return_ann ?? item.ret ?? item.value;
+      return { label: "Q" + qNum, value: Number(val) };
+    });
+  }
+
+  function normalizeAutocorrText(ac) {
+    if (ac === null || ac === undefined) return "rank_autocorr: n/a";
+    if (typeof ac === "number") return "Lag-1 rank autocorr: " + fmtNum(ac, 3);
+    if (Array.isArray(ac)) {
+      const parts = ac.slice(0, 4).map(function(x) {
+        if (Array.isArray(x)) return "L" + x[0] + "=" + fmtNum(x[1], 3);
+        return "L" + (x.lag ?? "?") + "=" + fmtNum(x.autocorr ?? x.corr ?? x.value, 3);
+      });
+      return "Rank autocorr: " + parts.join(", ");
+    }
+    const bits = [];
+    if (typeof ac.lag1 === "number") bits.push("lag1=" + fmtNum(ac.lag1, 3));
+    if (typeof ac.lag5 === "number") bits.push("lag5=" + fmtNum(ac.lag5, 3));
+    const hl = ac.half_life_days ?? ac.half_life;
+    if (typeof hl === "number" && Number.isFinite(hl)) bits.push("half-life=" + fmtNum(hl, 1) + "d");
+    return bits.length > 0 ? ("Rank autocorr: " + bits.join(" | ")) : "rank_autocorr: recorded";
+  }
+
+  function renderDetailDrawer(bundle) {
+    const r = bundle.record;
+    const hist = bundle.history || {};
+    const aliases = bundle.aliases || [];
+    const isContext = r.role === "context";
+    const trainEnd = (Array.isArray(r.eval_window) && r.eval_window.length === 2)
+      ? r.eval_window[1]
+      : ((state.summary && state.summary.is_val_max_date) || "Train");
+    const trainTag = "Train <= " + trainEnd;
+
+    document.getElementById("drawer-title").textContent = r.display_name;
+    document.getElementById("drawer-subtitle").textContent =
+      "release_id=" + r.release_id + " | role=" + r.role + " | lifecycle=" + r.lifecycle +
+      " | pillar=" + (r.pillar || "uncategorized") + " | " + trainTag;
+
+    const sections = [];
+
+    // 1. Pre-registered hypothesis + DSL + rejections
+    const rejBlock = (Array.isArray(r.admission_rejections) && r.admission_rejections.length > 0)
+      ? '<div class="rejection-list" style="margin-top:10px">' + r.admission_rejections.map(function(msg) {
+          return '<span class="badge badge-fail">REJECTED: ' + escHtml(msg) + '</span>';
+        }).join("") + '</div>'
+      : "";
+
+    sections.push(
+      '<div class="panel">' +
+        '<h3>Pre-Registered Hypothesis &amp; Canonical alfars Expr DSL</h3>' +
+        '<p style="margin:0 0 10px;color:#334155">' + escHtml(r.hypothesis || "No pre-registered hypothesis recorded.") + '</p>' +
+        '<div class="dsl-box">' +
+          '<code id="detail-dsl-code">' + escHtml(r.expression) + '</code>' +
+          '<button class="btn-copy" id="btn-copy-dsl" type="button">Copy DSL</button>' +
+        '</div>' +
+        '<div class="badge-row" style="margin-top:10px">' +
+          '<span class="badge ' + (isContext ? "badge-context" : "badge-alpha") + '">role: ' + escHtml(r.role) + '</span>' +
+          '<span class="badge badge-pillar">pillar: ' + escHtml(r.pillar || "uncategorized") + '</span>' +
+          '<span class="badge badge-neutral">M_cum: ' + escHtml(r.m_cum) + '</span>' +
+          (r.tags || []).map(function(t) { return '<span class="badge badge-neutral">#' + escHtml(t) + '</span>'; }).join("") +
+        '</div>' +
+        rejBlock +
+      '</div>'
+    );
+
+    if (!isContext) {
+      // Alpha medical checkup
+      sections.push(
+        '<div class="panel">' +
+          '<h3>5-Axis Health Checkup (' + escHtml(trainTag) + ')</h3>' +
+          buildAlphaHealthStrip(r) +
+          '<div class="scissor-strip" style="margin-top:10px">' +
+            '<div class="axis-box"><span class="axis-label">Paper Ann. Return</span><span class="axis-val">' + escHtml(fmtPct(r.paper_return_ann, 2)) + '</span><span class="axis-sub">frictionless</span></div>' +
+            '<div class="axis-box"><span class="axis-label">Live Ann. Return</span><span class="axis-val">' + escHtml(fmtPct(r.live_return_ann, 2)) + '</span><span class="axis-sub">with costs</span></div>' +
+            '<div class="axis-box"><span class="axis-label">Paper vs Live Scissor Gap</span><span class="axis-val">' + escHtml(fmtPct(r.paper_vs_live_gap, 2)) + '</span><span class="axis-sub">execution drag</span></div>' +
+          '</div>' +
+        '</div>'
+      );
+
+      const qp = r.quantile_profile || {};
+      const qBars = normalizeQuantileBars(qp);
+      const decayBars = normalizeDecay(r.ic_decay);
+      const yearlyBars = normalizeYearly(r.yearly_ic, "mean_ic");
+
+      const navSeriesRaw = qp.cum_bucket_nav || qp.bucket_navs || qp.nav_series || qp.cum_navs || [];
+      const navDates = qp.nav_dates || qp.dates || [];
+      const navLines = Array.isArray(navSeriesRaw)
+        ? navSeriesRaw.map(function(arr, idx) {
+            return { label: "Q" + (idx + 1), values: Array.isArray(arr) ? arr : (arr.values || []) };
+          })
+        : [];
+      const cumIcVals = qp.cum_ic || qp.cum_rank_ic || [];
+      const cumIcDates = qp.cum_ic_dates || navDates;
+
+      sections.push(
+        '<div class="chart-grid">' +
+          '<div class="chart-card">' +
+            '<div class="chart-title"><strong>Q1..QK Monotonicity</strong><span>' + escHtml(trainTag) + '</span></div>' +
+            svgBarChart(qBars, { fmt: function(v) { return fmtPct(v, 1); }, posColor: "#2563eb", negColor: "#dc2626" }) +
+          '</div>' +
+          '<div class="chart-card">' +
+            '<div class="chart-title"><strong>Train Cumulative Bucket NAV</strong><span>' + escHtml(trainTag) + '</span></div>' +
+            svgLineChart(navLines, navDates, {}) +
+          '</div>' +
+          '<div class="chart-card">' +
+            '<div class="chart-title"><strong>Train Cumulative Rank IC</strong><span>' + escHtml(trainTag) + '</span></div>' +
+            svgLineChart([{ label: "CumIC", values: cumIcVals, color: "#0f766e" }], cumIcDates, {}) +
+          '</div>' +
+          '<div class="chart-card">' +
+            '<div class="chart-title"><strong>Multi-Horizon IC Decay</strong><span>' + escHtml(normalizeAutocorrText(r.rank_autocorr)) + '</span></div>' +
+            svgBarChart(decayBars, { posColor: "#0284c7", negColor: "#dc2626" }) +
+          '</div>' +
+          '<div class="chart-card">' +
+            '<div class="chart-title"><strong>Per-Year Train IC Stability</strong><span>negative years highlighted</span></div>' +
+            svgBarChart(yearlyBars, { posColor: "#15803d", negColor: "#dc2626" }) +
+          '</div>' +
+        '</div>'
+      );
+    } else {
+      // Context medical checkup — strictly NO directional IC/return/monotonicity charts!
+      const dist = r.distribution_summary || {};
+      const skew = (typeof dist.skew === "number") ? dist.skew : dist.skewness;
+      const yearlyCovRaw = dist.yearly_coverage || r.yearly_coverage || [];
+      const yearlyCovBars = normalizeYearly(yearlyCovRaw, "coverage");
+
+      sections.push(
+        '<div class="panel">' +
+          '<h3>Context Feature Hygiene &amp; Distribution Summary (' + escHtml(trainTag) + ')</h3>' +
+          buildContextHealthStrip(r) +
+          '<table class="data-table" style="margin-top:10px">' +
+            '<thead><tr><th>p05</th><th>p25</th><th>p50</th><th>p75</th><th>p95</th><th>Skew</th><th>Kurtosis</th></tr></thead>' +
+            '<tbody><tr>' +
+              '<td>' + escHtml(fmtNum(dist.p05, 4)) + '</td>' +
+              '<td>' + escHtml(fmtNum(dist.p25, 4)) + '</td>' +
+              '<td>' + escHtml(fmtNum(dist.p50, 4)) + '</td>' +
+              '<td>' + escHtml(fmtNum(dist.p75, 4)) + '</td>' +
+              '<td>' + escHtml(fmtNum(dist.p95, 4)) + '</td>' +
+              '<td>' + escHtml(fmtNum(skew, 3)) + '</td>' +
+              '<td>' + escHtml(fmtNum(dist.kurtosis, 3)) + '</td>' +
+            '</tr></tbody>' +
+          '</table>' +
+        '</div>' +
+        '<div class="chart-card">' +
+          '<div class="chart-title"><strong>Per-Year Train Coverage Stability</strong><span>' + escHtml(trainTag) + '</span></div>' +
+          svgBarChart(yearlyCovBars, { fmt: function(v) { return fmtPct(v, 0); }, posColor: "#0f766e", negColor: "#dc2626" }) +
+        '</div>'
+      );
+    }
+
+    // Nearest peers
+    const peers = Array.isArray(r.nearest_peers) ? r.nearest_peers : [];
+    const peersHtml = peers.length === 0
+      ? '<span style="font-size:12px;color:#64748b">No nearest peers recorded.</span>'
+      : '<div class="peer-list">' + peers.map(function(p) {
+          const pid = Array.isArray(p) ? p[0] : (p.release_id || "");
+          const pname = Array.isArray(p) ? p[0] : (p.display_name || p.release_id || "");
+          const pcorr = Array.isArray(p) ? p[1] : (p.corr ?? p.spearman_corr ?? p.abs_corr);
+          return '<button type="button" class="peer-btn" data-peer-release-id="' + escHtml(pid) + '">' +
+            escHtml(pname) + ' (r=' + escHtml(fmtNum(pcorr, 3)) + ')' +
+          '</button>';
+        }).join("") + '</div>';
+    sections.push('<div class="panel"><h3>Nearest Peers (Click to Inspect)</h3>' + peersHtml + '</div>');
+
+    // Decision history timeline
+    const histRecords = Array.isArray(hist.records) ? hist.records : [];
+    sections.push(
+      '<div class="panel">' +
+        '<h3>Decision History Timeline (' + histRecords.length + ')</h3>' +
+        '<table class="data-table">' +
+          '<thead><tr><th>Seq</th><th>Decision</th><th>Lifecycle</th><th>Freshness</th><th>M_cum</th><th>Actor</th><th>Reason</th></tr></thead>' +
+          '<tbody>' + histRecords.map(function(ev) {
+            return '<tr>' +
+              '<td>' + escHtml(ev.event_sequence) + '</td>' +
+              '<td>' + escHtml(ev.decision) + '</td>' +
+              '<td>' + escHtml(ev.lifecycle) + '</td>' +
+              '<td>' + escHtml(ev.freshness) + '</td>' +
+              '<td>' + escHtml(ev.m_cum) + '</td>' +
+              '<td>' + escHtml(ev.actor) + '</td>' +
+              '<td>' + escHtml(ev.reason) + '</td>' +
+            '</tr>';
+          }).join("") + '</tbody>' +
+        '</table>' +
+      '</div>'
+    );
+
+    // Aliases table
+    sections.push(
+      '<div class="panel">' +
+        '<h3>Registered Synonym Aliases (' + aliases.length + ')</h3>' +
+        '<table class="data-table">' +
+          '<thead><tr><th>Name</th><th>Expression</th><th>Universe</th><th>Direction</th><th>Tags</th></tr></thead>' +
+          '<tbody>' + aliases.map(function(al) {
+            return '<tr>' +
+              '<td>' + escHtml(al.name) + '</td>' +
+              '<td style="font-family:var(--mono)">' + escHtml(al.expression) + '</td>' +
+              '<td>' + escHtml(al.universe) + '</td>' +
+              '<td>' + escHtml(al.direction) + '</td>' +
+              '<td>' + escHtml((al.tags || []).join(", ")) + '</td>' +
+            '</tr>';
+          }).join("") + '</tbody>' +
+        '</table>' +
+      '</div>'
+    );
+
+    const bodyEl = document.getElementById("drawer-body");
+    bodyEl.innerHTML = sections.join("");
+
+    const copyBtn = document.getElementById("btn-copy-dsl");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", function() {
+        const text = r.expression || "";
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function() {
+            copyBtn.textContent = "Copied!";
+            setTimeout(function() { copyBtn.textContent = "Copy DSL"; }, 1200);
+          }).catch(function() { fallbackCopy(text, copyBtn); });
+        } else {
+          fallbackCopy(text, copyBtn);
+        }
+      });
+    }
+
+    bodyEl.querySelectorAll(".peer-btn").forEach(function(btn) {
+      btn.addEventListener("click", function() {
+        const peerId = btn.getAttribute("data-peer-release-id");
+        if (peerId) openDetail(peerId);
+      });
+    });
+
+    document.getElementById("detail-backdrop").classList.add("open");
+  }
+
+  function fallbackCopy(text, btn) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch (_e) {}
+    document.body.removeChild(ta);
+    btn.textContent = "Copied!";
+    setTimeout(function() { btn.textContent = "Copy DSL"; }, 1200);
+  }
+
+  async function openDetail(releaseId) {
+    if (!state.asset) return;
+    try {
+      const url = "/api/assets/" + encodeURIComponent(state.asset) + "/factors/" + encodeURIComponent(releaseId);
+      const bundle = await apiJson(url);
+      renderDetailDrawer(bundle);
+    } catch (err) {
+      alert("Failed to load factor detail: " + err.message);
+    }
+  }
+
+  async function loadOrthogonality() {
+    if (!state.asset) return;
+    const role = document.getElementById("corr-role").value;
+    const status = document.getElementById("corr-status").value;
+    const url = "/api/assets/" + encodeURIComponent(state.asset) +
+      "/corr-matrix?role=" + encodeURIComponent(role) +
+      "&status=" + encodeURIComponent(status);
+    try {
+      const data = await apiJson(url);
+      renderOrthogonality(data);
+    } catch (err) {
+      document.getElementById("corr-root").innerHTML = '<div class="empty-state">' + escHtml(err.message) + '</div>';
+    }
+  }
+
+  async function loadAssetData() {
+    if (!state.asset) return;
+    const enc = encodeURIComponent(state.asset);
+    const [summary, catalog, graveyard] = await Promise.all([
+      apiJson("/api/assets/" + enc + "/summary"),
+      apiJson("/api/assets/" + enc + "/factors?status=registered&limit=1000"),
+      apiJson("/api/assets/" + enc + "/factors?status=rejected&limit=1000")
+    ]);
+    renderBanner(summary);
+    state.catalogRecords = catalog.records || [];
+    state.graveyardRecords = graveyard.records || [];
+    populateFilterOptions(state.catalogRecords);
+    renderCatalog();
+    renderGraveyard();
+    if (state.tab === "orthogonality") {
+      await loadOrthogonality();
+    }
+  }
+
+  async function init() {
+    try {
+      const data = await apiJson("/api/assets");
+      state.assets = data.assets || [];
+      const sel = document.getElementById("asset-select");
+      if (state.assets.length === 0) {
+        sel.innerHTML = '<option value="">(no assets)</option>';
+        document.getElementById("catalog-root").innerHTML = '<div class="empty-state">No declarative factor warehouses found in store_dir.</div>';
+        return;
+      }
+      sel.innerHTML = state.assets.map(function(a) {
+        return '<option value="' + escHtml(a) + '">' + escHtml(a) + '</option>';
+      }).join("");
+      state.asset = data.default_asset || state.assets[0];
+      sel.value = state.asset;
+      await loadAssetData();
+    } catch (err) {
+      document.getElementById("catalog-root").innerHTML = '<div class="empty-state">Error loading Factor Board: ' + escHtml(err.message) + '</div>';
+    }
+  }
+
+  // Event bindings
+  document.getElementById("asset-select").addEventListener("change", function(ev) {
+    state.asset = ev.target.value;
+    state.pillar = "all";
+    state.tag = "";
+    loadAssetData();
+  });
+
+  document.getElementById("btn-refresh").addEventListener("click", function() {
+    loadAssetData();
+  });
+
+  document.querySelectorAll(".tab-btn").forEach(function(btn) {
+    btn.addEventListener("click", function() {
+      const tab = btn.getAttribute("data-tab");
+      state.tab = tab;
+      document.querySelectorAll(".tab-btn").forEach(function(b) {
+        b.classList.toggle("active", b === btn);
+      });
+      document.getElementById("view-catalog").classList.toggle("hidden", tab !== "catalog");
+      document.getElementById("view-orthogonality").classList.toggle("hidden", tab !== "orthogonality");
+      document.getElementById("view-graveyard").classList.toggle("hidden", tab !== "graveyard");
+      if (tab === "orthogonality") loadOrthogonality();
+    });
+  });
+
+  document.querySelectorAll("#role-toggle button").forEach(function(btn) {
+    btn.addEventListener("click", function() {
+      state.role = btn.getAttribute("data-role") || "all";
+      document.querySelectorAll("#role-toggle button").forEach(function(b) {
+        b.classList.toggle("active", b === btn);
+      });
+      renderCatalog();
+    });
+  });
+
+  document.getElementById("filter-pillar").addEventListener("change", function(ev) {
+    state.pillar = ev.target.value;
+    renderCatalog();
+  });
+  document.getElementById("filter-tag").addEventListener("change", function(ev) {
+    state.tag = ev.target.value;
+    renderCatalog();
+  });
+  document.getElementById("filter-search").addEventListener("input", function(ev) {
+    state.search = ev.target.value;
+    renderCatalog();
+  });
+  document.getElementById("grave-search").addEventListener("input", function(ev) {
+    state.graveSearch = ev.target.value;
+    renderGraveyard();
+  });
+  document.getElementById("corr-role").addEventListener("change", loadOrthogonality);
+  document.getElementById("corr-status").addEventListener("change", loadOrthogonality);
+
+  document.getElementById("catalog-root").addEventListener("click", function(ev) {
+    const card = ev.target.closest(".factor-card");
+    if (card) openDetail(card.getAttribute("data-release-id"));
+  });
+  document.getElementById("graveyard-root").addEventListener("click", function(ev) {
+    const card = ev.target.closest(".factor-card");
+    if (card) openDetail(card.getAttribute("data-release-id"));
+  });
+
+  document.getElementById("drawer-close").addEventListener("click", function() {
+    document.getElementById("detail-backdrop").classList.remove("open");
+  });
+  document.getElementById("detail-backdrop").addEventListener("click", function(ev) {
+    if (ev.target === ev.currentTarget) {
+      document.getElementById("detail-backdrop").classList.remove("open");
+    }
+  });
+  document.addEventListener("keydown", function(ev) {
+    if (ev.key === "Escape") {
+      document.getElementById("detail-backdrop").classList.remove("open");
+    }
+  });
+
+  init();
+})();
+</script>
+</body>
+</html>

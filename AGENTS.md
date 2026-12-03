@@ -1,0 +1,47 @@
+# `alfa.rs` Engineering & AI-Agent Guidelines
+
+`alfa.rs` is a Rust/PyO3 quantitative research, optimization, and backtesting workspace developed under a **human-in-the-loop (carbon-silicon)** discipline: humans own financial invariants, architecture, and independent math oracles; automated gates enforce crate boundaries, panic safety, and numerical parity.
+
+## Workspace Architecture & Layering
+
+Code is organized as a pure virtual 17-crate Cargo workspace (`crates/*`) paired with a dedicated Python subproject (`py-alfars/`):
+
+- **L0 (`alfars-core`)**: `resource`, `temporal` (calendars/dates), `build_info`, `fs_util`, `owner_wire`, and shared contract IDs/DTOs. Zero heavy dependencies.
+- **L1 (Storage & IO)**: `alfars-data` (isolates `datafusion`/`arrow`/`parquet`), `alfars-persistence` (`lz4`/atomic checkpoints), `alfars-audit`.
+- **L2 (Compute & Analytics)**:
+  - `alfars-expr` (expression AST/DAG compiler, rolling/CS kernels, exact superaccumulator summation)
+  - `alfars-strat` (linear walk-forward, online experts, isolates `lightgbm3` C++ build)
+  - Unidirectional allocation pipeline: `alfars-risk` → `alfars-opt` (isolates `clarabel`/`amd`) → `alfars-portfolio` → `alfars-executor`
+  - `alfars-diag`, `alfars-mine`
+- **L3 (`alfars-lab`)**: `AlfarsLab` orchestrator, research epoch `cutoff` enforcement, task scheduler, factor catalog.
+- **L4 (Surfaces)**: `crates/alfars` pure-Rust facade, `crates/alfars-py` (isolates `pyo3`/`numpy` as `alfars._core`), `crates/alfars-server` (isolates `axum`), `crates/alfars-cli`.
+- **Python Subproject (`py-alfars/`)**: `alfars/` facade & `.pyi` stubs, `pyproject.toml`, `tests/`, `tests/oracles/`, `benches/`.
+
+### Dependency Rules
+- Never introduce upward or cyclic dependencies across layers. Shared IDs and pure contract DTOs belong in `alfars-core`.
+- Keep heavy dependencies isolated to their owning crate; never pull `pyo3`, `axum`, `datafusion`, `lightgbm3`, or `clarabel` into unrelated crates.
+- Maintain three-place synchronization on the Python `alfars` / `alfars._core` surface (`py-alfars/alfars/__init__.py`, `py-alfars/alfars/__init__.pyi`, and `crates/alfars-py/src/lib.rs`).
+
+## Financial & Engineering Red Lines
+
+- **PIT & Causality**: No look-ahead bias, no survivorship bias, no silent forward-fill across unavailable disclosure dates. Verify pipelines with `lab.audit_truncation(..., tol=0.0)`.
+- **Independent Oracles & Real vs. Synthetic Labeling**: Never present synthetic fixtures as live market evidence. Mathematical and regression fixtures must be explicitly labeled, and new algorithms must be cross-checked against independent pure-Python reference oracles (`tests/oracles/`, NumPy/SciPy/Clarabel/LightGBM/VectorBT) with explicit tolerances.
+- **No Silent Degradation**: Do not swallow errors, silence warnings without root-cause fixes, or introduce `unsafe` without measured justification and `// SAFETY:` documentation.
+- **Data, Secrets & OSS Hygiene**: Credentials live strictly in local gitignored `.env` files or environment variables. Never commit personal paths, private research assets, or third-party copyrighted documents.
+
+## Living Documentation
+
+- `docs/user-guide/`: Update affected user guides (`pit-and-causality.md`, `expression-engine.md`, `optimization-and-risk.md`, `execution-and-backtest.md`) whenever financial semantics or algorithms change.
+- `docs/architecture/`: Update `overview.md`, `verification-and-oracles.md`, `engineering-workflow.md`, and `decisions/` ADRs ("why this, why not alternatives") whenever workspace boundaries or governance change.
+
+## Verification Commands
+
+```bash
+make check   # rustfmt, clippy, ruff, cargo-deny, tools/check_policy.py, cargo check
+make test    # Rust unit/integration suites + Python oracle/policy/contract tests
+make demo    # Offline synthetic public examples
+
+# Fast targeted feedback
+cargo test -p <crate>
+uv run --project py-alfars --no-sync python tools/check_policy.py --diff
+```

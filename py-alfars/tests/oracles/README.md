@@ -1,0 +1,24 @@
+# Independent Python Mathematical Oracles (`tests/oracles/`)
+
+This directory holds **independent, pure-Python mathematical reference implementations** used to gate the Rust engine (`alfars`) against first-principles formulas rather than self-referential tests.
+
+## Oracle Contract
+
+1. **Zero `alfars` imports**: Every `*_oracle.py` / `*_reference.py` module must depend only on independent scientific Python libraries (`numpy`, `scipy`, `pandas`, `cvxpy`, etc.).
+2. **Explicit tolerances**:
+   - Expression engine formulas (`ts_*`, `cs_*`, classic factors): `abs_tol = 1e-12` (exact IEEE-754 `f64` parity on finite cells + exact `NaN` mask agreement).
+   - Risk & conic QP optimization (`Ledoit-Wolf`, WLS neutralization, Clarabel QP): `abs_tol = 1e-6` on weights & objective value, plus primal/dual KKT residual checks.
+   - Cash-equity T+1 execution simulator (lot rounding, price limits, suspension freeze, sided fees): exact share integer match and `abs_tol = 1e-10` on NAV.
+3. **Human-in-the-loop gate**: Tests in [`tests/test_human_oracles.py`](../test_human_oracles.py) run in CI on every push and PR.
+
+## Human-Authored Oracle Roadmap (Phase 2)
+
+| Module | Subsystem Gated | Status |
+|---|---|---|
+| `classic_factors_oracle.py` | `alfars-expr` (20d momentum, 5d reversal, realized vol, cross-sectional z-score, volume-price correlation) | Active (`tests/test_human_oracles.py`) |
+| `pit_joins_oracle.py` | `alfars-data` (strict backward AsOf join, `ann_date` fundamental disclosure gating) | Planned (Phase 2 M2) |
+| `cov_and_neutralize_oracle.py` | `alfars-risk` (Ledoit-Wolf shrinkage covariance, WLS style neutralization) | Planned (Phase 2 M3) |
+| `qp_optimizer_oracle.py` | `alfars-opt` (Markowitz QP + box constraints + L1 turnover epigraph via SciPy/CVXPY) | Planned (Phase 2 M3) |
+| `t1_backtest_oracle.py` | `alfars-executor` (T+1 settlement, lot rounding, limit lockup, suspension freeze) | Planned (Phase 2 M4) |
+
+Existing specialized reference oracles (`daily_styles_reference.py`, `controlled_opt_reference.py`, `pure_style_portfolios_reference.py`, `suspended_positions_reference.py`, `zero_liquidity_reference.py`, etc.) cover targeted regression invariants across `alfars-risk`, `alfars-opt`, and `alfars-executor`.

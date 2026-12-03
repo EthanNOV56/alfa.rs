@@ -1,0 +1,60 @@
+# Local daily factor calculation; no warehouse or admission configuration.
+# Run from the repository root, or change params.root to an absolute lake path.
+# Use the existing fetch-tushare products, including daily_basic, adj_factor,
+# trade_cal, stock_basic and CSI 300 index_weight history. No credentials here.
+version = 1
+
+[env]
+scope = "research"
+
+[data]
+calendar_source = "tushare_daily"
+
+[data.routes]
+"1d" = "stock_daily"
+
+[[data.sources]]
+name = "tushare_daily"
+kind = "tushare"
+transport = "FileScan"
+params = { root = '.data/tushare', code_change_catalog = 'cn_ashare_v1' }
+derive = ["vwap"]
+
+# Data owns unit conversion and the daily_basic join; these are source names,
+# not verification-role substitutions. Provider nulls remain unavailable.
+[data.sources.rename]
+ts_code = "symbol"
+trade_date = "trade_date"
+open = "open"
+high = "high"
+low = "low"
+close = "close"
+pre_close = "prev_close"
+vol = "volume"
+amount = "amount"
+adj_factor = "adj_factor"
+pe = "pe"
+pe_ttm = "pe_ttm"
+pb = "pb"
+ps = "ps"
+ps_ttm = "ps_ttm"
+turnover_rate = "turnover_rate"
+turnover_rate_f = "turnover_rate_f"
+volume_ratio = "volume_ratio"
+dv_ratio = "dv_ratio"
+dv_ttm = "dv_ttm"
+total_share = "total_share"
+float_share = "float_share"
+free_share = "free_share"
+total_mv = "total_mv"
+circ_mv = "circ_mv"
+
+[[data.datasets]]
+name = "stock_daily"
+source = "tushare_daily"
+frequency = "1d"
+
+[[data.market_inputs]]
+market = "CN"
+frequency = "1d"
+dataset = "stock_daily"

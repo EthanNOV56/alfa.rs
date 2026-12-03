@@ -1,0 +1,4 @@
+Corporate Action Provenance Citation Stub (Open-Source Distribution)
+Event ID: hongyuan-2015 (000562.SZ -> 000166.SZ)
+Official Source URL: https://static.cninfo.com.cn/finalpage/2015-01-22/1200566719.PDF
+Note: Original third-party announcement PDF is omitted from this MIT/Apache-2.0 repository.

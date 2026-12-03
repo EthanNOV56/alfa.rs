@@ -1,0 +1,10 @@
+version = 1
+
+[env]
+scope = "research"
+
+[[data.rule_catalogs]]
+name = "cn_public_share_exchange_v2"
+root = "."
+format = "alfars-cn-share-exchange-v2"
+relative_path = "events-v2.csv"

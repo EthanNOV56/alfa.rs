@@ -1,0 +1,156 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/alfars",
+    "crates/alfars-core",
+    "crates/alfars-data",
+    "crates/alfars-persistence",
+    "crates/alfars-audit",
+    "crates/alfars-expr",
+    "crates/alfars-risk",
+    "crates/alfars-strat",
+    "crates/alfars-opt",
+    "crates/alfars-portfolio",
+    "crates/alfars-executor",
+    "crates/alfars-diag",
+    "crates/alfars-mine",
+    "crates/alfars-lab",
+    "crates/alfars-py",
+    "crates/alfars-server",
+    "crates/alfars-cli",
+]
+
+[workspace.package]
+version = "0.5.0-alpha.1"
+edition = "2024"
+authors = ["EthanNOV56 <EthanNOV56@users.noreply.github.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/EthanNOV56/alfa.rs"
+
+[workspace.dependencies]
+# Internal workspace crates
+alfars-core = { path = "crates/alfars-core" }
+alfars-data = { path = "crates/alfars-data" }
+alfars-persistence = { path = "crates/alfars-persistence" }
+alfars-audit = { path = "crates/alfars-audit" }
+alfars-expr = { path = "crates/alfars-expr" }
+alfars-risk = { path = "crates/alfars-risk" }
+alfars-strat = { path = "crates/alfars-strat" }
+alfars-opt = { path = "crates/alfars-opt" }
+alfars-portfolio = { path = "crates/alfars-portfolio" }
+alfars-executor = { path = "crates/alfars-executor" }
+alfars-diag = { path = "crates/alfars-diag" }
+alfars-mine = { path = "crates/alfars-mine" }
+alfars-lab = { path = "crates/alfars-lab" }
+
+# Core / serialization / crypto / OS
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip", "raw_value"] }
+sha2 = "0.10"
+zeroize = "=1.9.0"
+chrono = { version = "0.4", features = ["serde"] }
+time = { version = "=0.3.55", features = ["formatting"] }
+rustix = { version = "1.1.4", features = ["fs", "process"] }
+uuid = { version = "1.0", features = ["v4"] }
+toml = "0.8"
+dotenv = "0.15"
+anyhow = "1.0.102"
+tracing = "=0.1.44"
+tracing-appender = "=0.2.5"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "time"] }
+tempfile = "3.10"
+
+# Concurrency / collections / compression
+rayon = "1.10"
+ahash = "0.8"
+parking_lot = "0.12"
+crc32fast = "=1.5.0"
+lz4 = "1.28"
+bytes = "1"
+regex = "1"
+encoding_rs = "0.8"
+futures = "0.3"
+tokio = { version = "1", features = ["full"] }
+
+# Math / optimization / ML
+ndarray = "0.17"
+nalgebra = "0.34"
+statrs = "0.17"
+libm = "=0.2.16"
+rand = "0.8"
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
+lightgbm3 = { version = "=1.0.10", default-features = false }
+lightgbm3-sys = { version = "=1.0.8", default-features = false }
+clarabel = { version = "=0.11.1", default-features = false, features = ["serde"] }
+amd = "=0.2.2"
+
+# Data / Arrow / Parquet / DataFusion / HTTP
+arrow = { version = "58", default-features = false, features = ["ipc", "ipc_compression"] }
+parquet = "58"
+datafusion = { version = "53", default-features = false, features = ["parquet"] }
+csv = "1.3"
+calamine = { version = "=0.36.1", features = ["chrono"] }
+zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
+clickhouse = "0.14"
+reqwest = { version = "0.12", features = ["json", "blocking"] }
+
+# GPU (optional)
+cudarc = { version = "=0.19.9", default-features = false, features = [
+    "driver",
+    "nvrtc",
+    "dynamic-loading",
+    "cuda-12060",
+] }
+
+# Server & Python bindings
+axum = "0.7"
+pyo3 = { version = "0.28", features = ["extension-module"] }
+numpy = "0.28"
+
+# Windows-only FS bindings
+cap-std = "=4.0.2"
+cap-fs-ext = { version = "=4.0.2", features = ["std"] }
+windows-permissions = "=0.2.4"
+winsafe = { version = "=0.0.28", default-features = false, features = ["kernel"] }
+
+# Dev / test / bench
+approx = "0.5"
+proptest = "1.11.0"
+rand_distr = "0.4"
+criterion = "0.5"
+flate2 = "=1.1.9"
+
+# Dev profile slimming: preserve line numbers for test/panic backtraces while
+# cutting target/debug and alfars/_core*.so size and link time dramatically.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Production safety & correctness lint baseline inherited by all workspace crates.
+# Layer DAG, unsafe allowlist, diff-guard & OSS hygiene are enforced via `tools/check_policy.py`.
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+get_unwrap = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+await_holding_lock = "deny"
+mem_forget = "deny"
+lossy_float_literal = "deny"
+neg_cmp_op_on_partial_ord = "deny"
+suspicious_open_options = "deny"
+drop_non_drop = "deny"
+unnecessary_unwrap = "deny"

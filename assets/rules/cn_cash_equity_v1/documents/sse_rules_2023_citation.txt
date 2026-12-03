@@ -1,0 +1,5 @@
+Rule Provenance Citation Stub (Open-Source Distribution)
+Venue: SSE (Main, STAR)
+Effective Window: 2023-04-10 to 2026-07-06
+Official Source URL: https://www.sse.com.cn/lawandrules/sselawsrules2025/repeal/rules/c/c_20250612_10824490.shtml
+Note: Original third-party exchange document is omitted from this MIT/Apache-2.0 repository.

@@ -1,0 +1,5 @@
+Rule Provenance Citation Stub (Open-Source Distribution)
+Venue: SZSE (Main, ChiNext)
+Effective Window: 2026-07-06 onwards
+Official Source URL: https://docs.static.szse.cn/www/lawrules/rule/trade/current/W020260424690713155663.pdf
+Note: Original third-party exchange document is omitted from this MIT/Apache-2.0 repository.
