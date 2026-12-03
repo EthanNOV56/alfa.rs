@@ -2415,3 +2415,29 @@ impl CheckpointDirectory {
         Ok(())
     }
 }
+
+#[cfg(not(any(target_os = "linux", windows)))]
+impl FactorWarehouseStore {
+    pub fn execution_checkpoint_lease(
+        &self,
+        _key: &WarehouseForeignId,
+        _additional_bytes: usize,
+    ) -> Result<WarehouseCheckpointLease, PersistenceError> {
+        Err(PersistenceError::ResearchUnsupportedFilesystem(
+            "execution warehouse checkpoint requires Linux or Windows".into(),
+        ))
+    }
+
+    pub fn save_execution_checkpoint(
+        &self,
+        _key: &WarehouseForeignId,
+        _expected_previous: Option<&str>,
+        _state: &PreparedArtifact,
+        _artifacts: &[PreparedArtifact],
+        _additional_bytes: usize,
+    ) -> Result<WarehouseCheckpoint, PersistenceError> {
+        Err(PersistenceError::ResearchUnsupportedFilesystem(
+            "execution warehouse checkpoint requires Linux or Windows".into(),
+        ))
+    }
+}

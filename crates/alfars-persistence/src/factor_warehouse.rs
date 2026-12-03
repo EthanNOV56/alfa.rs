@@ -15099,6 +15099,32 @@ impl FactorWarehouseStore {
     }
 }
 
+#[cfg(not(any(target_os = "linux", windows)))]
+impl FactorWarehouseStore {
+    pub fn plan_execution_artifact<'a>(
+        &'a self,
+        _context: &'a ArtifactWriteContext,
+        _source_fingerprint: &'a str,
+        _additional_bytes: usize,
+    ) -> Result<WarehouseExecutionArtifactPlan<'a>, PersistenceError> {
+        Err(PersistenceError::ResearchUnsupportedFilesystem(
+            "execution warehouse artifact requires Linux or Windows".into(),
+        ))
+    }
+
+    #[allow(clippy::ptr_arg)]
+    pub fn put_execution_artifact(
+        &self,
+        _plan: WarehouseExecutionArtifactPlan<'_>,
+        _encoder: &dyn CanonicalArtifactEncoder,
+        _encoded: &Vec<u8>,
+    ) -> Result<PreparedArtifact, PersistenceError> {
+        Err(PersistenceError::ResearchUnsupportedFilesystem(
+            "execution warehouse artifact requires Linux or Windows".into(),
+        ))
+    }
+}
+
 #[cfg(any(target_os = "linux", windows))]
 impl FactorWarehouseStore {
     fn validate_execution_prepared(
