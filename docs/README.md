@@ -2,7 +2,7 @@
 
 Concise, role-oriented documentation for the `alfa.rs` quantitative research, optimization, and backtesting workspace — organized into **User Guide** (usage & financial semantics), **Architecture** (workspace design, verification & ADRs), and **Reference**.
 
-> **Status note**: These documents form the Phase 1 public engineering baseline (`v0.5.0-alpha.1`). As core subsystems are deep-dived, refactored, and paired with human-authored Python reference oracles in Phase 2 (see [Engineering Workflow & Roadmap](architecture/engineering-workflow.md)), each guide is progressively tightened.
+> **Status note**: These documents track the `v0.5.0` workspace architecture (including completed [ADR-006](architecture/decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md) Wave 1 boundaries). As remaining Phase 2 refactoring waves and human-authored Python reference oracles progress (see [Engineering Workflow & Roadmap](architecture/engineering-workflow.md)), each guide is progressively tightened.
 
 ## User Guide
 

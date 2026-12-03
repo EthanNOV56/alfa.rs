@@ -263,7 +263,7 @@ def test_af035_hive_min_date_pruning_and_truncation_audit_invariance():
                 universes=[cb_u],
                 mask="cb_u",
                 factors={"f1": "div(close, stk_ma10)"},
-                optimizer=alfars.OptSpec(solver="kkt", max_weight=0.5),
+                optimizer=alfars.BookSpec(solver="kkt", max_weight=0.5),
             )
             audit = lab.audit_truncation(pipe, trunc_dates=[cb_dates[15], cb_dates[20]])
             assert audit.passed, audit.per_date

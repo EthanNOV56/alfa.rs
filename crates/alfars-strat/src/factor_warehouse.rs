@@ -13,7 +13,7 @@ use crate::{
     ModelId, ModelVersion, SignalMapping, SignalValues, SynthesisMethod, SynthesisParamVersionId,
     WeightAdjustmentRecord, WeightVersion,
 };
-use alfars_audit::DecisionEventId;
+use alfars_core::contracts::audit_ids::DecisionEventId;
 use alfars_core::temporal::{DateRange, TradingDate};
 use alfars_data::{InstrumentId, MissingReason, StablePanelVersion};
 use alfars_expr::{FactorEvaluationId, FactorReleaseId, FactorResearchScopeId};
@@ -1353,6 +1353,13 @@ pub struct StratRecord {
 }
 
 impl StratRecord {
+    pub fn as_signal_artifact_ref(&self) -> crate::SignalArtifactRef<'_> {
+        crate::SignalArtifactRef {
+            deterministic_fingerprint: &self.deterministic_fingerprint,
+            signal: &self.signal,
+        }
+    }
+
     fn computed_fingerprint(&self) -> Result<String, StratError> {
         hash(
             b"alfars.strat-record\0",

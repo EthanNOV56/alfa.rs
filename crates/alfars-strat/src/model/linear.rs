@@ -202,12 +202,12 @@ impl ModelContract for LinearModel {
                 }
             }
         }
-        SignalValues::new(
+        Ok(SignalValues::new(
             input.features.dates().to_vec(),
             input.features.instruments().to_vec(),
             values,
             missing,
-        )
+        )?)
     }
 
     fn input_schema(&self) -> &ModelInputSchema {

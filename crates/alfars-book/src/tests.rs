@@ -4,10 +4,13 @@ use crate::*;
 use alfars_audit::{
     AuditError, AuditEventKind, AuditPayload, AuditSink, EventId, SignatureId, SignedAuditEvent,
 };
+use alfars_core::contracts::signal::{
+    InfoSet, MappingShape, SignConvention, Signal, SignalCtx, SignalError, SignalHealth,
+    SignalMapping, SignalValues,
+};
 use alfars_core::temporal::{Timestamp, TradingDate};
 use alfars_data::InstrumentId;
 use alfars_risk::{CovarianceMatrix, CovarianceView, RiskModelId};
-use alfars_strat::{Signal, SignalCtx, SignalValues};
 use ndarray::Array2;
 
 // ---------------------------------------------------------------------------
@@ -19,14 +22,14 @@ struct TestSignal {
 }
 
 impl Signal for TestSignal {
-    fn evaluate(&self, _ctx: &SignalCtx) -> Result<SignalValues, alfars_strat::StratError> {
+    fn evaluate(&self, _ctx: &SignalCtx) -> Result<SignalValues, SignalError> {
         Ok(self.values.clone())
     }
-    fn info_set(&self) -> alfars_strat::InfoSet {
-        alfars_strat::InfoSet::All
+    fn info_set(&self) -> InfoSet {
+        InfoSet::All
     }
-    fn health(&self) -> alfars_strat::SignalHealth {
-        alfars_strat::SignalHealth::new(Some(Timestamp::from_u64(0)), 0.0)
+    fn health(&self) -> SignalHealth {
+        SignalHealth::new(Some(Timestamp::from_u64(0)), 0.0)
     }
     fn version(&self) -> String {
         "test-v1".into()
@@ -77,12 +80,12 @@ fn risk_model() -> SharedRiskModelId {
 
 fn mapping() -> SignalMapping {
     SignalMapping::new(
-        alfars_strat::MappingShape::Linear {
+        MappingShape::Linear {
             slope: 1.0,
             intercept: 0.0,
         },
         None,
-        alfars_strat::SignConvention::AsIs,
+        SignConvention::AsIs,
     )
 }
 
@@ -712,8 +715,10 @@ fn lane3_full_investment_assembly_from_budget() {
 // Rank/ZScore/BoxCox mapping shapes.
 #[test]
 fn lane3_mapping_rank_zscore_boxcox() {
+    use alfars_core::contracts::signal::{
+        MappingShape, SignConvention, SignalMapping, SignalValues,
+    };
     use alfars_data::InstrumentId;
-    use alfars_strat::{MappingShape, SignConvention, SignalMapping, SignalValues};
     let rows = vec![alfars_core::temporal::TradingDate::from_days(1)];
     let inst = vec![
         InstrumentId::new(1),
@@ -751,8 +756,10 @@ fn lane3_mapping_rank_zscore_boxcox() {
 // cr-042: direct SignalProportional construction (lab pass-through Book path).
 #[test]
 fn lane3_direct_signal_proportional_weights() {
+    use alfars_core::contracts::signal::{
+        MappingShape, SignConvention, SignalMapping, SignalValues,
+    };
     use alfars_data::InstrumentId;
-    use alfars_strat::{MappingShape, SignConvention, SignalMapping, SignalValues};
     let rows = vec![alfars_core::temporal::TradingDate::from_days(1)];
     let inst = vec![
         InstrumentId::new(1),
@@ -769,8 +776,8 @@ fn lane3_direct_signal_proportional_weights() {
 // cr-042: direct VolatilityInverse construction.
 #[test]
 fn lane3_direct_volatility_inverse_weights() {
+    use alfars_core::contracts::signal::SignalValues;
     use alfars_data::InstrumentId;
-    use alfars_strat::SignalValues;
     let rows = vec![alfars_core::temporal::TradingDate::from_days(1)];
     let inst = vec![
         InstrumentId::new(1),

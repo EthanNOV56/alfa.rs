@@ -14,7 +14,7 @@ pub use factor_evidence::*;
 pub use factor_warehouse::*;
 pub use strat::*;
 
-use alfars_audit::ArchiveId;
+use alfars_core::contracts::audit_ids::ArchiveId;
 use alfars_core::temporal::{Clock, DateRange, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::{ColumnSlice, InstrumentId, MissingReason};
 use alfars_executor::research::{BacktestReport, FreezeEvent};
@@ -467,8 +467,8 @@ impl DiagEngine {
     pub fn opt_cmp(
         &self,
         weights: &[f64],
-        evidence: &alfars_opt::OptSolveEvidence,
-        neutrality: &alfars_opt::NeutralityInputs<'_>,
+        evidence: &alfars_book::OptSolveEvidence,
+        neutrality: &alfars_book::NeutralityInputs<'_>,
         tolerance: f64,
         max_position: Option<f64>,
     ) -> Result<OptCmpReport, String> {
@@ -715,7 +715,7 @@ impl DiagEngine {
 pub enum MeasurementInput {
     Factor(alfars_expr::FactorValue),
     Signal(alfars_strat::SignalHealth),
-    Book(alfars_opt::BookId),
+    Book(alfars_book::BookId),
     Portfolio(alfars_portfolio::NetPositionView),
     Exec(alfars_executor::ExecReport),
     Risk(alfars_risk::RiskAssessment),
@@ -2451,7 +2451,7 @@ mod lane4_tests {
             &FrozenClock::new(Timestamp(1)),
             ResearchCutoff::Date(TradingDate(50)),
         );
-        let r = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_opt::BookId(1)));
+        let r = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_book::BookId(1)));
         assert_eq!(r.passed, Some(false));
         assert!(
             r.checks
@@ -2468,7 +2468,7 @@ mod lane4_tests {
             &FrozenClock::new(Timestamp(1)),
             ResearchCutoff::at(Timestamp(50 * 86_400_000_000)),
         );
-        let r = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_opt::BookId(1)));
+        let r = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_book::BookId(1)));
         assert_eq!(r.passed, Some(false));
         assert!(
             r.checks
@@ -2532,8 +2532,8 @@ mod lane4_tests {
     #[test]
     fn diag_reports_traceable_per_subject() {
         let e = engine();
-        let a = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_opt::BookId(1)));
-        let b = e.factor_test(&factor(2), &MeasurementInput::Book(alfars_opt::BookId(2)));
+        let a = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_book::BookId(1)));
+        let b = e.factor_test(&factor(2), &MeasurementInput::Book(alfars_book::BookId(2)));
         assert_ne!(a.factor, b.factor);
     }
 
@@ -2586,7 +2586,7 @@ mod lane4_tests {
     #[test]
     fn factor_test_required_stages_present() {
         let e = engine();
-        let r = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_opt::BookId(1)));
+        let r = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_book::BookId(1)));
         assert!(r.cv.oos_present && r.cv.leakage_gate);
         // P10 wires param sensitivity from executor research; until then
         // None is explicit (no fake values).
@@ -2652,16 +2652,16 @@ mod lane4_tests {
     #[test]
     fn diag_judgments_reproducible() {
         let e = engine();
-        let a = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_opt::BookId(1)));
-        let b = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_opt::BookId(1)));
+        let a = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_book::BookId(1)));
+        let b = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_book::BookId(1)));
         assert_eq!(a, b);
     }
 
     #[test]
     fn diag_report_does_not_mutate_subject() {
         let e = engine();
-        let a = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_opt::BookId(1)));
-        let b = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_opt::BookId(1)));
+        let a = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_book::BookId(1)));
+        let b = e.factor_test(&factor(1), &MeasurementInput::Book(alfars_book::BookId(1)));
         assert_eq!(a, b, "report generation must not mutate the subject");
     }
 

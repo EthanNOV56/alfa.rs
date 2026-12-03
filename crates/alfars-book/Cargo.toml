@@ -1,5 +1,5 @@
 [package]
-name = "alfars-opt"
+name = "alfars-book"
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -12,7 +12,6 @@ alfars-audit.workspace = true
 alfars-core.workspace = true
 alfars-data.workspace = true
 alfars-risk.workspace = true
-alfars-strat.workspace = true
 amd.workspace = true
 chrono.workspace = true
 clarabel.workspace = true
@@ -26,7 +25,6 @@ sha2.workspace = true
 [dev-dependencies]
 alfars-data = { workspace = true, features = ["test-support"] }
 alfars-expr.workspace = true
-alfars-persistence.workspace = true
 approx.workspace = true
 proptest.workspace = true
 

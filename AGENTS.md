@@ -6,12 +6,12 @@
 
 Code is organized as a pure virtual 17-crate Cargo workspace (`crates/*`) paired with a dedicated Python subproject (`py-alfars/`):
 
-- **L0 (`alfars-core`)**: `resource`, `temporal` (calendars/dates), `build_info`, `fs_util`, `owner_wire`, and shared contract IDs/DTOs. Zero heavy dependencies.
+- **L0 (`alfars-core`)**: `resource`, `temporal` (calendars/dates), `build_info`, `fs_util`, `owner_wire`, and shared contract IDs/DTOs (`contracts::matrix`, `contracts::signal`, `contracts::audit_ids`). Zero heavy dependencies.
 - **L1 (Storage & IO)**: `alfars-data` (isolates `datafusion`/`arrow`/`parquet`), `alfars-persistence` (`lz4`/atomic checkpoints), `alfars-audit`.
 - **L2 (Compute & Analytics)**:
   - `alfars-expr` (expression AST/DAG compiler, rolling/CS kernels, exact superaccumulator summation)
   - `alfars-strat` (linear walk-forward, online experts, isolates `lightgbm3` C++ build)
-  - Unidirectional allocation pipeline: `alfars-risk` → `alfars-opt` (isolates `clarabel`/`amd`) → `alfars-portfolio` → `alfars-executor`
+  - Unidirectional allocation pipeline: `alfars-risk` → `alfars-book` (isolates `clarabel`/`amd`) → `alfars-portfolio` → `alfars-executor`
   - `alfars-diag`, `alfars-mine`
 - **L3 (`alfars-lab`)**: `AlfarsLab` orchestrator, research epoch `cutoff` enforcement, task scheduler, factor catalog.
 - **L4 (Surfaces)**: `crates/alfars` pure-Rust facade, `crates/alfars-py` (isolates `pyo3`/`numpy` as `alfars._core`), `crates/alfars-server` (isolates `axum`), `crates/alfars-cli`.

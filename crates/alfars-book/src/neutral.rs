@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use alfars_core::contracts::expr_ids::FactorReleaseId;
+use alfars_core::contracts::signal::{SignalArtifactRef, SignalValues};
 use alfars_core::temporal::Timestamp;
 use alfars_data::{BenchmarkWeightSnapshot, IndustryMembershipSnapshot};
 use alfars_risk::{CovarianceView, ExposurePreprocessDeclaration, StyleExposureView};
-use alfars_strat::{SignalValues, StratRecord};
 
 use super::{FeasibilityError, Optimizer};
 
@@ -243,18 +243,19 @@ pub struct NeutralOptInput {
 }
 
 impl NeutralOptInput {
-    pub fn from_strat_record(
+    pub fn from_signal_ref(
         request: &OptRunRequest,
-        record: &StratRecord,
+        artifact: SignalArtifactRef<'_>,
         signal: &SignalValues,
     ) -> Result<Self, FeasibilityError> {
         request.validate()?;
-        record
-            .validate()
-            .map_err(|error| FeasibilityError::Declaration {
-                reason: format!("Strat owner validation failed: {error}"),
-            })?;
-        if request.strat_fingerprint != record.deterministic_fingerprint || signal != &record.signal
+        if !is_hash(artifact.deterministic_fingerprint) {
+            return Err(FeasibilityError::Declaration {
+                reason: "Strat owner fingerprint is invalid".into(),
+            });
+        }
+        if request.strat_fingerprint != artifact.deterministic_fingerprint
+            || signal != artifact.signal
         {
             return Err(FeasibilityError::Declaration {
                 reason: "Opt request/SignalValues do not exact-join the Strat owner".into(),
@@ -311,7 +312,7 @@ impl NeutralOptInput {
         Ok(Self {
             request: request.clone(),
             request_fingerprint: request.deterministic_fingerprint()?,
-            strat_fingerprint: record.deterministic_fingerprint.clone(),
+            strat_fingerprint: artifact.deterministic_fingerprint.to_string(),
             signal_fingerprint: finish(signal_hash),
             asset_keys: signal
                 .instruments

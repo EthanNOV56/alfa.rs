@@ -60,7 +60,7 @@ pip install --pre alfars
 uv add --prerelease=allow alfars
 ```
 
-> **Platform note**: `0.5.0a1` ships pre-built wheels for Linux (`x86_64`) and Apple Silicon macOS (`arm64`). Windows wheel support is planned once upstream `lightgbm3-sys` Windows `build.rs` compatibility is resolved.
+> **Platform note**: `0.5.0` targets pre-built wheels for Linux (`x86_64`) and Apple Silicon macOS (`arm64`). Windows wheel support is planned once upstream `lightgbm3-sys` Windows `build.rs` compatibility is resolved.
 
 Optional extras:
 
@@ -86,7 +86,7 @@ pipe = al.Pipeline(
         "low_vol_20d": "cs_zscore(-ts_std(ts_delta(close, 1) / ts_delay(close, 1), 20))",
     },
     blend=al.BlendSpec(method="rank_average", weights={"mom_20d": 0.6, "low_vol_20d": 0.4}),
-    optimizer=al.OptSpec(
+    optimizer=al.BookSpec(
         solver="qp",
         mode="long_only",
         max_weight=0.35,
@@ -110,7 +110,7 @@ audit = lab.audit_truncation(pipe, trunc_dates=["2024-06-28"], tol=0.0)
 assert audit.passed and audit.max_abs_diff == 0.0
 ```
 
-> **Status (`0.5.0a1`)**: Early alpha release of the 17-crate Rust workspace architecture. See the [Engineering Workflow & Phase 2 Roadmap](https://github.com/EthanNOV56/alfa.rs/blob/master/docs/architecture/engineering-workflow.md) on GitHub.
+> **Status (`0.5.0`)**: Active development of the 17-crate Rust workspace architecture (ADR-006 Phase 2). See the [Engineering Workflow & Phase 2 Roadmap](https://github.com/EthanNOV56/alfa.rs/blob/master/docs/architecture/engineering-workflow.md) on GitHub.
 >
 > **Disclaimer**: Provided strictly for quantitative infrastructure engineering, academic research, and educational purposes. Nothing in this package constitutes investment advice or trading recommendations.
 

@@ -3,7 +3,7 @@
 Demonstrates the complete Rust-backed allocation pipeline:
   Public Factors (`alfars-expr`)
     -> Rank-Average Signal Blend (`BlendSpec`)
-    -> Clarabel QP Portfolio Optimization (`OptSpec`: long-only, weight caps, L1 turnover penalty)
+    -> Clarabel QP Portfolio Optimization (`BookSpec`: long-only, weight caps, L1 turnover penalty)
     -> Realistic Account Backtest (`ExecutionSpec`: fees, slippage, periodic rebalancing)
     -> Causality Audit (`lab.audit_truncation(..., tol=0.0)`)
 
@@ -67,7 +67,7 @@ def main() -> None:
             method="rank_average",
             weights={"mom_20d": 0.60, "low_vol_20d": 0.40},
         ),
-        optimizer=al.OptSpec(
+        optimizer=al.BookSpec(
             solver="qp",
             mode="long_only",
             max_weight=0.35,

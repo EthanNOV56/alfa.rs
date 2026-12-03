@@ -45,7 +45,7 @@ use super::lab::{PyLab, checked_lab};
 use super::lab_backtest::default_fee_for_schedule;
 use super::lab_direct::{InMemoryLabState, clone_truncated_in_memory_impl};
 use super::ns::factor_ops::factor_from_matrix_raw;
-use super::opt_spec::{PyOptResult, PyOptSpec};
+use super::opt_spec::{PyBookSpec, PyOptResult};
 use super::reports::{PyBacktestComparison, PyExecutionSpec};
 use super::trial_ledger::{build_scope_key, map_ledger_err, now_rfc3339};
 
@@ -1691,7 +1691,7 @@ fn build_external_factor_entry(pf: &PyFactor, name: &str) -> PyResult<ExternalFa
 const SYNTHETIC_ZERO_ALPHA_KEY: &str = "__zero_alpha__";
 const SYNTHETIC_ZERO_ALPHA_EXPR: &str = "where(is_finite(close), 0.0, nan)";
 
-fn is_alpha_free_risk_solver(opt: Option<&PyOptSpec>) -> bool {
+fn is_alpha_free_risk_solver(opt: Option<&PyBookSpec>) -> bool {
     opt.is_some_and(|o| {
         matches!(
             o.inner.solver,
@@ -1720,7 +1720,7 @@ fn effective_pipeline_factors(spec_factors: &[(String, String)]) -> Vec<(String,
 #[derive(Clone)]
 pub struct PyPipeline {
     pub(crate) spec: PipelineSpec,
-    pub(crate) optimizer: Option<PyOptSpec>,
+    pub(crate) optimizer: Option<PyBookSpec>,
     pub(crate) external_factors: BTreeMap<String, ExternalFactorEntry>,
 }
 
@@ -1880,9 +1880,9 @@ impl PyPipeline {
         let opt_spec = if let Some(o_obj) = optimizer
             && !o_obj.is_none()
         {
-            let o = o_obj.extract::<PyRef<'_, PyOptSpec>>().map_err(|_| {
+            let o = o_obj.extract::<PyRef<'_, PyBookSpec>>().map_err(|_| {
                 PyTypeError::new_err(format!(
-                    "optimizer must be an OptSpec or None (got {})",
+                    "optimizer must be a BookSpec or None (got {})",
                     py_type_name(o_obj)
                 ))
             })?;
@@ -2025,7 +2025,7 @@ impl PyPipeline {
     }
 
     #[getter]
-    fn optimizer(&self) -> Option<PyOptSpec> {
+    fn optimizer(&self) -> Option<PyBookSpec> {
         self.optimizer.clone()
     }
 
@@ -2217,7 +2217,7 @@ impl PyPipeline {
             for (ok, ov) in mapping_entries(ro, "optimizer")? {
                 opt_dict.set_item(ok, ov)?;
             }
-            let opt_cls = py.get_type::<PyOptSpec>();
+            let opt_cls = py.get_type::<PyBookSpec>();
             Some(opt_cls.call_method1("from_dict", (opt_dict,))?)
         } else {
             None
@@ -6485,7 +6485,7 @@ struct HoistedLiveContext {
     pipe_models: Option<Vec<(String, ModelSpec)>>,
     pipe_blend: Option<BlendSpec>,
     eff_mask_str: Option<String>,
-    eff_opt: Option<PyOptSpec>,
+    eff_opt: Option<PyBookSpec>,
     dates: Vec<alfars_core::temporal::TradingDate>,
     date_strs: Vec<String>,
     codes: Vec<String>,
@@ -6506,7 +6506,7 @@ fn build_hoisted_live_context(
     py: Python<'_>,
     lab: &Bound<'_, PyAny>,
     pipeline: &Bound<'_, PyAny>,
-    optimizer_override: Option<PyOptSpec>,
+    optimizer_override: Option<PyBookSpec>,
     mask: OptArg<Option<Py<PyAny>>>,
     max_threads: Option<usize>,
 ) -> PyResult<HoistedLiveContext> {
@@ -6517,7 +6517,7 @@ fn build_hoisted_live_context(
         Option<Vec<(String, ModelSpec)>>,
         Option<BlendSpec>,
         Option<String>,
-        Option<PyOptSpec>,
+        Option<PyBookSpec>,
         Vec<UniverseSpecDto>,
     );
     let (
@@ -7911,8 +7911,8 @@ pub(crate) fn predict_live_for_lab(
         _ => None,
     };
 
-    let opt_override: Option<PyOptSpec> = match optimizer {
-        Some(o) if !o.is_none() => Some(o.extract::<PyRef<'_, PyOptSpec>>()?.clone()),
+    let opt_override: Option<PyBookSpec> = match optimizer {
+        Some(o) if !o.is_none() => Some(o.extract::<PyRef<'_, PyBookSpec>>()?.clone()),
         _ => None,
     };
 
@@ -9744,7 +9744,7 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
     // 2. Resolve ExecutionSpec and pipeline metadata.
     let (pipe_exec, pipe_opt, pipe_universes, signal_opt_fp): (
         Option<alfars_lab::reports::ExecutionSpec>,
-        Option<PyOptSpec>,
+        Option<PyBookSpec>,
         Vec<UniverseSpecDto>,
         Option<String>,
     ) = if let Ok(p) = pipeline.extract::<PyRef<'_, PyPipeline>>() {
@@ -10294,7 +10294,7 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
             && opt.inner.drift_band.is_none()
             && opt.inner.max_hold_days.is_none()
     });
-    let anchored_opt_override: Option<PyOptSpec> = if let Some(mut opt_spec) = pipe_opt
+    let anchored_opt_override: Option<PyBookSpec> = if let Some(mut opt_spec) = pipe_opt
         && opt_spec.inner.rebalance_every > 1
         && opt_spec.inner.rebalance_anchor.is_none()
     {

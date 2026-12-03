@@ -5,7 +5,7 @@
 [architecture]
 no_build_rs = ["alfars-core"]
 unidirectional_pipelines = [
-    ["alfars-risk", "alfars-opt", "alfars-portfolio", "alfars-executor"],
+    ["alfars-risk", "alfars-book", "alfars-portfolio", "alfars-executor"],
 ]
 
 [architecture.layers]
@@ -16,7 +16,7 @@ alfars-audit = 1
 alfars-expr = 2
 alfars-risk = 2
 alfars-strat = 2
-alfars-opt = 2
+alfars-book = 2
 alfars-portfolio = 2
 alfars-executor = 2
 alfars-diag = 2
@@ -35,8 +35,8 @@ tower-http = ["alfars-server"]
 datafusion = ["alfars-data", "alfars-persistence"]
 lightgbm3 = ["alfars-strat"]
 lightgbm3-sys = ["alfars-strat"]
-clarabel = ["alfars-opt"]
-amd = ["alfars-opt"]
+clarabel = ["alfars-book"]
+amd = ["alfars-book"]
 cudarc = ["alfars-executor", "alfars-mine"]
 
 [unsafe_audit]
@@ -47,7 +47,7 @@ forbid_crates = [
     "crates/alfars-persistence/src/lib.rs",
     "crates/alfars-audit/src/lib.rs",
     "crates/alfars-risk/src/lib.rs",
-    "crates/alfars-opt/src/lib.rs",
+    "crates/alfars-book/src/lib.rs",
     "crates/alfars-portfolio/src/lib.rs",
     "crates/alfars-diag/src/lib.rs",
     "crates/alfars-server/src/main.rs",

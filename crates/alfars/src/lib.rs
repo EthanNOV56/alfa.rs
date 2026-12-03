@@ -6,6 +6,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub use alfars_audit as audit;
+pub use alfars_book as book;
 pub use alfars_core::{build_info, resource, temporal};
 pub use alfars_data as data;
 pub use alfars_diag as diag;
@@ -13,7 +14,6 @@ pub use alfars_executor as executor;
 pub use alfars_expr as expr;
 pub use alfars_lab as lab;
 pub use alfars_mine as mine;
-pub use alfars_opt as opt;
 pub use alfars_persistence as persistence;
 pub use alfars_portfolio as portfolio;
 pub use alfars_risk as risk;
@@ -37,8 +37,8 @@ pub use persistence::{
 mod b23_public_surface_tests {
     use std::path::Path;
 
+    use crate::book::OptRunId;
     use crate::lab::{AlfarsLab, LabError, OptRunRecord};
-    use crate::opt::OptRunId;
     use crate::strat::StratRecord;
     use crate::{
         ResearchBundleImportReceipt, ResearchBundleLimits, ResearchBundleManifest,

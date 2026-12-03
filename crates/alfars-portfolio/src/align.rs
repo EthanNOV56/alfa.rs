@@ -1,10 +1,10 @@
 //! Book alignment (L3-P4, cr-l3-009 A-02/A-03).
 
 use crate::error::PortfolioError;
+use alfars_book::Book;
+use alfars_book::BookSource;
 use alfars_core::temporal::{CalendarSemantics, Frequency, Timestamp, TradingDate};
 use alfars_data::InstrumentId;
-use alfars_opt::Book;
-use alfars_opt::BookSource;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlignmentBasis {

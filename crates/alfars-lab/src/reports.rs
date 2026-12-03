@@ -30,9 +30,9 @@ pub enum ContractMultiplierSpec {
     Map(BTreeMap<String, f64>),
 }
 
-/// Reusable execution, fee, slippage, and limit-lock specification (mirrors `OptSpec`).
+/// Reusable execution, fee, slippage, and limit-lock specification (mirrors `BookSpec`).
 ///
-/// Portfolio cadence lives exclusively in `OptSpec.rebalance_every` (or signal `rebalance_every`),
+/// Portfolio cadence lives exclusively in `BookSpec.rebalance_every` (or signal `rebalance_every`),
 /// while drift-dust suppression lives in `min_trade_delta` (`AF-118`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionSpec {

@@ -25,7 +25,7 @@ use crate::conversions::{
 use crate::factor::PyFactor;
 use crate::lab::{PyLab, checked_lab};
 use crate::ns::factor::eval_factor_inner;
-use crate::opt_spec::{PyOptResult, PyOptSpec};
+use crate::opt_spec::{PyBookSpec, PyOptResult};
 use crate::reports::{
     PyBacktestComparison, PyBacktestResult, PyBacktestSpec, PyExecutionSpec,
     apply_execution_spec_overrides, extract_f64_vec, extract_string_vec, new_backtest_comparison,
@@ -240,7 +240,7 @@ fn run_closed_loop_opt_dict(
     py: Python<'_>,
     lab_ref: &PyLab,
     signal: &Bound<'_, PyAny>,
-    spec: &PyOptSpec,
+    spec: &PyBookSpec,
     window: Option<(String, String)>,
     cutoff: Option<&Bound<'_, PyAny>>,
     execution: &str,
@@ -893,13 +893,13 @@ pub(crate) fn backtest_impl<'py>(
     if let Some(opt_obj) = optimizer
         && !opt_obj.is_none()
     {
-        let opt_ref = opt_obj.extract::<PyRef<'_, PyOptSpec>>().map_err(|_| {
+        let opt_ref = opt_obj.extract::<PyRef<'_, PyBookSpec>>().map_err(|_| {
             let ty = opt_obj
                 .get_type()
                 .name()
                 .map(|n| n.to_string())
                 .unwrap_or_else(|_| "unknown".to_string());
-            PyTypeError::new_err(format!("optimizer must be an OptSpec (got {ty})"))
+            PyTypeError::new_err(format!("optimizer must be a BookSpec (got {ty})"))
         })?;
         let mut eff_opt = if !opt_ref._has_mask() {
             let dm = lab_ref.clone_default_mask(py)?;
@@ -911,7 +911,7 @@ pub(crate) fn backtest_impl<'py>(
         } else {
             opt_ref.clone()
         };
-        // AF-060: honor lab.backtest(..., optimizer=opt, rebalance_every=k) when OptSpec didn't override cadence
+        // AF-060: honor lab.backtest(..., optimizer=opt, rebalance_every=k) when BookSpec didn't override cadence
         if rebalance_every > 1 && eff_opt.inner.rebalance_every == 1 {
             eff_opt.inner.rebalance_every = rebalance_every;
         }
@@ -1485,7 +1485,7 @@ pub(crate) fn backtest_many_impl<'py>(
                 (out.cast_into::<PyBacktestResult>()?, item_exec_fp)
             } else if let Ok(tup) = item.cast::<PyTuple>()
                 && tup.len() == 2
-                && tup.get_item(1)?.extract::<PyRef<'_, PyOptSpec>>().is_ok()
+                && tup.get_item(1)?.extract::<PyRef<'_, PyBookSpec>>().is_ok()
             {
                 let merged = PyDict::new(py);
                 if let Some(kw) = kwargs {

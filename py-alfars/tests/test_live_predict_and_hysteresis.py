@@ -665,7 +665,7 @@ def test_af042_af049_af060_opt_overlay_hysteresis_and_cadence():
     sig = lab.factor.eval("score_raw")
 
     # 1. AF-049: mask="U_entry" + disqualified_policy="hold" + max_weight="where(U_hold, 0.30, 0.0)"
-    spec_hyst = al.OptSpec(
+    spec_hyst = al.BookSpec(
         solver="kkt",
         mask="U_entry",
         disqualified_policy="hold",
@@ -686,14 +686,14 @@ def test_af042_af049_af060_opt_overlay_hysteresis_and_cadence():
     for solver_name in ("kkt", "qp"):
         opt_cash = lab.opt.optimize(
             sig,
-            spec=al.OptSpec(solver=solver_name, max_weight=0.35, target_sum=ts_map),
+            spec=al.BookSpec(solver=solver_name, max_weight=0.35, target_sum=ts_map),
         )
         row_sums = opt_cash.values.sum(axis=1)
         assert np.allclose(row_sums[12:17], 0.0, atol=1e-9), f"{solver_name} all-cash failed"
         assert np.allclose(row_sums[20:], 0.75, atol=1e-6), f"{solver_name} dynamic target_sum failed"
 
     # 3. AF-060: rebalance_every=5 + off-rebalance hard exit + lab.backtest(optimizer=..., rebalance_every=5)
-    spec_cad = al.OptSpec(
+    spec_cad = al.BookSpec(
         solver="kkt",
         mask="U_entry",
         disqualified_policy="hold",
@@ -704,8 +704,8 @@ def test_af042_af049_af060_opt_overlay_hysteresis_and_cadence():
     opt_cad = lab.opt.optimize(sig, spec=spec_cad)
     # Even if t=21 is an off-rebalance day (21 % 5 != 0), hard risk exit (max_weight == 0) must zero A001 immediately!
     assert opt_cad.values[21, a0] == 0.0, "AF-060: off-rebalance day must still execute hard risk exit"
-    bt_daily = lab.backtest(sig, optimizer=al.OptSpec(max_weight=0.30, rebalance_every=1), tradable=False)
-    bt_weekly = lab.backtest(sig, optimizer=al.OptSpec(max_weight=0.30), rebalance_every=5, tradable=False)
+    bt_daily = lab.backtest(sig, optimizer=al.BookSpec(max_weight=0.30, rebalance_every=1), tradable=False)
+    bt_weekly = lab.backtest(sig, optimizer=al.BookSpec(max_weight=0.30), rebalance_every=5, tradable=False)
     assert bt_weekly["summary"]["avg_daily_turnover_2way"] < bt_daily["summary"]["avg_daily_turnover_2way"]
     lab.close()
 
@@ -732,7 +732,7 @@ def test_af059_zero_dust_full_deployment_kkt_and_qp():
     for solver_name in ("kkt", "qp"):
         res = lab.opt.optimize(
             sig,
-            spec=al.OptSpec(
+            spec=al.BookSpec(
                 solver=solver_name,
                 alpha_transform="zscore",
                 max_weight=0.12,
@@ -789,7 +789,7 @@ def test_af047_af056_af057_af058_linear_pipeline_canonical_order_and_predict_liv
             "fixed": al.LinearSpec(weights={"f1": 0.3, "f2": 0.7}, label=None, feature_transform="cs_rank"),
         },
         blend=al.BlendSpec(method="rank_average", weights={"eq": 0.5, "fixed": 0.5}),
-        optimizer=al.OptSpec(max_weight=0.35),
+        optimizer=al.BookSpec(max_weight=0.35),
     )
     run_lf = lab.run_pipeline(
         pipe_lf,
@@ -841,7 +841,7 @@ def test_af047_af056_af057_af058_linear_pipeline_canonical_order_and_predict_liv
     # matching unlagged bar-T factor value (NOT lagged bar T-1!)
     pipe_live = al.Pipeline(
         factors={"f_close": "close"},
-        optimizer=al.OptSpec(max_weight=0.35),
+        optimizer=al.BookSpec(max_weight=0.35),
     )
     live = lab.predict_live(pipe_live)
     assert isinstance(live, al.LivePrediction)
@@ -908,7 +908,7 @@ def test_af043_af045_af048_af061_ergonomics_multiple_testing_and_pm_tearsheet_or
             assert float(qrow["bh_q"]) <= 1.0 + 1e-12
 
     # AF-045: OptResult.to_execution_weights() & BacktestResult ergonomics
-    opt_res = lab.opt.optimize(many["factors"]["mom"], optimizer=al.OptSpec(max_weight=0.35))
+    opt_res = lab.opt.optimize(many["factors"]["mom"], optimizer=al.BookSpec(max_weight=0.35))
     ew = opt_res.to_execution_weights()
     assert isinstance(ew, np.ndarray)
     assert ew.shape == opt_res.values.shape
@@ -1090,7 +1090,7 @@ def test_adversarial_review_regressions():
                 post_zscore=True,
             ),
         },
-        optimizer=al.OptSpec(max_weight=0.5),
+        optimizer=al.BookSpec(max_weight=0.5),
     )
     live = lab.predict_live(pipe_masked)
     z_idx = live.symbols.index("Z004.SH")
@@ -1114,7 +1114,7 @@ def test_adversarial_review_regressions():
     )
     qp_pos = lab.opt.optimize(
         f1,
-        spec=al.OptSpec(
+        spec=al.BookSpec(
             solver="qp",
             max_weight=0.6,
             group={"A001.SZ": "G1", "B002.SZ": "G1", "M003.SH": "G2", "Z004.SH": "G2"},
@@ -1124,7 +1124,7 @@ def test_adversarial_review_regressions():
     )
     qp_fac = lab.opt.optimize(
         f1,
-        spec=al.OptSpec(
+        spec=al.BookSpec(
             solver="qp",
             max_weight=0.6,
             group={"A001.SZ": "G1", "B002.SZ": "G1", "M003.SH": "G2", "Z004.SH": "G2"},
@@ -1205,7 +1205,7 @@ def test_af049_inline_universe_expr_hysteresis_and_live_predict():
         # 1. Exact QR AF-049 repro: registered UniverseSpec name inside max_weight Expr
         opt_named = lab.opt.optimize(
             sig_f,
-            spec=al.OptSpec(
+            spec=al.BookSpec(
                 solver="kkt",
                 mode="long_only",
                 mask="U_entry",
@@ -1216,7 +1216,7 @@ def test_af049_inline_universe_expr_hysteresis_and_live_predict():
         )
         opt_fn = lab.opt.optimize(
             sig_f,
-            spec=al.OptSpec(
+            spec=al.BookSpec(
                 solver="kkt",
                 mode="long_only",
                 mask="U_entry",
@@ -1227,7 +1227,7 @@ def test_af049_inline_universe_expr_hysteresis_and_live_predict():
         )
         opt_inline = lab.opt.optimize(
             sig_f,
-            spec=al.OptSpec(
+            spec=al.BookSpec(
                 solver="kkt",
                 mode="long_only",
                 mask="U_entry",
@@ -1269,7 +1269,7 @@ def test_af049_inline_universe_expr_hysteresis_and_live_predict():
         pipe = al.Pipeline(
             factors={"sig": "sig"},
             models={"m": al.LinearSpec(model="equal_weight", label=None)},
-            optimizer=al.OptSpec(
+            optimizer=al.BookSpec(
                 solver="kkt",
                 mode="long_only",
                 mask="U_entry",
@@ -1292,7 +1292,7 @@ def test_af049_inline_universe_expr_hysteresis_and_live_predict():
                 "hold_cap": "where(U_hold, 0.60, 0.0)",
                 "hold_cs": "where(U_hold_cs, 0.60, 0.0)",
             },
-            optimizer=al.OptSpec(
+            optimizer=al.BookSpec(
                 solver="kkt",
                 mode="long_only",
                 mask="U_entry",

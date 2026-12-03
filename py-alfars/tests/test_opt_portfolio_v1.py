@@ -292,7 +292,7 @@ def test_af022_kkt_physical_future_truncation_causality(tmp_path: Path):
     sig_a = lab_a.factor.eval("cs_zscore(ts_mean(close, 5) / close - 1.0)")
     sig_b = lab_b.factor.eval("cs_zscore(ts_mean(close, 5) / close - 1.0)")
 
-    spec = al.OptSpec(
+    spec = al.BookSpec(
         solver="kkt",
         mask="in_u",
         alpha_transform="zscore_clip",
@@ -387,7 +387,7 @@ def test_af023_qp_ledoit_wolf_causality_and_lookahead_guard(tmp_path: Path):
     sig_a = lab_a.factor.eval("cs_zscore(ts_mean(close, 5) / close - 1.0)")
     sig_b = lab_b.factor.eval("cs_zscore(ts_mean(close, 5) / close - 1.0)")
 
-    spec = al.OptSpec(
+    spec = al.BookSpec(
         solver="qp",
         mode="long_only",
         mask="in_u",
@@ -409,7 +409,7 @@ def test_af023_qp_ledoit_wolf_causality_and_lookahead_guard(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# AF-024 & AF-025: Explicit NAV compounding, lot_size, sqrt_impact, OptSpec/OptResult
+# AF-024 & AF-025: Explicit NAV compounding, lot_size, sqrt_impact, BookSpec/OptResult
 # ---------------------------------------------------------------------------
 
 
@@ -508,7 +508,7 @@ def test_af024_af025_closed_loop_interop_lot_size_sqrt_impact_and_docstrings(tmp
     for name in (
         "OptimizeConfig",
         "OptRun",
-        "OptSpec",
+        "BookSpec",
         "OptResult",
         "NeutralConstraintDeclaration",
         "NeutralObjectiveDeclaration",
@@ -525,7 +525,7 @@ def test_af024_af025_closed_loop_interop_lot_size_sqrt_impact_and_docstrings(tmp
 
     lab, date_strs, syms = _build_synthetic_lab(tmp_path, n_days=45, n_assets=16, seed=31)
     sig = lab.factor.eval("cs_zscore(ts_mean(close, 5) / close - 1.0)")
-    spec = al.OptSpec(
+    spec = al.BookSpec(
         solver="kkt",
         mask="in_u",
         alpha_transform="zscore_clip",

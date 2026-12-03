@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use crate::*;
+use alfars_book::{Book, BookSource, NumericalQualityMarkers, SolveStatus};
 use alfars_core::temporal::{CalendarSemantics, CalendarSet, Timestamp, TradingDate};
 use alfars_data::{CalendarFacts, CalendarKind, CalendarVersion, InstrumentId};
-use alfars_opt::{Book, BookSource, NumericalQualityMarkers, SolveStatus};
 
 fn book(weights: &[f64]) -> Book {
     let dates = vec![TradingDate::from_u64(0)];

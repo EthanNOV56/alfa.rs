@@ -592,7 +592,7 @@ class AlfarsLab:
         *,
         dates: Sequence[date | int | str] | None = None,
         codes: Sequence[str] | None = None,
-        optimizer: OptSpec | None = None,
+        optimizer: BookSpec | None = None,
         exec: ExecutionSpec | None = None,
         window: tuple[date | int | str, date | int | str] | None = None,
         top_k: int | None = None,
@@ -679,7 +679,7 @@ class AlfarsLab:
         as_of: date | int | str | None = None,
         fit_window: tuple[date | int | str, date | int | str] | None = None,
         current_weights: object | None = None,
-        optimizer: OptSpec | None = None,
+        optimizer: BookSpec | None = None,
         mask: str | Factor | None = ...,
         refit_mode: str = "anchored_cadence",
         unknown_initial_policy: str = "error",
@@ -1966,7 +1966,7 @@ class OptNS:
         end: date | int | str | None = None,
         max_task_allocation_bytes: int | None = None,
         *,
-        spec: OptSpec | None = None,
+        spec: BookSpec | None = None,
         execution: Literal["vwap", "open", "close"] = "vwap",
         fee: float | None = None,
         slippage: float | None = None,
@@ -2037,8 +2037,8 @@ class OptNS:
             | str
         ),
         *,
-        spec: OptSpec | None = None,
-        optimizer: OptSpec | None = None,
+        spec: BookSpec | None = None,
+        optimizer: BookSpec | None = None,
         window: tuple[date | int | str, date | int | str] | None = None,
         at: date | int | str | None = None,
         initial_weights: object | None = None,
@@ -2534,7 +2534,7 @@ class OptRun:
     @property
     def book(self) -> Book: ...
 
-class OptSpec:
+class BookSpec:
     """Portfolio optimization specification.
 
     Notes:
@@ -2669,10 +2669,10 @@ class OptSpec:
     def risk_budgets(self) -> object | None: ...
     @property
     def group_risk_budgets(self) -> dict[str, float] | None: ...
-    def with_mask(self, mask: str | Factor | None) -> OptSpec: ...
+    def with_mask(self, mask: str | Factor | None) -> BookSpec: ...
     def to_dict(self) -> dict[str, object]: ...
     @classmethod
-    def from_dict(cls, data: Mapping[str, object]) -> OptSpec: ...
+    def from_dict(cls, data: Mapping[str, object]) -> BookSpec: ...
 
 class OptResult:
     @property
@@ -3871,14 +3871,14 @@ class BacktestSpec:
         self,
         target: object,
         *,
-        optimizer: OptSpec | None = None,
+        optimizer: BookSpec | None = None,
         exec: ExecutionSpec | None = None,
         **kwargs: object,
     ) -> None: ...
     @property
     def target(self) -> object: ...
     @property
-    def optimizer(self) -> OptSpec | None: ...
+    def optimizer(self) -> BookSpec | None: ...
     @property
     def exec(self) -> ExecutionSpec | None: ...
     @property
@@ -4255,7 +4255,7 @@ class Pipeline:
         universes: Sequence[UniverseSpec] | None = None,
         models: Mapping[str, LinearSpec | LgbmSpec | OnlineExpertSpec] | None = None,
         blend: BlendSpec | None = None,
-        optimizer: OptSpec | None = None,
+        optimizer: BookSpec | None = None,
         execution: ExecutionSpec | None = None,
         name: str | None = None,
     ) -> None: ...
@@ -4270,7 +4270,7 @@ class Pipeline:
     @property
     def blend(self) -> BlendSpec | None: ...
     @property
-    def optimizer(self) -> OptSpec | None: ...
+    def optimizer(self) -> BookSpec | None: ...
     @property
     def execution(self) -> ExecutionSpec | None: ...
     @property
@@ -5603,6 +5603,7 @@ __all__ = [
     "BacktestSpec",
     "BlendSpec",
     "Book",
+    "BookSpec",
     "ChinaStyleExposureDimension",
     "ChinaStyleExposureSet",
     "ClarabelSolverDeclaration",
@@ -5687,7 +5688,6 @@ __all__ = [
     "OptPreparation",
     "OptResult",
     "OptRun",
-    "OptSpec",
     "OptimizeConfig",
     "OptionSurfaceJoin",
     "PaperReport",

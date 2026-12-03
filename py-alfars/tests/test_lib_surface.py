@@ -197,7 +197,7 @@ def test_three_place_sync():
                 "StratPreview",
                 "StratLgbmResearch",
                 "StratLinearResearch",
-                "OptSpec",
+                "BookSpec",
                 "OptResult",
                 "ExecutionSpec",
                 "BacktestSpec",
@@ -2000,7 +2000,7 @@ def test_af106_core_declarative_runtime_docstrings():
         ("LinearSpec", al.LinearSpec),
         ("LgbmSpec", al.LgbmSpec),
         ("BlendSpec", al.BlendSpec),
-        ("OptSpec", al.OptSpec),
+        ("BookSpec", al.BookSpec),
         ("TrialLedgerConfig", al.TrialLedgerConfig),
         ("BacktestResult.tearsheet", al.BacktestResult.tearsheet),
         ("BacktestComparison.summary_table", al.BacktestComparison.summary_table),
@@ -2013,8 +2013,8 @@ def test_af106_core_declarative_runtime_docstrings():
         doc = getattr(obj, "__doc__", None)
         assert isinstance(doc, str) and doc.strip(), f"{label}.__doc__ must be non-empty"
 
-    opt_doc = al.OptSpec.__doc__ or ""
-    assert "Sigma" in opt_doc, "OptSpec.__doc__ must document Sigma covariance scaling"
+    opt_doc = al.BookSpec.__doc__ or ""
+    assert "Sigma" in opt_doc, "BookSpec.__doc__ must document Sigma covariance scaling"
     assert "daily" in opt_doc.lower() and "variance" in opt_doc.lower(), (
-        "OptSpec.__doc__ must document daily return variance scaling for Sigma"
+        "BookSpec.__doc__ must document daily return variance scaling for Sigma"
     )

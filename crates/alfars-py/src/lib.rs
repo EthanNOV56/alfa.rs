@@ -78,7 +78,7 @@ use opt::{
     PyLedoitWolfDeclaration, PyNeutralConstraintDeclaration, PyNeutralObjectiveDeclaration,
     PyOptComparison, PyOptPreparation, PyOptRun, PyOptimizeConfig, PyPureStylePortfolioReport,
 };
-use opt_spec::{PyOptResult, PyOptSpec};
+use opt_spec::{PyBookSpec, PyOptResult};
 use pipeline::{
     PyBlendSpec, PyLgbmSpec, PyLinearSpec, PyLivePrediction, PyOnlineExpertSpec, PyPipeline,
     PyPipelineComparison, PyPipelineRun, PyPseudoProdResult, PyTruncationAuditReport,
@@ -173,7 +173,7 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyOptPreparation>()?;
     m.add_class::<PyOptComparison>()?;
     m.add_class::<PyOptRun>()?;
-    m.add_class::<PyOptSpec>()?;
+    m.add_class::<PyBookSpec>()?;
     m.add_class::<PyOptResult>()?;
     m.add_class::<PyBook>()?;
     m.add_class::<PyPortfolioSleeve>()?;

@@ -395,7 +395,7 @@ pub(super) fn verify(
             ])
             .unwrap();
             let patterns = [false, true].map(|previous| {
-                alfars_opt::projected_pattern_allocation(
+                alfars_book::projected_pattern_allocation(
                     all_industries.industries(),
                     60,
                     7,

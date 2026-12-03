@@ -11,7 +11,7 @@ flowchart TB
     L4["L4 Surfaces<br/>alfars · alfars-py (PyO3/NumPy) · alfars-server (Axum) · alfars-cli"]
     L3["L3 Orchestration<br/>alfars-lab (AlfarsLab · Epoch Guard · Pipeline · Scheduler · Factor Catalog)"]
     L2A["L2 Compute & Models<br/>alfars-expr (AST/DAG · Exact Kernels)<br/>alfars-strat (Linear WF · Hedge · LightGBM)<br/>alfars-diag · alfars-mine (optional GPU)"]
-    L2B["L2 Allocation & Execution Pipeline<br/>alfars-risk → alfars-opt (Clarabel · KKT) → alfars-portfolio → alfars-executor (T+1 · LOB · optional GPU)"]
+    L2B["L2 Allocation & Execution Pipeline<br/>alfars-risk → alfars-book (Clarabel · KKT · ERC) → alfars-portfolio → alfars-executor (T+1 · LOB · optional GPU)"]
     L1["L1 Storage & Audit<br/>alfars-data (Arrow/Parquet/DataFusion/PIT Joins)<br/>alfars-persistence (LZ4 Atomic Checkpoints) · alfars-audit"]
     L0["L0 Foundation (Zero heavy deps)<br/>alfars-core (Calendars · Contract IDs · Canonical Wire · Resource Caps)"]
 
@@ -29,14 +29,14 @@ Heavy native or compile-time-expensive dependencies are isolated to a single own
 
 | Layer | Crate | Responsibilities | Isolated Heavy Deps |
 |---|---|---|---|
-| **L0** | `alfars-core` | Trading calendars, canonical wire encoding, deterministic IDs/fingerprints, memory/resource limits | None (pure Rust) |
+| **L0** | `alfars-core` | Trading calendars, canonical wire encoding, deterministic IDs/fingerprints, shared matrix/signal/audit-ID contracts, memory/resource limits | None (pure Rust) |
 | **L1** | `alfars-data` | Declarative `DataSpec`, Arrow/Parquet/DataFusion ingestion, PIT as-of/fundamental joins, universe masks | `arrow`, `parquet`, `datafusion`, `reqwest` |
 | **L1** | `alfars-persistence` | Atomic LZ4 checkpoints, content-addressed cache keys, factor warehouse storage | `lz4`, `datafusion` |
 | **L1** | `alfars-audit` | Append-only decision and execution audit trails | None |
 | **L2** | `alfars-expr` | Expression parser, checked AST→DAG compiler, CSE, 35-limb exact summation, rolling/CS kernels | None |
 | **L2** | `alfars-strat` | Walk-forward linear models, online Hedge experts, native GBDT integration | `lightgbm3` / C++ build |
 | **L2** | `alfars-risk` | Ledoit-Wolf shrinkage covariance, WLS style neutralization, pre-trade risk bounds | `nalgebra`, `ndarray` |
-| **L2** | `alfars-opt` | Conic QP/SOCP portfolio optimization, exact dual-bisection KKT solver, L1 turnover penalty, relax ladder | `clarabel`, `amd` |
+| **L2** | `alfars-book` | Single-sleeve book builder & constraint projection: conic QP/SOCP optimization, exact dual-bisection KKT solver, ERC, L1 turnover penalty, relax ladder (zero `lightgbm3` dep) | `clarabel`, `amd` |
 | **L2** | `alfars-portfolio` | Multi-sleeve book aggregation, position alignment, capital conservation | None |
 | **L2** | `alfars-executor` | T+1 cash-equity account backtesting, matrix screening, LOB replay & matching | `cudarc` (optional `gpu`) |
 | **L2** | `alfars-diag` | Factor IC/Rank-IC, quantile spread, FDR multiple-testing control, attribution | `statrs` |
@@ -58,5 +58,5 @@ The Python package (`alfars/`) is intentionally a thin declarative facade over `
 ## Explicit Trade-Offs & Current Technical Debt
 
 - **Compile-time vs. runtime separation**: Isolating `lightgbm3`, `clarabel`, `datafusion`, and `pyo3` into distinct crates keeps crate-scoped `cargo test -p <crate>` cycles fast, at the cost of explicit DTO translation across boundaries.
-- **Large legacy files & Phase 2 target evolution ([ADR-006](decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md))**: Several modules accumulated monolithic implementations or horizontal feature sprawl (`factor_warehouse` across 7 crates, `Pipeline` runtime in `alfars-py/src/pipeline.rs`, `alfars-opt → alfars-strat` DTO coupling, L1 imperative `audit` coupling) during rapid prototyping. The target north-star topology — pure value-returning L2 primitives, minimal L1 `data` + `store`, and cohesive vertical L3 workflows (`lab`, passive `warehouse`, `audit`, `mine`, optional `distributed`) — is formally codified in [ADR-006](decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md) and tracked in [engineering-workflow.md](engineering-workflow.md).
+- **Large legacy files & Phase 2 target evolution ([ADR-006](decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md))**: ADR-006 Wave 1 has completed the `alfars-opt` → `alfars-book` rename, minimal L0 matrix/signal/audit-ID contracts in `alfars-core`, and severance of `book → strat` (`lightgbm3`), `expr → persistence`, and `{strat,executor,diag} → audit`. Remaining Phase 2 waves (Waves 2–5) address L1 imperative `audit` coupling (`risk`/`book` and L3 promotion), horizontal `factor_warehouse` sprawl (`datafusion` in `alfars-persistence`), and sinking the `Pipeline` runtime from `alfars-py/src/pipeline.rs` into L3 `alfars-lab`, as codified in [ADR-006](decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md) and tracked in [engineering-workflow.md](engineering-workflow.md).
 - **Research-first scope**: Live brokerage order routing is intentionally out of scope. Execution fidelity targets offline research, pseudo-production bar/tick replay, and backtest-to-signal parity.

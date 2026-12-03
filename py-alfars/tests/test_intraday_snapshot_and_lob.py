@@ -323,7 +323,7 @@ def test_af108_snapshot_end_to_end_sweep_attribution_and_signal_invariance(
     pipe = al.Pipeline(
         name="af108_snap",
         factors={"f1": "sig_main"},
-        optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.35, rebalance_every=1),
+        optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.35, rebalance_every=1),
         execution=exec_spec,
     )
 
@@ -470,7 +470,7 @@ def test_af108_lob_unified_mbo_fifo_queue_partial_fill_and_signal_invariance(
     pipe = al.Pipeline(
         name="af108_lob",
         factors={"f1": "sig_main"},
-        optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.50, rebalance_every=1),
+        optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.50, rebalance_every=1),
         execution=exec_spec,
     )
 
@@ -696,7 +696,7 @@ def test_af108_pit_cutoff_invariance_snapshot_and_lob(tmp_path: Path):
     pipe = al.Pipeline(
         name="af108_pit",
         factors={"f1": "sig_main"},
-        optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.50, rebalance_every=1),
+        optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.50, rebalance_every=1),
         execution=al.ExecutionSpec(
             sizing="nav",
             execution="open",

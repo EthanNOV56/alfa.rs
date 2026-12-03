@@ -841,7 +841,7 @@ impl AlfarsLab {
                     combined_values,
                     combined_missing,
                 )
-                .map_err(strat_error)?;
+                .map_err(|e| strat_error(e.into()))?;
                 (
                     signal,
                     Some((training.seed, training.package_version.clone())),
@@ -1046,7 +1046,7 @@ impl AlfarsLab {
                 }
                 Ok((
                     SignalValues::new(rows, expected.instruments.clone(), values, missing)
-                        .map_err(strat_error)?,
+                        .map_err(|e| strat_error(e.into()))?,
                     versions,
                     Some(fingerprint.clone()),
                     Some((training.seed, training.package_version.clone())),

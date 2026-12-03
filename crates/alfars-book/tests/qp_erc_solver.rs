@@ -1,4 +1,4 @@
-use alfars_opt::{
+use alfars_book::{
     FeasibilityError, ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, solve_research_qp,
     solve_risk_budget,
 };

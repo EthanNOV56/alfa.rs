@@ -9,7 +9,7 @@ members = [
     "crates/alfars-expr",
     "crates/alfars-risk",
     "crates/alfars-strat",
-    "crates/alfars-opt",
+    "crates/alfars-book",
     "crates/alfars-portfolio",
     "crates/alfars-executor",
     "crates/alfars-diag",
@@ -21,7 +21,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 edition = "2024"
 authors = ["EthanNOV56 <EthanNOV56@users.noreply.github.com>"]
 license = "MIT OR Apache-2.0"
@@ -36,7 +36,7 @@ alfars-audit = { path = "crates/alfars-audit" }
 alfars-expr = { path = "crates/alfars-expr" }
 alfars-risk = { path = "crates/alfars-risk" }
 alfars-strat = { path = "crates/alfars-strat" }
-alfars-opt = { path = "crates/alfars-opt" }
+alfars-book = { path = "crates/alfars-book" }
 alfars-portfolio = { path = "crates/alfars-portfolio" }
 alfars-executor = { path = "crates/alfars-executor" }
 alfars-diag = { path = "crates/alfars-diag" }

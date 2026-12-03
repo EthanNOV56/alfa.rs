@@ -1,4 +1,4 @@
-use alfars_opt::{
+use alfars_book::{
     KktSolveParams, ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, solve_kkt_section,
     solve_l1_capped_simplex, solve_research_qp,
 };
@@ -795,7 +795,7 @@ fn kkt_af091_boundary_ub_below_min_pos_weight_no_panic_zero_dust() {
 
 #[test]
 fn discrete_fallback_af091_boundary_ub_trim_and_inverted_bounds_no_panic() {
-    use alfars_opt::kkt::discrete_dust_free_fallback;
+    use alfars_book::kkt::discrete_dust_free_fallback;
 
     let n = 50;
     let min_w = 0.025;

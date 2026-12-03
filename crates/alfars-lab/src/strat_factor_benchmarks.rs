@@ -618,7 +618,7 @@ impl AlfarsLab {
                     factor_fingerprints: factor_fingerprints.clone(),
                     input_version_fingerprints: input_version_fingerprints.clone(),
                     signal: SignalValues::new(dates.clone(), instruments.clone(), values, missing)
-                        .map_err(LabError::Strat)?,
+                        .map_err(|e| LabError::Strat(e.into()))?,
                     lag_sessions: 1,
                     estimated_allocation_bytes: estimate + termination_bytes,
                     market: label.source_input_version.market.clone(),

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "alfars"
-version = "0.5.0a1"
+version = "0.5.0"
 description = "Point-in-time quantitative research, portfolio optimization, and backtesting engine in Rust with Python bindings."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,7 +12,7 @@ license = {text = "MIT OR Apache-2.0"}
 authors = [{name = "EthanNOV56", email = "EthanNOV56@users.noreply.github.com"}]
 keywords = ["quantitative-finance", "backtesting", "factor-investing", "portfolio-optimization", "rust", "pyo3"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Financial and Insurance Industry",
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",

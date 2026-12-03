@@ -152,7 +152,7 @@ impl ModelContract for NativeLightgbmModel {
             .zip(&window.predictions)
             .map(|(value, expected)| expected.map_or(0.0, |_| value))
             .collect();
-        SignalValues::new(
+        Ok(SignalValues::new(
             input.features.dates().to_vec(),
             input.features.instruments().to_vec(),
             values,
@@ -165,7 +165,7 @@ impl ModelContract for NativeLightgbmModel {
                         .then_some(alfars_data::MissingReason::Missing)
                 })
                 .collect(),
-        )
+        )?)
     }
 
     fn input_schema(&self) -> &ModelInputSchema {
@@ -188,7 +188,7 @@ mod tests {
         LgbmWindowArtifact, ModelHyperparams, ModelParams, ModelRegistry,
         NATIVE_LGBM_PACKAGE_VERSION, StratOwnerSynthesisRecord, native_lightgbm_model_id,
     };
-    use alfars_audit::DecisionEventId;
+    use alfars_core::contracts::audit_ids::DecisionEventId;
     use alfars_core::temporal::TradingDate;
     use alfars_data::{InstrumentId, MissingReason, StorageHandle};
     use alfars_persistence::CheckpointStore;

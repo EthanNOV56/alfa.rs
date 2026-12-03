@@ -11,50 +11,7 @@ use alfars_data::ColumnSlice;
 use alfars_expr::FactorValue;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum MappingShape {
-    Linear {
-        slope: f64,
-        intercept: f64,
-    },
-    QuantileBuckets {
-        breaks: Vec<f64>,
-        positions: Vec<f64>,
-    },
-    SignAndSize {
-        long: f64,
-        short: f64,
-    },
-    /// Cross-sectional fractional rank in [0,1] per date (ties broken by
-    /// stable asset order).
-    Rank,
-    /// Cross-sectional z-score (mean/std) per date; zero std -> 0.
-    ZScore,
-    /// Box-Cox power transform on positive domain: (v^λ − 1)/λ, λ=0 -> ln(v);
-    /// non-positive input -> 0.
-    BoxCox {
-        lambda: f64,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SignConvention {
-    AsIs,
-    FlipFitted,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SignalMapping {
-    pub shape: MappingShape,
-    pub clip: Option<(f64, f64)>,
-    pub sign: SignConvention,
-}
-
-impl SignalMapping {
-    pub fn new(shape: MappingShape, clip: Option<(f64, f64)>, sign: SignConvention) -> Self {
-        Self { shape, clip, sign }
-    }
-}
+pub use alfars_core::contracts::signal::{MappingShape, SignConvention, SignalMapping};
 
 pub use alfars_core::contracts::strat_risk_ids::SamplingSemantics;
 

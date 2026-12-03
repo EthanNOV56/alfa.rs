@@ -2317,7 +2317,7 @@ impl AlfarsLab {
                     return self.get_portfolio(&id).map(Report::Portfolio);
                 }
                 if let Some(value) = artifact.strip_prefix("opt:") {
-                    let id = alfars_opt::OptRunId::parse(value).map_err(|error| {
+                    let id = alfars_book::OptRunId::parse(value).map_err(|error| {
                         LabError::Internal(format!("OptRun artifact identity invalid: {error}"))
                     })?;
                     return self.get_opt(&id).map(Report::Opt);

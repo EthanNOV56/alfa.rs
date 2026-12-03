@@ -12,9 +12,9 @@ use std::path::Path;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
+use alfars_book::OptRunId;
 use alfars_core::resource::{AllocationLedger, FixedNodeProbe};
 use alfars_executor::{AccountBacktestId, AccountBacktestRecord};
-use alfars_opt::OptRunId;
 use alfars_persistence::checkpoint::CheckpointBatchEntry;
 use alfars_persistence::{Checkpoint, PersistenceError};
 use alfars_strat::StratRecord;

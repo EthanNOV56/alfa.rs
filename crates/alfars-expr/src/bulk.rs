@@ -856,9 +856,9 @@ fn materialize_carrier_snapshot(
     }
     let contract = directory.path().join("corpus_contract.toml");
     write_snapshot_file(&contract, &files.contract, "corpus contract snapshot")?;
-    alfars_persistence::corpus_fs::sync_directory(&carrier_root)
+    alfars_core::fs_util::corpus_fs::sync_directory(&carrier_root)
         .map_err(|error| io_error("fsync authenticated carrier root", error))?;
-    alfars_persistence::corpus_fs::sync_directory(directory.path())
+    alfars_core::fs_util::corpus_fs::sync_directory(directory.path())
         .map_err(|error| io_error("fsync authenticated carrier snapshot", error))?;
     Ok(MaterializedCarrierSnapshot {
         _directory: directory,
@@ -1288,7 +1288,7 @@ fn publish_json_file<T: Serialize>(path: &Path, value: &T, label: &str) -> Resul
         .ok_or_else(|| contract_error(format!("{label} has no parent")))?;
     fs::create_dir_all(parent)
         .map_err(|error| io_error(&format!("create {label} parent"), error))?;
-    let directory = alfars_persistence::corpus_fs::CorpusDirectory::open(parent)
+    let directory = alfars_core::fs_util::corpus_fs::CorpusDirectory::open(parent)
         .map_err(|error| io_error(&format!("bind {label} parent"), error))?;
     let temporary = parent.join(format!(
         ".{}.staging",

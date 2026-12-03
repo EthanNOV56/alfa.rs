@@ -1,4 +1,4 @@
-//! Decoupled research portfolio optimization (`lab.opt.optimize`, `OptSpec`, `OptResult`)
+//! Decoupled research portfolio optimization (`lab.opt.optimize`, `BookSpec`, `OptResult`)
 //! and closed-loop drifted-weight account backtesting (`lab.backtest(sig, optimizer=spec)` /
 //! `lab.opt.backtest(sig, ...)`) (AF-021, AF-022, AF-023, AF-024, AF-025).
 //!
@@ -16,13 +16,13 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::{Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, TradingDate};
-use alfars_data::{InstrumentId, PanelPriceBasis};
-use alfars_executor::{NavAccountConfig, RebalanceSchedule, run_nav_account_closed_loop};
-use alfars_opt::{
+use alfars_book::{
     KktSolveParams, ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, solve_kkt_section,
     solve_research_qp, solve_risk_budget,
 };
+use alfars_core::temporal::{Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, TradingDate};
+use alfars_data::{InstrumentId, PanelPriceBasis};
+use alfars_executor::{NavAccountConfig, RebalanceSchedule, run_nav_account_closed_loop};
 use alfars_risk::{
     diagonal_variance_masked, ewma_covariance_pairwise_psd, ledoit_wolf_pairwise_psd,
     sample_covariance_complete_case,
@@ -190,7 +190,7 @@ pub fn parse_rebalance_anchor_date(anchor: &str) -> Result<chrono::NaiveDate, La
         .or_else(|_| chrono::NaiveDate::parse_from_str(trimmed, "%Y%m%d"))
         .map_err(|_| {
             LabError::Internal(format!(
-                "OptSpec.rebalance_anchor must be YYYY-MM-DD or YYYYMMDD (got {anchor:?})"
+                "BookSpec.rebalance_anchor must be YYYY-MM-DD or YYYYMMDD (got {anchor:?})"
             ))
         })
 }
@@ -228,7 +228,7 @@ impl DisqualifiedPolicy {
     }
 }
 
-/// Reusable, solver-agnostic optimizer specification backing `alfars.OptSpec`.
+/// Reusable, solver-agnostic optimizer specification backing `alfars.BookSpec`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResearchOptSpec {
     pub solver: ResearchOptSolver,
@@ -450,7 +450,7 @@ impl ResearchOptSpec {
                 }
                 if !self.gamma.is_finite() || self.gamma <= 0.0 {
                     return Err(LabError::Internal(format!(
-                        "OptSpec.gamma must be finite > 0 (got {})",
+                        "BookSpec.gamma must be finite > 0 (got {})",
                         self.gamma
                     )));
                 }
@@ -547,7 +547,7 @@ impl ResearchOptSpec {
                         RiskBudgetsSpec::Field(expr) => {
                             if expr.trim().is_empty() {
                                 return Err(LabError::Internal(
-                                    "OptSpec.risk_budgets field expression must be non-empty"
+                                    "BookSpec.risk_budgets field expression must be non-empty"
                                         .into(),
                                 ));
                             }
@@ -555,12 +555,12 @@ impl ResearchOptSpec {
                         RiskBudgetsSpec::Map(m) => {
                             if m.values().any(|v| v.is_finite() && *v < 0.0) {
                                 return Err(LabError::Internal(
-                                    "OptSpec.risk_budgets map values must be >= 0".into(),
+                                    "BookSpec.risk_budgets map values must be >= 0".into(),
                                 ));
                             }
                             if !m.values().any(|v| v.is_finite() && *v > 0.0) {
                                 return Err(LabError::Internal(
-                                    "OptSpec.risk_budgets map must contain at least one finite > 0 budget".into(),
+                                    "BookSpec.risk_budgets map must contain at least one finite > 0 budget".into(),
                                 ));
                             }
                         }
@@ -573,12 +573,12 @@ impl ResearchOptSpec {
                             }
                             if m.values().any(|v| !v.is_finite() || *v < 0.0) {
                                 return Err(LabError::Internal(
-                                    "OptSpec.group_risk_budgets values must be finite >= 0".into(),
+                                    "BookSpec.group_risk_budgets values must be finite >= 0".into(),
                                 ));
                             }
                             if !m.values().any(|v| *v > 0.0) {
                                 return Err(LabError::Internal(
-                                    "OptSpec.group_risk_budgets must contain at least one finite > 0 budget"
+                                    "BookSpec.group_risk_budgets must contain at least one finite > 0 budget"
                                         .into(),
                                 ));
                             }
@@ -586,12 +586,12 @@ impl ResearchOptSpec {
                         RiskBudgetsSpec::Vector(v) => {
                             if v.iter().any(|x| x.is_finite() && *x < 0.0) {
                                 return Err(LabError::Internal(
-                                    "OptSpec.risk_budgets vector entries must be >= 0".into(),
+                                    "BookSpec.risk_budgets vector entries must be >= 0".into(),
                                 ));
                             }
                             if !v.iter().any(|x| x.is_finite() && *x > 0.0) {
                                 return Err(LabError::Internal(
-                                    "OptSpec.risk_budgets vector must contain at least one finite > 0 budget".into(),
+                                    "BookSpec.risk_budgets vector must contain at least one finite > 0 budget".into(),
                                 ));
                             }
                         }
@@ -603,12 +603,12 @@ impl ResearchOptSpec {
         if let Some(delta) = self.max_active_weight {
             if !delta.is_finite() || delta <= 0.0 {
                 return Err(LabError::Internal(format!(
-                    "OptSpec.max_active_weight must be finite > 0 (got {delta})"
+                    "BookSpec.max_active_weight must be finite > 0 (got {delta})"
                 )));
             }
             if !has_benchmark {
                 return Err(LabError::Internal(
-                    "OptSpec.max_active_weight requires benchmark_weights to be set".into(),
+                    "BookSpec.max_active_weight requires benchmark_weights to be set".into(),
                 ));
             }
         }
@@ -616,18 +616,18 @@ impl ResearchOptSpec {
         if let Some((lo, hi)) = self.net_bounds {
             if self.mode != ResearchOptMode::Signed {
                 return Err(LabError::Internal(format!(
-                    "OptSpec.net_bounds is only valid in mode='signed' (got mode='{}')",
+                    "BookSpec.net_bounds is only valid in mode='signed' (got mode='{}')",
                     self.mode.as_str()
                 )));
             }
             if !lo.is_finite() || !hi.is_finite() || lo > hi {
                 return Err(LabError::Internal(format!(
-                    "OptSpec.net_bounds must be finite with lo <= hi (got ({lo}, {hi}))"
+                    "BookSpec.net_bounds must be finite with lo <= hi (got ({lo}, {hi}))"
                 )));
             }
             if has_target_sum {
                 return Err(LabError::Internal(
-                    "OptSpec.net_bounds and target_sum are mutually exclusive in mode='signed'"
+                    "BookSpec.net_bounds and target_sum are mutually exclusive in mode='signed'"
                         .into(),
                 ));
             }
@@ -643,12 +643,13 @@ impl ResearchOptSpec {
             || self.turnover_l2 < 0.0
         {
             return Err(LabError::Internal(
-                "OptSpec risk/regularization/turnover penalties must be finite non-negative".into(),
+                "BookSpec risk/regularization/turnover penalties must be finite non-negative"
+                    .into(),
             ));
         }
         if !self.max_weight.is_finite() || self.max_weight <= 0.0 {
             return Err(LabError::Internal(format!(
-                "OptSpec.max_weight must be finite > 0 (got {})",
+                "BookSpec.max_weight must be finite > 0 (got {})",
                 self.max_weight
             )));
         }
@@ -656,66 +657,66 @@ impl ResearchOptSpec {
             && !mw.is_finite()
         {
             return Err(LabError::Internal(
-                "OptSpec.min_weight must be finite".into(),
+                "BookSpec.min_weight must be finite".into(),
             ));
         }
         if let Some(cap) = self.max_group_weight
             && (!cap.is_finite() || cap <= 0.0)
         {
             return Err(LabError::Internal(format!(
-                "OptSpec.max_group_weight must be finite > 0 (got {cap})"
+                "BookSpec.max_group_weight must be finite > 0 (got {cap})"
             )));
         }
         if let Some(to) = self.max_turnover_1way
             && (!to.is_finite() || to < 0.0)
         {
             return Err(LabError::Internal(format!(
-                "OptSpec.max_turnover_1way must be finite >= 0 (got {to})"
+                "BookSpec.max_turnover_1way must be finite >= 0 (got {to})"
             )));
         }
         if !self.min_pos_weight.is_finite() || self.min_pos_weight < 0.0 {
             return Err(LabError::Internal(
-                "OptSpec.min_pos_weight must be finite >= 0".into(),
+                "BookSpec.min_pos_weight must be finite >= 0".into(),
             ));
         }
         if !self.ramp_daily_deploy.is_finite() || self.ramp_daily_deploy <= 0.0 {
             return Err(LabError::Internal(
-                "OptSpec.ramp_daily_deploy must be finite > 0".into(),
+                "BookSpec.ramp_daily_deploy must be finite > 0".into(),
             ));
         }
         if self.cov_min_obs < 2 || self.cov_lookback < self.cov_min_obs {
             return Err(LabError::Internal(
-                "OptSpec requires cov_lookback >= cov_min_obs >= 2".into(),
+                "BookSpec requires cov_lookback >= cov_min_obs >= 2".into(),
             ));
         }
         if !self.cov_halflife.is_finite() || self.cov_halflife <= 0.0 {
             return Err(LabError::Internal(
-                "OptSpec.cov_halflife must be finite > 0".into(),
+                "BookSpec.cov_halflife must be finite > 0".into(),
             ));
         }
         if !self.cov_diag_shrink.is_finite() || !(0.0..=1.0).contains(&self.cov_diag_shrink) {
             return Err(LabError::Internal(
-                "OptSpec.cov_diag_shrink must be in [0.0, 1.0]".into(),
+                "BookSpec.cov_diag_shrink must be in [0.0, 1.0]".into(),
             ));
         }
         if !self.solver_tol.is_finite() || self.solver_tol <= 0.0 || self.solver_max_iter == 0 {
             return Err(LabError::Internal(
-                "OptSpec requires solver_tol > 0 and solver_max_iter > 0".into(),
+                "BookSpec requires solver_tol > 0 and solver_max_iter > 0".into(),
             ));
         }
         if let Some(aum) = self.aum
             && (!aum.is_finite() || aum <= 0.0)
         {
-            return Err(LabError::Internal("OptSpec.aum must be finite > 0".into()));
+            return Err(LabError::Internal("BookSpec.aum must be finite > 0".into()));
         }
         if !self.adv_cap_frac.is_finite() || self.adv_cap_frac <= 0.0 {
             return Err(LabError::Internal(
-                "OptSpec.adv_cap_frac must be finite > 0".into(),
+                "BookSpec.adv_cap_frac must be finite > 0".into(),
             ));
         }
         if self.rebalance_every == 0 {
             return Err(LabError::Internal(
-                "OptSpec.rebalance_every must be >= 1".into(),
+                "BookSpec.rebalance_every must be >= 1".into(),
             ));
         }
         if let Some(ref anchor) = self.rebalance_anchor {
@@ -725,42 +726,42 @@ impl ResearchOptSpec {
             && (!db.is_finite() || db < 0.0)
         {
             return Err(LabError::Internal(
-                "OptSpec.drift_band must be finite >= 0.0".into(),
+                "BookSpec.drift_band must be finite >= 0.0".into(),
             ));
         }
         if let Some(mhd) = self.max_hold_days
             && mhd == 0
         {
             return Err(LabError::Internal(
-                "OptSpec.max_hold_days must be >= 1".into(),
+                "BookSpec.max_hold_days must be >= 1".into(),
             ));
         }
         if let Some(ref series) = self.target_sum_series
             && series.iter().any(|v| !v.is_finite())
         {
             return Err(LabError::Internal(
-                "OptSpec.target_sum sequence entries must be finite".into(),
+                "BookSpec.target_sum sequence entries must be finite".into(),
             ));
         }
         if let Some(ref map) = self.target_sum_by_date
             && map.values().any(|v| !v.is_finite())
         {
             return Err(LabError::Internal(
-                "OptSpec.target_sum mapping values must be finite".into(),
+                "BookSpec.target_sum mapping values must be finite".into(),
             ));
         }
         if let Some(ref series) = self.gross_limit_series
             && series.iter().any(|v| !v.is_finite() || *v < 0.0)
         {
             return Err(LabError::Internal(
-                "OptSpec.gross_limit sequence entries must be finite >= 0".into(),
+                "BookSpec.gross_limit sequence entries must be finite >= 0".into(),
             ));
         }
         if let Some(ref map) = self.gross_limit_by_date
             && map.values().any(|v| !v.is_finite() || *v < 0.0)
         {
             return Err(LabError::Internal(
-                "OptSpec.gross_limit mapping values must be finite >= 0".into(),
+                "BookSpec.gross_limit mapping values must be finite >= 0".into(),
             ));
         }
         Ok(())
@@ -1508,7 +1509,7 @@ fn prepare_opt_context(
                 };
                 if !val.is_finite() {
                     return Err(LabError::Internal(format!(
-                        "OptSpec.{label} evaluated to non-finite value at t={t}"
+                        "BookSpec.{label} evaluated to non-finite value at t={t}"
                     )));
                 }
                 out.push(val);
@@ -1536,7 +1537,7 @@ fn prepare_opt_context(
             Some(series.clone())
         } else {
             return Err(LabError::Internal(format!(
-                "OptSpec.target_sum sequence length {} != signal dates length ({n_dates})",
+                "BookSpec.target_sum sequence length {} != signal dates length ({n_dates})",
                 series.len()
             )));
         }
@@ -1571,7 +1572,7 @@ fn prepare_opt_context(
             Some(series.clone())
         } else {
             return Err(LabError::Internal(format!(
-                "OptSpec.gross_limit sequence length {} != signal dates length ({n_dates})",
+                "BookSpec.gross_limit sequence length {} != signal dates length ({n_dates})",
                 series.len()
             )));
         }

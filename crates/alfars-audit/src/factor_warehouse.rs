@@ -5,11 +5,11 @@
 //! Expr's registry, or publish storage rows.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use alfars_core::contracts::audit_ids::DecisionEventId;
 use alfars_core::contracts::diag_ids::{
     CohortId, FamilyAliasId, FamilyPolicyId, HypothesisAttemptId, HypothesisFamilyId,
 };
@@ -21,28 +21,6 @@ use alfars_persistence::{FactorValueId, PerformanceSnapshotId};
 use super::AuditError;
 
 const FORMAT_VERSION: u16 = 1;
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct DecisionEventId(String);
-
-impl DecisionEventId {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn parse(value: impl Into<String>) -> Result<Self, AuditError> {
-        let value = value.into();
-        validate_sha256(&value)?;
-        Ok(Self(value))
-    }
-}
-
-impl fmt::Display for DecisionEventId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FactorDecisionKind {
@@ -190,7 +168,7 @@ impl FactorDecisionEvent {
     fn computed_id(&self) -> Result<DecisionEventId, AuditError> {
         let mut out = Canonical::domain(b"alfars.factor-decision-event\0");
         encode_factor_event(self, &mut out);
-        DecisionEventId::parse(out.finish())
+        Ok(DecisionEventId::parse(out.finish())?)
     }
 
     fn computed_fingerprint(&self) -> String {
@@ -325,7 +303,7 @@ impl FamilyDecisionEvent {
     fn computed_id(&self) -> Result<DecisionEventId, AuditError> {
         let mut out = Canonical::domain(b"alfars.family-decision-event\0");
         encode_family_event(self, &mut out);
-        DecisionEventId::parse(out.finish())
+        Ok(DecisionEventId::parse(out.finish())?)
     }
 
     fn computed_fingerprint(&self) -> String {

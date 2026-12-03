@@ -838,16 +838,7 @@ pub struct DataContract {
     pub price_basis: PriceBasisDecl,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum MissingReason {
-    Missing,
-    NotTradable,
-    Zero,
-    /// cr-064: not a member of the per-day PIT universe — the cell's row
-    /// exists and the value may be computed for time-series steps, but the
-    /// instrument is outside the day's cross-section participation set.
-    NotInUniverse,
-}
+pub use alfars_core::contracts::MissingReason;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Disposition {

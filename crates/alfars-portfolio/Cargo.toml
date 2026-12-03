@@ -10,7 +10,7 @@ repository.workspace = true
 [dependencies]
 alfars-core.workspace = true
 alfars-data.workspace = true
-alfars-opt.workspace = true
+alfars-book.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true

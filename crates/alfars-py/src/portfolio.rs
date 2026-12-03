@@ -22,8 +22,8 @@ pub struct PyBook {
 pub(super) enum PyBookInner {
     Legacy(alfars_lab::records::BookRecord),
     Neutral {
-        book: alfars_opt::Book,
-        opt_run_id: alfars_opt::OptRunId,
+        book: alfars_book::Book,
+        opt_run_id: alfars_book::OptRunId,
     },
 }
 

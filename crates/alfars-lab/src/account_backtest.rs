@@ -589,7 +589,7 @@ fn to_matrix_book(
     let dates = book.rebalance_dates();
     if dates.len() != 1
         || book.assets().len() != run.weights().len()
-        || book.source() != alfars_opt::BookSource::Optimized
+        || book.source() != alfars_book::BookSource::Optimized
         || !book.relax_events().is_empty()
     {
         return Err(LabError::Internal(format!(

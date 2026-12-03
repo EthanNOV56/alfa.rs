@@ -564,7 +564,7 @@ fn opt_long_only_controls_numerical_zero_real_data() {
         controls: &control,
         max_task_allocation_bytes: CAP - 512 * 1024 * 1024,
     };
-    let actual = alfars_opt::test_finalize_controlled_weights(&request, raw.clone()).unwrap();
+    let actual = alfars_book::test_finalize_controlled_weights(&request, raw.clone()).unwrap();
     assert_eq!(actual.numerical_zero_count, 10);
     let mass: f64 = raw.iter().filter(|w| **w < 0.0).map(|w| -w).sum();
     assert_eq!(actual.numerical_zero_mass, mass);
@@ -579,7 +579,7 @@ fn opt_long_only_controls_numerical_zero_real_data() {
         );
     }
     let identity =
-        alfars_opt::test_finalize_controlled_weights(&request, actual.weights.clone()).unwrap();
+        alfars_book::test_finalize_controlled_weights(&request, actual.weights.clone()).unwrap();
     assert_eq!(identity.numerical_zero_count, 0);
     assert_eq!(identity.numerical_zero_mass, 0.0);
     assert!(
@@ -590,11 +590,11 @@ fn opt_long_only_controls_numerical_zero_real_data() {
             .all(|(a, b)| a.to_bits() == b.to_bits())
     );
     let mut unchanged = raw.clone();
-    assert!(alfars_opt::test_numerical_zero(&mut unchanged, mass * 0.5).is_err());
+    assert!(alfars_book::test_numerical_zero(&mut unchanged, mass * 0.5).is_err());
     assert_eq!(unchanged, raw, "mass rejection must happen before mutation");
     let mut corrupted = raw.clone();
     corrupted[0] = f64::NAN;
-    assert!(alfars_opt::test_finalize_controlled_weights(&request, corrupted).is_err());
+    assert!(alfars_book::test_finalize_controlled_weights(&request, corrupted).is_err());
 
     // These are declaration scenarios on unchanged genuine observations and
     // genuine raw weights. Tightening the common style band straddles the
@@ -618,15 +618,15 @@ fn opt_long_only_controls_numerical_zero_real_data() {
     tight.style_active_bound = (raw_exposure + effective_exposure) * 0.5 - control.solver.tolerance;
     request.controls = &tight;
     assert!(
-        matches!(alfars_opt::test_finalize_controlled_weights(&request, raw.clone()),
-        Err(alfars_opt::FeasibilityError::InfeasibleSet {reason}) if reason.contains("effective independently"))
+        matches!(alfars_book::test_finalize_controlled_weights(&request, raw.clone()),
+        Err(alfars_book::FeasibilityError::InfeasibleSet {reason}) if reason.contains("effective independently"))
     );
     let mut zero_band = control.clone();
     zero_band.style_active_bound = 0.0;
     request.controls = &zero_band;
     assert!(
-        matches!(alfars_opt::test_finalize_controlled_weights(&request, raw.clone()),
-        Err(alfars_opt::FeasibilityError::InfeasibleSet {reason}) if reason.contains("raw independently"))
+        matches!(alfars_book::test_finalize_controlled_weights(&request, raw.clone()),
+        Err(alfars_book::FeasibilityError::InfeasibleSet {reason}) if reason.contains("raw independently"))
     );
     request.controls = &control;
     let fresh = solve_long_only_controls(&request).unwrap();

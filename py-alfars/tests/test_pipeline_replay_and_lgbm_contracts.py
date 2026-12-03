@@ -164,7 +164,7 @@ def _open_lab(
 
 
 # ---------------------------------------------------------------------------
-# AF-091 & AF-106: QP min_pos_weight clamp boundary safety + OptSpec cov doc
+# AF-091 & AF-106: QP min_pos_weight clamp boundary safety + BookSpec cov doc
 # ---------------------------------------------------------------------------
 
 
@@ -172,8 +172,8 @@ def test_af091_optspec_qp_min_pos_weight_no_clamp_panic(tmp_path: Path):
     """AF-091 + AF-106: QP with min_pos_weight + dynamic max_weight hitting lower/zero
     bounds never panics, eliminates sub-threshold dust, sums to ~1.0, and documents
     daily-return-variance risk_aversion scaling."""
-    assert al.OptSpec.__doc__ is not None
-    assert "daily return variance" in al.OptSpec.__doc__
+    assert al.BookSpec.__doc__ is not None
+    assert "daily return variance" in al.BookSpec.__doc__
 
     panel_path, cal_path, dates, _ = _write_synthetic_market_parquet(
         tmp_path, n_days=80, n_assets=30, seed=91
@@ -185,7 +185,7 @@ def test_af091_optspec_qp_min_pos_weight_no_clamp_panic(tmp_path: Path):
     with _open_lab(panel_path, cal_path, dates) as lab:
         sig = lab.factor.eval("sig_main")
         for cov in ("diagonal", "ledoit_wolf"):
-            spec = al.OptSpec(
+            spec = al.BookSpec(
                 solver="qp",
                 mode="long_only",
                 alpha_transform="rank",
@@ -233,7 +233,7 @@ def test_af092_predict_live_rebalance_cadence_and_anchor(tmp_path: Path):
     with _open_lab(panel_path, cal_path, dates) as lab:
         pipe = al.Pipeline(
             factors={"f": "sig_main"},
-            optimizer=al.OptSpec(
+            optimizer=al.BookSpec(
                 solver="kkt",
                 mode="long_only",
                 max_weight=0.20,
@@ -563,7 +563,7 @@ def test_af096_optresult_avg_daily_turnover_all_days(tmp_path: Path):
     )
     with _open_lab(panel_path, cal_path, dates) as lab:
         sig = lab.factor.eval("sig_main")
-        spec = al.OptSpec(
+        spec = al.BookSpec(
             solver="kkt",
             mode="long_only",
             max_weight=0.20,
@@ -778,7 +778,7 @@ def test_af099_declarative_trial_ledger_auto_record_and_exec_fingerprint(
             name="pipe_ew",
             factors={"f1": "sig_main", "f2": "sig_aux"},
             models={"ew": al.LinearSpec(model="equal_weight", label=None)},
-            optimizer=al.OptSpec(solver="kkt", max_weight=0.20),
+            optimizer=al.BookSpec(solver="kkt", max_weight=0.20),
             execution=exec_spec,
         )
         _ = lab.run_pipeline(pipe, inference_window=inf_win, run_backtest=True)
@@ -892,7 +892,7 @@ def test_af101_run_pipelines_from_results_and_conversion_funnel(tmp_path: Path):
     fit_win = (dates[0].isoformat(), dates[39].isoformat())
     inf_win = (dates[40].isoformat(), dates[-1].isoformat())
     factors = {"f1": "sig_main", "f2": "sig_aux"}
-    opt_spec = al.OptSpec(solver="kkt", mode="long_only", max_weight=0.20)
+    opt_spec = al.BookSpec(solver="kkt", mode="long_only", max_weight=0.20)
     exec_spec = al.ExecutionSpec(
         sizing="nav",
         execution="open",
@@ -1009,7 +1009,7 @@ def test_af102_pseudo_prod_bar_replay_and_matrix_parity(tmp_path: Path):
         name="pp_parity",
         factors={"f1": "sig_main", "f2": "sig_aux"},
         models={"ew": al.LinearSpec(model="equal_weight", label=None, feature_transform="cs_rank")},
-        optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.20, rebalance_every=1),
+        optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.20, rebalance_every=1),
         execution=exec_spec,
     )
 
@@ -1070,7 +1070,7 @@ def test_af103_executionspec_lot_rounding_greedy_topup_and_extra_lag(tmp_path: P
         # leaving ~20% idle cash; greedy_topup deploys residual cash into extra lots.
         opt = lab.opt.optimize(
             sig,
-            spec=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.10, rebalance_every=5),
+            spec=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.10, rebalance_every=5),
             window=(dates[10].isoformat(), dates[-1].isoformat()),
         )
         bt_floor = lab.backtest(
@@ -1201,7 +1201,7 @@ def test_af104_predict_live_unknown_symbol_mask_override_and_state(tmp_path: Pat
                 al.UniverseSpec("U_alive", "close > 0.0"),
                 al.UniverseSpec("U_tight", "tight_flag > 0.5"),
             ],
-            optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.15),
+            optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.15),
         )
         with pytest.raises(ValueError, match="UNKNOWN_999.SH"):
             lab.predict_live(
@@ -1325,7 +1325,7 @@ def test_v0110_review_regressions_extra_lag_off_cadence_and_opt_backtest_kwargs(
         tmp_path, n_days=65, n_assets=18, seed=110, base_price=120.0
     )
     eval_win = (dates[20].isoformat(), dates[45].isoformat())
-    opt_spec = al.OptSpec(solver="kkt", mode="long_only", max_weight=0.15, rebalance_every=1)
+    opt_spec = al.BookSpec(solver="kkt", mode="long_only", max_weight=0.15, rebalance_every=1)
 
     with _open_lab(panel_path, cal_path, dates) as lab:
         sig = lab.factor.eval("sig_main")
@@ -1404,7 +1404,7 @@ def test_v0110_review_regressions_extra_lag_off_cadence_and_opt_backtest_kwargs(
             sig,
             dates[20].isoformat(),
             dates[45].isoformat(),
-            spec=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.10, rebalance_every=5),
+            spec=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.10, rebalance_every=5),
             execution="open",
             booksize=30_000.0,
             fee=0.0,
@@ -1418,7 +1418,7 @@ def test_v0110_review_regressions_extra_lag_off_cadence_and_opt_backtest_kwargs(
             sig,
             dates[20].isoformat(),
             dates[45].isoformat(),
-            spec=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.10, rebalance_every=5),
+            spec=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.10, rebalance_every=5),
             execution="open",
             booksize=30_000.0,
             fee=0.0,
@@ -1432,7 +1432,7 @@ def test_v0110_review_regressions_extra_lag_off_cadence_and_opt_backtest_kwargs(
             sig,
             dates[20].isoformat(),
             dates[45].isoformat(),
-            spec=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.10, rebalance_every=1),
+            spec=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.10, rebalance_every=1),
             execution="open",
             booksize=100_000.0,
             fee=0.0,
@@ -1444,7 +1444,7 @@ def test_v0110_review_regressions_extra_lag_off_cadence_and_opt_backtest_kwargs(
             sig,
             dates[20].isoformat(),
             dates[45].isoformat(),
-            spec=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.10, rebalance_every=1),
+            spec=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.10, rebalance_every=1),
             execution="open",
             booksize=100_000.0,
             fee=0.0,
@@ -1475,7 +1475,7 @@ def test_v0110_review_regressions_extra_lag_off_cadence_and_opt_backtest_kwargs(
         pipe_cad3 = al.Pipeline(
             name="pp_cad3",
             factors={"f": "sig_main"},
-            optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.20, rebalance_every=3),
+            optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.20, rebalance_every=3),
             execution=exec_cad,
         )
         mat_cad3 = lab.run_pipeline(pipe_cad3, inference_window=eval_win, run_backtest=True)

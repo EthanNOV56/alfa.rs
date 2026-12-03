@@ -1496,12 +1496,12 @@ pub fn combine_factors(
             *m = Some(MissingReason::Missing);
         }
     }
-    SignalValues::new(
+    Ok(SignalValues::new(
         factors[0].dates().to_vec(),
         factors[0].instruments().to_vec(),
         values,
         missing,
-    )
+    )?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1751,7 +1751,7 @@ pub fn preview_ext(
         .map_err(allocation_error)?;
     dates.extend_from_slice(&first.dates);
     instruments.extend_from_slice(&first.instruments);
-    SignalValues::new(dates, instruments, values, missing)
+    Ok(SignalValues::new(dates, instruments, values, missing)?)
 }
 
 /// CR-122 consumes validated, borrowed lagged planes one date at a time.
@@ -1842,7 +1842,7 @@ pub fn preview(
         .map_err(allocation_error)?;
     dates.extend_from_slice(&first.dates);
     instruments.extend_from_slice(&first.instruments);
-    SignalValues::new(dates, instruments, values, missing)
+    Ok(SignalValues::new(dates, instruments, values, missing)?)
 }
 
 /// CR-082 owner route. This consumes the committed lagged value planes

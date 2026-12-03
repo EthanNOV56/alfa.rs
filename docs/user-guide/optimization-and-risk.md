@@ -1,8 +1,8 @@
-# Risk Modeling & Portfolio Optimization (`alfars-risk`, `alfars-opt`)
+# Risk Modeling & Book Construction (`alfars-risk`, `alfars-book`)
 
-Allocation flows unidirectionally from signal synthesis through risk estimation, conic optimization, and multi-sleeve reconciliation:
+Allocation flows unidirectionally through risk estimation, single-sleeve book construction, multi-sleeve reconciliation, and execution (consuming signals via L0 `alfars-core` contracts without compile-time coupling to `alfars-strat`):
 
-`alfars-strat` → `alfars-risk` → `alfars-opt` → `alfars-portfolio` → `alfars-executor`
+`alfars-risk` → `alfars-book` → `alfars-portfolio` → `alfars-executor`
 
 ## Risk & Neutralization (`alfars-risk`)
 
@@ -14,9 +14,9 @@ Allocation flows unidirectionally from signal synthesis through risk estimation,
 - **Pre-Trade Bounds (`pretrade.rs`)**:
   - Translates asset-level tradability, suspension, and liquidity participation limits into feasible weight boxes `[lb_i, ub_i]`.
 
-## Conic Portfolio Optimization (`alfars-opt`)
+## Single-Sleeve Book Construction & Conic Optimization (`alfars-book`)
 
-`alfars-opt` solves daily or periodic rebalance problems natively via **Clarabel** (interior-point conic QP/SOCP solver, pure Rust, Apache-2.0):
+`alfars-book` (exposed as `alfars::book` in Rust and configured via `BookSpec` in Python) builds single-sleeve `Book` allocations via rules, constraint projection, Equal Risk Contribution (ERC), exact KKT dual bisection, or native **Clarabel** conic QP/SOCP optimization (pure Rust, Apache-2.0):
 
 $$\min_{w, t} \; -\alpha^\top w + \frac{\lambda}{2} w^\top \Sigma w + \frac{\gamma_2}{2} \|w\|_2^2 + \gamma_1 \sum_i t_i$$
 

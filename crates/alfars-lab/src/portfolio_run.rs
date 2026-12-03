@@ -2244,7 +2244,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn accepted_projection(
         lab: &super::super::AlfarsLab,
-        id: &alfars_opt::OptRunId,
+        id: &alfars_book::OptRunId,
     ) -> CommittedOptAccountProjection {
         lab.get_opt_committed_for_account(id, 512 * 1024 * 1024, 2 * 1024 * 1024 * 1024, 0)
             .expect("accepted B19 Opt/Strat owner graph reopens without current Data")
@@ -2253,8 +2253,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn projections_for(
         lab: &super::super::AlfarsLab,
-        first_id: &alfars_opt::OptRunId,
-        second_id: &alfars_opt::OptRunId,
+        first_id: &alfars_book::OptRunId,
+        second_id: &alfars_book::OptRunId,
     ) -> AcceptedProjectionPair {
         let first = accepted_projection(lab, first_id);
         let second = accepted_projection(lab, second_id);

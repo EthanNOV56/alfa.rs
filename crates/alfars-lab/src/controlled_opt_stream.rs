@@ -20,7 +20,7 @@ pub(super) trait StreamCovariance: Sized {
     fn solve(
         &self,
         input: SolveInputs<'_>,
-    ) -> Result<alfars_opt::LongOnlyControlOutput, alfars_opt::FeasibilityError>;
+    ) -> Result<alfars_book::LongOnlyControlOutput, alfars_book::FeasibilityError>;
 }
 
 impl StreamCovariance for CovarianceView {
@@ -58,7 +58,7 @@ impl StreamCovariance for CovarianceView {
     fn solve(
         &self,
         input: SolveInputs<'_>,
-    ) -> Result<alfars_opt::LongOnlyControlOutput, alfars_opt::FeasibilityError> {
+    ) -> Result<alfars_book::LongOnlyControlOutput, alfars_book::FeasibilityError> {
         let request = LongOnlyControlInput {
             asset_keys: input.asset_keys,
             target_positions: input.target_positions,
@@ -107,9 +107,9 @@ impl StreamCovariance for CompactCovarianceView {
     fn solve(
         &self,
         input: SolveInputs<'_>,
-    ) -> Result<alfars_opt::LongOnlyControlOutput, alfars_opt::FeasibilityError> {
-        alfars_opt::solve_compact_long_only_controls(
-            &alfars_opt::CompactLongOnlyControlInput {
+    ) -> Result<alfars_book::LongOnlyControlOutput, alfars_book::FeasibilityError> {
+        alfars_book::solve_compact_long_only_controls(
+            &alfars_book::CompactLongOnlyControlInput {
                 asset_keys: input.asset_keys,
                 target_positions: input.target_positions,
                 previous_weights: input.previous,

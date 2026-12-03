@@ -24,3 +24,9 @@ impl fmt::Display for AuditError {
 }
 
 impl std::error::Error for AuditError {}
+
+impl From<alfars_core::contracts::audit_ids::AuditIdError> for AuditError {
+    fn from(_: alfars_core::contracts::audit_ids::AuditIdError) -> Self {
+        AuditError::ValidationFailed
+    }
+}

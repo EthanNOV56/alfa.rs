@@ -558,7 +558,7 @@ fn decision(
         "Opt retained pure diagnostics",
     )?;
     let control = controls();
-    let input = alfars_opt::ProjectedLongOnlyControlInput {
+    let input = alfars_book::ProjectedLongOnlyControlInput {
         termination_notices: research.origin.termination_notices.as_deref(),
         projection,
         styles: &styles,
@@ -569,7 +569,7 @@ fn decision(
         controls: &control,
         max_task_allocation_bytes: solve_grant,
     };
-    let solved = alfars_opt::solve_projected_long_only_controls(&input)
+    let solved = alfars_book::solve_projected_long_only_controls(&input)
         .map_err(|e| invalid(format!("Opt {:?}: {e:?}", research.signal.rows[score_row])))?;
     #[cfg(test)]
     if initial {

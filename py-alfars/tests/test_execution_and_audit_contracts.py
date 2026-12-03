@@ -198,12 +198,12 @@ def test_af148_remote_http_backend_roundtrip_hygiene_and_fail_closed(
             pipe_local = al.Pipeline(
                 name="p_ml",
                 factors={"ml": local_fac},
-                optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.5, target_sum=1.0),
+                optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.5, target_sum=1.0),
             )
             pipe_remote = al.Pipeline(
                 name="p_ml",
                 factors={"ml": one_shot},
-                optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.5, target_sum=1.0),
+                optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.5, target_sum=1.0),
             )
             assert pipe_local.fingerprint == pipe_remote.fingerprint
             assert secret_url not in pipe_remote.fingerprint
@@ -276,7 +276,7 @@ def test_af149_compare_matrix_off_cadence_weight_diff_false_negative() -> None:
         pipe = al.Pipeline(
             name="af149_repro",
             factors={"eq": "where(close > 0.0, 1.0, nan)"},
-            optimizer=al.OptSpec(
+            optimizer=al.BookSpec(
                 solver="kkt",
                 mode="long_only",
                 gamma=1.0,
@@ -376,7 +376,7 @@ def test_af150_string_panel_and_snapshot_routing_custom_primary_key(tmp_path: pa
             pipe = al.Pipeline(
                 name="p",
                 factors={"s": "sig"},
-                optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=1.0, target_sum=1.0),
+                optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=1.0, target_sum=1.0),
                 execution=al.ExecutionSpec(
                     tier="t2",
                     sizing="nav",
@@ -499,7 +499,7 @@ def test_af152_pseudo_prod_honors_lot_rounding_greedy_topup() -> None:
             pipe = al.Pipeline(
                 name=f"af152_{rd}",
                 factors={"s": "sig"},
-                optimizer=al.OptSpec(solver="kkt", mode="long_only", gamma=1.0, max_weight=1.0, target_sum=1.0),
+                optimizer=al.BookSpec(solver="kkt", mode="long_only", gamma=1.0, max_weight=1.0, target_sum=1.0),
                 execution=al.ExecutionSpec(
                     tier="t2",
                     sizing="nav",
@@ -582,20 +582,20 @@ def _make_all_weather_panel(n_days: int = 180) -> tuple[list[str], pl.DataFrame]
 def test_af153_af155_af156_ewma_empty_factors_and_group_risk_budgets() -> None:
     # Validation checks
     with pytest.raises(ValueError):
-        al.OptSpec(solver="erc", covariance="ewma", cov_halflife=0.0)
+        al.BookSpec(solver="erc", covariance="ewma", cov_halflife=0.0)
     with pytest.raises(ValueError):
-        al.OptSpec(solver="erc", covariance="ewma", cov_diag_shrink=1.5)
+        al.BookSpec(solver="erc", covariance="ewma", cov_diag_shrink=1.5)
     with pytest.raises(ValueError):
-        al.OptSpec(solver="risk_budget", covariance="ewma", risk_budgets="equal_group")
+        al.BookSpec(solver="risk_budget", covariance="ewma", risk_budgets="equal_group")
     with pytest.raises(ValueError):
-        al.Pipeline(name="bad_kkt", factors=None, optimizer=al.OptSpec(solver="kkt"))
+        al.Pipeline(name="bad_kkt", factors=None, optimizer=al.BookSpec(solver="kkt"))
     with pytest.raises(ValueError):
-        al.Pipeline(name="bad_qp", factors={}, optimizer=al.OptSpec(solver="qp", covariance="sample"))
+        al.Pipeline(name="bad_qp", factors={}, optimizer=al.BookSpec(solver="qp", covariance="sample"))
 
     dates, df = _make_all_weather_panel(160)
     with al.AlfarsLab.from_dataframe(df, allow_custom_fields=True, cutoff=dates[-1]) as lab:
         # AF-153 + AF-155 + AF-156 combined: alpha-free Pipeline(factors=None) + EWMA + equal_group!
-        opt_eq_grp = al.OptSpec(
+        opt_eq_grp = al.BookSpec(
             solver="risk_budget",
             mode="long_only",
             covariance="ewma",
@@ -609,7 +609,7 @@ def test_af153_af155_af156_ewma_empty_factors_and_group_risk_budgets() -> None:
             target_sum=1.0,
         )
         # Round-trip serialization
-        opt_rt = al.OptSpec.from_dict(opt_eq_grp.to_dict())
+        opt_rt = al.BookSpec.from_dict(opt_eq_grp.to_dict())
         assert opt_rt.covariance == "ewma"
         assert opt_rt.cov_halflife == 40.0
         assert opt_rt.cov_diag_shrink == 0.10
@@ -651,7 +651,7 @@ def test_af153_af155_af156_ewma_empty_factors_and_group_risk_budgets() -> None:
 
         # Custom string-keyed group_risk_budgets mapping + round-trip
         grp_map = {"BOND_A": "rates", "BOND_B": "rates", "EQ_A": "equity", "EQ_B": "equity", "GOLD": "gold"}
-        opt_custom_grp = al.OptSpec(
+        opt_custom_grp = al.BookSpec(
             solver="risk_budget",
             mode="long_only",
             covariance="ewma",
@@ -664,7 +664,7 @@ def test_af153_af155_af156_ewma_empty_factors_and_group_risk_budgets() -> None:
             max_weight=1.0,
             target_sum=1.0,
         )
-        opt_custom_rt = al.OptSpec.from_dict(opt_custom_grp.to_dict())
+        opt_custom_rt = al.BookSpec.from_dict(opt_custom_grp.to_dict())
         assert opt_custom_rt.group_risk_budgets == {"equity": 0.3, "gold": 0.2, "rates": 0.5}
         pipe_custom = al.Pipeline(
             name="aw_custom_grp",
@@ -681,13 +681,13 @@ def test_af153_af155_af156_ewma_empty_factors_and_group_risk_budgets() -> None:
 
 def test_af154_opt_portfolio_drift_band_rebalance_trigger() -> None:
     with pytest.raises(ValueError):
-        al.OptSpec(solver="erc", covariance="sample", drift_band=-0.01)
+        al.BookSpec(solver="erc", covariance="sample", drift_band=-0.01)
     with pytest.raises(ValueError):
-        al.OptSpec(solver="erc", covariance="sample", max_hold_days=0)
+        al.BookSpec(solver="erc", covariance="sample", max_hold_days=0)
 
     dates, df = _make_all_weather_panel(160)
     with al.AlfarsLab.from_dataframe(df, allow_custom_fields=True, cutoff=dates[-1]) as lab:
-        opt = al.OptSpec(
+        opt = al.BookSpec(
             solver="erc",
             mode="long_only",
             covariance="ewma",
@@ -700,7 +700,7 @@ def test_af154_opt_portfolio_drift_band_rebalance_trigger() -> None:
             max_weight=1.0,
             target_sum=1.0,
         )
-        opt_rt = al.OptSpec.from_dict(opt.to_dict())
+        opt_rt = al.BookSpec.from_dict(opt.to_dict())
         assert opt_rt.drift_band == 0.03
         assert opt_rt.max_hold_days == 25
 
@@ -770,7 +770,7 @@ def test_af157_backtest_pseudo_prod_turnover_1way_schema_parity() -> None:
         pipe = al.Pipeline(
             name="schema_check",
             factors={"s": "sig"},
-            optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.5, target_sum=1.0),
+            optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.5, target_sum=1.0),
             execution=al.ExecutionSpec(tier="t2", sizing="nav", execution="open", allow_cash=True, tradable=False),
         )
         mat = lab.run_pipeline(pipe, fit_window=(dates[0], dates[2]), inference_window=(dates[3], dates[-1]))

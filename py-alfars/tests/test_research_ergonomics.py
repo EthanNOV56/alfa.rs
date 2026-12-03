@@ -115,7 +115,7 @@ def test_af026_default_mask_typed_columns_aliases_attach_and_expr_adv(tmp_path):
 
         bt = lab.backtest(
             sig_masked,
-            optimizer=alfars.OptSpec(
+            optimizer=alfars.BookSpec(
                 solver="kkt",
                 group="board_str",
                 max_group_weight=0.6,
@@ -285,7 +285,7 @@ def test_af028_execution_spec_window_slice_benchmark_backtest_many_and_plot(tmp_
                 "f1": f1,
                 "f2": f2,
                 "opt_kkt": opt,
-                "closed": (f1, alfars.OptSpec(solver="kkt", max_weight=0.5)),
+                "closed": (f1, alfars.BookSpec(solver="kkt", max_weight=0.5)),
             },
             top_k=2,
             exec=ex,
@@ -439,7 +439,7 @@ def test_af030_declarative_pipeline_and_physical_truncation_audit():
                 ),
             },
             blend=alfars.BlendSpec(method="zscore_average", weights={"ridge": 0.6, "ols": 0.4}),
-            optimizer=alfars.OptSpec(
+            optimizer=alfars.BookSpec(
                 solver="kkt",
                 mask="u_mask",
                 gamma=10.0,

@@ -25,7 +25,7 @@ use crate::opt::{
     PyDailyStyleDeclaration, PyDailyStyleReport, PyOptComparison, PyOptRun, PyOptimizeConfig,
     PyPureStylePortfolioReport,
 };
-use crate::opt_spec::{PyOptResult, PyOptSpec};
+use crate::opt_spec::{PyBookSpec, PyOptResult};
 use crate::strat::{
     PyStratFactorBenchmark, PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview,
     PyStratResearchBacktest,
@@ -177,13 +177,13 @@ impl PyOptNS {
             Some(obj) if !obj.is_none() => Some(extract_1d_i64(obj, "group_ids")?),
             _ => None,
         };
-        let sol = alfars_opt::solve_kkt_section(
+        let sol = alfars_book::solve_kkt_section(
             &a_v,
             &hp_v,
             &lb_v,
             &ub_v,
             g_v.as_deref(),
-            &alfars_opt::KktSolveParams {
+            &alfars_book::KktSolveParams {
                 gamma,
                 lam_tc: turnover_l1,
                 max_group_weight,
@@ -342,8 +342,8 @@ impl PyOptNS {
             let lab_ref = self.lab.borrow(py);
             lab_ref.resolve_mask_any(py, &mask)?
         };
-        let eff_spec: PyOptSpec = match eff_spec_arg {
-            None => PyOptSpec::new(
+        let eff_spec: PyBookSpec = match eff_spec_arg {
+            None => PyBookSpec::new(
                 solver,
                 mode,
                 eff_mask.as_ref().map(|m| m.bind(py)),
@@ -388,7 +388,7 @@ impl PyOptNS {
                 solver_tol,
                 solver_max_iter,
             )?,
-            Some(s_obj) if s_obj.is_none() => PyOptSpec::new(
+            Some(s_obj) if s_obj.is_none() => PyBookSpec::new(
                 solver,
                 mode,
                 eff_mask.as_ref().map(|m| m.bind(py)),
@@ -434,13 +434,13 @@ impl PyOptNS {
                 solver_max_iter,
             )?,
             Some(s_obj) => {
-                let s_ref = s_obj.extract::<PyRef<'_, PyOptSpec>>().map_err(|_| {
+                let s_ref = s_obj.extract::<PyRef<'_, PyBookSpec>>().map_err(|_| {
                     let ty = s_obj
                         .get_type()
                         .name()
                         .map(|n| n.to_string())
                         .unwrap_or_else(|_| "unknown".to_string());
-                    PyTypeError::new_err(format!("spec must be an OptSpec (got {ty})"))
+                    PyTypeError::new_err(format!("spec must be a BookSpec (got {ty})"))
                 })?;
                 if mask_was_set || (!s_ref._has_mask() && eff_mask.is_some()) {
                     s_ref.with_mask(eff_mask.as_ref().map(|m| m.bind(py)))?
@@ -815,7 +815,7 @@ impl PyOptNS {
 
         let default_opt_spec: Option<Bound<'_, PyAny>> = if !has_spec {
             let max_w = 0.10f64.into_pyobject(py)?.into_any();
-            let sp = PyOptSpec::new(
+            let sp = PyBookSpec::new(
                 "kkt",
                 "long_only",
                 None,
@@ -921,7 +921,7 @@ impl PyOptNS {
     }
 
     fn get(&self, py: Python<'_>, run_id: String) -> PyResult<PyOptRun> {
-        let id = alfars_opt::OptRunId::parse(&run_id)
+        let id = alfars_book::OptRunId::parse(&run_id)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let lab_ref = self.lab.borrow(py);
         let lab = checked_lab(&lab_ref.inner)?;

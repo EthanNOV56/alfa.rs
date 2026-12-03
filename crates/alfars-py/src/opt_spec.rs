@@ -38,17 +38,17 @@ fn opt_spec_err(e: alfars_lab::LabError) -> PyErr {
     }
 }
 
-/// Declarative portfolio optimization specification (QP, KKT, ERC, Risk Budget).
-/// `risk_aversion` / `gamma` scales daily return variance; `turnover_l1` scales in alpha units.
-#[pyclass(name = "OptSpec", from_py_object)]
+/// Declarative single-sleeve book construction & portfolio optimization specification (QP, KKT, ERC, Risk Budget).
+/// Covariance (`Sigma`) is estimated in daily return variance units; `risk_aversion` / `gamma` scales daily return variance; `turnover_l1` scales in alpha units.
+#[pyclass(name = "BookSpec", from_py_object)]
 #[derive(Clone)]
-pub struct PyOptSpec {
+pub struct PyBookSpec {
     pub(super) inner: alfars_lab::research_opt::ResearchOptSpec,
     pub(super) extras: alfars_lab::research_opt::ResearchOptExtras,
 }
 
 #[pymethods]
-impl PyOptSpec {
+impl PyBookSpec {
     #[new]
     #[pyo3(signature = (
         *,
@@ -423,7 +423,7 @@ impl PyOptSpec {
         let has_grb_arg = group_risk_budgets.is_some_and(|o| !o.is_none());
         if has_rb_arg && has_grb_arg {
             return Err(PyValueError::new_err(
-                "OptSpec: pass either risk_budgets= or group_risk_budgets=, not both",
+                "BookSpec: pass either risk_budgets= or group_risk_budgets=, not both",
             ));
         }
         let mut risk_budgets_spec: Option<alfars_lab::research_opt::RiskBudgetsSpec> =
@@ -918,7 +918,7 @@ impl PyOptSpec {
         self.inner.solver_max_iter
     }
 
-    /// Return a cloned `OptSpec` with `mask` replaced (preserving all other fields & planes).
+    /// Return a cloned `BookSpec` with `mask` replaced (preserving all other fields & planes).
     pub(crate) fn with_mask(&self, mask: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         let mut cloned = self.clone();
         cloned.extras.mask_plane = None;
@@ -940,7 +940,7 @@ impl PyOptSpec {
         Ok(cloned)
     }
 
-    /// Serialize this `OptSpec` into a JSON-compatible dictionary (requires no in-memory `Factor` planes).
+    /// Serialize this `BookSpec` into a JSON-compatible dictionary (requires no in-memory `Factor` planes).
     pub(crate) fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         if self.extras.mask_plane.is_some()
             || self.extras.max_weight_plane.is_some()
@@ -953,7 +953,7 @@ impl PyOptSpec {
             || self.extras.gross_limit_plane.is_some()
         {
             return Err(PyValueError::new_err(
-                "OptSpec containing in-memory Factor planes cannot be serialized; use field/Expr strings",
+                "BookSpec containing in-memory Factor planes cannot be serialized; use field/Expr strings",
             ));
         }
         let d = PyDict::new(py);
@@ -1052,7 +1052,7 @@ impl PyOptSpec {
         Ok(d.into_any().unbind())
     }
 
-    /// Reconstruct an `OptSpec` from a dictionary created by `to_dict()`.
+    /// Reconstruct a `BookSpec` from a dictionary created by `to_dict()`.
     #[classmethod]
     fn from_dict(
         cls: &Bound<'_, pyo3::types::PyType>,
@@ -1064,7 +1064,7 @@ impl PyOptSpec {
 
     fn __repr__(&self) -> String {
         format!(
-            "OptSpec(solver={:?}, mode={:?}, covariance={:?}, gamma={}, turnover_l1={}, max_weight={})",
+            "BookSpec(solver={:?}, mode={:?}, covariance={:?}, gamma={}, turnover_l1={}, max_weight={})",
             self.inner.solver.as_str(),
             self.inner.mode.as_str(),
             self.inner.covariance.as_str(),

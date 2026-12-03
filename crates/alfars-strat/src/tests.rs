@@ -2,7 +2,7 @@
 //! Test names carry the `lane3_` prefix so `cargo test --lib lane3_` matches.
 
 use crate::*;
-use alfars_audit::ApprovalId;
+use alfars_core::contracts::audit_ids::ApprovalId;
 use alfars_core::temporal::{Date, DateRange, Frequency, Timestamp, TradingDate};
 use alfars_data::{
     AssetClass, BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion,

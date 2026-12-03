@@ -11,7 +11,6 @@ repository.workspace = true
 ahash.workspace = true
 alfars-core.workspace = true
 alfars-data.workspace = true
-alfars-persistence.workspace = true
 arrow.workspace = true
 bytes.workspace = true
 chrono.workspace = true

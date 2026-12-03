@@ -7,11 +7,11 @@
 
 use std::collections::BTreeMap;
 
-use alfars_core::temporal::{Date, Timestamp, TradingDate};
-use alfars_opt::{
+use alfars_book::{
     KktSolveParams, ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, solve_kkt_section,
     solve_research_qp, solve_risk_budget,
 };
+use alfars_core::temporal::{Date, Timestamp, TradingDate};
 use alfars_strat::{
     FeatureTransformKind, ImputePolicy, OnlineExpertConfig, live_weights_as_of,
     predict_online_live_row, transform_and_impute_cs_row, transform_cs_row_in_place,
@@ -475,7 +475,7 @@ pub struct LiveOptExtras<'a> {
 }
 
 /// Solve a single unlagged bar-`as_of` optimization step for `T+1 Open` target weights,
-/// honoring `OptSpec.rebalance_every`, `rebalance_anchor`, NaN-preserving covariance
+/// honoring `BookSpec.rebalance_every`, `rebalance_anchor`, NaN-preserving covariance
 /// (`warmup_cov` parity), active risk / `equal_weight` benchmark, `Signed` mode, and
 /// `ERC` / `RiskBudget` (`AF-092`, `AF-115`, `AF-127`, `AF-128`, `AF-129`, `AF-144`).
 #[allow(clippy::too_many_arguments)]
@@ -1228,7 +1228,7 @@ pub fn solve_live_opt_step_with_extras(
 }
 
 /// Solve a single unlagged bar-`as_of` optimization step for `T+1 Open` target weights,
-/// honoring `OptSpec.rebalance_every` & `rebalance_anchor` (`AF-092`).
+/// honoring `BookSpec.rebalance_every` & `rebalance_anchor` (`AF-092`).
 #[allow(clippy::too_many_arguments)]
 pub fn solve_live_opt_step_with_cadence(
     as_of_date: &str,

@@ -314,7 +314,7 @@ def test_af114_af123_af121_signed_pseudo_prod_nav_oracle_and_all_zero() -> None:
     # --- AF-114: run_pseudo_prod preserves signed/negative weights & matches run_pipeline ---
     pipe_mn = al.Pipeline(
         factors={"alpha": "cs_zscore(sig_a)"},
-        optimizer=al.OptSpec(
+        optimizer=al.BookSpec(
             solver="qp",
             mode="market_neutral",
             max_weight=0.30,
@@ -585,7 +585,7 @@ def test_af115_af144_staggered_listing_sample_cov_oracle_and_live_warmup_parity(
 
     # 1) Late-listed asset (5d < cov_min_obs=20) must be excluded (w == 0) across all 3 cov models
     for cov_kind in ("diagonal", "ledoit_wolf", "sample"):
-        spec = al.OptSpec(
+        spec = al.BookSpec(
             solver="qp",
             mode="long_only",
             covariance=cov_kind,
@@ -601,7 +601,7 @@ def test_af115_af144_staggered_listing_sample_cov_oracle_and_live_warmup_parity(
 
     # 2) Exact sample covariance cross-check vs np.cov(..., ddof=1) + SciPy SLSQP oracle
     t_check = n_days - 1
-    spec_sample = al.OptSpec(
+    spec_sample = al.BookSpec(
         solver="qp",
         mode="long_only",
         covariance="sample",
@@ -681,7 +681,7 @@ def test_af116_af117_qp_no_negative_or_zero_signal_dust() -> None:
     # AF-116: long_only QP strictly >= 0.0
     opt_lo = lab.opt.optimize(
         "cs_zscore(sig_a)",
-        spec=al.OptSpec(solver="qp", mode="long_only", max_weight=0.40, regularization_l2=0.01),
+        spec=al.BookSpec(solver="qp", mode="long_only", max_weight=0.40, regularization_l2=0.01),
     )
     assert float(np.min(opt_lo.values)) >= 0.0
     bt_lo = lab.backtest(opt_lo, mode="long_only", tier="t2", execution="open", tradable=False)
@@ -704,7 +704,7 @@ def test_af116_af117_qp_no_negative_or_zero_signal_dust() -> None:
 
     opt_mn = lab.opt.optimize(
         f_mixed,
-        spec=al.OptSpec(
+        spec=al.BookSpec(
             solver="qp",
             mode="market_neutral",
             max_weight=0.40,
@@ -731,7 +731,7 @@ def test_af116_af117_qp_no_negative_or_zero_signal_dust() -> None:
 def test_af118_single_rebalance_interface_and_hold_off_cadence() -> None:
     """AF-118:
     - ExecutionSpec no longer exposes `rebalance` / `rebalance_threshold` (raises TypeError).
-    - OptSpec(rebalance_every=5) + run_pipeline has exact 0.0 turnover on hold_off_cadence days
+    - BookSpec(rebalance_every=5) + run_pipeline has exact 0.0 turnover on hold_off_cadence days
       and matches run_pseudo_prod(...).compare_matrix(run).
     """
     with pytest.raises(TypeError):
@@ -750,7 +750,7 @@ def test_af118_single_rebalance_interface_and_hold_off_cadence() -> None:
 
     pipe = al.Pipeline(
         factors={"alpha": "cs_rank(sig_a)"},
-        optimizer=al.OptSpec(
+        optimizer=al.BookSpec(
             solver="kkt",
             mode="long_only",
             max_weight=0.50,
@@ -999,7 +999,7 @@ def test_af119_af120_af130_af131_futures_suite(tmp_path: Path) -> None:
     # AF-130 + AF-119: snapshot routing to real contract L1 snapshots + two-leg roll-day execution
     pipe_fut = al.Pipeline(
         factors={"sig": "fut_sig"},
-        optimizer=al.OptSpec(solver="qp", mode="signed", max_weight=0.50, regularization_l2=0.1),
+        optimizer=al.BookSpec(solver="qp", mode="signed", max_weight=0.50, regularization_l2=0.1),
         execution=al.ExecutionSpec(
             tier="t2",
             sizing="nav",
@@ -1258,7 +1258,7 @@ def test_af125_pseudo_prod_cadence_hard_exit_and_cache_sweep() -> None:
 
     pipe = al.Pipeline(
         factors={"alpha": "cs_rank(sig_a)"},
-        optimizer=al.OptSpec(
+        optimizer=al.BookSpec(
             solver="kkt",
             mode="long_only",
             mask="elig_flag > 0.5",
@@ -1331,13 +1331,13 @@ def test_af126_external_factor_in_pipeline() -> None:
     pipe1 = al.Pipeline(
         factors={"ext": f1, "mom": "cs_rank(close)"},
         blend=al.BlendSpec(method="rank_average"),
-        optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.50),
+        optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.50),
         execution=al.ExecutionSpec(tier="t2", sizing="nav", execution="open", booksize=100_000.0),
     )
     pipe2 = al.Pipeline(
         factors={"ext": f2, "mom": "cs_rank(close)"},
         blend=al.BlendSpec(method="rank_average"),
-        optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.50),
+        optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.50),
         execution=al.ExecutionSpec(tier="t2", sizing="nav", execution="open", booksize=100_000.0),
     )
     assert pipe1.fingerprint != pipe2.fingerprint
@@ -1375,8 +1375,8 @@ def test_af126_external_factor_in_pipeline() -> None:
 
 def test_af127_erc_and_risk_budget_numpy_oracle_and_live_parity() -> None:
     """AF-127:
-    - `OptSpec(solver='erc', covariance='ledoit_wolf')` and
-      `OptSpec(solver='risk_budget', risk_budgets=[0.5, 0.3, 0.2], covariance='sample')`
+    - `BookSpec(solver='erc', covariance='ledoit_wolf')` and
+      `BookSpec(solver='risk_budget', risk_budgets=[0.5, 0.3, 0.2], covariance='sample')`
       achieve `max |RC_i / sigma_p - b_i| < 1e-6` verified against independent NumPy
       risk-contribution calculation (`w * (Sigma @ w) / (w @ Sigma @ w)`), and match `predict_live`.
     """
@@ -1428,7 +1428,7 @@ def test_af127_erc_and_risk_budget_numpy_oracle_and_live_parity() -> None:
 
     # 1) Risk Budgeting with covariance="sample" & exact NumPy risk contribution check
     budgets = np.array([0.5, 0.3, 0.2], dtype=np.float64)
-    spec_rb = al.OptSpec(
+    spec_rb = al.BookSpec(
         solver="risk_budget",
         risk_budgets=[0.5, 0.3, 0.2],
         covariance="sample",
@@ -1457,7 +1457,7 @@ def test_af127_erc_and_risk_budget_numpy_oracle_and_live_parity() -> None:
         assert abs(live_rb_map[c] - w_rb[j]) < 1e-6
 
     # 2) ERC with covariance="ledoit_wolf" + predict_live parity + distinct-vol ordering (low vol gets higher weight)
-    spec_erc = al.OptSpec(
+    spec_erc = al.BookSpec(
         solver="erc",
         covariance="ledoit_wolf",
         cov_lookback=60,
@@ -1472,7 +1472,7 @@ def test_af127_erc_and_risk_budget_numpy_oracle_and_live_parity() -> None:
     # Also verify ERC with sample covariance achieves exact equal 1/3 risk contributions (< 1e-6)
     res_erc_s = lab.opt.optimize(
         "sig",
-        spec=al.OptSpec(solver="erc", covariance="sample", cov_lookback=60, cov_min_obs=20, max_weight=1.0),
+        spec=al.BookSpec(solver="erc", covariance="sample", cov_lookback=60, cov_min_obs=20, max_weight=1.0),
     )
     w_erc_s = np.array([res_erc_s.values[t_eval, res_erc_s.symbols.index(c)] for c in codes], dtype=np.float64)
     rc_erc = (w_erc_s * (sigma_sample @ w_erc_s)) / float(w_erc_s @ sigma_sample @ w_erc_s)
@@ -1493,7 +1493,7 @@ def test_af127_erc_and_risk_budget_numpy_oracle_and_live_parity() -> None:
 
 def test_af128_benchmark_active_risk_and_live_pseudo_prod_parity() -> None:
     """AF-128:
-    - `OptSpec(solver='qp', benchmark_weights='equal_weight', max_active_weight=0.05)`
+    - `BookSpec(solver='qp', benchmark_weights='equal_weight', max_active_weight=0.05)`
       defaults `active_risk` to `True`, enforces `|w_i - w_{b,i}| <= 0.05 + 1e-7`,
       shrinks toward `w_b` as `risk_aversion` increases, and matches `predict_live` / `run_pseudo_prod`.
     """
@@ -1505,7 +1505,7 @@ def test_af128_benchmark_active_risk_and_live_pseudo_prod_parity() -> None:
         data_range=(dates[0].isoformat(), dates[-1].isoformat()),
     )
 
-    spec_low_ra = al.OptSpec(
+    spec_low_ra = al.BookSpec(
         solver="qp",
         mode="long_only",
         covariance="ledoit_wolf",
@@ -1516,7 +1516,7 @@ def test_af128_benchmark_active_risk_and_live_pseudo_prod_parity() -> None:
         risk_aversion=2.0,
         max_weight=0.50,
     )
-    spec_high_ra = al.OptSpec(
+    spec_high_ra = al.BookSpec(
         solver="qp",
         mode="long_only",
         covariance="ledoit_wolf",
@@ -1527,12 +1527,12 @@ def test_af128_benchmark_active_risk_and_live_pseudo_prod_parity() -> None:
         risk_aversion=500.0,
         max_weight=0.50,
     )
-    # active_risk defaults to None on OptSpec and resolves to True when benchmark_weights is set
+    # active_risk defaults to None on BookSpec and resolves to True when benchmark_weights is set
     assert spec_low_ra.active_risk is None
 
     res_low = lab.opt.optimize("cs_zscore(sig_a)", spec=spec_low_ra)
     res_high = lab.opt.optimize("cs_zscore(sig_a)", spec=spec_high_ra)
-    spec_explicit_true = al.OptSpec(
+    spec_explicit_true = al.BookSpec(
         solver="qp",
         mode="long_only",
         covariance="ledoit_wolf",
@@ -1590,7 +1590,7 @@ def test_af128_benchmark_active_risk_and_live_pseudo_prod_parity() -> None:
 
 def test_af129_directional_signed_qp_and_net_bounds() -> None:
     """AF-129:
-    - `OptSpec(solver='qp', mode='signed', max_weight=1.0)` on 1-asset & 3-asset directional CTA
+    - `BookSpec(solver='qp', mode='signed', max_weight=1.0)` on 1-asset & 3-asset directional CTA
       produces valid all-long / all-short weights, respects `net_bounds=(-0.2, 0.5)`, and executes
       end-to-end through `run_pipeline` & `run_pseudo_prod`.
     """
@@ -1606,7 +1606,7 @@ def test_af129_directional_signed_qp_and_net_bounds() -> None:
     )
     pipe1 = al.Pipeline(
         factors={"s": "dir_sig"},
-        optimizer=al.OptSpec(solver="qp", mode="signed", max_weight=1.0, regularization_l2=0.01),
+        optimizer=al.BookSpec(solver="qp", mode="signed", max_weight=1.0, regularization_l2=0.01),
         execution=al.ExecutionSpec(tier="t2", sizing="nav", execution="open", booksize=100_000.0),
     )
     inf1 = (dates1[3].isoformat(), dates1[-1].isoformat())
@@ -1632,7 +1632,7 @@ def test_af129_directional_signed_qp_and_net_bounds() -> None:
     )
     pipe3 = al.Pipeline(
         factors={"s": "cta_all_same"},
-        optimizer=al.OptSpec(
+        optimizer=al.BookSpec(
             solver="qp",
             mode="signed",
             max_weight=1.0,
@@ -1752,7 +1752,7 @@ def test_af132_online_expert_oracle_pipeline_pseudo_prod_and_truncation() -> Non
                 min_obs=5,
             )
         },
-        optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.35),
+        optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.35),
         execution=al.ExecutionSpec(tier="t2", sizing="nav", execution="open", booksize=100_000.0),
     )
     mat_run = lab.run_pipeline(pipe, fit_window=fit_win, inference_window=inf_win)
@@ -1875,7 +1875,7 @@ def test_af133_lgbm_multiclass_and_monotone_constraints() -> None:
                 monotone_constraints={"f_pos": 1, "f_neg": -1},
             )
         },
-        optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.25),
+        optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.25),
         execution=al.ExecutionSpec(tier="t2", sizing="nav", execution="open", booksize=100_000.0),
     )
     run_mc = lab.run_pipeline(pipe_mc, fit_window=fit_win, inference_window=inf_win)
@@ -2013,7 +2013,7 @@ def test_af134_min_commission_brokerage_only_oracle_and_validation() -> None:
     # Matrix NAV vs run_pseudo_prod parity with cn_ashare_pit + min_commission=5.0
     pipe = al.Pipeline(
         factors={"a": "cs_rank(sig_a)"},
-        optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.40),
+        optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.40),
         execution=al.ExecutionSpec(
             tier="t2",
             sizing="nav",
@@ -2162,7 +2162,7 @@ def test_af137_single_factor_linear_spec_pipeline_and_pseudo_prod() -> None:
         pipe = al.Pipeline(
             factors={"only_one": "cs_rank(sig_a)"},
             models={"lin": al.LinearSpec(**spec_kwargs)},
-            optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.40),
+            optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.40),
             execution=al.ExecutionSpec(tier="t2", sizing="nav", execution="open", booksize=100_000.0),
         )
         mat_run = lab.run_pipeline(pipe, fit_window=fit_win, inference_window=inf_win)
@@ -2435,16 +2435,16 @@ def test_af142_af145_unlisted_nan_preservation_and_competition_ranks() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 22. AF-143: OptSpec rebalance_anchor date format normalization
+# 22. AF-143: BookSpec rebalance_anchor date format normalization
 # ---------------------------------------------------------------------------
 
 
 def test_af143_opt_spec_rebalance_anchor_date_normalization() -> None:
-    """AF-143: `OptSpec(rebalance_every=5, rebalance_anchor=...)` accepts YYYYMMDD,
+    """AF-143: `BookSpec(rebalance_every=5, rebalance_anchor=...)` accepts YYYYMMDD,
     YYYY-MM-DD, int, and datetime.date uniformly and normalizes to '2024-01-05'.
     """
     for raw_anchor in ("20240105", "2024-01-05", 20240105, dt.date(2024, 1, 5)):
-        spec = al.OptSpec(rebalance_every=5, rebalance_anchor=raw_anchor)
+        spec = al.BookSpec(rebalance_every=5, rebalance_anchor=raw_anchor)
         assert spec.rebalance_anchor == "2024-01-05", f"Failed normalization for {raw_anchor!r}"
 
 
@@ -2563,7 +2563,7 @@ def test_af146_ml_export_bundle_and_import_predictions_roundtrip(tmp_path: Path)
     pipe = al.Pipeline(
         factors={"colab": imported_factor, "mom": "cs_rank(close)"},
         blend=al.BlendSpec(method="rank_average"),
-        optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=0.45),
+        optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=0.45),
         execution=al.ExecutionSpec(tier="t2", sizing="nav", execution="open", booksize=100_000.0),
     )
     inf_win = (dates[5].isoformat(), dates[-1].isoformat())
@@ -2796,7 +2796,7 @@ def test_v0130_blocker1_path_dependent_opt_bypasses_pseudo_prod_cache() -> None:
 
     pipe_path_dep = al.Pipeline(
         factors={"alpha": "cs_rank(sig_a)"},
-        optimizer=al.OptSpec(
+        optimizer=al.BookSpec(
             solver="kkt",
             mode="long_only",
             max_weight=0.50,
@@ -2837,7 +2837,7 @@ def test_v0130_blocker1_path_dependent_opt_bypasses_pseudo_prod_cache() -> None:
     # Stateless optimizer still hits the session cache with exact target_weights equality.
     pipe_stateless = al.Pipeline(
         factors={"alpha": "cs_rank(sig_a)"},
-        optimizer=al.OptSpec(
+        optimizer=al.BookSpec(
             solver="kkt",
             mode="long_only",
             max_weight=0.50,
@@ -2861,7 +2861,7 @@ def test_v0130_blocker1_path_dependent_opt_bypasses_pseudo_prod_cache() -> None:
 def test_v0130_blocker2_pseudo_prod_with_in_memory_factor_plane_in_opt_spec() -> None:
     """AF-125 Blocker #2 regression:
     `run_pseudo_prod` MUST succeed cleanly (bypassing target cache instead of raising ValueError)
-    when `OptSpec` carries non-serializable in-memory `Factor` planes (`max_weight=f_cap` or
+    when `BookSpec` carries non-serializable in-memory `Factor` planes (`max_weight=f_cap` or
     `benchmark_weights=f_bench`).
     """
     codes = ["A", "B", "C", "D"]
@@ -2906,7 +2906,7 @@ def test_v0130_blocker2_pseudo_prod_with_in_memory_factor_plane_in_opt_spec() ->
 
     pipe_cap = al.Pipeline(
         factors={"alpha": "cs_rank(sig_a)"},
-        optimizer=al.OptSpec(solver="kkt", mode="long_only", max_weight=f_cap),
+        optimizer=al.BookSpec(solver="kkt", mode="long_only", max_weight=f_cap),
         execution=exec_spec,
     )
     pp_cap = lab.run_pseudo_prod(pipe_cap, window=inf_win, initial_cash=200_000.0)
@@ -2916,7 +2916,7 @@ def test_v0130_blocker2_pseudo_prod_with_in_memory_factor_plane_in_opt_spec() ->
 
     pipe_bench = al.Pipeline(
         factors={"alpha": "cs_rank(sig_a)"},
-        optimizer=al.OptSpec(
+        optimizer=al.BookSpec(
             solver="qp",
             mode="long_only",
             max_weight=0.60,
@@ -2979,7 +2979,7 @@ def test_v0130_warning3_signed_pseudo_prod_bankruptcy_floor() -> None:
         )
         pipe = al.Pipeline(
             factors={"alpha": "sig_a"},
-            optimizer=al.OptSpec(
+            optimizer=al.BookSpec(
                 solver="qp",
                 mode="signed",
                 max_weight=1.0,

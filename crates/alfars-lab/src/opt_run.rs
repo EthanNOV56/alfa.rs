@@ -5,6 +5,10 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use alfars_book::{
+    Book, NeutralOptInput, NeutralityInputs, NumericalQualityMarkers, OptProblemArtifact, OptRunId,
+    OptRunRequest, OptSolveEvidence, OptSolveOutput, Optimizer, SolveStatus, WeightArtifactId,
+};
 use alfars_core::resource::{
     AllocationLedger, BoundedJsonDeserializeError, BoundedJsonLimits, FixedNodeProbe,
     parse_bounded_json,
@@ -12,10 +16,6 @@ use alfars_core::resource::{
 use alfars_core::temporal::{ResearchCutoff, VisibilityCtx};
 use alfars_data::universe::UniverseLake;
 use alfars_diag::{DiagEngine, OptCmpReport};
-use alfars_opt::{
-    Book, NeutralOptInput, NeutralityInputs, NumericalQualityMarkers, OptProblemArtifact, OptRunId,
-    OptRunRequest, OptSolveEvidence, OptSolveOutput, Optimizer, SolveStatus, WeightArtifactId,
-};
 use alfars_persistence::{Checkpoint, CheckpointInsert};
 use alfars_risk::{RiskService, StyleExposureInput};
 
@@ -222,7 +222,7 @@ pub(super) struct OptWeightArtifact {
 
 impl OptWeightArtifact {
     fn validate_owner(&self) -> Result<(), LabError> {
-        let expected = alfars_opt::neutral::derive_weight_artifact_id(
+        let expected = alfars_book::neutral::derive_weight_artifact_id(
             &self.problem_fingerprint,
             &self.asset_keys,
             &self.weights,
@@ -1324,7 +1324,7 @@ pub struct OptPreparation {
     pub(super) style_fingerprint: String,
     #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub(super) style_owners: Vec<OptStyleOwnerEndpoint>,
-    pub(super) resource_plan: alfars_opt::OptResourcePlan,
+    pub(super) resource_plan: alfars_book::OptResourcePlan,
 }
 
 impl OptPreparation {
@@ -1464,7 +1464,7 @@ struct ResolvedOptInputs {
     covariance: alfars_risk::CovarianceView,
     styles: alfars_risk::StyleExposureView,
     style_owners: Vec<OptStyleOwnerEndpoint>,
-    resource_plan: alfars_opt::OptResourcePlan,
+    resource_plan: alfars_book::OptResourcePlan,
     research_cutoff_micros: u64,
     research_scope_id: String,
     calendar_fingerprint: String,
@@ -1736,12 +1736,12 @@ impl AlfarsLab {
             .enumerate()
             .filter(|(index, value)| !universe.industries().industries()[..*index].contains(value))
             .count();
-        let resource_plan = alfars_opt::preflight_neutral_resource_plan(
+        let resource_plan = alfars_book::preflight_neutral_resource_plan(
             request,
             n,
             group_count,
             industry_name_bytes,
-            alfars_opt::OptResourceUsage {
+            alfars_book::OptResourceUsage {
                 sessions: returns.dates().len(),
                 source_owner_bytes,
             },
@@ -1821,8 +1821,15 @@ impl AlfarsLab {
         let styles = risk
             .style_exposures(style_input, request.rebalance_at)
             .map_err(|error| opt_error("style owner view", error))?;
-        let neutral = NeutralOptInput::from_strat_record(request, &record, &record.signal)
-            .map_err(|error| opt_error("neutral Strat projection", error))?;
+        record
+            .validate()
+            .map_err(|error| opt_error("Strat owner validation failed", error))?;
+        let neutral = NeutralOptInput::from_signal_ref(
+            request,
+            record.as_signal_artifact_ref(),
+            &record.signal,
+        )
+        .map_err(|error| opt_error("neutral Strat projection", error))?;
         Ok(ResolvedOptInputs {
             neutral,
             universe,
@@ -2537,12 +2544,12 @@ fn validate_opt_task_identity(
 #[cfg(test)]
 pub mod tests {
     use alfars_audit::{AuditEngine, SignerHandle};
+    use alfars_book::{
+        Book, NeutralityInputs, NumericalQualityMarkers, Optimizer, SolveStatus, WeightArtifactId,
+    };
     use alfars_core::temporal::{FrozenClock, ResearchCutoff};
     use alfars_data::StorageHandle;
     use alfars_diag::DiagEngine;
-    use alfars_opt::{
-        Book, NeutralityInputs, NumericalQualityMarkers, Optimizer, SolveStatus, WeightArtifactId,
-    };
     use alfars_persistence::PersistenceStore;
 
     use super::*;
@@ -2689,14 +2696,14 @@ pub mod tests {
     #[test]
     fn opt_endpoint_payload_identity_rejects_tamper() {
         let (input, covariance, industries, benchmark, styles) =
-            alfars_opt::test_real_neutral_inputs(256 * 1024 * 1024);
+            alfars_book::test_real_neutral_inputs(256 * 1024 * 1024);
         let neutrality = NeutralityInputs {
             industries: &industries,
             benchmark: &benchmark,
             styles: &styles,
         };
         let resource_plan =
-            alfars_opt::test_real_neutral_resource_plan(&input, &industries, &styles)
+            alfars_book::test_real_neutral_resource_plan(&input, &industries, &styles)
                 .expect("real direct resource plan");
         let output = Optimizer::new()
             .optimize_neutral(&input, None, &covariance, &neutrality, &resource_plan)
@@ -3196,19 +3203,19 @@ max_task_allocation_bytes = 2147483648
             "the primary real Factor -> Strat -> Opt journey must use the native LightGBM model"
         );
 
-        let opt_request = alfars_opt::OptRunRequest {
+        let opt_request = alfars_book::OptRunRequest {
             strat_fingerprint: strat.deterministic_fingerprint.clone(),
             rebalance_at: alfars_core::temporal::Timestamp::from_civil_utc(2024, 5, 20, 7, 0, 0, 0)
                 .unwrap(),
             previous_run: None,
             universe_name: "hs300_rust_opt".into(),
             return_dataset_name: "stock_1d".into(),
-            style_set: alfars_opt::ChinaStyleExposureSet {
+            style_set: alfars_book::ChinaStyleExposureSet {
                 dimensions: release_ids
                     .into_iter()
                     .enumerate()
                     .map(
-                        |(index, release_id)| alfars_opt::ChinaStyleExposureDimension {
+                        |(index, release_id)| alfars_book::ChinaStyleExposureDimension {
                             name: format!("expr_style_{index}"),
                             release_id,
                             preprocess: alfars_risk::ExposurePreprocessDeclaration {
@@ -3223,16 +3230,16 @@ max_task_allocation_bytes = 2147483648
                 lookback_sessions: 2,
                 minimum_observations: 2,
             },
-            objective: alfars_opt::NeutralObjectiveDeclaration {
+            objective: alfars_book::NeutralObjectiveDeclaration {
                 risk_aversion: 1.0,
                 turnover_l2: 0.0,
                 regularization_l2: 1e-6,
             },
-            solver: alfars_opt::ClarabelSolverDeclaration {
+            solver: alfars_book::ClarabelSolverDeclaration {
                 tolerance: 1e-14,
                 max_iterations: 500,
             },
-            constraints: alfars_opt::NeutralConstraintDeclaration {
+            constraints: alfars_book::NeutralConstraintDeclaration {
                 max_position: Some(0.1),
                 industry_neutral: true,
                 style_neutral: true,

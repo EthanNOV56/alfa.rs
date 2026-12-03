@@ -61,9 +61,11 @@ pub use research_qp::{
 pub use risk_model::SharedRiskModelId;
 
 use alfars_audit::{AuditEventKind, AuditPayload, AuditSink};
+use alfars_core::contracts::signal::{
+    MappingShape, SignConvention, Signal, SignalCtx, SignalMapping, SignalValues,
+};
 use alfars_core::temporal::{Timestamp, TradingDate};
 use alfars_risk::{ConstraintDecl, CovarianceView, PortfolioBudget, RiskModelId};
-use alfars_strat::{Signal, SignalCtx, SignalMapping, SignalValues};
 use std::cell::RefCell;
 
 /// BlackLitterman view input surface (cr-042 F-5e'): k views × n assets.
@@ -405,8 +407,8 @@ pub fn map_positions(signal: &SignalValues, mapping: &SignalMapping) -> Vec<Vec<
                 signal.values[i]
             };
             let mut p = match &mapping.shape {
-                alfars_strat::MappingShape::Linear { slope, intercept } => slope * v + intercept,
-                alfars_strat::MappingShape::QuantileBuckets { breaks, positions } => {
+                MappingShape::Linear { slope, intercept } => slope * v + intercept,
+                MappingShape::QuantileBuckets { breaks, positions } => {
                     let mut idx = 0usize;
                     for (k, b) in breaks.iter().enumerate() {
                         if v >= *b {
@@ -415,7 +417,7 @@ pub fn map_positions(signal: &SignalValues, mapping: &SignalMapping) -> Vec<Vec<
                     }
                     positions[idx.min(positions.len().saturating_sub(1))]
                 }
-                alfars_strat::MappingShape::SignAndSize { long, short } => {
+                MappingShape::SignAndSize { long, short } => {
                     if v > 0.0 {
                         *long
                     } else if v < 0.0 {
@@ -424,7 +426,7 @@ pub fn map_positions(signal: &SignalValues, mapping: &SignalMapping) -> Vec<Vec<
                         0.0
                     }
                 }
-                alfars_strat::MappingShape::Rank => {
+                MappingShape::Rank => {
                     // Cross-sectional fractional rank in [0,1] (cr-042).
                     let mut pairs: Vec<(f64, usize)> = (0..n_assets)
                         .filter_map(|a2| {
@@ -446,7 +448,7 @@ pub fn map_positions(signal: &SignalValues, mapping: &SignalMapping) -> Vec<Vec<
                         })
                         .unwrap_or(0.0)
                 }
-                alfars_strat::MappingShape::ZScore => {
+                MappingShape::ZScore => {
                     // Cross-sectional z-score (mean/std) per date (cr-042).
                     let vals: Vec<f64> = (0..n_assets)
                         .filter_map(|a2| {
@@ -461,7 +463,7 @@ pub fn map_positions(signal: &SignalValues, mapping: &SignalMapping) -> Vec<Vec<
                     let std = var.sqrt();
                     if std > 1e-12 { (v - mean) / std } else { 0.0 }
                 }
-                alfars_strat::MappingShape::BoxCox { lambda } => {
+                MappingShape::BoxCox { lambda } => {
                     // Positive-domain Box-Cox; non-positive -> 0 (cr-042).
                     if v <= 0.0 {
                         0.0
@@ -475,7 +477,7 @@ pub fn map_positions(signal: &SignalValues, mapping: &SignalMapping) -> Vec<Vec<
             if let Some((lo, hi)) = mapping.clip {
                 p = numerics::safe_clamp(p, lo, hi);
             }
-            if mapping.sign == alfars_strat::SignConvention::FlipFitted {
+            if mapping.sign == SignConvention::FlipFitted {
                 p = -p;
             }
             *cell = p;

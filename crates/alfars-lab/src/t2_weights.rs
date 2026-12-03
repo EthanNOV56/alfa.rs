@@ -1182,7 +1182,7 @@ pub(crate) fn load_optional_adv_plane(
     };
     if !dataset_fields.contains(&field_name) {
         // Support Expr DSL strings (e.g. `adv_field="ts_mean(amount, 20)"`),
-        // strictly t-1 lagged and cutoff-guarded, matching `OptSpec(adv=...)`.
+        // strictly t-1 lagged and cutoff-guarded, matching `BookSpec(adv=...)`.
         let lagged = super::research_opt::eval_lagged_expr_aligned(
             lab,
             &req.dates,

@@ -33,9 +33,10 @@ dependencies = [
 
 [[package]]
 name = "alfars"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "alfars-audit",
+ "alfars-book",
  "alfars-core",
  "alfars-data",
  "alfars-diag",
@@ -43,7 +44,6 @@ dependencies = [
  "alfars-expr",
  "alfars-lab",
  "alfars-mine",
- "alfars-opt",
  "alfars-persistence",
  "alfars-portfolio",
  "alfars-risk",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "alfars-audit"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "alfars-core",
  "alfars-persistence",
@@ -71,8 +71,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "alfars-book"
+version = "0.5.0"
+dependencies = [
+ "alfars-audit",
+ "alfars-core",
+ "alfars-data",
+ "alfars-expr",
+ "alfars-risk",
+ "amd",
+ "approx",
+ "chrono",
+ "clarabel",
+ "nalgebra 0.34.2",
+ "ndarray",
+ "proptest",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "alfars-cli"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "alfars-audit",
  "alfars-core",
@@ -94,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "alfars-core"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -113,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "alfars-data"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "ahash",
  "alfars-core",
@@ -156,14 +178,13 @@ dependencies = [
 
 [[package]]
 name = "alfars-diag"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
- "alfars-audit",
+ "alfars-book",
  "alfars-core",
  "alfars-data",
  "alfars-executor",
  "alfars-expr",
- "alfars-opt",
  "alfars-persistence",
  "alfars-portfolio",
  "alfars-risk",
@@ -184,10 +205,9 @@ dependencies = [
 
 [[package]]
 name = "alfars-executor"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "ahash",
- "alfars-audit",
  "alfars-core",
  "alfars-data",
  "alfars-expr",
@@ -211,12 +231,11 @@ dependencies = [
 
 [[package]]
 name = "alfars-expr"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "ahash",
  "alfars-core",
  "alfars-data",
- "alfars-persistence",
  "approx",
  "arrow",
  "bytes",
@@ -244,17 +263,17 @@ dependencies = [
 
 [[package]]
 name = "alfars-lab"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "ahash",
  "alfars-audit",
+ "alfars-book",
  "alfars-core",
  "alfars-data",
  "alfars-diag",
  "alfars-executor",
  "alfars-expr",
  "alfars-mine",
- "alfars-opt",
  "alfars-persistence",
  "alfars-portfolio",
  "alfars-risk",
@@ -295,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "alfars-mine"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "alfars-audit",
  "alfars-core",
@@ -322,32 +341,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "alfars-opt"
-version = "0.5.0-alpha.1"
-dependencies = [
- "alfars-audit",
- "alfars-core",
- "alfars-data",
- "alfars-expr",
- "alfars-persistence",
- "alfars-risk",
- "alfars-strat",
- "amd",
- "approx",
- "chrono",
- "clarabel",
- "nalgebra 0.34.2",
- "ndarray",
- "proptest",
- "rayon",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
 name = "alfars-persistence"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "alfars-core",
  "arrow",
@@ -375,11 +370,11 @@ dependencies = [
 
 [[package]]
 name = "alfars-portfolio"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
+ "alfars-book",
  "alfars-core",
  "alfars-data",
- "alfars-opt",
  "approx",
  "chrono",
  "proptest",
@@ -390,9 +385,10 @@ dependencies = [
 
 [[package]]
 name = "alfars-py"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "alfars-audit",
+ "alfars-book",
  "alfars-core",
  "alfars-data",
  "alfars-diag",
@@ -400,7 +396,6 @@ dependencies = [
  "alfars-expr",
  "alfars-lab",
  "alfars-mine",
- "alfars-opt",
  "alfars-persistence",
  "alfars-portfolio",
  "alfars-risk",
@@ -419,7 +414,7 @@ dependencies = [
 
 [[package]]
 name = "alfars-risk"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "alfars-audit",
  "alfars-core",
@@ -438,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "alfars-server"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "alfars-audit",
  "alfars-core",
@@ -455,9 +450,8 @@ dependencies = [
 
 [[package]]
 name = "alfars-strat"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
- "alfars-audit",
  "alfars-core",
  "alfars-data",
  "alfars-expr",

@@ -430,7 +430,7 @@ def test_af034_declarative_cascading_universe_spec_and_truncation_audit():
                 universes=[u0, u1, u2],
                 mask="U1_MB",
                 factors={"f1": "neg(close)", "f2": "ts_mean(close, 5)"},
-                optimizer=alfars.OptSpec(solver="kkt", max_weight=0.3),
+                optimizer=alfars.BookSpec(solver="kkt", max_weight=0.3),
             )
             # Round-trip JSON serialization preserves UniverseSpecs
             pipe_rt = alfars.Pipeline.from_json(pipe.to_json())

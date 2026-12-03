@@ -1037,8 +1037,8 @@ pub(super) fn capture_market(method: &str, snapshot: &serde_json::Value) {
 }
 
 pub(super) fn capture_first_solve(
-    input: &alfars_opt::ProjectedLongOnlyControlInput<'_>,
-    output: &alfars_opt::LongOnlyControlOutput,
+    input: &alfars_book::ProjectedLongOnlyControlInput<'_>,
+    output: &alfars_book::LongOnlyControlOutput,
     scores: &[Option<f64>],
     method: &str,
 ) {

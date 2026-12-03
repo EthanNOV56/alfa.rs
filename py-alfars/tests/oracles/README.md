@@ -18,7 +18,7 @@ This directory holds **independent, pure-Python mathematical reference implement
 | `classic_factors_oracle.py` | `alfars-expr` (20d momentum, 5d reversal, realized vol, cross-sectional z-score, volume-price correlation) | Active (`tests/test_human_oracles.py`) |
 | `pit_joins_oracle.py` | `alfars-data` (strict backward AsOf join, `ann_date` fundamental disclosure gating) | Planned (Phase 2 M2) |
 | `cov_and_neutralize_oracle.py` | `alfars-risk` (Ledoit-Wolf shrinkage covariance, WLS style neutralization) | Planned (Phase 2 M3) |
-| `qp_optimizer_oracle.py` | `alfars-opt` (Markowitz QP + box constraints + L1 turnover epigraph via SciPy/CVXPY) | Planned (Phase 2 M3) |
+| `qp_optimizer_oracle.py` | `alfars-book` (Markowitz QP + box constraints + L1 turnover epigraph via SciPy/CVXPY) | Planned (Phase 2 M3) |
 | `t1_backtest_oracle.py` | `alfars-executor` (T+1 settlement, lot rounding, limit lockup, suspension freeze) | Planned (Phase 2 M4) |
 
-Existing specialized reference oracles (`daily_styles_reference.py`, `controlled_opt_reference.py`, `pure_style_portfolios_reference.py`, `suspended_positions_reference.py`, `zero_liquidity_reference.py`, etc.) cover targeted regression invariants across `alfars-risk`, `alfars-opt`, and `alfars-executor`.
+Existing specialized reference oracles (`daily_styles_reference.py`, `controlled_opt_reference.py`, `pure_style_portfolios_reference.py`, `suspended_positions_reference.py`, `zero_liquidity_reference.py`, etc.) cover targeted regression invariants across `alfars-risk`, `alfars-book`, and `alfars-executor`.

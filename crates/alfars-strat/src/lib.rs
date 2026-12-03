@@ -44,7 +44,9 @@ pub use model::{
 };
 pub use model::{fit_native_lightgbm, native_lightgbm_parameters};
 pub use online::{InitWeights, MwuConfig, MwuLoss};
-pub use signal::{InfoSet, Signal, SignalCtx, SignalHealth, SignalValues};
+pub use signal::{
+    InfoSet, Signal, SignalArtifactRef, SignalCtx, SignalError, SignalHealth, SignalValues,
+};
 pub use stream::{FitAccumulator, L3Degradation, plan_l3_fit};
 pub use synthesis::{MissingPolicy, PreviewMethod, synthesize_owner_builtin};
 pub use version::{SynthesisParamVersion, SynthesisParamVersionId};

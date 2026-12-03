@@ -1101,13 +1101,13 @@ pub fn run_book(inputs: &[String]) -> Result<String, LabError> {
     let missing = vec![None; values.len()];
     let signal_values = alfars_strat::SignalValues::new(rows, instruments, values, missing)
         .map_err(|e| LabError::Internal(format!("signal values invalid: {e}")))?;
-    let objective: alfars_opt::ObjectiveFunction = serde_json::from_str(&inputs[1])
+    let objective: alfars_book::ObjectiveFunction = serde_json::from_str(&inputs[1])
         .map_err(|e| LabError::Internal(format!("objective json invalid: {e}")))?;
-    let ladder: alfars_opt::RelaxLadder = serde_json::from_str(&inputs[2])
+    let ladder: alfars_book::RelaxLadder = serde_json::from_str(&inputs[2])
         .map_err(|e| LabError::Internal(format!("ladder json invalid: {e}")))?;
-    let solver: alfars_opt::SolverDecl = serde_json::from_str(&inputs[3])
+    let solver: alfars_book::SolverDecl = serde_json::from_str(&inputs[3])
         .map_err(|e| LabError::Internal(format!("solver json invalid: {e}")))?;
-    let constraints: alfars_opt::OptimizerConstraints = serde_json::from_str(&inputs[4])
+    let constraints: alfars_book::OptimizerConstraints = serde_json::from_str(&inputs[4])
         .map_err(|e| LabError::Internal(format!("constraints json invalid: {e}")))?;
     let covv: serde_json::Value = serde_json::from_str(&inputs[5])
         .map_err(|e| LabError::Internal(format!("cov json invalid: {e}")))?;
@@ -1139,7 +1139,7 @@ pub fn run_book(inputs: &[String]) -> Result<String, LabError> {
     let mapping: alfars_strat::SignalMapping = serde_json::from_str(&inputs[7])
         .map_err(|e| LabError::Internal(format!("mapping json invalid: {e}")))?;
 
-    let mut opt = alfars_opt::Optimizer::new();
+    let mut opt = alfars_book::Optimizer::new();
     opt.declare_objective(&objective, None)
         .map_err(|e| LabError::Internal(format!("objective declaration rejected: {e:?}")))?;
     opt.declare_relax_ladder(&ladder)
@@ -1203,7 +1203,7 @@ impl alfars_strat::Signal for StaticSignal {
     fn evaluate(
         &self,
         _ctx: &alfars_strat::SignalCtx,
-    ) -> Result<alfars_strat::SignalValues, alfars_strat::StratError> {
+    ) -> Result<alfars_strat::SignalValues, alfars_strat::SignalError> {
         Ok(self.values.clone())
     }
     fn info_set(&self) -> alfars_strat::InfoSet {
@@ -7167,7 +7167,7 @@ mod tests {
         let start = Date::from_civil(2025, 12, 30).expect("start date");
         let end = Date::from_civil(2025, 12, 31).expect("end date");
         let window = DateRange::new(start, end).expect("ordered Portfolio window");
-        let opt_run = alfars_opt::OptRunId::parse(&format!("{seed:02x}").repeat(32))
+        let opt_run = alfars_book::OptRunId::parse(&format!("{seed:02x}").repeat(32))
             .expect("valid OptRun id");
         let sleeves = vec![
             PortfolioSleeveInput::new(format!("alpha-{seed}"), vec![opt_run])
@@ -8456,7 +8456,7 @@ mod tests {
             turnover_limit: None,
             version: "1".into(),
         };
-        let cons = alfars_opt::constraints::assemble(&[decl], &budget).unwrap();
+        let cons = alfars_book::constraints::assemble(&[decl], &budget).unwrap();
         assert_eq!(cons.group_constraints.len(), 1);
     }
 

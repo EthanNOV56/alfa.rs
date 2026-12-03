@@ -56,7 +56,7 @@ impl PyExposurePreprocessDeclaration {
 #[pyclass(name = "ChinaStyleExposureDimension", from_py_object)]
 #[derive(Clone)]
 pub struct PyChinaStyleExposureDimension {
-    pub(super) inner: alfars_opt::ChinaStyleExposureDimension,
+    pub(super) inner: alfars_book::ChinaStyleExposureDimension,
 }
 
 #[pymethods]
@@ -70,7 +70,7 @@ impl PyChinaStyleExposureDimension {
         let release_id = alfars_expr::FactorReleaseId::parse(&release_id)
             .map_err(|error| PyValueError::new_err(format!("release id invalid: {error:?}")))?;
         Ok(Self {
-            inner: alfars_opt::ChinaStyleExposureDimension {
+            inner: alfars_book::ChinaStyleExposureDimension {
                 name,
                 release_id,
                 preprocess: preprocess.inner,
@@ -98,7 +98,7 @@ impl PyChinaStyleExposureDimension {
 #[pyclass(name = "ChinaStyleExposureSet", from_py_object)]
 #[derive(Clone)]
 pub struct PyChinaStyleExposureSet {
-    pub(super) inner: alfars_opt::ChinaStyleExposureSet,
+    pub(super) inner: alfars_book::ChinaStyleExposureSet,
 }
 
 #[pymethods]
@@ -106,7 +106,7 @@ impl PyChinaStyleExposureSet {
     #[new]
     fn new(dimensions: Vec<PyChinaStyleExposureDimension>) -> Self {
         Self {
-            inner: alfars_opt::ChinaStyleExposureSet {
+            inner: alfars_book::ChinaStyleExposureSet {
                 dimensions: dimensions.into_iter().map(|value| value.inner).collect(),
             },
         }
@@ -155,7 +155,7 @@ impl PyLedoitWolfDeclaration {
 #[pyclass(name = "NeutralObjectiveDeclaration", from_py_object)]
 #[derive(Clone)]
 pub struct PyNeutralObjectiveDeclaration {
-    pub(super) inner: alfars_opt::NeutralObjectiveDeclaration,
+    pub(super) inner: alfars_book::NeutralObjectiveDeclaration,
 }
 
 #[pymethods]
@@ -163,7 +163,7 @@ impl PyNeutralObjectiveDeclaration {
     #[new]
     fn new(risk_aversion: f64, turnover_l2: f64, regularization_l2: f64) -> Self {
         Self {
-            inner: alfars_opt::NeutralObjectiveDeclaration {
+            inner: alfars_book::NeutralObjectiveDeclaration {
                 risk_aversion,
                 turnover_l2,
                 regularization_l2,
@@ -188,7 +188,7 @@ impl PyNeutralObjectiveDeclaration {
 #[pyclass(name = "ClarabelSolverDeclaration", from_py_object)]
 #[derive(Clone)]
 pub struct PyClarabelSolverDeclaration {
-    pub(super) inner: alfars_opt::ClarabelSolverDeclaration,
+    pub(super) inner: alfars_book::ClarabelSolverDeclaration,
 }
 
 #[pymethods]
@@ -196,7 +196,7 @@ impl PyClarabelSolverDeclaration {
     #[new]
     fn new(tolerance: f64, max_iterations: usize) -> Self {
         Self {
-            inner: alfars_opt::ClarabelSolverDeclaration {
+            inner: alfars_book::ClarabelSolverDeclaration {
                 tolerance,
                 max_iterations,
             },
@@ -216,7 +216,7 @@ impl PyClarabelSolverDeclaration {
 #[pyclass(name = "NeutralConstraintDeclaration", from_py_object)]
 #[derive(Clone)]
 pub struct PyNeutralConstraintDeclaration {
-    pub(super) inner: alfars_opt::NeutralConstraintDeclaration,
+    pub(super) inner: alfars_book::NeutralConstraintDeclaration,
 }
 
 #[pymethods]
@@ -225,7 +225,7 @@ impl PyNeutralConstraintDeclaration {
     #[pyo3(signature = (max_position=None, industry_neutral=true, style_neutral=true))]
     fn new(max_position: Option<f64>, industry_neutral: bool, style_neutral: bool) -> Self {
         Self {
-            inner: alfars_opt::NeutralConstraintDeclaration {
+            inner: alfars_book::NeutralConstraintDeclaration {
                 max_position,
                 industry_neutral,
                 style_neutral,
@@ -250,7 +250,7 @@ impl PyNeutralConstraintDeclaration {
 #[pyclass(name = "OptimizeConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyOptimizeConfig {
-    pub(super) inner: alfars_opt::OptRunRequest,
+    pub(super) inner: alfars_book::OptRunRequest,
 }
 
 #[pymethods]
@@ -272,10 +272,10 @@ impl PyOptimizeConfig {
         max_task_allocation_bytes: usize,
     ) -> PyResult<Self> {
         let previous_run = previous_run_id
-            .map(|value| alfars_opt::OptRunId::parse(&value))
+            .map(|value| alfars_book::OptRunId::parse(&value))
             .transpose()
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let inner = alfars_opt::OptRunRequest {
+        let inner = alfars_book::OptRunRequest {
             strat_fingerprint,
             rebalance_at: ts_from_py(rebalance_at)?,
             previous_run,

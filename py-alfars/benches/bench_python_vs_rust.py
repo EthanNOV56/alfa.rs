@@ -154,7 +154,7 @@ def main() -> None:
             name="bench_qp_t1",
             factors={"mom_20d": FACTORS["mom_20d"], "low_vol_20d": FACTORS["low_vol_20d"]},
             blend=al.BlendSpec(method="rank_average", weights={"mom_20d": 0.6, "low_vol_20d": 0.4}),
-            optimizer=al.OptSpec(
+            optimizer=al.BookSpec(
                 solver="qp",
                 mode="long_only",
                 max_weight=0.10,

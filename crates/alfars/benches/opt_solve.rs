@@ -4,12 +4,12 @@
 use std::fs::File;
 use std::path::PathBuf;
 
-use alfars::data::InstrumentId;
-use alfars::opt::{
+use alfars::book::{
     CovTreatment, ObjectiveForm, ObjectiveFunction, ObjectiveParam, ObjectiveParamKey, Optimizer,
     ParamClass, Regularization, RelaxCategory, RelaxLadder, RelaxStep, SolverDecl,
 };
-use alfars::strat::{InfoSet, Signal, SignalCtx, SignalHealth, SignalValues, StratError};
+use alfars::data::InstrumentId;
+use alfars::strat::{InfoSet, Signal, SignalCtx, SignalError, SignalHealth, SignalValues};
 use alfars::temporal::{Clock, SystemClock, TradingDate};
 use criterion::{Criterion, criterion_group, criterion_main};
 use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -37,7 +37,7 @@ impl Signal for BenchSignal {
         "opt-bench-fixture.v1".into()
     }
 
-    fn evaluate(&self, _ctx: &SignalCtx) -> Result<SignalValues, StratError> {
+    fn evaluate(&self, _ctx: &SignalCtx) -> Result<SignalValues, SignalError> {
         Ok(self.values.clone())
     }
     fn info_set(&self) -> InfoSet {

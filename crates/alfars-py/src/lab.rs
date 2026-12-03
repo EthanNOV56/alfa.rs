@@ -1057,7 +1057,7 @@ impl PyLab {
 
     /// Run a causal backtest on an `OptResult`, `Factor`, `Strat*`, or explicit weight matrix (`AF-103`).
     ///
-    /// Supports `ExecutionSpec` (`exec=`), closed-loop `OptSpec` (`optimizer=`), integer `lot_size`
+    /// Supports `ExecutionSpec` (`exec=`), closed-loop `BookSpec` (`optimizer=`), integer `lot_size`
     /// with `lot_rounding="floor"|"nearest"|"greedy_topup"`, and causal publish-delay stress
     /// (`extra_lag_sessions >= 0`).
     #[pyo3(signature = (target, *, dates=None, codes=None, optimizer=None, exec=None, window=None, top_k=None, top_hold=None, rebalance_every=1, warmup=1, min_score=None, fallback=None, tier=OptArg::Unset, mode="auto", execution=OptArg::Unset, fee=OptArg::Unset, slippage=OptArg::Unset, buy_fee=OptArg::Unset, sell_fee=OptArg::Unset, buy_slippage=OptArg::Unset, sell_slippage=OptArg::Unset, fee_schedule=OptArg::Unset, booksize=OptArg::Unset, sizing=OptArg::Unset, allow_cash=OptArg::Unset, tradable=OptArg::Unset, limit_rule=OptArg::Unset, lot_size=OptArg::Unset, slippage_model=OptArg::Unset, impact_bps=OptArg::Unset, adv_floor=OptArg::Unset, adv_field=OptArg::Unset, min_trade_delta=OptArg::Unset, outside_participation=None, universe=None, cutoff=None, max_bytes=None, max_threads=None, cache_dir=None, lot_rounding=OptArg::Unset, extra_lag_sessions=OptArg::Unset, contract_multiplier=OptArg::Unset, min_commission=OptArg::Unset))]
@@ -1440,7 +1440,7 @@ impl PyLab {
     ///
     /// Supports factor-only, `LinearSpec`, `LgbmSpec`, and mixed `BlendSpec` (including `rank_gauss_average`),
     /// honors `fit_window[1]` + `cadence_days` (`refit_mode="anchored_cadence"|"fixed_fit_window"|"latest_expanding"`),
-    /// honors `OptSpec.rebalance_every` + `rebalance_anchor`, distinguishes explicit `mask=None` (unmasked) from
+    /// honors `BookSpec.rebalance_every` + `rebalance_anchor`, distinguishes explicit `mask=None` (unmasked) from
     /// omitted `mask` (inherits pipeline/lab default), fails closed on unknown symbols in `current_weights`
     /// (`unknown_initial_policy="error"|"warn"|"ignore"`), and attaches unmasked `lag=0` `ref_prices`,
     /// `universe_flags`, and `max_weight_caps`.

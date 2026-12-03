@@ -24,7 +24,7 @@ No third-party market quotes are bundled in git. Choose either mode:
 | Script | What It Demonstrates |
 |---|---|
 | `01_public_factor_research.py` | Declarative `DataSpec` loading, durable research `cutoff` epoch, public benchmark expressions (momentum, low-volatility, volume-price correlation, Alpha101-style signal), cross-sectional IC / Rank-IC / quantile diagnostics. |
-| `02_simple_etf_rotation_strategy.py` | End-to-end `Pipeline`: multi-factor expressions → rank-average `BlendSpec` → Clarabel QP `OptSpec` (long-only, weight caps, turnover penalty, periodic rebalance) → T+1 account-level `ExecutionSpec` backtest & tearsheet metrics. |
+| `02_simple_etf_rotation_strategy.py` | End-to-end `Pipeline`: multi-factor expressions → rank-average `BlendSpec` → Clarabel QP `BookSpec` (long-only, weight caps, turnover penalty, periodic rebalance) → T+1 account-level `ExecutionSpec` backtest & tearsheet metrics. |
 
 ### Quick Run (Offline Synthetic)
 

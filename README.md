@@ -101,7 +101,7 @@ pipe = al.Pipeline(
         "low_vol_20d": "cs_zscore(-ts_std(ts_delta(close, 1) / ts_delay(close, 1), 20))",
     },
     blend=al.BlendSpec(method="rank_average", weights={"mom_20d": 0.6, "low_vol_20d": 0.4}),
-    optimizer=al.OptSpec(
+    optimizer=al.BookSpec(
         solver="qp",
         mode="long_only",
         max_weight=0.35,
@@ -158,7 +158,7 @@ flowchart TB
     L4["L4 Surfaces<br/>alfars · alfars-py (PyO3/NumPy) · alfars-server (Axum) · alfars-cli"]
     L3["L3 Orchestrator<br/>alfars-lab (AlfarsLab · Epoch Guard · Pipeline · Scheduler · Factor Catalog)"]
     L2A["L2 Compute & Models<br/>alfars-expr (AST/DAG · Exact Kernels) · alfars-strat (Linear WF · Hedge · LightGBM) · alfars-diag · alfars-mine (GPU sim)"]
-    L2B["L2 Allocation & Execution<br/>alfars-risk → alfars-opt (Clarabel · KKT) → alfars-portfolio → alfars-executor (T+1 · LOB · GPU)"]
+    L2B["L2 Allocation & Execution<br/>alfars-risk → alfars-book (Clarabel · KKT · ERC) → alfars-portfolio → alfars-executor (T+1 · LOB · GPU)"]
     L1["L1 Storage & Audit<br/>alfars-data (Arrow/Parquet/DataFusion/PIT) · alfars-persistence (LZ4) · alfars-audit"]
     L0["L0 Foundation (Zero heavy deps)<br/>alfars-core (Calendars · Contract IDs · Canonical Wire · Resource Caps)"]
 

@@ -262,9 +262,9 @@ pub(crate) fn apply_execution_spec_overrides(
     Ok(())
 }
 
-/// Reusable execution, fee, slippage, lot-rounding, and limit-lock specification (mirrors `OptSpec`).
+/// Reusable execution, fee, slippage, lot-rounding, and limit-lock specification (mirrors `BookSpec`).
 ///
-/// Portfolio cadence lives exclusively in `OptSpec.rebalance_every` (or signal `rebalance_every`),
+/// Portfolio cadence lives exclusively in `BookSpec.rebalance_every` (or signal `rebalance_every`),
 /// while drift-dust suppression lives in `min_trade_delta` (`AF-118`).
 ///
 /// Key parameters & valid literals:

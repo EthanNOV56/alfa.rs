@@ -1,5 +1,11 @@
 //! CR-150: sealed-score controlled T2 replay, Strat A-30.
 use super::*;
+use alfars_book::{ClarabelSolverDeclaration, LongOnlyControls};
+#[cfg(test)]
+use alfars_book::{
+    LongOnlyControlInput, NeutralityInputs, solve_long_only_controls,
+    solve_long_only_controls_with_pins,
+};
 use alfars_core::temporal::{ResearchCtx, Timestamp, VisibilityCtx};
 #[cfg(test)]
 use alfars_data::{BenchmarkUniverseSnapshot, DailyReturnSnapshot};
@@ -8,12 +14,6 @@ use alfars_executor::serial_matrix::{
 };
 #[cfg(test)]
 use alfars_executor::serial_matrix::{ControlledMatrixTrace, SerialMatrixOutput};
-use alfars_opt::{ClarabelSolverDeclaration, LongOnlyControls};
-#[cfg(test)]
-use alfars_opt::{
-    LongOnlyControlInput, NeutralityInputs, solve_long_only_controls,
-    solve_long_only_controls_with_pins,
-};
 #[cfg(test)]
 use alfars_risk::{CovarianceView, PureStylePortfolioReport};
 use alfars_risk::{DailyStyleDeclaration, LedoitWolfDeclaration, RiskService};
