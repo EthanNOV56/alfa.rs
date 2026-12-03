@@ -16,6 +16,9 @@ jobs:
   build-linux:
     name: Wheels (Linux x86_64 manylinux_2_28, py3.11-3.14)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@v4
 
@@ -26,7 +29,7 @@ jobs:
           target: x86_64
           manylinux: 2_28
           before-script-linux: "dnf install -y cmake clang clang-devel openssl-devel"
-          args: --release --out dist -i python3.11 python3.12 python3.13 python3.14
+          args: --release -j 4 --out dist -i python3.11 python3.12 python3.13 python3.14
           sccache: false
 
       - name: Upload Linux wheels
@@ -38,6 +41,9 @@ jobs:
   build-macos:
     name: Wheel (macOS arm64, py${{ matrix.python-version }})
     runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "2"
     strategy:
       fail-fast: false
       matrix:

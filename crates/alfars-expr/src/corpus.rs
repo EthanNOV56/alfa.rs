@@ -2226,6 +2226,13 @@ fn same_source_file_snapshot(left: &rustix::fs::Stat, right: &rustix::fs::Stat) 
 }
 
 #[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+#[inline]
+fn stat_identity(stat: &rustix::fs::Stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
+#[cfg(unix)]
 fn revalidate_source_directory_chain(
     directories: &[std::os::fd::OwnedFd],
     identities: &[(u64, u64)],
@@ -2241,7 +2248,7 @@ fn revalidate_source_directory_chain(
         let observed = rustix::fs::fstat(directory)
             .map_err(|error| io_error(&format!("fstat retained {label} directory"), error))?;
         if rustix::fs::FileType::from_raw_mode(observed.st_mode) != rustix::fs::FileType::Directory
-            || (observed.st_dev, observed.st_ino) != *expected
+            || stat_identity(&observed) != *expected
         {
             return Err(contract_error(format!(
                 "{label} retained directory identity changed while being read"
@@ -2256,7 +2263,7 @@ fn revalidate_source_directory_chain(
         )
         .map_err(|error| io_error(&format!("revalidate {label} directory binding"), error))?;
         if rustix::fs::FileType::from_raw_mode(rebound.st_mode) != rustix::fs::FileType::Directory
-            || (rebound.st_dev, rebound.st_ino) != identities[index + 1]
+            || stat_identity(&rebound) != identities[index + 1]
         {
             return Err(contract_error(format!(
                 "{label} directory binding changed or became a symlink while being read"
@@ -2303,7 +2310,7 @@ impl StableSourceRoot {
         }
         let mut context = Self {
             directories: vec![anchor],
-            identities: vec![(anchor_stat.st_dev, anchor_stat.st_ino)],
+            identities: vec![stat_identity(&anchor_stat)],
             bindings: Vec::new(),
         };
         for component in root.components() {
@@ -2339,7 +2346,7 @@ impl StableSourceRoot {
                 )));
             }
             context.bindings.push(name);
-            context.identities.push((stat.st_dev, stat.st_ino));
+            context.identities.push(stat_identity(&stat));
             context.directories.push(next);
         }
         context.revalidate(label)?;
@@ -2372,7 +2379,7 @@ impl StableSourceRoot {
         .map_err(|error| io_error(&format!("open {label} inventory descriptor"), error))?;
         let scan_stat = rustix::fs::fstat(&scan_fd)
             .map_err(|error| io_error(&format!("fstat {label} inventory descriptor"), error))?;
-        if (scan_stat.st_dev, scan_stat.st_ino)
+        if stat_identity(&scan_stat)
             != *self
                 .identities
                 .last()
@@ -2435,7 +2442,7 @@ impl StableSourceRoot {
         .map_err(|error| io_error(&format!("duplicate {label} root descriptor"), error))?;
         let root_stat = rustix::fs::fstat(&root_copy)
             .map_err(|error| io_error(&format!("fstat duplicated {label} root"), error))?;
-        if (root_stat.st_dev, root_stat.st_ino)
+        if stat_identity(&root_stat)
             != *self
                 .identities
                 .last()
@@ -2446,7 +2453,7 @@ impl StableSourceRoot {
             )));
         }
         let mut directories = vec![root_copy];
-        let mut identities = vec![(root_stat.st_dev, root_stat.st_ino)];
+        let mut identities = vec![stat_identity(&root_stat)];
         let mut bindings = Vec::with_capacity(relative_directories.len());
         for name in relative_directories {
             let next = rustix::fs::openat(
@@ -2475,7 +2482,7 @@ impl StableSourceRoot {
                 )));
             }
             bindings.push(name.clone());
-            identities.push((stat.st_dev, stat.st_ino));
+            identities.push(stat_identity(&stat));
             directories.push(next);
         }
 

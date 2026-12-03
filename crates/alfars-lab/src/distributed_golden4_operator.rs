@@ -587,6 +587,42 @@ fn random_credential_temp_name() -> String {
 }
 
 #[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+#[inline]
+fn stat_dev(stat: &rustix::fs::Stat) -> u64 {
+    stat.st_dev as u64
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+#[inline]
+fn stat_identity(stat: &rustix::fs::Stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+#[inline]
+fn stat_mode_u32(stat: &rustix::fs::Stat) -> u32 {
+    stat.st_mode as u32
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+#[inline]
+fn stat_bound_identity(stat: &rustix::fs::Stat) -> (u64, u64, i64, i64, i64, i64, i64) {
+    (
+        stat.st_dev as u64,
+        stat.st_ino as u64,
+        stat.st_size as i64,
+        stat.st_mtime as i64,
+        stat.st_mtime_nsec as i64,
+        stat.st_ctime as i64,
+        stat.st_ctime_nsec as i64,
+    )
+}
+
+#[cfg(unix)]
 fn cleanup_created_leaf(
     parent: &impl std::os::fd::AsFd,
     leaf_name: &OsStr,
@@ -597,7 +633,7 @@ fn cleanup_created_leaf(
     let observed = rustix::fs::statat(parent, leaf_name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|error| format!("{label} cleanup stat failed: {error}"))?;
     if rustix::fs::FileType::from_raw_mode(observed.st_mode) != rustix::fs::FileType::RegularFile
-        || (observed.st_dev, observed.st_ino) != created_identity
+        || stat_identity(&observed) != created_identity
     {
         return Err(format!(
             "{label} cleanup found a substituted leaf; residue is preserved and the root is poisoned"
@@ -607,7 +643,7 @@ fn cleanup_created_leaf(
         .map_err(|error| format!("{label} exact cleanup unlink failed: {error}"))?;
     let after = rustix::fs::fstat(retained)
         .map_err(|error| format!("{label} cleanup retained fstat failed: {error}"))?;
-    if (after.st_dev, after.st_ino) != created_identity || after.st_nlink != 0 {
+    if stat_identity(&after) != created_identity || after.st_nlink != 0 {
         return Err(format!(
             "{label} cleanup identity proof failed; root is poisoned"
         ));
@@ -639,7 +675,7 @@ struct UnixRoot {
 #[derive(Debug)]
 struct UnixBoundFile {
     bytes: Vec<u8>,
-    identity: (u64, u64, i64, i64, u64, i64, u64),
+    identity: (u64, u64, i64, i64, i64, i64, i64),
     file: File,
 }
 
@@ -663,7 +699,7 @@ impl UnixRoot {
         .map_err(|error| format!("Golden-4 root anchor open failed: {error}"))?;
         let stat = rustix::fs::fstat(&anchor)
             .map_err(|error| format!("Golden-4 root anchor fstat failed: {error}"))?;
-        identities.push((stat.st_dev, stat.st_ino));
+        identities.push(stat_identity(&stat));
         guards.push(anchor);
         for component in path.components() {
             match component {
@@ -679,7 +715,7 @@ impl UnixRoot {
                     let stat = rustix::fs::fstat(&next).map_err(|error| {
                         format!("Golden-4 root component fstat failed: {error}")
                     })?;
-                    identities.push((stat.st_dev, stat.st_ino));
+                    identities.push(stat_identity(&stat));
                     guards.push(next);
                 }
                 _ => return Err("Golden-4 root is not lexically normalized".into()),
@@ -699,7 +735,7 @@ impl UnixRoot {
             path: path.to_owned(),
             guards,
             identities,
-            device: stat.st_dev,
+            device: stat_dev(&stat),
         };
         context.revalidate()?;
         Ok(context)
@@ -721,7 +757,7 @@ impl UnixRoot {
         for (guard, expected) in self.guards.iter().zip(&self.identities) {
             let stat = rustix::fs::fstat(guard)
                 .map_err(|error| format!("Golden-4 retained root fstat failed: {error}"))?;
-            if (stat.st_dev, stat.st_ino) != *expected {
+            if stat_identity(&stat) != *expected {
                 return Err("Golden-4 retained root identity changed".into());
             }
         }
@@ -743,7 +779,7 @@ impl UnixRoot {
         let mut identities = Vec::new();
         let stat = rustix::fs::fstat(&current)
             .map_err(|error| format!("Golden-4 root rebind fstat failed: {error}"))?;
-        identities.push((stat.st_dev, stat.st_ino));
+        identities.push(stat_identity(&stat));
         for component in path.components() {
             if let Component::Normal(name) = component {
                 current = rustix::fs::openat(
@@ -755,7 +791,7 @@ impl UnixRoot {
                 .map_err(|error| format!("Golden-4 root rebind component failed: {error}"))?;
                 let stat = rustix::fs::fstat(&current)
                     .map_err(|error| format!("Golden-4 root rebind fstat failed: {error}"))?;
-                identities.push((stat.st_dev, stat.st_ino));
+                identities.push(stat_identity(&stat));
             }
         }
         Ok(identities)
@@ -787,7 +823,7 @@ impl UnixRoot {
         let stat = rustix::fs::fstat(&directory)
             .map_err(|error| format!("Golden-4 control directory fstat failed: {error}"))?;
         if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
-            || stat.st_dev != self.device
+            || stat_dev(&stat) != self.device
             || stat.st_uid != rustix::process::geteuid().as_raw()
             || stat.st_mode & 0o777 != 0o700
         {
@@ -842,7 +878,7 @@ impl UnixRoot {
             .map_err(|_| "Golden-4 stable file reports a negative size".to_string())?;
         if rustix::fs::FileType::from_raw_mode(before.st_mode) != rustix::fs::FileType::RegularFile
             || before.st_nlink != 1
-            || before.st_dev != self.device
+            || stat_dev(&before) != self.device
             || before.st_uid != rustix::process::geteuid().as_raw()
             || before.st_mode & 0o777 != 0o600
             || length == 0
@@ -896,15 +932,7 @@ impl UnixRoot {
         self.revalidate()?;
         Ok(Some(UnixBoundFile {
             bytes: first,
-            identity: (
-                after.st_dev,
-                after.st_ino,
-                after.st_size,
-                after.st_mtime,
-                after.st_mtime_nsec,
-                after.st_ctime,
-                after.st_ctime_nsec,
-            ),
+            identity: stat_bound_identity(&after),
             file,
         }))
     }
@@ -917,15 +945,7 @@ impl UnixRoot {
     ) -> Result<(), String> {
         let held = rustix::fs::fstat(&bound.file)
             .map_err(|error| format!("Golden-4 retained file fstat failed: {error}"))?;
-        let held_identity = (
-            held.st_dev,
-            held.st_ino,
-            held.st_size,
-            held.st_mtime,
-            held.st_mtime_nsec,
-            held.st_ctime,
-            held.st_ctime_nsec,
-        );
+        let held_identity = stat_bound_identity(&held);
         let observed = self
             .try_read_bound(relative, cap)?
             .ok_or_else(|| "Golden-4 retained control file became absent".to_string())?;
@@ -1014,7 +1034,7 @@ impl UnixRoot {
             if rustix::fs::FileType::from_raw_mode(stat.st_mode)
                 != rustix::fs::FileType::RegularFile
                 || stat.st_nlink != 1
-                || stat.st_dev != self.device
+                || stat_dev(&stat) != self.device
                 || stat.st_uid != rustix::process::geteuid().as_raw()
                 || stat.st_mode & 0o777 != 0o600
             {
@@ -1026,7 +1046,7 @@ impl UnixRoot {
                 parent,
                 OsStr::new(&name),
                 &file,
-                (stat.st_dev, stat.st_ino),
+                stat_identity(&stat),
                 &format!("{label} stale temp"),
             )?;
         }
@@ -1063,10 +1083,10 @@ impl UnixRoot {
                 ));
             }
         };
-        let created_identity = (created.st_dev, created.st_ino);
+        let created_identity = stat_identity(&created);
         if rustix::fs::FileType::from_raw_mode(created.st_mode) != rustix::fs::FileType::RegularFile
             || created.st_nlink != 1
-            || created.st_dev != self.device
+            || stat_dev(&created) != self.device
             || created.st_uid != rustix::process::geteuid().as_raw()
             || created.st_mode & 0o777 != 0o600
             || created.st_size != 0
@@ -1142,7 +1162,7 @@ impl UnixRoot {
         let retained_check = retained.as_ref().map(|_| ()).map_err(Clone::clone);
         let identity_check = match (observed.as_ref(), retained.as_ref()) {
             (Ok(Some(observed)), Ok(retained))
-                if (retained.st_dev, retained.st_ino) == created_identity
+                if stat_identity(retained) == created_identity
                     && retained.st_nlink == 1
                     && (observed.identity.0, observed.identity.1) == created_identity
                     && observed.bytes == bytes =>
@@ -1511,7 +1531,7 @@ fn read_existing_credential(parent: &UnixRoot, file_name: &OsStr) -> ExistingCre
     };
     if rustix::fs::FileType::from_raw_mode(before.st_mode) != rustix::fs::FileType::RegularFile
         || before.st_nlink != 1
-        || before.st_dev != parent.device
+        || stat_dev(&before) != parent.device
         || before.st_uid != rustix::process::geteuid().as_raw()
         || before.st_mode & 0o777 != 0o600
     {
@@ -1603,7 +1623,7 @@ fn read_existing_credential(parent: &UnixRoot, file_name: &OsStr) -> ExistingCre
             "existing credential changed or was rebound during verification".into(),
         );
     }
-    let identity = (after.st_dev, after.st_ino);
+    let identity = stat_identity(&after);
     if is_canonical_credential(&first) && after.st_size == 43 {
         ExistingCredentialState::Valid {
             sha256: format!("{:x}", Sha256::digest(&first)),
@@ -1705,10 +1725,10 @@ fn credential_generate(root: &Path) -> Result<String, String> {
                 if rustix::fs::FileType::from_raw_mode(stat.st_mode)
                     != rustix::fs::FileType::RegularFile
                     || stat.st_nlink != 1
-                    || stat.st_dev != parent.device
+                    || stat_dev(&stat) != parent.device
                     || stat.st_uid != rustix::process::geteuid().as_raw()
                     || stat.st_mode & 0o777 != 0o600
-                    || (stat.st_dev, stat.st_ino) != identity
+                    || stat_identity(&stat) != identity
                 {
                     return Err(
                         "proven-invalid existing credential changed before recovery and was preserved"
@@ -1762,7 +1782,7 @@ fn credential_generate(root: &Path) -> Result<String, String> {
                 );
             }
         };
-        let created_identity = (created.st_dev, created.st_ino);
+        let created_identity = stat_identity(&created);
         let cleanup = |primary: String, retained: &File| -> String {
             match parent.cleanup_created(
                 parent.root_fd(),
@@ -1777,7 +1797,7 @@ fn credential_generate(root: &Path) -> Result<String, String> {
         };
         if rustix::fs::FileType::from_raw_mode(created.st_mode) != rustix::fs::FileType::RegularFile
             || created.st_nlink != 1
-            || created.st_dev != parent.device
+            || stat_dev(&created) != parent.device
             || created.st_uid != rustix::process::geteuid().as_raw()
             || created.st_mode & 0o777 != 0o600
             || created.st_size != 0
@@ -1890,7 +1910,7 @@ fn credential_generate(root: &Path) -> Result<String, String> {
                     sha256: observed_sha256,
                     identity: observed_identity,
                 },
-            ) if (retained.st_dev, retained.st_ino) == created_identity
+            ) if stat_identity(retained) == created_identity
                 && retained.st_nlink == 1
                 && *observed_identity == created_identity
                 && observed_sha256 == &digest =>
@@ -2369,14 +2389,14 @@ fn open_unix_stable_input(
             .map_err(|error| format!("operator input ancestor fstat failed: {error}"))?;
         let current_uid = rustix::process::geteuid().as_raw();
         if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
-            || !unix_ancestor_permissions_admitted(stat.st_uid, stat.st_mode, current_uid)
+            || !unix_ancestor_permissions_admitted(stat.st_uid, stat_mode_u32(&stat), current_uid)
         {
             return Err(
                 "operator input ancestor must be root/current-user owned and non-writable, except for a root-owned sticky directory"
                     .into(),
             );
         }
-        ancestor_identities.push((stat.st_dev, stat.st_ino));
+        ancestor_identities.push(stat_identity(&stat));
         ancestor_guards.push(current);
         current = rustix::fs::openat(
             ancestor_guards
@@ -2447,9 +2467,9 @@ fn revalidate_unix_stable_input(
         let stat = rustix::fs::fstat(guard)
             .map_err(|error| format!("{label} retained ancestor fstat failed: {error}"))?;
         let current_uid = rustix::process::geteuid().as_raw();
-        if (stat.st_dev, stat.st_ino) != *expected
+        if stat_identity(&stat) != *expected
             || rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
-            || !unix_ancestor_permissions_admitted(stat.st_uid, stat.st_mode, current_uid)
+            || !unix_ancestor_permissions_admitted(stat.st_uid, stat_mode_u32(&stat), current_uid)
         {
             return Err(format!(
                 "{label} retained ancestor changed its identity or permission contract"
