@@ -2184,3 +2184,23 @@ pub struct CalendarChange {
     pub summary: String,
     pub published_at: Timestamp,
 }
+
+/// Convert a UTC microsecond `Timestamp` into an Asia/Shanghai civil `Date`.
+pub fn shanghai_date(at: Timestamp) -> Result<Date, &'static str> {
+    let micros =
+        i64::try_from(at.micros()).map_err(|_| "rebalance timestamp is outside chrono range")?;
+    let offset = chrono::FixedOffset::east_opt(8 * 3600)
+        .ok_or("Asia/Shanghai fixed UTC+8 offset is invalid")?;
+    let local = Utc
+        .timestamp_micros(micros)
+        .single()
+        .ok_or("rebalance timestamp is outside chrono range")?
+        .with_timezone(&offset);
+    Date::from_civil(local.year(), local.month() as u8, local.day() as u8)
+        .ok_or("rebalance timestamp has invalid Asia/Shanghai date")
+}
+
+/// Convert a UTC microsecond `Timestamp` into an Asia/Shanghai `TradingDate`.
+pub fn shanghai_trading_date(at: Timestamp) -> Result<TradingDate, &'static str> {
+    Ok(TradingDate::from_days(shanghai_date(at)?.days() as u64))
+}

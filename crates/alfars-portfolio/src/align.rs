@@ -3,8 +3,8 @@
 use crate::error::PortfolioError;
 use alfars_book::Book;
 use alfars_book::BookSource;
+use alfars_core::ids::InstrumentId;
 use alfars_core::temporal::{CalendarSemantics, Frequency, Timestamp, TradingDate};
-use alfars_data::InstrumentId;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlignmentBasis {

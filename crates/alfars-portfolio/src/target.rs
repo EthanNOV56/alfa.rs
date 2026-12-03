@@ -1,8 +1,8 @@
 //! Target position (L3-P4).
 
 use crate::semantics::PositionSemantics;
+use alfars_core::ids::InstrumentId;
 use alfars_core::temporal::Timestamp;
-use alfars_data::InstrumentId;
 
 /// Target position (cr-044): `instrument`/`quantity` are private and only
 /// reachable through accessors (spec portfolio-surface §1; DEBT-045).

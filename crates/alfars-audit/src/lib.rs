@@ -192,6 +192,18 @@ impl AuditEngine {
         lock_state(&self.state)?.append_inner(kind, actor, payload)
     }
 
+    /// Persist a strongly-typed L2 `DecisionFact` as a signed `RiskDecision` audit event.
+    pub fn record_decision_fact(
+        &mut self,
+        fact: &alfars_core::contracts::decision_facts::DecisionFact,
+    ) -> Result<SignedAuditEvent, AuditError> {
+        lock_state(&self.state)?.append_inner(
+            &AuditEventKind::RiskDecision,
+            fact.actor(),
+            &AuditPayload::DecisionFact(fact.clone()),
+        )
+    }
+
     pub fn query(&self, query: &query::AuditQuery) -> query::AuditResult {
         self::query::run_query(&self.state, query)
     }
@@ -462,5 +474,72 @@ mod lane4_tests {
             limit: None,
         };
         assert_eq!(e.query(&q).total, 0);
+    }
+
+    #[test]
+    fn audit_records_structured_decision_facts() {
+        use alfars_core::contracts::decision_facts::{
+            BreakerVerdictFact, DecisionFact, RelaxCategory, RelaxDecisionFact,
+            RiskInterventionFact,
+        };
+        use alfars_core::contracts::risk_exec_facts::{InterventionMode, RiskDecision};
+        use alfars_core::contracts::strat_risk_ids::RelaxEventId;
+
+        let mut e = engine();
+        let mut sink = AuditSinkHandle::from_engine(&e);
+
+        let f1 = DecisionFact::RiskIntervention(RiskInterventionFact {
+            actor: "risk".into(),
+            at: Timestamp(10),
+            mode: InterventionMode::PostClose,
+            action: RiskDecision::Stop,
+            approval: None,
+        });
+        let f2 = DecisionFact::RelaxDecision(RelaxDecisionFact {
+            actor: "opt".into(),
+            event_id: Some(RelaxEventId(3)),
+            at: Timestamp(11),
+            level: 1,
+            category: RelaxCategory::PositionCap,
+            upper_limit: 0.9,
+            requires_approval: true,
+            reason: "infeasible".into(),
+            approval: Some(ApprovalId::new(7)),
+        });
+        let f3 = DecisionFact::BreakerVerdict(BreakerVerdictFact {
+            actor: "risk".into(),
+            at: Timestamp(12),
+            from_state: "normal".into(),
+            to_state: "circuit_breaker".into(),
+            transitioned: true,
+            instruction: RiskDecision::Stop,
+            approval: None,
+        });
+
+        let ev1 = e.record_decision_fact(&f1).unwrap();
+        let ev2 = sink.record_decision_fact(&f2).unwrap();
+        let ev3 = sink.record_decision_fact(&f3).unwrap();
+
+        assert_eq!(ev1.kind, AuditEventKind::RiskDecision);
+        assert_eq!(ev1.actor, "risk");
+        assert_eq!(ev1.payload, AuditPayload::DecisionFact(f1));
+        assert_eq!(ev2.kind, AuditEventKind::RiskDecision);
+        assert_eq!(ev2.actor, "opt");
+        assert_eq!(ev2.payload, AuditPayload::DecisionFact(f2));
+        assert_eq!(ev3.kind, AuditEventKind::RiskDecision);
+        assert_eq!(ev3.payload, AuditPayload::DecisionFact(f3));
+
+        let q = AuditQuery {
+            period: None,
+            kinds: vec![AuditEventKind::RiskDecision],
+            actor: None,
+            subject: Some("infeasible".into()),
+            consumer: None,
+            archive_id: None,
+            limit: None,
+        };
+        let res = e.query(&q);
+        assert_eq!(res.total, 1);
+        assert_eq!(res.events[0].event_id, ev2.event_id);
     }
 }

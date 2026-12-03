@@ -171,7 +171,7 @@ fn validate(input: &ControlInput<'_>, supported: &[usize]) -> Result<(), Feasibi
         .covariance
         .validate_owner()
         .map_err(|error| invalid(format!("controlled Opt covariance owner: {error:?}")))?;
-    let date = alfars_data::universe::shanghai_trading_date(input.covariance.at())
+    let date = alfars_core::temporal::shanghai_trading_date(input.covariance.at())
         .map_err(|error| invalid(error.to_string()))?;
     if styles.at() != date
         || input.neutrality.industries.as_of() != date

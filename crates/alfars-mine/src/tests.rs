@@ -59,11 +59,12 @@ fn mine_checked_candidate_boundary_no_raw_escape() {
         },
     ]);
     let persistence = PersistenceStore::new(StorageHandle(0), "test".to_string());
-    let evaluator = CountingEvaluator;
+    let evaluator: std::sync::Arc<dyn CheckedFitnessEvaluator> =
+        std::sync::Arc::new(CountingEvaluator);
     let engine = MineEngine::new(
         ExprRegistryHandle(0),
         &persistence,
-        &evaluator,
+        evaluator,
         vec![Box::new(source)],
     );
     let output = engine
@@ -283,7 +284,12 @@ fn push_entry(pool: &mut FactorPool, expression: &str, ic: f64) {
 
 fn engine(sources: Vec<Box<dyn ExprSource>>) -> MineEngine {
     let persistence = PersistenceStore::new(StorageHandle(0), "test".to_string());
-    MineEngine::new(ExprRegistryHandle(0), &persistence, &EVAL, sources)
+    MineEngine::new(
+        ExprRegistryHandle(0),
+        &persistence,
+        std::sync::Arc::new(TrivialEvaluator),
+        sources,
+    )
 }
 
 fn ctx() -> SourceCtx {
@@ -1388,7 +1394,10 @@ fn factor_warehouse_mine_evidence_candidate_join_exact() {
         source_declaration_fingerprint: fingerprint,
         lifecycle: alfars_expr::FactorLifecycle::Registered,
         freshness: alfars_expr::FactorFreshness::Valid,
-        decision_event_id: alfars_audit::DecisionEventId::parse("2".repeat(64)).unwrap(),
+        decision_event_id: alfars_core::contracts::audit_ids::DecisionEventId::parse(
+            "2".repeat(64),
+        )
+        .unwrap(),
         warehouse_batch_id: alfars_persistence::WarehouseBatchId::parse("3".repeat(64)).unwrap(),
     };
     assert!(matches!(

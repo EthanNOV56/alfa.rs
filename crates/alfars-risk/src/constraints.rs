@@ -28,7 +28,7 @@ pub enum ConstraintKind {
 /// Group constraint payload (cr-042 DEBT-041-3g).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupDecl {
-    pub members: Vec<alfars_data::InstrumentId>,
+    pub members: Vec<alfars_core::ids::InstrumentId>,
     pub min_weight: Option<f64>,
     pub max_weight: Option<f64>,
 }

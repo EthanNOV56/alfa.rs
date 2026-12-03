@@ -1,14 +1,16 @@
 //! CR-168: exact fixed targets on the sealed E/B/H projection. The later
 //! controlled-replay integration is the pending production consumer.
 use super::*;
-use alfars_data::{DailyReturnSnapshot, DailyStyleProjection};
+use alfars_core::contracts::data_views::{
+    DailyReturnView, DailyStyleProjectionView, TerminationNoticeView,
+};
 use alfars_risk::DailyStyleReport;
 
 pub struct ProjectedLongOnlyControlInput<'a> {
-    pub termination_notices: Option<&'a alfars_data::TerminationNoticeSnapshot>,
-    pub projection: &'a DailyStyleProjection,
+    pub termination_notices: Option<&'a dyn TerminationNoticeView>,
+    pub projection: &'a dyn DailyStyleProjectionView,
     pub styles: &'a DailyStyleReport,
-    pub covariance_source: &'a DailyReturnSnapshot,
+    pub covariance_source: &'a dyn DailyReturnView,
     pub covariance: &'a CompactCovarianceView,
     pub target_positions: &'a [f64],
     pub previous_weights: Option<&'a [f64]>,
@@ -82,7 +84,7 @@ fn prepare(input: &ProjectedLongOnlyControlInput<'_>) -> Result<Layout, Feasibil
         owners = add(owners, bytes)?;
     }
     for label in projection
-        .industries()
+        .industries_view()
         .industries()
         .iter()
         .chain(styles.style_names())
@@ -147,7 +149,7 @@ fn prepare(input: &ProjectedLongOnlyControlInput<'_>) -> Result<Layout, Feasibil
             ));
         }
     }
-    let industries = projection.industries().industries();
+    let industries = projection.industries_view().industries();
     if industries.len() != projection.industry_rows().len() {
         return Err(invalid("projected Opt industry row map differs"));
     }
@@ -183,8 +185,8 @@ fn prepare(input: &ProjectedLongOnlyControlInput<'_>) -> Result<Layout, Feasibil
             .termination_notices
             .map(|source| {
                 source.blocks(
-                    &projection.observations().symbols()[i],
-                    projection.observations().at(),
+                    &projection.observations_view().symbols()[i],
+                    projection.observations_view().at(),
                 )
             })
             .transpose()

@@ -2,8 +2,8 @@
 
 use crate::error::PortfolioError;
 use crate::target::TargetPosition;
+use alfars_core::ids::InstrumentId;
 use alfars_core::temporal::Timestamp;
-use alfars_data::InstrumentId;
 
 pub use alfars_core::contracts::portfolio_t4::Side;
 

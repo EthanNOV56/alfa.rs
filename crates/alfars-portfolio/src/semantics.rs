@@ -2,7 +2,8 @@
 
 use crate::align::AlignedBook;
 use crate::error::PortfolioError;
-use alfars_data::InstrumentId;
+use alfars_core::contracts::prices::PriceView;
+use alfars_core::ids::InstrumentId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticsKind {
@@ -33,7 +34,7 @@ impl PositionSemantics {
 pub fn normalize_positions(
     aligned: &[AlignedBook],
     semantics: &PositionSemantics,
-    prices: &alfars_data::PriceView,
+    prices: &PriceView,
 ) -> Result<Vec<AlignedBook>, PortfolioError> {
     let price_of = |id: &InstrumentId| -> Result<f64, PortfolioError> {
         let idx = prices

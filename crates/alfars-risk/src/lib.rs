@@ -1,6 +1,6 @@
 //! Risk controller (risk-surface; algo constraints-pretrade-breaker-capacity /
-//! stress-governance / risk-model). In-memory state; audit wiring via
-//! AuditSinkHandle.
+//! stress-governance / risk-model). Pure value-returning L2 engine: returns
+//! structured L0 `DecisionFact` values for L3 audit persistence.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
@@ -58,7 +58,8 @@ pub use stress::{
     EventRiskKind, RiskCalendarEvent, ScenarioLibrary, StressScenario, StressTestResult,
 };
 
-use alfars_audit::{ApprovalId, AuditEventKind, AuditPayload, AuditSink, AuditSinkHandle};
+use alfars_core::contracts::audit_ids::ApprovalId;
+use alfars_core::contracts::decision_facts::{DecisionFact, RiskInterventionFact};
 use alfars_core::contracts::strat_risk_ids::NetPositionView;
 use alfars_core::temporal::{Clock, Timestamp};
 use std::collections::HashMap;
@@ -66,11 +67,17 @@ use std::sync::{Arc, Mutex};
 
 pub use alfars_core::contracts::risk_exec_facts::RiskDecision;
 
+/// Pure value-returning outcome of `RiskController::intervene`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterventionOutcome {
+    pub record: InterventionRecord,
+    pub facts: Vec<DecisionFact>,
+}
+
 pub struct RiskState {
     pub breaker: BreakerState,
     pub params: HashMap<String, ParamChangeStatus>,
     pub interventions: Vec<InterventionRecord>,
-    pub audit: AuditSinkHandle,
     pub now: u64,
 }
 
@@ -80,14 +87,13 @@ pub struct RiskController {
 }
 
 impl RiskController {
-    pub fn new(clock: &dyn Clock, audit_sink: AuditSinkHandle) -> Self {
+    pub fn new(clock: &dyn Clock) -> Self {
         let seed = clock.now().0;
         Self {
             state: Arc::new(Mutex::new(RiskState {
                 breaker: BreakerState::Normal,
                 params: HashMap::new(),
                 interventions: Vec::new(),
-                audit: audit_sink,
                 now: seed,
             })),
             constraints: Vec::new(),
@@ -171,7 +177,7 @@ impl RiskController {
         stress::run(scenario, nav, self.next_ts())
     }
 
-    pub fn intervene(&mut self, plan: &InterventionPlan) -> InterventionRecord {
+    pub fn intervene(&mut self, plan: &InterventionPlan) -> InterventionOutcome {
         let at = self.next_ts();
         let mut st = self.lock_state_recover();
         let record = InterventionRecord {
@@ -180,15 +186,21 @@ impl RiskController {
             executed: plan.actions.clone(),
             archive_id: None,
         };
-        for action in &plan.actions {
-            let _ = st.audit.append(
-                &AuditEventKind::RiskDecision,
-                "risk",
-                &AuditPayload::Other(format!("{action:?}")),
-            );
-        }
+        let facts = plan
+            .actions
+            .iter()
+            .map(|action| {
+                DecisionFact::RiskIntervention(RiskInterventionFact {
+                    actor: "risk".into(),
+                    at,
+                    mode: plan.mode,
+                    action: action.clone(),
+                    approval: plan.approval.clone(),
+                })
+            })
+            .collect();
         st.interventions.push(record.clone());
-        record
+        InterventionOutcome { record, facts }
     }
 
     pub fn request_param_change(
@@ -215,23 +227,14 @@ impl RiskController {
 #[cfg(test)]
 mod lane4_tests {
     use super::*;
-    use alfars_audit::{AuditEngine, SignerHandle};
     use alfars_core::contracts::exec::OrderId;
     use alfars_core::contracts::risk_exec_facts::AccountId;
     use alfars_core::contracts::strat_risk_ids::RelaxEventId;
-    use alfars_core::temporal::{Date, DateRange, FrozenClock, Timestamp};
-    use alfars_data::InstrumentId;
-    use alfars_data::StorageHandle as DataStorage;
+    use alfars_core::ids::InstrumentId;
+    use alfars_core::temporal::{FrozenClock, Timestamp};
 
-    fn controller() -> (RiskController, AuditEngine) {
-        let audit = AuditEngine::new(
-            &FrozenClock::new(Timestamp(1)),
-            SignerHandle::new(),
-            DataStorage(1),
-        );
-        let sink = AuditSinkHandle::from_engine(&audit);
-        let c = RiskController::new(&FrozenClock::new(Timestamp(1)), sink);
-        (c, audit)
+    fn controller() -> RiskController {
+        RiskController::new(&FrozenClock::new(Timestamp(1)))
     }
 
     fn check() -> PreTradeCheck {
@@ -283,7 +286,7 @@ mod lane4_tests {
 
     #[test]
     fn risk_research_live_same_code() {
-        let (c, _) = controller();
+        let c = controller();
         let v1 = c.pretrade(&check());
         let v2 = c.pretrade(&check());
         assert_eq!(v1, v2, "same code path must give same verdict");
@@ -292,7 +295,7 @@ mod lane4_tests {
     #[test]
     fn risk_consumes_diag_never_produces() {
         // Structural: no estimate/compute/measure verbs on RiskController.
-        let (c, _) = controller();
+        let c = controller();
         let _ = c.check_capacity(&CapacityCheck {
             strategy: alfars_core::contracts::strat_risk_ids::StratId(0),
             capacity_report: CapacityReportId(1),
@@ -306,7 +309,7 @@ mod lane4_tests {
 
     #[test]
     fn risk_pretrade_unbypassable() {
-        let (c, _) = controller();
+        let c = controller();
         let v = c.pretrade(&check());
         assert!(matches!(
             v,
@@ -319,19 +322,25 @@ mod lane4_tests {
 
     #[test]
     fn risk_interventions_all_audited() {
-        let (mut c, audit) = controller();
+        let mut c = controller();
         let plan = InterventionPlan {
             mode: InterventionMode::PostClose,
             triggers: vec![],
             actions: vec![RiskDecision::Stop],
             approval: None,
         };
-        c.intervene(&plan);
+        let outcome = c.intervene(&plan);
         assert_eq!(c.state.lock().unwrap().interventions.len(), 1);
         assert_eq!(
-            audit.state.lock().unwrap().events.len(),
-            1,
-            "intervention must be audited"
+            outcome.facts,
+            vec![DecisionFact::RiskIntervention(RiskInterventionFact {
+                actor: "risk".into(),
+                at: outcome.record.at,
+                mode: InterventionMode::PostClose,
+                action: RiskDecision::Stop,
+                approval: None,
+            })],
+            "intervention must emit structured DecisionFact"
         );
     }
 
@@ -363,26 +372,20 @@ mod lane4_tests {
         let view = view_with(&[(1, 100.0), (2, -50.0)]);
         let b = budget();
 
-        let c = controller()
-            .0
-            .with_constraints(vec![decl(1, ConstraintKind::MaxLeverage, 150.0)]);
+        let c = controller().with_constraints(vec![decl(1, ConstraintKind::MaxLeverage, 150.0)]);
         let ev = c.evaluate_constraints(&b, &view, Timestamp(1));
         assert_eq!(ev.results.len(), 1);
         assert_eq!(ev.results[0].value, 150.0, "Σ|q| = 100 + 50");
         assert_eq!(ev.results[0].status, ConstraintStatus::Within);
         assert_eq!(ev.decision, RiskDecision::Pass);
 
-        let c2 = controller()
-            .0
-            .with_constraints(vec![decl(1, ConstraintKind::MaxLeverage, 100.0)]);
+        let c2 = controller().with_constraints(vec![decl(1, ConstraintKind::MaxLeverage, 100.0)]);
         let ev2 = c2.evaluate_constraints(&b, &view, Timestamp(1));
         assert_eq!(ev2.results[0].value, 150.0, "value stays view-derived");
         assert_eq!(ev2.results[0].status, ConstraintStatus::Violated);
         assert!(matches!(ev2.decision, RiskDecision::Block { .. }));
 
-        let c3 = controller()
-            .0
-            .with_constraints(vec![decl(2, ConstraintKind::MaxPosition, 60.0)]);
+        let c3 = controller().with_constraints(vec![decl(2, ConstraintKind::MaxPosition, 60.0)]);
         let ev3 = c3.evaluate_constraints(&b, &view, Timestamp(1));
         assert_eq!(ev3.results[0].value, 100.0, "max|q| over instruments");
         assert_eq!(ev3.results[0].status, ConstraintStatus::Violated);
@@ -412,7 +415,7 @@ mod lane4_tests {
     fn stress_not_self_validated() {
         // I-08: stress output is scenario-driven numbers only; risk never
         // produces its own validation verdict (validation belongs to diag).
-        let (c, _) = controller();
+        let c = controller();
         let view = view_with(&[]);
         let sc = crate::stress::StressScenario {
             name: "manual".into(),
@@ -435,7 +438,7 @@ mod lane4_tests {
 
     #[test]
     fn capacity_gate_unbypassable() {
-        let (c, _) = controller();
+        let c = controller();
         let chk = CapacityCheck {
             strategy: alfars_core::contracts::strat_risk_ids::StratId(0),
             capacity_report: CapacityReportId(1),
@@ -453,15 +456,14 @@ mod lane4_tests {
 
     #[test]
     fn risk_multi_instance_isolated() {
-        let (c, _) = controller();
-        let (d, _) = controller();
+        let mut c = controller();
+        let d = controller();
         let plan = InterventionPlan {
             mode: InterventionMode::Intraday,
             triggers: vec![],
             actions: vec![RiskDecision::Stop],
             approval: None,
         };
-        let mut c = c;
         c.intervene(&plan);
         assert_eq!(
             d.state.lock().unwrap().interventions.len(),
@@ -473,7 +475,7 @@ mod lane4_tests {
     #[test]
     fn risk_decisions_timestamped() {
         // I-11: every risk decision carries a Timestamp.
-        let (c, _) = controller();
+        let c = controller();
         let view = view_with(&[(1, 100.0)]);
         let b = budget();
         let ev = c.evaluate_constraints(&b, &view, Timestamp(7));
@@ -495,7 +497,7 @@ mod lane4_tests {
 
     #[test]
     fn param_change_requires_approval() {
-        let (mut c, _) = controller();
+        let mut c = controller();
         let req = ParamChangeRequest {
             param: "p".into(),
             old_value: "1".into(),
@@ -530,7 +532,7 @@ mod lane4_tests {
 
     #[test]
     fn relax_approval_requires_opt_event() {
-        let (mut c, _) = controller();
+        let mut c = controller();
         let req = ParamChangeRequest {
             param: "p".into(),
             old_value: "1".into(),
@@ -549,7 +551,7 @@ mod lane4_tests {
 
     #[test]
     fn capacity_input_from_executor_research() {
-        let (c, _) = controller();
+        let c = controller();
         let chk = CapacityCheck {
             strategy: alfars_core::contracts::strat_risk_ids::StratId(0),
             capacity_report: CapacityReportId(3),
@@ -565,7 +567,7 @@ mod lane4_tests {
     #[test]
     fn risk_readonly_interruption_idempotent() {
         // I-16: read-only methods rerun to the same numeric result.
-        let (c, _) = controller();
+        let c = controller();
         let view = view_with(&[(1, 100.0), (2, -50.0)]);
         let b = budget();
         let c = c.with_constraints(vec![decl(1, ConstraintKind::MaxLeverage, 150.0)]);
@@ -593,7 +595,7 @@ mod lane4_tests {
     #[test]
     fn constraint_not_computable_blocks() {
         // F-6: an undeclared-computable constraint must never pass silently.
-        let (c, _) = controller();
+        let c = controller();
         let view = view_with(&[]);
         let b = budget();
         let c = c.with_constraints(vec![decl(9, ConstraintKind::MaxTurnover, 0.1)]);

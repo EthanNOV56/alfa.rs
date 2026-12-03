@@ -193,7 +193,7 @@ pub fn check_violations(
     w: &[f64],
     prev: &[f64],
     cons: &OptimizerConstraints,
-    assets: &[alfars_data::InstrumentId],
+    assets: &[alfars_core::ids::InstrumentId],
     tol: f64,
 ) -> Vec<ConstraintViolation> {
     let mut out = Vec::new();
@@ -322,7 +322,7 @@ pub fn check_violations(
 /// Asset-axis index map for group constraint members (cr-042: DEBT-041-3
 /// placeholder replaced). Members resolve against the optimization axis;
 /// unknown members (not in the axis) are skipped.
-fn asset_index_map(assets: &[alfars_data::InstrumentId]) -> HashMap<u64, usize> {
+fn asset_index_map(assets: &[alfars_core::ids::InstrumentId]) -> HashMap<u64, usize> {
     assets.iter().enumerate().map(|(i, a)| (a.0, i)).collect()
 }
 
@@ -509,7 +509,7 @@ pub fn solve(
     prev: &[f64],
     cons: &OptimizerConstraints,
     decl: &SolverDecl,
-    assets: &[alfars_data::InstrumentId],
+    assets: &[alfars_core::ids::InstrumentId],
     views: Option<&crate::BlackLittermanViews>,
     sigma_override: Option<&Array2<f64>>,
 ) -> Result<SolveOutcome, FeasibilityError> {
@@ -670,8 +670,8 @@ mod tests {
     use super::*;
     use crate::numerics::Regularization;
     use crate::objective::{ObjectiveParam, ParamClass};
+    use alfars_core::ids::InstrumentId;
     use alfars_core::temporal::Timestamp;
-    use alfars_data::InstrumentId;
     use alfars_risk::{CovarianceMatrix, LedoitWolfDeclaration, RiskModelId};
 
     fn base_constraints() -> OptimizerConstraints {

@@ -1,6 +1,7 @@
 //! Lab orchestrator: research epoch `cutoff` enforcement, task DAG scheduling,
 //! persistence-backed state, audit trails, and public factor catalog management.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic))]
 
 mod account_backtest;
@@ -3046,7 +3047,7 @@ impl AlfarsLab {
             plan,
             window,
             capital,
-            &mut self.audit as *mut AuditEngine,
+            alfars_audit::AuditSinkHandle::from_engine(&self.audit),
         ))
     }
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::error::LabError;
 use crate::records::StoredPlanJson;
-use alfars_audit::{ArchiveId, AuditEngine, AuditEventKind, AuditPayload};
+use alfars_audit::{ArchiveId, AuditEventKind, AuditPayload, AuditSink, AuditSinkHandle};
 use alfars_core::temporal::{DateRange, FrozenClock, Timestamp};
 use alfars_data::{DataVersion, InstrumentId};
 use alfars_executor::account::AccountId;
@@ -29,15 +29,6 @@ impl PlanId {
 /// Execution-plane session handle (lab-surface §1.8): consumes the persisted plan; bars are
 /// injected via inject_bars (I-30 data-version binding); fills run through the T5 shared core (I-40 same source).
 ///
-// SAFETY: DEBT-UNSAFE — `audit` points to the owning `AlfarsLab`'s `AuditEngine`;
-// `PaperSession` must not outlive `AlfarsLab` (PyO3 requires `Send + Sync`).
-#[allow(unsafe_code)]
-unsafe impl Send for PaperSession {}
-// SAFETY: DEBT-UNSAFE — `PaperSession` mutates `audit` only through `&mut self`
-// methods, serialized by the owning session handle.
-#[allow(unsafe_code)]
-unsafe impl Sync for PaperSession {}
-
 /// Execution channel of a PaperSession (cr-052): bar (inject_bars, cr-045)
 /// or tick stream (inject_stream). The mode decides which `run()` branch
 /// executes; a second injection (either channel) sets `channel_conflict`.
@@ -56,7 +47,7 @@ pub struct PaperSession {
     injected_version: Option<DataVersion>,
     fills: Vec<Fill>,
     audit_ids: Vec<ArchiveId>,
-    audit: *mut AuditEngine,
+    audit: AuditSinkHandle,
     closed: bool,
     // cr-052 tick mode state.
     exec_mode: Option<PaperExecMode>,
@@ -73,7 +64,7 @@ impl PaperSession {
         plan: StoredPlanJson,
         window: DateRange,
         capital: f64,
-        audit: *mut AuditEngine,
+        audit: AuditSinkHandle,
     ) -> Self {
         let at = Timestamp::from_micros(plan.at);
         let exec = ExecSession::new(
@@ -279,12 +270,7 @@ impl PaperSession {
                 .filter(|f| matches!(f.status, FillStatus::Filled | FillStatus::Partial { .. }))
                 .collect::<Vec<_>>(),
         );
-        // SAFETY: DEBT-UNSAFE — `self.audit` points to the owning `AlfarsLab`'s
-        // `AuditEngine`, which outlives `PaperSession`, and `&mut self` serializes
-        // mutation through this handle.
-        #[allow(unsafe_code)]
-        let audit = unsafe { &mut *self.audit };
-        audit
+        self.audit
             .append(
                 &AuditEventKind::ParamChange,
                 "lab",
@@ -304,12 +290,7 @@ impl PaperSession {
     }
 
     pub fn close(mut self) -> PaperReport {
-        // SAFETY: DEBT-UNSAFE — `self.audit` points to the owning `AlfarsLab`'s
-        // `AuditEngine`, which outlives `PaperSession`, and `&mut self` serializes
-        // mutation through this handle.
-        #[allow(unsafe_code)]
-        let audit = unsafe { &mut *self.audit };
-        let _ = audit.append(
+        let _ = self.audit.append(
             &AuditEventKind::ParamChange,
             "lab",
             &AuditPayload::Other(format!("paper:close:{}", self.plan_id.as_str())),

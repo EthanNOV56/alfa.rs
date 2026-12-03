@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use alfars_core::ids::InstrumentId;
 use alfars_core::temporal::{Timestamp, TradingDate};
-use alfars_data::InstrumentId;
 
 use super::constraints::ConstraintSource;
 use super::error::FeasibilityError;
@@ -124,7 +124,7 @@ impl Book {
             });
         }
         let rebalance_dates = vec![
-            alfars_data::universe::shanghai_trading_date(rebalance_at).map_err(|error| {
+            alfars_core::temporal::shanghai_trading_date(rebalance_at).map_err(|error| {
                 FeasibilityError::Declaration {
                     reason: format!("neutral Book rebalance date is invalid: {error}"),
                 }
@@ -166,7 +166,7 @@ impl Book {
             || !self.relax_events.is_empty()
             || self.rebalance_dates
                 != [
-                    alfars_data::universe::shanghai_trading_date(rebalance_at).map_err(
+                    alfars_core::temporal::shanghai_trading_date(rebalance_at).map_err(
                         |error| FeasibilityError::Declaration {
                             reason: format!("neutral Book rebalance date is invalid: {error}"),
                         },

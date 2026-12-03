@@ -7,8 +7,8 @@ use super::{
 };
 use crate::PortfolioError;
 use alfars_core::contracts::exec_decls::{BacktestReport, OrderExecutionModel};
+use alfars_core::ids::InstrumentId;
 use alfars_core::temporal::{Timestamp, TradingDate};
-use alfars_data::InstrumentId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2323,8 +2323,8 @@ fn portfolio_run_producer_code_hash() -> Result<String, PortfolioError> {
 mod target_position_tests {
     use super::PortfolioTargetPositionRecord;
     use crate::PortfolioTargetId;
+    use alfars_core::ids::InstrumentId;
     use alfars_core::temporal::Timestamp;
-    use alfars_data::InstrumentId;
 
     #[test]
     fn portfolio_t4_target_position_plan_projection_exact() {

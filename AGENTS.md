@@ -6,14 +6,14 @@
 
 Code is organized as a pure virtual 17-crate Cargo workspace (`crates/*`) paired with a dedicated Python subproject (`py-alfars/`):
 
-- **L0 (`alfars-core`)**: `resource`, `temporal` (calendars/dates), `build_info`, `fs_util`, `owner_wire`, and shared contract IDs/DTOs (`contracts::matrix`, `contracts::signal`, `contracts::audit_ids`). Zero heavy dependencies.
-- **L1 (Storage & IO)**: `alfars-data` (isolates `datafusion`/`arrow`/`parquet`), `alfars-persistence` (`lz4`/atomic checkpoints), `alfars-audit`.
-- **L2 (Compute & Analytics)**:
+- **L0 (`alfars-core`)**: `resource`, `temporal` (calendars/dates, `shanghai_trading_date`), `build_info`, `fs_util`, `owner_wire`, and shared contract IDs/DTOs (`contracts::matrix`, `contracts::signal`, `contracts::audit_ids`, `contracts::decision_facts`, `contracts::data_views`, `contracts::prices`). Zero heavy dependencies.
+- **L1 (Storage & IO)**: `alfars-data` (isolates `datafusion`/`arrow`/`parquet`), `alfars-persistence` (`lz4`/atomic checkpoints).
+- **L2 (Compute & Analytics — zero `alfars-audit` deps)**:
   - `alfars-expr` (expression AST/DAG compiler, rolling/CS kernels, exact superaccumulator summation)
   - `alfars-strat` (linear walk-forward, online experts, isolates `lightgbm3` C++ build)
-  - Unidirectional allocation pipeline: `alfars-risk` → `alfars-book` (isolates `clarabel`/`amd`) → `alfars-portfolio` → `alfars-executor`
-  - `alfars-diag`, `alfars-mine`
-- **L3 (`alfars-lab`)**: `AlfarsLab` orchestrator, research epoch `cutoff` enforcement, task scheduler, factor catalog.
+  - Unidirectional allocation pipeline: `alfars-risk` → `alfars-book` (isolates `clarabel`/`amd`) → `alfars-portfolio` → `alfars-executor` (`{risk, book, portfolio}` are decoupled from `alfars-data`/`datafusion` via L0 `data_views`/`prices`)
+  - `alfars-diag`
+- **L3 (Vertical Workflows & Orchestration)**: `alfars-lab` (`AlfarsLab` orchestrator, `#![forbid(unsafe_code)]`, research epoch `cutoff` enforcement, task scheduler, factor catalog), `alfars-audit` (governance, compliance, append-only audit trails), `alfars-mine` (GP/LLM expression mining).
 - **L4 (Surfaces)**: `crates/alfars` pure-Rust facade, `crates/alfars-py` (isolates `pyo3`/`numpy` as `alfars._core`), `crates/alfars-server` (isolates `axum`), `crates/alfars-cli`.
 - **Python Subproject (`py-alfars/`)**: `alfars/` facade & `.pyi` stubs, `pyproject.toml`, `tests/`, `tests/oracles/`, `benches/`.
 

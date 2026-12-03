@@ -69,7 +69,6 @@ impl Default for RiskService {
 mod tests {
     use super::*;
     use alfars_core::temporal::Timestamp;
-    use alfars_data::InstrumentId;
     use ndarray::Array2;
 
     struct StubModel;

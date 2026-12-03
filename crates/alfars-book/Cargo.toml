@@ -8,16 +8,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-alfars-audit.workspace = true
 alfars-core.workspace = true
-alfars-data.workspace = true
 alfars-risk.workspace = true
 amd.workspace = true
 chrono.workspace = true
 clarabel.workspace = true
 nalgebra.workspace = true
 ndarray.workspace = true
-rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

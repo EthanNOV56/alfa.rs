@@ -1136,6 +1136,117 @@ impl DailyReturnSnapshot {
     }
 }
 
+impl alfars_core::contracts::data_views::IndustryMembershipView for IndustryMembershipSnapshot {
+    fn as_of(&self) -> TradingDate {
+        self.as_of()
+    }
+
+    fn asset_keys(&self) -> &[u64] {
+        self.asset_keys()
+    }
+
+    fn industries(&self) -> &[String] {
+        self.industries()
+    }
+
+    fn fingerprint(&self) -> &str {
+        self.fingerprint()
+    }
+
+    fn logical_owner_bytes(
+        &self,
+    ) -> Result<usize, alfars_core::contracts::data_views::DataViewError> {
+        self.logical_owner_bytes()
+            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+    }
+
+    fn project_assets(
+        &self,
+        keys: &[u64],
+    ) -> Result<
+        Box<dyn alfars_core::contracts::data_views::IndustryMembershipView>,
+        alfars_core::contracts::data_views::DataViewError,
+    > {
+        self.project_assets(keys)
+            .map(|snapshot| {
+                Box::new(snapshot)
+                    as Box<dyn alfars_core::contracts::data_views::IndustryMembershipView>
+            })
+            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+    }
+}
+
+impl alfars_core::contracts::data_views::BenchmarkWeightView for BenchmarkWeightSnapshot {
+    fn asset_keys(&self) -> &[u64] {
+        self.asset_keys()
+    }
+
+    fn unit_weights(&self) -> &[f64] {
+        self.unit_weights()
+    }
+
+    fn trade_date(&self) -> TradingDate {
+        self.trade_date()
+    }
+
+    fn fingerprint(&self) -> &str {
+        self.fingerprint()
+    }
+
+    fn logical_owner_bytes(
+        &self,
+    ) -> Result<usize, alfars_core::contracts::data_views::DataViewError> {
+        self.logical_owner_bytes()
+            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+    }
+}
+
+impl alfars_core::contracts::data_views::DailyReturnView for DailyReturnSnapshot {
+    fn rebalance_at(&self) -> Timestamp {
+        self.rebalance_at()
+    }
+
+    fn asset_keys(&self) -> &[u64] {
+        self.asset_keys()
+    }
+
+    fn dates(&self) -> &[TradingDate] {
+        self.dates()
+    }
+
+    fn values(&self) -> &[f64] {
+        self.values()
+    }
+
+    fn lookback_sessions(&self) -> usize {
+        self.lookback_sessions()
+    }
+
+    fn minimum_observations(&self) -> usize {
+        self.minimum_observations()
+    }
+
+    fn fingerprint(&self) -> &str {
+        self.fingerprint()
+    }
+
+    fn parent_fingerprint(&self) -> Option<&str> {
+        self.parent_fingerprint()
+    }
+
+    fn validate_owner(&self) -> Result<(), alfars_core::contracts::data_views::DataViewError> {
+        self.validate_owner()
+            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+    }
+
+    fn logical_owner_bytes(
+        &self,
+    ) -> Result<usize, alfars_core::contracts::data_views::DataViewError> {
+        self.logical_owner_bytes()
+            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+    }
+}
+
 impl super::DailyStyleInput {
     pub fn daily_returns(
         &self,

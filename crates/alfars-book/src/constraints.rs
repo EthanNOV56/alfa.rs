@@ -1,7 +1,7 @@
 //! Constraint assembly surface (L3-P3, cr-l3-008 A-03).
 
 use crate::error::FeasibilityError;
-use alfars_data::InstrumentId;
+use alfars_core::ids::InstrumentId;
 // DEBT-081: opt<->risk cycle — shared constraint/covariance decl types sink per ownership ruling.
 use alfars_risk::{ConstraintDecl, ConstraintKind, PortfolioBudget};
 use serde::{Deserialize, Serialize};

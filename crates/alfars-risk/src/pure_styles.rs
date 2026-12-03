@@ -9,7 +9,9 @@ use super::{
     DailyStyleDeclaration, DailyStyleMissingReason, DailyStyleReport, RiskError, RiskService,
     StyleExposureView,
 };
-use alfars_data::{DailyStyleInput, DailyStyleProjection, IndustryMembershipSnapshot};
+use alfars_core::contracts::data_views::{
+    DailyStyleInputView, DailyStyleProjectionView, IndustryMembershipView,
+};
 
 const K: usize = 7;
 const RANK_CUTOFF: f64 = 1e-12;
@@ -170,7 +172,7 @@ fn solve_weights(x: &DMatrix<f64>, q: &[f64]) -> Result<(Vec<f64>, Vec<f64>), Ri
 impl RiskService {
     pub fn projected_pure_style_portfolios(
         &self,
-        input: &DailyStyleProjection,
+        input: &dyn DailyStyleProjectionView,
         styles: Arc<DailyStyleReport>,
         cap: usize,
     ) -> Result<PureStylePortfolioReport, RiskError> {
@@ -189,7 +191,7 @@ impl RiskService {
         }
         let n = rows.len();
         let p = input
-            .industries()
+            .industries_view()
             .industries()
             .iter()
             .collect::<BTreeSet<_>>()
@@ -211,15 +213,15 @@ impl RiskService {
             .ok_or_else(|| invalid("projected pure workspace exceeds cap"))?;
         let compact = styles.project_rows(&rows)?;
         let membership = input
-            .industries()
+            .industries_view()
             .project_assets(compact.asset_keys())
             .map_err(|e| invalid(e.to_string()))?;
-        Self::build_pure(compact, &membership, workspace, false)
+        Self::build_pure(compact, membership.as_ref(), workspace, false)
     }
 
     pub fn pure_style_portfolios(
         &self,
-        input: &DailyStyleInput,
+        input: &dyn DailyStyleInputView,
         declaration: &DailyStyleDeclaration,
         max_task_allocation_bytes: usize,
     ) -> Result<PureStylePortfolioReport, RiskError> {
@@ -228,7 +230,7 @@ impl RiskService {
 
     pub fn pure_style_portfolios_with_pins(
         &self,
-        input: &DailyStyleInput,
+        input: &dyn DailyStyleInputView,
         declaration: &DailyStyleDeclaration,
         max_task_allocation_bytes: usize,
     ) -> Result<PureStylePortfolioReport, RiskError> {
@@ -237,13 +239,13 @@ impl RiskService {
 
     fn pure_style_portfolios_impl(
         &self,
-        input: &DailyStyleInput,
+        input: &dyn DailyStyleInputView,
         declaration: &DailyStyleDeclaration,
         max_task_allocation_bytes: usize,
         allow_pins: bool,
     ) -> Result<PureStylePortfolioReport, RiskError> {
-        let membership = input.benchmark_universe().industries();
-        let n = input.panel().instruments().len();
+        let membership = input.industries_view();
+        let n = input.observations_view().instruments().len();
         if !(1..=5000).contains(&n) || membership.industries().len() != n {
             return Err(invalid("invalid input dimensions"));
         }
@@ -292,7 +294,7 @@ impl RiskService {
 
     fn build_pure(
         styles: DailyStyleReport,
-        membership: &IndustryMembershipSnapshot,
+        membership: &dyn IndustryMembershipView,
         workspace: usize,
         allow_pins: bool,
     ) -> Result<PureStylePortfolioReport, RiskError> {
@@ -304,7 +306,7 @@ impl RiskService {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let day = alfars_data::universe::shanghai_trading_date(styles.at())
+        let day = alfars_core::temporal::shanghai_trading_date(styles.at())
             .map_err(|e| invalid(e.to_string()))?;
         if membership.asset_keys() != styles.asset_keys() || membership.as_of() != day {
             return Err(invalid("industry/style date or asset axis differs"));

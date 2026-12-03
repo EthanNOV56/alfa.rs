@@ -1,8 +1,8 @@
 //! CR-161: the existing Ledoit-Wolf estimator represented by centered returns.
 use sha2::{Digest, Sha256};
 
+use alfars_core::contracts::data_views::DailyReturnView;
 use alfars_core::temporal::Timestamp;
-use alfars_data::DailyReturnSnapshot;
 
 use super::{LedoitWolfDeclaration, RiskError, RiskService};
 
@@ -165,7 +165,7 @@ impl RiskService {
     pub fn compact_ledoit_wolf_covariance(
         &self,
         declaration: &LedoitWolfDeclaration,
-        input: &DailyReturnSnapshot,
+        input: &dyn DailyReturnView,
         as_of: Timestamp,
         max_task_allocation_bytes: usize,
     ) -> Result<CompactCovarianceView, RiskError> {

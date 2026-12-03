@@ -10,14 +10,7 @@ use alfars_core::temporal::{DateRange, TradingDate, VisibilityCtx};
 
 use super::DataError;
 
-/// Dates × instruments price matrix (row-major: dates × instruments).
-#[derive(Debug, Clone, PartialEq)]
-pub struct PriceView {
-    pub instruments: Vec<InstrumentId>,
-    pub dates: Vec<TradingDate>,
-    pub prices: Vec<f64>,
-    pub data_version: DataVersion,
-}
+pub use alfars_core::contracts::prices::PriceView;
 
 /// Price query handle (cr-042): lab-assembled per scope (research/production
 /// each own one instance); `prices` is the single price supply verb.

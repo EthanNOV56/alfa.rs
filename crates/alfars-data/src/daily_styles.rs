@@ -594,10 +594,104 @@ impl AssembledDataEnv {
     }
 }
 
-pub struct EffectiveChannel<'a> {
-    pub values: Cow<'a, [f64]>,
-    pub missing: Cow<'a, [Option<crate::MissingReason>]>,
-    pub derived: Vec<bool>,
+pub use alfars_core::contracts::data_views::EffectiveChannelView as EffectiveChannel;
+
+impl alfars_core::contracts::data_views::DailyStyleObservationsView for DailyStyleObservations {
+    fn at(&self) -> Timestamp {
+        self.at()
+    }
+
+    fn instruments(&self) -> &[InstrumentId] {
+        self.panel().instruments()
+    }
+
+    fn dates(&self) -> &[alfars_core::temporal::TradingDate] {
+        self.panel().dates()
+    }
+
+    fn observation_cutoff(&self) -> Timestamp {
+        self.panel().version().as_of()
+    }
+
+    fn symbols(&self) -> &[String] {
+        self.symbols()
+    }
+
+    fn index_close(&self) -> &[f64] {
+        self.index_close()
+    }
+
+    fn fingerprint(&self) -> &str {
+        self.fingerprint()
+    }
+
+    fn estimated_allocation_bytes(&self) -> usize {
+        self.estimated_allocation_bytes()
+    }
+
+    fn has_suspension_support(&self) -> bool {
+        self.suspension_support().is_some()
+    }
+
+    fn suspension_whole_day(&self) -> Option<&[bool]> {
+        self.suspension_support()
+            .map(|support| support.whole_day.as_slice())
+    }
+
+    fn suspension_before_listing(&self) -> Option<&[bool]> {
+        self.suspension_support()
+            .map(|support| support.before_listing.as_slice())
+    }
+
+    fn suspension_known(&self) -> Option<&[bool]> {
+        self.suspension_support()
+            .map(|support| support.known.as_slice())
+    }
+
+    fn field_values(
+        &self,
+        name: &str,
+    ) -> Result<&[f64], alfars_core::contracts::data_views::DataViewError> {
+        self.panel()
+            .field_values(&FieldName::new(name))
+            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+    }
+
+    fn field_missing(
+        &self,
+        name: &str,
+    ) -> Result<&[Option<MissingReason>], alfars_core::contracts::data_views::DataViewError> {
+        self.panel()
+            .field_missing(&FieldName::new(name))
+            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+    }
+
+    fn effective_channel(
+        &self,
+        name: &str,
+    ) -> Result<
+        alfars_core::contracts::data_views::EffectiveChannelView<'_>,
+        alfars_core::contracts::data_views::DataViewError,
+    > {
+        effective_channel(self, name)
+            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+    }
+}
+
+impl alfars_core::contracts::data_views::DailyStyleInputView for DailyStyleInput {
+    fn observations_view(
+        &self,
+    ) -> &dyn alfars_core::contracts::data_views::DailyStyleObservationsView {
+        self.observations()
+    }
+
+    fn industries_view(&self) -> &dyn alfars_core::contracts::data_views::IndustryMembershipView {
+        self.benchmark_universe().industries()
+    }
+
+    fn estimated_allocation_bytes(&self) -> usize {
+        self.estimated_allocation_bytes()
+    }
 }
 
 pub fn effective_channel<'a>(

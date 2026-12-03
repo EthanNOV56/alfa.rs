@@ -17,7 +17,6 @@ lightgbm3.workspace = true
 lightgbm3-sys.workspace = true
 nalgebra.workspace = true
 ndarray.workspace = true
-rand.workspace = true
 rayon.workspace = true
 rustix.workspace = true
 serde.workspace = true

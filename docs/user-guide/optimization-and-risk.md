@@ -1,6 +1,6 @@
 # Risk Modeling & Book Construction (`alfars-risk`, `alfars-book`)
 
-Allocation flows unidirectionally through risk estimation, single-sleeve book construction, multi-sleeve reconciliation, and execution (consuming signals via L0 `alfars-core` contracts without compile-time coupling to `alfars-strat`):
+Allocation flows unidirectionally through risk estimation, single-sleeve book construction, multi-sleeve reconciliation, and execution. Both `alfars-risk` and `alfars-book` (along with `alfars-portfolio`) are pure value-returning L2 engines with zero `alfars-audit` or `alfars-data`/`datafusion` normal dependencies — they consume signals and market views via L0 `alfars-core` contracts (`signal`, `data_views`/`PriceView`, `prices`) and emit structured `DecisionFact` values for L3 `alfars-lab`/`alfars-audit` persistence:
 
 `alfars-risk` → `alfars-book` → `alfars-portfolio` → `alfars-executor`
 
@@ -29,4 +29,4 @@ subject to:
 ## Exact KKT Dual Solver & Relax Ladder (`kkt.rs`, `relax.rs`)
 
 - **Exact KKT Dual-Bisection Solver (`kkt.rs`)**: Zero-allocation safeguarded piecewise-linear Newton/bisection solver for diagonal/L2-regularized capped-simplex L1-turnover problems (`solve_kkt_section`), supporting warm-starting, group caps, and glidepath relaxation. Cross-checked directly against the Clarabel conic QP solver (`research_qp.rs`) on shared convex programs.
-- **Structured Relax Ladder (`relax.rs`)**: When hard constraints are temporarily infeasible (e.g., severe suspension lockups combined with tight turnover caps), an explicit, audited **relax ladder** loosens declared soft bounds in deterministic priority order and logs the exact relaxation step.
+- **Structured Relax Ladder (`relax.rs`)**: When hard constraints are temporarily infeasible (e.g., severe suspension lockups combined with tight turnover caps), an explicit **relax ladder** loosens declared soft bounds in deterministic priority order and returns structured `DecisionFact` relaxation steps for L3 `alfars-audit` persistence.

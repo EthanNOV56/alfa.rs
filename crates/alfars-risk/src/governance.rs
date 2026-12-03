@@ -1,6 +1,6 @@
 //! Parameter governance (risk-surface §1.7; algo stress-governance A-03/A-04).
 
-use alfars_audit::ApprovalId;
+use alfars_core::contracts::audit_ids::ApprovalId;
 use alfars_core::contracts::strat_risk_ids::RelaxEventId;
 
 #[derive(Debug, Clone, PartialEq)]

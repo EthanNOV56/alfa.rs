@@ -216,18 +216,18 @@ impl StratContract {
         registry: &ModelRegistry,
         params: &SynthesisParamVersion,
     ) -> Box<dyn FitAccumulator> {
-        // cr-042 N-2 / cr-044: model track carries the registry into the
-        // streaming accumulator (raw pointer with documented lifetime
-        // contract in stream.rs); builtin streaming is registry-independent.
-        let model_registry = if matches!(self.synthesis, SynthesisMethod::Model(_)) {
-            Some(registry as *const ModelRegistry)
-        } else {
-            None
+        // Eagerly resolve an owned `Arc<dyn ModelContract>` so `StreamCombiner`
+        // remains `'static` and completely safe while preserving exact
+        // deferred-to-`finalize()` error ordering; builtin streaming is
+        // registry-independent.
+        let resolved_model = match &self.synthesis {
+            SynthesisMethod::Model(model_id) => Some(registry.resolve_arc(model_id)),
+            SynthesisMethod::Builtin(_) => None,
         };
         Box::new(StreamCombiner::new(
             params.clone(),
             self.synthesis.clone(),
-            model_registry,
+            resolved_model,
         ))
     }
 }

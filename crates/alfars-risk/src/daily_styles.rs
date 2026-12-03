@@ -5,9 +5,11 @@ use sha2::{Digest, Sha256};
 use super::{
     ExposurePreprocessDeclaration, RiskError, RiskService, StyleExposureInput, StyleExposureView,
 };
+use alfars_core::contracts::data_views::{
+    DailyStyleInputView, DailyStyleObservationsView, DailyStyleProjectionView,
+};
+use alfars_core::contracts::matrix::MissingReason;
 use alfars_core::temporal::{Timestamp, TradingDate};
-use alfars_data::daily_styles::effective_channel;
-use alfars_data::{DailyStyleInput, DailyStyleObservations, DailyStyleProjection, FieldName};
 
 const NAMES: [&str; 7] = [
     "size",
@@ -159,15 +161,18 @@ impl DailyStyleReport {
         &self.normalization_asset_keys
     }
 
-    pub fn covariance_rows(&self, input: &DailyStyleProjection) -> Result<Vec<usize>, RiskError> {
+    pub fn covariance_rows(
+        &self,
+        input: &dyn DailyStyleProjectionView,
+    ) -> Result<Vec<usize>, RiskError> {
+        let obs = input.observations_view();
         if self.input_fingerprint != input.fingerprint()
-            || self.at != input.observations().at()
-            || self.asset_keys.iter().copied().ne(input
-                .observations()
-                .panel()
-                .instruments()
+            || self.at != obs.at()
+            || self
+                .asset_keys
                 .iter()
-                .map(|id| id.as_u64()))
+                .copied()
+                .ne(obs.instruments().iter().map(|id| id.as_u64()))
         {
             return Err(invalid("projected style parent differs"));
         }
@@ -298,7 +303,7 @@ impl DailyStyleReport {
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| invalid("incomplete daily styles cannot become Opt exposures"))?;
         let input = StyleExposureInput::from_owner_values(
-            alfars_data::universe::shanghai_trading_date(self.at)
+            alfars_core::temporal::shanghai_trading_date(self.at)
                 .map_err(|e| invalid(e.to_string()))?,
             rows.iter().map(|&i| self.asset_keys[i]).collect(),
             self.style_names.clone(),
@@ -339,13 +344,15 @@ fn mean_std(values: &[f64]) -> Option<(f64, f64)> {
     (mean.is_finite() && std.is_finite() && std > 0.0).then_some((mean, std))
 }
 
-fn observed_pairs(input: &DailyStyleObservations, asset: usize, start: usize) -> usize {
-    let panel = input.panel();
-    let n = panel.instruments().len();
-    let field = FieldName::new("close");
-    let values = panel.field_values(&field).expect("validated close channel");
-    let missing = panel.field_missing(&field).expect("validated close mask");
-    (start + 1..panel.dates().len())
+fn observed_pairs(
+    values: &[f64],
+    missing: &[Option<MissingReason>],
+    n: usize,
+    h: usize,
+    asset: usize,
+    start: usize,
+) -> usize {
+    (start + 1..h)
         .filter(|&t| {
             [(t - 1) * n + asset, t * n + asset]
                 .iter()
@@ -356,9 +363,9 @@ fn observed_pairs(input: &DailyStyleObservations, asset: usize, start: usize) ->
 
 // A-16 estimates the descriptor only. The observed close channel is never filled.
 fn ipo_momentum(
-    input: &DailyStyleObservations,
+    input: &dyn DailyStyleObservationsView,
     close: &[f64],
-    missing: &[Option<alfars_data::MissingReason>],
+    missing: &[Option<MissingReason>],
     before: &[bool],
     asset: usize,
     a: usize,
@@ -396,7 +403,7 @@ fn ipo_momentum(
 impl RiskService {
     pub fn projected_daily_styles(
         &self,
-        input: &DailyStyleProjection,
+        input: &dyn DailyStyleProjectionView,
         declaration: &DailyStyleDeclaration,
         max_task_allocation_bytes: usize,
     ) -> Result<DailyStyleReport, RiskError> {
@@ -405,19 +412,16 @@ impl RiskService {
                 "projected styles require verified_suspensions=true",
             ));
         }
+        let obs = input.observations_view();
         let extra = input
             .estimated_allocation_bytes()
-            .checked_sub(input.observations().estimated_allocation_bytes())
+            .checked_sub(obs.estimated_allocation_bytes())
             .ok_or_else(|| invalid("projection owner accounting differs"))?;
         let grant = max_task_allocation_bytes
             .checked_sub(extra)
             .ok_or_else(|| invalid("projection metadata exceeds cap"))?;
-        let mut report = self.daily_styles_impl(
-            input.observations(),
-            declaration,
-            grant,
-            Some(input.eligible_rows()),
-        )?;
+        let mut report =
+            self.daily_styles_impl(obs, declaration, grant, Some(input.eligible_rows()))?;
         report.estimated_allocation_bytes = report
             .estimated_allocation_bytes
             .checked_add(extra)
@@ -442,12 +446,12 @@ impl RiskService {
 
     pub fn daily_styles(
         &self,
-        input: &DailyStyleInput,
+        input: &dyn DailyStyleInputView,
         declaration: &DailyStyleDeclaration,
         max_task_allocation_bytes: usize,
     ) -> Result<DailyStyleReport, RiskError> {
         self.daily_styles_from_observations(
-            input.observations(),
+            input.observations_view(),
             declaration,
             max_task_allocation_bytes,
         )
@@ -455,7 +459,7 @@ impl RiskService {
 
     pub fn daily_styles_from_observations(
         &self,
-        input: &DailyStyleObservations,
+        input: &dyn DailyStyleObservationsView,
         declaration: &DailyStyleDeclaration,
         max_task_allocation_bytes: usize,
     ) -> Result<DailyStyleReport, RiskError> {
@@ -464,18 +468,19 @@ impl RiskService {
 
     fn daily_styles_impl(
         &self,
-        input: &DailyStyleObservations,
+        input: &dyn DailyStyleObservationsView,
         declaration: &DailyStyleDeclaration,
         max_task_allocation_bytes: usize,
         normalization: Option<&[usize]>,
     ) -> Result<DailyStyleReport, RiskError> {
         declaration.history_sessions()?;
-        if declaration.verified_suspensions != input.suspension_support().is_some() {
+        if declaration.verified_suspensions != input.has_suspension_support() {
             return Err(invalid("suspension declaration differs from Data support"));
         }
-        let panel = input.panel();
-        let n = panel.instruments().len();
-        let h = panel.dates().len();
+        let instruments = input.instruments();
+        let dates = input.dates();
+        let n = instruments.len();
+        let h = dates.len();
         if n == 0
             || (normalization.is_none() && n > 5000)
             || !(2..=1251 + declaration.suspension_warmup_sessions).contains(&h)
@@ -508,7 +513,7 @@ impl RiskService {
                 if declaration.verified_suspensions {
                     v.checked_add(n.checked_mul(h)?.checked_mul(
                         4 * (std::mem::size_of::<f64>()
-                            + std::mem::size_of::<Option<alfars_data::MissingReason>>()
+                            + std::mem::size_of::<Option<MissingReason>>()
                             + 1),
                     )?)
                 } else {
@@ -523,13 +528,24 @@ impl RiskService {
         if estimated_allocation_bytes > max_task_allocation_bytes {
             return Err(invalid("input, result and scratch exceed allocation cap"));
         }
-        let close_channel =
-            effective_channel(input, "close").map_err(|e| invalid(e.to_string()))?;
-        let cap_channel =
-            effective_channel(input, "total_mv").map_err(|e| invalid(e.to_string()))?;
-        let turnover_channel =
-            effective_channel(input, "turnover_rate").map_err(|e| invalid(e.to_string()))?;
-        let pb_channel = effective_channel(input, "pb").map_err(|e| invalid(e.to_string()))?;
+        let close_channel = input
+            .effective_channel("close")
+            .map_err(|e| invalid(e.to_string()))?;
+        let cap_channel = input
+            .effective_channel("total_mv")
+            .map_err(|e| invalid(e.to_string()))?;
+        let turnover_channel = input
+            .effective_channel("turnover_rate")
+            .map_err(|e| invalid(e.to_string()))?;
+        let pb_channel = input
+            .effective_channel("pb")
+            .map_err(|e| invalid(e.to_string()))?;
+        let raw_close = input
+            .field_values("close")
+            .map_err(|e| invalid(e.to_string()))?;
+        let raw_close_missing = input
+            .field_missing("close")
+            .map_err(|e| invalid(e.to_string()))?;
         let (close, close_missing) = (&close_channel.values, &close_channel.missing);
         let (cap, cap_missing) = (&cap_channel.values, &cap_channel.missing);
         let (turnover, turnover_missing) = (&turnover_channel.values, &turnover_channel.missing);
@@ -579,9 +595,7 @@ impl RiskService {
                 .flatten()
                 .filter(|&j| close_missing[j].is_none())
                 .count();
-            let before_listing = input
-                .suspension_support()
-                .map(|support| support.before_listing.as_slice());
+            let before_listing = input.suspension_before_listing();
             let momentum = match (earlier, later, before_listing) {
                 (Some(a), Some(b), Some(before))
                     if declaration.estimate_ipo_momentum && before[a] =>
@@ -624,10 +638,12 @@ impl RiskService {
             } else {
                 zero_liquidity[i] = declaration.clip_suspended_zero_liquidity
                     && (start..h).all(|t| turnover[t * n + i] == 0.0)
-                    && input.suspension_support().is_some_and(|support| {
-                        support.whole_day[last]
-                            && (start..h).all(|t| !support.before_listing[t * n + i])
-                    });
+                    && input
+                        .suspension_whole_day()
+                        .zip(input.suspension_before_listing())
+                        .is_some_and(|(whole_day, before_listing)| {
+                            whole_day[last] && (start..h).all(|t| !before_listing[t * n + i])
+                        });
                 finite(
                     ((start..h).map(|t| turnover[t * n + i]).sum::<f64>() / observed as f64).ln(),
                 )
@@ -656,7 +672,9 @@ impl RiskService {
                 Err(InsufficientHistory)
             } else if invalid_price {
                 Err(UndefinedArithmetic)
-            } else if observed_pairs(input, i, start) < declaration.beta_minimum_observations {
+            } else if observed_pairs(raw_close, raw_close_missing, n, h, i, start)
+                < declaration.beta_minimum_observations
+            {
                 Err(InsufficientHistory)
             } else {
                 let m = pairs.len() as f64;
@@ -820,21 +838,24 @@ impl RiskService {
         }
         let mut suspension_derived_counts = vec![0; n * 7];
         if declaration.verified_suspensions {
-            let original = |name: &str| {
-                panel
-                    .field_missing(&FieldName::new(name))
-                    .expect("validated original channel")
-            };
-            let cm = original("close");
-            let tm = original("turnover_rate");
+            let cm = raw_close_missing;
+            let tm = input
+                .field_missing("turnover_rate")
+                .map_err(|e| invalid(e.to_string()))?;
+            let cap_m = input
+                .field_missing("total_mv")
+                .map_err(|e| invalid(e.to_string()))?;
+            let pb_m = input
+                .field_missing("pb")
+                .map_err(|e| invalid(e.to_string()))?;
             for i in 0..n {
                 let last = (h - 1) * n + i;
-                for (style, name, derived) in [
-                    (0, "total_mv", &cap_channel.derived),
-                    (1, "total_mv", &cap_channel.derived),
-                    (6, "pb", &pb_channel.derived),
+                for (style, orig_missing, derived) in [
+                    (0, cap_m, &cap_channel.derived),
+                    (1, cap_m, &cap_channel.derived),
+                    (6, pb_m, &pb_channel.derived),
                 ] {
-                    counts[i * 7 + style] = usize::from(original(name)[last].is_none());
+                    counts[i * 7 + style] = usize::from(orig_missing[last].is_none());
                     suspension_derived_counts[i * 7 + style] = usize::from(derived[last]);
                 }
                 let endpoints = [
@@ -856,7 +877,8 @@ impl RiskService {
                     .count();
                 let start = h.saturating_sub(declaration.beta_lookback_sessions + 1);
                 for style in [2, 4] {
-                    counts[i * 7 + style] = observed_pairs(input, i, start);
+                    counts[i * 7 + style] =
+                        observed_pairs(raw_close, raw_close_missing, n, h, i, start);
                     suspension_derived_counts[i * 7 + style] = (start..h)
                         .filter(|&t| close_channel.derived[t * n + i])
                         .count();
@@ -879,15 +901,14 @@ impl RiskService {
             ))
             .map_err(|e| invalid(e.to_string()))?,
         );
-        let observation_end = *panel
-            .dates()
+        let observation_end = *dates
             .last()
             .ok_or_else(|| invalid("observation panel has no dates"))?;
         Ok(DailyStyleReport {
             at: input.at(),
             observation_end,
-            observation_cutoff: panel.version().as_of(),
-            asset_keys: panel.instruments().iter().map(|id| id.as_u64()).collect(),
+            observation_cutoff: input.observation_cutoff(),
+            asset_keys: instruments.iter().map(|id| id.as_u64()).collect(),
             symbols: input.symbols().to_vec(),
             style_names: NAMES.map(String::from).into(),
             raw_values: raw,
@@ -903,7 +924,7 @@ impl RiskService {
             estimated_allocation_bytes,
             normalization_asset_keys: population
                 .iter()
-                .map(|&i| panel.instruments()[i].as_u64())
+                .map(|&i| instruments[i].as_u64())
                 .collect(),
             transforms,
             nonlinear_transform,
@@ -914,7 +935,9 @@ impl RiskService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alfars_data::daily_styles::effective_channel;
     use alfars_data::daily_styles::tests::{CAP, real_input, suspension_input};
+    use alfars_data::{DailyStyleInput, DailyStyleObservations, FieldName};
     use std::io::Write;
     use std::process::{Command, Stdio};
 

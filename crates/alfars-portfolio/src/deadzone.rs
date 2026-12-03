@@ -2,7 +2,8 @@
 
 use crate::error::PortfolioError;
 use crate::target::TargetPosition;
-use alfars_data::InstrumentId;
+use alfars_core::contracts::prices::PriceView;
+use alfars_core::ids::InstrumentId;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeadZoneRule {
@@ -28,7 +29,7 @@ pub fn filter_deadzone(
     targets: &[TargetPosition],
     current: &[(InstrumentId, f64)],
     rule: &DeadZoneRule,
-    prices: &alfars_data::PriceView,
+    prices: &PriceView,
 ) -> Result<(Vec<TargetPosition>, Vec<UnadjustedDecl>), PortfolioError> {
     // cr-042 I-12: price supply is explicit and validated (missing/zero ->
     // explicit error, no silent filtering).

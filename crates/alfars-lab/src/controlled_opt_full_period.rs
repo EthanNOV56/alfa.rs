@@ -559,7 +559,11 @@ fn decision(
     )?;
     let control = controls();
     let input = alfars_book::ProjectedLongOnlyControlInput {
-        termination_notices: research.origin.termination_notices.as_deref(),
+        termination_notices: research
+            .origin
+            .termination_notices
+            .as_deref()
+            .map(|source| source as &dyn alfars_core::contracts::data_views::TerminationNoticeView),
         projection,
         styles: &styles,
         covariance_source: &returns,
@@ -578,7 +582,12 @@ fn decision(
             .and_then(|v| v["method"].as_str())
             .unwrap_or("lightgbm");
         super::super::controlled_full_period_tests::capture_first_solve(
-            &input, &solved, &scores, method,
+            projection,
+            research.origin.termination_notices.as_deref(),
+            &input,
+            &solved,
+            &scores,
+            method,
         );
     }
     let mut targets = vec![0.0; storage.len()];

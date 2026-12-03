@@ -2,7 +2,7 @@
 
 use crate::align::AlignedBook;
 use crate::error::PortfolioError;
-use alfars_data::InstrumentId;
+use alfars_core::ids::InstrumentId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeMode {

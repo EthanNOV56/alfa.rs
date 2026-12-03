@@ -9,10 +9,10 @@ use clarabel::solver::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use alfars_core::contracts::data_views::{BenchmarkWeightView, IndustryMembershipView};
 use alfars_core::contracts::expr_ids::FactorReleaseId;
 use alfars_core::contracts::signal::{SignalArtifactRef, SignalValues};
 use alfars_core::temporal::Timestamp;
-use alfars_data::{BenchmarkWeightSnapshot, IndustryMembershipSnapshot};
 use alfars_risk::{CovarianceView, ExposurePreprocessDeclaration, StyleExposureView};
 
 use super::{FeasibilityError, Optimizer};
@@ -266,7 +266,7 @@ impl NeutralOptInput {
                 reason: "Strat signal has no rebalance row or assets".into(),
             });
         }
-        let rebalance_date = alfars_data::universe::shanghai_trading_date(request.rebalance_at)
+        let rebalance_date = alfars_core::temporal::shanghai_trading_date(request.rebalance_at)
             .map_err(|error| FeasibilityError::Declaration {
                 reason: format!("Opt rebalance date is invalid: {error}"),
             })?;
@@ -365,8 +365,8 @@ impl NeutralOptInput {
 }
 
 pub struct NeutralityInputs<'a> {
-    pub industries: &'a IndustryMembershipSnapshot,
-    pub benchmark: &'a BenchmarkWeightSnapshot,
+    pub industries: &'a dyn IndustryMembershipView,
+    pub benchmark: &'a dyn BenchmarkWeightView,
     pub styles: &'a StyleExposureView,
 }
 

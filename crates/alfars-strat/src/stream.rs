@@ -1,12 +1,12 @@
 use crate::contract::{panel_from_factors, window_from_factors};
 use crate::error::StratError;
 use crate::method::SynthesisMethod;
-use crate::model::contract::ModelPredictInput;
-use crate::model::registry::ModelRegistry;
+use crate::model::contract::{ModelContract, ModelPredictInput};
 use crate::signal::SignalValues;
 use crate::synthesis;
 use crate::version::SynthesisParamVersion;
 use alfars_expr::FactorValue;
+use std::sync::Arc;
 
 pub trait FitAccumulator {
     fn accumulate(&mut self, chunk: &[FactorValue]) -> Result<(), StratError>;
@@ -53,28 +53,28 @@ pub fn plan_l3_fit(total_days: usize, bytes_per_day: usize, budget_bytes: usize)
 /// constant factor count) and finalizes to a signal over the accumulated
 /// rows (algo A-19: same synthesis semantics as batch combine).
 ///
-/// Safety contract (cr-044 N-2, same pattern as MineEngine): for the model
-/// track, `StratContract::stream` stores a raw pointer to the caller-owned
-/// `ModelRegistry`; the accumulator must not outlive the registry. Tests and
-/// lab assembly scope both in the same function/phase.
+/// For the model track, `StratContract::stream` resolves an owned
+/// `Arc<dyn ModelContract>` eagerly from `ModelRegistry`, keeping
+/// `StreamCombiner` `'static` and completely safe while preserving exact
+/// deferred-to-`finalize()` error ordering.
 pub struct StreamCombiner {
     params: SynthesisParamVersion,
     method: SynthesisMethod,
     chunks: Vec<Vec<FactorValue>>,
-    model_registry: Option<*const ModelRegistry>,
+    resolved_model: Option<Result<Arc<dyn ModelContract>, StratError>>,
 }
 
 impl StreamCombiner {
     pub fn new(
         params: SynthesisParamVersion,
         method: SynthesisMethod,
-        model_registry: Option<*const ModelRegistry>,
+        resolved_model: Option<Result<Arc<dyn ModelContract>, StratError>>,
     ) -> Self {
         Self {
             params,
             method,
             chunks: Vec::new(),
-            model_registry,
+            resolved_model,
         }
     }
 }
@@ -162,13 +162,6 @@ impl FitAccumulator for StreamCombiner {
         let mut output = None;
         match &self.method {
             SynthesisMethod::Model(model_id) => {
-                let ptr = self.model_registry.ok_or_else(|| StratError::Model {
-                    detail: "model streaming registry missing (safety contract violated)".into(),
-                })?;
-                // SAFETY: DEBT-UNSAFE — `ptr` points to the owning registry
-                // guaranteed to outlive this `StreamCombiner` session.
-                #[allow(unsafe_code)]
-                let registry = unsafe { &*ptr };
                 let version = match &self.params {
                     SynthesisParamVersion::ModelVersion(v) => v.clone(),
                     _ => {
@@ -182,7 +175,15 @@ impl FitAccumulator for StreamCombiner {
                         detail: "model version does not match contract model".into(),
                     });
                 }
-                let contract = registry.resolve(model_id)?;
+                let contract = match self.resolved_model.as_ref() {
+                    Some(Ok(contract)) => contract.as_ref(),
+                    Some(Err(err)) => return Err(err.clone()),
+                    None => {
+                        return Err(StratError::Model {
+                            detail: "model streaming contract missing".into(),
+                        });
+                    }
+                };
                 for factors in chunks {
                     let input = ModelPredictInput {
                         features: panel_from_factors(&factors)?,

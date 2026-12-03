@@ -6,7 +6,7 @@ use crate::signal::SignalValues;
 use alfars_core::temporal::DateRange;
 use alfars_data::{ColumnSlice, FieldName, PanelCore};
 
-pub trait ModelContract: Send {
+pub trait ModelContract: Send + Sync {
     fn fit(&self, input: &ModelFitInput) -> Result<ModelSnapshot, StratError>;
     fn predict(
         &self,

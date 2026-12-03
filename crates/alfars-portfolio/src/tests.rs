@@ -4,8 +4,12 @@ use std::sync::Arc;
 
 use crate::*;
 use alfars_book::{Book, BookSource, NumericalQualityMarkers, SolveStatus};
-use alfars_core::temporal::{CalendarSemantics, CalendarSet, Timestamp, TradingDate};
-use alfars_data::{CalendarFacts, CalendarKind, CalendarVersion, InstrumentId};
+use alfars_core::contracts::prices::PriceView;
+use alfars_core::ids::{DataVersion, DatasetHandle, InstrumentId, SchemaVersion};
+use alfars_core::temporal::{
+    CalendarFacts, CalendarKind, CalendarSemantics, CalendarSet, CalendarVersion, Timestamp,
+    TradingDate,
+};
 
 fn book(weights: &[f64]) -> Book {
     let dates = vec![TradingDate::from_u64(0)];
@@ -27,14 +31,14 @@ fn book(weights: &[f64]) -> Book {
     .unwrap()
 }
 
-fn price_view() -> alfars_data::PriceView {
-    alfars_data::PriceView {
+fn price_view() -> PriceView {
+    PriceView {
         instruments: vec![InstrumentId::new(1), InstrumentId::new(2)],
         dates: vec![TradingDate::from_u64(0)],
         prices: vec![10.0, 20.0],
-        data_version: alfars_data::DataVersion {
-            dataset: alfars_data::DatasetHandle(0),
-            schema: alfars_data::SchemaVersion { major: 1, minor: 0 },
+        data_version: DataVersion {
+            dataset: DatasetHandle(0),
+            schema: SchemaVersion { major: 1, minor: 0 },
             fingerprint: "pv".into(),
             created_at: Timestamp::from_u64(0),
             supersedes: None,

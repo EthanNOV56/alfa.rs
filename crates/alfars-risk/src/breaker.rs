@@ -1,6 +1,7 @@
 //! Breaker state machine (risk-surface §1.4; algo constraints A-03).
 
-use alfars_audit::ApprovalId;
+use alfars_core::contracts::audit_ids::ApprovalId;
+use alfars_core::contracts::decision_facts::{BreakerVerdictFact, DecisionFact};
 use alfars_core::temporal::Timestamp;
 
 use super::RiskDecision;
@@ -56,6 +57,35 @@ pub struct CircuitBreakerEvent {
     pub to: BreakerState,
     pub signal: BreakerSignal,
     pub instruction: RiskDecision,
+}
+
+impl CircuitBreakerEvent {
+    /// Convert this breaker transition verdict into a strongly-typed L0 `DecisionFact`.
+    pub fn to_decision_fact(&self) -> DecisionFact {
+        let approval = match &self.signal {
+            BreakerSignal::Manual { approval_id } => Some(approval_id.clone()),
+            _ => None,
+        };
+        DecisionFact::BreakerVerdict(BreakerVerdictFact {
+            actor: "risk".into(),
+            at: self.at,
+            from_state: breaker_state_label(self.from).into(),
+            to_state: breaker_state_label(self.to).into(),
+            transitioned: self.from != self.to,
+            instruction: self.instruction.clone(),
+            approval,
+        })
+    }
+}
+
+fn breaker_state_label(state: BreakerState) -> &'static str {
+    match state {
+        BreakerState::Normal => "normal",
+        BreakerState::AdaptiveDefense => "adaptive_defense",
+        BreakerState::ForcedDerisk => "forced_derisk",
+        BreakerState::CircuitBreaker => "circuit_breaker",
+        BreakerState::Recovering => "recovering",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

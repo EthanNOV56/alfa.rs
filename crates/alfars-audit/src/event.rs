@@ -107,6 +107,7 @@ pub struct ResearchCoordinationAudit {
 pub enum AuditPayload {
     Exec(alfars_core::contracts::risk_exec_facts::ExecFact),
     Risk(alfars_core::contracts::risk_exec_facts::InterventionRecord),
+    DecisionFact(alfars_core::contracts::decision_facts::DecisionFact),
     Diag(alfars_core::contracts::diag_ids::DiagReportId),
     Data(DataChangeDecl),
     Human(super::decisions::DecisionStatement),
@@ -136,6 +137,18 @@ pub trait AuditSink {
         actor: &str,
         payload: &AuditPayload,
     ) -> Result<SignedAuditEvent, AuditError>;
+
+    /// Persist a strongly-typed L2 `DecisionFact` as a signed `RiskDecision` audit event.
+    fn record_decision_fact(
+        &mut self,
+        fact: &alfars_core::contracts::decision_facts::DecisionFact,
+    ) -> Result<SignedAuditEvent, AuditError> {
+        self.append(
+            &AuditEventKind::RiskDecision,
+            fact.actor(),
+            &AuditPayload::DecisionFact(fact.clone()),
+        )
+    }
 }
 
 pub fn replay_research_coordination(

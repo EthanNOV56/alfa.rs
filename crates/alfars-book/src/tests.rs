@@ -1,15 +1,14 @@
 //! L3-P3 locked tests (I-01..I-14) + golden GO-1..GO-8.
 
 use crate::*;
-use alfars_audit::{
-    AuditError, AuditEventKind, AuditPayload, AuditSink, EventId, SignatureId, SignedAuditEvent,
-};
+use alfars_core::contracts::audit_ids::ApprovalId;
+use alfars_core::contracts::decision_facts::{DecisionFact, RelaxDecisionFact};
 use alfars_core::contracts::signal::{
     InfoSet, MappingShape, SignConvention, Signal, SignalCtx, SignalError, SignalHealth,
     SignalMapping, SignalValues,
 };
+use alfars_core::ids::InstrumentId;
 use alfars_core::temporal::{Timestamp, TradingDate};
-use alfars_data::InstrumentId;
 use alfars_risk::{CovarianceMatrix, CovarianceView, RiskModelId};
 use ndarray::Array2;
 
@@ -137,42 +136,6 @@ fn long_only_full() -> OptimizerConstraints {
         turnover_limit: None,
         cash_buffer: None,
         maintenance_margin: None,
-    }
-}
-
-struct TestSink {
-    events: std::cell::RefCell<Vec<String>>,
-}
-
-impl TestSink {
-    fn new() -> Self {
-        Self {
-            events: std::cell::RefCell::new(Vec::new()),
-        }
-    }
-}
-
-impl AuditSink for TestSink {
-    fn append(
-        &mut self,
-        _kind: &AuditEventKind,
-        actor: &str,
-        payload: &AuditPayload,
-    ) -> Result<SignedAuditEvent, AuditError> {
-        let text = match payload {
-            AuditPayload::Other(s) => s.clone(),
-            _ => "?".into(),
-        };
-        self.events.borrow_mut().push(format!("{actor}:{text}"));
-        Ok(SignedAuditEvent {
-            event_id: EventId(1),
-            kind: _kind.clone(),
-            at: Timestamp::from_u64(0),
-            actor: actor.into(),
-            payload: payload.clone(),
-            signature: SignatureId(1),
-            prev: None,
-        })
     }
 }
 
@@ -491,24 +454,36 @@ fn lane3_relax_event_carries_reason_to_audit() {
         reason: "infeasible".into(),
         approval: None,
     };
-    let mut sink = TestSink::new();
     assert!(matches!(
-        opt.record_relax_event(&event, &mut sink),
+        opt.build_relax_decision_fact(&event),
         Err(FeasibilityError::Declaration { .. })
     ));
     let approved = RelaxEvent {
-        approval: Some(alfars_audit::ApprovalId::new(1)),
+        approval: Some(ApprovalId::new(1)),
         ..event.clone()
     };
-    opt.record_relax_event(&approved, &mut sink).unwrap();
-    assert_eq!(sink.events.borrow().len(), 1);
+    let fact = opt.build_relax_decision_fact(&approved).unwrap();
+    assert_eq!(
+        fact,
+        DecisionFact::RelaxDecision(RelaxDecisionFact {
+            actor: "opt".into(),
+            event_id: None,
+            at: Timestamp::from_u64(0),
+            level: 1,
+            category: RelaxCategory::PositionCap,
+            upper_limit: 0.9,
+            requires_approval: true,
+            reason: "infeasible".into(),
+            approval: Some(ApprovalId::new(1)),
+        })
+    );
     // Empty reason rejected.
     let no_reason = RelaxEvent {
         reason: "  ".into(),
         ..approved
     };
     assert!(matches!(
-        opt.record_relax_event(&no_reason, &mut sink),
+        opt.build_relax_decision_fact(&no_reason),
         Err(FeasibilityError::Declaration { .. })
     ));
 }
@@ -641,7 +616,7 @@ fn lane3_go1_mv_analytic() {
 #[test]
 fn lane3_group_constraint_asset_axis_resolved() {
     use super::solver::check_violations;
-    use alfars_data::InstrumentId;
+    use alfars_core::ids::InstrumentId;
     let assets = vec![
         InstrumentId::new(1),
         InstrumentId::new(2),
@@ -718,7 +693,7 @@ fn lane3_mapping_rank_zscore_boxcox() {
     use alfars_core::contracts::signal::{
         MappingShape, SignConvention, SignalMapping, SignalValues,
     };
-    use alfars_data::InstrumentId;
+    use alfars_core::ids::InstrumentId;
     let rows = vec![alfars_core::temporal::TradingDate::from_days(1)];
     let inst = vec![
         InstrumentId::new(1),
@@ -759,7 +734,7 @@ fn lane3_direct_signal_proportional_weights() {
     use alfars_core::contracts::signal::{
         MappingShape, SignConvention, SignalMapping, SignalValues,
     };
-    use alfars_data::InstrumentId;
+    use alfars_core::ids::InstrumentId;
     let rows = vec![alfars_core::temporal::TradingDate::from_days(1)];
     let inst = vec![
         InstrumentId::new(1),
@@ -777,7 +752,7 @@ fn lane3_direct_signal_proportional_weights() {
 #[test]
 fn lane3_direct_volatility_inverse_weights() {
     use alfars_core::contracts::signal::SignalValues;
-    use alfars_data::InstrumentId;
+    use alfars_core::ids::InstrumentId;
     let rows = vec![alfars_core::temporal::TradingDate::from_days(1)];
     let inst = vec![
         InstrumentId::new(1),

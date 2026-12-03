@@ -64,3 +64,47 @@ impl DailyStyleProjection {
         super::super::neutral::style_projection_returns(self, assets, lookback, minimum, cap)
     }
 }
+
+impl alfars_core::contracts::data_views::DailyStyleProjectionView for DailyStyleProjection {
+    fn observations_view(
+        &self,
+    ) -> &dyn alfars_core::contracts::data_views::DailyStyleObservationsView {
+        self.observations()
+    }
+
+    fn industries_view(&self) -> &dyn alfars_core::contracts::data_views::IndustryMembershipView {
+        self.industries()
+    }
+
+    fn eligible_rows(&self) -> &[usize] {
+        self.eligible_rows()
+    }
+
+    fn held_rows(&self) -> &[usize] {
+        self.held_rows()
+    }
+
+    fn industry_rows(&self) -> &[usize] {
+        self.industry_rows()
+    }
+
+    fn benchmark_weights(&self) -> &[f64] {
+        self.benchmark_weights()
+    }
+
+    fn age_eligible(&self) -> &[bool] {
+        self.age_eligible()
+    }
+
+    fn suspension_known(&self) -> &[bool] {
+        self.suspension_known()
+    }
+
+    fn fingerprint(&self) -> &str {
+        self.fingerprint()
+    }
+
+    fn estimated_allocation_bytes(&self) -> usize {
+        self.estimated_allocation_bytes()
+    }
+}

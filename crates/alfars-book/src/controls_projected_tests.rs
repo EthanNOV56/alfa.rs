@@ -1,7 +1,7 @@
 //! Genuine Data/Risk owners; prior holdings are actual solved portfolios.
 use super::*;
 use alfars_core::temporal::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
-use alfars_data::{InstrumentId, Master};
+use alfars_data::{DailyReturnSnapshot, DailyStyleProjection, InstrumentId, Master};
 use alfars_risk::{DailyStyleDeclaration, LedoitWolfDeclaration, RiskService};
 use std::io::{BufWriter, Write};
 use std::process::{Command, Stdio};

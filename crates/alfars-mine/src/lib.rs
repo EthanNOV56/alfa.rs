@@ -39,10 +39,12 @@ pub use run::{
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use alfars_audit::{DecisionEventId, FactorDecisionEvent};
+use alfars_audit::FactorDecisionEvent;
+use alfars_core::contracts::audit_ids::{ApprovalId, DecisionEventId};
 use alfars_core::temporal::{Duration, Frequency, Timestamp};
 use alfars_data::{DataVersion, QualityMark};
 use alfars_expr::registry::{
@@ -65,15 +67,13 @@ use source::SourceStateInner;
 // Core handles and tasks
 // ---------------------------------------------------------------------------
 
-/// Safety contract (documented unsafe): `MineEngine` must not outlive the
-/// `FitnessEvaluator` reference passed to `new`; lab assembly guarantees this
-/// (same borrow semantics a lifetime would express, frozen constructor shape).
+/// Expression mining engine with safe shared ownership of its fitness evaluator.
 pub struct MineEngine {
     /// Frozen constructor contract field; consumed by the platform-registry
     /// consistency seam at lab/integration wiring (cr-l2-010 §0).
     #[allow(dead_code)]
     expr_registry: ExprRegistryHandle,
-    evaluator: *const dyn CheckedFitnessEvaluator,
+    evaluator: Arc<dyn CheckedFitnessEvaluator>,
     sources: RefCell<Vec<Box<dyn ExprSource>>>,
     tasks: RefCell<HashMap<String, MineTask>>,
 }
@@ -82,18 +82,9 @@ impl MineEngine {
     pub fn new(
         expr_registry: ExprRegistryHandle,
         _persistence: &PersistenceStore,
-        evaluator: &dyn CheckedFitnessEvaluator,
+        evaluator: Arc<dyn CheckedFitnessEvaluator>,
         sources: Vec<Box<dyn ExprSource>>,
     ) -> Self {
-        // SAFETY: DEBT-UNSAFE — `MineEngine` must not outlive the evaluator
-        // reference; the legacy constructor shape cannot carry a lifetime, so
-        // the reference is erased to a raw pointer for the owning session.
-        #[allow(unsafe_code)]
-        let evaluator = unsafe {
-            std::mem::transmute::<&dyn CheckedFitnessEvaluator, &'static dyn CheckedFitnessEvaluator>(
-                evaluator,
-            ) as *const dyn CheckedFitnessEvaluator
-        };
         Self {
             expr_registry,
             evaluator,
@@ -174,10 +165,7 @@ impl MineEngine {
                         Ok(candidate) => candidate,
                         Err(_) => continue,
                     };
-                    // SAFETY: DEBT-UNSAFE — `self.evaluator` remains valid for
-                    // the lifetime of this `MineEngine` per `MineEngine::new`.
-                    #[allow(unsafe_code)]
-                    let fitness = unsafe { (&*self.evaluator).fitness(checked.expression())? };
+                    let fitness = self.evaluator.fitness(checked.expression())?;
                     let complexity = Complexity {
                         node_count: checked.expression().structural().unique_nodes(),
                         free_param_count: 0,
@@ -637,7 +625,7 @@ pub struct ExternalModelSourceConfig {
     /// `.env` credential variable name, user-provided (cr-041 v6; the key
     /// itself is only ever read from the environment, never from config).
     pub api_key_env: String,
-    pub auth_id: Option<alfars_audit::ApprovalId>,
+    pub auth_id: Option<ApprovalId>,
 }
 
 impl ExternalModelSourceConfig {

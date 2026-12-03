@@ -1,11 +1,13 @@
 //! Shared Risk intervention & Executor fact DTOs referenced by `AuditPayload` (DEBT-081).
 
+use serde::{Deserialize, Serialize};
+
 use crate::contracts::audit_ids::{ApprovalId, ArchiveId};
 use crate::contracts::exec::{Fill, OrderId, OrderSide, RejectReason};
 use crate::ids::InstrumentId;
 use crate::temporal::{Date, Timestamp};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RiskDecision {
     Pass,
     Block { reason: String },
@@ -14,7 +16,7 @@ pub enum RiskDecision {
     Adjust { param: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InterventionMode {
     Intraday,
     PostClose,

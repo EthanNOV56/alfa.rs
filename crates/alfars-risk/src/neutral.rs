@@ -2,8 +2,8 @@
 
 use sha2::{Digest, Sha256};
 
+use alfars_core::contracts::data_views::DailyReturnView;
 use alfars_core::temporal::{Timestamp, TradingDate};
-use alfars_data::DailyReturnSnapshot;
 
 use super::{CovarianceMatrix, CovarianceView, RiskError, RiskModelId, RiskService};
 
@@ -1011,7 +1011,7 @@ impl RiskService {
     pub fn ledoit_wolf_covariance(
         &self,
         declaration: &LedoitWolfDeclaration,
-        input: &DailyReturnSnapshot,
+        input: &dyn DailyReturnView,
         as_of: Timestamp,
     ) -> Result<CovarianceView, RiskError> {
         input
@@ -1163,7 +1163,7 @@ impl RiskService {
         input: StyleExposureInput,
         at: Timestamp,
     ) -> Result<StyleExposureView, RiskError> {
-        let requested_day = alfars_data::universe::shanghai_trading_date(at)
+        let requested_day = alfars_core::temporal::shanghai_trading_date(at)
             .map_err(|error| RiskError::InvalidInput(error.to_string()))?;
         if input.at != requested_day {
             return Err(RiskError::InvalidInput(

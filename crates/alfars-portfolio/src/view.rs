@@ -1,8 +1,8 @@
 //! Portfolio view (L3-P4, cr-l3-009 A-06).
 
 use crate::merge::NetInstruction;
+use alfars_core::ids::InstrumentId;
 use alfars_core::temporal::Timestamp;
-use alfars_data::InstrumentId;
 
 pub use alfars_core::contracts::strat_risk_ids::NetPositionView;
 

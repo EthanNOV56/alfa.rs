@@ -6,8 +6,9 @@ use crate::model::model_ref::ModelId;
 use crate::model::version::ModelVersion;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-type ContractMap = HashMap<ModelId, Box<dyn ModelContract>>;
+type ContractMap = HashMap<ModelId, Arc<dyn ModelContract>>;
 type VersionMap = HashMap<ModelId, Vec<ModelVersion>>;
 type ListenerList = Vec<Box<dyn FnMut(&ModelVersion) + Send>>;
 
@@ -39,7 +40,7 @@ impl ModelRegistry {
     pub fn with_named(id: ModelId, contract: Box<dyn ModelContract>) -> Self {
         let signature = contract_signature(contract.as_ref());
         let mut registry = Self::new();
-        registry.models.insert(id.clone(), contract);
+        registry.models.insert(id.clone(), Arc::from(contract));
         registry.signatures.insert(id.clone(), signature);
         registry.versions.insert(id, Vec::new());
         registry
@@ -55,7 +56,7 @@ impl ModelRegistry {
         let id = ModelId::new(&format!("m{}", self.next_id));
         self.next_id += 1;
         let signature = contract_signature(contract.as_ref());
-        self.models.insert(id.clone(), contract);
+        self.models.insert(id.clone(), Arc::from(contract));
         self.signatures.insert(id.clone(), signature);
         self.versions.insert(id.clone(), Vec::new());
         Ok(id)
@@ -82,7 +83,7 @@ impl ModelRegistry {
             }
             return Err(StratError::ModelRegistrationConflict { id });
         }
-        self.models.insert(id.clone(), contract);
+        self.models.insert(id.clone(), Arc::from(contract));
         self.signatures.insert(id.clone(), signature);
         self.versions.insert(id, Vec::new());
         Ok(())
@@ -130,6 +131,13 @@ impl ModelRegistry {
         self.models
             .get(r)
             .map(|b| b.as_ref())
+            .ok_or_else(|| StratError::UnknownModel(r.clone()))
+    }
+
+    pub fn resolve_arc(&self, r: &ModelId) -> Result<Arc<dyn ModelContract>, StratError> {
+        self.models
+            .get(r)
+            .map(Arc::clone)
             .ok_or_else(|| StratError::UnknownModel(r.clone()))
     }
 

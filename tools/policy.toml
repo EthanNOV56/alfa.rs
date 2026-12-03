@@ -12,7 +12,6 @@ unidirectional_pipelines = [
 alfars-core = 0
 alfars-data = 1
 alfars-persistence = 1
-alfars-audit = 1
 alfars-expr = 2
 alfars-risk = 2
 alfars-strat = 2
@@ -20,7 +19,8 @@ alfars-book = 2
 alfars-portfolio = 2
 alfars-executor = 2
 alfars-diag = 2
-alfars-mine = 2
+alfars-audit = 3
+alfars-mine = 3
 alfars-lab = 3
 alfars = 4
 alfars-py = 4
@@ -50,6 +50,7 @@ forbid_crates = [
     "crates/alfars-book/src/lib.rs",
     "crates/alfars-portfolio/src/lib.rs",
     "crates/alfars-diag/src/lib.rs",
+    "crates/alfars-lab/src/lib.rs",
     "crates/alfars-server/src/main.rs",
 ]
 
@@ -58,6 +59,3 @@ forbid_crates = [
 "crates/alfars-py/src/arrow_bridge.rs" = "FFI: Arrow C Stream PyCapsule ABI ownership transfer"
 "crates/alfars-executor/src/gpu_t1.rs" = "GPU: CUDA kernel launch via cudarc (optional feature)"
 "crates/alfars-mine/src/gpu_similarity.rs" = "GPU: CUDA kernel launch via cudarc (optional feature)"
-"crates/alfars-lab/src/paper.rs" = "DEBT: raw *mut AuditEngine; slated for safe Arc/Mutex refactor"
-"crates/alfars-mine/src/lib.rs" = "DEBT: lifetime erasure; slated for safe Arc refactor"
-"crates/alfars-strat/src/stream.rs" = "DEBT: raw *const registry pointer; slated for safe Arc refactor"

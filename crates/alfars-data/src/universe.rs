@@ -2927,24 +2927,14 @@ impl UniverseLake {
 pub fn shanghai_trading_date(
     at: alfars_core::temporal::Timestamp,
 ) -> Result<TradingDate, UniverseError> {
-    Ok(TradingDate::from_days(shanghai_date(at)?.days() as u64))
+    alfars_core::temporal::shanghai_trading_date(at).map_err(|detail| UniverseError::Coverage {
+        detail: detail.into(),
+    })
 }
 
 fn shanghai_date(at: alfars_core::temporal::Timestamp) -> Result<Date, UniverseError> {
-    let micros = i64::try_from(at.micros()).map_err(|_| UniverseError::Coverage {
-        detail: "rebalance timestamp is outside chrono range".into(),
-    })?;
-    let local = Utc
-        .timestamp_micros(micros)
-        .single()
-        .ok_or_else(|| UniverseError::Coverage {
-            detail: "rebalance timestamp is outside chrono range".into(),
-        })?
-        .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).expect("valid offset"));
-    Date::from_civil(local.year(), local.month() as u8, local.day() as u8).ok_or_else(|| {
-        UniverseError::Coverage {
-            detail: "rebalance timestamp has invalid Asia/Shanghai date".into(),
-        }
+    alfars_core::temporal::shanghai_date(at).map_err(|detail| UniverseError::Coverage {
+        detail: detail.into(),
     })
 }
 

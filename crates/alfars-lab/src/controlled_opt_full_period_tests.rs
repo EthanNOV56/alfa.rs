@@ -1037,6 +1037,8 @@ pub(super) fn capture_market(method: &str, snapshot: &serde_json::Value) {
 }
 
 pub(super) fn capture_first_solve(
+    projection: &alfars_data::DailyStyleProjection,
+    termination_notices: Option<&alfars_data::TerminationNoticeSnapshot>,
     input: &alfars_book::ProjectedLongOnlyControlInput<'_>,
     output: &alfars_book::LongOnlyControlOutput,
     scores: &[Option<f64>],
@@ -1047,7 +1049,6 @@ pub(super) fn capture_first_solve(
     else {
         return;
     };
-    let projection = input.projection;
     let styles = input.styles;
     let returns = input.covariance_source;
     let covariance = input.covariance;
@@ -1075,7 +1076,7 @@ pub(super) fn capture_first_solve(
         "upper":c.max_position,"turnover":c.one_way_turnover_limit,"industry_bound":c.industry_active_bound,"style_bound":c.style_active_bound,"risk":c.risk_aversion,"rho":c.position_tracking_penalty,"penalty":c.turnover_penalty,"tolerance":c.solver.tolerance,
         "parent":projection.fingerprint(),"style_source":styles.input_fingerprint(),"returns_parent":returns.parent_fingerprint(),"returns_fingerprint":returns.fingerprint(),"covariance_source":covariance.input_fingerprint(),"date":styles.at().micros(),"observation_end":styles.observation_end(),"solve_reference":true,
     });
-    if let Some(source) = input.termination_notices {
+    if let Some(source) = termination_notices {
         snapshot["termination_policy"] =
             serde_json::to_value(crate::research_termination::sidecar(source)).unwrap();
         snapshot["restricted_asset_keys"] = serde_json::json!(

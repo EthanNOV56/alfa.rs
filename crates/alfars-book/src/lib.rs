@@ -60,10 +60,11 @@ pub use research_qp::{
 };
 pub use risk_model::SharedRiskModelId;
 
-use alfars_audit::{AuditEventKind, AuditPayload, AuditSink};
+use alfars_core::contracts::decision_facts::{DecisionFact, RelaxDecisionFact};
 use alfars_core::contracts::signal::{
     MappingShape, SignConvention, Signal, SignalCtx, SignalMapping, SignalValues,
 };
+use alfars_core::ids::InstrumentId;
 use alfars_core::temporal::{Timestamp, TradingDate};
 use alfars_risk::{ConstraintDecl, CovarianceView, PortfolioBudget, RiskModelId};
 use std::cell::RefCell;
@@ -333,11 +334,22 @@ impl Optimizer {
         Ok((book, weights))
     }
 
-    pub fn record_relax_event(
+    /// Drain pending relaxation events as validated, strongly-typed L0 `DecisionFact`s
+    /// for L3 orchestrators to persist into `alfars-audit`.
+    pub fn take_pending_relax_facts(&self) -> Result<Vec<DecisionFact>, FeasibilityError> {
+        let events = self.take_pending_relax_events();
+        events
+            .iter()
+            .map(|event| self.build_relax_decision_fact(event))
+            .collect()
+    }
+
+    /// Validate a relaxation event and return a pure, strongly-typed L0 `DecisionFact`
+    /// with zero audit side effects.
+    pub fn build_relax_decision_fact(
         &self,
         event: &RelaxEvent,
-        audit: &mut dyn AuditSink,
-    ) -> Result<(), FeasibilityError> {
+    ) -> Result<DecisionFact, FeasibilityError> {
         if event.reason.trim().is_empty() {
             return Err(FeasibilityError::Declaration {
                 reason: "relax event reason must be non-empty".into(),
@@ -348,24 +360,24 @@ impl Optimizer {
                 reason: "relax step requires approval but no approval id provided".into(),
             });
         }
-        let payload = serde_json::to_string(event).unwrap_or_else(|_| "{}".into());
-        audit
-            .append(
-                &AuditEventKind::RiskDecision,
-                "opt",
-                &AuditPayload::Other(payload),
-            )
-            .map_err(|e| FeasibilityError::Declaration {
-                reason: format!("audit append failed: {e:?}"),
-            })?;
-        Ok(())
+        Ok(DecisionFact::RelaxDecision(RelaxDecisionFact {
+            actor: "opt".into(),
+            event_id: None,
+            at: event.at,
+            level: event.level,
+            category: event.step.category,
+            upper_limit: event.step.upper_limit,
+            requires_approval: event.step.requires_approval,
+            reason: event.reason.clone(),
+            approval: event.approval.clone(),
+        }))
     }
 
     pub fn to_book(
         &self,
         weights: Vec<Vec<f64>>,
         dates: Vec<TradingDate>,
-        assets: Vec<alfars_data::InstrumentId>,
+        assets: Vec<InstrumentId>,
         markers: Vec<NumericalQualityMarkers>,
         signal_version: &str,
     ) -> Result<(Book, Vec<Vec<f64>>), FeasibilityError> {

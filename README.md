@@ -156,11 +156,11 @@ See [`py-alfars/benches/README.md`](py-alfars/benches/README.md) to reproduce al
 ```mermaid
 flowchart TB
     L4["L4 Surfaces<br/>alfars · alfars-py (PyO3/NumPy) · alfars-server (Axum) · alfars-cli"]
-    L3["L3 Orchestrator<br/>alfars-lab (AlfarsLab · Epoch Guard · Pipeline · Scheduler · Factor Catalog)"]
-    L2A["L2 Compute & Models<br/>alfars-expr (AST/DAG · Exact Kernels) · alfars-strat (Linear WF · Hedge · LightGBM) · alfars-diag · alfars-mine (GPU sim)"]
-    L2B["L2 Allocation & Execution<br/>alfars-risk → alfars-book (Clarabel · KKT · ERC) → alfars-portfolio → alfars-executor (T+1 · LOB · GPU)"]
-    L1["L1 Storage & Audit<br/>alfars-data (Arrow/Parquet/DataFusion/PIT) · alfars-persistence (LZ4) · alfars-audit"]
-    L0["L0 Foundation (Zero heavy deps)<br/>alfars-core (Calendars · Contract IDs · Canonical Wire · Resource Caps)"]
+    L3["L3 Vertical Workflows & Governance<br/>alfars-lab (AlfarsLab · Epoch Guard · Pipeline · Scheduler) · alfars-audit · alfars-mine (GPU sim)"]
+    L2A["L2 Compute & Models (Zero Audit Deps)<br/>alfars-expr (AST/DAG · Exact Kernels) · alfars-strat (Linear WF · Hedge · LightGBM) · alfars-diag"]
+    L2B["L2 Allocation & Execution (Zero Audit Deps)<br/>alfars-risk → alfars-book (Clarabel · KKT · ERC) → alfars-portfolio → alfars-executor (T+1 · LOB · GPU)"]
+    L1["L1 Storage & Data (2 Crates)<br/>alfars-data (Arrow/Parquet/DataFusion/PIT) · alfars-persistence (LZ4)"]
+    L0["L0 Foundation (Zero heavy deps)<br/>alfars-core (Calendars · DecisionFact · data_views/PriceView · Contracts · Canonical Wire · Resource Caps)"]
 
     L4 --> L3
     L3 --> L2A
