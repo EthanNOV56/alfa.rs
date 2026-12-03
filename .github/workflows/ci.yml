@@ -72,9 +72,9 @@ jobs:
         working-directory: py-alfars
         run: uv sync --extra dev --extra interop
 
-      - name: Build PyO3 extension (maturin develop)
+      - name: Build PyO3 extension (maturin develop --release)
         working-directory: py-alfars
-        run: uv run maturin develop
+        run: uv run maturin develop --release
 
       - name: Ruff lint
         run: uv run --project py-alfars --no-sync ruff check --config py-alfars/pyproject.toml py-alfars/alfars/ py-alfars/tests/ py-alfars/benches/ examples/

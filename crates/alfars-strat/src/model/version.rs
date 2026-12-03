@@ -182,6 +182,12 @@ pub struct ModelHyperparams(
     #[serde(deserialize_with = "deserialize_json_value")] pub serde_json::Value,
 );
 
+impl Default for ModelHyperparams {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ModelHyperparams {
     pub fn new() -> Self {
         Self(serde_json::json!({}))
@@ -203,6 +209,12 @@ impl ModelHyperparams {
 /// Opaque fitted-parameter container (canonical JSON payload).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelParams(#[serde(deserialize_with = "deserialize_json_value")] pub serde_json::Value);
+
+impl Default for ModelParams {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl ModelParams {
     pub fn new() -> Self {

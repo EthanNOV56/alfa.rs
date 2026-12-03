@@ -1649,10 +1649,10 @@ pub fn preview_ext(
         let base = date * assets;
         for (factor, panel) in panels.iter().enumerate() {
             let factor_row = &mut row[factor * assets..(factor + 1) * assets];
-            for asset in 0..assets {
+            for (asset, cell) in factor_row.iter_mut().enumerate().take(assets) {
                 let idx = base + asset;
                 let active = mask.is_none_or(|m| m[idx]);
-                factor_row[asset] = if active && panel.missing[idx].is_none() {
+                *cell = if active && panel.missing[idx].is_none() {
                     panel.values[idx]
                         .filter(|v| v.is_finite())
                         .unwrap_or(f64::NAN)
