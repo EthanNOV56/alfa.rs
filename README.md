@@ -12,8 +12,14 @@
   <a href="https://github.com/EthanNOV56/alfa.rs/actions/workflows/ci.yml">
     <img src="https://github.com/EthanNOV56/alfa.rs/actions/workflows/ci.yml/badge.svg" alt="CI"/>
   </a>
-  <a href="https://www.python.org/">
-    <img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"/>
+  <a href="https://pypi.org/project/alfars/">
+    <img src="https://img.shields.io/pypi/v/alfars.svg?include_prereleases" alt="PyPI Latest Release"/>
+  </a>
+  <a href="https://pypi.org/project/alfars/">
+    <img src="https://img.shields.io/pypi/pyversions/alfars.svg" alt="Python versions"/>
+  </a>
+  <a href="https://github.com/EthanNOV56/alfa.rs/releases">
+    <img src="https://img.shields.io/github/v/release/EthanNOV56/alfa.rs?include_prereleases&amp;label=release" alt="GitHub Release"/>
   </a>
   <a href="https://www.rust-lang.org/">
     <img src="https://img.shields.io/badge/rust-edition%202024-orange.svg" alt="Rust Edition 2024"/>
@@ -24,6 +30,10 @@
 </div>
 
 <p align="center">
+  <b>Packages</b>:
+  <a href="https://pypi.org/project/alfars/">PyPI</a> ·
+  <a href="https://github.com/EthanNOV56/alfa.rs/releases">Releases</a>
+  |
   <b>Docs</b>:
   <a href="docs/architecture/overview.md">Architecture</a> ·
   <a href="docs/user-guide/pit-and-causality.md">PIT &amp; Causality</a> ·
@@ -174,6 +184,18 @@ Read [`docs/architecture/overview.md`](docs/architecture/overview.md) for the co
 </details>
 
 ## Installation & Quickstart
+
+### Python (Pre-built Wheels on PyPI)
+
+Pre-release alpha wheels are available on [PyPI](https://pypi.org/project/alfars/) for **Python 3.11–3.14** on **Linux (`x86_64` `manylinux_2_28`)** and **macOS (`arm64`)**:
+
+```sh
+pip install --pre alfars
+# or with uv
+uv add --prerelease=allow alfars
+```
+
+### Build from Source
 
 Requires **Rust** (stable, Edition 2024), `cmake`/`clang` (for LightGBM C-API), **Python 3.11+**, and [`uv`](https://docs.astral.sh/uv/).
 

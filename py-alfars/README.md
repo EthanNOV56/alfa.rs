@@ -13,7 +13,7 @@
     <img src="https://github.com/EthanNOV56/alfa.rs/actions/workflows/ci.yml/badge.svg" alt="CI"/>
   </a>
   <a href="https://pypi.org/project/alfars/">
-    <img src="https://img.shields.io/pypi/v/alfars.svg" alt="PyPI"/>
+    <img src="https://img.shields.io/pypi/v/alfars.svg?include_prereleases" alt="PyPI Latest Release"/>
   </a>
   <a href="https://pypi.org/project/alfars/">
     <img src="https://img.shields.io/pypi/pyversions/alfars.svg" alt="Python versions"/>
