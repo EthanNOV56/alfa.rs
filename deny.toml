@@ -41,6 +41,7 @@ ignore = [
     { id = "RUSTSEC-2021-0141", reason = "Baseline direct dep `dotenv 0.15` (used only for local .env loading); tracked for migration to `dotenvy`." },
     { id = "RUSTSEC-2026-0543", reason = "Baseline direct dep `chrono 0.4` (also pulled by calamine/arrow/datafusion); tracked for ecosystem migration to `jiff`/`time`." },
     { id = "RUSTSEC-2026-0436", reason = "Baseline direct dep `calamine 0.36.1`; only reads trusted local Excel research files, not untrusted external input." },
+    { id = "RUSTSEC-2026-0628", reason = "Sibling advisory to RUSTSEC-2026-0436 in `calamine` (.xls/.xlsb/.ods DoS, no upstream fix yet); only reads trusted local Excel research files." },
     { id = "RUSTSEC-2026-0386", reason = "Baseline `tokio 1.53.1` AsyncFd::new I/O-safety advisory; workspace does not call `AsyncFd::new`." },
     { id = "RUSTSEC-2026-0486", reason = "Baseline `rustix 1.1.4` xattr zero-length buffer advisory; workspace does not use xattr APIs." },
     { id = "RUSTSEC-2026-0176", reason = "Pinned `pyo3 0.28.3` (constrained by `numpy 0.28.0`); `alfars-py` never calls `PyList`/`PyTuple` `Iterator::nth`/`nth_back`; upgrade to `pyo3 0.29` once `rust-numpy 0.29` lands." },
