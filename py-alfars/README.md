@@ -52,13 +52,15 @@
 
 ## Installation
 
-Pre-release alpha wheels (Python 3.11–3.14, Linux / macOS / Windows):
+Pre-release alpha wheels (Python 3.11–3.14, Linux `x86_64` `manylinux_2_28` & macOS `arm64`):
 
 ```sh
 pip install --pre alfars
 # or with uv
 uv add --prerelease=allow alfars
 ```
+
+> **Platform note**: `0.5.0a1` ships pre-built wheels for Linux (`x86_64`) and Apple Silicon macOS (`arm64`). Windows wheel support is planned once upstream `lightgbm3-sys` Windows `build.rs` compatibility is resolved.
 
 Optional extras:
 

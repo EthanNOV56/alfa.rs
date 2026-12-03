@@ -25,7 +25,7 @@ jobs:
           working-directory: py-alfars
           target: x86_64
           manylinux: 2_28
-          before-script-linux: "which cmake >/dev/null 2>&1 || dnf install -y cmake"
+          before-script-linux: "dnf install -y cmake clang clang-devel"
           args: --release --out dist -i python3.11 python3.12 python3.13 python3.14
           sccache: false
 
@@ -37,7 +37,7 @@ jobs:
 
   build-macos:
     name: Wheel (macOS arm64, py${{ matrix.python-version }})
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
@@ -46,6 +46,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Python ${{ matrix.python-version }}
+        id: setup-python
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -61,7 +62,7 @@ jobs:
         with:
           working-directory: py-alfars
           target: aarch64-apple-darwin
-          args: --release --out dist
+          args: --release --out dist -i "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Smoke-test wheel import
         run: |
@@ -73,44 +74,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: wheels-macos-arm64-py${{ matrix.python-version }}
-          path: py-alfars/dist/*.whl
-
-  build-windows:
-    name: Wheel (Windows x64, py${{ matrix.python-version }})
-    runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build Windows wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          working-directory: py-alfars
-          target: x64
-          args: --release --out dist
-
-      - name: Smoke-test wheel import
-        shell: pwsh
-        run: |
-          python -m venv .smoke-venv
-          .smoke-venv\Scripts\pip install --pre --find-links py-alfars/dist alfars
-          .smoke-venv\Scripts\python -c "import alfars; print('alfars', alfars.__version__)"
-
-      - name: Upload Windows wheel
-        uses: actions/upload-artifact@v4
-        with:
-          name: wheels-windows-x64-py${{ matrix.python-version }}
           path: py-alfars/dist/*.whl
 
   smoke-test-linux:
@@ -137,7 +100,7 @@ jobs:
 
   publish:
     name: Publish to PyPI & GitHub Release
-    needs: [smoke-test-linux, build-macos, build-windows]
+    needs: [smoke-test-linux, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
