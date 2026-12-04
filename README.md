@@ -148,7 +148,7 @@ See [`py-alfars/benches/README.md`](py-alfars/benches/README.md) to reproduce al
 
 ## Architecture
 
-`alfa.rs` is structured as a pure virtual **18-crate Cargo workspace** (`crates/*`, `L0` → `L4`) paired with a dedicated `py-alfars/` Python subproject (see [ADR-005](docs/architecture/decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md) and [ADR-006](docs/architecture/decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md)), isolating heavy dependencies (`datafusion`, `lightgbm3`, `clarabel`, `pyo3`, `axum`, `cudarc`) to their owning crates and enforcing layer boundaries mechanically via [`tools/check_policy.py`](tools/check_policy.py).
+`alfa.rs` is structured as a pure virtual **19-crate Cargo workspace** (`crates/*`, `L0` → `L4`) paired with a dedicated `py-alfars/` Python subproject (see [ADR-005](docs/architecture/decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md) and [ADR-006](docs/architecture/decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md)), isolating heavy dependencies (`datafusion`, `lightgbm3`, `clarabel`, `pyo3`, `axum`, `cudarc`) to their owning crates and enforcing layer boundaries mechanically via [`tools/check_policy.py`](tools/check_policy.py).
 
 <details>
 <summary><b>Workspace DAG &amp; repository layout</b></summary>
@@ -156,7 +156,7 @@ See [`py-alfars/benches/README.md`](py-alfars/benches/README.md) to reproduce al
 ```mermaid
 flowchart TB
     L4["L4 Surfaces<br/>alfars · alfars-py (PyO3/NumPy) · alfars-server (Axum) · alfars-cli"]
-    L3["L3 Vertical Workflows & Governance<br/>alfars-lab (AlfarsLab · Epoch Guard · Pipeline · Scheduler) · alfars-warehouse (Passive Registry) · alfars-audit · alfars-mine (GPU sim)"]
+    L3["L3 Vertical Workflows & Governance<br/>alfars-lab (AlfarsLab · Epoch Guard · Pure-Rust PipelineRunner · Scheduler) · alfars-warehouse (Passive Registry) · alfars-distributed · alfars-audit · alfars-mine (GPU sim)"]
     L2A["L2 Compute & Models (Zero Audit Deps)<br/>alfars-expr (AST/DAG · Exact Kernels) · alfars-strat (Linear WF · Hedge · LightGBM) · alfars-diag"]
     L2B["L2 Allocation & Execution (Zero Audit Deps)<br/>alfars-risk → alfars-book (Clarabel · KKT · ERC) → alfars-portfolio → alfars-executor (T+1 · LOB · GPU)"]
     L1["L1 Physical IO & Data (2 Crates)<br/>alfars-data (Arrow/Parquet/DataFusion/PIT) · alfars-persistence (LZ4 · Zero DataFusion)"]
@@ -172,7 +172,7 @@ flowchart TB
 
 | Path | Responsibility |
 |---|---|
-| `crates/` | Pure virtual 18-crate Rust workspace (`L0`–`L4`), including `crates/alfars` facade & Criterion benches |
+| `crates/` | Pure virtual 19-crate Rust workspace (`L0`–`L4`), including `crates/alfars` facade & Criterion benches |
 | `py-alfars/` | Python package (`alfars/`, `.pyi` stubs), pytest suites, independent math oracles (`tests/oracles/`), Python benchmarks |
 | `examples/` | End-to-end public demos (live AkShare ETFs or `--synthetic` offline fixtures) & example TOML configs |
 | `assets/` | Curated public benchmark catalog (`factor_library/daily-v1.json`: 41 Alpha101/158/191 formulas) & exchange rules |
@@ -235,7 +235,7 @@ make bench   # Reproducible Python-vs-Rust benchmark
 
 Active Phase 2 priorities:
 - Expanding human-authored pure-Python reference oracles (`tests/oracles/`) across PIT joins, Ledoit-Wolf + WLS neutralization, CVXPY/SciPy QP solving, and T+1 execution.
-- Decomposing legacy monolithic modules (`alfars-py/src/pipeline.rs`, `alfars-lab/src/scheduler.rs`, `alfars-warehouse/src/storage.rs`) and profiling `DataSpec` panel-build latency.
+- Completing ADR-006 Wave 5 (`neutral.rs` disambiguation, three-tier `AccountSnapshot`/streaming contracts), decomposing remaining monolithic modules (`alfars-lab/src/scheduler.rs`, `alfars-warehouse/src/storage.rs`), and profiling `DataSpec` panel-build latency.
 
 > **Disclaimer**: Provided strictly for quantitative infrastructure engineering, academic research, and educational purposes. Nothing in this repository constitutes investment advice or trading recommendations.
 

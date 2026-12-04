@@ -1011,7 +1011,7 @@ impl AlfarsLab {
                     .map(|c| c.expression.as_str())
                     .min()
                     .ok_or_else(|| invalid("recommendation original expression missing"))?;
-                crate::distributed_research::insert_directed_definition(
+                crate::local_mine::insert_directed_definition(
                     &mut definitions,
                     expression,
                     &result.deterministic_fingerprint,
@@ -1026,7 +1026,7 @@ impl AlfarsLab {
             }
             result_owners.push(result.deterministic_fingerprint);
         }
-        let directed = crate::distributed_research::expand_directed_definitions(
+        let directed = crate::local_mine::expand_directed_definitions(
             definitions,
             plan.limits.max_directed_candidates,
         )?;

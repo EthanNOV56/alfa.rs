@@ -58,6 +58,146 @@ fn check_local_mine_fault(id: &MineWorkflowId, stage: MineWorkflowStage) -> Resu
 fn invalid(detail: impl Into<String>) -> LabError {
     LabError::Internal(format!("local mining: {}", detail.into()))
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectedMineCandidate {
+    pub definition_id: String,
+    pub expression: String,
+    pub direction: alfars_expr::FactorDirection,
+    pub source_owner_id: String,
+}
+
+pub fn directed_definition(expression: &str, market: &str) -> Result<(String, String), LabError> {
+    use alfars_core::contracts::distributed_ids::DistributedResearchErrorCode;
+
+    let err = |detail: String| LabError::DistributedResearch {
+        code: DistributedResearchErrorCode::InvalidResult,
+        detail,
+    };
+    let operators = alfars_expr::OperatorRegistry::platform();
+    let expression =
+        alfars_expr::parse_checked_program(expression, &operators).map_err(|error| {
+            err(format!(
+                "recommended factor expression is invalid: {error:?}"
+            ))
+        })?;
+    let output_freq = expression.root_frequency();
+    let operator_refs = expression
+        .operator_construction_closure()
+        .iter()
+        .map(|entry| entry.operator().clone())
+        .collect();
+    let contract = alfars_expr::FactorContract {
+        id: alfars_expr::FactorId::unassigned(),
+        output_freq,
+        market_params: alfars_expr::MarketParamsDecl {
+            markets: vec![alfars_expr::MarketParams {
+                market: market.to_string(),
+                params: Vec::new(),
+                version: "cn-equity-daily".to_string(),
+            }],
+        },
+        coverage: alfars_expr::CoverageDecl {
+            covered_range: None,
+            min_coverage: 0.0,
+            expected_missing_ratio: 0.0,
+            changes_watch: false,
+        },
+        premise: alfars_expr::PremiseDecl {
+            premises: Vec::new(),
+        },
+        dependencies: Vec::new(),
+        cs_pipeline: None,
+        operator_refs,
+        expression: expression.normalized().clone(),
+    };
+    let checked_contract = alfars_expr::CheckedFactorContract::check(contract, &operators)
+        .map_err(|error| err(format!("recommended factor contract is invalid: {error:?}")))?;
+    let definition = alfars_expr::FactorDefinition::derive_checked(&checked_contract, &operators)
+        .map_err(|error| {
+        err(format!(
+            "recommended factor definition is invalid: {error:?}"
+        ))
+    })?;
+    Ok((
+        definition.id.as_str().to_string(),
+        definition.canonical_expression,
+    ))
+}
+
+pub fn insert_directed_definition(
+    definitions: &mut BTreeMap<String, (String, String, String)>,
+    expression: &str,
+    source_owner_id: &str,
+    market: &str,
+) -> Result<(), LabError> {
+    use alfars_core::contracts::distributed_ids::DistributedResearchErrorCode;
+
+    let (definition_id, canonical_expression) = directed_definition(expression, market)?;
+    match definitions.entry(definition_id) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert((
+                expression.to_string(),
+                canonical_expression,
+                source_owner_id.to_string(),
+            ));
+        }
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            let (existing_expression, existing_canonical, existing_source) = entry.get_mut();
+            if existing_canonical != &canonical_expression {
+                return Err(LabError::DistributedResearch {
+                    code: DistributedResearchErrorCode::Integrity,
+                    detail: "one factor definition maps to different canonical expressions".into(),
+                });
+            }
+            if (source_owner_id, expression)
+                < (existing_source.as_str(), existing_expression.as_str())
+            {
+                *existing_expression = expression.to_string();
+                *existing_source = source_owner_id.to_string();
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn expand_directed_definitions(
+    definitions: BTreeMap<String, (String, String, String)>,
+    maximum: usize,
+) -> Result<Vec<DirectedMineCandidate>, LabError> {
+    use alfars_core::contracts::distributed_ids::DistributedResearchErrorCode;
+
+    let limit_err = |detail: &'static str| LabError::DistributedResearch {
+        code: DistributedResearchErrorCode::ResourceLimit,
+        detail: detail.into(),
+    };
+    let directed_count = definitions
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| limit_err("directed candidate count overflow"))?;
+    if directed_count > maximum {
+        return Err(limit_err("directed candidate cohort exceeds its cap"));
+    }
+    let mut directed = Vec::new();
+    directed
+        .try_reserve_exact(directed_count)
+        .map_err(|_| limit_err("directed candidate cohort reservation failed"))?;
+    for (definition_id, (expression, _, source_owner_id)) in definitions {
+        for direction in [
+            alfars_expr::FactorDirection::Long,
+            alfars_expr::FactorDirection::Reverse,
+        ] {
+            directed.push(DirectedMineCandidate {
+                definition_id: definition_id.clone(),
+                expression: expression.clone(),
+                direction,
+                source_owner_id: source_owner_id.clone(),
+            });
+        }
+    }
+    Ok(directed)
+}
 fn resource(detail: impl Into<String>) -> LabError {
     LabError::ResourceLimit {
         detail: format!("local mining: {}", detail.into()),
@@ -1237,7 +1377,7 @@ impl AlfarsLab {
                         .ok_or_else(|| {
                             invalid("recommended Mine expression has no source-expression owner")
                         })?;
-                    super::distributed_research::insert_directed_definition(
+                    insert_directed_definition(
                         &mut definitions,
                         expression,
                         &owner,
@@ -1245,10 +1385,8 @@ impl AlfarsLab {
                     )?;
                 }
             }
-            let directed = super::distributed_research::expand_directed_definitions(
-                definitions,
-                plan.request.max_directed_candidates,
-            )?;
+            let directed =
+                expand_directed_definitions(definitions, plan.request.max_directed_candidates)?;
             if directed.is_empty() {
                 return Err(invalid("complete recommendation union is empty"));
             }

@@ -17,18 +17,18 @@ use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::distributed_golden4_worker::{Golden4HostAttestation, probe_host_attestation};
-use super::distributed_research::execute_cached_research_task;
+use super::golden4_worker::{Golden4HostAttestation, probe_host_attestation};
+use super::research::execute_cached_research_task;
 #[cfg(target_os = "linux")]
 use super::{
-    AlfarsLab, load_distributed_research_config, load_factor_warehouse_config,
+    DistributedLab, DistributedResearchCoordinator, load_distributed_research_config,
     serve_research_listener,
 };
 use super::{
-    DistributedTaskLimits, FactorResearchProfile, MiningWave, MiningWaveSpec,
-    ResearchTaskInputKind, ResearchTaskInputOwner, ResearchTaskKind, ResearchTaskLease,
-    ResearchTaskState, ResearchWorkerBuild, ResearchWorkerCapability, ResearchWorkerId,
-    ResearchWorkerOperatingSystem, ResearchWorkerPlatform, ResearchWorkerState,
+    DistributedTaskLimits, MiningWave, MiningWaveSpec, ResearchTaskInputKind,
+    ResearchTaskInputOwner, ResearchTaskKind, ResearchTaskLease, ResearchTaskState,
+    ResearchWorkerBuild, ResearchWorkerCapability, ResearchWorkerId, ResearchWorkerOperatingSystem,
+    ResearchWorkerPlatform, ResearchWorkerState,
 };
 #[cfg(target_os = "linux")]
 use alfars_audit::{AuditEngine, SignerHandle};
@@ -36,6 +36,9 @@ use alfars_audit::{AuditEngine, SignerHandle};
 use alfars_core::temporal::{Clock, SystemClock, Timestamp};
 #[cfg(target_os = "linux")]
 use alfars_data::StorageHandle;
+use alfars_lab::FactorResearchProfile;
+#[cfg(target_os = "linux")]
+use alfars_lab::{AlfarsLab, load_factor_warehouse_config};
 use alfars_persistence::{
     ResearchTransferBlobDescriptor, ResearchTransferMediaType, ResearchTransferStore,
 };
@@ -687,14 +690,14 @@ fn exchange_path(root: &std::path::Path, name: &str) -> PathBuf {
 
 #[cfg(target_os = "linux")]
 fn wait_for_workers(
-    lab: &Arc<Mutex<AlfarsLab>>,
+    distributed: &Arc<Mutex<Option<DistributedResearchCoordinator>>>,
     timeout: std::time::Duration,
 ) -> (super::ResearchWorkerSession, super::ResearchWorkerSession) {
     let started = std::time::Instant::now();
     loop {
         let sessions = {
-            let lab = lab.lock().expect("Golden-4 authority mutex");
-            lab.distributed_research
+            let distributed = distributed.lock().expect("Golden-4 coordinator mutex");
+            distributed
                 .as_ref()
                 .expect("Golden-4 coordinator is bound")
                 .journal
@@ -737,13 +740,14 @@ fn wait_for_workers(
 #[cfg(target_os = "linux")]
 fn prepare_authority_batch(
     lab: &mut AlfarsLab,
+    coordinator: &mut DistributedResearchCoordinator,
     spec: &MiningWaveSpec,
     linux: &ResearchWorkerId,
     windows: &ResearchWorkerId,
     expected_workloads: Option<&[Golden4WorkloadEvidence]>,
 ) -> Golden4PreparedBatch {
-    let waves = lab
-        .create_performance_mining_batch(spec)
+    let waves = coordinator
+        .create_performance_mining_batch(lab, spec)
         .expect("Golden-4 fresh 32-wave batch");
     assert_eq!(waves.len(), REPLICATION_COUNT);
     assert!(
@@ -754,14 +758,10 @@ fn prepare_authority_batch(
     let mut assignments = Vec::with_capacity(REPLICATION_COUNT);
     let mut envelopes = Vec::with_capacity(REPLICATION_COUNT);
     for (ordinal, wave) in waves.iter().enumerate() {
-        let started = lab
-            .start_mining_discovery(&wave.id)
+        let started = coordinator
+            .start_mining_discovery(lab, &wave.id)
             .expect("Golden-4 discovery task enters Ready");
         assert_eq!(started.state, super::MiningWaveState::Discovering);
-        let coordinator = lab
-            .distributed_research
-            .as_ref()
-            .expect("Golden-4 coordinator is bound");
         let mut matches = coordinator
             .journal
             .task_envelopes
@@ -794,25 +794,23 @@ fn prepare_authority_batch(
         assignments.push((envelope.task_id.clone(), wave.id.clone(), worker_id.clone()));
         envelopes.push((benchmark_ordinal, envelope, worker_id));
     }
-    lab.configure_performance_mining_batch(&assignments)
+    coordinator
+        .configure_performance_mining_batch(&assignments)
         .expect("Golden-4 freezes Ready/zero-receipt assignment");
     Golden4PreparedBatch { waves, envelopes }
 }
 
 #[cfg(target_os = "linux")]
 fn wait_completed_batch(
-    lab: &Arc<Mutex<AlfarsLab>>,
+    distributed: &Arc<Mutex<Option<DistributedResearchCoordinator>>>,
     batch: &Golden4PreparedBatch,
     timeout: std::time::Duration,
 ) -> Golden4CompletedBatch {
     let started = std::time::Instant::now();
     loop {
         let states = {
-            let lab = lab.lock().expect("Golden-4 authority mutex");
-            let coordinator = lab
-                .distributed_research
-                .as_ref()
-                .expect("Golden-4 coordinator is bound");
+            let distributed = distributed.lock().expect("Golden-4 coordinator mutex");
+            let coordinator = distributed.as_ref().expect("Golden-4 coordinator is bound");
             batch
                 .envelopes
                 .iter()
@@ -847,14 +845,11 @@ fn wait_completed_batch(
         );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let mut lab = lab.lock().expect("Golden-4 authority mutex");
-    let final_tick_micros = lab
+    let mut distributed = distributed.lock().expect("Golden-4 coordinator mutex");
+    let coordinator = distributed.as_mut().expect("Golden-4 coordinator is bound");
+    let final_tick_micros = coordinator
         .pause_completed_performance_mining_batch()
         .expect("Golden-4 pauses after all durable receipts");
-    let coordinator = lab
-        .distributed_research
-        .as_ref()
-        .expect("Golden-4 coordinator is bound");
     assert!(coordinator.benchmark_blob_transfers_inflight.is_empty());
     let generation = coordinator.journal.coordinator_generation;
     let (lease_ttl, renew_after) = ResearchTaskLease::fixed_timing();
@@ -998,16 +993,22 @@ fn wait_completed_batch(
 }
 
 #[cfg(target_os = "linux")]
-fn abandon_completed_batch(lab: &mut AlfarsLab, batch: &Golden4PreparedBatch) {
+fn abandon_completed_batch(
+    lab: &AlfarsLab,
+    coordinator: &mut DistributedResearchCoordinator,
+    batch: &Golden4PreparedBatch,
+) {
     let mut wave_ids = batch
         .waves
         .iter()
         .map(|wave| wave.id.clone())
         .collect::<Vec<_>>();
     wave_ids.sort_unstable();
-    lab.abandon_mining_wave_for_performance(&wave_ids)
+    coordinator
+        .abandon_mining_wave_for_performance(lab, &wave_ids)
         .expect("Golden-4 terminalizes the complete non-admitted batch");
-    lab.clear_completed_performance_mining_batch()
+    coordinator
+        .clear_completed_performance_mining_batch()
         .expect("Golden-4 clears only ephemeral benchmark scheduling state");
 }
 
@@ -1085,7 +1086,7 @@ fn make_node_plan(
 
 #[cfg(target_os = "linux")]
 fn cold_transfer_evidence(
-    transfers: &[super::distributed_research::BenchmarkBlobTransfer],
+    transfers: &[super::research::BenchmarkBlobTransfer],
     batch: &Golden4PreparedBatch,
     manifest: &alfars_data::MiningDataSnapshotManifest,
 ) -> Vec<Golden4ColdTransferEvidence> {
@@ -1162,7 +1163,7 @@ fn cold_transfer_evidence(
 }
 
 #[cfg(target_os = "linux")]
-fn factor_attempt_count(store: &alfars_persistence::FactorWarehouseStore) -> u64 {
+fn factor_attempt_count(store: &alfars_warehouse::FactorWarehouseStore) -> u64 {
     match store.committed_view() {
         Ok(_) => {}
         Err(alfars_persistence::PersistenceError::NotFound) => return 0,
@@ -1172,8 +1173,8 @@ fn factor_attempt_count(store: &alfars_persistence::FactorWarehouseStore) -> u64
     let mut count = 0_u64;
     loop {
         let page = store
-            .rows(&alfars_persistence::WarehouseQuery {
-                entity_kind: Some(alfars_persistence::WarehouseEntityKind::HypothesisAttempt),
+            .rows(&alfars_warehouse::WarehouseQuery {
+                entity_kind: Some(alfars_warehouse::WarehouseEntityKind::HypothesisAttempt),
                 entity_id: None,
                 subject_id: None,
                 family_id: None,
@@ -1681,10 +1682,12 @@ fn finalize_batch(
 }
 
 #[cfg(target_os = "linux")]
-fn benchmark_transfer_len(lab: &Arc<Mutex<AlfarsLab>>) -> usize {
-    lab.lock()
-        .expect("Golden-4 authority mutex")
-        .distributed_research
+fn benchmark_transfer_len(
+    distributed: &Arc<Mutex<Option<DistributedResearchCoordinator>>>,
+) -> usize {
+    distributed
+        .lock()
+        .expect("Golden-4 coordinator mutex")
         .as_ref()
         .expect("Golden-4 coordinator is bound")
         .benchmark_blob_transfers
@@ -1693,18 +1696,20 @@ fn benchmark_transfer_len(lab: &Arc<Mutex<AlfarsLab>>) -> usize {
 
 #[cfg(target_os = "linux")]
 fn run_distributed_half(
-    lab: &Arc<Mutex<AlfarsLab>>,
+    distributed: &Arc<Mutex<Option<DistributedResearchCoordinator>>>,
     batch: &Golden4PreparedBatch,
     timeout: std::time::Duration,
 ) -> (u64, Golden4CompletedBatch, u32) {
-    let transfer_start = benchmark_transfer_len(lab);
-    let first_lease_tick_micros = lab
+    let transfer_start = benchmark_transfer_len(distributed);
+    let first_lease_tick_micros = distributed
         .lock()
-        .expect("Golden-4 authority mutex")
+        .expect("Golden-4 coordinator mutex")
+        .as_mut()
+        .expect("Golden-4 coordinator is bound")
         .release_performance_mining_batch()
         .expect("Golden-4 publishes the first lease boundary");
-    let completed = wait_completed_batch(lab, batch, timeout);
-    let transfer_end = benchmark_transfer_len(lab);
+    let completed = wait_completed_batch(distributed, batch, timeout);
+    let transfer_end = benchmark_transfer_len(distributed);
     let cache_misses = u32::try_from(transfer_end.checked_sub(transfer_start).unwrap()).unwrap();
     (first_lease_tick_micros, completed, cache_misses)
 }
@@ -2963,7 +2968,7 @@ fn validate_golden(value: &Golden4PilotEvidence) {
             workload.workload_fingerprint,
             recompute_workload_fingerprint(workload.ordinal, &workload.owner)
         );
-        let task_fingerprint = super::distributed_research::mine_semantic_task_fingerprint(
+        let task_fingerprint = super::research::mine_semantic_task_fingerprint(
             &spec.data_snapshot_id,
             0,
             &value.mine_request_fingerprint,
@@ -3500,7 +3505,7 @@ fn capture_distributed_mining_golden4_authority() {
 
     let clock: Box<dyn Clock> = Box::new(SystemClock::new());
     let audit = AuditEngine::new(clock.as_ref(), SignerHandle::new(), StorageHandle::new(0));
-    let mut lab = AlfarsLab::from_distributed_config(
+    let mut lab = DistributedLab::from_distributed_config(
         clock,
         launch,
         data_env,
@@ -3538,7 +3543,7 @@ fn capture_distributed_mining_golden4_authority() {
     let (snapshot_id, scope_id, instrument_ids) = lab
         .create_mining_snapshot(&dataset, &profile, &limits)
         .expect("Golden-4 normal authentic mining snapshot is committed");
-    let request = super::scheduler::retained_real_gp_mine_request(instrument_ids)
+    let request = alfars_lab::scheduler::retained_real_gp_mine_request(instrument_ids)
         .expect("Golden-4 reuses the retained B16 Mine request builder");
     assert_eq!(request.train.start, fold.train.start.date());
     assert_eq!(request.train.end, fold.train.end.date());
@@ -3554,7 +3559,7 @@ fn capture_distributed_mining_golden4_authority() {
         .expect("Golden-4 Mine request canonical owner");
     assert_eq!(
         request_bytes,
-        super::scheduler::retained_real_gp_mine_request(request.universe.clone())
+        alfars_lab::scheduler::retained_real_gp_mine_request(request.universe.clone())
             .expect("Golden-4 retained request owner replay")
             .encode_canonical()
             .unwrap()
@@ -3563,8 +3568,7 @@ fn capture_distributed_mining_golden4_authority() {
         .deterministic_fingerprint()
         .expect("Golden-4 Mine request fingerprint");
     let spec = MiningWaveSpec::new(
-        lab.factor_warehouse
-            .as_ref()
+        lab.factor_warehouse_store()
             .expect("Golden-4 FactorWarehouse is bound")
             .config()
             .research_namespace
@@ -3581,8 +3585,7 @@ fn capture_distributed_mining_golden4_authority() {
     let profile_fingerprint = profile.deterministic_fingerprint.clone();
     let spec_fingerprint = spec.spec_id.as_str().to_string();
     let warehouse = lab
-        .factor_warehouse
-        .as_ref()
+        .factor_warehouse_store()
         .expect("Golden-4 FactorWarehouse is bound")
         .clone();
     let factor_attempt_count_before = factor_attempt_count(&warehouse);
@@ -3656,27 +3659,43 @@ fn capture_distributed_mining_golden4_authority() {
         },
         "Golden-4 authority endpoint",
     );
+    let DistributedLab {
+        lab,
+        distributed_research,
+    } = lab;
     let lab = Arc::new(Mutex::new(lab));
+    let distributed = Arc::new(Mutex::new(distributed_research));
     let stop = Arc::new(AtomicBool::new(false));
     let server_lab = Arc::clone(&lab);
+    let server_distributed = Arc::clone(&distributed);
     let server_stop = Arc::clone(&stop);
-    let server =
-        std::thread::spawn(move || serve_research_listener(server_lab, listener, server_stop));
-    let (linux, windows) = wait_for_workers(&lab, operator_timeout);
+    let server = std::thread::spawn(move || {
+        serve_research_listener(server_lab, server_distributed, listener, server_stop)
+    });
+    let (linux, windows) = wait_for_workers(&distributed, operator_timeout);
 
-    let cold_transfer_start = benchmark_transfer_len(&lab);
+    let cold_transfer_start = benchmark_transfer_len(&distributed);
     let cold_batch = {
         let mut lab = lab.lock().expect("Golden-4 authority mutex");
-        prepare_authority_batch(&mut lab, &spec, &linux.worker_id, &windows.worker_id, None)
+        let mut distributed = distributed.lock().expect("Golden-4 coordinator mutex");
+        let coordinator = distributed.as_mut().unwrap();
+        prepare_authority_batch(
+            &mut lab,
+            coordinator,
+            &spec,
+            &linux.worker_id,
+            &windows.worker_id,
+            None,
+        )
     };
     let (cold_first_tick, cold_completed, _) =
-        run_distributed_half(&lab, &cold_batch, operator_timeout);
+        run_distributed_half(&distributed, &cold_batch, operator_timeout);
     let cold_operational_graph_fingerprint = operational_graph_fingerprint(&cold_batch);
     let cold_receipt_roster_sha256 = receipt_roster_sha256(&cold_completed.receipts);
-    let cold_transfer_end = benchmark_transfer_len(&lab);
+    let cold_transfer_end = benchmark_transfer_len(&distributed);
     let cold_transfer = {
-        let lab = lab.lock().expect("Golden-4 authority mutex");
-        let coordinator = lab.distributed_research.as_ref().unwrap();
+        let distributed = distributed.lock().expect("Golden-4 coordinator mutex");
+        let coordinator = distributed.as_ref().unwrap();
         cold_transfer_evidence(
             &coordinator.benchmark_blob_transfers[cold_transfer_start..cold_transfer_end],
             &cold_batch,
@@ -3713,8 +3732,8 @@ fn capture_distributed_mining_golden4_authority() {
         );
     }
     let [linux_concurrency, windows_concurrency] = {
-        let lab = lab.lock().expect("Golden-4 authority mutex");
-        let coordinator = lab.distributed_research.as_ref().unwrap();
+        let distributed = distributed.lock().expect("Golden-4 coordinator mutex");
+        let coordinator = distributed.as_ref().unwrap();
         [&linux, &windows].map(|session| {
             *coordinator
                 .session_capacities
@@ -3786,10 +3805,11 @@ fn capture_distributed_mining_golden4_authority() {
         },
         "Golden-4 cold authority capture",
     );
-    abandon_completed_batch(
-        &mut lab.lock().expect("Golden-4 authority mutex"),
-        &cold_batch,
-    );
+    {
+        let lab = lab.lock().expect("Golden-4 authority mutex");
+        let mut distributed = distributed.lock().expect("Golden-4 coordinator mutex");
+        abandon_completed_batch(&lab, distributed.as_mut().unwrap(), &cold_batch);
+    }
 
     let corpus_fingerprint = static_corpus_fingerprint(
         snapshot_id.as_str(),
@@ -3821,8 +3841,10 @@ fn capture_distributed_mining_golden4_authority() {
         };
         let batch = {
             let mut lab = lab.lock().expect("Golden-4 authority mutex");
+            let mut distributed = distributed.lock().expect("Golden-4 coordinator mutex");
             prepare_authority_batch(
                 &mut lab,
+                distributed.as_mut().unwrap(),
                 &spec,
                 &linux.worker_id,
                 &windows.worker_id,
@@ -3873,7 +3895,7 @@ fn capture_distributed_mining_golden4_authority() {
                     operator_timeout,
                 );
                 let (first_tick, completed, cache_misses) =
-                    run_distributed_half(&lab, &batch, benchmark_timeout);
+                    run_distributed_half(&distributed, &batch, benchmark_timeout);
                 let captures = finalize_batch(
                     &handshake,
                     None,
@@ -3887,7 +3909,7 @@ fn capture_distributed_mining_golden4_authority() {
                 );
                 (captures, first_tick, completed, cache_misses)
             } else {
-                let distributed = release_distributed_phase(
+                let distributed_phase = release_distributed_phase(
                     &handshake,
                     &capture_commit,
                     [&linux, &windows],
@@ -3895,7 +3917,7 @@ fn capture_distributed_mining_golden4_authority() {
                     operator_timeout,
                 );
                 let (first_tick, completed, cache_misses) =
-                    run_distributed_half(&lab, &batch, benchmark_timeout);
+                    run_distributed_half(&distributed, &batch, benchmark_timeout);
                 let receipt_roster_sha256 = receipt_roster_sha256(&completed.receipts);
                 let offline = release_offline_phase(
                     &handshake,
@@ -3907,7 +3929,7 @@ fn capture_distributed_mining_golden4_authority() {
                 );
                 let captures = finalize_batch(
                     &handshake,
-                    Some(&distributed),
+                    Some(&distributed_phase),
                     &offline,
                     &receipt_roster_sha256,
                     &capture_commit,
@@ -3963,7 +3985,11 @@ fn capture_distributed_mining_golden4_authority() {
             assert!(!benchmark_timeout.is_zero());
         }
         authority_batches.push(authority_batch);
-        abandon_completed_batch(&mut lab.lock().expect("Golden-4 authority mutex"), &batch);
+        {
+            let lab = lab.lock().expect("Golden-4 authority mutex");
+            let mut distributed = distributed.lock().expect("Golden-4 coordinator mutex");
+            abandon_completed_batch(&lab, distributed.as_mut().unwrap(), &batch);
+        }
     }
     assert_eq!(
         probe_authority_placement(),
@@ -3978,11 +4004,15 @@ fn capture_distributed_mining_golden4_authority() {
 
     let mut drains = Vec::with_capacity(2);
     for session in [&linux, &windows] {
-        let receipt = lab
-            .lock()
-            .expect("Golden-4 authority mutex")
-            .drain_research_worker(&session.worker_id)
-            .expect("Golden-4 worker drain is durable");
+        let receipt = {
+            let mut lab = lab.lock().expect("Golden-4 authority mutex");
+            let mut distributed = distributed.lock().expect("Golden-4 coordinator mutex");
+            distributed
+                .as_mut()
+                .unwrap()
+                .drain_research_worker(&mut lab, &session.worker_id)
+                .expect("Golden-4 worker drain is durable")
+        };
         assert_eq!(receipt.session_id, session.session_id);
         assert_eq!(receipt.state, ResearchWorkerState::Offline);
         assert_eq!(receipt.active_task_count, 0);
@@ -4006,8 +4036,9 @@ fn capture_distributed_mining_golden4_authority() {
     }
     drains.sort_unstable_by(|left, right| left.worker_id.cmp(&right.worker_id));
     {
-        let mut lab = lab.lock().expect("Golden-4 authority mutex");
-        let sessions = &lab.distributed_research.as_ref().unwrap().journal.sessions;
+        let mut distributed = distributed.lock().expect("Golden-4 coordinator mutex");
+        let coordinator = distributed.as_mut().unwrap();
+        let sessions = &coordinator.journal.sessions;
         assert_eq!(sessions.len(), 2);
         for original in [&linux, &windows] {
             let terminal = sessions
@@ -4026,7 +4057,8 @@ fn capture_distributed_mining_golden4_authority() {
             assert_eq!(terminal.registered_at, original.registered_at);
             assert_eq!(terminal.state, ResearchWorkerState::Offline);
         }
-        lab.stop_research_coordinator()
+        coordinator
+            .stop_research_coordinator()
             .expect("Golden-4 coordinator stops only after drain and process exit");
     }
     stop.store(true, Ordering::Release);

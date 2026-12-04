@@ -16,6 +16,7 @@ members = [
     "crates/alfars-warehouse",
     "crates/alfars-mine",
     "crates/alfars-lab",
+    "crates/alfars-distributed",
     "crates/alfars-py",
     "crates/alfars-server",
     "crates/alfars-cli",
@@ -44,6 +45,7 @@ alfars-diag = { path = "crates/alfars-diag" }
 alfars-warehouse = { path = "crates/alfars-warehouse" }
 alfars-mine = { path = "crates/alfars-mine" }
 alfars-lab = { path = "crates/alfars-lab" }
+alfars-distributed = { path = "crates/alfars-distributed" }
 
 # Core / serialization / crypto / OS
 serde = { version = "1.0", features = ["derive"] }

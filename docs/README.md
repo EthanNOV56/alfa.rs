@@ -2,7 +2,7 @@
 
 Concise, role-oriented documentation for the `alfa.rs` quantitative research, optimization, and backtesting workspace — organized into **User Guide** (usage & financial semantics), **Architecture** (workspace design, verification & ADRs), and **Reference**.
 
-> **Status note**: These documents track the `v0.5.0` workspace architecture (including completed [ADR-006](architecture/decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md) Waves 1–3b boundaries). As remaining Phase 2 refactoring waves (Waves 4–5) and human-authored Python reference oracles progress (see [Engineering Workflow & Roadmap](architecture/engineering-workflow.md)), each guide is progressively tightened.
+> **Status note**: These documents track the `v0.5.0` workspace architecture (including completed [ADR-006](architecture/decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md) Waves 1–4 boundaries). As final Phase 2 Wave 5 and human-authored Python reference oracles progress (see [Engineering Workflow & Roadmap](architecture/engineering-workflow.md)), each guide is progressively tightened.
 
 ## User Guide
 
@@ -17,7 +17,7 @@ Concise, role-oriented documentation for the `alfa.rs` quantitative research, op
 
 | Document | Scope |
 |---|---|
-| [Workspace Architecture](architecture/overview.md) | 18-crate L0→L4 acyclic workspace DAG, dependency isolation, Python/Rust boundary, known trade-offs |
+| [Workspace Architecture](architecture/overview.md) | 19-crate L0→L4 acyclic workspace DAG, dependency isolation, Python/Rust boundary, known trade-offs |
 | [Verification & Oracles](architecture/verification-and-oracles.md) | Independent Python mathematical oracles (`py-alfars/tests/oracles/`), external-library cross-checks, policy guard (`tools/check_policy.py`) |
 | [Engineering Workflow & Roadmap](architecture/engineering-workflow.md) | Human-in-the-loop (carbon-silicon) development discipline and Phase 2 subsystem ownership & refactoring roadmap |
 | [Architecture Decision Records (ADRs)](architecture/decisions/README.md) | Concise records of key architectural and financial trade-offs (`ADR-001`–`ADR-006`) |

@@ -1543,6 +1543,16 @@ impl super::AlfarsLab {
         )
     }
 
+    pub fn factor_research_profile(&self) -> Result<FactorResearchProfile, super::LabError> {
+        self.factor_research_profile
+            .clone()
+            .ok_or_else(|| super::LabError::DistributedResearch {
+                code:
+                    alfars_core::contracts::distributed_ids::DistributedResearchErrorCode::NotFound,
+                detail: "factor research profile is not bound".into(),
+            })
+    }
+
     pub fn default_factor_batch_request(
         &self,
         candidates: Vec<FactorCandidateSpec>,

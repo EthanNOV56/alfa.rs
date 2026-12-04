@@ -17,6 +17,7 @@ alfars-audit.workspace = true
 alfars-core.workspace = true
 alfars-data.workspace = true
 alfars-diag.workspace = true
+alfars-distributed.workspace = true
 alfars-executor.workspace = true
 alfars-expr.workspace = true
 alfars-lab.workspace = true
@@ -39,7 +40,7 @@ tempfile.workspace = true
 uuid.workspace = true
 
 [features]
-gpu = ["alfars-lab/gpu"]
+gpu = ["alfars-lab/gpu", "alfars-distributed/gpu"]
 
 [lints]
 workspace = true

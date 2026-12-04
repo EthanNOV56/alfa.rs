@@ -126,7 +126,7 @@ impl PyFactorResearchProfile {
 #[pyclass(name = "DistributedTaskLimits", from_py_object)]
 #[derive(Clone)]
 pub struct PyDistributedTaskLimits {
-    pub(super) inner: alfars_lab::DistributedTaskLimits,
+    pub(super) inner: alfars_distributed::DistributedTaskLimits,
 }
 
 #[pymethods]
@@ -150,7 +150,7 @@ impl PyDistributedTaskLimits {
         max_concurrent_tasks_per_worker: usize,
         max_task_allocation_bytes: usize,
     ) -> PyResult<Self> {
-        alfars_lab::DistributedTaskLimits::new(
+        alfars_distributed::DistributedTaskLimits::new(
             max_manifest_members,
             max_manifest_bytes,
             max_snapshot_bytes,
@@ -235,7 +235,7 @@ impl PyDistributedTaskLimits {
 #[pyclass(name = "MiningWaveSpec", from_py_object)]
 #[derive(Clone)]
 pub struct PyMiningWaveSpec {
-    pub(super) inner: alfars_lab::MiningWaveSpec,
+    pub(super) inner: alfars_distributed::MiningWaveSpec,
 }
 
 #[pymethods]
@@ -253,7 +253,7 @@ impl PyMiningWaveSpec {
             .map_err(|error| PyValueError::new_err(format!("invalid research scope: {error:?}")))?;
         let snapshot = alfars_data::MiningDataSnapshotId::parse(data_snapshot_id)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        alfars_lab::MiningWaveSpec::new(
+        alfars_distributed::MiningWaveSpec::new(
             research_namespace,
             profile.inner,
             scope,
@@ -315,17 +315,17 @@ impl PyMiningWaveSpec {
 #[pyclass(name = "MiningWave", from_py_object)]
 #[derive(Clone)]
 pub struct PyMiningWave {
-    pub(super) inner: alfars_lab::MiningWave,
+    pub(super) inner: alfars_distributed::MiningWave,
 }
 
-pub(super) fn wave_state(value: alfars_lab::MiningWaveState) -> &'static str {
+pub(super) fn wave_state(value: alfars_distributed::MiningWaveState) -> &'static str {
     match value {
-        alfars_lab::MiningWaveState::Draft => "draft",
-        alfars_lab::MiningWaveState::Discovering => "discovering",
-        alfars_lab::MiningWaveState::DiscoveryClosed => "discovery_closed",
-        alfars_lab::MiningWaveState::Admitting => "admitting",
-        alfars_lab::MiningWaveState::Published => "published",
-        alfars_lab::MiningWaveState::Aborted => "aborted",
+        alfars_distributed::MiningWaveState::Draft => "draft",
+        alfars_distributed::MiningWaveState::Discovering => "discovering",
+        alfars_distributed::MiningWaveState::DiscoveryClosed => "discovery_closed",
+        alfars_distributed::MiningWaveState::Admitting => "admitting",
+        alfars_distributed::MiningWaveState::Published => "published",
+        alfars_distributed::MiningWaveState::Aborted => "aborted",
     }
 }
 
@@ -405,14 +405,14 @@ impl PyMiningWave {
 #[pyclass(name = "ResearchWorkerSession", from_py_object)]
 #[derive(Clone)]
 pub struct PyResearchWorkerSession {
-    pub(super) inner: alfars_lab::ResearchWorkerSession,
+    pub(super) inner: alfars_distributed::ResearchWorkerSession,
 }
 
-pub(super) fn worker_state(value: alfars_lab::ResearchWorkerState) -> &'static str {
+pub(super) fn worker_state(value: alfars_distributed::ResearchWorkerState) -> &'static str {
     match value {
-        alfars_lab::ResearchWorkerState::Active => "active",
-        alfars_lab::ResearchWorkerState::Draining => "draining",
-        alfars_lab::ResearchWorkerState::Offline => "offline",
+        alfars_distributed::ResearchWorkerState::Active => "active",
+        alfars_distributed::ResearchWorkerState::Draining => "draining",
+        alfars_distributed::ResearchWorkerState::Offline => "offline",
     }
 }
 
@@ -465,8 +465,8 @@ impl PyResearchWorkerSession {
     #[getter]
     fn operating_system(&self) -> &'static str {
         match self.inner.platform.operating_system {
-            alfars_lab::ResearchWorkerOperatingSystem::Linux => "linux",
-            alfars_lab::ResearchWorkerOperatingSystem::Windows => "windows",
+            alfars_distributed::ResearchWorkerOperatingSystem::Linux => "linux",
+            alfars_distributed::ResearchWorkerOperatingSystem::Windows => "windows",
         }
     }
     #[getter]
@@ -498,7 +498,7 @@ impl PyResearchWorkerSession {
 #[pyclass(name = "ResearchWorkerDrainReceipt", from_py_object)]
 #[derive(Clone)]
 pub struct PyResearchWorkerDrainReceipt {
-    pub(super) inner: alfars_lab::ResearchWorkerDrainReceipt,
+    pub(super) inner: alfars_distributed::ResearchWorkerDrainReceipt,
 }
 
 #[pymethods]

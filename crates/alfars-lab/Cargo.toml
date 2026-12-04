@@ -9,6 +9,7 @@ repository.workspace = true
 
 [features]
 gpu = ["alfars-executor/gpu", "alfars-mine/gpu"]
+test-support = ["alfars-data/test-support"]
 
 [dependencies]
 ahash.workspace = true
@@ -27,7 +28,6 @@ alfars-strat.workspace = true
 alfars-warehouse.workspace = true
 anyhow.workspace = true
 arrow.workspace = true
-bytes.workspace = true
 chrono.workspace = true
 crc32fast.workspace = true
 csv.workspace = true
@@ -37,25 +37,18 @@ nalgebra.workspace = true
 ndarray.workspace = true
 parking_lot.workspace = true
 parquet.workspace = true
-rand.workspace = true
 rayon.workspace = true
 regex.workspace = true
-reqwest.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 statrs.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-zeroize.workspace = true
 zip.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-winsafe.workspace = true
 
 [dev-dependencies]
 alfars-data = { workspace = true, features = ["test-support"] }

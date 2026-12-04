@@ -204,14 +204,12 @@ fn valid_lower_hex(value: &str, length: usize) -> bool {
 fn validate_typed_artifact(
     artifact_kind: &str,
     bytes: &[u8],
-) -> Result<super::distributed_golden4_worker::Golden4ArtifactMetadata, String> {
-    super::distributed_golden4_worker::validate_golden4_control_artifact(artifact_kind, bytes)
+) -> Result<super::golden4_worker::Golden4ArtifactMetadata, String> {
+    super::golden4_worker::validate_golden4_control_artifact(artifact_kind, bytes)
         .map_err(|error| format!("Golden-4 {artifact_kind} validation failed: {error}"))
 }
 
-fn relay_metadata(
-    value: &super::distributed_golden4_worker::Golden4ArtifactMetadata,
-) -> RelayMetadata {
+fn relay_metadata(value: &super::golden4_worker::Golden4ArtifactMetadata) -> RelayMetadata {
     RelayMetadata {
         capture_commit: value.capture_commit.clone(),
         run_challenge: value.run_challenge.clone(),
@@ -225,7 +223,7 @@ fn relay_metadata(
 fn require_artifact_platform(
     artifact_kind: &str,
     direction: RelayDirection,
-    metadata: &super::distributed_golden4_worker::Golden4ArtifactMetadata,
+    metadata: &super::golden4_worker::Golden4ArtifactMetadata,
 ) -> Result<(), String> {
     let expected = match artifact_kind {
         "plan" => Some("windows"),
@@ -2146,7 +2144,7 @@ fn parse_expected_sha256(value: &OsStr) -> Result<&str, String> {
 }
 
 fn validate_worker_plan_metadata(
-    value: &super::distributed_golden4_worker::Golden4ArtifactMetadata,
+    value: &super::golden4_worker::Golden4ArtifactMetadata,
     binary_sha256: &str,
 ) -> Result<WorkerExitEvidence, String> {
     let worker_id = value
@@ -3016,7 +3014,7 @@ fn parse_named_options<'a>(
         return Err("operator command has a missing or extra option".into());
     }
     let mut options = std::collections::BTreeMap::new();
-    for pair in arguments.chunks_exact(2) {
+    for pair in arguments.as_chunks::<2>().0 {
         let flag = pair[0]
             .to_str()
             .ok_or_else(|| "operator option name must be UTF-8".to_string())?;
@@ -3587,7 +3585,7 @@ mod tests {
 
     #[test]
     fn golden4_operator_relay_direction_metadata_and_exit_mapping_exact() {
-        let mut metadata = super::super::distributed_golden4_worker::Golden4ArtifactMetadata {
+        let mut metadata = super::super::golden4_worker::Golden4ArtifactMetadata {
             capture_commit: "a".repeat(40),
             run_challenge: Some("b".repeat(64)),
             ordinal: None,
@@ -3702,7 +3700,7 @@ mod tests {
     #[test]
     fn golden4_operator_plan_validator_and_nonzero_child_leave_no_exit() {
         let binary_sha256 = "1".repeat(64);
-        let plan = super::super::distributed_golden4_worker::Golden4ArtifactMetadata {
+        let plan = super::super::golden4_worker::Golden4ArtifactMetadata {
             capture_commit: "2".repeat(40),
             run_challenge: Some("3".repeat(64)),
             ordinal: None,

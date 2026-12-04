@@ -99,6 +99,7 @@ static NEXT_LAB_INSTANCE_ID: AtomicU64 = AtomicU64::new(0);
 pub struct PyLab {
     pub(crate) instance_id: u64,
     pub(crate) inner: Arc<Mutex<AlfarsLab>>,
+    pub(crate) distributed: Arc<Mutex<Option<alfars_distributed::DistributedResearchCoordinator>>>,
     pub(crate) research_server: Arc<Mutex<Option<ResearchServer>>>,
     pub(crate) in_memory_state: Arc<Mutex<Option<super::lab_direct::InMemoryLabState>>>,
     pub(crate) session: Arc<Mutex<LabSessionState>>,
@@ -136,6 +137,21 @@ impl PyLab {
         Self {
             instance_id: Self::next_instance_id(),
             inner: Arc::new(Mutex::new(inner)),
+            distributed: Arc::new(Mutex::new(None)),
+            research_server: Arc::new(Mutex::new(None)),
+            in_memory_state: Arc::new(Mutex::new(None)),
+            session: Arc::new(Mutex::new(LabSessionState::default())),
+        }
+    }
+
+    fn from_inner_distributed(
+        inner: AlfarsLab,
+        coordinator: alfars_distributed::DistributedResearchCoordinator,
+    ) -> Self {
+        Self {
+            instance_id: Self::next_instance_id(),
+            inner: Arc::new(Mutex::new(inner)),
+            distributed: Arc::new(Mutex::new(Some(coordinator))),
             research_server: Arc::new(Mutex::new(None)),
             in_memory_state: Arc::new(Mutex::new(None)),
             session: Arc::new(Mutex::new(LabSessionState::default())),
@@ -150,6 +166,7 @@ impl PyLab {
         Self {
             instance_id: Self::next_instance_id(),
             inner: Arc::new(Mutex::new(inner)),
+            distributed: Arc::new(Mutex::new(None)),
             research_server: Arc::new(Mutex::new(None)),
             in_memory_state: Arc::new(Mutex::new(Some(state))),
             session: Arc::new(Mutex::new(session)),
@@ -330,6 +347,21 @@ impl PyLab {
             TryLockError::WouldBlock => PyRuntimeError::new_err("Lab is busy"),
             TryLockError::Poisoned(_) => PyRuntimeError::new_err("Lab resource lock is poisoned"),
         })?;
+        let mut distributed = self.distributed.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => PyRuntimeError::new_err("Lab is busy"),
+            TryLockError::Poisoned(_) => {
+                PyRuntimeError::new_err("Lab distributed coordinator lock is poisoned")
+            }
+        })?;
+        if distributed
+            .as_ref()
+            .is_some_and(alfars_distributed::DistributedResearchCoordinator::is_running)
+        {
+            return Err(PyRuntimeError::new_err(
+                "stop the research coordinator before closing Lab",
+            ));
+        }
+        *distributed = None;
         if let Ok(mut st) = self.in_memory_state.try_lock() {
             *st = None;
         }
@@ -498,7 +530,7 @@ impl PyLab {
         }
         let expanded = expand_tilde(path.extract::<PathBuf>()?);
         let distributed =
-            alfars_lab::load_distributed_research_config(&expanded).map_err(lab_err)?;
+            alfars_distributed::load_distributed_research_config(&expanded).map_err(lab_err)?;
         let env = alfars_data::from_config(&expanded)
             .map_err(|e| PyValueError::new_err(format!("config startup failed: {e:?}")))?;
         let factor_warehouse =
@@ -511,7 +543,7 @@ impl PyLab {
             })?;
             let clock: Box<dyn Clock> = Box::new(SystemClock::new());
             let audit = AuditEngine::new(clock.as_ref(), SignerHandle::new(), StorageHandle(0));
-            let lab = AlfarsLab::from_distributed_config(
+            let (lab, coordinator) = alfars_distributed::from_distributed_config(
                 clock,
                 launch,
                 env,
@@ -520,7 +552,7 @@ impl PyLab {
                 audit,
             )
             .map_err(lab_err)?;
-            return Ok(Self::from_inner(lab));
+            return Ok(Self::from_inner_distributed(lab, coordinator));
         }
         let mut lab = from_env_inner();
         let route_1d = env

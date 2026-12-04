@@ -11,14 +11,6 @@ pub mod dataspec;
 #[cfg(test)]
 mod datasync_tests;
 pub mod declarative_warehouse;
-mod distributed_coordinator;
-#[cfg(test)]
-mod distributed_golden4;
-mod distributed_golden4_operator;
-mod distributed_golden4_worker;
-mod distributed_http;
-mod distributed_research;
-mod distributed_worker;
 pub mod ephemeral_eval;
 mod error;
 pub mod factor_board;
@@ -41,8 +33,13 @@ mod opt_run;
 pub mod package;
 pub mod paper;
 pub mod pipeline;
+pub mod pipeline_runner;
 mod portfolio_run;
 pub mod pseudo_prod_intraday;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[path = "real_opt_fixture_tests.rs"]
+#[doc(hidden)]
+pub mod real_opt_fixture;
 pub mod records;
 mod release;
 pub mod reports;
@@ -153,30 +150,8 @@ use alfars_persistence::{
     ResearchLocalPersistenceConfig, ResearchLocalPersistenceStore,
 };
 
+pub use alfars_core::contracts::distributed_ids::DistributedResearchErrorCode;
 pub use config::{ScreenConfig, SynthesizeConfig};
-#[doc(hidden)]
-pub use distributed_coordinator::run_research_coordinator;
-#[doc(hidden)]
-pub use distributed_golden4_operator::run_golden4_operator;
-pub use distributed_http::serve_research_listener;
-pub use distributed_research::load_distributed_research_config;
-pub use distributed_research::{
-    DistributedResearchErrorBody, DistributedResearchErrorCode, DistributedTaskLimits, MiningWave,
-    MiningWaveId, MiningWaveSpec, MiningWaveSpecId, MiningWaveState,
-    ResearchBlobLeaseAuthorization, ResearchBlobUploadReceipt, ResearchSemanticOwnerKind,
-    ResearchTaskCheckpoint, ResearchTaskCheckpointId, ResearchTaskCheckpointReceipt,
-    ResearchTaskCheckpointRequest, ResearchTaskCommitRequest, ResearchTaskEnvelope, ResearchTaskId,
-    ResearchTaskInputKind, ResearchTaskInputOwner, ResearchTaskKind, ResearchTaskLease,
-    ResearchTaskReceipt, ResearchTaskReceiptId, ResearchTaskRenewResponse, ResearchTaskResult,
-    ResearchTaskState, ResearchTaskStatus, ResearchWorkerArchitecture,
-    ResearchWorkerBinaryAdmission, ResearchWorkerBuild, ResearchWorkerCapability,
-    ResearchWorkerCompatibilityPolicy, ResearchWorkerCompute, ResearchWorkerDeclaration,
-    ResearchWorkerDrainReceipt, ResearchWorkerId, ResearchWorkerLeaseDirective,
-    ResearchWorkerLeaseRequest, ResearchWorkerLeaseResponse, ResearchWorkerOperatingSystem,
-    ResearchWorkerPlatform, ResearchWorkerSession, ResearchWorkerSessionId, ResearchWorkerState,
-};
-#[doc(hidden)]
-pub use distributed_worker::run_research_worker;
 pub use error::LabError;
 pub use factor_research::load_factor_warehouse_config;
 pub use factor_research::{
@@ -192,8 +167,9 @@ pub use gates::{
     CheckStatus, GateKind, GateReport, GateRequest, GateVerdict, PreflightCheck, PreflightReport,
 };
 pub use local_mine::{
-    MineProviderSelection, MineWorkflowDiscoveryRequest, MineWorkflowId, MineWorkflowPreflight,
-    MineWorkflowRequest, MineWorkflowStage, MineWorkflowStatus,
+    DirectedMineCandidate, MineProviderSelection, MineWorkflowDiscoveryRequest, MineWorkflowId,
+    MineWorkflowPreflight, MineWorkflowRequest, MineWorkflowStage, MineWorkflowStatus,
+    directed_definition, expand_directed_definitions, insert_directed_definition,
 };
 pub use ops::{
     AlertRecord, AlertSeverity, AlertStatus, DependencyDecl, DependencyKind, ErrorDisposition,
@@ -388,8 +364,7 @@ pub struct AlfarsLab {
     // cr-055 (T1): P-lane replay window (assembly/deployment configuration
     // input; the P/PP mutual-exclusion check lands with T3).
     prod_window: Option<DateRange>,
-    distributed_scheduler_store: Option<ResearchLocalPersistenceStore>,
-    distributed_research: Option<distributed_research::DistributedResearchCoordinator>,
+    scheduler_checkpoint_store: Option<ResearchLocalPersistenceStore>,
     budget_max_bytes: Option<u64>,
     budget_max_threads: Option<usize>,
     participation_cache: Option<CachedParticipationMask>,
@@ -478,22 +453,12 @@ impl AlfarsLab {
         if self.closed {
             return Ok(());
         }
-        if self
-            .distributed_research
-            .as_ref()
-            .is_some_and(|coordinator| coordinator.running)
-        {
-            return Err(LabError::Internal(
-                "stop the research coordinator before closing Lab".into(),
-            ));
-        }
         self.onboarding_inputs = None;
         self.data_env = None;
         self.data_pool = None;
         self.factor_warehouse = None;
         self.factor_research_profile = None;
-        self.distributed_research = None;
-        self.distributed_scheduler_store = None;
+        self.scheduler_checkpoint_store = None;
         self.persistence = LabPersistence::Memory(PersistenceStore::new(
             alfars_data::StorageHandle::new(0),
             "closed".into(),
@@ -563,8 +528,7 @@ impl AlfarsLab {
             approved: HashMap::new(),
             last_deployed: None,
             prod_window: None,
-            distributed_scheduler_store: None,
-            distributed_research: None,
+            scheduler_checkpoint_store: None,
             budget_max_bytes: None,
             budget_max_threads: None,
             participation_cache: None,
@@ -624,8 +588,7 @@ impl AlfarsLab {
             approved: HashMap::new(),
             last_deployed: None,
             prod_window: None,
-            distributed_scheduler_store: None,
-            distributed_research: None,
+            scheduler_checkpoint_store: None,
             budget_max_bytes: None,
             budget_max_threads: None,
             participation_cache: None,
@@ -699,10 +662,56 @@ impl AlfarsLab {
         self.budget_max_threads
     }
 
+    /// Bind or clear the optional durable scheduler checkpoint store used by
+    /// external coordinators (e.g. `alfars-distributed`).
+    pub fn set_scheduler_checkpoint_store(&mut self, store: Option<ResearchLocalPersistenceStore>) {
+        self.scheduler_checkpoint_store = store;
+    }
+
+    #[doc(hidden)]
+    pub fn clock_now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    #[doc(hidden)]
+    pub fn epoch_cutoff(&self) -> Option<Timestamp> {
+        self.cutoff
+    }
+
+    #[doc(hidden)]
+    pub fn epoch_generation(&self) -> u32 {
+        self.generation
+    }
+
+    #[doc(hidden)]
+    pub fn audit_engine(&self) -> &AuditEngine {
+        &self.audit
+    }
+
+    #[doc(hidden)]
+    pub fn audit_engine_mut(&mut self) -> &mut AuditEngine {
+        &mut self.audit
+    }
+
+    #[doc(hidden)]
+    pub fn factor_warehouse_store(&self) -> Option<&alfars_warehouse::FactorWarehouseStore> {
+        self.factor_warehouse.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn data_env(&self) -> Option<&scheduler::LabDataEnv> {
+        self.data_env.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn data_env_mut(&mut self) -> Option<&mut scheduler::LabDataEnv> {
+        self.data_env.as_mut()
+    }
+
     /// The only Lab-to-checkpoint bridge.  Domain checkpoint paths work over
     /// either backend without gaining access to any other legacy sub-store.
     pub fn checkpoint_store(&self) -> CheckpointStore {
-        if let Some(store) = &self.distributed_scheduler_store {
+        if let Some(store) = &self.scheduler_checkpoint_store {
             return CheckpointStore::from_research_local(store);
         }
         self.persistence.checkpoint_store()
@@ -1053,7 +1062,8 @@ impl AlfarsLab {
 
     /// cr-055: the lab-held ResearchCtx (epoch carrier) — present iff a
     /// cutoff has been adjudicated (set or reloaded from `lab.epoch`).
-    fn research_ctx(&self) -> Option<ResearchCtx> {
+    #[doc(hidden)]
+    pub fn research_ctx(&self) -> Option<ResearchCtx> {
         self.cutoff
             .map(|dt| ResearchCtx::new(ResearchCutoff::at(dt), self.generation))
     }
@@ -3497,13 +3507,15 @@ impl AlfarsLab {
         }
     }
 
-    fn universe_err(e: UniverseError) -> LabError {
+    #[doc(hidden)]
+    pub fn universe_err(e: UniverseError) -> LabError {
         LabError::Universe {
             detail: e.to_string(),
         }
     }
 
-    fn load_universes(
+    #[doc(hidden)]
+    pub fn load_universes(
         &self,
     ) -> Result<std::collections::BTreeMap<String, UniverseDefinition>, LabError> {
         match self

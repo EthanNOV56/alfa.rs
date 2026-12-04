@@ -13,8 +13,10 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
+use alfars_lab::{AlfarsLab, LabError};
+
 use crate::{
-    AlfarsLab, DistributedResearchErrorBody, DistributedResearchErrorCode, LabError,
+    DistributedResearchCoordinator, DistributedResearchErrorBody, DistributedResearchErrorCode,
     ResearchBlobLeaseAuthorization, ResearchTaskCheckpointRequest, ResearchTaskCommitRequest,
     ResearchTaskLease, ResearchWorkerDeclaration, ResearchWorkerLeaseRequest,
 };
@@ -658,22 +660,58 @@ fn lease_authorization(
     })
 }
 
-fn authenticated_node(lab: &AlfarsLab, request: &Request) -> Result<String, LabError> {
-    lab.authenticate_research_credential(&credential_sha256(request)?)
+fn authenticated_node(
+    coordinator: &DistributedResearchCoordinator,
+    request: &Request,
+) -> Result<String, LabError> {
+    coordinator.authenticate_research_credential(&credential_sha256(request)?)
 }
 
 fn ensure_session_node(
-    lab: &AlfarsLab,
+    coordinator: &DistributedResearchCoordinator,
     request: &Request,
     session: &crate::ResearchWorkerSessionId,
 ) -> Result<(), LabError> {
-    if authenticated_node(lab, request)? != lab.research_session_node(session)? {
+    if authenticated_node(coordinator, request)? != coordinator.research_session_node(session)? {
         return Err(wire_error(
             DistributedResearchErrorCode::AuthenticationFailed,
             "credential does not own this worker session",
         ));
     }
     Ok(())
+}
+
+fn lock_coordinator<'a>(
+    distributed: &'a Arc<Mutex<Option<DistributedResearchCoordinator>>>,
+) -> Result<std::sync::MutexGuard<'a, Option<DistributedResearchCoordinator>>, LabError> {
+    distributed.lock().map_err(|_| {
+        wire_error(
+            DistributedResearchErrorCode::Internal,
+            "distributed coordinator mutex poisoned",
+        )
+    })
+}
+
+fn require_coordinator(
+    guard: &Option<DistributedResearchCoordinator>,
+) -> Result<&DistributedResearchCoordinator, LabError> {
+    guard.as_ref().ok_or_else(|| {
+        wire_error(
+            DistributedResearchErrorCode::CoordinatorUnavailable,
+            "Lab was not opened from a distributed research config",
+        )
+    })
+}
+
+fn require_coordinator_mut(
+    guard: &mut Option<DistributedResearchCoordinator>,
+) -> Result<&mut DistributedResearchCoordinator, LabError> {
+    guard.as_mut().ok_or_else(|| {
+        wire_error(
+            DistributedResearchErrorCode::CoordinatorUnavailable,
+            "Lab was not opened from a distributed research config",
+        )
+    })
 }
 
 fn media_type(value: &str) -> Result<ResearchTransferMediaType, LabError> {
@@ -703,7 +741,10 @@ fn blob_parts(path: &str) -> Option<(&str, &str)> {
     (!task.is_empty() && !digest.is_empty() && !digest.contains('/')).then_some((task, digest))
 }
 
-fn preflight_request(lab: &Arc<Mutex<AlfarsLab>>, request: &Request) -> Result<(), LabError> {
+fn preflight_request(
+    distributed: &Arc<Mutex<Option<DistributedResearchCoordinator>>>,
+    request: &Request,
+) -> Result<(), LabError> {
     let expected = match (request.method.as_str(), request.path.as_str()) {
         ("POST", _) => JSON_HEADERS,
         ("GET", path) if blob_parts(path).is_some() => BLOB_GET_HEADERS,
@@ -733,22 +774,21 @@ fn preflight_request(lab: &Arc<Mutex<AlfarsLab>>, request: &Request) -> Result<(
             "blob content type is required",
         ));
     }
-    let lab = lab
-        .lock()
-        .map_err(|_| wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned"))?;
-    let endpoint = lab.research_coordinator_endpoint()?;
+    let distributed_guard = lock_coordinator(distributed)?;
+    let coordinator = require_coordinator(&distributed_guard)?;
+    let endpoint = coordinator.research_coordinator_endpoint()?;
     if request.headers.get("host").map(String::as_str) != Some(endpoint.as_str()) {
         return Err(wire_error(
             DistributedResearchErrorCode::InvalidRequest,
             "Host differs from the bound coordinator endpoint",
         ));
     }
-    authenticated_node(&lab, request)?;
+    authenticated_node(coordinator, request)?;
     Ok(())
 }
 
 fn handle_blob_put(
-    lab: &Arc<Mutex<AlfarsLab>>,
+    distributed: &Arc<Mutex<Option<DistributedResearchCoordinator>>>,
     stream: &mut TcpStream,
     request: &Request,
 ) -> Result<(), LabError> {
@@ -782,17 +822,17 @@ fn handle_blob_put(
                 .unwrap_or_default(),
         )?,
     };
-    let mut lab = lab
-        .lock()
-        .map_err(|_| wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned"))?;
-    ensure_session_node(&lab, request, &authorization.worker_session_id)?;
+    let mut distributed_guard = lock_coordinator(distributed)?;
+    let coordinator = require_coordinator_mut(&mut distributed_guard)?;
+    ensure_session_node(coordinator, request, &authorization.worker_session_id)?;
     let mut body = (&mut *stream).take(descriptor.byte_len);
-    let response = lab.admit_research_task_blob(&authorization, &descriptor, &mut body)?;
+    let response = coordinator.admit_research_task_blob(&authorization, &descriptor, &mut body)?;
     write_json(stream, &response)
 }
 
 fn handle_request(
     lab: &Arc<Mutex<AlfarsLab>>,
+    distributed: &Arc<Mutex<Option<DistributedResearchCoordinator>>>,
     stream: &mut TcpStream,
     request: Request,
 ) -> Result<(), LabError> {
@@ -803,13 +843,15 @@ fn handle_request(
             let mut lab = lab.lock().map_err(|_| {
                 wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned")
             })?;
-            if authenticated_node(&lab, &request)? != declaration.node_name {
+            let mut distributed_guard = lock_coordinator(distributed)?;
+            let coordinator = require_coordinator_mut(&mut distributed_guard)?;
+            if authenticated_node(coordinator, &request)? != declaration.node_name {
                 return Err(wire_error(
                     DistributedResearchErrorCode::AuthenticationFailed,
                     "credential does not own declared node",
                 ));
             }
-            let response = lab.register_research_worker(&declaration)?;
+            let response = coordinator.register_research_worker(&mut lab, &declaration)?;
             write_json(stream, &response)
         }
         ("POST", "/v1/tasks/lease") => {
@@ -817,8 +859,11 @@ fn handle_request(
             let mut lab = lab.lock().map_err(|_| {
                 wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned")
             })?;
-            ensure_session_node(&lab, &request, &body.session_id)?;
-            let response = lab.lease_research_tasks(&body.session_id, body.maximum)?;
+            let mut distributed_guard = lock_coordinator(distributed)?;
+            let coordinator = require_coordinator_mut(&mut distributed_guard)?;
+            ensure_session_node(coordinator, &request, &body.session_id)?;
+            let response =
+                coordinator.lease_research_tasks(&mut lab, &body.session_id, body.maximum)?;
             write_json(stream, &response)
         }
         ("POST", "/v1/tasks/renew") => {
@@ -826,8 +871,10 @@ fn handle_request(
             let mut lab = lab.lock().map_err(|_| {
                 wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned")
             })?;
-            ensure_session_node(&lab, &request, &lease.worker_session_id)?;
-            let response = lab.renew_research_task(&lease)?;
+            let mut distributed_guard = lock_coordinator(distributed)?;
+            let coordinator = require_coordinator_mut(&mut distributed_guard)?;
+            ensure_session_node(coordinator, &request, &lease.worker_session_id)?;
+            let response = coordinator.renew_research_task(&mut lab, &lease)?;
             write_json(stream, &response)
         }
         ("POST", "/v1/tasks/checkpoint") => {
@@ -835,8 +882,11 @@ fn handle_request(
             let mut lab = lab.lock().map_err(|_| {
                 wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned")
             })?;
-            ensure_session_node(&lab, &request, &body.lease.worker_session_id)?;
-            let response = lab.checkpoint_research_task(&body.lease, &body.checkpoint)?;
+            let mut distributed_guard = lock_coordinator(distributed)?;
+            let coordinator = require_coordinator_mut(&mut distributed_guard)?;
+            ensure_session_node(coordinator, &request, &body.lease.worker_session_id)?;
+            let response =
+                coordinator.checkpoint_research_task(&mut lab, &body.lease, &body.checkpoint)?;
             write_json(stream, &response)
         }
         ("POST", "/v1/tasks/commit") => {
@@ -844,40 +894,44 @@ fn handle_request(
             let mut lab = lab.lock().map_err(|_| {
                 wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned")
             })?;
-            ensure_session_node(&lab, &request, &body.lease.worker_session_id)?;
-            let response = lab.commit_research_task(&body.lease, &body.result)?;
+            let mut distributed_guard = lock_coordinator(distributed)?;
+            let coordinator = require_coordinator_mut(&mut distributed_guard)?;
+            ensure_session_node(coordinator, &request, &body.lease.worker_session_id)?;
+            let response = coordinator.commit_research_task(&mut lab, &body.lease, &body.result)?;
             write_json(stream, &response)
         }
         ("POST", "/v1/tasks/status") => {
             let lease: ResearchTaskLease = decode_json(&request.body, TASK_BODY_BYTES)?;
-            let lab = lab.lock().map_err(|_| {
-                wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned")
-            })?;
-            ensure_session_node(&lab, &request, &lease.worker_session_id)?;
-            let response = lab.research_task_status(&lease)?;
+            let distributed_guard = lock_coordinator(distributed)?;
+            let coordinator = require_coordinator(&distributed_guard)?;
+            ensure_session_node(coordinator, &request, &lease.worker_session_id)?;
+            let response = coordinator.research_task_status(&lease)?;
             write_json(stream, &response)
         }
         ("GET", path) if blob_parts(path).is_some() => {
             require_headers(&request, BLOB_GET_HEADERS)?;
-            let (task, digest) = blob_parts(path).expect("guarded");
+            let (task, digest) = blob_parts(path).ok_or_else(|| {
+                wire_error(
+                    DistributedResearchErrorCode::InvalidRequest,
+                    "blob GET path is malformed",
+                )
+            })?;
             let authorization = lease_authorization(&request, task)?;
             let (descriptor, mut file) = {
-                let mut lab = lab.lock().map_err(|_| {
-                    wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned")
-                })?;
-                ensure_session_node(&lab, &request, &authorization.worker_session_id)?;
-                let opened = lab.open_research_task_blob(&authorization, digest)?;
+                let mut distributed_guard = lock_coordinator(distributed)?;
+                let coordinator = require_coordinator_mut(&mut distributed_guard)?;
+                ensure_session_node(coordinator, &request, &authorization.worker_session_id)?;
+                let opened = coordinator.open_research_task_blob(&authorization, digest)?;
                 #[cfg(test)]
-                lab.begin_benchmark_blob_transfer(&authorization, &opened.0)?;
+                coordinator.begin_benchmark_blob_transfer(&authorization, &opened.0)?;
                 opened
             };
             write_stream_response(stream, &descriptor, &mut file)?;
             #[cfg(test)]
             {
-                let mut lab = lab.lock().map_err(|_| {
-                    wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned")
-                })?;
-                lab.finish_benchmark_blob_transfer(&authorization, &descriptor)?;
+                let mut distributed_guard = lock_coordinator(distributed)?;
+                let coordinator = require_coordinator_mut(&mut distributed_guard)?;
+                coordinator.finish_benchmark_blob_transfer(&authorization, &descriptor)?;
             }
             Ok(())
         }
@@ -888,14 +942,19 @@ fn handle_request(
     }
 }
 
-fn handle_connection(lab: Arc<Mutex<AlfarsLab>>, mut stream: TcpStream, io_timeout: StdDuration) {
+fn handle_connection(
+    lab: Arc<Mutex<AlfarsLab>>,
+    distributed: Arc<Mutex<Option<DistributedResearchCoordinator>>>,
+    mut stream: TcpStream,
+    io_timeout: StdDuration,
+) {
     let result = read_request_head(&mut stream, io_timeout).and_then(|mut request| {
-        preflight_request(&lab, &request)?;
+        preflight_request(&distributed, &request)?;
         if request.method == "PUT" {
-            handle_blob_put(&lab, &mut stream, &request)
+            handle_blob_put(&distributed, &mut stream, &request)
         } else {
             read_request_body(&mut stream, &mut request)?;
-            handle_request(&lab, &mut stream, request)
+            handle_request(&lab, &distributed, &mut stream, request)
         }
     });
     match result {
@@ -906,6 +965,7 @@ fn handle_connection(lab: Arc<Mutex<AlfarsLab>>, mut stream: TcpStream, io_timeo
 
 pub fn serve_research_listener(
     lab: Arc<Mutex<AlfarsLab>>,
+    distributed: Arc<Mutex<Option<DistributedResearchCoordinator>>>,
     listener: TcpListener,
     stop: Arc<AtomicBool>,
 ) -> Result<(), LabError> {
@@ -920,8 +980,9 @@ pub fn serve_research_listener(
         match listener.accept() {
             Ok((stream, _)) => {
                 let lab = Arc::clone(&lab);
+                let distributed = Arc::clone(&distributed);
                 match spawn_admitted_handler(&admission, move || {
-                    handle_connection(lab, stream, IO_TIMEOUT);
+                    handle_connection(lab, distributed, stream, IO_TIMEOUT);
                 })
                 .map_err(|error| {
                     wire_error(
@@ -959,7 +1020,8 @@ mod tests {
         ConnectionAdmission, ConnectionSpawn, RequestHeaders, read_request_head_from,
         spawn_admitted_handler,
     };
-    use crate::{DistributedResearchErrorCode, LabError};
+    use crate::DistributedResearchErrorCode;
+    use alfars_lab::LabError;
 
     struct PartialHeaderTimeout {
         bytes: &'static [u8],

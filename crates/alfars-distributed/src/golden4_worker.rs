@@ -14,12 +14,13 @@ use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::distributed_research::execute_cached_research_task;
+use alfars_lab::LabError;
+
+use super::research::execute_cached_research_task;
 use super::{
-    DistributedResearchErrorCode, LabError, ResearchTaskKind, ResearchTaskLease,
-    ResearchWorkerArchitecture, ResearchWorkerCapability, ResearchWorkerCompute,
-    ResearchWorkerDeclaration, ResearchWorkerOperatingSystem, ResearchWorkerSession,
-    ResearchWorkerState,
+    DistributedResearchErrorCode, ResearchTaskKind, ResearchTaskLease, ResearchWorkerArchitecture,
+    ResearchWorkerCapability, ResearchWorkerCompute, ResearchWorkerDeclaration,
+    ResearchWorkerOperatingSystem, ResearchWorkerSession, ResearchWorkerState,
 };
 use alfars_persistence::{
     ResearchTransferBlobDescriptor, ResearchTransferMediaType, ResearchTransferStore,

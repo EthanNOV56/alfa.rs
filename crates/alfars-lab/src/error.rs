@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use alfars_core::contracts::distributed_ids::{DistributedIdError, DistributedResearchErrorCode};
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LabError {
     /// A gate verdict of `Block` rejected the submission/request.
@@ -35,7 +37,7 @@ pub enum LabError {
     ResearchBundle(super::ResearchBundleError),
     /// Distributed research coordination failure with a stable wire code.
     DistributedResearch {
-        code: super::DistributedResearchErrorCode,
+        code: DistributedResearchErrorCode,
         detail: String,
     },
     /// A persisted owner has an unknown, legacy, or mismatched closed codec.
@@ -51,3 +53,12 @@ impl fmt::Display for LabError {
 }
 
 impl std::error::Error for LabError {}
+
+impl From<DistributedIdError> for LabError {
+    fn from(error: DistributedIdError) -> Self {
+        Self::DistributedResearch {
+            code: error.code,
+            detail: error.detail,
+        }
+    }
+}

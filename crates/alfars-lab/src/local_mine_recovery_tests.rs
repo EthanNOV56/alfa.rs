@@ -123,7 +123,7 @@ fn local_mine_complete_directed_roster_and_statistical_family() {
                         && candidate.validation.signed_score() == Some(*score)
                 })
                 .expect("recommendation joins its checked source and signed score");
-            super::super::distributed_research::insert_directed_definition(
+            super::insert_directed_definition(
                 &mut union,
                 &source.expression,
                 &owner,
@@ -132,11 +132,8 @@ fn local_mine_complete_directed_roster_and_statistical_family() {
             .unwrap();
         }
     }
-    let union = super::super::distributed_research::expand_directed_definitions(
-        union,
-        plan.request.max_directed_candidates,
-    )
-    .unwrap();
+    let union =
+        super::expand_directed_definitions(union, plan.request.max_directed_candidates).unwrap();
     assert_eq!(union.len(), admission.request.candidates.len());
     assert_eq!(
         union

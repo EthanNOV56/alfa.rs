@@ -2324,10 +2324,8 @@ pub fn prepare_distributed_mine_seed(
     ))
 }
 
-#[cfg(test)]
-pub(super) fn retained_real_gp_mine_request(
-    mut universe: Vec<u64>,
-) -> Result<MineRunRequest, String> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn retained_real_gp_mine_request(mut universe: Vec<u64>) -> Result<MineRunRequest, String> {
     universe.sort_unstable();
     if universe.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err("retained authentic Mine universe contains a duplicate instrument".into());

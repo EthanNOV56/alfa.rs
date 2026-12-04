@@ -8,15 +8,17 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(not(target_os = "linux"))]
 use super::DistributedResearchErrorCode;
-use super::LabError;
 #[cfg(target_os = "linux")]
-use super::{AlfarsLab, load_distributed_research_config, load_factor_warehouse_config};
+use super::{from_distributed_config, load_distributed_research_config};
 #[cfg(target_os = "linux")]
 use alfars_audit::{AuditEngine, SignerHandle};
 #[cfg(target_os = "linux")]
 use alfars_core::temporal::{Clock, SystemClock};
 #[cfg(target_os = "linux")]
 use alfars_data::StorageHandle;
+use alfars_lab::LabError;
+#[cfg(target_os = "linux")]
+use alfars_lab::load_factor_warehouse_config;
 
 #[cfg(target_os = "linux")]
 fn config_error(detail: impl Into<String>) -> LabError {
@@ -48,22 +50,18 @@ pub fn run_research_coordinator(config_path: &Path) -> Result<(), LabError> {
         })?;
     let clock: Box<dyn Clock> = Box::new(SystemClock::new());
     let audit = AuditEngine::new(clock.as_ref(), SignerHandle::new(), StorageHandle::new(0));
-    let mut lab = AlfarsLab::from_distributed_config(
-        clock,
-        launch,
-        data_env,
-        factor_warehouse,
-        profile,
-        audit,
-    )?;
-    lab.start_research_coordinator()?;
-    let listener = lab.research_listener_clone()?;
+    let (mut lab, mut coordinator) =
+        from_distributed_config(clock, launch, data_env, factor_warehouse, profile, audit)?;
+    coordinator.start_research_coordinator(&mut lab)?;
+    let listener = coordinator.research_listener_clone()?;
     let lab = Arc::new(Mutex::new(lab));
+    let distributed = Arc::new(Mutex::new(Some(coordinator)));
     let stop = Arc::new(AtomicBool::new(false));
     let server_lab = Arc::clone(&lab);
+    let server_distributed = Arc::clone(&distributed);
     let server_stop = Arc::clone(&stop);
     let server = std::thread::spawn(move || {
-        super::serve_research_listener(server_lab, listener, server_stop)
+        super::serve_research_listener(server_lab, server_distributed, listener, server_stop)
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

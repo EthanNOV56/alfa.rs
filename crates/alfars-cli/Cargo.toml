@@ -11,6 +11,7 @@ repository.workspace = true
 alfars-audit.workspace = true
 alfars-core.workspace = true
 alfars-data.workspace = true
+alfars-distributed.workspace = true
 alfars-executor.workspace = true
 alfars-expr.workspace = true
 alfars-lab.workspace = true

@@ -24,7 +24,10 @@ use alfars_persistence::{
 use alfars_persistence::{PersistenceLimits, ResearchLocalPersistenceConfig};
 use alfars_warehouse::WarehouseBatchId;
 
-use super::{FactorResearchProfile, LabError};
+use alfars_lab::{
+    AlfarsLab, DirectedMineCandidate, FactorResearchProfile, LabError, expand_directed_definitions,
+    insert_directed_definition,
+};
 
 const FORMAT_VERSION: u16 = 1;
 const MAX_AUTHORITY_WORKERS: usize = 1_024;
@@ -110,149 +113,10 @@ fn hash_canonical<T: Serialize>(domain: &[u8], value: &T) -> Result<String, LabE
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn directed_definition(expression: &str, market: &str) -> Result<(String, String), LabError> {
-    let operators = alfars_expr::OperatorRegistry::platform();
-    let expression =
-        alfars_expr::parse_checked_program(expression, &operators).map_err(|error| {
-            distributed_error(
-                DistributedResearchErrorCode::InvalidResult,
-                format!("recommended factor expression is invalid: {error:?}"),
-            )
-        })?;
-    let output_freq = expression.root_frequency();
-    let operator_refs = expression
-        .operator_construction_closure()
-        .iter()
-        .map(|entry| entry.operator().clone())
-        .collect();
-    let contract = alfars_expr::FactorContract {
-        id: alfars_expr::FactorId::unassigned(),
-        output_freq,
-        market_params: alfars_expr::MarketParamsDecl {
-            markets: vec![alfars_expr::MarketParams {
-                market: market.to_string(),
-                params: Vec::new(),
-                version: "cn-equity-daily".to_string(),
-            }],
-        },
-        coverage: alfars_expr::CoverageDecl {
-            covered_range: None,
-            min_coverage: 0.0,
-            expected_missing_ratio: 0.0,
-            changes_watch: false,
-        },
-        premise: alfars_expr::PremiseDecl {
-            premises: Vec::new(),
-        },
-        dependencies: Vec::new(),
-        cs_pipeline: None,
-        operator_refs,
-        expression: expression.normalized().clone(),
-    };
-    let checked_contract = alfars_expr::CheckedFactorContract::check(contract, &operators)
-        .map_err(|error| {
-            distributed_error(
-                DistributedResearchErrorCode::InvalidResult,
-                format!("recommended factor contract is invalid: {error:?}"),
-            )
-        })?;
-    let definition = alfars_expr::FactorDefinition::derive_checked(&checked_contract, &operators)
-        .map_err(|error| {
-        distributed_error(
-            DistributedResearchErrorCode::InvalidResult,
-            format!("recommended factor definition is invalid: {error:?}"),
-        )
-    })?;
-    Ok((
-        definition.id.as_str().to_string(),
-        definition.canonical_expression,
-    ))
-}
-
-pub(super) fn insert_directed_definition(
-    definitions: &mut BTreeMap<String, (String, String, String)>,
-    expression: &str,
-    source_owner_id: &str,
-    market: &str,
-) -> Result<(), LabError> {
-    let (definition_id, canonical_expression) = directed_definition(expression, market)?;
-    match definitions.entry(definition_id) {
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert((
-                expression.to_string(),
-                canonical_expression,
-                source_owner_id.to_string(),
-            ));
-        }
-        std::collections::btree_map::Entry::Occupied(mut entry) => {
-            let (existing_expression, existing_canonical, existing_source) = entry.get_mut();
-            if existing_canonical != &canonical_expression {
-                return Err(distributed_error(
-                    DistributedResearchErrorCode::Integrity,
-                    "one factor definition maps to different canonical expressions",
-                ));
-            }
-            if (source_owner_id, expression)
-                < (existing_source.as_str(), existing_expression.as_str())
-            {
-                *existing_expression = expression.to_string();
-                *existing_source = source_owner_id.to_string();
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn expand_directed_definitions(
-    definitions: BTreeMap<String, (String, String, String)>,
-    maximum: usize,
-) -> Result<Vec<DirectedMineCandidate>, LabError> {
-    let directed_count = definitions.len().checked_mul(2).ok_or_else(|| {
-        distributed_error(
-            DistributedResearchErrorCode::ResourceLimit,
-            "directed candidate count overflow",
-        )
-    })?;
-    if directed_count > maximum {
-        return Err(distributed_error(
-            DistributedResearchErrorCode::ResourceLimit,
-            "directed candidate cohort exceeds its cap",
-        ));
-    }
-    let mut directed = Vec::new();
-    directed.try_reserve_exact(directed_count).map_err(|_| {
-        distributed_error(
-            DistributedResearchErrorCode::ResourceLimit,
-            "directed candidate cohort reservation failed",
-        )
-    })?;
-    for (definition_id, (expression, _, source_owner_id)) in definitions {
-        for direction in [
-            alfars_expr::FactorDirection::Long,
-            alfars_expr::FactorDirection::Reverse,
-        ] {
-            directed.push(DirectedMineCandidate {
-                definition_id: definition_id.clone(),
-                expression: expression.clone(),
-                direction,
-                source_owner_id: source_owner_id.clone(),
-            });
-        }
-    }
-    Ok(directed)
-}
-
 pub use alfars_core::contracts::distributed_ids::{
-    DistributedIdError, DistributedResearchErrorCode, MiningWaveId, MiningWaveSpecId,
-    ResearchTaskCheckpointId, ResearchTaskId, ResearchTaskReceiptId, ResearchWorkerId,
-    ResearchWorkerSessionId,
+    DistributedResearchErrorCode, MiningWaveId, MiningWaveSpecId, ResearchTaskCheckpointId,
+    ResearchTaskId, ResearchTaskReceiptId, ResearchWorkerId, ResearchWorkerSessionId,
 };
-
-impl From<DistributedIdError> for LabError {
-    fn from(error: DistributedIdError) -> Self {
-        distributed_error(error.code, error.detail)
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -701,15 +565,6 @@ pub struct ResearchTaskResult {
     pub payload: ResearchTransferBlobDescriptor,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DirectedMineCandidate {
-    pub definition_id: String,
-    pub expression: String,
-    pub direction: alfars_expr::FactorDirection,
-    pub source_owner_id: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MiningWaveAdmissionState {
@@ -725,7 +580,7 @@ pub struct MiningWaveAdmissionRecord {
     pub wave_id: MiningWaveId,
     pub predecessor_sequence: u64,
     pub sequence: u64,
-    pub factor_task_id: super::TaskId,
+    pub factor_task_id: alfars_lab::TaskId,
     pub request_fingerprint: String,
     pub state: MiningWaveAdmissionState,
     pub warehouse_batch_id: Option<WarehouseBatchId>,
@@ -1970,17 +1825,77 @@ impl DistributedResearchCoordinator {
     }
 }
 
-impl super::AlfarsLab {
+#[cfg(not(target_os = "linux"))]
+pub fn from_distributed_config(
+    clock: Box<dyn alfars_core::temporal::Clock>,
+    launch: DistributedResearchLaunchConfig,
+    data_env: alfars_data::AssembledDataEnv,
+    factor_warehouse: alfars_warehouse::FactorWarehouseConfig,
+    profile: FactorResearchProfile,
+    audit: alfars_audit::AuditEngine,
+) -> Result<(AlfarsLab, DistributedResearchCoordinator), LabError> {
+    let _ = (clock, launch, data_env, factor_warehouse, profile, audit);
+    Err(distributed_error(
+        DistributedResearchErrorCode::UnsupportedCapability,
+        "research coordinator authority requires Linux",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub fn from_distributed_config(
+    clock: Box<dyn alfars_core::temporal::Clock>,
+    mut launch: DistributedResearchLaunchConfig,
+    data_env: alfars_data::AssembledDataEnv,
+    factor_warehouse: alfars_warehouse::FactorWarehouseConfig,
+    profile: FactorResearchProfile,
+    audit: alfars_audit::AuditEngine,
+) -> Result<(AlfarsLab, DistributedResearchCoordinator), LabError> {
+    launch.validate()?;
+    let opened_at = clock.now();
+    let route_1d = data_env
+        .routes
+        .get("1d")
+        .or(data_env.master_source.as_ref())
+        .cloned()
+        .unwrap_or_else(|| "none".to_string());
+    let version = alfars_data::DataVersion {
+        dataset: alfars_data::DatasetHandle::new(1),
+        schema: alfars_data::SchemaVersion { major: 1, minor: 0 },
+        fingerprint: format!("config:{}:{route_1d}", data_env.scope),
+        created_at: Timestamp::from_micros(0),
+        supersedes: None,
+    };
+    let profile_name = data_env.scope.clone();
+    let persistence = alfars_persistence::PersistenceStore::new(
+        alfars_data::StorageHandle::new(1),
+        "distributed-authority-local-scheduler-v1".into(),
+    );
+    let mut lab = AlfarsLab::new(clock, persistence, audit);
+    lab.bind_data_pool(alfars_data::DataPool::new(version));
+    lab.bind_profile(&profile_name, None);
+    lab.bind_data_env(data_env);
+    let warehouse = alfars_warehouse::FactorWarehouseStore::open(&factor_warehouse)
+        .map_err(|error| LabError::Internal(format!("factor warehouse open: {error}")))?;
+    warehouse
+        .initialize()
+        .map_err(|error| LabError::Internal(format!("factor warehouse initialize: {error}")))?;
+    let coordinator = DistributedResearchCoordinator::open(&launch, opened_at, &warehouse)?;
+    let scheduler_store = coordinator.journal_store.clone();
+    lab.bind_factor_warehouse_store(warehouse, profile)?;
+    lab.set_scheduler_checkpoint_store(Some(scheduler_store));
+    Ok((lab, coordinator))
+}
+
+impl DistributedResearchCoordinator {
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
     pub fn authenticate_research_credential(
         &self,
         credential_sha256: &str,
     ) -> Result<String, LabError> {
-        let coordinator = self.distributed_research.as_ref().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let coordinator = self;
         coordinator
             .credential_roster
             .iter()
@@ -1999,12 +1914,7 @@ impl super::AlfarsLab {
         &self,
         session_id: &ResearchWorkerSessionId,
     ) -> Result<String, LabError> {
-        let coordinator = self.distributed_research.as_ref().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let coordinator = self;
         coordinator
             .journal
             .sessions
@@ -2024,12 +1934,7 @@ impl super::AlfarsLab {
         &mut self,
         authorization: &ResearchBlobLeaseAuthorization,
     ) -> Result<ResearchTaskEnvelope, LabError> {
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let coordinator = self;
         if authorization.format_version != FORMAT_VERSION
             || authorization.coordinator_generation != coordinator.journal.coordinator_generation
         {
@@ -2098,7 +2003,7 @@ impl super::AlfarsLab {
             ));
         }
         let envelope = self.validate_blob_authorization(authorization)?;
-        let coordinator = self.distributed_research.as_ref().expect("validated above");
+        let coordinator = self;
         let descriptor = if envelope.data_manifest.sha256 == sha256 {
             envelope.data_manifest.clone()
         } else if envelope.payload.sha256 == sha256 {
@@ -2164,15 +2069,10 @@ impl super::AlfarsLab {
         descriptor: &ResearchTransferBlobDescriptor,
     ) -> Result<(), LabError> {
         let now = {
-            let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-                distributed_error(
-                    DistributedResearchErrorCode::CoordinatorUnavailable,
-                    "benchmark transfer has no coordinator",
-                )
-            })?;
+            let coordinator = &mut *self;
             coordinator.monotonic_now()?
         };
-        let coordinator = self.distributed_research.as_mut().expect("checked above");
+        let coordinator = self;
         let worker_id = coordinator
             .journal
             .sessions
@@ -2208,15 +2108,10 @@ impl super::AlfarsLab {
         descriptor: &ResearchTransferBlobDescriptor,
     ) -> Result<(), LabError> {
         let now = {
-            let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-                distributed_error(
-                    DistributedResearchErrorCode::CoordinatorUnavailable,
-                    "benchmark transfer has no coordinator",
-                )
-            })?;
+            let coordinator = &mut *self;
             coordinator.monotonic_now()?
         };
-        let coordinator = self.distributed_research.as_mut().expect("checked above");
+        let coordinator = self;
         let key = (authorization.task_id.clone(), descriptor.sha256.clone());
         let (worker_id, byte_len, started_tick_micros) = coordinator
             .benchmark_blob_transfers_inflight
@@ -2274,7 +2169,7 @@ impl super::AlfarsLab {
                 "blob upload is outside the task output capability",
             ));
         }
-        let coordinator = self.distributed_research.as_mut().expect("validated above");
+        let coordinator = &mut *self;
         let staged = coordinator
             .transfer_store
             .stage(descriptor, reader)
@@ -2288,80 +2183,10 @@ impl super::AlfarsLab {
         })
     }
 
-    #[cfg(not(target_os = "linux"))]
-    pub fn from_distributed_config(
-        clock: Box<dyn alfars_core::temporal::Clock>,
-        launch: DistributedResearchLaunchConfig,
-        data_env: alfars_data::AssembledDataEnv,
-        factor_warehouse: alfars_warehouse::FactorWarehouseConfig,
-        profile: FactorResearchProfile,
-        audit: alfars_audit::AuditEngine,
-    ) -> Result<Self, LabError> {
-        let _ = (clock, launch, data_env, factor_warehouse, profile, audit);
-        Err(distributed_error(
-            DistributedResearchErrorCode::UnsupportedCapability,
-            "research coordinator authority requires Linux",
-        ))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn from_distributed_config(
-        clock: Box<dyn alfars_core::temporal::Clock>,
-        mut launch: DistributedResearchLaunchConfig,
-        data_env: alfars_data::AssembledDataEnv,
-        factor_warehouse: alfars_warehouse::FactorWarehouseConfig,
-        profile: FactorResearchProfile,
-        audit: alfars_audit::AuditEngine,
-    ) -> Result<Self, LabError> {
-        launch.validate()?;
-        let opened_at = clock.now();
-        let route_1d = data_env
-            .routes
-            .get("1d")
-            .or(data_env.master_source.as_ref())
-            .cloned()
-            .unwrap_or_else(|| "none".to_string());
-        let version = alfars_data::DataVersion {
-            dataset: alfars_data::DatasetHandle::new(1),
-            schema: alfars_data::SchemaVersion { major: 1, minor: 0 },
-            fingerprint: format!("config:{}:{route_1d}", data_env.scope),
-            created_at: Timestamp::from_micros(0),
-            supersedes: None,
-        };
-        let profile_name = data_env.scope.clone();
-        let persistence = alfars_persistence::PersistenceStore::new(
-            alfars_data::StorageHandle::new(1),
-            "distributed-authority-local-scheduler-v1".into(),
-        );
-        let mut lab = super::AlfarsLab::new(clock, persistence, audit);
-        lab.bind_data_pool(alfars_data::DataPool::new(version));
-        lab.bind_profile(&profile_name, None);
-        lab.bind_data_env(data_env);
-        let warehouse = alfars_warehouse::FactorWarehouseStore::open(&factor_warehouse)
-            .map_err(|error| LabError::Internal(format!("factor warehouse open: {error}")))?;
-        warehouse
-            .initialize()
-            .map_err(|error| LabError::Internal(format!("factor warehouse initialize: {error}")))?;
-        let coordinator = DistributedResearchCoordinator::open(&launch, opened_at, &warehouse)?;
-        let scheduler_store = coordinator.journal_store.clone();
-        lab.bind_factor_warehouse_store(warehouse, profile)?;
-        lab.distributed_scheduler_store = Some(scheduler_store);
-        lab.distributed_research = Some(coordinator);
-        Ok(lab)
-    }
-
-    pub fn factor_research_profile(&self) -> Result<FactorResearchProfile, LabError> {
-        self.factor_research_profile.clone().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::NotFound,
-                "factor research profile is not bound",
-            )
-        })
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn append_research_audit(
-        &mut self,
+    pub(crate) fn append_research_audit(
+        &self,
+        lab: &mut AlfarsLab,
         kind: alfars_audit::ResearchCoordinationAuditKind,
         wave_id: Option<MiningWaveId>,
         worker_id: Option<ResearchWorkerId>,
@@ -2373,12 +2198,7 @@ impl super::AlfarsLab {
     ) -> Result<(), LabError> {
         owner_ids.sort_unstable();
         owner_ids.dedup();
-        let coordinator = self.distributed_research.as_ref().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "distributed audit requires an opened coordinator",
-            )
-        })?;
+        let coordinator = self;
         let payload = alfars_audit::ResearchCoordinationAudit {
             format_version: FORMAT_VERSION,
             kind,
@@ -2392,7 +2212,7 @@ impl super::AlfarsLab {
             owner_ids,
             error,
         };
-        self.audit
+        lab.audit_engine_mut()
             .append(
                 &alfars_audit::AuditEventKind::ResearchCoordination,
                 "distributed-coordinator",
@@ -2407,14 +2227,9 @@ impl super::AlfarsLab {
             })
     }
 
-    pub fn start_research_coordinator(&mut self) -> Result<String, LabError> {
+    pub fn start_research_coordinator(&mut self, lab: &mut AlfarsLab) -> Result<String, LabError> {
         let (listen, opened) = {
-            let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-                distributed_error(
-                    DistributedResearchErrorCode::CoordinatorUnavailable,
-                    "Lab was not opened from a distributed research config",
-                )
-            })?;
+            let coordinator = &mut *self;
             coordinator
                 .authority
                 .binding()
@@ -2451,6 +2266,7 @@ impl super::AlfarsLab {
         };
         if opened {
             self.append_research_audit(
+                lab,
                 alfars_audit::ResearchCoordinationAuditKind::AuthorityOpened,
                 None,
                 None,
@@ -2465,9 +2281,8 @@ impl super::AlfarsLab {
     }
 
     pub fn research_listener_clone(&self) -> Result<TcpListener, LabError> {
-        self.distributed_research
+        self.listener
             .as_ref()
-            .and_then(|coordinator| coordinator.listener.as_ref())
             .ok_or_else(|| {
                 distributed_error(
                     DistributedResearchErrorCode::CoordinatorUnavailable,
@@ -2484,25 +2299,16 @@ impl super::AlfarsLab {
     }
 
     pub fn research_coordinator_endpoint(&self) -> Result<String, LabError> {
-        self.distributed_research
-            .as_ref()
-            .filter(|coordinator| coordinator.running)
-            .map(|coordinator| coordinator.listen.clone())
-            .ok_or_else(|| {
-                distributed_error(
-                    DistributedResearchErrorCode::CoordinatorUnavailable,
-                    "research coordinator is not running",
-                )
-            })
+        self.running.then(|| self.listen.clone()).ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "research coordinator is not running",
+            )
+        })
     }
 
     pub fn stop_research_coordinator(&mut self) -> Result<(), LabError> {
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let coordinator = self;
         if coordinator.journal.waves.values().any(|wave| {
             !matches!(
                 wave.state,
@@ -2526,33 +2332,41 @@ impl super::AlfarsLab {
 
     pub fn create_mining_snapshot(
         &mut self,
+        lab: &mut AlfarsLab,
         dataset: &str,
         profile: &FactorResearchProfile,
         limits: &DistributedTaskLimits,
     ) -> Result<(MiningDataSnapshotId, FactorResearchScopeId, Vec<u64>), LabError> {
         profile.validate()?;
         limits.validate()?;
-        if self.factor_research_profile.as_ref() != Some(profile) {
+        if lab.factor_research_profile().ok().as_ref() != Some(profile) {
             return Err(distributed_error(
                 DistributedResearchErrorCode::ScopeMismatch,
                 "snapshot profile does not match the bound authority profile",
             ));
         }
-        let research = self.research_ctx().ok_or_else(|| {
+        let research = lab.research_ctx().ok_or_else(|| {
             distributed_error(
                 DistributedResearchErrorCode::InvalidRequest,
                 "create_mining_snapshot requires an adjudicated research cutoff",
             )
         })?;
         let visibility = alfars_core::temporal::VisibilityCtx::Research(research);
-        let definitions = self.load_universes()?;
+        let definitions = lab.load_universes()?;
         let definition = definitions.get(&profile.universe).ok_or_else(|| {
             distributed_error(
                 DistributedResearchErrorCode::ScopeMismatch,
                 "profile universe is not defined in this Lab",
             )
         })?;
-        let data_env = self.data_env.as_mut().ok_or_else(|| {
+        let cutoff = lab.epoch_cutoff().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::InvalidRequest,
+                "research cutoff is missing",
+            )
+        })?;
+        let epoch_generation = u64::from(lab.epoch_generation());
+        let data_env = lab.data_env_mut().ok_or_else(|| {
             distributed_error(
                 DistributedResearchErrorCode::CoordinatorUnavailable,
                 "distributed authority has no assembled Data environment",
@@ -2583,7 +2397,7 @@ impl super::AlfarsLab {
         let lake = alfars_data::universe::UniverseLake::from_root(PathBuf::from(root));
         let selection = lake
             .resolve_selection(definition)
-            .map_err(super::AlfarsLab::universe_err)?;
+            .map_err(AlfarsLab::universe_err)?;
         let calendar = data_env.env.bound_calendar().map_err(|error| {
             distributed_error(
                 DistributedResearchErrorCode::ScopeMismatch,
@@ -2602,7 +2416,7 @@ impl super::AlfarsLab {
                 selection.sorted_excludes(),
                 &dates,
             )
-            .map_err(super::AlfarsLab::universe_err)?;
+            .map_err(AlfarsLab::universe_err)?;
         let mut symbols = BTreeSet::new();
         for (_, members) in &participation {
             symbols.extend(members.iter().cloned());
@@ -2656,7 +2470,7 @@ impl super::AlfarsLab {
             .try_current_version(&dataset_handle)
             .is_none()
         {
-            super::scheduler::sync_dataset(
+            alfars_lab::scheduler::sync_dataset(
                 data_env,
                 dataset,
                 Some(profile.window),
@@ -2757,7 +2571,6 @@ impl super::AlfarsLab {
             fold_ordinal: None,
             range: profile.final_holdout,
         });
-        let cutoff = self.cutoff.expect("research context checked");
         let manifest = data_env
             .env
             .mining_data_snapshot(
@@ -2767,7 +2580,7 @@ impl super::AlfarsLab {
                     dataset: dataset_handle,
                     range: profile.window,
                     cutoff,
-                    generation: u64::from(self.generation),
+                    generation: epoch_generation,
                     market: profile.market.clone(),
                     frequency: alfars_core::temporal::Frequency::D1,
                     universe_selection_fingerprint,
@@ -2802,12 +2615,7 @@ impl super::AlfarsLab {
             })?,
             media_type: alfars_persistence::ResearchTransferMediaType::DataSnapshotManifest,
         };
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let coordinator = self;
         for member in &manifest.members {
             let mut reader = data_env
                 .env
@@ -2870,21 +2678,20 @@ impl super::AlfarsLab {
         Ok((manifest.id, research_scope_id, instrument_ids))
     }
 
-    pub fn create_mining_wave(&mut self, spec: &MiningWaveSpec) -> Result<MiningWave, LabError> {
+    pub fn create_mining_wave(
+        &mut self,
+        lab: &mut AlfarsLab,
+        spec: &MiningWaveSpec,
+    ) -> Result<MiningWave, LabError> {
         spec.validate()?;
-        if self.factor_research_profile.as_ref() != Some(&spec.profile) {
+        if lab.factor_research_profile().ok().as_ref() != Some(&spec.profile) {
             return Err(distributed_error(
                 DistributedResearchErrorCode::ScopeMismatch,
                 "wave profile differs from the bound authority profile",
             ));
         }
-        let at = self.clock.now();
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let at = lab.clock_now();
+        let coordinator = &mut *self;
         if !coordinator.snapshots.contains_key(&spec.data_snapshot_id) {
             return Err(distributed_error(
                 DistributedResearchErrorCode::NotFound,
@@ -2935,6 +2742,7 @@ impl super::AlfarsLab {
         coordinator.journal.waves.insert(id, wave.clone());
         coordinator.persist()?;
         self.append_research_audit(
+            lab,
             alfars_audit::ResearchCoordinationAuditKind::WaveTransition,
             Some(wave.id.clone()),
             None,
@@ -2948,40 +2756,32 @@ impl super::AlfarsLab {
     }
 
     pub fn mining_wave(&self, id: &MiningWaveId) -> Result<MiningWave, LabError> {
-        self.distributed_research
-            .as_ref()
-            .and_then(|coordinator| coordinator.journal.waves.get(id))
-            .cloned()
-            .ok_or_else(|| {
-                distributed_error(
-                    DistributedResearchErrorCode::NotFound,
-                    "mining wave is not committed",
-                )
-            })
+        self.journal.waves.get(id).cloned().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::NotFound,
+                "mining wave is not committed",
+            )
+        })
     }
 
     #[cfg(test)]
     pub fn create_performance_mining_batch(
         &mut self,
+        lab: &AlfarsLab,
         spec: &MiningWaveSpec,
     ) -> Result<Vec<MiningWave>, LabError> {
         spec.validate()?;
         if spec.profile.folds.len() != 1
             || spec.discovery_requests.len() != 1
-            || self.factor_research_profile.as_ref() != Some(&spec.profile)
+            || lab.factor_research_profile().ok().as_ref() != Some(&spec.profile)
         {
             return Err(distributed_error(
                 DistributedResearchErrorCode::ScopeMismatch,
                 "performance batch requires the bound one-fold, one-request profile",
             ));
         }
-        let at = self.clock.now();
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let at = lab.clock_now();
+        let coordinator = &mut *self;
         if !coordinator.snapshots.contains_key(&spec.data_snapshot_id) {
             return Err(distributed_error(
                 DistributedResearchErrorCode::Conflict,
@@ -3073,12 +2873,7 @@ impl super::AlfarsLab {
                 "performance assignment requires exactly 32 rows",
             ));
         }
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "performance assignment has no coordinator",
-            )
-        })?;
+        let coordinator = self;
         if !coordinator.benchmark_leasing_paused
             || !coordinator.benchmark_task_assignments.is_empty()
             || !coordinator.benchmark_active_waves.is_empty()
@@ -3155,12 +2950,7 @@ impl super::AlfarsLab {
 
     #[cfg(test)]
     pub fn release_performance_mining_batch(&mut self) -> Result<u64, LabError> {
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "performance release has no coordinator",
-            )
-        })?;
+        let coordinator = self;
         if !coordinator.benchmark_leasing_paused
             || coordinator.benchmark_task_assignments.len() != 32
             || coordinator.benchmark_active_waves.len() != 32
@@ -3183,12 +2973,7 @@ impl super::AlfarsLab {
 
     #[cfg(test)]
     pub fn pause_completed_performance_mining_batch(&mut self) -> Result<u64, LabError> {
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "performance completion has no coordinator",
-            )
-        })?;
+        let coordinator = self;
         if coordinator.benchmark_leasing_paused
             || coordinator.benchmark_task_assignments.len() != 32
             || coordinator.benchmark_active_waves.len() != 32
@@ -3222,12 +3007,7 @@ impl super::AlfarsLab {
 
     #[cfg(test)]
     pub fn clear_completed_performance_mining_batch(&mut self) -> Result<(), LabError> {
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "performance cleanup has no coordinator",
-            )
-        })?;
+        let coordinator = self;
         if !coordinator.benchmark_leasing_paused
             || coordinator
                 .benchmark_task_assignments
@@ -3251,8 +3031,12 @@ impl super::AlfarsLab {
         Ok(())
     }
 
-    pub fn start_mining_discovery(&mut self, id: &MiningWaveId) -> Result<MiningWave, LabError> {
-        let research = self.research_ctx().ok_or_else(|| {
+    pub fn start_mining_discovery(
+        &mut self,
+        lab: &mut AlfarsLab,
+        id: &MiningWaveId,
+    ) -> Result<MiningWave, LabError> {
+        let research = lab.research_ctx().ok_or_else(|| {
             distributed_error(
                 DistributedResearchErrorCode::InvalidRequest,
                 "start_mining_discovery requires an adjudicated research cutoff",
@@ -3260,12 +3044,7 @@ impl super::AlfarsLab {
         })?;
         let visibility = alfars_core::temporal::VisibilityCtx::Research(research);
         let (spec, manifest, manifest_descriptor, existing_wave) = {
-            let coordinator = self.distributed_research.as_ref().ok_or_else(|| {
-                distributed_error(
-                    DistributedResearchErrorCode::CoordinatorUnavailable,
-                    "Lab was not opened from a distributed research config",
-                )
-            })?;
+            let coordinator = &mut *self;
             let wave = coordinator.journal.waves.get(id).cloned().ok_or_else(|| {
                 distributed_error(
                     DistributedResearchErrorCode::NotFound,
@@ -3317,7 +3096,7 @@ impl super::AlfarsLab {
         };
         spec.validate()?;
 
-        let data_env = self.data_env.as_mut().ok_or_else(|| {
+        let data_env = lab.data_env_mut().ok_or_else(|| {
             distributed_error(
                 DistributedResearchErrorCode::CoordinatorUnavailable,
                 "distributed authority has no assembled Data environment",
@@ -3340,7 +3119,7 @@ impl super::AlfarsLab {
                 )
             })?;
             let (seed, _train_fingerprint, _validation_fingerprint) =
-                super::scheduler::prepare_distributed_mine_seed(request, data_env, research)?;
+                alfars_lab::scheduler::prepare_distributed_mine_seed(request, data_env, research)?;
             let request_bytes = request.encode_canonical().map_err(|detail| {
                 distributed_error(DistributedResearchErrorCode::InvalidRequest, detail)
             })?;
@@ -3489,8 +3268,8 @@ impl super::AlfarsLab {
             prepared.push((task_id, envelope, payload_descriptor, payload_bytes));
         }
 
-        let at = self.clock.now();
-        let coordinator = self.distributed_research.as_mut().expect("checked above");
+        let at = lab.clock_now();
+        let coordinator = &mut *self;
         for (_, _, descriptor, bytes) in &prepared {
             coordinator
                 .transfer_store
@@ -3544,6 +3323,7 @@ impl super::AlfarsLab {
         coordinator.persist_journal(&next)?;
         coordinator.journal = next;
         self.append_research_audit(
+            lab,
             alfars_audit::ResearchCoordinationAuditKind::WaveTransition,
             Some(published.id.clone()),
             None,
@@ -3559,6 +3339,7 @@ impl super::AlfarsLab {
     #[cfg(test)]
     pub fn abandon_mining_wave_for_performance(
         &mut self,
+        lab: &AlfarsLab,
         ids: &[MiningWaveId],
     ) -> Result<Vec<MiningWave>, LabError> {
         if ids.len() != 32 || !ids.windows(2).all(|pair| pair[0] < pair[1]) {
@@ -3567,13 +3348,8 @@ impl super::AlfarsLab {
                 "performance abandon requires exactly 32 ascending unique wave ids",
             ));
         }
-        let at = self.clock.now();
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let at = lab.clock_now();
+        let coordinator = self;
 
         let mut waves = Vec::new();
         let mut predecessor_sequences = Vec::new();
@@ -3788,14 +3564,13 @@ impl super::AlfarsLab {
         Ok(committed)
     }
 
-    pub fn close_mining_discovery(&mut self, id: &MiningWaveId) -> Result<MiningWave, LabError> {
-        let at = self.clock.now();
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+    pub fn close_mining_discovery(
+        &mut self,
+        lab: &mut AlfarsLab,
+        id: &MiningWaveId,
+    ) -> Result<MiningWave, LabError> {
+        let at = lab.clock_now();
+        let coordinator = &mut *self;
         let current = coordinator.journal.waves.get(id).cloned().ok_or_else(|| {
             distributed_error(
                 DistributedResearchErrorCode::NotFound,
@@ -4012,6 +3787,7 @@ impl super::AlfarsLab {
         coordinator.persist_journal(&next)?;
         coordinator.journal = next;
         self.append_research_audit(
+            lab,
             alfars_audit::ResearchCoordinationAuditKind::WaveTransition,
             Some(published.id.clone()),
             None,
@@ -4026,15 +3802,11 @@ impl super::AlfarsLab {
 
     pub fn admit_mining_wave(
         &mut self,
+        lab: &mut AlfarsLab,
         id: &MiningWaveId,
-    ) -> Result<super::FactorBatchReport, LabError> {
+    ) -> Result<alfars_lab::FactorBatchReport, LabError> {
         let (current, spec, directed, manifest, dataset, existing_admission) = {
-            let coordinator = self.distributed_research.as_ref().ok_or_else(|| {
-                distributed_error(
-                    DistributedResearchErrorCode::CoordinatorUnavailable,
-                    "Lab was not opened from a distributed research config",
-                )
-            })?;
+            let coordinator = &mut *self;
             let wave = coordinator.journal.waves.get(id).cloned().ok_or_else(|| {
                 distributed_error(
                     DistributedResearchErrorCode::NotFound,
@@ -4104,8 +3876,8 @@ impl super::AlfarsLab {
                     "published mining wave admission record is incomplete",
                 ));
             }
-            return match self.result(&admission.factor_task_id)? {
-                super::Report::FactorBatch(report)
+            return match lab.result(&admission.factor_task_id)? {
+                alfars_lab::Report::FactorBatch(report)
                     if Some(&report.warehouse_batch_id) == current.warehouse_batch_id.as_ref()
                         && admission.report_fingerprint.as_deref()
                             == Some(
@@ -4132,7 +3904,7 @@ impl super::AlfarsLab {
                 "admit_mining_wave requires one complete DiscoveryClosed cohort",
             ));
         }
-        if self.factor_research_profile.as_ref() != Some(&spec.profile)
+        if lab.factor_research_profile().ok().as_ref() != Some(&spec.profile)
             || current.profile_fingerprint != spec.profile.deterministic_fingerprint
             || current.research_scope_id != spec.research_scope_id
             || current.data_snapshot_id != spec.data_snapshot_id
@@ -4140,13 +3912,13 @@ impl super::AlfarsLab {
             || manifest.market != spec.profile.market
             || manifest.range != spec.profile.window
             || manifest.cutoff
-                != self.cutoff.ok_or_else(|| {
+                != lab.epoch_cutoff().ok_or_else(|| {
                     distributed_error(
                         DistributedResearchErrorCode::ScopeMismatch,
                         "admission authority cutoff is absent",
                     )
                 })?
-            || manifest.generation != u64::from(self.generation)
+            || manifest.generation != u64::from(lab.epoch_generation())
         {
             return Err(distributed_error(
                 DistributedResearchErrorCode::ScopeMismatch,
@@ -4154,14 +3926,14 @@ impl super::AlfarsLab {
             ));
         }
         let visibility = alfars_core::temporal::VisibilityCtx::Research(
-            self.research_ctx().ok_or_else(|| {
+            lab.research_ctx().ok_or_else(|| {
                 distributed_error(
                     DistributedResearchErrorCode::ScopeMismatch,
                     "admission requires an adjudicated research cutoff",
                 )
             })?,
         );
-        let data_env = self.data_env.as_ref().ok_or_else(|| {
+        let data_env = lab.data_env().ok_or_else(|| {
             distributed_error(
                 DistributedResearchErrorCode::CoordinatorUnavailable,
                 "admission authority has no assembled Data environment",
@@ -4193,7 +3965,7 @@ impl super::AlfarsLab {
         })?;
         for candidate in &directed {
             let (definition_id, _) =
-                directed_definition(&candidate.expression, &spec.profile.market)?;
+                alfars_lab::directed_definition(&candidate.expression, &spec.profile.market)?;
             if definition_id != candidate.definition_id {
                 return Err(distributed_error(
                     DistributedResearchErrorCode::Integrity,
@@ -4204,7 +3976,7 @@ impl super::AlfarsLab {
                 alfars_expr::FactorDirection::Long => "long",
                 alfars_expr::FactorDirection::Reverse => "reverse",
             };
-            candidates.push(super::FactorCandidateSpec {
+            candidates.push(alfars_lab::FactorCandidateSpec {
                 name: format!("mined-{}-{direction}", candidate.definition_id),
                 tags: vec!["distributed-mine".to_string(), "gp".to_string()],
                 expression: candidate.expression.clone(),
@@ -4223,19 +3995,19 @@ impl super::AlfarsLab {
                 revision_reason: None,
             });
         }
-        let request = self.default_factor_batch_request(
+        let request = lab.default_factor_batch_request(
             candidates,
             None,
             Some(format!("Distributed mining wave {id}")),
         )?;
-        let task_request = super::FactorBatchTaskRequest::TestCohort(Box::new(request));
+        let task_request = alfars_lab::FactorBatchTaskRequest::TestCohort(Box::new(request));
         let request_fingerprint =
             hash_canonical(b"alfars.mining-wave-factor-batch\0", &task_request)?;
-        let factor_task_id = super::TaskId::new(format!("distributed-factor-batch-{id}"));
-        let graph = super::TaskGraph {
-            tasks: vec![super::TaskSpec {
+        let factor_task_id = alfars_lab::TaskId::new(format!("distributed-factor-batch-{id}"));
+        let graph = alfars_lab::TaskGraph {
+            tasks: vec![alfars_lab::TaskSpec {
                 id: factor_task_id.clone(),
-                kind: super::TaskKind::FactorBatchRun,
+                kind: alfars_lab::TaskKind::FactorBatchRun,
                 inputs: vec![serde_json::to_string(&task_request).map_err(|error| {
                     distributed_error(
                         DistributedResearchErrorCode::Internal,
@@ -4243,8 +4015,8 @@ impl super::AlfarsLab {
                     )
                 })?],
                 outputs: vec![format!("factor-batch:{request_fingerprint}")],
-                retry: super::RetryPolicy {
-                    error_class: super::ErrorClass::NonRetryable,
+                retry: alfars_lab::RetryPolicy {
+                    error_class: alfars_lab::ErrorClass::NonRetryable,
                     max_attempts: 0,
                     backoff: Duration::from_micros(0),
                 },
@@ -4252,7 +4024,7 @@ impl super::AlfarsLab {
             }],
             edges: Vec::new(),
             version: "distributed-factor-batch-v1".to_string(),
-            concurrency_rules: vec![super::ConcurrencyRule {
+            concurrency_rules: vec![alfars_lab::ConcurrencyRule {
                 task_id: factor_task_id.clone(),
                 resource: format!("factor-warehouse:{}", spec.research_namespace),
                 exclusive: true,
@@ -4278,8 +4050,8 @@ impl super::AlfarsLab {
                 warehouse_batch_id: None,
                 report_fingerprint: None,
             };
-            let at = self.clock.now();
-            let coordinator = self.distributed_research.as_mut().expect("checked above");
+            let at = lab.clock_now();
+            let coordinator = &mut *self;
             let mut next = coordinator.journal.clone();
             next.admissions.insert(id.clone(), record);
             let wave = next.waves.get_mut(id).expect("wave loaded above");
@@ -4313,9 +4085,9 @@ impl super::AlfarsLab {
             }
         }
 
-        let graph_id = self.enqueue_idempotent(&graph, factor_task_id.clone())?;
+        let graph_id = lab.enqueue_idempotent(&graph, factor_task_id.clone())?;
         {
-            let coordinator = self.distributed_research.as_mut().expect("checked above");
+            let coordinator = &mut *self;
             let mut next = coordinator.journal.clone();
             let admission = next.admissions.get_mut(id).expect("prepared above");
             if admission.state == MiningWaveAdmissionState::Prepared {
@@ -4324,9 +4096,9 @@ impl super::AlfarsLab {
                 coordinator.journal = next;
             }
         }
-        self.execute_enqueued(&graph_id)?;
-        let report = match self.result(&graph_id)? {
-            super::Report::FactorBatch(report) => report,
+        lab.execute_enqueued(&graph_id)?;
+        let report = match lab.result(&graph_id)? {
+            alfars_lab::Report::FactorBatch(report) => report,
             _ => {
                 return Err(distributed_error(
                     DistributedResearchErrorCode::Integrity,
@@ -4335,8 +4107,8 @@ impl super::AlfarsLab {
             }
         };
         let report_fingerprint = hash_canonical(b"alfars.mining-wave-factor-report\0", &report)?;
-        let at = self.clock.now();
-        let coordinator = self.distributed_research.as_mut().expect("checked above");
+        let at = lab.clock_now();
+        let coordinator = &mut *self;
         let mut next = coordinator.journal.clone();
         let admission = next.admissions.get_mut(id).expect("prepared above");
         if admission.state != MiningWaveAdmissionState::Submitted
@@ -4364,6 +4136,7 @@ impl super::AlfarsLab {
         coordinator.persist_journal(&next)?;
         coordinator.journal = next;
         self.append_research_audit(
+            lab,
             alfars_audit::ResearchCoordinationAuditKind::AdmissionCommitted,
             Some(id.clone()),
             None,
@@ -4381,6 +4154,7 @@ impl super::AlfarsLab {
 
     pub fn register_research_worker(
         &mut self,
+        lab: &mut AlfarsLab,
         declaration: &ResearchWorkerDeclaration,
     ) -> Result<ResearchWorkerSession, LabError> {
         let node_name = normalized_node_name(&declaration.node_name).ok_or_else(|| {
@@ -4403,13 +4177,8 @@ impl super::AlfarsLab {
                 "invalid worker declaration",
             ));
         }
-        let at = self.clock.now();
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let at = lab.clock_now();
+        let coordinator = &mut *self;
         if !coordinator.worker_policy.admits(declaration) {
             return Err(distributed_error(
                 DistributedResearchErrorCode::UnsupportedCapability,
@@ -4521,6 +4290,7 @@ impl super::AlfarsLab {
             .insert(session_id, declaration.max_concurrent_tasks);
         if let Some(previous) = previous {
             self.append_research_audit(
+                lab,
                 alfars_audit::ResearchCoordinationAuditKind::WorkerOffline,
                 None,
                 Some(worker_id.clone()),
@@ -4532,6 +4302,7 @@ impl super::AlfarsLab {
             )?;
         }
         self.append_research_audit(
+            lab,
             alfars_audit::ResearchCoordinationAuditKind::WorkerRegistered,
             None,
             Some(session.worker_id.clone()),
@@ -4546,6 +4317,7 @@ impl super::AlfarsLab {
 
     pub fn lease_research_tasks(
         &mut self,
+        lab: &mut AlfarsLab,
         session_id: &ResearchWorkerSessionId,
         maximum: usize,
     ) -> Result<ResearchWorkerLeaseResponse, LabError> {
@@ -4555,13 +4327,8 @@ impl super::AlfarsLab {
                 "lease maximum must be within 1..=4096",
             ));
         }
-        let at = self.clock.now();
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let at = lab.clock_now();
+        let coordinator = &mut *self;
         let now = coordinator.monotonic_now()?;
         let mut next = coordinator.journal.clone();
         let mut next_deadlines = coordinator.monotonic_deadlines.clone();
@@ -4682,6 +4449,7 @@ impl super::AlfarsLab {
             coordinator.monotonic_deadlines = next_deadlines;
             if let Some(receipt) = receipt.as_ref() {
                 self.append_research_audit(
+                    lab,
                     alfars_audit::ResearchCoordinationAuditKind::WorkerOffline,
                     None,
                     Some(worker_id.clone()),
@@ -4814,6 +4582,7 @@ impl super::AlfarsLab {
         coordinator.monotonic_deadlines = next_deadlines;
         for (wave_id, worker_id, session_id, task_id, fence, fingerprint) in expired_audits {
             self.append_research_audit(
+                lab,
                 alfars_audit::ResearchCoordinationAuditKind::LeaseExpired,
                 Some(wave_id),
                 worker_id,
@@ -4831,6 +4600,7 @@ impl super::AlfarsLab {
                 alfars_audit::ResearchCoordinationAuditKind::LeaseGranted
             };
             self.append_research_audit(
+                lab,
                 kind,
                 Some(lease.envelope.wave_id.clone()),
                 Some(worker_id.clone()),
@@ -4851,14 +4621,10 @@ impl super::AlfarsLab {
 
     pub fn renew_research_task(
         &mut self,
+        lab: &mut AlfarsLab,
         lease: &ResearchTaskLease,
     ) -> Result<ResearchTaskRenewResponse, LabError> {
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let coordinator = &mut *self;
         let (now, _, state, _) = coordinator.validate_live_lease(lease)?;
         let directive = match state {
             ResearchWorkerState::Active => {
@@ -4889,6 +4655,7 @@ impl super::AlfarsLab {
                 (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
             });
         self.append_research_audit(
+            lab,
             alfars_audit::ResearchCoordinationAuditKind::LeaseRenewed,
             Some(lease.envelope.wave_id.clone()),
             worker_id,
@@ -4907,16 +4674,12 @@ impl super::AlfarsLab {
 
     pub fn checkpoint_research_task(
         &mut self,
+        lab: &mut AlfarsLab,
         lease: &ResearchTaskLease,
         checkpoint: &ResearchTaskCheckpoint,
     ) -> Result<ResearchTaskCheckpointReceipt, LabError> {
-        let at = self.clock.now();
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let at = lab.clock_now();
+        let coordinator = &mut *self;
         let (_, _, _, status) = coordinator.validate_live_lease(lease)?;
         if checkpoint.format_version != FORMAT_VERSION
             || checkpoint.task_id != lease.envelope.task_id
@@ -5021,6 +4784,7 @@ impl super::AlfarsLab {
                 (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
             });
         self.append_research_audit(
+            lab,
             alfars_audit::ResearchCoordinationAuditKind::CheckpointCommitted,
             Some(lease.envelope.wave_id.clone()),
             worker_id,
@@ -5035,16 +4799,12 @@ impl super::AlfarsLab {
 
     pub fn commit_research_task(
         &mut self,
+        lab: &mut AlfarsLab,
         lease: &ResearchTaskLease,
         result: &ResearchTaskResult,
     ) -> Result<ResearchTaskReceipt, LabError> {
-        let at = self.clock.now();
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let at = lab.clock_now();
+        let coordinator = &mut *self;
         if lease.coordinator_generation != coordinator.journal.coordinator_generation {
             return Err(distributed_error(
                 DistributedResearchErrorCode::StaleGeneration,
@@ -5144,6 +4904,7 @@ impl super::AlfarsLab {
                                 .then_some(worker_id.clone())
                         });
                 self.append_research_audit(
+                    lab,
                     alfars_audit::ResearchCoordinationAuditKind::ResultReplay,
                     Some(lease.envelope.wave_id.clone()),
                     worker_id,
@@ -5180,6 +4941,7 @@ impl super::AlfarsLab {
                     (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
                 });
             self.append_research_audit(
+                lab,
                 alfars_audit::ResearchCoordinationAuditKind::ResultNondeterministic,
                 Some(lease.envelope.wave_id.clone()),
                 worker_id,
@@ -5290,6 +5052,7 @@ impl super::AlfarsLab {
                     (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
                 });
             self.append_research_audit(
+                lab,
                 alfars_audit::ResearchCoordinationAuditKind::ResultInvalid,
                 Some(lease.envelope.wave_id.clone()),
                 worker_id,
@@ -5397,6 +5160,7 @@ impl super::AlfarsLab {
                 (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
             });
         self.append_research_audit(
+            lab,
             alfars_audit::ResearchCoordinationAuditKind::ResultCommitted,
             Some(lease.envelope.wave_id.clone()),
             worker_id,
@@ -5416,12 +5180,7 @@ impl super::AlfarsLab {
         &self,
         lease: &ResearchTaskLease,
     ) -> Result<ResearchTaskStatus, LabError> {
-        let coordinator = self.distributed_research.as_ref().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let coordinator = self;
         if lease.format_version != FORMAT_VERSION
             || lease.coordinator_generation != coordinator.journal.coordinator_generation
             || coordinator
@@ -5463,15 +5222,11 @@ impl super::AlfarsLab {
 
     pub fn drain_research_worker(
         &mut self,
+        lab: &mut AlfarsLab,
         worker_id: &ResearchWorkerId,
     ) -> Result<ResearchWorkerDrainReceipt, LabError> {
-        let at = self.clock.now();
-        let coordinator = self.distributed_research.as_mut().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let at = lab.clock_now();
+        let coordinator = &mut *self;
         let mut next = coordinator.journal.clone();
         let session = next.sessions.get(worker_id).cloned().ok_or_else(|| {
             distributed_error(
@@ -5526,6 +5281,7 @@ impl super::AlfarsLab {
             alfars_audit::ResearchCoordinationAuditKind::WorkerDraining
         };
         self.append_research_audit(
+            lab,
             kind,
             None,
             Some(worker_id.clone()),
@@ -5545,12 +5301,7 @@ impl super::AlfarsLab {
                 "worker query maximum must be within 1..=1024",
             ));
         }
-        let coordinator = self.distributed_research.as_ref().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "Lab was not opened from a distributed research config",
-            )
-        })?;
+        let coordinator = self;
         Ok(coordinator
             .journal
             .sessions
@@ -5561,7 +5312,409 @@ impl super::AlfarsLab {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+/// Ergonomic combined handle pairing an [`AlfarsLab`] with an optional
+/// [`DistributedResearchCoordinator`] for pure-Rust callers and tests.
+pub struct DistributedLab {
+    pub lab: AlfarsLab,
+    pub distributed_research: Option<DistributedResearchCoordinator>,
+}
+
+impl std::ops::Deref for DistributedLab {
+    type Target = AlfarsLab;
+
+    fn deref(&self) -> &Self::Target {
+        &self.lab
+    }
+}
+
+impl std::ops::DerefMut for DistributedLab {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.lab
+    }
+}
+
+impl DistributedLab {
+    pub fn from_parts(lab: AlfarsLab, coordinator: Option<DistributedResearchCoordinator>) -> Self {
+        Self {
+            lab,
+            distributed_research: coordinator,
+        }
+    }
+
+    pub fn from_distributed_config(
+        clock: Box<dyn alfars_core::temporal::Clock>,
+        launch: DistributedResearchLaunchConfig,
+        data_env: alfars_data::AssembledDataEnv,
+        factor_warehouse: alfars_warehouse::FactorWarehouseConfig,
+        profile: FactorResearchProfile,
+        audit: alfars_audit::AuditEngine,
+    ) -> Result<Self, LabError> {
+        let (lab, coordinator) =
+            from_distributed_config(clock, launch, data_env, factor_warehouse, profile, audit)?;
+        Ok(Self {
+            lab,
+            distributed_research: Some(coordinator),
+        })
+    }
+
+    pub fn close(&mut self) -> Result<(), LabError> {
+        if self
+            .distributed_research
+            .as_ref()
+            .is_some_and(DistributedResearchCoordinator::is_running)
+        {
+            return Err(LabError::Internal(
+                "stop the research coordinator before closing Lab".into(),
+            ));
+        }
+        self.distributed_research = None;
+        self.lab.close()
+    }
+
+    fn coordinator(&self) -> Result<&DistributedResearchCoordinator, LabError> {
+        self.distributed_research.as_ref().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })
+    }
+
+    fn coordinator_mut(&mut self) -> Result<&mut DistributedResearchCoordinator, LabError> {
+        self.distributed_research.as_mut().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })
+    }
+
+    pub fn start_research_coordinator(&mut self) -> Result<String, LabError> {
+        let Self {
+            lab,
+            distributed_research,
+        } = self;
+        let coordinator = distributed_research.as_mut().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })?;
+        coordinator.start_research_coordinator(lab)
+    }
+
+    pub fn research_listener_clone(&self) -> Result<TcpListener, LabError> {
+        self.coordinator()?.research_listener_clone()
+    }
+
+    pub fn research_coordinator_endpoint(&self) -> Result<String, LabError> {
+        self.coordinator()?.research_coordinator_endpoint()
+    }
+
+    pub fn stop_research_coordinator(&mut self) -> Result<(), LabError> {
+        self.coordinator_mut()?.stop_research_coordinator()
+    }
+
+    pub fn create_mining_snapshot(
+        &mut self,
+        dataset: &str,
+        profile: &FactorResearchProfile,
+        limits: &DistributedTaskLimits,
+    ) -> Result<(MiningDataSnapshotId, FactorResearchScopeId, Vec<u64>), LabError> {
+        let Self {
+            lab,
+            distributed_research,
+        } = self;
+        let coordinator = distributed_research.as_mut().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })?;
+        coordinator.create_mining_snapshot(lab, dataset, profile, limits)
+    }
+
+    pub fn create_mining_wave(&mut self, spec: &MiningWaveSpec) -> Result<MiningWave, LabError> {
+        let Self {
+            lab,
+            distributed_research,
+        } = self;
+        let coordinator = distributed_research.as_mut().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })?;
+        coordinator.create_mining_wave(lab, spec)
+    }
+
+    pub fn mining_wave(&self, id: &MiningWaveId) -> Result<MiningWave, LabError> {
+        self.coordinator()?.mining_wave(id)
+    }
+
+    pub fn start_mining_discovery(&mut self, id: &MiningWaveId) -> Result<MiningWave, LabError> {
+        let Self {
+            lab,
+            distributed_research,
+        } = self;
+        let coordinator = distributed_research.as_mut().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })?;
+        coordinator.start_mining_discovery(lab, id)
+    }
+
+    pub fn close_mining_discovery(&mut self, id: &MiningWaveId) -> Result<MiningWave, LabError> {
+        let Self {
+            lab,
+            distributed_research,
+        } = self;
+        let coordinator = distributed_research.as_mut().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })?;
+        coordinator.close_mining_discovery(lab, id)
+    }
+
+    pub fn admit_mining_wave(
+        &mut self,
+        id: &MiningWaveId,
+    ) -> Result<alfars_lab::FactorBatchReport, LabError> {
+        let Self {
+            lab,
+            distributed_research,
+        } = self;
+        let coordinator = distributed_research.as_mut().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })?;
+        coordinator.admit_mining_wave(lab, id)
+    }
+
+    pub fn register_research_worker(
+        &mut self,
+        declaration: &ResearchWorkerDeclaration,
+    ) -> Result<ResearchWorkerSession, LabError> {
+        let Self {
+            lab,
+            distributed_research,
+        } = self;
+        let coordinator = distributed_research.as_mut().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })?;
+        coordinator.register_research_worker(lab, declaration)
+    }
+
+    pub fn lease_research_tasks(
+        &mut self,
+        session_id: &ResearchWorkerSessionId,
+        maximum: usize,
+    ) -> Result<ResearchWorkerLeaseResponse, LabError> {
+        let Self {
+            lab,
+            distributed_research,
+        } = self;
+        let coordinator = distributed_research.as_mut().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })?;
+        coordinator.lease_research_tasks(lab, session_id, maximum)
+    }
+
+    pub fn renew_research_task(
+        &mut self,
+        lease: &ResearchTaskLease,
+    ) -> Result<ResearchTaskRenewResponse, LabError> {
+        let Self {
+            lab,
+            distributed_research,
+        } = self;
+        let coordinator = distributed_research.as_mut().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })?;
+        coordinator.renew_research_task(lab, lease)
+    }
+
+    pub fn checkpoint_research_task(
+        &mut self,
+        lease: &ResearchTaskLease,
+        checkpoint: &ResearchTaskCheckpoint,
+    ) -> Result<ResearchTaskCheckpointReceipt, LabError> {
+        let Self {
+            lab,
+            distributed_research,
+        } = self;
+        let coordinator = distributed_research.as_mut().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })?;
+        coordinator.checkpoint_research_task(lab, lease, checkpoint)
+    }
+
+    pub fn commit_research_task(
+        &mut self,
+        lease: &ResearchTaskLease,
+        result: &ResearchTaskResult,
+    ) -> Result<ResearchTaskReceipt, LabError> {
+        let Self {
+            lab,
+            distributed_research,
+        } = self;
+        let coordinator = distributed_research.as_mut().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })?;
+        coordinator.commit_research_task(lab, lease, result)
+    }
+
+    pub fn research_task_status(
+        &self,
+        lease: &ResearchTaskLease,
+    ) -> Result<ResearchTaskStatus, LabError> {
+        self.coordinator()?.research_task_status(lease)
+    }
+
+    pub fn drain_research_worker(
+        &mut self,
+        worker_id: &ResearchWorkerId,
+    ) -> Result<ResearchWorkerDrainReceipt, LabError> {
+        let Self {
+            lab,
+            distributed_research,
+        } = self;
+        let coordinator = distributed_research.as_mut().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })?;
+        coordinator.drain_research_worker(lab, worker_id)
+    }
+
+    pub fn research_workers(&self, maximum: usize) -> Result<Vec<ResearchWorkerSession>, LabError> {
+        self.coordinator()?.research_workers(maximum)
+    }
+
+    pub fn open_research_task_blob(
+        &mut self,
+        authorization: &ResearchBlobLeaseAuthorization,
+        sha256: &str,
+    ) -> Result<(ResearchTransferBlobDescriptor, std::fs::File), LabError> {
+        self.coordinator_mut()?
+            .open_research_task_blob(authorization, sha256)
+    }
+
+    pub fn admit_research_task_blob<R: Read>(
+        &mut self,
+        authorization: &ResearchBlobLeaseAuthorization,
+        descriptor: &ResearchTransferBlobDescriptor,
+        reader: &mut R,
+    ) -> Result<ResearchBlobUploadReceipt, LabError> {
+        self.coordinator_mut()?
+            .admit_research_task_blob(authorization, descriptor, reader)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_research_audit(
+        &mut self,
+        kind: alfars_audit::ResearchCoordinationAuditKind,
+        wave_id: Option<MiningWaveId>,
+        worker_id: Option<ResearchWorkerId>,
+        session_id: Option<ResearchWorkerSessionId>,
+        task_id: Option<ResearchTaskId>,
+        fencing_epoch: Option<u64>,
+        owner_ids: Vec<String>,
+        error: Option<DistributedResearchErrorCode>,
+    ) -> Result<(), LabError> {
+        let Self {
+            lab,
+            distributed_research,
+        } = self;
+        let coordinator = distributed_research.as_ref().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "distributed audit requires an opened coordinator",
+            )
+        })?;
+        coordinator.append_research_audit(
+            lab,
+            kind,
+            wave_id,
+            worker_id,
+            session_id,
+            task_id,
+            fencing_epoch,
+            owner_ids,
+            error,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn begin_benchmark_blob_transfer(
+        &mut self,
+        authorization: &ResearchBlobLeaseAuthorization,
+        descriptor: &ResearchTransferBlobDescriptor,
+    ) -> Result<(), LabError> {
+        self.coordinator_mut()?
+            .begin_benchmark_blob_transfer(authorization, descriptor)
+    }
+
+    #[cfg(test)]
+    pub fn finish_benchmark_blob_transfer(
+        &mut self,
+        authorization: &ResearchBlobLeaseAuthorization,
+        descriptor: &ResearchTransferBlobDescriptor,
+    ) -> Result<(), LabError> {
+        self.coordinator_mut()?
+            .finish_benchmark_blob_transfer(authorization, descriptor)
+    }
+
+    #[cfg(test)]
+    pub fn pause_completed_performance_mining_batch(&mut self) -> Result<u64, LabError> {
+        self.coordinator_mut()?
+            .pause_completed_performance_mining_batch()
+    }
+
+    #[cfg(test)]
+    pub fn abandon_mining_wave_for_performance(
+        &mut self,
+        ids: &[MiningWaveId],
+    ) -> Result<Vec<MiningWave>, LabError> {
+        let Self {
+            lab,
+            distributed_research,
+        } = self;
+        let coordinator = distributed_research.as_mut().ok_or_else(|| {
+            distributed_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                "Lab was not opened from a distributed research config",
+            )
+        })?;
+        coordinator.abandon_mining_wave_for_performance(lab, ids)
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
 mod tests {
     use std::fs;
     use std::io::{self, Read};
@@ -5570,10 +5723,10 @@ mod tests {
     use std::time::Duration as StdDuration;
 
     use super::*;
-    use crate::records::{ChronologicalFold, FactorDateRange};
     use alfars_audit::{AuditEngine, SignerHandle};
     use alfars_core::temporal::{Date, DateRange, FrozenClock, TradingDate};
     use alfars_data::StorageHandle;
+    use alfars_lab::records::{ChronologicalFold, FactorDateRange};
     use alfars_mine::MineRunSourceDecl;
     use alfars_persistence::{PersistenceError, PersistenceStore};
     use alfars_warehouse::FactorWarehouseConfig;
@@ -6255,10 +6408,13 @@ mod tests {
         let old_worker = coordinator.journal.sessions.keys().next().unwrap().clone();
         let clock = FrozenClock::new(Timestamp::from_micros(20));
         let audit = AuditEngine::new(&clock, SignerHandle::new(), StorageHandle::new(13));
-        let mut lab = super::super::AlfarsLab::new(
-            Box::new(clock),
-            PersistenceStore::new(StorageHandle::new(13), "distributed-test".into()),
-            audit,
+        let mut lab = DistributedLab::from_parts(
+            AlfarsLab::new(
+                Box::new(clock),
+                PersistenceStore::new(StorageHandle::new(13), "distributed-test".into()),
+                audit,
+            ),
+            None,
         );
         lab.distributed_research = Some(coordinator);
         lab.append_research_audit(
@@ -6315,7 +6471,7 @@ mod tests {
             )
         });
         lab.renew_research_task(resumed).unwrap();
-        lab.audit.state.lock().unwrap().events.clone()
+        lab.audit_engine().state.lock().unwrap().events.clone()
     }
 
     fn assert_code(error: LabError, expected: DistributedResearchErrorCode) {
@@ -6399,10 +6555,13 @@ mod tests {
         };
         let clock = FrozenClock::new(Timestamp::from_micros(10));
         let audit = AuditEngine::new(&clock, SignerHandle::new(), StorageHandle::new(9));
-        let mut lab = super::super::AlfarsLab::new(
-            Box::new(clock),
-            PersistenceStore::new(StorageHandle::new(9), "distributed-test".into()),
-            audit,
+        let mut lab = DistributedLab::from_parts(
+            AlfarsLab::new(
+                Box::new(clock),
+                PersistenceStore::new(StorageHandle::new(9), "distributed-test".into()),
+                audit,
+            ),
+            None,
         );
         lab.distributed_research = Some(coordinator);
         let mut reader = SlowReader {
@@ -6429,10 +6588,13 @@ mod tests {
         let worker_id = coordinator.journal.sessions.keys().next().cloned().unwrap();
         let clock = FrozenClock::new(Timestamp::from_micros(10));
         let audit = AuditEngine::new(&clock, SignerHandle::new(), StorageHandle::new(9));
-        let mut lab = super::super::AlfarsLab::new(
-            Box::new(clock),
-            PersistenceStore::new(StorageHandle::new(9), "distributed-test".into()),
-            audit,
+        let mut lab = DistributedLab::from_parts(
+            AlfarsLab::new(
+                Box::new(clock),
+                PersistenceStore::new(StorageHandle::new(9), "distributed-test".into()),
+                audit,
+            ),
+            None,
         );
         lab.distributed_research = Some(coordinator);
 
@@ -6666,10 +6828,13 @@ mod tests {
         let before = serde_json::to_vec(&coordinator.journal).unwrap();
         let clock = FrozenClock::new(Timestamp::from_micros(20));
         let audit = AuditEngine::new(&clock, SignerHandle::new(), StorageHandle::new(10));
-        let mut lab = super::super::AlfarsLab::new(
-            Box::new(clock),
-            PersistenceStore::new(StorageHandle::new(10), "distributed-test".into()),
-            audit,
+        let mut lab = DistributedLab::from_parts(
+            AlfarsLab::new(
+                Box::new(clock),
+                PersistenceStore::new(StorageHandle::new(10), "distributed-test".into()),
+                audit,
+            ),
+            None,
         );
         lab.distributed_research = Some(coordinator);
         let error = lab.close_mining_discovery(&wave.id).unwrap_err();
@@ -7002,10 +7167,13 @@ mod tests {
         coordinator.persist().unwrap();
         let clock = FrozenClock::new(Timestamp::from_micros(20));
         let audit = AuditEngine::new(&clock, SignerHandle::new(), StorageHandle::new(12));
-        let mut lab = super::super::AlfarsLab::new(
-            Box::new(clock),
-            PersistenceStore::new(StorageHandle::new(12), "distributed-test".into()),
-            audit,
+        let mut lab = DistributedLab::from_parts(
+            AlfarsLab::new(
+                Box::new(clock),
+                PersistenceStore::new(StorageHandle::new(12), "distributed-test".into()),
+                audit,
+            ),
+            None,
         );
         lab.distributed_research = Some(coordinator);
         assert_eq!(lab.close_mining_discovery(&wave.id).unwrap(), wave);
@@ -7149,10 +7317,13 @@ mod tests {
         assert_eq!(coordinator.benchmark_active_waves.len(), 32);
         let clock = FrozenClock::new(Timestamp::from_micros(20));
         let audit = AuditEngine::new(&clock, SignerHandle::new(), StorageHandle::new(11));
-        let mut lab = super::super::AlfarsLab::new(
-            Box::new(clock),
-            PersistenceStore::new(StorageHandle::new(11), "distributed-test".into()),
-            audit,
+        let mut lab = DistributedLab::from_parts(
+            AlfarsLab::new(
+                Box::new(clock),
+                PersistenceStore::new(StorageHandle::new(11), "distributed-test".into()),
+                audit,
+            ),
+            None,
         );
         lab.distributed_research = Some(coordinator);
         let first = lab.commit_research_task(&lease, &evidence.result).unwrap();
@@ -7382,10 +7553,13 @@ mod tests {
         }
         let clock = FrozenClock::new(Timestamp::from_micros(20));
         let audit = AuditEngine::new(&clock, SignerHandle::new(), StorageHandle::new(14));
-        let mut lab = super::super::AlfarsLab::new(
-            Box::new(clock),
-            PersistenceStore::new(StorageHandle::new(14), "distributed-test".into()),
-            audit,
+        let mut lab = DistributedLab::from_parts(
+            AlfarsLab::new(
+                Box::new(clock),
+                PersistenceStore::new(StorageHandle::new(14), "distributed-test".into()),
+                audit,
+            ),
+            None,
         );
         lab.distributed_research = Some(coordinator);
         let first_receipt = lab
@@ -7540,10 +7714,13 @@ mod tests {
         coordinator.persist().unwrap();
         let clock = FrozenClock::new(Timestamp::from_micros(20));
         let audit = AuditEngine::new(&clock, SignerHandle::new(), StorageHandle::new(20));
-        let mut lab = super::super::AlfarsLab::new(
-            Box::new(clock),
-            PersistenceStore::new(StorageHandle::new(20), "distributed-test".into()),
-            audit,
+        let mut lab = DistributedLab::from_parts(
+            AlfarsLab::new(
+                Box::new(clock),
+                PersistenceStore::new(StorageHandle::new(20), "distributed-test".into()),
+                audit,
+            ),
+            None,
         );
         lab.distributed_research = Some(coordinator);
 
@@ -7635,11 +7812,10 @@ mod tests {
             .min()
             .expect("authentic distributed Mine must recommend one retained expression");
 
-        let mut fixture = crate::opt_run::tests::real_opt_fixture();
+        let mut fixture = alfars_lab::real_opt_fixture::real_opt_fixture();
         let warehouse = fixture
             .lab
-            .factor_warehouse
-            .as_ref()
+            .factor_warehouse_store()
             .expect("accepted real FactorWarehouse")
             .clone();
         let journal_root = private_root();
@@ -7655,14 +7831,15 @@ mod tests {
         declaration.transfer_buffer_bytes = 64 * 1024;
         declaration.transfer_max_task_allocation_bytes = 2 * 1024 * 1024 * 1024;
         declaration.validate().unwrap();
-        let coordinator = DistributedResearchCoordinator::open(
+        let mut coordinator = DistributedResearchCoordinator::open(
             &declaration,
             Timestamp::from_civil_utc(2026, 8, 27, 23, 59, 59, 999_999).unwrap(),
             &warehouse,
         )
         .unwrap();
-        fixture.lab.distributed_scheduler_store = Some(coordinator.journal_store.clone());
-        fixture.lab.distributed_research = Some(coordinator);
+        fixture
+            .lab
+            .set_scheduler_checkpoint_store(Some(coordinator.journal_store.clone()));
         fixture
             .lab
             .universe_define("hs300_rust_opt", "hs300", Vec::new(), None)
@@ -7687,9 +7864,8 @@ mod tests {
             2 * 1024 * 1024 * 1024,
         )
         .unwrap();
-        let (snapshot_id, scope_id, universe) = fixture
-            .lab
-            .create_mining_snapshot("stock_1d", &profile, &limits)
+        let (snapshot_id, scope_id, universe) = coordinator
+            .create_mining_snapshot(&mut fixture.lab, "stock_1d", &profile, &limits)
             .expect("authentic authority snapshot");
         let requests = profile
             .folds
@@ -7720,7 +7896,9 @@ mod tests {
             limits,
         )
         .unwrap();
-        let wave = fixture.lab.create_mining_wave(&spec).unwrap();
+        let wave = coordinator
+            .create_mining_wave(&mut fixture.lab, &spec)
+            .unwrap();
         let mut definitions = BTreeMap::new();
         insert_directed_definition(
             &mut definitions,
@@ -7732,7 +7910,6 @@ mod tests {
         let directed = expand_directed_definitions(definitions, 16).unwrap();
         assert_eq!(directed.len(), 2);
         {
-            let coordinator = fixture.lab.distributed_research.as_mut().unwrap();
             let committed = coordinator.journal.waves.get_mut(&wave.id).unwrap();
             committed.state = MiningWaveState::DiscoveryClosed;
             committed.discovery_completed_task_count = committed.discovery_task_count;
@@ -7743,17 +7920,21 @@ mod tests {
                 .insert(wave.id.clone(), directed);
             coordinator.persist().unwrap();
         }
-        let report = fixture
-            .lab
-            .admit_mining_wave(&wave.id)
+        let report = coordinator
+            .admit_mining_wave(&mut fixture.lab, &wave.id)
             .expect("retained FactorBatchTaskRequest::TestCohort admission");
         assert_eq!(report.entries.len(), 2);
-        let published = fixture.lab.mining_wave(&wave.id).unwrap();
+        let published = coordinator.mining_wave(&wave.id).unwrap();
         assert_eq!(published.state, MiningWaveState::Published);
         assert_eq!(
             published.warehouse_batch_id.as_ref(),
             Some(&report.warehouse_batch_id)
         );
-        assert_eq!(fixture.lab.admit_mining_wave(&wave.id).unwrap(), report);
+        assert_eq!(
+            coordinator
+                .admit_mining_wave(&mut fixture.lab, &wave.id)
+                .unwrap(),
+            report
+        );
     }
 }

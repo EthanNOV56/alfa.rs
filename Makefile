@@ -18,7 +18,7 @@ CLIPPY_CRATES := \
 	-p alfars-core -p alfars-persistence -p alfars-audit \
 	-p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book \
 	-p alfars-portfolio -p alfars-executor -p alfars-diag \
-	-p alfars-warehouse -p alfars
+	-p alfars-warehouse -p alfars-distributed -p alfars
 
 lint:
 	cargo clippy $(CLIPPY_CRATES) --lib --no-deps -- -D warnings

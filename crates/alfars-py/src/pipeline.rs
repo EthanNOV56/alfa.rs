@@ -7,10 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use arrow::array::{Array, ArrayRef, Float64Array, StringArray};
+use arrow::array::{ArrayRef, Float64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use chrono::{Datelike, NaiveDate};
@@ -25,29 +25,41 @@ use pyo3::types::{
 use serde_json::{Map, Value};
 
 use alfars_data::DataError;
-use alfars_data::dataspec::{ColumnData, UniverseSpec, naive_date_to_epoch_days};
+use alfars_data::dataspec::UniverseSpec;
 use alfars_data::parquet_filter::{filter_calendar_parquet_physically, filter_parquet_physically};
 use alfars_lab::pipeline::{
     BlendSpec, BlendWeights, LgbmSpec, LinearSpec, ModelSpec, OnlineExpertPipelineSpec,
     PipelineSpec, TruncationAuditReport, TruncationAuditRow, UniverseSpecDto,
-    canonical_json_string, canonical_sha256_prefix16, hash_external_factor_tensor,
+    canonical_json_string, canonical_sha256_prefix16,
+};
+use alfars_lab::pipeline_runner::{
+    ExternalFactorPanel, FunnelRow, LGBM_MONOTONE_KEY, ParsedMonotoneConstraints,
+    PipelineBookConfig, PipelineLiveOptions, PipelineModelOutput, PipelineRunOptions,
+    PipelineRunner, PipelineSignalOutput, PseudoProdCacheContext, PseudoProdOutcome,
+    PseudoProdRequest, RawMatrix, RoutingTableInput, TruncationViolation,
+    compare_aligned_matrices_detailed, compare_callback_matrices_strict,
+    compare_universe_matrices_detailed, default_online_expert_pipeline_spec,
+    effective_pipeline_factors, eval_lagged_factors_batch, eval_universe_mask_raw,
+    extract_lgbm_spec_monotone, is_alpha_free_risk_solver, monotone_to_json_value,
+    parse_lot_rounding, parse_monotone_from_json_value, update_per_key_max,
+    validate_lgbm_spec_monotone_af109, validate_online_expert_spec,
 };
 
 use super::LookaheadError;
 use super::arrow_bridge::{record_batch_to_pandas, record_batch_to_polars};
 use super::conversions::{
-    OptArg, lab_err, naive_date_to_temporal, normalize_naive_date, parse_fee_schedule,
-    parse_limit_rule, parse_monotone_constraints_arg, parse_window_pair, unwrap_eval_many_envelope,
+    OptArg, explicit_report_to_py_dict, lab_err, normalize_naive_date,
+    parse_monotone_constraints_arg, parse_window_pair, unwrap_eval_many_envelope,
 };
 use super::dataspec::PyUniverseSpec;
 use super::factor::PyFactor;
 use super::lab::{PyLab, checked_lab};
 use super::lab_backtest::default_fee_for_schedule;
 use super::lab_direct::{InMemoryLabState, clone_truncated_in_memory_impl};
-use super::ns::factor_ops::factor_from_matrix_raw;
 use super::opt_spec::{PyBookSpec, PyOptResult};
-use super::reports::{PyBacktestComparison, PyExecutionSpec};
-use super::trial_ledger::{build_scope_key, map_ledger_err, now_rfc3339};
+use super::reports::{PyBacktestComparison, PyExecutionSpec, new_backtest_result_from_mapping};
+use super::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
+use super::trial_ledger::build_scope_key;
 
 // ---------------------------------------------------------------------------
 // Internal Python <-> JSON / Mapping helpers
@@ -685,8 +697,6 @@ impl PyLinearSpec {
 // 2. LgbmSpec
 // ---------------------------------------------------------------------------
 
-const LGBM_MONOTONE_KEY: &str = "monotone_constraints";
-
 const LGBM_SPEC_FIELDS: [&str; 13] = [
     "label",
     "mask",
@@ -703,147 +713,16 @@ const LGBM_SPEC_FIELDS: [&str; 13] = [
     "monotone_constraints",
 ];
 
-fn parse_monotone_from_json_value(
-    val: &Value,
-) -> PyResult<(Option<BTreeMap<String, i8>>, Option<Vec<i8>>)> {
-    match val {
-        Value::Null => Ok((None, None)),
-        Value::Object(obj) => {
-            let mut map = BTreeMap::new();
-            for (k, v) in obj {
-                let raw = v.as_i64().ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "monotone_constraints[{k:?}] must be an integer in {{-1, 0, 1}} (got {v})"
-                    ))
-                })?;
-                if raw != -1 && raw != 0 && raw != 1 {
-                    return Err(PyValueError::new_err(format!(
-                        "monotone_constraints[{k:?}] must be -1, 0, or 1 (got {raw})"
-                    )));
-                }
-                map.insert(k.clone(), raw as i8);
-            }
-            Ok((Some(map), None))
-        }
-        Value::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for (i, v) in arr.iter().enumerate() {
-                let raw = v.as_i64().ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "monotone_constraints[{i}] must be an integer in {{-1, 0, 1}} (got {v})"
-                    ))
-                })?;
-                if raw != -1 && raw != 0 && raw != 1 {
-                    return Err(PyValueError::new_err(format!(
-                        "monotone_constraints[{i}] must be -1, 0, or 1 (got {raw})"
-                    )));
-                }
-                out.push(raw as i8);
-            }
-            Ok((None, Some(out)))
-        }
-        Value::String(s) => {
-            let trimmed = s
-                .trim()
-                .trim_start_matches(['[', '('])
-                .trim_end_matches([']', ')'])
-                .trim();
-            if trimmed.is_empty() {
-                return Ok((None, None));
-            }
-            let mut out = Vec::new();
-            for part in trimmed.split(',') {
-                let raw: i64 = part.trim().parse().map_err(|_| {
-                    PyValueError::new_err(format!(
-                        "monotone_constraints string entry {part:?} must be -1, 0, or 1"
-                    ))
-                })?;
-                if raw != -1 && raw != 0 && raw != 1 {
-                    return Err(PyValueError::new_err(format!(
-                        "monotone_constraints value must be -1, 0, or 1 (got {raw})"
-                    )));
-                }
-                out.push(raw as i8);
-            }
-            Ok((None, Some(out)))
-        }
-        other => Err(PyValueError::new_err(format!(
-            "monotone_constraints must be a mapping or sequence of -1/0/1 (got {other})"
-        ))),
-    }
+fn parse_monotone_py(val: &Value) -> PyResult<ParsedMonotoneConstraints> {
+    parse_monotone_from_json_value(val).map_err(lab_err)
 }
 
-fn monotone_to_json_value(
-    mc_map: Option<BTreeMap<String, i8>>,
-    mc_vec: Option<Vec<i8>>,
-) -> Option<Value> {
-    if let Some(map) = mc_map {
-        let mut obj = Map::new();
-        for (k, v) in map {
-            obj.insert(k, Value::Number((v as i64).into()));
-        }
-        Some(Value::Object(obj))
-    } else if let Some(vec) = mc_vec {
-        let arr: Vec<Value> = vec
-            .into_iter()
-            .map(|v| Value::Number((v as i64).into()))
-            .collect();
-        Some(Value::Array(arr))
-    } else {
-        None
-    }
+fn extract_lgbm_monotone_py(lg: &LgbmSpec) -> PyResult<ParsedMonotoneConstraints> {
+    extract_lgbm_spec_monotone(lg).map_err(lab_err)
 }
 
-fn extract_lgbm_spec_monotone(
-    lg: &LgbmSpec,
-) -> PyResult<(Option<BTreeMap<String, i8>>, Option<Vec<i8>>)> {
-    match lg
-        .lgbm_params
-        .as_ref()
-        .and_then(|m| m.get(LGBM_MONOTONE_KEY))
-    {
-        None => Ok((None, None)),
-        Some(v) => parse_monotone_from_json_value(v),
-    }
-}
-
-fn validate_lgbm_spec_monotone_af109(lg: &LgbmSpec, context: &str) -> PyResult<()> {
-    let (_, pos_vec) = extract_lgbm_spec_monotone(lg)?;
-    if pos_vec.is_some() && lg.features.is_none() {
-        return Err(PyValueError::new_err(format!(
-            "{context}: positional monotone_constraints requires LgbmSpec.features=[...] to be \
-             specified explicitly, or pass a name-keyed dict[str, int] (e.g. {{'feat': 1}}) so \
-             AF-109 canonical feature sorting cannot misalign constraints"
-        )));
-    }
-    Ok(())
-}
-
-fn lgbm_spec_to_options_params(
-    lg: &LgbmSpec,
-    feat_names: &[String],
-    context: &str,
-) -> PyResult<(BTreeMap<String, String>, Option<BTreeMap<String, i8>>)> {
-    validate_lgbm_spec_monotone_af109(lg, context)?;
-    let (mc_map, mc_vec) = extract_lgbm_spec_monotone(lg)?;
-    let mut params = json_lgbm_params_to_string_map(lg.lgbm_params.as_ref());
-    params.remove(LGBM_MONOTONE_KEY);
-    if let Some(map) = mc_map {
-        Ok((params, Some(map)))
-    } else if let Some(vec) = mc_vec {
-        if vec.len() != feat_names.len() {
-            return Err(PyValueError::new_err(format!(
-                "{context}: monotone_constraints length {} != feature count {}",
-                vec.len(),
-                feat_names.len()
-            )));
-        }
-        let csv = vec.iter().map(i8::to_string).collect::<Vec<_>>().join(",");
-        params.insert(LGBM_MONOTONE_KEY.to_string(), csv);
-        Ok((params, None))
-    } else {
-        Ok((params, None))
-    }
+fn validate_lgbm_monotone_py(lg: &LgbmSpec, context: &str) -> PyResult<()> {
+    validate_lgbm_spec_monotone_af109(lg, context).map_err(lab_err)
 }
 
 fn apply_lgbm_spec_field(spec: &mut LgbmSpec, key: &str, val: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -871,7 +750,7 @@ fn apply_lgbm_spec_field(spec: &mut LgbmSpec, key: &str, val: &Bound<'_, PyAny>)
                 if inner_mc.is_null() {
                     next.remove(LGBM_MONOTONE_KEY);
                 } else {
-                    let (mm, mv) = parse_monotone_from_json_value(&inner_mc)?;
+                    let (mm, mv) = parse_monotone_py(&inner_mc)?;
                     if let Some(canon) = monotone_to_json_value(mm, mv) {
                         next.insert(LGBM_MONOTONE_KEY.to_string(), canon);
                     } else {
@@ -963,7 +842,7 @@ impl PyLgbmSpec {
                     "pass monotone_constraints either via monotone_constraints= or lgbm_params['monotone_constraints'], not both",
                 ));
             } else {
-                let (em, ev) = parse_monotone_from_json_value(&existing)?;
+                let (em, ev) = parse_monotone_py(&existing)?;
                 if let Some(canon) = monotone_to_json_value(em, ev) {
                     params_map.insert(LGBM_MONOTONE_KEY.to_string(), canon);
                 } else {
@@ -1037,7 +916,7 @@ impl PyLgbmSpec {
     }
     #[getter]
     fn monotone_constraints<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let (mc_map, mc_vec) = extract_lgbm_spec_monotone(&self.inner)?;
+        let (mc_map, mc_vec) = extract_lgbm_monotone_py(&self.inner)?;
         if let Some(map) = mc_map {
             let d = PyDict::new(py);
             for (k, v) in map {
@@ -1100,7 +979,7 @@ impl PyLgbmSpec {
                 }
             }
         }
-        let (mc_map, mc_vec) = extract_lgbm_spec_monotone(&self.inner)?;
+        let (mc_map, mc_vec) = extract_lgbm_monotone_py(&self.inner)?;
         if let Some(map) = mc_map {
             let md = PyDict::new(py);
             for (k, v) in map {
@@ -1205,50 +1084,8 @@ const ONLINE_EXPERT_SPEC_FIELDS: [&str; 12] = [
     "features",
 ];
 
-fn default_online_expert_pipeline_spec() -> OnlineExpertPipelineSpec {
-    OnlineExpertPipelineSpec {
-        method: "fixed_share".to_string(),
-        eta: 1.0,
-        alpha_share: 0.05,
-        discount: 0.98,
-        loss: "rank_ic".to_string(),
-        label: None,
-        mask: None,
-        purge_gap: None,
-        min_obs: 5,
-        feature_transform: "none".to_string(),
-        post_zscore: false,
-        features: None,
-    }
-}
-
-fn validate_online_expert_spec(spec: &OnlineExpertPipelineSpec) -> PyResult<()> {
-    let parsed_method = alfars_lab::parse_online_expert_method(&spec.method).map_err(lab_err)?;
-    let parsed_loss = alfars_lab::parse_online_loss_kind(&spec.loss).map_err(lab_err)?;
-    alfars_strat::FeatureTransformKind::parse(&spec.feature_transform)
-        .map_err(|e| PyValueError::new_err(format!("{e}")))?;
-    let eff_purge = match spec.purge_gap {
-        Some(pg) if pg < 1 => {
-            return Err(PyValueError::new_err(format!(
-                "OnlineExpertSpec.purge_gap must be >= 1 (got {pg})"
-            )));
-        }
-        Some(pg) => pg as usize,
-        None => 1,
-    };
-    let cfg = alfars_strat::OnlineExpertConfig {
-        method: parsed_method,
-        eta: spec.eta,
-        alpha_share: spec.alpha_share,
-        discount: spec.discount,
-        loss: parsed_loss,
-        purge_gap: eff_purge,
-        min_obs: spec.min_obs,
-        post_zscore: spec.post_zscore,
-    };
-    cfg.validate()
-        .map_err(|e| PyValueError::new_err(format!("{e}")))?;
-    Ok(())
+fn validate_online_expert_py(spec: &OnlineExpertPipelineSpec) -> PyResult<()> {
+    validate_online_expert_spec(spec).map_err(lab_err)
 }
 
 fn apply_online_expert_spec_field(
@@ -1328,7 +1165,7 @@ impl PyOnlineExpertSpec {
             post_zscore,
             features: extract_opt_str_vec(features)?,
         };
-        validate_online_expert_spec(&inner)?;
+        validate_online_expert_py(&inner)?;
         Ok(Self { inner })
     }
 
@@ -1430,7 +1267,7 @@ impl PyOnlineExpertSpec {
                 apply_online_expert_spec_field(&mut spec, &k, &v)?;
             }
         }
-        validate_online_expert_spec(&spec)?;
+        validate_online_expert_py(&spec)?;
         Ok(Self { inner: spec })
     }
 
@@ -1626,90 +1463,32 @@ impl PyBlendSpec {
 #[derive(Clone)]
 pub(crate) struct ExternalFactorEntry {
     pub(crate) factor: PyFactor,
-    pub(crate) date_strs: Vec<String>,
-    pub(crate) symbols: Vec<String>,
-    pub(crate) values: Vec<f64>,
-    pub(crate) digest: String,
+    pub(crate) panel: ExternalFactorPanel,
 }
 
 fn build_external_factor_entry(pf: &PyFactor, name: &str) -> PyResult<ExternalFactorEntry> {
-    let lag = pf.inner.lag_sessions();
-    if lag != 1 {
-        return Err(LookaheadError::new_err(format!(
-            "Pipeline external factor {name:?} has lag_sessions={lag} (expected lag_sessions == 1; \
-             unlagged lag_sessions == 0 tensors are rejected to prevent lookahead)"
-        )));
-    }
-    let dates = pf.inner.dates();
-    let date_strs: Vec<String> = dates
-        .iter()
-        .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
-        .collect();
-    let raw_syms: Vec<String> = match &pf.symbols {
-        Some(syms) => syms.clone(),
-        None => pf
-            .inner
-            .instruments()
-            .iter()
-            .map(|id| id.as_u64().to_string())
-            .collect(),
-    };
-    let n_rows = date_strs.len();
-    let n_cols = raw_syms.len();
-    let mut col_order: Vec<usize> = (0..n_cols).collect();
-    col_order.sort_by(|&a, &b| raw_syms.get(a).cmp(&raw_syms.get(b)));
-    let symbols: Vec<String> = col_order
-        .iter()
-        .filter_map(|&c| raw_syms.get(c).cloned())
-        .collect();
-    let panel = pf.inner.panel();
-    let mut values = vec![f64::NAN; n_rows * n_cols];
-    for r in 0..n_rows {
-        let src_off = r * n_cols;
-        let dst_off = r * n_cols;
-        for (dst_c, &src_c) in col_order.iter().enumerate() {
-            let idx = src_off + src_c;
-            let miss = panel.missing.get(idx).and_then(|m| m.as_ref());
-            if miss.is_none()
-                && let Some(&v) = panel.values.get(idx)
-                && let Some(slot) = values.get_mut(dst_off + dst_c)
-            {
-                *slot = v.unwrap_or(f64::NAN);
-            }
-        }
-    }
-    let digest = hash_external_factor_tensor(&date_strs, &symbols, &values);
+    let panel = ExternalFactorPanel::from_factor_record(pf.inner.clone(), pf.symbols.clone(), name)
+        .map_err(lab_err)?;
     Ok(ExternalFactorEntry {
         factor: pf.clone(),
-        date_strs,
-        symbols,
-        values,
-        digest,
+        panel,
     })
 }
 
-const SYNTHETIC_ZERO_ALPHA_KEY: &str = "__zero_alpha__";
-const SYNTHETIC_ZERO_ALPHA_EXPR: &str = "where(is_finite(close), 0.0, nan)";
-
-fn is_alpha_free_risk_solver(opt: Option<&PyBookSpec>) -> bool {
-    opt.is_some_and(|o| {
-        matches!(
-            o.inner.solver,
-            alfars_lab::research_opt::ResearchOptSolver::Erc
-                | alfars_lab::research_opt::ResearchOptSolver::RiskBudget
-        )
-    })
-}
-
-fn effective_pipeline_factors(spec_factors: &[(String, String)]) -> Vec<(String, String)> {
-    if spec_factors.is_empty() {
-        vec![(
-            SYNTHETIC_ZERO_ALPHA_KEY.to_string(),
-            SYNTHETIC_ZERO_ALPHA_EXPR.to_string(),
-        )]
-    } else {
-        spec_factors.to_vec()
+fn book_spec_to_config(opt: &PyBookSpec) -> PipelineBookConfig {
+    PipelineBookConfig {
+        spec: opt.inner.clone(),
+        extras: opt.extras.clone(),
     }
+}
+
+fn external_factor_panels(
+    entries: &BTreeMap<String, ExternalFactorEntry>,
+) -> BTreeMap<String, ExternalFactorPanel> {
+    entries
+        .iter()
+        .map(|(k, v)| (k.clone(), v.panel.clone()))
+        .collect()
 }
 
 /// Composable, JSON-serializable multi-stage research pipeline (`Universe -> Factor -> Strat -> Blend -> Opt -> Backtest`).
@@ -1844,10 +1623,7 @@ impl PyPipeline {
                 if let Ok(lin) = v.extract::<PyRef<'_, PyLinearSpec>>() {
                     m_vec.push((k, ModelSpec::Linear(lin.inner.clone())));
                 } else if let Ok(lgb) = v.extract::<PyRef<'_, PyLgbmSpec>>() {
-                    validate_lgbm_spec_monotone_af109(
-                        &lgb.inner,
-                        &format!("Pipeline models[{k:?}]"),
-                    )?;
+                    validate_lgbm_monotone_py(&lgb.inner, &format!("Pipeline models[{k:?}]"))?;
                     m_vec.push((k, ModelSpec::Lgbm(lgb.inner.clone())));
                 } else if let Ok(oe) = v.extract::<PyRef<'_, PyOnlineExpertSpec>>() {
                     m_vec.push((k, ModelSpec::OnlineExpert(oe.inner.clone())));
@@ -1918,7 +1694,8 @@ impl PyPipeline {
             }
         };
         let has_models = models_vec.as_ref().is_some_and(|ms| !ms.is_empty());
-        let alpha_free_ok = !has_models && is_alpha_free_risk_solver(opt_spec.as_ref());
+        let opt_cfg_check = opt_spec.as_ref().map(book_spec_to_config);
+        let alpha_free_ok = !has_models && is_alpha_free_risk_solver(opt_cfg_check.as_ref());
         if raw_factors.is_empty() && !alpha_free_ok {
             return Err(PyValueError::new_err(
                 "Pipeline requires a non-empty {name: expr | Factor} factors mapping \
@@ -1938,8 +1715,8 @@ impl PyPipeline {
                 )));
             } else if let Ok(pf) = v.extract::<PyRef<'_, PyFactor>>() {
                 let entry = build_external_factor_entry(&pf, &k)?;
-                let placeholder = format!("__external_factor__:{}", entry.digest);
-                external_factor_hashes.insert(k.clone(), entry.digest.clone());
+                let placeholder = format!("__external_factor__:{}", entry.panel.digest);
+                external_factor_hashes.insert(k.clone(), entry.panel.digest.clone());
                 external_factors.insert(k.clone(), entry);
                 factor_vec.push((k, placeholder));
             } else {
@@ -2313,15 +2090,6 @@ impl PyPipeline {
 // 5. PipelineRun & PipelineComparison
 // ---------------------------------------------------------------------------
 
-struct FunnelRow {
-    stage: String,
-    ann_return: Option<f64>,
-    sharpe: Option<f64>,
-    max_drawdown: Option<f64>,
-    avg_daily_turnover_1way: Option<f64>,
-    total_return: Option<f64>,
-}
-
 fn opt_finite_f64(val: Option<Bound<'_, PyAny>>) -> Option<f64> {
     let v = val?;
     if v.is_none() || v.is_instance_of::<PyBool>() {
@@ -2369,8 +2137,8 @@ fn funnel_row_from_backtest(stage: String, bt: &Bound<'_, PyAny>) -> PyResult<Fu
         ann_return,
         sharpe,
         max_drawdown,
-        avg_daily_turnover_1way,
-        total_return,
+        turnover_1way: avg_daily_turnover_1way,
+        net_profit: total_return,
     })
 }
 
@@ -2416,8 +2184,8 @@ fn funnel_row_from_quantile_top(
         ann_return,
         sharpe,
         max_drawdown,
-        avg_daily_turnover_1way,
-        total_return,
+        turnover_1way: avg_daily_turnover_1way,
+        net_profit: total_return,
     })
 }
 
@@ -2731,9 +2499,9 @@ impl PyPipelineRun {
             Arc::new(Float64Array::from_iter(rows.iter().map(|r| r.sharpe))),
             Arc::new(Float64Array::from_iter(rows.iter().map(|r| r.max_drawdown))),
             Arc::new(Float64Array::from_iter(
-                rows.iter().map(|r| r.avg_daily_turnover_1way),
+                rows.iter().map(|r| r.turnover_1way),
             )),
-            Arc::new(Float64Array::from_iter(rows.iter().map(|r| r.total_return))),
+            Arc::new(Float64Array::from_iter(rows.iter().map(|r| r.net_profit))),
         ];
         let batch = RecordBatch::try_new(schema, cols).map_err(|e| {
             PyRuntimeError::new_err(format!("conversion_funnel Arrow build failed: {e}"))
@@ -2931,18 +2699,6 @@ impl PyPipelineComparison {
 // 6. TruncationAuditReport
 // ---------------------------------------------------------------------------
 
-/// First cell-level or axis-level lookahead violation pinpointed by `audit_truncation` (`AF-100`).
-#[derive(Debug, Clone)]
-pub(crate) struct TruncationViolation {
-    pub(crate) trunc_date: String,
-    pub(crate) key: String,
-    pub(crate) trade_date: String,
-    pub(crate) symbol: String,
-    pub(crate) full_val: f64,
-    pub(crate) trunc_val: f64,
-    pub(crate) abs_diff: f64,
-}
-
 /// Multi-date physical future-truncation zero-lookahead certification report (`AF-100`).
 ///
 /// Exposes aggregate pass/fail status, `max_abs_diff`, per-date breakdown (`per_date`),
@@ -3081,12 +2837,6 @@ impl PyTruncationAuditReport {
 // 7. Orchestration: _run_pipeline_py & _audit_truncation_py
 // ---------------------------------------------------------------------------
 
-struct RawMatrix {
-    dates: Vec<String>,
-    symbols: Vec<String>,
-    values: Vec<f64>,
-}
-
 fn extract_matrix_with_axes(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawMatrix> {
     // Fast path: OptResult directly from Rust memory (zero NumPy copy).
     if let Ok(opt) = obj.extract::<PyRef<'_, PyOptResult>>() {
@@ -3200,6 +2950,29 @@ fn extract_2d_f64_row_major(py: Python<'_>, arr_obj: &Bound<'_, PyAny>) -> PyRes
     }
 }
 
+fn pipeline_lab_err(err: alfars_lab::LabError) -> PyErr {
+    match err {
+        alfars_lab::LabError::ResourceLimit { detail } => {
+            pyo3::exceptions::PyMemoryError::new_err(detail)
+        }
+        other => lab_err(other),
+    }
+}
+
+fn expr_to_pipeline_spec(expr: String) -> PipelineSpec {
+    PipelineSpec {
+        name: None,
+        mask: None,
+        universes: Vec::new(),
+        factors: vec![("signal".to_string(), expr)],
+        external_factor_hashes: BTreeMap::new(),
+        models: None,
+        blend: None,
+        optimizer_json: None,
+        execution: None,
+    }
+}
+
 fn eval_universe_mask_raw_direct(
     py: Python<'_>,
     lab_obj: &Bound<'_, PyAny>,
@@ -3207,210 +2980,38 @@ fn eval_universe_mask_raw_direct(
 ) -> PyResult<RawMatrix> {
     let inner = {
         let py_lab = lab_obj.extract::<PyRef<'_, PyLab>>()?;
-        std::sync::Arc::clone(&py_lab.inner)
+        Arc::clone(&py_lab.inner)
     };
     let name_owned = mask_name.to_string();
-    let out = py.detach(move || {
+    py.detach(move || {
         let mut lab = checked_lab(&inner)?;
-        let eff_bytes = lab.budget_max_bytes().unwrap_or(8_589_934_592);
-        let eff_threads = lab.budget_max_threads();
-        alfars_lab::factor_matrix::eval_universe_mask_matrix(
-            &mut lab,
-            &name_owned,
-            eff_bytes,
-            eff_threads,
-        )
-        .map_err(lab_err)
-    })?;
-    let dates: Vec<String> = out
-        .dates
-        .iter()
-        .map(|d| d.date().as_naive().format("%Y-%m-%d").to_string())
-        .collect();
-    Ok(RawMatrix {
-        dates,
-        symbols: out.codes,
-        values: out.values,
+        eval_universe_mask_raw(&mut lab, &name_owned).map_err(pipeline_lab_err)
     })
 }
 
-fn compute_return_moments(rets: &[f64]) -> (f64, f64) {
-    let finite: Vec<f64> = rets.iter().copied().filter(|v| v.is_finite()).collect();
-    let n = finite.len();
-    if n < 4 {
-        return (0.0, 0.0);
-    }
-    let nf = n as f64;
-    let mean = finite.iter().sum::<f64>() / nf;
-    let mut m2 = 0.0_f64;
-    let mut m3 = 0.0_f64;
-    let mut m4 = 0.0_f64;
-    for &x in &finite {
-        let d = x - mean;
-        let d2 = d * d;
-        m2 += d2;
-        m3 += d2 * d;
-        m4 += d2 * d2;
-    }
-    let var = m2 / nf;
-    if !var.is_finite() || var <= 1e-24 {
-        return (0.0, 0.0);
-    }
-    let sd = var.sqrt();
-    let skew = (m3 / nf) / (sd * sd * sd);
-    let ex_kurt = (m4 / nf) / (var * var) - 3.0;
-    (
-        if skew.is_finite() { skew } else { 0.0 },
-        if ex_kurt.is_finite() { ex_kurt } else { 0.0 },
-    )
-}
-
-fn opt_window_to_iso_pair(
+fn opt_window_to_naive_pair(
     win: Option<&Bound<'_, PyAny>>,
     arg: &str,
-) -> PyResult<Option<(String, String)>> {
+) -> PyResult<Option<(NaiveDate, NaiveDate)>> {
     let Some(w) = win else {
         return Ok(None);
     };
     if w.is_none() {
         return Ok(None);
     }
-    let (s, e) = parse_window_pair(w, arg)?;
-    Ok(Some((
-        s.format("%Y-%m-%d").to_string(),
-        e.format("%Y-%m-%d").to_string(),
-    )))
+    Ok(Some(parse_window_pair(w, arg)?))
 }
 
-/// Resolve canonical deterministic feature column order for `LgbmSpec` and `LinearSpec`
-/// across `run_pipeline`, `run_pipelines`, `predict_live`, and `run_pseudo_prod` (AF-109).
-///
-/// - When `spec_features` is `Some(explicit)`, preserves the caller's explicit order
-///   verbatim (deduplicating repeated entries by first occurrence to match `PyDict`).
-/// - When `spec_features` is `None`, returns all pipeline factor names sorted in ascending
-///   lexicographical (`Ord`) order — independent of Python dict insertion order,
-///   `eval_many` field-chunk packing order, or hash-map iteration order.
-fn resolve_canonical_model_features(
-    spec_features: Option<&[String]>,
-    pipeline_factors: &[(String, String)],
-) -> Vec<String> {
-    match spec_features {
-        Some(explicit) => {
-            let mut seen = BTreeSet::new();
-            explicit
-                .iter()
-                .filter(|f| seen.insert((*f).clone()))
-                .cloned()
-                .collect()
-        }
-        None => {
-            let mut names: Vec<String> = pipeline_factors.iter().map(|(k, _)| k.clone()).collect();
-            names.sort();
-            names.dedup();
-            names
-        }
-    }
-}
-
-/// Align and physically truncate an external pre-computed `lag_sessions == 1` `Factor`
-/// (`AF-126`) to the Lab's cutoff-bounded `(target_dates, target_codes)` panel axis,
-/// optionally applying a PIT universe mask matrix so external factors combine seamlessly
-/// with DSL-evaluated factors inside `run_pipeline`, `predict_live`, and `run_pseudo_prod`.
-#[allow(clippy::too_many_arguments)]
-fn align_external_factor_to_lab(
-    lab_ref: &PyLab,
-    entry: &ExternalFactorEntry,
-    name: &str,
-    target_dates: &[String],
-    target_codes: &[String],
-    mask_mat: Option<&RawMatrix>,
-    cutoff_iso: Option<&str>,
-) -> PyResult<PyFactor> {
-    let eff_dates: Vec<String> = target_dates
-        .iter()
-        .filter(|d| cutoff_iso.is_none_or(|c| d.as_str() <= c))
-        .cloned()
-        .collect();
-    let n_d = eff_dates.len();
-    let n_c = target_codes.len();
-    if n_d == 0 || n_c == 0 {
-        return Err(PyValueError::new_err(format!(
-            "external factor {name:?} aligned onto empty lab (dates={n_d}, symbols={n_c}) axis"
-        )));
-    }
-    let ext_d_map: HashMap<&str, usize> = entry
-        .date_strs
-        .iter()
-        .enumerate()
-        .map(|(i, d)| (d.as_str(), i))
-        .collect();
-    let ext_c_map: HashMap<&str, usize> = entry
-        .symbols
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.as_str(), i))
-        .collect();
-    let ext_ncols = entry.symbols.len();
-
-    let mask_d_map: HashMap<&str, usize> = mask_mat
-        .map(|m| {
-            m.dates
-                .iter()
-                .enumerate()
-                .map(|(i, d)| (d.as_str(), i))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mask_c_map: HashMap<&str, usize> = mask_mat
-        .map(|m| {
-            m.symbols
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (s.as_str(), i))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mask_ncols = mask_mat.map_or(0, |m| m.symbols.len());
-
-    let mut aligned_vals = vec![f64::NAN; n_d * n_c];
-    for (r, d) in eff_dates.iter().enumerate() {
-        let Some(&er) = ext_d_map.get(d.as_str()) else {
-            continue;
-        };
-        let src_off = er * ext_ncols;
-        let dst_off = r * n_c;
-        let mr_opt = mask_mat.and_then(|_| mask_d_map.get(d.as_str()).copied());
-        for (c, sym) in target_codes.iter().enumerate() {
-            if let Some(m) = mask_mat {
-                let m_ok = mr_opt
-                    .and_then(|mr| mask_c_map.get(sym.as_str()).map(|&mc| (mr, mc)))
-                    .and_then(|(mr, mc)| m.values.get(mr * mask_ncols + mc).copied())
-                    .is_some_and(|v| v.is_finite() && v != 0.0);
-                if !m_ok {
-                    continue;
-                }
-            }
-            if let Some(&ec) = ext_c_map.get(sym.as_str())
-                && let Some(&v) = entry.values.get(src_off + ec)
-                && let Some(slot) = aligned_vals.get_mut(dst_off + c)
-            {
-                *slot = v;
-            }
-        }
-    }
-
-    factor_from_matrix_raw(
-        lab_ref,
-        eff_dates,
-        target_codes.to_vec(),
-        aligned_vals,
-        n_d,
-        n_c,
-        name,
-        "long",
-        true,
-        "CN",
-    )
+fn opt_window_to_iso_pair(
+    win: Option<&Bound<'_, PyAny>>,
+    arg: &str,
+) -> PyResult<Option<(String, String)>> {
+    Ok(opt_window_to_naive_pair(win, arg)?.map(|(s, e)| {
+        (
+            s.format("%Y-%m-%d").to_string(),
+            e.format("%Y-%m-%d").to_string(),
+        )
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3422,7 +3023,9 @@ fn run_pipeline_impl(
     inference_window: Option<&Bound<'_, PyAny>>,
     max_threads: Option<usize>,
     run_backtest: bool,
-    precomputed_factors: Option<&HashMap<(Option<String>, String), Py<PyAny>>>,
+    precomputed_factors: Option<
+        &HashMap<(Option<String>, String), alfars_lab::records::FactorValueRecord>,
+    >,
     strategy_name_override: Option<&str>,
     store_lab_ref: bool,
 ) -> PyResult<PyPipelineRun> {
@@ -3437,10 +3040,23 @@ fn run_pipeline_impl(
     let pipeline_clone = pipeline_ref.clone();
     drop(pipeline_ref);
 
-    let fit_win_iso = opt_window_to_iso_pair(fit_window, "fit_window")?;
-    let inf_win_iso = opt_window_to_iso_pair(inference_window, "inference_window")?;
+    let fit_win_nd = opt_window_to_naive_pair(fit_window, "fit_window")?;
+    let inf_win_nd = opt_window_to_naive_pair(inference_window, "inference_window")?;
+    let fit_win_iso = fit_win_nd.map(|(s, e)| {
+        (
+            s.format("%Y-%m-%d").to_string(),
+            e.format("%Y-%m-%d").to_string(),
+        )
+    });
+    let inf_win_iso = inf_win_nd.map(|(s, e)| {
+        (
+            s.format("%Y-%m-%d").to_string(),
+            e.format("%Y-%m-%d").to_string(),
+        )
+    });
 
-    // 1. Register pipeline universes if any
+    // 1. Register pipeline universes on the Python Lab wrapper so `PyLab.session.universe_specs`
+    //    stays synchronized with the underlying `AlfarsLab` registry.
     if !pipeline_clone.spec.universes.is_empty() {
         let mut univ_args = Vec::with_capacity(pipeline_clone.spec.universes.len());
         for dto in &pipeline_clone.spec.universes {
@@ -3452,548 +3068,217 @@ fn run_pipeline_impl(
             .call(args_tuple, None)?;
     }
 
-    // 2. Resolve effective mask
+    // 2. Resolve effective mask & optional BookSpec mask propagation (supporting both str and
+    //    Factor default masks on Python `PyLab`).
+    let default_mask_py = lab.getattr("default_mask")?;
+    let default_mask_str: Option<String> = default_mask_py
+        .extract::<String>()
+        .ok()
+        .filter(|s| !s.is_empty());
     let eff_mask_py: Bound<'_, PyAny> = match &pipeline_clone.spec.mask {
         Some(m) => m.as_str().into_pyobject(py)?.into_any(),
-        None => lab.getattr("default_mask")?,
+        None => default_mask_py,
     };
-    let mask_str: Option<String> = eff_mask_py.extract::<String>().ok();
-
-    // 3. Evaluate factors (reusing shared precomputed cache when available; aligning &
-    //    physically truncating external `Factor` inputs to `<= lab.cutoff`, AF-126;
-    //    synthesizing a zero-alpha eligibility factor for alpha-free ERC/RiskBudget
-    //    pipelines, AF-155).
-    let eff_factors = effective_pipeline_factors(&pipeline_clone.spec.factors);
-    let raw_factors_dict = PyDict::new(py);
-    let mut missing_exprs: Vec<(&str, &str)> = Vec::new();
-    let mut external_keys: Vec<&str> = Vec::new();
-    for (k, v) in &eff_factors {
-        if pipeline_clone.external_factors.contains_key(k) {
-            external_keys.push(k.as_str());
-        } else if let Some(cache) = precomputed_factors
-            && let Some(fac_py) = cache.get(&(mask_str.clone(), v.clone()))
-        {
-            raw_factors_dict.set_item(k, fac_py.bind(py))?;
-        } else {
-            missing_exprs.push((k.as_str(), v.as_str()));
-        }
-    }
-    if !missing_exprs.is_empty() {
-        let factors_expr_dict = PyDict::new(py);
-        for (k, v) in &missing_exprs {
-            factors_expr_dict.set_item(*k, *v)?;
-        }
-        let eval_kw = PyDict::new(py);
-        eval_kw.set_item("mask", mask_str.as_deref())?;
-        eval_kw.set_item("batch_size", missing_exprs.len().max(1))?;
-        eval_kw.set_item("max_threads", max_threads)?;
-        let many = lab
-            .getattr("factor")?
-            .getattr("eval_many")?
-            .call((&factors_expr_dict,), Some(&eval_kw))?;
-        let failed: i64 = many.get_item("failed")?.extract().unwrap_or(0);
-        if failed != 0 {
-            let failures = many.get_item("failures")?;
-            let items = failures.call_method0("items")?;
-            if let Some(first) = items.try_iter()?.next() {
-                let (fk, ferr): (String, Bound<'_, PyAny>) = first?.extract()?;
-                return Err(PyRuntimeError::new_err(format!(
-                    "Pipeline factor {fk:?} failed: {}",
-                    ferr.str()?
-                )));
-            }
-            return Err(PyRuntimeError::new_err("Pipeline factor evaluation failed"));
-        }
-        for (k, v) in mapping_entries(&many.get_item("factors")?, "many['factors']")? {
-            raw_factors_dict.set_item(k, v)?;
-        }
-    }
-    if !external_keys.is_empty() {
-        // Resolve the lab's cutoff-bounded (dates, codes) axis from an evaluated DSL factor if
-        // present, or from the lab's `close` panel when all pipeline factors are external.
-        let (target_dates, target_codes, cutoff_iso): (Vec<String>, Vec<String>, Option<String>) = {
-            let py_lab_ref = lab.extract::<PyRef<'_, PyLab>>()?;
-            let inner_arc = Arc::clone(&py_lab_ref.inner);
-            let cutoff_iso = {
-                let g = checked_lab(&inner_arc)?;
-                g.epoch_snapshot().and_then(|(ts, _)| {
-                    let last_micros = ts.micros().saturating_sub(1);
-                    chrono::DateTime::from_timestamp_micros(last_micros as i64)
-                        .map(|dt| dt.date_naive().format("%Y-%m-%d").to_string())
-                })
-            };
-            drop(py_lab_ref);
-
-            if let Some((_, first_dsl)) = raw_factors_dict.iter().next()
-                && let Ok(pf) = first_dsl.extract::<PyRef<'_, PyFactor>>()
-            {
-                let ds: Vec<String> = pf
-                    .inner
-                    .dates()
-                    .iter()
-                    .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
-                    .collect();
-                let cs: Vec<String> = match &pf.symbols {
-                    Some(s) => s.clone(),
-                    None => pf
-                        .inner
-                        .instruments()
-                        .iter()
-                        .map(|id| id.as_u64().to_string())
-                        .collect(),
-                };
-                (ds, cs, cutoff_iso)
+    let opt_cfg: Option<PipelineBookConfig> = match &pipeline_clone.optimizer {
+        Some(opt_spec) => {
+            let has_mask =
+                opt_spec.inner.mask_expr.is_some() || opt_spec.extras.mask_plane.is_some();
+            let eff_opt = if !has_mask && !eff_mask_py.is_none() {
+                opt_spec.with_mask(Some(&eff_mask_py))?
             } else {
-                let raw_axis = py.detach(move || {
-                    let mut g = checked_lab(&inner_arc)?;
-                    let cap = g.budget_max_bytes().unwrap_or(8_589_934_592);
-                    let eff_threads = max_threads.or_else(|| g.budget_max_threads());
-                    alfars_lab::factor_matrix::eval_raw_factor_matrix_many(
-                        &mut g,
-                        &[("__ext_axis".to_string(), "close".to_string())],
-                        "long",
-                        None,
-                        None,
-                        "CN",
-                        cap,
-                        eff_threads,
-                    )
-                    .map_err(lab_err)
-                })?;
-                let ds: Vec<String> = raw_axis
-                    .dates
-                    .iter()
-                    .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
-                    .collect();
-                (ds, raw_axis.codes, cutoff_iso)
-            }
-        };
-        let mask_mat = match mask_str.as_deref() {
-            Some(m) if !m.is_empty() => Some(eval_universe_mask_raw_direct(py, lab, m)?),
-            _ => None,
-        };
-        let py_lab_ref = lab.extract::<PyRef<'_, PyLab>>()?;
-        for k in &external_keys {
-            if let Some(entry) = pipeline_clone.external_factors.get(*k) {
-                let aligned = align_external_factor_to_lab(
-                    &py_lab_ref,
-                    entry,
-                    k,
-                    &target_dates,
-                    &target_codes,
-                    mask_mat.as_ref(),
-                    cutoff_iso.as_deref(),
-                )?;
-                raw_factors_dict.set_item(*k, Bound::new(py, aligned)?)?;
-            }
+                opt_spec.clone()
+            };
+            Some(book_spec_to_config(&eff_opt))
         }
-    }
-    // Preserve declared `Pipeline.factors` insertion order on `run.factors` and factor-only
-    // positional blends so `eval_many` field-chunk packing never perturbs factor ordering.
+        None => None,
+    };
+
+    let py_lab_ref = lab.extract::<PyRef<'_, PyLab>>()?;
+    let inner_arc = Arc::clone(&py_lab_ref.inner);
+    let record_ledger_active = checked_lab(&inner_arc)
+        .map(|g| g.trial_ledger_mode() == alfars_lab::TrialLedgerMode::Record)
+        .unwrap_or(false);
+    drop(py_lab_ref);
+
+    let fingerprint_override = if run_backtest && record_ledger_active {
+        Some(pipeline_clone.fingerprint(py)?)
+    } else {
+        pipeline_clone.fingerprint(py).ok()
+    };
+
+    let run_opts = PipelineRunOptions {
+        fit_window: fit_win_nd,
+        inference_window: inf_win_nd,
+        optimizer: opt_cfg,
+        external_factors: external_factor_panels(&pipeline_clone.external_factors),
+        default_mask: default_mask_str,
+        max_threads,
+        run_backtest,
+        closed_loop_backtest: false,
+        precomputed_factors: precomputed_factors.cloned(),
+        strategy_name_override: strategy_name_override.map(ToString::to_string),
+        record_trial_ledger: true,
+        fingerprint_override,
+    };
+
+    // 3. Delegate complete multi-stage orchestration to pure-Rust `PipelineRunner::run` GIL-free.
+    let spec_for_run = pipeline_clone.spec.clone();
+    let (outcome, factor_syms, model_syms, signal_syms) = py.detach(move || {
+        let mut guard = checked_lab(&inner_arc)?;
+        let out =
+            PipelineRunner::run(&mut guard, &spec_for_run, &run_opts).map_err(pipeline_lab_err)?;
+        let f_syms: Vec<Option<Vec<String>>> = out
+            .factors
+            .iter()
+            .map(|(_, rec)| alfars_lab::t2_weights::resolve_symbols(&guard, rec.instruments()).ok())
+            .collect();
+        let m_syms: Vec<Option<Vec<String>>> = out
+            .models
+            .iter()
+            .map(|(_, m)| match m {
+                PipelineModelOutput::Linear(r) => alfars_lab::t2_weights::resolve_symbols(
+                    &guard,
+                    &r.baseline().signal.instruments,
+                )
+                .ok(),
+                PipelineModelOutput::Lgbm(r) => alfars_lab::t2_weights::resolve_symbols(
+                    &guard,
+                    &r.baseline().signal.instruments,
+                )
+                .ok(),
+                PipelineModelOutput::OnlineExpert(r) => {
+                    alfars_lab::t2_weights::resolve_symbols(&guard, r.instruments()).ok()
+                }
+            })
+            .collect();
+        let s_syms: Option<Vec<String>> = match &out.signal {
+            PipelineSignalOutput::SingleModel(_) => None,
+            PipelineSignalOutput::Factor(rec) => {
+                alfars_lab::t2_weights::resolve_symbols(&guard, rec.instruments()).ok()
+            }
+            PipelineSignalOutput::Preview(prev) => {
+                alfars_lab::t2_weights::resolve_symbols(&guard, &prev.signal.instruments).ok()
+            }
+        };
+        Ok::<_, PyErr>((out, f_syms, m_syms, s_syms))
+    })?;
+
+    // 4. Wrap pure-Rust outputs into Python surface classes.
     let factors_dict = PyDict::new(py);
-    for (k, _) in &pipeline_clone.spec.factors {
-        if let Some(val) = raw_factors_dict.get_item(k)? {
-            factors_dict.set_item(k, val)?;
-        }
+    for ((k, rec), syms) in outcome.factors.into_iter().zip(factor_syms) {
+        factors_dict.set_item(
+            k,
+            Bound::new(
+                py,
+                PyFactor {
+                    inner: rec,
+                    symbols: syms,
+                },
+            )?,
+        )?;
     }
     let n_factors = factors_dict.len();
 
-    // 4. Evaluate models (if declared)
     let models_out = PyDict::new(py);
-    if let Some(ref model_entries) = pipeline_clone.spec.models
-        && !model_entries.is_empty()
-    {
-        let all_label_free = model_entries.iter().all(|(_, m)| match m {
-            ModelSpec::Linear(ls) => ls.model == "equal_weight" || ls.weights.is_some(),
-            ModelSpec::Lgbm(_) | ModelSpec::OnlineExpert(_) => false,
-        });
-        let synth_fit_window: Option<Bound<'_, PyAny>> =
-            if fit_window.is_none_or(|w| w.is_none()) && all_label_free {
-                if let Some(inf_w) = inference_window
-                    && !inf_w.is_none()
-                    && let Ok((inf_start_obj, _)) =
-                        inf_w.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()
-                    && let Ok(inf_start) = normalize_naive_date(&inf_start_obj, "inference_window")
-                {
-                    let prior = inf_start.pred_opt().unwrap_or(inf_start);
-                    let prior_s = prior.format("%Y-%m-%d").to_string();
-                    Some(PyTuple::new(py, [prior_s.as_str(), prior_s.as_str()])?.into_any())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-        let eff_fit_window = match &synth_fit_window {
-            Some(w) => Some(w),
-            None => fit_window,
+    let mut model_py_objs: Vec<Py<PyAny>> = Vec::with_capacity(outcome.models.len());
+    for ((m_name, m_out), syms) in outcome.models.into_iter().zip(model_syms) {
+        let obj: Bound<'_, PyAny> = match m_out {
+            PipelineModelOutput::Linear(r) => Bound::new(
+                py,
+                PyStratLinearResearch {
+                    inner: *r,
+                    symbols: syms,
+                },
+            )?
+            .into_any(),
+            PipelineModelOutput::Lgbm(r) => Bound::new(
+                py,
+                PyStratLgbmResearch {
+                    inner: *r,
+                    symbols: syms,
+                },
+            )?
+            .into_any(),
+            PipelineModelOutput::OnlineExpert(r) => Bound::new(
+                py,
+                super::ns::PyOnlineExpertResult {
+                    inner: *r,
+                    symbols: syms,
+                },
+            )?
+            .into_any(),
         };
-        if eff_fit_window.is_none_or(|w| w.is_none())
-            || inference_window.is_none_or(|w| w.is_none())
-        {
-            return Err(PyValueError::new_err(
-                "Pipeline with models requires both fit_window= and inference_window=",
-            ));
-        }
-        let fit_window = eff_fit_window;
-        let strat_ns = lab.getattr("strat")?;
-        for (m_name, m_spec) in model_entries {
-            let feat_names =
-                resolve_canonical_model_features(m_spec.features(), &pipeline_clone.spec.factors);
-            let mut missing = Vec::new();
-            let feat_map = PyDict::new(py);
-            for f in &feat_names {
-                if let Some(val) = factors_dict.get_item(f)? {
-                    feat_map.set_item(f, val)?;
-                } else {
-                    missing.push(f.clone());
-                }
-            }
-            if !missing.is_empty() {
-                return Err(PyValueError::new_err(format!(
-                    "model {m_name:?} references unknown pipeline factor(s): {missing:?}"
-                )));
-            }
-
-            let m_mask_py: Bound<'_, PyAny> = match m_spec.mask() {
-                Some(m) => m.into_pyobject(py)?.into_any(),
-                None => eff_mask_py.clone(),
-            };
-
-            let model_res = match m_spec {
-                ModelSpec::Linear(ls) => {
-                    let kw = PyDict::new(py);
-                    kw.set_item("model", ls.model.as_str())?;
-                    kw.set_item("label", ls.label.as_deref())?;
-                    kw.set_item("mask", &m_mask_py)?;
-                    kw.set_item("fit_window", fit_window)?;
-                    kw.set_item("inference_window", inference_window)?;
-                    kw.set_item("cadence_days", ls.cadence_days)?;
-                    kw.set_item("fit_mode", ls.fit_mode.as_str())?;
-                    kw.set_item("rolling_window_days", ls.rolling_window_days)?;
-                    kw.set_item("purge_gap", ls.purge_gap)?;
-                    kw.set_item("alpha", ls.alpha)?;
-                    match &ls.alphas {
-                        None => kw.set_item("alphas", py.None())?,
-                        Some(v) => kw.set_item("alphas", PyTuple::new(py, v)?)?,
-                    }
-                    kw.set_item("l1_ratio", ls.l1_ratio)?;
-                    kw.set_item("cv_folds", ls.cv_folds)?;
-                    kw.set_item("positive", ls.positive)?;
-                    kw.set_item("fit_intercept", ls.fit_intercept)?;
-                    kw.set_item("l1_normalize", ls.l1_normalize)?;
-                    kw.set_item("feature_transform", ls.feature_transform.as_str())?;
-                    kw.set_item("impute", ls.impute.as_str())?;
-                    kw.set_item("post_zscore", ls.post_zscore)?;
-                    if let Some(ref wmap) = ls.weights {
-                        let wd = PyDict::new(py);
-                        for (wk, wv) in wmap {
-                            wd.set_item(wk, *wv)?;
-                        }
-                        kw.set_item("weights", wd)?;
-                    }
-                    kw.set_item("min_feature_weight", ls.min_feature_weight)?;
-                    kw.set_item("max_feature_weight", ls.max_feature_weight)?;
-                    kw.set_item("max_threads", max_threads)?;
-                    strat_ns
-                        .getattr("research_linear")?
-                        .call((&feat_map,), Some(&kw))?
-                }
-                ModelSpec::Lgbm(lg) => {
-                    validate_lgbm_spec_monotone_af109(lg, &format!("Pipeline models[{m_name:?}]"))?;
-                    let (mc_map, mc_vec) = extract_lgbm_spec_monotone(lg)?;
-                    let kw = PyDict::new(py);
-                    kw.set_item("fit_window", fit_window)?;
-                    kw.set_item("inference_window", inference_window)?;
-                    kw.set_item("cadence_days", lg.cadence_days)?;
-                    kw.set_item("n_estimators", lg.n_estimators)?;
-                    kw.set_item("label", lg.label.as_deref())?;
-                    kw.set_item("mask", &m_mask_py)?;
-                    kw.set_item("fit_mode", lg.fit_mode.as_str())?;
-                    kw.set_item("rolling_window_days", lg.rolling_window_days)?;
-                    kw.set_item("purge_gap", lg.purge_gap)?;
-                    match &lg.lgbm_params {
-                        None => kw.set_item("lgbm_params", py.None())?,
-                        Some(map) => {
-                            let pd = PyDict::new(py);
-                            for (pk, pv) in map {
-                                if pk != LGBM_MONOTONE_KEY {
-                                    pd.set_item(pk, json_value_to_py(py, pv)?)?;
-                                }
-                            }
-                            if pd.is_empty() {
-                                kw.set_item("lgbm_params", py.None())?;
-                            } else {
-                                kw.set_item("lgbm_params", pd)?;
-                            }
-                        }
-                    }
-                    if let Some(map) = mc_map {
-                        let md = PyDict::new(py);
-                        for (mk, mv) in map {
-                            md.set_item(mk, mv)?;
-                        }
-                        kw.set_item("monotone_constraints", md)?;
-                    } else if let Some(vec) = mc_vec {
-                        kw.set_item("monotone_constraints", PyList::new(py, vec)?)?;
-                    } else {
-                        kw.set_item("monotone_constraints", py.None())?;
-                    }
-                    kw.set_item("feature_transform", lg.feature_transform.as_str())?;
-                    kw.set_item("post_zscore", lg.post_zscore)?;
-                    kw.set_item("include_model_text", lg.include_model_text)?;
-                    kw.set_item("max_threads", max_threads)?;
-                    strat_ns
-                        .getattr("research_lgbm")?
-                        .call((&feat_map,), Some(&kw))?
-                }
-                ModelSpec::OnlineExpert(oe) => {
-                    let kw = PyDict::new(py);
-                    kw.set_item("fit_window", fit_window)?;
-                    kw.set_item("inference_window", inference_window)?;
-                    kw.set_item("method", oe.method.as_str())?;
-                    kw.set_item("eta", oe.eta)?;
-                    kw.set_item("alpha_share", oe.alpha_share)?;
-                    kw.set_item("discount", oe.discount)?;
-                    kw.set_item("loss", oe.loss.as_str())?;
-                    kw.set_item("label", oe.label.as_deref())?;
-                    kw.set_item("mask", &m_mask_py)?;
-                    let pg_opt: Option<usize> = match oe.purge_gap {
-                        Some(pg) => Some(usize::try_from(pg).map_err(|_| {
-                            PyValueError::new_err(format!(
-                                "OnlineExpertSpec.purge_gap must be >= 1 (got {pg})"
-                            ))
-                        })?),
-                        None => None,
-                    };
-                    kw.set_item("purge_gap", pg_opt)?;
-                    kw.set_item("min_obs", oe.min_obs)?;
-                    kw.set_item("feature_transform", oe.feature_transform.as_str())?;
-                    kw.set_item("post_zscore", oe.post_zscore)?;
-                    kw.set_item("max_threads", max_threads)?;
-                    strat_ns
-                        .getattr("research_online")?
-                        .call((&feat_map,), Some(&kw))?
-                }
-            };
-            models_out.set_item(m_name, model_res)?;
-        }
+        models_out.set_item(m_name, &obj)?;
+        model_py_objs.push(obj.unbind());
     }
     let n_models = models_out.len();
 
-    // 5. Blend / signal stage
-    // Convert any `OnlineExpertResult` to a `lag_sessions == 1` `Factor` for downstream
-    // `strat.preview` / `opt.optimize` / `backtest` interoperability while preserving the
-    // full `OnlineExpertResult` object inside `run.models[m_name]`.
-    let signal: Bound<'_, PyAny> = if n_models > 0 {
-        if n_models == 1 {
-            let (first_k, first_v) = models_out
-                .iter()
-                .next()
-                .ok_or_else(|| PyRuntimeError::new_err("empty models dict"))?;
-            if first_v
-                .extract::<PyRef<'_, super::ns::PyOnlineExpertResult>>()
-                .is_ok()
-            {
-                let m_name: String = first_k.extract()?;
-                first_v.call_method1("to_factor", (m_name.as_str(),))?
-            } else {
-                first_v
-            }
-        } else {
-            let blend_models = PyDict::new(py);
-            for (mk, mv) in models_out.iter() {
-                if mv
-                    .extract::<PyRef<'_, super::ns::PyOnlineExpertResult>>()
-                    .is_ok()
+    let signal: Py<PyAny> = match outcome.signal {
+        PipelineSignalOutput::SingleModel(idx) => model_py_objs
+            .get(idx)
+            .ok_or_else(|| PyRuntimeError::new_err("missing single model signal"))?
+            .clone_ref(py),
+        PipelineSignalOutput::Factor(rec) => Bound::new(
+            py,
+            PyFactor {
+                inner: *rec,
+                symbols: signal_syms,
+            },
+        )?
+        .into_any()
+        .unbind(),
+        PipelineSignalOutput::Preview(prev) => Bound::new(
+            py,
+            PyStratPreview {
+                inner: *prev,
+                symbols: signal_syms,
+            },
+        )?
+        .into_any()
+        .unbind(),
+    };
+
+    let is_opt_long_only = outcome.opt.as_ref().is_some_and(|o| o.mode == "long_only");
+    let has_opt = outcome.opt.is_some();
+    let opt_py: Py<PyAny> = match outcome.opt {
+        Some(opt) => Bound::new(py, PyOptResult { inner: opt })?
+            .into_any()
+            .unbind(),
+        None => py.None(),
+    };
+
+    let has_backtest = outcome.backtest.is_some();
+    let bt_py: Py<PyAny> = match (outcome.backtest, pipeline_clone.spec.execution.as_ref()) {
+        (Some(report), Some(exec_spec)) => {
+            let eff_lot_size = exec_spec.lot_size.filter(|&v| v > 0);
+            let eff_sizing = exec_spec.sizing.as_deref().unwrap_or(
+                if is_opt_long_only
+                    || eff_lot_size.is_some()
+                    || exec_spec.slippage_model != "flat"
+                    || exec_spec.min_commission > 0.0
                 {
-                    let m_name: String = mk.extract()?;
-                    blend_models.set_item(mk, mv.call_method1("to_factor", (m_name.as_str(),))?)?;
+                    "nav"
                 } else {
-                    blend_models.set_item(mk, mv)?;
-                }
-            }
-            if let Some(ref b) = pipeline_clone.spec.blend {
-                let b_mask_py: Bound<'_, PyAny> = match &b.mask {
-                    Some(m) => m.as_str().into_pyobject(py)?.into_any(),
-                    None => eff_mask_py.clone(),
-                };
-                let pb = PyBlendSpec { inner: b.clone() };
-                let kw = PyDict::new(py);
-                kw.set_item("method", b.method.as_str())?;
-                kw.set_item("weights", pb.weights(py)?)?;
-                kw.set_item("mask", &b_mask_py)?;
-                kw.set_item("missing_policy", b.missing_policy.as_str())?;
-                lab.getattr("strat")?
-                    .getattr("preview")?
-                    .call((&blend_models,), Some(&kw))?
-            } else {
-                let kw = PyDict::new(py);
-                kw.set_item("method", "zscore_average")?;
-                kw.set_item("mask", &eff_mask_py)?;
-                lab.getattr("strat")?
-                    .getattr("preview")?
-                    .call((&blend_models,), Some(&kw))?
-            }
+                    "booksize"
+                },
+            );
+            let compound = eff_sizing == "nav";
+            let raw = explicit_report_to_py_dict(py, &report)?;
+            new_backtest_result_from_mapping(py, raw.bind(py), None, exec_spec.booksize, compound)?
+                .into_any()
+                .unbind()
         }
-    } else if n_factors == 0 {
-        let synth_key = eff_factors
-            .first()
-            .map(|(k, _)| k.as_str())
-            .unwrap_or(SYNTHETIC_ZERO_ALPHA_KEY);
-        raw_factors_dict
-            .get_item(synth_key)?
-            .ok_or_else(|| PyRuntimeError::new_err("missing synthesized zero-alpha factor"))?
-    } else if n_factors == 1 {
-        factors_dict
-            .values()
-            .get_item(0)
-            .map_err(|_| PyRuntimeError::new_err("empty factors dict"))?
-    } else if let Some(ref b) = pipeline_clone.spec.blend {
-        let b_mask_py: Bound<'_, PyAny> = match &b.mask {
-            Some(m) => m.as_str().into_pyobject(py)?.into_any(),
-            None => eff_mask_py.clone(),
-        };
-        let pb = PyBlendSpec { inner: b.clone() };
-        let kw = PyDict::new(py);
-        kw.set_item("method", b.method.as_str())?;
-        kw.set_item("weights", pb.weights(py)?)?;
-        kw.set_item("mask", &b_mask_py)?;
-        kw.set_item("missing_policy", b.missing_policy.as_str())?;
-        lab.getattr("strat")?
-            .getattr("preview")?
-            .call((&factors_dict,), Some(&kw))?
-    } else {
-        let kw = PyDict::new(py);
-        kw.set_item("method", "rank_average")?;
-        kw.set_item("mask", &eff_mask_py)?;
-        lab.getattr("strat")?
-            .getattr("preview")?
-            .call((&factors_dict,), Some(&kw))?
+        _ => py.None(),
     };
 
-    // 6. Optimizer stage
-    let opt_res: Option<Bound<'_, PyAny>> = if let Some(ref opt_spec) = pipeline_clone.optimizer {
-        let has_mask = opt_spec.inner.mask_expr.is_some() || opt_spec.extras.mask_plane.is_some();
-        let eff_opt = if !has_mask && !eff_mask_py.is_none() {
-            opt_spec.with_mask(Some(&eff_mask_py))?
-        } else {
-            opt_spec.clone()
-        };
-        let kw = PyDict::new(py);
-        kw.set_item("spec", Bound::new(py, eff_opt)?)?;
-        kw.set_item("window", inference_window)?;
-        kw.set_item("max_threads", max_threads)?;
-        Some(
-            lab.getattr("opt")?
-                .getattr("optimize")?
-                .call((&signal,), Some(&kw))?,
-        )
-    } else {
-        None
-    };
-
-    // 7. Backtest stage
-    let bt_res: Option<Bound<'_, PyAny>> =
-        if run_backtest && let Some(ref exec_spec) = pipeline_clone.spec.execution {
-            let bt_target = opt_res.as_ref().unwrap_or(&signal);
-            let kw = PyDict::new(py);
-            kw.set_item(
-                "exec",
-                Bound::new(
-                    py,
-                    PyExecutionSpec {
-                        inner: exec_spec.clone(),
-                    },
-                )?,
-            )?;
-            kw.set_item("window", inference_window)?;
-            kw.set_item("max_threads", max_threads)?;
-            let bt = lab.getattr("backtest")?.call((bt_target,), Some(&kw))?;
-
-            // AF-099: Auto-record strategy trial idempotently when TrialLedgerMode::Record is active.
-            let should_record = if let Ok(py_lab) = lab.extract::<PyRef<'_, PyLab>>() {
-                checked_lab(&py_lab.inner)
-                    .map(|g| g.trial_ledger_mode() == alfars_lab::TrialLedgerMode::Record)
-                    .unwrap_or(false)
-            } else {
-                false
-            };
-            if should_record {
-                let pipe_fp = pipeline_clone.fingerprint(py)?;
-                let exec_fp = exec_spec.fingerprint();
-                let strat_name = strategy_name_override
-                    .map(ToString::to_string)
-                    .or_else(|| pipeline_clone.spec.name.clone())
-                    .unwrap_or_else(|| format!("pipeline_{pipe_fp}"));
-                let dates_vec: Vec<String> = py_mapping_get(&bt, "dates")?
-                    .map(|v| {
-                        let mut out = Vec::new();
-                        for item in v.try_iter()? {
-                            out.push(item?.str()?.to_string());
-                        }
-                        Ok::<_, PyErr>(out)
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
-                let rets_vec: Vec<f64> = py_mapping_get(&bt, "returns")?
-                    .map(|v| {
-                        let mut out = Vec::new();
-                        for item in v.try_iter()? {
-                            out.push(item?.extract::<f64>()?);
-                        }
-                        Ok::<_, PyErr>(out)
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
-                let sharpe_ann = py_mapping_get(&bt, "summary")?
-                    .and_then(|s| opt_finite_f64(py_mapping_get(&s, "sharpe").ok().flatten()))
-                    .unwrap_or(f64::NAN);
-                if !dates_vec.is_empty() && dates_vec.len() == rets_vec.len() {
-                    let scope_win = inf_win_iso.clone().unwrap_or_else(|| {
-                        let first = dates_vec.first().cloned().unwrap_or_default();
-                        let last = dates_vec.last().cloned().unwrap_or_default();
-                        (first, last)
-                    });
-                    let (skewness, excess_kurtosis) = compute_return_moments(&rets_vec);
-                    let n_obs = rets_vec.iter().filter(|v| v.is_finite()).count();
-                    let record = alfars_lab::StrategyTrialRecord {
-                        dataset_fingerprint: "default".to_string(),
-                        eval_window: scope_win,
-                        pipeline_fingerprint: pipe_fp,
-                        exec_fingerprint: exec_fp,
-                        strategy_name: strat_name,
-                        sharpe_ann,
-                        skewness,
-                        excess_kurtosis,
-                        n_obs,
-                        daily_dates: dates_vec,
-                        daily_returns: rets_vec,
-                        recorded_at: now_rfc3339(),
-                    };
-                    let py_lab = lab.extract::<PyRef<'_, PyLab>>()?;
-                    let guard = checked_lab(&py_lab.inner)?;
-                    let _ = guard
-                        .record_strategy_trial(record)
-                        .map_err(map_ledger_err)?;
-                }
-            }
-            Some(bt)
-        } else {
-            None
-        };
-
-    let has_opt = opt_res.is_some();
-    let has_backtest = bt_res.is_some();
     let pipeline_py: Py<PyPipeline> = pipeline_obj.cast::<PyPipeline>()?.clone().unbind();
-
     Ok(PyPipelineRun {
         pipeline: pipeline_py,
         factors: factors_dict.into_any().unbind(),
         models: models_out.into_any().unbind(),
-        signal: signal.unbind(),
-        opt: opt_res.map(Bound::unbind).unwrap_or_else(|| py.None()),
-        backtest: bt_res.map(Bound::unbind).unwrap_or_else(|| py.None()),
+        signal,
+        opt: opt_py,
+        backtest: bt_py,
         lab: store_lab_ref.then(|| lab.clone().unbind()),
         fit_window: fit_win_iso,
         inference_window: inf_win_iso,
@@ -4031,7 +3316,7 @@ pub(crate) fn run_pipeline_for_lab(
 /// Internal Rust orchestration entry point backing `AlfarsLab.run_pipelines(...)` (`AF-101`).
 ///
 /// Deduplicates and evaluates shared `(mask, expr)` factor expressions across all pipelines
-/// once, executes each pipeline without redundant factor computation or double-backtesting,
+/// once in pure Rust (`eval_lagged_factors_batch`), executes each pipeline via `PipelineRunner::run`,
 /// and assembles a `PipelineComparison` backed by `BacktestComparison` and optional `TrialLedger`
 /// `n_eff` / `dsr_cum` accounting.
 #[allow(clippy::too_many_arguments)]
@@ -4053,9 +3338,11 @@ pub(crate) fn run_pipelines_for_lab(
         ));
     }
 
-    // Validate all values are `Pipeline`, register union of declared universes, and group
-    // unique `(mask, expr)` pairs across all pipelines for single-pass evaluation.
-    let default_mask_str: Option<String> = lab.getattr("default_mask")?.extract::<String>().ok();
+    let default_mask_str: Option<String> = lab
+        .getattr("default_mask")?
+        .extract::<String>()
+        .ok()
+        .filter(|s| !s.is_empty());
     let mut parsed_pipes: Vec<(String, Bound<'_, PyAny>, PyPipeline)> =
         Vec::with_capacity(entries.len());
     let mut seen_univs: BTreeSet<String> = BTreeSet::new();
@@ -4080,6 +3367,7 @@ pub(crate) fn run_pipelines_for_lab(
             .spec
             .mask
             .clone()
+            .filter(|s| !s.is_empty())
             .or_else(|| default_mask_str.clone());
         let set = grouped_exprs.entry(eff_mask).or_default();
         let eff_factors = effective_pipeline_factors(&p_clone.spec.factors);
@@ -4102,49 +3390,41 @@ pub(crate) fn run_pipelines_for_lab(
             .call(args_tuple, None)?;
     }
 
-    // Evaluate shared factor union once per unique effective mask.
-    let mut shared_cache: HashMap<(Option<String>, String), Py<PyAny>> = HashMap::new();
-    let factor_ns = lab.getattr("factor")?;
-    for (mask_opt, expr_set) in grouped_exprs {
-        if expr_set.is_empty() {
-            continue;
-        }
-        let expr_dict = PyDict::new(py);
-        let mut key_to_expr: Vec<(String, String)> = Vec::with_capacity(expr_set.len());
-        for (idx, expr) in expr_set.into_iter().enumerate() {
-            let key = format!("__shared_f_{idx}");
-            expr_dict.set_item(&key, &expr)?;
-            key_to_expr.push((key, expr));
-        }
-        let eval_kw = PyDict::new(py);
-        eval_kw.set_item("mask", mask_opt.as_deref())?;
-        eval_kw.set_item("batch_size", key_to_expr.len().max(1))?;
-        eval_kw.set_item("max_threads", max_threads)?;
-        let many = factor_ns
-            .getattr("eval_many")?
-            .call((&expr_dict,), Some(&eval_kw))?;
-        let failed: i64 = many.get_item("failed")?.extract().unwrap_or(0);
-        if failed != 0 {
-            let failures = many.get_item("failures")?;
-            let items = failures.call_method0("items")?;
-            if let Some(first) = items.try_iter()?.next() {
-                let (fk, ferr): (String, Bound<'_, PyAny>) = first?.extract()?;
-                return Err(PyRuntimeError::new_err(format!(
-                    "run_pipelines shared factor {fk:?} failed: {}",
-                    ferr.str()?
-                )));
+    // Evaluate shared factor union once per unique effective mask in pure Rust (GIL-free).
+    let inner_arc = {
+        let py_lab_ref = lab.extract::<PyRef<'_, PyLab>>()?;
+        Arc::clone(&py_lab_ref.inner)
+    };
+    let shared_cache: HashMap<(Option<String>, String), alfars_lab::records::FactorValueRecord> =
+        py.detach(move || {
+            let mut guard = checked_lab(&inner_arc)?;
+            let mut cache: HashMap<
+                (Option<String>, String),
+                alfars_lab::records::FactorValueRecord,
+            > = HashMap::new();
+            for (mask_opt, expr_set) in grouped_exprs {
+                if expr_set.is_empty() {
+                    continue;
+                }
+                let mut key_to_expr: Vec<(String, String)> = Vec::with_capacity(expr_set.len());
+                for (idx, expr) in expr_set.into_iter().enumerate() {
+                    key_to_expr.push((format!("__shared_f_{idx}"), expr));
+                }
+                let evaluated = eval_lagged_factors_batch(
+                    &mut guard,
+                    &key_to_expr,
+                    mask_opt.as_deref(),
+                    max_threads,
+                )
+                .map_err(pipeline_lab_err)?;
+                for (key, expr) in key_to_expr {
+                    if let Some(rec) = evaluated.get(&key) {
+                        cache.insert((mask_opt.clone(), expr), rec.clone());
+                    }
+                }
             }
-            return Err(PyRuntimeError::new_err(
-                "run_pipelines shared factor evaluation failed",
-            ));
-        }
-        let fac_map = many.get_item("factors")?;
-        for (key, expr) in key_to_expr {
-            if let Some(val) = py_mapping_get(&fac_map, &key)? {
-                shared_cache.insert((mask_opt.clone(), expr), val.unbind());
-            }
-        }
-    }
+            Ok::<_, PyErr>(cache)
+        })?;
 
     // Execute each pipeline reusing the shared evaluated factor cache.
     let runs_dict = PyDict::new(py);
@@ -4241,449 +3521,6 @@ pub(crate) fn run_pipelines_for_lab(
         n_eff,
         dsr_cum,
     })
-}
-
-fn update_per_key_max(map: &mut BTreeMap<String, f64>, key: &str, diff: f64) {
-    let entry = map.entry(key.to_string()).or_insert(0.0);
-    if diff.is_nan() || entry.is_nan() {
-        *entry = f64::NAN;
-    } else if diff > *entry {
-        *entry = diff;
-    }
-}
-
-struct DetailedMatrixCompare {
-    max_abs_diff: f64,
-    n_dates: usize,
-    n_symbols: usize,
-    first_violation: Option<TruncationViolation>,
-}
-
-/// Detailed aligned matrix comparison mirroring `alfars_lab::pipeline::compare_aligned_matrices`
-/// while capturing the exact first `(trade_date, symbol, full_val, trunc_val, abs_diff)` cell
-/// violating `tol` (`AF-100`).
-#[allow(clippy::too_many_arguments)]
-fn compare_aligned_matrices_detailed(
-    full_mat: &RawMatrix,
-    trunc_mat: &RawMatrix,
-    start_iso: Option<&str>,
-    trunc_iso: &str,
-    check_future_zero: bool,
-    tol: f64,
-    key: &str,
-) -> DetailedMatrixCompare {
-    let f_ncols = full_mat.symbols.len();
-    let t_ncols = trunc_mat.symbols.len();
-    if full_mat.values.len() != full_mat.dates.len() * f_ncols
-        || trunc_mat.values.len() != trunc_mat.dates.len() * t_ncols
-    {
-        return DetailedMatrixCompare {
-            max_abs_diff: f64::INFINITY,
-            n_dates: 0,
-            n_symbols: 0,
-            first_violation: Some(TruncationViolation {
-                trunc_date: trunc_iso.to_string(),
-                key: key.to_string(),
-                trade_date: trunc_iso.to_string(),
-                symbol: "<shape_mismatch>".to_string(),
-                full_val: f64::NAN,
-                trunc_val: f64::NAN,
-                abs_diff: f64::INFINITY,
-            }),
-        };
-    }
-
-    let mut f_d_idx: HashMap<&str, usize> = HashMap::with_capacity(full_mat.dates.len());
-    for (i, d) in full_mat.dates.iter().enumerate() {
-        f_d_idx.insert(d.as_str(), i);
-    }
-    let mut t_d_idx: HashMap<&str, usize> = HashMap::with_capacity(trunc_mat.dates.len());
-    for (i, d) in trunc_mat.dates.iter().enumerate() {
-        t_d_idx.insert(d.as_str(), i);
-    }
-    let mut f_s_idx: HashMap<&str, usize> = HashMap::with_capacity(full_mat.symbols.len());
-    for (j, s) in full_mat.symbols.iter().enumerate() {
-        f_s_idx.insert(s.as_str(), j);
-    }
-    let mut t_s_idx: HashMap<&str, usize> = HashMap::with_capacity(trunc_mat.symbols.len());
-    for (j, s) in trunc_mat.symbols.iter().enumerate() {
-        t_s_idx.insert(s.as_str(), j);
-    }
-
-    let mut common_dates: Vec<&str> = f_d_idx
-        .keys()
-        .copied()
-        .filter(|&d| {
-            t_d_idx.contains_key(d) && d <= trunc_iso && start_iso.is_none_or(|start| d >= start)
-        })
-        .collect();
-    common_dates.sort_unstable();
-
-    let mut common_syms: Vec<&str> = f_s_idx
-        .keys()
-        .copied()
-        .filter(|&s| t_s_idx.contains_key(s))
-        .collect();
-    common_syms.sort_unstable();
-
-    let n_dates = common_dates.len();
-    let n_symbols = common_syms.len();
-    if n_dates == 0 || n_symbols == 0 {
-        return DetailedMatrixCompare {
-            max_abs_diff: f64::INFINITY,
-            n_dates,
-            n_symbols,
-            first_violation: Some(TruncationViolation {
-                trunc_date: trunc_iso.to_string(),
-                key: key.to_string(),
-                trade_date: trunc_iso.to_string(),
-                symbol: "<empty_intersection>".to_string(),
-                full_val: f64::NAN,
-                trunc_val: f64::NAN,
-                abs_diff: f64::INFINITY,
-            }),
-        };
-    }
-
-    let mut max_diff = 0.0_f64;
-    let mut saw_nan_diff = false;
-    let mut first_violation: Option<TruncationViolation> = None;
-
-    for &d_str in &common_dates {
-        let (Some(&rf), Some(&rt)) = (f_d_idx.get(d_str), t_d_idx.get(d_str)) else {
-            continue;
-        };
-        let f_row_off = rf * f_ncols;
-        let t_row_off = rt * t_ncols;
-        for &s_str in &common_syms {
-            let (Some(&cf), Some(&ct)) = (f_s_idx.get(s_str), t_s_idx.get(s_str)) else {
-                continue;
-            };
-            let a = full_mat
-                .values
-                .get(f_row_off + cf)
-                .copied()
-                .unwrap_or(f64::NAN);
-            let b = trunc_mat
-                .values
-                .get(t_row_off + ct)
-                .copied()
-                .unwrap_or(f64::NAN);
-            let a_nan = a.is_nan();
-            let b_nan = b.is_nan();
-            if a_nan != b_nan {
-                if first_violation.is_none() {
-                    first_violation = Some(TruncationViolation {
-                        trunc_date: trunc_iso.to_string(),
-                        key: key.to_string(),
-                        trade_date: d_str.to_string(),
-                        symbol: s_str.to_string(),
-                        full_val: a,
-                        trunc_val: b,
-                        abs_diff: f64::INFINITY,
-                    });
-                }
-                return DetailedMatrixCompare {
-                    max_abs_diff: f64::INFINITY,
-                    n_dates,
-                    n_symbols,
-                    first_violation,
-                };
-            }
-            if !a_nan {
-                let d = (a - b).abs();
-                if d.is_nan() {
-                    saw_nan_diff = true;
-                    if first_violation.is_none() {
-                        first_violation = Some(TruncationViolation {
-                            trunc_date: trunc_iso.to_string(),
-                            key: key.to_string(),
-                            trade_date: d_str.to_string(),
-                            symbol: s_str.to_string(),
-                            full_val: a,
-                            trunc_val: b,
-                            abs_diff: d,
-                        });
-                    }
-                } else {
-                    if d > max_diff {
-                        max_diff = d;
-                    }
-                    if d > tol && first_violation.is_none() {
-                        first_violation = Some(TruncationViolation {
-                            trunc_date: trunc_iso.to_string(),
-                            key: key.to_string(),
-                            trade_date: d_str.to_string(),
-                            symbol: s_str.to_string(),
-                            full_val: a,
-                            trunc_val: b,
-                            abs_diff: d,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    if saw_nan_diff {
-        max_diff = f64::NAN;
-    }
-
-    if check_future_zero {
-        let mut extra_syms: Vec<&str> = full_mat
-            .symbols
-            .iter()
-            .map(String::as_str)
-            .filter(|s| !t_s_idx.contains_key(s))
-            .collect();
-        extra_syms.sort_unstable();
-        if !extra_syms.is_empty() {
-            let mut extra_max = 0.0_f64;
-            let mut found_non_nan = false;
-            for &d_str in &common_dates {
-                let Some(&rf) = f_d_idx.get(d_str) else {
-                    continue;
-                };
-                let f_row_off = rf * f_ncols;
-                for &s_str in &extra_syms {
-                    let Some(&cf) = f_s_idx.get(s_str) else {
-                        continue;
-                    };
-                    let v = full_mat
-                        .values
-                        .get(f_row_off + cf)
-                        .copied()
-                        .unwrap_or(f64::NAN);
-                    if !v.is_nan() {
-                        found_non_nan = true;
-                        let av = v.abs();
-                        if av > extra_max {
-                            extra_max = av;
-                        }
-                        if av > tol && first_violation.is_none() {
-                            first_violation = Some(TruncationViolation {
-                                trunc_date: trunc_iso.to_string(),
-                                key: key.to_string(),
-                                trade_date: d_str.to_string(),
-                                symbol: s_str.to_string(),
-                                full_val: v,
-                                trunc_val: 0.0,
-                                abs_diff: av,
-                            });
-                        }
-                    }
-                }
-            }
-            if found_non_nan && !max_diff.is_nan() && extra_max > max_diff {
-                max_diff = extra_max;
-            }
-        }
-    }
-
-    DetailedMatrixCompare {
-        max_abs_diff: max_diff,
-        n_dates,
-        n_symbols,
-        first_violation,
-    }
-}
-
-struct DetailedUniverseCompare {
-    mismatches: usize,
-    n_dates: usize,
-    n_symbols: usize,
-    max_abs_diff: f64,
-    first_violation: Option<TruncationViolation>,
-}
-
-/// Exact PIT universe membership comparison across `[start_iso, trunc_iso]`
-/// returning total mismatch cell count AND the first mismatching `(trade_date, symbol)` (`AF-100`).
-fn compare_universe_matrices_detailed(
-    full_u: &RawMatrix,
-    trunc_u: &RawMatrix,
-    start_iso: &str,
-    trunc_iso: &str,
-    key: &str,
-) -> DetailedUniverseCompare {
-    let f_ncols = full_u.symbols.len();
-    let t_ncols = trunc_u.symbols.len();
-
-    let mut f_d: HashMap<&str, usize> = HashMap::with_capacity(full_u.dates.len());
-    for (i, d) in full_u.dates.iter().enumerate() {
-        f_d.insert(d.as_str(), i);
-    }
-    let mut t_d: HashMap<&str, usize> = HashMap::with_capacity(trunc_u.dates.len());
-    for (i, d) in trunc_u.dates.iter().enumerate() {
-        t_d.insert(d.as_str(), i);
-    }
-    let mut f_c: HashMap<&str, usize> = HashMap::with_capacity(full_u.symbols.len());
-    for (j, c) in full_u.symbols.iter().enumerate() {
-        f_c.insert(c.as_str(), j);
-    }
-    let mut t_c: HashMap<&str, usize> = HashMap::with_capacity(trunc_u.symbols.len());
-    for (j, c) in trunc_u.symbols.iter().enumerate() {
-        t_c.insert(c.as_str(), j);
-    }
-
-    let mut all_dates_set: BTreeSet<&str> = BTreeSet::new();
-    for &d in f_d.keys().chain(t_d.keys()) {
-        if d >= start_iso && d <= trunc_iso {
-            all_dates_set.insert(d);
-        }
-    }
-
-    let mut both_dates: Vec<&str> = Vec::with_capacity(all_dates_set.len());
-    let mut first_violation: Option<TruncationViolation> = None;
-    for &d in &all_dates_set {
-        let in_f = f_d.contains_key(d);
-        let in_t = t_d.contains_key(d);
-        if in_f && in_t {
-            both_dates.push(d);
-        } else if first_violation.is_none() {
-            first_violation = Some(TruncationViolation {
-                trunc_date: trunc_iso.to_string(),
-                key: key.to_string(),
-                trade_date: d.to_string(),
-                symbol: "<date_axis_mismatch>".to_string(),
-                full_val: if in_f { 1.0 } else { 0.0 },
-                trunc_val: if in_t { 1.0 } else { 0.0 },
-                abs_diff: 1.0,
-            });
-        }
-    }
-
-    let mut mismatches: usize = 0;
-    let missing_dates = all_dates_set.len().saturating_sub(both_dates.len());
-    if missing_dates > 0 {
-        mismatches += missing_dates * f_ncols.max(t_ncols).max(1);
-    }
-
-    let mut common_syms: Vec<&str> = f_c
-        .keys()
-        .copied()
-        .filter(|&s| t_c.contains_key(s))
-        .collect();
-    common_syms.sort_unstable();
-
-    let n_dates = both_dates.len();
-    let n_symbols = common_syms.len();
-    if both_dates.is_empty() {
-        return DetailedUniverseCompare {
-            mismatches,
-            n_dates,
-            n_symbols,
-            max_abs_diff: if mismatches > 0 { 1.0 } else { 0.0 },
-            first_violation,
-        };
-    }
-
-    for &d in &both_dates {
-        let (Some(&fr), Some(&tr)) = (f_d.get(d), t_d.get(d)) else {
-            continue;
-        };
-        let f_off = fr * f_ncols;
-        let t_off = tr * t_ncols;
-        for &s in &common_syms {
-            let (Some(&fc), Some(&tc)) = (f_c.get(s), t_c.get(s)) else {
-                continue;
-            };
-            let fa = full_u.values.get(f_off + fc).copied().unwrap_or(f64::NAN);
-            let ta = trunc_u.values.get(t_off + tc).copied().unwrap_or(f64::NAN);
-            let fb = fa.is_finite() && fa != 0.0;
-            let tb = ta.is_finite() && ta != 0.0;
-            if fb != tb {
-                mismatches += 1;
-                if first_violation.is_none() {
-                    first_violation = Some(TruncationViolation {
-                        trunc_date: trunc_iso.to_string(),
-                        key: key.to_string(),
-                        trade_date: d.to_string(),
-                        symbol: s.to_string(),
-                        full_val: if fb { 1.0 } else { 0.0 },
-                        trunc_val: if tb { 1.0 } else { 0.0 },
-                        abs_diff: 1.0,
-                    });
-                }
-            }
-        }
-    }
-
-    let mut only_f: Vec<&str> = f_c
-        .keys()
-        .copied()
-        .filter(|s| !t_c.contains_key(s))
-        .collect();
-    only_f.sort_unstable();
-    if !only_f.is_empty() {
-        for &d in &both_dates {
-            let Some(&fr) = f_d.get(d) else {
-                continue;
-            };
-            let f_off = fr * f_ncols;
-            for &s in &only_f {
-                let Some(&fc) = f_c.get(s) else {
-                    continue;
-                };
-                let fa = full_u.values.get(f_off + fc).copied().unwrap_or(f64::NAN);
-                if fa.is_finite() && fa != 0.0 {
-                    mismatches += 1;
-                    if first_violation.is_none() {
-                        first_violation = Some(TruncationViolation {
-                            trunc_date: trunc_iso.to_string(),
-                            key: key.to_string(),
-                            trade_date: d.to_string(),
-                            symbol: s.to_string(),
-                            full_val: 1.0,
-                            trunc_val: 0.0,
-                            abs_diff: 1.0,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    let mut only_t: Vec<&str> = t_c
-        .keys()
-        .copied()
-        .filter(|s| !f_c.contains_key(s))
-        .collect();
-    only_t.sort_unstable();
-    if !only_t.is_empty() {
-        for &d in &both_dates {
-            let Some(&tr) = t_d.get(d) else {
-                continue;
-            };
-            let t_off = tr * t_ncols;
-            for &s in &only_t {
-                let Some(&tc) = t_c.get(s) else {
-                    continue;
-                };
-                let ta = trunc_u.values.get(t_off + tc).copied().unwrap_or(f64::NAN);
-                if ta.is_finite() && ta != 0.0 {
-                    mismatches += 1;
-                    if first_violation.is_none() {
-                        first_violation = Some(TruncationViolation {
-                            trunc_date: trunc_iso.to_string(),
-                            key: key.to_string(),
-                            trade_date: d.to_string(),
-                            symbol: s.to_string(),
-                            full_val: 0.0,
-                            trunc_val: 1.0,
-                            abs_diff: 1.0,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    DetailedUniverseCompare {
-        mismatches,
-        n_dates,
-        n_symbols,
-        max_abs_diff: if mismatches > 0 { 1.0 } else { 0.0 },
-        first_violation,
-    }
 }
 
 /// Resolve `universes` argument (`None`, `"all"`, single registered universe `str`, or
@@ -5099,157 +3936,6 @@ fn extract_callback_factors(
         "audit_truncation callback must return a Factor or Mapping[str, Factor] (got {})",
         py_type_name(result_obj)
     )))
-}
-
-/// Strict callback matrix comparison on all dates `<= trunc_iso`:
-/// - rejects any truncated date `> trunc_iso`;
-/// - enforces identical date axes on `<= trunc_iso` (and `>= start_iso` if set);
-/// - refuses vacuous pass when zero rows exist on `trunc_iso`;
-/// - verifies identical NaN patterns & max abs diff on common `(date, symbol)` cells;
-/// - verifies any symbol present in only one matrix is strictly NaN on all common dates;
-/// - records the exact first offending cell (`TruncationViolation`, `AF-100`).
-fn compare_callback_matrices_strict(
-    full_mat: &RawMatrix,
-    trunc_mat: &RawMatrix,
-    start_iso: Option<&str>,
-    trunc_iso: &str,
-    tol: f64,
-    key: &str,
-) -> DetailedMatrixCompare {
-    if let Some(bad_d) = trunc_mat.dates.iter().find(|d| d.as_str() > trunc_iso) {
-        return DetailedMatrixCompare {
-            max_abs_diff: f64::INFINITY,
-            n_dates: 0,
-            n_symbols: 0,
-            first_violation: Some(TruncationViolation {
-                trunc_date: trunc_iso.to_string(),
-                key: key.to_string(),
-                trade_date: bad_d.clone(),
-                symbol: "<date_beyond_trunc>".to_string(),
-                full_val: f64::NAN,
-                trunc_val: f64::NAN,
-                abs_diff: f64::INFINITY,
-            }),
-        };
-    }
-
-    let mut full_dates_le: Vec<&str> = full_mat
-        .dates
-        .iter()
-        .map(String::as_str)
-        .filter(|&d| d <= trunc_iso && start_iso.is_none_or(|s| d >= s))
-        .collect();
-    full_dates_le.sort_unstable();
-    full_dates_le.dedup();
-
-    let mut trunc_dates_le: Vec<&str> = trunc_mat
-        .dates
-        .iter()
-        .map(String::as_str)
-        .filter(|&d| d <= trunc_iso && start_iso.is_none_or(|s| d >= s))
-        .collect();
-    trunc_dates_le.sort_unstable();
-    trunc_dates_le.dedup();
-
-    if full_dates_le.is_empty() || trunc_dates_le.is_empty() || full_dates_le != trunc_dates_le {
-        return DetailedMatrixCompare {
-            max_abs_diff: f64::INFINITY,
-            n_dates: 0,
-            n_symbols: 0,
-            first_violation: Some(TruncationViolation {
-                trunc_date: trunc_iso.to_string(),
-                key: key.to_string(),
-                trade_date: trunc_iso.to_string(),
-                symbol: "<date_axis_mismatch>".to_string(),
-                full_val: full_dates_le.len() as f64,
-                trunc_val: trunc_dates_le.len() as f64,
-                abs_diff: f64::INFINITY,
-            }),
-        };
-    }
-
-    // Refuse vacuous pass when zero rows exist on `t_star` itself.
-    if !trunc_dates_le.contains(&trunc_iso) {
-        return DetailedMatrixCompare {
-            max_abs_diff: f64::INFINITY,
-            n_dates: 0,
-            n_symbols: 0,
-            first_violation: Some(TruncationViolation {
-                trunc_date: trunc_iso.to_string(),
-                key: key.to_string(),
-                trade_date: trunc_iso.to_string(),
-                symbol: "<missing_trunc_date>".to_string(),
-                full_val: f64::NAN,
-                trunc_val: f64::NAN,
-                abs_diff: f64::INFINITY,
-            }),
-        };
-    }
-
-    let cmp = compare_aligned_matrices_detailed(
-        full_mat, trunc_mat, start_iso, trunc_iso, false, tol, key,
-    );
-    if !cmp.max_abs_diff.is_finite() || cmp.n_dates == 0 || cmp.n_symbols == 0 {
-        return cmp;
-    }
-
-    // Verify symbols present only in `full_mat` (e.g. future-listed) are strictly NaN on `<= trunc_iso`.
-    let trunc_sym_set: BTreeSet<&str> = trunc_mat.symbols.iter().map(String::as_str).collect();
-    let full_sym_set: BTreeSet<&str> = full_mat.symbols.iter().map(String::as_str).collect();
-    let f_ncols = full_mat.symbols.len();
-    for (r, d) in full_mat.dates.iter().enumerate() {
-        if d.as_str() > trunc_iso || start_iso.is_some_and(|s| d.as_str() < s) {
-            continue;
-        }
-        let off = r * f_ncols;
-        for (c, sym) in full_mat.symbols.iter().enumerate() {
-            let v = full_mat.values.get(off + c).copied().unwrap_or(f64::NAN);
-            if !trunc_sym_set.contains(sym.as_str()) && !v.is_nan() {
-                return DetailedMatrixCompare {
-                    max_abs_diff: f64::INFINITY,
-                    n_dates: cmp.n_dates,
-                    n_symbols: cmp.n_symbols,
-                    first_violation: Some(TruncationViolation {
-                        trunc_date: trunc_iso.to_string(),
-                        key: key.to_string(),
-                        trade_date: d.clone(),
-                        symbol: sym.clone(),
-                        full_val: v,
-                        trunc_val: f64::NAN,
-                        abs_diff: f64::INFINITY,
-                    }),
-                };
-            }
-        }
-    }
-    let t_ncols = trunc_mat.symbols.len();
-    for (r, d) in trunc_mat.dates.iter().enumerate() {
-        if d.as_str() > trunc_iso || start_iso.is_some_and(|s| d.as_str() < s) {
-            continue;
-        }
-        let off = r * t_ncols;
-        for (c, sym) in trunc_mat.symbols.iter().enumerate() {
-            let v = trunc_mat.values.get(off + c).copied().unwrap_or(f64::NAN);
-            if !full_sym_set.contains(sym.as_str()) && !v.is_nan() {
-                return DetailedMatrixCompare {
-                    max_abs_diff: f64::INFINITY,
-                    n_dates: cmp.n_dates,
-                    n_symbols: cmp.n_symbols,
-                    first_violation: Some(TruncationViolation {
-                        trunc_date: trunc_iso.to_string(),
-                        key: key.to_string(),
-                        trade_date: d.clone(),
-                        symbol: sym.clone(),
-                        full_val: f64::NAN,
-                        trunc_val: v,
-                        abs_diff: f64::INFINITY,
-                    }),
-                };
-            }
-        }
-    }
-
-    cmp
 }
 
 /// Shared sequential callback and/or universe-only physical future-truncation auditor (`AF-100`).
@@ -6352,1520 +5038,6 @@ impl PyLivePrediction {
     }
 }
 
-fn json_lgbm_params_to_string_map(
-    params: Option<&BTreeMap<String, Value>>,
-) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let Some(map) = params else {
-        return out;
-    };
-    for (k, v) in map {
-        match v {
-            Value::Null => {}
-            Value::Bool(b) => {
-                out.insert(k.clone(), if *b { "true" } else { "false" }.to_string());
-            }
-            Value::Number(n) => {
-                out.insert(k.clone(), n.to_string());
-            }
-            Value::String(s) => {
-                out.insert(k.clone(), s.clone());
-            }
-            other => {
-                out.insert(k.clone(), other.to_string());
-            }
-        }
-    }
-    out
-}
-
-fn align_raw_batch_matrix(
-    src_dates: &[alfars_core::temporal::TradingDate],
-    src_codes: &[String],
-    src_vals: &[f64],
-    dst_dates: &[alfars_core::temporal::TradingDate],
-    dst_codes: &[String],
-) -> Vec<f64> {
-    let n_d = dst_dates.len();
-    let n_c = dst_codes.len();
-    if src_dates == dst_dates && src_codes == dst_codes && src_vals.len() == n_d * n_c {
-        return src_vals.to_vec();
-    }
-    let s_ncols = src_codes.len();
-    let d_map: HashMap<alfars_core::temporal::TradingDate, usize> = src_dates
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(i, d)| (d, i))
-        .collect();
-    let c_map: HashMap<&str, usize> = src_codes
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.as_str(), i))
-        .collect();
-    let mut out = vec![f64::NAN; n_d * n_c];
-    for (t, d) in dst_dates.iter().enumerate() {
-        if let Some(&sr) = d_map.get(d)
-            && let Some(dst_row) = out.get_mut(t * n_c..(t + 1) * n_c)
-        {
-            let s_off = sr * s_ncols;
-            for (dst, code) in dst_row.iter_mut().zip(dst_codes.iter()) {
-                if let Some(&sc) = c_map.get(code.as_str())
-                    && let Some(&v) = src_vals.get(s_off + sc)
-                {
-                    *dst = v;
-                }
-            }
-        }
-    }
-    out
-}
-
-fn extract_lagged_plane_row_at(
-    plane: &alfars_lab::research_opt::LaggedPlaneInput,
-    dates: &[alfars_core::temporal::TradingDate],
-    as_of_idx: usize,
-    dst_insts: &[alfars_data::InstrumentId],
-) -> Option<Vec<f64>> {
-    let target_date = if plane.lag_sessions == 1 {
-        dates.get(as_of_idx + 1).copied()?
-    } else {
-        dates.get(as_of_idx).copied()?
-    };
-    let row_idx = plane.dates.iter().position(|d| *d == target_date)?;
-    let p_ncols = plane.instruments.len();
-    let inst_map: HashMap<alfars_data::InstrumentId, usize> = plane
-        .instruments
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(i, id)| (id, i))
-        .collect();
-    let src_off = row_idx * p_ncols;
-    let mut out = vec![f64::NAN; dst_insts.len()];
-    for (dst, id) in out.iter_mut().zip(dst_insts.iter()) {
-        if let Some(&pc) = inst_map.get(id)
-            && let Some(&v) = plane.values.get(src_off + pc)
-        {
-            *dst = v;
-        }
-    }
-    Some(out)
-}
-
-fn resolve_rebalance_anchor_idx_live(
-    dates: &[alfars_core::temporal::TradingDate],
-    spec: &alfars_lab::research_opt::ResearchOptSpec,
-) -> Option<usize> {
-    if spec.rebalance_every <= 1 {
-        return None;
-    }
-    if let Some(ref anchor_str) = spec.rebalance_anchor
-        && let Ok(nd) = NaiveDate::parse_from_str(anchor_str.trim(), "%Y-%m-%d")
-            .or_else(|_| NaiveDate::parse_from_str(anchor_str.trim(), "%Y%m%d"))
-        && let Ok(anchor_date) = naive_date_to_temporal(nd)
-        && let Some(idx) = dates.iter().position(|d| d.date() >= anchor_date)
-    {
-        return Some(idx);
-    }
-    Some(0)
-}
-
-/// Cutoff-bounded hoisted evaluation context shared between standalone `predict_live`
-/// and chronological `run_pseudo_prod` (`AF-125`, `AF-126`, `AF-128`, `AF-132`, `AF-133`).
-///
-/// All DSL panels, masks, unmasked closes, causal return histories, optimizer constraint
-/// planes, and lagged training `FactorValueRecord`s are evaluated ONCE strictly `<= lab.cutoff`,
-/// while per-day inference slices strictly `..=as_of_idx` for bit-exact zero-lookahead parity.
-struct HoistedLiveContext {
-    inner_arc: Arc<Mutex<alfars_lab::AlfarsLab>>,
-    pipe_factors: Vec<(String, String)>,
-    is_alpha_free: bool,
-    external_factors: BTreeMap<String, ExternalFactorEntry>,
-    pipe_models: Option<Vec<(String, ModelSpec)>>,
-    pipe_blend: Option<BlendSpec>,
-    eff_mask_str: Option<String>,
-    eff_opt: Option<PyBookSpec>,
-    dates: Vec<alfars_core::temporal::TradingDate>,
-    date_strs: Vec<String>,
-    codes: Vec<String>,
-    instruments: Vec<alfars_data::InstrumentId>,
-    cutoff: Option<alfars_core::temporal::Timestamp>,
-    dsl_values: HashMap<String, Vec<f64>>,
-    masks_bool: BTreeMap<String, Vec<bool>>,
-    close_aligned: Option<Vec<f64>>,
-    returns_history: Option<Vec<f64>>,
-    opt_panels: HashMap<String, Vec<f64>>,
-    lagged_records: HashMap<String, alfars_lab::records::FactorValueRecord>,
-    has_fitted_models: bool,
-    max_threads: Option<usize>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_hoisted_live_context(
-    py: Python<'_>,
-    lab: &Bound<'_, PyAny>,
-    pipeline: &Bound<'_, PyAny>,
-    optimizer_override: Option<PyBookSpec>,
-    mask: OptArg<Option<Py<PyAny>>>,
-    max_threads: Option<usize>,
-) -> PyResult<HoistedLiveContext> {
-    type LivePipelineParts = (
-        Vec<(String, String)>,
-        bool,
-        BTreeMap<String, ExternalFactorEntry>,
-        Option<Vec<(String, ModelSpec)>>,
-        Option<BlendSpec>,
-        Option<String>,
-        Option<PyBookSpec>,
-        Vec<UniverseSpecDto>,
-    );
-    let (
-        pipe_factors,
-        is_alpha_free,
-        external_factors,
-        pipe_models,
-        pipe_blend,
-        pipe_mask,
-        pipe_opt,
-        pipe_universes,
-    ): LivePipelineParts = if let Ok(p) = pipeline.extract::<PyRef<'_, PyPipeline>>() {
-        (
-            effective_pipeline_factors(&p.spec.factors),
-            p.spec.factors.is_empty(),
-            p.external_factors.clone(),
-            p.spec.models.clone(),
-            p.spec.blend.clone(),
-            p.spec.mask.clone(),
-            p.optimizer.clone(),
-            p.spec.universes.clone(),
-        )
-    } else if let Ok(expr) = pipeline.extract::<String>() {
-        (
-            vec![("signal".to_string(), expr)],
-            false,
-            BTreeMap::new(),
-            None,
-            None,
-            None,
-            None,
-            Vec::new(),
-        )
-    } else {
-        return Err(PyTypeError::new_err(
-            "predict_live expects a Pipeline or factor Expr str",
-        ));
-    };
-
-    if pipe_factors.is_empty() {
-        return Err(PyValueError::new_err(
-            "predict_live requires at least one factor expression",
-        ));
-    }
-    let mut dsl_factor_items: Vec<(String, String)> = Vec::new();
-    for (k, expr) in &pipe_factors {
-        if !external_factors.contains_key(k) {
-            alfars_lab::strat_label::reject_label_only_ops(expr).map_err(lab_err)?;
-            dsl_factor_items.push((k.clone(), expr.clone()));
-        }
-    }
-    if let Some(ref model_entries) = pipe_models {
-        for (m_name, m_spec) in model_entries {
-            if let ModelSpec::Lgbm(lg) = m_spec {
-                validate_lgbm_spec_monotone_af109(lg, &format!("predict_live model {m_name:?}"))?;
-            }
-        }
-    }
-
-    // Register pipeline universes if declared so mask evaluation resolves cleanly.
-    if !pipe_universes.is_empty() {
-        let mut univ_args = Vec::with_capacity(pipe_universes.len());
-        for dto in &pipe_universes {
-            univ_args.push(universe_dto_to_py(py, dto)?);
-        }
-        let args_tuple = PyTuple::new(py, univ_args)?;
-        lab.getattr("universe")?
-            .getattr("register")?
-            .call(args_tuple, None)?;
-    }
-
-    // OptArg mask semantics (AF-104):
-    // - OptArg::Set(None) => explicitly clears both pipeline mask and lab.default_mask.
-    // - OptArg::Set(Some(obj)) => explicit mask override ("" treated as None).
-    // - OptArg::Unset => pipeline.mask falling back to lab.default_mask.
-    let eff_mask_str: Option<String> = match mask {
-        OptArg::Set(None) => None,
-        OptArg::Set(Some(obj_py)) => {
-            let obj = obj_py.bind(py);
-            if obj.is_none() {
-                None
-            } else {
-                let s: String = obj.extract()?;
-                if s.is_empty() { None } else { Some(s) }
-            }
-        }
-        OptArg::Unset => match pipe_mask {
-            Some(m) => Some(m),
-            None => {
-                let dm = lab.getattr("default_mask")?;
-                if dm.is_none() {
-                    None
-                } else {
-                    dm.extract::<String>().ok().filter(|s| !s.is_empty())
-                }
-            }
-        },
-    };
-
-    let eff_opt = optimizer_override.or(pipe_opt);
-
-    let py_lab = lab.extract::<PyRef<'_, PyLab>>()?;
-    let inner_arc = Arc::clone(&py_lab.inner);
-    drop(py_lab);
-
-    let mut needed_masks: Vec<String> = Vec::new();
-    let mut push_unique_mask = |m: &str| {
-        if !m.is_empty() && !needed_masks.iter().any(|x| x == m) {
-            needed_masks.push(m.to_string());
-        }
-    };
-    if let Some(ref m) = eff_mask_str {
-        push_unique_mask(m);
-    }
-    for dto in &pipe_universes {
-        push_unique_mask(&dto.name);
-    }
-    if let Some(ref entries) = pipe_models {
-        for (_, ms) in entries {
-            if let Some(m) = ms.mask() {
-                push_unique_mask(m);
-            }
-        }
-    }
-    if let Some(ref b) = pipe_blend
-        && let Some(ref m) = b.mask
-    {
-        push_unique_mask(m);
-    }
-    if let Some(ref o) = eff_opt
-        && let Some(ref m) = o.inner.mask_expr
-    {
-        push_unique_mask(m);
-    }
-
-    let need_cov_returns = eff_opt.as_ref().is_some_and(|o| {
-        !matches!(
-            o.inner.covariance,
-            alfars_lab::research_opt::ResearchCovModel::None
-        )
-    });
-
-    // Build list of dynamic optimizer expressions to evaluate ONCE (AF-128, AF-127, AF-125).
-    let mut opt_expr_items: Vec<(String, String)> = Vec::new();
-    if let Some(ref o) = eff_opt {
-        if o.extras.max_weight_plane.is_none()
-            && let Some(ref e) = o.inner.max_weight_expr
-        {
-            opt_expr_items.push(("__opt_max_w".into(), e.clone()));
-        }
-        if o.extras.min_weight_plane.is_none()
-            && let Some(ref e) = o.inner.min_weight_expr
-        {
-            opt_expr_items.push(("__opt_min_w".into(), e.clone()));
-        }
-        if o.extras.adv_plane.is_none()
-            && let Some(ref e) = o.inner.adv_expr
-        {
-            opt_expr_items.push(("__opt_adv".into(), e.clone()));
-        }
-        if o.extras.target_sum_plane.is_none()
-            && let Some(ref e) = o.inner.target_sum_expr
-        {
-            opt_expr_items.push(("__opt_target_sum".into(), e.clone()));
-        }
-        if o.extras.gross_limit_plane.is_none()
-            && let Some(ref e) = o.inner.gross_limit_expr
-        {
-            opt_expr_items.push(("__opt_gross_limit".into(), e.clone()));
-        }
-        if o.inner.group_map.is_none()
-            && let Some(ref g) = o.inner.group_field
-        {
-            opt_expr_items.push(("__opt_group".into(), g.clone()));
-        }
-        if o.extras.benchmark_plane.is_none()
-            && let Some(ref b) = o.inner.benchmark_expr
-            && b != "equal_weight"
-        {
-            opt_expr_items.push(("__opt_benchmark".into(), b.clone()));
-        }
-        if o.extras.risk_budgets_plane.is_none()
-            && let Some(alfars_lab::research_opt::RiskBudgetsSpec::Field(ref f)) =
-                o.inner.risk_budgets
-        {
-            opt_expr_items.push(("__opt_risk_budgets".into(), f.clone()));
-        }
-        if o.extras.style_planes.is_empty() {
-            for (k, expr) in o.inner.style_exprs.iter().enumerate() {
-                opt_expr_items.push((format!("__opt_style_{k}"), expr.clone()));
-            }
-        }
-    }
-
-    let (dates, codes, cutoff, dsl_values, masks_bool, close_aligned, returns_history, opt_panels) = {
-        let dsl_items_clone = dsl_factor_items.clone();
-        let mask_clone = eff_mask_str.clone();
-        let masks_clone = needed_masks.clone();
-        let opt_items_clone = opt_expr_items;
-        let inner_for_detach = Arc::clone(&inner_arc);
-        py.detach(move || {
-            let mut lab_guard = checked_lab(&inner_for_detach)?;
-            let cap = lab_guard.budget_max_bytes().unwrap_or(8_589_934_592);
-            let eff_threads = max_threads.or_else(|| lab_guard.budget_max_threads());
-            let cutoff = lab_guard.epoch_snapshot().map(|(ts, _)| ts);
-
-            let (dates, codes, dsl_values) = if !dsl_items_clone.is_empty() {
-                let raw = alfars_lab::factor_matrix::eval_raw_factor_matrix_many(
-                    &mut lab_guard,
-                    &dsl_items_clone,
-                    "long",
-                    None,
-                    mask_clone.as_deref(),
-                    "CN",
-                    cap,
-                    eff_threads,
-                )
-                .map_err(lab_err)?;
-                if !raw.failures.is_empty() {
-                    return Err(PyRuntimeError::new_err(format!(
-                        "predict_live failed evaluating factor(s): {:?}",
-                        raw.failures
-                    )));
-                }
-                let val_map: HashMap<String, Vec<f64>> = raw.values.into_iter().collect();
-                (raw.dates, raw.codes, val_map)
-            } else {
-                let raw_axis = alfars_lab::factor_matrix::eval_raw_factor_matrix_many(
-                    &mut lab_guard,
-                    &[("__live_axis_close".to_string(), "close".to_string())],
-                    "long",
-                    None,
-                    None,
-                    "CN",
-                    cap,
-                    eff_threads,
-                )
-                .map_err(lab_err)?;
-                if !raw_axis.failures.is_empty() {
-                    return Err(PyRuntimeError::new_err(format!(
-                        "predict_live failed resolving lab axis: {:?}",
-                        raw_axis.failures
-                    )));
-                }
-                (raw_axis.dates, raw_axis.codes, HashMap::new())
-            };
-
-            let n_dates = dates.len();
-            let n_codes = codes.len();
-
-            let mut masks_bool: BTreeMap<String, Vec<bool>> = BTreeMap::new();
-            if !masks_clone.is_empty() {
-                let mb = alfars_lab::factor_matrix::eval_universe_masks_matrix(
-                    &mut lab_guard,
-                    &masks_clone,
-                    cap,
-                    eff_threads,
-                )
-                .map_err(lab_err)?;
-                for (mname, vals) in &mb.values {
-                    let aligned =
-                        align_raw_batch_matrix(&mb.dates, &mb.codes, vals, &dates, &codes);
-                    let bools: Vec<bool> = aligned
-                        .into_iter()
-                        .map(|v| v.is_finite() && v != 0.0)
-                        .collect();
-                    masks_bool.insert(mname.clone(), bools);
-                }
-            }
-
-            // Best-effort unmasked `close` panel for `ref_prices` and causal covariance returns.
-            let close_panel_opt = alfars_lab::factor_matrix::eval_raw_factor_matrix_many(
-                &mut lab_guard,
-                &[("__live_close".to_string(), "close".to_string())],
-                "long",
-                None,
-                None,
-                "CN",
-                cap,
-                eff_threads,
-            )
-            .ok()
-            .filter(|cp| cp.failures.is_empty() && !cp.dates.is_empty() && !cp.codes.is_empty());
-
-            let (close_aligned, returns_history) = if let Some(cp) = close_panel_opt
-                && let Some((_, cvals)) = cp.values.iter().find(|(k, _)| k == "__live_close")
-            {
-                let closes = align_raw_batch_matrix(&cp.dates, &cp.codes, cvals, &dates, &codes);
-                let rets_opt = if need_cov_returns {
-                    let mut rets = vec![f64::NAN; n_dates * n_codes];
-                    for t in 1..n_dates {
-                        if let (Some(prev_r), Some(curr_r), Some(dst_r)) = (
-                            closes.get((t - 1) * n_codes..t * n_codes),
-                            closes.get(t * n_codes..(t + 1) * n_codes),
-                            rets.get_mut(t * n_codes..(t + 1) * n_codes),
-                        ) {
-                            for ((&p0, &p1), dst) in
-                                prev_r.iter().zip(curr_r.iter()).zip(dst_r.iter_mut())
-                            {
-                                if p0.is_finite() && p0 > 0.0 && p1.is_finite() && p1 > 0.0 {
-                                    *dst = p1 / p0 - 1.0;
-                                }
-                            }
-                        }
-                    }
-                    Some(rets)
-                } else {
-                    None
-                };
-                (Some(closes), rets_opt)
-            } else {
-                (None, None)
-            };
-
-            let mut opt_panels: HashMap<String, Vec<f64>> = HashMap::new();
-            if !opt_items_clone.is_empty() {
-                let opt_raw = alfars_lab::factor_matrix::eval_raw_factor_matrix_many(
-                    &mut lab_guard,
-                    &opt_items_clone,
-                    "long",
-                    None,
-                    None,
-                    "CN",
-                    cap,
-                    eff_threads,
-                )
-                .map_err(lab_err)?;
-                if !opt_raw.failures.is_empty() {
-                    return Err(PyRuntimeError::new_err(format!(
-                        "predict_live failed evaluating optimizer constraint expression(s): {:?}",
-                        opt_raw.failures
-                    )));
-                }
-                for (k, vals) in &opt_raw.values {
-                    let aligned = align_raw_batch_matrix(
-                        &opt_raw.dates,
-                        &opt_raw.codes,
-                        vals,
-                        &dates,
-                        &codes,
-                    );
-                    opt_panels.insert(k.clone(), aligned);
-                }
-            }
-
-            Ok::<_, PyErr>((
-                dates,
-                codes,
-                cutoff,
-                dsl_values,
-                masks_bool,
-                close_aligned,
-                returns_history,
-                opt_panels,
-            ))
-        })?
-    };
-
-    let date_strs: Vec<String> = dates
-        .iter()
-        .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
-        .collect();
-    let instruments: Vec<alfars_data::InstrumentId> = codes
-        .iter()
-        .map(|c| alfars_data::sources::stable_instrument_id(c))
-        .collect();
-
-    // Determine whether any model requires lagged `FactorValueRecord` training history and
-    // batch-evaluate all required lagged FactorValueRecords ONCE.
-    let mut needed_lagged_names: BTreeSet<String> = BTreeSet::new();
-    let mut has_fitted_models = false;
-    if let Some(ref model_entries) = pipe_models {
-        for (_, m_spec) in model_entries {
-            let needs_fit = match m_spec {
-                ModelSpec::Lgbm(_) | ModelSpec::OnlineExpert(_) => true,
-                ModelSpec::Linear(ls) => {
-                    let kind = alfars_strat::LinearModelKind::parse(&ls.model)
-                        .map_err(|e| PyValueError::new_err(format!("{e}")))?;
-                    !(kind.is_label_free() || ls.weights.is_some())
-                }
-            };
-            if needs_fit {
-                has_fitted_models = true;
-                match m_spec.features() {
-                    Some(fs) => {
-                        for f in fs {
-                            needed_lagged_names.insert(f.clone());
-                        }
-                    }
-                    None => {
-                        for (k, _) in &pipe_factors {
-                            needed_lagged_names.insert(k.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut lagged_records: HashMap<String, alfars_lab::records::FactorValueRecord> =
-        HashMap::new();
-    if !needed_lagged_names.is_empty() {
-        let f_exprs = PyDict::new(py);
-        let mut needed_ext: Vec<String> = Vec::new();
-        for nm in &needed_lagged_names {
-            if external_factors.contains_key(nm) {
-                needed_ext.push(nm.clone());
-            } else {
-                let ex = pipe_factors
-                    .iter()
-                    .find(|(k, _)| k == nm)
-                    .map(|(_, v)| v.as_str())
-                    .ok_or_else(|| {
-                        PyValueError::new_err(format!(
-                            "predict_live model references unknown factor {nm:?}"
-                        ))
-                    })?;
-                f_exprs.set_item(nm.as_str(), ex)?;
-            }
-        }
-        if !f_exprs.is_empty() {
-            let eval_kw = PyDict::new(py);
-            eval_kw.set_item("mask", eff_mask_str.as_deref())?;
-            eval_kw.set_item("batch_size", f_exprs.len().max(1))?;
-            eval_kw.set_item("max_threads", max_threads)?;
-            let eval_res = lab
-                .getattr("factor")?
-                .getattr("eval_many")?
-                .call((&f_exprs,), Some(&eval_kw))?;
-            let failed: i64 = eval_res.get_item("failed")?.extract().unwrap_or(0);
-            if failed != 0 {
-                let failures = eval_res.get_item("failures")?;
-                return Err(PyRuntimeError::new_err(format!(
-                    "predict_live failed evaluating lagged training factors: {}",
-                    failures.str()?
-                )));
-            }
-            let fac_map = eval_res.get_item("factors")?;
-            for (k, v) in mapping_entries(&fac_map, "eval_many['factors']")? {
-                let pf = v.extract::<PyRef<'_, PyFactor>>().map_err(|_| {
-                    PyRuntimeError::new_err(format!(
-                        "predict_live expected Factor for lagged feature {k:?}"
-                    ))
-                })?;
-                lagged_records.insert(k, pf.inner.clone());
-            }
-        }
-        if !needed_ext.is_empty() {
-            let mask_mat = match eff_mask_str.as_deref() {
-                Some(m) if !m.is_empty() => Some(eval_universe_mask_raw_direct(py, lab, m)?),
-                _ => None,
-            };
-            let cutoff_iso = cutoff.and_then(|ts| {
-                let last_micros = ts.micros().saturating_sub(1);
-                chrono::DateTime::from_timestamp_micros(last_micros as i64)
-                    .map(|dt| dt.date_naive().format("%Y-%m-%d").to_string())
-            });
-            let py_lab_ref = lab.extract::<PyRef<'_, PyLab>>()?;
-            for nm in &needed_ext {
-                if let Some(entry) = external_factors.get(nm) {
-                    let aligned = align_external_factor_to_lab(
-                        &py_lab_ref,
-                        entry,
-                        nm,
-                        &date_strs,
-                        &codes,
-                        mask_mat.as_ref(),
-                        cutoff_iso.as_deref(),
-                    )?;
-                    lagged_records.insert(nm.clone(), aligned.inner);
-                }
-            }
-        }
-    }
-
-    Ok(HoistedLiveContext {
-        inner_arc,
-        pipe_factors,
-        is_alpha_free,
-        external_factors,
-        pipe_models,
-        pipe_blend,
-        eff_mask_str,
-        eff_opt,
-        dates,
-        date_strs,
-        codes,
-        instruments,
-        cutoff,
-        dsl_values,
-        masks_bool,
-        close_aligned,
-        returns_history,
-        opt_panels,
-        lagged_records,
-        has_fitted_models,
-        max_threads,
-    })
-}
-
-struct HoistedLiveStepOutput {
-    pred: alfars_lab::live_predict::LivePredictionResult,
-    eligible_mask: Option<Vec<bool>>,
-    eff_mask_row: Option<Vec<bool>>,
-}
-
-fn canonicalize_bool_vec_by_symbols(
-    symbols: &[String],
-    vec: Option<Vec<bool>>,
-) -> Option<Vec<bool>> {
-    let v = vec?;
-    let n = symbols.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| symbols.get(a).cmp(&symbols.get(b)));
-    if order.iter().enumerate().all(|(i, &p)| i == p) {
-        return Some(v);
-    }
-    Some(order.iter().filter_map(|&i| v.get(i).copied()).collect())
-}
-
-/// Evaluate a single causal live step at `as_of_idx` directly from a `HoistedLiveContext`,
-/// strictly slicing history `..=as_of_idx` (`AF-125`, `AF-126`, `AF-128`, `AF-132`, `AF-133`, `AF-154`).
-#[allow(clippy::too_many_arguments)]
-fn evaluate_live_step_from_hoisted(
-    ctx: &HoistedLiveContext,
-    as_of_idx: usize,
-    as_of_str: &str,
-    fit_window_range: Option<alfars_core::temporal::DateRange>,
-    cur_w_raw_order: Option<&[f64]>,
-    parsed_refit_mode: alfars_lab::live_predict::LiveRefitMode,
-    skip_model_on_hold: bool,
-) -> PyResult<HoistedLiveStepOutput> {
-    use alfars_lab::live_predict::{
-        LiveOptExtras, LivePredictionResult, blend_live_rows, canonicalize_live_prediction,
-        compute_live_max_weight_caps, score_linear_live_row, solve_live_opt_step_with_extras,
-    };
-
-    let n_codes = ctx.codes.len();
-    let row_off = as_of_idx * n_codes;
-
-    // Extract unlagged boolean universe mask rows aligned to `ctx.codes` at `as_of_idx`.
-    let mut live_mask_rows: BTreeMap<String, Vec<bool>> = BTreeMap::new();
-    for (mname, flat_bools) in &ctx.masks_bool {
-        if let Some(slice) = flat_bools.get(row_off..row_off + n_codes) {
-            live_mask_rows.insert(mname.clone(), slice.to_vec());
-        }
-    }
-
-    let ref_prices: Option<Vec<f64>> = ctx
-        .close_aligned
-        .as_ref()
-        .and_then(|c| c.get(row_off..row_off + n_codes))
-        .map(|s| s.to_vec());
-
-    // Helper closures for optimizer constraint rows at `as_of_idx`.
-    let extract_opt_panel_row = |key: &str| -> Option<Vec<f64>> {
-        ctx.opt_panels
-            .get(key)
-            .and_then(|v| v.get(row_off..row_off + n_codes))
-            .map(|s| s.to_vec())
-    };
-
-    // AF-125 hold-day fast path: when `rebalance_every > 1`, `!is_reb`, and `has_holdings`,
-    // check daily hard-exit rules on the pre-evaluated `as_of_idx` row and skip model refits
-    // and QP/KKT solves while preserving bit-exact target weights & solver status.
-    let mut off_cadence_hold_outcome: Option<(Vec<f64>, String, Vec<f64>)> = None;
-    if skip_model_on_hold
-        && let Some(ref opt_spec) = ctx.eff_opt
-        && opt_spec.inner.rebalance_every > 1
-        && let Some(cur_w) = cur_w_raw_order
-        && cur_w.len() == n_codes
-        && cur_w.iter().any(|w| w.abs() > 1e-9)
-    {
-        let anchor_idx = resolve_rebalance_anchor_idx_live(&ctx.dates, &opt_spec.inner);
-        let exec_idx = as_of_idx.saturating_add(1);
-        let is_reb = match anchor_idx {
-            Some(a) => exec_idx.abs_diff(a) % opt_spec.inner.rebalance_every == 0,
-            None => true,
-        };
-        if !is_reb {
-            let mask_row: Option<Vec<bool>> = opt_spec
-                .extras
-                .mask_plane
-                .as_ref()
-                .and_then(|p| {
-                    extract_lagged_plane_row_at(p, &ctx.dates, as_of_idx, &ctx.instruments)
-                })
-                .map(|r| r.into_iter().map(|v| v.is_finite() && v != 0.0).collect())
-                .or_else(|| {
-                    opt_spec
-                        .inner
-                        .mask_expr
-                        .as_deref()
-                        .or(ctx.eff_mask_str.as_deref())
-                        .and_then(|k| live_mask_rows.get(k).cloned())
-                });
-            let max_w_row = opt_spec
-                .extras
-                .max_weight_plane
-                .as_ref()
-                .and_then(|p| {
-                    extract_lagged_plane_row_at(p, &ctx.dates, as_of_idx, &ctx.instruments)
-                })
-                .or_else(|| extract_opt_panel_row("__opt_max_w"));
-            let adv_row = opt_spec
-                .extras
-                .adv_plane
-                .as_ref()
-                .and_then(|p| {
-                    extract_lagged_plane_row_at(p, &ctx.dates, as_of_idx, &ctx.instruments)
-                })
-                .or_else(|| extract_opt_panel_row("__opt_adv"));
-            let vol_ubs = compute_live_max_weight_caps(
-                n_codes,
-                max_w_row.as_deref(),
-                adv_row.as_deref(),
-                &opt_spec.inner,
-            );
-            let mut out_w = cur_w.to_vec();
-            let mut changed = false;
-            for (i, w) in out_w.iter_mut().enumerate() {
-                if w.abs() <= 1e-12 {
-                    continue;
-                }
-                let mask_ok = mask_row
-                    .as_deref()
-                    .is_none_or(|m| m.get(i).copied().unwrap_or(false));
-                let hard_cap_zero = vol_ubs.get(i).copied().unwrap_or(f64::INFINITY) <= 1e-12;
-                let force_exit_mask = !mask_ok
-                    && opt_spec.inner.disqualified_policy
-                        == alfars_lab::research_opt::DisqualifiedPolicy::ForceExit;
-                if hard_cap_zero || force_exit_mask {
-                    *w = 0.0;
-                    changed = true;
-                }
-            }
-            let st = if changed {
-                "hard_exit_off_cadence".to_string()
-            } else {
-                "hold_off_cadence".to_string()
-            };
-            if ctx.has_fitted_models {
-                let inst_ids: Vec<u64> = ctx.instruments.iter().map(|id| id.as_u64()).collect();
-                let eff_mask_canon = canonicalize_bool_vec_by_symbols(&ctx.codes, mask_row);
-                return Ok(HoistedLiveStepOutput {
-                    pred: canonicalize_live_prediction(LivePredictionResult {
-                        as_of_date: as_of_str.to_string(),
-                        for_execution_session: "next_open".to_string(),
-                        lag_sessions: 0,
-                        symbols: ctx.codes.clone(),
-                        instruments: inst_ids,
-                        signal: vec![f64::NAN; n_codes],
-                        target_weights: Some(out_w),
-                        solver_status: Some(st),
-                        is_rebalance_day: Some(false),
-                        ref_prices,
-                        universe_flags: live_mask_rows,
-                        max_weight_caps: Some(vol_ubs),
-                        factor_values: BTreeMap::new(),
-                        model_scores: BTreeMap::new(),
-                    }),
-                    eligible_mask: None,
-                    eff_mask_row: eff_mask_canon,
-                });
-            }
-            off_cadence_hold_outcome = Some((out_w, st, vol_ubs));
-        }
-    }
-
-    // Extract per-factor rows at `as_of_idx` (DSL unlagged at `as_of_idx`, external
-    // `lag_sessions == 1` `Factor` at `t_exec = as_of_idx + 1`, AF-126).
-    let eff_mask_row = ctx
-        .eff_mask_str
-        .as_deref()
-        .and_then(|k| live_mask_rows.get(k).map(Vec::as_slice));
-    let mut factor_values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    for (name, _) in &ctx.pipe_factors {
-        if let Some(ext) = ctx.external_factors.get(name) {
-            let next_date_str = ctx.date_strs.get(as_of_idx + 1).ok_or_else(|| {
-                PyValueError::new_err(format!(
-                    "predict_live(as_of={as_of_str}): external lag_sessions=1 Factor {name:?} \
-                     has no T+1 row at the final date {as_of_str} (a lag_sessions=1 external \
-                     Factor stores bar-T signal at row T+1)"
-                ))
-            })?;
-            let ext_row_idx = ext
-                .date_strs
-                .iter()
-                .position(|d| d == next_date_str)
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "predict_live(as_of={as_of_str}): external lag_sessions=1 Factor {name:?} \
-                         is missing execution-date row {next_date_str} (a lag_sessions=1 external \
-                         Factor stores bar-T signal at row T+1)"
-                    ))
-                })?;
-            let ext_c_map: HashMap<&str, usize> = ext
-                .symbols
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (s.as_str(), i))
-                .collect();
-            let ext_off = ext_row_idx * ext.symbols.len();
-            let mut row = vec![f64::NAN; n_codes];
-            for (i, code) in ctx.codes.iter().enumerate() {
-                if eff_mask_row.is_some_and(|m| !m.get(i).copied().unwrap_or(false)) {
-                    continue;
-                }
-                if let Some(&ec) = ext_c_map.get(code.as_str())
-                    && let Some(&v) = ext.values.get(ext_off + ec)
-                    && let Some(slot) = row.get_mut(i)
-                {
-                    *slot = v;
-                }
-            }
-            factor_values.insert(name.clone(), row);
-        } else {
-            let mat = ctx.dsl_values.get(name.as_str()).ok_or_else(|| {
-                PyRuntimeError::new_err(format!("predict_live missing evaluated factor {name:?}"))
-            })?;
-            let row_slice = mat.get(row_off..row_off + n_codes).ok_or_else(|| {
-                PyRuntimeError::new_err(format!(
-                    "predict_live factor {name:?} row {as_of_idx} out of bounds"
-                ))
-            })?;
-            factor_values.insert(name.clone(), row_slice.to_vec());
-        }
-    }
-
-    // Score models (if any) on bar `as_of_idx` strictly using parameters fitted `<= as_of - purge_gap`.
-    let mut model_scores: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    let mut score_keys: Vec<String> = Vec::new();
-    let mut score_rows: Vec<Vec<f64>> = Vec::new();
-    let has_models = ctx.pipe_models.as_ref().is_some_and(|m| !m.is_empty());
-    let as_of_trading_date = ctx.dates.get(as_of_idx).copied();
-
-    if let Some(ref model_entries) = ctx.pipe_models
-        && !model_entries.is_empty()
-    {
-        for (m_name, m_spec) in model_entries {
-            let feat_names: Vec<String> =
-                resolve_canonical_model_features(m_spec.features(), &ctx.pipe_factors);
-            let raw_feats: Vec<Vec<f64>> = feat_names
-                .iter()
-                .map(|fnm| {
-                    factor_values.get(fnm).cloned().ok_or_else(|| {
-                        PyValueError::new_err(format!(
-                            "predict_live model {m_name:?} references unknown factor {fnm:?}"
-                        ))
-                    })
-                })
-                .collect::<PyResult<Vec<_>>>()?;
-
-            let model_mask_name = m_spec.mask().or(ctx.eff_mask_str.as_deref());
-            let model_mask_slice =
-                model_mask_name.and_then(|k| live_mask_rows.get(k).map(Vec::as_slice));
-
-            let scored = match m_spec {
-                ModelSpec::Linear(ls) => {
-                    let parsed_model = alfars_strat::LinearModelKind::parse(&ls.model)
-                        .map_err(|e| PyValueError::new_err(format!("{e}")))?;
-                    let parsed_transform =
-                        alfars_strat::FeatureTransformKind::parse(&ls.feature_transform)
-                            .map_err(|e| PyValueError::new_err(format!("{e}")))?;
-                    let parsed_impute = alfars_strat::ImputePolicy::parse(&ls.impute)
-                        .map_err(|e| PyValueError::new_err(format!("{e}")))?;
-                    let is_label_free = parsed_model.is_label_free() || ls.weights.is_some();
-
-                    if is_label_free {
-                        let p = feat_names.len();
-                        let fixed_w = match &ls.weights {
-                            Some(wm) => {
-                                let mut wv = Vec::with_capacity(p);
-                                for nm in &feat_names {
-                                    wv.push(*wm.get(nm).ok_or_else(|| {
-                                        PyValueError::new_err(format!(
-                                            "predict_live LinearSpec.weights missing {nm:?}"
-                                        ))
-                                    })?);
-                                }
-                                Some(wv)
-                            }
-                            None => None,
-                        };
-                        let coefs: Vec<f64> = if let Some(ref fw) = fixed_w {
-                            if ls.l1_normalize {
-                                let s: f64 = fw.iter().map(|v| v.abs()).sum();
-                                if s > 1e-12 {
-                                    fw.iter().map(|v| v / s).collect()
-                                } else {
-                                    vec![0.0; p]
-                                }
-                            } else {
-                                fw.clone()
-                            }
-                        } else {
-                            vec![1.0 / (p as f64); p]
-                        };
-                        score_linear_live_row(
-                            &raw_feats,
-                            model_mask_slice,
-                            &coefs,
-                            0.0,
-                            parsed_transform,
-                            parsed_impute,
-                            ls.post_zscore,
-                        )
-                        .map_err(lab_err)?
-                    } else {
-                        let parsed_fit_mode =
-                            alfars_lab::FitMode::parse(&ls.fit_mode).map_err(lab_err)?;
-                        let factor_refs: Vec<&alfars_lab::records::FactorValueRecord> = feat_names
-                            .iter()
-                            .map(|nm| {
-                                ctx.lagged_records.get(nm).ok_or_else(|| {
-                                    PyRuntimeError::new_err(format!(
-                                        "predict_live missing lagged factor {nm:?}"
-                                    ))
-                                })
-                            })
-                            .collect::<PyResult<Vec<_>>>()?;
-                        let factor_as_of_idx = as_of_trading_date
-                            .and_then(|td| {
-                                factor_refs
-                                    .first()
-                                    .and_then(|f| f.dates().iter().position(|d| *d == td))
-                            })
-                            .unwrap_or(as_of_idx);
-                        let options = alfars_lab::ResearchLinearOptions {
-                            model: parsed_model,
-                            label: ls.label.clone(),
-                            mask_expr: model_mask_name.map(ToString::to_string),
-                            fit_mode: parsed_fit_mode,
-                            rolling_window_days: ls
-                                .rolling_window_days
-                                .map(|v| usize::try_from(v).unwrap_or(0)),
-                            purge_gap: ls.purge_gap.map(|v| usize::try_from(v).unwrap_or(0)),
-                            alpha: ls.alpha,
-                            alphas: ls.alphas.clone(),
-                            l1_ratio: ls.l1_ratio,
-                            cv_folds: ls.cv_folds.max(2) as usize,
-                            positive: ls.positive,
-                            fit_intercept: ls.fit_intercept,
-                            l1_normalize: ls.l1_normalize,
-                            feature_transform: parsed_transform,
-                            impute: parsed_impute,
-                            post_zscore: ls.post_zscore,
-                            max_threads: ctx.max_threads,
-                            feature_names: Some(feat_names.clone()),
-                            fixed_weights: None,
-                            min_feature_weight: ls.min_feature_weight,
-                            max_feature_weight: ls.max_feature_weight,
-                        };
-                        let cadence = usize::try_from(ls.cadence_days).map_err(|_| {
-                            PyValueError::new_err(format!(
-                                "LinearSpec.cadence_days must be positive (got {})",
-                                ls.cadence_days
-                            ))
-                        })?;
-                        let mut lab_guard = checked_lab(&ctx.inner_arc)?;
-                        let cap = lab_guard
-                            .budget_max_bytes()
-                            .map(|b| b as usize)
-                            .unwrap_or(4 << 30);
-                        lab_guard
-                            .research_linear_live_row(
-                                &factor_refs,
-                                None,
-                                &raw_feats,
-                                model_mask_slice,
-                                factor_as_of_idx,
-                                fit_window_range,
-                                cadence,
-                                parsed_refit_mode,
-                                options,
-                                cap,
-                            )
-                            .map_err(lab_err)?
-                    }
-                }
-                ModelSpec::Lgbm(lg) => {
-                    let parsed_fit_mode =
-                        alfars_lab::FitMode::parse(&lg.fit_mode).map_err(lab_err)?;
-                    let parsed_transform =
-                        alfars_strat::FeatureTransformKind::parse(&lg.feature_transform)
-                            .map_err(|e| PyValueError::new_err(format!("{e}")))?;
-                    let factor_refs: Vec<&alfars_lab::records::FactorValueRecord> = feat_names
-                        .iter()
-                        .map(|nm| {
-                            ctx.lagged_records.get(nm).ok_or_else(|| {
-                                PyRuntimeError::new_err(format!(
-                                    "predict_live missing lagged factor {nm:?}"
-                                ))
-                            })
-                        })
-                        .collect::<PyResult<Vec<_>>>()?;
-                    let factor_as_of_idx = as_of_trading_date
-                        .and_then(|td| {
-                            factor_refs
-                                .first()
-                                .and_then(|f| f.dates().iter().position(|d| *d == td))
-                        })
-                        .unwrap_or(as_of_idx);
-                    let cadence = usize::try_from(lg.cadence_days).map_err(|_| {
-                        PyValueError::new_err(format!(
-                            "LgbmSpec.cadence_days must be positive (got {})",
-                            lg.cadence_days
-                        ))
-                    })?;
-                    let n_est = usize::try_from(lg.n_estimators).map_err(|_| {
-                        PyValueError::new_err(format!(
-                            "LgbmSpec.n_estimators must be positive (got {})",
-                            lg.n_estimators
-                        ))
-                    })?;
-                    let (lgbm_params, monotone_constraints) = lgbm_spec_to_options_params(
-                        lg,
-                        &feat_names,
-                        &format!("predict_live model {m_name:?}"),
-                    )?;
-                    let options = alfars_lab::ResearchLgbmOptions {
-                        label: lg.label.clone(),
-                        mask_expr: model_mask_name.map(ToString::to_string),
-                        fit_mode: parsed_fit_mode,
-                        rolling_window_days: lg
-                            .rolling_window_days
-                            .map(|v| usize::try_from(v).unwrap_or(0)),
-                        purge_gap: lg.purge_gap.map(|v| usize::try_from(v).unwrap_or(0)),
-                        lgbm_params,
-                        feature_transform: parsed_transform,
-                        post_zscore: lg.post_zscore,
-                        include_model_text: false,
-                        max_threads: ctx.max_threads,
-                        feature_names: Some(feat_names.clone()),
-                        monotone_constraints,
-                    };
-                    let mut lab_guard = checked_lab(&ctx.inner_arc)?;
-                    let cap = lab_guard
-                        .budget_max_bytes()
-                        .map(|b| b as usize)
-                        .unwrap_or(4 << 30);
-                    lab_guard
-                        .research_lgbm_live_row(
-                            &factor_refs,
-                            None,
-                            &raw_feats,
-                            model_mask_slice,
-                            factor_as_of_idx,
-                            fit_window_range,
-                            cadence,
-                            n_est,
-                            parsed_refit_mode,
-                            options,
-                            cap,
-                        )
-                        .map_err(lab_err)?
-                }
-                ModelSpec::OnlineExpert(oe) => {
-                    let parsed_method =
-                        alfars_lab::parse_online_expert_method(&oe.method).map_err(lab_err)?;
-                    let parsed_loss =
-                        alfars_lab::parse_online_loss_kind(&oe.loss).map_err(lab_err)?;
-                    let parsed_transform =
-                        alfars_strat::FeatureTransformKind::parse(&oe.feature_transform)
-                            .map_err(|e| PyValueError::new_err(format!("{e}")))?;
-                    let factor_refs: Vec<&alfars_lab::records::FactorValueRecord> = feat_names
-                        .iter()
-                        .map(|nm| {
-                            ctx.lagged_records.get(nm).ok_or_else(|| {
-                                PyRuntimeError::new_err(format!(
-                                    "predict_live missing lagged factor {nm:?}"
-                                ))
-                            })
-                        })
-                        .collect::<PyResult<Vec<_>>>()?;
-                    let factor_as_of_idx = as_of_trading_date
-                        .and_then(|td| {
-                            factor_refs
-                                .first()
-                                .and_then(|f| f.dates().iter().position(|d| *d == td))
-                        })
-                        .unwrap_or(as_of_idx);
-                    let pg_opt: Option<usize> = match oe.purge_gap {
-                        Some(pg) => Some(usize::try_from(pg).map_err(|_| {
-                            PyValueError::new_err(format!(
-                                "OnlineExpertSpec.purge_gap must be >= 1 (got {pg})"
-                            ))
-                        })?),
-                        None => None,
-                    };
-                    let options = alfars_lab::OnlineExpertResearchOptions {
-                        method: parsed_method,
-                        eta: oe.eta,
-                        alpha_share: oe.alpha_share,
-                        discount: oe.discount,
-                        loss: parsed_loss,
-                        purge_gap: pg_opt,
-                        min_obs: oe.min_obs,
-                        label: oe.label.clone(),
-                        mask_expr: model_mask_name.map(ToString::to_string),
-                        feature_transform: parsed_transform,
-                        post_zscore: oe.post_zscore,
-                        max_threads: ctx.max_threads,
-                        feature_names: Some(feat_names.clone()),
-                    };
-                    let mut lab_guard = checked_lab(&ctx.inner_arc)?;
-                    let cap = lab_guard
-                        .budget_max_bytes()
-                        .map(|b| b as usize)
-                        .unwrap_or(4 << 30);
-                    let (live_scores, _w, _neff, _nupd) = lab_guard
-                        .research_online_live_row(
-                            &factor_refs,
-                            None,
-                            &raw_feats,
-                            model_mask_slice,
-                            factor_as_of_idx,
-                            fit_window_range,
-                            options,
-                            cap,
-                        )
-                        .map_err(lab_err)?;
-                    live_scores
-                }
-            };
-            model_scores.insert(m_name.clone(), scored.clone());
-            score_keys.push(m_name.clone());
-            score_rows.push(scored);
-        }
-    } else {
-        for (name, _) in &ctx.pipe_factors {
-            score_keys.push(name.clone());
-            if let Some(fv) = factor_values.get(name) {
-                score_rows.push(fv.clone());
-            }
-        }
-    }
-
-    let final_signal = if score_rows.len() == 1
-        && (ctx.pipe_blend.is_none() || ctx.is_alpha_free)
-        && let Some(first_row) = score_rows.first()
-    {
-        first_row.clone()
-    } else {
-        let default_blend = if has_models {
-            "zscore_average"
-        } else {
-            "rank_average"
-        };
-        let blend_method = ctx
-            .pipe_blend
-            .as_ref()
-            .map(|b| b.method.as_str())
-            .unwrap_or(default_blend);
-        let blend_weights: Option<Vec<f64>> = ctx.pipe_blend.as_ref().and_then(|b| {
-            b.weights.as_ref().map(|bw| match bw {
-                BlendWeights::Positional(v) => v.clone(),
-                BlendWeights::Named(wm) => score_keys
-                    .iter()
-                    .map(|k| wm.get(k).copied().unwrap_or(1.0))
-                    .collect(),
-            })
-        });
-        let blend_mask_slice = ctx
-            .pipe_blend
-            .as_ref()
-            .and_then(|b| b.mask.as_deref())
-            .or(ctx.eff_mask_str.as_deref())
-            .and_then(|k| live_mask_rows.get(k).map(Vec::as_slice));
-        blend_live_rows(
-            &score_rows,
-            blend_method,
-            blend_weights.as_deref(),
-            blend_mask_slice,
-        )
-        .map_err(lab_err)?
-    };
-
-    // Optional single-step live optimization for T+1 Open target weights with full parity
-    // (`benchmark_weights`, `"equal_weight"`, `styles`, `risk_budgets`, `group_field`, AF-128, AF-154).
-    let (
-        target_weights,
-        solver_status,
-        is_rebalance_day,
-        max_weight_caps,
-        eligible_mask_raw,
-        eff_mask_raw,
-    ) = if let Some((hold_w, hold_st, hold_caps)) = off_cadence_hold_outcome {
-        (
-            Some(hold_w),
-            Some(hold_st),
-            Some(false),
-            Some(hold_caps),
-            None,
-            None,
-        )
-    } else if let Some(ref opt_spec) = ctx.eff_opt {
-        let mask_row: Option<Vec<bool>> = opt_spec
-            .extras
-            .mask_plane
-            .as_ref()
-            .and_then(|p| extract_lagged_plane_row_at(p, &ctx.dates, as_of_idx, &ctx.instruments))
-            .map(|r| r.into_iter().map(|v| v.is_finite() && v != 0.0).collect())
-            .or_else(|| {
-                opt_spec
-                    .inner
-                    .mask_expr
-                    .as_deref()
-                    .or(ctx.eff_mask_str.as_deref())
-                    .and_then(|k| live_mask_rows.get(k).cloned())
-            });
-        let max_w_row = opt_spec
-            .extras
-            .max_weight_plane
-            .as_ref()
-            .and_then(|p| extract_lagged_plane_row_at(p, &ctx.dates, as_of_idx, &ctx.instruments))
-            .or_else(|| extract_opt_panel_row("__opt_max_w"));
-        let min_w_row = opt_spec
-            .extras
-            .min_weight_plane
-            .as_ref()
-            .and_then(|p| extract_lagged_plane_row_at(p, &ctx.dates, as_of_idx, &ctx.instruments))
-            .or_else(|| extract_opt_panel_row("__opt_min_w"));
-        let adv_row = opt_spec
-            .extras
-            .adv_plane
-            .as_ref()
-            .and_then(|p| extract_lagged_plane_row_at(p, &ctx.dates, as_of_idx, &ctx.instruments))
-            .or_else(|| extract_opt_panel_row("__opt_adv"));
-        let ts_override = opt_spec
-            .extras
-            .target_sum_plane
-            .as_ref()
-            .and_then(|p| extract_lagged_plane_row_at(p, &ctx.dates, as_of_idx, &ctx.instruments))
-            .or_else(|| extract_opt_panel_row("__opt_target_sum"))
-            .and_then(|v| {
-                let fin: Vec<f64> = v.into_iter().filter(|x| x.is_finite()).collect();
-                (!fin.is_empty()).then(|| fin.iter().sum::<f64>() / (fin.len() as f64))
-            })
-            .or_else(|| {
-                opt_spec
-                    .inner
-                    .target_sum_by_date
-                    .as_ref()
-                    .and_then(|m| m.get(as_of_str).copied())
-            })
-            .or_else(|| {
-                opt_spec
-                    .inner
-                    .target_sum_series
-                    .as_ref()
-                    .and_then(|s| s.get(as_of_idx).copied())
-            });
-        let gl_override = opt_spec
-            .extras
-            .gross_limit_plane
-            .as_ref()
-            .and_then(|p| extract_lagged_plane_row_at(p, &ctx.dates, as_of_idx, &ctx.instruments))
-            .or_else(|| extract_opt_panel_row("__opt_gross_limit"))
-            .and_then(|v| {
-                let fin: Vec<f64> = v.into_iter().filter(|x| x.is_finite()).collect();
-                (!fin.is_empty()).then(|| fin.iter().sum::<f64>() / (fin.len() as f64))
-            })
-            .or_else(|| {
-                opt_spec
-                    .inner
-                    .gross_limit_by_date
-                    .as_ref()
-                    .and_then(|m| m.get(as_of_str).copied())
-            })
-            .or_else(|| {
-                opt_spec
-                    .inner
-                    .gross_limit_series
-                    .as_ref()
-                    .and_then(|s| s.get(as_of_idx).copied())
-            });
-
-        let group_ids: Option<Vec<i64>> = if let Some(ref gm) = opt_spec.inner.group_map {
-            Some(
-                ctx.codes
-                    .iter()
-                    .map(|s| *gm.get(s).unwrap_or(&-1))
-                    .collect(),
-            )
-        } else {
-            extract_opt_panel_row("__opt_group").map(|row| {
-                row.into_iter()
-                    .map(|v| if v.is_finite() { v.round() as i64 } else { -1 })
-                    .collect()
-            })
-        };
-
-        let benchmark_row: Option<Vec<f64>> = opt_spec
-            .extras
-            .benchmark_plane
-            .as_ref()
-            .and_then(|p| extract_lagged_plane_row_at(p, &ctx.dates, as_of_idx, &ctx.instruments))
-            .or_else(|| extract_opt_panel_row("__opt_benchmark"));
-
-        let risk_budgets_row: Option<Vec<f64>> = opt_spec
-            .extras
-            .risk_budgets_plane
-            .as_ref()
-            .and_then(|p| extract_lagged_plane_row_at(p, &ctx.dates, as_of_idx, &ctx.instruments))
-            .or_else(|| extract_opt_panel_row("__opt_risk_budgets"));
-
-        let (styles_row_major, n_styles): (Option<Vec<f64>>, usize) =
-            if !opt_spec.extras.style_planes.is_empty() {
-                let ns = opt_spec.extras.style_planes.len();
-                let mut rows = Vec::with_capacity(ns);
-                for plane in &opt_spec.extras.style_planes {
-                    let r =
-                        extract_lagged_plane_row_at(plane, &ctx.dates, as_of_idx, &ctx.instruments)
-                            .unwrap_or_else(|| vec![f64::NAN; n_codes]);
-                    rows.push(r);
-                }
-                let mut packed = vec![0.0_f64; n_codes * ns];
-                for i in 0..n_codes {
-                    let dst_off = i * ns;
-                    for (k, r) in rows.iter().enumerate() {
-                        if let (Some(dst), Some(&v)) = (packed.get_mut(dst_off + k), r.get(i)) {
-                            *dst = v;
-                        }
-                    }
-                }
-                (Some(packed), ns)
-            } else if !opt_spec.inner.style_exprs.is_empty() {
-                let ns = opt_spec.inner.style_exprs.len();
-                let mut packed = vec![f64::NAN; n_codes * ns];
-                for k in 0..ns {
-                    if let Some(r) = extract_opt_panel_row(&format!("__opt_style_{k}")) {
-                        for (i, &v) in r.iter().enumerate() {
-                            if let Some(dst) = packed.get_mut(i * ns + k) {
-                                *dst = v;
-                            }
-                        }
-                    }
-                }
-                (Some(packed), ns)
-            } else {
-                (None, 0)
-            };
-
-        let style_bounds_vec: Option<Vec<f64>> = if n_styles > 0 && !opt_spec.inner.style_neutral {
-            if let Some(ref bmap) = opt_spec.inner.style_bound_map {
-                let style_names: Vec<String> = if !opt_spec.extras.style_planes.is_empty() {
-                    opt_spec
-                        .extras
-                        .style_planes
-                        .iter()
-                        .map(|sp| sp.name.clone())
-                        .collect()
-                } else {
-                    opt_spec.inner.style_exprs.clone()
-                };
-                let mut bv = Vec::with_capacity(n_styles);
-                for name in &style_names {
-                    if let Some(&b) = bmap.get(name) {
-                        bv.push(b);
-                    } else {
-                        return Err(PyValueError::new_err(format!(
-                            "style_bounds missing entry for style {name:?}"
-                        )));
-                    }
-                }
-                Some(bv)
-            } else {
-                opt_spec.inner.style_bound_scalar.map(|s| vec![s; n_styles])
-            }
-        } else {
-            None
-        };
-
-        let extras = LiveOptExtras {
-            benchmark_row: benchmark_row.as_deref(),
-            risk_budgets_row: risk_budgets_row.as_deref(),
-            symbols: Some(ctx.codes.as_slice()),
-            styles_row_major: styles_row_major.as_deref(),
-            n_styles,
-            style_bounds: style_bounds_vec.as_deref(),
-        };
-
-        let caps = compute_live_max_weight_caps(
-            n_codes,
-            max_w_row.as_deref(),
-            adv_row.as_deref(),
-            &opt_spec.inner,
-        );
-        let outcome = solve_live_opt_step_with_extras(
-            as_of_str,
-            &ctx.dates,
-            as_of_idx,
-            &final_signal,
-            mask_row.as_deref(),
-            max_w_row.as_deref(),
-            min_w_row.as_deref(),
-            adv_row.as_deref(),
-            group_ids.as_deref(),
-            ts_override,
-            gl_override,
-            ctx.returns_history.as_deref(),
-            &opt_spec.inner,
-            cur_w_raw_order,
-            &extras,
-        )
-        .map_err(lab_err)?;
-        (
-            Some(outcome.weights),
-            Some(outcome.solver_status),
-            Some(outcome.is_rebalance_day),
-            Some(caps),
-            Some(outcome.eligible_mask),
-            mask_row,
-        )
-    } else {
-        (None, None, None, None, None, None)
-    };
-
-    let inst_ids: Vec<u64> = ctx.instruments.iter().map(|id| id.as_u64()).collect();
-    let eligible_mask = canonicalize_bool_vec_by_symbols(&ctx.codes, eligible_mask_raw);
-    let eff_mask_row = canonicalize_bool_vec_by_symbols(&ctx.codes, eff_mask_raw);
-    Ok(HoistedLiveStepOutput {
-        pred: canonicalize_live_prediction(LivePredictionResult {
-            as_of_date: as_of_str.to_string(),
-            for_execution_session: "next_open".to_string(),
-            lag_sessions: 0,
-            symbols: ctx.codes.clone(),
-            instruments: inst_ids,
-            signal: final_signal,
-            target_weights,
-            solver_status,
-            is_rebalance_day,
-            ref_prices,
-            universe_flags: live_mask_rows,
-            max_weight_caps,
-            factor_values: if ctx.is_alpha_free {
-                BTreeMap::new()
-            } else {
-                factor_values
-            },
-            model_scores,
-        }),
-        eligible_mask,
-        eff_mask_row,
-    })
-}
-
 /// Evaluate an unlagged (`lag_sessions = 0`) bar-`as_of <= cutoff` live prediction
 /// for `T+1 Open` order generation (`AF-058`, `AF-092`..`AF-095`, `AF-104`, `AF-126`, `AF-128`, `AF-132`, `AF-133`).
 #[allow(clippy::too_many_arguments)]
@@ -7882,149 +5054,145 @@ pub(crate) fn predict_live_for_lab(
     unknown_initial_policy: &str,
     max_threads: Option<usize>,
 ) -> PyResult<PyLivePrediction> {
-    use alfars_lab::live_predict::{LiveRefitMode, UnknownInitialPolicy, resolve_live_as_of_index};
+    use alfars_lab::live_predict::{LiveRefitMode, UnknownInitialPolicy};
 
     let parsed_refit_mode =
         LiveRefitMode::parse(refit_mode).map_err(|e| PyValueError::new_err(format!("{e}")))?;
     let parsed_unknown_policy = UnknownInitialPolicy::parse(unknown_initial_policy)
         .map_err(|e| PyValueError::new_err(format!("{e}")))?;
 
-    let as_of_core: Option<alfars_core::temporal::Date> = match as_of {
+    let as_of_nd: Option<NaiveDate> = match as_of {
         None => None,
         Some(obj) if obj.is_none() => None,
-        Some(obj) => {
-            let nd = normalize_naive_date(obj, "as_of")?;
-            Some(naive_date_to_temporal(nd)?)
-        }
+        Some(obj) => Some(normalize_naive_date(obj, "as_of")?),
     };
+    let fit_window_nd = opt_window_to_naive_pair(fit_window, "fit_window")?;
 
-    let fit_window_range: Option<alfars_core::temporal::DateRange> = match fit_window {
-        Some(fw) if !fw.is_none() => {
-            let (s, e) = parse_window_pair(fw, "fit_window")?;
-            let sd = naive_date_to_temporal(s)?;
-            let ed = naive_date_to_temporal(e)?;
-            Some(
-                alfars_core::temporal::DateRange::new(sd, ed)
-                    .ok_or_else(|| PyValueError::new_err("fit_window start must be <= end"))?,
-            )
+    let opt_override: Option<PipelineBookConfig> = match optimizer {
+        Some(o) if !o.is_none() => {
+            let b = o.extract::<PyRef<'_, PyBookSpec>>()?;
+            Some(book_spec_to_config(&b))
         }
         _ => None,
     };
 
-    let opt_override: Option<PyBookSpec> = match optimizer {
-        Some(o) if !o.is_none() => Some(o.extract::<PyRef<'_, PyBookSpec>>()?.clone()),
-        _ => None,
+    let (spec, ext_factors, pipe_opt): (
+        PipelineSpec,
+        BTreeMap<String, ExternalFactorPanel>,
+        Option<PipelineBookConfig>,
+    ) = if let Ok(p) = pipeline.extract::<PyRef<'_, PyPipeline>>() {
+        (
+            p.spec.clone(),
+            external_factor_panels(&p.external_factors),
+            p.optimizer.as_ref().map(book_spec_to_config),
+        )
+    } else if let Ok(expr) = pipeline.extract::<String>() {
+        (expr_to_pipeline_spec(expr), BTreeMap::new(), None)
+    } else {
+        return Err(PyTypeError::new_err(
+            "predict_live expects a Pipeline or factor Expr str",
+        ));
     };
 
-    let ctx = build_hoisted_live_context(py, lab, pipeline, opt_override, mask, max_threads)?;
-    let (as_of_idx, as_of_str) =
-        resolve_live_as_of_index(&ctx.dates, as_of_core, ctx.cutoff).map_err(lab_err)?;
+    if !spec.universes.is_empty() {
+        let mut univ_args = Vec::with_capacity(spec.universes.len());
+        for dto in &spec.universes {
+            univ_args.push(universe_dto_to_py(py, dto)?);
+        }
+        let args_tuple = PyTuple::new(py, univ_args)?;
+        lab.getattr("universe")?
+            .getattr("register")?
+            .call(args_tuple, None)?;
+    }
 
-    let n_codes = ctx.codes.len();
-    let cur_w_vec: Option<Vec<f64>> = match current_weights {
-        None => None,
-        Some(obj) if obj.is_none() => None,
-        Some(obj) => {
-            if is_mapping(obj) {
-                let mut wv = vec![0.0_f64; n_codes];
-                let sym_to_idx: HashMap<&str, usize> = ctx
-                    .codes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| (s.as_str(), i))
-                    .collect();
-                let mut unknown: Vec<String> = Vec::new();
-                for (ks, v) in mapping_entries(obj, "current_weights")? {
-                    let fv: f64 = v.extract()?;
-                    if !fv.is_finite() {
-                        return Err(PyValueError::new_err(format!(
-                            "predict_live current_weights[{ks:?}] must be finite (got {fv})"
-                        )));
-                    }
-                    if let Some(&idx) = sym_to_idx.get(ks.trim()) {
-                        if let Some(slot) = wv.get_mut(idx) {
-                            *slot = fv;
-                        }
-                    } else if fv.abs() > 1e-12 {
-                        unknown.push(format!("{ks}={fv:.6}"));
-                    }
-                }
-                if !unknown.is_empty() {
-                    unknown.sort();
-                    let msg = format!(
-                        "predict_live current_weights contains non-zero weight(s) for unknown symbol(s) not in axis: {} (pass unknown_initial_policy='warn' or 'ignore' to drop them)",
-                        unknown.join(", ")
-                    );
-                    match parsed_unknown_policy {
-                        UnknownInitialPolicy::Error => {
-                            return Err(PyValueError::new_err(msg));
-                        }
-                        UnknownInitialPolicy::Warn => {
-                            let warnings = py.import("warnings")?;
-                            warnings.call_method1("warn", (msg,))?;
-                        }
-                        UnknownInitialPolicy::Ignore => {}
-                    }
-                }
-                Some(wv)
+    // OptArg mask semantics (AF-104):
+    // - OptArg::Set(None) => Some(None) clears both pipeline mask and lab.default_mask.
+    // - OptArg::Set(Some(obj)) => explicit mask override ("" or None treated as None).
+    // - OptArg::Unset => None (pipeline.mask falling back to lab.default_mask).
+    let mask_override: Option<Option<String>> = match mask {
+        OptArg::Set(None) => Some(None),
+        OptArg::Set(Some(obj_py)) => {
+            let obj = obj_py.bind(py);
+            if obj.is_none() {
+                Some(None)
             } else {
-                let mut wv = Vec::new();
-                for item in obj.try_iter()? {
-                    let fv: f64 = item?.extract()?;
-                    if !fv.is_finite() {
-                        return Err(PyValueError::new_err(format!(
-                            "predict_live current_weights values must be finite (got {fv})"
-                        )));
-                    }
-                    wv.push(fv);
-                }
-                // Map from canonical lexicographical symbol order back to ctx.codes order.
-                if wv.len() == n_codes {
-                    let mut sorted_order: Vec<usize> = (0..n_codes).collect();
-                    sorted_order.sort_by(|&a, &b| ctx.codes.get(a).cmp(&ctx.codes.get(b)));
-                    let mut mapped = vec![0.0_f64; n_codes];
-                    for (&w_val, &raw_i) in wv.iter().zip(sorted_order.iter()) {
-                        if let Some(slot) = mapped.get_mut(raw_i) {
-                            *slot = w_val;
-                        }
-                    }
-                    Some(mapped)
+                let s: String = obj.extract()?;
+                if s.is_empty() {
+                    Some(None)
                 } else {
-                    Some(wv)
+                    Some(Some(s))
                 }
             }
         }
+        OptArg::Unset => None,
     };
 
-    let step = evaluate_live_step_from_hoisted(
-        &ctx,
-        as_of_idx,
-        &as_of_str,
-        fit_window_range,
-        cur_w_vec.as_deref(),
-        parsed_refit_mode,
-        false,
-    )?;
-    Ok(PyLivePrediction { inner: step.pred })
+    let default_mask: Option<String> = {
+        let dm = lab.getattr("default_mask")?;
+        if dm.is_none() {
+            None
+        } else {
+            dm.extract::<String>().ok().filter(|s| !s.is_empty())
+        }
+    };
+
+    let mut current_weights_by_symbol: Option<BTreeMap<String, f64>> = None;
+    let mut current_weights_canonical: Option<Vec<f64>> = None;
+    if let Some(obj) = current_weights
+        && !obj.is_none()
+    {
+        if is_mapping(obj) {
+            let mut wmap = BTreeMap::new();
+            for (ks, v) in mapping_entries(obj, "current_weights")? {
+                let fv: f64 = v.extract()?;
+                wmap.insert(ks, fv);
+            }
+            current_weights_by_symbol = Some(wmap);
+        } else {
+            let mut wv = Vec::new();
+            for item in obj.try_iter()? {
+                wv.push(item?.extract::<f64>()?);
+            }
+            current_weights_canonical = Some(wv);
+        }
+    }
+
+    let live_opts = PipelineLiveOptions {
+        as_of: as_of_nd,
+        fit_window: fit_window_nd,
+        current_weights_by_symbol,
+        current_weights_canonical,
+        optimizer: opt_override.or(pipe_opt),
+        external_factors: ext_factors,
+        mask_override,
+        default_mask,
+        refit_mode: parsed_refit_mode,
+        unknown_initial_policy: parsed_unknown_policy,
+        max_threads,
+    };
+
+    let inner_arc = {
+        let py_lab = lab.extract::<PyRef<'_, PyLab>>()?;
+        Arc::clone(&py_lab.inner)
+    };
+    let (pred, warnings_out) = py.detach(move || {
+        let mut guard = checked_lab(&inner_arc)?;
+        PipelineRunner::predict_live(&mut guard, &spec, &live_opts).map_err(pipeline_lab_err)
+    })?;
+
+    if !warnings_out.is_empty() {
+        let warnings_mod = py.import("warnings")?;
+        for msg in warnings_out {
+            warnings_mod.call_method1("warn", (msg,))?;
+        }
+    }
+
+    Ok(PyLivePrediction { inner: pred })
 }
 
 // ---------------------------------------------------------------------------
 // 8. PseudoProdResult, run_pseudo_prod_for_lab & audit_parity_for_lab (AF-102)
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-struct PseudoProdSummaryData {
-    total_return: f64,
-    ann_return: f64,
-    ann_vol: f64,
-    sharpe: f64,
-    max_drawdown: f64,
-    avg_daily_turnover_1way: f64,
-    final_nav: f64,
-    avg_cash_ratio: f64,
-    n_days: usize,
-    intraday_attribution: Option<alfars_lab::pseudo_prod_intraday::IntradayExecutionAttribution>,
-}
 
 /// Chronological day-by-day pseudo-production replay result returned by
 /// `lab.run_pseudo_prod(...)` (`AF-102`, `AF-108`).
@@ -8037,52 +5205,12 @@ struct PseudoProdSummaryData {
 #[pyclass(name = "PseudoProdResult", frozen, skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyPseudoProdResult {
-    dates: Vec<String>,
-    symbols: Vec<String>,
-    matching: String,
-    initial_cash: f64,
-    nav: Vec<f64>,
-    daily_returns: Vec<f64>,
-    cash: Vec<f64>,
-    cash_ratio: Vec<f64>,
-    turnover_1way: Vec<f64>,
-    realized_weights: Vec<f64>,
-    target_weights: Vec<f64>,
-    signals: Vec<f64>,
-    solver_statuses: Vec<String>,
-    summary_data: PseudoProdSummaryData,
+    pub(crate) inner: PseudoProdOutcome,
 }
 
 impl PyPseudoProdResult {
     fn build_record_batch(&self) -> PyResult<RecordBatch> {
-        let turnover_2way: Vec<f64> = self.turnover_1way.iter().map(|&v| 2.0 * v).collect();
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("trade_date", DataType::Utf8, false),
-            Field::new("nav", DataType::Float64, false),
-            Field::new("daily_return", DataType::Float64, false),
-            Field::new("return", DataType::Float64, false),
-            Field::new("cash", DataType::Float64, false),
-            Field::new("cash_ratio", DataType::Float64, false),
-            Field::new("turnover_1way", DataType::Float64, false),
-            Field::new("turnover_2way", DataType::Float64, false),
-            Field::new("solver_status", DataType::Utf8, false),
-        ]));
-        let cols: Vec<ArrayRef> = vec![
-            Arc::new(StringArray::from_iter_values(
-                self.dates.iter().map(String::as_str),
-            )),
-            Arc::new(Float64Array::from(self.nav.clone())),
-            Arc::new(Float64Array::from(self.daily_returns.clone())),
-            Arc::new(Float64Array::from(self.daily_returns.clone())),
-            Arc::new(Float64Array::from(self.cash.clone())),
-            Arc::new(Float64Array::from(self.cash_ratio.clone())),
-            Arc::new(Float64Array::from(self.turnover_1way.clone())),
-            Arc::new(Float64Array::from(turnover_2way)),
-            Arc::new(StringArray::from_iter_values(
-                self.solver_statuses.iter().map(String::as_str),
-            )),
-        ];
-        RecordBatch::try_new(schema, cols).map_err(|e| {
+        self.inner.build_record_batch().map_err(|e| {
             PyRuntimeError::new_err(format!("PseudoProdResult Arrow build failed: {e}"))
         })
     }
@@ -8092,54 +5220,54 @@ impl PyPseudoProdResult {
 impl PyPseudoProdResult {
     #[getter]
     fn dates(&self) -> Vec<String> {
-        self.dates.clone()
+        self.inner.dates.clone()
     }
 
     #[getter]
     fn symbols(&self) -> Vec<String> {
-        self.symbols.clone()
+        self.inner.symbols.clone()
     }
 
     #[getter]
     fn matching(&self) -> &str {
-        &self.matching
+        &self.inner.matching
     }
 
     #[getter]
     fn initial_cash(&self) -> f64 {
-        self.initial_cash
+        self.inner.initial_cash
     }
 
     #[getter]
     fn nav<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_slice(py, &self.nav)
+        PyArray1::from_slice(py, &self.inner.nav)
     }
 
     #[getter]
     fn daily_returns<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_slice(py, &self.daily_returns)
+        PyArray1::from_slice(py, &self.inner.daily_returns)
     }
 
     #[getter]
     fn cash<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_slice(py, &self.cash)
+        PyArray1::from_slice(py, &self.inner.cash)
     }
 
     #[getter]
     fn cash_ratio<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_slice(py, &self.cash_ratio)
+        PyArray1::from_slice(py, &self.inner.cash_ratio)
     }
 
     #[getter]
     fn turnover_1way<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_slice(py, &self.turnover_1way)
+        PyArray1::from_slice(py, &self.inner.turnover_1way)
     }
 
     #[getter]
     fn realized_weights<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let arr = Array2::from_shape_vec(
-            (self.dates.len(), self.symbols.len()),
-            self.realized_weights.clone(),
+            (self.inner.dates.len(), self.inner.symbols.len()),
+            self.inner.realized_weights.clone(),
         )
         .map_err(|e| PyRuntimeError::new_err(format!("realized_weights shape error: {e}")))?;
         Ok(arr.into_pyarray(py))
@@ -8148,8 +5276,8 @@ impl PyPseudoProdResult {
     #[getter]
     fn target_weights<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let arr = Array2::from_shape_vec(
-            (self.dates.len(), self.symbols.len()),
-            self.target_weights.clone(),
+            (self.inner.dates.len(), self.inner.symbols.len()),
+            self.inner.target_weights.clone(),
         )
         .map_err(|e| PyRuntimeError::new_err(format!("target_weights shape error: {e}")))?;
         Ok(arr.into_pyarray(py))
@@ -8157,34 +5285,34 @@ impl PyPseudoProdResult {
 
     #[getter]
     fn signals<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let arr =
-            Array2::from_shape_vec((self.dates.len(), self.symbols.len()), self.signals.clone())
-                .map_err(|e| PyRuntimeError::new_err(format!("signals shape error: {e}")))?;
+        let arr = Array2::from_shape_vec(
+            (self.inner.dates.len(), self.inner.symbols.len()),
+            self.inner.signals.clone(),
+        )
+        .map_err(|e| PyRuntimeError::new_err(format!("signals shape error: {e}")))?;
         Ok(arr.into_pyarray(py))
     }
 
     #[getter]
     fn solver_statuses(&self) -> Vec<String> {
-        self.solver_statuses.clone()
+        self.inner.solver_statuses.clone()
     }
 
     #[getter]
     fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
-        d.set_item("total_return", self.summary_data.total_return)?;
-        d.set_item("ann_return", self.summary_data.ann_return)?;
-        d.set_item("ann_vol", self.summary_data.ann_vol)?;
-        d.set_item("sharpe", self.summary_data.sharpe)?;
-        d.set_item("max_drawdown", self.summary_data.max_drawdown)?;
-        d.set_item(
-            "avg_daily_turnover_1way",
-            self.summary_data.avg_daily_turnover_1way,
-        )?;
-        d.set_item("final_nav", self.summary_data.final_nav)?;
-        d.set_item("avg_cash_ratio", self.summary_data.avg_cash_ratio)?;
-        d.set_item("n_days", self.summary_data.n_days)?;
-        d.set_item("matching", self.matching.as_str())?;
-        if let Some(ref attr) = self.summary_data.intraday_attribution {
+        let sd = &self.inner.summary_data;
+        d.set_item("total_return", sd.total_return)?;
+        d.set_item("ann_return", sd.ann_return)?;
+        d.set_item("ann_vol", sd.ann_vol)?;
+        d.set_item("sharpe", sd.sharpe)?;
+        d.set_item("max_drawdown", sd.max_drawdown)?;
+        d.set_item("avg_daily_turnover_1way", sd.avg_daily_turnover_1way)?;
+        d.set_item("final_nav", sd.final_nav)?;
+        d.set_item("avg_cash_ratio", sd.avg_cash_ratio)?;
+        d.set_item("n_days", sd.n_days)?;
+        d.set_item("matching", self.inner.matching.as_str())?;
+        if let Some(ref attr) = sd.intraday_attribution {
             d.set_item("fill_rate", attr.fill_rate)?;
             d.set_item("unfilled_ratio", attr.unfilled_ratio)?;
             d.set_item("spread_cost_bps", attr.spread_cost_bps)?;
@@ -8202,9 +5330,6 @@ impl PyPseudoProdResult {
     /// Convert per-day trajectory (`trade_date`, `nav`, `daily_return`, `return`, `cash`,
     /// `cash_ratio`, `turnover_1way`, `turnover_2way`, `solver_status`) to a Polars DataFrame
     /// (`AF-157`).
-    ///
-    /// Schema parity with `BacktestResult.to_polars()`: `return == daily_return` and
-    /// `turnover_2way == 2.0 * turnover_1way`.
     fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let batch = self.build_record_batch()?;
         record_batch_to_polars(py, batch)
@@ -8213,9 +5338,6 @@ impl PyPseudoProdResult {
     /// Convert per-day trajectory (`trade_date`, `nav`, `daily_return`, `return`, `cash`,
     /// `cash_ratio`, `turnover_1way`, `turnover_2way`, `solver_status`) to a Pandas DataFrame
     /// (`AF-157`).
-    ///
-    /// Schema parity with `BacktestResult.to_pandas()`: `return == daily_return` and
-    /// `turnover_2way == 2.0 * turnover_1way`.
     fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let batch = self.build_record_batch()?;
         record_batch_to_pandas(py, batch)
@@ -8232,35 +5354,14 @@ impl PyPseudoProdResult {
         weight_tol: f64,
         tracking_error_tol: f64,
     ) -> PyResult<Py<PyAny>> {
-        if !signal_tol.is_finite() || signal_tol < 0.0 {
-            return Err(PyValueError::new_err("signal_tol must be finite >= 0.0"));
-        }
-        if !weight_tol.is_finite() || weight_tol < 0.0 {
-            return Err(PyValueError::new_err("weight_tol must be finite >= 0.0"));
-        }
-        if !tracking_error_tol.is_finite() || tracking_error_tol < 0.0 {
-            return Err(PyValueError::new_err(
-                "tracking_error_tol must be finite >= 0.0",
-            ));
-        }
-
-        // Extract signal, opt, and backtest from PipelineRun (or compatible object/mapping).
         let (sig_obj_opt, opt_obj_opt, bt_obj_opt): (
             Option<Bound<'_, PyAny>>,
             Option<Bound<'_, PyAny>>,
             Option<Bound<'_, PyAny>>,
         ) = if let Ok(run) = matrix_run.extract::<PyRef<'_, PyPipelineRun>>() {
             let sig = run.signal.bind(py).clone();
-            let opt = if !run.opt.is_none(py) {
-                Some(run.opt.bind(py).clone())
-            } else {
-                None
-            };
-            let bt = if !run.backtest.is_none(py) {
-                Some(run.backtest.bind(py).clone())
-            } else {
-                None
-            };
+            let opt = (!run.opt.is_none(py)).then(|| run.opt.bind(py).clone());
+            let bt = (!run.backtest.is_none(py)).then(|| run.backtest.bind(py).clone());
             (Some(sig), opt, bt)
         } else if is_mapping(matrix_run) {
             (
@@ -8310,7 +5411,7 @@ impl PyPseudoProdResult {
                     .try_iter()?
                     .map(|x| x.and_then(|v| v.str().map(|s| s.to_string())))
                     .collect::<PyResult<Vec<_>>>()?;
-                for (d, st) in d_vec.into_iter().zip(s_vec.into_iter()) {
+                for (d, st) in d_vec.into_iter().zip(s_vec) {
                     mat_status_by_date.insert(d, st);
                 }
             }
@@ -8330,380 +5431,66 @@ impl PyPseudoProdResult {
                 .try_iter()?
                 .map(|x| x.and_then(|v| v.extract::<f64>()))
                 .collect::<PyResult<Vec<_>>>()?;
-            for (d, r) in d_vec.into_iter().zip(r_vec.into_iter()) {
+            for (d, r) in d_vec.into_iter().zip(r_vec) {
                 mat_ret_by_date.insert(d, r);
             }
         }
 
-        let n_syms = self.symbols.len();
-        let sig_d_idx: HashMap<&str, usize> = mat_sig
-            .as_ref()
-            .map(|m| {
-                m.dates
-                    .iter()
-                    .enumerate()
-                    .map(|(i, d)| (d.as_str(), i))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let sig_s_idx: HashMap<&str, usize> = mat_sig
-            .as_ref()
-            .map(|m| {
-                m.symbols
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| (s.as_str(), i))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let report = self
+            .inner
+            .compare_matrix_raw(
+                mat_sig.as_ref(),
+                mat_opt.as_ref(),
+                &mat_status_by_date,
+                &mat_ret_by_date,
+                signal_tol,
+                weight_tol,
+                tracking_error_tol,
+            )
+            .map_err(lab_err)?;
 
-        let opt_d_idx: HashMap<&str, usize> = mat_opt
-            .as_ref()
-            .map(|m| {
-                m.dates
-                    .iter()
-                    .enumerate()
-                    .map(|(i, d)| (d.as_str(), i))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let opt_s_idx: HashMap<&str, usize> = mat_opt
-            .as_ref()
-            .map(|m| {
-                m.symbols
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| (s.as_str(), i))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut signal_max_abs_diff = 0.0_f64;
-        let mut weight_max_abs_diff = 0.0_f64;
-        let mut status_matches: usize = 0;
-        let mut status_total: usize = 0;
-        let mut ret_diffs: Vec<f64> = Vec::with_capacity(self.dates.len());
-        let mut pp_cum = 1.0_f64;
-        let mut mat_cum = 1.0_f64;
-        let mut has_mat_ret = false;
-        let mut n_days: usize = 0;
         let per_day = PyList::empty(py);
-
-        for (t, d) in self.dates.iter().enumerate() {
-            let row_off = t * n_syms;
-            let pp_st = self
-                .solver_statuses
-                .get(t)
-                .map(String::as_str)
-                .unwrap_or("");
-            let is_skipped_hold_signal =
-                matches!(pp_st, "hold_off_cadence" | "hard_exit_off_cadence")
-                    && self
-                        .signals
-                        .get(row_off..row_off + n_syms)
-                        .is_some_and(|row| row.iter().all(|v| v.is_nan()));
-            let mut day_sig_diff = 0.0_f64;
-            let mut aligned_any = false;
-
-            if let Some(ref ms) = mat_sig
-                && let Some(&mr) = sig_d_idx.get(d.as_str())
-            {
-                aligned_any = true;
-                if !is_skipped_hold_signal {
-                    let m_ncols = ms.symbols.len();
-                    let m_off = mr * m_ncols;
-                    for (j, sym) in self.symbols.iter().enumerate() {
-                        if let Some(&mc) = sig_s_idx.get(sym.as_str()) {
-                            let a = self.signals.get(row_off + j).copied().unwrap_or(f64::NAN);
-                            let b = ms.values.get(m_off + mc).copied().unwrap_or(f64::NAN);
-                            if a.is_nan() && b.is_nan() {
-                                continue;
-                            }
-                            if a.is_nan() != b.is_nan() {
-                                day_sig_diff = f64::INFINITY;
-                                signal_max_abs_diff = f64::INFINITY;
-                            } else {
-                                let diff = (a - b).abs();
-                                if diff > day_sig_diff {
-                                    day_sig_diff = diff;
-                                }
-                                if diff > signal_max_abs_diff {
-                                    signal_max_abs_diff = diff;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mat_st_opt = mat_status_by_date.get(d.as_str()).map(String::as_str);
-            let is_agreed_hold_day =
-                matches!(pp_st, "hold_off_cadence" | "no_eligible") && mat_st_opt == Some(pp_st);
-
-            let mut day_w_diff = 0.0_f64;
-            if let Some(ref mo) = mat_opt
-                && let Some(&mr) = opt_d_idx.get(d.as_str())
-            {
-                aligned_any = true;
-                if !is_agreed_hold_day {
-                    let m_ncols = mo.symbols.len();
-                    let m_off = mr * m_ncols;
-                    for (j, sym) in self.symbols.iter().enumerate() {
-                        if let Some(&mc) = opt_s_idx.get(sym.as_str()) {
-                            let a = self.target_weights.get(row_off + j).copied().unwrap_or(0.0);
-                            let b = mo.values.get(m_off + mc).copied().unwrap_or(0.0);
-                            let a_eff = if a.is_finite() { a } else { 0.0 };
-                            let b_eff = if b.is_finite() { b } else { 0.0 };
-                            let diff = (a_eff - b_eff).abs();
-                            if diff > day_w_diff {
-                                day_w_diff = diff;
-                            }
-                            if diff > weight_max_abs_diff {
-                                weight_max_abs_diff = diff;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let st_match = match mat_st_opt {
-                Some(mst) => {
-                    aligned_any = true;
-                    status_total += 1;
-                    let ok = pp_st == mst;
-                    if ok {
-                        status_matches += 1;
-                    }
-                    ok
-                }
-                None => true,
-            };
-
-            let pp_r = self.daily_returns.get(t).copied().unwrap_or(0.0);
-            let mat_r_opt = mat_ret_by_date.get(d.as_str()).copied();
-            if mat_r_opt.is_some() {
-                aligned_any = true;
-            }
-            if !aligned_any && mat_sig.is_some() {
-                continue;
-            }
-            n_days += 1;
-            if pp_r.is_finite() {
-                pp_cum *= 1.0 + pp_r;
-            }
-            let (r_diff_opt, mat_cum_opt) = match mat_r_opt {
-                Some(mr) if mr.is_finite() => {
-                    has_mat_ret = true;
-                    mat_cum *= 1.0 + mr;
-                    let rd = pp_r - mr;
-                    if rd.is_finite() {
-                        ret_diffs.push(rd);
-                    }
-                    (Some(rd), Some(mat_cum))
-                }
-                _ => (None, None),
-            };
-
+        for row in &report.per_day {
             let row_d = PyDict::new(py);
-            row_d.set_item("trade_date", d.as_str())?;
-            row_d.set_item("signal_max_abs_diff", day_sig_diff)?;
-            row_d.set_item("weight_max_abs_diff", day_w_diff)?;
-            row_d.set_item("pp_solver_status", pp_st)?;
-            row_d.set_item("matrix_solver_status", mat_st_opt)?;
-            row_d.set_item("solver_status_match", st_match)?;
-            row_d.set_item("pp_return", pp_r)?;
-            row_d.set_item("matrix_return", mat_r_opt)?;
-            row_d.set_item("return_diff", r_diff_opt)?;
-            row_d.set_item("pp_nav_norm", pp_cum)?;
-            row_d.set_item("matrix_nav_norm", mat_cum_opt)?;
+            row_d.set_item("trade_date", row.trade_date.as_str())?;
+            row_d.set_item("signal_max_abs_diff", row.signal_max_abs_diff)?;
+            row_d.set_item("weight_max_abs_diff", row.weight_max_abs_diff)?;
+            row_d.set_item("pp_solver_status", row.pp_solver_status.as_str())?;
+            row_d.set_item("matrix_solver_status", row.matrix_solver_status.as_deref())?;
+            row_d.set_item("solver_status_match", row.solver_status_match)?;
+            row_d.set_item("pp_return", row.pp_return)?;
+            row_d.set_item("matrix_return", row.matrix_return)?;
+            row_d.set_item("return_diff", row.return_diff)?;
+            row_d.set_item("pp_nav_norm", row.pp_nav_norm)?;
+            row_d.set_item("matrix_nav_norm", row.matrix_nav_norm)?;
             per_day.append(row_d)?;
         }
 
-        let solver_status_match_rate = if status_total > 0 {
-            (status_matches as f64) / (status_total as f64)
-        } else {
-            1.0
-        };
-
-        let nav_tracking_error = if ret_diffs.len() > 1 {
-            let nf = ret_diffs.len() as f64;
-            let mean = ret_diffs.iter().sum::<f64>() / nf;
-            let var = ret_diffs.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (nf - 1.0);
-            var.max(0.0).sqrt() * 252.0_f64.sqrt()
-        } else {
-            0.0
-        };
-
-        let final_nav_diff = if has_mat_ret {
-            (pp_cum - mat_cum).abs()
-        } else {
-            0.0
-        };
-
-        let passed = n_days > 0
-            && signal_max_abs_diff.is_finite()
-            && signal_max_abs_diff <= signal_tol
-            && weight_max_abs_diff.is_finite()
-            && weight_max_abs_diff <= weight_tol
-            && solver_status_match_rate >= 0.99
-            && nav_tracking_error.is_finite()
-            && nav_tracking_error <= tracking_error_tol
-            && final_nav_diff.is_finite()
-            && final_nav_diff <= tracking_error_tol;
-
         let out = PyDict::new(py);
-        out.set_item("signal_max_abs_diff", signal_max_abs_diff)?;
-        out.set_item("weight_max_abs_diff", weight_max_abs_diff)?;
-        out.set_item("solver_status_match_rate", solver_status_match_rate)?;
-        out.set_item("nav_tracking_error", nav_tracking_error)?;
-        out.set_item("final_nav_diff", final_nav_diff)?;
-        out.set_item("n_days", n_days)?;
+        out.set_item("signal_max_abs_diff", report.signal_max_abs_diff)?;
+        out.set_item("weight_max_abs_diff", report.weight_max_abs_diff)?;
+        out.set_item("solver_status_match_rate", report.solver_status_match_rate)?;
+        out.set_item("nav_tracking_error", report.nav_tracking_error)?;
+        out.set_item("final_nav_diff", report.final_nav_diff)?;
+        out.set_item("n_days", report.n_days)?;
         out.set_item("per_day", per_day)?;
-        out.set_item("passed", passed)?;
+        out.set_item("passed", report.passed)?;
         Ok(out.into_any().unbind())
     }
 
     fn __repr__(&self) -> String {
+        let sd = &self.inner.summary_data;
         format!(
             "PseudoProdResult(matching={:?}, n_days={}, symbols={}, final_nav={:.2}, total_return={:+.4}, sharpe={:.3}, avg_cash_ratio={:.4})",
-            self.matching,
-            self.summary_data.n_days,
-            self.symbols.len(),
-            self.summary_data.final_nav,
-            self.summary_data.total_return,
-            self.summary_data.sharpe,
-            self.summary_data.avg_cash_ratio,
+            self.inner.matching,
+            sd.n_days,
+            self.inner.symbols.len(),
+            sd.final_nav,
+            sd.total_return,
+            sd.sharpe,
+            sd.avg_cash_ratio,
         )
     }
-}
-
-fn parse_lot_rounding_local(policy: &str) -> PyResult<alfars_executor::LotRoundingPolicy> {
-    match policy {
-        "floor" => Ok(alfars_executor::LotRoundingPolicy::Floor),
-        "nearest" => Ok(alfars_executor::LotRoundingPolicy::Nearest),
-        "greedy_topup" => Ok(alfars_executor::LotRoundingPolicy::GreedyTopup),
-        other => Err(PyValueError::new_err(format!(
-            "unknown lot_rounding {other:?} (expected 'floor', 'nearest', or 'greedy_topup')"
-        ))),
-    }
-}
-
-fn effective_pseudo_rate(
-    base_rate: f64,
-    trade_notional: f64,
-    adv: Option<f64>,
-    model: alfars_executor::NavSlippageModel,
-) -> f64 {
-    match model {
-        alfars_executor::NavSlippageModel::Flat => base_rate,
-        alfars_executor::NavSlippageModel::SqrtImpact {
-            impact_bps,
-            adv_floor,
-        } => {
-            if trade_notional <= 0.0 || impact_bps <= 0.0 {
-                return base_rate;
-            }
-            let denom = adv
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(adv_floor)
-                .max(adv_floor.max(1e-12));
-            let part = (trade_notional / denom).clamp(0.0, 1.0);
-            base_rate + impact_bps * 1e-4 * part.sqrt()
-        }
-    }
-}
-
-/// Buy-before-sell continuous settlement (when `sell_before_buy == false`),
-/// funding buys strictly from pre-existing cash before sells settle.
-#[allow(clippy::too_many_arguments)]
-fn settle_continuous_buy_then_sell(
-    old_vals: &[f64],
-    target_vals: &[f64],
-    can_buy: &[bool],
-    can_sell: &[bool],
-    cash: f64,
-    buy_rate: f64,
-    sell_rate: f64,
-    adv_row: Option<&[f64]>,
-    slippage_model: alfars_executor::NavSlippageModel,
-) -> (Vec<f64>, f64, f64) {
-    let n = old_vals.len();
-    let mut buy_vals = vec![0.0_f64; n];
-    let mut buy_rates = vec![buy_rate; n];
-    let mut need_cash = 0.0_f64;
-
-    // Phase 1: Buys consume ONLY pre-existing cash.
-    for i in 0..n {
-        let old_v = old_vals.get(i).copied().unwrap_or(0.0);
-        let tgt = target_vals.get(i).copied().unwrap_or(0.0).max(0.0);
-        let cb = can_buy.get(i).copied().unwrap_or(false);
-        if cb && tgt > old_v {
-            let bv = tgt - old_v;
-            let adv_i = adv_row.and_then(|r| r.get(i).copied());
-            let r_b = effective_pseudo_rate(buy_rate, bv, adv_i, slippage_model);
-            if let Some(slot) = buy_vals.get_mut(i) {
-                *slot = bv;
-            }
-            if let Some(slot) = buy_rates.get_mut(i) {
-                *slot = r_b;
-            }
-            need_cash += bv * (1.0 + r_b);
-        }
-    }
-    if need_cash > cash && need_cash > 1e-12 {
-        let scale = (cash / need_cash).max(0.0);
-        for (i, (bv, br)) in buy_vals.iter_mut().zip(buy_rates.iter_mut()).enumerate() {
-            if *bv > 0.0 {
-                *bv *= scale;
-                let adv_i = adv_row.and_then(|r| r.get(i).copied());
-                *br = effective_pseudo_rate(buy_rate, *bv, adv_i, slippage_model);
-            }
-        }
-        let need2: f64 = buy_vals
-            .iter()
-            .zip(buy_rates.iter())
-            .map(|(&bv, &br)| bv * (1.0 + br))
-            .sum();
-        if need2 > cash && need2 > 1e-12 {
-            let s2 = (cash / need2).max(0.0);
-            for bv in &mut buy_vals {
-                *bv *= s2;
-            }
-        }
-    }
-
-    let mut buy_val_sum = 0.0_f64;
-    let mut buy_fee_sum = 0.0_f64;
-    for (&bv, &br) in buy_vals.iter().zip(buy_rates.iter()) {
-        buy_val_sum += bv;
-        buy_fee_sum += bv * br;
-    }
-    let cash_after_buys = (cash - buy_val_sum - buy_fee_sum).max(0.0);
-
-    // Phase 2: Sells settle into cash after buys complete.
-    let mut sell_val_sum = 0.0_f64;
-    let mut sell_fee_sum = 0.0_f64;
-    let mut new_vals = vec![0.0_f64; n];
-    for (i, nv_dst) in new_vals.iter_mut().enumerate() {
-        let old_v = old_vals.get(i).copied().unwrap_or(0.0);
-        let tgt = target_vals.get(i).copied().unwrap_or(0.0).max(0.0);
-        let cs = can_sell.get(i).copied().unwrap_or(false);
-        let bv = buy_vals.get(i).copied().unwrap_or(0.0);
-        let sv = if cs && tgt < old_v { old_v - tgt } else { 0.0 };
-        if sv > 0.0 {
-            let adv_i = adv_row.and_then(|r| r.get(i).copied());
-            let r_s = effective_pseudo_rate(sell_rate, sv, adv_i, slippage_model);
-            sell_val_sum += sv;
-            sell_fee_sum += sv * r_s;
-        }
-        *nv_dst = (old_v - sv + bv).max(0.0);
-    }
-
-    let mut new_cash = cash_after_buys + (sell_val_sum - sell_fee_sum);
-    if new_cash.abs() < 1e-10 {
-        new_cash = 0.0;
-    }
-    (new_vals, new_cash, sell_val_sum + buy_val_sum)
 }
 
 fn map_intraday_err(err: alfars_lab::LabError) -> PyErr {
@@ -8850,851 +5637,11 @@ fn extract_intraday_matching_sources<'py>(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PpFeeSplit {
-    buy_comm: f64,
-    sell_comm: f64,
-    buy_extra: f64,
-    sell_extra: f64,
-    min_commission: f64,
-    slippage_model: alfars_executor::NavSlippageModel,
-}
-
-impl PpFeeSplit {
-    fn impact_rate(&self, notional: f64, adv: Option<f64>) -> f64 {
-        match self.slippage_model {
-            alfars_executor::NavSlippageModel::Flat => 0.0,
-            alfars_executor::NavSlippageModel::SqrtImpact {
-                impact_bps,
-                adv_floor,
-            } => {
-                if !notional.is_finite() || notional <= 0.0 || impact_bps <= 0.0 {
-                    return 0.0;
-                }
-                let denom = adv
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(adv_floor)
-                    .max(adv_floor.max(1e-12));
-                let part = (notional / denom).clamp(0.0, 1.0);
-                impact_bps * 1e-4 * part.sqrt()
-            }
-        }
-    }
-
-    fn fill_cost(&self, notional: f64, is_buy: bool, adv: Option<f64>) -> f64 {
-        let impact = self.impact_rate(notional, adv);
-        if is_buy {
-            alfars_executor::compute_fill_cost(
-                notional,
-                true,
-                self.buy_comm,
-                self.buy_extra + impact,
-                self.min_commission,
-            )
-        } else {
-            alfars_executor::compute_fill_cost(
-                notional,
-                false,
-                self.sell_comm,
-                self.sell_extra + impact,
-                self.min_commission,
-            )
-        }
-    }
-}
-
-/// Signed continuous rebalance for `run_pseudo_prod` (`AF-114`, `AF-119`, `AF-134`),
-/// matching `alfars-executor/src/nav_account.rs::settle_signed_continuous_rebalance`.
-#[allow(clippy::too_many_arguments)]
-fn settle_signed_continuous_pp(
-    shares: &mut [f64],
-    unit_px: &[f64],
-    old_vals: &[f64],
-    target_vals: &[f64],
-    can_buy: &[bool],
-    can_sell: &[bool],
-    cash: f64,
-    fee_split: PpFeeSplit,
-    adv_row: Option<&[f64]>,
-) -> (f64, f64) {
-    let mut new_cash = cash;
-    let mut total_traded = 0.0;
-    for (i, (((((sh, &upx), &old_v), &tgt_raw), &cb), &cs)) in shares
-        .iter_mut()
-        .zip(unit_px.iter())
-        .zip(old_vals.iter())
-        .zip(target_vals.iter())
-        .zip(can_buy.iter())
-        .zip(can_sell.iter())
-        .enumerate()
-    {
-        if !upx.is_finite() || upx <= 0.0 {
-            continue;
-        }
-        let mut tgt = tgt_raw;
-        if !cb {
-            tgt = tgt.min(old_v);
-        }
-        if !cs {
-            tgt = tgt.max(old_v);
-        }
-        let delta_val = tgt - old_v;
-        if delta_val.abs() <= 1e-12 {
-            continue;
-        }
-        let delta_shares = if tgt.abs() <= 1e-12 {
-            -*sh
-        } else {
-            delta_val / upx
-        };
-        if delta_shares.abs() <= 1e-12 {
-            continue;
-        }
-        let exec_delta_val = delta_shares * upx;
-        let notional = exec_delta_val.abs();
-        let is_buy = delta_shares > 0.0;
-        let adv_i = adv_row.and_then(|r| r.get(i).copied());
-        let fee = fee_split.fill_cost(notional, is_buy, adv_i);
-        *sh += delta_shares;
-        if sh.abs() < 1e-12 {
-            *sh = 0.0;
-        }
-        new_cash -= exec_delta_val + fee;
-        total_traded += notional;
-    }
-    if new_cash.abs() < 1e-10 {
-        new_cash = 0.0;
-    }
-    (new_cash, total_traded)
-}
-
-/// Signed integer-lot rebalance for `run_pseudo_prod` (`AF-114`, `AF-119`, `AF-134`),
-/// matching `alfars-executor/src/nav_account.rs::settle_signed_lot_rebalance_step`.
-#[allow(clippy::too_many_arguments)]
-fn settle_signed_lot_pp(
-    shares: &mut [f64],
-    unit_px: &[f64],
-    target_vals: &[f64],
-    can_buy: &[bool],
-    can_sell: &[bool],
-    cash: f64,
-    fee_split: PpFeeSplit,
-    lot_size: usize,
-    adv_row: Option<&[f64]>,
-    lot_rounding: alfars_executor::LotRoundingPolicy,
-) -> (f64, f64) {
-    let lot = lot_size.max(1) as f64;
-    let mut new_cash = cash;
-    let mut total_traded = 0.0;
-    for (i, ((((sh, &upx), &tgt_val), &cb), &cs)) in shares
-        .iter_mut()
-        .zip(unit_px.iter())
-        .zip(target_vals.iter())
-        .zip(can_buy.iter())
-        .zip(can_sell.iter())
-        .enumerate()
-    {
-        if !upx.is_finite() || upx <= 0.0 {
-            continue;
-        }
-        let old_s = *sh;
-        let desired_shares = if tgt_val.abs() <= 1e-12 {
-            0.0
-        } else {
-            let raw_lots = tgt_val / (upx * lot);
-            let rounded_lots = match lot_rounding {
-                alfars_executor::LotRoundingPolicy::Floor
-                | alfars_executor::LotRoundingPolicy::GreedyTopup => raw_lots.trunc(),
-                alfars_executor::LotRoundingPolicy::Nearest => raw_lots.round(),
-            };
-            rounded_lots * lot
-        };
-        let mut delta_shares = desired_shares - old_s;
-        if !cb && delta_shares > 0.0 {
-            delta_shares = 0.0;
-        }
-        if !cs && delta_shares < 0.0 {
-            delta_shares = 0.0;
-        }
-        if delta_shares.abs() <= 1e-12 {
-            continue;
-        }
-        let exec_delta_val = delta_shares * upx;
-        let notional = exec_delta_val.abs();
-        let is_buy = delta_shares > 0.0;
-        let adv_i = adv_row.and_then(|r| r.get(i).copied());
-        let fee = fee_split.fill_cost(notional, is_buy, adv_i);
-        *sh = old_s + delta_shares;
-        if sh.abs() < 1e-12 {
-            *sh = 0.0;
-        }
-        new_cash -= exec_delta_val + fee;
-        total_traded += notional;
-    }
-    if new_cash.abs() < 1e-10 {
-        new_cash = 0.0;
-    }
-    (new_cash, total_traded)
-}
-
-/// Long-only continuous settlement with brokerage-only minimum commission (`AF-134`).
-#[allow(clippy::too_many_arguments)]
-fn settle_long_only_continuous_with_min_comm(
-    shares: &mut [f64],
-    unit_px: &[f64],
-    old_vals: &[f64],
-    target_vals: &[f64],
-    can_buy: &[bool],
-    can_sell: &[bool],
-    cash: f64,
-    fee_split: PpFeeSplit,
-    adv_row: Option<&[f64]>,
-    sell_before_buy: bool,
-) -> (f64, f64) {
-    let n = shares.len();
-    let mut new_cash = cash;
-    let mut total_traded = 0.0;
-    let mut new_vals = old_vals.to_vec();
-
-    let run_sells = |nv: &mut [f64], cur_cash: &mut f64, traded: &mut f64| {
-        for (i, (((nv_slot, &old_raw), &tgt_raw), &cs)) in nv
-            .iter_mut()
-            .zip(old_vals.iter())
-            .zip(target_vals.iter())
-            .zip(can_sell.iter())
-            .enumerate()
-        {
-            let old_v = old_raw.max(0.0);
-            let tgt = tgt_raw.max(0.0);
-            if cs && tgt < old_v {
-                let sv = old_v - tgt;
-                let adv_i = adv_row.and_then(|r| r.get(i).copied());
-                let fee = fee_split.fill_cost(sv, false, adv_i);
-                *cur_cash += sv - fee;
-                *traded += sv;
-                *nv_slot = tgt;
-            }
-        }
-    };
-
-    let run_buys = |nv: &mut [f64], cur_cash: &mut f64, traded: &mut f64| {
-        let mut buy_vals = vec![0.0_f64; n];
-        let mut need_cash = 0.0_f64;
-        let mut n_active_buys = 0usize;
-        for (i, (((bv_slot, &old_raw), &tgt_raw), &cb)) in buy_vals
-            .iter_mut()
-            .zip(old_vals.iter())
-            .zip(target_vals.iter())
-            .zip(can_buy.iter())
-            .enumerate()
-        {
-            let old_v = old_raw.max(0.0);
-            let tgt = tgt_raw.max(0.0);
-            if cb && tgt > old_v {
-                let bv = tgt - old_v;
-                let adv_i = adv_row.and_then(|r| r.get(i).copied());
-                let fee = fee_split.fill_cost(bv, true, adv_i);
-                *bv_slot = bv;
-                need_cash += bv + fee;
-                n_active_buys += 1;
-            }
-        }
-        let avail = cur_cash.max(0.0);
-        if need_cash > avail && need_cash > 1e-12 && n_active_buys > 0 {
-            // Iteratively shrink buy notionals so total outlay + min_commission fits in avail.
-            for _ in 0..6 {
-                let total_out: f64 = buy_vals
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &bv)| bv > 1e-12)
-                    .map(|(i, &bv)| {
-                        let adv_i = adv_row.and_then(|r| r.get(i).copied());
-                        bv + fee_split.fill_cost(bv, true, adv_i)
-                    })
-                    .sum();
-                if total_out <= avail + 1e-9 || total_out <= 1e-12 {
-                    break;
-                }
-                let scale = (avail / total_out).clamp(0.0, 1.0) * 0.999999;
-                for bv in &mut buy_vals {
-                    *bv *= scale;
-                }
-            }
-        }
-        for (i, (&bv, nv_slot)) in buy_vals.iter().zip(nv.iter_mut()).enumerate() {
-            if bv > 1e-12 {
-                let adv_i = adv_row.and_then(|r| r.get(i).copied());
-                let fee = fee_split.fill_cost(bv, true, adv_i);
-                if bv + fee <= *cur_cash + 1e-6 {
-                    *cur_cash = (*cur_cash - bv - fee).max(0.0);
-                    *traded += bv;
-                    *nv_slot += bv;
-                }
-            }
-        }
-    };
-
-    if sell_before_buy {
-        run_sells(&mut new_vals, &mut new_cash, &mut total_traded);
-        run_buys(&mut new_vals, &mut new_cash, &mut total_traded);
-    } else {
-        run_buys(&mut new_vals, &mut new_cash, &mut total_traded);
-        run_sells(&mut new_vals, &mut new_cash, &mut total_traded);
-    }
-
-    for ((sh, &upx), &nv) in shares.iter_mut().zip(unit_px.iter()).zip(new_vals.iter()) {
-        if upx.is_finite() && upx > 0.0 {
-            *sh = (nv / upx).max(0.0);
-            if *sh < 1e-12 {
-                *sh = 0.0;
-            }
-        }
-    }
-    if new_cash.abs() < 1e-10 {
-        new_cash = 0.0;
-    }
-    (new_cash, total_traded)
-}
-
-fn max_lots_for_cap_pp(cur_shares: f64, px: f64, lot: f64, cap: Option<f64>) -> Option<f64> {
-    let cap_val = cap?;
-    if cap_val.is_infinite() && cap_val.is_sign_positive() {
-        return None;
-    }
-    if !cap_val.is_finite() {
-        return Some(0.0);
-    }
-    let headroom = cap_val + 1e-9 - cur_shares * px;
-    if headroom <= 0.0 {
-        return Some(0.0);
-    }
-    let mut max_lots = (headroom / (px * lot)).floor();
-    if max_lots >= 1.0 && (cur_shares + max_lots * lot) * px > cap_val + 1e-9 {
-        max_lots -= 1.0;
-    }
-    Some(max_lots.max(0.0))
-}
-
-/// Long-only integer-lot settlement with brokerage-only minimum commission (`AF-134`, `AF-152`),
-/// matching `alfars-executor/src/nav_account.rs::settle_lot_rebalance_step_with_fees` across
-/// `Floor`, `Nearest`, and `GreedyTopup` (Phase 1 sells + Phase 2 scaled buys + Phase 3
-/// greedy 1-lot top-up).
-#[allow(clippy::too_many_arguments)]
-fn settle_long_only_lot_with_min_comm(
-    shares: &mut [f64],
-    unit_px: &[f64],
-    target_vals: &[f64],
-    can_buy: &[bool],
-    can_sell: &[bool],
-    cash: f64,
-    fee_split: PpFeeSplit,
-    lot_size: usize,
-    adv_row: Option<&[f64]>,
-    lot_rounding: alfars_executor::LotRoundingPolicy,
-    max_vals: Option<&[f64]>,
-    sell_before_buy: bool,
-) -> (f64, f64) {
-    let n = shares
-        .len()
-        .min(unit_px.len())
-        .min(target_vals.len())
-        .min(can_buy.len())
-        .min(can_sell.len());
-    let lot = lot_size.max(1) as f64;
-    let mut new_cash = cash;
-    let mut total_traded = 0.0;
-
-    let mut initial_pos_val = 0.0;
-    for (&s_i, &px) in shares.iter().zip(unit_px.iter()).take(n) {
-        if px.is_finite() && px > 0.0 && s_i > 1e-12 {
-            initial_pos_val += s_i * px;
-        }
-    }
-    let total_eq = (cash + initial_pos_val).max(1e-12);
-
-    let track_phase1_sells = !matches!(lot_rounding, alfars_executor::LotRoundingPolicy::Floor);
-    let mut sold_in_phase1 = if track_phase1_sells {
-        vec![false; n]
-    } else {
-        Vec::new()
-    };
-    let mut bought_in_phase = if !sell_before_buy {
-        vec![false; n]
-    } else {
-        Vec::new()
-    };
-
-    let run_sells = |sh: &mut [f64],
-                     cur_cash: &mut f64,
-                     traded: &mut f64,
-                     sold_flags: &mut [bool],
-                     skip_bought: &[bool]| {
-        for (i, (((s_slot, &px), &tgt_raw), &sell_ok)) in sh
-            .iter_mut()
-            .zip(unit_px.iter())
-            .zip(target_vals.iter())
-            .zip(can_sell.iter())
-            .enumerate()
-            .take(n)
-        {
-            if skip_bought.get(i).copied().unwrap_or(false)
-                || !sell_ok
-                || !px.is_finite()
-                || px <= 0.0
-                || *s_slot <= 1e-12
-            {
-                continue;
-            }
-            let cur_val = *s_slot * px;
-            let tgt_val = tgt_raw.max(0.0);
-            if tgt_val >= cur_val {
-                continue;
-            }
-            let desired_sell_shares = (cur_val - tgt_val) / px;
-            let sell_shares = if tgt_val <= 1e-12 {
-                // Full liquidation clears any odd-lot residual cleanly.
-                *s_slot
-            } else {
-                ((desired_sell_shares / lot).round() * lot).min(*s_slot)
-            };
-            if sell_shares <= 1e-12 {
-                continue;
-            }
-            let sv = sell_shares * px;
-            let adv_i = adv_row.and_then(|r| r.get(i).copied());
-            let fee = fee_split.fill_cost(sv, false, adv_i);
-            *s_slot = (*s_slot - sell_shares).max(0.0);
-            if *s_slot < 1e-12 {
-                *s_slot = 0.0;
-            }
-            if let Some(sold_slot) = sold_flags.get_mut(i) {
-                *sold_slot = true;
-            }
-            *cur_cash += sv - fee;
-            *traded += sv;
-        }
-    };
-
-    let run_buys = |sh: &mut [f64], cur_cash: &mut f64, traded: &mut f64, sold_flags: &[bool]| {
-        // Phase 2: Buys in integer lots respecting proportional cash scaling & min_commission.
-        let mut buy_intents: Vec<(usize, f64)> = Vec::new();
-        let mut gross_need = 0.0;
-        for (i, (((&s_i, &px), &tgt_raw), &buy_ok)) in sh
-            .iter()
-            .zip(unit_px.iter())
-            .zip(target_vals.iter())
-            .zip(can_buy.iter())
-            .enumerate()
-            .take(n)
-        {
-            if !buy_ok || !px.is_finite() || px <= 0.0 {
-                continue;
-            }
-            if track_phase1_sells && sold_flags.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            let cur_val = s_i * px;
-            let tgt_val = tgt_raw.max(0.0);
-            if tgt_val <= cur_val {
-                continue;
-            }
-            let want_val = tgt_val - cur_val;
-            let adv_i = adv_row.and_then(|r| r.get(i).copied());
-            let want_fee = fee_split.fill_cost(want_val, true, adv_i);
-            gross_need += want_val + want_fee;
-            buy_intents.push((i, want_val));
-        }
-        let scale = if gross_need > *cur_cash && gross_need > 1e-12 {
-            (*cur_cash / gross_need).max(0.0)
-        } else {
-            1.0
-        };
-
-        let track_buys = matches!(
-            lot_rounding,
-            alfars_executor::LotRoundingPolicy::GreedyTopup
-        );
-        let mut bought_val = if track_buys { vec![0.0; n] } else { Vec::new() };
-        let mut bought_fee = if track_buys { vec![0.0; n] } else { Vec::new() };
-        let buy_base_rate = fee_split.buy_comm + fee_split.buy_extra;
-
-        for (i, want_val) in buy_intents {
-            let Some(&px) = unit_px.get(i) else {
-                continue;
-            };
-            let Some(s_slot) = sh.get_mut(i) else {
-                continue;
-            };
-            let scaled_val = want_val * scale;
-            let adv_i = adv_row.and_then(|r| r.get(i).copied());
-            let r_b = buy_base_rate + fee_split.impact_rate(scaled_val, adv_i);
-
-            let mut target_lots = match lot_rounding {
-                alfars_executor::LotRoundingPolicy::Floor
-                | alfars_executor::LotRoundingPolicy::GreedyTopup => {
-                    (scaled_val / (px * lot)).floor()
-                }
-                alfars_executor::LotRoundingPolicy::Nearest => (scaled_val / (px * lot)).round(),
-            };
-            if let Some(caps) = max_vals
-                && let Some(cap_lots) = max_lots_for_cap_pp(*s_slot, px, lot, caps.get(i).copied())
-            {
-                target_lots = target_lots.min(cap_lots);
-            }
-
-            let max_lots_by_cash = (*cur_cash / (px * lot * (1.0 + r_b))).floor();
-            let mut lots = target_lots.min(max_lots_by_cash).max(0.0);
-            if lots < 1.0 {
-                continue;
-            }
-
-            while lots >= 1.0 {
-                let buy_shares = lots * lot;
-                let bv = buy_shares * px;
-                let fee = fee_split.fill_cost(bv, true, adv_i);
-                if bv + fee <= *cur_cash {
-                    *s_slot += buy_shares;
-                    *cur_cash -= bv + fee;
-                    *traded += bv;
-                    if track_buys {
-                        if let Some(slot) = bought_val.get_mut(i) {
-                            *slot = bv;
-                        }
-                        if let Some(slot) = bought_fee.get_mut(i) {
-                            *slot = fee;
-                        }
-                    }
-                    break;
-                }
-                lots -= 1.0;
-            }
-        }
-
-        // Phase 3 (GreedyTopup): allocate 1-lot increments to buyable assets ordered by
-        // descending positive weight deficit (tie-break: ascending asset index), strictly
-        // enforcing per-asset ceiling and post-fee cash conservation.
-        if matches!(
-            lot_rounding,
-            alfars_executor::LotRoundingPolicy::GreedyTopup
-        ) && *cur_cash > 0.0
-        {
-            loop {
-                let mut best: Option<(usize, f64, f64, f64, f64, f64)> = None;
-                for (i, ((((&s_i, &px), &tgt_val), &buy_ok), (&sold, (&bv_prev, &bf_prev)))) in sh
-                    .iter()
-                    .zip(unit_px.iter())
-                    .zip(target_vals.iter())
-                    .zip(can_buy.iter())
-                    .zip(
-                        sold_flags
-                            .iter()
-                            .zip(bought_val.iter().zip(bought_fee.iter())),
-                    )
-                    .enumerate()
-                    .take(n)
-                {
-                    if sold || !buy_ok {
-                        continue;
-                    }
-                    if !px.is_finite() || px <= 0.0 {
-                        continue;
-                    }
-                    if !tgt_val.is_finite() || tgt_val <= 0.0 {
-                        continue;
-                    }
-                    let cur_val = s_i * px;
-                    let deficit_w = tgt_val / total_eq - cur_val / total_eq;
-                    if deficit_w <= 1e-12 {
-                        continue;
-                    }
-
-                    let next_shares = s_i + lot;
-                    if let Some(caps) = max_vals {
-                        if let Some(cap) = caps.get(i).copied()
-                            && (cap.is_nan() || next_shares * px > cap + 1e-9)
-                        {
-                            continue;
-                        }
-                    } else {
-                        let max_shares = ((tgt_val / (px * lot)).floor() + 1.0) * lot;
-                        if next_shares > max_shares + 1e-9 {
-                            continue;
-                        }
-                    }
-
-                    let lot_val = lot * px;
-                    let adv_i = adv_row.and_then(|r| r.get(i).copied());
-                    let new_bv = bv_prev + lot_val;
-                    let new_fee = fee_split.fill_cost(new_bv, true, adv_i);
-                    let inc_fee = (new_fee - bf_prev).max(0.0);
-                    if lot_val + inc_fee > *cur_cash {
-                        continue;
-                    }
-
-                    let is_better = match best {
-                        None => true,
-                        Some((_, best_def, _, _, _, _)) => deficit_w > best_def,
-                    };
-                    if is_better {
-                        best = Some((i, deficit_w, lot_val, inc_fee, new_bv, new_fee));
-                    }
-                }
-
-                let Some((i, _, lot_val, inc_fee, new_bv, new_fee)) = best else {
-                    break;
-                };
-                if let Some(slot) = sh.get_mut(i) {
-                    *slot += lot;
-                }
-                if let Some(slot) = bought_val.get_mut(i) {
-                    *slot = new_bv;
-                }
-                if let Some(slot) = bought_fee.get_mut(i) {
-                    *slot = new_fee;
-                }
-                *cur_cash -= lot_val + inc_fee;
-                *traded += lot_val;
-            }
-        }
-    };
-
-    if sell_before_buy {
-        run_sells(
-            shares,
-            &mut new_cash,
-            &mut total_traded,
-            &mut sold_in_phase1,
-            &[],
-        );
-        run_buys(shares, &mut new_cash, &mut total_traded, &sold_in_phase1);
-    } else {
-        let pre_buy_shares = shares.to_vec();
-        run_buys(shares, &mut new_cash, &mut total_traded, &sold_in_phase1);
-        for (slot, (&before, &after)) in bought_in_phase
-            .iter_mut()
-            .zip(pre_buy_shares.iter().zip(shares.iter()))
-        {
-            if after > before + 1e-12 {
-                *slot = true;
-            }
-        }
-        run_sells(
-            shares,
-            &mut new_cash,
-            &mut total_traded,
-            &mut sold_in_phase1,
-            &bought_in_phase,
-        );
-    }
-
-    if new_cash.abs() < 1e-10 {
-        new_cash = 0.0;
-    }
-    (new_cash, total_traded)
-}
-
-// ---------------------------------------------------------------------------
-// AF-125: Bounded Session-Level Pseudo-Prod Target-Weight LRU Cache
-// ---------------------------------------------------------------------------
-
-const PSEUDO_PROD_CACHE_CAPACITY: usize = 16;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PseudoProdCacheKey {
-    lab_instance_id: u64,
-    mem_table_gen: u64,
-    cutoff_micros: Option<u64>,
-    data_range: Option<(NaiveDate, NaiveDate)>,
-    default_mask: Option<String>,
-    univ_digest: String,
-    signal_opt_fp: String,
-    fit_win_iso: Option<(String, String)>,
-    win_start_iso: String,
-    win_end_iso: String,
-    extra_lag: usize,
-    refit_mode: String,
-}
-
-#[derive(Debug, Clone)]
-struct PseudoProdTargetCacheEntry {
-    symbols: Vec<String>,
-    signals: Vec<f64>,
-    target_weights: Vec<f64>,
-    solver_statuses: Vec<String>,
-    day_caps: Vec<Option<Vec<f64>>>,
-}
-
-static PSEUDO_PROD_TARGET_CACHE: OnceLock<
-    Mutex<VecDeque<(PseudoProdCacheKey, Arc<PseudoProdTargetCacheEntry>)>>,
-> = OnceLock::new();
-
-fn pseudo_prod_cache_get(key: &PseudoProdCacheKey) -> Option<Arc<PseudoProdTargetCacheEntry>> {
-    let lock = PSEUDO_PROD_TARGET_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
-    let mut guard = lock.lock().ok()?;
-    let pos = guard.iter().position(|(k, _)| k == key)?;
-    let entry = guard.remove(pos)?;
-    let val = Arc::clone(&entry.1);
-    guard.push_back(entry);
-    Some(val)
-}
-
-fn pseudo_prod_cache_put(key: PseudoProdCacheKey, val: Arc<PseudoProdTargetCacheEntry>) {
-    let lock = PSEUDO_PROD_TARGET_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
-    if let Ok(mut guard) = lock.lock() {
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
-            guard.remove(pos);
-        }
-        while guard.len() >= PSEUDO_PROD_CACHE_CAPACITY {
-            guard.pop_front();
-        }
-        guard.push_back((key, val));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// AF-130: Dominant-Contract Routing Panel Extraction from Lab Table
-// ---------------------------------------------------------------------------
-
-fn resolve_table_string_column<'a>(
-    mem_state: &'a InMemoryLabState,
-    logical_name: &str,
-) -> Option<&'a StringArray> {
-    let table = &mem_state.table;
-    if let Some(ColumnData::Str(arr)) = table.column(logical_name) {
-        return Some(arr);
-    }
-    if let Some(ref aliases) = mem_state.env_opts.aliases {
-        if let Some(target) = aliases.get(logical_name)
-            && let Some(ColumnData::Str(arr)) = table.column(target)
-        {
-            return Some(arr);
-        }
-        for (phys, aliased) in aliases {
-            if aliased == logical_name
-                && let Some(ColumnData::Str(arr)) = table.column(phys)
-            {
-                return Some(arr);
-            }
-        }
-    }
-    if let Some(ref rename) = mem_state.env_opts.rename {
-        for (phys, renamed) in rename {
-            if renamed == logical_name
-                && let Some(ColumnData::Str(arr)) = table.column(phys)
-            {
-                return Some(arr);
-            }
-        }
-    }
-    None
-}
-
-fn resolve_table_symbol_column<'a>(mem_state: &'a InMemoryLabState) -> Option<&'a StringArray> {
-    if let Some(ref sym_col) = mem_state.physical_symbol_col
-        && let Some(arr) = resolve_table_string_column(mem_state, sym_col)
-    {
-        return Some(arr);
-    }
-    for candidate in ["symbol", "ts_code", "code", "instrument", "ticker"] {
-        if let Some(arr) = resolve_table_string_column(mem_state, candidate) {
-            return Some(arr);
-        }
-    }
-    None
-}
-
-fn extract_routing_symbol_panel_from_mem_state(
-    mem_state: Option<&InMemoryLabState>,
-    explicit_field: Option<&str>,
-    all_dates: &[alfars_core::temporal::TradingDate],
-    canon_symbols: &[String],
-    cutoff_date: Option<NaiveDate>,
-) -> PyResult<Option<Vec<Option<String>>>> {
-    let field_name = explicit_field.unwrap_or("dominant_contract");
-    let Some(state) = mem_state else {
-        if let Some(explicit) = explicit_field {
-            return Err(PyValueError::new_err(format!(
-                "matching_symbol_field={explicit:?} requires a Lab with an in-memory panel table \
-                 (from_dataframe / from_parquet / from_data_spec)"
-            )));
-        }
-        return Ok(None);
-    };
-    let Some(val_arr) = resolve_table_string_column(state, field_name) else {
-        if let Some(explicit) = explicit_field {
-            return Err(PyValueError::new_err(format!(
-                "matching_symbol_field={explicit:?} not found as a string column in lab data"
-            )));
-        }
-        return Ok(None);
-    };
-    let Some(sym_arr) = resolve_table_symbol_column(state) else {
-        return Err(PyValueError::new_err(format!(
-            "matching_symbol_field={field_name:?}: could not locate symbol column in lab data"
-        )));
-    };
-    let Some(date_col_data) = state.table.column(&state.physical_date_col) else {
-        return Err(PyValueError::new_err(format!(
-            "matching_symbol_field={field_name:?}: date column {:?} not found in lab data",
-            state.physical_date_col
-        )));
-    };
-
-    let (date_days, date_valid) = date_col_data.to_date32();
-    let cutoff_days = cutoff_date.map(naive_date_to_epoch_days);
-    let mut date_to_row: HashMap<i32, usize> = HashMap::with_capacity(all_dates.len());
-    for (t, d) in all_dates.iter().enumerate() {
-        let ed = naive_date_to_epoch_days(d.date().as_naive());
-        if cutoff_days.is_none_or(|c| ed <= c) {
-            date_to_row.insert(ed, t);
-        }
-    }
-    let sym_to_col: HashMap<&str, usize> = canon_symbols
-        .iter()
-        .enumerate()
-        .map(|(j, s)| (s.as_str(), j))
-        .collect();
-    let n_dates = all_dates.len();
-    let n_syms = canon_symbols.len();
-    let mut panel: Vec<Option<String>> = vec![None; n_dates * n_syms];
-    let n_rows = state.table.num_rows();
-    for r in 0..n_rows {
-        if date_valid.get(r).copied().unwrap_or(0) == 0 {
-            continue;
-        }
-        let Some(&ed) = date_days.get(r) else {
-            continue;
-        };
-        let Some(&t) = date_to_row.get(&ed) else {
-            continue;
-        };
-        if sym_arr.is_null(r) || val_arr.is_null(r) {
-            continue;
-        }
-        let sym = sym_arr.value(r).trim();
-        let routed = val_arr.value(r).trim();
-        if routed.is_empty() {
-            continue;
-        }
-        if let Some(&j) = sym_to_col.get(sym)
-            && let Some(slot) = panel.get_mut(t * n_syms + j)
-        {
-            *slot = Some(routed.to_string());
-        }
-    }
-    Ok(Some(panel))
-}
-
-/// Chronological day-by-day pseudo-production replay (`AF-102`, `AF-108`, `AF-114`,
-/// `AF-119`, `AF-125`, `AF-126`, `AF-128`, `AF-130`, `AF-132`, `AF-133`, `AF-134`).
+/// Chronological day-by-day pseudo-production replay engine (`AF-102`, `AF-108`, `AF-120`..`AF-134`, `AF-157`).
 ///
-/// Supports the full three-tier `matching` enum contract (`"bar"` daily bar settlement,
-/// `"snapshot"` multi-level L1/L2 depth-book sweep replay, and `"lob"` L2/L3 MBO
-/// deterministic price-time FIFO queue replay), strictly enforces
-/// `window[1] <= lab.cutoff` (`LookaheadError`), hoists cutoff-bounded panel evaluation
-/// ONCE before the loop while slicing strictly `..=as_of_idx`, supports signed long/short
-/// accounts, contract multipliers, brokerage-only `min_commission`, dominant-contract
-/// routing with two-leg rolls, hold-day fast paths, and bounded target-weight caching.
+/// Thin PyO3 shell extracting Python arguments and delegating the full hoisted chronological
+/// replay, settlement, routing, intraday matching, and target-weight caching engine to pure-Rust
+/// `PipelineRunner::run_pseudo_prod`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_pseudo_prod_for_lab<'py>(
     py: Python<'py>,
@@ -9711,7 +5658,6 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
     execution: Option<&Bound<'py, PyAny>>,
     matching_symbol_field: Option<&str>,
 ) -> PyResult<PyPseudoProdResult> {
-    // 1. Lock three-tier `matching` enum contract.
     let intraday_mode: Option<alfars_lab::pseudo_prod_intraday::IntradayMatchMode> = match matching
     {
         "bar" => None,
@@ -9733,29 +5679,24 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
         None
     };
 
-    if !initial_cash.is_finite() || initial_cash <= 0.0 {
-        return Err(PyValueError::new_err(format!(
-            "initial_cash must be finite and > 0.0 (got {initial_cash})"
-        )));
-    }
     let parsed_refit_mode = alfars_lab::live_predict::LiveRefitMode::parse(refit_mode)
         .map_err(|e| PyValueError::new_err(format!("{e}")))?;
 
-    // 2. Resolve ExecutionSpec and pipeline metadata.
-    let (pipe_exec, pipe_opt, pipe_universes, signal_opt_fp): (
-        Option<alfars_lab::reports::ExecutionSpec>,
-        Option<PyBookSpec>,
-        Vec<UniverseSpecDto>,
+    let (spec, ext_factors, pipe_opt, signal_opt_fp): (
+        PipelineSpec,
+        BTreeMap<String, ExternalFactorPanel>,
+        Option<PipelineBookConfig>,
         Option<String>,
     ) = if let Ok(p) = pipeline.extract::<PyRef<'_, PyPipeline>>() {
         (
-            p.spec.execution.clone(),
-            p.optimizer.clone(),
-            p.spec.universes.clone(),
+            p.spec.clone(),
+            external_factor_panels(&p.external_factors),
+            p.optimizer.as_ref().map(book_spec_to_config),
             p.signal_opt_fingerprint(py).ok(),
         )
     } else if let Ok(expr) = pipeline.extract::<String>() {
-        (None, None, Vec::new(), Some(format!("expr:{expr}")))
+        let fp = format!("expr:{expr}");
+        (expr_to_pipeline_spec(expr), BTreeMap::new(), None, Some(fp))
     } else {
         return Err(PyTypeError::new_err(format!(
             "run_pseudo_prod expects a Pipeline or factor Expr str (got {})",
@@ -9763,9 +5704,9 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
         )));
     };
 
-    if !pipe_universes.is_empty() {
-        let mut univ_args = Vec::with_capacity(pipe_universes.len());
-        for dto in &pipe_universes {
+    if !spec.universes.is_empty() {
+        let mut univ_args = Vec::with_capacity(spec.universes.len());
+        for dto in &spec.universes {
             univ_args.push(universe_dto_to_py(py, dto)?);
         }
         let args_tuple = PyTuple::new(py, univ_args)?;
@@ -9774,7 +5715,7 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
             .call(args_tuple, None)?;
     }
 
-    let exec_spec: alfars_lab::reports::ExecutionSpec = if let Some(e_obj) = execution
+    let exec_override: Option<alfars_lab::reports::ExecutionSpec> = if let Some(e_obj) = execution
         && !e_obj.is_none()
     {
         let e = e_obj.extract::<PyRef<'_, PyExecutionSpec>>().map_err(|_| {
@@ -9783,64 +5724,14 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
                 py_type_name(e_obj)
             ))
         })?;
-        e.inner.clone()
-    } else if let Some(pe) = pipe_exec {
-        pe
+        Some(e.inner.clone())
     } else {
-        alfars_lab::reports::ExecutionSpec {
-            tier: "t2".to_string(),
-            sizing: Some("nav".to_string()),
-            execution: "open".to_string(),
-            booksize: initial_cash,
-            ..Default::default()
-        }
+        None
     };
 
-    let eff_lot_rounding_str = lot_rounding.unwrap_or(exec_spec.lot_rounding.as_str());
-    let lot_rounding_policy = parse_lot_rounding_local(eff_lot_rounding_str)?;
+    let fit_window_nd = opt_window_to_naive_pair(fit_window, "fit_window")?;
+    let window_nd = opt_window_to_naive_pair(window, "window")?;
 
-    let exec_field: &str = match exec_spec.execution.as_str() {
-        "open" => "open",
-        "vwap" => "vwap",
-        "close" => "close",
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "unknown execution price {other:?} (expected 'open', 'vwap', or 'close')"
-            )));
-        }
-    };
-
-    let fee_schedule_val = parse_fee_schedule(exec_spec.fee_schedule.as_deref())?;
-    let limit_rule_val = parse_limit_rule(&exec_spec.limit_rule)?;
-    let eff_limit_rule = match limit_rule_val {
-        alfars_lab::t2_weights::LimitRule::Auto => match fee_schedule_val {
-            alfars_lab::t2_weights::FeeSchedule::CnCbPit => {
-                alfars_lab::t2_weights::LimitRule::CnCbPit
-            }
-            alfars_lab::t2_weights::FeeSchedule::CnAsharePit => {
-                alfars_lab::t2_weights::LimitRule::CnAsharePit
-            }
-            alfars_lab::t2_weights::FeeSchedule::Constant => {
-                alfars_lab::t2_weights::LimitRule::ColumnsOnly
-            }
-        },
-        other => other,
-    };
-    let slippage_model = match exec_spec.slippage_model.as_str() {
-        "flat" => alfars_executor::NavSlippageModel::Flat,
-        "sqrt_impact" => alfars_executor::NavSlippageModel::SqrtImpact {
-            impact_bps: exec_spec.impact_bps,
-            adv_floor: exec_spec.adv_floor,
-        },
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "unknown slippage_model {other:?} (expected 'flat' or 'sqrt_impact')"
-            )));
-        }
-    };
-
-    // 3. Enforce strict cutoff boundary (`window[1] <= lab.cutoff`, zero OOS peek) and
-    //    snapshot session metadata for AF-125 cache keying and AF-130 routing panel extraction.
     let py_lab = lab.extract::<PyRef<'_, PyLab>>()?;
     let lab_instance_id = py_lab.instance_id;
     let inner_arc = Arc::clone(&py_lab.inner);
@@ -9853,1458 +5744,67 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
         let dm = sess
             .default_mask
             .as_ref()
-            .and_then(|m| m.bind(py).extract::<String>().ok());
+            .and_then(|m| m.bind(py).extract::<String>().ok())
+            .filter(|s| !s.is_empty());
         let mut u_parts: Vec<Value> = Vec::new();
         for (k, u) in &sess.universe_specs {
             u_parts.push(serde_json::json!([k, u.expr, u.parent]));
         }
-        for (k, v) in &sess.field_universes {
-            u_parts.push(serde_json::json!(["field", k, v]));
+        for (k, f) in &sess.field_universes {
+            u_parts.push(serde_json::json!(["field", k, f]));
         }
-        let ud = canonical_sha256_prefix16(&Value::Array(u_parts));
-        (sess.data_range, dm, ud)
+        let digest = canonical_sha256_prefix16(&Value::Array(u_parts));
+        (sess.data_range, dm, digest)
     };
     drop(py_lab);
 
-    let (cutoff_date, cutoff_micros): (Option<NaiveDate>, Option<u64>) = {
-        let g = checked_lab(&inner_arc)?;
-        match g.epoch_snapshot() {
-            Some((ts, _)) => {
-                let last_micros = ts.micros().saturating_sub(1);
-                let nd = chrono::DateTime::from_timestamp_micros(last_micros as i64)
-                    .map(|dt| dt.date_naive());
-                (nd, Some(ts.micros()))
-            }
-            None => (None, None),
-        }
-    };
-
-    let parsed_window: Option<(NaiveDate, NaiveDate)> = match window {
-        Some(w) if !w.is_none() => {
-            let (ws, we) = parse_window_pair(w, "window")?;
-            if ws > we {
-                return Err(PyValueError::new_err("window start must be <= end"));
-            }
-            if let Some(c) = cutoff_date
-                && we > c
-            {
-                return Err(LookaheadError::new_err(format!(
-                    "run_pseudo_prod window end {} exceeds lab.cutoff ({})",
-                    we.format("%Y-%m-%d"),
-                    c.format("%Y-%m-%d")
-                )));
-            }
-            Some((ws, we))
-        }
-        _ => None,
-    };
-
-    let (fit_window_range, fit_end_opt, fit_win_iso): (
-        Option<alfars_core::temporal::DateRange>,
-        Option<NaiveDate>,
-        Option<(String, String)>,
-    ) = match fit_window {
-        Some(fw) if !fw.is_none() => {
-            let (fs, fe) = parse_window_pair(fw, "fit_window")?;
-            let sd = naive_date_to_temporal(fs)?;
-            let ed = naive_date_to_temporal(fe)?;
-            let dr = alfars_core::temporal::DateRange::new(sd, ed)
-                .ok_or_else(|| PyValueError::new_err("fit_window start must be <= end"))?;
-            (
-                Some(dr),
-                Some(fe),
-                Some((
-                    fs.format("%Y-%m-%d").to_string(),
-                    fe.format("%Y-%m-%d").to_string(),
-                )),
-            )
-        }
-        _ => (None, None, None),
-    };
-
-    // 4. Load unmasked `close`, execution price (`open`/`vwap`/`close`), and optional
-    //    `volume` / `adv` / tradability / limit / contract_multiplier panels once (`<= cutoff`).
-    let want_adv = exec_spec.adv_field.is_some()
-        || matches!(
-            slippage_model,
-            alfars_executor::NavSlippageModel::SqrtImpact { .. }
-        );
-    let adv_expr_str = exec_spec
-        .adv_field
-        .clone()
-        .unwrap_or_else(|| "amount".to_string());
-    let exec_field_owned = exec_field.to_string();
-    let want_tradable = exec_spec.tradable;
-    let want_limit_cols =
-        want_tradable && eff_limit_rule != alfars_lab::t2_weights::LimitRule::None;
-    let want_vwap_hl = want_tradable
-        && exec_field_owned == "vwap"
-        && matches!(
-            eff_limit_rule,
-            alfars_lab::t2_weights::LimitRule::CnCbPit
-                | alfars_lab::t2_weights::LimitRule::CnAsharePit
-        );
-    let mult_field_opt: Option<String> = match &exec_spec.contract_multiplier {
-        Some(alfars_lab::ContractMultiplierSpec::Field(f)) => Some(f.clone()),
-        _ => None,
-    };
-
-    struct PseudoProdOptionalPanels {
-        vol: Option<Vec<f64>>,
-        adv: Option<Vec<f64>>,
-        trad: Option<Vec<f64>>,
-        susp: Option<Vec<f64>>,
-        up_limit: Option<Vec<f64>>,
-        down_limit: Option<Vec<f64>>,
-        low: Option<Vec<f64>>,
-        high: Option<Vec<f64>>,
-        mult_field: Option<Vec<f64>>,
-    }
-
-    let (all_dates, canon_symbols, close_mat, exec_mat, opt_panels) = {
-        let inner_for_detach = Arc::clone(&inner_arc);
-        let mult_field_clone = mult_field_opt.clone();
-        py.detach(move || {
-            let mut lab_guard = checked_lab(&inner_for_detach)?;
-            let cap = lab_guard.budget_max_bytes().unwrap_or(8_589_934_592);
-            let eff_threads = lab_guard.budget_max_threads();
-            let mut req_items: Vec<(String, String)> =
-                vec![("__pp_close".to_string(), "close".to_string())];
-            if exec_field_owned != "close" {
-                req_items.push(("__pp_exec".to_string(), exec_field_owned.clone()));
-            }
-            let px_raw = alfars_lab::factor_matrix::eval_raw_factor_matrix_many(
-                &mut lab_guard,
-                &req_items,
-                "long",
-                None,
-                None,
-                "CN",
-                cap,
-                eff_threads,
-            )
-            .map_err(lab_err)?;
-            if !px_raw.failures.is_empty() {
-                return Err(PyValueError::new_err(format!(
-                    "run_pseudo_prod failed loading price panel(s): {:?}",
-                    px_raw.failures
-                )));
-            }
-            if px_raw.dates.is_empty() || px_raw.codes.is_empty() {
-                return Err(PyValueError::new_err(
-                    "run_pseudo_prod price panel is empty",
-                ));
-            }
-
-            let n_dates = px_raw.dates.len();
-            let n_syms = px_raw.codes.len();
-            let mut sym_order: Vec<usize> = (0..n_syms).collect();
-            sym_order.sort_by(|&a, &b| px_raw.codes.get(a).cmp(&px_raw.codes.get(b)));
-            let canon_symbols: Vec<String> = sym_order
-                .iter()
-                .filter_map(|&i| px_raw.codes.get(i).cloned())
-                .collect();
-
-            let raw_close = px_raw
-                .values
-                .iter()
-                .find(|(k, _)| k == "__pp_close")
-                .map(|(_, v)| v.as_slice())
-                .ok_or_else(|| {
-                    PyRuntimeError::new_err("run_pseudo_prod missing evaluated close panel")
-                })?;
-            let raw_exec = if exec_field_owned == "close" {
-                raw_close
-            } else {
-                px_raw
-                    .values
-                    .iter()
-                    .find(|(k, _)| k == "__pp_exec")
-                    .map(|(_, v)| v.as_slice())
-                    .ok_or_else(|| {
-                        PyRuntimeError::new_err(format!(
-                            "run_pseudo_prod missing evaluated {exec_field_owned:?} panel"
-                        ))
-                    })?
-            };
-
-            let mut close_mat = vec![f64::NAN; n_dates * n_syms];
-            let mut exec_mat = vec![f64::NAN; n_dates * n_syms];
-            for (t, (dst_c, dst_e)) in close_mat
-                .chunks_exact_mut(n_syms)
-                .zip(exec_mat.chunks_exact_mut(n_syms))
-                .enumerate()
-            {
-                let off = t * n_syms;
-                for (cj, &orig_j) in sym_order.iter().enumerate() {
-                    if let (Some(dc), Some(&rc)) = (dst_c.get_mut(cj), raw_close.get(off + orig_j))
-                    {
-                        *dc = rc;
-                    }
-                    if let (Some(de), Some(&re)) = (dst_e.get_mut(cj), raw_exec.get(off + orig_j)) {
-                        *de = re;
-                    }
-                }
-            }
-
-            let load_optional_panel =
-                |lg: &mut alfars_lab::AlfarsLab, key: &str, expr: &str| -> Option<Vec<f64>> {
-                    let items = vec![(key.to_string(), expr.to_string())];
-                    let raw_opt = alfars_lab::factor_matrix::eval_raw_factor_matrix_many(
-                        lg,
-                        &items,
-                        "long",
-                        None,
-                        None,
-                        "CN",
-                        cap,
-                        eff_threads,
-                    )
-                    .ok()?;
-                    if raw_opt.dates.is_empty() || raw_opt.codes.is_empty() {
-                        return None;
-                    }
-                    let (_, vals) = raw_opt.values.iter().find(|(k, _)| k == key)?;
-                    Some(align_raw_batch_matrix(
-                        &raw_opt.dates,
-                        &raw_opt.codes,
-                        vals,
-                        &px_raw.dates,
-                        &canon_symbols,
-                    ))
-                };
-
-            let mult_field_panel = match mult_field_clone.as_deref() {
-                Some(fname) => {
-                    let loaded = load_optional_panel(&mut lab_guard, "__pp_mult", fname);
-                    if loaded.is_none() {
-                        return Err(PyValueError::new_err(format!(
-                            "contract_multiplier field {fname:?} not found in panel"
-                        )));
-                    }
-                    loaded
-                }
-                None => None,
-            };
-
-            let opt_panels = PseudoProdOptionalPanels {
-                vol: want_tradable
-                    .then(|| load_optional_panel(&mut lab_guard, "__pp_vol", "volume"))
-                    .flatten(),
-                adv: want_adv
-                    .then(|| load_optional_panel(&mut lab_guard, "__pp_adv", &adv_expr_str))
-                    .flatten(),
-                trad: want_tradable
-                    .then(|| load_optional_panel(&mut lab_guard, "__pp_trad", "tradable"))
-                    .flatten(),
-                susp: want_tradable
-                    .then(|| load_optional_panel(&mut lab_guard, "__pp_susp", "suspended"))
-                    .flatten(),
-                up_limit: want_limit_cols
-                    .then(|| load_optional_panel(&mut lab_guard, "__pp_up_lim", "up_limit"))
-                    .flatten(),
-                down_limit: want_limit_cols
-                    .then(|| load_optional_panel(&mut lab_guard, "__pp_dn_lim", "down_limit"))
-                    .flatten(),
-                low: want_vwap_hl
-                    .then(|| load_optional_panel(&mut lab_guard, "__pp_low", "low"))
-                    .flatten(),
-                high: want_vwap_hl
-                    .then(|| load_optional_panel(&mut lab_guard, "__pp_high", "high"))
-                    .flatten(),
-                mult_field: mult_field_panel,
-            };
-
-            Ok::<_, PyErr>((px_raw.dates, canon_symbols, close_mat, exec_mat, opt_panels))
-        })?
-    };
-
-    // Resolve per-asset contract multipliers (`AF-119`).
-    let mult_vec: Option<Vec<f64>> = alfars_lab::resolve_contract_multipliers(
-        &exec_spec.contract_multiplier,
-        &canon_symbols,
-        opt_panels.mult_field.as_deref(),
-    )
-    .map_err(PyValueError::new_err)?;
-    let mult_at = |i: usize| -> f64 {
-        mult_vec
-            .as_ref()
-            .and_then(|v| v.get(i).copied())
-            .unwrap_or(1.0)
-    };
-
-    let n_all_dates = all_dates.len();
-    let n_syms = canon_symbols.len();
-    let extra_lag = exec_spec.extra_lag_sessions;
-    let min_exec_idx = 1_usize.saturating_add(extra_lag);
-    if n_all_dates <= min_exec_idx {
-        return Err(PyValueError::new_err(format!(
-            "run_pseudo_prod requires at least {} trading sessions (extra_lag_sessions={extra_lag})",
-            min_exec_idx + 1
-        )));
-    }
-
-    // Resolve `win_start_idx..=win_end_idx` within `all_dates`, strictly respecting cutoff.
-    let mut win_start_idx: usize = match parsed_window {
-        Some((ws, _)) => {
-            let ws_core = naive_date_to_temporal(ws)?;
-            all_dates
-                .iter()
-                .position(|d| d.date() >= ws_core)
-                .ok_or_else(|| {
-                    PyValueError::new_err("run_pseudo_prod window contains no trading sessions")
-                })?
-        }
-        None => match fit_end_opt {
-            Some(fe) => {
-                let fe_core = naive_date_to_temporal(fe)?;
-                all_dates
-                    .iter()
-                    .position(|d| d.date() > fe_core)
-                    .ok_or_else(|| {
-                        PyValueError::new_err(
-                            "run_pseudo_prod has no trading sessions after fit_window end",
-                        )
-                    })?
-            }
-            None => min_exec_idx,
-        },
-    };
-    let mut win_end_idx: usize = match parsed_window {
-        Some((_, we)) => {
-            let we_core = naive_date_to_temporal(we)?;
-            all_dates
-                .iter()
-                .rposition(|d| d.date() <= we_core)
-                .ok_or_else(|| {
-                    PyValueError::new_err("run_pseudo_prod window contains no trading sessions")
-                })?
-        }
-        None => n_all_dates - 1,
-    };
-    if let Some(c) = cutoff_date {
-        let c_core = naive_date_to_temporal(c)?;
-        if let Some(c_idx) = all_dates.iter().rposition(|d| d.date() <= c_core) {
-            win_end_idx = win_end_idx.min(c_idx);
-        } else {
-            return Err(PyValueError::new_err(
-                "run_pseudo_prod has no trading sessions <= lab.cutoff",
-            ));
-        }
-    }
-    if win_start_idx < min_exec_idx {
-        if win_end_idx >= min_exec_idx {
-            win_start_idx = min_exec_idx;
-        } else {
-            return Err(PyValueError::new_err(format!(
-                "run_pseudo_prod requires at least {min_exec_idx} prior session(s) before window[0] for causal as_of (extra_lag_sessions={extra_lag})"
-            )));
-        }
-    }
-    if win_start_idx > win_end_idx {
-        return Err(PyValueError::new_err(
-            "run_pseudo_prod resolved empty execution window",
-        ));
-    }
-
-    // 4a. Extract optional dominant-contract routing panel (`AF-130`) when intraday matching
-    //     is active (auto-detecting `"dominant_contract"` or honoring explicit `matching_symbol_field`).
-    let routing_panel: Option<Vec<Option<String>>> = if intraday_mode.is_some() {
-        extract_routing_symbol_panel_from_mem_state(
-            in_memory_state.as_ref(),
-            matching_symbol_field,
-            &all_dates,
-            &canon_symbols,
-            cutoff_date,
-        )?
-    } else {
-        None
-    };
-
-    // 4b. Load & PIT-prune intraday matching index upfront before the daily replay loop.
-    //     Include all routed contract symbols from `routing_panel` (`AF-130`) in `target_sym_set`.
-    let intraday_index: Option<alfars_lab::pseudo_prod_intraday::IntradayMatchIndex> =
-        if let (Some(mode), Some((primary_ts, trades_ts))) = (intraday_mode, intraday_sources) {
-            let eff_cutoff_date: alfars_core::temporal::Date = match cutoff_date {
-                Some(c) => naive_date_to_temporal(c)?,
-                None => all_dates.last().map(|d| d.date()).ok_or_else(|| {
-                    PyValueError::new_err("run_pseudo_prod has no trading sessions")
-                })?,
-            };
-            let mut target_sym_set: std::collections::HashSet<String> =
-                canon_symbols.iter().cloned().collect();
-            if let Some(ref rpanel) = routing_panel {
-                for sym in rpanel.iter().flatten() {
-                    target_sym_set.insert(sym.clone());
-                }
-            }
-            let idx = py
-                .detach(move || {
-                    alfars_lab::pseudo_prod_intraday::load_intraday_match_index(
-                        mode,
-                        &primary_ts,
-                        trades_ts.as_ref(),
-                        eff_cutoff_date,
-                        Some(&target_sym_set),
-                        None,
-                    )
-                })
-                .map_err(map_intraday_err)?;
-            Some(idx)
-        } else {
-            None
-        };
-    let mut intraday_attr: Option<alfars_lab::pseudo_prod_intraday::IntradayExecutionAttribution> =
-        intraday_index.as_ref().map(|_| {
-            alfars_lab::pseudo_prod_intraday::IntradayExecutionAttribution {
-                fill_rate: 1.0,
-                unfilled_ratio: 0.0,
-                ..Default::default()
-            }
-        });
-
-    // Match Matrix `research_opt`'s implicit cadence anchor on the first window date when
-    // `rebalance_every > 1` and `rebalance_anchor` was omitted.
-    let opt_allows_short = pipe_opt.as_ref().is_some_and(|o| {
-        matches!(
-            o.inner.mode,
-            alfars_lab::research_opt::ResearchOptMode::MarketNeutral
-                | alfars_lab::research_opt::ResearchOptMode::Signed
-        )
-    });
-    // AF-125 / AF-154: Only stateless / execution-invariant optimizers may share cached target
-    // weights across execution sweeps; any path-dependent optimizer (cadence hold, turnover
-    // penalty/cap, disqualified Hold, ramp deployment, drift_band, or max_hold_days) depends on
-    // realized holdings `cur_w` and must bypass the cache.
-    let drift_band_opt = pipe_opt.as_ref().and_then(|o| o.inner.drift_band);
-    let max_hold_days_opt = pipe_opt.as_ref().and_then(|o| o.inner.max_hold_days);
-    let opt_disq_policy = pipe_opt
-        .as_ref()
-        .map(|o| o.inner.disqualified_policy)
-        .unwrap_or(alfars_lab::research_opt::DisqualifiedPolicy::ForceExit);
-    let use_drift_trigger =
-        drift_band_opt.is_some_and(|db| db > 0.0) || max_hold_days_opt.is_some();
-    let cache_eligible = pipe_opt.as_ref().is_none_or(|opt| {
-        opt.inner.rebalance_every <= 1
-            && opt.inner.turnover_l1 == 0.0
-            && opt.inner.turnover_l2 == 0.0
-            && opt.inner.max_turnover_1way.is_none()
-            && opt.inner.disqualified_policy != alfars_lab::research_opt::DisqualifiedPolicy::Hold
-            && opt.inner.ramp_daily_deploy >= 1.0
-            && opt.inner.drift_band.is_none()
-            && opt.inner.max_hold_days.is_none()
-    });
-    let anchored_opt_override: Option<PyBookSpec> = if let Some(mut opt_spec) = pipe_opt
-        && opt_spec.inner.rebalance_every > 1
-        && opt_spec.inner.rebalance_anchor.is_none()
-    {
-        let anchor_idx = win_start_idx.saturating_sub(extra_lag);
-        let anchor_date = all_dates.get(anchor_idx).ok_or_else(|| {
-            PyRuntimeError::new_err("run_pseudo_prod failed resolving cadence anchor date")
-        })?;
-        opt_spec.inner.rebalance_anchor =
-            Some(alfars_lab::t2_weights::format_ymd(anchor_date.date()));
-        Some(opt_spec)
-    } else {
-        None
-    };
-
-    // 4c. Check AF-125 bounded session-level target-weight cache before hoisting live context.
-    let win_start_iso = all_dates
-        .get(win_start_idx)
-        .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
-        .unwrap_or_default();
-    let win_end_iso = all_dates
-        .get(win_end_idx)
-        .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
-        .unwrap_or_default();
     let mem_table_gen = in_memory_state.as_ref().map_or(0, |s| s.table_generation);
-    let cache_key: Option<PseudoProdCacheKey> = if cache_eligible {
-        signal_opt_fp.map(|fp| PseudoProdCacheKey {
+    let routing_table = in_memory_state.as_ref().map(|s| RoutingTableInput {
+        table: Arc::clone(&s.table),
+        env_opts: s.env_opts.clone(),
+        physical_date_col: s.physical_date_col.clone(),
+        physical_symbol_col: s.physical_symbol_col.clone(),
+    });
+
+    let req = PseudoProdRequest {
+        fit_window: fit_window_nd,
+        window: window_nd,
+        initial_cash,
+        matching: matching.to_string(),
+        intraday_sources,
+        lot_rounding: lot_rounding.map(ToString::to_string),
+        sell_before_buy,
+        refit_mode: parsed_refit_mode,
+        execution: exec_override,
+        matching_symbol_field: matching_symbol_field.map(ToString::to_string),
+        optimizer: pipe_opt,
+        external_factors: ext_factors,
+        default_mask: sess_default_mask.clone(),
+        max_threads: None,
+        cache_context: Some(PseudoProdCacheContext {
             lab_instance_id,
             mem_table_gen,
-            cutoff_micros,
             data_range: sess_data_range,
             default_mask: sess_default_mask,
             univ_digest,
-            signal_opt_fp: fp,
-            fit_win_iso,
-            win_start_iso,
-            win_end_iso,
-            extra_lag,
-            refit_mode: refit_mode.to_string(),
+            signal_opt_fp,
+        }),
+        routing_table,
+    };
+
+    let is_intraday = intraday_mode.is_some();
+    let outcome = py.detach(move || {
+        let mut guard = checked_lab(&inner_arc)?;
+        PipelineRunner::run_pseudo_prod(&mut guard, &spec, &req).map_err(|err| {
+            if is_intraday && matches!(err, alfars_lab::LabError::Internal(_)) {
+                map_intraday_err(err)
+            } else {
+                pipeline_lab_err(err)
+            }
         })
-    } else {
-        None
-    };
-    let cached_targets: Option<Arc<PseudoProdTargetCacheEntry>> = cache_key
-        .as_ref()
-        .and_then(pseudo_prod_cache_get)
-        .filter(|e| e.symbols == canon_symbols);
+    })?;
 
-    // Build hoisted live context ONCE only on a cache miss (AF-125).
-    let hoisted_ctx: Option<HoistedLiveContext> = if cached_targets.is_none() {
-        Some(build_hoisted_live_context(
-            py,
-            lab,
-            pipeline,
-            anchored_opt_override,
-            OptArg::Unset,
-            None,
-        )?)
-    } else {
-        None
-    };
-
-    let sym_to_idx: HashMap<&str, usize> = canon_symbols
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.as_str(), i))
-        .collect();
-    let ctx_to_canon: Vec<Option<usize>> = hoisted_ctx
-        .as_ref()
-        .map(|ctx| {
-            ctx.codes
-                .iter()
-                .map(|c| sym_to_idx.get(c.as_str()).copied())
-                .collect()
-        })
-        .unwrap_or_default();
-    let ctx_date_to_idx: HashMap<alfars_core::temporal::TradingDate, usize> = hoisted_ctx
-        .as_ref()
-        .map(|ctx| {
-            ctx.dates
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(i, d)| (d, i))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Resolve per-day statutory + brokerage cost schedule matching Matrix backtest.
-    let def_fee = default_fee_for_schedule(exec_spec.fee_schedule.as_deref());
-    let base_cost = alfars_executor::MatrixCostDecl {
-        buy_fee: exec_spec.buy_fee.or(exec_spec.fee).unwrap_or(def_fee),
-        sell_fee: exec_spec.sell_fee.or(exec_spec.fee).unwrap_or(def_fee),
-        buy_slippage: exec_spec.buy_slippage.or(exec_spec.slippage).unwrap_or(0.0),
-        sell_slippage: exec_spec
-            .sell_slippage
-            .or(exec_spec.slippage)
-            .unwrap_or(0.0),
-    };
-    let daily_costs =
-        alfars_lab::t2_weights::resolve_daily_costs(&all_dates, &base_cost, fee_schedule_val);
-
-    let eff_lot_size: Option<usize> = exec_spec.lot_size.filter(|&l| l > 0).map(|l| l as usize);
-    let n_window_days = win_end_idx - win_start_idx + 1;
-
-    let mut out_dates: Vec<String> = Vec::with_capacity(n_window_days);
-    let mut out_nav: Vec<f64> = Vec::with_capacity(n_window_days);
-    let mut out_daily_returns: Vec<f64> = Vec::with_capacity(n_window_days);
-    let mut out_cash: Vec<f64> = Vec::with_capacity(n_window_days);
-    let mut out_cash_ratio: Vec<f64> = Vec::with_capacity(n_window_days);
-    let mut out_turnover_1way: Vec<f64> = Vec::with_capacity(n_window_days);
-    let mut out_turnover_2way: Vec<f64> = Vec::with_capacity(n_window_days);
-    let mut out_realized_weights: Vec<f64> = Vec::with_capacity(n_window_days * n_syms);
-    let mut out_target_weights: Vec<f64> = Vec::with_capacity(n_window_days * n_syms);
-    let mut out_signals: Vec<f64> = Vec::with_capacity(n_window_days * n_syms);
-    let mut out_solver_statuses: Vec<String> = Vec::with_capacity(n_window_days);
-    let mut cache_day_caps: Vec<Option<Vec<f64>>> =
-        if cached_targets.is_none() && cache_key.is_some() {
-            Vec::with_capacity(n_window_days)
-        } else {
-            Vec::new()
-        };
-
-    let mut shares = vec![0.0_f64; n_syms];
-    let mut held_contract: Vec<Option<String>> = vec![None; n_syms];
-    let mut cash = initial_cash;
-    let mut prev_nav = initial_cash;
-    let mut bankrupt = false;
-    let mut last_valid_close = vec![f64::NAN; n_syms];
-    // Seed last_valid_close strictly from history `<= win_start_idx - 1` (zero lookahead).
-    for t in 0..win_start_idx {
-        if let Some(row) = close_mat.get(t * n_syms..(t + 1) * n_syms) {
-            for (lvc, &p) in last_valid_close.iter_mut().zip(row.iter()) {
-                if p.is_finite() && p > 0.0 {
-                    *lvc = p;
-                }
-            }
-        }
-    }
-
-    let ashare_limit_thresholds = |symbol: &str, ymd: i64| -> (f64, f64) {
-        let code = symbol.split('.').next().unwrap_or(symbol);
-        if code.starts_with("688")
-            || code.starts_with("689")
-            || ((code.starts_with("300") || code.starts_with("301")) && ymd >= 20_200_824)
-        {
-            (1.198, 0.802)
-        } else if code.starts_with('8') || code.starts_with('4') || code.starts_with("920") {
-            (1.298, 0.702)
-        } else {
-            (1.098, 0.902)
-        }
-    };
-
-    // 5. Chronological day-by-day replay loop.
-    let mut drift_has_rebalanced = false;
-    let mut drift_days_since_rebalance: usize = 0;
-    let mut drift_prev_eligible: Vec<bool> = vec![false; n_syms];
-    for (day_step, t_exec) in (win_start_idx..=win_end_idx).enumerate() {
-        let prev_idx = t_exec - 1;
-        let as_of_idx = t_exec - 1 - extra_lag;
-        let prev_off = prev_idx * n_syms;
-        let exec_off = t_exec * n_syms;
-        let as_of_date = all_dates
-            .get(as_of_idx)
-            .ok_or_else(|| PyRuntimeError::new_err("run_pseudo_prod as_of_idx out of bounds"))?;
-        let exec_date = all_dates
-            .get(t_exec)
-            .ok_or_else(|| PyRuntimeError::new_err("run_pseudo_prod t_exec out of bounds"))?;
-        let as_of_str = alfars_lab::t2_weights::format_ymd(as_of_date.date());
-        let exec_date_str = alfars_lab::t2_weights::format_ymd(exec_date.date());
-        let exec_ymd: i64 = exec_date_str.replace('-', "").parse::<i64>().unwrap_or(0);
-
-        if use_drift_trigger && drift_has_rebalanced {
-            drift_days_since_rebalance = drift_days_since_rebalance.saturating_add(1);
-        }
-
-        // Step 1: Compute current MTM weights at `prev_idx = t_exec - 1` close (with contract multipliers).
-        let mut pos_val_prev = 0.0_f64;
-        let mut px_prev = vec![0.0_f64; n_syms];
-        let prev_close_slice = close_mat.get(prev_off..prev_off + n_syms).ok_or_else(|| {
-            PyRuntimeError::new_err("run_pseudo_prod prev close row out of bounds")
-        })?;
-        for (i, (((&raw_c, lvc), px_dst), &sh)) in prev_close_slice
-            .iter()
-            .zip(last_valid_close.iter_mut())
-            .zip(px_prev.iter_mut())
-            .zip(shares.iter())
-            .enumerate()
-        {
-            let p = if raw_c.is_finite() && raw_c > 0.0 {
-                *lvc = raw_c;
-                raw_c
-            } else if lvc.is_finite() && *lvc > 0.0 {
-                *lvc
-            } else {
-                0.0
-            };
-            *px_dst = p;
-            if sh.abs() > 1e-12 && p > 0.0 {
-                pos_val_prev += sh * p * mult_at(i);
-            }
-        }
-        let tot_eq_prev = (cash + pos_val_prev).max(1e-12);
-        let cur_w_canon: Vec<f64> = if use_drift_trigger {
-            (0..n_syms)
-                .map(|i| {
-                    let sh = shares.get(i).copied().unwrap_or(0.0);
-                    let p = px_prev.get(i).copied().unwrap_or(0.0);
-                    if sh.abs() > 1e-12 && p > 0.0 {
-                        (sh * p * mult_at(i)) / tot_eq_prev
-                    } else {
-                        0.0
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // Step 2: Resolve daily signal, target weights, solver status, and caps (either from
-        // AF-125 session target-weight cache or from hoisted causal live step).
-        let (day_signal, day_target_w, day_caps, day_status) = if let Some(ref cached) =
-            cached_targets
-        {
-            let c_off = day_step * n_syms;
-            let sig = cached
-                .signals
-                .get(c_off..c_off + n_syms)
-                .map(|s| s.to_vec())
-                .unwrap_or_else(|| vec![f64::NAN; n_syms]);
-            let tw = cached
-                .target_weights
-                .get(c_off..c_off + n_syms)
-                .map(|s| s.to_vec())
-                .unwrap_or_else(|| vec![0.0; n_syms]);
-            let caps = cached.day_caps.get(day_step).cloned().flatten();
-            let st = cached
-                .solver_statuses
-                .get(day_step)
-                .cloned()
-                .unwrap_or_else(|| "signal_only".to_string());
-            (sig, tw, caps, st)
-        } else {
-            let ctx = hoisted_ctx.as_ref().ok_or_else(|| {
-                PyRuntimeError::new_err("run_pseudo_prod missing hoisted live context")
-            })?;
-            let ctx_as_of_idx = ctx_date_to_idx
-                .get(as_of_date)
-                .copied()
-                .unwrap_or(as_of_idx);
-            let mut cur_w_raw = vec![0.0_f64; ctx.codes.len()];
-            for (dst, &canon_opt) in cur_w_raw.iter_mut().zip(ctx_to_canon.iter()) {
-                if let Some(ci) = canon_opt
-                    && let (Some(&sh), Some(&p)) = (shares.get(ci), px_prev.get(ci))
-                    && sh.abs() > 1e-12
-                    && p > 0.0
-                {
-                    *dst = (sh * p * mult_at(ci)) / tot_eq_prev;
-                }
-            }
-            let step = evaluate_live_step_from_hoisted(
-                ctx,
-                ctx_as_of_idx,
-                &as_of_str,
-                fit_window_range,
-                Some(&cur_w_raw),
-                parsed_refit_mode,
-                true,
-            )?;
-            let live = step.pred;
-
-            let mut day_signal = vec![f64::NAN; n_syms];
-            let mut day_target_w = vec![0.0_f64; n_syms];
-            let mut day_caps: Option<Vec<f64>> = live
-                .max_weight_caps
-                .as_ref()
-                .map(|_| vec![f64::INFINITY; n_syms]);
-            let mut day_eligible = vec![false; n_syms];
-            let mut day_eff_mask: Option<Vec<bool>> =
-                step.eff_mask_row.as_ref().map(|_| vec![false; n_syms]);
-
-            for (li, sym) in live.symbols.iter().enumerate() {
-                if let Some(&ci) = sym_to_idx.get(sym.as_str()) {
-                    if let (Some(dst), Some(&sv)) = (day_signal.get_mut(ci), live.signal.get(li)) {
-                        *dst = sv;
-                    }
-                    if let Some(ref tw) = live.target_weights
-                        && let (Some(dst), Some(&w)) = (day_target_w.get_mut(ci), tw.get(li))
-                    {
-                        *dst = if w.is_finite() { w } else { 0.0 };
-                    }
-                    if let (Some(src_caps), Some(dst_caps)) =
-                        (live.max_weight_caps.as_ref(), day_caps.as_mut())
-                        && let (Some(dst), Some(&cv)) = (dst_caps.get_mut(ci), src_caps.get(li))
-                    {
-                        *dst = cv;
-                    }
-                    if let Some(ref em) = step.eligible_mask
-                        && let (Some(dst), Some(&ev)) = (day_eligible.get_mut(ci), em.get(li))
-                    {
-                        *dst = ev;
-                    }
-                    if let (Some(src_m), Some(dst_m)) =
-                        (step.eff_mask_row.as_ref(), day_eff_mask.as_mut())
-                        && let (Some(dst), Some(&mv)) = (dst_m.get_mut(ci), src_m.get(li))
-                    {
-                        *dst = mv;
-                    }
-                }
-            }
-            if live.target_weights.is_none() {
-                // Signal-only fallback: long-only proportional to positive signals (or equal-weight finite).
-                let pos_sum: f64 = day_signal
-                    .iter()
-                    .filter(|v| v.is_finite() && **v > 0.0)
-                    .sum();
-                if pos_sum > 1e-12 {
-                    for (&sig_v, tw_dst) in day_signal.iter().zip(day_target_w.iter_mut()) {
-                        if sig_v.is_finite() && sig_v > 0.0 {
-                            *tw_dst = sig_v / pos_sum;
-                        }
-                    }
-                } else {
-                    let n_fin = day_signal.iter().filter(|v| v.is_finite()).count();
-                    if n_fin > 0 {
-                        let w = 1.0 / (n_fin as f64);
-                        for (&sig_v, tw_dst) in day_signal.iter().zip(day_target_w.iter_mut()) {
-                            if sig_v.is_finite() {
-                                *tw_dst = w;
-                            }
-                        }
-                    }
-                }
-            }
-            let day_status = live
-                .solver_status
-                .unwrap_or_else(|| "signal_only".to_string());
-            let (day_target_w, day_status) = if use_drift_trigger
-                && !matches!(
-                    day_status.as_str(),
-                    "warmup_cov"
-                        | "no_eligible"
-                        | "hold_off_cadence"
-                        | "hard_exit_off_cadence"
-                        | "skipped_no_signal"
-                        | "skipped_empty"
-                        | "empty"
-                ) {
-                let max_diff = day_target_w
-                    .iter()
-                    .zip(&cur_w_canon)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0_f64, f64::max);
-                let eligible_changed = drift_has_rebalanced && drift_prev_eligible != day_eligible;
-                let drift_exceeded = drift_band_opt.is_some_and(|db| db > 0.0 && max_diff >= db);
-                let hold_cap_hit =
-                    max_hold_days_opt.is_some_and(|mhd| drift_days_since_rebalance >= mhd);
-                let should_rebalance =
-                    !drift_has_rebalanced || eligible_changed || drift_exceeded || hold_cap_hit;
-                if should_rebalance {
-                    drift_has_rebalanced = true;
-                    drift_days_since_rebalance = 0;
-                    drift_prev_eligible = day_eligible;
-                    (day_target_w, day_status)
-                } else {
-                    let mut hold_w = cur_w_canon;
-                    let mut hard_exit = false;
-                    for (i, w) in hold_w.iter_mut().enumerate() {
-                        if w.abs() <= 1e-12 {
-                            continue;
-                        }
-                        let cap_zero = day_caps
-                            .as_ref()
-                            .and_then(|c| c.get(i).copied())
-                            .is_some_and(|c| c <= 1e-12);
-                        let mask_ok = day_eff_mask
-                            .as_ref()
-                            .is_none_or(|m| m.get(i).copied().unwrap_or(false));
-                        let force_exit_mask = !mask_ok
-                            && opt_disq_policy
-                                == alfars_lab::research_opt::DisqualifiedPolicy::ForceExit;
-                        if cap_zero || force_exit_mask {
-                            *w = 0.0;
-                            hard_exit = true;
-                        }
-                    }
-                    let hold_status = if hard_exit {
-                        "hard_exit_off_cadence".to_string()
-                    } else {
-                        "hold_off_cadence".to_string()
-                    };
-                    (hold_w, hold_status)
-                }
-            } else {
-                (day_target_w, day_status)
-            };
-            if cache_key.is_some() {
-                cache_day_caps.push(day_caps.clone());
-            }
-            (day_signal, day_target_w, day_caps, day_status)
-        };
-
-        let day_routing: Option<&[Option<String>]> = routing_panel
-            .as_ref()
-            .and_then(|rp| rp.get(exec_off..exec_off + n_syms));
-        let has_contract_roll = day_routing.is_some_and(|day_r| {
-            shares.iter().enumerate().any(|(i, &sh)| {
-                sh.abs() > 1e-12
-                    && held_contract.get(i).and_then(|h| h.as_deref())
-                        != day_r.get(i).and_then(|r| r.as_deref())
-            })
-        });
-
-        let day_allow_short = opt_allows_short
-            || day_target_w.iter().any(|&w| w < -1e-12)
-            || shares.iter().any(|&s| s < -1e-12);
-
-        // Step 3: Settle trades at `t_exec` execution price.
-        // Skip settlement completely if already bankrupt, or on off-cadence hold /
-        // no-eligible sessions unless a held futures contract rolls on this session (`AF-130`).
-        let skip_settlement = bankrupt
-            || (!has_contract_roll
-                && matches!(day_status.as_str(), "hold_off_cadence" | "no_eligible"));
-        let traded_notional: f64 = if skip_settlement {
-            0.0
-        } else {
-            let exec_px_slice = exec_mat
-                .get(exec_off..exec_off + n_syms)
-                .ok_or_else(|| PyRuntimeError::new_err("run_pseudo_prod exec row out of bounds"))?;
-            let vol_row_opt = opt_panels
-                .vol
-                .as_ref()
-                .and_then(|vm| vm.get(exec_off..exec_off + n_syms));
-            let adv_row_opt = opt_panels
-                .adv
-                .as_ref()
-                .and_then(|am| am.get(exec_off..exec_off + n_syms));
-            let trad_row_opt = opt_panels
-                .trad
-                .as_ref()
-                .and_then(|tm| tm.get(exec_off..exec_off + n_syms));
-            let susp_row_opt = opt_panels
-                .susp
-                .as_ref()
-                .and_then(|sm| sm.get(exec_off..exec_off + n_syms));
-            let up_row_opt = opt_panels
-                .up_limit
-                .as_ref()
-                .and_then(|um| um.get(exec_off..exec_off + n_syms));
-            let dn_row_opt = opt_panels
-                .down_limit
-                .as_ref()
-                .and_then(|dm| dm.get(exec_off..exec_off + n_syms));
-            let low_row_opt = opt_panels
-                .low
-                .as_ref()
-                .and_then(|lm| lm.get(exec_off..exec_off + n_syms));
-            let high_row_opt = opt_panels
-                .high
-                .as_ref()
-                .and_then(|hm| hm.get(exec_off..exec_off + n_syms));
-
-            let mut can_buy = vec![false; n_syms];
-            let mut can_sell = vec![false; n_syms];
-            let mut exec_pos_val = 0.0_f64;
-            for i in 0..n_syms {
-                let px = exec_px_slice.get(i).copied().unwrap_or(f64::NAN);
-                let px_ok = px.is_finite() && px > 0.0;
-                let (cb, cs) = if !px_ok {
-                    (false, false)
-                } else if !exec_spec.tradable {
-                    (true, true)
-                } else {
-                    let vol_ok = vol_row_opt
-                        .and_then(|vr| vr.get(i).copied())
-                        .is_none_or(|v| v.is_finite() && v > 0.0);
-                    let trad_ok = trad_row_opt
-                        .and_then(|tr| tr.get(i).copied())
-                        .is_none_or(|v| !v.is_finite() || v != 0.0);
-                    let susp_ok = susp_row_opt
-                        .and_then(|sr| sr.get(i).copied())
-                        .is_none_or(|v| !v.is_finite() || v == 0.0);
-                    let base_ok = vol_ok && trad_ok && susp_ok;
-                    if !base_ok {
-                        (false, false)
-                    } else if eff_limit_rule == alfars_lab::t2_weights::LimitRule::None {
-                        (true, true)
-                    } else {
-                        let col_up = up_row_opt
-                            .and_then(|ur| ur.get(i).copied())
-                            .is_some_and(|u| u.is_finite() && u > 0.0 && px >= u - 1e-6);
-                        let col_dn = dn_row_opt
-                            .and_then(|dr| dr.get(i).copied())
-                            .is_some_and(|d| d.is_finite() && d > 0.0 && px <= d + 1e-6);
-                        let (pit_up, pit_dn) = if !col_up && !col_dn {
-                            let pc = px_prev.get(i).copied().unwrap_or(0.0);
-                            if pc.is_finite() && pc > 0.0 {
-                                let thresholds = match eff_limit_rule {
-                                    alfars_lab::t2_weights::LimitRule::CnCbPit => {
-                                        if exec_ymd >= 20_220_801 {
-                                            Some((1.198, 0.802))
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    alfars_lab::t2_weights::LimitRule::CnAsharePit => {
-                                        let sym =
-                                            canon_symbols.get(i).map(String::as_str).unwrap_or("");
-                                        Some(ashare_limit_thresholds(sym, exec_ymd))
-                                    }
-                                    _ => None,
-                                };
-                                if let Some((up_th, dn_th)) = thresholds {
-                                    let is_up = if exec_field == "vwap" {
-                                        low_row_opt
-                                            .and_then(|lr| lr.get(i).copied())
-                                            .filter(|v| v.is_finite() && *v > 0.0)
-                                            .unwrap_or(px)
-                                            >= pc * up_th
-                                    } else {
-                                        px >= pc * up_th
-                                    };
-                                    let is_dn = if exec_field == "vwap" {
-                                        high_row_opt
-                                            .and_then(|hr| hr.get(i).copied())
-                                            .filter(|v| v.is_finite() && *v > 0.0)
-                                            .unwrap_or(px)
-                                            <= pc * dn_th
-                                    } else {
-                                        px <= pc * dn_th
-                                    };
-                                    (is_up, is_dn)
-                                } else {
-                                    (false, false)
-                                }
-                            } else {
-                                (false, false)
-                            }
-                        } else {
-                            (false, false)
-                        };
-                        (!(col_up || pit_up), !(col_dn || pit_dn))
-                    }
-                };
-                if let Some(slot) = can_buy.get_mut(i) {
-                    *slot = cb;
-                }
-                if let Some(slot) = can_sell.get_mut(i) {
-                    *slot = cs;
-                }
-                let lvc = last_valid_close.get(i).copied().unwrap_or(f64::NAN);
-                let mark_px = if px_ok {
-                    px
-                } else if lvc.is_finite() && lvc > 0.0 {
-                    lvc
-                } else {
-                    0.0
-                };
-                let sh = shares.get(i).copied().unwrap_or(0.0);
-                if sh.abs() > 1e-12 && mark_px > 0.0 {
-                    exec_pos_val += sh * mark_px * mult_at(i);
-                }
-            }
-            let exec_eq_raw = cash + exec_pos_val;
-            if day_allow_short && exec_eq_raw <= 0.0 {
-                // AF-114 bankruptcy / equity floor parity with `alfars-executor::nav_account`:
-                // triggered intraday before rebalance.
-                bankrupt = true;
-                shares.fill(0.0);
-                held_contract.fill(None);
-                cash = 0.0;
-                0.0
-            } else {
-                let exec_eq = exec_eq_raw.max(1e-12);
-
-                let mut target_vals = vec![0.0_f64; n_syms];
-                for (i, (((&px, &sh), &day_tw), tv_dst)) in exec_px_slice
-                    .iter()
-                    .zip(shares.iter())
-                    .zip(day_target_w.iter())
-                    .zip(target_vals.iter_mut())
-                    .enumerate()
-                {
-                    let cur_val = if px.is_finite() && px > 0.0 {
-                        sh * px * mult_at(i)
-                    } else {
-                        0.0
-                    };
-                    let cur_w = cur_val / exec_eq;
-                    let tgt_w = if day_allow_short {
-                        day_tw
-                    } else {
-                        day_tw.max(0.0)
-                    };
-                    if exec_spec.min_trade_delta > 0.0
-                        && tgt_w.abs() > 1e-12
-                        && (tgt_w - cur_w).abs() < exec_spec.min_trade_delta
-                    {
-                        *tv_dst = cur_val;
-                    } else {
-                        *tv_dst = tgt_w * exec_eq;
-                    }
-                }
-
-                let max_vals: Option<Vec<f64>> = day_caps.as_ref().map(|caps| {
-                    caps.iter()
-                        .map(|&c| {
-                            if c.is_finite() {
-                                (c.max(0.0)) * exec_eq
-                            } else {
-                                f64::INFINITY
-                            }
-                        })
-                        .collect()
-                });
-
-                let cost_t = daily_costs
-                    .as_ref()
-                    .and_then(|dc| dc.get(t_exec))
-                    .copied()
-                    .unwrap_or(base_cost);
-                let buy_rate = cost_t.buy_fee + cost_t.buy_slippage;
-                let sell_rate = cost_t.sell_fee + cost_t.sell_slippage;
-                let split = alfars_lab::resolve_commission_and_extra_rates(
-                    exec_date.date(),
-                    &base_cost,
-                    fee_schedule_val,
-                    None,
-                    None,
-                );
-                let fee_split = PpFeeSplit {
-                    buy_comm: split.buy_commission_rate,
-                    sell_comm: split.sell_commission_rate,
-                    buy_extra: split.buy_extra_rate,
-                    sell_extra: split.sell_extra_rate,
-                    min_commission: exec_spec.min_commission,
-                    slippage_model,
-                };
-
-                let unit_px: Vec<f64> = exec_px_slice
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &px)| px * mult_at(i))
-                    .collect();
-
-                if let Some(ref idx) = intraday_index {
-                    let buy_stat_extra =
-                        (split.buy_extra_rate - base_cost.buy_slippage.max(0.0)).max(0.0);
-                    let sell_stat_extra =
-                        (split.sell_extra_rate - base_cost.sell_slippage.max(0.0)).max(0.0);
-                    let day_res =
-                    alfars_lab::pseudo_prod_intraday::execute_intraday_rebalance_step_with_options(
-                        idx,
-                        alfars_lab::pseudo_prod_intraday::IntradayDayExecutionRequest {
-                            exec_date: exec_date.date(),
-                            symbols: &canon_symbols,
-                            shares: &mut shares,
-                            cash,
-                            target_vals: &target_vals,
-                            fallback_exec_px: exec_px_slice,
-                            can_buy: &can_buy,
-                            can_sell: &can_sell,
-                            buy_fee_rate: cost_t.buy_fee,
-                            sell_fee_rate: cost_t.sell_fee,
-                            lot_size: eff_lot_size.map(|l| l as f64),
-                            lot_rounding: lot_rounding_policy,
-                            sell_before_buy,
-                            max_vals: max_vals.as_deref(),
-                            exec_field,
-                        },
-                        alfars_lab::pseudo_prod_intraday::IntradayStepOptions {
-                            allow_short: day_allow_short,
-                            contract_multipliers: mult_vec.as_deref(),
-                            min_commission: exec_spec.min_commission,
-                            buy_commission_rate: Some(split.buy_commission_rate),
-                            sell_commission_rate: Some(split.sell_commission_rate),
-                            buy_extra_rate: buy_stat_extra,
-                            sell_extra_rate: sell_stat_extra,
-                            routing_symbols: day_routing,
-                            held_contract: day_routing.map(|_| held_contract.as_mut_slice()),
-                        },
-                    )
-                    .map_err(map_intraday_err)?;
-                    cash = day_res.new_cash;
-                    if let Some(ref mut acc) = intraday_attr {
-                        alfars_lab::pseudo_prod_intraday::merge_attribution(
-                            acc,
-                            &day_res.attribution,
-                        );
-                    }
-                    day_res.total_traded_notional
-                } else if day_allow_short {
-                    if let Some(lot) = eff_lot_size {
-                        let (new_cash, traded) = settle_signed_lot_pp(
-                            &mut shares,
-                            &unit_px,
-                            &target_vals,
-                            &can_buy,
-                            &can_sell,
-                            cash,
-                            fee_split,
-                            lot,
-                            adv_row_opt,
-                            lot_rounding_policy,
-                        );
-                        cash = new_cash;
-                        traded
-                    } else {
-                        let mut old_vals = vec![0.0_f64; n_syms];
-                        for ((&upx, &sh), ov_dst) in
-                            unit_px.iter().zip(shares.iter()).zip(old_vals.iter_mut())
-                        {
-                            if upx.is_finite() && upx > 0.0 && sh.abs() > 1e-12 {
-                                *ov_dst = sh * upx;
-                            }
-                        }
-                        let (new_cash, traded) = settle_signed_continuous_pp(
-                            &mut shares,
-                            &unit_px,
-                            &old_vals,
-                            &target_vals,
-                            &can_buy,
-                            &can_sell,
-                            cash,
-                            fee_split,
-                            adv_row_opt,
-                        );
-                        cash = new_cash;
-                        traded
-                    }
-                } else if let Some(lot) = eff_lot_size {
-                    if exec_spec.min_commission > 0.0 {
-                        let (new_cash, traded) = settle_long_only_lot_with_min_comm(
-                            &mut shares,
-                            &unit_px,
-                            &target_vals,
-                            &can_buy,
-                            &can_sell,
-                            cash,
-                            fee_split,
-                            lot,
-                            adv_row_opt,
-                            lot_rounding_policy,
-                            max_vals.as_deref(),
-                            sell_before_buy,
-                        );
-                        cash = new_cash;
-                        traded
-                    } else if sell_before_buy {
-                        let settled = alfars_executor::settle_lot_rebalance_step(
-                            &mut shares,
-                            &unit_px,
-                            &target_vals,
-                            &can_buy,
-                            &can_sell,
-                            cash,
-                            buy_rate,
-                            sell_rate,
-                            lot,
-                            adv_row_opt,
-                            slippage_model,
-                            lot_rounding_policy,
-                            max_vals.as_deref(),
-                        );
-                        cash = settled.new_cash;
-                        settled.total_traded
-                    } else {
-                        let no_flags = vec![false; n_syms];
-                        let buy_phase = alfars_executor::settle_lot_rebalance_step(
-                            &mut shares,
-                            &unit_px,
-                            &target_vals,
-                            &can_buy,
-                            &no_flags,
-                            cash,
-                            buy_rate,
-                            sell_rate,
-                            lot,
-                            adv_row_opt,
-                            slippage_model,
-                            lot_rounding_policy,
-                            max_vals.as_deref(),
-                        );
-                        let sell_phase = alfars_executor::settle_lot_rebalance_step(
-                            &mut shares,
-                            &unit_px,
-                            &target_vals,
-                            &no_flags,
-                            &can_sell,
-                            buy_phase.new_cash,
-                            buy_rate,
-                            sell_rate,
-                            lot,
-                            adv_row_opt,
-                            slippage_model,
-                            lot_rounding_policy,
-                            max_vals.as_deref(),
-                        );
-                        cash = sell_phase.new_cash;
-                        buy_phase.total_traded + sell_phase.total_traded
-                    }
-                } else {
-                    let mut old_vals = vec![0.0_f64; n_syms];
-                    for ((&upx, &sh), ov_dst) in
-                        unit_px.iter().zip(shares.iter()).zip(old_vals.iter_mut())
-                    {
-                        if upx.is_finite() && upx > 0.0 && sh > 1e-12 {
-                            *ov_dst = sh * upx;
-                        }
-                    }
-                    if exec_spec.min_commission > 0.0 {
-                        let (new_cash, traded) = settle_long_only_continuous_with_min_comm(
-                            &mut shares,
-                            &unit_px,
-                            &old_vals,
-                            &target_vals,
-                            &can_buy,
-                            &can_sell,
-                            cash,
-                            fee_split,
-                            adv_row_opt,
-                            sell_before_buy,
-                        );
-                        cash = new_cash;
-                        traded
-                    } else {
-                        let (new_vals, new_cash, total_traded) = if sell_before_buy {
-                            let settled = alfars_executor::settle_continuous_rebalance(
-                                &old_vals,
-                                &target_vals,
-                                &can_buy,
-                                &can_sell,
-                                cash,
-                                buy_rate,
-                                sell_rate,
-                                adv_row_opt,
-                                slippage_model,
-                            );
-                            (settled.new_vals, settled.new_cash, settled.total_traded)
-                        } else {
-                            settle_continuous_buy_then_sell(
-                                &old_vals,
-                                &target_vals,
-                                &can_buy,
-                                &can_sell,
-                                cash,
-                                buy_rate,
-                                sell_rate,
-                                adv_row_opt,
-                                slippage_model,
-                            )
-                        };
-                        for ((&upx, &nv), sh_dst) in
-                            unit_px.iter().zip(new_vals.iter()).zip(shares.iter_mut())
-                        {
-                            if upx.is_finite() && upx > 0.0 {
-                                *sh_dst = (nv / upx).max(0.0);
-                            }
-                        }
-                        cash = new_cash;
-                        total_traded
-                    }
-                }
-            }
-        };
-
-        let tv_2way = if prev_nav > 1e-12 {
-            traded_notional / prev_nav
-        } else {
-            0.0
-        };
-        let tv_1way = 0.5 * tv_2way;
-
-        // Step 4: Mark to market at `close[t_exec]` (preserving signed shares & contract multipliers).
-        let close_t_slice = close_mat
-            .get(exec_off..exec_off + n_syms)
-            .ok_or_else(|| PyRuntimeError::new_err("run_pseudo_prod close row out of bounds"))?;
-        let mut eod_pos_val = 0.0_f64;
-        let mut mtm_px = vec![0.0_f64; n_syms];
-        for (i, (((&c, lvc), mtm_dst), &sh)) in close_t_slice
-            .iter()
-            .zip(last_valid_close.iter_mut())
-            .zip(mtm_px.iter_mut())
-            .zip(shares.iter())
-            .enumerate()
-        {
-            let p = if c.is_finite() && c > 0.0 {
-                *lvc = c;
-                c
-            } else if lvc.is_finite() && *lvc > 0.0 {
-                *lvc
-            } else {
-                0.0
-            };
-            *mtm_dst = p;
-            if sh.abs() > 1e-12 && p > 0.0 {
-                eod_pos_val += sh * p * mult_at(i);
-            }
-        }
-        let mut eod_nav = if bankrupt { 0.0 } else { cash + eod_pos_val };
-        if !bankrupt && day_allow_short && eod_nav <= 0.0 {
-            // AF-114 bankruptcy / equity floor at EOD: freeze NAV at 0.0 and liquidate/halt.
-            bankrupt = true;
-            shares.fill(0.0);
-            held_contract.fill(None);
-            cash = 0.0;
-            eod_nav = 0.0;
-        }
-        let daily_ret = if bankrupt {
-            if prev_nav > 1e-12 { -1.0 } else { 0.0 }
-        } else if prev_nav > 1e-12 {
-            eod_nav / prev_nav - 1.0
-        } else {
-            0.0
-        };
-        let cash_ratio_t = if bankrupt {
-            0.0
-        } else if eod_nav.abs() > 1e-12 {
-            cash / eod_nav
-        } else {
-            1.0
-        };
-
-        out_dates.push(exec_date_str);
-        out_nav.push(eod_nav);
-        out_daily_returns.push(daily_ret);
-        out_cash.push(cash);
-        out_cash_ratio.push(cash_ratio_t);
-        out_turnover_1way.push(tv_1way);
-        out_turnover_2way.push(tv_2way);
-        for (i, (&sh, &p)) in shares.iter().zip(mtm_px.iter()).enumerate() {
-            let rw = if !bankrupt && eod_nav.abs() > 1e-12 && sh.abs() > 1e-12 && p > 0.0 {
-                (sh * p * mult_at(i)) / eod_nav
-            } else {
-                0.0
-            };
-            out_realized_weights.push(rw);
-        }
-        out_target_weights.extend_from_slice(&day_target_w);
-        out_signals.extend_from_slice(&day_signal);
-        out_solver_statuses.push(day_status);
-
-        prev_nav = eod_nav;
-    }
-
-    // Populate AF-125 session-level target-weight cache on cache miss (only when eligible).
-    if cached_targets.is_none()
-        && let Some(key) = cache_key
-    {
-        pseudo_prod_cache_put(
-            key,
-            Arc::new(PseudoProdTargetCacheEntry {
-                symbols: canon_symbols.clone(),
-                signals: out_signals.clone(),
-                target_weights: out_target_weights.clone(),
-                solver_statuses: out_solver_statuses.clone(),
-                day_caps: cache_day_caps,
-            }),
-        );
-    }
-
-    // 6. Summarize trajectory using single-source-of-truth backtest KPI engine.
-    let n_days = out_dates.len();
-    let bt_sum = alfars_lab::t2_weights::summarize_backtest_series(
-        initial_cash,
-        0,
-        &out_daily_returns,
-        &out_nav,
-        &out_turnover_2way,
-        true,
-    );
-    let avg_daily_turnover_1way = if n_days > 0 {
-        out_turnover_1way.iter().sum::<f64>() / (n_days as f64)
-    } else {
-        0.0
-    };
-    let avg_cash_ratio = if n_days > 0 {
-        out_cash_ratio.iter().sum::<f64>() / (n_days as f64)
-    } else {
-        0.0
-    };
-    let final_nav = out_nav.last().copied().unwrap_or(initial_cash);
-
-    Ok(PyPseudoProdResult {
-        dates: out_dates,
-        symbols: canon_symbols,
-        matching: matching.to_string(),
-        initial_cash,
-        nav: out_nav,
-        daily_returns: out_daily_returns,
-        cash: out_cash,
-        cash_ratio: out_cash_ratio,
-        turnover_1way: out_turnover_1way,
-        realized_weights: out_realized_weights,
-        target_weights: out_target_weights,
-        signals: out_signals,
-        solver_statuses: out_solver_statuses,
-        summary_data: PseudoProdSummaryData {
-            total_return: bt_sum.total_return,
-            ann_return: bt_sum.ann_return,
-            ann_vol: bt_sum.ann_vol,
-            sharpe: bt_sum.sharpe,
-            max_drawdown: bt_sum.max_drawdown,
-            avg_daily_turnover_1way,
-            final_nav,
-            avg_cash_ratio,
-            n_days,
-            intraday_attribution: intraday_attr,
-        },
-    })
+    Ok(PyPseudoProdResult { inner: outcome })
 }
 
 /// Matrix-vs-Pseudo-Prod parity auditor (`AF-102`).
@@ -11329,7 +5829,7 @@ pub(crate) fn audit_parity_for_lab<'py>(
     // If an execution or lot_rounding override was supplied on a Pipeline, align Matrix run
     // with the same ExecutionSpec / lot_rounding policy (`AF-152`).
     if let Some(lr) = lot_rounding {
-        let _ = parse_lot_rounding_local(lr)?;
+        let _ = parse_lot_rounding(lr).map_err(lab_err)?;
     }
     let aligned_pipe_bound: Option<Bound<'py, PyPipeline>> = if let Ok(p_ref) =
         pipeline.extract::<PyRef<'_, PyPipeline>>()

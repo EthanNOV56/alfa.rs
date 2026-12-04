@@ -14,15 +14,17 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::distributed_golden4_worker::{Golden4WorkerControl, Golden4WorkerDirective};
-use super::distributed_research::{
+use alfars_lab::LabError;
+
+use super::golden4_worker::{Golden4WorkerControl, Golden4WorkerDirective};
+use super::research::{
     ExecutedResearchTask, ResearchWorkerLaunchConfig, execute_cached_research_task,
     load_research_worker_config,
 };
 use super::{
-    DistributedResearchErrorBody, DistributedResearchErrorCode, LabError,
-    ResearchBlobUploadReceipt, ResearchTaskCheckpointRequest, ResearchTaskCommitRequest,
-    ResearchTaskLease, ResearchTaskRenewResponse, ResearchWorkerArchitecture, ResearchWorkerBuild,
+    DistributedResearchErrorBody, DistributedResearchErrorCode, ResearchBlobUploadReceipt,
+    ResearchTaskCheckpointRequest, ResearchTaskCommitRequest, ResearchTaskLease,
+    ResearchTaskRenewResponse, ResearchWorkerArchitecture, ResearchWorkerBuild,
     ResearchWorkerCompute, ResearchWorkerDeclaration, ResearchWorkerLeaseDirective,
     ResearchWorkerLeaseRequest, ResearchWorkerLeaseResponse, ResearchWorkerOperatingSystem,
     ResearchWorkerPlatform, ResearchWorkerSession,
@@ -483,7 +485,7 @@ impl ResearchHttpClient {
         let mut body = (&mut stream).take(descriptor.byte_len);
         cache
             .admit(descriptor, &mut body)
-            .map_err(super::distributed_research::distributed_persistence_error)?;
+            .map_err(super::research::distributed_persistence_error)?;
         Ok(())
     }
 
@@ -758,7 +760,7 @@ fn read_cached(
     })?;
     cache
         .open_blob(descriptor)
-        .map_err(super::distributed_research::distributed_persistence_error)?
+        .map_err(super::research::distributed_persistence_error)?
         .read_to_end(&mut bytes)
         .map_err(|error| io_error("cached owner read failed", error))?;
     Ok(bytes)
@@ -887,7 +889,7 @@ pub fn run_research_worker(config_path: &Path) -> Result<(), LabError> {
     let credential = read_credential(&config.credential_file)?;
     let client = ResearchHttpClient::new(&config, credential)?;
     let cache = ResearchTransferStore::open(&cache_config(&config))
-        .map_err(super::distributed_research::distributed_persistence_error)?;
+        .map_err(super::research::distributed_persistence_error)?;
     let declaration = worker_declaration(&config)?;
     let session: ResearchWorkerSession =
         client.post("/v1/workers/register", &declaration, 65_536)?;

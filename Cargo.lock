@@ -40,6 +40,7 @@ dependencies = [
  "alfars-core",
  "alfars-data",
  "alfars-diag",
+ "alfars-distributed",
  "alfars-executor",
  "alfars-expr",
  "alfars-lab",
@@ -98,6 +99,7 @@ dependencies = [
  "alfars-audit",
  "alfars-core",
  "alfars-data",
+ "alfars-distributed",
  "alfars-executor",
  "alfars-expr",
  "alfars-lab",
@@ -199,6 +201,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "alfars-distributed"
+version = "0.5.0"
+dependencies = [
+ "alfars-audit",
+ "alfars-core",
+ "alfars-data",
+ "alfars-expr",
+ "alfars-lab",
+ "alfars-mine",
+ "alfars-persistence",
+ "alfars-warehouse",
+ "rand 0.8.7",
+ "reqwest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "toml",
+ "winsafe",
+ "zeroize",
+]
+
+[[package]]
 name = "alfars-executor"
 version = "0.5.0"
 dependencies = [
@@ -277,7 +304,6 @@ dependencies = [
  "anyhow",
  "approx",
  "arrow",
- "bytes",
  "chrono",
  "crc32fast",
  "csv",
@@ -288,23 +314,18 @@ dependencies = [
  "parking_lot",
  "parquet",
  "proptest",
- "rand 0.8.7",
  "rand_distr",
  "rayon",
  "regex",
- "reqwest",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
  "statrs",
  "tempfile",
- "tokio",
  "toml",
  "tracing",
  "uuid",
- "winsafe",
- "zeroize",
  "zip 2.4.2",
 ]
 
@@ -372,6 +393,7 @@ dependencies = [
  "alfars-core",
  "alfars-data",
  "alfars-diag",
+ "alfars-distributed",
  "alfars-executor",
  "alfars-expr",
  "alfars-lab",

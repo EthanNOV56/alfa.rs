@@ -23,6 +23,7 @@ alfars-audit = 3
 alfars-warehouse = 3
 alfars-mine = 3
 alfars-lab = 3
+alfars-distributed = 3
 alfars = 4
 alfars-py = 4
 alfars-server = 4
@@ -53,6 +54,7 @@ forbid_crates = [
     "crates/alfars-diag/src/lib.rs",
     "crates/alfars-warehouse/src/lib.rs",
     "crates/alfars-lab/src/lib.rs",
+    "crates/alfars-distributed/src/lib.rs",
     "crates/alfars-server/src/main.rs",
 ]
 
