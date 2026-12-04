@@ -65,6 +65,7 @@ pub enum AuditEventKind {
     IncidentReview,
     SecurityEvent,
     ResearchCoordination,
+    ArtifactPromotion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -114,6 +115,7 @@ pub enum AuditPayload {
     Recon(super::recon::ReconLedgerEntry),
     Security(super::security::SecurityEvent),
     Research(ResearchCoordinationAudit),
+    ArtifactPromotion(alfars_core::contracts::artifact_closure::PromotionBinding),
     Other(String),
 }
 
@@ -147,6 +149,19 @@ pub trait AuditSink {
             &AuditEventKind::RiskDecision,
             fact.actor(),
             &AuditPayload::DecisionFact(fact.clone()),
+        )
+    }
+
+    /// Persist a strongly-typed L0 `PromotionBinding` as a signed `ArtifactPromotion` audit event.
+    fn record_artifact_promotion(
+        &mut self,
+        actor: &str,
+        binding: &alfars_core::contracts::artifact_closure::PromotionBinding,
+    ) -> Result<SignedAuditEvent, AuditError> {
+        self.append(
+            &AuditEventKind::ArtifactPromotion,
+            actor,
+            &AuditPayload::ArtifactPromotion(binding.clone()),
         )
     }
 }

@@ -79,10 +79,10 @@ fn assert_exact_query_bound(measurement: &LookupMeasurement) {
     assert_eq!(measurement.counters.generic_query_calls, 1);
     assert_eq!(measurement.counters.generic_query_requested_rows, 2);
     assert!(measurement.counters.generic_query_returned_rows <= 2);
-    assert!(measurement.counters.datafusion_leaf_calls <= 2);
-    assert!(measurement.counters.datafusion_leaf_returned_rows <= 2);
+    assert!(measurement.counters.parquet_leaf_calls <= 2);
+    assert!(measurement.counters.parquet_leaf_returned_rows <= 2);
     // A request that straddles two leaves can request two then one entries.
-    assert!(measurement.counters.datafusion_leaf_requested_rows <= 4);
+    assert!(measurement.counters.parquet_leaf_requested_rows <= 4);
 }
 
 #[test]
@@ -240,8 +240,8 @@ fn local_mine_exact_identity_matches_retained_committed_batch() {
         "counter_semantics": {
             "generic_query_requested_rows": "sum of requested index entry limits, including possible nonmatching following-prefix entries",
             "generic_query_returned_rows": "index entries returned by the bounded transport before exact-identity filtering",
-            "datafusion_leaf_requested_rows": "sum of per-leaf transport limits; not a physical read or integrity-validation count",
-            "datafusion_leaf_returned_rows": "entries materialized by explicit DataFusion leaf queries",
+            "parquet_leaf_requested_rows": "sum of per-leaf transport limits; not a physical read or integrity-validation count",
+            "parquet_leaf_returned_rows": "entries materialized by explicit synchronous Parquet leaf queries",
             "validated_leaf_entries": "whole-leaf entries decoded for integrity validation; these are not bounded to two",
             "matching_rows": "semantic rows returned after exact identity filtering, capped at two",
         },

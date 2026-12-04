@@ -35,6 +35,7 @@ pub enum PersistenceError {
     ResearchWriteIndeterminate(String),
     AuthorityBusy,
     AuthorityBindingMismatch(String),
+    ReadOnlyViolation(String),
     TransferIntegrity(String),
     TransferLimit {
         stage: String,
@@ -118,6 +119,9 @@ impl fmt::Display for PersistenceError {
                     f,
                     "distributed research authority binding mismatch: {reason}"
                 )
+            }
+            PersistenceError::ReadOnlyViolation(reason) => {
+                write!(f, "factor warehouse read-only violation: {reason}")
             }
             PersistenceError::TransferIntegrity(reason) => {
                 write!(f, "research transfer integrity error: {reason}")

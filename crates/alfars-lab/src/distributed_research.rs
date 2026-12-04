@@ -49,7 +49,8 @@ pub fn distributed_persistence_error(error: PersistenceError) -> LabError {
     let code = match error {
         PersistenceError::InvalidResearchConfig(_)
         | PersistenceError::InvalidWarehouseConfig(_)
-        | PersistenceError::KeyInvalid => DistributedResearchErrorCode::InvalidRequest,
+        | PersistenceError::KeyInvalid
+        | PersistenceError::ReadOnlyViolation(_) => DistributedResearchErrorCode::InvalidRequest,
         PersistenceError::ResearchUnsupportedFormat(_) => {
             DistributedResearchErrorCode::UnsupportedVersion
         }

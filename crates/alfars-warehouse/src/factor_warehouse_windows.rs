@@ -416,18 +416,19 @@ pub(super) fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
 }
 
 impl FactorWarehouseStore {
-    pub fn open(config: &FactorWarehouseConfig) -> Result<Self, PersistenceError> {
+    pub fn open_with_mode(
+        config: &FactorWarehouseConfig,
+        mode: WarehouseMode,
+    ) -> Result<Self, PersistenceError> {
         config.validate()?;
         let mut config = config.clone();
         config.root = normalize(&config.root)?;
         ntfs(&config.root).map_err(|e| PersistenceError::UnsupportedFilesystem(e.to_string()))?;
-        let runtime = tokio::runtime::Runtime::new()
-            .map_err(|e| PersistenceError::Internal(format!("tokio runtime init: {e}")))?;
         Ok(Self {
             inner: Arc::new(LocalWarehouseInner {
                 canonical_root: config.root.clone(),
                 config,
-                runtime,
+                mode,
                 coordinator_authority_state: AtomicU8::new(0),
                 windows_root: parking_lot::Mutex::new(None),
             }),
@@ -441,12 +442,23 @@ impl FactorWarehouseStore {
             return Ok(root.clone());
         }
         ntfs(&self.inner.canonical_root).map_err(fs_error)?;
-        let root = Arc::new(
+        let opened = if self.inner.mode.is_read_only() {
+            WindowsStableDirectory::open(&self.inner.canonical_root)
+        } else {
             WindowsStableDirectory::create_all(&self.inner.canonical_root)
-                .map_err(|e| fs_error(win_error(e)))?,
-        );
+        };
+        let root = Arc::new(opened.map_err(|e| fs_error(win_error(e)))?);
         *slot = Some(root.clone());
         Ok(root)
+    }
+
+    pub(crate) fn validate_readonly_root(&self) -> Result<(), PersistenceError> {
+        self.inner.config.validate()?;
+        let root = self.bound_root()?;
+        self.reject_authority_marker()?;
+        self.validate_format()?;
+        self.validate_heads_directory_shape()?;
+        root.revalidate().map_err(|e| fs_error(win_error(e)))
     }
 
     fn reject_authority_marker(&self) -> Result<(), PersistenceError> {
@@ -460,6 +472,7 @@ impl FactorWarehouseStore {
     }
 
     pub fn initialize(&self) -> Result<(), PersistenceError> {
+        self.require_writable("initialize")?;
         let root = self.bound_root()?;
         self.reject_authority_marker()?;
         let format_path = self.root_join("format");

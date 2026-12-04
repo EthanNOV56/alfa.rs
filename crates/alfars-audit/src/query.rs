@@ -122,6 +122,13 @@ fn payload_subject(payload: &super::event::AuditPayload) -> String {
         super::event::AuditPayload::Other(s) => s.clone(),
         super::event::AuditPayload::Recon(r) => r.entry_id.clone(),
         super::event::AuditPayload::Security(s) => format!("{:?}", s.kind),
+        super::event::AuditPayload::ArtifactPromotion(b) => format!(
+            "artifact-promotion {} {} {}->{}",
+            b.kind.as_str(),
+            b.closure_id,
+            b.source_namespace,
+            b.target_namespace
+        ),
         _ => String::new(),
     }
 }

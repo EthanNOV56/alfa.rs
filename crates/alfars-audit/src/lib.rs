@@ -200,6 +200,24 @@ impl AuditEngine {
         )
     }
 
+    /// Sign and persist an L0 `PromotionBinding` as an immutable `ArtifactPromotion` audit event.
+    ///
+    /// Fails closed with [`AuditError::UnsignedEvent`] when the signer is disabled.
+    pub fn record_artifact_promotion(
+        &mut self,
+        actor: &str,
+        binding: &alfars_core::contracts::artifact_closure::PromotionBinding,
+    ) -> Result<SignedAuditEvent, AuditError> {
+        binding
+            .validate()
+            .map_err(|_| AuditError::ValidationFailed)?;
+        lock_state(&self.state)?.append_inner(
+            &AuditEventKind::ArtifactPromotion,
+            actor,
+            &AuditPayload::ArtifactPromotion(binding.clone()),
+        )
+    }
+
     pub fn query(&self, query: &query::AuditQuery) -> query::AuditResult {
         self::query::run_query(&self.state, query)
     }
@@ -537,5 +555,52 @@ mod lane4_tests {
         let res = e.query(&q);
         assert_eq!(res.total, 1);
         assert_eq!(res.events[0].event_id, ev2.event_id);
+    }
+
+    #[test]
+    fn audit_records_and_queries_artifact_promotion_and_rejects_unsigned() {
+        use alfars_core::contracts::artifact_closure::{
+            ArtifactClosureId, ArtifactKind, PromotionBinding,
+        };
+
+        let binding = PromotionBinding {
+            closure_id: ArtifactClosureId::parse("a".repeat(64)).unwrap(),
+            kind: ArtifactKind::Factor,
+            payload_sha256: "b".repeat(64),
+            source_namespace: "research-ns".into(),
+            target_namespace: "prod-ns".into(),
+            approval: Some(ApprovalId::new(11)),
+        };
+
+        let mut unsigned = AuditEngine::new(
+            &FrozenClock::new(Timestamp(1)),
+            SignerHandle::disabled(),
+            StorageHandle(1),
+        );
+        assert_eq!(
+            unsigned.record_artifact_promotion("release-bot", &binding),
+            Err(AuditError::UnsignedEvent)
+        );
+        assert!(unsigned.state.lock().unwrap().events.is_empty());
+
+        let mut e = engine();
+        let ev = e
+            .record_artifact_promotion("release-bot", &binding)
+            .unwrap();
+        assert_eq!(ev.kind, AuditEventKind::ArtifactPromotion);
+        assert_eq!(ev.actor, "release-bot");
+        assert_eq!(ev.payload, AuditPayload::ArtifactPromotion(binding.clone()));
+
+        let res = e.query(&AuditQuery {
+            period: None,
+            kinds: vec![AuditEventKind::ArtifactPromotion],
+            actor: Some("release-bot".into()),
+            subject: Some(binding.closure_id.as_str().to_string()),
+            consumer: None,
+            archive_id: None,
+            limit: None,
+        });
+        assert_eq!(res.total, 1);
+        assert_eq!(res.events[0].event_id, ev.event_id);
     }
 }

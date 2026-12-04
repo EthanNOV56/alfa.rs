@@ -1,5 +1,6 @@
 //! Shared cross-layer contract DTOs so all workspace crates remain strictly acyclic.
 
+pub mod artifact_closure;
 pub mod audit_ids;
 pub mod data_views;
 pub mod decision_facts;
@@ -17,6 +18,11 @@ pub mod signal;
 pub mod strat_risk_ids;
 pub mod warehouse_ids;
 
+pub use artifact_closure::{
+    ARTIFACT_CLOSURE_FORMAT_VERSION, ArtifactClosure, ArtifactClosureId, ArtifactClosureIdInputs,
+    ArtifactClosureInput, ArtifactKind, ClosureError, PromotionBinding, PromotionReceipt,
+    WarehouseMode,
+};
 pub use data_views::{
     BenchmarkWeightView, DailyReturnView, DailyStyleInputView, DailyStyleObservationsView,
     DailyStyleProjectionView, DataViewError, EffectiveChannelView, IndustryMembershipView,

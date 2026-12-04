@@ -106,7 +106,7 @@ impl FactorWarehouseStore {
         &self,
         key: &WarehouseForeignId,
     ) -> Result<Option<WarehouseCheckpoint>, PersistenceError> {
-        self.initialize()?;
+        self.ensure_ready()?;
         self.read_checkpoint_at(&self.inner.config.research_namespace, key)
     }
 
@@ -179,6 +179,7 @@ impl FactorWarehouseStore {
         &self,
         key: &WarehouseForeignId,
     ) -> Result<WarehouseCheckpointLease, PersistenceError> {
+        self.require_writable("checkpoint_lease")?;
         self.initialize()?;
         let directory =
             CheckpointDirectory::open(self, &self.inner.config.research_namespace, key, true)?
@@ -200,6 +201,7 @@ impl FactorWarehouseStore {
         state: &PreparedArtifact,
         artifacts: &[PreparedArtifact],
     ) -> Result<WarehouseCheckpoint, PersistenceError> {
+        self.require_writable("save_checkpoint")?;
         for artifact in std::iter::once(state).chain(artifacts) {
             refuse_ungranted_execution_artifact(&artifact.manifest.artifact_kind)?;
         }

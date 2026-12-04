@@ -9,6 +9,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use alfars_core::contracts::artifact_closure::WarehouseMode;
 pub use alfars_core::contracts::warehouse_ids::{
     CanonicalFactorValueInput, CanonicalMissingReason, FactorValueContentId, FactorValueId,
     NamespaceHeadKey, PerformanceSnapshotId, WarehouseArtifactId, WarehouseBatchId,
@@ -35,9 +36,9 @@ pub struct WarehouseQueryReadStats {
     pub generic_query_calls: usize,
     pub generic_query_requested_rows: usize,
     pub generic_query_returned_rows: usize,
-    pub datafusion_leaf_calls: usize,
-    pub datafusion_leaf_requested_rows: usize,
-    pub datafusion_leaf_returned_rows: usize,
+    pub parquet_leaf_calls: usize,
+    pub parquet_leaf_requested_rows: usize,
+    pub parquet_leaf_returned_rows: usize,
     pub validated_nodes: usize,
     pub validated_leaves: usize,
     pub validated_leaf_entries: usize,
@@ -3162,16 +3163,16 @@ mod local_parquet_tests {
     }
 
     #[test]
-    fn factor_warehouse_datafusion_explicit_index_filter_projection_limit_real() {
-        let (_directory, store, family) = store("datafusion-index-plan");
-        let head = store.claim_namespace(&family, &context(1)).unwrap();
+    fn factor_warehouse_parquet_explicit_index_filter_projection_limit_real()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, store, family) = store("parquet-index-plan");
+        let head = store.claim_namespace(&family, &context(1))?;
         let batch = policy_batch(&store, &head, &family, '1', 2);
         let expected_id = batch.rows[0].entity_id.clone();
-        let prepared = prepare_w1_batch(&store, batch, &[], &context(2)).unwrap();
-        store.publish_batch(&prepared).unwrap();
+        let prepared = prepare_w1_batch(&store, batch, &[], &context(2))?;
+        store.publish_batch(&prepared)?;
         let root = store
-            .committed_view()
-            .unwrap()
+            .committed_view()?
             .head()
             .query_roots
             .entity_lookup
@@ -3188,45 +3189,64 @@ mod local_parquet_tests {
             key.extend_from_slice(expected_id.as_bytes());
             key
         };
-        let plan = store.inner.runtime.block_on(async {
-            use datafusion::physical_plan::displayable;
-            use datafusion::prelude::{ParquetReadOptions, SessionContext, col, lit};
-            let context = SessionContext::new();
-            let frame = context
-                .read_parquet(
-                    path.to_str().unwrap().to_string(),
-                    ParquetReadOptions::default(),
-                )
-                .await
-                .unwrap()
-                .filter(
-                    col("row_kind")
-                        .eq(lit("leaf"))
-                        .and(col("key").gt_eq(lit(expected_key))),
-                )
-                .unwrap()
-                .select_columns(&["key", "value"])
-                .unwrap()
-                .limit(0, Some(1))
-                .unwrap();
-            let plan = frame.create_physical_plan().await.unwrap();
-            displayable(plan.as_ref()).indent(true).to_string()
-        });
-        assert!(plan.contains("DataSourceExec") || plan.contains("Parquet"));
-        assert!(plan.contains("row_kind") && plan.contains("key"));
-        assert!(plan.contains("fetch=1") || plan.contains("GlobalLimitExec"));
-        let page = store
-            .rows(&WarehouseQuery {
-                entity_kind: Some(WarehouseEntityKind::Definition),
-                entity_id: Some(expected_id),
-                subject_id: None,
-                family_id: Some(family.as_str().to_string()),
-                cohort_id: None,
-                after: None,
-                limit: 1,
-            })
-            .unwrap();
+        let file = open_file(&path)?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+        let schema = builder.schema();
+        let row_kind_idx = schema.index_of("row_kind")?;
+        let key_idx = schema.index_of("key")?;
+        let value_idx = schema.index_of("value")?;
+        let mask =
+            ProjectionMask::roots(builder.parquet_schema(), [row_kind_idx, key_idx, value_idx]);
+        let reader = builder.with_projection(mask).build()?;
+        let mut matched = Vec::new();
+        for batch in reader {
+            let batch = batch?;
+            assert_eq!(batch.num_columns(), 3);
+            let batch_schema = batch.schema();
+            let rk = batch_schema.index_of("row_kind")?;
+            let k = batch_schema.index_of("key")?;
+            let v = batch_schema.index_of("value")?;
+            let row_kinds = batch
+                .column(rk)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or("row_kind column must be StringArray")?;
+            let keys = batch
+                .column(k)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .ok_or("key column must be BinaryArray")?;
+            let values = batch
+                .column(v)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .ok_or("value column must be BinaryArray")?;
+            for row in 0..batch.num_rows() {
+                if row_kinds.value(row) != "leaf" {
+                    continue;
+                }
+                let key = keys.value(row);
+                let value = values.value(row);
+                if key >= expected_key.as_slice() {
+                    matched.push((key.to_vec(), value.to_vec()));
+                }
+            }
+        }
+        matched.sort_by(|a, b| a.0.cmp(&b.0));
+        matched.truncate(1);
+        assert_eq!(matched.len(), 1);
+        assert!(matched[0].0.starts_with(&expected_key));
+        let page = store.rows(&WarehouseQuery {
+            entity_kind: Some(WarehouseEntityKind::Definition),
+            entity_id: Some(expected_id),
+            subject_id: None,
+            family_id: Some(family.as_str().to_string()),
+            cohort_id: None,
+            after: None,
+            limit: 1,
+        })?;
         assert_eq!(page.rows.len(), 1);
+        Ok(())
     }
 
     #[test]
@@ -4253,7 +4273,7 @@ mod non_linux_tests {
             inner: std::sync::Arc::new(LocalWarehouseInner {
                 config,
                 canonical_root: root.clone(),
-                runtime: tokio::runtime::Runtime::new().expect("test runtime"),
+                mode: WarehouseMode::ResearchRw,
                 coordinator_authority_state: AtomicU8::new(0),
             }),
         };
@@ -5852,12 +5872,13 @@ use windows::{
 type WarehouseFile = File;
 
 use arrow::array::{
-    Array, BinaryArray, BinaryViewArray, StringArray, UInt16Array, UInt32Array, UInt64Array,
+    Array, BinaryArray, BinaryViewArray, StringArray, StringViewArray, UInt16Array, UInt32Array,
+    UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 
@@ -5933,7 +5954,7 @@ impl FactorWarehouseConfig {
 struct LocalWarehouseInner {
     config: FactorWarehouseConfig,
     canonical_root: PathBuf,
-    runtime: tokio::runtime::Runtime,
+    mode: WarehouseMode,
     coordinator_authority_state: AtomicU8,
     #[cfg(windows)]
     windows_root: parking_lot::Mutex<
@@ -6465,7 +6486,7 @@ impl FactorWarehouseStore {
         &self,
         id: &WarehouseBatchId,
     ) -> Result<WarehouseBatch, PersistenceError> {
-        self.initialize()?;
+        self.ensure_ready()?;
         let head = self.read_head()?.ok_or(PersistenceError::NotFound)?;
         self.validate_head_chain(&head)?;
         let mut cursor = head.batch_id.clone();
@@ -6479,28 +6500,111 @@ impl FactorWarehouseStore {
         Err(PersistenceError::NotFound)
     }
 
-    #[cfg(target_os = "linux")]
     pub fn open(config: &FactorWarehouseConfig) -> Result<Self, PersistenceError> {
+        Self::open_with_mode(config, WarehouseMode::ResearchRw)
+    }
+
+    pub fn open_research_rw(config: &FactorWarehouseConfig) -> Result<Self, PersistenceError> {
+        Self::open_with_mode(config, WarehouseMode::ResearchRw)
+    }
+
+    pub fn open_production_ro(config: &FactorWarehouseConfig) -> Result<Self, PersistenceError> {
+        Self::open_with_mode(config, WarehouseMode::ProductionRo)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn open_with_mode(
+        config: &FactorWarehouseConfig,
+        mode: WarehouseMode,
+    ) -> Result<Self, PersistenceError> {
         config.validate()?;
-        let runtime = tokio::runtime::Runtime::new()
-            .map_err(|error| PersistenceError::Internal(format!("tokio runtime init: {error}")))?;
         Ok(Self {
             inner: Arc::new(LocalWarehouseInner {
                 config: config.clone(),
                 canonical_root: config.root.clone(),
-                runtime,
+                mode,
                 coordinator_authority_state: AtomicU8::new(0),
             }),
         })
     }
 
     #[cfg(not(any(target_os = "linux", windows)))]
-    pub fn open(_: &FactorWarehouseConfig) -> Result<Self, PersistenceError> {
+    pub fn open_with_mode(
+        _: &FactorWarehouseConfig,
+        _: WarehouseMode,
+    ) -> Result<Self, PersistenceError> {
         Err(unsupported_factor_warehouse_filesystem())
     }
 
     pub fn config(&self) -> &FactorWarehouseConfig {
         &self.inner.config
+    }
+
+    pub fn mode(&self) -> WarehouseMode {
+        self.inner.mode
+    }
+
+    pub(crate) fn require_writable(&self, op: &str) -> Result<(), PersistenceError> {
+        if self.inner.mode.is_read_only() {
+            return Err(PersistenceError::ReadOnlyViolation(format!(
+                "operation `{op}` is forbidden on a ProductionRo warehouse store"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_ready(&self) -> Result<(), PersistenceError> {
+        if self.inner.mode.is_read_only() {
+            self.validate_readonly_root()
+        } else {
+            self.initialize()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn validate_readonly_root(&self) -> Result<(), PersistenceError> {
+        self.inner.config.validate()?;
+        preflight_root_before_creation(&self.inner.canonical_root)?;
+        let root_metadata = fs::symlink_metadata(&self.inner.canonical_root).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                PersistenceError::NotFound
+            } else {
+                fs_error(error)
+            }
+        })?;
+        if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+            return Err(PersistenceError::UnsupportedFilesystem(
+                "warehouse root is not a real directory".to_string(),
+            ));
+        }
+        let canonical = fs::canonicalize(&self.inner.canonical_root).map_err(fs_error)?;
+        if canonical != self.inner.canonical_root {
+            return Err(PersistenceError::UnsupportedFilesystem(
+                "warehouse root must not traverse symbolic links".to_string(),
+            ));
+        }
+        validate_local_filesystem(&canonical)?;
+        let format_path = self.root_join("format");
+        validate_owned_path(&self.inner.canonical_root, &format_path)?;
+        let stored = fs::read_to_string(&format_path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                PersistenceError::NotFound
+            } else {
+                fs_error(error)
+            }
+        })?;
+        if stored != LOCAL_STORE_FORMAT {
+            return Err(integrity("unknown local factor-warehouse format"));
+        }
+        let heads_dir = self.root_join("heads");
+        validate_owned_directory(&self.inner.canonical_root, &heads_dir)?;
+        self.validate_heads_directory_shape()?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    pub(crate) fn validate_readonly_root(&self) -> Result<(), PersistenceError> {
+        Err(unsupported_factor_warehouse_filesystem())
     }
 
     #[cfg(target_os = "linux")]
@@ -6510,6 +6614,7 @@ impl FactorWarehouseStore {
         journal: &alfars_persistence::ResearchLocalPersistenceStore,
         transfer: &alfars_persistence::ResearchTransferStore,
     ) -> Result<FactorWarehouseCoordinatorAuthority, PersistenceError> {
+        self.require_writable("open_coordinator_authority")?;
         self.initialize()?;
         self.inner
             .coordinator_authority_state
@@ -6641,6 +6746,7 @@ impl FactorWarehouseStore {
 
     #[cfg(target_os = "linux")]
     pub fn initialize(&self) -> Result<(), PersistenceError> {
+        self.require_writable("initialize")?;
         self.inner.config.validate()?;
         if cfg!(not(target_os = "linux")) {
             return Err(PersistenceError::UnsupportedFilesystem(
@@ -6730,6 +6836,7 @@ impl FactorWarehouseStore {
 
     #[cfg(not(any(target_os = "linux", windows)))]
     pub fn initialize(&self) -> Result<(), PersistenceError> {
+        self.require_writable("initialize")?;
         Err(unsupported_factor_warehouse_filesystem())
     }
 
@@ -6738,6 +6845,7 @@ impl FactorWarehouseStore {
         family_id: &WarehouseForeignId,
         context: &ArtifactWriteContext,
     ) -> Result<NamespaceHeadRecord, PersistenceError> {
+        self.require_writable("claim_namespace")?;
         self.initialize()?;
         context.validate()?;
         let empty_nodes = [
@@ -6794,6 +6902,7 @@ impl FactorWarehouseStore {
         encoder: &dyn CanonicalArtifactEncoder,
         context: &ArtifactWriteContext,
     ) -> Result<PreparedArtifact, PersistenceError> {
+        self.require_writable("put_artifact")?;
         refuse_ungranted_execution_artifact(encoder.artifact_kind())?;
         self.initialize()?;
         context.validate()?;
@@ -6923,6 +7032,7 @@ impl FactorWarehouseStore {
         artifacts: &[PreparedArtifact],
         context: &ArtifactWriteContext,
     ) -> Result<PreparedWarehouseBatch, PersistenceError> {
+        self.require_writable("prepare_batch")?;
         self.initialize()?;
         context.validate()?;
         draft.validate()?;
@@ -7221,6 +7331,7 @@ impl FactorWarehouseStore {
     }
 
     pub fn publish_batch(&self, prepared: &PreparedWarehouseBatch) -> Result<(), PersistenceError> {
+        self.require_writable("publish_batch")?;
         self.initialize()?;
         self.validate_prepared_batch(prepared)?;
         self.with_writer_lock(|| {
@@ -7257,7 +7368,7 @@ impl FactorWarehouseStore {
     }
 
     pub fn committed_view(&self) -> Result<FactorWarehouseView, PersistenceError> {
-        self.initialize()?;
+        self.ensure_ready()?;
         let head = self.read_head()?.ok_or(PersistenceError::NotFound)?;
         self.validate_head_chain(&head)
             .map_err(|error| match error {
@@ -7279,6 +7390,7 @@ impl FactorWarehouseStore {
         entries: &[FamilyQueryIndexEntry],
         context: &ArtifactWriteContext,
     ) -> Result<(WarehouseArtifactId, Vec<PreparedArtifact>), PersistenceError> {
+        self.require_writable("path_copy_family_index")?;
         context.validate()?;
         if entries.windows(2).any(|pair| pair[0].key >= pair[1].key) {
             return Err(integrity(
@@ -7350,6 +7462,9 @@ impl FactorWarehouseStore {
         &self,
         id: &WarehouseArtifactId,
     ) -> Result<WarehouseArtifactReader, PersistenceError> {
+        if self.mode().is_read_only() {
+            self.validate_readonly_root()?;
+        }
         let head = self.read_head()?.ok_or(PersistenceError::NotFound)?;
         let manifest = self
             .reachable_artifact_manifest(&head, id)?
@@ -7364,6 +7479,9 @@ impl FactorWarehouseStore {
         expected_artifact_kind: &str,
         expected_semantic_version: &str,
     ) -> Result<WarehouseArtifactReader, PersistenceError> {
+        if self.mode().is_read_only() {
+            self.validate_readonly_root()?;
+        }
         refuse_ungranted_execution_artifact(expected_artifact_kind)?;
         let head = self.read_head()?.ok_or(PersistenceError::NotFound)?;
         self.validate_head_chain(&head)?;
@@ -7442,6 +7560,9 @@ impl FactorWarehouseStore {
         entity_kind: WarehouseEntityKind,
         entity_id: &str,
     ) -> Result<Vec<WarehouseRow>, PersistenceError> {
+        if self.mode().is_read_only() {
+            self.validate_readonly_root()?;
+        }
         let query = WarehouseQuery {
             entity_kind: Some(entity_kind),
             entity_id: Some(entity_id.to_string()),
@@ -7457,6 +7578,9 @@ impl FactorWarehouseStore {
     }
 
     pub fn rows(&self, query: &WarehouseQuery) -> Result<WarehousePage, PersistenceError> {
+        if self.mode().is_read_only() {
+            self.validate_readonly_root()?;
+        }
         validate_query(query, &self.inner.config)?;
         let head = self.read_head()?.ok_or(PersistenceError::NotFound)?;
         let (kind, root) = selected_generic_root(query, &head)?;
@@ -7476,7 +7600,7 @@ impl FactorWarehouseStore {
             None => initial_query_seek_key(query),
         };
         let raw_budget = self.inner.config.max_query_rows;
-        let entries = collect_generic_query_entries_datafusion(
+        let entries = collect_generic_query_entries_parquet(
             self,
             root,
             kind,
@@ -7520,6 +7644,7 @@ impl FactorWarehouseStore {
     }
 
     pub fn begin_orphan_audit(&self) -> Result<WarehouseOrphanAuditSession, PersistenceError> {
+        self.require_writable("begin_orphan_audit")?;
         self.initialize()?;
         let maintenance_lock =
             open_lock(&self.root_join("locks/maintenance.lock"), true).map_err(fs_error)?;
@@ -8095,16 +8220,14 @@ impl FactorWarehouseStore {
     fn load_batch(&self, id: &WarehouseBatchId) -> Result<WarehouseBatch, PersistenceError> {
         let path = self.batch_path(id);
         // The bounded native decoder must inspect physical size/footer rows
-        // before DataFusion is allowed to construct a reader from a reachable
-        // file. Otherwise a forged footer could request an unbounded batch in
-        // the validation query itself.
+        // before constructing the full-batch Parquet validator reader.
         let batch = read_batch_parquet(
             &path,
             id,
             self.inner.config.max_batch_metadata_rows,
             self.inner.config.max_batch_metadata_bytes,
         )?;
-        datafusion_validate_explicit_parquet(&self.inner.runtime, &path)?;
+        validate_explicit_parquet(&path)?;
         batch.validate()?;
         if batch.id != *id {
             return Err(PersistenceError::FingerprintMismatch);
@@ -10732,31 +10855,37 @@ fn validate_parquet_metadata(
     Ok(())
 }
 
-fn datafusion_validate_explicit_parquet(
-    runtime: &tokio::runtime::Runtime,
-    path: &Path,
-) -> Result<(), PersistenceError> {
+fn validate_explicit_parquet(path: &Path) -> Result<(), PersistenceError> {
+    let file = open_file(path).map_err(fs_error)?;
     #[cfg(windows)]
-    let path_guard = open_file(path).map_err(fs_error)?;
-    let path = path
-        .to_str()
-        .ok_or_else(|| integrity("warehouse path is not UTF-8"))?
-        .to_string();
-    let result = runtime.block_on(async move {
-        let context = datafusion::prelude::SessionContext::new();
-        let frame = context
-            .read_parquet(path, datafusion::prelude::ParquetReadOptions::default())
-            .await
-            .map_err(|error| integrity(format!("DataFusion explicit read failed: {error}")))?;
-        let count = frame
-            .count()
-            .await
-            .map_err(|error| integrity(format!("DataFusion count failed: {error}")))?;
-        if count == 0 {
-            return Err(integrity("DataFusion explicit committed path is empty"));
+    let path_guard = file.clone_reader().map_err(fs_error)?;
+    let result = (|| {
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|error| integrity(format!("explicit Parquet open failed: {error}")))?;
+        let footer_rows = builder.metadata().file_metadata().num_rows();
+        let expected_rows = usize::try_from(footer_rows)
+            .map_err(|_| integrity("explicit committed Parquet row count is invalid"))?;
+        if expected_rows == 0 {
+            return Err(integrity("explicit committed Parquet path is empty"));
+        }
+        let reader = builder
+            .build()
+            .map_err(|error| integrity(format!("explicit Parquet reader build failed: {error}")))?;
+        let mut total_rows = 0usize;
+        for batch in reader {
+            let batch = batch
+                .map_err(|error| integrity(format!("explicit Parquet read failed: {error}")))?;
+            total_rows = total_rows
+                .checked_add(batch.num_rows())
+                .ok_or_else(|| integrity("explicit Parquet row count overflow"))?;
+        }
+        if total_rows == 0 || total_rows != expected_rows {
+            return Err(integrity(format!(
+                "explicit Parquet materialized row count {total_rows} does not match footer count {expected_rows}"
+            )));
         }
         Ok(())
-    });
+    })();
     #[cfg(windows)]
     path_guard.sync_parent()?;
     result
@@ -11701,8 +11830,7 @@ fn collect_query_index_leaf_ids(
     Ok(())
 }
 
-fn datafusion_read_query_leaf(
-    runtime: &tokio::runtime::Runtime,
+fn parquet_read_query_leaf(
     path: &Path,
     after: Option<&[u8]>,
     limit: usize,
@@ -11712,84 +11840,123 @@ fn datafusion_read_query_leaf(
     }
     #[cfg(test)]
     QUERY_READ_STATS.with_borrow_mut(|stats| {
-        stats.datafusion_leaf_calls += 1;
-        stats.datafusion_leaf_requested_rows += limit;
+        stats.parquet_leaf_calls += 1;
+        stats.parquet_leaf_requested_rows += limit;
     });
+    let file = open_file(path).map_err(fs_error)?;
     #[cfg(windows)]
-    let path_guard = open_file(path).map_err(fs_error)?;
-    let path = path
-        .to_str()
-        .ok_or_else(|| integrity("query-index path is not UTF-8"))?
-        .to_string();
-    let after = after.map(ToOwned::to_owned);
-    let result = runtime.block_on(async move {
-        use datafusion::prelude::{ParquetReadOptions, SessionContext, col, lit};
-        let context = SessionContext::new();
-        let mut predicate = col("row_kind").eq(lit("leaf"));
-        if let Some(after) = after {
-            predicate = predicate.and(col("key").gt(lit(after)));
-        }
-        let frame = context
-            .read_parquet(path, ParquetReadOptions::default())
-            .await
-            .map_err(|error| integrity(format!("DataFusion query-index read failed: {error}")))?
-            .filter(predicate)
-            .map_err(|error| integrity(format!("DataFusion query-index filter failed: {error}")))?
-            .select_columns(&["key", "value"])
-            .map_err(|error| {
-                integrity(format!("DataFusion query-index projection failed: {error}"))
-            })?
-            .sort(vec![col("key").sort(true, true)])
-            .map_err(|error| integrity(format!("DataFusion query-index sort failed: {error}")))?
-            .limit(0, Some(limit))
-            .map_err(|error| integrity(format!("DataFusion query-index limit failed: {error}")))?;
-        let batches = frame.collect().await.map_err(|error| {
-            integrity(format!("DataFusion query-index collect failed: {error}"))
+    let path_guard = file.clone_reader().map_err(fs_error)?;
+    let result = (|| {
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|error| integrity(format!("Parquet query-index open failed: {error}")))?;
+        let schema = builder.schema();
+        let row_kind_idx = schema
+            .index_of("row_kind")
+            .map_err(|error| integrity(format!("Parquet query-index missing row_kind: {error}")))?;
+        let key_idx = schema
+            .index_of("key")
+            .map_err(|error| integrity(format!("Parquet query-index missing key: {error}")))?;
+        let value_idx = schema
+            .index_of("value")
+            .map_err(|error| integrity(format!("Parquet query-index missing value: {error}")))?;
+        let mask =
+            ProjectionMask::roots(builder.parquet_schema(), [row_kind_idx, key_idx, value_idx]);
+        let reader = builder.with_projection(mask).build().map_err(|error| {
+            integrity(format!("Parquet query-index reader build failed: {error}"))
         })?;
+
+        fn string_value(array: &dyn Array, row: usize) -> Result<&str, PersistenceError> {
+            if array.is_null(row) {
+                return Err(integrity("Parquet query-index row_kind contains nulls"));
+            }
+            if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
+                return Ok(array.value(row));
+            }
+            if let Some(array) = array.as_any().downcast_ref::<StringViewArray>() {
+                return Ok(array.value(row));
+            }
+            Err(integrity(format!(
+                "Parquet query-index string type mismatch: {:?}",
+                array.data_type()
+            )))
+        }
+        fn binary_value(array: &dyn Array, row: usize) -> Result<Vec<u8>, PersistenceError> {
+            if array.is_null(row) {
+                return Err(integrity("Parquet query-index result contains nulls"));
+            }
+            if let Some(array) = array.as_any().downcast_ref::<BinaryArray>() {
+                return Ok(array.value(row).to_vec());
+            }
+            if let Some(array) = array.as_any().downcast_ref::<BinaryViewArray>() {
+                return Ok(array.value(row).to_vec());
+            }
+            Err(integrity(format!(
+                "Parquet query-index binary type mismatch: {:?}",
+                array.data_type()
+            )))
+        }
+
         let mut entries = Vec::new();
-        for batch in batches {
-            if batch.num_columns() != 2 || entries.len() + batch.num_rows() > limit {
-                return Err(integrity("DataFusion query-index result exceeds its bound"));
+        for batch in reader {
+            let batch = batch
+                .map_err(|error| integrity(format!("Parquet query-index read failed: {error}")))?;
+            if batch.num_columns() != 3 {
+                return Err(integrity(
+                    "Parquet query-index projected batch has unexpected column count",
+                ));
             }
-            let keys = batch.column(0);
-            let values = batch.column(1);
-            let binary_value =
-                |array: &dyn Array, row: usize| -> Result<Vec<u8>, PersistenceError> {
-                    if array.is_null(row) {
-                        return Err(integrity("DataFusion query-index result contains nulls"));
-                    }
-                    if let Some(array) = array.as_any().downcast_ref::<BinaryArray>() {
-                        return Ok(array.value(row).to_vec());
-                    }
-                    if let Some(array) = array.as_any().downcast_ref::<BinaryViewArray>() {
-                        return Ok(array.value(row).to_vec());
-                    }
-                    Err(integrity(format!(
-                        "DataFusion query-index binary type mismatch: {:?}",
-                        array.data_type()
-                    )))
-                };
+            let batch_schema = batch.schema();
+            let rk_col = batch_schema.index_of("row_kind").map_err(|error| {
+                integrity(format!(
+                    "Parquet query-index projected row_kind missing: {error}"
+                ))
+            })?;
+            let key_col = batch_schema.index_of("key").map_err(|error| {
+                integrity(format!(
+                    "Parquet query-index projected key missing: {error}"
+                ))
+            })?;
+            let val_col = batch_schema.index_of("value").map_err(|error| {
+                integrity(format!(
+                    "Parquet query-index projected value missing: {error}"
+                ))
+            })?;
+            let row_kinds = batch.column(rk_col);
+            let keys = batch.column(key_col);
+            let values = batch.column(val_col);
             for row in 0..batch.num_rows() {
-                entries.push(FamilyQueryIndexEntry {
-                    key: binary_value(keys.as_ref(), row)?,
-                    value: binary_value(values.as_ref(), row)?,
-                });
+                if string_value(row_kinds.as_ref(), row)? != "leaf" {
+                    continue;
+                }
+                let key = binary_value(keys.as_ref(), row)?;
+                let value = binary_value(values.as_ref(), row)?;
+                if let Some(after_key) = after
+                    && key.as_slice() <= after_key
+                {
+                    continue;
+                }
+                entries.push(FamilyQueryIndexEntry { key, value });
             }
+        }
+        entries.sort_by(|left, right| left.key.cmp(&right.key));
+        entries.truncate(limit);
+        if entries.len() > limit {
+            return Err(integrity("Parquet query-index result exceeds its bound"));
         }
         Ok(entries)
-    });
+    })();
     #[cfg(windows)]
     path_guard.sync_parent()?;
     #[cfg(test)]
     if let Ok(entries) = &result {
         QUERY_READ_STATS.with_borrow_mut(|stats| {
-            stats.datafusion_leaf_returned_rows += entries.len();
+            stats.parquet_leaf_returned_rows += entries.len();
         });
     }
     result
 }
 
-fn collect_generic_query_entries_datafusion(
+fn collect_generic_query_entries_parquet(
     store: &FactorWarehouseStore,
     root: &WarehouseArtifactId,
     kind: FamilyQueryIndexKind,
@@ -11807,9 +11974,7 @@ fn collect_generic_query_entries_datafusion(
             | FamilyQueryIndexKind::EntityLookup
             | FamilyQueryIndexKind::DependencyReverse
     ) {
-        return Err(integrity(
-            "DataFusion generic query selected a non-row index",
-        ));
+        return Err(integrity("Parquet generic query selected a non-row index"));
     }
     let mut candidate_count = 0usize;
     let mut leaves = Vec::new();
@@ -11826,19 +11991,14 @@ fn collect_generic_query_entries_datafusion(
     for leaf in leaves {
         let path = store.artifact_path(&leaf, &format!("family-query-index-node-{}", kind.tag()));
         let remaining = wanted.saturating_sub(entries.len());
-        entries.extend(datafusion_read_query_leaf(
-            &store.inner.runtime,
-            &path,
-            after,
-            remaining,
-        )?);
+        entries.extend(parquet_read_query_leaf(&path, after, remaining)?);
         if entries.len() == wanted {
             break;
         }
     }
     if entries.len() > wanted || entries.windows(2).any(|pair| pair[0].key >= pair[1].key) {
         return Err(integrity(
-            "DataFusion query-index rows are unbounded, duplicate, or unordered",
+            "Parquet query-index rows are unbounded, duplicate, or unordered",
         ));
     }
     for entry in &entries {
@@ -12693,7 +12853,7 @@ fn committed_entity_rows_exact_at_head(
     // lets the B-tree seek directly instead of scanning unrelated entities.
     let mut after = prefix.clone();
     after.push(0);
-    let entries = collect_generic_query_entries_datafusion(
+    let entries = collect_generic_query_entries_parquet(
         store,
         &head.query_roots.entity_lookup,
         FamilyQueryIndexKind::EntityLookup,
@@ -14784,6 +14944,7 @@ impl FactorWarehouseStore {
         encoder: &dyn CanonicalArtifactEncoder,
         encoded: &Vec<u8>,
     ) -> Result<PreparedArtifact, PersistenceError> {
+        self.require_writable("put_execution_artifact")?;
         if !std::ptr::eq(self, plan.store)
             || self.inner.config.max_artifact_bytes != plan.storage_limit
             || encoder.artifact_kind() != EXECUTION_ARTIFACT_KIND
@@ -14940,6 +15101,7 @@ impl FactorWarehouseStore {
         _encoder: &dyn CanonicalArtifactEncoder,
         _encoded: &Vec<u8>,
     ) -> Result<PreparedArtifact, PersistenceError> {
+        self.require_writable("put_execution_artifact")?;
         Err(PersistenceError::ResearchUnsupportedFilesystem(
             "execution warehouse artifact requires Linux or Windows".into(),
         ))
