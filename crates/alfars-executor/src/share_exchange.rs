@@ -9,8 +9,9 @@ use super::{
     ExecError, FixedBooksizeAdditive, MatrixCostDecl, SignedFactorKernelOutput, TradableState,
     WeightRowState, exec_filled, exec_vec, serial_matrix_signed_factor_impl,
 };
+use alfars_core::contracts::corporate_actions::{CorporateActionEvent, ShareExchangeTerms};
 use alfars_core::temporal::{Date, Timestamp, TradingDate};
-use alfars_data::{ShareExchangeSnapshot, ShareExchangeTerms};
+use alfars_data::ShareExchangeSnapshot;
 
 #[derive(Debug)]
 pub struct ShareExchangeKernelInputs<'a> {
@@ -54,6 +55,32 @@ pub struct ShareExchangeResolution {
     pub release_row: Option<usize>,
     pub successor_quantity: Option<f64>,
     pub successor_scale: Option<f64>,
+}
+
+impl ShareExchangeResolution {
+    /// Project the recognition-time share-exchange terms as an L0 `CorporateActionEvent`.
+    pub fn to_corporate_action_event(&self) -> CorporateActionEvent {
+        CorporateActionEvent::from(self.terms.clone())
+    }
+
+    /// Project the release-time amended share-exchange terms (if any) as an L0 `CorporateActionEvent`.
+    pub fn release_corporate_action_event(&self) -> Option<CorporateActionEvent> {
+        self.release_terms.clone().map(CorporateActionEvent::from)
+    }
+}
+
+/// Validate that a corporate-action event is well-formed and point-in-time visible at `cutoff`.
+pub fn validate_corporate_action_visibility(
+    event: &CorporateActionEvent,
+    cutoff: Timestamp,
+) -> Result<(), ExecError> {
+    event
+        .validate()
+        .map_err(|error| invalid(format!("invalid corporate action event: {error}")))?;
+    if !event.is_visible_at(cutoff) {
+        return Err(ExecError::CutoffViolation);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]

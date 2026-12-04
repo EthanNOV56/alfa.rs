@@ -11,6 +11,9 @@ Declarative `DataSpec` supports strictly causal join primitives:
 - **`FuturesRollJoin` / `EventAggJoin` / `IntervalJoin`**: Align continuous contracts and corporate events strictly within visible historical windows.
 - **Explicit Missingness (`MissingReason`)**: Unavailable cells (pre-listing, suspended, out-of-universe, undisclosed) carry typed missing masks rather than being silently forward-filled across non-tradable boundaries.
 
+- **PIT Neutral Snapshots & Corporate Actions**: Point-in-time style/neutral snapshots live in `alfars-data/src/pit_neutral_snapshots.rs`, while corporate-action facts (`CorporateActionEvent`, `ShareExchangeTerms`) are defined in L0 `alfars-core::contracts::corporate_actions` and shared causally across `alfars-data` and `alfars-executor`.
+- **Session Field Availability & Streaming Admission (`FieldArrival`, `MarketFeed`)**: L0 `alfars-core::temporal::FieldArrival` (`PreOpen`, `Intraday`, `PostClose`) paired with `VisibilityCtx` session helpers gates when daily and intraday fields become causally visible. Streaming sources implement the `alfars-data::feed::MarketFeed` port and admit events strictly in causal order via `FeedStream::drain_admitted`.
+
 ### 2. Durable Research Epoch (`cutoff`)
 Every `AlfarsLab` session enforces a research cutoff timestamp (`cutoff`):
 - Data is partitioned into Research (`[start, cutoff]`) and Pseudo-Production / OOS (`(cutoff, end]`).

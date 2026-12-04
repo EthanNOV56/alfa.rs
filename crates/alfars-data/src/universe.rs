@@ -845,7 +845,7 @@ impl UniverseLake {
                 detail: "benchmark PIT checkpoint is tombstoned at the cutoff".into(),
             });
         }
-        let weight_source = crate::neutral::PitSourceIdentity::from_snapshot(
+        let weight_source = crate::pit_neutral_snapshots::PitSourceIdentity::from_snapshot(
             format!("index_weight/checkpoint/{}.parquet", base),
             &weight_snapshot,
         )?;
@@ -973,7 +973,7 @@ impl UniverseLake {
                 detail: format!("{taxonomy} PIT product is tombstoned at the cutoff"),
             });
         }
-        let classify_source = crate::neutral::PitSourceIdentity::from_snapshot(
+        let classify_source = crate::pit_neutral_snapshots::PitSourceIdentity::from_snapshot(
             format!("{taxonomy}/{taxonomy}.parquet"),
             &classify,
         )?;
@@ -1034,10 +1034,12 @@ impl UniverseLake {
                         path: self.root.join("pit").join(member_table),
                     });
                 };
-                membership_sources.push(crate::neutral::PitSourceIdentity::from_snapshot(
-                    format!("{member_table}/checkpoint/{unit}.parquet"),
-                    &snapshot,
-                )?);
+                membership_sources.push(
+                    crate::pit_neutral_snapshots::PitSourceIdentity::from_snapshot(
+                        format!("{member_table}/checkpoint/{unit}.parquet"),
+                        &snapshot,
+                    )?,
+                );
                 // A tombstone is an authoritative observed-empty unit, not a
                 // missing product and not permission to fall back.
                 if snapshot.is_deleted {
@@ -1309,7 +1311,10 @@ impl UniverseLake {
         let mut feed_pit_source = |logical_path: String,
                                    snapshot: &crate::tushare::PitSnapshot|
          -> Result<(), UniverseError> {
-            let ident = crate::neutral::PitSourceIdentity::from_snapshot(logical_path, snapshot)?;
+            let ident = crate::pit_neutral_snapshots::PitSourceIdentity::from_snapshot(
+                logical_path,
+                snapshot,
+            )?;
             let encoded = serde_json::to_vec(&ident).map_err(|error| UniverseError::Coverage {
                 detail: format!("PIT source identity encode failed: {error}"),
             })?;
@@ -1643,7 +1648,10 @@ impl UniverseLake {
         let mut feed_pit_source = |logical_path: String,
                                    snapshot: &crate::tushare::PitSnapshot|
          -> Result<(), UniverseError> {
-            let ident = crate::neutral::PitSourceIdentity::from_snapshot(logical_path, snapshot)?;
+            let ident = crate::pit_neutral_snapshots::PitSourceIdentity::from_snapshot(
+                logical_path,
+                snapshot,
+            )?;
             let encoded = serde_json::to_vec(&ident).map_err(|error| UniverseError::Coverage {
                 detail: format!("PIT source identity encode failed: {error}"),
             })?;

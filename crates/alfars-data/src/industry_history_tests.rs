@@ -22,7 +22,7 @@ fn data_earlier_official_industry_gap_real() {
     let symbols = [(asset.as_u64(), "601258.SH".to_owned())].into();
     let times =
         [27, 30, 31].map(|day| Timestamp::from_civil_utc(2019, 12, day, 1, 0, 0, 0).unwrap());
-    let identity = super::super::neutral::PitSourceIdentity::from_official_history(
+    let identity = super::super::pit_neutral_snapshots::PitSourceIdentity::from_official_history(
         "https://www.swsresearch.com/swindex/pdf/SwClass2021/StockClassifyUse_stock.xls#row=10013;symbol=601258.SH;effective=20140221;recorded_effective=2014-02-21 00:00:00;updated=2024-09-27 12:41:00".into(),
         "20261001T035056479705100Z".into(),
         "d99731a0413630e5cf90923e2bb73656208ab76269cab35609ce2795f4c0317c".into(),

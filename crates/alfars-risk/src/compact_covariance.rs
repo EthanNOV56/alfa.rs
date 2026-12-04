@@ -276,7 +276,7 @@ impl RiskService {
             shrinkage,
             target: mu,
             input_fingerprint: input.fingerprint().to_string(),
-            producer: super::neutral::producer_code_hash(),
+            producer: super::style_neutral_risk::producer_code_hash(),
             version: String::new(),
         };
         owner.version = owner.fingerprint();

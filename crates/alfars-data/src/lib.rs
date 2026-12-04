@@ -60,10 +60,10 @@ pub mod migrate;
 mod mining_snapshot;
 #[cfg(test)]
 mod named_mine_geometry;
-mod neutral;
 mod official_industry;
 pub mod oracle_export;
 mod panel;
+mod pit_neutral_snapshots;
 pub use panel::{
     is_cumulative_adjusted_field, raw_escape_hatch_physical_field, required_physical_input_fields,
 };
@@ -106,6 +106,7 @@ mod types;
 pub mod universe;
 
 pub use account_market::*;
+pub use alfars_core::temporal::FieldArrival;
 pub use archive::*;
 pub use canonical::*;
 pub use config::*;
@@ -119,11 +120,14 @@ pub use feed::*;
 pub use gateway::*;
 pub use master::*;
 pub use mining_snapshot::*;
-pub use neutral::*;
+pub use pit_neutral_snapshots::*;
 pub use pool::*;
 pub use prices::{DataPool, PriceView};
 pub use registry::*;
-pub use share_exchange::{ShareExchangeSnapshot, ShareExchangeTerms};
+pub use share_exchange::{
+    CorporateActionError, CorporateActionEvent, CorporateActionKind, ShareExchangeSnapshot,
+    ShareExchangeTerms,
+};
 pub use share_scale::DailyShareScale;
 pub use store::*;
 pub use termination_notice::{TerminationNotice, TerminationNoticeSnapshot};

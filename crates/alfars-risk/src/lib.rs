@@ -16,8 +16,8 @@ pub mod error;
 pub mod governance;
 pub mod layered;
 pub mod model;
-mod neutral;
 mod pure_styles;
+mod style_neutral_risk;
 pub use pure_styles::PureStylePortfolioReport;
 #[cfg(test)]
 pub use pure_styles::pinning_reference;
@@ -42,11 +42,6 @@ pub use model::{
     CovarianceMatrix, CovarianceView, Exposure, RiskModel, RiskModelCapability,
     RiskModelDeclaration, RiskModelId,
 };
-pub use neutral::{
-    ExposurePreprocessDeclaration, LedoitWolfDeclaration, StyleExposureInput, StyleExposureView,
-    diagonal_variance_dense, diagonal_variance_masked, ewma_covariance_pairwise_psd,
-    ledoit_wolf_dense, ledoit_wolf_pairwise_psd, sample_covariance_complete_case,
-};
 pub use pretrade::{
     ComplianceWindow, PreTradeCheck, PreTradeRule, PreTradeVerdict, SelfCrossGuard,
     SelfCrossMechanism, SelfCrossScope,
@@ -56,6 +51,11 @@ pub use service::RiskService;
 pub use stress::{
     CreditEvent, CreditEventChannel, CreditEventKind, CreditSeverity, EventRiskCalendar,
     EventRiskKind, RiskCalendarEvent, ScenarioLibrary, StressScenario, StressTestResult,
+};
+pub use style_neutral_risk::{
+    ExposurePreprocessDeclaration, LedoitWolfDeclaration, StyleExposureInput, StyleExposureView,
+    diagonal_variance_dense, diagonal_variance_masked, ewma_covariance_pairwise_psd,
+    ledoit_wolf_dense, ledoit_wolf_pairwise_psd, sample_covariance_complete_case,
 };
 
 use alfars_core::contracts::audit_ids::ApprovalId;

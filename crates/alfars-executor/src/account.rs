@@ -2,12 +2,15 @@
 
 use crate::error::ExecError;
 use crate::facts::PositionReceipt;
-use crate::order::OrderSide;
+use crate::order::{Order, OrderSide};
 use crate::{ExecReport, Fill, FillStatus};
 use alfars_core::temporal::{Date, Timestamp};
 use alfars_data::InstrumentId;
 use std::sync::{Arc, Mutex};
 
+pub use alfars_core::contracts::account_snapshot::{
+    AccountSnapshotError, PositionTier, TieredAccountSnapshot,
+};
 pub use alfars_core::contracts::risk_exec_facts::{
     AccountId, AccountSnapshot, AccountState, CashBook, PositionBook, PositionLot,
 };
@@ -154,6 +157,31 @@ impl Account {
             nav: st.nav,
             version: st.version,
         }
+    }
+
+    /// Build a validated three-tier `TieredAccountSnapshot` at `at` incorporating
+    /// active `in_flight` orders and T+1 lot-settlement constraints.
+    pub fn to_tiered_snapshot(
+        &self,
+        at: Timestamp,
+        in_flight: &[Order],
+    ) -> Result<TieredAccountSnapshot, ExecError> {
+        let st = self.lock_state()?;
+        let snap = AccountSnapshot {
+            account: st.account,
+            at: st.at,
+            cash: st.cash.clone(),
+            positions: st.positions.clone(),
+            nav: st.nav,
+            version: st.version,
+        };
+        snap.to_tiered(at, in_flight)
+            .map_err(|error| ExecError::Internal(format!("tiered account snapshot: {error}")))
+    }
+
+    /// Build a validated three-tier `TieredAccountSnapshot` at `at` with no in-flight orders.
+    pub fn to_account_snapshot(&self, at: Timestamp) -> Result<TieredAccountSnapshot, ExecError> {
+        self.to_tiered_snapshot(at, &[])
     }
 
     pub fn available(&self, instrument: &InstrumentId, at: Timestamp) -> AvailableView {

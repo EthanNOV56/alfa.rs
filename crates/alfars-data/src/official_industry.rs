@@ -7,7 +7,7 @@ use calamine::{Data, DataType, Reader, Xls};
 use chrono::{Datelike, NaiveDateTime, Utc};
 use sha2::{Digest, Sha256};
 
-use super::neutral::PitSourceIdentity;
+use super::pit_neutral_snapshots::PitSourceIdentity;
 use super::universe::UniverseError;
 
 const URL: &str = "https://www.swsresearch.com/swindex/pdf/SwClass2021/StockClassifyUse_stock.xls";

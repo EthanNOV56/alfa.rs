@@ -44,7 +44,7 @@ pub struct InterventionRecord {
     pub archive_id: Option<ArchiveId>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AccountId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

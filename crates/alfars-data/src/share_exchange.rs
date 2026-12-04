@@ -60,58 +60,9 @@ fn resource() -> DataError {
     }
 }
 
-/// Exact official terms for ordinary public A-share holders. Account-level
-/// fractional allocation, encumbrances, B shares and cash elections are excluded.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ShareExchangeTerms {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
-    pub event_id: String,
-    pub revision: u32,
-    pub supersedes_revision: Option<u32>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
-    pub predecessor: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
-    pub successor: String,
-    pub ratio_mantissa: u64,
-    pub ratio_scale: u32,
-    pub announced_on: Date,
-    pub visible_from: Timestamp,
-    pub conversion_after_close: Option<Date>,
-    pub available_from: Option<Date>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
-    pub source_url: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
-    pub source_sha256: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
-    pub source_pages: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rights_from: Option<Date>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ratio_denominator: Option<u64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub availability_is_scheduled: bool,
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "alfars_core::resource::deserialize_vec_string"
-    )]
-    pub supporting_source_urls: Vec<String>,
-}
-
-impl ShareExchangeTerms {
-    pub fn recognition_date(&self) -> Date {
-        self.conversion_after_close
-            .or(self.rights_from)
-            .expect("validated recognition date")
-    }
-
-    pub fn ratio(&self) -> f64 {
-        self.ratio_mantissa as f64
-            / 10f64.powi(self.ratio_scale as i32)
-            / self.ratio_denominator.unwrap_or(1) as f64
-    }
-}
+pub use alfars_core::contracts::corporate_actions::{
+    CorporateActionError, CorporateActionEvent, CorporateActionKind, ShareExchangeTerms,
+};
 
 /// Immutable, reopenable source facts. Decode must be followed by integrity
 /// validation. V1 acquisition verifies original document bytes; V2 retains
@@ -356,6 +307,39 @@ impl ShareExchangeSnapshot {
             .iter()
             .rev()
             .find(|t| t.event_id == event_id && t.visible_from <= decision_cutoff))
+    }
+
+    /// All retained revisions projected as shared L0 `CorporateActionEvent` records
+    /// for inspection (not a historical decision view).
+    pub fn corporate_action_events(&self) -> Vec<CorporateActionEvent> {
+        self.terms
+            .iter()
+            .cloned()
+            .map(CorporateActionEvent::from)
+            .collect()
+    }
+
+    /// Point-in-time corporate action events visible at `decision_cutoff`,
+    /// returning the latest visible revision per `event_id`.
+    pub fn corporate_action_events_at(
+        &self,
+        decision_cutoff: Timestamp,
+    ) -> Result<Vec<CorporateActionEvent>, DataError> {
+        self.validate_integrity()?;
+        if decision_cutoff > self.run_cutoff {
+            return Err(invalid("decision cutoff exceeds snapshot cutoff"));
+        }
+        let mut latest: BTreeMap<&str, &ShareExchangeTerms> = BTreeMap::new();
+        for term in &self.terms {
+            if term.visible_from <= decision_cutoff {
+                latest.insert(term.event_id.as_str(), term);
+            }
+        }
+        Ok(latest
+            .into_values()
+            .cloned()
+            .map(CorporateActionEvent::from)
+            .collect())
     }
 
     /// All retained revisions for inspection, not a historical decision view.

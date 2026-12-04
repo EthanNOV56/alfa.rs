@@ -235,7 +235,7 @@ make bench   # Reproducible Python-vs-Rust benchmark
 
 Active Phase 2 priorities:
 - Expanding human-authored pure-Python reference oracles (`tests/oracles/`) across PIT joins, Ledoit-Wolf + WLS neutralization, CVXPY/SciPy QP solving, and T+1 execution.
-- Completing ADR-006 Wave 5 (`neutral.rs` disambiguation, three-tier `AccountSnapshot`/streaming contracts), decomposing remaining monolithic modules (`alfars-lab/src/scheduler.rs`, `alfars-warehouse/src/storage.rs`), and profiling `DataSpec` panel-build latency.
+- ADR-006 Phase 2 architecture rollout (Waves 1–5) is **complete** for `v0.5.0` (19-crate workspace, pure value-returning L2 engines, passive L3 `alfars-warehouse` with RW/RO isolation & `ArtifactClosure`, pure-Rust `PipelineRunner`, L3 `alfars-distributed`, 0 `DEBT` `unsafe`); ongoing work focuses on decomposing remaining monolithic modules (`alfars-lab/src/scheduler.rs`, `alfars-warehouse/src/storage.rs`) and profiling `DataSpec` panel-build latency.
 
 > **Disclaimer**: Provided strictly for quantitative infrastructure engineering, academic research, and educational purposes. Nothing in this repository constitutes investment advice or trading recommendations.
 

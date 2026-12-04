@@ -1398,7 +1398,7 @@ mod tests {
             real.styles.fingerprint().to_string(),
         )
         .unwrap();
-        let plan = super::super::neutral::tests::direct_resource_plan(
+        let plan = super::super::benchmark_neutral_qp::tests::direct_resource_plan(
             &legacy,
             real.universe.industries(),
             &real.styles,

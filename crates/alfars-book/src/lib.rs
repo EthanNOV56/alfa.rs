@@ -17,10 +17,10 @@ pub use controls::{
 };
 #[cfg(test)]
 pub use controls::{test_finalize_controlled_weights, test_numerical_zero};
+pub mod benchmark_neutral_qp;
 pub mod erc;
 mod error;
 pub mod kkt;
-pub mod neutral;
 mod numerics;
 mod objective;
 mod relax;
@@ -28,6 +28,18 @@ pub mod research_qp;
 mod risk_model;
 mod solver;
 
+#[cfg(test)]
+pub use benchmark_neutral_qp::tests::{
+    direct_resource_plan as test_real_neutral_resource_plan,
+    real_inputs as test_real_neutral_inputs,
+};
+pub use benchmark_neutral_qp::{
+    ChinaStyleExposureDimension, ChinaStyleExposureSet, ClarabelSolverDeclaration,
+    NeutralConstraintDeclaration, NeutralObjectiveDeclaration, NeutralOptInput, NeutralityInputs,
+    OptIdError, OptProblemArtifact, OptResourcePlan, OptRunId, OptRunRequest, OptSolveEvidence,
+    OptSolveOutput, WeightArtifactId,
+};
+pub use benchmark_neutral_qp::{OptResourceUsage, preflight_neutral_resource_plan};
 pub use book::{
     Book, BookId, BookSource, ConstraintViolation, NumericalQualityMarkers, SolveStatus,
 };
@@ -38,18 +50,6 @@ pub use constraints::{
 pub use erc::{RiskBudgetSolution, solve_risk_budget};
 pub use error::FeasibilityError;
 pub use kkt::{KktSolveParams, solve_kkt_section, solve_l1_capped_simplex};
-#[cfg(test)]
-pub use neutral::tests::{
-    direct_resource_plan as test_real_neutral_resource_plan,
-    real_inputs as test_real_neutral_inputs,
-};
-pub use neutral::{
-    ChinaStyleExposureDimension, ChinaStyleExposureSet, ClarabelSolverDeclaration,
-    NeutralConstraintDeclaration, NeutralObjectiveDeclaration, NeutralOptInput, NeutralityInputs,
-    OptIdError, OptProblemArtifact, OptResourcePlan, OptRunId, OptRunRequest, OptSolveEvidence,
-    OptSolveOutput, WeightArtifactId,
-};
-pub use neutral::{OptResourceUsage, preflight_neutral_resource_plan};
 pub use numerics::{CovTreatment, Regularization, SolverDecl};
 pub use objective::{
     ObjectiveForm, ObjectiveFunction, ObjectiveParam, ObjectiveParamKey, ParamClass,

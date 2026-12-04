@@ -222,7 +222,7 @@ pub(super) struct OptWeightArtifact {
 
 impl OptWeightArtifact {
     fn validate_owner(&self) -> Result<(), LabError> {
-        let expected = alfars_book::neutral::derive_weight_artifact_id(
+        let expected = alfars_book::benchmark_neutral_qp::derive_weight_artifact_id(
             &self.problem_fingerprint,
             &self.asset_keys,
             &self.weights,

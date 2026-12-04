@@ -6,6 +6,7 @@
 mod align;
 mod alloc;
 mod deadzone;
+mod delta;
 mod error;
 mod merge;
 mod plan;
@@ -21,6 +22,7 @@ pub use alloc::{
     allocate_capital, assert_conservation, round_targets,
 };
 pub use deadzone::{DeadZoneRule, UnadjustedDecl, filter_deadzone};
+pub use delta::{ParentTargetDelta, compute_parent_target_deltas, plan_rebalance_from_snapshot};
 pub use error::PortfolioError;
 pub use merge::{ConflictAction, MergeMode, MergeRule, NetInstruction, merge_net};
 pub use plan::{

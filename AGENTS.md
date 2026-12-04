@@ -6,7 +6,7 @@
 
 Code is organized as a pure virtual 19-crate Cargo workspace (`crates/*`) paired with a dedicated Python subproject (`py-alfars/`):
 
-- **L0 (`alfars-core`)**: `resource`, `temporal` (calendars/dates, `shanghai_trading_date`), `build_info`, `fs_util` (OS atomic filesystem syscalls), `owner_wire`, and shared contract IDs/DTOs (`contracts::matrix`, `contracts::signal`, `contracts::audit_ids`, `contracts::warehouse_ids`, `contracts::artifact_closure`, `contracts::decision_facts`, `contracts::data_views`, `contracts::prices`). Zero heavy dependencies.
+- **L0 (`alfars-core`)**: `resource`, `temporal` (calendars/dates, `shanghai_trading_date`, `FieldArrival`, `VisibilityCtx`), `build_info`, `fs_util` (OS atomic filesystem syscalls), `owner_wire`, and shared contract IDs/DTOs (`contracts::matrix`, `contracts::signal`, `contracts::audit_ids`, `contracts::warehouse_ids`, `contracts::artifact_closure`, `contracts::decision_facts`, `contracts::data_views`, `contracts::prices`, `contracts::corporate_actions`, `contracts::account_snapshot`). Zero heavy dependencies.
 - **L1 (Physical IO & Data Primitives — 2 Crates)**: `alfars-data` (Data-Plane columnar market scans; sole `datafusion` owner alongside `arrow`/`parquet`), `alfars-persistence` (Control-Plane state durability: `lz4`/atomic checkpoints/content-addressed blobs/WAL; zero `datafusion`/`parquet`/`arrow`/`tokio`).
 - **L2 (Compute & Analytics — zero `alfars-audit` deps)**:
   - `alfars-expr` (expression AST/DAG compiler, rolling/CS kernels, exact superaccumulator summation)

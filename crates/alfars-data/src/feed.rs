@@ -1,5 +1,6 @@
 use super::archive::{Archive, DerivationDecl, apply_schema_map};
 use super::canonical::derive_canonical_fields;
+use super::dataspec::SessionClock;
 use super::gateway::Gateway;
 use super::pool::Pool;
 use super::registry::DatasetRegistry;
@@ -32,6 +33,23 @@ pub struct Feed {
     /// (`Arc`) — the Pool borrows the same archive while the Feed owns it,
     /// so `stitch_composite` wiring keeps both in one scope.
     archive: Option<Arc<Archive>>,
+    /// Optional exchange session clock for session-window visibility gating.
+    session_clock: Option<SessionClock>,
+}
+
+/// Unified streaming and historical-replay market-feed port.
+///
+/// Implemented by `Feed` (and live/paper adapters) so research replay,
+/// pseudo-prod watermark streaming, and prod ingestion share one contract.
+pub trait MarketFeed: Send {
+    fn subscribe(&mut self, list: &SubscriptionList) -> Result<FeedStream, DataError>;
+    fn replay(
+        &self,
+        ctx: &VisibilityCtx,
+        dataset: &DatasetHandle,
+        window: DateRange,
+    ) -> Result<FeedStream, DataError>;
+    fn session_clock(&self) -> Option<&SessionClock>;
 }
 
 impl Feed {
@@ -46,7 +64,19 @@ impl Feed {
             states: RwLock::new(Vec::new()),
             manual: None,
             archive: None,
+            session_clock: None,
         }
+    }
+
+    /// Attach an exchange `SessionClock` to this feed for session-window visibility checks.
+    pub fn with_session_clock(mut self, clock: SessionClock) -> Self {
+        self.session_clock = Some(clock);
+        self
+    }
+
+    /// Return the configured exchange `SessionClock`, if any.
+    pub fn session_clock(&self) -> Option<&SessionClock> {
+        self.session_clock.as_ref()
     }
 
     /// cr-050: bind the event-face archive for replay/event streaming.
@@ -1488,15 +1518,27 @@ fn filter_rows_by_supply(raw: RawBatch, supply: &HashSet<String>) -> Result<RawB
     })
 }
 
-pub fn event_timestamp(event: &FeedEvent) -> Timestamp {
-    match event {
-        FeedEvent::Bar { bar, .. } => bar.close_at,
-        FeedEvent::Trade { tick, .. } => tick.at,
-        FeedEvent::Quote { snap, .. } => snap.at,
-        FeedEvent::Status { event, .. } => event.at,
-        FeedEvent::Auction { auction, .. } => auction.at,
-        FeedEvent::Correction { correction, .. } => correction.at,
+impl MarketFeed for Feed {
+    fn subscribe(&mut self, list: &SubscriptionList) -> Result<FeedStream, DataError> {
+        Feed::subscribe(self, list)
     }
+
+    fn replay(
+        &self,
+        ctx: &VisibilityCtx,
+        dataset: &DatasetHandle,
+        window: DateRange,
+    ) -> Result<FeedStream, DataError> {
+        Feed::replay(self, ctx, dataset, window)
+    }
+
+    fn session_clock(&self) -> Option<&SessionClock> {
+        Feed::session_clock(self)
+    }
+}
+
+pub fn event_timestamp(event: &FeedEvent) -> Timestamp {
+    event.timestamp()
 }
 
 fn clean_batch_to_events(

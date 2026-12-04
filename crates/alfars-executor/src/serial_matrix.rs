@@ -40,6 +40,7 @@ pub use share_exchange::hongyuan_carry_fixture;
 pub use share_exchange::{
     PendingShareExchangeMark, ShareExchangeKernelInputs, ShareExchangeKernelOutput,
     ShareExchangeMarkKind, ShareExchangeResolution, serial_matrix_signed_factor_share_exchange,
+    validate_corporate_action_visibility,
 };
 
 #[path = "share_exchange_result.rs"]

@@ -189,6 +189,22 @@ impl ResearchCutoff {
 }
 
 // ---------------------------------------------------------------------------
+// §1.8b FieldArrival (ADR-006 Wave 5): intraday field arrival timing
+// ---------------------------------------------------------------------------
+
+/// When a market or reference field becomes knowable relative to a trading session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldArrival {
+    /// Available before or at session open (reference data, limit bands, pre-open auction).
+    PreOpen,
+    /// Arrives incrementally during the trading session (trades, quotes, intraday bars).
+    Intraday,
+    /// Finalized only at or after session close (daily close, settlement, post-close aggregates).
+    PostClose,
+}
+
+// ---------------------------------------------------------------------------
 // §1.8a VisibilityCtx (cr-055): three-lane visibility context family
 // ---------------------------------------------------------------------------
 
@@ -328,6 +344,86 @@ impl VisibilityCtx {
             Ok(())
         } else {
             Err(TemporalError::QueryPointBeyondCtx { at: *at })
+        }
+    }
+
+    /// Session-aware field admission under `FieldArrival` semantics.
+    ///
+    /// - `Prod`: always admitted (wall clock is owned by the deployment layer).
+    /// - `Research(Date(bound))`: admitted iff `field_day.date() <= bound.date()`
+    ///   (and `event_at`, if supplied, also satisfies the cutoff).
+    /// - `Research(Instant)` / `PseudoProd`:
+    ///   - `PreOpen`: gated by `event_at.unwrap_or(session.open)`.
+    ///   - `Intraday`: gated by `event_at.unwrap_or(session.close)` (fail-closed when
+    ///     no intraday event timestamp is supplied).
+    ///   - `PostClose`: gated by `event_at.map_or(session.close, |t| t.max(session.close))`
+    ///     so a post-close field is never admitted before session close.
+    pub fn admits_field_in_session(
+        &self,
+        field_day: TradingDate,
+        arrival: FieldArrival,
+        session: &SessionWindow,
+        event_at: Option<Timestamp>,
+    ) -> bool {
+        match self {
+            Self::Prod(_) => true,
+            Self::Research(rc) => match rc.cutoff() {
+                ResearchCutoff::Date(bound) => {
+                    field_day.date() <= bound.date()
+                        && event_at.is_none_or(|ts| rc.cutoff().admits_research(&ts))
+                }
+                ResearchCutoff::Instant(_) => {
+                    let effective = match arrival {
+                        FieldArrival::PreOpen => event_at.unwrap_or(session.open),
+                        FieldArrival::Intraday => event_at.unwrap_or(session.close),
+                        FieldArrival::PostClose => {
+                            event_at.map_or(session.close, |ts| ts.max(session.close))
+                        }
+                    };
+                    rc.cutoff().admits_research(&effective)
+                }
+            },
+            Self::PseudoProd(pp) => {
+                let effective = match arrival {
+                    FieldArrival::PreOpen => event_at.unwrap_or(session.open),
+                    FieldArrival::Intraday => event_at.unwrap_or(session.close),
+                    FieldArrival::PostClose => {
+                        event_at.map_or(session.close, |ts| ts.max(session.close))
+                    }
+                };
+                effective.micros() <= pp.water().micros()
+            }
+        }
+    }
+
+    /// Day-granularity field admission without a `SessionWindow`.
+    ///
+    /// - `Research`:
+    ///   - `Date(bound)`: `field_day.date() <= bound.date()` for all arrival classes.
+    ///   - `Instant(_)`: `PreOpen` checks start-of-day admission; `Intraday | PostClose`
+    ///     enforce full-day `admits_research_date(field_day)`.
+    /// - `PseudoProd`: `PreOpen` allows `field_day.date() <= water.date()`, while
+    ///   `Intraday | PostClose` enforce conservative `field_day.date() < water.date()`.
+    /// - `Prod`: always admitted.
+    pub fn admits_daily_field(&self, field_day: TradingDate, arrival: FieldArrival) -> bool {
+        match self {
+            Self::Research(rc) => match (rc.cutoff(), arrival) {
+                (ResearchCutoff::Date(bound), _) => field_day.date() <= bound.date(),
+                (ResearchCutoff::Instant(_), FieldArrival::PreOpen) => {
+                    let start_of_day = field_day.0.saturating_mul(86_400_000_000);
+                    rc.cutoff().admits_research(&Timestamp(start_of_day))
+                }
+                (ResearchCutoff::Instant(_), FieldArrival::Intraday | FieldArrival::PostClose) => {
+                    rc.cutoff().admits_research_date(field_day)
+                }
+            },
+            Self::PseudoProd(pp) => match arrival {
+                FieldArrival::PreOpen => field_day.date() <= pp.water().date(),
+                FieldArrival::Intraday | FieldArrival::PostClose => {
+                    field_day.date() < pp.water().date()
+                }
+            },
+            Self::Prod(_) => true,
         }
     }
 }
@@ -2132,6 +2228,118 @@ mod tests {
         );
         assert!(quarter_ends_in(range("2024-01-01", "2024-01-02")).is_empty());
         assert!(quarter_ends_in(range("2024-04-01", "2024-06-29")).is_empty());
+    }
+
+    #[test]
+    fn field_arrival_admits_across_research_pseudo_prod_and_prod() {
+        let day = q1_td("2024-05-06");
+        let next_day = q1_td("2024-05-07");
+        let session = SessionWindow {
+            open: t("2024-05-06T01:30:00"),
+            close: t("2024-05-06T07:00:00"),
+        };
+
+        // 1. PseudoProd watermark at 01:00 UTC (before 01:30 open)
+        let pp_pre =
+            VisibilityCtx::PseudoProd(PseudoProdCtx::starting_at(t("2024-05-06T01:00:00")));
+        assert!(pp_pre.admits_daily_field(day, FieldArrival::PreOpen));
+        assert!(!pp_pre.admits_daily_field(day, FieldArrival::Intraday));
+        assert!(!pp_pre.admits_daily_field(day, FieldArrival::PostClose));
+        assert!(!pp_pre.admits_daily_field(next_day, FieldArrival::PreOpen));
+        assert!(!pp_pre.admits_field_in_session(day, FieldArrival::PreOpen, &session, None));
+        assert!(pp_pre.admits_field_in_session(
+            day,
+            FieldArrival::PreOpen,
+            &session,
+            Some(t("2024-05-06T00:45:00")),
+        ));
+
+        // 2. PseudoProd watermark intraday at 03:00 UTC (mid-session)
+        let pp_mid =
+            VisibilityCtx::PseudoProd(PseudoProdCtx::starting_at(t("2024-05-06T03:00:00")));
+        assert!(pp_mid.admits_field_in_session(day, FieldArrival::PreOpen, &session, None));
+        assert!(pp_mid.admits_field_in_session(
+            day,
+            FieldArrival::Intraday,
+            &session,
+            Some(t("2024-05-06T02:30:00")),
+        ));
+        assert!(!pp_mid.admits_field_in_session(
+            day,
+            FieldArrival::Intraday,
+            &session,
+            Some(t("2024-05-06T03:01:00")),
+        ));
+        // Intraday without event_at fails closed to session.close.
+        assert!(!pp_mid.admits_field_in_session(day, FieldArrival::Intraday, &session, None));
+        // PostClose cannot be admitted before session.close even if event_at is earlier.
+        assert!(!pp_mid.admits_field_in_session(
+            day,
+            FieldArrival::PostClose,
+            &session,
+            Some(t("2024-05-06T02:00:00")),
+        ));
+
+        // 3. PseudoProd watermark at session close (07:00 UTC) and next day (00:00 UTC)
+        let pp_close =
+            VisibilityCtx::PseudoProd(PseudoProdCtx::starting_at(t("2024-05-06T07:00:00")));
+        assert!(pp_close.admits_field_in_session(day, FieldArrival::PostClose, &session, None));
+        // Daily conservative gate still waits until next UTC day for Intraday/PostClose.
+        assert!(!pp_close.admits_daily_field(day, FieldArrival::PostClose));
+        let pp_next =
+            VisibilityCtx::PseudoProd(PseudoProdCtx::starting_at(t("2024-05-07T00:00:00")));
+        assert!(pp_next.admits_daily_field(day, FieldArrival::Intraday));
+        assert!(pp_next.admits_daily_field(day, FieldArrival::PostClose));
+
+        // 4. Research lane (both Date and Instant cutoffs)
+        let res_date = VisibilityCtx::Research(ResearchCtx::new(ResearchCutoff::on(day), 1));
+        assert!(res_date.admits_daily_field(day, FieldArrival::PreOpen));
+        assert!(res_date.admits_daily_field(day, FieldArrival::Intraday));
+        assert!(res_date.admits_daily_field(day, FieldArrival::PostClose));
+        assert!(!res_date.admits_daily_field(next_day, FieldArrival::PreOpen));
+        assert!(res_date.admits_field_in_session(day, FieldArrival::PostClose, &session, None));
+        assert!(!res_date.admits_field_in_session(next_day, FieldArrival::PreOpen, &session, None));
+
+        let res_inst = VisibilityCtx::Research(ResearchCtx::new(
+            ResearchCutoff::at(t("2024-05-06T07:00:00")),
+            1,
+        ));
+        assert!(res_inst.admits_daily_field(day, FieldArrival::PreOpen));
+        assert!(!res_inst.admits_daily_field(day, FieldArrival::PostClose));
+        assert!(res_inst.admits_field_in_session(day, FieldArrival::PreOpen, &session, None));
+        // Instant cutoff is strict `<`: 07:00 is not `< 07:00`.
+        assert!(!res_inst.admits_field_in_session(day, FieldArrival::PostClose, &session, None));
+        let res_inst_after = VisibilityCtx::Research(ResearchCtx::new(
+            ResearchCutoff::at(t("2024-05-06T07:00:01")),
+            1,
+        ));
+        assert!(res_inst_after.admits_field_in_session(
+            day,
+            FieldArrival::PostClose,
+            &session,
+            None,
+        ));
+
+        // 5. Prod lane admits all three arrival classes unconditionally.
+        let prod = VisibilityCtx::Prod(ProdCtx);
+        for arrival in [
+            FieldArrival::PreOpen,
+            FieldArrival::Intraday,
+            FieldArrival::PostClose,
+        ] {
+            assert!(prod.admits_daily_field(next_day, arrival));
+            assert!(prod.admits_field_in_session(next_day, arrival, &session, None));
+        }
+
+        // Serde snake_case roundtrip check.
+        assert_eq!(
+            serde_json::to_string(&FieldArrival::PreOpen).unwrap(),
+            "\"pre_open\""
+        );
+        assert_eq!(
+            serde_json::to_string(&FieldArrival::PostClose).unwrap(),
+            "\"post_close\""
+        );
     }
 }
 

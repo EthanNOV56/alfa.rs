@@ -9,14 +9,14 @@ Allocation flows unidirectionally through risk estimation, single-sleeve book co
 - **Covariance Estimation**:
   - Sample covariance with staggered-listing / pairwise availability handling.
   - **Ledoit-Wolf shrinkage** toward a structured target (constant correlation / diagonal variance) to stabilize inversion when `N` approaches or exceeds `T`.
-- **Cross-Sectional Style Neutralization (`neutral.rs`)**:
-  - Weighted/ordinary least-squares orthogonalization against market-cap, industry dummies, and style exposures using QR decomposition, respecting per-day universe participation masks.
+- **Cross-Sectional Style Neutralization (`style_neutral_risk.rs`)**:
+  - Weighted/ordinary least-squares orthogonalization against market-cap, industry dummies, and style exposures using QR decomposition, respecting per-day universe participation masks (disambiguated from `alfars-data/src/pit_neutral_snapshots.rs` and `alfars-book/src/benchmark_neutral_qp.rs`).
 - **Pre-Trade Bounds (`pretrade.rs`)**:
   - Translates asset-level tradability, suspension, and liquidity participation limits into feasible weight boxes `[lb_i, ub_i]`.
 
 ## Single-Sleeve Book Construction & Conic Optimization (`alfars-book`)
 
-`alfars-book` (exposed as `alfars::book` in Rust and configured via `BookSpec` in Python) builds single-sleeve `Book` allocations via rules, constraint projection, Equal Risk Contribution (ERC), exact KKT dual bisection, or native **Clarabel** conic QP/SOCP optimization (pure Rust, Apache-2.0):
+`alfars-book` (exposed as `alfars::book` in Rust and configured via `BookSpec` in Python) builds single-sleeve `Book` allocations via rules, constraint projection, Equal Risk Contribution (ERC), exact KKT dual bisection, or native **Clarabel** conic QP/SOCP optimization (`benchmark_neutral_qp.rs`, `research_qp.rs`; pure Rust, Apache-2.0):
 
 $$\min_{w, t} \; -\alpha^\top w + \frac{\lambda}{2} w^\top \Sigma w + \frac{\gamma_2}{2} \|w\|_2^2 + \gamma_1 \sum_i t_i$$
 

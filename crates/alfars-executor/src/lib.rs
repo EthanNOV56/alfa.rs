@@ -26,8 +26,9 @@ pub mod research;
 pub mod serial_matrix;
 
 pub use account::{
-    Account, AccountId, AccountSnapshot, AccountState, AvailableView, CashBook, PositionBook,
-    PositionLot, SubscriptionEligibility,
+    Account, AccountId, AccountSnapshot, AccountSnapshotError, AccountState, AvailableView,
+    CashBook, PositionBook, PositionLot, PositionTier, SubscriptionEligibility,
+    TieredAccountSnapshot,
 };
 pub use account_matrix::{
     AccountBacktestDependencyEdge, AccountBacktestDependencyKind, AccountBacktestId,
@@ -96,6 +97,7 @@ pub use serial_matrix::{
     serial_matrix_signed_general_writeoff, serial_matrix_t2, serial_matrix_t2_with_cost_schedule,
     serial_matrix_t2_with_cost_schedule_and_skip,
     serial_matrix_t2_with_cost_schedule_gross_and_skip, summarize_additive_range,
+    validate_corporate_action_visibility,
 };
 
 use crate::cost::BuiltinCostModel;

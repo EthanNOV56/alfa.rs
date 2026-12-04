@@ -1,5 +1,6 @@
 use alfars_core::temporal::{
-    CalendarSemantics, Date, DateRange, Duration, Frequency, Timestamp, TradingDate,
+    CalendarSemantics, Date, DateRange, Duration, FieldArrival, Frequency, Timestamp, TradingDate,
+    VisibilityCtx,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -445,6 +446,50 @@ pub enum FeedEvent {
     },
 }
 
+impl FeedEvent {
+    pub fn kind(&self) -> FeedEventKind {
+        match self {
+            Self::Bar { .. } => FeedEventKind::Bar,
+            Self::Trade { .. } => FeedEventKind::Trade,
+            Self::Quote { .. } => FeedEventKind::Quote,
+            Self::Status { .. } => FeedEventKind::Status,
+            Self::Auction { .. } => FeedEventKind::Auction,
+            Self::Correction { .. } => FeedEventKind::Correction,
+        }
+    }
+
+    pub fn timestamp(&self) -> Timestamp {
+        match self {
+            Self::Bar { bar, .. } => bar.close_at,
+            Self::Trade { tick, .. } => tick.at,
+            Self::Quote { snap, .. } => snap.at,
+            Self::Status { event, .. } => event.at,
+            Self::Auction { auction, .. } => auction.at,
+            Self::Correction { correction, .. } => correction.at,
+        }
+    }
+
+    pub fn field_arrival(&self) -> FieldArrival {
+        match self {
+            Self::Bar { bar, .. } => {
+                if bar.components.contains(&TradePhase::AfterHours)
+                    || (bar.closed && bar.components.contains(&TradePhase::CloseAuction))
+                {
+                    FieldArrival::PostClose
+                } else if bar.components.len() == 1 && bar.components[0] == TradePhase::OpenAuction
+                {
+                    FieldArrival::PreOpen
+                } else {
+                    FieldArrival::Intraday
+                }
+            }
+            Self::Trade { .. } | Self::Quote { .. } | Self::Status { .. } => FieldArrival::Intraday,
+            Self::Auction { .. } => FieldArrival::PreOpen,
+            Self::Correction { .. } => FieldArrival::PostClose,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubscriptionList {
     pub entries: Vec<InstrumentId>,
@@ -500,6 +545,35 @@ impl FeedStream {
     #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
     pub fn len(&self) -> usize {
         self.inner.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Pop all contiguous head events admitted by `ctx`, leaving any future
+    /// event (and everything behind it) queued for later watermark advances.
+    pub fn drain_admitted(&self, ctx: &VisibilityCtx) -> Vec<FeedEvent> {
+        let Ok(mut q) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut admitted = Vec::new();
+        while let Some(front) = q.front() {
+            if ctx.admits(&front.timestamp()) {
+                if let Some(ev) = q.pop_front() {
+                    admitted.push(ev);
+                }
+            } else {
+                break;
+            }
+        }
+        admitted
+    }
+}
+
+impl Default for FeedStream {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

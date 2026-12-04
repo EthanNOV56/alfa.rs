@@ -61,7 +61,9 @@ impl DailyStyleProjection {
         minimum: usize,
         cap: usize,
     ) -> Result<DailyReturnSnapshot, DataError> {
-        super::super::neutral::style_projection_returns(self, assets, lookback, minimum, cap)
+        super::super::pit_neutral_snapshots::style_projection_returns(
+            self, assets, lookback, minimum, cap,
+        )
     }
 }
 

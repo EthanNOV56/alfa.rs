@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::DataError;
+use alfars_core::temporal::{Date, SessionWindow, Timestamp};
 
 /// Expand leading `~` and canonicalize `path` when it exists on disk (falling back to
 /// lexical absolute normalization so `to_json()` never fails on symbolic/future paths).
@@ -665,6 +666,66 @@ impl SessionClock {
                 "night_rollover_sec": night_rollover_sec,
                 "sessions": sessions.iter().map(|&(a, b)| vec![a, b]).collect::<Vec<_>>(),
             }),
+        }
+    }
+
+    /// Resolve the UTC `SessionWindow` (`[open, close]`) for trading civil `date`.
+    ///
+    /// - `CnEquity`: `09:30..=15:00` CST (`01:30..=07:00` UTC on `date`).
+    /// - `CnFutures`: `20:00` CST on `date - 1` (`12:00` UTC on `date - 1`) through
+    ///   `15:00` CST (`07:00` UTC) on `date`.
+    /// - `Utc24x7`: `00:00:00.000000` through `23:59:59.999999` UTC on `date`.
+    /// - `Custom`: earliest session start to latest session end (applying
+    ///   `night_rollover_sec` offsets to the prior UTC day).
+    pub fn session_window(&self, date: Date) -> Option<SessionWindow> {
+        const DAY_US: i64 = 86_400_000_000;
+        const SEC_US: i64 = 1_000_000;
+        let midnight_us = i64::from(date.days()).checked_mul(DAY_US)?;
+        let from_offset = |offset_us: i64| -> Option<Timestamp> {
+            let total = midnight_us.checked_add(offset_us)?;
+            u64::try_from(total).ok().map(Timestamp::from_micros)
+        };
+        match self {
+            Self::CnEquity => {
+                // 09:30 CST = 01:30 UTC (5_400s); 15:00 CST = 07:00 UTC (25_200s)
+                let open = from_offset(5_400 * SEC_US)?;
+                let close = from_offset(25_200 * SEC_US)?;
+                Some(SessionWindow { open, close })
+            }
+            Self::CnFutures => {
+                // 20:00 CST on date-1 = 12:00 UTC on date-1 (-12h = -43_200s);
+                // 15:00 CST on date = 07:00 UTC on date (+7h = +25_200s)
+                let open = from_offset(-43_200 * SEC_US)?;
+                let close = from_offset(25_200 * SEC_US)?;
+                Some(SessionWindow { open, close })
+            }
+            Self::Utc24x7 => {
+                let open = from_offset(0)?;
+                let close = from_offset(DAY_US - 1)?;
+                Some(SessionWindow { open, close })
+            }
+            Self::Custom { sessions, .. } => {
+                if sessions.is_empty() {
+                    return None;
+                }
+                let mut min_open_sec = i32::MAX;
+                let mut max_close_sec = i32::MIN;
+                for &(lo, hi) in sessions {
+                    if lo < 0 || hi >= 86_400 || lo > hi {
+                        return None;
+                    }
+                    let lo_off = self.intra_day_sort_sec(lo);
+                    let hi_off = self.intra_day_sort_sec(hi);
+                    min_open_sec = min_open_sec.min(lo_off);
+                    max_close_sec = max_close_sec.max(hi_off);
+                }
+                if min_open_sec > max_close_sec {
+                    return None;
+                }
+                let open = from_offset(i64::from(min_open_sec) * SEC_US)?;
+                let close = from_offset(i64::from(max_close_sec) * SEC_US)?;
+                Some(SessionWindow { open, close })
+            }
         }
     }
 }
@@ -2758,5 +2819,66 @@ impl DataSpec {
     pub fn fingerprint(&self) -> String {
         let raw = serde_json::to_string(&self.to_json_value()).unwrap_or_default();
         sha256_hex_prefix(raw.as_bytes(), 16)
+    }
+}
+
+#[cfg(test)]
+mod session_window_tests {
+    use super::*;
+
+    #[test]
+    fn session_clock_windows_cover_all_variants() {
+        let d = Date::from_civil(2024, 5, 6).unwrap();
+
+        let eq = SessionClock::CnEquity.session_window(d).unwrap();
+        assert_eq!(
+            eq.open,
+            Timestamp::from_civil_utc(2024, 5, 6, 1, 30, 0, 0).unwrap()
+        );
+        assert_eq!(
+            eq.close,
+            Timestamp::from_civil_utc(2024, 5, 6, 7, 0, 0, 0).unwrap()
+        );
+
+        let fut = SessionClock::CnFutures.session_window(d).unwrap();
+        assert_eq!(
+            fut.open,
+            Timestamp::from_civil_utc(2024, 5, 5, 12, 0, 0, 0).unwrap()
+        );
+        assert_eq!(
+            fut.close,
+            Timestamp::from_civil_utc(2024, 5, 6, 7, 0, 0, 0).unwrap()
+        );
+
+        let utc = SessionClock::Utc24x7.session_window(d).unwrap();
+        assert_eq!(
+            utc.open,
+            Timestamp::from_civil_utc(2024, 5, 6, 0, 0, 0, 0).unwrap()
+        );
+        assert_eq!(
+            utc.close,
+            Timestamp::from_civil_utc(2024, 5, 6, 23, 59, 59, 999_999).unwrap()
+        );
+
+        let custom = SessionClock::Custom {
+            sessions: vec![(20 * 3600, 23 * 3600 + 59 * 60), (0, 2 * 3600)],
+            night_rollover_sec: Some(20 * 3600),
+        }
+        .session_window(d)
+        .unwrap();
+        assert_eq!(
+            custom.open,
+            Timestamp::from_civil_utc(2024, 5, 5, 20, 0, 0, 0).unwrap()
+        );
+        assert_eq!(
+            custom.close,
+            Timestamp::from_civil_utc(2024, 5, 6, 2, 0, 0, 0).unwrap()
+        );
+
+        let empty_custom = SessionClock::Custom {
+            sessions: vec![],
+            night_rollover_sec: None,
+        };
+        assert!(empty_custom.session_window(d).is_none());
     }
 }
