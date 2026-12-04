@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use alfars_audit::AuditError;
 pub use alfars_core::contracts::audit_ids::DecisionEventId;
 use alfars_core::contracts::diag_ids::{
     CohortId, FamilyAliasId, FamilyPolicyId, HypothesisAttemptId, HypothesisFamilyId,
@@ -16,9 +17,7 @@ use alfars_core::contracts::diag_ids::{
 use alfars_core::contracts::expr_ids::{
     FactorAdmissionRejection, FactorFreshness, FactorLifecycle, FactorReleaseId,
 };
-use alfars_persistence::{FactorValueId, PerformanceSnapshotId};
-
-use super::AuditError;
+use alfars_core::contracts::warehouse_ids::{FactorValueId, PerformanceSnapshotId};
 
 const FORMAT_VERSION: u16 = 1;
 

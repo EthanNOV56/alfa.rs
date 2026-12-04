@@ -10,7 +10,6 @@ pub mod decisions;
 pub mod error;
 pub mod event;
 pub mod exchange;
-pub mod factor_warehouse;
 pub mod overrides;
 pub mod query;
 pub mod recon;
@@ -19,6 +18,7 @@ pub mod rituals;
 pub mod sched;
 pub mod security;
 
+pub use alfars_core::contracts::audit_ids::DecisionEventId;
 pub use archive::{ArchiveId, ArchiveResult, IntegrityReport, RetentionKind, RetentionPolicy};
 pub use compliance::{
     ComplianceRegister, DataAuthorization, DisclosureBinding, ObligationStatus,
@@ -30,10 +30,6 @@ pub use event::{
     AuditEventKind, AuditPayload, AuditSink, DataChangeDecl, EventId, ResearchCoordinationAudit,
     ResearchCoordinationAuditKind, SignatureId, SignedAuditEvent, SignerHandle,
     replay_research_coordination,
-};
-pub use factor_warehouse::{
-    DecisionEventId, FactorCurrentState, FactorDecisionEvent, FactorDecisionKind,
-    FamilyDecisionEvent, FamilyDecisionKind, replay_factor_decisions, replay_family_decisions,
 };
 pub use overrides::{ManualOverride, MetricsSnapshot, OverrideType};
 pub use query::{AuditQuery, AuditResult, ConsumerProgress};

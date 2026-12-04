@@ -16,7 +16,7 @@ use alfars_core::temporal::{Date, DateRange, TradingDate};
 use alfars_data::factor_coverage::DailyFactorCoverage;
 use alfars_data::universe::UniverseDefinition;
 use alfars_expr::{FactorCandidateId, FactorDirection, FactorReleaseId};
-use alfars_persistence::{ArtifactWriteContext, FactorWarehouseStore, WarehouseForeignId};
+use alfars_warehouse::{ArtifactWriteContext, FactorWarehouseStore, WarehouseForeignId};
 
 const PREFIX: &str = "catalog-research-v1-";
 const KIND: &str = "strat-catalog-research";

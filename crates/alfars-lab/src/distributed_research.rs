@@ -19,10 +19,10 @@ use alfars_mine::MineRunRequest;
 use alfars_persistence::{
     Checkpoint, CheckpointStore, PersistenceError, ResearchLocalPersistenceStore,
     ResearchTransferBlobDescriptor, ResearchTransferStore, ResearchTransferStoreConfig,
-    WarehouseBatchId,
 };
 #[cfg(target_os = "linux")]
 use alfars_persistence::{PersistenceLimits, ResearchLocalPersistenceConfig};
+use alfars_warehouse::WarehouseBatchId;
 
 use super::{FactorResearchProfile, LabError};
 
@@ -1332,7 +1332,7 @@ pub struct DistributedResearchCoordinator {
     #[cfg(test)]
     pub benchmark_blob_transfers_inflight:
         BTreeMap<(ResearchTaskId, String), (ResearchWorkerId, u64, u64)>,
-    pub authority: alfars_persistence::factor_warehouse::FactorWarehouseCoordinatorAuthority,
+    pub authority: alfars_warehouse::FactorWarehouseCoordinatorAuthority,
 }
 
 #[cfg(test)]
@@ -1640,7 +1640,7 @@ impl DistributedResearchCoordinator {
     pub fn open(
         launch: &DistributedResearchLaunchConfig,
         opened_at: Timestamp,
-        warehouse: &alfars_persistence::FactorWarehouseStore,
+        warehouse: &alfars_warehouse::FactorWarehouseStore,
     ) -> Result<Self, LabError> {
         let journal_store = ResearchLocalPersistenceStore::open(
             &launch.journal_config(),
@@ -2292,7 +2292,7 @@ impl super::AlfarsLab {
         clock: Box<dyn alfars_core::temporal::Clock>,
         launch: DistributedResearchLaunchConfig,
         data_env: alfars_data::AssembledDataEnv,
-        factor_warehouse: alfars_persistence::FactorWarehouseConfig,
+        factor_warehouse: alfars_warehouse::FactorWarehouseConfig,
         profile: FactorResearchProfile,
         audit: alfars_audit::AuditEngine,
     ) -> Result<Self, LabError> {
@@ -2308,7 +2308,7 @@ impl super::AlfarsLab {
         clock: Box<dyn alfars_core::temporal::Clock>,
         mut launch: DistributedResearchLaunchConfig,
         data_env: alfars_data::AssembledDataEnv,
-        factor_warehouse: alfars_persistence::FactorWarehouseConfig,
+        factor_warehouse: alfars_warehouse::FactorWarehouseConfig,
         profile: FactorResearchProfile,
         audit: alfars_audit::AuditEngine,
     ) -> Result<Self, LabError> {
@@ -2336,7 +2336,7 @@ impl super::AlfarsLab {
         lab.bind_data_pool(alfars_data::DataPool::new(version));
         lab.bind_profile(&profile_name, None);
         lab.bind_data_env(data_env);
-        let warehouse = alfars_persistence::FactorWarehouseStore::open(&factor_warehouse)
+        let warehouse = alfars_warehouse::FactorWarehouseStore::open(&factor_warehouse)
             .map_err(|error| LabError::Internal(format!("factor warehouse open: {error}")))?;
         warehouse
             .initialize()
@@ -5573,13 +5573,14 @@ mod tests {
     use alfars_audit::{AuditEngine, SignerHandle};
     use alfars_core::temporal::{Date, DateRange, FrozenClock, TradingDate};
     use alfars_data::StorageHandle;
-    use alfars_diag::FalseDiscoveryRateMethod;
     use alfars_mine::MineRunSourceDecl;
-    use alfars_persistence::{FactorWarehouseConfig, PersistenceError, PersistenceStore};
+    use alfars_persistence::{PersistenceError, PersistenceStore};
+    use alfars_warehouse::FactorWarehouseConfig;
+    use alfars_warehouse::FalseDiscoveryRateMethod;
 
     struct CoordinatorFixture {
         coordinator: Option<DistributedResearchCoordinator>,
-        warehouse: alfars_persistence::FactorWarehouseStore,
+        warehouse: alfars_warehouse::FactorWarehouseStore,
         launch: DistributedResearchLaunchConfig,
         _warehouse_root: tempfile::TempDir,
         _journal_root: tempfile::TempDir,
@@ -6000,7 +6001,7 @@ mod tests {
         let journal_root = private_root();
         let transfer_root = private_root();
         let warehouse_config = FactorWarehouseConfig {
-            format_version: alfars_persistence::WAREHOUSE_FORMAT_VERSION,
+            format_version: alfars_warehouse::WAREHOUSE_FORMAT_VERSION,
             research_namespace: "distributed-test".into(),
             root: warehouse_root.path().to_path_buf(),
             max_artifact_bytes: 32 * 1024 * 1024,
@@ -6011,7 +6012,8 @@ mod tests {
             max_query_rows: 64,
             orphan_grace_micros: 1,
         };
-        let warehouse = alfars_persistence::FactorWarehouseStore::open(&warehouse_config).unwrap();
+        let warehouse = alfars_warehouse::FactorWarehouseStore::open(&warehouse_config)
+            .expect("open test warehouse"); // policy: allow-expect
         warehouse.initialize().unwrap();
         let mut launch = launch(journal_root.path(), transfer_root.path());
         launch.validate().unwrap();
@@ -7598,12 +7600,13 @@ mod tests {
             .open_coordinator_authority(&binding, &journal, &transfer)
             .unwrap();
         drop(reopened);
-        let family = alfars_persistence::WarehouseForeignId::parse("f".repeat(64)).unwrap();
+        let family =
+            alfars_warehouse::WarehouseForeignId::parse("f".repeat(64)).expect("valid family id"); // policy: allow-expect
         fixture
             .warehouse
             .claim_namespace(
                 &family,
-                &alfars_persistence::ArtifactWriteContext {
+                &alfars_warehouse::ArtifactWriteContext {
                     attempted_at_micros: 1,
                     code_git_hash: "role-switch".into(),
                 },

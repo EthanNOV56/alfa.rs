@@ -18,7 +18,6 @@ pub mod error;
 pub mod event_log;
 pub mod exchange;
 pub mod experiment;
-pub mod factor_warehouse;
 pub mod gc;
 pub mod keys;
 #[cfg_attr(not(target_os = "linux"), path = "research_local_unsupported.rs")]
@@ -38,21 +37,6 @@ pub use error::PersistenceError;
 pub use event_log::{BackpressureDecl, BackpressureMode, EventLogStore, Offset};
 pub use experiment::{
     ExperimentRecord, ExperimentStore, ReproduceDiff, SamplingDecl, SamplingMethod,
-};
-pub use factor_warehouse::{
-    ArtifactWriteContext, CanonicalArtifactEncoder, CanonicalFactorValueInput,
-    CanonicalMissingReason, FactorValueContentId, FactorValueId, FactorValueManifest,
-    FactorWarehouseConfig, FactorWarehouseStore, FactorWarehouseView, FamilyQueryIndexCursor,
-    FamilyQueryIndexEntry, FamilyQueryIndexKind, FamilyQueryIndexNode, FamilyQueryIndexPage,
-    FamilyQueryIndexValue, NamespaceHeadKey, NamespaceHeadRecord, PerformanceSnapshot,
-    PerformanceSnapshotId, PreparedArtifact, PreparedFamilyProjectionDelta, PreparedWarehouseBatch,
-    StablePanelVersion, WAREHOUSE_FORMAT_VERSION, WarehouseArtifactId, WarehouseArtifactManifest,
-    WarehouseArtifactReader, WarehouseBatch, WarehouseBatchCommit, WarehouseBatchDraft,
-    WarehouseBatchId, WarehouseBatchTrigger, WarehouseCursor, WarehouseDependencyEdge,
-    WarehouseDependencyEdgeId, WarehouseEntityKind, WarehouseForeignId, WarehouseOrphanAuditPage,
-    WarehouseOrphanAuditSession, WarehouseOrphanBatchEntry, WarehouseOrphanBatchState,
-    WarehouseOrphanObjectEntry, WarehouseOrphanObjectKind, WarehousePage, WarehousePayloadRef,
-    WarehouseQuery, WarehouseQueryRoots, WarehouseRow,
 };
 pub use gc::{Gc, GcPolicy, GcReport, GoldenBaseline, RetentionKind, RetentionRule, TestFixture};
 pub use keys::{BuildFingerprint, ContentKey, KeySpec};

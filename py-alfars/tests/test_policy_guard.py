@@ -104,9 +104,9 @@ def test_hygiene_catches_personal_paths_and_broken_links(tmp_path: Path) -> None
     assert "broken relative link" in joined
 
 
-def test_repo_policy_covers_all_17_crates() -> None:
+def test_repo_policy_covers_all_18_crates() -> None:
     cfg = cp.load_config(REPO_ROOT / "tools" / "policy.toml")
-    assert len(cfg["architecture"]["layers"]) == 17
+    assert len(cfg["architecture"]["layers"]) == 18
 
 
 def test_cargo_to_pep440_prerelease_mapping() -> None:

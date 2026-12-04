@@ -738,7 +738,7 @@ fn replay_real(across_boundary: bool) {
     let result = lab.backtest_lgbm_opt(&model, replay, cap).unwrap();
     controlled_opt_report_reopen_real(&config, &output, "lightgbm", &result);
     if partition_probe {
-        use alfars_persistence::WarehouseForeignId;
+        use alfars_warehouse::WarehouseForeignId;
         assert_eq!(
             result.summary["diagnostic_artifacts"]
                 .as_array()
@@ -831,7 +831,7 @@ fn controlled_opt_report_reopen_real(
     name: &str,
     result: &StratResearchBacktest,
 ) {
-    use alfars_persistence::{WarehouseArtifactId, WarehouseForeignId};
+    use alfars_warehouse::{WarehouseArtifactId, WarehouseForeignId};
     let (store_config, _) = crate::load_factor_warehouse_config(config)
         .unwrap()
         .unwrap();

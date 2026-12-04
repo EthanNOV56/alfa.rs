@@ -11247,7 +11247,7 @@ mod tests {
             ["source-aware".to_owned()],
         )
         .unwrap();
-        let key = alfars_persistence::WarehouseForeignId::parse("a".repeat(64)).unwrap();
+        let key = alfars_warehouse::WarehouseForeignId::parse("a".repeat(64)).unwrap();
         let definition_id = release.definition.id.as_str();
         crate::factor_warehouse::checkpoint_phase_one(
             &store,
@@ -12800,7 +12800,7 @@ mod tests {
         ));
 
         let family =
-            alfars_persistence::WarehouseForeignId::parse(report.deterministic_fingerprint.clone())
+            alfars_warehouse::WarehouseForeignId::parse(report.deterministic_fingerprint.clone())
                 .expect("family test id");
         let publication_context = alfars_persistence::ArtifactWriteContext {
             attempted_at_micros: 4,

@@ -1,9 +1,9 @@
 //! Native NTFS boundary for the existing warehouse protocol (CR-116).
-use super::super::windows_worker_fs::{
+use super::*;
+use alfars_core::fs_util::windows_worker_fs::{
     WindowsExecutionError, WindowsExecutionPathShape, WindowsFileIdentity, WindowsNodeKind,
     WindowsStableDirectory, execution_inspect_physical_object, inspect_physical_object,
 };
-use super::*;
 use parquet::file::reader::{ChunkReader, Length};
 use std::io::{Seek, SeekFrom};
 use std::os::windows::fs::OpenOptionsExt;
@@ -25,7 +25,7 @@ pub(super) fn normalize(path: &Path) -> Result<PathBuf, PersistenceError> {
             "warehouse requires an absolute drive path".into(),
         ));
     }
-    super::super::corpus_fs::windows_lexical_absolute(path)
+    alfars_core::fs_util::corpus_fs::windows_lexical_absolute(path)
         .map_err(PersistenceError::UnsupportedFilesystem)
 }
 
@@ -1469,12 +1469,12 @@ fn execution_window_scope<T>(
 }
 
 pub(super) fn execution_identity_scratch_bytes() -> Result<usize, PersistenceError> {
-    super::super::windows_worker_fs::execution_identity_scratch_bytes()
+    alfars_core::fs_util::windows_worker_fs::execution_identity_scratch_bytes()
         .map_err(execution_directory_error)
 }
 
 pub(super) fn execution_metadata_scratch_bytes() -> Result<usize, PersistenceError> {
-    super::super::windows_worker_fs::execution_metadata_scratch_bytes()
+    alfars_core::fs_util::windows_worker_fs::execution_metadata_scratch_bytes()
         .map_err(execution_directory_error)
 }
 

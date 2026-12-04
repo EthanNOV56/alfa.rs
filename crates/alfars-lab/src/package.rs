@@ -5,13 +5,11 @@ use sha2::{Digest, Sha256};
 
 use crate::error::LabError;
 use crate::records::PortfolioRecord;
-use alfars_audit::DecisionEventId;
-use alfars_diag::{
-    FamilyPolicyId, HypothesisAttemptId, HypothesisFamilyId, MultipleTestingSnapshotId,
-    OutOfSampleLedgerEntryId,
-};
 use alfars_expr::{FactorReleaseId, OperatorRegistry};
-use alfars_persistence::{FactorValueId, PerformanceSnapshotId, WarehouseBatchId};
+use alfars_warehouse::{
+    DecisionEventId, FactorValueId, FamilyPolicyId, HypothesisAttemptId, HypothesisFamilyId,
+    MultipleTestingSnapshotId, OutOfSampleLedgerEntryId, PerformanceSnapshotId, WarehouseBatchId,
+};
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

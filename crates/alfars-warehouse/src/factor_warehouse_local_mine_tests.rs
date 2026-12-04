@@ -251,7 +251,7 @@ fn local_mine_exact_identity_matches_retained_committed_batch() {
         "selected_exact_index_entries_returned": exact_selected_returned,
         "selected_public_index_entries_returned": public_selected_returned,
         "compiled_source_sha256": {
-            "src/persistence/factor_warehouse.rs": hex_digest(Sha256::digest(include_bytes!("factor_warehouse.rs")).into()),
+            "src/persistence/factor_warehouse.rs": hex_digest(Sha256::digest(include_bytes!("storage.rs")).into()),
             "src/lab/factor_warehouse.rs": hex_digest(Sha256::digest(include_bytes!("../../alfars-lab/src/factor_warehouse.rs")).into()),
             "src/persistence/factor_warehouse_local_mine_tests.rs": hex_digest(Sha256::digest(include_bytes!("factor_warehouse_local_mine_tests.rs")).into()),
         },

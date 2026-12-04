@@ -19,7 +19,7 @@ fn binding_physical_bytes(binding: &StrictFactorTestBinding) -> Result<u64, Diag
         bytes_for::<Option<f64>>(binding.label.panel.values.capacity())?,
         bytes_for::<TradingDate>(binding.label.panel.dates.capacity())?,
         bytes_for::<InstrumentId>(binding.label.panel.instruments.capacity())?,
-        bytes_for::<Option<super::super::factor_evidence::LabelMissingReason>>(
+        bytes_for::<Option<alfars_diag::LabelMissingReason>>(
             binding.label.panel.missing.capacity(),
         )?,
     ])
@@ -324,7 +324,7 @@ pub trait W2BacktestDeclarationView: Serialize {
 pub struct W2FormationIncompleteInput<'a, F: W2FactorValueView, D: W2BacktestDeclarationView> {
     pub candidate_id: &'a FactorCandidateId,
     pub release: &'a FactorReleaseInput,
-    pub value: &'a alfars_persistence::FactorValueManifest,
+    pub value: &'a crate::storage::FactorValueManifest,
     pub factor: &'a F,
     pub label: &'a FactorLabelEvidence,
     pub declaration: &'a D,
@@ -361,10 +361,8 @@ fn incomplete_owner_statistics<F: W2FactorValueView, D: W2BacktestDeclarationVie
     {
         return Err(DiagError::InvalidInput);
     }
-    let measured = super::super::factor_evidence::factor_rank_ic_measurements(
-        input.factor.panel_wire(),
-        &input.label.panel,
-    )?;
+    let measured =
+        alfars_diag::factor_rank_ic_measurements(input.factor.panel_wire(), &input.label.panel)?;
     let (holdout_start, holdout_end) = input.declaration.final_holdout();
     let first = measured
         .series
@@ -646,11 +644,11 @@ pub fn plan_streamed_w2_cohort_resources(
     // Output owners contain metadata only. The base bounds the largest
     // supplied owner/attempt, not their sum or a decoded market matrix.
     let mut output_base = [
-        super::super::canonical_owner_wire_len(input.family)?,
-        super::super::canonical_owner_wire_len(input.family_alias)?,
-        super::super::canonical_owner_wire_len(input.policy)?,
-        super::super::canonical_owner_wire_len(input.cohort)?,
-        super::super::canonical_owner_wire_len(input.inference_declaration)?,
+        alfars_core::owner_wire::canonical_owner_wire_len(input.family)?,
+        alfars_core::owner_wire::canonical_owner_wire_len(input.family_alias)?,
+        alfars_core::owner_wire::canonical_owner_wire_len(input.policy)?,
+        alfars_core::owner_wire::canonical_owner_wire_len(input.cohort)?,
+        alfars_core::owner_wire::canonical_owner_wire_len(input.inference_declaration)?,
         4096,
     ]
     .into_iter()
@@ -662,7 +660,7 @@ pub fn plan_streamed_w2_cohort_resources(
         .map(|c| &c.attempt)
         .chain(input.prior_attempts)
     {
-        output_base = output_base.max(super::super::canonical_owner_wire_len(attempt)?);
+        output_base = output_base.max(alfars_core::owner_wire::canonical_owner_wire_len(attempt)?);
     }
     let mut candidate_bounds = Vec::new();
     candidate_bounds

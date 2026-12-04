@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use alfars_expr::FactorDirection;
-use alfars_persistence::{WarehouseArtifactManifest, WarehouseBatchId, WarehouseEntityKind};
+use alfars_warehouse::{WarehouseArtifactManifest, WarehouseBatchId, WarehouseEntityKind};
 
 static ACCEPTANCE: Mutex<()> = Mutex::new(());
 

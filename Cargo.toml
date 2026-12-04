@@ -13,6 +13,7 @@ members = [
     "crates/alfars-portfolio",
     "crates/alfars-executor",
     "crates/alfars-diag",
+    "crates/alfars-warehouse",
     "crates/alfars-mine",
     "crates/alfars-lab",
     "crates/alfars-py",
@@ -40,6 +41,7 @@ alfars-book = { path = "crates/alfars-book" }
 alfars-portfolio = { path = "crates/alfars-portfolio" }
 alfars-executor = { path = "crates/alfars-executor" }
 alfars-diag = { path = "crates/alfars-diag" }
+alfars-warehouse = { path = "crates/alfars-warehouse" }
 alfars-mine = { path = "crates/alfars-mine" }
 alfars-lab = { path = "crates/alfars-lab" }
 

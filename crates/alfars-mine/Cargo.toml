@@ -17,6 +17,7 @@ alfars-data.workspace = true
 alfars-diag.workspace = true
 alfars-expr.workspace = true
 alfars-persistence.workspace = true
+alfars-warehouse.workspace = true
 chrono.workspace = true
 cudarc = { workspace = true, optional = true }
 ndarray.workspace = true

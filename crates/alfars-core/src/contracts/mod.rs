@@ -15,6 +15,7 @@ pub mod prices;
 pub mod risk_exec_facts;
 pub mod signal;
 pub mod strat_risk_ids;
+pub mod warehouse_ids;
 
 pub use data_views::{
     BenchmarkWeightView, DailyReturnView, DailyStyleInputView, DailyStyleObservationsView,

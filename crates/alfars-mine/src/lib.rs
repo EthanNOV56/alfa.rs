@@ -43,7 +43,6 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use alfars_audit::FactorDecisionEvent;
 use alfars_core::contracts::audit_ids::{ApprovalId, DecisionEventId};
 use alfars_core::temporal::{Duration, Frequency, Timestamp};
 use alfars_data::{DataVersion, QualityMark};
@@ -56,8 +55,9 @@ use alfars_expr::{
     FactorEvaluationId, FactorFreshness, FactorLifecycle, FactorReleaseDependency, FactorReleaseId,
     OperatorRegistry, RevisionReason, UniverseSelectionDecl, parse_checked_program,
 };
-use alfars_persistence::{
-    FactorWarehouseView, FamilyQueryIndexKind, FamilyQueryIndexValue, PersistenceStore,
+use alfars_persistence::PersistenceStore;
+use alfars_warehouse::{
+    FactorDecisionEvent, FactorWarehouseView, FamilyQueryIndexKind, FamilyQueryIndexValue,
     WarehouseBatchId, WarehouseEntityKind, WarehouseForeignId,
 };
 

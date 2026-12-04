@@ -16,7 +16,7 @@ use alfars_core::temporal::{Frequency, Timestamp};
 use alfars_data::factor_coverage::DailyFactorCoverage;
 use alfars_mine::provider::{MineProviderProfileV2, ProviderCheckpointStore};
 use alfars_mine::{MinePhase, MinePhaseInputRecord, MineRunRequest, MineRunSourceDecl};
-use alfars_persistence::{ArtifactWriteContext, FactorWarehouseStore, WarehouseForeignId};
+use alfars_warehouse::{ArtifactWriteContext, FactorWarehouseStore, WarehouseForeignId};
 
 #[cfg(test)]
 #[path = "local_mine_named.rs"]
@@ -260,7 +260,7 @@ struct FrozenAdmission {
     format_version: u16,
     workflow_id: MineWorkflowId,
     request: FactorBatchTestRequest,
-    cohort: alfars_diag::FactorCohort,
+    cohort: alfars_warehouse::FactorCohort,
 }
 
 /// Each object is bounded, immutable and reached only through a verified

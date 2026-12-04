@@ -20,6 +20,7 @@ alfars-portfolio = 2
 alfars-executor = 2
 alfars-diag = 2
 alfars-audit = 3
+alfars-warehouse = 3
 alfars-mine = 3
 alfars-lab = 3
 alfars = 4
@@ -32,7 +33,7 @@ pyo3 = ["alfars-py"]
 numpy = ["alfars-py"]
 axum = ["alfars-server"]
 tower-http = ["alfars-server"]
-datafusion = ["alfars-data", "alfars-persistence"]
+datafusion = ["alfars-data", "alfars-warehouse"]
 lightgbm3 = ["alfars-strat"]
 lightgbm3-sys = ["alfars-strat"]
 clarabel = ["alfars-book"]
@@ -50,6 +51,7 @@ forbid_crates = [
     "crates/alfars-book/src/lib.rs",
     "crates/alfars-portfolio/src/lib.rs",
     "crates/alfars-diag/src/lib.rs",
+    "crates/alfars-warehouse/src/lib.rs",
     "crates/alfars-lab/src/lib.rs",
     "crates/alfars-server/src/main.rs",
 ]

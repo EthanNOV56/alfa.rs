@@ -15,10 +15,11 @@ use super::records::{ChronologicalFold, FactorDateRange};
 use super::{AlfarsLab, LabError};
 use alfars_core::temporal::{Date, DateRange, TradingDate};
 use alfars_data::factor_coverage::DailyFactorCoverage;
-use alfars_diag::{FactorCohort, FactorFamily, FactorFamilyAlias, FactorFamilyPolicy};
 use alfars_expr::{FactorCandidateId, FactorDirection, FactorReleaseId, OperatorRegistry};
-use alfars_persistence::factor_warehouse::WarehouseCheckpoint;
-use alfars_persistence::{ArtifactWriteContext, FactorWarehouseStore, WarehouseForeignId};
+use alfars_warehouse::{
+    ArtifactWriteContext, FactorCohort, FactorFamily, FactorFamilyAlias, FactorFamilyPolicy,
+    FactorWarehouseStore, WarehouseCheckpoint, WarehouseForeignId,
+};
 
 #[cfg(test)]
 #[path = "factor_onboarding_diagnostics.rs"]
@@ -30,10 +31,10 @@ fn invalid(detail: impl Into<String>) -> LabError {
 
 pub(super) fn onboarding_publication_id(
     store: &FactorWarehouseStore,
-    cohort_id: &alfars_diag::CohortId,
-) -> Result<Option<alfars_persistence::WarehouseBatchId>, LabError> {
-    let page = match store.rows(&alfars_persistence::WarehouseQuery {
-        entity_kind: Some(alfars_persistence::WarehouseEntityKind::Cohort),
+    cohort_id: &alfars_warehouse::CohortId,
+) -> Result<Option<alfars_warehouse::WarehouseBatchId>, LabError> {
+    let page = match store.rows(&alfars_warehouse::WarehouseQuery {
+        entity_kind: Some(alfars_warehouse::WarehouseEntityKind::Cohort),
         entity_id: Some(cohort_id.as_str().into()),
         subject_id: None,
         family_id: None,
@@ -57,7 +58,7 @@ pub(super) fn onboarding_publication_id(
     page.rows
         .first()
         .map(|row| {
-            alfars_persistence::WarehouseBatchId::parse(row.publication_id.clone())
+            alfars_warehouse::WarehouseBatchId::parse(row.publication_id.clone())
                 .map_err(|e| invalid(e.to_string()))
         })
         .transpose()
@@ -216,7 +217,7 @@ pub struct OnboardingStatus {
     pub remaining_candidates: usize,
     pub current_candidate: Option<FactorCandidateId>,
     pub failures: Vec<OnboardingFailure>,
-    pub warehouse_batch_id: Option<alfars_persistence::WarehouseBatchId>,
+    pub warehouse_batch_id: Option<alfars_warehouse::WarehouseBatchId>,
     pub dispositions: Vec<super::factor_research::FactorBatchEntry>,
 }
 
@@ -1214,8 +1215,8 @@ impl AlfarsLab {
     /// Outcome-bearing legacy APIs share the same family lease as onboarding.
     pub(super) fn guard_onboarding_family(
         &self,
-        family_id: &alfars_diag::HypothesisFamilyId,
-    ) -> Result<alfars_persistence::factor_warehouse::WarehouseCheckpointLease, LabError> {
+        family_id: &alfars_warehouse::HypothesisFamilyId,
+    ) -> Result<alfars_warehouse::WarehouseCheckpointLease, LabError> {
         let store = self
             .factor_warehouse
             .as_ref()
@@ -1915,7 +1916,7 @@ impl AlfarsLab {
             operators: &operators,
             peers: &[],
         };
-        let input = alfars_diag::W2StreamedCohortResourcePlanInput {
+        let input = alfars_warehouse::W2StreamedCohortResourcePlanInput {
             family: &frozen.family,
             family_alias: &frozen.family_alias,
             policy: &plan.policy,
@@ -2025,7 +2026,7 @@ impl AlfarsLab {
             .clone()
             .ok_or_else(|| invalid("configure the factor research profile first"))?;
         profile.validate()?;
-        if profile.fdr_method != alfars_diag::FalseDiscoveryRateMethod::BenjaminiHochberg
+        if profile.fdr_method != alfars_warehouse::FalseDiscoveryRateMethod::BenjaminiHochberg
             || profile.fdr_alpha != 0.05
             || profile.minimum_effect != 0.02
             || profile.desired_power != 0.8
@@ -2467,7 +2468,7 @@ impl AlfarsLab {
             store.config().research_namespace.clone(),
             scope,
             alfars_diag::LabelCaliber::SameDateCloseOverExRightPrevClose,
-            alfars_diag::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
+            alfars_warehouse::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
         )
         .map_err(|e| invalid(format!("family: {e:?}")))?;
         let active_key = key("active-family", family.id.as_str())?;

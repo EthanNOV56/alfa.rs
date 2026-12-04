@@ -37,26 +37,8 @@ fn json_encoded_len<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize, La
 
 use sha2::{Digest, Sha256};
 
-use alfars_audit::factor_warehouse::{FactorDecisionInput, FamilyDecisionInput};
-use alfars_audit::{
-    FactorDecisionEvent, FactorDecisionKind, FamilyDecisionEvent, FamilyDecisionKind,
-};
 use alfars_data::{DatasetRegistry, MissingReason};
-use alfars_diag::{
-    AdjustedHypothesis, CohortAttemptLink, CohortTestInput, CohortTestOutput, FactorCohort,
-    FactorFamily, FactorFamilyAlias, FactorFamilyPolicy, HoldoutAttemptInput, HypothesisAttempt,
-    HypothesisFamilyId, MultipleTestingSnapshot, OutOfSampleLedgerEntry, OutOfSampleVerdict,
-    PeerSimilarityInput, PolicyRevisionTestInput, PowerEvidence, PowerStatus, SimilarityInput,
-    SimilarityMeasurementSet, SimilarityValuePanel, StrictFactorTestBinding,
-    StrictFactorTestReport, W2CandidateResourceBound, W2CohortResourcePlanInput,
-    W2EvidenceArtifactRef, W2OwnerEncodingInput, W2PeerResourceBound, W2PolicyResourcePlanInput,
-    W2PreparedOwnerEncoding, W2ResourceExecution, W2StageOutcomeEvidence, W2StageReceipt,
-    W2StageSkipReason, W2StatisticalResourcePlan, W2StatisticalRunInput, W2StatisticalRunRecord,
-    W2StatisticalRunTrigger, W2StatisticalStage, derive_holdout_attempt, measure_factor_similarity,
-    plan_w2_cohort_resources, plan_w2_policy_resources, prepare_final_w2_statistical_run,
-    prepare_next_w2_owner_encoding, replay_holdout_from_committed_bound, stage_actual_fingerprint,
-    test_factor_cohort, test_factor_policy_revision,
-};
+use alfars_diag::{StrictFactorTestBinding, StrictFactorTestReport};
 use alfars_expr::{
     CheckedFactorReleaseInput, CommittedAdmissionEvidence, CommittedAdmissionInput,
     CommittedMaintenanceEvidence, CommittedMaintenanceInput, CommittedMaintenanceTransition,
@@ -66,16 +48,30 @@ use alfars_expr::{
     FactorRegistry, FactorRelease, FactorReleaseId, FactorReleaseInput, FactorResearchScopeId,
     OperatorRegistry, parse_checked_program, project_candidate_aliases,
 };
-use alfars_persistence::factor_warehouse::ARTIFACT_CHUNK_BYTES;
-use alfars_persistence::{
-    ArtifactWriteContext, CanonicalArtifactEncoder, CanonicalFactorValueInput,
-    CanonicalMissingReason, FactorValueContentId, FactorValueId, FactorValueManifest,
-    FactorWarehouseStore, FamilyQueryIndexEntry, FamilyQueryIndexKind, FamilyQueryIndexValue,
-    NamespaceHeadRecord, PerformanceSnapshot, PerformanceSnapshotId, PersistenceError,
-    PreparedArtifact, PreparedFamilyProjectionDelta, StablePanelVersion, WarehouseArtifactId,
-    WarehouseArtifactManifest, WarehouseBatchDraft, WarehouseBatchId, WarehouseBatchTrigger,
-    WarehouseDependencyEdge, WarehouseEntityKind, WarehouseForeignId, WarehousePayloadRef,
-    WarehouseQuery, WarehouseRow,
+use alfars_persistence::PersistenceError;
+use alfars_warehouse::storage::ARTIFACT_CHUNK_BYTES;
+use alfars_warehouse::{
+    AdjustedHypothesis, ArtifactWriteContext, CanonicalArtifactEncoder, CanonicalFactorValueInput,
+    CanonicalMissingReason, CohortAttemptLink, CohortTestInput, CohortTestOutput, FactorCohort,
+    FactorDecisionEvent, FactorDecisionInput, FactorDecisionKind, FactorFamily, FactorFamilyAlias,
+    FactorFamilyPolicy, FactorValueContentId, FactorValueId, FactorValueManifest,
+    FactorWarehouseStore, FamilyDecisionEvent, FamilyDecisionInput, FamilyDecisionKind,
+    FamilyQueryIndexEntry, FamilyQueryIndexKind, FamilyQueryIndexValue, HoldoutAttemptInput,
+    HypothesisAttempt, HypothesisFamilyId, MultipleTestingSnapshot, NamespaceHeadRecord,
+    OutOfSampleLedgerEntry, OutOfSampleVerdict, PeerSimilarityInput, PerformanceSnapshot,
+    PerformanceSnapshotId, PolicyRevisionTestInput, PowerEvidence, PowerStatus, PreparedArtifact,
+    PreparedFamilyProjectionDelta, SimilarityInput, SimilarityMeasurementSet, SimilarityValuePanel,
+    StablePanelVersion, W2CandidateResourceBound, W2CohortResourcePlanInput, W2EvidenceArtifactRef,
+    W2OwnerEncodingInput, W2PeerResourceBound, W2PolicyResourcePlanInput, W2PreparedOwnerEncoding,
+    W2ResourceExecution, W2StageOutcomeEvidence, W2StageReceipt, W2StageSkipReason,
+    W2StatisticalResourcePlan, W2StatisticalRunInput, W2StatisticalRunRecord,
+    W2StatisticalRunTrigger, W2StatisticalStage, WarehouseArtifactId, WarehouseArtifactManifest,
+    WarehouseBatchDraft, WarehouseBatchId, WarehouseBatchTrigger, WarehouseDependencyEdge,
+    WarehouseEntityKind, WarehouseForeignId, WarehousePayloadRef, WarehouseQuery, WarehouseRow,
+    derive_holdout_attempt, measure_factor_similarity, plan_w2_cohort_resources,
+    plan_w2_policy_resources, prepare_final_w2_statistical_run, prepare_next_w2_owner_encoding,
+    replay_holdout_from_committed_bound, stage_actual_fingerprint, test_factor_cohort,
+    test_factor_policy_revision,
 };
 
 #[path = "factor_warehouse_streamed.rs"]
@@ -104,17 +100,17 @@ pub struct PreparedPhaseOneArtifacts {
     pub performance_snapshot: PerformanceSnapshot,
     pub artifacts: Vec<PreparedArtifact>,
     release_input_fingerprint: String,
-    similarity_value: Arc<alfars_diag::SimilarityValuePanel>,
+    similarity_value: Arc<alfars_warehouse::SimilarityValuePanel>,
     strict_report: Arc<StrictFactorTestReport>,
     strict_binding: Arc<StrictFactorTestBinding>,
 }
 
 impl PreparedPhaseOneArtifacts {
-    pub fn similarity_value(&self) -> &alfars_diag::SimilarityValuePanel {
+    pub fn similarity_value(&self) -> &alfars_warehouse::SimilarityValuePanel {
         &self.similarity_value
     }
 
-    pub(super) fn shared_similarity_value(&self) -> Arc<alfars_diag::SimilarityValuePanel> {
+    pub(super) fn shared_similarity_value(&self) -> Arc<alfars_warehouse::SimilarityValuePanel> {
         Arc::clone(&self.similarity_value)
     }
 
@@ -318,7 +314,7 @@ fn prepare_w3_cohort_decisions_inner(
             .map_err(|error| owner_error("family create decision", error.to_string()))?,
         );
     }
-    let family_state = alfars_audit::replay_family_decisions(&family_events)
+    let family_state = alfars_warehouse::replay_family_decisions(&family_events)
         .map_err(|error| owner_error("family decision replay", error.to_string()))?;
     if family_state.as_slice() != [(input.family.id.clone(), input.policy.id.clone())] {
         return Err(owner_error(
@@ -353,7 +349,7 @@ fn prepare_w3_cohort_decisions_inner(
         );
     }
 
-    let prior_states = alfars_audit::replay_factor_decisions(&factor_events)
+    let prior_states = alfars_warehouse::replay_factor_decisions(&factor_events)
         .map_err(|error| owner_error("prior factor decision replay", error.to_string()))?;
 
     let mut processed = BTreeSet::new();
@@ -426,7 +422,7 @@ fn prepare_w3_cohort_decisions_inner(
             )?);
         }
         if link.exact_alias_basis.is_none() {
-            let state = alfars_audit::replay_factor_decisions(&chain)
+            let state = alfars_warehouse::replay_factor_decisions(&chain)
                 .map_err(|error| owner_error("factor proposal replay", error.to_string()))?
                 .into_iter()
                 .next()
@@ -596,7 +592,7 @@ fn prepare_w3_cohort_decisions_inner(
     });
     candidate_aliases.dedup_by(|left, right| left.1.id == right.1.id);
 
-    let states = alfars_audit::replay_factor_decisions(&factor_events)
+    let states = alfars_warehouse::replay_factor_decisions(&factor_events)
         .map_err(|error| owner_error("factor decision proposal replay", error.to_string()))?;
     let mut current = Vec::new();
     current
@@ -738,10 +734,10 @@ pub fn prepare_w3_policy_decisions(
         })
         .map_err(|error| owner_error("W3 policy family decision", error.to_string()))?,
     );
-    alfars_audit::replay_family_decisions(&family_events)
+    alfars_warehouse::replay_family_decisions(&family_events)
         .map_err(|error| owner_error("W3 policy family replay", error.to_string()))?;
 
-    let prior_states = alfars_audit::replay_factor_decisions(&history.factor_events)
+    let prior_states = alfars_warehouse::replay_factor_decisions(&history.factor_events)
         .map_err(|error| owner_error("W3 policy factor replay", error.to_string()))?;
     let mut factor_events = history.factor_events.clone();
     for state in prior_states
@@ -880,7 +876,7 @@ pub fn prepare_w3_policy_decisions(
             .cmp(&right.release_id)
             .then_with(|| left.sequence.cmp(&right.sequence))
     });
-    let states = alfars_audit::replay_factor_decisions(&factor_events)
+    let states = alfars_warehouse::replay_factor_decisions(&factor_events)
         .map_err(|error| owner_error("W3 policy factor replay", error.to_string()))?;
     let mut current = Vec::new();
     current
@@ -944,7 +940,7 @@ fn proposed_transition(
     registry: &FactorRegistry,
     release: &FactorRelease,
     evidence: &ProposedAdmissionEvidence,
-    state: &alfars_audit::FactorCurrentState,
+    state: &alfars_warehouse::FactorCurrentState,
     verdict: FactorAdmissionVerdict,
 ) -> Result<
     (
@@ -1224,9 +1220,9 @@ pub fn replay_w3_decision_history(
             .cmp(&right.0)
             .then_with(|| left.1.id.cmp(&right.1.id))
     });
-    alfars_audit::replay_factor_decisions(&factor_events)
+    alfars_warehouse::replay_factor_decisions(&factor_events)
         .map_err(|error| owner_error("factor decision replay", error.to_string()))?;
-    alfars_audit::replay_family_decisions(&family_events)
+    alfars_warehouse::replay_family_decisions(&family_events)
         .map_err(|error| owner_error("family decision replay", error.to_string()))?;
     Ok(ReplayedW3DecisionHistory {
         factor_events,
@@ -1299,7 +1295,7 @@ pub fn replay_w3_family_context(
     if history.family_events.is_empty() {
         return Ok(None);
     }
-    let current = alfars_audit::replay_family_decisions(&history.family_events)
+    let current = alfars_warehouse::replay_family_decisions(&history.family_events)
         .map_err(|error| owner_error("factor family replay", error.to_string()))?;
     let [(current_family, current_policy)] = current.as_slice() else {
         return Err(owner_error(
@@ -1668,10 +1664,12 @@ fn append_w3_decision_rows(
     store: &FactorWarehouseStore,
     context: &ArtifactWriteContext,
 ) -> Result<(), LabError> {
-    let factor_current = alfars_audit::replay_factor_decisions(&decision_batch.factor_events)
-        .map_err(|error| owner_error("factor decision proposal replay", error.to_string()))?;
-    let family_current = alfars_audit::replay_family_decisions(&decision_batch.family_events)
-        .map_err(|error| owner_error("family decision proposal replay", error.to_string()))?;
+    let factor_current =
+        alfars_warehouse::replay_factor_decisions(&decision_batch.factor_events)
+            .map_err(|error| owner_error("factor decision proposal replay", error.to_string()))?;
+    let family_current =
+        alfars_warehouse::replay_family_decisions(&decision_batch.family_events)
+            .map_err(|error| owner_error("family decision proposal replay", error.to_string()))?;
     if factor_current.len() != decision_batch.current.len()
         || family_current
             .iter()
@@ -1994,7 +1992,10 @@ fn preflight_w2_publication(
         Ok(())
     };
 
-    if matches!(plan.trigger, alfars_diag::W2ResourceTrigger::Cohort { .. }) {
+    if matches!(
+        plan.trigger,
+        alfars_warehouse::W2ResourceTrigger::Cohort { .. }
+    ) {
         if cohort.len() != plan.candidate_bounds.len() {
             return Err(owner_error(
                 "W2 publication preflight",
@@ -2124,7 +2125,7 @@ fn prospective_w2_dependency_count(plan: &W2StatisticalResourcePlan) -> Result<u
             detail: "W2 dependency ledger count overflow".to_string(),
         })?;
     match &plan.trigger {
-        alfars_diag::W2ResourceTrigger::Cohort { .. } => {
+        alfars_warehouse::W2ResourceTrigger::Cohort { .. } => {
             let candidates = plan.candidate_bounds.len();
             let peers = plan.peer_bounds.len();
             let representatives = candidates
@@ -2147,7 +2148,7 @@ fn prospective_w2_dependency_count(plan: &W2StatisticalResourcePlan) -> Result<u
                     detail: "W2 cohort dependency count overflow".to_string(),
                 })
         }
-        alfars_diag::W2ResourceTrigger::PolicyRevision { .. } => 9_usize
+        alfars_warehouse::W2ResourceTrigger::PolicyRevision { .. } => 9_usize
             .checked_add(plan.ledger_bound.ordered_prior_attempt_ids.len())
             .and_then(|value| {
                 value.checked_add(plan.ledger_bound.ordered_prior_oos_entry_ids.len())
@@ -3789,7 +3790,7 @@ fn publish_w2_policy_run_internal(
         || prepared.multiple_testing.policy_id != input.revised_policy.id
         || !matches!(
             &prepared.multiple_testing.trigger,
-            alfars_diag::MultipleTestingTrigger::PolicyRevision(id)
+            alfars_warehouse::MultipleTestingTrigger::PolicyRevision(id)
                 if id == &input.revised_policy.id
         )
     {
@@ -4165,7 +4166,7 @@ fn validate_cohort_dependencies(
     let plan_source = &plan.deterministic_fingerprint;
     let (cohort_id, policy_id, similarity_ref) = match (&plan.trigger, &run.trigger) {
         (
-            alfars_diag::W2ResourceTrigger::Cohort {
+            alfars_warehouse::W2ResourceTrigger::Cohort {
                 cohort_id,
                 policy_id,
                 ..
@@ -4330,7 +4331,7 @@ fn validate_policy_dependencies(
     let plan_id = run.resource_plan.artifact_id();
     let plan_source = &plan.deterministic_fingerprint;
     let (prior_policy_id, revised_policy_id) = match &plan.trigger {
-        alfars_diag::W2ResourceTrigger::PolicyRevision {
+        alfars_warehouse::W2ResourceTrigger::PolicyRevision {
             prior_policy_id,
             revised_policy_id,
         } => (prior_policy_id, revised_policy_id),
@@ -4783,7 +4784,7 @@ pub fn replay_committed_w2_cohort_run(
     let (cohort_id, policy_id) = match (&run.trigger, &plan.trigger) {
         (
             W2StatisticalRunTrigger::Cohort { cohort_id, .. },
-            alfars_diag::W2ResourceTrigger::Cohort { policy_id, .. },
+            alfars_warehouse::W2ResourceTrigger::Cohort { policy_id, .. },
         ) => (cohort_id, policy_id),
         _ => return Err(owner_error("W2 run", "run is not a cohort trigger")),
     };
@@ -5095,12 +5096,12 @@ pub fn replay_committed_w2_cohort_run(
             });
         }
         let (reference_window, inference_declaration) = match &plan.trigger {
-            alfars_diag::W2ResourceTrigger::Cohort {
+            alfars_warehouse::W2ResourceTrigger::Cohort {
                 reference_window,
                 inference_declaration,
                 ..
             } => (*reference_window, inference_declaration.clone()),
-            alfars_diag::W2ResourceTrigger::PolicyRevision { .. } => {
+            alfars_warehouse::W2ResourceTrigger::PolicyRevision { .. } => {
                 return Err(owner_error("W2 similarity replay", "cohort plan is absent"));
             }
         };
@@ -5894,7 +5895,7 @@ fn event_statistics(
             .map_err(|error| owner_error("factor statistics decode", format!("{error:?}")))?;
             if candidate.family_id == *family_id
                 && candidate.policy_id == *policy_id
-                && matches!(&candidate.trigger, alfars_diag::MultipleTestingTrigger::Cohort(id) if id == cohort_id)
+                && matches!(&candidate.trigger, alfars_warehouse::MultipleTestingTrigger::Cohort(id) if id == cohort_id)
                 && snapshot.replace(candidate).is_some()
             {
                 return Err(owner_error(
@@ -6009,7 +6010,7 @@ fn join_event_attempt_link(
     matched: &mut Option<CohortAttemptLink>,
     link: CohortAttemptLink,
     event: &FactorDecisionEvent,
-    attempt_id: &alfars_diag::HypothesisAttemptId,
+    attempt_id: &alfars_warehouse::HypothesisAttemptId,
 ) -> Result<(), LabError> {
     if &link.attempt_id != attempt_id
         || link.release_id != event.release_id
@@ -6492,7 +6493,7 @@ pub fn replay_committed_w2_policy_run(
     let (prior_policy_id, revised_policy_id) = match (&run.trigger, &plan.trigger) {
         (
             W2StatisticalRunTrigger::PolicyRevision { revised_policy_id },
-            alfars_diag::W2ResourceTrigger::PolicyRevision {
+            alfars_warehouse::W2ResourceTrigger::PolicyRevision {
                 prior_policy_id,
                 revised_policy_id: planned,
             },
@@ -6556,7 +6557,7 @@ pub fn replay_committed_w2_policy_run(
         || multiple_testing.deterministic_fingerprint != run.multiple_testing_fingerprint
         || !matches!(
             &multiple_testing.trigger,
-            alfars_diag::MultipleTestingTrigger::PolicyRevision(id)
+            alfars_warehouse::MultipleTestingTrigger::PolicyRevision(id)
                 if id == &revised_policy.id
         )
     {
@@ -6878,7 +6879,7 @@ fn replay_phase_one_owner(
     expected_release_input_fingerprint: &str,
     value_id: &FactorValueId,
     value_content_id: &FactorValueContentId,
-    performance_id: &alfars_persistence::PerformanceSnapshotId,
+    performance_id: &alfars_warehouse::PerformanceSnapshotId,
     expected_report_fingerprint: Option<&str>,
     expected_binding_fingerprint: Option<&str>,
     expected_test_declaration_fingerprint: Option<&str>,
@@ -7819,7 +7820,7 @@ fn prepare_phase_one_artifacts_inner(
         .iter()
         .map(|reason| !matches!(reason, Some(MissingReason::NotInUniverse)))
         .collect::<Vec<_>>();
-    let similarity_value = alfars_diag::SimilarityValuePanel {
+    let similarity_value = alfars_warehouse::SimilarityValuePanel {
         value_id: value_manifest.id.clone(),
         value_content_id: value_manifest.content_id.clone(),
         performance_id: performance_snapshot.id.clone(),
@@ -7901,7 +7902,7 @@ fn factor_value_manifest(
     )
     .map_err(|error| owner_error("factor stable panel version", error.to_string()))?;
     let value_manifest = FactorValueManifest {
-        format_version: alfars_persistence::WAREHOUSE_FORMAT_VERSION,
+        format_version: alfars_warehouse::WAREHOUSE_FORMAT_VERSION,
         id: value_id.clone(),
         content_id,
         release_id,
@@ -8092,7 +8093,7 @@ fn diag_error(owner: &str, error: alfars_diag::DiagError) -> LabError {
 
 #[cfg(all(test, target_os = "linux"))]
 mod relocated_persistence_projection_tests {
-    use alfars_persistence::{
+    use alfars_warehouse::{
         ArtifactWriteContext, FactorWarehouseConfig, FactorWarehouseStore,
         PreparedFamilyProjectionDelta, WarehouseBatchDraft, WarehouseBatchTrigger,
         WarehouseEntityKind, WarehouseForeignId, WarehouseRow,

@@ -1,18 +1,17 @@
 //! Typed Phase Two factor research runtime and query projections.
 
-use alfars_audit::{DecisionEventId, FactorDecisionKind};
 use alfars_core::temporal::DateRange;
-use alfars_diag::{
-    AttemptPValue, CohortId, ExactDuplicateBasis, FalseDiscoveryRateMethod, FamilyPolicyId,
-    HypothesisAttemptId, HypothesisFamilyId, MultipleTestingTrigger, OutOfSampleVerdict,
-    PowerStatus,
-};
 use alfars_expr::registry::{FactorId, GateEvidence};
 use alfars_expr::{
     FactorAdmissionRejection, FactorCandidateId, FactorDefinitionId, FactorDirection,
     FactorDueReason, FactorFreshness, FactorFreshnessVerdict, FactorLifecycle, FactorReleaseId,
 };
-use alfars_persistence::{FactorValueId, PerformanceSnapshotId, WarehouseBatchId};
+use alfars_warehouse::{
+    AttemptPValue, CohortId, DecisionEventId, ExactDuplicateBasis, FactorDecisionKind,
+    FactorValueId, FalseDiscoveryRateMethod, FamilyPolicyId, HypothesisAttemptId,
+    HypothesisFamilyId, MultipleTestingTrigger, OutOfSampleVerdict, PerformanceSnapshotId,
+    PowerStatus, WarehouseBatchId,
+};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -977,9 +976,9 @@ pub enum FactorBatchOperation {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactorBatchSpec {
-    pub family: alfars_diag::FactorFamily,
-    pub family_alias: alfars_diag::FactorFamilyAlias,
-    pub policy: alfars_diag::FactorFamilyPolicy,
+    pub family: alfars_warehouse::FactorFamily,
+    pub family_alias: alfars_warehouse::FactorFamilyAlias,
+    pub policy: alfars_warehouse::FactorFamilyPolicy,
     pub operation: FactorBatchOperation,
     pub actor: String,
     pub reason: String,
@@ -1266,7 +1265,7 @@ pub fn load_factor_warehouse_config(
     path: &Path,
 ) -> Result<
     Option<(
-        alfars_persistence::FactorWarehouseConfig,
+        alfars_warehouse::FactorWarehouseConfig,
         FactorResearchProfile,
     )>,
     super::LabError,
@@ -1290,7 +1289,7 @@ pub fn load_factor_warehouse_config(
     let Some(raw) = shared.factor_warehouse else {
         return Ok(None);
     };
-    let config = alfars_persistence::FactorWarehouseConfig {
+    let config = alfars_warehouse::FactorWarehouseConfig {
         format_version: raw.format_version,
         research_namespace: raw.research_namespace,
         root: raw.root,
@@ -1399,7 +1398,7 @@ pub(super) struct PhaseOneProduct {
     pub report: Arc<alfars_diag::StrictFactorTestReport>,
     pub binding: Arc<alfars_diag::StrictFactorTestBinding>,
     pub phase_one: super::factor_warehouse::PreparedPhaseOneArtifacts,
-    pub value: Arc<alfars_diag::SimilarityValuePanel>,
+    pub value: Arc<alfars_warehouse::SimilarityValuePanel>,
 }
 
 pub(super) enum PhaseOneOutcome {
@@ -1430,7 +1429,7 @@ impl PhaseOneProduct {
 impl super::AlfarsLab {
     fn required_factor_warehouse(
         &self,
-    ) -> Result<&alfars_persistence::FactorWarehouseStore, super::LabError> {
+    ) -> Result<&alfars_warehouse::FactorWarehouseStore, super::LabError> {
         self.factor_warehouse
             .as_ref()
             .ok_or_else(|| super::LabError::DependencyFailed {
@@ -1685,7 +1684,7 @@ impl super::AlfarsLab {
         request: &FactorBatchTestRequest,
         candidate: &FactorCandidateSpec,
         reservation: &alfars_expr::FactorReservation,
-        context: &alfars_persistence::ArtifactWriteContext,
+        context: &alfars_warehouse::ArtifactWriteContext,
     ) -> Result<PhaseOneProduct, super::LabError> {
         match self.run_phase_one_candidate(
             request,
@@ -1707,7 +1706,7 @@ impl super::AlfarsLab {
         request: &FactorBatchTestRequest,
         candidate: &FactorCandidateSpec,
         reservation: &alfars_expr::FactorReservation,
-        context: &alfars_persistence::ArtifactWriteContext,
+        context: &alfars_warehouse::ArtifactWriteContext,
         retain_graph_payloads: bool,
         operators: &alfars_expr::OperatorRegistry,
     ) -> Result<PhaseOneOutcome, super::LabError> {
@@ -1987,7 +1986,7 @@ impl super::AlfarsLab {
         request: &FactorBatchTestRequest,
         submitted_at: u64,
         submission_id: &str,
-    ) -> Result<alfars_diag::FactorCohort, super::LabError> {
+    ) -> Result<alfars_warehouse::FactorCohort, super::LabError> {
         request.validate()?;
         let store = self
             .factor_warehouse
@@ -2015,11 +2014,11 @@ impl super::AlfarsLab {
             }
             scope = Some(current);
         }
-        let family = alfars_diag::FactorFamily::derive(
+        let family = alfars_warehouse::FactorFamily::derive(
             store.config().research_namespace.clone(),
             scope.ok_or_else(|| profile_error("empty frozen roster"))?,
             alfars_diag::LabelCaliber::SameDateCloseOverExRightPrevClose,
-            alfars_diag::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
+            alfars_warehouse::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
         )
         .map_err(|e| profile_error(format!("family: {e:?}")))?;
         let _lease = self.guard_onboarding_family(&family.id)?;
@@ -2050,7 +2049,7 @@ impl super::AlfarsLab {
             )
         } else {
             (
-                alfars_diag::FactorFamilyPolicy::initial(
+                alfars_warehouse::FactorFamilyPolicy::initial(
                     family.id.clone(),
                     request.fdr_method,
                     request.fdr_alpha,
@@ -2070,7 +2069,7 @@ impl super::AlfarsLab {
             research.generation()
         ))
         .to_string();
-        alfars_diag::FactorCohort::freeze(
+        alfars_warehouse::FactorCohort::freeze(
             &family,
             &policy,
             candidate_ids.into_iter().collect(),
@@ -2097,7 +2096,7 @@ impl super::AlfarsLab {
     pub(super) fn run_factor_batch_with_frozen_cohort(
         &mut self,
         inputs: &[String],
-        frozen: Option<&alfars_diag::FactorCohort>,
+        frozen: Option<&alfars_warehouse::FactorCohort>,
     ) -> Result<super::scheduler::TaskOutcome, super::LabError> {
         if inputs.len() != 3 {
             return Err(profile_error(
@@ -2150,7 +2149,7 @@ impl super::AlfarsLab {
                 "batch market/universe/window differs from the configured research profile",
             ));
         }
-        let context = alfars_persistence::ArtifactWriteContext {
+        let context = alfars_warehouse::ArtifactWriteContext {
             attempted_at_micros: submitted_at_micros,
             code_git_hash: alfars_core::build_info::git_hash().to_string(),
         };
@@ -2171,11 +2170,11 @@ impl super::AlfarsLab {
                 let scope = release
                     .research_scope_id(&alfars_expr::OperatorRegistry::platform())
                     .map_err(|error| profile_error(format!("research scope invalid: {error:?}")))?;
-                let family = alfars_diag::FactorFamily::derive(
+                let family = alfars_warehouse::FactorFamily::derive(
                     store.config().research_namespace.clone(),
                     scope,
                     alfars_diag::LabelCaliber::SameDateCloseOverExRightPrevClose,
-                    alfars_diag::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
+                    alfars_warehouse::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
                 )
                 .map_err(|error| profile_error(format!("factor family invalid: {error:?}")))?;
                 family_lease = Some(self.guard_onboarding_family(&family.id)?);
@@ -2224,11 +2223,11 @@ impl super::AlfarsLab {
                 "factor batch test-declaration mismatch: first={first_test_declaration}, mismatches={mismatched_test_declarations:?}"
             )));
         }
-        let family = alfars_diag::FactorFamily::derive(
+        let family = alfars_warehouse::FactorFamily::derive(
             store.config().research_namespace.clone(),
             research_scope,
             products[0].report.label_caliber,
-            alfars_diag::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
+            alfars_warehouse::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
         )
         .map_err(|error| profile_error(format!("factor family invalid: {error:?}")))?;
         let history = super::factor_warehouse::replay_w3_decision_history(&store, &family.id)?;
@@ -2271,7 +2270,7 @@ impl super::AlfarsLab {
                 )
             }
             None => (
-                alfars_diag::FactorFamilyAlias::derive(
+                alfars_warehouse::FactorFamilyAlias::derive(
                     family.id.clone(),
                     request.family.clone(),
                     profile.family_description.clone(),
@@ -2281,7 +2280,7 @@ impl super::AlfarsLab {
                 .map_err(|error| {
                     profile_error(format!("factor family alias invalid: {error:?}"))
                 })?,
-                alfars_diag::FactorFamilyPolicy::initial(
+                alfars_warehouse::FactorFamilyPolicy::initial(
                     family.id.clone(),
                     request.fdr_method,
                     request.fdr_alpha,
@@ -2295,7 +2294,7 @@ impl super::AlfarsLab {
                 1,
             ),
         };
-        let cohort = alfars_diag::FactorCohort::freeze(
+        let cohort = alfars_warehouse::FactorCohort::freeze(
             &family,
             &policy,
             products
@@ -2335,16 +2334,18 @@ impl super::AlfarsLab {
             phase_one.push(product.phase_one);
         }
         let potential = (0..candidates.len())
-            .map(|index| alfars_diag::W2PotentialCandidateResourceInput {
-                candidate: &candidates[index],
-                release: &releases[index],
-                value_content_id: &values[index].value_content_id,
-                report: &reports[index],
-                binding: &bindings[index],
-                value: &values[index],
-            })
+            .map(
+                |index| alfars_warehouse::W2PotentialCandidateResourceInput {
+                    candidate: &candidates[index],
+                    release: &releases[index],
+                    value_content_id: &values[index].value_content_id,
+                    report: &reports[index],
+                    binding: &bindings[index],
+                    value: &values[index],
+                },
+            )
             .collect::<Vec<_>>();
-        let w2_input = alfars_diag::W2CohortResourcePlanInput {
+        let w2_input = alfars_warehouse::W2CohortResourcePlanInput {
             family: &family,
             family_alias: &family_alias,
             policy: &policy,
@@ -2408,7 +2409,7 @@ impl super::AlfarsLab {
                 "factor policy revision family does not match the committed namespace family",
             ));
         }
-        let revised_policy = alfars_diag::FactorFamilyPolicy::revise(
+        let revised_policy = alfars_warehouse::FactorFamilyPolicy::revise(
             &current.policy,
             request.fdr_method,
             request.fdr_alpha,
@@ -2417,11 +2418,11 @@ impl super::AlfarsLab {
             !current.attempts.is_empty(),
         )
         .map_err(|error| profile_error(format!("factor policy revision invalid: {error:?}")))?;
-        let context = alfars_persistence::ArtifactWriteContext {
+        let context = alfars_warehouse::ArtifactWriteContext {
             attempted_at_micros: submitted_at_micros,
             code_git_hash: alfars_core::build_info::git_hash().to_string(),
         };
-        let input = alfars_diag::W2PolicyResourcePlanInput {
+        let input = alfars_warehouse::W2PolicyResourcePlanInput {
             family: &current.family,
             family_alias: &current.family_alias,
             prior_policy: &current.policy,

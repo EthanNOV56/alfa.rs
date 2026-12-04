@@ -26,6 +26,7 @@ alfars-persistence.workspace = true
 alfars-portfolio.workspace = true
 alfars-risk.workspace = true
 alfars-strat.workspace = true
+alfars-warehouse.workspace = true
 arrow = { workspace = true, features = ["ffi"] }
 chrono.workspace = true
 ndarray.workspace = true

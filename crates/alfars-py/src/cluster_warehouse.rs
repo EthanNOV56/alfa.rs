@@ -50,8 +50,8 @@ impl PyFactorResearchProfile {
     #[getter]
     fn fdr_method(&self) -> &'static str {
         match self.inner.fdr_method {
-            alfars_diag::FalseDiscoveryRateMethod::BenjaminiHochberg => "bh",
-            alfars_diag::FalseDiscoveryRateMethod::BenjaminiYekutieli => "by",
+            alfars_warehouse::FalseDiscoveryRateMethod::BenjaminiHochberg => "bh",
+            alfars_warehouse::FalseDiscoveryRateMethod::BenjaminiYekutieli => "by",
         }
     }
     #[getter]
@@ -743,11 +743,11 @@ impl PyFactorResearch {
         reason: String,
         max_task_allocation_bytes: u64,
     ) -> PyResult<PyFactorBatchReport> {
-        let family_id = alfars_diag::HypothesisFamilyId::parse(family_id)
+        let family_id = alfars_warehouse::HypothesisFamilyId::parse(family_id)
             .map_err(|error| PyValueError::new_err(format!("invalid family_id: {error:?}")))?;
         let fdr_method = match fdr_method {
-            "bh" => alfars_diag::FalseDiscoveryRateMethod::BenjaminiHochberg,
-            "by" => alfars_diag::FalseDiscoveryRateMethod::BenjaminiYekutieli,
+            "bh" => alfars_warehouse::FalseDiscoveryRateMethod::BenjaminiHochberg,
+            "by" => alfars_warehouse::FalseDiscoveryRateMethod::BenjaminiYekutieli,
             _ => return Err(PyValueError::new_err("fdr_method must be \"bh\"|\"by\"")),
         };
         let request = alfars_lab::FactorPolicyRevisionRequest {
@@ -875,7 +875,7 @@ impl PyFactorResearch {
             _ => return Err(PyValueError::new_err("unknown factor freshness filter")),
         };
         let family_id = family_id
-            .map(alfars_diag::HypothesisFamilyId::parse)
+            .map(alfars_warehouse::HypothesisFamilyId::parse)
             .transpose()
             .map_err(|error| PyValueError::new_err(format!("invalid family_id: {error:?}")))?;
         let after_release_id = after_release_id

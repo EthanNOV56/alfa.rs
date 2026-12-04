@@ -6,12 +6,10 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod factor_evidence;
-mod factor_warehouse;
 pub mod multiple_testing;
 mod strat;
 pub mod tearsheet_metrics;
 pub use factor_evidence::*;
-pub use factor_warehouse::*;
 pub use strat::*;
 
 use alfars_core::contracts::audit_ids::ArchiveId;

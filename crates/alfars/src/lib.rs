@@ -18,6 +18,7 @@ pub use alfars_persistence as persistence;
 pub use alfars_portfolio as portfolio;
 pub use alfars_risk as risk;
 pub use alfars_strat as strat;
+pub use alfars_warehouse as warehouse;
 
 pub use lab::{
     RESEARCH_BUNDLE_FORMAT, RESEARCH_BUNDLE_FORMAT_VERSION, RESEARCH_BUNDLE_ID_PREFIX,

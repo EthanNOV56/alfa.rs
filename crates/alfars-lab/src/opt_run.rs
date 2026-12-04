@@ -250,8 +250,8 @@ pub(super) struct OptDependencyEdge {
 #[serde(deny_unknown_fields)]
 pub(super) struct OptStyleOwnerEndpoint {
     pub(super) release_id: alfars_expr::FactorReleaseId,
-    pub(super) value_id: alfars_persistence::FactorValueId,
-    pub(super) value_content_id: alfars_persistence::FactorValueContentId,
+    pub(super) value_id: alfars_core::contracts::warehouse_ids::FactorValueId,
+    pub(super) value_content_id: alfars_core::contracts::warehouse_ids::FactorValueContentId,
     #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) factor_value_fingerprint: String,
 }

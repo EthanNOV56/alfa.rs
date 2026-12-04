@@ -453,7 +453,7 @@ struct CheckpointDirectory {
     #[cfg(target_os = "linux")]
     guards: Vec<std::os::fd::OwnedFd>,
     #[cfg(windows)]
-    guard: super::super::windows_worker_fs::WindowsStableDirectory,
+    guard: alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory,
 }
 
 impl CheckpointDirectory {
@@ -511,7 +511,7 @@ impl CheckpointDirectory {
             if !create && !path.try_exists().map_err(fs_error)? {
                 return Ok(None);
             }
-            use super::super::windows_worker_fs::WindowsStableDirectory;
+            use alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory;
             let guard = if create {
                 WindowsStableDirectory::create_all(&path)
             } else {
@@ -818,7 +818,7 @@ mod tests {
             .unwrap();
         let second = store
             .put_artifact(
-                &SourceArtifact(include_bytes!("../../../pyproject.toml")),
+                &SourceArtifact(include_bytes!("../../../py-alfars/pyproject.toml")),
                 &context(2),
             )
             .unwrap();
@@ -927,7 +927,7 @@ mod tests {
             .unwrap();
         let first = store
             .put_artifact(
-                &SourceArtifact(include_bytes!("../../../pyproject.toml")),
+                &SourceArtifact(include_bytes!("../../../py-alfars/pyproject.toml")),
                 &context(2),
             )
             .unwrap();
@@ -996,7 +996,7 @@ pub(super) fn collect_reachable_checkpoints(
         return Ok(());
     }
     #[cfg(windows)]
-    let _root_guard = super::super::windows_worker_fs::WindowsStableDirectory::open(&root)
+    let _root_guard = alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory::open(&root)
         .map_err(|e| fs_error(io::Error::other(e)))?;
     let mut ordered_heads = ExternalLineSorter::new(
         &reachable.directory,
@@ -1014,8 +1014,10 @@ pub(super) fn collect_reachable_checkpoints(
         validate_owned_directory(&store.inner.canonical_root, &namespace.path())?;
         #[cfg(windows)]
         let _namespace_guard =
-            super::super::windows_worker_fs::WindowsStableDirectory::open(&namespace.path())
-                .map_err(|e| fs_error(io::Error::other(e)))?;
+            alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory::open(
+                &namespace.path(),
+            )
+            .map_err(|e| fs_error(io::Error::other(e)))?;
         for key in fs::read_dir(namespace.path()).map_err(fs_error)? {
             let key = key.map_err(fs_error)?;
             let key_id = WarehouseForeignId::parse(
@@ -1027,7 +1029,7 @@ pub(super) fn collect_reachable_checkpoints(
             validate_owned_directory(&store.inner.canonical_root, &key.path())?;
             #[cfg(windows)]
             let _key_guard =
-                super::super::windows_worker_fs::WindowsStableDirectory::open(&key.path())
+                alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory::open(&key.path())
                     .map_err(|e| fs_error(io::Error::other(e)))?;
             // Decode only the bounded head to find its own namespace; the exact
             // owner open below checks the directory identity and canonical bytes.
@@ -1682,7 +1684,7 @@ impl WarehouseCheckpoint {
         let mut bytes = execution_sum(&[
             std::mem::size_of::<Self>(),
             self.namespace.capacity(),
-            self.key.0.capacity(),
+            self.key.heap_capacity(),
             self.previous_fingerprint
                 .as_ref()
                 .map_or(0, String::capacity),
@@ -1730,7 +1732,7 @@ fn execution_checkpoint_successor(
     let mut checkpoint = WarehouseCheckpoint {
         format_version: 1,
         namespace: execution_string(namespace, ledger)?,
-        key: WarehouseForeignId(execution_string(key.as_str(), ledger)?),
+        key: WarehouseForeignId::parse(execution_string(key.as_str(), ledger)?)?,
         revision,
         previous_fingerprint: previous
             .map(|text| execution_string(text, ledger))
@@ -1787,7 +1789,7 @@ impl CheckpointDirectory {
         create: bool,
         ledger: &mut alfars_core::resource::AllocationLedger,
     ) -> Result<Option<Self>, PersistenceError> {
-        use super::super::windows_worker_fs::WindowsStableDirectory;
+        use alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory;
         let start = ledger.current();
         let result = (|| {
             let name_headers = std::mem::size_of::<[String; 3]>();
@@ -1855,7 +1857,7 @@ impl CheckpointDirectory {
             .retained_allocation_bytes()
             .map_err(|error| fs_error(io::Error::other(error)))?
             .checked_sub(std::mem::size_of::<
-                super::super::windows_worker_fs::WindowsStableDirectory,
+                alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory,
             >())
             .ok_or_else(execution_limit)?;
         execution_sum(&[

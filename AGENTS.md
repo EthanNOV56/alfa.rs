@@ -4,16 +4,16 @@
 
 ## Workspace Architecture & Layering
 
-Code is organized as a pure virtual 17-crate Cargo workspace (`crates/*`) paired with a dedicated Python subproject (`py-alfars/`):
+Code is organized as a pure virtual 18-crate Cargo workspace (`crates/*`) paired with a dedicated Python subproject (`py-alfars/`):
 
-- **L0 (`alfars-core`)**: `resource`, `temporal` (calendars/dates, `shanghai_trading_date`), `build_info`, `fs_util`, `owner_wire`, and shared contract IDs/DTOs (`contracts::matrix`, `contracts::signal`, `contracts::audit_ids`, `contracts::decision_facts`, `contracts::data_views`, `contracts::prices`). Zero heavy dependencies.
-- **L1 (Storage & IO)**: `alfars-data` (isolates `datafusion`/`arrow`/`parquet`), `alfars-persistence` (`lz4`/atomic checkpoints).
+- **L0 (`alfars-core`)**: `resource`, `temporal` (calendars/dates, `shanghai_trading_date`), `build_info`, `fs_util` (OS atomic filesystem syscalls), `owner_wire`, and shared contract IDs/DTOs (`contracts::matrix`, `contracts::signal`, `contracts::audit_ids`, `contracts::warehouse_ids`, `contracts::decision_facts`, `contracts::data_views`, `contracts::prices`). Zero heavy dependencies.
+- **L1 (Physical IO & Data Primitives — 2 Crates)**: `alfars-data` (Data-Plane columnar market scans; isolates `datafusion`/`arrow`/`parquet`), `alfars-persistence` (Control-Plane state durability: `lz4`/atomic checkpoints/content-addressed blobs/WAL; zero `datafusion`/`parquet`/`arrow`/`tokio`).
 - **L2 (Compute & Analytics — zero `alfars-audit` deps)**:
   - `alfars-expr` (expression AST/DAG compiler, rolling/CS kernels, exact superaccumulator summation)
   - `alfars-strat` (linear walk-forward, online experts, isolates `lightgbm3` C++ build)
   - Unidirectional allocation pipeline: `alfars-risk` → `alfars-book` (isolates `clarabel`/`amd`) → `alfars-portfolio` → `alfars-executor` (`{risk, book, portfolio}` are decoupled from `alfars-data`/`datafusion` via L0 `data_views`/`prices`)
-  - `alfars-diag`
-- **L3 (Vertical Workflows & Orchestration)**: `alfars-lab` (`AlfarsLab` orchestrator, `#![forbid(unsafe_code)]`, research epoch `cutoff` enforcement, task scheduler, factor catalog), `alfars-audit` (governance, compliance, append-only audit trails), `alfars-mine` (GP/LLM expression mining).
+  - `alfars-diag` (lean ex-post analytics, zero direct `alfars-persistence`)
+- **L3 (Vertical Workflows & Governance)**: `alfars-lab` (`AlfarsLab` orchestrator, `#![forbid(unsafe_code)]`, research epoch `cutoff` enforcement, task scheduler, factor catalog), `alfars-warehouse` (`#![forbid(unsafe_code)]`, passive research artifact registry delegating state durability to L1 `alfars-persistence`), `alfars-audit` (governance, compliance, append-only audit trails; zero `datafusion`/`tokio`), `alfars-mine` (GP/LLM expression mining).
 - **L4 (Surfaces)**: `crates/alfars` pure-Rust facade, `crates/alfars-py` (isolates `pyo3`/`numpy` as `alfars._core`), `crates/alfars-server` (isolates `axum`), `crates/alfars-cli`.
 - **Python Subproject (`py-alfars/`)**: `alfars/` facade & `.pyi` stubs, `pyproject.toml`, `tests/`, `tests/oracles/`, `benches/`.
 

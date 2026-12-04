@@ -1310,8 +1310,8 @@ fn lane2_mine_external_provider_stub() {
 #[test]
 fn factor_warehouse_mine_evidence_candidate_join_exact() {
     let root = tempfile::tempdir().unwrap();
-    let config = alfars_persistence::FactorWarehouseConfig {
-        format_version: alfars_persistence::factor_warehouse::WAREHOUSE_FORMAT_VERSION,
+    let config = alfars_warehouse::FactorWarehouseConfig {
+        format_version: alfars_warehouse::WAREHOUSE_FORMAT_VERSION,
         research_namespace: "mine-admission-test".to_string(),
         root: root.path().canonicalize().unwrap(),
         max_artifact_bytes: 16_777_216,
@@ -1322,14 +1322,14 @@ fn factor_warehouse_mine_evidence_candidate_join_exact() {
         max_query_rows: 32,
         orphan_grace_micros: 1_000_000,
     };
-    let store = alfars_persistence::FactorWarehouseStore::open(&config).unwrap();
-    let context = alfars_persistence::ArtifactWriteContext {
+    let store = alfars_warehouse::FactorWarehouseStore::open(&config).unwrap();
+    let context = alfars_warehouse::ArtifactWriteContext {
         attempted_at_micros: 1,
         code_git_hash: "mine-admission-test".to_string(),
     };
     store
         .claim_namespace(
-            &alfars_persistence::WarehouseForeignId::parse("1".repeat(64)).unwrap(),
+            &alfars_warehouse::WarehouseForeignId::parse("1".repeat(64)).unwrap(),
             &context,
         )
         .unwrap();
@@ -1398,7 +1398,7 @@ fn factor_warehouse_mine_evidence_candidate_join_exact() {
             "2".repeat(64),
         )
         .unwrap(),
-        warehouse_batch_id: alfars_persistence::WarehouseBatchId::parse("3".repeat(64)).unwrap(),
+        warehouse_batch_id: alfars_warehouse::WarehouseBatchId::parse("3".repeat(64)).unwrap(),
     };
     assert!(matches!(
         require_mine_admission(&declaration, &evidence, &view),

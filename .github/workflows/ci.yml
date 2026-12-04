@@ -30,11 +30,11 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
-      - name: Workspace check & production clippy (11/17 core crates)
+      - name: Workspace check & production clippy (12/18 core crates)
         run: |
           cargo check --workspace
           cargo check -p alfars --benches
-          cargo clippy -p alfars-core -p alfars-persistence -p alfars-audit -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book -p alfars-portfolio -p alfars-executor -p alfars-diag -p alfars --lib --no-deps -- -D warnings
+          cargo clippy -p alfars-core -p alfars-persistence -p alfars-audit -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book -p alfars-portfolio -p alfars-executor -p alfars-diag -p alfars-warehouse -p alfars --lib --no-deps -- -D warnings
 
       - name: Install cargo-deny
         uses: EmbarkStudios/cargo-deny-action@v2

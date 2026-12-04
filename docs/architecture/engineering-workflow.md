@@ -12,7 +12,7 @@
 - **Mechanical gates enforce**:
   - [`AGENTS.md`](../../AGENTS.md) codifies workspace boundaries, red lines, and verification commands.
   - [`tools/check_policy.py`](../../tools/check_policy.py) + [`tools/policy.toml`](../../tools/policy.toml) enforce acyclic L0–L4 layers, heavy-dependency isolation, `unsafe` file allowlists, diff-based panic/unwrap guards, and whole-repo OSS hygiene.
-  - CI (`.github/workflows/ci.yml`) runs `rustfmt`, `cargo-deny`, `cargo clippy --no-deps -- -D warnings` on **11/17 core library crates** (all L0, `persistence`/`audit`, L2 `expr`/`risk`/`strat`/`book`/`portfolio`/`executor`/`diag`, and the `alfars` facade; remaining `alfars-data`, `alfars-mine`, `alfars-lab`, `alfars-py`, `alfars-server`, `alfars-cli` are slated for Phase 2 warning cleanup), offline Rust unit/integration suites, three-place Python surface sync (`tests/test_lib_surface.py`), independent Python math oracles, and offline synthetic demos.
+  - CI (`.github/workflows/ci.yml`) runs `rustfmt`, `cargo-deny`, `cargo clippy --no-deps -- -D warnings` on **12/18 core library crates** (all L0, `persistence`, L2 `expr`/`risk`/`strat`/`book`/`portfolio`/`executor`/`diag`, L3 `audit`/`warehouse`, and the `alfars` facade; remaining `alfars-data`, `alfars-mine`, `alfars-lab`, `alfars-py`, `alfars-server`, `alfars-cli` are slated for Phase 2 warning cleanup), offline Rust unit/integration suites, three-place Python surface sync (`tests/test_lib_surface.py`), independent Python math oracles, and offline synthetic demos.
 
 ---
 

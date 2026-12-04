@@ -173,12 +173,12 @@ impl PreparedIncompletePhaseOne {
         ordinal: u32,
         candidate: &FactorCandidate,
         release: &FactorReleaseInput,
-    ) -> Result<alfars_diag::W2CompactCandidate, LabError> {
-        alfars_diag::compact_w2_formation_incomplete(
+    ) -> Result<alfars_warehouse::W2CompactCandidate, LabError> {
+        alfars_warehouse::compact_w2_formation_incomplete(
             family,
             ordinal,
             candidate,
-            alfars_diag::W2FormationIncompleteInput {
+            alfars_warehouse::W2FormationIncompleteInput {
                 candidate_id: &candidate.id,
                 release,
                 value: &self.value_manifest,
@@ -186,7 +186,7 @@ impl PreparedIncompletePhaseOne {
                 label: &self.label,
                 declaration: &self.record.declaration,
                 declaration_version: self.record.format_version,
-                proof: alfars_diag::W2FormationIncompleteBound {
+                proof: alfars_warehouse::W2FormationIncompleteBound {
                     declaration_artifact_id: self.artifacts[3].id().clone(),
                     label_source_artifact_id: self.artifacts[2].id().clone(),
                     owner_fingerprint: self.owner_fingerprint.clone(),
@@ -396,7 +396,7 @@ pub(super) fn replay_committed_incomplete(
     family: &FactorFamily,
     bound: &W2CandidateResourceBound,
     cap: u64,
-) -> Result<(alfars_diag::W2ReplayedIncomplete, u64), LabError> {
+) -> Result<(alfars_warehouse::W2ReplayedIncomplete, u64), LabError> {
     let proof = bound
         .formation_incomplete
         .as_ref()
@@ -550,10 +550,10 @@ pub(super) fn replay_committed_incomplete(
     {
         return Err(owner_error("incomplete replay", "canonical owner changed"));
     }
-    let statistics = alfars_diag::replay_w2_incomplete_owner(
+    let statistics = alfars_warehouse::replay_w2_incomplete_owner(
         family,
         bound,
-        alfars_diag::W2FormationIncompleteInput {
+        alfars_warehouse::W2FormationIncompleteInput {
             candidate_id: &bound.candidate_id,
             release: &release,
             value: &value,
@@ -581,7 +581,8 @@ mod tests {
     use alfars_audit::{AuditEngine, SignerHandle};
     use alfars_core::temporal::{Date, DateRange, Duration, FrozenClock, Timestamp};
     use alfars_data::StorageHandle;
-    use alfars_persistence::{FactorWarehouseConfig, PersistenceStore};
+    use alfars_persistence::PersistenceStore;
+    use alfars_warehouse::FactorWarehouseConfig;
 
     #[test]
     fn factor_library_legacy_complete_replay() {
@@ -620,9 +621,10 @@ mod tests {
                         None,
                     )
                     .unwrap();
-                    let plan = alfars_diag::W2StatisticalResourcePlan::decode_canonical(&bytes)
-                        .expect("legacy memory formula and exact plan bytes");
-                    alfars_diag::verify_legacy_resource_cap(&plan);
+                    let plan =
+                        alfars_warehouse::W2StatisticalResourcePlan::decode_canonical(&bytes)
+                            .expect("legacy memory formula and exact plan bytes");
+                    alfars_warehouse::verify_legacy_resource_cap(&plan);
                     plans += 1;
                 } else if manifest.artifact_kind == "w2-statistical-run" {
                     let bytes = read_committed_artifact(
@@ -634,12 +636,12 @@ mod tests {
                     )
                     .unwrap();
                     let run =
-                        alfars_diag::W2StatisticalRunRecord::decode_canonical(&bytes).unwrap();
+                        alfars_warehouse::W2StatisticalRunRecord::decode_canonical(&bytes).unwrap();
                     match run.trigger {
-                        alfars_diag::W2StatisticalRunTrigger::Cohort { .. } => {
+                        alfars_warehouse::W2StatisticalRunTrigger::Cohort { .. } => {
                             replay_committed_w2_cohort_run(&store, &manifest.id).unwrap();
                         }
-                        alfars_diag::W2StatisticalRunTrigger::PolicyRevision { .. } => {
+                        alfars_warehouse::W2StatisticalRunTrigger::PolicyRevision { .. } => {
                             replay_committed_w2_policy_run(&store, &manifest.id).unwrap();
                         }
                     }
@@ -1205,7 +1207,7 @@ mod tests {
         use super::super::streamed::{
             CheckpointCohortLoader, prepare_streamed_w2_cohort_run, publish_checkpoint_cohort,
         };
-        use alfars_diag::{
+        use alfars_warehouse::{
             AttemptNonEvaluationReason, AttemptPValue, FactorEffectCaliber,
             FalseDiscoveryRateMethod,
         };
@@ -1354,7 +1356,7 @@ mod tests {
         .unwrap();
         let owners =
             reopen_checkpoint_cohort(store, &family, &cohort, &keys, &operators, cap).unwrap();
-        let input = alfars_diag::W2StreamedCohortResourcePlanInput {
+        let input = alfars_warehouse::W2StreamedCohortResourcePlanInput {
             family: &family,
             family_alias: &alias,
             policy: &policy,

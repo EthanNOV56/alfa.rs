@@ -407,8 +407,8 @@ impl PyFactorBatchTestConfig {
         max_task_allocation_bytes: u64,
     ) -> PyResult<Self> {
         let fdr_method = match fdr_method.as_str() {
-            "bh" => alfars_diag::FalseDiscoveryRateMethod::BenjaminiHochberg,
-            "by" => alfars_diag::FalseDiscoveryRateMethod::BenjaminiYekutieli,
+            "bh" => alfars_warehouse::FalseDiscoveryRateMethod::BenjaminiHochberg,
+            "by" => alfars_warehouse::FalseDiscoveryRateMethod::BenjaminiYekutieli,
             _ => return Err(PyValueError::new_err("fdr_method must be \"bh\"|\"by\"")),
         };
         let folds = folds
@@ -480,8 +480,8 @@ impl PyFactorBatchTestConfig {
     #[getter]
     fn fdr_method(&self) -> &'static str {
         match self.inner.fdr_method {
-            alfars_diag::FalseDiscoveryRateMethod::BenjaminiHochberg => "bh",
-            alfars_diag::FalseDiscoveryRateMethod::BenjaminiYekutieli => "by",
+            alfars_warehouse::FalseDiscoveryRateMethod::BenjaminiHochberg => "bh",
+            alfars_warehouse::FalseDiscoveryRateMethod::BenjaminiYekutieli => "by",
         }
     }
     #[getter]
@@ -566,32 +566,32 @@ pub(super) fn freshness_token(value: alfars_expr::FactorFreshness) -> &'static s
     }
 }
 
-pub(super) fn decision_token(value: alfars_audit::FactorDecisionKind) -> &'static str {
+pub(super) fn decision_token(value: alfars_warehouse::FactorDecisionKind) -> &'static str {
     match value {
-        alfars_audit::FactorDecisionKind::Reserve => "reserve",
-        alfars_audit::FactorDecisionKind::Register => "register",
-        alfars_audit::FactorDecisionKind::Reject => "reject",
-        alfars_audit::FactorDecisionKind::MarkDue => "mark_due",
-        alfars_audit::FactorDecisionKind::Revalidate => "revalidate",
-        alfars_audit::FactorDecisionKind::ConfirmValid => "confirm_valid",
-        alfars_audit::FactorDecisionKind::ConfirmDue => "confirm_due",
-        alfars_audit::FactorDecisionKind::Invalidate => "invalidate",
-        alfars_audit::FactorDecisionKind::Retire => "retire",
+        alfars_warehouse::FactorDecisionKind::Reserve => "reserve",
+        alfars_warehouse::FactorDecisionKind::Register => "register",
+        alfars_warehouse::FactorDecisionKind::Reject => "reject",
+        alfars_warehouse::FactorDecisionKind::MarkDue => "mark_due",
+        alfars_warehouse::FactorDecisionKind::Revalidate => "revalidate",
+        alfars_warehouse::FactorDecisionKind::ConfirmValid => "confirm_valid",
+        alfars_warehouse::FactorDecisionKind::ConfirmDue => "confirm_due",
+        alfars_warehouse::FactorDecisionKind::Invalidate => "invalidate",
+        alfars_warehouse::FactorDecisionKind::Retire => "retire",
     }
 }
 
-pub(super) fn power_token(value: &alfars_diag::PowerStatus) -> &'static str {
+pub(super) fn power_token(value: &alfars_warehouse::PowerStatus) -> &'static str {
     match value {
-        alfars_diag::PowerStatus::Adequate => "adequate",
-        alfars_diag::PowerStatus::InadequateForDeclaredEffect => "inadequate",
-        alfars_diag::PowerStatus::NotEvaluated { .. } => "not_evaluated",
+        alfars_warehouse::PowerStatus::Adequate => "adequate",
+        alfars_warehouse::PowerStatus::InadequateForDeclaredEffect => "inadequate",
+        alfars_warehouse::PowerStatus::NotEvaluated { .. } => "not_evaluated",
     }
 }
 
-pub(super) fn oos_token(value: alfars_diag::OutOfSampleVerdict) -> &'static str {
+pub(super) fn oos_token(value: alfars_warehouse::OutOfSampleVerdict) -> &'static str {
     match value {
-        alfars_diag::OutOfSampleVerdict::Fresh => "fresh",
-        alfars_diag::OutOfSampleVerdict::Reused => "reused",
+        alfars_warehouse::OutOfSampleVerdict::Fresh => "fresh",
+        alfars_warehouse::OutOfSampleVerdict::Reused => "reused",
     }
 }
 
@@ -675,10 +675,10 @@ impl PyFactorBatchEntry {
     #[getter]
     fn raw_p_value(&self) -> Option<f64> {
         match self.inner.p_value {
-            alfars_diag::AttemptPValue::Evaluated {
+            alfars_warehouse::AttemptPValue::Evaluated {
                 raw_two_sided_p_value,
             } => Some(raw_two_sided_p_value),
-            alfars_diag::AttemptPValue::NotEvaluated { .. } => None,
+            alfars_warehouse::AttemptPValue::NotEvaluated { .. } => None,
         }
     }
     #[getter]
@@ -946,8 +946,8 @@ impl PyFactorBatchReport {
     #[getter]
     fn trigger(&self) -> &'static str {
         match self.inner.trigger {
-            alfars_diag::MultipleTestingTrigger::Cohort(_) => "cohort",
-            alfars_diag::MultipleTestingTrigger::PolicyRevision(_) => "policy_revision",
+            alfars_warehouse::MultipleTestingTrigger::Cohort(_) => "cohort",
+            alfars_warehouse::MultipleTestingTrigger::PolicyRevision(_) => "policy_revision",
         }
     }
     #[getter]

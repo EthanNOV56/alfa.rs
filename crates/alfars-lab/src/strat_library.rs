@@ -6,14 +6,14 @@ use serde::Serialize;
 
 use super::factor_onboarding::{FrozenOnboarding, OnboardingCandidate, load_plan};
 use super::{AlfarsLab, LabError};
-use alfars_audit::DecisionEventId;
 use alfars_core::temporal::{Date, DateRange, TradingDate};
 use alfars_data::InstrumentId;
-use alfars_diag::{SimilarityMethod, SimilarityResult, SimilarityValuePanel};
 use alfars_expr::{
     FactorDirection, FactorFreshness, FactorLifecycle, FactorReleaseId, OperatorRegistry,
 };
-use alfars_persistence::FactorValueId;
+use alfars_warehouse::{
+    DecisionEventId, FactorValueId, SimilarityMethod, SimilarityResult, SimilarityValuePanel,
+};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct StratSelectedFactor {
@@ -39,7 +39,7 @@ pub struct StratSelectionExclusion {
 #[derive(Clone, Debug, Serialize)]
 pub struct StratLibrarySelectionSummary {
     pub plan_id: String,
-    pub warehouse_batch_id: alfars_persistence::WarehouseBatchId,
+    pub warehouse_batch_id: alfars_warehouse::WarehouseBatchId,
     pub selection_window: DateRange,
     pub target_count: usize,
     pub max_abs_spearman: f64,
@@ -126,7 +126,7 @@ fn pairwise(left: &[Cell], right: &[Cell]) -> Result<(SimilarityResult, usize), 
             }
         }
     }
-    let result = alfars_diag::correlation_result(&pairs, SimilarityMethod::SpearmanValue)
+    let result = alfars_warehouse::correlation_result(&pairs, SimilarityMethod::SpearmanValue)
         .map_err(|e| invalid(format!("pairwise correlation: {e:?}")))?;
     Ok((result, pairs.len()))
 }

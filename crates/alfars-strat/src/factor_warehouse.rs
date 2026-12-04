@@ -14,10 +14,12 @@ use crate::{
     WeightAdjustmentRecord, WeightVersion,
 };
 use alfars_core::contracts::audit_ids::DecisionEventId;
+use alfars_core::contracts::warehouse_ids::{
+    FactorValueContentId, FactorValueId, PerformanceSnapshotId,
+};
 use alfars_core::temporal::{DateRange, TradingDate};
 use alfars_data::{InstrumentId, MissingReason, StablePanelVersion};
 use alfars_expr::{FactorEvaluationId, FactorReleaseId, FactorResearchScopeId};
-use alfars_persistence::{FactorValueContentId, FactorValueId, PerformanceSnapshotId};
 
 use super::StratError;
 

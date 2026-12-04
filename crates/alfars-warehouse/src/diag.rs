@@ -15,28 +15,27 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use statrs::distribution::{ContinuousCDF, Normal};
 
+use crate::storage::{
+    FactorValueContentId, FactorValueId, PerformanceSnapshotId, PreparedArtifact,
+    WarehouseArtifactId,
+};
 use alfars_core::temporal::{DateRange, TradingDate};
 use alfars_data::InstrumentId;
 use alfars_expr::{
     FactorCandidate, FactorCandidateId, FactorDefinitionId, FactorEvaluationId, FactorReleaseId,
     FactorReleaseInput, FactorResearchScopeId,
 };
-use alfars_persistence::{
-    FactorValueContentId, FactorValueId, PerformanceSnapshotId, PreparedArtifact,
-    WarehouseArtifactId,
-};
 
-use super::DiagError;
-use super::factor_evidence::{
-    ChronologicalValidation, DatedRankIc, DatedRankIcState, EvidenceState, FactorLabelEvidence,
-    InferenceDeclaration, InferenceEvidence, LabelCaliber, StrictFactorTestBinding,
-    StrictFactorTestReport, hac_inference,
+use alfars_diag::{
+    ChronologicalValidation, DatedRankIc, DatedRankIcState, DiagError, EvidenceState,
+    FactorLabelEvidence, InferenceDeclaration, InferenceEvidence, LabelCaliber,
+    StrictFactorTestBinding, StrictFactorTestReport, hac_inference,
 };
 
 const FORMAT_VERSION: u16 = 1;
 const MIN_SIMILARITY_PAIRS: usize = 20;
 const MIN_VARIANCE: f64 = 1e-24;
-#[path = "factor_warehouse_streamed.rs"]
+#[path = "diag_streamed.rs"]
 mod streamed;
 pub use streamed::*;
 
@@ -420,14 +419,14 @@ fn live_bytes<T: Serialize + ?Sized>(value: &T) -> Result<u64, DiagError> {
 }
 
 fn canonical_wire<T: Serialize>(value: &T) -> Result<Vec<u8>, DiagError> {
-    let (_, _, encoder_peak) = super::canonical_owner_wire_allocation(value)?;
-    super::canonical_owner_wire_bounded(value, encoder_peak)
+    let (_, _, encoder_peak) = alfars_core::owner_wire::canonical_owner_wire_allocation(value)?;
+    alfars_core::owner_wire::canonical_owner_wire_bounded(value, encoder_peak)
 }
 
 fn decode_canonical_wire<T: serde::de::DeserializeOwned + Serialize>(
     bytes: &[u8],
 ) -> Result<T, DiagError> {
-    super::decode_canonical_owner_wire(bytes)
+    alfars_core::owner_wire::decode_canonical_owner_wire(bytes)
 }
 
 fn complete_payload_fingerprint<T: Serialize>(
@@ -2567,8 +2566,10 @@ impl W2StatisticalResourcePlan {
             .and_then(|count| count.checked_add(3))
             .ok_or(DiagError::ResourceLimit)?;
         let stage = W2StatisticalStage::SimilarityMeasurement;
-        let (_, _, encoder_peak) = super::canonical_owner_wire_allocation(&stage)?;
-        let stage_payload = super::canonical_owner_wire_bounded(&stage, encoder_peak)?;
+        let (_, _, encoder_peak) =
+            alfars_core::owner_wire::canonical_owner_wire_allocation(&stage)?;
+        let stage_payload =
+            alfars_core::owner_wire::canonical_owner_wire_bounded(&stage, encoder_peak)?;
         let mut proof = CanonicalDigest::domain(b"alfars.w2-resource-stage-actual-input\0");
         proof.bytes(&stage_payload)?;
         proof.len(field_count)?;
@@ -3059,8 +3060,10 @@ pub fn stage_actual_fingerprint(
     stage: &W2StatisticalStage,
     ordered_fields: &[&str],
 ) -> Result<String, DiagError> {
-    let (_, _, stage_encoder_peak) = super::canonical_owner_wire_allocation(stage)?;
-    let stage_payload = super::canonical_owner_wire_bounded(stage, stage_encoder_peak)?;
+    let (_, _, stage_encoder_peak) =
+        alfars_core::owner_wire::canonical_owner_wire_allocation(stage)?;
+    let stage_payload =
+        alfars_core::owner_wire::canonical_owner_wire_bounded(stage, stage_encoder_peak)?;
     let mut canonical = CanonicalDigest::domain(b"alfars.w2-resource-stage-actual-input\0");
     canonical.bytes(&stage_payload)?;
     canonical.len(ordered_fields.len())?;
@@ -4835,9 +4838,11 @@ fn try_string(value: &str) -> Result<String, DiagError> {
 
 fn owner_encoder_budget(maximum_payload_bytes: u64) -> Result<u64, DiagError> {
     maximum_payload_bytes
-        .checked_add(super::canonical_owner_wire_scratch_upper_bound(
-            maximum_payload_bytes,
-        )?)
+        .checked_add(
+            alfars_core::owner_wire::canonical_owner_wire_scratch_upper_bound(
+                maximum_payload_bytes,
+            )?,
+        )
         .ok_or(DiagError::ResourceLimit)
 }
 
@@ -4853,7 +4858,7 @@ fn owner_maximum_payload(
 }
 
 fn complete_owner_codec_phase<T: Serialize>(source: &T) -> Result<u64, DiagError> {
-    let (_, _, encoder_peak) = super::canonical_owner_wire_allocation(source)?;
+    let (_, _, encoder_peak) = alfars_core::owner_wire::canonical_owner_wire_allocation(source)?;
     live_bytes(source)?
         .checked_add(encoder_peak)
         .ok_or(DiagError::ResourceLimit)
@@ -5252,7 +5257,7 @@ fn resource_layout(
             // the aligned input cells. 4 KiB covers the closed fixed fields;
             // variable declaration/code text is counted separately.
             let text = add_bytes([
-                super::canonical_owner_wire_len(trigger)?,
+                alfars_core::owner_wire::canonical_owner_wire_len(trigger)?,
                 checked_u64(code_git_hash.len())?,
             ])?;
             checked_u64(pair_count)?
@@ -5284,7 +5289,7 @@ fn resource_layout(
             })?;
             let stages = add_bytes([checked_u64(candidate_bounds.len())?, owner_count, 2])?;
             add_bytes([
-                super::canonical_owner_wire_len(&(
+                alfars_core::owner_wire::canonical_owner_wire_len(&(
                     candidate_bounds,
                     peer_bounds,
                     ledger_bound,
@@ -5753,8 +5758,10 @@ fn stage_allocation(
     if planned_peak_bytes == 0 || planned_peak_bytes > cap {
         return Err(DiagError::ResourceLimit);
     }
-    let (_, _, stage_encoder_peak) = super::canonical_owner_wire_allocation(&stage)?;
-    let stage_payload = super::canonical_owner_wire_bounded(&stage, stage_encoder_peak)?;
+    let (_, _, stage_encoder_peak) =
+        alfars_core::owner_wire::canonical_owner_wire_allocation(&stage)?;
+    let stage_payload =
+        alfars_core::owner_wire::canonical_owner_wire_bounded(&stage, stage_encoder_peak)?;
     let mut canonical = CanonicalDigest::domain(b"alfars.w2-resource-stage-input\0");
     canonical.bytes(&stage_payload)?;
     canonical.string(plan_input_fingerprint)?;
@@ -5963,7 +5970,7 @@ pub fn prepare_final_w2_statistical_run<'a>(
         // Each hash pass owns at most one bounded encoder payload.  The block
         // drops that payload before the run carrier or next payload exists.
         let run_id = {
-            let identity_payload = super::canonical_owner_wire_bounded(
+            let identity_payload = alfars_core::owner_wire::canonical_owner_wire_bounded(
                 &(
                     FORMAT_VERSION,
                     &input.family_id,
@@ -6008,11 +6015,13 @@ pub fn prepare_final_w2_statistical_run<'a>(
             deterministic_fingerprint: String::new(),
         };
         record.deterministic_fingerprint = {
-            let unsigned_payload = super::canonical_owner_wire_bounded(&record, encoder_budget)?;
+            let unsigned_payload =
+                alfars_core::owner_wire::canonical_owner_wire_bounded(&record, encoder_budget)?;
             domain_payload_fingerprint(b"alfars.w2-statistical-run-payload\0", &unsigned_payload)?
         };
         record.validate_shape()?;
-        let payload = super::canonical_owner_wire_bounded(&record, encoder_budget)?;
+        let payload =
+            alfars_core::owner_wire::canonical_owner_wire_bounded(&record, encoder_budget)?;
         let owner_id = record.id.to_string();
         let owner_fingerprint = record.deterministic_fingerprint.clone();
         let mut recycled_outcomes = std::mem::take(&mut record.ordered_prior_stage_outcomes);
@@ -6084,24 +6093,36 @@ fn w2_owner_kind(owner: &W2OwnerEncodingInput<'_>) -> &'static str {
 
 fn w2_owner_allocation(owner: &W2OwnerEncodingInput<'_>) -> Result<(u64, u64, u64), DiagError> {
     match owner {
-        W2OwnerEncodingInput::Family(value) => super::canonical_owner_wire_allocation(*value),
-        W2OwnerEncodingInput::FamilyAlias(value) => super::canonical_owner_wire_allocation(*value),
-        W2OwnerEncodingInput::FamilyPolicy(value) => super::canonical_owner_wire_allocation(*value),
-        W2OwnerEncodingInput::Cohort(value) => super::canonical_owner_wire_allocation(*value),
+        W2OwnerEncodingInput::Family(value) => {
+            alfars_core::owner_wire::canonical_owner_wire_allocation(*value)
+        }
+        W2OwnerEncodingInput::FamilyAlias(value) => {
+            alfars_core::owner_wire::canonical_owner_wire_allocation(*value)
+        }
+        W2OwnerEncodingInput::FamilyPolicy(value) => {
+            alfars_core::owner_wire::canonical_owner_wire_allocation(*value)
+        }
+        W2OwnerEncodingInput::Cohort(value) => {
+            alfars_core::owner_wire::canonical_owner_wire_allocation(*value)
+        }
         W2OwnerEncodingInput::HypothesisAttempt(value) => {
-            super::canonical_owner_wire_allocation(*value)
+            alfars_core::owner_wire::canonical_owner_wire_allocation(*value)
         }
         W2OwnerEncodingInput::CohortAttemptLink(value) => {
-            super::canonical_owner_wire_allocation(*value)
+            alfars_core::owner_wire::canonical_owner_wire_allocation(*value)
         }
         W2OwnerEncodingInput::MultipleTesting(value) => {
-            super::canonical_owner_wire_allocation(*value)
+            alfars_core::owner_wire::canonical_owner_wire_allocation(*value)
         }
-        W2OwnerEncodingInput::OutOfSample(value) => super::canonical_owner_wire_allocation(*value),
+        W2OwnerEncodingInput::OutOfSample(value) => {
+            alfars_core::owner_wire::canonical_owner_wire_allocation(*value)
+        }
         W2OwnerEncodingInput::SimilarityMeasurement(value) => {
-            super::canonical_owner_wire_allocation(*value)
+            alfars_core::owner_wire::canonical_owner_wire_allocation(*value)
         }
-        W2OwnerEncodingInput::ResourcePlan(value) => super::canonical_owner_wire_allocation(*value),
+        W2OwnerEncodingInput::ResourcePlan(value) => {
+            alfars_core::owner_wire::canonical_owner_wire_allocation(*value)
+        }
     }
 }
 
@@ -6195,7 +6216,10 @@ fn encode_w2_owner(
     macro_rules! encoded {
         ($value:expr, $validate:expr, $kind:literal, $version:literal, $id:expr, $fingerprint:expr) => {{
             $validate?;
-            let payload = super::canonical_owner_wire_bounded($value, max_encoder_peak_bytes)?;
+            let payload = alfars_core::owner_wire::canonical_owner_wire_bounded(
+                $value,
+                max_encoder_peak_bytes,
+            )?;
             Ok((
                 $kind.to_string(),
                 $version.to_string(),
@@ -6498,7 +6522,7 @@ fn holdout_inference_from_states(
         InferenceEvidence {
             declaration: hac_inference(&[], lag).declaration,
             result: EvidenceState::NotApplicable {
-                reason: super::factor_evidence::EvidenceNotApplicableReason::PhaseOneIncomplete,
+                reason: alfars_diag::EvidenceNotApplicableReason::PhaseOneIncomplete,
             },
         }
     } else {
@@ -6537,12 +6561,13 @@ fn measured_rank_ic_points(series: &[DatedRankIc]) -> Result<Vec<DatedRankIc>, D
 #[cfg(test)]
 pub fn verify_genuine_unmeasured_holdout(
     factor: &alfars_data::PanelWire,
-    label: &super::factor_evidence::LabelPanel,
+    label: &alfars_diag::LabelPanel,
     calendar: &str,
     start: TradingDate,
     end: TradingDate,
 ) {
-    let actual = super::factor_evidence::factor_rank_ic_measurements(factor, label).unwrap();
+    let actual =
+        alfars_diag::factor_rank_ic_measurements(factor, label).expect("rank ic measurements"); // policy: allow-expect
     let first = actual.series.partition_point(|p| p.date < start);
     let last = actual.series.partition_point(|p| p.date <= end);
     let states = &actual.series[first..last];
@@ -7066,7 +7091,7 @@ fn multiple_testing_snapshot(
         } else if matches!(
             &attempt.holdout_inference.inference.result,
             EvidenceState::NotApplicable {
-                reason: super::factor_evidence::EvidenceNotApplicableReason::PhaseOneIncomplete
+                reason: alfars_diag::EvidenceNotApplicableReason::PhaseOneIncomplete
             }
         ) {
             (
@@ -8315,9 +8340,10 @@ impl CanonicalDigest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::factor_evidence::LabelMissingReason;
-    use crate::{EvidenceNotEvaluatedReason, EvidenceOwner, RawInferenceResult};
     use alfars_core::temporal::Date;
+    use alfars_diag::{
+        EvidenceNotEvaluatedReason, EvidenceOwner, LabelMissingReason, RawInferenceResult,
+    };
     use std::process::Command;
 
     fn sha(label: &str) -> String {
@@ -8402,9 +8428,10 @@ mod tests {
     }
 
     fn assert_owner_wire_len<T: serde::Serialize>(value: &T) {
-        let measured = super::super::canonical_owner_wire_len(value)
+        let measured = alfars_core::owner_wire::canonical_owner_wire_len(value)
             .expect("allocation-free canonical owner length");
-        let encoded = super::super::canonical_owner_wire(value).expect("canonical owner bytes");
+        let encoded =
+            alfars_core::owner_wire::canonical_owner_wire(value).expect("canonical owner bytes");
         assert_eq!(
             measured,
             u64::try_from(encoded.len()).expect("canonical owner length fits u64")
@@ -8646,7 +8673,8 @@ mod tests {
         let value = family();
         value.validate().expect("family owner validation");
         assert_eq!(
-            super::super::canonical_owner_wire_len(&value).expect("allocation-free owner length"),
+            alfars_core::owner_wire::canonical_owner_wire_len(&value)
+                .expect("allocation-free owner length"),
             u64::try_from(value.encode_canonical().expect("encode").len())
                 .expect("owner length fits u64")
         );
@@ -8664,7 +8692,8 @@ mod tests {
         json.as_object_mut()
             .expect("family object")
             .insert("foreign_field".into(), serde_json::Value::Bool(true));
-        let bytes = crate::canonical_owner_wire(&json).expect("foreign canonical bytes");
+        let bytes =
+            alfars_core::owner_wire::canonical_owner_wire(&json).expect("foreign canonical bytes");
         assert!(FactorFamily::decode_canonical(&bytes).is_err());
     }
 
@@ -8800,16 +8829,16 @@ mod tests {
             .expect("alias bound");
         assert!(alias_maximum > 16 * 1024);
         let (alias_payload, alias_scratch, alias_encoder_peak) =
-            super::super::canonical_owner_wire_allocation(&alias)
+            alfars_core::owner_wire::canonical_owner_wire_allocation(&alias)
                 .expect("exact bounded encoder allocation profile");
         assert!(alias_payload > 20 * 1024);
         assert!(alias_scratch > 20 * 1024);
         assert!(matches!(
-            super::super::canonical_owner_wire_bounded(&alias, alias_encoder_peak - 1),
+            alfars_core::owner_wire::canonical_owner_wire_bounded(&alias, alias_encoder_peak - 1),
             Err(DiagError::ResourceLimit)
         ));
         assert_eq!(
-            super::super::canonical_owner_wire_bounded(&alias, alias_encoder_peak)
+            alfars_core::owner_wire::canonical_owner_wire_bounded(&alias, alias_encoder_peak)
                 .expect("exact encoder peak succeeds"),
             alias.encode_canonical().expect("canonical alias")
         );
@@ -8851,17 +8880,17 @@ mod tests {
             .expect("run payload bound");
         let run_encoder_budget = owner_encoder_budget(run_maximum).expect("run encoder budget");
         let (run_payload, run_scratch, run_encoder_peak) =
-            super::super::canonical_owner_wire_allocation(&run)
+            alfars_core::owner_wire::canonical_owner_wire_allocation(&run)
                 .expect("specialized final-run encoder profile");
         assert!(run_payload <= run_maximum);
         assert!(run_scratch > 0);
         assert!(run_encoder_peak <= run_encoder_budget);
         assert!(matches!(
-            super::super::canonical_owner_wire_bounded(&run, run_encoder_peak - 1),
+            alfars_core::owner_wire::canonical_owner_wire_bounded(&run, run_encoder_peak - 1),
             Err(DiagError::ResourceLimit)
         ));
         assert_eq!(
-            super::super::canonical_owner_wire_bounded(&run, run_encoder_peak)
+            alfars_core::owner_wire::canonical_owner_wire_bounded(&run, run_encoder_peak)
                 .expect("exact final-run encoder peak succeeds"),
             run.encode_canonical().expect("canonical final run")
         );
@@ -9200,7 +9229,7 @@ mod tests {
 
     #[test]
     fn factor_warehouse_owner_payload_fingerprint_all_kinds() {
-        let source = include_str!("factor_warehouse.rs");
+        let source = include_str!("diag.rs");
         for kind in [
             "factor-family",
             "factor-family-alias",
@@ -9349,7 +9378,7 @@ mod tests {
 
     #[test]
     fn factor_warehouse_holdout_completion_cohort_only_input() {
-        let source = include_str!("factor_warehouse.rs");
+        let source = include_str!("diag.rs");
         let start = source
             .find("pub struct CohortTestInput")
             .expect("cohort input");
@@ -9365,7 +9394,7 @@ mod tests {
 
     #[test]
     fn factor_warehouse_holdout_binding_is_sole_label_source() {
-        let source = include_str!("factor_warehouse.rs");
+        let source = include_str!("diag.rs");
         let start = source
             .find("pub struct HoldoutAttemptInput")
             .expect("holdout input");
@@ -9454,8 +9483,8 @@ mod tests {
 
     #[test]
     fn factor_warehouse_similarity_common_cell_different_outer_axes() {
-        use crate::factor_evidence::LabelPanel;
         use alfars_data::{StableCalendarVersion, StablePanelVersion, StablePriceBasis};
+        use alfars_diag::LabelPanel;
 
         let scope = family().research_scope_id;
         let left = SimilarityValuePanel {
@@ -9592,7 +9621,7 @@ mod tests {
         );
         assert_eq!(left.source_fingerprint, sha("outer-left-factor-value"));
         assert_eq!(right.source_fingerprint, sha("outer-right-factor-value"));
-        let source = include_str!("factor_warehouse.rs");
+        let source = include_str!("diag.rs");
         for retired in [
             ["alfars.similarity-value-panel-", "source"].concat(),
             ["alfars.similarity-value-common-", "dates"].concat(),
@@ -9818,7 +9847,7 @@ mod tests {
     #[test]
     fn factor_warehouse_holdout_inference_uses_recorded_subset_r_golden() {
         // R/Newey-West Bartlett lag-1 result for c(.01, .02, -.01, .03).
-        let result = crate::hac_inference(&[0.01, 0.02, -0.01, 0.03], 1);
+        let result = alfars_diag::hac_inference(&[0.01, 0.02, -0.01, 0.03], 1);
         let EvidenceState::Evaluated { value } = result.result else {
             panic!("HAC fixture must evaluate");
         };
@@ -9992,7 +10021,7 @@ mod tests {
                 date: TradingDate::from_days(2),
                 pair_count: 3,
                 state: DatedRankIcState::Unmeasured {
-                    reason: crate::factor_evidence::RankIcUnmeasuredReason::InsufficientPairs,
+                    reason: alfars_diag::RankIcUnmeasuredReason::InsufficientPairs,
                 },
             },
             DatedRankIc {

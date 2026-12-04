@@ -4,13 +4,17 @@
 //! It validates storage identities, bounds, and encodings without importing
 //! Expr, Diag, Audit, or Lab owner types.
 
-use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::PersistenceError;
+pub use alfars_core::contracts::warehouse_ids::{
+    CanonicalFactorValueInput, CanonicalMissingReason, FactorValueContentId, FactorValueId,
+    NamespaceHeadKey, PerformanceSnapshotId, WarehouseArtifactId, WarehouseBatchId,
+    WarehouseDependencyEdgeId, WarehouseForeignId, WarehouseIdError,
+};
+use alfars_persistence::PersistenceError;
 
 pub const WAREHOUSE_FORMAT_VERSION: u16 = 1;
 #[path = "factor_warehouse_checkpoint.rs"]
@@ -53,62 +57,6 @@ pub fn reset_warehouse_query_read_stats() {
 #[cfg(test)]
 pub fn warehouse_query_read_stats() -> WarehouseQueryReadStats {
     QUERY_READ_STATS.with_borrow(Clone::clone)
-}
-
-macro_rules! warehouse_id {
-    ($name:ident) => {
-        warehouse_id!(@common $name);
-
-        impl $name {
-            fn from_digest(digest: [u8; 32]) -> Self {
-                Self(hex_digest(digest))
-            }
-        }
-    };
-    (foreign $name:ident) => {
-        warehouse_id!(@common $name);
-    };
-    (@common $name:ident) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(String);
-
-        impl $name {
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-
-            pub fn parse(value: impl Into<String>) -> Result<Self, PersistenceError> {
-                let value = value.into();
-                validate_sha256_hex(&value, stringify!($name))?;
-                Ok(Self(value))
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.0)
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                serializer.serialize_str(&self.0)
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let value = alfars_core::resource::deserialize_string(deserializer)?;
-                Self::parse(value).map_err(serde::de::Error::custom)
-            }
-        }
-    };
 }
 
 #[cfg(all(test, any(target_os = "linux", windows)))]
@@ -1596,10 +1544,10 @@ mod local_parquet_tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn research_local_config(root: &Path) -> super::super::ResearchLocalPersistenceConfig {
-        super::super::ResearchLocalPersistenceConfig {
+    fn research_local_config(root: &Path) -> alfars_persistence::ResearchLocalPersistenceConfig {
+        alfars_persistence::ResearchLocalPersistenceConfig {
             root: root.to_path_buf(),
-            limits: super::super::PersistenceLimits {
+            limits: alfars_persistence::PersistenceLimits {
                 max_key_bytes: 256,
                 max_record_bytes: 1024 * 1024,
                 max_records: 32,
@@ -1611,8 +1559,8 @@ mod local_parquet_tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn transfer_config(root: &Path) -> super::super::ResearchTransferStoreConfig {
-        super::super::ResearchTransferStoreConfig {
+    fn transfer_config(root: &Path) -> alfars_persistence::ResearchTransferStoreConfig {
+        alfars_persistence::ResearchTransferStoreConfig {
             root: root.to_path_buf(),
             max_blob_bytes: 1024 * 1024,
             max_total_bytes: 8 * 1024 * 1024,
@@ -1624,12 +1572,12 @@ mod local_parquet_tests {
 
     #[cfg(target_os = "linux")]
     fn authority_binding(
-        journal: &super::super::ResearchLocalPersistenceStore,
+        journal: &alfars_persistence::ResearchLocalPersistenceStore,
         warehouse: &FactorWarehouseStore,
-        transfer: &super::super::ResearchTransferStore,
-    ) -> super::super::ResearchCoordinatorAuthorityBinding {
-        super::super::ResearchCoordinatorAuthorityBinding::new(
-            super::super::ResearchCoordinatorAuthorityBindingInput {
+        transfer: &alfars_persistence::ResearchTransferStore,
+    ) -> alfars_persistence::ResearchCoordinatorAuthorityBinding {
+        alfars_persistence::ResearchCoordinatorAuthorityBinding::new(
+            alfars_persistence::ResearchCoordinatorAuthorityBindingInput {
                 journal_root: journal.root(),
                 journal_schema: journal.schema(),
                 warehouse_format_version: warehouse.config().format_version,
@@ -1658,14 +1606,14 @@ mod local_parquet_tests {
         ) {
             let warehouse =
                 FactorWarehouseStore::open(&config(Path::new(&warehouse_root), NAMESPACE)).unwrap();
-            let journal = super::super::ResearchLocalPersistenceStore::open(
+            let journal = alfars_persistence::ResearchLocalPersistenceStore::open(
                 &research_local_config(Path::new(&journal_root)),
                 "distributed-research-v1".into(),
             )
             .unwrap();
-            let transfer = super::super::ResearchTransferStore::open(&transfer_config(Path::new(
-                &transfer_root,
-            )))
+            let transfer = alfars_persistence::ResearchTransferStore::open(&transfer_config(
+                Path::new(&transfer_root),
+            ))
             .unwrap();
             let binding = authority_binding(&journal, &warehouse, &transfer);
             assert!(matches!(
@@ -1682,13 +1630,13 @@ mod local_parquet_tests {
         let warehouse =
             FactorWarehouseStore::open(&config(warehouse_root.path(), NAMESPACE)).unwrap();
         warehouse.initialize().unwrap();
-        let journal = super::super::ResearchLocalPersistenceStore::open(
+        let journal = alfars_persistence::ResearchLocalPersistenceStore::open(
             &research_local_config(journal_root.path()),
             "distributed-research-v1".into(),
         )
         .unwrap();
         let transfer =
-            super::super::ResearchTransferStore::open(&transfer_config(transfer_root.path()))
+            alfars_persistence::ResearchTransferStore::open(&transfer_config(transfer_root.path()))
                 .unwrap();
         let binding = authority_binding(&journal, &warehouse, &transfer);
         let authority = warehouse
@@ -4317,44 +4265,6 @@ mod non_linux_tests {
     }
 }
 
-warehouse_id!(foreign WarehouseForeignId);
-warehouse_id!(FactorValueId);
-warehouse_id!(FactorValueContentId);
-warehouse_id!(PerformanceSnapshotId);
-warehouse_id!(WarehouseArtifactId);
-warehouse_id!(WarehouseBatchId);
-warehouse_id!(NamespaceHeadKey);
-warehouse_id!(WarehouseDependencyEdgeId);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CanonicalMissingReason {
-    Missing,
-    NotTradable,
-    Zero,
-    NotInUniverse,
-}
-
-impl CanonicalMissingReason {
-    fn tag(self) -> u8 {
-        match self {
-            Self::Missing => 1,
-            Self::NotTradable => 2,
-            Self::Zero => 3,
-            Self::NotInUniverse => 4,
-        }
-    }
-}
-
-/// Owner-validated factor values projected into the exact warehouse content
-/// identity. Stable panel bytes include axes and complete PIT lineage.
-pub struct CanonicalFactorValueInput<'a> {
-    pub value_semantics_fingerprint: &'a str,
-    pub stable_panel_version: &'a [u8],
-    pub quality_evidence: &'a [u8],
-    pub values: &'a [Option<f64>],
-    pub missing: &'a [Option<CanonicalMissingReason>],
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StablePanelVersion {
@@ -4535,101 +4445,6 @@ impl PerformanceSnapshot {
             return Err(PersistenceError::FingerprintMismatch);
         }
         Ok(())
-    }
-}
-
-impl FactorValueContentId {
-    pub fn derive(input: &CanonicalFactorValueInput<'_>) -> Result<Self, PersistenceError> {
-        validate_nonempty_canonical(
-            input.value_semantics_fingerprint,
-            "value semantics fingerprint",
-        )?;
-        if input.stable_panel_version.is_empty() {
-            return Err(integrity("stable panel version bytes are empty"));
-        }
-        if input.quality_evidence.is_empty() {
-            return Err(integrity("quality evidence bytes are empty"));
-        }
-        if input.values.is_empty() || input.values.len() != input.missing.len() {
-            return Err(integrity(
-                "factor values and missing-reason plane must have equal nonzero length",
-            ));
-        }
-
-        let mut canonical = Canonical::domain(b"alfars.factor-value-content\0");
-        canonical.string(input.value_semantics_fingerprint)?;
-        canonical.bytes(input.stable_panel_version)?;
-        canonical.bytes(input.quality_evidence)?;
-        canonical.len(input.values.len())?;
-        for (value, missing) in input.values.iter().zip(input.missing) {
-            match (value, missing) {
-                (Some(value), None) if value.is_finite() => {
-                    canonical.u8(0);
-                    canonical.u64(value.to_bits());
-                }
-                (Some(value), Some(reason)) if value.is_nan() => {
-                    canonical.u8(reason.tag());
-                }
-                (None, Some(reason)) => {
-                    canonical.u8(reason.tag());
-                }
-                (Some(value), _) if value.is_infinite() => {
-                    return Err(integrity("infinite factor value is not canonical"));
-                }
-                (Some(_), Some(_)) => {
-                    return Err(integrity(
-                        "finite present factor value cannot carry a missing reason",
-                    ));
-                }
-                (Some(_), None) => {
-                    return Err(integrity(
-                        "NaN factor value requires exactly one owner missing reason",
-                    ));
-                }
-                (None, None) => {
-                    return Err(integrity(
-                        "missing factor cell requires exactly one owner missing reason",
-                    ));
-                }
-            }
-        }
-        Ok(Self::from_digest(canonical.finish()))
-    }
-}
-
-impl FactorValueId {
-    pub fn derive(
-        release_id: &WarehouseForeignId,
-        content_id: &FactorValueContentId,
-        evaluation_config: &[u8],
-        revision_chain: &[u8],
-        build_identity: &[u8],
-    ) -> Result<Self, PersistenceError> {
-        for (name, bytes) in [
-            ("evaluation config", evaluation_config),
-            ("revision chain", revision_chain),
-            ("build identity", build_identity),
-        ] {
-            if bytes.is_empty() {
-                return Err(integrity(format!("{name} bytes are empty")));
-            }
-        }
-        let mut canonical = Canonical::domain(b"alfars.factor-value\0");
-        canonical.string(release_id.as_str())?;
-        canonical.string(content_id.as_str())?;
-        canonical.bytes(evaluation_config)?;
-        canonical.bytes(revision_chain)?;
-        canonical.bytes(build_identity)?;
-        Ok(Self::from_digest(canonical.finish()))
-    }
-}
-
-impl NamespaceHeadKey {
-    pub fn derive(namespace: &str) -> Result<Self, PersistenceError> {
-        validate_nonempty_canonical(namespace, "research namespace")?;
-        let mut canonical = Canonical::domain(b"alfars.namespace-head-key\0");
-        canonical.string(namespace)?;
-        Ok(Self::from_digest(canonical.finish()))
     }
 }
 
@@ -6121,7 +5936,9 @@ struct LocalWarehouseInner {
     runtime: tokio::runtime::Runtime,
     coordinator_authority_state: AtomicU8,
     #[cfg(windows)]
-    windows_root: parking_lot::Mutex<Option<Arc<super::windows_worker_fs::WindowsStableDirectory>>>,
+    windows_root: parking_lot::Mutex<
+        Option<Arc<alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory>>,
+    >,
 }
 
 #[derive(Clone)]
@@ -6132,7 +5949,7 @@ pub struct FactorWarehouseStore {
 pub struct FactorWarehouseCoordinatorAuthority {
     store: FactorWarehouseStore,
     lock_file: Option<File>,
-    binding: super::ResearchCoordinatorAuthorityBinding,
+    binding: alfars_persistence::ResearchCoordinatorAuthorityBinding,
 }
 
 impl Drop for FactorWarehouseCoordinatorAuthority {
@@ -6146,7 +5963,7 @@ impl Drop for FactorWarehouseCoordinatorAuthority {
 }
 
 impl FactorWarehouseCoordinatorAuthority {
-    pub fn binding(&self) -> &super::ResearchCoordinatorAuthorityBinding {
+    pub fn binding(&self) -> &alfars_persistence::ResearchCoordinatorAuthorityBinding {
         &self.binding
     }
 }
@@ -6689,9 +6506,9 @@ impl FactorWarehouseStore {
     #[cfg(target_os = "linux")]
     pub fn open_coordinator_authority(
         &self,
-        binding: &super::ResearchCoordinatorAuthorityBinding,
-        journal: &super::ResearchLocalPersistenceStore,
-        transfer: &super::ResearchTransferStore,
+        binding: &alfars_persistence::ResearchCoordinatorAuthorityBinding,
+        journal: &alfars_persistence::ResearchLocalPersistenceStore,
+        transfer: &alfars_persistence::ResearchTransferStore,
     ) -> Result<FactorWarehouseCoordinatorAuthority, PersistenceError> {
         self.initialize()?;
         self.inner
@@ -6701,8 +6518,8 @@ impl FactorWarehouseStore {
 
         let opened = (|| {
             binding.validate()?;
-            let expected = super::ResearchCoordinatorAuthorityBinding::new(
-                super::ResearchCoordinatorAuthorityBindingInput {
+            let expected = alfars_persistence::ResearchCoordinatorAuthorityBinding::new(
+                alfars_persistence::ResearchCoordinatorAuthorityBindingInput {
                     journal_root: journal.root(),
                     journal_schema: journal.schema(),
                     warehouse_format_version: self.inner.config.format_version,
@@ -6772,8 +6589,9 @@ impl FactorWarehouseStore {
                 ));
             }
 
-            let checkpoints = super::CheckpointStore::from_research_local(journal);
-            let owner_key = super::Checkpoint::new("distributed-research.authority-binding.v1");
+            let checkpoints = alfars_persistence::CheckpointStore::from_research_local(journal);
+            let owner_key =
+                alfars_persistence::Checkpoint::new("distributed-research.authority-binding.v1");
             let journal_owner = match checkpoints.load(&owner_key) {
                 Ok(stored) => Some(stored),
                 Err(PersistenceError::NotFound) => None,
@@ -8610,9 +8428,10 @@ fn collect_namespace_heads(
     sorter: &mut ExternalLineSorter,
 ) -> Result<(), PersistenceError> {
     #[cfg(windows)]
-    let heads_guard =
-        super::windows_worker_fs::WindowsStableDirectory::open(&store.root_join("heads"))
-            .map_err(|e| fs_error(io::Error::other(e)))?;
+    let heads_guard = alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory::open(
+        &store.root_join("heads"),
+    )
+    .map_err(|e| fs_error(io::Error::other(e)))?;
     for entry in fs::read_dir(store.root_join("heads")).map_err(fs_error)? {
         let entry = entry.map_err(fs_error)?;
         let name = entry
@@ -8722,13 +8541,14 @@ fn collect_content_files(
     mut observe: impl FnMut(&str, Option<u128>) -> Result<(), PersistenceError>,
 ) -> Result<(), PersistenceError> {
     #[cfg(windows)]
-    let root_guard = super::windows_worker_fs::WindowsStableDirectory::open(root)
+    let root_guard = alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory::open(root)
         .map_err(|e| fs_error(io::Error::other(e)))?;
     for prefix in fs::read_dir(root).map_err(fs_error)? {
         let prefix = prefix.map_err(fs_error)?;
         #[cfg(windows)]
-        let prefix_guard = super::windows_worker_fs::WindowsStableDirectory::open(&prefix.path())
-            .map_err(|e| fs_error(io::Error::other(e)))?;
+        let prefix_guard =
+            alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory::open(&prefix.path())
+                .map_err(|e| fs_error(io::Error::other(e)))?;
         let metadata = fs::symlink_metadata(prefix.path()).map_err(fs_error)?;
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
             return Err(integrity("content prefix is not a no-follow directory"));
@@ -8771,13 +8591,14 @@ fn collect_content_files(
 #[cfg(any(target_os = "linux", windows))]
 fn content_domain_nonempty(root: &Path) -> Result<bool, PersistenceError> {
     #[cfg(windows)]
-    let root_guard = super::windows_worker_fs::WindowsStableDirectory::open(root)
+    let root_guard = alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory::open(root)
         .map_err(|e| fs_error(io::Error::other(e)))?;
     for prefix in fs::read_dir(root).map_err(fs_error)? {
         let prefix = prefix.map_err(fs_error)?;
         #[cfg(windows)]
-        let prefix_guard = super::windows_worker_fs::WindowsStableDirectory::open(&prefix.path())
-            .map_err(|e| fs_error(io::Error::other(e)))?;
+        let prefix_guard =
+            alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory::open(&prefix.path())
+                .map_err(|e| fs_error(io::Error::other(e)))?;
         let metadata = fs::symlink_metadata(prefix.path()).map_err(fs_error)?;
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
             return Err(integrity("content prefix is not a no-follow directory"));
@@ -11353,7 +11174,7 @@ fn bounded_decimal(value: &str, minimum_width: usize) -> bool {
 }
 
 fn sync_dir(path: &Path) -> Result<(), PersistenceError> {
-    super::corpus_fs::sync_directory(path).map_err(fs_error)
+    alfars_core::fs_util::corpus_fs::sync_directory(path).map_err(fs_error)
 }
 
 fn sha256_file(path: &Path) -> Result<String, PersistenceError> {
@@ -13505,7 +13326,7 @@ fn execution_manifest_heap(
     manifest: &WarehouseArtifactManifest,
 ) -> Result<usize, PersistenceError> {
     let mut bytes = execution_sum(&[
-        manifest.id.0.capacity(),
+        manifest.id.heap_capacity(),
         manifest.artifact_kind.capacity(),
         manifest.semantic_version.capacity(),
         manifest.storage_format.capacity(),
@@ -14259,7 +14080,7 @@ fn execution_clone_manifest(
     }
     Ok(WarehouseArtifactManifest {
         format_version: manifest.format_version,
-        id: WarehouseArtifactId(execution_string(manifest.id.as_str(), ledger)?),
+        id: WarehouseArtifactId::parse(execution_string(manifest.id.as_str(), ledger)?)?,
         artifact_kind: execution_string(&manifest.artifact_kind, ledger)?,
         semantic_version: execution_string(&manifest.semantic_version, ledger)?,
         storage_format: execution_string(&manifest.storage_format, ledger)?,
@@ -14334,7 +14155,7 @@ fn execution_plan_manifest(
     canonical.string(encoder.source_fingerprint())?;
     canonical.u64(u64::try_from(encoded.len()).map_err(|_| execution_limit())?);
     canonical.string(&complete_payload_sha256)?;
-    let id = WarehouseArtifactId(execution_hex_string(canonical.finish(), ledger)?);
+    let id = WarehouseArtifactId::parse(execution_hex_string(canonical.finish(), ledger)?)?;
     let mut ordered_chunk_hashes = Vec::new();
     alfars_core::resource::reserve_vec_exact(
         ledger,

@@ -3,10 +3,10 @@ use super::*;
 use alfars_data::{
     DailyStyleProjection, InstrumentId, ResearchBenchmarkDependencies, ShareExchangeSnapshot,
 };
-use alfars_persistence::{
+use alfars_risk::DailyStyleReport;
+use alfars_warehouse::{
     ArtifactWriteContext, FactorWarehouseStore, PreparedArtifact, WarehouseForeignId,
 };
-use alfars_risk::DailyStyleReport;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -71,7 +71,7 @@ pub(in crate::strat_lgbm_research::execution) fn execution_session(
 
 pub(in crate::strat_lgbm_research::execution) fn encode_execution_prices(
     prices: &alfars_data::factor_inputs::DataExecutionPrices,
-    plan: &alfars_persistence::factor_warehouse::WarehouseExecutionArtifactPlan<'_>,
+    plan: &alfars_warehouse::WarehouseExecutionArtifactPlan<'_>,
 ) -> Result<Vec<u8>, LabError> {
     // Persistence admits the complete physical profile before E exists. Data
     // checks its exact W plus its separate 65,536-byte encoder scratch first.
@@ -89,7 +89,7 @@ pub(in crate::strat_lgbm_research::execution) fn encode_execution_prices(
 #[cfg(test)]
 pub(in crate::strat_lgbm_research::execution) fn reopen_execution_prices(
     store: &FactorWarehouseStore,
-    checkpoint: &alfars_persistence::factor_warehouse::WarehouseCheckpoint,
+    checkpoint: &alfars_warehouse::WarehouseCheckpoint,
     reference: &serde_json::Value,
     additional_bytes: usize,
 ) -> Result<alfars_data::factor_inputs::DataExecutionPrices, LabError> {
@@ -333,7 +333,8 @@ fn execution_publication_context(
             add(size_of::<WarehouseForeignId>(), digest.capacity())?,
         )?,
     )?;
-    let key = WarehouseForeignId::parse(digest).map_err(AlfarsLab::research_persistence_error)?;
+    let key = WarehouseForeignId::parse(digest)
+        .map_err(|e| AlfarsLab::research_persistence_error(e.into()))?;
     Ok((
         ArtifactWriteContext {
             attempted_at_micros: attempted_at,
@@ -369,9 +370,9 @@ fn artifact_roster_retained(artifacts: &Vec<PreparedArtifact>) -> Result<usize, 
 }
 
 fn checkpoint_retained(
-    checkpoint: &Option<alfars_persistence::factor_warehouse::WarehouseCheckpoint>,
+    checkpoint: &Option<alfars_warehouse::WarehouseCheckpoint>,
 ) -> Result<usize, LabError> {
-    use alfars_persistence::factor_warehouse::WarehouseCheckpoint;
+    use alfars_warehouse::WarehouseCheckpoint;
     checkpoint.as_ref().map_or(Ok(0), |value| {
         grant(
             value
@@ -810,8 +811,7 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
         .retained_allocation_bytes()
         .map_err(AlfarsLab::research_persistence_error)?;
     let remaining = grant(remaining, lease_bytes, "Opt run-wide checkpoint lease")?;
-    let head_inline =
-        std::mem::size_of::<Option<alfars_persistence::factor_warehouse::WarehouseCheckpoint>>();
+    let head_inline = std::mem::size_of::<Option<alfars_warehouse::WarehouseCheckpoint>>();
     let reference_request = execution_reference_bound(prices.fingerprint())?;
     let remaining = grant(
         remaining,

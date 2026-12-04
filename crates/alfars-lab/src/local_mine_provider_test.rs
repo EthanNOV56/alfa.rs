@@ -6,7 +6,7 @@ use alfars_mine::provider::{
     MineProviderThinking, MineProviderTransport, ProviderRequestCheckpointV2,
     complete_provider_request, prepare_provider_request,
 };
-use alfars_persistence::FactorWarehouseConfig;
+use alfars_warehouse::FactorWarehouseConfig;
 
 #[test]
 #[ignore = "one bounded paid request; requires ALFARS_RUN_DEEPSEEK_PROBE=1 and explicit credential/capture paths"]

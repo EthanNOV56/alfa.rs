@@ -369,7 +369,7 @@ pub struct AlfarsLab {
     // DataSync station is then an explicit Err, never a panic.
     data_env: Option<scheduler::LabDataEnv>,
     research_termination: Option<Option<std::sync::Arc<alfars_data::TerminationNoticeSnapshot>>>,
-    factor_warehouse: Option<alfars_persistence::FactorWarehouseStore>,
+    factor_warehouse: Option<alfars_warehouse::FactorWarehouseStore>,
     factor_research_profile: Option<FactorResearchProfile>,
     onboarding_inputs: Option<(
         String,
@@ -963,10 +963,10 @@ impl AlfarsLab {
 
     pub fn bind_factor_warehouse(
         &mut self,
-        config: alfars_persistence::FactorWarehouseConfig,
+        config: alfars_warehouse::FactorWarehouseConfig,
         profile: FactorResearchProfile,
     ) -> Result<(), LabError> {
-        let store = alfars_persistence::FactorWarehouseStore::open(&config)
+        let store = alfars_warehouse::FactorWarehouseStore::open(&config)
             .map_err(|error| LabError::Internal(format!("factor warehouse open: {error}")))?;
         store
             .initialize()
@@ -976,7 +976,7 @@ impl AlfarsLab {
 
     pub fn bind_factor_warehouse_store(
         &mut self,
-        store: alfars_persistence::FactorWarehouseStore,
+        store: alfars_warehouse::FactorWarehouseStore,
         profile: FactorResearchProfile,
     ) -> Result<(), LabError> {
         profile.validate()?;
@@ -2265,7 +2265,7 @@ impl AlfarsLab {
                 }
                 if let Some(value) = artifact.strip_prefix("factorbatch:") {
                     let batch_id =
-                        alfars_persistence::WarehouseBatchId::parse(value).map_err(|error| {
+                        alfars_warehouse::WarehouseBatchId::parse(value).map_err(|error| {
                             LabError::Internal(format!(
                                 "factor batch artifact identity invalid: {error}"
                             ))
@@ -2559,7 +2559,7 @@ impl AlfarsLab {
                 });
         }
         if let Some(value) = artifact.strip_prefix("factorbatch:") {
-            let batch_id = alfars_persistence::WarehouseBatchId::parse(value).map_err(|error| {
+            let batch_id = alfars_warehouse::WarehouseBatchId::parse(value).map_err(|error| {
                 LabError::Internal(format!("factor batch artifact identity invalid: {error}"))
             })?;
             let store =

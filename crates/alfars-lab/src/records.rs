@@ -3194,7 +3194,7 @@ mod q1_record_tests {
     }
 }
 
-impl alfars_diag::W2FactorValueView for FactorValueRecord {
+impl alfars_warehouse::W2FactorValueView for FactorValueRecord {
     fn stable_release_id(&self) -> Option<&str> {
         FactorValueRecord::stable_release_id(self)
     }
@@ -3224,7 +3224,7 @@ impl alfars_diag::W2FactorValueView for FactorValueRecord {
     }
 }
 
-impl alfars_diag::W2BacktestDeclarationView for FactorBacktestSpec {
+impl alfars_warehouse::W2BacktestDeclarationView for FactorBacktestSpec {
     fn validate_declaration(&self) -> Result<(), alfars_diag::DiagError> {
         self.validate()
             .map(|_| ())
