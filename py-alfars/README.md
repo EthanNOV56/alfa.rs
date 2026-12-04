@@ -1,12 +1,14 @@
-<h1 align="center">
-  <img src="https://raw.githubusercontent.com/EthanNOV56/alfa.rs/master/assets/logo.png" alt="alfa.rs logo" width="156"/>
-  <br/>
-  alfa.rs — From Epsilon to Alpha
-</h1>
-
-<p align="center">
-  <em><strong>I</strong>nformed by data · <strong>E</strong>videnced by research · <strong>E</strong>ngineered with AI · <strong>E</strong>xecuted in Rust.</em>
-</p>
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/EthanNOV56/alfa.rs/master/assets/logo-horizontal-dark.svg"/>
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/EthanNOV56/alfa.rs/master/assets/logo-horizontal-light.svg"/>
+    <img src="https://raw.githubusercontent.com/EthanNOV56/alfa.rs/master/assets/logo-horizontal-light.svg" alt="alfa.rs" width="380"/>
+  </picture>
+  <h3>From Epsilon to Alpha</h3>
+  <p>
+    <em><strong>I</strong>nformed by data · <strong>E</strong>videnced by research · <strong>E</strong>ngineered with AI · <strong>E</strong>xecuted in Rust.</em>
+  </p>
+</div>
 
 <div align="center">
   <a href="https://github.com/EthanNOV56/alfa.rs/actions/workflows/ci.yml">
