@@ -1,8 +1,8 @@
 //! ADR-006 Wave 2: pure value-returning `DecisionFact` verification for `alfars-book`.
 
 use alfars_book::{FeasibilityError, Optimizer, RelaxCategory, RelaxEvent, RelaxStep};
-use alfars_core::contracts::audit_ids::ApprovalId;
-use alfars_core::contracts::decision_facts::{DecisionFact, RelaxDecisionFact};
+use alfars_contracts::domain_ids::audit::ApprovalId;
+use alfars_contracts::governance::decision_facts::{DecisionFact, RelaxDecisionFact};
 use alfars_core::time::Timestamp;
 
 #[test]

@@ -60,10 +60,10 @@ pub use research_qp::{
 };
 pub use risk_model::SharedRiskModelId;
 
-use alfars_core::contracts::decision_facts::{DecisionFact, RelaxDecisionFact};
-use alfars_core::contracts::signal::{
+use alfars_contracts::alpha::signal::{
     MappingShape, SignConvention, Signal, SignalCtx, SignalMapping, SignalValues,
 };
+use alfars_contracts::governance::decision_facts::{DecisionFact, RelaxDecisionFact};
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Timestamp, TradingDate};
 use alfars_risk::{ConstraintDecl, CovarianceView, PortfolioBudget, RiskModelId};

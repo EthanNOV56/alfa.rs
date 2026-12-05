@@ -3,7 +3,7 @@
 use crate::account::PositionBook;
 use alfars_core::time::Timestamp;
 
-pub use alfars_core::contracts::risk_exec_facts::{
+pub use alfars_contracts::governance::risk_exec_facts::{
     ExternalOperation, ReconcileDiff, ReconcileResult, Severity,
 };
 

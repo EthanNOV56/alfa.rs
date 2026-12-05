@@ -1,7 +1,7 @@
 //! Breaker state machine (risk-surface §1.4; algo constraints A-03).
 
-use alfars_core::contracts::audit_ids::ApprovalId;
-use alfars_core::contracts::decision_facts::{BreakerVerdictFact, DecisionFact};
+use alfars_contracts::domain_ids::audit::ApprovalId;
+use alfars_contracts::governance::decision_facts::{BreakerVerdictFact, DecisionFact};
 use alfars_core::time::Timestamp;
 
 use super::RiskDecision;
@@ -37,7 +37,7 @@ pub enum DisposalStep {
 pub enum BreakerSignal {
     // DEBT-081: risk->diag cycle — DiagReportId sinks below both at the cycle-breaking batch.
     DiagTrigger {
-        report_id: alfars_core::contracts::diag_ids::DiagReportId,
+        report_id: alfars_contracts::domain_ids::diag::DiagReportId,
         ladder: Option<DisposalLadder>,
     },
     Drawdown {

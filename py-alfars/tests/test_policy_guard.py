@@ -104,9 +104,62 @@ def test_hygiene_catches_personal_paths_and_broken_links(tmp_path: Path) -> None
     assert "broken relative link" in joined
 
 
-def test_repo_policy_covers_all_19_crates() -> None:
+def test_repo_policy_covers_all_21_crates() -> None:
     cfg = cp.load_config(REPO_ROOT / "tools" / "policy.toml")
-    assert len(cfg["architecture"]["layers"]) == 19
+    assert len(cfg["architecture"]["layers"]) == 21
+    assert cfg["architecture"]["layers"]["alfars-contracts"] == 0
+    assert cfg["architecture"]["heavy_deps"]["libm"] == ["alfars-finmath"]
+    assert ["alfars-core", "alfars-contracts"] in cfg["architecture"]["unidirectional_pipelines"]
+    assert cfg["architecture"]["zero_workspace_deps"] == ["alfars-finmath"]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_contracts::legacy"] == [
+        "alfars-data",
+        "alfars-executor",
+        "alfars-portfolio",
+    ]
+
+
+def test_legacy_quarantine_blocks_new_consumers(tmp_path: Path) -> None:
+    rules = {"alfars_contracts::legacy": ["alfars-data", "alfars-executor", "alfars-portfolio"]}
+
+    def write(rel: str, body: str) -> None:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+
+    write(
+        "crates/alfars-data/src/ok.rs",
+        "use alfars_contracts::legacy::portfolio_t4_dto::PortfolioError;\n",
+    )
+    write(
+        "crates/alfars-risk/src/comment_only.rs",
+        "// historical note about alfars_contracts::legacy\npub fn ok() {}\n",
+    )
+    write(
+        "crates/alfars-contracts/src/legacy/ok.rs",
+        "use crate::legacy::exec_decls::ExecError;\n",
+    )
+    write(
+        "crates/alfars-risk/src/disallowed_direct.rs",
+        "use alfars_contracts::legacy::exec_decls::ExecError;\n",
+    )
+    write(
+        "crates/alfars-book/src/disallowed_braced.rs",
+        "use alfars_contracts::{alpha, legacy};\n",
+    )
+    write(
+        "crates/alfars-contracts/src/trading/disallowed_internal.rs",
+        "use crate::legacy::exec_decls::ExecError;\n",
+    )
+
+    findings = cp.scan_legacy_quarantine(rules, tmp_path)
+    joined = "\n".join(findings)
+    assert len(findings) == 3
+    assert "alfars-risk/src/disallowed_direct.rs:1" in joined
+    assert "alfars-book/src/disallowed_braced.rs:1" in joined
+    assert "alfars-contracts/src/trading/disallowed_internal.rs:1" in joined
+    assert "alfars-data/src/ok.rs" not in joined
+    assert "comment_only.rs" not in joined
+    assert "alfars-contracts/src/legacy/ok.rs" not in joined
 
 
 def test_cargo_to_pep440_prerelease_mapping() -> None:

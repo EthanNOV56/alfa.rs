@@ -2,7 +2,7 @@
 
 > Layer: **L0b (`alfars-contracts`)** · Architecture: [alfars-contracts.md](../../architecture/modules/l0/alfars-contracts.md) · Governing ADR: [ADR-007](../../decisions/ADR-007-l0-core-contracts-decomposition.md)
 
-This specification defines the public domain contracts, strongly typed cross-domain IDs, object-safe read-only views, invariant validators, pruning decisions, and legacy quarantine boundary for `alfars-contracts` (prepared in-place under `alfars-core::contracts` in ADR-007 Stage 1d, to be split physically in Stage 2).
+This specification defines the public domain contracts, strongly typed cross-domain IDs, object-safe read-only views, invariant validators, pruning decisions, and legacy quarantine boundary for `alfars-contracts` (physically extracted as L0b `crates/alfars-contracts` in ADR-007 Stage 2b via zero-`#[deprecated]` direct cut).
 
 ### Lint & Dependency Compliance Baseline
 - `#![forbid(unsafe_code)]`, `no_build_rs = true`, strict L0 `deny` lint baseline ([l0/README.md](../../architecture/modules/l0/README.md)).
@@ -152,23 +152,23 @@ Exists solely because L1 `alfars-data` currently hosts misplaced L2 replay/prici
 
 ---
 
-## 7. Surface Pruning, Re-Homing & Direct-Cut Summary (Stage 1d Completed)
+## 7. Surface Pruning, Re-Homing & Direct-Cut Summary (Stage 1d & Stage 2b Completed)
 
 ### Deleted (Zero External Callers / Duplicate Enums — Zero `#[deprecated]` Shims)
-- `AlignedMatrix`, `MatrixRole`, `TimeAxis`, and `MatrixError::IncompatibleAxis` (0 external callers across workspace; `MissingReason` & `MatrixError` moved to leaf `contracts/missing.rs` with zero imports from `signal.rs`)
-- `portfolio_t4::Side` and `impl From<Side> for OrderSide` (unified directly onto `contracts::exec::OrderSide` across `alfars-portfolio`, `alfars-executor`, and `alfars-py` with zero JSON/wire regression)
-- `ResearchCheckpoint` and `ReconcileResult::startup_recovery` (`risk_exec_facts.rs`; never serialized, always hardcoded `None` in `alfars-executor/src/reconcile.rs`)
+- `AlignedMatrix`, `MatrixRole`, `TimeAxis`, and `MatrixError::IncompatibleAxis` (0 external callers across workspace; `MissingReason` & `MatrixError` live in leaf `market/missing.rs` with zero imports from `alpha/signal.rs`)
+- `portfolio_t4::Side` and `impl From<Side> for OrderSide` (unified directly onto `trading::exec::OrderSide` across `alfars-portfolio`, `alfars-executor`, and `alfars-py` with zero JSON/wire regression)
+- `ResearchCheckpoint` and `ReconcileResult::startup_recovery` (`governance/risk_exec_facts.rs`; never serialized, always hardcoded `None` in `alfars-executor/src/reconcile.rs`)
+- `alfars_core::contracts` module (deleted completely in Stage 2b; all 14 downstream crates direct-cut onto `alfars-contracts` with zero `#[deprecated]` shims)
 
 ### Retained as Pure DTO (Canonical Digest & Invariant Participant)
-- `PortfolioDateBinding` (`portfolio_t4.rs`): retained as a pure validated DTO with `new` / `at` / `active_opt_runs` / `deterministic_fingerprint` because `PortfolioTargetSnapshot` persists `date_bindings: Vec<PortfolioDateBinding>` in `validate_owner()` and canonical SHA-256 fingerprinting (`alfars.portfolio.target\0`).
+- `PortfolioDateBinding` (`legacy/portfolio_t4_dto.rs`): retained as a pure validated DTO with `new` / `at` / `active_opt_runs` / `deterministic_fingerprint` because `PortfolioTargetSnapshot` persists `date_bindings: Vec<PortfolioDateBinding>` in `validate_owner()` and canonical SHA-256 fingerprinting (`alfars.portfolio.target\0`).
 
 ### Re-Homed Out of L0 into L2 `alfars-portfolio`
 - `project_long_only_weights` → **L2 `alfars-portfolio`** (`crates/alfars-portfolio/src/t4_target.rs`, re-exported at `alfars_portfolio::project_long_only_weights`)
 - `build_portfolio_target` → **L2 `alfars-portfolio`** (`crates/alfars-portfolio/src/t4_target.rs`, re-exported at `alfars_portfolio::build_portfolio_target`, constructing snapshots through invariant-preserving `PortfolioTargetSnapshot::new(PortfolioTargetInputs)`)
 
-### Planned Stage 2 / Legacy Transitions (Zero `#[deprecated]` Policy)
+### Remaining Quarantined Legacy Surface (Policy-Enforced)
 
-| Transitional Surface | Target End-State |
-|---|---|
-| `alfars_core::contracts::*` | Physical split into `alfars_contracts::*` in ADR-007 Stage 2 via direct cut |
-| `alfars_contracts::legacy::*` | Re-home `alfars-data` replay/pricing callers into L2 and delete `legacy/` |
+| Quarantined Surface | Policy Allowlist (`tools/policy.toml`) | Target End-State |
+|---|---|---|
+| `alfars_contracts::legacy::*` | `alfars-data`, `alfars-executor`, `alfars-portfolio` | Re-home `alfars-data` replay/pricing callers into L2 and delete `legacy/` |

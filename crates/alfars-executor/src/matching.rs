@@ -38,7 +38,7 @@ fn price_of(tick: i64) -> f64 {
     tick as f64 / TICK_SCALE as f64
 }
 
-pub use alfars_core::contracts::exec_decls::{
+pub use alfars_contracts::legacy::exec_decls::{
     AuctionDecl, AuctionPhase, BarPathDecl, BarSegment, BlockBasketDecl, CrossBookDecl,
     DeadlinePolicy, LimitMoveDecl, MatchMode, MatchingDecl,
     MatchingLocalTimeOfDay as LocalTimeOfDay, ParticipationDecl, QueueingDecl, ReopeningDecl,

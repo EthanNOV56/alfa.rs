@@ -2,7 +2,7 @@
 
 use crate::align::AlignedBook;
 use crate::error::PortfolioError;
-use alfars_core::contracts::prices::PriceView;
+use alfars_contracts::market::prices::PriceView;
 use alfars_core::ids::InstrumentId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

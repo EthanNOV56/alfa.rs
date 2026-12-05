@@ -8,7 +8,9 @@ use alfars_diag::tearsheet_metrics::{
 };
 use chrono::{Datelike, Duration, NaiveDate};
 use statrs::distribution::{ContinuousCDF, Normal};
-use std::f64::consts::{E, EULER_GAMMA, FRAC_1_SQRT_2};
+use std::f64::consts::{E, EULER_GAMMA};
+
+use alfars_finmath::norm_cdf;
 
 struct TestRng(u64);
 
@@ -94,9 +96,9 @@ fn inv_norm_cdf_precision_under_1e_14_across_tail_domain() {
         assert!(z.is_finite());
         // Verify inverse via tail-exact erfc formula: Phi(z) - p < 1e-14 (and relative tail < 1e-13).
         let abs_err = if p <= 0.5 {
-            (0.5 * libm::erfc(-z * FRAC_1_SQRT_2) - p).abs()
+            (norm_cdf(z) - p).abs()
         } else {
-            ((1.0 - p) - 0.5 * libm::erfc(z * FRAC_1_SQRT_2)).abs()
+            ((1.0 - p) - norm_cdf(-z)).abs()
         };
         assert!(abs_err < 1e-14, "p={p}: z={z}, abs_err={abs_err}");
         let tail = p.min(1.0 - p);
@@ -172,7 +174,7 @@ fn dsr_closed_form_parity_trial_penalty_and_higher_moments() {
     let sr_star = (0.8 / 252.0_f64.sqrt()) * ((1.0 - gamma) * z1 + gamma * z2);
     let denom_sq = (1.0 - g3 * sr + ((k - 1.0) / 4.0) * sr * sr).max(1e-12);
     let z = (sr - sr_star) * (t - 1.0).sqrt() / denom_sq.sqrt();
-    let expected_dsr = 0.5 * libm::erfc(-z * FRAC_1_SQRT_2);
+    let expected_dsr = norm_cdf(z);
 
     assert!((res.dsr - expected_dsr).abs() < 1e-14);
     assert!((res.sr_ann - sr * 252.0_f64.sqrt()).abs() < 1e-14);

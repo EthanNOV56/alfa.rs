@@ -1,7 +1,7 @@
 //! Pre-trade checks (risk-surface §1.3; algo constraints A-02).
 
-use alfars_core::contracts::exec::OrderId;
-use alfars_core::contracts::risk_exec_facts::AccountId;
+use alfars_contracts::governance::risk_exec_facts::AccountId;
+use alfars_contracts::trading::exec::OrderId;
 use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

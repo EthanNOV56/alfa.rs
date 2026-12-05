@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use alfars_core::finmath::norm_cdf;
 use alfars_core::time::{Date, Frequency, Timestamp, TradingDate};
 use alfars_data::{
     AssetClass, BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion,
@@ -15,6 +14,7 @@ use alfars_expr::{
     EvalEngine, ExprInput, FactorError, FactorId, OperatorRegistry, PreparedEvalRequest,
     parse_checked_expression, parse_checked_program,
 };
+use alfars_finmath::norm_cdf;
 
 fn civil_td(year: i32, month: u8, day: u8) -> TradingDate {
     let d = Date::from_civil(year, month, day).expect("valid civil date");

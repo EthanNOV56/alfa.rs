@@ -9,7 +9,7 @@ use super::{
     ExecError, FixedBooksizeAdditive, MatrixCostDecl, SignedFactorKernelOutput, TradableState,
     WeightRowState, exec_filled, exec_vec, serial_matrix_signed_factor_impl,
 };
-use alfars_core::contracts::corporate_actions::{CorporateActionEvent, ShareExchangeTerms};
+use alfars_contracts::market::corporate_actions::{CorporateActionEvent, ShareExchangeTerms};
 use alfars_core::time::{Date, Timestamp, TradingDate};
 use alfars_data::ShareExchangeSnapshot;
 

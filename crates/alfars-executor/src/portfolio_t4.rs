@@ -2731,7 +2731,7 @@ mod tests {
         ZeroSharePolicy,
     };
     use crate::{LocalTimeOfDay as BenchmarkTimeOfDay, OrderExecutionModel};
-    use alfars_core::contracts::opt_ids::OptRunId;
+    use alfars_contracts::domain_ids::opt::OptRunId;
     use alfars_core::time::{
         Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx,
     };

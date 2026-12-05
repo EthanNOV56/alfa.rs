@@ -11,10 +11,10 @@
 
 use std::collections::BTreeMap;
 
-use alfars_core::contracts::corporate_actions::{
+use alfars_contracts::governance::risk_exec_facts::{LockStatus, LotSource, PositionLot};
+use alfars_contracts::market::corporate_actions::{
     CorporateActionEvent, CorporateActionKind, ShareExchangeTerms,
 };
-use alfars_core::contracts::risk_exec_facts::{LockStatus, LotSource, PositionLot};
 use alfars_core::ids::{DatasetHandle, InstrumentId, SourceId};
 use alfars_core::time::{
     Date, DateRange, FieldArrival, PseudoProdCtx, ResearchCtx, ResearchCutoff, Timestamp,

@@ -7,8 +7,8 @@
 use std::collections::{HashSet, VecDeque};
 
 use ahash::AHashMap;
-use alfars_core::finmath::{
-    DEFAULT_BS_IV_MAX_VOL, DEFAULT_BS_IV_MIN_VOL, DEFAULT_CASHFLOW_IRR_HIGH,
+use alfars_finmath::{
+    Black76IvParams, DEFAULT_BS_IV_MAX_VOL, DEFAULT_BS_IV_MIN_VOL, DEFAULT_CASHFLOW_IRR_HIGH,
     DEFAULT_CASHFLOW_IRR_LOW, TfBinomialCbParams, bachelier_iv_scalar, black76_iv_scalar,
     bond_ytm_scalar_with_inclusive, bs_call_scalar, bs_delta_scalar, bs_gamma_scalar,
     bs_implied_vol_scalar, bs_put_scalar, bs_theta_scalar, bs_vega_scalar, cashflow_irr_scalar,
@@ -1321,16 +1321,16 @@ impl<'a> Evaluator<'a> {
             if !ic_i.is_finite() {
                 return (f64::NAN, 0);
             }
-            let res = black76_iv_scalar(
-                px_i,
-                fwd_i,
-                strike_i,
-                tau_i,
-                rf_i,
-                ic_i != 0.0,
-                min_i,
-                max_i,
-            );
+            let res = black76_iv_scalar(Black76IvParams {
+                option_price: px_i,
+                forward: fwd_i,
+                strike: strike_i,
+                tau: tau_i,
+                rf: rf_i,
+                is_call: ic_i != 0.0,
+                min_vol: min_i,
+                max_vol: max_i,
+            });
             if res.is_finite() {
                 (res, 1)
             } else {

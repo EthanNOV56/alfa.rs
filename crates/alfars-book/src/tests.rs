@@ -1,12 +1,12 @@
 //! L3-P3 locked tests (I-01..I-14) + golden GO-1..GO-8.
 
 use crate::*;
-use alfars_core::contracts::audit_ids::ApprovalId;
-use alfars_core::contracts::decision_facts::{DecisionFact, RelaxDecisionFact};
-use alfars_core::contracts::signal::{
+use alfars_contracts::alpha::signal::{
     InfoSet, MappingShape, SignConvention, Signal, SignalCtx, SignalError, SignalHealth,
     SignalMapping, SignalValues,
 };
+use alfars_contracts::domain_ids::audit::ApprovalId;
+use alfars_contracts::governance::decision_facts::{DecisionFact, RelaxDecisionFact};
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Timestamp, TradingDate};
 use alfars_risk::{CovarianceMatrix, CovarianceView, RiskModelId};
@@ -692,7 +692,7 @@ fn lane3_full_investment_assembly_from_budget() {
 // Rank/ZScore/BoxCox mapping shapes.
 #[test]
 fn lane3_mapping_rank_zscore_boxcox() {
-    use alfars_core::contracts::signal::{
+    use alfars_contracts::alpha::signal::{
         MappingShape, SignConvention, SignalMapping, SignalValues,
     };
     use alfars_core::ids::InstrumentId;
@@ -733,7 +733,7 @@ fn lane3_mapping_rank_zscore_boxcox() {
 // cr-042: direct SignalProportional construction (lab pass-through Book path).
 #[test]
 fn lane3_direct_signal_proportional_weights() {
-    use alfars_core::contracts::signal::{
+    use alfars_contracts::alpha::signal::{
         MappingShape, SignConvention, SignalMapping, SignalValues,
     };
     use alfars_core::ids::InstrumentId;
@@ -753,7 +753,7 @@ fn lane3_direct_signal_proportional_weights() {
 // cr-042: direct VolatilityInverse construction.
 #[test]
 fn lane3_direct_volatility_inverse_weights() {
-    use alfars_core::contracts::signal::SignalValues;
+    use alfars_contracts::alpha::signal::SignalValues;
     use alfars_core::ids::InstrumentId;
     let rows = vec![alfars_core::time::TradingDate::from_days(1)];
     let inst = vec![

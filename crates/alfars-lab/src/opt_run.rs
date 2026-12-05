@@ -242,8 +242,8 @@ pub(super) struct OptDependencyEdge {
 #[serde(deny_unknown_fields)]
 pub(super) struct OptStyleOwnerEndpoint {
     pub(super) release_id: alfars_expr::FactorReleaseId,
-    pub(super) value_id: alfars_core::contracts::warehouse_ids::FactorValueId,
-    pub(super) value_content_id: alfars_core::contracts::warehouse_ids::FactorValueContentId,
+    pub(super) value_id: alfars_contracts::domain_ids::warehouse::FactorValueId,
+    pub(super) value_content_id: alfars_contracts::domain_ids::warehouse::FactorValueContentId,
     pub(super) factor_value_fingerprint: String,
 }
 

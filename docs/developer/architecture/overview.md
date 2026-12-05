@@ -1,6 +1,6 @@
 # Workspace Architecture
 
-`alfa.rs` organizes its quantitative research, optimization, and backtesting stack into a pure virtual **19-crate Cargo workspace** (`crates/*`) paired with a dedicated Python subproject (`py-alfars/`), following the physical separation documented in [ADR-005](../decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md).
+`alfa.rs` organizes its quantitative research, optimization, and backtesting stack into a pure virtual **21-crate Cargo workspace** (`crates/*`) paired with a dedicated Python subproject (`py-alfars/`), following the physical separation documented in [ADR-005](../decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md) and the L0 decomposition in [ADR-007](../decisions/ADR-007-l0-core-contracts-decomposition.md).
 
 ## Layering (L0 → L4 Acyclic DAG)
 
@@ -13,7 +13,7 @@ flowchart TB
     L2A["L2 Compute & Analytics<br/>alfars-expr · alfars-strat · alfars-diag"]
     L2B["L2 Allocation & Execution Pipeline<br/>alfars-risk → alfars-book → alfars-portfolio → alfars-executor"]
     L1["L1 Physical IO & Data Primitives<br/>alfars-data (Data-Plane) · alfars-persistence (Control-Plane)"]
-    L0["L0 Foundation<br/>alfars-core (Shared Contracts · Calendars · OS Atomic FS)"]
+    L0["L0 Foundation<br/>alfars-core (L0a: Calendars · Codec · IDs · OS Atomic FS) · alfars-contracts (L0b: Domain Contracts &amp; Views) · alfars-finmath (Scalar Math · Exclusive libm)"]
 
     L4 --> L3
     L3 --> L2A
@@ -29,7 +29,9 @@ Heavy native, solver, query-engine, and runtime dependencies are isolated to a s
 
 | Layer | Crate | Architectural Role | Isolated Heavy Deps |
 |---|---|---|---|
-| **L0** | `alfars-core` | Shared domain contracts, deterministic IDs, trading calendars and PIT visibility semantics, canonical wire encoding, resource guards, and OS-level atomic filesystem primitives. | None (pure Rust) |
+| **L0a** | `alfars-core` | Platform-agnostic primitives: trading calendars and PIT visibility semantics, canonical wire/JSON codecs, scalar/digest IDs, build provenance, and transitional OS-level atomic filesystem primitives. | None (pure Rust) |
+| **L0b** | `alfars-contracts` | Pure cross-layer financial domain DTOs, strongly typed cross-domain IDs, object-safe read-only data-view traits, governance facts, and policy-quarantined legacy DTOs depending strictly on `alfars-core`. | None (pure Rust) |
+| **L0** | `alfars-finmath` | Pure-Rust scalar financial mathematics solvers (distributions, BSM/Black-76/Bachelier options & IV, bond YTM/IRR, Tsiveriotis-Fernandes CB tree, Merton DD) with zero workspace deps. | `libm` (exclusive) |
 | **L1** | `alfars-data` | Data-plane market ingestion, declarative panel queries, point-in-time joins, universe masking, and unified batch/streaming market feeds. | `arrow`, `parquet`, `datafusion` (exclusive), `reqwest` |
 | **L1** | `alfars-persistence` | Control-plane state durability providing atomic LZ4 checkpoints, content-addressed blobs, hash-chained WAL, and garbage collection without columnar or async runtimes. | `lz4` |
 | **L2** | `alfars-expr` | Expression parser, checked AST-to-DAG compiler, common subexpression elimination, exact superaccumulator summation, and rolling/cross-sectional kernels. | None |

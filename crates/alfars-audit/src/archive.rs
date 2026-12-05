@@ -2,7 +2,7 @@
 
 use alfars_core::time::{Duration, Timestamp};
 
-pub use alfars_core::contracts::audit_ids::ArchiveId;
+pub use alfars_contracts::domain_ids::audit::ArchiveId;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetentionPolicy {

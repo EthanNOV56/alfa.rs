@@ -4,7 +4,7 @@ use crate::{
     AccountExecutionRule, AccountRuleSnapshot, InstrumentId, SaleProceedsBuyingPower,
     SecurityResaleAvailability,
 };
-use alfars_core::contracts::portfolio_t4::{PortfolioError, PortfolioRuleSnapshotId};
+use alfars_contracts::legacy::portfolio_t4_dto::{PortfolioError, PortfolioRuleSnapshotId};
 use alfars_core::time::TradingDate;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

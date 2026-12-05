@@ -12,14 +12,14 @@ pub mod tearsheet_metrics;
 pub use factor_evidence::*;
 pub use strat::*;
 
-use alfars_core::contracts::audit_ids::ArchiveId;
+use alfars_contracts::domain_ids::audit::ArchiveId;
 use alfars_core::time::{Clock, DateRange, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::{ColumnSlice, InstrumentId, MissingReason};
 use alfars_executor::research::{BacktestReport, FreezeEvent};
 use alfars_executor::{ExecSessionId, Fill, FillStatus};
 use std::collections::HashMap;
 
-pub use alfars_core::contracts::diag_ids::{
+pub use alfars_contracts::domain_ids::diag::{
     DiagReportId, HypothesisId, LifecycleLabel, LifecycleTransition,
 };
 
@@ -1279,7 +1279,7 @@ pub struct StratCmpReport {
     pub at: Timestamp,
 }
 
-pub use alfars_core::contracts::diag_ids::OptCmpReport;
+pub use alfars_contracts::domain_ids::diag::OptCmpReport;
 
 pub struct PortfolioCmpReport {
     pub view: alfars_portfolio::NetPositionView,

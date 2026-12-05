@@ -310,23 +310,23 @@ impl TerminationNoticeSnapshot {
     }
 }
 
-impl alfars_core::contracts::data_views::TerminationNoticeView for TerminationNoticeSnapshot {
+impl alfars_contracts::market::data_views::TerminationNoticeView for TerminationNoticeSnapshot {
     fn estimated_allocation_bytes(&self) -> usize {
         self.estimated_allocation_bytes()
     }
 
-    fn validate(&self) -> Result<(), alfars_core::contracts::data_views::DataViewError> {
+    fn validate(&self) -> Result<(), alfars_contracts::market::data_views::DataViewError> {
         self.validate()
-            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+            .map_err(|e| alfars_contracts::market::data_views::DataViewError::new(e.to_string()))
     }
 
     fn blocks(
         &self,
         symbol: &str,
         decision_at: Timestamp,
-    ) -> Result<bool, alfars_core::contracts::data_views::DataViewError> {
+    ) -> Result<bool, alfars_contracts::market::data_views::DataViewError> {
         self.blocks(symbol, decision_at)
-            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+            .map_err(|e| alfars_contracts::market::data_views::DataViewError::new(e.to_string()))
     }
 }
 

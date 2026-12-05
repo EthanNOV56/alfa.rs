@@ -6,9 +6,10 @@
 //! - Bailey et al. (2015) CSCV Probability of Backtest Overfitting
 //!   (`probability_of_backtest_overfitting`)
 
+use alfars_finmath::norm_cdf;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::f64::consts::{E, EULER_GAMMA, FRAC_1_SQRT_2, PI};
+use std::f64::consts::{E, EULER_GAMMA, PI};
 
 /// Two-sided normal p-value `2 * (1 - Phi(|t_stat|)) = erfc(|t_stat| / sqrt(2))`.
 ///
@@ -17,7 +18,7 @@ pub fn two_sided_normal_p(t_stat: f64) -> f64 {
     if !t_stat.is_finite() {
         return f64::NAN;
     }
-    libm::erfc(t_stat.abs() * FRAC_1_SQRT_2)
+    2.0 * norm_cdf(-t_stat.abs())
 }
 
 /// NaN-safe Benjamini-Hochberg step-up FDR adjusted q-values.
@@ -57,7 +58,7 @@ pub fn bh_fdr_nan_safe(pvalues: &[f64]) -> Vec<f64> {
 /// High-precision inverse standard normal CDF `Phi^{-1}(p)`.
 ///
 /// Uses Peter Acklam's rational approximation followed by one Halley refinement
-/// step backed by `libm::erfc`, achieving `< 1e-14` absolute error across
+/// step backed by `alfars_finmath::norm_cdf`, achieving `< 1e-14` absolute error across
 /// `(1e-15, 1 - 1e-15)`.
 pub fn inv_norm_cdf(p: f64) -> f64 {
     if !p.is_finite() || !(0.0..=1.0).contains(&p) {
@@ -123,12 +124,12 @@ pub fn inv_norm_cdf(p: f64) -> f64 {
     };
 
     // One Halley refinement step using tail-accurate residual Phi(x) - p:
-    // - For p <= 0.5: Phi(x) - p = 0.5 * erfc(-x / sqrt(2)) - p
-    // - For p >  0.5: Phi(x) - p = (1 - p) - 0.5 * erfc(x / sqrt(2))
+    // - For p <= 0.5: Phi(x) - p = norm_cdf(x) - p
+    // - For p >  0.5: Phi(x) - p = (1 - p) - norm_cdf(-x)
     let err = if p <= 0.5 {
-        0.5 * libm::erfc(-x * FRAC_1_SQRT_2) - p
+        norm_cdf(x) - p
     } else {
-        (1.0 - p) - 0.5 * libm::erfc(x * FRAC_1_SQRT_2)
+        (1.0 - p) - norm_cdf(-x)
     };
     let sqrt_2pi = (2.0 * PI).sqrt();
     let u = err * sqrt_2pi * (0.5 * x * x).exp();
@@ -267,7 +268,7 @@ pub fn deflated_sharpe_ratio(
 
     let denom_sq = (1.0 - g3 * sr + ((k - 1.0) / 4.0) * sr * sr).max(1e-12);
     let z = (sr - sr_star) * ((t_len - 1) as f64).sqrt() / denom_sq.sqrt();
-    let dsr = (0.5 * libm::erfc(-z * FRAC_1_SQRT_2)).clamp(0.0, 1.0);
+    let dsr = norm_cdf(z).clamp(0.0, 1.0);
 
     DsrResult {
         dsr,
@@ -624,9 +625,9 @@ mod tests {
             assert!(z.is_finite(), "z must be finite for p={p}");
             // Verify round-trip via exact erfc tail formula.
             let p_rt = if p <= 0.5 {
-                0.5 * libm::erfc(-z * FRAC_1_SQRT_2)
+                norm_cdf(z)
             } else {
-                1.0 - 0.5 * libm::erfc(z * FRAC_1_SQRT_2)
+                1.0 - norm_cdf(-z)
             };
             let rel_err = if p <= 0.5 {
                 (p_rt - p).abs() / p

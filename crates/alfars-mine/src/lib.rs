@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use alfars_core::contracts::audit_ids::{ApprovalId, DecisionEventId};
+use alfars_contracts::domain_ids::audit::{ApprovalId, DecisionEventId};
 use alfars_core::time::{Duration, Frequency, Timestamp};
 use alfars_data::{DataVersion, QualityMark};
 use alfars_expr::registry::{

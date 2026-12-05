@@ -1,7 +1,7 @@
 use crate::error::StratError;
 use crate::version::SynthesisParamVersionId;
 use crate::{StratOwnerSynthesisRecord, SynthesisVersionGovernance};
-use alfars_core::contracts::audit_ids::ApprovalId;
+use alfars_contracts::domain_ids::audit::ApprovalId;
 use alfars_core::time::Timestamp;
 use alfars_expr::FactorId;
 use serde::{Deserialize, Serialize};

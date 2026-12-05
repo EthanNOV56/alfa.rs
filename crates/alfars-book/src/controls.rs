@@ -1373,7 +1373,7 @@ mod tests {
             style_set: super::super::ChinaStyleExposureSet {
                 dimensions: vec![super::super::ChinaStyleExposureDimension {
                     name: real.styles.names()[0].clone(),
-                    release_id: alfars_core::contracts::expr_ids::FactorReleaseId::parse(
+                    release_id: alfars_contracts::domain_ids::expr::FactorReleaseId::parse(
                         real.styles.fingerprint().to_string(),
                     )
                     .unwrap(),

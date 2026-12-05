@@ -5,7 +5,7 @@ use crate::target::TargetPosition;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::Timestamp;
 
-pub use alfars_core::contracts::exec::OrderSide;
+pub use alfars_contracts::trading::exec::OrderSide;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecutionStep {

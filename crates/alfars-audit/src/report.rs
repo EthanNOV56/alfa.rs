@@ -1,7 +1,7 @@
 //! Audit report assembly (audit-surface §1.9; plain assembly, see
 //! event-archive.md scope exclusion).
 
-use alfars_core::contracts::diag_ids::{DiagReportId, LifecycleLabel, LifecycleTransition};
+use alfars_contracts::domain_ids::diag::{DiagReportId, LifecycleLabel, LifecycleTransition};
 use alfars_core::time::{DateRange, Timestamp};
 use std::sync::{Arc, Mutex};
 

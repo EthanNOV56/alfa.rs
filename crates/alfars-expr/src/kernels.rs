@@ -1905,7 +1905,6 @@ pub fn norm_ppf(p: f64) -> f64 {
     const P_LOW: f64 = 0.02425;
     const P_HIGH: f64 = 1.0 - P_LOW;
     const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
-    const INV_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
     if !p.is_finite() {
         return f64::NAN;
@@ -1926,7 +1925,7 @@ pub fn norm_ppf(p: f64) -> f64 {
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
     };
     // Single Halley refinement step for full IEEE-754 double precision (< 1e-15 vs scipy.special.ndtri).
-    let cdf = 0.5 * libm::erfc(-z * INV_SQRT_2);
+    let cdf = alfars_finmath::norm_cdf(z);
     let pdf = INV_SQRT_2PI * (-0.5 * z * z).exp();
     if pdf > 0.0 {
         let u = (cdf - p) / pdf;
@@ -3083,7 +3082,7 @@ fn opt_contiguous_slice<'a>(view: Option<ArrayView2<'a, f64>>) -> Option<Option<
 
 /// Elementwise Black-Scholes European call implied volatility solver (AF-050).
 ///
-/// Delegates to [`alfars_core::finmath::bs_implied_vol_scalar`] and guarantees
+/// Delegates to [`alfars_finmath::bs_implied_vol_scalar`] and guarantees
 /// zero `±Inf` outputs (invalid, arbitrage-violating, out-of-bounds, or
 /// non-convergent cells emit `f64::NAN`).
 pub fn elementwise_bs_implied_vol(
@@ -3095,9 +3094,7 @@ pub fn elementwise_bs_implied_vol(
     min_vol: Option<ArrayView2<'_, f64>>,
     max_vol: Option<ArrayView2<'_, f64>>,
 ) -> Result<Array2<f64>, String> {
-    use alfars_core::finmath::{
-        DEFAULT_BS_IV_MAX_VOL, DEFAULT_BS_IV_MIN_VOL, bs_implied_vol_scalar,
-    };
+    use alfars_finmath::{DEFAULT_BS_IV_MAX_VOL, DEFAULT_BS_IV_MIN_VOL, bs_implied_vol_scalar};
 
     let dim = option_price.dim();
     if spot.dim() != dim || strike.dim() != dim || rf.dim() != dim || tau.dim() != dim {
@@ -3203,7 +3200,7 @@ pub fn elementwise_bond_ytm(
 /// Elementwise bond Yield-To-Maturity (YTM) solver with optional 6th argument
 /// `redemption_inclusive` (AF-051 / AF-070).
 ///
-/// Delegates to [`alfars_core::finmath::bond_ytm_scalar_with_inclusive`] with defaults
+/// Delegates to [`alfars_finmath::bond_ytm_scalar_with_inclusive`] with defaults
 /// `avg_coupon = 1.0`, `continuous = false`, and `redemption_inclusive = false`.
 /// Guarantees zero `±Inf` outputs (invalid or non-convergent cells emit `f64::NAN`).
 pub fn elementwise_bond_ytm_with_inclusive(
@@ -3214,7 +3211,7 @@ pub fn elementwise_bond_ytm_with_inclusive(
     continuous: Option<ArrayView2<'_, f64>>,
     redemption_inclusive: Option<ArrayView2<'_, f64>>,
 ) -> Result<Array2<f64>, String> {
-    use alfars_core::finmath::bond_ytm_scalar_with_inclusive;
+    use alfars_finmath::bond_ytm_scalar_with_inclusive;
 
     const DEFAULT_AVG_COUPON: f64 = 1.0;
 
@@ -3349,12 +3346,12 @@ pub fn elementwise_bond_ytm_with_inclusive(
 /// Elementwise variadic cashflow IRR solver (AF-070).
 ///
 /// Expects `dirty_price` followed by `m >= 1` `(cf_k, t_k)` panel pairs.
-/// Delegates to [`alfars_core::finmath::cashflow_irr_scalar`].
+/// Delegates to [`alfars_finmath::cashflow_irr_scalar`].
 pub fn elementwise_cashflow_irr(
     dirty_price: ArrayView2<'_, f64>,
     pair_panels: &[ArrayView2<'_, f64>],
 ) -> Result<Array2<f64>, String> {
-    use alfars_core::finmath::{
+    use alfars_finmath::{
         DEFAULT_CASHFLOW_IRR_HIGH, DEFAULT_CASHFLOW_IRR_LOW, cashflow_irr_scalar,
     };
 
@@ -3459,7 +3456,7 @@ pub fn elementwise_cashflow_irr(
 ///   call_start_time=0.0, call_price=NaN, put_start_time=0.0, put_price=NaN,
 ///   coupon=0.0, final_coupon_included=0.0])`.
 pub fn elementwise_tf_binomial_cb(args: &[ArrayView2<'_, f64>]) -> Result<Array2<f64>, String> {
-    use alfars_core::finmath::{TfBinomialCbParams, tf_binomial_cb_scalar};
+    use alfars_finmath::{TfBinomialCbParams, tf_binomial_cb_scalar};
 
     let Some(first_arg) = args.first() else {
         return Err("tf_binomial_cb expects 8 to 16 arguments, got 0".to_string());
@@ -3638,7 +3635,7 @@ pub fn elementwise_bs_metric(
     rf: ArrayView2<'_, f64>,
     q: Option<ArrayView2<'_, f64>>,
 ) -> Result<Array2<f64>, String> {
-    use alfars_core::finmath::{
+    use alfars_finmath::{
         bs_call_scalar, bs_delta_scalar, bs_gamma_scalar, bs_put_scalar, bs_theta_scalar,
         bs_vega_scalar,
     };
@@ -3732,7 +3729,9 @@ pub fn elementwise_black76_iv(
     min_vol: Option<ArrayView2<'_, f64>>,
     max_vol: Option<ArrayView2<'_, f64>>,
 ) -> Result<Array2<f64>, String> {
-    use alfars_core::finmath::{DEFAULT_BS_IV_MAX_VOL, DEFAULT_BS_IV_MIN_VOL, black76_iv_scalar};
+    use alfars_finmath::{
+        Black76IvParams, DEFAULT_BS_IV_MAX_VOL, DEFAULT_BS_IV_MIN_VOL, black76_iv_scalar,
+    };
 
     let dim = option_price.dim();
     if forward.dim() != dim
@@ -3760,7 +3759,16 @@ pub fn elementwise_black76_iv(
         if !call_flag.is_finite() {
             return f64::NAN;
         }
-        let v = black76_iv_scalar(px, f, k, t, r, call_flag != 0.0, lo, hi);
+        let v = black76_iv_scalar(Black76IvParams {
+            option_price: px,
+            forward: f,
+            strike: k,
+            tau: t,
+            rf: r,
+            is_call: call_flag != 0.0,
+            min_vol: lo,
+            max_vol: hi,
+        });
         if v.is_finite() { v } else { f64::NAN }
     }
 
@@ -3845,7 +3853,7 @@ pub fn elementwise_bachelier_iv(
     rf: ArrayView2<'_, f64>,
     is_call: ArrayView2<'_, f64>,
 ) -> Result<Array2<f64>, String> {
-    use alfars_core::finmath::bachelier_iv_scalar;
+    use alfars_finmath::bachelier_iv_scalar;
 
     let dim = option_price.dim();
     if forward.dim() != dim
@@ -3928,7 +3936,7 @@ pub fn elementwise_merton_dd(
     rf: ArrayView2<'_, f64>,
     horizon: Option<ArrayView2<'_, f64>>,
 ) -> Result<Array2<f64>, String> {
-    use alfars_core::finmath::merton_dd_scalar;
+    use alfars_finmath::merton_dd_scalar;
 
     let dim = equity.dim();
     if debt.dim() != dim || equity_vol.dim() != dim || rf.dim() != dim {
@@ -4000,7 +4008,7 @@ pub fn elementwise_t_cdf(
     x: ArrayView2<'_, f64>,
     df: ArrayView2<'_, f64>,
 ) -> Result<Array2<f64>, String> {
-    use alfars_core::finmath::student_t_cdf_scalar;
+    use alfars_finmath::student_t_cdf_scalar;
 
     let dim = x.dim();
     if df.dim() != dim {
@@ -4047,7 +4055,7 @@ pub fn elementwise_t_cdf(
 
 /// Elementwise standard normal inverse CDF `norm_inv(p)` (AF-072).
 pub fn elementwise_norm_inv(p: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
-    use alfars_core::finmath::norm_inv_scalar;
+    use alfars_finmath::norm_inv_scalar;
 
     let (rows, cols) = p.dim();
     if let Some(sp) = p.as_slice() {
@@ -4166,7 +4174,7 @@ pub fn elementwise_unary(a: ArrayView2<'_, f64>, op: &str) -> Result<Array2<f64>
                             *dst = if x.is_nan() {
                                 f64::NAN
                             } else {
-                                0.5 * libm::erfc(-x / std::f64::consts::SQRT_2)
+                                alfars_finmath::norm_cdf(x)
                             };
                         }
                     }),
@@ -4280,7 +4288,7 @@ pub fn elementwise_unary(a: ArrayView2<'_, f64>, op: &str) -> Result<Array2<f64>
                     *dst = if x.is_nan() {
                         f64::NAN
                     } else {
-                        0.5 * libm::erfc(-x / std::f64::consts::SQRT_2)
+                        alfars_finmath::norm_cdf(x)
                     };
                 }
             }
@@ -4522,7 +4530,7 @@ pub fn unary_value(x: f64, op: &str) -> Result<f64, String> {
             if x.is_nan() {
                 f64::NAN
             } else {
-                0.5 * libm::erfc(-x / std::f64::consts::SQRT_2)
+                alfars_finmath::norm_cdf(x)
             }
         }
         "norm_pdf" => {

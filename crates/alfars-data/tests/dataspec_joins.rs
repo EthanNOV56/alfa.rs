@@ -16,7 +16,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use alfars_core::finmath::bs_call_price_and_vega;
+use alfars_finmath::bs_call_price_and_vega;
 use arrow::array::{BooleanArray, Date32Array, Float64Array, Int64Array, NullArray, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;

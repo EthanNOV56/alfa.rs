@@ -66,8 +66,8 @@ pub enum FactorError {
     },
 }
 
-impl From<alfars_core::contracts::expr_ids::FactorIdError> for FactorError {
-    fn from(error: alfars_core::contracts::expr_ids::FactorIdError) -> Self {
+impl From<alfars_contracts::domain_ids::expr::FactorIdError> for FactorError {
+    fn from(error: alfars_contracts::domain_ids::expr::FactorIdError) -> Self {
         Self::ContractViolation {
             detail: error.detail,
         }

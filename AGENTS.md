@@ -4,9 +4,12 @@
 
 ## Workspace Architecture & Layering
 
-Code is organized as a pure virtual 19-crate Cargo workspace (`crates/*`) paired with a dedicated Python subproject (`py-alfars/`):
+Code is organized as a pure virtual 21-crate Cargo workspace (`crates/*`) paired with a dedicated Python subproject (`py-alfars/`):
 
-- **L0 (`alfars-core`)**: `resource`, `temporal` (calendars/dates, `shanghai_trading_date`, `FieldArrival`, `VisibilityCtx`), `build_info`, `fs_util` (OS atomic filesystem syscalls), `owner_wire`, and shared contract IDs/DTOs (`contracts::matrix`, `contracts::signal`, `contracts::audit_ids`, `contracts::warehouse_ids`, `contracts::artifact_closure`, `contracts::decision_facts`, `contracts::data_views`, `contracts::prices`, `contracts::corporate_actions`, `contracts::account_snapshot`). Zero heavy dependencies.
+- **L0 (`alfars-core`, `alfars-contracts`, `alfars-finmath`)**:
+  - `alfars-core` (**L0a**): Platform-agnostic primitives — `time` (calendars/dates, `MarketTz`, `FieldArrival`, `VisibilityCtx`), `codec` (`json`/`canonical_json`/`wire`), `ids` (`InstrumentId`, `DataVersion`, `Sha256Hex`), `provenance`, and transitional `fs_util` (OS atomic filesystem syscalls). Zero heavy dependencies, `#![forbid(unsafe_code)]`, `no_build_rs`.
+  - `alfars-contracts` (**L0b**): Pure cross-layer financial domain contracts depending strictly on `alfars-core` — `domain_ids`, `market` (`missing`, `data_views`, `prices`, `corporate_actions`), `alpha` (`signal`), `trading` (`exec`, `account_snapshot`), `governance` (`decision_facts`, `risk_exec_facts`, `artifact_closure`), and policy-quarantined `legacy` (`portfolio_t4_dto`, `exec_decls`; allowlist strictly `alfars-data`, `alfars-executor`, `alfars-portfolio` enforced by `tools/check_policy.py`). Zero business algorithms, `#![forbid(unsafe_code)]`, `no_build_rs`.
+  - `alfars-finmath` (**Standalone L0**): Pure-Rust scalar financial math solvers (distributions, BSM/Black-76/Bachelier options & IV, bond YTM/IRR, convertible bond binomial tree, Merton DD); sole workspace owner of `libm` with zero workspace crate deps.
 - **L1 (Physical IO & Data Primitives — 2 Crates)**: `alfars-data` (Data-Plane columnar market scans; sole `datafusion` owner alongside `arrow`/`parquet`), `alfars-persistence` (Control-Plane state durability: `lz4`/atomic checkpoints/content-addressed blobs/WAL; zero `datafusion`/`parquet`/`arrow`/`tokio`).
 - **L2 (Compute & Analytics — zero `alfars-audit` deps)**:
   - `alfars-expr` (expression AST/DAG compiler, rolling/CS kernels, exact superaccumulator summation)
@@ -18,8 +21,8 @@ Code is organized as a pure virtual 19-crate Cargo workspace (`crates/*`) paired
 - **Python Subproject (`py-alfars/`)**: `alfars/` facade & `.pyi` stubs, `pyproject.toml`, `tests/`, `tests/oracles/`, `benches/`.
 
 ### Dependency Rules
-- Never introduce upward or cyclic dependencies across layers. Shared IDs and pure contract DTOs belong in `alfars-core`.
-- Keep heavy dependencies isolated to their owning crate; never pull `pyo3`, `axum`, `datafusion`, `lightgbm3`, or `clarabel` into unrelated crates.
+- Never introduce upward or cyclic dependencies across layers. Shared IDs and pure financial contract DTOs belong in L0b `alfars-contracts`; platform-agnostic primitives belong in L0a `alfars-core`.
+- Keep heavy dependencies isolated to their owning crate; never pull `libm`, `pyo3`, `axum`, `datafusion`, `lightgbm3`, or `clarabel` into unrelated crates.
 - Maintain three-place synchronization on the Python `alfars` / `alfars._core` surface (`py-alfars/alfars/__init__.py`, `py-alfars/alfars/__init__.pyi`, and `crates/alfars-py/src/lib.rs`).
 
 ## Financial & Engineering Red Lines

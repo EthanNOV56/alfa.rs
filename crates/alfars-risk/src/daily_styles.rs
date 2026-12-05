@@ -5,10 +5,10 @@ use sha2::{Digest, Sha256};
 use super::{
     ExposurePreprocessDeclaration, RiskError, RiskService, StyleExposureInput, StyleExposureView,
 };
-use alfars_core::contracts::data_views::{
+use alfars_contracts::market::data_views::{
     DailyStyleInputView, DailyStyleObservationsView, DailyStyleProjectionView,
 };
-use alfars_core::contracts::missing::MissingReason;
+use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::{Timestamp, TradingDate};
 
 const NAMES: [&str; 7] = [

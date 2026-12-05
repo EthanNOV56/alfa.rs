@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/alfars",
     "crates/alfars-core",
+    "crates/alfars-contracts",
+    "crates/alfars-finmath",
     "crates/alfars-data",
     "crates/alfars-persistence",
     "crates/alfars-audit",
@@ -32,6 +34,8 @@ repository = "https://github.com/EthanNOV56/alfa.rs"
 [workspace.dependencies]
 # Internal workspace crates
 alfars-core = { path = "crates/alfars-core" }
+alfars-contracts = { path = "crates/alfars-contracts" }
+alfars-finmath = { path = "crates/alfars-finmath" }
 alfars-data = { path = "crates/alfars-data" }
 alfars-persistence = { path = "crates/alfars-persistence" }
 alfars-audit = { path = "crates/alfars-audit" }

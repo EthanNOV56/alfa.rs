@@ -63,6 +63,7 @@ dependencies = [
 name = "alfars-audit"
 version = "0.5.0"
 dependencies = [
+ "alfars-contracts",
  "alfars-core",
  "alfars-persistence",
  "chrono",
@@ -76,6 +77,7 @@ dependencies = [
 name = "alfars-book"
 version = "0.5.0"
 dependencies = [
+ "alfars-contracts",
  "alfars-core",
  "alfars-data",
  "alfars-expr",
@@ -116,13 +118,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "alfars-contracts"
+version = "0.5.0"
+dependencies = [
+ "alfars-core",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "alfars-core"
 version = "0.5.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
  "chrono",
- "libm",
  "rand 0.8.7",
  "rustix",
  "serde",
@@ -139,7 +150,9 @@ name = "alfars-data"
 version = "0.5.0"
 dependencies = [
  "ahash",
+ "alfars-contracts",
  "alfars-core",
+ "alfars-finmath",
  "anyhow",
  "approx",
  "arrow",
@@ -182,16 +195,17 @@ name = "alfars-diag"
 version = "0.5.0"
 dependencies = [
  "alfars-book",
+ "alfars-contracts",
  "alfars-core",
  "alfars-data",
  "alfars-executor",
  "alfars-expr",
+ "alfars-finmath",
  "alfars-portfolio",
  "alfars-risk",
  "alfars-strat",
  "approx",
  "chrono",
- "libm",
  "proptest",
  "serde",
  "serde_json",
@@ -205,6 +219,7 @@ name = "alfars-distributed"
 version = "0.5.0"
 dependencies = [
  "alfars-audit",
+ "alfars-contracts",
  "alfars-core",
  "alfars-data",
  "alfars-expr",
@@ -230,6 +245,7 @@ name = "alfars-executor"
 version = "0.5.0"
 dependencies = [
  "ahash",
+ "alfars-contracts",
  "alfars-core",
  "alfars-data",
  "alfars-expr",
@@ -256,15 +272,16 @@ name = "alfars-expr"
 version = "0.5.0"
 dependencies = [
  "ahash",
+ "alfars-contracts",
  "alfars-core",
  "alfars-data",
+ "alfars-finmath",
  "approx",
  "arrow",
  "bytes",
  "chrono",
  "csv",
  "flate2",
- "libm",
  "ndarray",
  "num-bigint",
  "num-integer",
@@ -284,17 +301,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "alfars-finmath"
+version = "0.5.0"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "alfars-lab"
 version = "0.5.0"
 dependencies = [
  "ahash",
  "alfars-audit",
  "alfars-book",
+ "alfars-contracts",
  "alfars-core",
  "alfars-data",
  "alfars-diag",
  "alfars-executor",
  "alfars-expr",
+ "alfars-finmath",
  "alfars-mine",
  "alfars-persistence",
  "alfars-portfolio",
@@ -334,6 +360,7 @@ name = "alfars-mine"
 version = "0.5.0"
 dependencies = [
  "alfars-audit",
+ "alfars-contracts",
  "alfars-core",
  "alfars-data",
  "alfars-diag",
@@ -362,6 +389,7 @@ dependencies = [
 name = "alfars-persistence"
 version = "0.5.0"
 dependencies = [
+ "alfars-contracts",
  "alfars-core",
  "rustix",
  "serde",
@@ -375,6 +403,7 @@ name = "alfars-portfolio"
 version = "0.5.0"
 dependencies = [
  "alfars-book",
+ "alfars-contracts",
  "alfars-core",
  "approx",
  "chrono",
@@ -419,6 +448,7 @@ dependencies = [
 name = "alfars-risk"
 version = "0.5.0"
 dependencies = [
+ "alfars-contracts",
  "alfars-core",
  "alfars-data",
  "approx",
@@ -452,6 +482,7 @@ dependencies = [
 name = "alfars-strat"
 version = "0.5.0"
 dependencies = [
+ "alfars-contracts",
  "alfars-core",
  "alfars-data",
  "alfars-expr",
@@ -477,6 +508,7 @@ name = "alfars-warehouse"
 version = "0.5.0"
 dependencies = [
  "alfars-audit",
+ "alfars-contracts",
  "alfars-core",
  "alfars-data",
  "alfars-diag",

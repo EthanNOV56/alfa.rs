@@ -445,7 +445,7 @@ fn domain_payload_fingerprint(domain: &[u8], payload: &[u8]) -> Result<String, D
     Ok(format!("{:x}", digest.finalize()))
 }
 
-pub use alfars_core::contracts::diag_ids::{
+pub use alfars_contracts::domain_ids::diag::{
     CohortAttemptLinkId, CohortId, FamilyAliasId, FamilyPolicyId, HypothesisAttemptId,
     HypothesisFamilyId, MultipleTestingSnapshotId, OutOfSampleLedgerEntryId, SimilaritySnapshotId,
     W2StatisticalRunId,

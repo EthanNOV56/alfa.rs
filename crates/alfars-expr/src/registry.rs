@@ -16,7 +16,7 @@ use super::{
     FactorReleaseId, FactorReleaseInput, FactorReservationInput, FactorUseScope,
 };
 
-pub use alfars_core::contracts::expr_ids::FactorId;
+pub use alfars_contracts::domain_ids::expr::FactorId;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactorContract {
@@ -170,7 +170,7 @@ pub struct FactorReservation {
     pub existing_definition_alias: bool,
 }
 
-pub use alfars_core::contracts::expr_ids::{
+pub use alfars_contracts::domain_ids::expr::{
     FactorAdmissionDisposition, FactorAdmissionRejection, FactorAdmissionVerdict, FactorDueReason,
     FactorFreshness, FactorFreshnessVerdict, FactorLifecycle,
 };

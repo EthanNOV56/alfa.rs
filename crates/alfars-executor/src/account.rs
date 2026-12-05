@@ -8,11 +8,11 @@ use alfars_core::time::{Date, Timestamp};
 use alfars_data::InstrumentId;
 use std::sync::{Arc, Mutex};
 
-pub use alfars_core::contracts::account_snapshot::{
-    AccountSnapshotError, PositionTier, TieredAccountSnapshot,
-};
-pub use alfars_core::contracts::risk_exec_facts::{
+pub use alfars_contracts::governance::risk_exec_facts::{
     AccountId, AccountSnapshot, AccountState, CashBook, PositionBook, PositionLot,
+};
+pub use alfars_contracts::trading::account_snapshot::{
+    AccountSnapshotError, PositionTier, TieredAccountSnapshot,
 };
 
 #[derive(Debug, Clone, PartialEq)]

@@ -3,13 +3,17 @@
 # This file covers only workspace-specific invariants that standard tools do not enforce.
 
 [architecture]
-no_build_rs = ["alfars-core"]
+no_build_rs = ["alfars-core", "alfars-contracts", "alfars-finmath"]
+zero_workspace_deps = ["alfars-finmath"]
 unidirectional_pipelines = [
+    ["alfars-core", "alfars-contracts"],
     ["alfars-risk", "alfars-book", "alfars-portfolio", "alfars-executor"],
 ]
 
 [architecture.layers]
 alfars-core = 0
+alfars-contracts = 0
+alfars-finmath = 0
 alfars-data = 1
 alfars-persistence = 1
 alfars-expr = 2
@@ -30,6 +34,7 @@ alfars-server = 4
 alfars-cli = 4
 
 [architecture.heavy_deps]
+libm = ["alfars-finmath"]
 pyo3 = ["alfars-py"]
 numpy = ["alfars-py"]
 axum = ["alfars-server"]
@@ -41,10 +46,15 @@ clarabel = ["alfars-book"]
 amd = ["alfars-book"]
 cudarc = ["alfars-executor", "alfars-mine"]
 
+[architecture.legacy_quarantine]
+"alfars_contracts::legacy" = ["alfars-data", "alfars-executor", "alfars-portfolio"]
+
 [unsafe_audit]
 forbid_crates = [
     "crates/alfars/src/lib.rs",
     "crates/alfars-core/src/lib.rs",
+    "crates/alfars-contracts/src/lib.rs",
+    "crates/alfars-finmath/src/lib.rs",
     "crates/alfars-data/src/lib.rs",
     "crates/alfars-persistence/src/lib.rs",
     "crates/alfars-audit/src/lib.rs",

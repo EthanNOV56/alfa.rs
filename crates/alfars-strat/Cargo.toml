@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+alfars-contracts.workspace = true
 alfars-core.workspace = true
 alfars-data.workspace = true
 alfars-expr.workspace = true

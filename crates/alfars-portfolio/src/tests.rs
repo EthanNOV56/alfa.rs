@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::*;
 use alfars_book::{Book, BookSource, NumericalQualityMarkers, SolveStatus};
-use alfars_core::contracts::prices::PriceView;
+use alfars_contracts::market::prices::PriceView;
 use alfars_core::ids::{DataVersion, DatasetHandle, InstrumentId, SchemaVersion};
 use alfars_core::time::{
     CalendarFacts, CalendarKind, CalendarSemantics, CalendarSet, CalendarVersion, Timestamp,

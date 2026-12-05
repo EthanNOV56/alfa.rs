@@ -67,14 +67,14 @@ impl DailyStyleProjection {
     }
 }
 
-impl alfars_core::contracts::data_views::DailyStyleProjectionView for DailyStyleProjection {
+impl alfars_contracts::market::data_views::DailyStyleProjectionView for DailyStyleProjection {
     fn observations_view(
         &self,
-    ) -> &dyn alfars_core::contracts::data_views::DailyStyleObservationsView {
+    ) -> &dyn alfars_contracts::market::data_views::DailyStyleObservationsView {
         self.observations()
     }
 
-    fn industries_view(&self) -> &dyn alfars_core::contracts::data_views::IndustryMembershipView {
+    fn industries_view(&self) -> &dyn alfars_contracts::market::data_views::IndustryMembershipView {
         self.industries()
     }
 

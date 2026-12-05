@@ -565,7 +565,9 @@ fn decision(
             .origin
             .termination_notices
             .as_deref()
-            .map(|source| source as &dyn alfars_core::contracts::data_views::TerminationNoticeView),
+            .map(|source| {
+                source as &dyn alfars_contracts::market::data_views::TerminationNoticeView
+            }),
         projection,
         styles: &styles,
         covariance_source: &returns,

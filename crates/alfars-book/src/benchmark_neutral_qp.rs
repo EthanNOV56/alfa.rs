@@ -9,9 +9,9 @@ use clarabel::solver::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use alfars_core::contracts::data_views::{BenchmarkWeightView, IndustryMembershipView};
-use alfars_core::contracts::expr_ids::FactorReleaseId;
-use alfars_core::contracts::signal::{SignalArtifactRef, SignalValues};
+use alfars_contracts::alpha::signal::{SignalArtifactRef, SignalValues};
+use alfars_contracts::domain_ids::expr::FactorReleaseId;
+use alfars_contracts::market::data_views::{BenchmarkWeightView, IndustryMembershipView};
 use alfars_core::time::Timestamp;
 use alfars_risk::{CovarianceView, ExposurePreprocessDeclaration, StyleExposureView};
 
@@ -52,7 +52,7 @@ fn producer_code_hash() -> String {
     finish(hash)
 }
 
-pub use alfars_core::contracts::opt_ids::{OptIdError, OptRunId, WeightArtifactId};
+pub use alfars_contracts::domain_ids::opt::{OptIdError, OptRunId, WeightArtifactId};
 
 pub fn derive_weight_artifact_id(
     problem_fingerprint: &str,
@@ -895,7 +895,7 @@ pub fn preflight_neutral_resource_plan(
         "Opt complete evidence owner",
     )?;
     let comparison_owner = checked_add(
-        std::mem::size_of::<alfars_core::contracts::diag_ids::OptCmpReport>(),
+        std::mem::size_of::<alfars_contracts::domain_ids::diag::OptCmpReport>(),
         3 * 64 + "solved".len(),
         cap,
         "Opt complete comparison owner",

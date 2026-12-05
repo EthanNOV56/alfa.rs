@@ -1,7 +1,7 @@
 //! CR-161: the existing Ledoit-Wolf estimator represented by centered returns.
 use sha2::{Digest, Sha256};
 
-use alfars_core::contracts::data_views::DailyReturnView;
+use alfars_contracts::market::data_views::DailyReturnView;
 use alfars_core::time::Timestamp;
 
 use super::{LedoitWolfDeclaration, RiskError, RiskService};

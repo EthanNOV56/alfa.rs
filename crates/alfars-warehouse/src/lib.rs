@@ -15,7 +15,7 @@ pub mod diag;
 pub mod promotion;
 pub mod storage;
 
-pub use alfars_core::contracts::artifact_closure::{
+pub use alfars_contracts::governance::artifact_closure::{
     ARTIFACT_CLOSURE_FORMAT_VERSION, ArtifactClosure, ArtifactClosureId, ArtifactClosureIdInputs,
     ArtifactClosureInput, ArtifactKind, ClosureError, PromotionBinding, PromotionReceipt,
     WarehouseMode,

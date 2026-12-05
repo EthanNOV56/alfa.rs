@@ -22,7 +22,7 @@ pub struct ExecDeviationView {
     pub fills: Vec<Fill>,
 }
 
-pub use alfars_core::contracts::risk_exec_facts::{ExecFact, ExecFactKind, ExecFactPayload};
+pub use alfars_contracts::governance::risk_exec_facts::{ExecFact, ExecFactKind, ExecFactPayload};
 
 #[cfg(test)]
 mod lane4_tests {

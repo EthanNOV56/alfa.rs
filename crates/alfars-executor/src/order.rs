@@ -7,9 +7,9 @@ use alfars_core::time::{Duration, Timestamp};
 use alfars_data::InstrumentId;
 use std::collections::HashMap;
 
-pub use alfars_core::contracts::exec::{OrderId, OrderSide};
+pub use alfars_contracts::trading::exec::{OrderId, OrderSide};
 
-pub use alfars_core::contracts::risk_exec_facts::{
+pub use alfars_contracts::governance::risk_exec_facts::{
     DeliveryMonthRule, ExpiryRule, LegGroup, LockStatus, LotSource, Order, OrderDisposition,
     OrderStatus, OrderType, OrderVersion, OvernightDisposition, PositionBasis, PositionEffect,
     TimeInForce, TriggerCondition, TriggerSpec, TriggerType,

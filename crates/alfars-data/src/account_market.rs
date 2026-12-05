@@ -3336,7 +3336,7 @@ mod tests {
             held: bool,
             pending: bool,
             targeted: bool,
-        ) -> Result<(), alfars_core::contracts::portfolio_t4::PortfolioError> {
+        ) -> Result<(), alfars_contracts::legacy::portfolio_t4_dto::PortfolioError> {
             crate::executor::portfolio_t4::validate_market_boundary_effect(
                 instrument, boundary, held, pending, targeted,
             )?;
@@ -3403,7 +3403,7 @@ mod tests {
                     targeted,
                 ),
                 Err(
-                    alfars_core::contracts::portfolio_t4::PortfolioError::SemanticsUndefined {
+                    alfars_contracts::legacy::portfolio_t4_dto::PortfolioError::SemanticsUndefined {
                         instrument: corporate_id,
                     }
                 ),
@@ -3469,7 +3469,7 @@ mod tests {
                 false,
             ),
             Err(
-                alfars_core::contracts::portfolio_t4::PortfolioError::SemanticsUndefined {
+                alfars_contracts::legacy::portfolio_t4_dto::PortfolioError::SemanticsUndefined {
                     instrument: unaffected_id,
                 }
             )

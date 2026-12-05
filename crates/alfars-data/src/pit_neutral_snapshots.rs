@@ -1137,7 +1137,7 @@ impl DailyReturnSnapshot {
     }
 }
 
-impl alfars_core::contracts::data_views::IndustryMembershipView for IndustryMembershipSnapshot {
+impl alfars_contracts::market::data_views::IndustryMembershipView for IndustryMembershipSnapshot {
     fn as_of(&self) -> TradingDate {
         self.as_of()
     }
@@ -1156,28 +1156,28 @@ impl alfars_core::contracts::data_views::IndustryMembershipView for IndustryMemb
 
     fn logical_owner_bytes(
         &self,
-    ) -> Result<usize, alfars_core::contracts::data_views::DataViewError> {
+    ) -> Result<usize, alfars_contracts::market::data_views::DataViewError> {
         self.logical_owner_bytes()
-            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+            .map_err(|e| alfars_contracts::market::data_views::DataViewError::new(e.to_string()))
     }
 
     fn project_assets(
         &self,
         keys: &[u64],
     ) -> Result<
-        Box<dyn alfars_core::contracts::data_views::IndustryMembershipView>,
-        alfars_core::contracts::data_views::DataViewError,
+        Box<dyn alfars_contracts::market::data_views::IndustryMembershipView>,
+        alfars_contracts::market::data_views::DataViewError,
     > {
         self.project_assets(keys)
             .map(|snapshot| {
                 Box::new(snapshot)
-                    as Box<dyn alfars_core::contracts::data_views::IndustryMembershipView>
+                    as Box<dyn alfars_contracts::market::data_views::IndustryMembershipView>
             })
-            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+            .map_err(|e| alfars_contracts::market::data_views::DataViewError::new(e.to_string()))
     }
 }
 
-impl alfars_core::contracts::data_views::BenchmarkWeightView for BenchmarkWeightSnapshot {
+impl alfars_contracts::market::data_views::BenchmarkWeightView for BenchmarkWeightSnapshot {
     fn asset_keys(&self) -> &[u64] {
         self.asset_keys()
     }
@@ -1196,13 +1196,13 @@ impl alfars_core::contracts::data_views::BenchmarkWeightView for BenchmarkWeight
 
     fn logical_owner_bytes(
         &self,
-    ) -> Result<usize, alfars_core::contracts::data_views::DataViewError> {
+    ) -> Result<usize, alfars_contracts::market::data_views::DataViewError> {
         self.logical_owner_bytes()
-            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+            .map_err(|e| alfars_contracts::market::data_views::DataViewError::new(e.to_string()))
     }
 }
 
-impl alfars_core::contracts::data_views::DailyReturnView for DailyReturnSnapshot {
+impl alfars_contracts::market::data_views::DailyReturnView for DailyReturnSnapshot {
     fn rebalance_at(&self) -> Timestamp {
         self.rebalance_at()
     }
@@ -1235,16 +1235,16 @@ impl alfars_core::contracts::data_views::DailyReturnView for DailyReturnSnapshot
         self.parent_fingerprint()
     }
 
-    fn validate_owner(&self) -> Result<(), alfars_core::contracts::data_views::DataViewError> {
+    fn validate_owner(&self) -> Result<(), alfars_contracts::market::data_views::DataViewError> {
         self.validate_owner()
-            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+            .map_err(|e| alfars_contracts::market::data_views::DataViewError::new(e.to_string()))
     }
 
     fn logical_owner_bytes(
         &self,
-    ) -> Result<usize, alfars_core::contracts::data_views::DataViewError> {
+    ) -> Result<usize, alfars_contracts::market::data_views::DataViewError> {
         self.logical_owner_bytes()
-            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+            .map_err(|e| alfars_contracts::market::data_views::DataViewError::new(e.to_string()))
     }
 }
 

@@ -69,7 +69,7 @@ pub struct DirectedMineCandidate {
 }
 
 pub fn directed_definition(expression: &str, market: &str) -> Result<(String, String), LabError> {
-    use alfars_core::contracts::distributed_ids::DistributedResearchErrorCode;
+    use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
 
     let err = |detail: String| LabError::DistributedResearch {
         code: DistributedResearchErrorCode::InvalidResult,
@@ -132,7 +132,7 @@ pub fn insert_directed_definition(
     source_owner_id: &str,
     market: &str,
 ) -> Result<(), LabError> {
-    use alfars_core::contracts::distributed_ids::DistributedResearchErrorCode;
+    use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
 
     let (definition_id, canonical_expression) = directed_definition(expression, market)?;
     match definitions.entry(definition_id) {
@@ -166,7 +166,7 @@ pub fn expand_directed_definitions(
     definitions: BTreeMap<String, (String, String, String)>,
     maximum: usize,
 ) -> Result<Vec<DirectedMineCandidate>, LabError> {
-    use alfars_core::contracts::distributed_ids::DistributedResearchErrorCode;
+    use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
 
     let limit_err = |detail: &'static str| LabError::DistributedResearch {
         code: DistributedResearchErrorCode::ResourceLimit,

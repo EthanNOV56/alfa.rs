@@ -150,7 +150,7 @@ use alfars_persistence::{
     ResearchLocalPersistenceConfig, ResearchLocalPersistenceStore,
 };
 
-pub use alfars_core::contracts::distributed_ids::DistributedResearchErrorCode;
+pub use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
 pub use config::{ScreenConfig, SynthesizeConfig};
 pub use error::LabError;
 pub use factor_research::load_factor_warehouse_config;

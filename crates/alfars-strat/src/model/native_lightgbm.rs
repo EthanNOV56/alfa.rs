@@ -188,7 +188,7 @@ mod tests {
         LgbmWindowArtifact, ModelHyperparams, ModelParams, ModelRegistry,
         NATIVE_LGBM_PACKAGE_VERSION, StratOwnerSynthesisRecord, native_lightgbm_model_id,
     };
-    use alfars_core::contracts::audit_ids::DecisionEventId;
+    use alfars_contracts::domain_ids::audit::DecisionEventId;
     use alfars_core::time::TradingDate;
     use alfars_data::{InstrumentId, MissingReason, StorageHandle};
     use alfars_persistence::CheckpointStore;

@@ -9,15 +9,16 @@ repository.workspace = true
 
 [dependencies]
 alfars-book.workspace = true
+alfars-contracts.workspace = true
 alfars-core.workspace = true
 alfars-data.workspace = true
 alfars-executor.workspace = true
 alfars-expr.workspace = true
+alfars-finmath.workspace = true
 alfars-portfolio.workspace = true
 alfars-risk.workspace = true
 alfars-strat.workspace = true
 chrono.workspace = true
-libm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

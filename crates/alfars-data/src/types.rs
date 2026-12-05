@@ -918,7 +918,7 @@ pub struct DataContract {
     pub price_basis: PriceBasisDecl,
 }
 
-pub use alfars_core::contracts::MissingReason;
+pub use alfars_contracts::market::missing::MissingReason;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Disposition {

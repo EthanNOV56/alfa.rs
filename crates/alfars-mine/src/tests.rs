@@ -1394,7 +1394,7 @@ fn factor_warehouse_mine_evidence_candidate_join_exact() {
         source_declaration_fingerprint: fingerprint,
         lifecycle: alfars_expr::FactorLifecycle::Registered,
         freshness: alfars_expr::FactorFreshness::Valid,
-        decision_event_id: alfars_core::contracts::audit_ids::DecisionEventId::parse(
+        decision_event_id: alfars_contracts::domain_ids::audit::DecisionEventId::parse(
             "2".repeat(64),
         )
         .unwrap(),

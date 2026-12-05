@@ -1,12 +1,12 @@
 //! Immutable market replay, reconstruction, and capture for portfolio execution.
 
 use crate::{DataVersion, DirectionCaliber, InstrumentId, TradingStatusEvent};
-use alfars_core::contracts::exec::OrderSide;
-use alfars_core::contracts::exec_decls::{AuctionDecl, AuctionPhase};
-use alfars_core::contracts::portfolio_t4::{
+use alfars_contracts::legacy::exec_decls::{AuctionDecl, AuctionPhase};
+use alfars_contracts::legacy::portfolio_t4_dto::{
     PortfolioBookAction, PortfolioBookReconstructionDecl, PortfolioError, PortfolioMarketChunkId,
     PortfolioMarketReplayId, PortfolioReconstructionSegmentDecl, PortfolioTargetSnapshot,
 };
+use alfars_contracts::trading::exec::OrderSide;
 use alfars_core::time::{DateRange, Timestamp, TradingDate};
 use chrono::Datelike;
 use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -700,7 +700,7 @@ struct PendingMarketEvent {
 }
 
 struct PortfolioChunkWriter<'a> {
-    request: &'a alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
+    request: &'a alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
     sink: &'a mut dyn FnMut(
         &PortfolioMarketEventChunk,
     ) -> Result<PortfolioChunkPublication, PortfolioError>,
@@ -716,7 +716,7 @@ struct PortfolioChunkWriter<'a> {
 
 impl<'a> PortfolioChunkWriter<'a> {
     fn new(
-        request: &'a alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
+        request: &'a alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
         price_projection: crate::portfolio_pricing::PortfolioSizingPriceProjection,
         sink: &'a mut dyn FnMut(
             &PortfolioMarketEventChunk,
@@ -985,7 +985,7 @@ impl super::AssembledDataEnv {
     /// ordinal-bound independent reconciliation snapshots.
     pub fn capture_portfolio_market_replay(
         &self,
-        request: &alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
+        request: &alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
         target: &PortfolioTargetSnapshot,
         symbols: Vec<(InstrumentId, String)>,
         price_projection: crate::portfolio_pricing::PortfolioSizingPriceProjection,
@@ -1878,7 +1878,7 @@ fn capture_path_carriers_live_bytes(
 
 #[allow(clippy::too_many_arguments)]
 fn snapshot_capture_context_live_bytes(
-    request: &alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
+    request: &alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
     target: &PortfolioTargetSnapshot,
     root: &PathBuf,
     dates: &[TradingDate],
@@ -1904,7 +1904,7 @@ fn snapshot_capture_context_live_bytes(
 
 #[allow(clippy::too_many_arguments)]
 fn segmented_capture_context_live_bytes(
-    request: &alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
+    request: &alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
     target: &PortfolioTargetSnapshot,
     root: &PathBuf,
     dates: &[TradingDate],
@@ -1941,7 +1941,7 @@ fn segmented_capture_context_live_bytes(
 }
 
 fn planned_chunk_writer_live_bytes(
-    request: &alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
+    request: &alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
     price_projection: crate::portfolio_pricing::PortfolioSizingPriceProjection,
 ) -> Result<usize, PortfolioError> {
     let events = vec_backing_live_bytes::<PortfolioMarketEvent>(request.max_events_per_chunk())?;
@@ -2035,7 +2035,7 @@ fn observe_complete_file_stage(
 }
 
 fn reconstruction_for_date(
-    request: &alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
+    request: &alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
     date: TradingDate,
 ) -> Result<PortfolioBookReconstructionDecl, PortfolioError> {
     request
@@ -2057,7 +2057,7 @@ fn capture_complete_file_incremental(
     root: PathBuf,
     dates: &[TradingDate],
     symbols: &[(InstrumentId, String)],
-    request: &alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
+    request: &alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
     target: &PortfolioTargetSnapshot,
     dataset: crate::DatasetHandle,
     source_name: &str,
@@ -2104,7 +2104,7 @@ fn build_complete_file_incremental_replay(
     root: PathBuf,
     dates: &[TradingDate],
     symbols: &[(InstrumentId, String)],
-    request: &alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
+    request: &alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
     target: &PortfolioTargetSnapshot,
     dataset: crate::DatasetHandle,
     source_name: &str,
@@ -2654,10 +2654,10 @@ fn build_complete_file_incremental_replay(
 fn decode_complete_file_incremental_source(
     source: &ResolvedCompleteFileIncrementalSource,
     sessions: &[(
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
     )],
-    request: &alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
+    request: &alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
     max_reconciliations: usize,
     output: &mut Vec<PendingMarketEvent>,
 ) -> Result<CompleteFileDecodeResult, PortfolioError> {
@@ -2981,8 +2981,8 @@ fn decode_complete_file_incremental_source(
 fn read_complete_file_delta_events(
     source: &ResolvedCompleteFileIncrementalSource,
     sessions: &[(
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
     )],
     cutoff: Timestamp,
     planned_rows: usize,
@@ -3069,8 +3069,8 @@ fn read_complete_file_delta_events(
 fn read_complete_file_trade_events(
     source: &ResolvedCompleteFileIncrementalSource,
     sessions: &[(
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
     )],
     cutoff: Timestamp,
     planned_rows: usize,
@@ -3146,8 +3146,8 @@ fn read_complete_file_trade_events(
 fn read_complete_file_reconciliations(
     source: &ResolvedCompleteFileIncrementalSource,
     sessions: &[(
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
     )],
     cutoff: Timestamp,
     planned_rows: usize,
@@ -3282,8 +3282,8 @@ fn complete_file_event_time(
     date: TradingDate,
     time_ms: i64,
     sessions: &[(
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
     )],
     cutoff: Timestamp,
     label: &str,
@@ -4179,13 +4179,13 @@ fn snapshot_continuous_sessions<'a>(
     date: TradingDate,
     include_close_auction: bool,
     declared: &'a [(
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
     )],
 ) -> Result<
     &'a [(
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
     )],
     PortfolioError,
 > {
@@ -4443,8 +4443,8 @@ fn read_snapshot_events(
     date: TradingDate,
     instrument: InstrumentId,
     sessions: &[(
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
     )],
     cutoff: Timestamp,
     max_events: usize,
@@ -4520,8 +4520,8 @@ fn read_trade_events(
     date: TradingDate,
     instrument: InstrumentId,
     sessions: &[(
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
     )],
     cutoff: Timestamp,
     max_events: usize,
@@ -4630,14 +4630,14 @@ fn stream_sorted_pending(
 fn in_continuous_session(
     time_ms: i64,
     sessions: &[(
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
-        alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
+        alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay,
     )],
 ) -> Result<bool, PortfolioError> {
     let time_ms = u32::try_from(time_ms)
         .ok()
         .filter(|value| {
-            *value <= alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay::MAX_MS_OF_DAY
+            *value <= alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay::MAX_MS_OF_DAY
         })
         .ok_or_else(|| format_error("event time_ms lies outside one exchange-local day"))?;
     Ok(sessions
@@ -5074,7 +5074,7 @@ fn chunk_fingerprint_with_domain_bounded<T: Serialize + ?Sized>(
 }
 
 fn request_owner_fingerprint<T: Serialize + ?Sized>(
-    request: &alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
+    request: &alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
     domain: &[u8],
     value: &T,
     label: &str,
@@ -5156,7 +5156,7 @@ mod tests {
     use super::*;
     use crate::DatasetHandle;
     use crate::executor::portfolio_t4::PortfolioReplayEngine;
-    use alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay;
+    use alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay;
     use alfars_core::time::Date;
 
     fn xml_tag_values<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {

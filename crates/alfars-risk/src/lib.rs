@@ -58,14 +58,14 @@ pub use style_neutral_risk::{
     ledoit_wolf_dense, ledoit_wolf_pairwise_psd, sample_covariance_complete_case,
 };
 
-use alfars_core::contracts::audit_ids::ApprovalId;
-use alfars_core::contracts::decision_facts::{DecisionFact, RiskInterventionFact};
-use alfars_core::contracts::strat_risk_ids::NetPositionView;
+use alfars_contracts::domain_ids::audit::ApprovalId;
+use alfars_contracts::domain_ids::strat_risk::NetPositionView;
+use alfars_contracts::governance::decision_facts::{DecisionFact, RiskInterventionFact};
 use alfars_core::time::{Clock, Timestamp};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-pub use alfars_core::contracts::risk_exec_facts::RiskDecision;
+pub use alfars_contracts::governance::risk_exec_facts::RiskDecision;
 
 /// Pure value-returning outcome of `RiskController::intervene`.
 #[derive(Debug, Clone, PartialEq)]
@@ -227,9 +227,9 @@ impl RiskController {
 #[cfg(test)]
 mod lane4_tests {
     use super::*;
-    use alfars_core::contracts::exec::OrderId;
-    use alfars_core::contracts::risk_exec_facts::AccountId;
-    use alfars_core::contracts::strat_risk_ids::RelaxEventId;
+    use alfars_contracts::domain_ids::strat_risk::RelaxEventId;
+    use alfars_contracts::governance::risk_exec_facts::AccountId;
+    use alfars_contracts::trading::exec::OrderId;
     use alfars_core::ids::InstrumentId;
     use alfars_core::time::{FrozenClock, Timestamp};
 
@@ -247,7 +247,7 @@ mod lane4_tests {
     }
 
     fn view_with(net: &[(u64, f64)]) -> NetPositionView {
-        use alfars_core::contracts::strat_risk_ids::{MergeMode, NetInstruction, aggregate};
+        use alfars_contracts::domain_ids::strat_risk::{MergeMode, NetInstruction, aggregate};
         let insts: Vec<NetInstruction> = net
             .iter()
             .map(|(id, q)| NetInstruction {
@@ -297,7 +297,7 @@ mod lane4_tests {
         // Structural: no estimate/compute/measure verbs on RiskController.
         let c = controller();
         let _ = c.check_capacity(&CapacityCheck {
-            strategy: alfars_core::contracts::strat_risk_ids::StratId(0),
+            strategy: alfars_contracts::domain_ids::strat_risk::StratId(0),
             capacity_report: CapacityReportId(1),
             aum: 1e8,
             market_adv: 1e7,
@@ -440,7 +440,7 @@ mod lane4_tests {
     fn capacity_gate_unbypassable() {
         let c = controller();
         let chk = CapacityCheck {
-            strategy: alfars_core::contracts::strat_risk_ids::StratId(0),
+            strategy: alfars_contracts::domain_ids::strat_risk::StratId(0),
             capacity_report: CapacityReportId(1),
             aum: 1e8,
             market_adv: 1e7,
@@ -553,7 +553,7 @@ mod lane4_tests {
     fn capacity_input_from_executor_research() {
         let c = controller();
         let chk = CapacityCheck {
-            strategy: alfars_core::contracts::strat_risk_ids::StratId(0),
+            strategy: alfars_contracts::domain_ids::strat_risk::StratId(0),
             capacity_report: CapacityReportId(3),
             aum: 1e8,
             market_adv: 1e7,

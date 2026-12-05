@@ -2,7 +2,7 @@
 
 use crate::error::PortfolioError;
 use crate::target::TargetPosition;
-use alfars_core::contracts::prices::PriceView;
+use alfars_contracts::market::prices::PriceView;
 use alfars_core::ids::InstrumentId;
 
 #[derive(Debug, Clone, PartialEq)]

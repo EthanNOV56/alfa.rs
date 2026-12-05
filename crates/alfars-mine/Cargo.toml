@@ -12,6 +12,7 @@ gpu = ["dep:cudarc"]
 
 [dependencies]
 alfars-audit.workspace = true
+alfars-contracts.workspace = true
 alfars-core.workspace = true
 alfars-data.workspace = true
 alfars-diag.workspace = true

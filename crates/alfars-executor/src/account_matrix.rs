@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use alfars_core::contracts::opt_ids::OptRunId;
+use alfars_contracts::domain_ids::opt::OptRunId;
 use alfars_core::time::{DateRange, Timestamp, TradingDate};
 use alfars_data::{
     AccountExecutionRule, AccountMarketSnapshot, AccountRuleSnapshot, InstrumentId, TradableState,

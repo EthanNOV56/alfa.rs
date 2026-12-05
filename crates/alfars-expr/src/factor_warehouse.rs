@@ -43,7 +43,7 @@ const CANONICALIZATION_VERSION: &str = "expr-canonical-v2";
 const CONSTRUCTION_VERSION: &str = "expr-construction-v1";
 const MAX_RELEASE_ENVELOPE_BYTES: usize = 8_388_608;
 
-pub use alfars_core::contracts::expr_ids::{
+pub use alfars_contracts::domain_ids::expr::{
     FactorCandidateId, FactorDefinitionId, FactorEvaluationId, FactorReleaseId,
     FactorResearchScopeId,
 };

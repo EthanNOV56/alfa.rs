@@ -37,13 +37,13 @@ crates/alfars-contracts/src/
 
 ### Internal Acyclic Dependency Rules
 
-- **Crate boundary**: `alfars-contracts` depends strictly on `alfars-core` and never on L1–L4.
+- **Crate boundary**: `alfars-contracts` depends strictly on `alfars-core` and never on L1–L4; `alfars-core` can never depend on `alfars-contracts` (enforced via workspace policy guard).
 - **Domain DAG**:
   - `domain_ids` depends only on `alfars-core`.
   - `alpha` → `market::missing` (unidirectional; breaks the legacy bidirectional matrix/signal coupling).
   - `trading` → `market`.
   - `governance` → `trading` + `domain_ids`.
-  - `legacy` is a terminal quarantine sink; no formal domain module may depend on `legacy`.
+  - `legacy` is a terminal quarantine sink; no formal domain module inside `alfars-contracts` and no workspace crate outside the explicit policy allowlist (`alfars-data`, `alfars-executor`, `alfars-portfolio`) may depend on `legacy` (enforced mechanically by `tools/check_policy.py`).
 
 ## Architectural Invariants
 

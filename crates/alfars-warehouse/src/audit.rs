@@ -10,14 +10,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use alfars_audit::AuditError;
-pub use alfars_core::contracts::audit_ids::DecisionEventId;
-use alfars_core::contracts::diag_ids::{
+pub use alfars_contracts::domain_ids::audit::DecisionEventId;
+use alfars_contracts::domain_ids::diag::{
     CohortId, FamilyAliasId, FamilyPolicyId, HypothesisAttemptId, HypothesisFamilyId,
 };
-use alfars_core::contracts::expr_ids::{
+use alfars_contracts::domain_ids::expr::{
     FactorAdmissionRejection, FactorFreshness, FactorLifecycle, FactorReleaseId,
 };
-use alfars_core::contracts::warehouse_ids::{FactorValueId, PerformanceSnapshotId};
+use alfars_contracts::domain_ids::warehouse::{FactorValueId, PerformanceSnapshotId};
 
 const FORMAT_VERSION: u16 = 1;
 

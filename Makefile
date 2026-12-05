@@ -15,7 +15,7 @@ fmt:
 	cargo fmt --all -- --check
 
 CLIPPY_CRATES := \
-	-p alfars-core -p alfars-persistence -p alfars-audit \
+	-p alfars-core -p alfars-contracts -p alfars-finmath -p alfars-persistence -p alfars-audit \
 	-p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book \
 	-p alfars-portfolio -p alfars-executor -p alfars-diag \
 	-p alfars-warehouse -p alfars-distributed -p alfars
@@ -35,7 +35,7 @@ check: fmt lint deny policy
 	cargo check -p alfars --benches
 
 test-rust:
-	cargo test -p alfars-core -p alfars-audit -p alfars-portfolio -p alfars --lib
+	cargo test -p alfars-core -p alfars-contracts -p alfars-finmath -p alfars-audit -p alfars-portfolio -p alfars --lib
 	cargo test -p alfars-data -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book -p alfars-executor -p alfars-diag -p alfars-warehouse -p alfars-lab --test '*'
 
 test-py:

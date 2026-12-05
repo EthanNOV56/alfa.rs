@@ -1,7 +1,7 @@
 //! Parameter governance (risk-surface §1.7; algo stress-governance A-03/A-04).
 
-use alfars_core::contracts::audit_ids::ApprovalId;
-use alfars_core::contracts::strat_risk_ids::RelaxEventId;
+use alfars_contracts::domain_ids::audit::ApprovalId;
+use alfars_contracts::domain_ids::strat_risk::RelaxEventId;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GovernanceRule {

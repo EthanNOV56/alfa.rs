@@ -106,11 +106,11 @@ use alfars_data::InstrumentId;
 use alfars_portfolio::TargetPosition;
 use std::collections::HashMap;
 
-pub use alfars_core::contracts::exec::{
+pub use alfars_contracts::trading::exec::{
     ExecEventId, Fill, FillStatus, PartialReason, RejectReason,
 };
 
-pub use alfars_core::contracts::risk_exec_facts::DecisionId;
+pub use alfars_contracts::governance::risk_exec_facts::DecisionId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ExecSessionId(pub u64);

@@ -9,12 +9,12 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use alfars_core::contracts::artifact_closure::WarehouseMode;
-pub use alfars_core::contracts::warehouse_ids::{
+pub use alfars_contracts::domain_ids::warehouse::{
     CanonicalFactorValueInput, CanonicalMissingReason, FactorValueContentId, FactorValueId,
     NamespaceHeadKey, PerformanceSnapshotId, WarehouseArtifactId, WarehouseBatchId,
     WarehouseDependencyEdgeId, WarehouseForeignId, WarehouseIdError,
 };
+pub use alfars_contracts::governance::artifact_closure::WarehouseMode;
 use alfars_persistence::PersistenceError;
 
 pub const WAREHOUSE_FORMAT_VERSION: u16 = 1;

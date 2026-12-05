@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use alfars_core::contracts::distributed_ids::{DistributedIdError, DistributedResearchErrorCode};
+use alfars_contracts::domain_ids::distributed::{DistributedIdError, DistributedResearchErrorCode};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LabError {

@@ -20,8 +20,8 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use alfars_core::finmath::{bs_call_scalar, bs_put_scalar};
 use alfars_core::time::Frequency;
+use alfars_finmath::{bs_call_scalar, bs_put_scalar};
 use arrow::array::{
     Array, Float64Array, Int64Array, StringArray, Time32SecondArray, TimestampSecondArray,
 };

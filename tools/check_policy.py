@@ -126,6 +126,64 @@ def is_test_rs(rel: str) -> bool:
     )
 
 
+def scan_legacy_quarantine(
+    legacy_quarantine: dict[str, list[str]], repo_root: Path = REPO_ROOT
+) -> list[str]:
+    """Block any crate outside the explicit allowlist from importing quarantined legacy paths."""
+    crates_dir = repo_root / "crates"
+    if not legacy_quarantine or not crates_dir.is_dir():
+        return []
+
+    rules: list[tuple[str, set[str], str, str | None, re.Pattern[str], re.Pattern[str] | None]] = []
+    for prefix, allowed_crates in sorted(legacy_quarantine.items()):
+        allowed_set = set(allowed_crates)
+        if "::" in prefix:
+            root, leaf = prefix.rsplit("::", 1)
+            owner_crate = prefix.split("::", 1)[0].replace("_", "-")
+            ext_rx = re.compile(
+                rf"\b{re.escape(prefix)}\b|\b{re.escape(root)}::\{{[^}}]*\b{re.escape(leaf)}\b"
+            )
+            int_rx = re.compile(rf"\b(?:crate|super)::{re.escape(leaf)}\b")
+            rules.append((prefix, allowed_set, owner_crate, leaf, ext_rx, int_rx))
+        else:
+            owner_crate = prefix.replace("_", "-")
+            ext_rx = re.compile(rf"\b{re.escape(prefix)}\b")
+            rules.append((prefix, allowed_set, owner_crate, None, ext_rx, None))
+
+    findings: list[str] = []
+    for rs in sorted(crates_dir.rglob("*.rs")):
+        rel = rs.relative_to(repo_root).as_posix()
+        parts = rel.split("/")
+        if len(parts) < 3:
+            continue
+        crate_name = parts[1]
+        src = rs.read_text(encoding="utf-8")
+        for prefix, allowed_set, owner_crate, leaf, ext_rx, int_rx in rules:
+            if crate_name in allowed_set:
+                continue
+            is_owner = crate_name == owner_crate
+            is_quarantine_mod = (
+                is_owner
+                and leaf is not None
+                and (
+                    rel == f"crates/{owner_crate}/src/lib.rs"
+                    or rel == f"crates/{owner_crate}/src/{leaf}.rs"
+                    or rel.startswith(f"crates/{owner_crate}/src/{leaf}/")
+                )
+            )
+            if is_quarantine_mod:
+                continue
+            for lineno, line in enumerate(src.splitlines(), start=1):
+                code = line.split("//", 1)[0]
+                if ext_rx.search(code) or (is_owner and int_rx is not None and int_rx.search(code)):
+                    findings.append(
+                        f"{rel}:{lineno}: quarantined legacy import `{prefix}` disallowed in `{crate_name}` "
+                        f"(allowed: {sorted(allowed_set)})"
+                    )
+                    break
+    return findings
+
+
 def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
     t0 = time.monotonic()
     res = run_cmd(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=repo_root)
@@ -138,6 +196,8 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
     heavy_deps: dict[str, list[str]] = arch["heavy_deps"]
     pipelines: list[list[str]] = arch.get("unidirectional_pipelines", [])
     no_build_rs: set[str] = set(arch.get("no_build_rs", []))
+    zero_ws_deps: set[str] = set(arch.get("zero_workspace_deps", []))
+    legacy_quarantine: dict[str, list[str]] = arch.get("legacy_quarantine", {})
 
     ws_pkgs = {p["name"]: p for p in meta["packages"]}
     findings: list[str] = []
@@ -155,6 +215,10 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
             dep_name = dep["name"]
             if dep_name in ws_pkgs:
                 adj[name].add(dep_name)
+                if name in zero_ws_deps:
+                    findings.append(
+                        f"zero-workspace-deps violation: `{name}` must not depend on workspace crate `{dep_name}`"
+                    )
                 if name in layers and dep_name in layers and layers[name] < layers[dep_name]:
                     findings.append(
                         f"upward layer edge: `{name}` (L{layers[name]}) -> `{dep_name}` (L{layers[dep_name]})"
@@ -171,11 +235,14 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
                 if dep in pos and pos[dep] > pos[crate]:
                     findings.append(f"reverse pipeline edge: `{crate}` -> `{dep}`")
 
+    findings.extend(scan_legacy_quarantine(legacy_quarantine, repo_root))
+
     return CheckResult(
         "arch",
         not findings,
         time.monotonic() - t0,
-        f"verified {len(ws_pkgs)} crates across L0-L4 & {len(heavy_deps)} isolated heavy deps"
+        f"verified {len(ws_pkgs)} crates across L0-L4, {len(heavy_deps)} isolated heavy deps"
+        f" & {len(legacy_quarantine)} legacy quarantine rule(s)"
         if not findings
         else f"{len(findings)} layering/isolation violation(s)",
         findings,

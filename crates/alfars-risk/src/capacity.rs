@@ -1,6 +1,6 @@
 //! Capacity gate (risk-surface §1.8; algo constraints A-04).
 
-use alfars_core::contracts::strat_risk_ids::StratId;
+use alfars_contracts::domain_ids::strat_risk::StratId;
 use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

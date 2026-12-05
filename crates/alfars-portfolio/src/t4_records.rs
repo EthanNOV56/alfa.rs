@@ -6,7 +6,7 @@ use super::{
     PortfolioRunRequest, PortfolioTargetId, PortfolioTargetSnapshot,
 };
 use crate::PortfolioError;
-use alfars_core::contracts::exec_decls::{BacktestReport, OrderExecutionModel};
+use alfars_contracts::legacy::exec_decls::{BacktestReport, OrderExecutionModel};
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Timestamp, TradingDate};
 use serde::{Deserialize, Serialize};

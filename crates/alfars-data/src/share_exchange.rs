@@ -60,7 +60,7 @@ fn resource() -> DataError {
     }
 }
 
-pub use alfars_core::contracts::corporate_actions::{
+pub use alfars_contracts::market::corporate_actions::{
     CorporateActionError, CorporateActionEvent, CorporateActionKind, ShareExchangeTerms,
 };
 

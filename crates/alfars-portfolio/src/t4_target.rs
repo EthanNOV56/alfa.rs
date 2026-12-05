@@ -1,5 +1,5 @@
 //! L2 multi-sleeve T4 portfolio construction and long-only weight projection algorithms
-//! re-homed out of L0 `alfars-core::contracts::portfolio_t4` (ADR-007 Stage 1d).
+//! re-homed out of L0 `alfars-contracts::legacy::portfolio_t4_dto` (ADR-007 Stage 1d).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -21,7 +21,7 @@
 
 use std::collections::BTreeSet;
 
-use alfars_core::contracts::portfolio_t4::{
+use alfars_contracts::legacy::portfolio_t4_dto::{
     PortfolioDateBinding, PortfolioError, PortfolioRunRequest, PortfolioTargetInputs,
     PortfolioTargetSnapshot, ResolvedPortfolioBook,
 };
@@ -307,15 +307,15 @@ pub fn build_portfolio_target(
 
 #[cfg(test)]
 mod tests {
-    use alfars_core::contracts::exec_decls::{
+    use alfars_contracts::domain_ids::opt::OptRunId;
+    use alfars_contracts::legacy::exec_decls::{
         AuctionDecl, BarPathDecl, BlockBasketDecl, CrossBookDecl, DeadlinePolicy,
         ExecutionBenchmark, LimitMoveDecl, MatchMode, MatchingDecl,
         MatchingLocalTimeOfDay as LocalTimeOfDay, OrderExecutionModel, ParticipationDecl,
         QueueingDecl, ReopeningDecl, SessionDecl, SizingPolicy, TriggerSemanticsDecl,
         ZeroSharePolicy,
     };
-    use alfars_core::contracts::opt_ids::OptRunId;
-    use alfars_core::contracts::portfolio_t4::{
+    use alfars_contracts::legacy::portfolio_t4_dto::{
         PortfolioAllocationDecl, PortfolioBookBinding, PortfolioBookReconstructionDecl,
         PortfolioCostDecl, PortfolioMarkPolicy, PortfolioMarketDataDecl,
         PortfolioReconstructionSegmentDecl, PortfolioRunRequest, PortfolioSizingSourceDecl,

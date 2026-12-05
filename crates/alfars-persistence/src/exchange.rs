@@ -2,7 +2,7 @@
 //! staging/production artifact namespaces + ExecutionSnapshot.
 
 use crate::{Checkpoint, CheckpointStore, PersistenceError, PersistenceStore};
-use alfars_core::contracts::exec::Fill;
+use alfars_contracts::trading::exec::Fill;
 
 pub const STAGING_PREFIX: &str = "lab.exchange.staging.";
 pub const PRODUCTION_PREFIX: &str = "lab.exchange.production.";

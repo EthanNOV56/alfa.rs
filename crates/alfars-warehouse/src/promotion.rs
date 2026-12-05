@@ -5,11 +5,11 @@
 use alfars_audit::{
     AuditEngine, AuditError, AuditEventKind, AuditPayload, AuditQuery, EventId, SignatureId,
 };
-use alfars_core::contracts::artifact_closure::{
+use alfars_contracts::domain_ids::audit::ApprovalId;
+use alfars_contracts::governance::artifact_closure::{
     ArtifactClosure, ArtifactClosureId, ClosureError, PromotionBinding, PromotionReceipt,
     WarehouseMode,
 };
-use alfars_core::contracts::audit_ids::ApprovalId;
 use alfars_persistence::{Checkpoint, CheckpointStore, PersistenceError};
 use serde::{Deserialize, Serialize};
 

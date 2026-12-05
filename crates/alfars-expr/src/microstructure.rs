@@ -6,7 +6,7 @@
 //!   log-sum-exp Expectation-Maximization on the 3-state Poisson mixture.
 #![allow(clippy::needless_range_loop)]
 
-use alfars_core::finmath::norm_cdf;
+use alfars_finmath::norm_cdf;
 
 use crate::group_stats;
 

@@ -53,8 +53,8 @@ impl fmt::Display for StratError {
 
 impl std::error::Error for StratError {}
 
-impl From<alfars_core::contracts::signal::SignalError> for StratError {
-    fn from(error: alfars_core::contracts::signal::SignalError) -> Self {
+impl From<alfars_contracts::alpha::signal::SignalError> for StratError {
+    fn from(error: alfars_contracts::alpha::signal::SignalError) -> Self {
         Self::Internal {
             detail: error.to_string(),
         }

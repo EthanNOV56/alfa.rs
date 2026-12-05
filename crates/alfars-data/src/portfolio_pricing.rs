@@ -4,7 +4,7 @@ use super::lob_replay::{
     PortfolioMarketEvent, PortfolioMarketEventPayload, PortfolioMarketReplaySnapshot,
 };
 use crate::{AccountMarketSnapshot, DataError, InstrumentId, PortfolioMarketBoundaryCell};
-use alfars_core::contracts::portfolio_t4::{
+use alfars_contracts::legacy::portfolio_t4_dto::{
     PortfolioError, PortfolioMarkPolicy, PortfolioMarketReplayId, PortfolioPriceSnapshotId,
     PortfolioSizingSourceDecl, PortfolioTargetId, PortfolioTargetSnapshot,
 };
@@ -74,7 +74,7 @@ impl PortfolioPriceCapture {
 
     pub fn observe(
         &mut self,
-        request: &alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
+        request: &alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
         event: &PortfolioMarketEvent,
     ) -> Result<(), PortfolioError> {
         let date = event
@@ -139,7 +139,7 @@ impl PortfolioPriceCapture {
 
     pub fn build_price_snapshot(
         self,
-        request: &alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
+        request: &alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
         target: &PortfolioTargetSnapshot,
         replay: &PortfolioMarketReplaySnapshot,
         daily_market: &AccountMarketSnapshot,
@@ -702,7 +702,7 @@ impl PortfolioPriceSnapshot {
 
     pub fn validate_daily_market_authority(
         &self,
-        request: &alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
+        request: &alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
         target: &PortfolioTargetSnapshot,
     ) -> Result<(), PortfolioError> {
         if request.research_cutoff().micros() != self.daily_research_cutoff_micros

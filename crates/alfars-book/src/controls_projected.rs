@@ -1,7 +1,7 @@
 //! CR-168: exact fixed targets on the sealed E/B/H projection. The later
 //! controlled-replay integration is the pending production consumer.
 use super::*;
-use alfars_core::contracts::data_views::{
+use alfars_contracts::market::data_views::{
     DailyReturnView, DailyStyleProjectionView, TerminationNoticeView,
 };
 use alfars_risk::DailyStyleReport;

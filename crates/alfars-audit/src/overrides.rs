@@ -1,6 +1,6 @@
 //! Manual overrides (audit-surface §1.4; algo A-05).
 
-use alfars_core::contracts::diag_ids::LifecycleLabel;
+use alfars_contracts::domain_ids::diag::LifecycleLabel;
 use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, PartialEq)]

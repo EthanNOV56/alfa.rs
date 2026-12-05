@@ -22,10 +22,10 @@ Every solver enforces three cross-cutting numerical invariants:
 - **Complexity**: $O(1)$ time, $O(1)$ space.
 
 ### 1.2 Standard Normal Inverse CDF (`norm_inv_scalar`)
-- **Algorithm**: **Acklam's piecewise rational approximation** over three regions ($p < 0.02425$, $0.02425 \le p \le 0.97575$, $p > 0.97575$) yielding initial error $\lesssim 1.15 \times 10^{-9}$, refined by **one Halley step** against `norm_cdf`/`norm_pdf`:
-  $$u = \frac{\Phi(x) - p}{\phi(x)}, \qquad x_1 = x - \frac{u}{1 + \tfrac{1}{2} x u}$$
-  guarded by $\phi(x) > 0$ and $|1 + \tfrac{1}{2} x u| > 10^{-12}$.
-- **Precision**: Near IEEE-754 double machine precision ($< 10^{-14}$ across the interior).
+- **Algorithm**: **Acklam's piecewise rational approximation** over three regions ($p < 0.02425$, $0.02425 \le p \le 0.97575$, $p > 0.97575$) yielding initial error $\lesssim 1.15 \times 10^{-9}$, refined by **one tail-accurate Halley step** against `norm_cdf`/`norm_pdf`:
+  $$e = \begin{cases} \Phi(x) - p, & p \le \tfrac{1}{2} \\ (1 - p) - \Phi(-x), & p > \tfrac{1}{2} \end{cases}, \qquad u = \frac{e}{\phi(x)}, \qquad x_1 = x - \frac{u}{1 + \tfrac{1}{2} x u}$$
+  guarded by $\phi(x) > 0$ and $|1 + \tfrac{1}{2} x u| > 10^{-12}$. Using the upper-tail complement $(1 - p) - \Phi(-x)$ for $p > 0.5$ avoids catastrophic cancellation near $1.0$ when dividing by small $\phi(x)$.
+- **Precision**: Near IEEE-754 double machine precision ($< 10^{-13}$ vs. `scipy.stats.norm.ppf` across both tails and interior).
 - **Complexity**: $O(1)$ time, $O(1)$ space.
 
 ### 1.3 Student-$t$ CDF (`student_t_cdf_scalar`)
@@ -128,11 +128,11 @@ Every solver enforces three cross-cutting numerical invariants:
 
 | Solver Family | Independent Reference Oracle | Acceptance Tolerance | Active Test Coverage |
 |---|---|---|---|
-| `norm_cdf`, `norm_pdf`, `norm_inv_scalar`, `student_t_cdf_scalar` | `scipy.stats.norm`, `scipy.stats.t` | `abs <= 1e-12` (`norm_inv` `< 1e-13`; `t_cdf` `< 1e-11`) | `finmath` unit tests + `dataspec_panels.rs` + `expr_dsl_extended.rs` |
-| `bs_*`, `bs_implied_vol_*`, `black76_iv_scalar`, `bachelier_iv_scalar` | Closed-form forward/inverse round-trip + `scipy.optimize.brentq` | Price/Greeks `<= 1e-12`; IV `<= 1e-9` | `finmath` unit tests + `dataspec_joins.rs` + `pricing_ops.rs` |
-| `bond_ytm_scalar_with_inclusive`, `cashflow_irr_scalar` | `scipy.optimize.brentq` on exact discounted cashflow schedule | Yield/IRR `<= 1e-9` | `finmath` unit tests + `dataspec_panels.rs` + `expr_dsl_extended.rs` |
-| `tf_binomial_cb_scalar` | Pure-Python reference Tsiveriotis-Fernandes CRR tree | Value `<= 1e-6` (matches AF-071 reference `125.998000`) | `finmath` unit tests + `dataspec_panels.rs` + `expr_dsl_extended.rs` |
-| `merton_dd_scalar` | `scipy.optimize.root` / forward residual substitution $(f_1, f_2)$ | Residual `<= 1e-10`; DD `<= 1e-8` | `finmath` unit tests + `dataspec_panels.rs` + `expr_dsl_extended.rs` |
-| Stage-1 (`alfars-data`) vs. Stage-2 (`alfars-expr`) parity | Bit-exact `to_bits()` equality | `0 ULP` (exact bit identity) | `dataspec_joins.rs` + `expr_dsl_extended.rs` |
+| `norm_cdf`, `norm_pdf`, `norm_inv_scalar`, `student_t_cdf_scalar` | `scipy.stats.norm`, `scipy.stats.t` | `abs <= 1e-12` (`norm_inv` `< 1e-13`; `t_cdf` `< 1e-11`) | `alfars-finmath` unit tests + `test_finmath_oracle.py` + `dataspec_panels.rs` + `expr_dsl_extended.rs` |
+| `bs_*`, `bs_implied_vol_*`, `black76_iv_scalar`, `bachelier_iv_scalar` | Closed-form forward/inverse round-trip + `scipy.optimize.brentq` | Price/Greeks `<= 1e-12`; IV `<= 1e-9` | `alfars-finmath` unit tests + `test_finmath_oracle.py` + `dataspec_joins.rs` + `pricing_ops.rs` |
+| `bond_ytm_scalar_with_inclusive`, `cashflow_irr_scalar` | `scipy.optimize.brentq` on exact discounted cashflow schedule | Yield/IRR `<= 1e-9` | `alfars-finmath` unit tests + `test_finmath_oracle.py` + `dataspec_panels.rs` + `expr_dsl_extended.rs` |
+| `tf_binomial_cb_scalar` | Pure-Python reference Tsiveriotis-Fernandes CRR tree | Value `<= 1e-6` (matches AF-071 reference `125.998000`) | `alfars-finmath` unit tests + `test_finmath_oracle.py` + `dataspec_panels.rs` + `expr_dsl_extended.rs` |
+| `merton_dd_scalar` | `scipy.optimize.root` / forward residual substitution $(f_1, f_2)$ | Residual `<= 1e-10`; DD `<= 1e-8` | `alfars-finmath` unit tests + `test_finmath_oracle.py` + `dataspec_panels.rs` + `expr_dsl_extended.rs` |
+| Stage-1 (`alfars-data`) vs. Stage-2 (`alfars-expr`) parity | Bit-exact equality (`==` / `to_bits()`) | `0 ULP` (exact bit identity) | `test_finmath_oracle.py` + `dataspec_joins.rs` + `expr_dsl_extended.rs` |
 
-> Planned Phase 2 follow-up: extract a standalone `py-alfars/tests/oracles/finmath_oracle.py` cross-checking all 5 families directly against `scipy` in CI alongside `alfars-finmath` extraction.
+> Independent Python SciPy oracle active in `py-alfars/tests/oracles/finmath_oracle.py` and gated via `py-alfars/tests/test_finmath_oracle.py`.

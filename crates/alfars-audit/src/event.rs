@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use alfars_core::contracts::distributed_ids::{
+use alfars_contracts::domain_ids::distributed::{
     DistributedResearchErrorCode, MiningWaveId, ResearchTaskId, ResearchWorkerId,
     ResearchWorkerSessionId,
 };
@@ -106,16 +106,16 @@ pub struct ResearchCoordinationAudit {
 // DEBT-081: audit<->domain cycle — ids/emit trait sink (facade); domain payloads float up to the composition root.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AuditPayload {
-    Exec(alfars_core::contracts::risk_exec_facts::ExecFact),
-    Risk(alfars_core::contracts::risk_exec_facts::InterventionRecord),
-    DecisionFact(alfars_core::contracts::decision_facts::DecisionFact),
-    Diag(alfars_core::contracts::diag_ids::DiagReportId),
+    Exec(alfars_contracts::governance::risk_exec_facts::ExecFact),
+    Risk(alfars_contracts::governance::risk_exec_facts::InterventionRecord),
+    DecisionFact(alfars_contracts::governance::decision_facts::DecisionFact),
+    Diag(alfars_contracts::domain_ids::diag::DiagReportId),
     Data(DataChangeDecl),
     Human(super::decisions::DecisionStatement),
     Recon(super::recon::ReconLedgerEntry),
     Security(super::security::SecurityEvent),
     Research(ResearchCoordinationAudit),
-    ArtifactPromotion(alfars_core::contracts::artifact_closure::PromotionBinding),
+    ArtifactPromotion(alfars_contracts::governance::artifact_closure::PromotionBinding),
     Other(String),
 }
 
@@ -143,7 +143,7 @@ pub trait AuditSink {
     /// Persist a strongly-typed L2 `DecisionFact` as a signed `RiskDecision` audit event.
     fn record_decision_fact(
         &mut self,
-        fact: &alfars_core::contracts::decision_facts::DecisionFact,
+        fact: &alfars_contracts::governance::decision_facts::DecisionFact,
     ) -> Result<SignedAuditEvent, AuditError> {
         self.append(
             &AuditEventKind::RiskDecision,
@@ -156,7 +156,7 @@ pub trait AuditSink {
     fn record_artifact_promotion(
         &mut self,
         actor: &str,
-        binding: &alfars_core::contracts::artifact_closure::PromotionBinding,
+        binding: &alfars_contracts::governance::artifact_closure::PromotionBinding,
     ) -> Result<SignedAuditEvent, AuditError> {
         self.append(
             &AuditEventKind::ArtifactPromotion,

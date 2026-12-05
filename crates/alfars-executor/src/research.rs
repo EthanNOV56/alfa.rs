@@ -7,7 +7,7 @@ use crate::serial_matrix::{
     OrderExecutionModel, RebalanceSchedule, TradableState, TradingConstraints, serial_matrix_t2,
 };
 use crate::{ExecError, Fill, IdempotencyKey, MarketBar, execute_targets_against_bars};
-use alfars_core::contracts::strat_risk_ids::SamplingSemantics;
+use alfars_contracts::domain_ids::strat_risk::SamplingSemantics;
 use alfars_core::time::{DateRange, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::{
     AdjustmentAnchor, ColumnSlice, FeedStream, FieldName, InstrumentId, Panel, PanelCore,
@@ -645,7 +645,7 @@ pub struct ResearchResult {
 
 // cr-068: PartialEq added — diag's ScreenSection (I-20 bitwise passthrough
 // lock) embeds the report inside PartialEq report structs.
-pub use alfars_core::contracts::exec_decls::BacktestReport;
+pub use alfars_contracts::legacy::exec_decls::BacktestReport;
 
 pub struct ResearchMode {
     _private: (),

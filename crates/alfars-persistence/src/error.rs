@@ -140,13 +140,13 @@ impl fmt::Display for PersistenceError {
 
 impl std::error::Error for PersistenceError {}
 
-impl From<alfars_core::contracts::warehouse_ids::WarehouseIdError> for PersistenceError {
-    fn from(error: alfars_core::contracts::warehouse_ids::WarehouseIdError) -> Self {
+impl From<alfars_contracts::domain_ids::warehouse::WarehouseIdError> for PersistenceError {
+    fn from(error: alfars_contracts::domain_ids::warehouse::WarehouseIdError) -> Self {
         match error {
-            alfars_core::contracts::warehouse_ids::WarehouseIdError::Integrity(reason) => {
+            alfars_contracts::domain_ids::warehouse::WarehouseIdError::Integrity(reason) => {
                 Self::Integrity(reason)
             }
-            alfars_core::contracts::warehouse_ids::WarehouseIdError::LimitExceeded(reason) => {
+            alfars_contracts::domain_ids::warehouse::WarehouseIdError::LimitExceeded(reason) => {
                 Self::LimitExceeded(reason)
             }
         }

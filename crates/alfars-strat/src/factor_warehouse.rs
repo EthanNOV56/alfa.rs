@@ -13,8 +13,8 @@ use crate::{
     ModelId, ModelVersion, SignalMapping, SignalValues, SynthesisMethod, SynthesisParamVersionId,
     WeightAdjustmentRecord, WeightVersion,
 };
-use alfars_core::contracts::audit_ids::DecisionEventId;
-use alfars_core::contracts::warehouse_ids::{
+use alfars_contracts::domain_ids::audit::DecisionEventId;
+use alfars_contracts::domain_ids::warehouse::{
     FactorValueContentId, FactorValueId, PerformanceSnapshotId,
 };
 use alfars_core::time::{DateRange, TradingDate};

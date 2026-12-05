@@ -9,7 +9,7 @@ use super::{
     DailyStyleDeclaration, DailyStyleMissingReason, DailyStyleReport, RiskError, RiskService,
     StyleExposureView,
 };
-use alfars_core::contracts::data_views::{
+use alfars_contracts::market::data_views::{
     DailyStyleInputView, DailyStyleProjectionView, IndustryMembershipView,
 };
 

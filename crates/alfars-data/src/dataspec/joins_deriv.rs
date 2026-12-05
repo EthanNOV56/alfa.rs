@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use ahash::AHashMap;
-use alfars_core::finmath::{bs_implied_vol_option_scalar, bs_option_delta_scalar};
+use alfars_finmath::{BsOptionIvParams, bs_implied_vol_option_scalar, bs_option_delta_scalar};
 use arrow::array::{Array, StringBuilder};
 use chrono::{Datelike, NaiveDate};
 
@@ -1274,9 +1274,17 @@ pub(super) fn exec_option_surface_join(
                 }
                 let rf = c.rf_override.unwrap_or(default_rf);
                 let q = c.q_override.unwrap_or(default_q);
-                let iv = bs_implied_vol_option_scalar(
-                    c.price, spot, c.strike, rf, q, tau, c.is_call, 1e-4, 5.0,
-                );
+                let iv = bs_implied_vol_option_scalar(BsOptionIvParams {
+                    option_price: c.price,
+                    spot,
+                    strike: c.strike,
+                    rf,
+                    q,
+                    tau,
+                    is_call: c.is_call,
+                    min_vol: 1e-4,
+                    max_vol: 5.0,
+                });
                 if !iv.is_finite() {
                     continue;
                 }

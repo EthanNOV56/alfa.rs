@@ -1,7 +1,7 @@
 //! ADR-006 Wave 2: pure value-returning `DecisionFact` verification for `alfars-risk`.
 
-use alfars_core::contracts::audit_ids::ApprovalId;
-use alfars_core::contracts::decision_facts::{
+use alfars_contracts::domain_ids::audit::ApprovalId;
+use alfars_contracts::governance::decision_facts::{
     BreakerVerdictFact, DecisionFact, RiskInterventionFact,
 };
 use alfars_core::time::{FrozenClock, Timestamp};

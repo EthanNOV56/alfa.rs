@@ -18,7 +18,7 @@ pub mod rituals;
 pub mod sched;
 pub mod security;
 
-pub use alfars_core::contracts::audit_ids::DecisionEventId;
+pub use alfars_contracts::domain_ids::audit::DecisionEventId;
 pub use archive::{ArchiveId, ArchiveResult, IntegrityReport, RetentionKind, RetentionPolicy};
 pub use compliance::{
     ComplianceRegister, DataAuthorization, DisclosureBinding, ObligationStatus,
@@ -44,7 +44,7 @@ use alfars_core::time::{DateRange, Timestamp};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-pub use alfars_core::contracts::audit_ids::ApprovalId;
+pub use alfars_contracts::domain_ids::audit::ApprovalId;
 
 pub struct AuditSinkHandle {
     state: Arc<Mutex<AuditState>>,
@@ -191,7 +191,7 @@ impl AuditEngine {
     /// Persist a strongly-typed L2 `DecisionFact` as a signed `RiskDecision` audit event.
     pub fn record_decision_fact(
         &mut self,
-        fact: &alfars_core::contracts::decision_facts::DecisionFact,
+        fact: &alfars_contracts::governance::decision_facts::DecisionFact,
     ) -> Result<SignedAuditEvent, AuditError> {
         lock_state(&self.state)?.append_inner(
             &AuditEventKind::RiskDecision,
@@ -206,7 +206,7 @@ impl AuditEngine {
     pub fn record_artifact_promotion(
         &mut self,
         actor: &str,
-        binding: &alfars_core::contracts::artifact_closure::PromotionBinding,
+        binding: &alfars_contracts::governance::artifact_closure::PromotionBinding,
     ) -> Result<SignedAuditEvent, AuditError> {
         binding
             .validate()
@@ -492,12 +492,12 @@ mod lane4_tests {
 
     #[test]
     fn audit_records_structured_decision_facts() {
-        use alfars_core::contracts::decision_facts::{
+        use alfars_contracts::domain_ids::strat_risk::RelaxEventId;
+        use alfars_contracts::governance::decision_facts::{
             BreakerVerdictFact, DecisionFact, RelaxCategory, RelaxDecisionFact,
             RiskInterventionFact,
         };
-        use alfars_core::contracts::risk_exec_facts::{InterventionMode, RiskDecision};
-        use alfars_core::contracts::strat_risk_ids::RelaxEventId;
+        use alfars_contracts::governance::risk_exec_facts::{InterventionMode, RiskDecision};
 
         let mut e = engine();
         let mut sink = AuditSinkHandle::from_engine(&e);
@@ -559,7 +559,7 @@ mod lane4_tests {
 
     #[test]
     fn audit_records_and_queries_artifact_promotion_and_rejects_unsigned() {
-        use alfars_core::contracts::artifact_closure::{
+        use alfars_contracts::governance::artifact_closure::{
             ArtifactClosureId, ArtifactKind, PromotionBinding,
         };
 

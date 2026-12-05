@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use alfars_core::finmath::bs_call_price_and_vega;
 use alfars_core::time::{Date, Frequency, Timestamp, TradingDate};
 use alfars_data::{
     AssetClass, BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion,
@@ -14,6 +13,7 @@ use alfars_expr::{
     EvalEngine, ExprInput, FactorError, FactorId, OperatorRegistry, PreparedEvalRequest,
     parse_checked_expression,
 };
+use alfars_finmath::bs_call_price_and_vega;
 use ndarray::Array2;
 
 /// Build a canonical multi-field daily `Panel` from `(field_name, rows_x_instr)` matrices.

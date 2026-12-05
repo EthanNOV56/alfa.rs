@@ -11,9 +11,9 @@ use alfars_data::ColumnSlice;
 use alfars_expr::FactorValue;
 use serde::{Deserialize, Serialize};
 
-pub use alfars_core::contracts::signal::{MappingShape, SignConvention, SignalMapping};
+pub use alfars_contracts::alpha::signal::{MappingShape, SignConvention, SignalMapping};
 
-pub use alfars_core::contracts::strat_risk_ids::SamplingSemantics;
+pub use alfars_contracts::domain_ids::strat_risk::SamplingSemantics;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MissingAction {
@@ -43,7 +43,7 @@ impl MissingHandling {
     }
 }
 
-pub use alfars_core::contracts::strat_risk_ids::StratId;
+pub use alfars_contracts::domain_ids::strat_risk::StratId;
 
 #[derive(Serialize)]
 struct FingerprintView<'a> {

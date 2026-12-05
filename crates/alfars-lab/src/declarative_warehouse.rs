@@ -26,9 +26,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use alfars_core::finmath::{norm_cdf, norm_inv_scalar};
 use alfars_core::time::{Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate};
 use alfars_expr::OperatorRegistry;
+use alfars_finmath::{norm_cdf, norm_inv_scalar};
 
 use super::AlfarsLab;
 use super::error::LabError;

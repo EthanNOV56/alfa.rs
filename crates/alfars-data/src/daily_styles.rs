@@ -602,9 +602,9 @@ impl AssembledDataEnv {
     }
 }
 
-pub use alfars_core::contracts::data_views::EffectiveChannelView as EffectiveChannel;
+pub use alfars_contracts::market::data_views::EffectiveChannelView as EffectiveChannel;
 
-impl alfars_core::contracts::data_views::DailyStyleObservationsView for DailyStyleObservations {
+impl alfars_contracts::market::data_views::DailyStyleObservationsView for DailyStyleObservations {
     fn at(&self) -> Timestamp {
         self.at()
     }
@@ -659,41 +659,41 @@ impl alfars_core::contracts::data_views::DailyStyleObservationsView for DailySty
     fn field_values(
         &self,
         name: &str,
-    ) -> Result<&[f64], alfars_core::contracts::data_views::DataViewError> {
+    ) -> Result<&[f64], alfars_contracts::market::data_views::DataViewError> {
         self.panel()
             .field_values(&FieldName::new(name))
-            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+            .map_err(|e| alfars_contracts::market::data_views::DataViewError::new(e.to_string()))
     }
 
     fn field_missing(
         &self,
         name: &str,
-    ) -> Result<&[Option<MissingReason>], alfars_core::contracts::data_views::DataViewError> {
+    ) -> Result<&[Option<MissingReason>], alfars_contracts::market::data_views::DataViewError> {
         self.panel()
             .field_missing(&FieldName::new(name))
-            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+            .map_err(|e| alfars_contracts::market::data_views::DataViewError::new(e.to_string()))
     }
 
     fn effective_channel(
         &self,
         name: &str,
     ) -> Result<
-        alfars_core::contracts::data_views::EffectiveChannelView<'_>,
-        alfars_core::contracts::data_views::DataViewError,
+        alfars_contracts::market::data_views::EffectiveChannelView<'_>,
+        alfars_contracts::market::data_views::DataViewError,
     > {
         effective_channel(self, name)
-            .map_err(|e| alfars_core::contracts::data_views::DataViewError::new(e.to_string()))
+            .map_err(|e| alfars_contracts::market::data_views::DataViewError::new(e.to_string()))
     }
 }
 
-impl alfars_core::contracts::data_views::DailyStyleInputView for DailyStyleInput {
+impl alfars_contracts::market::data_views::DailyStyleInputView for DailyStyleInput {
     fn observations_view(
         &self,
-    ) -> &dyn alfars_core::contracts::data_views::DailyStyleObservationsView {
+    ) -> &dyn alfars_contracts::market::data_views::DailyStyleObservationsView {
         self.observations()
     }
 
-    fn industries_view(&self) -> &dyn alfars_core::contracts::data_views::IndustryMembershipView {
+    fn industries_view(&self) -> &dyn alfars_contracts::market::data_views::IndustryMembershipView {
         self.benchmark_universe().industries()
     }
 

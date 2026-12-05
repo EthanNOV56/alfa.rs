@@ -88,7 +88,7 @@ impl FactorCostProfile {
     }
 }
 
-pub use alfars_core::contracts::exec_decls::{
+pub use alfars_contracts::legacy::exec_decls::{
     ExecutionBenchmark, OrderExecutionModel, SerialLocalTimeOfDay as LocalTimeOfDay, SizingPolicy,
 };
 

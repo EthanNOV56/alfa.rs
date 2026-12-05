@@ -26,7 +26,7 @@ use nalgebra::{DMatrix, SymmetricEigen};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
-use alfars_core::finmath::{norm_cdf, norm_inv_scalar};
+use alfars_finmath::{norm_cdf, norm_inv_scalar};
 
 use super::error::LabError;
 

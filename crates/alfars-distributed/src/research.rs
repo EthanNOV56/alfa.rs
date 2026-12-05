@@ -113,7 +113,7 @@ fn hash_canonical<T: Serialize>(domain: &[u8], value: &T) -> Result<String, LabE
     Ok(format!("{:x}", digest.finalize()))
 }
 
-pub use alfars_core::contracts::distributed_ids::{
+pub use alfars_contracts::domain_ids::distributed::{
     DistributedResearchErrorCode, MiningWaveId, MiningWaveSpecId, ResearchTaskCheckpointId,
     ResearchTaskId, ResearchTaskReceiptId, ResearchWorkerId, ResearchWorkerSessionId,
 };

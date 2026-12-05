@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use alfars_audit::{AuditEngine, AuditEventKind, AuditQuery, SignerHandle};
-use alfars_core::contracts::audit_ids::ApprovalId;
+use alfars_contracts::domain_ids::audit::ApprovalId;
 use alfars_core::ids::StorageHandle;
 use alfars_core::time::{FrozenClock, Timestamp};
 use alfars_persistence::{Checkpoint, CheckpointStore, PersistenceError, PersistenceStore};

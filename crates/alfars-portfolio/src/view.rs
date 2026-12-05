@@ -4,7 +4,7 @@ use crate::merge::NetInstruction;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::Timestamp;
 
-pub use alfars_core::contracts::strat_risk_ids::NetPositionView;
+pub use alfars_contracts::domain_ids::strat_risk::NetPositionView;
 
 /// Aggregate net instructions into the portfolio view (spec §1.11; the view
 /// snapshot time is declared by the caller — consumers pass their own `at`).

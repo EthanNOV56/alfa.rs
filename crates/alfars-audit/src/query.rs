@@ -109,13 +109,13 @@ fn payload_subject(payload: &super::event::AuditPayload) -> String {
         super::event::AuditPayload::Human(d) => format!("{} {}", d.decision_id, d.subject),
         super::event::AuditPayload::Data(d) => d.dataset.0.to_string(),
         super::event::AuditPayload::DecisionFact(f) => match f {
-            alfars_core::contracts::decision_facts::DecisionFact::RiskIntervention(v) => {
+            alfars_contracts::governance::decision_facts::DecisionFact::RiskIntervention(v) => {
                 format!("risk-intervention {}", v.actor)
             }
-            alfars_core::contracts::decision_facts::DecisionFact::RelaxDecision(v) => {
+            alfars_contracts::governance::decision_facts::DecisionFact::RelaxDecision(v) => {
                 format!("relax-decision {} {}", v.level, v.reason)
             }
-            alfars_core::contracts::decision_facts::DecisionFact::BreakerVerdict(v) => {
+            alfars_contracts::governance::decision_facts::DecisionFact::BreakerVerdict(v) => {
                 format!("breaker-verdict {}->{}", v.from_state, v.to_state)
             }
         },

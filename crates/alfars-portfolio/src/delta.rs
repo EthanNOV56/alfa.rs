@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alfars_core::contracts::account_snapshot::TieredAccountSnapshot;
+use alfars_contracts::trading::account_snapshot::TieredAccountSnapshot;
 use alfars_core::ids::InstrumentId;
 
 use crate::error::PortfolioError;
@@ -194,8 +194,8 @@ mod tests {
     use super::*;
     use crate::plan::OrderSide;
     use crate::semantics::{PositionSemantics, PriceTiming, SemanticsKind};
-    use alfars_core::contracts::account_snapshot::PositionTier;
-    use alfars_core::contracts::risk_exec_facts::AccountId;
+    use alfars_contracts::governance::risk_exec_facts::AccountId;
+    use alfars_contracts::trading::account_snapshot::PositionTier;
     use alfars_core::time::Timestamp;
 
     fn semantics() -> PositionSemantics {
