@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::{Date, DateRange, Frequency, ResampleRule, Timestamp};
+use alfars_core::time::{Date, DateRange, Frequency, ResampleRule, Timestamp};
 use alfars_data::universe::ResolvedUniverseSelection;
 use alfars_data::{
     DataVersion, DatasetHandle, FieldName, ResolvedExplicitUniverseSelection, SchemaVersion,
@@ -2846,7 +2846,7 @@ fn coverage_to_wire(coverage: &CoverageDecl) -> Result<CoverageWire, FactorError
     Ok(CoverageWire {
         covered_range: coverage
             .covered_range
-            .map(|range| (range.start.days(), range.end.days())),
+            .map(|range| (range.start().days(), range.end().days())),
         min_coverage_bits: coverage.min_coverage.to_bits(),
         expected_missing_ratio_bits: coverage.expected_missing_ratio.to_bits(),
         changes_watch: coverage.changes_watch,
@@ -3478,8 +3478,8 @@ fn encode_market_params(params: &MarketParamsDecl, out: &mut Canonical) -> Resul
 
 fn encode_coverage(coverage: &CoverageDecl, out: &mut Canonical) -> Result<(), FactorError> {
     out.option(coverage.covered_range.as_ref(), |out, range| {
-        out.u32(range.start.0);
-        out.u32(range.end.0);
+        out.u32(range.start().days());
+        out.u32(range.end().days());
     });
     out.finite_f64(coverage.min_coverage)?;
     out.finite_f64(coverage.expected_missing_ratio)?;

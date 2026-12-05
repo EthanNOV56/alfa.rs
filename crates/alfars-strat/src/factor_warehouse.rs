@@ -17,7 +17,7 @@ use alfars_core::contracts::audit_ids::DecisionEventId;
 use alfars_core::contracts::warehouse_ids::{
     FactorValueContentId, FactorValueId, PerformanceSnapshotId,
 };
-use alfars_core::temporal::{DateRange, TradingDate};
+use alfars_core::time::{DateRange, TradingDate};
 use alfars_data::{InstrumentId, MissingReason, StablePanelVersion};
 use alfars_expr::{FactorEvaluationId, FactorReleaseId, FactorResearchScopeId};
 
@@ -32,7 +32,7 @@ impl<'de> DeserializeSeed<'de> for BoundedStringSeed {
     where
         D: Deserializer<'de>,
     {
-        alfars_core::resource::deserialize_string(deserializer)
+        String::deserialize(deserializer)
     }
 }
 
@@ -81,7 +81,7 @@ const STRAT_REFERENCE_LABEL_RELEASE_BYTES: usize = 16;
 const LIGHTGBM_TREE_WORKSPACE_BYTES_PER_LEAF_ITERATION: usize = 256;
 
 pub fn native_lgbm_producer_code_hash() -> &'static str {
-    alfars_core::build_info::git_hash()
+    alfars_core::provenance::git_hash()
 }
 
 fn hash<T: Serialize>(domain: &[u8], value: &T) -> Result<String, StratError> {
@@ -125,9 +125,7 @@ pub struct LgbmTrainingDecl {
     pub seed: u64,
     pub num_threads: usize,
     pub histogram_pool_size_mb: usize,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub package_version: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub producer_code_hash: String,
     pub max_model_bytes_per_window: usize,
     pub max_artifact_series_bytes: usize,
@@ -310,7 +308,6 @@ impl StratBenchmarkDecl {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StratRunRequest {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub release_ids: Vec<FactorReleaseId>,
     pub method: SynthesisMethod,
     pub lgbm: Option<LgbmTrainingDecl>,
@@ -381,9 +378,7 @@ pub struct StratFactorInput {
     pub value_id: FactorValueId,
     pub value_content_id: FactorValueContentId,
     pub performance_id: PerformanceSnapshotId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub factor_value_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub strict_binding_fingerprint: String,
 }
 
@@ -393,17 +388,11 @@ pub struct StratInputSnapshot {
     pub format_version: u16,
     pub request: StratRunRequest,
     pub research_scope_id: FactorResearchScopeId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub inputs: Vec<StratFactorInput>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub common_label_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub dates: Vec<TradingDate>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub instruments: Vec<InstrumentId>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub calendar_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 
@@ -469,9 +458,7 @@ impl StratInputSnapshot {
 #[serde(deny_unknown_fields)]
 pub enum StratCommonLabelMissingReason {
     BindingIntersection {
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
         missing_binding_ordinals: Vec<u32>,
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
         ordered_source_reason_fingerprint: String,
     },
 }
@@ -480,18 +467,12 @@ pub enum StratCommonLabelMissingReason {
 #[serde(deny_unknown_fields)]
 pub struct StratCommonLabel {
     pub format_version: u16,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec_string")]
     pub ordered_binding_fingerprints: Vec<String>,
     pub label_panel_version: StablePanelVersion,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub dates: Vec<TradingDate>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub instruments: Vec<InstrumentId>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub values: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub missing: Vec<Option<StratCommonLabelMissingReason>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 
@@ -688,9 +669,7 @@ pub struct StratResourcePlan {
     pub max_artifact_series_bytes: u64,
     pub maximum_reference_bytes: u64,
     pub native_training_reservation_bytes: u64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub stage_peaks: Vec<StratStageAllocation>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 
@@ -966,28 +945,19 @@ impl StratResourcePlan {
 #[serde(deny_unknown_fields)]
 pub struct StratTrainingBatch {
     pub format_version: u16,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub preparation_id: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub feature_release_ids: Vec<FactorReleaseId>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub dates: Vec<TradingDate>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub instruments: Vec<InstrumentId>,
     pub layout: StratTrainingLayout,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub factor_values: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub factor_missing: Vec<Option<MissingReason>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub labels: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub label_missing: Vec<Option<StratCommonLabelMissingReason>>,
     pub fit_window: DateRange,
     pub inference_window: DateRange,
     pub training: LgbmTrainingDecl,
     pub resource_plan: StratResourcePlan,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 
@@ -1098,13 +1068,9 @@ pub struct LgbmWindowArtifact {
     pub ordinal: usize,
     pub training_window: DateRange,
     pub inference_window: DateRange,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub model_bytes: Vec<u8>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub predictions: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub feature_importance: Vec<f64>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 
@@ -1128,15 +1094,10 @@ impl LgbmWindowArtifact {
 #[serde(deny_unknown_fields)]
 pub struct LgbmArtifactSeries {
     pub format_version: u16,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub preparation_id: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub package_version: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub producer_code_hash: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub windows: Vec<LgbmWindowArtifact>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 
@@ -1260,13 +1221,10 @@ impl LgbmArtifactSeries {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StratOwnerSynthesisRecord {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub input_snapshot_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub ordered_release_decision_event_ids: Vec<DecisionEventId>,
     pub effective_date: TradingDate,
     pub supersedes: Option<SynthesisParamVersionId>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 
@@ -1333,24 +1291,16 @@ impl SynthesisVersionGovernance {
 #[serde(deny_unknown_fields)]
 pub struct StratRecord {
     pub format_version: u16,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub preparation_id: String,
     pub request: StratRunRequest,
     pub research_scope_id: FactorResearchScopeId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub inputs: Vec<StratFactorInput>,
     pub parameter_version: Option<WeightVersion>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub model_versions: Vec<ModelVersion>,
-    #[serde(
-        default,
-        deserialize_with = "alfars_core::resource::deserialize_option_string"
-    )]
+    #[serde(default)]
     pub model_artifact_fingerprint: Option<String>,
     pub signal: SignalValues,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub benchmark_comparison_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 
@@ -1452,12 +1402,12 @@ pub fn native_lightgbm_model_id() -> ModelId {
 mod tests {
     use super::*;
     use crate::{BuiltinMethod, synthesize_owner_builtin};
-    use alfars_core::temporal::{Date, DateRange, TradingDate};
+    use alfars_core::time::{Date, DateRange, TradingDate};
     use alfars_data::{StableCalendarVersion, StablePriceBasis};
     use alfars_expr::{FactorId, FactorReleaseId};
 
     #[test]
-    fn strat_owner_synthesis_final_vec_reservation_is_fallible() {
+    fn strat_owner_synthesis_roundtrip_preserves_fields() {
         let record = StratOwnerSynthesisRecord {
             input_snapshot_fingerprint: "a".repeat(64),
             ordered_release_decision_event_ids: vec![
@@ -1469,10 +1419,20 @@ mod tests {
             deterministic_fingerprint: "d".repeat(64),
         };
         let bytes = serde_json::to_vec(&record).expect("owner synthesis wire");
-        alfars_core::resource::fail_next_owner_reservation_for_test();
-        let error = serde_json::from_slice::<StratOwnerSynthesisRecord>(&bytes)
-            .expect_err("injected owner synthesis reservation must reject");
-        assert!(error.to_string().contains("resource limit:"));
+        let decoded: StratOwnerSynthesisRecord =
+            alfars_core::codec::json::deserialize_json_bounded(
+                &bytes,
+                alfars_core::codec::json::JsonLimits::new(bytes.len(), 16),
+            )
+            .expect("owner synthesis bounded json");
+        assert_eq!(decoded, record);
+        assert!(
+            alfars_core::codec::json::deserialize_json_bounded::<StratOwnerSynthesisRecord>(
+                &bytes,
+                alfars_core::codec::json::JsonLimits::new(bytes.len() - 1, 16),
+            )
+            .is_err()
+        );
     }
 
     fn regression_owners() -> (
@@ -1569,7 +1529,7 @@ mod tests {
                 DecisionEventId::parse("1".repeat(64)).unwrap(),
                 DecisionEventId::parse("2".repeat(64)).unwrap(),
             ],
-            effective_date: TradingDate::from_u64(4),
+            effective_date: TradingDate::from_days(4),
             supersedes: None,
             deterministic_fingerprint: String::new(),
         }

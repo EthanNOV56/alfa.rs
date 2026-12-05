@@ -11,7 +11,7 @@
 
 ```text
 crates/alfars-core/src/
-├── time.rs                  # Module root & public facade (transitional `temporal` alias in lib.rs)
+├── time.rs                  # Module root & public facade (canonical `alfars_core::time`)
 └── time/
     ├── error.rs             # [Leaf] Unified recoverable error domain for time, timezone, frequency & calendar
     ├── primitive.rs         # [Leaf] Timezone-agnostic temporal primitives & ranges
@@ -35,4 +35,4 @@ crates/alfars-core/src/
 - **Error vs. panic boundary**:
   - Invalid dates, out-of-range conversions, invalid timezone offsets, calendar assembly conflicts, out-of-coverage queries, visibility breaches, and explicit staleness checks are **recoverable errors**.
   - Consuming an already-superseded calendar snapshot through an infallible read accessor is an **unrecoverable lifecycle invariant breach** (fail-fast rather than silently corrupting PIT alignment).
-- **Minimal surface**: Unwired historical concepts with zero external consumers are omitted from the target architecture; active legacy APIs transition via deprecation.
+- **Minimal surface**: Unwired historical concepts and legacy unsafe/ambiguous surfaces are removed directly across the internal workspace rather than carried as deprecated compatibility shims.

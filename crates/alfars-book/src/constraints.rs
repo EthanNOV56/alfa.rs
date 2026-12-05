@@ -8,10 +8,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConstraintSource {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub name: String,
     pub declaration: alfars_risk::ConstraintDeclId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub version: String,
 }
 
@@ -143,7 +141,7 @@ pub fn assemble(
                         model: alfars_risk::RiskModelId::new(0),
                         dimension: d.source.clone(),
                         value: 0.0,
-                        at: alfars_core::temporal::Timestamp::from_u64(0),
+                        at: alfars_core::time::Timestamp::from_micros(0),
                     },
                 });
             }

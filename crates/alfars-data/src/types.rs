@@ -1,4 +1,4 @@
-use alfars_core::temporal::{
+use alfars_core::time::{
     CalendarSemantics, Date, DateRange, Duration, FieldArrival, Frequency, Timestamp, TradingDate,
     VisibilityCtx,
 };
@@ -10,7 +10,13 @@ use std::sync::{Arc, Mutex};
 // §1.2 identifiers and master-data types
 // ---------------------------------------------------------------------------
 
-pub use alfars_core::ids::{InstrumentId, IssuerId, SourceId, VarietyId};
+pub use alfars_core::ids::{InstrumentId, SourceId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IssuerId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VarietyId(pub u64);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SourceCode {
@@ -559,7 +565,7 @@ impl FeedStream {
         };
         let mut admitted = Vec::new();
         while let Some(front) = q.front() {
-            if ctx.admits(&front.timestamp()) {
+            if ctx.admits(front.timestamp()) {
                 if let Some(ev) = q.pop_front() {
                     admitted.push(ev);
                 }
@@ -1033,7 +1039,7 @@ pub enum AlertLevel {
 // §1.5 calendar data types (re-exported from alfars-core::temporal)
 // ---------------------------------------------------------------------------
 
-pub use alfars_core::temporal::{
+pub use alfars_core::time::{
     CalendarChange, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion, DayTag,
 };
 

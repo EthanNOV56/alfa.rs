@@ -10,7 +10,7 @@ use crate::lob_experiment::{
 };
 use crate::order::OrderSide;
 use crate::portfolio_t4::PortfolioLevelBook;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use alfars_data::lob_experiment::{CorpusCase, QuoteRow};
 use std::collections::{BTreeMap, BTreeSet};
 

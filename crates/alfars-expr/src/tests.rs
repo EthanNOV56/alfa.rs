@@ -15,7 +15,7 @@ use super::operator::{
 };
 use super::{Expr, OperatorRegistry, ValueType};
 use crate::parser::{parse_expression, parse_program};
-use alfars_core::temporal::{Frequency, ResampleRule};
+use alfars_core::time::{Frequency, ResampleRule};
 
 fn platform() -> OperatorRegistry {
     OperatorRegistry::platform()
@@ -1117,7 +1117,7 @@ fn lane2_parser_golden() {
 
 use approx::assert_relative_eq;
 
-use alfars_core::temporal::{Date, DateRange, Timestamp, TradingDate};
+use alfars_core::time::{Date, DateRange, Timestamp, TradingDate};
 use alfars_data::{
     AssetClass, BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion,
     CaliberDecl, DataVersion, DatasetDescriptor, DatasetHandle, DatasetRegistry, DisclosureDecl,
@@ -1149,7 +1149,7 @@ pub(super) fn regression_panel(mut fields: Vec<(&str, Vec<Vec<f64>>)>) -> Panel 
     }));
 
     let dates = (1..=row_count)
-        .map(|day| TradingDate::from_u64(day as u64))
+        .map(|day| TradingDate::from_days(day as u64))
         .collect::<Vec<_>>();
     let instruments = (1..=instrument_count)
         .map(|id| InstrumentId::new(id as u64))
@@ -1321,19 +1321,17 @@ fn real_field_panel(
     .expect("real factor PanelSpec");
     let panel = pool
         .panel(
-            &alfars_core::temporal::VisibilityCtx::Research(
-                alfars_core::temporal::ResearchCtx::new(
-                    alfars_core::temporal::ResearchCutoff::Instant(
-                        alfars_core::temporal::Timestamp::from_micros(
-                            as_of
-                                .micros()
-                                .checked_add(1)
-                                .expect("real fixture as_of admits a successor instant"),
-                        ),
+            &alfars_core::time::VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
+                alfars_core::time::ResearchCutoff::Instant(
+                    alfars_core::time::Timestamp::from_micros(
+                        as_of
+                            .micros()
+                            .checked_add(1)
+                            .expect("real fixture as_of admits a successor instant"),
                     ),
-                    0,
                 ),
-            ),
+                0,
+            )),
             &calendar,
             &spec,
         )
@@ -6418,7 +6416,7 @@ fn lane2_ts_decay_direction() {
 fn lane2_engine_entry_hygiene() {
     let bad = PanelCore::try_new(
         1,
-        vec![TradingDate::from_u64(1)],
+        vec![TradingDate::from_days(1)],
         vec![InstrumentId::new(1)],
         vec![f64::INFINITY],
         vec![None],
@@ -6643,16 +6641,16 @@ fn seam_serde_roundtrip_identity_types() {
     use crate::FactorId;
     use crate::audit::ApprovalId;
     use crate::risk::{ConstraintDeclId, Exposure, RiskModelId};
-    use alfars_core::temporal::{Date, DateRange, Timestamp, TradingDate};
+    use alfars_core::time::{Date, DateRange, Timestamp, TradingDate};
     use alfars_data::{InstrumentId, MissingReason};
     let cases: Vec<(String, serde_json::Value)> = vec![
         (
             "TradingDate".into(),
-            serde_json::to_value(TradingDate::from_u64(7)).unwrap(),
+            serde_json::to_value(TradingDate::from_days(7)).unwrap(),
         ),
         (
             "Timestamp".into(),
-            serde_json::to_value(Timestamp::from_u64(9)).unwrap(),
+            serde_json::to_value(Timestamp::from_micros(9)).unwrap(),
         ),
         (
             "Date".into(),
@@ -6695,7 +6693,7 @@ fn seam_serde_roundtrip_identity_types() {
                 model: RiskModelId::new(6),
                 dimension: "d".into(),
                 value: 0.5,
-                at: Timestamp::from_u64(1),
+                at: Timestamp::from_micros(1),
             })
             .unwrap(),
         ),
@@ -7659,7 +7657,7 @@ fn date_to_yyyymmdd(d: Date) -> i64 {
     // through the existing formatting helper used in mod.rs (fmt_day).
     let text = format!(
         "{}",
-        alfars_core::temporal::Date::from_days(d.days())
+        alfars_core::time::Date::from_days(d.days())
             .as_naive()
             .format("%Y%m%d")
     );

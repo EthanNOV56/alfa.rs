@@ -1,7 +1,7 @@
 //! Shared real-lake Linux Opt fixture exposed under `#[cfg(any(test, feature = "test-support"))]`.
 
 use alfars_audit::{AuditEngine, SignerHandle};
-use alfars_core::temporal::FrozenClock;
+use alfars_core::time::FrozenClock;
 use alfars_data::StorageHandle;
 use alfars_persistence::PersistenceStore;
 
@@ -132,7 +132,7 @@ max_task_allocation_bytes = 2147483648
         .expect("stock_1d dataset handle");
     let scope = env.scope.clone();
     let route = env.routes["1d"].clone();
-    let cutoff = alfars_core::temporal::Timestamp::from_civil_utc(2026, 8, 27, 23, 59, 59, 999_999)
+    let cutoff = alfars_core::time::Timestamp::from_civil_utc(2026, 8, 27, 23, 59, 59, 999_999)
         .expect("review cutoff");
     let clock = FrozenClock::new(cutoff);
     let persistence = PersistenceStore::new(
@@ -145,7 +145,7 @@ max_task_allocation_bytes = 2147483648
         dataset,
         schema: alfars_data::SchemaVersion { major: 1, minor: 0 },
         fingerprint: format!("config:{scope}:{route}"),
-        created_at: alfars_core::temporal::Timestamp::from_micros(0),
+        created_at: alfars_core::time::Timestamp::from_micros(0),
         supersedes: None,
     }));
     lab.bind_profile(&scope, None);
@@ -156,9 +156,9 @@ max_task_allocation_bytes = 2147483648
     lab.bind_factor_warehouse(warehouse_config, profile)
         .expect("bind real factor warehouse");
     lab.set_cutoff(cutoff).expect("set research cutoff");
-    let data_range = alfars_core::temporal::DateRange::new(
-        alfars_core::temporal::Date::from_civil(2024, 1, 2).expect("valid start date"),
-        alfars_core::temporal::Date::from_civil(2024, 6, 14).expect("valid end date"),
+    let data_range = alfars_core::time::DateRange::new(
+        alfars_core::time::Date::from_civil(2024, 1, 2).expect("valid start date"),
+        alfars_core::time::Date::from_civil(2024, 6, 14).expect("valid end date"),
     )
     .expect("valid data range");
     lab.set_data_range(data_range).expect("set factor window");
@@ -289,14 +289,14 @@ max_task_allocation_bytes = 2147483648
         release_ids: release_ids.clone(),
         method: alfars_strat::SynthesisMethod::Model(alfars_strat::native_lightgbm_model_id()),
         lgbm: Some(lgbm),
-        fit_window: alfars_core::temporal::DateRange::new(
-            alfars_core::temporal::Date::from_civil(2024, 1, 2).expect("valid fit start"),
-            alfars_core::temporal::Date::from_civil(2024, 4, 30).expect("valid fit end"),
+        fit_window: alfars_core::time::DateRange::new(
+            alfars_core::time::Date::from_civil(2024, 1, 2).expect("valid fit start"),
+            alfars_core::time::Date::from_civil(2024, 4, 30).expect("valid fit end"),
         )
         .expect("valid fit window"),
-        inference_window: alfars_core::temporal::DateRange::new(
-            alfars_core::temporal::Date::from_civil(2024, 5, 6).expect("valid infer start"),
-            alfars_core::temporal::Date::from_civil(2024, 5, 20).expect("valid infer end"),
+        inference_window: alfars_core::time::DateRange::new(
+            alfars_core::time::Date::from_civil(2024, 5, 6).expect("valid infer start"),
+            alfars_core::time::Date::from_civil(2024, 5, 20).expect("valid infer end"),
         )
         .expect("valid inference window"),
         mapping: alfars_strat::SignalMapping::new(
@@ -325,7 +325,7 @@ max_task_allocation_bytes = 2147483648
 
     let opt_request = alfars_book::OptRunRequest {
         strat_fingerprint: strat.deterministic_fingerprint.clone(),
-        rebalance_at: alfars_core::temporal::Timestamp::from_civil_utc(2024, 5, 20, 7, 0, 0, 0)
+        rebalance_at: alfars_core::time::Timestamp::from_civil_utc(2024, 5, 20, 7, 0, 0, 0)
             .expect("valid rebalance timestamp"),
         previous_run: None,
         universe_name: "hs300_rust_opt".into(),

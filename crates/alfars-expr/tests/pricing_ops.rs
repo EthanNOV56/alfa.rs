@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use alfars_core::finmath::bs_call_price_and_vega;
-use alfars_core::temporal::{Date, Frequency, Timestamp, TradingDate};
+use alfars_core::time::{Date, Frequency, Timestamp, TradingDate};
 use alfars_data::{
     AssetClass, BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion,
     CaliberDecl, DataVersion, DatasetDescriptor, DatasetRegistry, DisclosureDecl, FieldName,
@@ -29,7 +29,7 @@ fn make_panel(mut fields: Vec<(&str, Vec<Vec<f64>>)>) -> Panel {
     }));
 
     let dates = (1..=row_count)
-        .map(|day| TradingDate::from_u64(day as u64))
+        .map(|day| TradingDate::from_days(day as u64))
         .collect::<Vec<_>>();
     let instruments = (1..=instrument_count)
         .map(|id| InstrumentId::new(id as u64))

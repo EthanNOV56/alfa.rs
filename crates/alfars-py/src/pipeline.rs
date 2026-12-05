@@ -2844,7 +2844,7 @@ fn extract_matrix_with_axes(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<
             .inner
             .dates
             .iter()
-            .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
+            .map(super::conversions::fmt_trading_day)
             .collect();
         return Ok(RawMatrix {
             dates,
@@ -2859,7 +2859,7 @@ fn extract_matrix_with_axes(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<
             .inner
             .dates()
             .iter()
-            .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
+            .map(super::conversions::fmt_trading_day)
             .collect();
         let raw_syms: Vec<String> = match &oe.symbols {
             Some(syms) => syms.clone(),

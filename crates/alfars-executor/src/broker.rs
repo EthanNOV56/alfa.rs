@@ -3,7 +3,7 @@
 use crate::Fill;
 use crate::error::ExecError;
 use crate::order::{CancelReplaceRequest, Order, OrderId, OrderStatus, OrderVersion};
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VenueCapability {

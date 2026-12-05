@@ -7,7 +7,7 @@ use std::borrow::Cow;
 
 use super::universe::{UniverseDefinition, shanghai_trading_date};
 use super::*;
-use alfars_core::temporal::{Date, DateRange, ResearchCutoff, Timestamp, VisibilityCtx};
+use alfars_core::time::{Date, DateRange, ResearchCutoff, Timestamp, VisibilityCtx};
 
 #[path = "daily_style_history.rs"]
 mod history;
@@ -65,7 +65,7 @@ impl AssembledDataEnv {
     pub fn daily_style_suspensions(
         &self,
         source: &str,
-        dates: &[alfars_core::temporal::TradingDate],
+        dates: &[alfars_core::time::TradingDate],
         symbols: &[String],
         as_of: Timestamp,
         cap: usize,
@@ -76,7 +76,7 @@ impl AssembledDataEnv {
     fn style_suspension_support(
         &self,
         source: &str,
-        dates: &[alfars_core::temporal::TradingDate],
+        dates: &[alfars_core::time::TradingDate],
         symbols: &[String],
         as_of: Timestamp,
         cap: usize,
@@ -227,7 +227,9 @@ impl AssembledDataEnv {
         let mut before_listing = Vec::with_capacity(whole_day.capacity());
         let mut known = Vec::with_capacity(whole_day.capacity());
         for day in dates {
-            let date = day.date().as_naive();
+            let date = Date::try_from(*day)
+                .and_then(chrono::NaiveDate::try_from)
+                .map_err(|e| invalid(e.to_string()))?;
             let number = i64::from(date.year()) * 10000
                 + i64::from(date.month()) * 100
                 + i64::from(date.day());
@@ -399,7 +401,7 @@ impl AssembledDataEnv {
             _ => return Err(invalid("Research visibility is required")),
         };
         visibility
-            .check_query_point(&at)
+            .check_query_point(at)
             .map_err(|e| invalid(e.to_string()))?;
         if !(2..=1503).contains(&history_sessions) {
             return Err(invalid("history_sessions must be in 2..=1503"));
@@ -410,24 +412,30 @@ impl AssembledDataEnv {
             });
         }
         let day = shanghai_trading_date(at).map_err(|e| invalid(e.to_string()))?;
+        let day_date = Date::try_from(day).map_err(|e| invalid(e.to_string()))?;
         let calendar = self.bound_calendar()?;
-        let mut dates = calendar.semantics().trading_days_in(
-            DateRange::new(Date::from_days(0), day.date())
+        let dates = calendar.semantics().trading_days_in(
+            DateRange::new(Date::from_days(0), day_date)
                 .ok_or_else(|| invalid("invalid rebalance date"))?,
         );
-        if dates.last() != Some(&day) {
+        let Some((&last, prior)) = dates.split_last() else {
+            return Err(invalid("rebalance date is not a trading session"));
+        };
+        if last != day {
             return Err(invalid("rebalance date is not a trading session"));
         }
-        dates.pop();
-        let dates = &dates[dates.len().saturating_sub(history_sessions)..];
+        let dates = &prior[prior.len().saturating_sub(history_sessions)..];
         if dates.len() < 2 {
             return Err(invalid("at least two prior trading dates are required"));
         }
         let (Some(first_date), Some(last_date)) = (dates.first(), dates.last()) else {
             return Err(invalid("at least two prior trading dates are required"));
         };
-        let window = DateRange::new(first_date.date(), last_date.date())
-            .ok_or_else(|| invalid("invalid style history window"))?;
+        let window = DateRange::new(
+            Date::try_from(*first_date).map_err(|e| invalid(e.to_string()))?,
+            Date::try_from(*last_date).map_err(|e| invalid(e.to_string()))?,
+        )
+        .ok_or_else(|| invalid("invalid style history window"))?;
         let lake = self.universe_lake_as_of(Some(as_of))?;
         let selection = lake
             .resolve_selection(universe)
@@ -436,7 +444,7 @@ impl AssembledDataEnv {
             return Err(invalid("requires historical CSI 300 without exclusions"));
         }
         let members: BTreeSet<_> = lake
-            .members("000300.SH", &[], day.date())
+            .members("000300.SH", &[], day_date)
             .map_err(|e| invalid(e.to_string()))?
             .into_iter()
             .collect();
@@ -605,7 +613,7 @@ impl alfars_core::contracts::data_views::DailyStyleObservationsView for DailySty
         self.panel().instruments()
     }
 
-    fn dates(&self) -> &[alfars_core::temporal::TradingDate] {
+    fn dates(&self) -> &[alfars_core::time::TradingDate] {
         self.panel().dates()
     }
 

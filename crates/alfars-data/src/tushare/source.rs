@@ -14,7 +14,7 @@ use crate::{
     DataError, DataSource, DatasetHandle, DayTag, FieldName, RawBatch, RawRows, SourceCapabilities,
     SourceId, SourceSchemaMap, SubscriptionList, SyncCursor, TypedRawRow, TypedValue,
 };
-use alfars_core::temporal::{Date, DateRange, Timestamp};
+use alfars_core::time::{Date, DateRange, Timestamp};
 use arrow::array::{
     Array, Float32Array, Float64Array, Int32Array, Int64Array, LargeStringArray, StringArray,
     UInt32Array, UInt64Array,
@@ -813,7 +813,7 @@ impl TushareHiveSource {
             let date = parse_yyyymmdd(&value).map_err(|reason| {
                 self.source_error(format!("invalid trade_cal cal_date {value:?}: {reason}"))
             })?;
-            if window.is_none_or(|bounds| bounds.start <= date && date <= bounds.end) {
+            if window.is_none_or(|bounds| bounds.start() <= date && date <= bounds.end()) {
                 dates.insert(value);
             }
         }
@@ -1618,7 +1618,7 @@ mod tests {
 
     use super::*;
     use crate::{Master, SyncMode, assemble};
-    use alfars_core::temporal::{ProdCtx, VisibilityCtx};
+    use alfars_core::time::{ProdCtx, VisibilityCtx};
 
     #[test]
     fn tushare_observation_timestamp_is_exact_utc() {

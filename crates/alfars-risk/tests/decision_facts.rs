@@ -4,7 +4,7 @@ use alfars_core::contracts::audit_ids::ApprovalId;
 use alfars_core::contracts::decision_facts::{
     BreakerVerdictFact, DecisionFact, RiskInterventionFact,
 };
-use alfars_core::temporal::{FrozenClock, Timestamp};
+use alfars_core::time::{FrozenClock, Timestamp};
 use alfars_risk::{
     BreakerSignal, InterventionMode, InterventionPlan, RiskController, RiskDecision,
 };

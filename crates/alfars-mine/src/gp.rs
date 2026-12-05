@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use alfars_expr::parser::parse_checked_expression;
 use alfars_expr::{CheckedExpr, Expr, Literal, OperatorContract, OperatorRegistry};
 

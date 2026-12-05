@@ -28,7 +28,7 @@ Adopt a **first-principles L0 decomposition** inspired by proven Rust multi-crat
 flowchart TB
     subgraph L0A["L0a · alfars-core (Pure Cross-Platform Primitives · Zero Domain Vocabulary · No build.rs)"]
         core_time["time/<br/>date · timestamp · calendar · visibility (R/PP/P + FieldArrival) · clock"]
-        core_codec["codec/<br/>limits · serde_guard · bounded_json · canonical_json · wire (WireError)"]
+        core_codec["codec/<br/>json · canonical_json · wire (WireError)"]
         core_ids["ids/<br/>InstrumentId · DataVersion · unified Sha256Hex&lt;Tag&gt;"]
         core_prov["provenance<br/>source_build_id · git_hash · rustc_semver"]
         core_ids --> core_time
@@ -37,7 +37,7 @@ flowchart TB
 
     subgraph L0B["L0b · alfars-contracts (Pure Financial Domain Contracts · Zero Business Algorithms)"]
         c_ids["domain_ids/<br/>audit · warehouse · expr · diag · opt · strat_risk · distributed"]
-        c_mkt["market/<br/>missing · data_views · prices · corporate_actions · matrix"]
+        c_mkt["market/<br/>missing · data_views · prices · corporate_actions"]
         c_alpha["alpha/<br/>signal"]
         c_trade["trading/<br/>exec (single OrderSide) · account_snapshot"]
         c_gov["governance/<br/>decision_facts · risk_exec_facts · artifact_closure"]
@@ -64,14 +64,14 @@ flowchart TB
 │                               # Allowed deps: chrono, serde, serde_json, sha2
 │                               # Forbidden: domain terms, libm, OS/ACL crates (end-state)
 ├── time/                       # date, timestamp, tz, frequency, visibility (R/PP/P), clock, calendar
-├── codec/                      # limits, serde_guard, bounded_json, canonical_json, wire (zero DiagError)
+├── codec/                      # json, canonical_json, wire (zero DiagError, zero AllocationLedger)
 ├── ids/                        # core scalar surrogate IDs + generic Sha256Hex<Tag> primitive
 └── provenance                  # lightweight runtime build provenance (no build.rs)
 
 [L0b] crates/alfars-contracts   # Pure cross-layer financial DTOs & read-only views
 │                               # Depends strictly on alfars-core; zero algorithms
 ├── domain_ids/                 # audit, warehouse, expr, diag, opt, strat_risk, distributed
-├── market/                     # missing, data_views, prices, corporate_actions, matrix
+├── market/                     # missing, data_views, prices, corporate_actions
 ├── alpha/                      # signal (unidirectional dependency on market::missing)
 ├── trading/                    # exec (canonical OrderSide), account_snapshot
 ├── governance/                 # decision_facts, risk_exec_facts, artifact_closure
@@ -122,6 +122,10 @@ flowchart TB
 - **Trade-offs & Staged Execution**:
   - Increases the workspace from 19 to 21 crates (`alfars-core`, `alfars-contracts`, `alfars-finmath`), updating `tools/policy.toml` layers (`L0a`/`L0b` or `0`/`1` ordering with explicit `no_build_rs` and `#![forbid(unsafe_code)]` on all three).
   - Executed incrementally so every commit keeps `make check` and `make test` green:
-    1. **Stage 1 (In-place hygiene & bug fixes inside L0)**: Fix `temporal.rs` underflow/panic bugs, decouple `WireError` from `DiagError`, move `portfolio_t4` algorithms back to `alfars-portfolio`, break `matrix ↔ signal`, unify `OrderSide` and `Sha256Hex<Tag>`.
-    2. **Stage 2 (Extract `alfars-finmath` & split `alfars-contracts`)**: Carve out `alfars-finmath` (sole `libm` owner) and `alfars-contracts` (with explicit `legacy/` quarantine) and decompose monolithic `temporal.rs`/`resource.rs`/`owner_wire/` into `time/` and `codec/`.
+    1. **Stage 1 (In-place hygiene, bug fixes & radical slimming inside L0)**:
+       - **Stage 1a (`time/`)**: Direct-cut `temporal.rs` into `time/` with pre-indexed `CalendarSemantics`, explicit `MarketTz`, private `DateRange`/`SessionWindow` invariants, and 5 bug fixes.
+       - **Stage 1b (`codec/`)**: Direct-cut `resource.rs` + `owner_wire/` (5,066 LOC) into lean 3-submodule `codec/{json, canonical_json, wire}` (~1,404 prod LOC), eliminating over-engineered `AllocationLedger` / `FixedNodeProbe` / hand-rolled `BoundedJson` lexer / field-level `deserialize_with` adapters while preserving 100% bit-exact canonical JSON & binary wire compatibility and re-homing `DiagError` into L2 `alfars-diag`.
+       - **Stage 1c (`ids/`, `provenance`, zero-`mod.rs` & `fs_util` surface audit)**: Decompose `ids.rs` into Rust 2024 submodules (`ids/{scalar, digest, field_key, tests}`), re-home `IssuerId`/`VarietyId` to L1 `alfars-data`, introduce `Sha256Hex<Tag>` and deduplicate SHA-256 hex validation/encoding across all `contracts/*_ids.rs` and `artifact_closure.rs`, direct-cut `build_info` → `provenance` with zero `#[deprecated]` shims, eliminate all remaining `mod.rs` files in `alfars-core`, and prune/narrow unused `fs_util::windows_worker_fs` exports while preserving Windows cross-platform compilation.
+       - **Stage 1d (`contracts` internal cleanup)**: Replaced `contracts/matrix.rs` with leaf `contracts/missing.rs` (deleting 0-caller `AlignedMatrix`/`MatrixRole`/`TimeAxis`/`MatrixError::IncompatibleAxis` and permanently breaking the `matrix ↔ signal` cycle), direct-cut unified `portfolio_t4::Side` onto `contracts::exec::OrderSide` (zero `#[deprecated]` shims, bit-exact wire format), re-homed `project_long_only_weights` & `build_portfolio_target` into L2 `alfars-portfolio` (retaining `PortfolioDateBinding` as a pure DTO inside `PortfolioTargetSnapshot::new` for canonical digest & validation), and deleted dead `ResearchCheckpoint` + `ReconcileResult::startup_recovery`.
+    2. **Stage 2 (Extract `alfars-finmath` & split `alfars-contracts`)**: Carve out `alfars-finmath` (sole `libm` owner) and `alfars-contracts` (with explicit `legacy/` quarantine).
     3. **Stage 3 (Retire `fs_util` from L0a)**: Quarantine OS filesystem primitives behind an isolated transitional boundary while L1/L2 direct-disk callers (`expr/corpus.rs`, `strat/model/scratch.rs`, `data/expr_corpus.rs`) migrate onto L1 `alfars-persistence`, then remove `fs_util` and all platform-specific crates from `alfars-core`.

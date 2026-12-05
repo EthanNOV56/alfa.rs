@@ -2,7 +2,7 @@
 use super::*;
 use alfars_data::{FieldName, MissingReason};
 use alfars_risk::{DailyStyleDeclaration, RiskService};
-use alfars_core::temporal::VisibilityCtx;
+use alfars_core::time::VisibilityCtx;
 
 const GRANT: usize = 9 * 1024 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
@@ -149,7 +149,7 @@ fn first_opt_return_history_real() {
         &serde_json::json!({
             "kind":"header", "plan_id":plan.plan_id, "plan_path":plan_path,
             "cutoff_fingerprint":cutoff_fingerprint, "universe":plan.universe,
-            "compiled_source":Some(alfars_core::build_info::source_build_id()), "decision":at,
+            "compiled_source":Some(alfars_core::provenance::source_build_id()), "decision":at,
             "history_sessions_requested":sessions,"history":history.allocation_geometry(),
             "history_first":panel.dates().first(),"history_last":panel.dates().last(),
             "projection_fingerprint":projection.fingerprint(),"observation_fingerprint":input.fingerprint(),

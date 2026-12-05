@@ -28,10 +28,8 @@ use super::{
     PanelInputLineage, PanelPriceBasis, PanelVersion, PitRule, PoolSnapshotVersion, SchemaVersion,
     SourceId, StorageHandle, configured_tushare_dataset_root,
 };
-use alfars_core::resource::{
-    AllocationLedger, BoundedJsonLimits, FixedNodeProbe, parse_bounded_json,
-};
-use alfars_core::temporal::{
+use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
+use alfars_core::time::{
     Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate, VisibilityCtx,
 };
 
@@ -175,10 +173,8 @@ pub struct MiningDateImage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MiningDataSnapshotMember {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub relative_name: String,
     pub byte_len: u64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub sha256: String,
     pub date_image_ordinal: u32,
 }
@@ -193,12 +189,9 @@ pub enum MiningPortableDatasetDecoder {
 #[serde(deny_unknown_fields)]
 pub struct MiningPortableDatasetDecl {
     pub format_version: u16,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub dataset_fingerprint: String,
     pub decoder: MiningPortableDatasetDecoder,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub canonical_schema_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub rename_derive_fingerprint: String,
 }
 
@@ -277,24 +270,16 @@ struct ManifestWire {
     format_version: u16,
     id: MiningDataSnapshotId,
     dataset: MiningPortableDatasetDecl,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     data_version_fingerprint: String,
     range: DateRange,
     cutoff_micros: u64,
     generation: u64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     calendar_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     market: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     frequency: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     universe_selection_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     instrument_ids: Vec<u64>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     date_images: Vec<MiningDateImage>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     members: Vec<MiningDataSnapshotMember>,
     total_bytes: u64,
 }
@@ -389,7 +374,7 @@ impl MiningDataSnapshotManifest {
         let mut lower_names = BTreeSet::new();
         let mut digests = BTreeMap::new();
         for (ordinal, image) in self.date_images.iter().enumerate() {
-            if image.range.start < self.range.start || image.range.end > self.range.end {
+            if image.range.start() < self.range.start() || image.range.end() > self.range.end() {
                 return Err(data_contract_error(
                     "date image lies outside snapshot range",
                 ));
@@ -409,7 +394,7 @@ impl MiningDataSnapshotManifest {
             }
             if ordinal > 0 {
                 let prior = &self.date_images[ordinal - 1];
-                if prior.range.end >= image.range.start {
+                if prior.range.end() >= image.range.start() {
                     return Err(data_contract_error("date images overlap or are unordered"));
                 }
             }
@@ -480,25 +465,11 @@ impl MiningDataSnapshotManifest {
         if bytes.len() > max_input_bytes {
             return Err(resource_error("manifest exceeds byte cap"));
         }
-        let mut ledger = AllocationLedger::new(max_task_allocation_bytes);
-        let value = parse_bounded_json(
+        let wire: ManifestWire = deserialize_json_bounded(
             bytes,
-            BoundedJsonLimits {
-                max_input_bytes,
-                max_depth: 16,
-                max_string_bytes: 4096,
-                max_number_bytes: 32,
-                max_container_entries: 2_000_000,
-                max_total_entries: 2_000_000,
-                max_total_values: 4_000_000,
-            },
-            &mut ledger,
+            JsonLimits::new(max_input_bytes.min(max_task_allocation_bytes), 16),
         )
         .map_err(|error| resource_error(error.to_string()))?;
-        let mut probe = FixedNodeProbe::disabled();
-        let wire: ManifestWire = value
-            .deserialize_owned(&mut ledger, &mut probe)
-            .map_err(|error| resource_error(error.to_string()))?;
         let manifest = Self {
             format_version: wire.format_version,
             id: wire.id,
@@ -545,7 +516,10 @@ fn validate_snapshot_request(
     };
     let exact_cutoff = match research.cutoff() {
         ResearchCutoff::Instant(cutoff) => cutoff == request.cutoff,
-        ResearchCutoff::Date(cutoff) => cutoff.date() == request.cutoff.date(),
+        ResearchCutoff::Date(cutoff) => request
+            .cutoff
+            .date_in(alfars_core::time::MarketTz::Utc)
+            .is_ok_and(|day| cutoff == TradingDate::from(day)),
     };
     if request.format_version != 1
         || !exact_cutoff
@@ -567,11 +541,11 @@ fn validate_snapshot_request(
         || request
             .date_images
             .first()
-            .is_none_or(|image| image.range.start != request.range.start)
+            .is_none_or(|image| image.range.start() != request.range.start())
         || request
             .date_images
             .last()
-            .is_none_or(|image| image.range.end != request.range.end)
+            .is_none_or(|image| image.range.end() != request.range.end())
     {
         return Err(data_contract_error("invalid snapshot request"));
     }
@@ -585,7 +559,7 @@ fn validate_snapshot_request(
             || validation.role != MiningDateImageRole::Validation
             || train.fold_ordinal != Some(expected)
             || validation.fold_ordinal != Some(expected)
-            || train.range.end >= validation.range.start
+            || train.range.end() >= validation.range.start()
         {
             return Err(data_contract_error("invalid train/validation image roster"));
         }
@@ -599,7 +573,7 @@ fn validate_snapshot_request(
     if !request
         .date_images
         .windows(2)
-        .all(|pair| pair[0].range.end < pair[1].range.start)
+        .all(|pair| pair[0].range.end() < pair[1].range.start())
     {
         return Err(data_contract_error("date images overlap or are unordered"));
     }
@@ -701,7 +675,8 @@ impl AssembledDataEnv {
             .iter()
             .try_fold(0usize, |count, image| {
                 let days =
-                    usize::try_from(image.range.end.days() - image.range.start.days() + 1).ok()?;
+                    usize::try_from(image.range.end().days() - image.range.start().days() + 1)
+                        .ok()?;
                 count.checked_add(days.checked_mul(2)?)
             })
             .ok_or_else(|| resource_error("snapshot member count overflow"))?;
@@ -715,10 +690,13 @@ impl AssembledDataEnv {
         for (image_ordinal, image) in request.date_images.iter().enumerate() {
             let ordinal = u32::try_from(image_ordinal)
                 .map_err(|_| resource_error("snapshot image ordinal overflow"))?;
-            let mut day = image.range.start;
+            let mut day = image.range.start();
             let mut image_members = 0usize;
             loop {
-                let ymd = day.as_naive().format("%Y%m%d").to_string();
+                let ymd = chrono::NaiveDate::try_from(day)
+                    .map_err(|_| data_contract_error("snapshot date is outside calendar range"))?
+                    .format("%Y%m%d")
+                    .to_string();
                 let daily_name = format!("daily/trade_date={ymd}/{ymd}.parquet");
                 let factor_name = format!("adj_factor/trade_date={ymd}/{ymd}.parquet");
                 let daily_path = snapshot_member_path(root, &daily_name)?;
@@ -750,7 +728,7 @@ impl AssembledDataEnv {
                         image_members += 1;
                     }
                 }
-                if day == image.range.end {
+                if day == image.range.end() {
                     break;
                 }
                 day = day
@@ -814,7 +792,10 @@ impl AssembledDataEnv {
         };
         let exact_cutoff = match research.cutoff() {
             ResearchCutoff::Instant(cutoff) => cutoff == manifest.cutoff,
-            ResearchCutoff::Date(cutoff) => cutoff.date() == manifest.cutoff.date(),
+            ResearchCutoff::Date(cutoff) => manifest
+                .cutoff
+                .date_in(alfars_core::time::MarketTz::Utc)
+                .is_ok_and(|day| cutoff == TradingDate::from(day)),
         };
         if !exact_cutoff || u64::from(research.generation()) != manifest.generation {
             return Err(data_contract_error(
@@ -1355,7 +1336,7 @@ impl MiningTaskDataView {
         let mut rows_by_date = BTreeMap::<Date, BTreeMap<InstrumentId, PortableDailyRow>>::new();
         for (partition, (daily_bytes, adjustment_bytes)) in partitions {
             let date = yyyymmdd_date(&partition)?;
-            if date < window.start || date > window.end {
+            if date < window.start() || date > window.end() {
                 return Err(data_contract_error(
                     "portable partition lies outside its date image",
                 ));

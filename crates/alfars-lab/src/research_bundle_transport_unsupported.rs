@@ -2,8 +2,6 @@
 
 use std::path::Path;
 
-use alfars_core::resource::AllocationLedger;
-
 use super::{ResearchBundleError, ResearchBundleLimits};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,27 +16,10 @@ pub(super) struct ValidatedResearchBundleArchive {
     pub(super) blobs: Vec<(String, Vec<u8>)>,
 }
 
-impl ValidatedResearchBundleArchive {
-    pub(super) fn release_allocation_charge(&self, ledger: &mut AllocationLedger) {
-        let mut bytes = self.manifest_bytes.capacity();
-        bytes = bytes.saturating_add(
-            self.blobs
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(String, Vec<u8>)>()),
-        );
-        for (digest, payload) in &self.blobs {
-            bytes = bytes.saturating_add(digest.capacity());
-            bytes = bytes.saturating_add(payload.capacity());
-        }
-        ledger.release(bytes);
-    }
-}
-
 pub(super) fn write_bundle_atomic(
     _destination: &Path,
     _members: &[ResearchBundleArchiveMember],
     _limits: &ResearchBundleLimits,
-    _ledger: &mut AllocationLedger,
 ) -> Result<(), ResearchBundleError> {
     unsupported()
 }
@@ -46,11 +27,7 @@ pub(super) fn write_bundle_atomic(
 pub(super) fn read_validate_bundle<T>(
     _source: &Path,
     _limits: &ResearchBundleLimits,
-    _ledger: &mut AllocationLedger,
-    _manifest_preflight: impl FnOnce(
-        &[u8],
-        &mut AllocationLedger,
-    ) -> Result<(T, Vec<String>), ResearchBundleError>,
+    _manifest_preflight: impl FnOnce(&[u8]) -> Result<(T, Vec<String>), ResearchBundleError>,
 ) -> Result<(ValidatedResearchBundleArchive, T), ResearchBundleError> {
     unsupported()
 }
@@ -94,25 +71,12 @@ mod tests {
         let directory = tempfile::tempdir().expect("create unsupported transport parent");
         let destination = directory.path().join("must-not-be-created.alfars-bundle");
         let source = directory.path().join("does-not-exist.alfars-bundle");
-        let mut ledger = AllocationLedger::new(0);
 
-        assert_platform_incompatible(write_bundle_atomic(
-            &destination,
-            &[],
-            &limits(),
-            &mut ledger,
-        ));
+        assert_platform_incompatible(write_bundle_atomic(&destination, &[], &limits()));
         assert!(!destination.exists());
-        assert_eq!(ledger.current(), 0);
-        assert_eq!(ledger.peak(), 0);
 
-        assert_platform_incompatible(read_validate_bundle::<()>(
-            &source,
-            &limits(),
-            &mut ledger,
-            |_, _| panic!("unsupported manifest callback must not run"),
-        ));
-        assert_eq!(ledger.current(), 0);
-        assert_eq!(ledger.peak(), 0);
+        assert_platform_incompatible(read_validate_bundle::<()>(&source, &limits(), |_| {
+            panic!("unsupported manifest callback must not run")
+        }));
     }
 }

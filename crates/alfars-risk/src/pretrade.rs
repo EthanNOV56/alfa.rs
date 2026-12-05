@@ -2,7 +2,7 @@
 
 use alfars_core::contracts::exec::OrderId;
 use alfars_core::contracts::risk_exec_facts::AccountId;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreTradeRule {

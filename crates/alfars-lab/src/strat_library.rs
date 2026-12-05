@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use super::factor_onboarding::{FrozenOnboarding, OnboardingCandidate, load_plan};
 use super::{AlfarsLab, LabError};
-use alfars_core::temporal::{Date, DateRange, TradingDate};
+use alfars_core::time::{Date, DateRange, TradingDate};
 use alfars_data::InstrumentId;
 use alfars_expr::{
     FactorDirection, FactorFreshness, FactorLifecycle, FactorReleaseId, OperatorRegistry,
@@ -81,7 +81,9 @@ fn compact(value: &SimilarityValuePanel, window: DateRange) -> Result<Vec<Cell>,
         .dates
         .iter()
         .enumerate()
-        .filter(|(_, date)| date.date() >= window.start && date.date() <= window.end)
+        .filter(|(_, date)| {
+            **date >= TradingDate::from(window.start()) && **date <= TradingDate::from(window.end())
+        })
         .map(|(t, _)| {
             (0..assets)
                 .filter(|i| {
@@ -95,7 +97,7 @@ fn compact(value: &SimilarityValuePanel, window: DateRange) -> Result<Vec<Cell>,
     rows.try_reserve_exact(count)
         .map_err(|e| resource(e.to_string()))?;
     for (t, date) in value.dates.iter().enumerate() {
-        if date.date() < window.start || date.date() > window.end {
+        if *date < TradingDate::from(window.start()) || *date > TradingDate::from(window.end()) {
             continue;
         }
         for (i, instrument) in value.instruments.iter().enumerate() {
@@ -162,14 +164,19 @@ impl AlfarsLab {
         }
         let boundary = Date::from_civil(2020, 1, 1)
             .ok_or_else(|| invalid("invalid admission boundary date"))?;
+        let boundary_td = TradingDate::from(boundary);
         let plan = &frozen.projection;
-        if plan.admission_window.end >= boundary
-            || plan.final_holdout.end >= boundary
-            || plan.execution_window.end >= boundary
-            || plan.calculation_windows.values().any(|w| w.end >= boundary)
-            || plan.folds.iter().any(|fold| {
-                fold.train.end.date() >= boundary || fold.validation.end.date() >= boundary
-            })
+        if plan.admission_window.end() >= boundary
+            || plan.final_holdout.end() >= boundary
+            || plan.execution_window.end() >= boundary
+            || plan
+                .calculation_windows
+                .values()
+                .any(|w| w.end() >= boundary)
+            || plan
+                .folds
+                .iter()
+                .any(|fold| fold.train.end >= boundary_td || fold.validation.end >= boundary_td)
         {
             return Err(invalid(
                 "selection requires entirely pre-2020 admission evidence",

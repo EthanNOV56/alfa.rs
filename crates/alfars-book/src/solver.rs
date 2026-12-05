@@ -671,7 +671,7 @@ mod tests {
     use crate::numerics::Regularization;
     use crate::objective::{ObjectiveParam, ParamClass};
     use alfars_core::ids::InstrumentId;
-    use alfars_core::temporal::Timestamp;
+    use alfars_core::time::Timestamp;
     use alfars_risk::{CovarianceMatrix, LedoitWolfDeclaration, RiskModelId};
 
     fn base_constraints() -> OptimizerConstraints {
@@ -806,7 +806,7 @@ mod tests {
         let sigma = Array2::from_diag(&ndarray::arr1(&[0.04, 0.04, 0.04]));
         let view = CovarianceView {
             model: RiskModelId::new(1),
-            at: Timestamp::from_u64(0),
+            at: Timestamp::from_micros(0),
             covariance: CovarianceMatrix::new(sigma),
             version: "v1".into(),
             asset_keys: Vec::new(),

@@ -72,7 +72,7 @@ mod lane4_tests {
     use super::*;
     use crate::checkpoint::{CheckpointStore, ConsumerOffset};
     use alfars_core::ids::StorageHandle;
-    use alfars_core::temporal::Timestamp;
+    use alfars_core::time::Timestamp;
 
     fn store() -> PersistenceStore {
         PersistenceStore::new(StorageHandle(1), "v1".into())

@@ -512,8 +512,8 @@ impl CheckedFitnessEvaluator for PanelFitnessEvaluator {
 #[cfg(test)]
 mod lane5_tests {
     use super::*;
-    use alfars_core::temporal::Frequency;
-    use alfars_core::temporal::{Date, DateRange, Timestamp, TradingDate};
+    use alfars_core::time::Frequency;
+    use alfars_core::time::{Date, DateRange, Timestamp, TradingDate};
     use alfars_data::{
         AssetClass, BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion,
         CaliberDecl, DatasetDescriptor, DatasetHandle, DatasetRegistry, DisclosureDecl, FieldName,

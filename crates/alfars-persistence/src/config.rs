@@ -1,7 +1,7 @@
 //! Versioned config storage with traceable layered merging
 //! (persistence-surface §1.6; algo A-04).
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -127,7 +127,7 @@ fn parse_lines(content: &str) -> Vec<(String, String)> {
 mod lane4_tests {
     use super::*;
     use alfars_core::ids::StorageHandle;
-    use alfars_core::temporal::Timestamp;
+    use alfars_core::time::Timestamp;
 
     fn store() -> PersistenceStore {
         PersistenceStore::new(StorageHandle(1), "v1".into())

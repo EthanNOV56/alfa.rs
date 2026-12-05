@@ -1,6 +1,6 @@
 //! L2 chunked storage (persistence-surface §1.3; algo A-06).
 
-use alfars_core::temporal::{Frequency, Timestamp};
+use alfars_core::time::{Frequency, Timestamp};
 use std::sync::{Arc, Mutex};
 
 use super::error::PersistenceError;

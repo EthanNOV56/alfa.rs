@@ -5,7 +5,7 @@
 
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 use alfars_data::{InstrumentId, MissingReason, PanelCore, StablePanelVersion};
 
 use super::error::FactorError;
@@ -1030,14 +1030,14 @@ fn weight_core(panel: &PanelCore, values: Vec<f64>) -> Result<PanelCore, FactorE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_core::temporal::TradingDate;
+    use alfars_core::time::TradingDate;
     use alfars_data::InstrumentId;
 
     /// Mechanical CR-060 migration of the existing unit fixture. This is an
     /// internal lower-bound anchor; the correctness anchor uses real data.
     fn regression_panel_core(rows: usize, instruments: usize, values: &[Option<f64>]) -> PanelCore {
         let dates = (1..=rows)
-            .map(|row| TradingDate::from_u64(row as u64))
+            .map(|row| TradingDate::from_days(row as u64))
             .collect();
         let instrument_axis = (0..instruments)
             .map(|instrument| InstrumentId::new(instrument as u64 + 1))

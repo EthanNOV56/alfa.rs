@@ -33,7 +33,7 @@ use super::{
 #[cfg(target_os = "linux")]
 use alfars_audit::{AuditEngine, SignerHandle};
 #[cfg(target_os = "linux")]
-use alfars_core::temporal::{Clock, SystemClock, Timestamp};
+use alfars_core::time::{Clock, SystemClock, Timestamp};
 #[cfg(target_os = "linux")]
 use alfars_data::StorageHandle;
 use alfars_lab::FactorResearchProfile;
@@ -3422,7 +3422,7 @@ fn capture_distributed_mining_golden4_authority() {
 
     let capture_commit = required_env("ALFARS_GOLDEN4_CAPTURE_COMMIT");
     assert!(valid_git_hash(&capture_commit));
-    assert_eq!(capture_commit, alfars_core::build_info::git_hash());
+    assert_eq!(capture_commit, alfars_core::provenance::git_hash());
     let run_challenge = random_run_challenge();
     assert!(valid_sha256(&run_challenge));
     let captured_at_utc = required_env("ALFARS_GOLDEN4_CAPTURED_AT_UTC");

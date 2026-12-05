@@ -9,7 +9,7 @@ pub enum RiskError {
     UnknownModel(crate::model::RiskModelId),
     NoCoverage {
         model: crate::model::RiskModelId,
-        at: alfars_core::temporal::Timestamp,
+        at: alfars_core::time::Timestamp,
     },
     PriceUnavailable {
         reason: String,

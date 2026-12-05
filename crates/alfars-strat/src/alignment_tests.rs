@@ -2,7 +2,7 @@
 
 use super::{contract, record};
 use crate::{BuiltinMethod, ModelRegistry, StratError};
-use alfars_core::temporal::{
+use alfars_core::time::{
     Date, DateRange, Frequency, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx,
 };
 use alfars_data::{
@@ -150,8 +150,7 @@ fn strat_input_alignment_real_data() {
             .fit(&mut registry, &aligned, &labels, &record())
             .unwrap();
         let expected = existing.combine(&registry, &aligned, &parameters).unwrap();
-        let mut ledger = alfars_core::resource::AllocationLedger::new(1024 * 1024);
-        let actual = crate::StratContract::preview(&method, &borrowed, &mut ledger).unwrap();
+        let actual = crate::StratContract::preview(&method, &borrowed, 1024 * 1024).unwrap();
         assert_eq!(actual, expected);
     }
 

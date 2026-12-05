@@ -186,7 +186,7 @@ fn invalid(detail: impl Into<String>) -> LabError {
 fn checked_definition(
     raw: &AssetDefinition,
     operators: &OperatorRegistry,
-    expected_frequency: alfars_core::temporal::Frequency,
+    expected_frequency: alfars_core::time::Frequency,
 ) -> Result<CheckedExpr, String> {
     let label = alfars_data::catalog_frequency_label(expected_frequency);
     let expression = alfars_expr::parse_checked_program(&raw.expression, operators)
@@ -225,8 +225,8 @@ fn checked_definition(
         }
     }
     let expected_basis = match expected_frequency {
-        alfars_core::temporal::Frequency::D1 => "backward_adjusted_cumulative",
-        alfars_core::temporal::Frequency::Q1 => "raw",
+        alfars_core::time::Frequency::D1 => "backward_adjusted_cumulative",
+        alfars_core::time::Frequency::Q1 => "raw",
         _ => return Err(format!("{} has unsupported frequency", raw.name)),
     };
     if raw.price_basis != expected_basis || raw.required_fields.is_empty() {
@@ -360,8 +360,8 @@ fn load_library() -> Result<Library, String> {
             return Err(format!("{} has inconsistent readiness", source.source_id));
         }
         let expected_frequency = match source.frequency.as_str() {
-            "Q1" | "1Q" => alfars_core::temporal::Frequency::Q1,
-            _ => alfars_core::temporal::Frequency::D1,
+            "Q1" | "1Q" => alfars_core::time::Frequency::Q1,
+            _ => alfars_core::time::Frequency::D1,
         };
         let mut ids = BTreeSet::new();
         for raw in source.definitions {
@@ -499,7 +499,7 @@ pub(super) fn definition_candidate(
             ),
             inspection_report: serde_json::to_string(&definition.validation)
                 .map_err(|e| invalid(e.to_string()))?,
-            code_id: alfars_core::build_info::git_hash().into(),
+            code_id: alfars_core::provenance::git_hash().into(),
             dependency_data: vec![dataset],
             version: definition.definition_id.clone(),
             author: author.into(),
@@ -565,7 +565,7 @@ impl AlfarsLab {
         let label = alfars_data::catalog_frequency_label(frequency);
         if !matches!(
             frequency,
-            alfars_core::temporal::Frequency::D1 | alfars_core::temporal::Frequency::Q1
+            alfars_core::time::Frequency::D1 | alfars_core::time::Frequency::Q1
         ) {
             return Err(invalid(format!("unsupported library frequency {label}")));
         }
@@ -588,13 +588,11 @@ impl AlfarsLab {
             ))
         })?;
         if descriptor.market != "CN" || descriptor.frequency != frequency {
-            return Err(invalid(
-                if frequency == alfars_core::temporal::Frequency::D1 {
-                    "factor route must be CN daily"
-                } else {
-                    "factor route must be CN quarterly"
-                },
-            ));
+            return Err(invalid(if frequency == alfars_core::time::Frequency::D1 {
+                "factor route must be CN daily"
+            } else {
+                "factor route must be CN quarterly"
+            }));
         }
         let source = env
             .dataset_sources
@@ -604,8 +602,8 @@ impl AlfarsLab {
         // not a TuShare hive source. D1 keeps the TuShare-root requirement;
         // Q1 is admitted only when the configured source has a registered
         // filesystem root and the route frequency is Q1.
-        let q1_panel = frequency == alfars_core::temporal::Frequency::Q1
-            && env.source_roots.contains_key(source);
+        let q1_panel =
+            frequency == alfars_core::time::Frequency::Q1 && env.source_roots.contains_key(source);
         if !env.tushare_roots.contains_key(source) && !q1_panel {
             return Err(invalid(
                 "factor route must use TuShare or the Q1 panel file",
@@ -813,7 +811,7 @@ mod tests {
     #[test]
     fn factor_library_candidate_real_config() {
         use alfars_audit::{AuditEngine, SignerHandle};
-        use alfars_core::temporal::{FrozenClock, Timestamp};
+        use alfars_core::time::{FrozenClock, Timestamp};
         use alfars_data::StorageHandle;
         use alfars_persistence::PersistenceStore;
 
@@ -829,7 +827,7 @@ mod tests {
         env.dataset_sources
             .insert("factor_daily".into(), "local_daily".into());
         env.routes.insert("1d".into(), "factor_daily".into());
-        let clock = Box::new(FrozenClock::new(Timestamp::from_u64(1_000_000)));
+        let clock = Box::new(FrozenClock::new(Timestamp::from_micros(1_000_000)));
         let audit = AuditEngine::new(clock.as_ref(), SignerHandle::new(), StorageHandle(1));
         let mut lab = AlfarsLab::new(
             clock,
@@ -950,7 +948,7 @@ mod tests {
             "evidence": {
                 "definition_doc": format!("{}#{}", library.catalog.library_version, definition.definition_id),
                 "inspection_report": serde_json::to_string(&definition.validation).unwrap(),
-                "code_id": alfars_core::build_info::git_hash(),
+                "code_id": alfars_core::provenance::git_hash(),
                 "dependency_data": [market_handle], "version": definition.definition_id,
                 "author": "profile-actor"
             }
@@ -1091,7 +1089,7 @@ mod tests {
 
     #[test]
     fn factor_library_binding_native_numerical_boundaries() {
-        use alfars_core::temporal::{Date, DateRange, ProdCtx, VisibilityCtx};
+        use alfars_core::time::{Date, DateRange, ProdCtx, VisibilityCtx};
         use alfars_data::{FieldName, PanelPriceBasis};
         use alfars_expr::{EvalEngine, ExprInput, FactorId, PreparedEvalRequest};
         let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
@@ -1219,7 +1217,7 @@ mod tests {
     #[test]
     #[ignore = "full daily definition execution on genuine pre-holdout CSI 300 observations"]
     fn factor_library_binding_all_definitions_real_execution() {
-        use alfars_core::temporal::{Date, DateRange, ProdCtx, VisibilityCtx};
+        use alfars_core::time::{Date, DateRange, ProdCtx, VisibilityCtx};
         use alfars_data::{FieldName, PanelPriceBasis};
         use alfars_expr::{EvalEngine, ExprInput, FactorId, PreparedEvalRequest};
         let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
@@ -1404,7 +1402,7 @@ mod tests {
         let operators = OperatorRegistry::platform();
         let original = alfars_expr::parse_checked_program(original_source, &operators).unwrap();
         let installed =
-            checked_definition(raw, &operators, alfars_core::temporal::Frequency::D1).unwrap();
+            checked_definition(raw, &operators, alfars_core::time::Frequency::D1).unwrap();
         let original_warmup = warmup(&original).unwrap();
         assert_eq!(original_warmup, warmup(&installed).unwrap());
         assert_ne!(original.key(), installed.key());
@@ -1460,8 +1458,8 @@ mod tests {
         let mut errors = Vec::new();
         for source in &asset.sources {
             let expected_frequency = match source.frequency.as_str() {
-                "Q1" | "1Q" => alfars_core::temporal::Frequency::Q1,
-                _ => alfars_core::temporal::Frequency::D1,
+                "Q1" | "1Q" => alfars_core::time::Frequency::Q1,
+                _ => alfars_core::time::Frequency::D1,
             };
             for definition in &source.definitions {
                 match checked_definition(definition, &operators, expected_frequency) {

@@ -13,7 +13,7 @@ use super::factor_research::FactorBatchTestRequest;
 use super::factor_warehouse::{self, OwnerBytesEncoder};
 use super::records::{ChronologicalFold, FactorDateRange};
 use super::{AlfarsLab, LabError};
-use alfars_core::temporal::{Date, DateRange, TradingDate};
+use alfars_core::time::{Date, DateRange, TradingDate};
 use alfars_data::factor_coverage::DailyFactorCoverage;
 use alfars_expr::{FactorCandidateId, FactorDirection, FactorReleaseId, OperatorRegistry};
 use alfars_warehouse::{
@@ -65,7 +65,7 @@ pub(super) fn onboarding_publication_id(
 }
 
 fn verify_source_build(expected: &str) -> Result<(), LabError> {
-    if expected != alfars_core::build_info::source_build_id() {
+    if expected != alfars_core::provenance::source_build_id() {
         return Err(invalid(
             "source build differs from the frozen plan; completed candidates cannot be mixed with another implementation",
         ));
@@ -75,7 +75,7 @@ fn verify_source_build(expected: &str) -> Result<(), LabError> {
 
 #[test]
 fn factor_library_onboarding_rejects_changed_source_build() {
-    assert!(verify_source_build(alfars_core::build_info::source_build_id()).is_ok());
+    assert!(verify_source_build(alfars_core::provenance::source_build_id()).is_ok());
     assert!(verify_source_build("another build at the same Git HEAD").is_err());
     assert!(verify_source_build("").is_err());
 }
@@ -505,8 +505,8 @@ fn revised_plan(
     next.projection.resources.max_allocation_bytes = max_allocation_bytes;
     next.projection.resources.chunk_size = chunk_size;
     next.projection.status = OnboardingState::Planned;
-    next.code_id = alfars_core::build_info::git_hash().into();
-    next.source_build_id = alfars_core::build_info::source_build_id().into();
+    next.code_id = alfars_core::provenance::git_hash().into();
+    next.source_build_id = alfars_core::provenance::source_build_id().into();
     let declaration = AlfarsLab::strict_test_declaration(&next.request)?;
     let id = frozen_plan_id(&next)?;
     next.projection.plan_id = id.clone();
@@ -570,8 +570,8 @@ fn repaired_plan(
 ) -> Result<FrozenOnboarding, LabError> {
     let mut next = prior.clone();
     next.declaration_repair = Some(origin);
-    next.code_id = alfars_core::build_info::git_hash().into();
-    next.source_build_id = alfars_core::build_info::source_build_id().into();
+    next.code_id = alfars_core::provenance::git_hash().into();
+    next.source_build_id = alfars_core::provenance::source_build_id().into();
     next.projection.status = OnboardingState::Planned;
     let id = frozen_plan_id(&next)?;
     next.projection.plan_id = id.clone();
@@ -620,7 +620,7 @@ impl PlanRepair {
         match self {
             Self::Declaration => repaired_plan(prior, origin, at),
             Self::Execution => {
-                if prior.source_build_id == alfars_core::build_info::source_build_id()
+                if prior.source_build_id == alfars_core::provenance::source_build_id()
                     || AlfarsLab::strict_test_declaration(&prior.request)?
                         != prior.cohort.test_declaration_fingerprint
                 {
@@ -630,8 +630,8 @@ impl PlanRepair {
                 }
                 let mut next = prior.clone();
                 next.execution_repair = Some(origin);
-                next.code_id = alfars_core::build_info::git_hash().into();
-                next.source_build_id = alfars_core::build_info::source_build_id().into();
+                next.code_id = alfars_core::provenance::git_hash().into();
+                next.source_build_id = alfars_core::provenance::source_build_id().into();
                 next.projection.status = OnboardingState::Planned;
                 let id = frozen_plan_id(&next)?;
                 next.projection.plan_id = id.clone();
@@ -671,7 +671,7 @@ impl PlanRepair {
                 head.validate()
                     .map_err(AlfarsLab::research_persistence_error)?;
                 let state = progress(store, &prior.projection.plan_id)?;
-                if prior.source_build_id == alfars_core::build_info::source_build_id()
+                if prior.source_build_id == alfars_core::provenance::source_build_id()
                     || head.namespace != store.config().research_namespace
                     || head.key != key("active-family", prior.family.id.as_str())?
                     || head.state.artifact_kind != "factor-onboarding-plan"
@@ -1049,7 +1049,7 @@ fn factor_library_onboarding_suspended_start_real() {
                 .position(|id| *id == alfars_data::sources::stable_instrument_id("600739.SH"))
                 .unwrap();
             let cell = actual.instruments.len() + i;
-            assert_eq!(actual.dates[1].date(), civil(2010, 1, 5));
+            assert_eq!(actual.dates[1], TradingDate::from(civil(2010, 1, 5)));
             assert_ne!(actual.long_short_weights.weights[cell], 0.0);
             for index in [i, cell] {
                 assert_eq!(
@@ -1151,12 +1151,20 @@ fn fold_range(start: Date, end: Date) -> FactorDateRange {
     }
 }
 
+fn fmt_date(d: Date) -> String {
+    chrono::NaiveDate::try_from(d)
+        .map_or_else(|_| format!("day({})", d.days()), |nd| nd.to_string())
+}
+
 fn onboarding_folds(
     dates: &[Date],
     admission_start: Date,
     last_validation_year: i32,
 ) -> Result<Vec<ChronologicalFold>, LabError> {
-    let first_validation_year = admission_start.as_naive().year() + 5;
+    let first_validation_year = chrono::NaiveDate::try_from(admission_start)
+        .map_err(|e| invalid(format!("invalid admission_start {admission_start:?}: {e}")))?
+        .year()
+        + 5;
     if first_validation_year > last_validation_year {
         return Err(invalid(format!(
             "effective start {admission_start:?} cannot supply five training calendar years and validation through {last_validation_year}"
@@ -1188,22 +1196,23 @@ fn factor_library_onboarding_pre2020_calendar() {
     let (holdout, end_year) = OnboardingEvaluation::Pre2020Lgbm.chronology().unwrap();
     let (dates, _, _) = alfars_data::tushare::source::real_calendar_snapshot(
         alfars_data::testkit::require_tushare_root("pre2020 calendar"),
-        range(civil(2010, 1, 1), holdout.end).unwrap(),
+        range(civil(2010, 1, 1), holdout.end()).expect("valid pre2020 test range"), // policy: allow-expect
     )
     .unwrap();
     assert_eq!(dates[0], civil(2010, 1, 4));
-    assert!(dates.contains(&holdout.start));
-    assert_eq!(dates.last(), Some(&holdout.end));
+    assert!(dates.contains(&holdout.start()));
+    assert_eq!(dates.last(), Some(&holdout.end()));
     let folds = onboarding_folds(&dates, dates[0], end_year).unwrap();
     assert_eq!(folds.len(), 3);
-    assert_eq!(folds[0].train.start.date(), civil(2010, 1, 4));
-    assert_eq!(folds[0].train.end.date(), civil(2014, 12, 31));
-    assert_eq!(folds[2].validation.end.date(), civil(2017, 12, 29));
-    assert!(
-        folds
-            .iter()
-            .all(|f| f.train.end < f.validation.start && f.validation.end.date() < holdout.start)
+    assert_eq!(folds[0].train.start, TradingDate::from(civil(2010, 1, 4)));
+    assert_eq!(folds[0].train.end, TradingDate::from(civil(2014, 12, 31)));
+    assert_eq!(
+        folds[2].validation.end,
+        TradingDate::from(civil(2017, 12, 29))
     );
+    assert!(folds.iter().all(|f| {
+        f.train.end < f.validation.start && f.validation.end < TradingDate::from(holdout.start())
+    }));
     assert!(onboarding_folds(&dates, civil(2013, 1, 4), end_year).is_err());
     assert_eq!(
         OnboardingEvaluation::DailyLibrary.chronology().unwrap(),
@@ -1674,7 +1683,7 @@ impl AlfarsLab {
         let plan = &frozen.projection;
         verify_source_build(&frozen.source_build_id)?;
         if self.factor_catalog(None)?.library_version != plan.library_version
-            || alfars_core::build_info::git_hash() != frozen.code_id
+            || alfars_core::provenance::git_hash() != frozen.code_id
             || self
                 .factor_research_profile
                 .as_ref()
@@ -1973,7 +1982,7 @@ impl AlfarsLab {
     fn verify_onboarding_share_exchange(
         &self,
         frozen: &FrozenOnboarding,
-        research: alfars_core::temporal::ResearchCtx,
+        research: alfars_core::time::ResearchCtx,
     ) -> Result<(), LabError> {
         if let Some(expected) = &frozen.request.share_exchange {
             let catalog = frozen
@@ -2041,7 +2050,7 @@ impl AlfarsLab {
             .ok_or_else(|| invalid("set the research cutoff before planning"))?;
         if !context
             .cutoff()
-            .admits_research_date(TradingDate::from_days(holdout.end.days() as u64))
+            .admits_research_date(TradingDate::from(holdout.end()))
         {
             return Err(invalid("research cutoff does not admit the evaluation end"));
         }
@@ -2156,7 +2165,7 @@ impl AlfarsLab {
             .daily_factor_coverage(
                 &universe,
                 &required,
-                range(civil(2005, 4, 29), holdout.end)?,
+                range(civil(2005, 4, 29), holdout.end())?,
                 max_allocation_bytes,
             )
             .map_err(|e| invalid(format!("Data coverage: {e:?}")))?;
@@ -2164,10 +2173,10 @@ impl AlfarsLab {
             .days
             .last()
             .ok_or_else(|| invalid("Data calendar contains no requested dates"))?;
-        if last.date != holdout.end {
+        if last.date != holdout.end() {
             return Err(invalid(format!(
                 "final evaluation is not fully covered through {}: {:?}",
-                holdout.end.as_naive(),
+                fmt_date(holdout.end()),
                 last.issues
             )));
         }
@@ -2182,7 +2191,7 @@ impl AlfarsLab {
         {
             return Err(invalid(format!(
                 "calculation history cannot be acquired on {}: {}; repair the source before freezing",
-                gap.date.as_naive(),
+                fmt_date(gap.date),
                 gap.issues.join("; ")
             )));
         }
@@ -2210,7 +2219,7 @@ impl AlfarsLab {
         {
             return Err(invalid(format!(
                 "the fixed final-evaluation window contains unavailable inputs on {}: {}; repair the authoritative Data dependency before freezing a cohort",
-                gap.date.as_naive(),
+                fmt_date(gap.date),
                 gap.issues.join("; ")
             )));
         }
@@ -2223,7 +2232,7 @@ impl AlfarsLab {
             let mut valid_start = coverage
                 .days
                 .iter()
-                .position(|day| day.date == holdout.start)
+                .position(|day| day.date == holdout.start())
                 .ok_or_else(|| invalid("holdout start is off the Data calendar"))?;
             // Suffix validity is monotone: moving the start forward removes
             // dates and union members; it never introduces a state cell.
@@ -2310,7 +2319,7 @@ impl AlfarsLab {
         .map_err(|e| {
             invalid(format!(
                 "{e:?}; execution window starts {}; last rejected coverage: {last_execution_gap:?}",
-                execution_window.start.as_naive()
+                fmt_date(execution_window.start())
             ))
         })?;
         let cells =
@@ -2401,7 +2410,7 @@ impl AlfarsLab {
             .registry
             .resolve(&coverage.dataset)
             .map_err(|e| invalid(format!("dataset identity: {e:?}")))?;
-        let code_id = alfars_core::build_info::git_hash().to_string();
+        let code_id = alfars_core::provenance::git_hash().to_string();
         let mut candidates = Vec::new();
         let mut candidate_definitions = BTreeMap::new();
         for definition in &definitions {
@@ -2539,7 +2548,7 @@ impl AlfarsLab {
             &policy,
             &cutoff,
             &code_id,
-            alfars_core::build_info::source_build_id(),
+            alfars_core::provenance::source_build_id(),
             chunk_size,
         ))?;
         let plan_key = key("plan", &plan_id)?;
@@ -2686,7 +2695,7 @@ impl AlfarsLab {
             family_alias: alias,
             cohort,
             code_id: code_id.clone(),
-            source_build_id: alfars_core::build_info::source_build_id().into(),
+            source_build_id: alfars_core::provenance::source_build_id().into(),
             profile_fingerprint: profile.deterministic_fingerprint,
             resource_revision: None,
             declaration_repair: None,

@@ -1,7 +1,7 @@
 //! Operations surface: telemetry, watchdog, incident disposition and ops
 //! declarations (lab-surface §1.5/§1.6; algo lab-orchestration A-06/A-08).
 
-use alfars_core::temporal::{DateRange, Duration, Timestamp};
+use alfars_core::time::{DateRange, Duration, Timestamp};
 
 use super::gates::{CheckStatus, PreflightCheck};
 

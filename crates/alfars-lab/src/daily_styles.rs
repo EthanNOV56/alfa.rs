@@ -1,6 +1,6 @@
 //! CR-143: Data -> Risk inspection; no score import or warehouse admission.
 use super::{AlfarsLab, LabError};
-use alfars_core::temporal::{Timestamp, VisibilityCtx};
+use alfars_core::time::{Timestamp, VisibilityCtx};
 use alfars_risk::{
     DailyStyleDeclaration, DailyStyleReport, PureStylePortfolioReport, RiskError, RiskService,
 };

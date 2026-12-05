@@ -20,9 +20,7 @@ use crate::{
     ResearchBlobLeaseAuthorization, ResearchTaskCheckpointRequest, ResearchTaskCommitRequest,
     ResearchTaskLease, ResearchWorkerDeclaration, ResearchWorkerLeaseRequest,
 };
-use alfars_core::resource::{
-    AllocationLedger, BoundedJsonLimits, FixedNodeProbe, parse_bounded_json,
-};
+use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
 use alfars_persistence::{ResearchTransferBlobDescriptor, ResearchTransferMediaType};
 
 const HEADER_BUFFER_BYTES: usize = 4_608;
@@ -561,30 +559,8 @@ fn decode_json<T>(body: &[u8], maximum: usize) -> Result<T, LabError>
 where
     T: DeserializeOwned + Serialize,
 {
-    let mut ledger = AllocationLedger::new(maximum);
-    let value = parse_bounded_json(
-        body,
-        BoundedJsonLimits {
-            max_input_bytes: maximum,
-            max_depth: 128,
-            max_string_bytes: 4_096,
-            max_number_bytes: 64,
-            max_container_entries: 2_000_000,
-            max_total_entries: 2_000_000,
-            max_total_values: 4_000_000,
-        },
-        &mut ledger,
-    )
-    .map_err(|error| {
-        wire_error(
-            DistributedResearchErrorCode::InvalidRequest,
-            format!("bounded JSON parse failed: {error}"),
-        )
-    })?;
-    let mut probe = FixedNodeProbe::disabled();
-    let decoded = value
-        .deserialize_owned::<T>(&mut ledger, &mut probe)
-        .map_err(|error| {
+    let decoded =
+        deserialize_json_bounded::<T>(body, JsonLimits::new(maximum, 128)).map_err(|error| {
             wire_error(
                 DistributedResearchErrorCode::InvalidRequest,
                 format!("bounded JSON owner decode failed: {error}"),

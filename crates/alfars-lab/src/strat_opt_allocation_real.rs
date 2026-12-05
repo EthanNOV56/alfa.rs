@@ -1,7 +1,7 @@
 //! Genuine full-axis Opt resource evidence; no strategy scores or held book are
 //! invented. Sampled history/Risk admission is distinct from a completed book.
 use super::*;
-use alfars_core::temporal::{Date, Timestamp, VisibilityCtx};
+use alfars_core::time::{Date, Timestamp, VisibilityCtx};
 use alfars_data::universe::UniverseDefinition;
 use alfars_data::{AssembledDataEnv, Master, ShareExchangeSnapshot};
 use alfars_executor::serial_matrix::ControlledMatrixSession;
@@ -9,7 +9,12 @@ use alfars_risk::{DailyStyleDeclaration, LedoitWolfDeclaration, RiskService};
 use std::sync::Arc;
 
 fn save(report: &serde_json::Value) {
-    assert!(alfars_core::resource::live_bytes(report).unwrap() * 4 <= 32 * 1024 * 1024);
+    assert!(
+        alfars_core::codec::canonical_json::canonical_json_exact_len(report)
+            .expect("canonical json len") // policy: allow-expect
+            * 4
+            <= 32 * 1024 * 1024
+    );
     let root = std::path::PathBuf::from(std::env::var_os("ALFARS_TEST_FITTED_ORACLE_DIR").unwrap());
     let temporary = root.join("opt-allocation-progress.tmp");
     std::fs::write(&temporary, serde_json::to_vec_pretty(report).unwrap()).unwrap();
@@ -82,7 +87,7 @@ pub(super) fn verify(
         .len()
         .checked_add(1 + "execution-prices.bin".len())
         .unwrap();
-    let probe_report = alfars_core::resource::live_bytes(&report)
+    let probe_report = alfars_core::codec::canonical_json::canonical_json_exact_len(&report)
         .unwrap()
         .checked_mul(4)
         .unwrap();
@@ -318,7 +323,9 @@ pub(super) fn verify(
             let pure_diagnostic = serde_json::json!({"gross":pure.gross_weights(),
                 "max_exposure_error":pure.max_exposure_error(),"fingerprint":pure.fingerprint(),
                 "asset_keys":pure.styles().asset_keys(),"weights":pure.weights()});
-            let pure_bytes = alfars_core::resource::live_bytes(&pure_diagnostic).unwrap();
+            let pure_bytes =
+                alfars_core::codec::canonical_json::canonical_json_exact_len(&pure_diagnostic)
+                    .expect("canonical json len"); // policy: allow-expect
             drop(pure);
             let keys: Vec<_> = styles
                 .covariance_rows(&projection)

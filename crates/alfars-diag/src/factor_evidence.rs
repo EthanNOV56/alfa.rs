@@ -7,7 +7,7 @@ use std::io::Write;
 use sha2::{Digest, Sha256};
 use statrs::distribution::{ContinuousCDF, Normal};
 
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 use alfars_data::{
     DailyTradableState, InstrumentId, PanelWire, StablePanelVersion, StablePriceBasis,
 };
@@ -25,7 +25,7 @@ fn diag_vec<T>(capacity: usize) -> Result<Vec<T>, DiagError> {
 }
 
 fn digest<T: serde::Serialize>(value: &T) -> Result<String, DiagError> {
-    let mut sink = alfars_core::resource::Sha256Sink::new();
+    let mut sink = alfars_core::codec::canonical_json::Sha256Sink::new();
     serde_json::to_writer(&mut sink, value).map_err(|_| DiagError::InvalidInput)?;
     let result: String = sink
         .finish()
@@ -44,13 +44,13 @@ fn digest<T: serde::Serialize>(value: &T) -> Result<String, DiagError> {
 }
 
 fn canonical_wire<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, DiagError> {
-    super::canonical_owner_wire(value)
+    alfars_core::codec::wire::canonical_wire(value).map_err(Into::into)
 }
 
 fn decode_canonical_wire<T: serde::de::DeserializeOwned + serde::Serialize>(
     bytes: &[u8],
 ) -> Result<T, DiagError> {
-    super::decode_canonical_owner_wire(bytes)
+    alfars_core::codec::wire::decode_canonical_wire(bytes).map_err(Into::into)
 }
 
 fn validate_nonempty_owner_token(value: &str) -> Result<(), DiagError> {
@@ -482,10 +482,7 @@ impl StrictFactorTestBinding {
         self.validate()?;
         let mut output = Vec::new();
         output
-            .try_reserve_exact(
-                usize::try_from(super::canonical_owner_wire_len(self)?)
-                    .map_err(|_| DiagError::ResourceLimit)?,
-            )
+            .try_reserve_exact(alfars_core::codec::wire::canonical_wire_len(self)?)
             .map_err(|_| DiagError::ResourceLimit)?;
         self.write_canonical_unchecked(&mut output)?;
         Ok(output)

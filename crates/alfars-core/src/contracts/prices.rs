@@ -1,7 +1,7 @@
 //! Price matrix contract DTO (`PriceView`) shared across L1 data and L2 portfolio.
 
 use crate::ids::{DataVersion, InstrumentId};
-use crate::temporal::TradingDate;
+use crate::time::TradingDate;
 
 /// Dates × instruments price matrix (row-major: dates × instruments).
 #[derive(Debug, Clone, PartialEq)]

@@ -8,8 +8,8 @@ use super::{
 use alfars_core::contracts::data_views::{
     DailyStyleInputView, DailyStyleObservationsView, DailyStyleProjectionView,
 };
-use alfars_core::contracts::matrix::MissingReason;
-use alfars_core::temporal::{Timestamp, TradingDate};
+use alfars_core::contracts::missing::MissingReason;
+use alfars_core::time::{Timestamp, TradingDate};
 
 const NAMES: [&str; 7] = [
     "size",
@@ -303,7 +303,8 @@ impl DailyStyleReport {
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| invalid("incomplete daily styles cannot become Opt exposures"))?;
         let input = StyleExposureInput::from_owner_values(
-            alfars_core::temporal::shanghai_trading_date(self.at)
+            self.at
+                .trading_date_in(alfars_core::time::MarketTz::AsiaShanghai)
                 .map_err(|e| invalid(e.to_string()))?,
             rows.iter().map(|&i| self.asset_keys[i]).collect(),
             self.style_names.clone(),
@@ -1078,7 +1079,7 @@ mod tests {
 
     #[test]
     fn risk_ranked_daily_styles_real_reference() {
-        use alfars_core::temporal::{ResearchCtx, ResearchCutoff, VisibilityCtx};
+        use alfars_core::time::{ResearchCtx, ResearchCutoff, VisibilityCtx};
         use alfars_data::Master;
         let directory = ".artifacts/verification/ranked-style-observations";
         std::fs::create_dir_all(directory).unwrap();
@@ -1129,7 +1130,7 @@ mod tests {
 
     #[test]
     fn risk_daily_styles_suspension_warmup_reference() {
-        use alfars_core::temporal::{ResearchCtx, ResearchCutoff, VisibilityCtx};
+        use alfars_core::time::{ResearchCtx, ResearchCutoff, VisibilityCtx};
         use alfars_data::Master;
 
         let cases = [
@@ -1190,7 +1191,7 @@ mod tests {
 
     #[test]
     fn risk_ipo_momentum_market_real_reference() {
-        use alfars_core::temporal::{ResearchCtx, ResearchCutoff, VisibilityCtx};
+        use alfars_core::time::{ResearchCtx, ResearchCutoff, VisibilityCtx};
         use alfars_data::Master;
         let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
             .lock()

@@ -4,37 +4,34 @@
 
 ## Purpose & Responsibility Boundaries
 
-- **Owns**: Bounded, deterministic control-plane encoding and decoding — logical byte-limit accounting for payload carriers, OOM-resistant Serde deserialization guards, strict bounded JSON parsing, deterministic canonical JSON emission with streaming cryptographic hashing, and closed canonical binary wire framing with round-trip verification and memory profiling.
-- **Does NOT own**: Process-wide OS allocators (`GlobalAlloc`), CPU/thread scheduling budgets, compute-engine matrix memory (`nalgebra` / C++ FFI / Arrow), domain semantic validation, artifact schema evolution, or any upper-layer domain error vocabulary.
+- **Owns**: Lean, deterministic control-plane encoding and decoding — strict bounded JSON parsing (`max_input_bytes`, `max_depth`, duplicate-key rejection over `serde_json`), exact-length canonical JSON emission with streaming `Sha256Sink`, and closed canonical binary wire framing (`codec::wire`) with pure technical `WireError` and exact round-trip canonical verification.
+- **Does NOT own**: Byte-level `AllocationLedger` accounting, custom OS allocators (`GlobalAlloc`), hand-rolled JSON lexers, field-level Serde reservation adapters (`#[serde(deserialize_with = ...)]`), fault-injection probes, compute-engine matrix memory (`nalgebra` / C++ FFI / Arrow), domain semantic validation, or any upper-layer domain error vocabulary (`DiagError` belongs strictly to L2 `alfars-diag`).
 
 ## Module Topology (Rust 2024 Edition)
 
 ```text
 crates/alfars-core/src/
-├── codec.rs                 # Module root & public facade (transitional `resource` / `owner_wire` aliases in lib.rs)
+├── codec.rs                 # Module root, strict L0 lint gate, public facade (zero `mod.rs`)
 └── codec/
-    ├── limits.rs            # [Leaf] Payload logical byte-limit accounting & exact reservation primitives
-    ├── serde_guard.rs       # [→ limits] Bounded Serde deserialization guards
-    ├── bounded_json.rs      # [→ limits] Resource-bounded strict JSON parser & value tree
-    ├── canonical_json.rs    # [→ limits] Deterministic canonical JSON emission & streaming digest sink
+    ├── json.rs              # [Leaf] Strict bounded JSON (`max_input_bytes`, `max_depth`, duplicate-key rejection)
+    ├── canonical_json.rs    # [Leaf] Exact-length canonical JSON emission & streaming `Sha256Sink`
     ├── wire.rs              # [Leaf-codec] Closed deterministic binary wire codec facade
-    └── wire/
-        ├── error.rs         # [Leaf] Pure technical wire error domain (zero upper-layer vocabulary)
-        ├── encode.rs        # [→ error] Deterministic canonical binary encoding
-        ├── decode.rs        # [→ error] Canonical-verified binary decoding
-        └── profile.rs       # [→ error] Encode/decode logical memory profiling
+    ├── wire/
+    │   ├── error.rs         # [Leaf] Pure technical `WireError` (zero upper-layer vocabulary)
+    │   ├── encode.rs        # [→ error] Unified `WireBuilder` canonical binary sizing & encoding
+    │   └── decode.rs        # [→ error, encode] Canonical-verified binary decoding
+    └── tests.rs             # Unit tests for all three submodules
 ```
 
 ### Internal Acyclic Dependency Rules
 
-- `limits` is the zero-internal-dependency leaf for byte-limit accounting.
-- `serde_guard`, `bounded_json`, and `canonical_json` depend only on `limits` and are independent of each other.
-- `wire` (`error`, `encode`, `decode`, `profile`) depends only on its closed binary grammar and technical error domain, with zero dependencies on contracts or upper layers.
+- `json`, `canonical_json`, and `wire` are mutually independent sibling leaves inside `alfars-core::codec`, with zero dependencies on `contracts/*` or any L1–L4 crate.
+- Inside `wire/`, `error` is the leaf; `encode` depends on `error`; `decode` depends on `error` and `encode` (for bit-exact round-trip canonical re-encode verification).
 
 ## Architectural Invariants
 
-- **Explicit codec-scoped accounting**: Logical byte accounting applies strictly to serialized/deserialized payload carriers; it never claims OS allocator RSS or governs compute-engine/FFI heap allocations.
-- **Zero semantic inversion**: Upper-layer diagnostic error vocabulary is completely removed from L0a; downstream crates map technical wire errors into their own domain errors.
-- **Canonical round-trip integrity**: Both canonical JSON and binary wire codecs enforce deterministic key ordering and reject ambiguous or non-canonical encodings.
-- **Strict production/test separation**: Cross-crate fault-injection hooks are explicitly delineated from production codec semantics.
-- **Error vs. panic boundary**: All byte-limit violations, arithmetic overflows, reservation failures, malformed/oversized JSON, duplicate keys, non-finite canonical floats, and non-canonical binary frames fail closed as **recoverable errors** (zero production panics).
+- **First-principles slimming (zero over-engineering)**: Control-plane resource safety is enforced at message boundaries via explicit byte caps (`max_input_bytes`, `max_bytes`, `max_depth`) and standard `Vec::try_reserve_exact` — never via pervasive byte-level ledgers or bespoke JSON lexers.
+- **Zero semantic inversion**: Upper-layer diagnostic error vocabulary (`DiagError`) is completely absent from L0a; L2 `alfars-diag` owns `DiagError` and maps `WireError` via `From<WireError>`.
+- **Bit-exact canonical round-trip integrity**: Both canonical JSON and binary wire codecs preserve bit-for-bit determinism (tags `0..=8`, big-endian numerics/lengths, strictly byte-sorted duplicate-free keys) and reject ambiguous or non-canonical encodings.
+- **Zero-debt direct cut**: Legacy `alfars_core::resource` and `alfars_core::owner_wire` modules are deleted directly with zero `#[deprecated]` shims and zero `#[allow(...)]` in `codec/`.
+- **Error vs. panic boundary**: All byte-cap violations, depth overflows, duplicate object keys, non-finite canonical floats, and non-canonical binary frames fail closed as **recoverable errors** (zero production panics).

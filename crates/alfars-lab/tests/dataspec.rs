@@ -34,7 +34,7 @@ fn eval_single_factor(lab: &mut AlfarsLab, expr: &str) -> FactorValueRecord {
     let req = FactorMatrixRequest {
         universe: None,
         mask: None,
-        frequency: alfars_core::temporal::Frequency::D1,
+        frequency: alfars_core::time::Frequency::D1,
         market: "CN",
         candidates: &candidates,
         max_task_allocation_bytes: 2 * 1024 * 1024 * 1024,

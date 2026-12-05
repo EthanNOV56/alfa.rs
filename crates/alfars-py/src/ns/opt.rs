@@ -8,7 +8,7 @@ use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule, PyString, PyTuple};
 
-use alfars_core::temporal::{DateRange, Timestamp};
+use alfars_core::time::{DateRange, Timestamp};
 use alfars_lab::LabError;
 
 use crate::conversions::{

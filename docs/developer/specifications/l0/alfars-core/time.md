@@ -2,7 +2,7 @@
 
 > Layer: **L0a (`alfars-core`)** · Architecture: [time.md](../../../architecture/modules/l0/alfars-core/time.md) · Governing ADR: [ADR-007](../../../decisions/ADR-007-l0-core-contracts-decomposition.md)
 
-This specification defines the exact public types, method signatures, trait implementations, behavioral invariants, error semantics, pruning decisions, and deprecation boundaries for `alfars-core::time`. Internal data structures and lookup algorithms belong to `docs/developer/algorithms/`.
+This specification defines the exact public types, method signatures, trait implementations, behavioral invariants, error semantics, and surface pruning decisions for `alfars-core::time`. Internal data structures and lookup algorithms belong to `docs/developer/algorithms/`.
 
 ### Lint Compliance Baseline
 All non-test code in `alfars-core::time` must compile cleanly under `#![forbid(unsafe_code)]` and `deny` for:
@@ -75,13 +75,6 @@ impl Date {
     pub fn from_civil(year: i32, month: u8, day: u8) -> Option<Self>;
     #[must_use]
     pub const fn add_days(self, n: i64) -> Option<Self>;
-
-    #[deprecated(note = "use ts.date_in(MarketTz::Utc)")]
-    #[must_use]
-    pub fn from_timestamp(ts: &Timestamp) -> Self;
-    #[deprecated(note = "use NaiveDate::try_from(date)")]
-    #[must_use]
-    pub fn as_naive(self) -> NaiveDate;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -92,13 +85,6 @@ impl TradingDate {
     pub const fn from_days(days: u64) -> Self;
     #[must_use]
     pub const fn days(self) -> u64;
-
-    #[deprecated(note = "use TradingDate::from_days")]
-    #[must_use]
-    pub const fn from_u64(v: u64) -> Self;
-    #[deprecated(note = "use Date::try_from(trading_date)")]
-    #[must_use]
-    pub fn date(self) -> Date;
 }
 
 // Canonical conversion traits (always implement `From`/`TryFrom`, never manual `Into`/`TryInto`):
@@ -135,13 +121,6 @@ impl Timestamp {
     pub const fn checked_add(self, dur: Duration) -> Option<Self>;
     #[must_use]
     pub const fn duration_since(self, earlier: Timestamp) -> Duration;
-
-    #[deprecated(note = "use Timestamp::from_micros")]
-    #[must_use]
-    pub const fn from_u64(v: u64) -> Self;
-    #[deprecated(note = "use ts.date_in(MarketTz::Utc)")]
-    #[must_use]
-    pub fn date(self) -> Date;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -155,12 +134,7 @@ impl Duration {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SessionWindow {
-    #[deprecated(note = "use SessionWindow::open() and SessionWindow::new()")]
-    pub open: Timestamp,
-    #[deprecated(note = "use SessionWindow::close() and SessionWindow::new()")]
-    pub close: Timestamp,
-}
+pub struct SessionWindow { /* private: open, close */ }
 
 impl SessionWindow {
     #[must_use]
@@ -172,12 +146,7 @@ impl SessionWindow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct DateRange {
-    #[deprecated(note = "use DateRange::start() and DateRange::new()")]
-    pub start: Date,
-    #[deprecated(note = "use DateRange::end() and DateRange::new()")]
-    pub end: Date,
-}
+pub struct DateRange { /* private: start, end (serialized as {start, end}) */ }
 
 impl DateRange {
     #[must_use]
@@ -223,12 +192,6 @@ impl Timestamp {
     pub fn date_in(self, tz: MarketTz) -> Result<Date, TemporalError>;
     pub fn trading_date_in(self, tz: MarketTz) -> Result<TradingDate, TemporalError>;
 }
-
-#[deprecated(note = "use at.date_in(MarketTz::AsiaShanghai)")]
-pub fn shanghai_date(at: Timestamp) -> Result<Date, TemporalError>;
-
-#[deprecated(note = "use at.trading_date_in(MarketTz::AsiaShanghai)")]
-pub fn shanghai_trading_date(at: Timestamp) -> Result<TradingDate, TemporalError>;
 ```
 
 ### Invariants
@@ -508,25 +471,25 @@ impl CalendarSemantics {
 
 ---
 
-## 8. Surface Pruning & Deprecation Summary
+## 8. Surface Pruning & Direct-Cut Migration Summary
 
 ### Deleted (Zero External Callers)
 - **Types & constants**: `AvailabilityDecl`, `SignalValidity`, `EffectivePoint`, `EffectiveCtx`, `TimeKind`, `NavAxis`, `CalendarBasis`, `DRIFT_BOUND_MICROS`, `drift_exceeds_bound`
 - **Enum variants**: `TemporalError::ExpiredSignal`, `TemporalError::ResearchBoundaryBreach`, `DayTag::MaintenanceWindow`
 - **Methods**: `ResearchCutoff::enforce_research`, `VisibilityCtx::admits_daily_field`, `CalendarSemantics::is_stale`, `CalendarSemantics::is_basis_day`, `CalendarSemantics::active_calendar_at`, `CalendarSemantics::shift_trading`, `CalendarSemantics::shift_release`, `CalendarSemantics::first_trading_day_after`
 
-### Deprecated (Active External Callers — Retained for Coordinated Migration)
+### Direct-Cut Replaced (Migrated Across Workspace — Zero Legacy Shims Retained)
 
-| Deprecated Item | Canonical Replacement |
+| Removed Legacy Item | Canonical Replacement |
 |---|---|
-| `alfars_core::temporal` (module alias) | `alfars_core::time` |
+| `alfars_core::temporal` / `alfars::temporal` | `alfars_core::time` / `alfars::time` |
 | `Date::as_naive` | `NaiveDate::try_from(date)` (`TryFrom<Date> for NaiveDate`) |
 | `Date::from_timestamp` | `ts.date_in(MarketTz::Utc)` |
 | `Timestamp::date` | `ts.date_in(MarketTz::Utc)` |
-| `TradingDate::date` | `Date::try_from(trading_date)` (`TryFrom<TradingDate> for Date`) |
+| `TradingDate::date` | `Date::try_from(trading_date)` (`TryFrom<TradingDate> for Date`) or lossless `TradingDate::from(date)` |
 | `TradingDate::from_u64` | `TradingDate::from_days` |
 | `Timestamp::from_u64` | `Timestamp::from_micros` |
 | `shanghai_date` | `at.date_in(MarketTz::AsiaShanghai)` |
 | `shanghai_trading_date` | `at.trading_date_in(MarketTz::AsiaShanghai)` |
-| `DateRange.{start, end}` (public fields) | `DateRange::new` + `DateRange::{start, end}()` |
-| `SessionWindow.{open, close}` (public fields) | `SessionWindow::new` + `SessionWindow::{open, close}()` |
+| `DateRange.{start, end}` (public fields) | Private fields + `DateRange::new` + `DateRange::{start, end}()` |
+| `SessionWindow.{open, close}` (public fields) | Private fields + `SessionWindow::new` + `SessionWindow::{open, close}()` |

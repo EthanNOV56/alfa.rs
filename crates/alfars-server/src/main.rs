@@ -15,7 +15,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use alfars_audit::{AuditEngine, SignerHandle};
-use alfars_core::temporal::{Clock, Date, DateRange, SystemClock, Timestamp};
+use alfars_core::time::{Clock, DateRange, MarketTz, SystemClock, Timestamp};
 use alfars_data::StorageHandle;
 use alfars_lab::{
     AlfarsLab, DeploymentRecord, ErrorDisposition, GateKind, GateRequest, GateVerdict,
@@ -92,7 +92,7 @@ impl TaskSpecJson {
             retry: RetryPolicy {
                 error_class: alfars_lab::ErrorClass::NonRetryable,
                 max_attempts: self.retry_max_attempts,
-                backoff: alfars_core::temporal::Duration::from_micros(self.retry_backoff_micros),
+                backoff: alfars_core::time::Duration::from_micros(self.retry_backoff_micros),
             },
             depends_on: self.depends_on.into_iter().map(TaskId::new).collect(),
         })
@@ -323,11 +323,19 @@ async fn deploy(
     State(lab): State<SharedLab>,
     Json(req): Json<DeployReq>,
 ) -> Result<Json<DeployResp>, (StatusCode, String)> {
-    let window = DateRange::new(
-        Date::from_timestamp(&Timestamp::from_micros(req.window_start)),
-        Date::from_timestamp(&Timestamp::from_micros(req.window_end)),
-    )
-    .ok_or((StatusCode::BAD_REQUEST, "window start > end".to_string()))?;
+    let start = Timestamp::from_micros(req.window_start)
+        .date_in(MarketTz::Utc)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid window_start: {e}"),
+            )
+        })?;
+    let end = Timestamp::from_micros(req.window_end)
+        .date_in(MarketTz::Utc)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid window_end: {e}")))?;
+    let window = DateRange::new(start, end)
+        .ok_or((StatusCode::BAD_REQUEST, "window start > end".to_string()))?;
     let plan = ReleasePlan {
         release_id: req.release_id,
         version: req.version,

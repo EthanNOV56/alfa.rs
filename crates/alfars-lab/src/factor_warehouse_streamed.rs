@@ -676,8 +676,12 @@ pub fn reopen_checkpoint_phase_one(
     let binding = read_checkpoint_bytes(store, &checkpoint, manifests[4], max_allocation_bytes)?;
     peak = peak
         .checked_add(
-            alfars_diag::canonical_owner_wire_decode_allocation(&binding)
-                .map_err(|e| diag_error("checkpoint binding allocation", e))?,
+            u64::try_from(binding.len())
+                .ok()
+                .and_then(|bytes| bytes.checked_mul(4))
+                .ok_or_else(|| LabError::ResourceLimit {
+                    detail: "binding allocation bound overflow".into(),
+                })?,
         )
         .ok_or_else(|| LabError::ResourceLimit {
             detail: "binding allocation bound overflow".into(),
@@ -874,9 +878,9 @@ fn finalization_limit() -> LabError {
 }
 
 pub fn retained_owner_bytes<T: serde::Serialize + ?Sized>(value: &T) -> Result<u64, LabError> {
-    alfars_diag::canonical_owner_wire_allocation(value)
-        .map(|profile| profile.2)
-        .map_err(|e| diag_error("retained finalization allocation", e))
+    let len = alfars_core::codec::wire::canonical_wire_len(value)
+        .map_err(|e| diag_error("retained finalization allocation", e.into()))?;
+    u64::try_from(len).map_err(|_| finalization_limit())
 }
 
 pub fn retained_vec_bytes<T: serde::Serialize>(value: &Vec<T>) -> Result<u64, LabError> {
@@ -1062,26 +1066,18 @@ pub fn reopen_checkpoint_cohort(
                 detail: "release metadata size overflow".into(),
             })?;
         for bytes in [
-            alfars_diag::canonical_owner_wire_allocation(&publication.value_manifest),
-            alfars_diag::canonical_owner_wire_allocation(&publication.performance_snapshot),
+            retained_owner_bytes(&publication.value_manifest),
+            retained_owner_bytes(&publication.performance_snapshot),
         ] {
             extra = extra
-                .checked_add(
-                    bytes
-                        .map_err(|e| diag_error("publication metadata bound", e))?
-                        .2,
-                )
+                .checked_add(bytes?)
                 .ok_or_else(|| LabError::ResourceLimit {
                     detail: "publication metadata size overflow".into(),
                 })?;
         }
         for artifact in &publication.artifacts {
             extra = extra
-                .checked_add(
-                    alfars_diag::canonical_owner_wire_allocation(artifact.manifest())
-                        .map_err(|e| diag_error("artifact metadata bound", e))?
-                        .2,
-                )
+                .checked_add(retained_owner_bytes(artifact.manifest())?)
                 .ok_or_else(|| LabError::ResourceLimit {
                     detail: "artifact metadata size overflow".into(),
                 })?;
@@ -1266,8 +1262,12 @@ fn preflight_committed_phase_one(
     )?;
     peak = peak
         .checked_add(
-            alfars_diag::canonical_owner_wire_decode_allocation(&binding)
-                .map_err(|e| diag_error("committed binding allocation", e))?,
+            u64::try_from(binding.len())
+                .ok()
+                .and_then(|bytes| bytes.checked_mul(4))
+                .ok_or_else(|| LabError::ResourceLimit {
+                    detail: "binding allocation bound overflow".into(),
+                })?,
         )
         .ok_or_else(|| LabError::ResourceLimit {
             detail: "binding allocation bound overflow".into(),
@@ -2064,8 +2064,7 @@ pub fn factor_library_onboarding_real_checkpoint_restart(
     let duplicate_vector_bytes = old_duplicate.values.capacity()
         * std::mem::size_of::<Option<f64>>()
         + old_duplicate.participation.capacity() * std::mem::size_of::<bool>()
-        + old_duplicate.dates.capacity()
-            * std::mem::size_of::<alfars_core::temporal::TradingDate>()
+        + old_duplicate.dates.capacity() * std::mem::size_of::<alfars_core::time::TradingDate>()
         + old_duplicate.instruments.capacity() * std::mem::size_of::<alfars_data::InstrumentId>();
     assert!(duplicate_vector_bytes > 0);
     let values_pointer = reopened.owner.similarity_value.values.as_ptr();

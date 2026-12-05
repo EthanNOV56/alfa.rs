@@ -40,7 +40,7 @@ pub use sched::{AuditSchedule, ScheduledTask};
 pub use security::{SecurityEvent, SecurityEventKind};
 
 use alfars_core::ids::StorageHandle;
-use alfars_core::temporal::{DateRange, Timestamp};
+use alfars_core::time::{DateRange, Timestamp};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -169,7 +169,7 @@ pub struct AuditEngine {
 
 impl AuditEngine {
     pub fn new(
-        clock: &dyn alfars_core::temporal::Clock,
+        clock: &dyn alfars_core::time::Clock,
         signer: SignerHandle,
         _storage: StorageHandle,
     ) -> Self {
@@ -337,15 +337,15 @@ impl AuditEngine {
 // (Timestamp.0 and Date.0 share the same ordinal scale) until temporal S1
 // lands the authoritative unit conversion.
 pub fn covers(period: &DateRange, at: Timestamp) -> bool {
-    at.0 >= u64::from(period.start.0) && at.0 <= u64::from(period.end.0)
+    at.0 >= u64::from(period.start().days()) && at.0 <= u64::from(period.end().days())
 }
 
 #[cfg(test)]
 mod lane4_tests {
     use super::*;
     use alfars_core::ids::StorageHandle;
-    use alfars_core::temporal::FrozenClock;
-    use alfars_core::temporal::Timestamp;
+    use alfars_core::time::FrozenClock;
+    use alfars_core::time::Timestamp;
 
     fn engine() -> AuditEngine {
         AuditEngine::new(

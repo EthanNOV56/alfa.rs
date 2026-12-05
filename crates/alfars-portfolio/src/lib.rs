@@ -13,6 +13,7 @@ mod plan;
 mod semantics;
 mod t4;
 mod t4_records;
+mod t4_target;
 mod target;
 mod view;
 
@@ -26,7 +27,8 @@ pub use delta::{ParentTargetDelta, compute_parent_target_deltas, plan_rebalance_
 pub use error::PortfolioError;
 pub use merge::{ConflictAction, MergeMode, MergeRule, NetInstruction, merge_net};
 pub use plan::{
-    CashEvent, ExecutionStep, RebalancePlan, SettlementTiming, Side, chain_cash, plan_rebalance,
+    CashEvent, ExecutionStep, OrderSide, RebalancePlan, SettlementTiming, chain_cash,
+    plan_rebalance,
 };
 pub use semantics::{PositionSemantics, PriceTiming, SemanticsKind, normalize_positions};
 
@@ -39,8 +41,8 @@ pub use t4::{
     PortfolioT4Decl, PortfolioTargetId, PortfolioTargetSnapshot,
 };
 pub use t4::{
-    PortfolioBookAction, PortfolioBookBinding, PortfolioCommittedBookSource, ResolvedPortfolioBook,
-    build_portfolio_target, project_long_only_weights,
+    PortfolioBookAction, PortfolioBookBinding, PortfolioCommittedBookSource, PortfolioDateBinding,
+    PortfolioTargetInputs, ResolvedPortfolioBook,
 };
 pub use t4_records::{
     PortfolioCancelReason, PortfolioDailySnapshot, PortfolioDependencyEdge,
@@ -52,6 +54,7 @@ pub use t4_records::{
     PortfolioLotRecord, PortfolioPreparationRecord, PortfolioResourceInputs,
     PortfolioTargetPositionRecord,
 };
+pub use t4_target::{build_portfolio_target, project_long_only_weights};
 pub use target::TargetPosition;
 pub use view::{NetPositionView, aggregate};
 

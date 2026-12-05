@@ -4,8 +4,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::owner_wire::DiagError;
-use crate::temporal::Timestamp;
+use crate::codec::wire::WireError;
+use crate::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DiagReportId(pub u64);
@@ -29,16 +29,8 @@ pub struct LifecycleTransition {
     pub at: Timestamp,
 }
 
-fn validate_sha256(value: &str) -> Result<(), DiagError> {
-    if value.len() != 64
-        || !value
-            .as_bytes()
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-    {
-        return Err(DiagError::InvalidInput);
-    }
-    Ok(())
+fn validate_sha256(value: &str) -> Result<(), WireError> {
+    crate::ids::digest::validate_sha256_hex(value).map_err(|_| WireError::InvalidInput)
 }
 
 macro_rules! statistical_id {
@@ -52,7 +44,7 @@ macro_rules! statistical_id {
                 &self.0
             }
 
-            pub fn parse(value: impl Into<String>) -> Result<Self, DiagError> {
+            pub fn parse(value: impl Into<String>) -> Result<Self, WireError> {
                 let value = value.into();
                 validate_sha256(&value)?;
                 Ok(Self(value))
@@ -81,18 +73,14 @@ statistical_id!(W2StatisticalRunId);
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptCmpReport {
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     pub solve_evidence_fingerprint: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     pub weight_artifact_fingerprint: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     pub status: String,
     pub weight_sum_residual: f64,
     pub max_industry_residual: f64,
     pub max_style_residual: f64,
     pub max_bound_residual: f64,
     pub tolerance: f64,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 

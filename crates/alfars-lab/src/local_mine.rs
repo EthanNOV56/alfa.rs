@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use super::factor_research::FactorBatchTestRequest;
 use super::factor_warehouse::OwnerBytesEncoder;
 use super::{AlfarsLab, FactorResearchProfile, LabError};
-use alfars_core::temporal::{Frequency, Timestamp};
+use alfars_core::time::{Frequency, Timestamp, TradingDate};
 use alfars_data::factor_coverage::DailyFactorCoverage;
 use alfars_mine::provider::{MineProviderProfileV2, ProviderCheckpointStore};
 use alfars_mine::{MinePhase, MinePhaseInputRecord, MineRunRequest, MineRunSourceDecl};
@@ -332,13 +332,13 @@ impl MineWorkflowRequest {
             request.validate().map_err(invalid)?;
             if !matches!(request.source, MineRunSourceDecl::Gp)
                 || request.test.is_some()
-                || request.train.start != fold.train.start.date()
-                || request.train.end != fold.train.end.date()
-                || request.validation.start != fold.validation.start.date()
-                || request.validation.end != fold.validation.end.date()
-                || request.validation.end >= self.profile.final_holdout.start
-                || request.train.start < self.profile.window.start
-                || request.validation.end > self.profile.window.end
+                || TradingDate::from(request.train.start()) != fold.train.start
+                || TradingDate::from(request.train.end()) != fold.train.end
+                || TradingDate::from(request.validation.start()) != fold.validation.start
+                || TradingDate::from(request.validation.end()) != fold.validation.end
+                || request.validation.end() >= self.profile.final_holdout.start()
+                || request.train.start() < self.profile.window.start()
+                || request.validation.end() > self.profile.window.end()
                 || request.universe != first.request.universe
                 || request.fields != first.request.fields
                 || request.operators != first.request.operators
@@ -570,7 +570,7 @@ impl AlfarsLab {
                 .ok_or_else(|| invalid("configured warehouse required"))?,
             context: ArtifactWriteContext {
                 attempted_at_micros: self.clock.now().micros(),
-                code_git_hash: alfars_core::build_info::git_hash().into(),
+                code_git_hash: alfars_core::provenance::git_hash().into(),
             },
             cap,
         })
@@ -628,7 +628,7 @@ impl AlfarsLab {
         Ok((journal, plan, status))
     }
     fn mine_restore(&mut self, plan: &FrozenPlan) -> Result<(), LabError> {
-        if plan.source_build != alfars_core::build_info::source_build_id() {
+        if plan.source_build != alfars_core::provenance::source_build_id() {
             return Err(invalid("source build differs from frozen plan"));
         }
         if self.factor_research_profile.as_ref() != Some(&plan.request.profile) {
@@ -956,7 +956,7 @@ impl AlfarsLab {
             required_fields: required,
             cutoff_micros,
             generation: self.generation,
-            source_build: alfars_core::build_info::source_build_id().into(),
+            source_build: alfars_core::provenance::source_build_id().into(),
             namespace: journal.store.config().research_namespace.clone(),
             warehouse_root: journal.store.config().root.to_string_lossy().into_owned(),
             preflight,
@@ -1412,7 +1412,7 @@ impl AlfarsLab {
                     evidence: alfars_expr::GateEvidence {
                         definition_doc: "CR-190 local mining".into(),
                         inspection_report: format!("mine-source:{}", c.source_owner_id),
-                        code_id: alfars_core::build_info::source_build_id().into(),
+                        code_id: alfars_core::provenance::source_build_id().into(),
                         dependency_data: vec![dataset],
                         version: "local-mine-v2".into(),
                         author: plan.request.profile.actor.clone(),

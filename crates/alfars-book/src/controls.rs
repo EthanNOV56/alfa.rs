@@ -64,7 +64,7 @@ impl ControlCovariance<'_> {
         }
     }
 
-    fn at(&self) -> alfars_core::temporal::Timestamp {
+    fn at(&self) -> alfars_core::time::Timestamp {
         match self {
             Self::Dense(value) => value.at,
             Self::Compact(value) => value.at(),
@@ -171,7 +171,10 @@ fn validate(input: &ControlInput<'_>, supported: &[usize]) -> Result<(), Feasibi
         .covariance
         .validate_owner()
         .map_err(|error| invalid(format!("controlled Opt covariance owner: {error:?}")))?;
-    let date = alfars_core::temporal::shanghai_trading_date(input.covariance.at())
+    let date = input
+        .covariance
+        .at()
+        .trading_date_in(alfars_core::time::MarketTz::AsiaShanghai)
         .map_err(|error| invalid(error.to_string()))?;
     if styles.at() != date
         || input.neutrality.industries.as_of() != date
@@ -917,7 +920,7 @@ mod compact_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_core::temporal::{Date, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
+    use alfars_core::time::{Date, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
     use alfars_data::universe::{UniverseDefinition, UniverseLake};
     use alfars_data::{BenchmarkUniverseSnapshot, Master, SyncMode};
     use alfars_risk::{

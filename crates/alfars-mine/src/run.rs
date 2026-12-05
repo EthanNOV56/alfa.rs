@@ -6,7 +6,7 @@ use std::hash::Hash;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::DateRange;
+use alfars_core::time::DateRange;
 use alfars_data::{PanelWire, StablePanelVersion};
 use alfars_diag::FactorLabelEvidence;
 use alfars_expr::{FactorDirection, OperatorRegistry};
@@ -111,10 +111,10 @@ impl MineRunRequest {
             || !unique(&self.fields)
             || self.operators.iter().any(|value| value.trim().is_empty())
             || self.fields.iter().any(|value| value.trim().is_empty())
-            || self.train.end >= self.validation.start
+            || self.train.end() >= self.validation.start()
             || self
                 .test
-                .is_some_and(|test| self.validation.end >= test.start)
+                .is_some_and(|test| self.validation.end() >= test.start())
         {
             return Err("invalid MineRun request".into());
         }
@@ -169,8 +169,8 @@ fn allocation_sum(values: impl IntoIterator<Item = u64>) -> Result<u64, String> 
 }
 
 fn allocation_range_days(window: DateRange) -> Result<u64, String> {
-    u64::from(window.end.days())
-        .checked_sub(u64::from(window.start.days()))
+    u64::from(window.end().days())
+        .checked_sub(u64::from(window.start().days()))
         .and_then(|days| days.checked_add(1))
         .ok_or_else(|| "Mine allocation date range overflow".into())
 }
@@ -514,7 +514,7 @@ impl MinePhaseInputRecord {
         }
 
         let unsigned = UnsignedMinePhaseInput(self);
-        let length = alfars_core::resource::canonical_json_exact_len(&unsigned)
+        let length = alfars_core::codec::canonical_json::canonical_json_exact_len(&unsigned)
             .map_err(|error| error.to_string())?;
         let mut writer = Writer(Sha256::new());
         writer.0.update(b"alfars.mine-phase-input\0");
@@ -561,8 +561,10 @@ impl MinePhaseInputRecord {
             .map_err(|error| error.to_string())?;
         assert_eq!(comparison.position, bytes.len());
         assert_eq!(
-            alfars_core::resource::canonical_json_exact_len(&UnsignedMinePhaseInput(self))
-                .map_err(|error| error.to_string())?,
+            alfars_core::codec::canonical_json::canonical_json_exact_len(&UnsignedMinePhaseInput(
+                self
+            ))
+            .map_err(|error| error.to_string())?,
             bytes.len()
         );
         assert_eq!(
@@ -1135,7 +1137,7 @@ fn digest(domain: &str, bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_core::temporal::Date;
+    use alfars_core::time::Date;
 
     fn request() -> MineRunRequest {
         MineRunRequest {

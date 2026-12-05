@@ -2,7 +2,7 @@
 use sha2::{Digest, Sha256};
 
 use alfars_core::contracts::data_views::DailyReturnView;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 use super::{LedoitWolfDeclaration, RiskError, RiskService};
 

@@ -7,9 +7,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::contracts::matrix::{MatrixError, MissingReason};
+use crate::contracts::missing::{MatrixError, MissingReason};
 use crate::ids::InstrumentId;
-use crate::temporal::{Timestamp, TradingDate};
+use crate::time::{Timestamp, TradingDate};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignalError {
@@ -46,9 +46,6 @@ impl From<MatrixError> for SignalError {
             MatrixError::BareNaN { .. } => Self::BareNaN {
                 detail: error.to_string(),
             },
-            MatrixError::IncompatibleAxis { .. } => Self::Internal {
-                detail: error.to_string(),
-            },
         }
     }
 }
@@ -70,13 +67,9 @@ impl SignalCtx {
 /// (e.g. Flat = 0.0 with original reason), so the check is one-way.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignalValues {
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
     pub rows: Vec<TradingDate>,
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
     pub instruments: Vec<InstrumentId>,
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
     pub values: Vec<f64>,
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
     pub missing: Vec<Option<MissingReason>>,
 }
 

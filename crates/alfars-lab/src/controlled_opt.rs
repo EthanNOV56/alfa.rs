@@ -6,7 +6,7 @@ use alfars_book::{
     LongOnlyControlInput, NeutralityInputs, solve_long_only_controls,
     solve_long_only_controls_with_pins,
 };
-use alfars_core::temporal::{ResearchCtx, Timestamp, VisibilityCtx};
+use alfars_core::time::{ResearchCtx, Timestamp, VisibilityCtx};
 #[cfg(test)]
 use alfars_data::{BenchmarkUniverseSnapshot, DailyReturnSnapshot};
 use alfars_executor::serial_matrix::{

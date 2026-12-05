@@ -1,7 +1,7 @@
 //! Genuine Data fixture shared by the binding and strict Executor tests.
 use super::*;
 use crate::*;
-use alfars_core::temporal::{Date, Frequency, ProdCtx, ResearchCtx, ResearchCutoff, VisibilityCtx};
+use alfars_core::time::{Date, Frequency, ProdCtx, ResearchCtx, ResearchCutoff, VisibilityCtx};
 
 pub const BUDGET: usize = 64 * 1024 * 1024;
 // State construction reserves the primary decoder and listing map together.

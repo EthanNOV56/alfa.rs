@@ -1,6 +1,6 @@
 //! Archive, retention and integrity (audit-surface §1.2; algo A-04).
 
-use alfars_core::temporal::{Duration, Timestamp};
+use alfars_core::time::{Duration, Timestamp};
 
 pub use alfars_core::contracts::audit_ids::ArchiveId;
 
@@ -39,7 +39,7 @@ mod lane4_tests {
     use crate::query::AuditQuery;
     use crate::{AuditEngine, AuditEventKind, AuditPayload, SignerHandle};
     use alfars_core::ids::StorageHandle;
-    use alfars_core::temporal::{Date, DateRange, FrozenClock, Timestamp};
+    use alfars_core::time::{Date, DateRange, FrozenClock, Timestamp};
 
     fn engine() -> AuditEngine {
         AuditEngine::new(
@@ -64,10 +64,7 @@ mod lane4_tests {
             &AuditPayload::Other("f1".into()),
         )
         .unwrap();
-        let period = DateRange {
-            start: Date(2),
-            end: Date(3),
-        };
+        let period = DateRange::new(Date(2), Date(3)).unwrap();
         let policy = RetentionPolicy {
             kind: RetentionKind::Permanent,
             duration: Duration::from_micros(0),
@@ -100,10 +97,7 @@ mod lane4_tests {
             &AuditPayload::Other("o1".into()),
         )
         .unwrap();
-        let period = DateRange {
-            start: Date(1),
-            end: Date(2),
-        };
+        let period = DateRange::new(Date(1), Date(2)).unwrap();
         let policy = RetentionPolicy {
             kind: RetentionKind::Ttl,
             duration: Duration::from_micros(1),

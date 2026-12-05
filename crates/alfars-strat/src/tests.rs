@@ -3,7 +3,7 @@
 
 use crate::*;
 use alfars_core::contracts::audit_ids::ApprovalId;
-use alfars_core::temporal::{Date, DateRange, Frequency, Timestamp, TradingDate};
+use alfars_core::time::{Date, DateRange, Frequency, Timestamp, TradingDate};
 use alfars_data::{
     AssetClass, BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion,
     CaliberDecl, ColumnSlice, DataVersion, DatasetDescriptor, DatasetHandle, DatasetRegistry,
@@ -22,7 +22,7 @@ mod alignment;
 // ---------------------------------------------------------------------------
 
 fn dates(n: usize) -> Vec<TradingDate> {
-    (0..n).map(|i| TradingDate::from_u64(i as u64)).collect()
+    (0..n).map(|i| TradingDate::from_days(i as u64)).collect()
 }
 
 fn instruments(n: usize) -> Vec<InstrumentId> {
@@ -31,7 +31,7 @@ fn instruments(n: usize) -> Vec<InstrumentId> {
 
 fn factor_at(id: u64, rows: usize, assets: usize, data: &[f64], start: Date) -> FactorValue {
     let dates = (0..rows as u32)
-        .map(|i| TradingDate::from_u64(start.0 as u64 + i as u64))
+        .map(|i| TradingDate::from_days(start.0 as u64 + i as u64))
         .collect();
     factor_on_dates(id, dates, assets, data)
 }
@@ -96,7 +96,7 @@ fn factor_on_dates(id: u64, dates: Vec<TradingDate>, assets: usize, data: &[f64]
             PanelInputLineage::new(
                 instrument,
                 vec![field.clone()],
-                DataVersion::new(dataset, "v1", Timestamp::from_u64(0)),
+                DataVersion::new(dataset, "v1", Timestamp::from_micros(0)),
             )
         })
         .collect();
@@ -116,7 +116,7 @@ fn factor_on_dates(id: u64, dates: Vec<TradingDate>, assets: usize, data: &[f64]
                 ],
                 tags: Vec::new(),
             }],
-            published_at: Timestamp::from_u64(1),
+            published_at: Timestamp::from_micros(1),
         }),
     )
     .unwrap();
@@ -124,7 +124,7 @@ fn factor_on_dates(id: u64, dates: Vec<TradingDate>, assets: usize, data: &[f64]
         &registry,
         vec![field],
         input_version,
-        Timestamp::from_u64(2),
+        Timestamp::from_micros(2),
         calendar.lineage().clone(),
         None,
         PanelPriceBasis::Raw,
@@ -157,7 +157,7 @@ fn returns(rows: usize, assets: usize, data: &[f64]) -> ColumnSlice {
         columns: vec![(FieldName::new("fwd"), data.to_vec())],
         missing: vec![(FieldName::new("fwd"), vec![None; rows * assets])],
         marks: Vec::new(),
-        version: DataVersion::new(ds, "v1", Timestamp::from_u64(0)),
+        version: DataVersion::new(ds, "v1", Timestamp::from_micros(0)),
     }
 }
 
@@ -187,7 +187,7 @@ fn record() -> WeightAdjustmentRecord {
         AdjustmentTrigger::Scheduled,
         "test",
         &ApprovalId::new(1),
-        Timestamp::from_u64(0),
+        Timestamp::from_micros(0),
         None,
     )
 }
@@ -896,7 +896,7 @@ fn lane3_syn_weight_version_immutable_notifies_downstream() {
             AdjustmentTrigger::Scheduled,
             "rebalance",
             &approval,
-            Timestamp::from_u64(1),
+            Timestamp::from_micros(1),
         )
         .unwrap();
     let v2 = ledger
@@ -905,7 +905,7 @@ fn lane3_syn_weight_version_immutable_notifies_downstream() {
             AdjustmentTrigger::Manual,
             "override",
             &approval,
-            Timestamp::from_u64(2),
+            Timestamp::from_micros(2),
         )
         .unwrap();
     let notified = notified.borrow();
@@ -1546,26 +1546,14 @@ fn lane5_model_stream_registry_predict() {
 
 #[cfg(test)]
 mod relocated_resource_model_json_tests {
-    use alfars_core::resource::{
-        AllocationError, AllocationFailure, AllocationLedger, BoundedJsonDeserializeError,
-        BoundedJsonLimits, FixedNodeProbe, FixedNodeSite, parse_bounded_json,
-    };
-    fn json_limits() -> BoundedJsonLimits {
-        BoundedJsonLimits {
-            max_depth: 16,
-            max_tokens: 256,
-            max_string_bytes: 1_024,
-        }
-    }
+    use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
+
     #[test]
-    fn bounded_model_json_value_hook_probes_nested_object_wrappers() {
+    fn bounded_model_json_enforces_size_depth_and_duplicate_keys() {
         let input = br#"{"root":[{}, {"nested":{}}]}"#;
-        let mut ledger = AllocationLedger::new(64 * 1_024);
-        let proxy = parse_bounded_json(input, json_limits(), &mut ledger).expect("JSON proxy");
-        let mut probe = FixedNodeProbe::disabled();
-        let decoded: crate::ModelHyperparams = proxy
-            .deserialize_owned(&mut ledger, &mut probe)
-            .expect("bounded model JSON value");
+        let decoded: crate::ModelHyperparams =
+            deserialize_json_bounded(input, JsonLimits::new(1024, 16))
+                .expect("bounded model JSON value");
         assert_eq!(
             decoded
                 .get("root")
@@ -1573,66 +1561,23 @@ mod relocated_resource_model_json_tests {
                 .map(Vec::len),
             Some(2)
         );
-        assert_eq!(probe.seen(FixedNodeSite::JsonObjectMaterialization), 4);
-        assert_eq!(probe.seen(FixedNodeSite::BTreeMapMaterialization), 4);
-
-        let mut rejected_ledger = AllocationLedger::new(64 * 1_024);
-        let rejected_proxy = parse_bounded_json(input, json_limits(), &mut rejected_ledger)
-            .expect("second JSON proxy");
-        let mut rejected_probe =
-            FixedNodeProbe::fail_at(FixedNodeSite::JsonObjectMaterialization, 2);
-        let error = rejected_proxy
-            .deserialize_owned::<crate::ModelHyperparams>(&mut rejected_ledger, &mut rejected_probe)
-            .expect_err("nested object wrapper failpoint");
         assert!(matches!(
-            error,
-            BoundedJsonDeserializeError::Allocation(AllocationError {
-                failure: AllocationFailure::FixedNodeFailpoint,
-                ..
-            })
+            deserialize_json_bounded::<crate::ModelHyperparams>(
+                input,
+                JsonLimits::new(input.len() - 1, 16)
+            ),
+            Err(JsonError::InputTooLarge { .. })
         ));
-        assert_eq!(
-            rejected_probe.seen(FixedNodeSite::JsonObjectMaterialization),
-            3
-        );
-    }
-
-    #[test]
-    fn bounded_model_json_nested_empty_cap_boundary() {
-        let input = br#"{"empty_array":[],"nested":{"empty_object":{}}}"#;
-        let mut sizing_ledger = AllocationLedger::new(64 * 1_024);
-        let sizing_proxy =
-            parse_bounded_json(input, json_limits(), &mut sizing_ledger).expect("sizing proxy");
-        sizing_proxy
-            .deserialize_owned::<crate::ModelParams>(
-                &mut sizing_ledger,
-                &mut FixedNodeProbe::disabled(),
-            )
-            .expect("sizing bounded model JSON");
-        let exact_cap = sizing_ledger.peak();
-        assert!(exact_cap > 0);
-
-        let mut exact_ledger = AllocationLedger::new(exact_cap);
-        let exact_proxy =
-            parse_bounded_json(input, json_limits(), &mut exact_ledger).expect("exact-cap proxy");
-        exact_proxy
-            .deserialize_owned::<crate::ModelParams>(
-                &mut exact_ledger,
-                &mut FixedNodeProbe::disabled(),
-            )
-            .expect("exact-cap bounded model JSON");
-        assert!(exact_ledger.peak() <= exact_cap);
-
-        let mut low_ledger = AllocationLedger::new(exact_cap - 1);
-        let rejected = match parse_bounded_json(input, json_limits(), &mut low_ledger) {
-            Err(_) => true,
-            Ok(proxy) => proxy
-                .deserialize_owned::<crate::ModelParams>(
-                    &mut low_ledger,
-                    &mut FixedNodeProbe::disabled(),
-                )
-                .is_err(),
-        };
-        assert!(rejected, "cap-minus-one must reject nested empty Values");
+        assert!(matches!(
+            deserialize_json_bounded::<crate::ModelHyperparams>(input, JsonLimits::new(1024, 2)),
+            Err(JsonError::DepthLimitExceeded { limit: 2 })
+        ));
+        assert!(matches!(
+            deserialize_json_bounded::<crate::ModelHyperparams>(
+                br#"{"a":1,"a":2}"#,
+                JsonLimits::new(1024, 16)
+            ),
+            Err(JsonError::DuplicateKey { key }) if key == "a"
+        ));
     }
 }

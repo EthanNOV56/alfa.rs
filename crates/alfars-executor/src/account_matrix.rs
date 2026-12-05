@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use alfars_core::contracts::opt_ids::OptRunId;
-use alfars_core::temporal::{DateRange, Timestamp, TradingDate};
+use alfars_core::time::{DateRange, Timestamp, TradingDate};
 use alfars_data::{
     AccountExecutionRule, AccountMarketSnapshot, AccountRuleSnapshot, InstrumentId, TradableState,
 };
@@ -88,15 +88,11 @@ fn invalid(reason: impl Into<String>) -> ExecError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct AccountBacktestId(
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")] String,
-);
+pub struct AccountBacktestId(String);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct AccountPreparationId(
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")] String,
-);
+pub struct AccountPreparationId(String);
 
 impl AccountBacktestId {
     pub fn parse(value: &str) -> Result<Self, ExecError> {
@@ -168,16 +164,13 @@ pub struct AccountExecutionDecl {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountDataAuthorityDecl {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub market_dataset: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub rule_catalog: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountBacktestRequest {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub ordered_opt_runs: Vec<OptRunId>,
     pub window: DateRange,
     pub research_cutoff: Timestamp,
@@ -194,7 +187,7 @@ pub struct AccountBacktestRequest {
 
 impl AccountBacktestRequest {
     pub fn validate(&self) -> Result<(), ExecError> {
-        let window_end_micros = u64::from(self.window.end.days())
+        let window_end_micros = u64::from(self.window.end().days())
             .checked_add(1)
             .and_then(|days| days.checked_mul(86_400_000_000))
             .and_then(|next_day| next_day.checked_sub(1))
@@ -206,7 +199,7 @@ impl AccountBacktestRequest {
         });
         if self.ordered_opt_runs.is_empty()
             || has_duplicate
-            || self.window.start > self.window.end
+            || self.window.start() > self.window.end()
             || self.research_cutoff.micros() < window_end_micros
             || !self.initial_cash.is_finite()
             || self.initial_cash <= 0.0
@@ -333,7 +326,6 @@ pub struct AccountValuationMark {
     pub price: f64,
     pub source_date: TradingDate,
     pub kind: AccountValuationMarkKind,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub market_fingerprint: String,
 }
 
@@ -363,13 +355,9 @@ pub struct AccountDailySnapshot {
     pub position_market_value: f64,
     pub nav: f64,
     pub daily_return: f64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub positions: Vec<(InstrumentId, f64)>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub available_positions: Vec<(InstrumentId, f64)>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub valuation_marks: Vec<AccountValuationMark>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 
@@ -410,13 +398,9 @@ pub enum AccountBacktestDependencyKind {
 pub struct AccountBacktestDependencyEdge {
     pub ordinal: u32,
     pub kind: AccountBacktestDependencyKind,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub from_commitment: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub to_id: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub to_codec: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub to_fingerprint: String,
 }
 
@@ -424,30 +408,19 @@ pub struct AccountBacktestDependencyEdge {
 #[serde(deny_unknown_fields)]
 pub struct AccountBacktestRecord {
     id: AccountBacktestId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     semantic_commitment: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     request_fingerprint: String,
     request: AccountBacktestRequest,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     ordered_opt_runs: Vec<OptRunId>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec_string")]
     ordered_book_fingerprints: Vec<String>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     market_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     rule_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     fills: Vec<AccountFillRecord>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     daily: Vec<AccountDailySnapshot>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     residuals: Vec<AccountResidualEvent>,
     report: BacktestReport,
     resource_plan: AccountBacktestResourcePlan,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     dependency_edges: Vec<AccountBacktestDependencyEdge>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     producer_code_hash: String,
 }
 
@@ -606,12 +579,12 @@ fn producer_code_hash() -> String {
     let mut hash = Sha256::new();
     hash.update(b"alfars.account-matrix-producer\0");
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hash.update(alfars_core::build_info::git_hash().as_bytes());
+    hash.update(alfars_core::provenance::git_hash().as_bytes());
     format!("{:x}", hash.finalize())
 }
 
 fn logical_bytes<T: Serialize + ?Sized>(value: &T) -> Result<usize, ExecError> {
-    alfars_core::resource::live_bytes(value)
+    alfars_core::codec::canonical_json::canonical_json_exact_len(value)
         .map_err(|_| ExecError::ResourceLimit("T3 logical carrier sizing overflow".into()))
 }
 
@@ -1439,7 +1412,7 @@ fn execution_rule_at(
     date: TradingDate,
     instrument: InstrumentId,
 ) -> Result<&AccountExecutionRule, ExecError> {
-    let at = alfars_core::temporal::Timestamp::from_micros(
+    let at = alfars_core::time::Timestamp::from_micros(
         date.days()
             .checked_mul(86_400_000_000)
             .ok_or_else(|| invalid("account rule timestamp overflow"))?,

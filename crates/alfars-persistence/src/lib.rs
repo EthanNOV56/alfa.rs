@@ -166,7 +166,7 @@ mod lane4_tests {
     };
     use alfars_core::ids::DataVersion;
     use alfars_core::ids::StorageHandle;
-    use alfars_core::temporal::{Date, DateRange, ResearchCutoff, Timestamp};
+    use alfars_core::time::{Date, DateRange, ResearchCutoff, Timestamp};
 
     fn store() -> PersistenceStore {
         PersistenceStore::new(StorageHandle(1), "test-schema".into())

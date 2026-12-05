@@ -1,6 +1,6 @@
 use super::feed::event_timestamp;
 use super::types::*;
-use alfars_core::temporal::{
+use alfars_core::time::{
     Date, DateRange, Duration, Frequency, Timestamp, TradingDate, VisibilityCtx,
 };
 use sha2::{Digest, Sha256};
@@ -1161,7 +1161,7 @@ impl Pool {
         // cr-055: query point ≤ ctx visible upper bound (fail-closed, no
         // silent clamp); the members lookup below is itself the point query,
         // so no row-level filter applies here.
-        ctx.check_query_point(&at)
+        ctx.check_query_point(at)
             .map_err(|e| DataError::VisibilityBreach {
                 reason: format!("snapshot.at: {e}"),
             })?;
@@ -1271,8 +1271,8 @@ impl Pool {
                 .enumerate()
                 .filter_map(|(idx, (&d, &inst))| {
                     (inst == instrument
-                        && d >= window.start
-                        && d <= window.end
+                        && d >= window.start()
+                        && d <= window.end()
                         && ctx.admits_day(TradingDate::from_days(d.days() as u64)))
                     .then_some((d, idx))
                 })
@@ -1360,7 +1360,7 @@ impl Pool {
         // ordering discipline as `slice`).
         let mut buckets: std::collections::HashMap<
             InstrumentId,
-            Vec<(alfars_core::temporal::Date, usize)>,
+            Vec<(alfars_core::time::Date, usize)>,
         > = std::collections::HashMap::new();
         let rows_data = self.columns.read().map_err(|_| DataError::Internal {
             reason: "pool columns lock poisoned".to_string(),
@@ -1371,8 +1371,8 @@ impl Pool {
                 requests.iter().map(|(instrument, _)| *instrument).collect();
             for (index, (&d, &inst)) in table.dates.iter().zip(&table.instruments).enumerate() {
                 if wanted.contains(&inst)
-                    && d >= window.start
-                    && d <= window.end
+                    && d >= window.start()
+                    && d <= window.end()
                     && ctx.admits_day(TradingDate::from_days(d.days() as u64))
                 {
                     buckets.entry(inst).or_default().push((d, index));
@@ -1535,7 +1535,7 @@ impl Pool {
                     .dates
                     .iter()
                     .copied()
-                    .filter(|d| *d >= window.start && *d <= window.end)
+                    .filter(|d| *d >= window.start() && *d <= window.end())
                     .map(|d| TradingDate::from_days(d.days() as u64))
                     .collect()
             })
@@ -1582,7 +1582,7 @@ impl Pool {
         for input in &spec.inputs {
             self.require_ordinary_dataset(&input.dataset)?;
         }
-        ctx.check_query_point(&spec.as_of)
+        ctx.check_query_point(spec.as_of)
             .map_err(|error| DataError::VisibilityBreach {
                 reason: format!("panel.as_of: {error}"),
             })?;
@@ -1615,12 +1615,18 @@ impl Pool {
         // inputs keep their publication gates. Pre-lake history declares
         // revision-ignorance (unrecoverable snapshots); from the lake era
         // on, per-observation versioning makes revisions detectable.
-        let as_of_day = calendar.semantics().trading_date_of(&spec.as_of);
-        if spec.window.end > as_of_day.date() {
+        let as_of_day = calendar
+            .semantics()
+            .trading_date_of(spec.as_of)
+            .map_err(|error| DataError::Internal {
+                reason: format!("PanelSpec as_of trading date lookup failed: {error}"),
+            })?;
+        if TradingDate::from(spec.window.end()) > as_of_day {
             return Err(DataError::Internal {
                 reason: format!(
                     "PanelSpec window end {:?} is later than as_of trading date {:?}",
-                    spec.window.end, as_of_day
+                    spec.window.end(),
+                    as_of_day
                 ),
             });
         }
@@ -1628,7 +1634,8 @@ impl Pool {
         let dates: Vec<TradingDate> = calendar
             .semantics()
             .trading_days_in(spec.window)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|date| ctx.admits_day(*date))
             .collect();
 
@@ -1711,15 +1718,32 @@ impl Pool {
         // O(1) dense day -> date_index lookup avoiding BTreeMap lookups per row.
         let (date_lut_min_day, date_lut): (u32, Vec<usize>) =
             if let (Some(first), Some(last)) = (dates.first(), dates.last()) {
-                let min_d = first.date().days();
-                let max_d = last.date().days();
-                let span = (max_d - min_d) as usize + 1;
-                if span <= 1_000_000 {
-                    let mut lut = vec![usize::MAX; span];
-                    for (index, td) in dates.iter().enumerate() {
-                        lut[(td.date().days() - min_d) as usize] = index;
+                if let (Ok(first_d), Ok(last_d)) = (Date::try_from(*first), Date::try_from(*last)) {
+                    let min_d = first_d.days();
+                    let max_d = last_d.days();
+                    let span = max_d
+                        .checked_sub(min_d)
+                        .and_then(|d| usize::try_from(d).ok())
+                        .and_then(|d| d.checked_add(1));
+                    if let Some(span) = span
+                        && span <= 1_000_000
+                    {
+                        let mut lut = vec![usize::MAX; span];
+                        for (index, td) in dates.iter().enumerate() {
+                            if let Ok(d) = Date::try_from(*td)
+                                && let Some(off) = d
+                                    .days()
+                                    .checked_sub(min_d)
+                                    .and_then(|v| usize::try_from(v).ok())
+                                && off < lut.len()
+                            {
+                                lut[off] = index;
+                            }
+                        }
+                        (min_d, lut)
+                    } else {
+                        (0, Vec::new())
                     }
-                    (min_d, lut)
                 } else {
                     (0, Vec::new())
                 }
@@ -1859,7 +1883,7 @@ impl Pool {
                     for (row_idx, (&d, &inst)) in
                         table.dates.iter().zip(&table.instruments).enumerate()
                     {
-                        if d < spec.window.start || d > spec.window.end {
+                        if d < spec.window.start() || d > spec.window.end() {
                             continue;
                         }
                         let td = TradingDate::from_days(d.days() as u64);
@@ -2005,7 +2029,7 @@ impl Pool {
 
                 for (row_idx, (&d, &inst)) in table.dates.iter().zip(&table.instruments).enumerate()
                 {
-                    if d < spec.window.start || d > spec.window.end {
+                    if d < spec.window.start() || d > spec.window.end() {
                         continue;
                     }
                     let td = TradingDate::from_days(d.days() as u64);
@@ -2195,7 +2219,7 @@ impl Pool {
         // cr-055: query point ≤ ctx visible upper bound; the existing
         // `t ≤ at` row filter then implies `t ≤ bound` — no separate row
         // pass needed.
-        ctx.check_query_point(&at)
+        ctx.check_query_point(at)
             .map_err(|e| DataError::VisibilityBreach {
                 reason: format!("event_view.at: {e}"),
             })?;
@@ -2266,7 +2290,7 @@ mod tests {
     use super::super::registry::{CompositeDatasetDecl, CompositeField, DatasetRegistry};
     use super::super::store::Store;
     use super::*;
-    use alfars_core::temporal::Frequency;
+    use alfars_core::time::Frequency;
 
     fn d(day: u8) -> Date {
         Date::from_civil(2024, 1, day).unwrap()
@@ -2281,7 +2305,7 @@ mod tests {
     }
 
     fn no_boundary() -> VisibilityCtx {
-        VisibilityCtx::Prod(alfars_core::temporal::ProdCtx)
+        VisibilityCtx::Prod(alfars_core::time::ProdCtx)
     }
 
     fn d1_contract(fields: &[(&str, FieldDType, &str)]) -> DataContract {

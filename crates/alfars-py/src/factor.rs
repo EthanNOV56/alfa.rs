@@ -4,7 +4,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDict};
 
-use alfars_core::temporal::{Date, Duration, TradingDate};
+use alfars_core::time::{Duration, TradingDate};
 use alfars_lab::RetryPolicy;
 
 use super::data_env::sync_window_date;
@@ -718,17 +718,7 @@ impl PyFactorScreenReport {
                 nav: l
                     .nav
                     .iter()
-                    .map(|(d, v)| {
-                        (
-                            format!(
-                                "{}",
-                                Date::from_days(d.days() as u32)
-                                    .as_naive()
-                                    .format("%Y-%m-%d")
-                            ),
-                            *v,
-                        )
-                    })
+                    .map(|(d, v)| (fmt_trading_day(d), *v))
                     .collect(),
                 returns: l.returns.clone(),
                 report: PyBacktestReport {
@@ -760,17 +750,7 @@ impl PyFactorScreenReport {
             nav: ls
                 .nav
                 .iter()
-                .map(|(d, v)| {
-                    (
-                        format!(
-                            "{}",
-                            Date::from_days(d.days() as u32)
-                                .as_naive()
-                                .format("%Y-%m-%d")
-                        ),
-                        *v,
-                    )
-                })
+                .map(|(d, v)| (fmt_trading_day(d), *v))
                 .collect(),
             returns: ls.returns.clone(),
             report: PyBacktestReport {
@@ -797,17 +777,7 @@ impl PyFactorScreenReport {
                     .long_leg
                     .nav
                     .iter()
-                    .map(|(d, v)| {
-                        (
-                            format!(
-                                "{}",
-                                Date::from_days(d.days() as u32)
-                                    .as_naive()
-                                    .format("%Y-%m-%d")
-                            ),
-                            *v,
-                        )
-                    })
+                    .map(|(d, v)| (fmt_trading_day(d), *v))
                     .collect(),
                 returns: ls.long_leg.returns.clone(),
                 report: PyBacktestReport {
@@ -835,17 +805,7 @@ impl PyFactorScreenReport {
                     .short_leg
                     .nav
                     .iter()
-                    .map(|(d, v)| {
-                        (
-                            format!(
-                                "{}",
-                                Date::from_days(d.days() as u32)
-                                    .as_naive()
-                                    .format("%Y-%m-%d")
-                            ),
-                            *v,
-                        )
-                    })
+                    .map(|(d, v)| (fmt_trading_day(d), *v))
                     .collect(),
                 returns: ls.short_leg.returns.clone(),
                 report: PyBacktestReport {
@@ -878,14 +838,7 @@ impl PyFactorScreenReport {
             .long_short
             .nav
             .iter()
-            .map(|(d, _)| {
-                format!(
-                    "{}",
-                    Date::from_days(d.days() as u32)
-                        .as_naive()
-                        .format("%Y-%m-%d")
-                )
-            })
+            .map(|(d, _)| fmt_trading_day(d))
             .collect()
     }
     /// cr-058 v6: instrument axis as symbol codes (resolved through the
@@ -973,11 +926,7 @@ impl PyFactor {
     /// ISO `"YYYY-MM-DD"` strings corresponding to `self.dates`.
     #[getter]
     fn date_strs(&self) -> Vec<String> {
-        self.inner
-            .dates()
-            .iter()
-            .map(|date| alfars_lab::t2_weights::format_ymd(date.date()))
-            .collect()
+        self.inner.dates().iter().map(fmt_trading_day).collect()
     }
     /// Deprecated compatibility alias; dates are the sole row axis.
     #[getter]

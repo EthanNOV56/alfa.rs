@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use alfars_expr::{OperatorRegistry, parse_checked_expression};
 use alfars_persistence::{
     Checkpoint, CheckpointInsert, CheckpointStore, PersistenceError, PersistenceStore,
@@ -729,11 +729,13 @@ fn expand_home(locator: &str) -> Result<PathBuf, ExternalRuntimeError> {
     }
 }
 
-fn date_range(range: alfars_core::temporal::DateRange) -> (String, String) {
-    (
-        range.start.as_naive().to_string(),
-        range.end.as_naive().to_string(),
-    )
+fn date_range(range: alfars_core::time::DateRange) -> (String, String) {
+    let fmt = |d: alfars_core::time::Date| {
+        chrono::NaiveDate::try_from(d)
+            .map(|nd| nd.to_string())
+            .unwrap_or_else(|_| format!("day-{}", d.days()))
+    };
+    (fmt(range.start()), fmt(range.end()))
 }
 
 fn pair_fingerprint(domain: &[u8], first: &[u8], second: &[u8]) -> String {
@@ -758,7 +760,7 @@ fn payload_fingerprint(domain: &[u8], payload: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::MineRunSourceDecl;
-    use alfars_core::temporal::{Date, DateRange};
+    use alfars_core::time::{Date, DateRange};
     use alfars_data::StorageHandle;
     use alfars_persistence::PersistenceStore;
     use std::sync::atomic::{AtomicUsize, Ordering};

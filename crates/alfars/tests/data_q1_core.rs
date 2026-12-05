@@ -1,7 +1,7 @@
 //! Q1 core verification.
 
 use alfars::expr::{FactorError, OperatorRegistry, ValueType, parse_checked_expression};
-use alfars::temporal::Frequency;
+use alfars::time::Frequency;
 
 #[test]
 fn cr201_q1_checked_frequency() {

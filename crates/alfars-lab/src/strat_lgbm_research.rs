@@ -13,7 +13,7 @@ use super::strat_label::{
 };
 use super::strat_linear_research::prepare_feature_matrix;
 use super::{AlfarsLab, LabError, StratPreview};
-use alfars_core::temporal::DateRange;
+use alfars_core::time::DateRange;
 use alfars_data::MissingReason;
 use alfars_diag::FactorLabelEvidence;
 use alfars_strat::{
@@ -361,11 +361,11 @@ fn factor_benchmark_pair_owner_bytes(
         (right.missing.capacity(), size_of::<Option<MissingReason>>()),
         (
             left.rows.capacity(),
-            size_of::<alfars_core::temporal::TradingDate>(),
+            size_of::<alfars_core::time::TradingDate>(),
         ),
         (
             right.rows.capacity(),
-            size_of::<alfars_core::temporal::TradingDate>(),
+            size_of::<alfars_core::time::TradingDate>(),
         ),
         (
             left.instruments.capacity(),
@@ -382,7 +382,7 @@ fn factor_benchmark_pair_owner_bytes(
         ),
         (
             label.panel.dates.capacity(),
-            size_of::<alfars_core::temporal::TradingDate>(),
+            size_of::<alfars_core::time::TradingDate>(),
         ),
         (
             label.panel.instruments.capacity(),
@@ -396,7 +396,7 @@ fn factor_benchmark_pair_owner_bytes(
             .and_then(|bytes| total.checked_add(bytes))
             .ok_or_else(|| resource("benchmark retained planes overflow"))
     })?;
-    let metadata = alfars_core::resource::live_bytes(&(
+    let metadata = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
         (&equal.summary, &ic.summary),
         (&equal.baseline.method, &ic.baseline.method),
         (
@@ -436,7 +436,7 @@ fn factor_benchmark_pair_owner_bytes(
 }
 
 impl StratFactorBenchmark {
-    pub fn fitted_dates(&self) -> &[alfars_core::temporal::TradingDate] {
+    pub fn fitted_dates(&self) -> &[alfars_core::time::TradingDate] {
         &self.fitted.dates
     }
     pub fn fitted_values(&self) -> &[f64] {
@@ -536,7 +536,7 @@ pub struct StratLgbmResearch {
 }
 
 impl StratLgbmResearch {
-    pub fn fitted_dates(&self) -> &[alfars_core::temporal::TradingDate] {
+    pub fn fitted_dates(&self) -> &[alfars_core::time::TradingDate] {
         &self.fitted.dates
     }
     pub fn fitted_values(&self) -> &[f64] {
@@ -596,7 +596,7 @@ impl StratLgbmResearch {
         let mut vals = self.values.clone();
         let mut miss = self.missing.clone();
         if include_fitted && !self.fitted.dates.is_empty() {
-            let date_map: BTreeMap<alfars_core::temporal::TradingDate, usize> = dates
+            let date_map: BTreeMap<alfars_core::time::TradingDate, usize> = dates
                 .iter()
                 .copied()
                 .enumerate()
@@ -909,7 +909,7 @@ impl AlfarsLab {
         let features = factors.len();
         let cutoff_date = self.cutoff.map(|ts| {
             let days = ts.micros().saturating_sub(1) / 86_400_000_000;
-            alfars_core::temporal::Date::from_days(days as u32)
+            alfars_core::time::Date::from_days(days as u32)
         });
         let (fit_start, _fit_end, inference_start, inference_end) =
             resolve_walkforward_windows(&dates, fit_window, inference_window, cutoff_date)?;
@@ -1379,7 +1379,7 @@ impl AlfarsLab {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_core::temporal::{
+    use alfars_core::time::{
         Date, Frequency, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx,
     };
     use alfars_data::{

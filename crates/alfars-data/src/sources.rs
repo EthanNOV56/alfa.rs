@@ -1,7 +1,7 @@
 // L1-4 real-source adapters (pub; not part of the contract surface).
 
 use super::*;
-use alfars_core::temporal::{Date, DateRange, Timestamp};
+use alfars_core::time::{Date, DateRange, Timestamp};
 use arrow::array::Array;
 
 static CATEGORY_INTERN: std::sync::OnceLock<
@@ -178,10 +178,13 @@ impl DataSource for CsvFileSource {
                     0,
                 )
                 .unwrap_or(Timestamp::from_micros(0));
-                if let Some(w) = &window
-                    && (date_ts.date() < w.start || date_ts.date() > w.end)
-                {
-                    continue;
+                if let Some(w) = &window {
+                    let Ok(d) = date_ts.date_in(alfars_core::time::MarketTz::Utc) else {
+                        continue;
+                    };
+                    if d < w.start() || d > w.end() {
+                        continue;
+                    }
                 }
                 if let Ok(symbols) = std::fs::read_dir(day.path()) {
                     for sym in symbols.flatten() {
@@ -738,7 +741,7 @@ impl ParquetFileSource {
                     continue;
                 };
                 if let Some(w) = window
-                    && (row_date < w.start || row_date > w.end)
+                    && (row_date < w.start() || row_date > w.end())
                 {
                     continue;
                 }
@@ -752,7 +755,11 @@ impl ParquetFileSource {
                         continue;
                     }
                 }
-                let naive = row_date.as_naive();
+                let naive =
+                    chrono::NaiveDate::try_from(row_date).map_err(|e| DataError::Transport {
+                        source: self.id,
+                        reason: format!("row date {row_date:?} is outside calendar range: {e}"),
+                    })?;
                 let yyyymmdd =
                     naive.year() as i64 * 10000 + naive.month() as i64 * 100 + naive.day() as i64;
                 let mut values = Vec::with_capacity(names.len());
@@ -1274,7 +1281,7 @@ impl ParquetFileSource {
                     }
                 };
                 if let Some(w) = window
-                    && (row_date < w.start || row_date > w.end)
+                    && (row_date < w.start() || row_date > w.end())
                 {
                     continue;
                 }
@@ -1560,7 +1567,7 @@ impl ParquetFileSource {
     pub fn locate(
         &self,
         dataset: &crate::DatasetHandle,
-        window: Option<alfars_core::temporal::DateRange>,
+        window: Option<alfars_core::time::DateRange>,
         symbol: Option<&str>,
     ) -> Result<Vec<String>, DataError> {
         validate_file_layout(&self.root, self.id)?;
@@ -1610,7 +1617,10 @@ impl ParquetFileSource {
                         0,
                     )
                     .unwrap_or(Timestamp::from_micros(0));
-                    if dt.date() < w.start || dt.date() > w.end {
+                    let Ok(d) = dt.date_in(alfars_core::time::MarketTz::Utc) else {
+                        continue;
+                    };
+                    if d < w.start() || d > w.end() {
                         continue;
                     }
                 }
@@ -1717,8 +1727,14 @@ impl ParquetFileSource {
                 // String predicates on the fixed-width YYYYMMDD partition
                 // column: lexicographic order = time order, and DataFusion
                 // prunes whole partition dirs from the scan.
-                let start = w.start.as_naive().format("%Y%m%d").to_string();
-                let end = w.end.as_naive().format("%Y%m%d").to_string();
+                let start = chrono::NaiveDate::try_from(w.start())
+                    .map_err(|e| transport(format!("window start out of range: {e}")))?
+                    .format("%Y%m%d")
+                    .to_string();
+                let end = chrono::NaiveDate::try_from(w.end())
+                    .map_err(|e| transport(format!("window end out of range: {e}")))?
+                    .format("%Y%m%d")
+                    .to_string();
                 df = df
                     .filter(
                         col("trade_date")
@@ -1822,7 +1838,7 @@ fn date_in_window(date: (i32, u8, u8), window: Option<DateRange>) -> bool {
     let Some(d) = Date::from_civil(date.0, date.1, date.2) else {
         return false;
     };
-    d >= w.start && d <= w.end
+    d >= w.start() && d <= w.end()
 }
 
 #[allow(dead_code)] // DEBT-040: production wiring pending (B5/DEBT-032 family); called via validate_file_layout
@@ -2451,12 +2467,20 @@ fn sample_hive_schema(
     source: SourceId,
 ) -> Result<arrow::datatypes::SchemaRef, DataError> {
     let transport = |reason: String| DataError::Transport { source, reason };
-    let bound = window.map(|w| {
-        (
-            w.start.as_naive().format("%Y%m%d").to_string(),
-            w.end.as_naive().format("%Y%m%d").to_string(),
-        )
-    });
+    let bound = match window {
+        Some(w) => {
+            let start = chrono::NaiveDate::try_from(w.start())
+                .map_err(|e| transport(format!("window start out of range: {e}")))?
+                .format("%Y%m%d")
+                .to_string();
+            let end = chrono::NaiveDate::try_from(w.end())
+                .map_err(|e| transport(format!("window end out of range: {e}")))?
+                .format("%Y%m%d")
+                .to_string();
+            Some((start, end))
+        }
+        None => None,
+    };
     // Leaf partition dirs (day value, dir path): single level
     // `trade_date=YYYYMMDD/` or two-level `year=YYYY/trade_date=YYYYMMDD/`.
     let mut leaves: Vec<(String, std::path::PathBuf)> = Vec::new();
@@ -3408,13 +3432,20 @@ impl ClickHouseBatchSource {
         let mut sql = format!("SELECT ?fields FROM {}.{}", self.database, self.table);
         let mut conds: Vec<String> = Vec::new();
         let mut binds: Vec<String> = Vec::new();
-        let fmt_day = |d: Date| d.as_naive().format("%Y-%m-%d").to_string();
+        let fmt_day = |d: Date| -> Result<String, DataError> {
+            chrono::NaiveDate::try_from(d)
+                .map(|naive| naive.format("%Y-%m-%d").to_string())
+                .map_err(|e| DataError::Transport {
+                    source: self.id,
+                    reason: format!("date {d:?} out of calendar range: {e}"),
+                })
+        };
         if let Some(w) = &window {
             // stock_1d is daily: the window maps onto the `date` column
             // (the old `toDate(ts)` referenced a column this table never had).
             conds.push("date >= ? AND date <= ?".to_string());
-            binds.push(fmt_day(w.start));
-            binds.push(fmt_day(w.end));
+            binds.push(fmt_day(w.start())?);
+            binds.push(fmt_day(w.end())?);
         }
         if let Some(symbols) = &self.symbols {
             // Ingest supply scope: WHERE code IN (?, …), one placeholder per
@@ -3424,8 +3455,14 @@ impl ClickHouseBatchSource {
         }
         if let Some(w) = watermark {
             // Daily table: the time watermark maps onto `date` (midnight).
+            let watermark_date = Timestamp::from_micros(w)
+                .date_in(alfars_core::time::MarketTz::Utc)
+                .map_err(|e| DataError::Transport {
+                    source: self.id,
+                    reason: format!("watermark timestamp {w} out of range: {e}"),
+                })?;
             conds.push("date >= ?".to_string());
-            binds.push(fmt_day(Date::from_timestamp(&Timestamp::from_micros(w))));
+            binds.push(fmt_day(watermark_date)?);
         }
         if !conds.is_empty() {
             sql.push_str(" WHERE ");
@@ -4179,14 +4216,12 @@ mod tests {
         // Research ctx with a Date cutoff on the ex day: the knowable_at
         // filter admits the same-day 00:00 announcements; window.end = ex
         // day lands within the bound.
-        let ctx = alfars_core::temporal::VisibilityCtx::Research(
-            alfars_core::temporal::ResearchCtx::new(
-                alfars_core::temporal::ResearchCutoff::on(
-                    alfars_core::temporal::TradingDate::from_days(date_of(ex).days() as u64),
-                ),
-                0,
-            ),
-        );
+        let ctx = alfars_core::time::VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
+            alfars_core::time::ResearchCutoff::on(alfars_core::time::TradingDate::from_days(
+                date_of(ex).days() as u64,
+            )),
+            0,
+        ));
         let window = DateRange::new(date_of(prev), date_of(ex)).unwrap();
         let series = adj
             .factor_series(&ctx, &id, window, Usage::Research)
@@ -4255,7 +4290,7 @@ mod tests {
         for row in rows {
             match get(row, "date") {
                 TypedValue::Day(d) => assert!(
-                    window.start <= *d && *d <= window.end,
+                    window.start() <= *d && *d <= window.end(),
                     "date {d:?} outside window"
                 ),
                 other => panic!("date must be Day, got {other:?}"),
@@ -4326,7 +4361,7 @@ mod tests {
                 .find(|(f, _)| f.as_str() == "date")
                 .map(|(_, v)| v)
             {
-                Some(TypedValue::Day(d)) => assert!(window.start <= *d && *d <= window.end),
+                Some(TypedValue::Day(d)) => assert!(window.start() <= *d && *d <= window.end()),
                 other => panic!("date must be Day, got {other:?}"),
             }
         }

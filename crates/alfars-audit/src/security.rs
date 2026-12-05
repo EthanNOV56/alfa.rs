@@ -1,6 +1,6 @@
 //! Security event recording (audit-surface §1.1; algo A-08).
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecurityEventKind {
@@ -25,7 +25,7 @@ mod lane4_tests {
     use crate::query::AuditQuery;
     use crate::{AuditEngine, AuditEventKind, AuditPayload, SignerHandle};
     use alfars_core::ids::StorageHandle;
-    use alfars_core::temporal::FrozenClock;
+    use alfars_core::time::FrozenClock;
 
     #[test]
     fn security_events_always_recorded() {

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use alfars_core::finmath::norm_cdf;
-use alfars_core::temporal::{Date, Frequency, Timestamp, TradingDate};
+use alfars_core::time::{Date, Frequency, Timestamp, TradingDate};
 use alfars_data::{
     AssetClass, BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion,
     CaliberDecl, DataVersion, DatasetDescriptor, DatasetRegistry, DisclosureDecl, FieldName,

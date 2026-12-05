@@ -96,8 +96,6 @@ fn namespace_key(namespace: &str) -> Result<String, PersistenceError> {
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static EXECUTION_LEASE_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static EXECUTION_LOOKUP_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static EXECUTION_FAIL_BEFORE_HEAD_REPLACEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1158,214 +1156,6 @@ pub(super) fn collect_reachable_checkpoints(
     Ok(())
 }
 
-// CR-183a whole-head materialization. The JSON proxy and input remain charged
-// while final carriers are reserved. Strings move; only dropped proxy carriers
-// and keys are released. Errors terminate the operation and drop its owners.
-fn execution_json_object(
-    value: alfars_core::resource::BoundedJsonValue,
-    count: usize,
-) -> Result<
-    (
-        std::vec::IntoIter<(String, alfars_core::resource::BoundedJsonValue)>,
-        usize,
-    ),
-    PersistenceError,
-> {
-    let alfars_core::resource::BoundedJsonValue::Object(entries) = value else {
-        return Err(integrity("checkpoint JSON object required"));
-    };
-    let entries = entries.into_entries();
-    if entries.len() != count {
-        return Err(integrity("checkpoint JSON field count differs"));
-    }
-    let bytes = execution_mul(
-        entries.capacity(),
-        std::mem::size_of::<(String, alfars_core::resource::BoundedJsonValue)>(),
-    )?;
-    Ok((entries.into_iter(), bytes))
-}
-
-fn execution_json_field(
-    fields: &mut std::vec::IntoIter<(String, alfars_core::resource::BoundedJsonValue)>,
-    expected: &str,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-) -> Result<alfars_core::resource::BoundedJsonValue, PersistenceError> {
-    let (key, value) = fields
-        .next()
-        .ok_or_else(|| integrity("checkpoint JSON field absent"))?;
-    if key != expected {
-        return Err(integrity("checkpoint JSON field differs"));
-    }
-    let key_capacity = key.capacity();
-    drop(key);
-    ledger.release(key_capacity);
-    Ok(value)
-}
-
-fn execution_json_string(
-    value: alfars_core::resource::BoundedJsonValue,
-) -> Result<String, PersistenceError> {
-    match value {
-        alfars_core::resource::BoundedJsonValue::String(value) => Ok(value),
-        _ => Err(integrity("checkpoint JSON string required")),
-    }
-}
-
-fn execution_json_unsigned(
-    value: alfars_core::resource::BoundedJsonValue,
-) -> Result<u64, PersistenceError> {
-    match value {
-        alfars_core::resource::BoundedJsonValue::Number(value) => value
-            .as_u64()
-            .ok_or_else(|| integrity("checkpoint JSON unsigned integer required")),
-        _ => Err(integrity("checkpoint JSON unsigned integer required")),
-    }
-}
-
-fn execution_json_array<T>(
-    value: alfars_core::resource::BoundedJsonValue,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-    mut decode: impl FnMut(
-        alfars_core::resource::BoundedJsonValue,
-        &mut alfars_core::resource::AllocationLedger,
-    ) -> Result<T, PersistenceError>,
-) -> Result<Vec<T>, PersistenceError> {
-    let alfars_core::resource::BoundedJsonValue::Array(values) = value else {
-        return Err(integrity("checkpoint JSON array required"));
-    };
-    let proxy_bytes = execution_mul(
-        values.capacity(),
-        std::mem::size_of::<alfars_core::resource::BoundedJsonValue>(),
-    )?;
-    let mut decoded = Vec::new();
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut decoded,
-        values.len(),
-        "execution checkpoint typed array",
-    )
-    .map_err(|_| execution_limit())?;
-    for value in values {
-        decoded.push(decode(value, ledger)?);
-    }
-    // The IntoIter and its backing allocation have dropped after the loop.
-    ledger.release(proxy_bytes);
-    Ok(decoded)
-}
-
-fn execution_manifest_from_proxy(
-    value: alfars_core::resource::BoundedJsonValue,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-) -> Result<WarehouseArtifactManifest, PersistenceError> {
-    let (mut fields, proxy_bytes) = execution_json_object(value, 9)?;
-    let artifact_kind =
-        execution_json_string(execution_json_field(&mut fields, "artifact_kind", ledger)?)?;
-    let complete_payload_sha256 = execution_json_string(execution_json_field(
-        &mut fields,
-        "complete_payload_sha256",
-        ledger,
-    )?)?;
-    let format_version = u16::try_from(execution_json_unsigned(execution_json_field(
-        &mut fields,
-        "format_version",
-        ledger,
-    )?)?)
-    .map_err(|_| integrity("checkpoint manifest version overflow"))?;
-    let id = WarehouseArtifactId::parse(execution_json_string(execution_json_field(
-        &mut fields,
-        "id",
-        ledger,
-    )?)?)?;
-    let ordered_chunk_hashes = execution_json_array(
-        execution_json_field(&mut fields, "ordered_chunk_hashes", ledger)?,
-        ledger,
-        |value, _| execution_json_string(value),
-    )?;
-    let semantic_version = execution_json_string(execution_json_field(
-        &mut fields,
-        "semantic_version",
-        ledger,
-    )?)?;
-    let source_fingerprint = execution_json_string(execution_json_field(
-        &mut fields,
-        "source_fingerprint",
-        ledger,
-    )?)?;
-    let storage_format =
-        execution_json_string(execution_json_field(&mut fields, "storage_format", ledger)?)?;
-    let total_uncompressed_bytes = execution_json_unsigned(execution_json_field(
-        &mut fields,
-        "total_uncompressed_bytes",
-        ledger,
-    )?)?;
-    drop(fields);
-    ledger.release(proxy_bytes);
-    let manifest = WarehouseArtifactManifest {
-        format_version,
-        id,
-        artifact_kind,
-        semantic_version,
-        storage_format,
-        ordered_chunk_hashes,
-        total_uncompressed_bytes,
-        complete_payload_sha256,
-        source_fingerprint,
-    };
-    execution_validate_manifest(&manifest)?;
-    Ok(manifest)
-}
-
-fn execution_checkpoint_from_proxy(
-    value: alfars_core::resource::BoundedJsonValue,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-) -> Result<WarehouseCheckpoint, PersistenceError> {
-    let (mut fields, proxy_bytes) = execution_json_object(value, 8)?;
-    let artifacts = execution_json_array(
-        execution_json_field(&mut fields, "artifacts", ledger)?,
-        ledger,
-        execution_manifest_from_proxy,
-    )?;
-    let deterministic_fingerprint = execution_json_string(execution_json_field(
-        &mut fields,
-        "deterministic_fingerprint",
-        ledger,
-    )?)?;
-    let format_version = u16::try_from(execution_json_unsigned(execution_json_field(
-        &mut fields,
-        "format_version",
-        ledger,
-    )?)?)
-    .map_err(|_| integrity("checkpoint version overflow"))?;
-    let key = WarehouseForeignId::parse(execution_json_string(execution_json_field(
-        &mut fields,
-        "key",
-        ledger,
-    )?)?)?;
-    let namespace = execution_json_string(execution_json_field(&mut fields, "namespace", ledger)?)?;
-    let previous_fingerprint =
-        match execution_json_field(&mut fields, "previous_fingerprint", ledger)? {
-            alfars_core::resource::BoundedJsonValue::Null => None,
-            value => Some(execution_json_string(value)?),
-        };
-    let revision = execution_json_unsigned(execution_json_field(&mut fields, "revision", ledger)?)?;
-    let state =
-        execution_manifest_from_proxy(execution_json_field(&mut fields, "state", ledger)?, ledger)?;
-    drop(fields);
-    ledger.release(proxy_bytes);
-    let checkpoint = WarehouseCheckpoint {
-        format_version,
-        namespace,
-        key,
-        revision,
-        previous_fingerprint,
-        state,
-        artifacts,
-        deterministic_fingerprint,
-    };
-    execution_validate_checkpoint(&checkpoint)?;
-    Ok(checkpoint)
-}
-
 pub(super) fn execution_validate_manifest(
     manifest: &WarehouseArtifactManifest,
 ) -> Result<(), PersistenceError> {
@@ -1403,7 +1193,7 @@ pub(super) fn execution_validate_manifest(
 fn execution_checkpoint_digest(
     checkpoint: &WarehouseCheckpoint,
 ) -> Result<[u8; 32], PersistenceError> {
-    let mut sink = alfars_core::resource::Sha256Sink::new();
+    let mut sink = alfars_core::codec::canonical_json::Sha256Sink::new();
     serde_json::to_writer(
         &mut sink,
         &(
@@ -1485,73 +1275,20 @@ impl Write for ExecutionJsonEquality<'_> {
 
 fn execution_decode_checkpoint(
     input: &[u8],
-    ledger: &mut alfars_core::resource::AllocationLedger,
+    max_bytes: usize,
 ) -> Result<WarehouseCheckpoint, PersistenceError> {
-    ledger
-        .charge_capacity(
-            "execution checkpoint inline owner",
-            std::mem::size_of::<WarehouseCheckpoint>(),
-        )
-        .map_err(|_| execution_limit())?;
-    let limit = input.len().max(1);
-    // The shared parser accounts retained capacities, not a moving realloc's
-    // old-plus-new overlap. Partition this remaining grant before calling it:
-    // one half bounds all retained parser owners; the other is exclusively
-    // reserved for the single allocation in flight. No other allocation can
-    // spend either half until the parser returns and its frame stack drops.
-    let parser_limit = ledger
-        .limit()
-        .checked_sub(ledger.current())
-        .ok_or_else(execution_limit)?
-        / 2;
-    if parser_limit == 0 {
+    if input.len() > max_bytes {
         return Err(execution_limit());
     }
-    let parser_phase = execution_mul(2, parser_limit)?;
-    ledger
-        .charge_capacity(
-            "execution checkpoint parser plus realloc overlap",
-            parser_phase,
-        )
-        .map_err(|_| execution_limit())?;
-    let mut parser_ledger = alfars_core::resource::AllocationLedger::new(parser_limit);
-    let parsed = alfars_core::resource::parse_bounded_json(
+    let checkpoint: WarehouseCheckpoint = alfars_core::codec::json::deserialize_json_bounded(
         input,
-        alfars_core::resource::BoundedJsonLimits {
-            max_input_bytes: limit,
-            max_depth: 5,
-            max_string_bytes: limit,
-            max_number_bytes: 20,
-            max_container_entries: limit,
-            max_total_entries: limit,
-            max_total_values: limit,
-        },
-        &mut parser_ledger,
-    );
-    // On return the only successful parser owner is the complete proxy. On
-    // error all parser owners are dropped. Settle that actual capacity before
-    // allowing typed-output allocation from the parent ledger again.
-    let proxy = match parsed {
-        Ok(proxy) => {
-            ledger.release(parser_phase);
-            ledger
-                .charge_capacity(
-                    "execution checkpoint retained JSON proxy",
-                    parser_ledger.current(),
-                )
-                .map_err(|_| execution_limit())?;
-            proxy
-        }
-        Err(error) => {
-            ledger.release(parser_phase);
-            return Err(if error.allocation().is_some() {
-                execution_limit()
-            } else {
-                integrity("invalid bounded checkpoint JSON")
-            });
-        }
-    };
-    let checkpoint = execution_checkpoint_from_proxy(proxy, ledger)?;
+        alfars_core::codec::json::JsonLimits::new(max_bytes, 16),
+    )
+    .map_err(|error| match error {
+        alfars_core::codec::json::JsonError::InputTooLarge { .. } => execution_limit(),
+        _ => integrity("invalid bounded checkpoint JSON"),
+    })?;
+    execution_validate_checkpoint(&checkpoint)?;
     let mut equality = ExecutionJsonEquality {
         expected: input,
         offset: 0,
@@ -1562,111 +1299,6 @@ fn execution_decode_checkpoint(
         return Err(PersistenceError::FingerprintMismatch);
     }
     Ok(checkpoint)
-}
-
-#[cfg(all(test, any(target_os = "linux", windows)))]
-pub(super) fn execution_probe_genuine_decode_boundary(
-    store: &FactorWarehouseStore,
-    key: &WarehouseForeignId,
-    expected: &WarehouseCheckpoint,
-    additional_bytes: usize,
-) {
-    let mut input_ledger = alfars_core::resource::AllocationLedger::new(additional_bytes);
-    let directory = CheckpointDirectory::open_execution(
-        store,
-        &store.inner.config.research_namespace,
-        key,
-        false,
-        &mut input_ledger,
-    )
-    .unwrap()
-    .unwrap();
-    let input = directory
-        .read_head_execution(
-            store.inner.config.max_batch_metadata_bytes,
-            &mut input_ledger,
-        )
-        .unwrap()
-        .unwrap();
-    let directory_owned = directory.execution_owned_bytes().unwrap();
-    drop(directory);
-    input_ledger.release(directory_owned);
-    let input_owned = execution_add(std::mem::size_of::<Vec<u8>>(), input.capacity()).unwrap();
-    assert_eq!(input_ledger.current(), input_owned);
-    let available = additional_bytes.checked_sub(input_owned).unwrap();
-    let inline = std::mem::size_of::<WarehouseCheckpoint>();
-    let (parser_peak, typed_peak) = {
-        let parser_limit = available.checked_sub(inline).unwrap() / 2;
-        let parser_phase = execution_mul(2, parser_limit).unwrap();
-        input_ledger
-            .charge_capacity("genuine decode inline measurement", inline)
-            .unwrap();
-        input_ledger
-            .charge_capacity("genuine decode parser overlap measurement", parser_phase)
-            .unwrap();
-        let mut parser_ledger = alfars_core::resource::AllocationLedger::new(parser_limit);
-        let limit = input.len().max(1);
-        let proxy = alfars_core::resource::parse_bounded_json(
-            &input,
-            alfars_core::resource::BoundedJsonLimits {
-                max_input_bytes: limit,
-                max_depth: 5,
-                max_string_bytes: limit,
-                max_number_bytes: 20,
-                max_container_entries: limit,
-                max_total_entries: limit,
-                max_total_values: limit,
-            },
-            &mut parser_ledger,
-        )
-        .unwrap();
-        let parser_peak = parser_ledger.peak();
-        let mut typed = alfars_core::resource::AllocationLedger::new(available);
-        typed
-            .charge_capacity(
-                "genuine decode inline and actual proxy",
-                execution_add(inline, parser_ledger.current()).unwrap(),
-            )
-            .unwrap();
-        // Transfer the same proxy between exclusive phase ledgers. No owner is
-        // cloned, and the parser frame stack has dropped before this transfer.
-        input_ledger.release(inline + parser_phase);
-        let measured = execution_checkpoint_from_proxy(proxy, &mut typed).unwrap();
-        let mut equality = ExecutionJsonEquality {
-            expected: &input,
-            offset: 0,
-        };
-        serde_json::to_writer(&mut equality, &measured).unwrap();
-        assert_eq!(equality.offset, input.len());
-        assert_eq!(&measured, expected);
-        assert_eq!(
-            typed.current(),
-            measured.retained_allocation_bytes().unwrap()
-        );
-        // All measured proxy/typed owners drop on leaving this block. The
-        // input remains charged separately across both production attempts.
-        (parser_peak, typed.peak())
-    };
-    let exact = execution_add(inline, execution_mul(2, parser_peak).unwrap())
-        .unwrap()
-        .max(typed_peak);
-    assert!(exact != 0 && exact <= available);
-    let mut enough = alfars_core::resource::AllocationLedger::new(exact);
-    let decoded = execution_decode_checkpoint(&input, &mut enough).unwrap();
-    assert_eq!(&decoded, expected);
-    assert_eq!(
-        enough.current(),
-        decoded.retained_allocation_bytes().unwrap()
-    );
-    drop(decoded);
-    let mut short = alfars_core::resource::AllocationLedger::new(exact - 1);
-    assert!(matches!(
-        execution_decode_checkpoint(&input, &mut short),
-        Err(PersistenceError::LimitExceeded(_))
-    ));
-    eprintln!(
-        "genuine checkpoint decode boundary: parser={parser_peak} typed={typed_peak} additional={exact}"
-    );
 }
 
 impl WarehouseCheckpointLease {
@@ -1711,40 +1343,27 @@ fn execution_checkpoint_successor(
     previous: Option<&str>,
     state: &PreparedArtifact,
     artifacts: &[PreparedArtifact],
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<WarehouseCheckpoint, PersistenceError> {
-    ledger
-        .charge_capacity(
-            "execution successor inline",
-            std::mem::size_of::<WarehouseCheckpoint>(),
-        )
-        .map_err(|_| execution_limit())?;
     let mut roster = Vec::new();
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut roster,
-        artifacts.len(),
-        "execution successor roster",
-    )
-    .map_err(|_| execution_limit())?;
+    roster
+        .try_reserve_exact(artifacts.len())
+        .map_err(|_| execution_limit())?;
     for artifact in artifacts {
-        roster.push(execution_clone_manifest(&artifact.manifest, ledger)?);
+        roster.push(artifact.manifest.clone());
     }
     roster.sort_unstable_by(|left, right| left.id.cmp(&right.id));
     let mut checkpoint = WarehouseCheckpoint {
         format_version: 1,
-        namespace: execution_string(namespace, ledger)?,
-        key: WarehouseForeignId::parse(execution_string(key.as_str(), ledger)?)?,
+        namespace: namespace.to_owned(),
+        key: key.clone(),
         revision,
-        previous_fingerprint: previous
-            .map(|text| execution_string(text, ledger))
-            .transpose()?,
-        state: execution_clone_manifest(&state.manifest, ledger)?,
+        previous_fingerprint: previous.map(str::to_owned),
+        state: state.manifest.clone(),
         artifacts: roster,
         deterministic_fingerprint: String::new(),
     };
     checkpoint.deterministic_fingerprint =
-        execution_hex_string(execution_checkpoint_digest(&checkpoint)?, ledger)?;
+        execution_hex_string(execution_checkpoint_digest(&checkpoint)?)?;
     execution_validate_checkpoint(&checkpoint)?;
     Ok(checkpoint)
 }
@@ -1752,34 +1371,15 @@ fn execution_checkpoint_successor(
 fn execution_checkpoint_output(
     checkpoint: &WarehouseCheckpoint,
     metadata_limit: usize,
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<Vec<u8>, PersistenceError> {
-    let length = alfars_core::resource::canonical_json_exact_len(checkpoint)
-        .map_err(|_| execution_limit())?;
-    if length > metadata_limit {
-        return Err(execution_limit());
-    }
-    ledger
-        .charge_capacity(
-            "execution checkpoint output header",
-            std::mem::size_of::<Vec<u8>>(),
-        )
-        .map_err(|_| execution_limit())?;
-    let mut output = Vec::new();
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut output,
-        length,
-        "execution checkpoint output",
-    )
-    .map_err(|_| execution_limit())?;
-    output.resize(length, 0);
-    let written = alfars_core::resource::canonical_json_write_to(checkpoint, &mut output)
-        .map_err(|_| integrity("checkpoint canonical write failed"))?;
-    if written != length {
-        return Err(PersistenceError::FingerprintMismatch);
-    }
-    Ok(output)
+    alfars_core::codec::canonical_json::canonical_json_to_vec_bounded(checkpoint, metadata_limit)
+        .map_err(|error| match error {
+            alfars_core::codec::canonical_json::CanonicalJsonError::SizeLimit { .. }
+            | alfars_core::codec::canonical_json::CanonicalJsonError::LengthOverflow => {
+                execution_limit()
+            }
+            _ => integrity("checkpoint canonical write failed"),
+        })
 }
 
 #[cfg(windows)]
@@ -1789,145 +1389,58 @@ impl CheckpointDirectory {
         namespace: &str,
         key: &WarehouseForeignId,
         create: bool,
-        ledger: &mut alfars_core::resource::AllocationLedger,
     ) -> Result<Option<Self>, PersistenceError> {
         use alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory;
-        let start = ledger.current();
-        let result = (|| {
-            let name_headers = std::mem::size_of::<[String; 3]>();
-            let hash_scratch = execution_add(std::mem::size_of::<Canonical>(), 64)?;
-            ledger
-                .charge_capacity("execution checkpoint name headers", name_headers)
-                .map_err(|_| execution_limit())?;
-            ledger
-                .charge_capacity("execution checkpoint namespace hash", hash_scratch)
-                .map_err(|_| execution_limit())?;
-            let namespace_name = {
-                let mut canonical = Canonical::domain(b"alfars.namespace-head-key\0");
-                canonical.string(namespace)?;
-                execution_hex_string(canonical.finish(), ledger)?
-            };
-            ledger.release(hash_scratch);
-            let names = [
-                execution_string("checkpoints", ledger)?,
-                namespace_name,
-                execution_string(key.as_str(), ledger)?,
-            ];
-            let path = execution_native_path(
-                &store.inner.canonical_root,
-                &[&names[0], &names[1], &names[2]],
-                ledger,
-            )?;
-            let opened = if create {
-                WindowsStableDirectory::create_all_execution(&path, ledger)
-            } else {
-                WindowsStableDirectory::open_execution(&path, ledger)
-            }
-            .map_err(windows::execution_directory_error);
-            let guard = match opened {
-                Ok(guard) => guard,
-                Err(PersistenceError::NotFound) if !create => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            let names_bytes = execution_sum(&[
-                name_headers,
-                names[0].capacity(),
-                names[1].capacity(),
-                names[2].capacity(),
-            ])?;
-            drop(names);
-            ledger.release(names_bytes);
-            // Field headers have already been charged by their constructors.
-            let padding = std::mem::size_of::<Self>()
-                .checked_sub(std::mem::size_of::<PathBuf>())
-                .and_then(|bytes| bytes.checked_sub(std::mem::size_of::<WindowsStableDirectory>()))
-                .ok_or_else(execution_limit)?;
-            ledger
-                .charge_capacity("execution checkpoint directory padding", padding)
-                .map_err(|_| execution_limit())?;
-            Ok(Some(Self { path, guard }))
-        })();
-        if !matches!(result, Ok(Some(_))) {
-            ledger.release(ledger.current() - start);
+        let namespace_name = {
+            let mut canonical = Canonical::domain(b"alfars.namespace-head-key\0");
+            canonical.string(namespace)?;
+            execution_hex_string(canonical.finish())?
+        };
+        let path = execution_native_path(
+            &store.inner.canonical_root,
+            &["checkpoints", &namespace_name, key.as_str()],
+        )?;
+        let opened = if create {
+            WindowsStableDirectory::create_all_execution(&path)
+        } else {
+            WindowsStableDirectory::open_execution(&path)
         }
-        result
+        .map_err(windows::execution_directory_error);
+        let guard = match opened {
+            Ok(guard) => guard,
+            Err(PersistenceError::NotFound) if !create => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(Self { path, guard }))
     }
 
-    fn execution_owned_bytes(&self) -> Result<usize, PersistenceError> {
-        let guard_heap = self
-            .guard
-            .retained_allocation_bytes()
-            .map_err(|error| fs_error(io::Error::other(error)))?
-            .checked_sub(std::mem::size_of::<
-                alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory,
-            >())
-            .ok_or_else(execution_limit)?;
-        execution_sum(&[
-            std::mem::size_of::<Self>(),
-            self.path.capacity(),
-            guard_heap,
-        ])
-    }
-
-    fn read_head_execution(
-        &self,
-        limit: usize,
-        ledger: &mut alfars_core::resource::AllocationLedger,
-    ) -> Result<Option<Vec<u8>>, PersistenceError> {
-        let start = ledger.current();
-        let result = (|| {
-            let path = execution_native_path(&self.path, &["head"], ledger)?;
-            let Some(mut file) = execution_native_open_head_optional(&path, ledger)? else {
-                return Ok(None);
-            };
-            let length = usize::try_from(execution_native_file_length(&file, ledger)?)
-                .map_err(|_| execution_limit())?;
-            if length > limit {
-                return Err(execution_limit());
-            }
-            ledger
-                .charge_capacity(
-                    "execution head input header",
-                    std::mem::size_of::<Vec<u8>>(),
-                )
-                .map_err(|_| execution_limit())?;
-            let mut input = Vec::new();
-            alfars_core::resource::reserve_vec_exact(
-                ledger,
-                &mut input,
-                length,
-                "execution head exact input",
-            )
+    fn read_head_execution(&self, limit: usize) -> Result<Option<Vec<u8>>, PersistenceError> {
+        let path = execution_native_path(&self.path, &["head"])?;
+        let Some(mut file) = execution_native_open_head_optional(&path)? else {
+            return Ok(None);
+        };
+        let length =
+            usize::try_from(execution_native_file_length(&file)?).map_err(|_| execution_limit())?;
+        if length > limit {
+            return Err(execution_limit());
+        }
+        let mut input = Vec::new();
+        input
+            .try_reserve_exact(length)
             .map_err(|_| execution_limit())?;
-            input.resize(length, 0);
-            file.read_exact(&mut input).map_err(fs_error)?;
-            let mut trailing = [0_u8; 1];
-            if file.read(&mut trailing).map_err(fs_error)? != 0 {
-                return Err(PersistenceError::FingerprintMismatch);
-            }
-            self.guard
-                .revalidate_execution(ledger)
-                .map_err(windows::execution_directory_error)?;
-            let release = execution_sum(&[
-                std::mem::size_of::<PathBuf>(),
-                path.capacity(),
-                execution_native_file_owned(&file)?,
-            ])?;
-            drop(file);
-            drop(path);
-            ledger.release(release);
-            Ok(Some(input))
-        })();
-        if !matches!(result, Ok(Some(_))) {
-            ledger.release(ledger.current() - start);
+        input.resize(length, 0);
+        file.read_exact(&mut input).map_err(fs_error)?;
+        let mut trailing = [0_u8; 1];
+        if file.read(&mut trailing).map_err(fs_error)? != 0 {
+            return Err(PersistenceError::FingerprintMismatch);
         }
-        result
+        self.guard
+            .revalidate_execution()
+            .map_err(windows::execution_directory_error)?;
+        Ok(Some(input))
     }
 
-    fn sync_execution(
-        &self,
-        ledger: &mut alfars_core::resource::AllocationLedger,
-    ) -> Result<(), PersistenceError> {
+    fn sync_execution(&self) -> Result<(), PersistenceError> {
         #[cfg(test)]
         if tests::FAIL_NEXT_DIRECTORY_FLUSH.with(|armed| armed.replace(false)) {
             return Err(fs_error(io::Error::other(
@@ -1935,11 +1448,10 @@ impl CheckpointDirectory {
             )));
         }
         self.guard
-            .sync_all_execution(ledger)
+            .sync_all_execution()
             .map_err(windows::execution_directory_error)?;
-        // Preserve the original key -> namespace -> checkpoints -> root flush.
         for ancestor in self.path.ancestors().skip(1).take(3) {
-            execution_native_sync_dir(ancestor, ledger)?;
+            execution_native_sync_dir(ancestor)?;
         }
         Ok(())
     }
@@ -1952,48 +1464,29 @@ impl FactorWarehouseStore {
         key: &WarehouseForeignId,
         additional_bytes: usize,
     ) -> Result<WarehouseCheckpointLease, PersistenceError> {
-        let mut ledger = alfars_core::resource::AllocationLedger::new(additional_bytes);
-        self.execution_verify_initialized(&mut ledger)?;
+        if additional_bytes < std::mem::size_of::<WarehouseCheckpointLease>() {
+            return Err(execution_limit());
+        }
+        self.execution_verify_initialized()?;
         let directory = CheckpointDirectory::open_execution(
             self,
             &self.inner.config.research_namespace,
             key,
             true,
-            &mut ledger,
         )?
         .ok_or(PersistenceError::NotFound)?;
-        let path = execution_native_path(&directory.path, &["lease"], &mut ledger)?;
-        let file = execution_native_open_lock(&path, true, &mut ledger)?;
+        let path = execution_native_path(&directory.path, &["lease"])?;
+        let file = execution_native_open_lock(&path, true)?;
         file.try_lock().map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => PersistenceError::WriterBusy,
             std::fs::TryLockError::Error(error) => fs_error(error),
         })?;
-        execution_native_sync_file(&file, &mut ledger)?;
-        directory.sync_execution(&mut ledger)?;
-        // The File header moves into the Option field; only any added inline
-        // layout must be admitted beside its already charged parent graph.
-        ledger
-            .charge_capacity(
-                "execution lease inline layout",
-                std::mem::size_of::<WarehouseCheckpointLease>()
-                    .checked_sub(std::mem::size_of::<WarehouseFile>())
-                    .ok_or_else(execution_limit)?,
-            )
-            .map_err(|_| execution_limit())?;
+        execution_native_sync_file(&file)?;
+        directory.sync_execution()?;
         let lease = WarehouseCheckpointLease { file: Some(file) };
-        let release = execution_sum(&[
-            directory.execution_owned_bytes()?,
-            std::mem::size_of::<PathBuf>(),
-            path.capacity(),
-        ])?;
-        drop(path);
-        drop(directory);
-        ledger.release(release);
-        if lease.retained_allocation_bytes()? != ledger.current() {
+        if lease.retained_allocation_bytes()? > additional_bytes {
             return Err(execution_limit());
         }
-        #[cfg(test)]
-        EXECUTION_LEASE_PEAK.with(|peak| peak.set(ledger.peak()));
         Ok(lease)
     }
 
@@ -2002,75 +1495,49 @@ impl FactorWarehouseStore {
         key: &WarehouseForeignId,
         additional_bytes: usize,
     ) -> Result<Option<WarehouseCheckpoint>, PersistenceError> {
-        let mut ledger = alfars_core::resource::AllocationLedger::new(additional_bytes);
-        self.execution_verify_initialized(&mut ledger)?;
-        let checkpoint = self.read_execution_checkpoint_at(key, &mut ledger)?;
-        #[cfg(test)]
-        EXECUTION_LOOKUP_PEAK.with(|peak| peak.set(ledger.peak()));
-        Ok(checkpoint)
+        if additional_bytes < std::mem::size_of::<WarehouseCheckpoint>() {
+            return Err(execution_limit());
+        }
+        self.execution_verify_initialized()?;
+        self.read_execution_checkpoint_at(key, additional_bytes)
     }
 
     fn read_execution_checkpoint_at(
         &self,
         key: &WarehouseForeignId,
-        ledger: &mut alfars_core::resource::AllocationLedger,
+        max_bytes: usize,
     ) -> Result<Option<WarehouseCheckpoint>, PersistenceError> {
-        let start = ledger.current();
-        let result = (|| {
-            let Some(directory) = CheckpointDirectory::open_execution(
-                self,
-                &self.inner.config.research_namespace,
-                key,
-                false,
-                ledger,
-            )?
-            else {
-                return Ok(None);
-            };
-            let Some(input) = directory
-                .read_head_execution(self.inner.config.max_batch_metadata_bytes, ledger)?
-            else {
-                return Ok(None);
-            };
-            let checkpoint = execution_decode_checkpoint(&input, ledger)?;
-            if checkpoint.namespace != self.inner.config.research_namespace
-                || checkpoint.key != *key
-            {
-                return Err(PersistenceError::FingerprintMismatch);
-            }
-            let input_owned = execution_add(std::mem::size_of::<Vec<u8>>(), input.capacity())?;
-            drop(input);
-            ledger.release(input_owned);
-            self.finish_execution_checkpoint_recovery(&checkpoint, &directory, ledger)?;
-            let directory_owned = directory.execution_owned_bytes()?;
-            drop(directory);
-            ledger.release(directory_owned);
-            if ledger
-                .current()
-                .checked_sub(start)
-                .ok_or_else(execution_limit)?
-                != checkpoint.retained_allocation_bytes()?
-            {
-                return Err(execution_limit());
-            }
-            Ok(Some(checkpoint))
-        })();
-        if !matches!(result, Ok(Some(_))) {
-            ledger.release(ledger.current() - start);
+        let Some(directory) = CheckpointDirectory::open_execution(
+            self,
+            &self.inner.config.research_namespace,
+            key,
+            false,
+        )?
+        else {
+            return Ok(None);
+        };
+        let head_limit = self.inner.config.max_batch_metadata_bytes.min(max_bytes);
+        let Some(input) = directory.read_head_execution(head_limit)? else {
+            return Ok(None);
+        };
+        let checkpoint = execution_decode_checkpoint(&input, head_limit)?;
+        if checkpoint.namespace != self.inner.config.research_namespace || checkpoint.key != *key {
+            return Err(PersistenceError::FingerprintMismatch);
         }
-        result
+        drop(input);
+        self.finish_execution_checkpoint_recovery(&checkpoint, &directory)?;
+        if checkpoint.retained_allocation_bytes()? > max_bytes {
+            return Err(execution_limit());
+        }
+        Ok(Some(checkpoint))
     }
 
-    fn sync_execution_checkpoint_ancestors(
-        &self,
-        mut path: &Path,
-        ledger: &mut alfars_core::resource::AllocationLedger,
-    ) -> Result<(), PersistenceError> {
+    fn sync_execution_checkpoint_ancestors(&self, mut path: &Path) -> Result<(), PersistenceError> {
         if !path.starts_with(&self.inner.canonical_root) {
             return Err(integrity("checkpoint flush escapes warehouse"));
         }
         loop {
-            execution_native_sync_dir(path, ledger)?;
+            execution_native_sync_dir(path)?;
             if path == self.inner.canonical_root {
                 return Ok(());
             }
@@ -2084,27 +1551,16 @@ impl FactorWarehouseStore {
         &self,
         checkpoint: &WarehouseCheckpoint,
         directory: &CheckpointDirectory,
-        ledger: &mut alfars_core::resource::AllocationLedger,
     ) -> Result<(), PersistenceError> {
         for manifest in std::iter::once(&checkpoint.state).chain(&checkpoint.artifacts) {
-            let path =
-                self.execution_artifact_path(&manifest.id, &manifest.artifact_kind, ledger)?;
-            let file = execution_native_open_file(&path, ledger)?;
+            let path = self.execution_artifact_path(&manifest.id, &manifest.artifact_kind)?;
+            let _file = execution_native_open_file(&path)?;
             self.sync_execution_checkpoint_ancestors(
                 path.parent()
                     .ok_or_else(|| integrity("artifact parent absent"))?,
-                ledger,
             )?;
-            let release = execution_sum(&[
-                std::mem::size_of::<PathBuf>(),
-                path.capacity(),
-                execution_native_file_owned(&file)?,
-            ])?;
-            drop(file);
-            drop(path);
-            ledger.release(release);
         }
-        directory.sync_execution(ledger)
+        directory.sync_execution()
     }
 }
 
@@ -2118,10 +1574,12 @@ impl FactorWarehouseStore {
         artifacts: &[PreparedArtifact],
         additional_bytes: usize,
     ) -> Result<WarehouseCheckpoint, PersistenceError> {
-        let mut ledger = alfars_core::resource::AllocationLedger::new(additional_bytes);
-        self.execution_verify_initialized(&mut ledger)?;
-        self.with_execution_writer_lock(&mut ledger, |ledger| {
-            let previous = self.read_execution_checkpoint_at(key, ledger)?;
+        if additional_bytes < std::mem::size_of::<WarehouseCheckpoint>() {
+            return Err(execution_limit());
+        }
+        self.execution_verify_initialized()?;
+        self.with_execution_writer_lock(|| {
+            let previous = self.read_execution_checkpoint_at(key, additional_bytes)?;
             let is_successor = previous
                 .as_ref()
                 .is_some_and(|head| head.previous_fingerprint.as_deref() == expected_previous);
@@ -2152,7 +1610,6 @@ impl FactorWarehouseStore {
                 expected_previous,
                 state,
                 artifacts,
-                ledger,
             )?;
             if is_successor {
                 if previous.as_ref() != Some(&checkpoint) {
@@ -2160,41 +1617,30 @@ impl FactorWarehouseStore {
                         "checkpoint successor changed".into(),
                     ));
                 }
-                let previous_bytes = previous
-                    .as_ref()
-                    .map(WarehouseCheckpoint::retained_allocation_bytes)
-                    .transpose()?
-                    .unwrap_or(0);
-                drop(previous);
-                ledger.release(previous_bytes);
                 return Ok(checkpoint);
             }
             let bytes = execution_checkpoint_output(
                 &checkpoint,
-                self.inner.config.max_batch_metadata_bytes,
-                ledger,
+                self.inner
+                    .config
+                    .max_batch_metadata_bytes
+                    .min(additional_bytes),
             )?;
             for artifact in std::iter::once(state).chain(artifacts) {
-                self.validate_execution_prepared(artifact, ledger)?;
+                self.validate_execution_prepared(artifact, additional_bytes)?;
             }
-            self.advance_execution_publication_generation(ledger)?;
-            let directory = CheckpointDirectory::open_execution(
-                self,
-                &checkpoint.namespace,
-                key,
-                true,
-                ledger,
-            )?
-            .ok_or(PersistenceError::NotFound)?;
+            self.advance_execution_publication_generation()?;
+            let directory =
+                CheckpointDirectory::open_execution(self, &checkpoint.namespace, key, true)?
+                    .ok_or(PersistenceError::NotFound)?;
             for artifact in std::iter::once(state).chain(artifacts) {
-                execution_native_promote_immutable(&artifact.object, ledger)?;
+                execution_native_promote_immutable(&artifact.object)?;
                 self.sync_execution_checkpoint_ancestors(
                     artifact
                         .object
                         .final_path
                         .parent()
                         .ok_or_else(|| integrity("checkpoint artifact parent missing"))?,
-                    ledger,
                 )?;
             }
             #[cfg(test)]
@@ -2203,24 +1649,8 @@ impl FactorWarehouseStore {
                     "injected failure before execution checkpoint head replacement",
                 )));
             }
-            execution_native_write_checkpoint_head(&directory.path, &bytes, ledger)?;
-            directory.sync_execution(ledger)?;
-            let released = execution_sum(&[
-                previous
-                    .as_ref()
-                    .map(WarehouseCheckpoint::retained_allocation_bytes)
-                    .transpose()?
-                    .unwrap_or(0),
-                std::mem::size_of::<Vec<u8>>(),
-                bytes.capacity(),
-                directory.execution_owned_bytes()?,
-            ])?;
-            drop(previous);
-            drop(bytes);
-            drop(directory);
-            ledger.release(released);
-            // Any newly retained collision target remains charged here; Lab
-            // remeasures those existing prepared owners before another phase.
+            execution_native_write_checkpoint_head(&directory.path, &bytes)?;
+            directory.sync_execution()?;
             Ok(checkpoint)
         })
     }
@@ -2235,19 +1665,19 @@ impl FactorWarehouseStore {
         if checkpoint.namespace != self.inner.config.research_namespace {
             return Err(integrity("checkpoint belongs to another namespace"));
         }
-        let mut ledger = alfars_core::resource::AllocationLedger::new(additional_bytes);
-        self.execution_verify_initialized(&mut ledger)?;
+        if additional_bytes == 0 {
+            return Err(execution_limit());
+        }
+        self.execution_verify_initialized()?;
         let current = self
-            .read_execution_checkpoint_at(&checkpoint.key, &mut ledger)?
+            .read_execution_checkpoint_at(&checkpoint.key, additional_bytes)?
             .ok_or(PersistenceError::NotFound)?;
         if current != *checkpoint {
             return Err(PersistenceError::Conflict(
                 "checkpoint is no longer current".into(),
             ));
         }
-        let current_bytes = current.retained_allocation_bytes()?;
         drop(current);
-        ledger.release(current_bytes);
         let manifest = std::iter::once(&checkpoint.state)
             .chain(&checkpoint.artifacts)
             .find(|manifest| manifest.id == *id)
@@ -2255,19 +1685,13 @@ impl FactorWarehouseStore {
         if manifest.total_uncompressed_bytes > self.inner.config.max_artifact_bytes {
             return Err(execution_limit());
         }
-        let path = self.execution_artifact_path(id, &manifest.artifact_kind, &mut ledger)?;
+        let path = self.execution_artifact_path(id, &manifest.artifact_kind)?;
         if manifest.artifact_kind != EXECUTION_ARTIFACT_KIND {
-            // Whole-head membership/recovery above is admitted. The ordinary
-            // artifact decoder below retains its inherited qualification.
             validate_artifact_storage(&path, manifest, None)?;
             return open_artifact_reader(&path, id);
         }
-        let file = execution_native_open_file(&path, &mut ledger)?;
-        let available = ledger
-            .limit()
-            .checked_sub(ledger.current())
-            .ok_or_else(execution_limit)?;
-        open_execution_artifact_file(file, manifest, available)
+        let file = execution_native_open_file(&path)?;
+        open_execution_artifact_file(file, manifest, additional_bytes)
     }
 }
 
@@ -2278,135 +1702,53 @@ impl CheckpointDirectory {
         namespace: &str,
         key: &WarehouseForeignId,
         create: bool,
-        ledger: &mut alfars_core::resource::AllocationLedger,
     ) -> Result<Option<Self>, PersistenceError> {
-        let start = ledger.current();
-        let result = (|| {
-            let name_headers = std::mem::size_of::<[String; 3]>();
-            let hash_scratch = execution_add(std::mem::size_of::<Canonical>(), 64)?;
-            ledger
-                .charge_capacity(
-                    "execution checkpoint names",
-                    execution_add(name_headers, hash_scratch)?,
-                )
-                .map_err(|_| execution_limit())?;
-            let namespace_name = {
-                let mut canonical = Canonical::domain(b"alfars.namespace-head-key\0");
-                canonical.string(namespace)?;
-                execution_hex_string(canonical.finish(), ledger)?
-            };
-            ledger.release(hash_scratch);
-            let names = [
-                execution_string("checkpoints", ledger)?,
-                namespace_name,
-                execution_string(key.as_str(), ledger)?,
-            ];
-            let path = execution_native_path(
-                &store.inner.canonical_root,
-                &[&names[0], &names[1], &names[2]],
-                ledger,
-            )?;
-            let Some(guards) = execution_linux_directory(&path, create, ledger)? else {
-                return Ok(None);
-            };
-            let names_bytes = execution_sum(&[
-                name_headers,
-                names[0].capacity(),
-                names[1].capacity(),
-                names[2].capacity(),
-            ])?;
-            drop(names);
-            ledger.release(names_bytes);
-            let padding = std::mem::size_of::<Self>()
-                .checked_sub(std::mem::size_of::<PathBuf>())
-                .and_then(|bytes| {
-                    bytes.checked_sub(std::mem::size_of::<Vec<std::os::fd::OwnedFd>>())
-                })
-                .ok_or_else(execution_limit)?;
-            ledger
-                .charge_capacity("execution Linux checkpoint directory layout", padding)
-                .map_err(|_| execution_limit())?;
-            Ok(Some(Self { path, guards }))
-        })();
-        if !matches!(result, Ok(Some(_))) {
-            ledger.release(ledger.current() - start);
+        let namespace_name = {
+            let mut canonical = Canonical::domain(b"alfars.namespace-head-key\0");
+            canonical.string(namespace)?;
+            execution_hex_string(canonical.finish())?
+        };
+        let path = execution_native_path(
+            &store.inner.canonical_root,
+            &["checkpoints", &namespace_name, key.as_str()],
+        )?;
+        let Some(guards) = execution_linux_directory(&path, create)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self { path, guards }))
+    }
+
+    fn read_head_execution(&self, limit: usize) -> Result<Option<Vec<u8>>, PersistenceError> {
+        let fd = match rustix::fs::openat(
+            self.guards.last().ok_or_else(execution_limit)?,
+            c"head",
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(error) if error == rustix::io::Errno::NOENT => return Ok(None),
+            Err(error) => return Err(rustix_error(error)),
+        };
+        let length =
+            usize::try_from(execution_linux_regular_length(&fd)?).map_err(|_| execution_limit())?;
+        if length > limit {
+            return Err(execution_limit());
         }
-        result
-    }
-
-    fn execution_owned_bytes(&self) -> Result<usize, PersistenceError> {
-        execution_sum(&[
-            std::mem::size_of::<Self>(),
-            self.path.capacity(),
-            execution_mul(
-                self.guards.capacity(),
-                std::mem::size_of::<std::os::fd::OwnedFd>(),
-            )?,
-        ])
-    }
-
-    fn read_head_execution(
-        &self,
-        limit: usize,
-        ledger: &mut alfars_core::resource::AllocationLedger,
-    ) -> Result<Option<Vec<u8>>, PersistenceError> {
-        let start = ledger.current();
-        let result = (|| {
-            ledger
-                .charge_capacity("execution Linux head file", std::mem::size_of::<File>())
-                .map_err(|_| execution_limit())?;
-            let fd = match rustix::fs::openat(
-                self.guards.last().ok_or_else(execution_limit)?,
-                c"head",
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            ) {
-                Ok(fd) => fd,
-                Err(error) if error == rustix::io::Errno::NOENT => return Ok(None),
-                Err(error) => return Err(rustix_error(error)),
-            };
-            let length = usize::try_from(execution_linux_regular_length(&fd, ledger)?)
-                .map_err(|_| execution_limit())?;
-            if length > limit {
-                return Err(execution_limit());
-            }
-            let mut file = File::from(fd);
-            ledger
-                .charge_capacity(
-                    "execution head input header",
-                    std::mem::size_of::<Vec<u8>>(),
-                )
-                .map_err(|_| execution_limit())?;
-            let mut input = Vec::new();
-            alfars_core::resource::reserve_vec_exact(
-                ledger,
-                &mut input,
-                length,
-                "execution exact Linux head",
-            )
+        let mut file = File::from(fd);
+        let mut input = Vec::new();
+        input
+            .try_reserve_exact(length)
             .map_err(|_| execution_limit())?;
-            input.resize(length, 0);
-            file.read_exact(&mut input).map_err(fs_error)?;
-            let mut tail = [0_u8; 1];
-            if file.read(&mut tail).map_err(fs_error)? != 0 {
-                return Err(PersistenceError::FingerprintMismatch);
-            }
-            drop(file);
-            ledger.release(std::mem::size_of::<File>());
-            Ok(Some(input))
-        })();
-        if !matches!(result, Ok(Some(_))) {
-            ledger.release(ledger.current() - start);
+        input.resize(length, 0);
+        file.read_exact(&mut input).map_err(fs_error)?;
+        let mut tail = [0_u8; 1];
+        if file.read(&mut tail).map_err(fs_error)? != 0 {
+            return Err(PersistenceError::FingerprintMismatch);
         }
-        result
+        Ok(Some(input))
     }
 
-    fn sync_execution(
-        &self,
-        _: &mut alfars_core::resource::AllocationLedger,
-    ) -> Result<(), PersistenceError> {
+    fn sync_execution(&self) -> Result<(), PersistenceError> {
         #[cfg(test)]
         if tests::FAIL_NEXT_DIRECTORY_FLUSH.with(|armed| armed.replace(false)) {
             return Err(fs_error(io::Error::other(

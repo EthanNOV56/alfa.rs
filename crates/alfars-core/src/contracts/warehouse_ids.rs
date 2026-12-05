@@ -33,12 +33,7 @@ fn integrity(reason: impl Into<String>) -> WarehouseIdError {
 }
 
 fn validate_sha256_hex(value: &str, name: &str) -> Result<(), WarehouseIdError> {
-    if value.len() != 64
-        || !value
-            .as_bytes()
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-    {
+    if !crate::ids::digest::is_valid_sha256_hex(value) {
         return Err(integrity(format!(
             "{name} must be canonical lowercase SHA-256 hex"
         )));
@@ -56,13 +51,7 @@ fn validate_nonempty_canonical(value: &str, name: &str) -> Result<(), WarehouseI
 }
 
 fn hex_digest(digest: [u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for byte in digest {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
+    crate::ids::digest::Sha256Hex::<()>::from_bytes(digest).into_inner()
 }
 
 struct Canonical {
@@ -159,7 +148,7 @@ macro_rules! warehouse_id {
             where
                 D: Deserializer<'de>,
             {
-                let value = crate::resource::deserialize_string(deserializer)?;
+                let value = String::deserialize(deserializer)?;
                 Self::parse(value).map_err(serde::de::Error::custom)
             }
         }

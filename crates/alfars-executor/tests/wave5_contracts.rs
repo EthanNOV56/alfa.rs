@@ -16,7 +16,7 @@ use alfars_core::contracts::corporate_actions::{
 };
 use alfars_core::contracts::risk_exec_facts::{LockStatus, LotSource, PositionLot};
 use alfars_core::ids::{DatasetHandle, InstrumentId, SourceId};
-use alfars_core::temporal::{
+use alfars_core::time::{
     Date, DateRange, FieldArrival, PseudoProdCtx, ResearchCtx, ResearchCutoff, Timestamp,
     TradingDate, VisibilityCtx,
 };
@@ -31,7 +31,7 @@ use alfars_executor::{
     validate_corporate_action_visibility,
 };
 use alfars_portfolio::{
-    PortfolioError, PositionSemantics, PriceTiming, SemanticsKind, Side, TargetPosition,
+    PortfolioError, PositionSemantics, PriceTiming, SemanticsKind, TargetPosition,
     plan_rebalance_from_snapshot,
 };
 
@@ -293,11 +293,11 @@ fn wave5_executor_account_to_tiered_snapshot_and_portfolio_rebalance_loop() {
     assert_eq!(deltas[2].estimated_notional, 20_000.0);
 
     assert_eq!(plan.sequence.len(), 3);
-    assert_eq!(plan.sequence[0].side, Side::Sell);
+    assert_eq!(plan.sequence[0].side, OrderSide::Sell);
     assert_eq!(plan.sequence[0].quantity, 150.0);
-    assert_eq!(plan.sequence[1].side, Side::Sell);
+    assert_eq!(plan.sequence[1].side, OrderSide::Sell);
     assert_eq!(plan.sequence[1].quantity, 400.0);
-    assert_eq!(plan.sequence[2].side, Side::Buy);
+    assert_eq!(plan.sequence[2].side, OrderSide::Buy);
     assert_eq!(plan.sequence[2].quantity, 400.0);
     // Sell proceeds = 3_000 + 4_000 = 7_000
     assert_eq!(plan.cash_chain[0].amount, 7000.0);
@@ -333,11 +333,11 @@ fn wave5_market_feed_drain_admitted_and_field_arrival_session_gating() {
     let clock = port.session_clock().expect("session clock attached");
     let session = clock.session_window(day).expect("CN equity session window");
     assert_eq!(
-        session.open,
+        session.open(),
         Timestamp::from_civil_utc(2024, 5, 6, 1, 30, 0, 0).unwrap()
     );
     assert_eq!(
-        session.close,
+        session.close(),
         Timestamp::from_civil_utc(2024, 5, 6, 7, 0, 0, 0).unwrap()
     );
 
@@ -378,7 +378,7 @@ fn wave5_market_feed_drain_admitted_and_field_arrival_session_gating() {
             close: 10.4,
             volume: 10_000.0,
             amount: 102_000.0,
-            open_at: session.open,
+            open_at: session.open(),
             close_at: t_after,
             components: vec![TradePhase::Continuous, TradePhase::AfterHours],
             closed: true,
@@ -406,7 +406,7 @@ fn wave5_market_feed_drain_admitted_and_field_arrival_session_gating() {
     let window = DateRange::new(day, day).unwrap();
     let stream: FeedStream = port
         .replay(
-            &VisibilityCtx::Prod(alfars_core::temporal::ProdCtx),
+            &VisibilityCtx::Prod(alfars_core::time::ProdCtx),
             &ds,
             window,
         )
@@ -424,16 +424,16 @@ fn wave5_market_feed_drain_admitted_and_field_arrival_session_gating() {
     assert!(ctx1.admits_field_in_session(
         td,
         ev_auction.field_arrival(),
-        &session,
+        session,
         Some(ev_auction.timestamp()),
     ));
     assert!(!ctx1.admits_field_in_session(
         td,
         ev_trade.field_arrival(),
-        &session,
+        session,
         Some(ev_trade.timestamp()),
     ));
-    assert!(!ctx1.admits_field_in_session(td, FieldArrival::PostClose, &session, None));
+    assert!(!ctx1.admits_field_in_session(td, FieldArrival::PostClose, session, None));
 
     // Step 2: advance watermark to 10:30 CST (02:30 UTC) -> Intraday trade admitted, PostClose still queued!
     pp.advance(Timestamp::from_civil_utc(2024, 5, 6, 2, 30, 0, 0).unwrap())
@@ -445,13 +445,13 @@ fn wave5_market_feed_drain_admitted_and_field_arrival_session_gating() {
     assert!(ctx2.admits_field_in_session(
         td,
         ev_trade.field_arrival(),
-        &session,
+        session,
         Some(ev_trade.timestamp()),
     ));
     assert!(!ctx2.admits_field_in_session(
         td,
         ev_post_bar.field_arrival(),
-        &session,
+        session,
         Some(ev_post_bar.timestamp()),
     ));
 
@@ -465,7 +465,7 @@ fn wave5_market_feed_drain_admitted_and_field_arrival_session_gating() {
     assert!(ctx3.admits_field_in_session(
         td,
         ev_post_bar.field_arrival(),
-        &session,
+        session,
         Some(ev_post_bar.timestamp()),
     ));
 }
@@ -476,31 +476,31 @@ fn wave5_session_clock_windows_all_variants() {
 
     let eq = SessionClock::CnEquity.session_window(d).unwrap();
     assert_eq!(
-        eq.open,
+        eq.open(),
         Timestamp::from_civil_utc(2024, 5, 6, 1, 30, 0, 0).unwrap()
     );
     assert_eq!(
-        eq.close,
+        eq.close(),
         Timestamp::from_civil_utc(2024, 5, 6, 7, 0, 0, 0).unwrap()
     );
 
     let fut = SessionClock::CnFutures.session_window(d).unwrap();
     assert_eq!(
-        fut.open,
+        fut.open(),
         Timestamp::from_civil_utc(2024, 5, 5, 12, 0, 0, 0).unwrap()
     );
     assert_eq!(
-        fut.close,
+        fut.close(),
         Timestamp::from_civil_utc(2024, 5, 6, 7, 0, 0, 0).unwrap()
     );
 
     let utc = SessionClock::Utc24x7.session_window(d).unwrap();
     assert_eq!(
-        utc.open,
+        utc.open(),
         Timestamp::from_civil_utc(2024, 5, 6, 0, 0, 0, 0).unwrap()
     );
     assert_eq!(
-        utc.close,
+        utc.close(),
         Timestamp::from_civil_utc(2024, 5, 6, 23, 59, 59, 999_999).unwrap()
     );
 
@@ -511,11 +511,11 @@ fn wave5_session_clock_windows_all_variants() {
     .session_window(d)
     .unwrap();
     assert_eq!(
-        custom.open,
+        custom.open(),
         Timestamp::from_civil_utc(2024, 5, 5, 20, 0, 0, 0).unwrap()
     );
     assert_eq!(
-        custom.close,
+        custom.close(),
         Timestamp::from_civil_utc(2024, 5, 6, 2, 0, 0, 0).unwrap()
     );
 

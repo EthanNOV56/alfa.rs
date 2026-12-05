@@ -4,7 +4,7 @@
 //! tests so the fixture exists in exactly one place.
 
 use super::*;
-use alfars_core::temporal::{
+use alfars_core::time::{
     Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, TradingDate, VisibilityCtx,
 };
 use std::sync::Arc;
@@ -116,7 +116,7 @@ pub fn tick_feed(root: &str, symbol: &str) -> TickFeedFixture {
             ready_by: "18:00".to_string(),
             pit_rule: PitRule::EarliestKnowable,
         },
-        frequency: alfars_core::temporal::Frequency::D1,
+        frequency: alfars_core::time::Frequency::D1,
         source: SourceId(1),
         storage: StorageHandle(1),
     };
@@ -611,23 +611,24 @@ pub fn tushare_daily_two_symbols_returns_with_expected(
             adjusted.insert((date, instrument.as_u64()), close * adjustment);
         }
     }
-    let first = owner.dates()[0].date();
+    let first = Date::try_from(owner.dates()[0]).expect("valid trading date"); // policy: allow-expect
     let previous = adjusted
         .keys()
         .filter_map(|(date, asset)| {
             (axis.binary_search(asset).is_ok() && *date < first).then_some(*date)
         })
         .max()
-        .expect("real adjusted-close predecessor");
+        .expect("real adjusted-close predecessor"); // policy: allow-expect
     let mut expected = Vec::with_capacity(owner.values().len());
     let mut previous_date = previous;
-    for date in owner.dates() {
+    for &date in owner.dates() {
+        let civil_date = Date::try_from(date).expect("valid trading date"); // policy: allow-expect
         for asset in &axis {
             let prior = adjusted[&(previous_date, *asset)];
-            let current = adjusted[&(date.date(), *asset)];
+            let current = adjusted[&(civil_date, *asset)];
             expected.push(current / prior - 1.0);
         }
-        previous_date = date.date();
+        previous_date = civil_date;
     }
     (owner, expected)
 }
@@ -637,7 +638,7 @@ mod seam_tests {
     use super::*;
     use crate::sources::{CsvFileSource, ParquetFileSource};
     use crate::{DataSource, DatasetHandle, SourceId};
-    use alfars_core::temporal::{Date, DateRange};
+    use alfars_core::time::{Date, DateRange};
 
     fn window() -> DateRange {
         DateRange::new(

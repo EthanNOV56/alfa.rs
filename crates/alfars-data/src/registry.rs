@@ -1,6 +1,6 @@
 use super::canonical::CanonicalFieldCatalog;
 use super::types::*;
-use alfars_core::temporal::{Frequency, Timestamp};
+use alfars_core::time::{Frequency, Timestamp};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// cr-057alpha §A: field → single authoritative member mapping. Dimension

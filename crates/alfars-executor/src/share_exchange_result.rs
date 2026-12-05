@@ -60,7 +60,8 @@ pub(super) fn required_bytes(
         d,
         n,
     )?;
-    let owner = alfars_core::resource::live_bytes(&(source, scales)).map_err(|_| overflow())?;
+    let owner = alfars_core::codec::canonical_json::canonical_json_exact_len(&(source, scales))
+        .map_err(|_| overflow())?;
     ordinary
         .checked_add(kernel)
         .and_then(|v| v.checked_add(owner.checked_mul(8)?))
@@ -207,8 +208,11 @@ impl ShareExchangeEvidence {
                 || r.predecessor_quantity == 0.0
                 || r.terms.predecessor != symbols[r.predecessor]
                 || r.terms.successor != symbols[r.successor]
-                || r.terms.conversion_after_close.or(r.terms.rights_from)
-                    != Some(result.dates[r.conversion_row].date())
+                || r.terms
+                    .conversion_after_close
+                    .or(r.terms.rights_from)
+                    .map(TradingDate::from)
+                    != Some(result.dates[r.conversion_row])
                 || self.resolutions[..event]
                     .iter()
                     .any(|p| p.terms.event_id == r.terms.event_id)
@@ -244,7 +248,7 @@ impl ShareExchangeEvidence {
             }
             if self.source.terms().iter().any(|term| {
                 term.predecessor == r.terms.successor
-                    && term.recognition_date() <= result.dates[d - 1].date()
+                    && TradingDate::from(term.recognition_date()) <= result.dates[d - 1]
             }) {
                 return Err(invalid("unsupported overlapping conversion chain"));
             }
@@ -290,7 +294,7 @@ impl ShareExchangeEvidence {
                     if selected != Some(release_terms)
                         || release_terms
                             .available_from
-                            .is_none_or(|date| date > result.dates[t].date())
+                            .is_none_or(|date| TradingDate::from(date) > result.dates[t])
                         || (r.release_terms.is_some()
                             && (self.source.schema_version() != 2 || release_terms == &r.terms))
                     {
@@ -333,12 +337,10 @@ impl ShareExchangeEvidence {
             for (asset, revisions, next, selected, done) in &mut events {
                 while *next < revisions.len() && revisions[*next].visible_from <= cutoff {
                     let term = &revisions[*next];
-                    if term.recognition_date() >= result.dates[0].date()
-                        && term.recognition_date() <= result.dates[d - 1].date()
-                        && !result
-                            .dates
-                            .iter()
-                            .any(|date| date.date() == term.recognition_date())
+                    let rec_td = TradingDate::from(term.recognition_date());
+                    if rec_td >= result.dates[0]
+                        && rec_td <= result.dates[d - 1]
+                        && !result.dates.contains(&rec_td)
                     {
                         return Err(invalid("conversion session absent from axis"));
                     }
@@ -346,7 +348,9 @@ impl ShareExchangeEvidence {
                     *next += 1;
                 }
                 if !*done
-                    && selected.is_some_and(|term| term.recognition_date() < result.dates[t].date())
+                    && selected.is_some_and(|term| {
+                        TradingDate::from(term.recognition_date()) < result.dates[t]
+                    })
                 {
                     if t != 0 {
                         return Err(invalid("missed conversion"));
@@ -366,7 +370,7 @@ impl ShareExchangeEvidence {
                     for (asset, _, _, selected, done) in events {
                         if !*done
                             && selected.is_some_and(|term| {
-                                term.recognition_date() == result.dates[t].date()
+                                TradingDate::from(term.recognition_date()) == result.dates[t]
                                     && term.rights_from.is_some() == before_trading
                             })
                         {

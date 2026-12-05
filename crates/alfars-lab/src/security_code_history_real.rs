@@ -1,7 +1,7 @@
 //! Genuine public-entry regression; isolated metadata store, no campaign run.
 use super::*;
 use alfars_audit::{AuditEngine, SignerHandle};
-use alfars_core::temporal::{Date, DateRange, SystemClock, Timestamp};
+use alfars_core::time::{Date, DateRange, SystemClock, Timestamp};
 use alfars_data::StorageHandle;
 use alfars_persistence::PersistenceStore;
 

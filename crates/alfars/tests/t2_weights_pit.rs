@@ -7,7 +7,7 @@ use alfars::executor::{
     serial_matrix_signed_factor_writeoff_with_schedule, serial_matrix_t2_with_cost_schedule,
 };
 use alfars::lab::{cn_ashare_pit_cost, cn_cb_pit_cost};
-use alfars::temporal::Date;
+use alfars::time::Date;
 
 fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
     assert!(

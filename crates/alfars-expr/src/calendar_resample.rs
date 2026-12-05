@@ -5,11 +5,11 @@
 //! and emits the finalized summary at `completed.len() - 1 - lag_periods` (or `NaN` during
 //! warmup). Never peeks at the current incomplete period or any future date (`tol = 0.0`).
 
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 use alfars_data::sources::stable_category_hash_i64;
 use chrono::{Datelike, NaiveDate};
 
-/// Unix epoch (1970-01-01) in proleptic Gregorian CE days (matching `alfars_core::temporal`).
+/// Unix epoch (1970-01-01) in proleptic Gregorian CE days (matching `alfars_core::time`).
 const EPOCH_CE_DAYS: i32 = 719_163;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

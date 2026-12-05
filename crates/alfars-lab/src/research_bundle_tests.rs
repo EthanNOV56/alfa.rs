@@ -10,8 +10,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::opt_run::tests::{complete_real_research_bundle_roots, real_opt_fixture};
 use alfars_audit::{AuditEngine, SignerHandle};
-use alfars_core::resource::{AllocationLedger, FixedNodeProbe, FixedNodeSite};
-use alfars_core::temporal::{FrozenClock, Timestamp};
+use alfars_core::time::{FrozenClock, Timestamp};
 use alfars_data::StorageHandle;
 use alfars_executor::AccountBacktestRecord;
 use alfars_persistence::{PersistenceLimits, ResearchLocalPersistenceConfig};
@@ -297,12 +296,10 @@ fn read_authentic_archive(
     source: &Path,
     limits: &ResearchBundleLimits,
 ) -> (ValidatedResearchBundleArchive, ResearchBundleManifest) {
-    let mut ledger = AllocationLedger::new(limits.max_task_allocation_bytes);
-    read_validate_bundle(source, limits, &mut ledger, |manifest_bytes, ledger| {
-        let mut probe = FixedNodeProbe::disabled();
-        let manifest = decode_manifest(manifest_bytes, limits, ledger, &mut probe)?;
-        validate_manifest_bytes(&manifest, manifest_bytes, limits, ledger)?;
-        let roster = manifest_blob_digest_roster(&manifest, ledger)?;
+    read_validate_bundle(source, limits, |manifest_bytes| {
+        let manifest = decode_manifest(manifest_bytes, limits)?;
+        validate_manifest_bytes(&manifest, manifest_bytes, limits)?;
+        let roster = manifest_blob_digest_roster(&manifest)?;
         Ok((manifest, roster))
     })
     .expect("read authentic ResearchBundle archive")
@@ -368,12 +365,10 @@ fn write_archive_with_manifest(
 ) -> ResearchBundleManifest {
     let (archive, _) = read_authentic_archive(source, limits);
     manifest.bundle_id.clear();
-    let mut ledger = AllocationLedger::new(limits.max_task_allocation_bytes);
-    let (manifest_bytes, manifest_digest) =
-        seal_manifest(&mut manifest, limits, &mut ledger).expect("seal hostile authentic manifest");
-    ledger.release(manifest_digest.capacity());
+    let (manifest_bytes, _manifest_digest) =
+        seal_manifest(&mut manifest, limits).expect("seal hostile authentic manifest");
     let members = archive_members(manifest_bytes, archive);
-    write_bundle_atomic(destination, &members, limits, &mut ledger)
+    write_bundle_atomic(destination, &members, limits)
         .expect("write hostile authentic ResearchBundle archive");
     manifest
 }
@@ -387,8 +382,7 @@ fn write_archive_with_raw_manifest(
     let (archive, _) = read_authentic_archive(source, limits);
     let manifest_bytes = mutate(archive.manifest_bytes.clone());
     let members = archive_members(manifest_bytes, archive);
-    let mut ledger = AllocationLedger::new(limits.max_task_allocation_bytes);
-    write_bundle_atomic(destination, &members, limits, &mut ledger)
+    write_bundle_atomic(destination, &members, limits)
         .expect("write serialized hostile authentic ResearchBundle archive");
 }
 
@@ -401,17 +395,12 @@ fn write_archive_with_unchecked_manifest(
     let (archive, _) = read_authentic_archive(source, limits);
     manifest.canonicalize();
     manifest.bundle_id.clear();
-    let mut ledger = AllocationLedger::new(limits.max_task_allocation_bytes);
-    manifest.bundle_id = bundle_identity_id(&manifest, limits, &mut ledger)
-        .expect("derive hostile canonical manifest identity");
-    let manifest_bytes = alfars_core::resource::canonical_json_to_vec(
-        &manifest,
-        &mut ledger,
-        "hostile_bundle_manifest_json_bytes",
-    )
-    .expect("encode hostile canonical manifest without shape admission");
+    manifest.bundle_id =
+        bundle_identity_id(&manifest, limits).expect("derive hostile canonical manifest identity");
+    let manifest_bytes = alfars_core::codec::canonical_json::canonical_json_to_vec(&manifest)
+        .expect("encode hostile canonical manifest without shape admission");
     let members = archive_members(manifest_bytes, archive);
-    write_bundle_atomic(destination, &members, limits, &mut ledger)
+    write_bundle_atomic(destination, &members, limits)
         .expect("write unchecked hostile authentic ResearchBundle archive");
 }
 
@@ -1962,35 +1951,27 @@ fn research_bundle_v1_cap_boundary() {
 }
 
 #[test]
-fn research_bundle_v1_fixed_node_preallocation_failpoint() {
+fn research_bundle_v1_bounded_decode_rejects_oversized_manifest_and_owner() {
     let fixture = authentic_bundle();
     let (archive, _) = read_authentic_archive(&fixture.archive, &fixture.limits);
 
-    let mut map_ledger = AllocationLedger::new(fixture.limits.max_task_allocation_bytes);
-    let mut map_probe = FixedNodeProbe::fail_at(FixedNodeSite::BTreeMapMaterialization, 0);
-    let map_error = decode_manifest(
-        &archive.manifest_bytes,
-        &fixture.limits,
-        &mut map_ledger,
-        &mut map_probe,
-    )
-    .expect_err("authentic manifest map fixed-node failpoint");
+    let mut tight_limits = fixture.limits.clone();
+    tight_limits.max_manifest_bytes = (archive.manifest_bytes.len() as u64).saturating_sub(1);
+    let map_error = decode_manifest(&archive.manifest_bytes, &tight_limits)
+        .expect_err("oversized manifest must reject with ResourceLimit");
     assert!(matches!(
         map_error,
         ResearchBundleError::ResourceLimit { .. }
     ));
 
     let source = real_opt_fixture();
-    let mut value_ledger = AllocationLedger::new(fixture.limits.max_task_allocation_bytes);
-    let mut value_probe = FixedNodeProbe::fail_at(FixedNodeSite::JsonObjectMaterialization, 0);
     let value_error = match source.lab.decode_committed_strat_projection(
         &fixture.strat.deterministic_fingerprint,
         usize::try_from(fixture.limits.max_blob_bytes).unwrap(),
-        &mut value_ledger,
-        &mut value_probe,
+        1,
         |key, maximum_bytes| archive_owner_bytes(&archive, &fixture.manifest, key, maximum_bytes),
     ) {
-        Ok(_) => panic!("authentic model Value::Object fixed-node failpoint must reject"),
+        Ok(_) => panic!("tight budget Strat projection must reject"),
         Err(error) => error,
     };
     assert_resource_limit(value_error);

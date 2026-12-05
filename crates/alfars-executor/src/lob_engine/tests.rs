@@ -1,5 +1,5 @@
 use super::*;
-use alfars_core::temporal::Date;
+use alfars_core::time::Date;
 use alfars_data::lob_experiment::{ReadLimits, inventory_archive, read_case};
 use std::collections::BTreeMap;
 use std::path::PathBuf;

@@ -22,7 +22,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use alfars_core::temporal::Frequency;
+use alfars_core::time::Frequency;
 use alfars_data::{FieldName, Panel, StablePanelVersion, catalog_frequency_label};
 use alfars_expr::eval::{
     EvalEngine, ExprInput, Participation, PreparedEvalRequest, scalar_cache_slots,
@@ -571,13 +571,13 @@ pub fn run_factor_matrix(
     let (window_start, window_end) = window_of(&refs)?;
     let window_start_date = scheduler::parse_date(&window_start)?;
     let window_end_date = scheduler::parse_date(&window_end)?;
-    let window = alfars_core::temporal::DateRange::new(window_start_date, window_end_date)
+    let window = alfars_core::time::DateRange::new(window_start_date, window_end_date)
         .ok_or_else(|| LabError::Internal("factor matrix window start > end".into()))?;
 
     let cutoff_micros = match research_ctx.cutoff() {
-        alfars_core::temporal::ResearchCutoff::Instant(ts) => ts.micros(),
-        alfars_core::temporal::ResearchCutoff::Date(td) => {
-            u64::from(td.date().days() + 1).saturating_mul(86_400_000_000)
+        alfars_core::time::ResearchCutoff::Instant(ts) => ts.micros(),
+        alfars_core::time::ResearchCutoff::Date(td) => {
+            td.days().saturating_add(1).saturating_mul(86_400_000_000)
         }
     };
 
@@ -1082,12 +1082,12 @@ pub fn run_factor_matrix(
         as_of_micros: panel_ref.version().as_of().micros(),
         frequency_code: catalog_frequency_label(request.frequency).to_string(),
         window: [
-            alfars_core::temporal::Date::from_days(assembled_window.start.days())
-                .as_naive()
+            chrono::NaiveDate::try_from(assembled_window.start())
+                .map_err(|e| LabError::Internal(format!("factor matrix invalid start date: {e}")))?
                 .format("%Y-%m-%d")
                 .to_string(),
-            alfars_core::temporal::Date::from_days(assembled_window.end.days())
-                .as_naive()
+            chrono::NaiveDate::try_from(assembled_window.end())
+                .map_err(|e| LabError::Internal(format!("factor matrix invalid end date: {e}")))?
                 .format("%Y-%m-%d")
                 .to_string(),
         ],
@@ -1465,7 +1465,7 @@ pub fn run_factor_matrix(
 /// Intentionally NOT a `FactorValueRecord` so it can never bypass the
 /// `lag_sessions == 1` anti-lookahead guard on backtest / strat / warehouse.
 pub struct RawFactorMatrixOutput {
-    pub dates: Vec<alfars_core::temporal::TradingDate>,
+    pub dates: Vec<alfars_core::time::TradingDate>,
     pub instruments: Vec<alfars_data::InstrumentId>,
     pub codes: Vec<String>,
     pub values: Vec<f64>,
@@ -1495,7 +1495,7 @@ fn compute_primary_row_presence(
     panel: &Panel,
     frequency: Frequency,
     market: &str,
-    research_ctx: alfars_core::temporal::ResearchCtx,
+    research_ctx: alfars_core::time::ResearchCtx,
     budget: Option<u64>,
 ) -> Result<Option<Vec<bool>>, LabError> {
     if frequency != Frequency::D1 {
@@ -1559,9 +1559,9 @@ fn compute_primary_row_presence(
     }
 
     if !panel_has_anchor {
-        let window = alfars_core::temporal::DateRange::new(
-            alfars_core::temporal::Date::from_days(dates[0].days() as u32),
-            alfars_core::temporal::Date::from_days(dates[n_dates - 1].days() as u32),
+        let window = alfars_core::time::DateRange::new(
+            alfars_core::time::Date::from_days(dates[0].days() as u32),
+            alfars_core::time::Date::from_days(dates[n_dates - 1].days() as u32),
         )
         .ok_or_else(|| LabError::Internal("primary-presence window invalid".into()))?;
         let mat_res = scheduler::materialize_dataset_columns_on_demand(
@@ -2180,7 +2180,7 @@ pub(crate) fn resolve_effective_universe_and_mask_chain<'a>(
 
 /// Build a `Participation` from a flat `(n_dates * n_instr)` active byte mask in parallel.
 fn participation_from_dense_mask(
-    dates: &[alfars_core::temporal::TradingDate],
+    dates: &[alfars_core::time::TradingDate],
     instruments: &[alfars_data::InstrumentId],
     active_bits: &[u8],
     label: &str,
@@ -2229,7 +2229,9 @@ fn participation_from_dense_mask(
         hasher.update(b"\0");
     }
     for r in 0..n_dates {
-        hasher.update(dates[r].date().days().to_le_bytes());
+        let day_u32 = alfars_core::time::Date::try_from(dates[r])
+            .map_or(u32::MAX, alfars_core::time::Date::days);
+        hasher.update(day_u32.to_le_bytes());
         let row_bits = &active_bits[r * n_instr..(r + 1) * n_instr];
         for (c, &inst) in instruments.iter().enumerate() {
             if row_bits[c] != 0 {
@@ -2624,7 +2626,7 @@ pub struct UniverseStatsOutput {
 pub fn compute_universe_stats(
     lab: &mut super::AlfarsLab,
     name: &str,
-    window: Option<(alfars_core::temporal::Date, alfars_core::temporal::Date)>,
+    window: Option<(alfars_core::time::Date, alfars_core::time::Date)>,
     max_task_allocation_bytes: u64,
     max_threads: Option<usize>,
 ) -> Result<UniverseStatsOutput, LabError> {
@@ -2633,9 +2635,9 @@ pub fn compute_universe_stats(
     let mut dates_out = Vec::new();
     let mut daily_counts = Vec::new();
     for (r, &td) in raw.dates.iter().enumerate() {
-        let d = td.date();
         if let Some((w_start, w_end)) = window
-            && (d < w_start || d > w_end)
+            && (td < alfars_core::time::TradingDate::from(w_start)
+                || td > alfars_core::time::TradingDate::from(w_end))
         {
             continue;
         }
@@ -2646,7 +2648,11 @@ pub fn compute_universe_stats(
                 v.is_finite() && v != 0.0
             })
             .count();
-        dates_out.push(d.as_naive().format("%Y-%m-%d").to_string());
+        let d = alfars_core::time::Date::try_from(td)
+            .map_err(|e| LabError::Internal(format!("universe stats invalid date: {e}")))?;
+        let naive = chrono::NaiveDate::try_from(d)
+            .map_err(|e| LabError::Internal(format!("universe stats invalid civil date: {e}")))?;
+        dates_out.push(naive.format("%Y-%m-%d").to_string());
         daily_counts.push(cnt);
     }
     let n_dates = daily_counts.len();
@@ -2881,7 +2887,7 @@ pub fn eval_raw_factor_matrix(
 /// Batch unlagged (`lag_sessions = 0`) evaluation output sharing a single
 /// assembled `Panel` and parallel `ResearchPool` execution across all expressions.
 pub struct RawFactorMatrixManyOutput {
-    pub dates: Vec<alfars_core::temporal::TradingDate>,
+    pub dates: Vec<alfars_core::time::TradingDate>,
     pub codes: Vec<String>,
     pub values: Vec<(String, Vec<f64>)>,
     pub failures: Vec<(String, String)>,
@@ -3341,7 +3347,7 @@ mod research_driver {
     use sha2::{Digest, Sha256};
 
     use alfars_audit::{AuditEngine, SignerHandle};
-    use alfars_core::temporal::{
+    use alfars_core::time::{
         Clock, Date, DateRange, Frequency, SystemClock, Timestamp, TradingDate,
     };
     use alfars_data::{
@@ -3674,7 +3680,9 @@ mod research_driver {
             .iter()
             .enumerate()
             .filter(|(_, date)| {
-                selected_days.is_empty() || selected_days.contains(&date.date().days())
+                selected_days.is_empty()
+                    || alfars_core::time::Date::try_from(**date)
+                        .is_ok_and(|d| selected_days.contains(&d.days()))
             })
             .map(|(index, _)| index)
             .collect();
@@ -3684,7 +3692,9 @@ mod research_driver {
         writer.write_all(&(instruments.len() as u32).to_le_bytes())?;
         writer.write_all(&(selected.len() as u32).to_le_bytes())?;
         for index in &selected {
-            writer.write_all(&dates[*index].date().days().to_le_bytes())?;
+            let day = alfars_core::time::Date::try_from(dates[*index])
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+            writer.write_all(&day.days().to_le_bytes())?;
         }
         for instrument in instruments {
             writer.write_all(&instrument.as_u64().to_le_bytes())?;
@@ -3911,7 +3921,7 @@ mod research_driver {
         let identity = RequestIdentity {
             schema_version: REQUEST_SCHEMA.to_string(),
             config_sha256: config_sha256.clone(),
-            code_git_hash: alfars_core::build_info::git_hash().to_string(),
+            code_git_hash: alfars_core::provenance::git_hash().to_string(),
             cutoff_micros: cutoff.micros(),
             data_range: request.data_range.clone(),
             market: request.market.clone(),
@@ -3925,10 +3935,10 @@ mod research_driver {
                 selected_days
                     .iter()
                     .map(|days| {
-                        Date::from_days(*days)
-                            .as_naive()
-                            .format("%Y-%m-%d")
-                            .to_string()
+                        chrono::NaiveDate::try_from(Date::from_days(*days)).map_or_else(
+                            |_| format!("day({days})"),
+                            |nd| nd.format("%Y-%m-%d").to_string(),
+                        )
                     })
                     .collect()
             },
@@ -4099,7 +4109,7 @@ mod research_driver {
                 schema_version: MANIFEST_SCHEMA,
                 request_id: request.request_id.clone(),
                 request_fingerprint,
-                code_git_hash: alfars_core::build_info::git_hash().to_string(),
+                code_git_hash: alfars_core::provenance::git_hash().to_string(),
                 config_sha256,
                 market: request.market.clone(),
                 frequency: catalog_frequency_label(frequency).to_string(),
@@ -4176,7 +4186,7 @@ mod tests {
     use super::super::AlfarsLab;
     use super::*;
     use alfars_audit::{AuditEngine, SignerHandle};
-    use alfars_core::temporal::{Clock, DateRange, Frequency, SystemClock, Timestamp, TradingDate};
+    use alfars_core::time::{Clock, DateRange, Frequency, SystemClock, Timestamp, TradingDate};
     use alfars_data::testkit::tushare_daily_two_symbols_three_days;
     use alfars_data::{
         DataPool, DataVersion, DatasetHandle, MissingReason, SchemaVersion, StorageHandle,
@@ -4222,7 +4232,7 @@ mod tests {
             symbols: fixture.symbols.clone(),
             window,
         };
-        let cutoff = Timestamp::from_micros((window.end.days() as u64 + 1) * 86_400_000_000);
+        let cutoff = Timestamp::from_micros((window.end().days() as u64 + 1) * 86_400_000_000);
         let clock: Box<dyn Clock> = Box::new(SystemClock::new());
         let audit = AuditEngine::new(clock.as_ref(), SignerHandle::new(), StorageHandle::new(7));
         let mut lab = AlfarsLab::new(
@@ -4430,14 +4440,14 @@ mod tests {
                         dataset: meta.dataset.clone(),
                         instrument: symbol.clone(),
                         window: (
-                            alfars_core::temporal::Date::from_days(meta.window.start.days())
-                                .as_naive()
-                                .format("%Y-%m-%d")
-                                .to_string(),
-                            alfars_core::temporal::Date::from_days(meta.window.end.days())
-                                .as_naive()
-                                .format("%Y-%m-%d")
-                                .to_string(),
+                            chrono::NaiveDate::try_from(meta.window.start()).map_or_else(
+                                |_| format!("day({})", meta.window.start().days()),
+                                |nd| nd.format("%Y-%m-%d").to_string(),
+                            ),
+                            chrono::NaiveDate::try_from(meta.window.end()).map_or_else(
+                                |_| format!("day({})", meta.window.end().days()),
+                                |nd| nd.format("%Y-%m-%d").to_string(),
+                            ),
                         ),
                         columns: columns.iter().map(|column| (*column).to_string()).collect(),
                     },
@@ -4523,7 +4533,7 @@ mod tests {
     #[test]
     fn factor_matrix_execute_node_injection_matches_direct_factor_run() {
         use crate::scheduler::{ErrorClass, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec};
-        use alfars_core::temporal::Duration;
+        use alfars_core::time::Duration;
 
         let (mut lab, meta) =
             fixture_lab("factor_matrix_execute_node_injection_matches_direct_factor_run");

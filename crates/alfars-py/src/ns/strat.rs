@@ -9,7 +9,7 @@ use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule, PyString};
 
-use alfars_core::temporal::DateRange;
+use alfars_core::time::DateRange;
 use alfars_lab::LabError;
 
 use crate::conversions::{
@@ -224,7 +224,7 @@ impl PyOnlineExpertResult {
         self.inner
             .dates()
             .iter()
-            .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
+            .map(crate::conversions::fmt_trading_day)
             .collect()
     }
 

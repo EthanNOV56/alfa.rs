@@ -1,7 +1,7 @@
 //! Reconciliation ledger (audit-surface §1.6; algo A-06).
 
 use alfars_core::ids::InstrumentId;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconSeverity {
@@ -43,7 +43,7 @@ mod lane4_tests {
     use super::*;
     use crate::{AuditEngine, AuditError, SignerHandle};
     use alfars_core::ids::StorageHandle;
-    use alfars_core::temporal::FrozenClock;
+    use alfars_core::time::FrozenClock;
 
     fn entry() -> ReconLedgerEntry {
         ReconLedgerEntry {

@@ -1,6 +1,6 @@
 //! Per-Lab replay source binding, separate from factor and fit identities.
 use super::{AlfarsLab, LabError};
-use alfars_core::temporal::{ResearchCutoff, Timestamp, VisibilityCtx};
+use alfars_core::time::{ResearchCutoff, Timestamp, VisibilityCtx};
 use alfars_data::TerminationNoticeSnapshot;
 use std::sync::Arc;
 
@@ -34,7 +34,7 @@ pub(super) fn sidecar(source: &TerminationNoticeSnapshot) -> impl serde::Seriali
     }
 }
 
-pub(super) fn decision_at(date: alfars_core::temporal::TradingDate) -> Result<Timestamp, LabError> {
+pub(super) fn decision_at(date: alfars_core::time::TradingDate) -> Result<Timestamp, LabError> {
     let micros = date
         .days()
         .checked_mul(86_400_000_000)

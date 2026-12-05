@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{PoisonError, RwLock};
 
 use crate::{DataVersion, InstrumentId};
-use alfars_core::temporal::{DateRange, TradingDate, VisibilityCtx};
+use alfars_core::time::{DateRange, TradingDate, VisibilityCtx};
 
 use super::DataError;
 
@@ -50,8 +50,8 @@ impl DataPool {
         // are not queried at all (mechanical day-granularity dispatch);
         // admitted days still fail closed on a missing price.
         let mut dates = Vec::new();
-        let mut day = window.start.0;
-        while day <= window.end.0 {
+        let mut day = window.start().days();
+        while day <= window.end().days() {
             let td = TradingDate::from_days(day as u64);
             if ctx.admits_day(td) {
                 dates.push(td);
@@ -85,14 +85,14 @@ impl DataPool {
 mod tests {
     use super::*;
     use crate::{DataVersion, DatasetHandle, SchemaVersion, SourceId};
-    use alfars_core::temporal::{Date, DateRange, ProdCtx, Timestamp, VisibilityCtx};
+    use alfars_core::time::{Date, DateRange, ProdCtx, Timestamp, VisibilityCtx};
 
     fn version() -> DataVersion {
         DataVersion {
             dataset: DatasetHandle(0),
             schema: SchemaVersion { major: 1, minor: 0 },
             fingerprint: "price-v1".into(),
-            created_at: Timestamp::from_u64(0),
+            created_at: Timestamp::from_micros(0),
             supersedes: None,
         }
     }
@@ -131,14 +131,14 @@ mod tests {
 mod tests_extra {
     use super::*;
     use crate::{DataError, DatasetHandle, InstrumentId, SchemaVersion};
-    use alfars_core::temporal::{Date, DateRange, ProdCtx, Timestamp, TradingDate, VisibilityCtx};
+    use alfars_core::time::{Date, DateRange, ProdCtx, Timestamp, TradingDate, VisibilityCtx};
 
     fn version() -> crate::DataVersion {
         crate::DataVersion {
             dataset: DatasetHandle(0),
             schema: SchemaVersion { major: 1, minor: 0 },
             fingerprint: "price-v1".into(),
-            created_at: Timestamp::from_u64(0),
+            created_at: Timestamp::from_micros(0),
             supersedes: None,
         }
     }
@@ -195,15 +195,15 @@ mod tests_extra {
         let window = DateRange::new(Date::from_days(10), Date::from_days(11)).unwrap();
         // PseudoProd water mid-day10 (day 10 = 1970-01-11, cr-057): the
         // water's own day row is not visible — no day admitted at all.
-        let pp = VisibilityCtx::PseudoProd(alfars_core::temporal::PseudoProdCtx::starting_at(
+        let pp = VisibilityCtx::PseudoProd(alfars_core::time::PseudoProdCtx::starting_at(
             Timestamp::from_micros(10 * 86_400_000_000 + 1_000_000),
         ));
         let view = pool.prices(&pp, &[ins], window).unwrap();
         assert!(view.dates.is_empty(), "water-day row not visible (cr-057)");
         assert!(view.prices.is_empty());
         // Research Date cutoff on day 10: only day 10.
-        let rc = VisibilityCtx::Research(alfars_core::temporal::ResearchCtx::new(
-            alfars_core::temporal::ResearchCutoff::on(TradingDate::from_days(10)),
+        let rc = VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
+            alfars_core::time::ResearchCutoff::on(TradingDate::from_days(10)),
             0,
         ));
         let view = pool.prices(&rc, &[ins], window).unwrap();

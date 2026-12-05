@@ -40,16 +40,11 @@ impl FactorId {
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::ids::digest::Sha256Hex::<()>::from_bytes(Sha256::digest(bytes).into()).into_inner()
 }
 
 fn validate_sha256_hex(value: &str, label: &str) -> Result<(), FactorIdError> {
-    if value.len() != 64
-        || !value
-            .as_bytes()
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-    {
+    if !crate::ids::digest::is_valid_sha256_hex(value) {
         return Err(FactorIdError {
             detail: format!("{label} must be canonical lowercase SHA-256 hex"),
         });
@@ -92,7 +87,7 @@ macro_rules! stable_factor_id {
             where
                 D: Deserializer<'de>,
             {
-                let value = crate::resource::deserialize_string(deserializer)?;
+                let value = String::deserialize(deserializer)?;
                 Self::parse(value).map_err(|error| serde::de::Error::custom(format!("{error:?}")))
             }
         }

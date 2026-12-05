@@ -1,7 +1,7 @@
 //! Relaxation ladder surface (L3-P3, cr-l3-008 A-06).
 
 use alfars_core::contracts::audit_ids::ApprovalId;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 pub use alfars_core::contracts::decision_facts::RelaxCategory;
@@ -24,7 +24,6 @@ pub struct RelaxEvent {
     pub at: Timestamp,
     pub level: usize,
     pub step: RelaxStep,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub reason: String,
     pub approval: Option<ApprovalId>,
 }

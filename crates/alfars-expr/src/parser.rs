@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use alfars_core::temporal::Frequency;
+use alfars_core::time::Frequency;
 use alfars_data::FieldName;
 
 use super::ast::{

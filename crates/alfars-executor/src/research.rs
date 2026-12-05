@@ -8,7 +8,7 @@ use crate::serial_matrix::{
 };
 use crate::{ExecError, Fill, IdempotencyKey, MarketBar, execute_targets_against_bars};
 use alfars_core::contracts::strat_risk_ids::SamplingSemantics;
-use alfars_core::temporal::{DateRange, ResearchCutoff, Timestamp, TradingDate};
+use alfars_core::time::{DateRange, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::{
     AdjustmentAnchor, ColumnSlice, FeedStream, FieldName, InstrumentId, Panel, PanelCore,
     PanelPriceBasis, PanelVersion,
@@ -97,10 +97,11 @@ impl ResearchConfig {
             matching: MatchingDecl::default_bar(),
             cost: CostConfig::default(),
             capital: 1_000_000.0,
-            range: DateRange {
-                start: alfars_core::temporal::Date(1),
-                end: alfars_core::temporal::Date(2),
-            },
+            range: DateRange::new(
+                alfars_core::time::Date::from_days(1),
+                alfars_core::time::Date::from_days(2),
+            )
+            .expect("constant DateRange(1..=2) is valid"), // policy: allow-expect
             sampling: SamplingSemantics::FixedPointLatest,
             checkpoint: None,
             bar_form: BarComputeForm::MatrixScreen,
@@ -1186,7 +1187,9 @@ impl ResearchMode {
         let mut by_date: BTreeMap<TradingDate, Vec<TargetPosition>> = BTreeMap::new();
         for plan in targets {
             let at = plan.targets().first().ok_or(ExecError::InvalidTarget)?.at;
-            let td = TradingDate::from_days(at.date().days() as u64);
+            let td = at
+                .trading_date_in(alfars_core::time::MarketTz::Utc)
+                .map_err(|_| ExecError::InvalidTarget)?;
             by_date
                 .entry(td)
                 .or_default()
@@ -1194,8 +1197,8 @@ impl ResearchMode {
         }
         let faithful = matches!(config.bar_form, BarComputeForm::Faithful);
         // config.range bounds the research timeline (declared window).
-        let r_start = u64::from(config.range.start.days());
-        let r_end = u64::from(config.range.end.days());
+        let r_start = u64::from(config.range.start().days());
+        let r_end = u64::from(config.range.end().days());
         let mut rows_f = Vec::with_capacity(rows.len());
         let mut closes_f = Vec::with_capacity(rows.len());
         let mut returns_f = Vec::with_capacity(rows.len());
@@ -1801,7 +1804,10 @@ fn tick_stream_bars(stream: &FeedStream) -> Result<SliceBars, ExecError> {
             continue;
         };
         let price = tick.price / crate::matching::TICK_SCALE as f64;
-        let td = TradingDate::from_days(tick.at.date().days() as u64);
+        let td = tick
+            .at
+            .trading_date_in(alfars_core::time::MarketTz::Utc)
+            .map_err(|_| ExecError::InvalidTarget)?;
         let bar = days.entry(td).or_default();
         bar.close = price;
         bar.volume += tick.volume;
@@ -2029,7 +2035,9 @@ pub fn warmup_filter(dates: &[TradingDate], warmup: Option<&DateRange>) -> Vec<T
         Some(range) => dates
             .iter()
             .copied()
-            .filter(|d| d.0 < u64::from(range.start.0) || d.0 > u64::from(range.end.0))
+            .filter(|d| {
+                d.0 < u64::from(range.start().days()) || d.0 > u64::from(range.end().days())
+            })
             .collect(),
     }
 }
@@ -2038,7 +2046,7 @@ pub fn warmup_filter(dates: &[TradingDate], warmup: Option<&DateRange>) -> Vec<T
 mod lane4_tests {
     use super::*;
     use crate::error::ExecError;
-    use alfars_core::temporal::{Date, Frequency, Timestamp};
+    use alfars_core::time::{Date, Frequency, Timestamp};
     use alfars_data::{
         AssetClass, BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion,
         CaliberDecl, DataVersion, DatasetDescriptor, DatasetRegistry, DisclosureDecl,
@@ -2115,17 +2123,15 @@ mod lane4_tests {
             )
             .unwrap_or_else(|error| panic!("{anchor}: PanelSpec failed: {error:?}"))
         };
-        let ctx = alfars_core::temporal::VisibilityCtx::Research(
-            alfars_core::temporal::ResearchCtx::new(
-                alfars_core::temporal::ResearchCutoff::Instant(Timestamp::from_micros(
-                    as_of
-                        .micros()
-                        .checked_add(1)
-                        .expect("real fixture as_of admits a successor instant"),
-                )),
-                0,
-            ),
-        );
+        let ctx = alfars_core::time::VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
+            alfars_core::time::ResearchCutoff::Instant(Timestamp::from_micros(
+                as_of
+                    .micros()
+                    .checked_add(1)
+                    .expect("real fixture as_of admits a successor instant"),
+            )),
+            0,
+        ));
         let raw_factor = pool
             .panel(
                 &ctx,
@@ -4400,8 +4406,8 @@ mod lane4_tests {
     fn research_warmup_not_counted_as_pnl() {
         let d = dates(600);
         let range = DateRange {
-            start: alfars_core::temporal::Date(100),
-            end: alfars_core::temporal::Date(200),
+            start: alfars_core::time::Date(100),
+            end: alfars_core::time::Date(200),
         };
         let kept = warmup_filter(&d, Some(&range));
         assert!(kept.iter().all(|x| x.0 < 100 || x.0 > 200));

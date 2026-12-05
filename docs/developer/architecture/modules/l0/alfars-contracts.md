@@ -48,6 +48,6 @@ crates/alfars-contracts/src/
 ## Architectural Invariants
 
 - **Pure-contract discipline**: Permits data representations, invariant validators, read-only traits, and deterministic fingerprinting only — all portfolio-construction and projection algorithms move back to L2 `alfars-portfolio`.
-- **Single canonical representation**: Duplicate domain enums (e.g., side representations) collapse onto one authoritative type.
+- **Single canonical representation**: Duplicate domain enums (e.g., side representations) collapse directly onto one authoritative type with zero deprecated shims.
 - **Honest legacy quarantine**: `legacy` forbids new callers and carries a concrete exit condition — complete deletion once L1 `alfars-data` sheds its misplaced L2 replay and pricing modules.
 - **Error vs. panic boundary**: All contract construction, deserialization, and invariant validation return **recoverable domain errors** (zero production panics).

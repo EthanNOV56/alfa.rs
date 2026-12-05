@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use sha2::{Digest, Sha256};
 
 use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion};
-use alfars_core::temporal::{Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate};
+use alfars_core::time::{Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate};
 
 use super::StoreState;
 use super::artifact::{ArtifactFormat, ArtifactKind, ComputedArtifact};
@@ -1846,8 +1846,8 @@ fn encode_experiment_inputs(
     encode_research_cutoff(encoder, inputs.cutoff)?;
     encoder.u32(inputs.generation)?;
     encode_data_version(encoder, &inputs.data_version)?;
-    encoder.u32(inputs.range.start.days())?;
-    encoder.u32(inputs.range.end.days())?;
+    encoder.u32(inputs.range.start().days())?;
+    encoder.u32(inputs.range.end().days())?;
     encoder.string(&inputs.universe, "universe_bytes")?;
     match &inputs.sampling {
         None => encoder.u8(0)?,
@@ -2424,7 +2424,7 @@ fn decode_cache_hit(decoder: &mut StateDecoder<'_>) -> Result<CacheHit, Persiste
     Ok(CacheHit {
         key: decode_content_key(decoder)?,
         version: decoder.string("cache_version_bytes")?,
-        at: Timestamp::from_u64(decoder.u64("cache_at")?),
+        at: Timestamp::from_micros(decoder.u64("cache_at")?),
     })
 }
 
@@ -2446,7 +2446,7 @@ fn decode_chunk_meta(decoder: &mut StateDecoder<'_>) -> Result<ChunkMeta, Persis
             )
         })?,
         bytes: decoder.u64("chunk_bytes")?,
-        created_at: Timestamp::from_u64(decoder.u64("chunk_created_at")?),
+        created_at: Timestamp::from_micros(decoder.u64("chunk_created_at")?),
     })
 }
 
@@ -2495,7 +2495,7 @@ fn decode_batch_snapshot(
         batch_id: decoder.string("batch_id_bytes")?,
         data_version: decode_data_version(decoder)?,
         published: decoder.bool("batch_published")?,
-        at: Timestamp::from_u64(decoder.u64("batch_at")?),
+        at: Timestamp::from_micros(decoder.u64("batch_at")?),
     })
 }
 
@@ -2517,7 +2517,7 @@ fn decode_data_version(decoder: &mut StateDecoder<'_>) -> Result<DataVersion, Pe
                 minor: decoder.u32("data_version_schema_minor")?,
             },
             fingerprint: decoder.string("data_fingerprint_bytes")?,
-            created_at: Timestamp::from_u64(decoder.u64("data_version_created_at")?),
+            created_at: Timestamp::from_micros(decoder.u64("data_version_created_at")?),
         };
         nodes.push(node);
         match decoder.u8("data_version_supersedes_tag")? {
@@ -2584,7 +2584,7 @@ fn decode_experiment(decoder: &mut StateDecoder<'_>) -> Result<ExperimentRecord,
         branch: decoder.string("git_branch_bytes")?,
         dirty: decoder.bool("git_dirty")?,
     };
-    let at = Timestamp::from_u64(decoder.u64("experiment_at")?);
+    let at = Timestamp::from_micros(decoder.u64("experiment_at")?);
     Ok(ExperimentRecord {
         run_id,
         inputs,
@@ -2609,13 +2609,11 @@ fn decode_experiment_inputs(
     let cutoff = decode_research_cutoff(decoder)?;
     let generation = decoder.u32("experiment_generation")?;
     let data_version = decode_data_version(decoder)?;
-    let range = DateRange {
-        start: Date::from_days(decoder.u32("range_start")?),
-        end: Date::from_days(decoder.u32("range_end")?),
-    };
-    if range.start > range.end {
-        return Err(integrity("experiment DateRange is descending"));
-    }
+    let range = DateRange::new(
+        Date::from_days(decoder.u32("range_start")?),
+        Date::from_days(decoder.u32("range_end")?),
+    )
+    .ok_or_else(|| integrity("experiment DateRange is descending"))?;
     let universe = decoder.string("universe_bytes")?;
     let sampling = match decoder.u8("sampling_tag")? {
         0 => None,
@@ -2656,7 +2654,7 @@ fn decode_research_cutoff(
         0 => Ok(ResearchCutoff::on(TradingDate::from_days(
             decoder.u64("research_cutoff_date")?,
         ))),
-        1 => Ok(ResearchCutoff::at(Timestamp::from_u64(
+        1 => Ok(ResearchCutoff::at(Timestamp::from_micros(
             decoder.u64("research_cutoff_instant")?,
         ))),
         tag => Err(integrity(format!("unknown ResearchCutoff variant {tag}"))),
@@ -2701,7 +2699,7 @@ fn decode_consumer_offset(
     Ok(ConsumerOffset {
         consumer: decoder.string("consumer_bytes")?,
         position: decoder.string("position_bytes")?,
-        updated_at: Timestamp::from_u64(decoder.u64("offset_updated_at")?),
+        updated_at: Timestamp::from_micros(decoder.u64("offset_updated_at")?),
     })
 }
 
@@ -2724,7 +2722,7 @@ fn decode_config_version(
         id,
         layers,
         merged: decoder.string("config_merged_bytes")?,
-        at: Timestamp::from_u64(decoder.u64("config_at")?),
+        at: Timestamp::from_micros(decoder.u64("config_at")?),
     })
 }
 
@@ -2743,7 +2741,7 @@ fn decode_artifact(decoder: &mut StateDecoder<'_>) -> Result<ComputedArtifact, P
     let fingerprint = decoder.string("artifact_fingerprint_bytes")?;
     let source_id = decoder.string("artifact_source_bytes")?;
     let size = decoder.u64("artifact_size")?;
-    let at = Timestamp::from_u64(decoder.u64("artifact_at")?);
+    let at = Timestamp::from_micros(decoder.u64("artifact_at")?);
     Ok(ComputedArtifact {
         artifact_id,
         kind,
@@ -2926,7 +2924,7 @@ mod tests {
             dataset: DatasetHandle(0),
             schema: SchemaVersion { major: 1, minor: 0 },
             fingerprint: format!("persistence-infrastructure-{role}-{generation}"),
-            created_at: Timestamp::from_u64(generation),
+            created_at: Timestamp::from_micros(generation),
             supersedes: None,
         }
     }
@@ -2944,7 +2942,7 @@ mod tests {
             file: format!("persistence-infrastructure-{generation}.chunk"),
             rows: 1,
             bytes: usize_u64(payload.len()),
-            created_at: Timestamp::from_u64(generation),
+            created_at: Timestamp::from_micros(generation),
         };
         let manifest = Manifest {
             schema: INFRASTRUCTURE_SCHEMA.into(),
@@ -2958,19 +2956,19 @@ mod tests {
             batch_id: format!("persistence-infrastructure-draft-{generation}"),
             data_version: infrastructure_data_version(generation, "draft"),
             published: false,
-            at: Timestamp::from_u64(generation),
+            at: Timestamp::from_micros(generation),
         };
         let published = BatchSnapshot {
             batch_id: format!("persistence-infrastructure-published-{generation}"),
             data_version: infrastructure_data_version(generation, "published"),
             published: true,
-            at: Timestamp::from_u64(generation),
+            at: Timestamp::from_micros(generation),
         };
         let experiment = ExperimentRecord {
             run_id: format!("persistence-infrastructure-run-{generation}"),
             inputs: ExperimentInputs {
                 factors: Vec::new(),
-                cutoff: ResearchCutoff::at(Timestamp::from_u64(generation)),
+                cutoff: ResearchCutoff::at(Timestamp::from_micros(generation)),
                 generation: u32::try_from(generation).expect("small infrastructure generation"),
                 data_version: infrastructure_data_version(generation, "experiment"),
                 range: DateRange {
@@ -2989,7 +2987,7 @@ mod tests {
                 branch: "persistence-infrastructure-only".into(),
                 dirty: false,
             },
-            at: Timestamp::from_u64(generation),
+            at: Timestamp::from_micros(generation),
         };
         let config_version = ConfigVersion {
             id: format!("persistence-infrastructure-config-{generation}"),
@@ -3000,7 +2998,7 @@ mod tests {
                 version: "1".into(),
             }],
             merged: format!("generation={generation}"),
-            at: Timestamp::from_u64(generation),
+            at: Timestamp::from_micros(generation),
         };
         let artifact = ComputedArtifact {
             artifact_id: format!("persistence-infrastructure-artifact-{generation}"),
@@ -3014,7 +3012,7 @@ mod tests {
             fingerprint: format!("persistence-infrastructure-{generation}"),
             source_id: "persistence-infrastructure-only".into(),
             size: usize_u64(payload.len()),
-            at: Timestamp::from_u64(generation),
+            at: Timestamp::from_micros(generation),
         };
 
         StoreState {
@@ -3025,7 +3023,7 @@ mod tests {
                     CacheHit {
                         key: key.clone(),
                         version: INFRASTRUCTURE_SCHEMA.into(),
-                        at: Timestamp::from_u64(generation),
+                        at: Timestamp::from_micros(generation),
                     },
                     payload.clone(),
                 ),
@@ -3046,7 +3044,7 @@ mod tests {
                 ConsumerOffset {
                     consumer: format!("persistence-infrastructure-consumer-{generation}"),
                     position: format!("persistence-infrastructure-position-{generation}"),
-                    updated_at: Timestamp::from_u64(generation),
+                    updated_at: Timestamp::from_micros(generation),
                 },
             )]),
             configs: HashMap::from([(map_key.clone(), config_version)]),

@@ -5,18 +5,15 @@ use crate::{
     SecurityResaleAvailability,
 };
 use alfars_core::contracts::portfolio_t4::{PortfolioError, PortfolioRuleSnapshotId};
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortfolioExecutionRule {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     base_rule_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     venue: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     board: String,
     minimum_order_quantity: u32,
     order_quantity_increment: u32,
@@ -28,9 +25,7 @@ pub struct PortfolioExecutionRule {
     effective_from: TradingDate,
     effective_to: Option<TradingDate>,
     published_at_micros: u64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     source_url: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     source_sha256: String,
 }
 
@@ -99,21 +94,13 @@ impl PortfolioExecutionRule {
 #[serde(deny_unknown_fields)]
 pub struct PortfolioRuleSnapshot {
     id: PortfolioRuleSnapshotId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     request_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     account_rule_snapshot_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     dates: Vec<TradingDate>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     instruments: Vec<InstrumentId>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     rules: Vec<PortfolioExecutionRule>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     cell_rule_indices: Vec<u32>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec_string_triple")]
     source_documents: Vec<(String, String, String)>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     deterministic_fingerprint: String,
 }
 
@@ -364,10 +351,8 @@ fn chunk_fingerprint_with_domain<T: Serialize + ?Sized>(
     value: &T,
 ) -> Result<String, PortfolioError> {
     let label = "Portfolio rule identity";
-    let (_, _, peak_bytes) = alfars_core::owner_wire::canonical_owner_wire_allocation(value)
-        .map_err(|error| owner_wire_error(label, "allocation profiling", error))?;
-    let payload = alfars_core::owner_wire::canonical_owner_wire_bounded(value, peak_bytes)
-        .map_err(|error| owner_wire_error(label, "profiled encoding", error))?;
+    let payload = alfars_core::codec::wire::canonical_wire(value)
+        .map_err(|error| owner_wire_error(label, "canonical encoding", error))?;
     fingerprint_payload(domain, &payload)
 }
 
@@ -399,43 +384,41 @@ fn bounded_owner_wire<T: Serialize + ?Sized>(
     max_task_allocation_bytes: usize,
     label: &str,
 ) -> Result<Vec<u8>, PortfolioError> {
-    let artifact_cap =
-        u64::try_from(max_artifact_bytes).map_err(|_| PortfolioError::ResourceLimit {
-            detail: format!("{label} artifact cap exceeds u64"),
-        })?;
-    let task_cap =
-        u64::try_from(max_task_allocation_bytes).map_err(|_| PortfolioError::ResourceLimit {
-            detail: format!("{label} task cap exceeds u64"),
-        })?;
-    let (payload_bytes, _, peak_bytes) =
-        alfars_core::owner_wire::canonical_owner_wire_allocation(value)
-            .map_err(|error| owner_wire_error(label, "allocation profiling", error))?;
-    if payload_bytes > artifact_cap {
+    let payload_bytes = alfars_core::codec::wire::canonical_wire_len(value)
+        .map_err(|error| owner_wire_error(label, "length check", error))?;
+    if payload_bytes > max_artifact_bytes {
         return Err(PortfolioError::ResourceLimit {
-            detail: format!("{label} encoding {payload_bytes} exceeds artifact cap {artifact_cap}"),
+            detail: format!(
+                "{label} encoding {payload_bytes} exceeds artifact cap {max_artifact_bytes}"
+            ),
         });
     }
-    if peak_bytes > task_cap {
+    if payload_bytes > max_task_allocation_bytes {
         return Err(PortfolioError::ResourceLimit {
-            detail: format!("{label} encoder peak {peak_bytes} exceeds task cap {task_cap}"),
+            detail: format!(
+                "{label} encoding {payload_bytes} exceeds task cap {max_task_allocation_bytes}"
+            ),
         });
     }
-    alfars_core::owner_wire::canonical_owner_wire_bounded(value, task_cap)
-        .map_err(|error| owner_wire_error(label, "bounded encoding", error))
+    alfars_core::codec::wire::canonical_wire_bounded(
+        value,
+        max_artifact_bytes.min(max_task_allocation_bytes),
+    )
+    .map_err(|error| owner_wire_error(label, "bounded encoding", error))
 }
 
 fn owner_wire_error(
     label: &str,
     stage: &str,
-    error: alfars_core::owner_wire::DiagError,
+    error: alfars_core::codec::wire::WireError,
 ) -> PortfolioError {
-    if matches!(error, alfars_core::owner_wire::DiagError::ResourceLimit) {
+    if matches!(error, alfars_core::codec::wire::WireError::SizeLimit) {
         PortfolioError::ResourceLimit {
             detail: format!("{label} {stage} exceeded its allocation bound"),
         }
     } else {
         PortfolioError::Internal {
-            reason: format!("{label} {stage} failed: {error:?}"),
+            reason: format!("{label} {stage} failed: {error}"),
         }
     }
 }

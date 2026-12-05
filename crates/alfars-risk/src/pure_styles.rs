@@ -306,7 +306,9 @@ impl RiskService {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let day = alfars_core::temporal::shanghai_trading_date(styles.at())
+        let day = styles
+            .at()
+            .trading_date_in(alfars_core::time::MarketTz::AsiaShanghai)
             .map_err(|e| invalid(e.to_string()))?;
         if membership.asset_keys() != styles.asset_keys() || membership.as_of() != day {
             return Err(invalid("industry/style date or asset axis differs"));
@@ -403,7 +405,7 @@ impl RiskService {
         let estimated_allocation_bytes = styles.estimated_allocation_bytes() + workspace;
         let mut hash = Sha256::new();
         hash.update(b"alfars.pure-style-portfolios.v1\0");
-        hash.update(alfars_core::build_info::source_build_id().as_bytes());
+        hash.update(alfars_core::provenance::source_build_id().as_bytes());
         hash.update(styles.fingerprint().as_bytes());
         hash.update(membership.fingerprint().as_bytes());
         if allow_pins {
@@ -610,7 +612,7 @@ mod tests {
 
     #[test]
     fn risk_pinned_style_portfolios_source_and_arithmetic_real() {
-        use alfars_core::temporal::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
+        use alfars_core::time::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
         use alfars_data::Master;
         for (month, day, warmup, symbol, accepts) in
             [(1, 2, 0, "600482.SH", true), (4, 23, 5, "600816.SH", false)]

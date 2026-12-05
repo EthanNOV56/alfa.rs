@@ -2,7 +2,7 @@
 use super::super::{gbdt, gbdt_blocks};
 use super::*;
 use crate::{LgbmTrainingDecl, NATIVE_LGBM_PACKAGE_VERSION};
-use alfars_core::temporal::Date;
+use alfars_core::time::Date;
 use alfars_data::{FieldName, Master, SyncMode};
 use std::collections::BTreeMap;
 use std::path::PathBuf;

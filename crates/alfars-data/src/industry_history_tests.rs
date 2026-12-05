@@ -3,7 +3,7 @@
 use super::*;
 use crate::tushare::{PitQuery, TushareConfig};
 use crate::{Archive, DatasetRegistry, Master, Pool, Store};
-use alfars_core::temporal::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
+use alfars_core::time::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
 use std::io::Read as _;
 use std::sync::Arc;
 
@@ -100,7 +100,7 @@ fn data_earlier_official_industry_gap_real() {
     let master = Master::new(&env.archive, &env.registry);
     let pool = env.pool(&master);
     let day = Date::from_civil(2019, 12, 27).unwrap();
-    let window = alfars_core::temporal::DateRange::new(day, day).unwrap();
+    let window = alfars_core::time::DateRange::new(day, day).unwrap();
     let fields = [("close".to_owned(), "CNY".to_owned())].into();
     let as_of = Timestamp::from_micros(cutoff.micros() - 1);
     let coverage = env

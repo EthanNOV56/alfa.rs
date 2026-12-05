@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use serde::{Deserialize, Serialize};
 
 use super::{AlfarsLab, GateKind, GateRequest, GateVerdict, LabError, PlanId};
-use alfars_core::temporal::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
+use alfars_core::time::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
 use alfars_data::portfolio_pricing::PortfolioSizingPriceProjection;
 use alfars_executor::ExecutionBenchmark;
 use alfars_persistence::{Checkpoint, CheckpointInsert, PersistenceError};
@@ -81,7 +81,6 @@ struct PortfolioOwnerEnvelopeRef<'a, T> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PortfolioOwnerEnvelope<T> {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     format: String,
     version: u16,
     payload: T,
@@ -465,7 +464,7 @@ pub struct ReopenedPortfolioPreparation {
 }
 
 fn portfolio_live_bytes<T: Serialize>(label: &str, value: &T) -> Result<usize, LabError> {
-    alfars_core::resource::live_bytes(value).map_err(|error| {
+    alfars_core::codec::canonical_json::canonical_json_exact_len(value).map_err(|error| {
         LabError::Portfolio(PortfolioError::ResourceLimit {
             detail: format!("{label} live-byte accounting failed: {error}"),
         })
@@ -2024,7 +2023,7 @@ fn portfolio_rule_maxima(rule: &alfars_data::AccountExecutionRule) -> Result<(u3
 #[cfg(test)]
 mod tests {
     use crate::opt_run::CommittedOptAccountProjection;
-    use alfars_core::temporal::{DateRange, Timestamp};
+    use alfars_core::time::{DateRange, Timestamp};
     use alfars_executor::matching::{LocalTimeOfDay, SessionDecl, TriggerSemanticsDecl};
     use alfars_executor::{
         AuctionDecl, BarPathDecl, BlockBasketDecl, CrossBookDecl, DeadlinePolicy,
@@ -2516,12 +2515,12 @@ mod tests {
             payload: &exact,
         })
         .expect("encode bounded Portfolio request owner");
-        alfars_core::resource::fail_next_owner_reservation_for_test();
+        let tight_cap = encoded.len().saturating_sub(1);
         assert!(matches!(
             super::decode_portfolio_owner_bytes::<PortfolioRunRequest>(
                 encoded,
                 super::REQUEST_CODEC,
-                2 * 1024 * 1024 * 1024,
+                tight_cap,
                 0,
             ),
             Err(super::LabError::Portfolio(

@@ -3,7 +3,7 @@
 
 use crate::order::OrderSide;
 use crate::portfolio_t4::PortfolioLevelBook;
-use alfars_core::temporal::{Date, Timestamp};
+use alfars_core::time::{Date, Timestamp};
 use alfars_data::lob_experiment::{
     CaseSelection, CorpusCase, LobVenue, OrderRow, QuoteRow, TradeRow,
 };

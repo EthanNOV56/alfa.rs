@@ -1,7 +1,7 @@
 use super::tushare::hive::{partition_file, read_parquet};
 use super::universe::{UniverseLake, cell_f64, cell_str};
 use super::*;
-use alfars_core::temporal::{Date, DateRange, Frequency, ProdCtx, Timestamp, VisibilityCtx};
+use alfars_core::time::{Date, DateRange, Frequency, ProdCtx, Timestamp, VisibilityCtx};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -359,7 +359,7 @@ dataset = "stock_1d"
             env.calendar.semantics().trading_days_in(env.window)
                 == dates
                     .into_iter()
-                    .map(|date| alfars_core::temporal::TradingDate::from_days(date.days() as u64))
+                    .map(|date| alfars_core::time::TradingDate::from_days(date.days() as u64))
                     .collect::<Vec<_>>(),
             "live oracle calendar observations disagree"
         );
@@ -481,7 +481,9 @@ fn daily_basic_values(
     instruments: &[InstrumentId],
     symbol_ids: &BTreeMap<u64, String>,
 ) -> anyhow::Result<Value> {
-    let ymd = day.as_naive().format("%Y%m%d").to_string();
+    let ymd = chrono::NaiveDate::try_from(day)?
+        .format("%Y%m%d")
+        .to_string();
     let batch = read_parquet(&partition_file(
         &root.join("hive"),
         "daily_basic",
@@ -747,8 +749,8 @@ pub fn cs_rank_reference_carriers() -> anyhow::Result<CsRankReferenceCarriers> {
         Usage::Research,
         PanelPriceBasis::Raw,
     )?;
-    let context = VisibilityCtx::Research(alfars_core::temporal::ResearchCtx::new(
-        alfars_core::temporal::ResearchCutoff::Instant(Timestamp::from_micros(
+    let context = VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
+        alfars_core::time::ResearchCutoff::Instant(Timestamp::from_micros(
             as_of
                 .micros()
                 .checked_add(1)
@@ -769,12 +771,16 @@ pub fn cs_rank_reference_carriers() -> anyhow::Result<CsRankReferenceCarriers> {
     let dates = base
         .dates()
         .iter()
-        .map(|day| day.date())
-        .collect::<Vec<_>>();
+        .map(|day| Date::try_from(*day))
+        .collect::<Result<Vec<_>, _>>()?;
     let day_names = dates
         .iter()
-        .map(|day| day.as_naive().format("%Y-%m-%d").to_string())
-        .collect::<Vec<_>>();
+        .map(|day| {
+            Ok(chrono::NaiveDate::try_from(*day)?
+                .format("%Y-%m-%d")
+                .to_string())
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let instrument_axis = base
         .instruments()
         .iter()
@@ -861,11 +867,12 @@ pub fn cs_rank_reference_carriers() -> anyhow::Result<CsRankReferenceCarriers> {
         let full_authority = authority
             .iter()
             .map(|(day, symbols)| {
-                json!({
-                    "date": day.as_naive().format("%Y-%m-%d").to_string(), "symbols": symbols,
-                })
+                Ok(json!({
+                    "date": chrono::NaiveDate::try_from(*day)?.format("%Y-%m-%d").to_string(),
+                    "symbols": symbols,
+                }))
             })
-            .collect::<Vec<_>>();
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let member_ids = members
             .iter()
             .map(|row| {
@@ -1284,7 +1291,12 @@ fn row_axis(panel: &Panel) -> Value {
                 panel
                     .dates()
                     .iter()
-                    .map(|date| date.date().as_naive().format("%Y-%m-%d").to_string())
+                    .map(|date| {
+                        alfars_core::time::Date::try_from(*date)
+                            .and_then(chrono::NaiveDate::try_from)
+                            .map(|d| d.format("%Y-%m-%d").to_string())
+                            .unwrap_or_else(|_| format!("day{}", date.days()))
+                    })
                     .collect::<Vec<_>>()
             ),
         ),

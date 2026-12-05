@@ -7,7 +7,7 @@ use alfars_core::contracts::distributed_ids::{
     ResearchWorkerSessionId,
 };
 use alfars_core::ids::DatasetHandle;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use alfars_persistence::ResearchCoordinatorAuthorityId;
 
 use super::error::AuditError;

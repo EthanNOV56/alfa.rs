@@ -123,15 +123,13 @@ pub(crate) fn backtest_quantiles_impl<'py>(
         Some(a) if !a.is_none() => {
             let start_nd = normalize_naive_date(a, "active_start")?;
             let start_date = naive_date_to_temporal(start_nd)?;
-            let idx = dates
-                .iter()
-                .position(|d| d.date() >= start_date)
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "active_start {} is after the last signal date",
-                        start_nd.format("%Y-%m-%d")
-                    ))
-                })?;
+            let start_td = alfars_core::time::TradingDate::from(start_date);
+            let idx = dates.iter().position(|&d| d >= start_td).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "active_start {} is after the last signal date",
+                    start_nd.format("%Y-%m-%d")
+                ))
+            })?;
             idx.max(min_warmup).max(1)
         }
         _ => min_warmup.max(1),
@@ -374,14 +372,12 @@ pub(crate) fn backtest_quantiles_many_impl<'py>(
             )));
         }
         let eff_warmup = if let Some(start_date) = active_start_date {
-            let idx = dates
-                .iter()
-                .position(|d| d.date() >= start_date)
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "active_start is after the last signal date for {name:?}"
-                    ))
-                })?;
+            let start_td = alfars_core::time::TradingDate::from(start_date);
+            let idx = dates.iter().position(|&d| d >= start_td).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "active_start is after the last signal date for {name:?}"
+                ))
+            })?;
             idx.max(min_warmup).max(1)
         } else {
             min_warmup.max(1)
@@ -393,8 +389,8 @@ pub(crate) fn backtest_quantiles_many_impl<'py>(
             )
         {
             fallback_window = Some((
-                alfars_lab::t2_weights::format_ymd(start_d.date()),
-                alfars_lab::t2_weights::format_ymd(end_d.date()),
+                crate::conversions::fmt_trading_day(start_d),
+                crate::conversions::fmt_trading_day(end_d),
             ));
         }
         let symbols =

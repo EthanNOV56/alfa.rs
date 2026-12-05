@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::InstrumentId;
-use crate::temporal::Timestamp;
+use crate::time::Timestamp;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StratId(pub u64);

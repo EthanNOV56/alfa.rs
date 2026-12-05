@@ -51,7 +51,7 @@ fn local_mine_provider_single_live_capture() {
         store,
         context: ArtifactWriteContext {
             attempted_at_micros: u64::try_from(chrono::Utc::now().timestamp_micros()).unwrap(),
-            code_git_hash: alfars_core::build_info::git_hash().into(),
+            code_git_hash: alfars_core::provenance::git_hash().into(),
         },
         cap: 64 << 20,
     };

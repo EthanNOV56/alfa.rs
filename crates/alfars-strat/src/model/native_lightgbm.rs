@@ -5,7 +5,7 @@ use crate::{
     ModelOutputSchema, ModelPredictInput, ModelSnapshot, ModelVersion,
     NATIVE_LGBM_REGISTRY_MEMORY_FLOOR_BYTES, ResourceDecl, SignalValues, StratError,
 };
-use alfars_core::temporal::{Date, DateRange};
+use alfars_core::time::{Date, DateRange};
 use alfars_data::FieldName;
 use alfars_persistence::{Checkpoint, CheckpointStore, PersistenceStore};
 
@@ -189,7 +189,7 @@ mod tests {
         NATIVE_LGBM_PACKAGE_VERSION, StratOwnerSynthesisRecord, native_lightgbm_model_id,
     };
     use alfars_core::contracts::audit_ids::DecisionEventId;
-    use alfars_core::temporal::TradingDate;
+    use alfars_core::time::TradingDate;
     use alfars_data::{InstrumentId, MissingReason, StorageHandle};
     use alfars_persistence::CheckpointStore;
 

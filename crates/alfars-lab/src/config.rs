@@ -2,7 +2,7 @@
 //! ScreenConfig (FactorRegister screen query) + SynthesizeConfig (StratRun).
 
 use crate::scheduler::{ErrorClass, RetryPolicy, TaskId, TaskKind, TaskSpec};
-use alfars_core::temporal::Duration;
+use alfars_core::time::Duration;
 use alfars_expr::FactorReleaseId;
 use alfars_strat::{SignalMapping, SynthesisMethod};
 

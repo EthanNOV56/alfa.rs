@@ -2,7 +2,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use alfars_audit::{ApprovalId, ArchiveId};
-use alfars_core::temporal::{DateRange, Duration};
+use alfars_core::time::{DateRange, Duration};
 use alfars_lab::{
     DeploymentRecord, GateReport, GateRequest, IncidentProtocol, PreflightCheck, PreflightReport,
     ReleasePlan, ReleaseStep, ReleaseStepKind, ResearchBatch, RetryPolicy, RollbackPlan, RunReport,

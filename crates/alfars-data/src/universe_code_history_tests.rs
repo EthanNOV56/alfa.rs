@@ -1,6 +1,6 @@
 //! CR-179 selected-revision regression using repeated genuine provider rows.
 use super::*;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use parquet::arrow::ArrowWriter;
 
 #[test]

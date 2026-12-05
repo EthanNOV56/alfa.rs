@@ -1,7 +1,7 @@
 //! Test-only capture of genuine library inputs; no generic market-wide resync.
 use super::*;
 use alfars_audit::{AuditEngine, SignerHandle};
-use alfars_core::temporal::{Date, SystemClock, Timestamp};
+use alfars_core::time::{Date, SystemClock, Timestamp};
 use alfars_data::StorageHandle;
 use alfars_persistence::PersistenceStore;
 

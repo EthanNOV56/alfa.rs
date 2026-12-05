@@ -1,6 +1,6 @@
 //! Real-data binding and whole-run result anchors for CR-127.
 use super::*;
-use alfars_core::temporal::Date;
+use alfars_core::time::Date;
 use alfars_data::{
     MissingReason, PanelCore,
     share_scale_testkit::{BUDGET, Fixture, fixture},

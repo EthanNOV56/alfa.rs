@@ -26,7 +26,6 @@ pub struct DistributedMineDiscoveryPayload {
     pub format_version: u16,
     pub request: MineRunRequest,
     pub request_ordinal: u32,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub task_fingerprint: String,
     pub deterministic_seed: u64,
     pub max_task_allocation_bytes: usize,
@@ -36,9 +35,7 @@ pub struct DistributedMineDiscoveryPayload {
 #[serde(deny_unknown_fields)]
 pub struct DistributedMineCheckpoint {
     pub format_version: u16,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub task_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub request_fingerprint: String,
     pub deterministic_seed: u64,
     pub sequence: u64,
@@ -133,7 +130,7 @@ pub fn validate_distributed_mine_result(
     let MineSourcePlanDecl::Gp(plan) = &record.source_plan else {
         return Err(MineError::DistributedContractViolation);
     };
-    let cutoff = alfars_core::temporal::Timestamp::from_micros(record.cutoff_micros);
+    let cutoff = alfars_core::time::Timestamp::from_micros(record.cutoff_micros);
     let provenance_matches = record.provenance.entries.len() == record.candidates.len()
         && record
             .provenance
@@ -158,7 +155,7 @@ pub fn validate_distributed_mine_result(
                 )
             && candidate.provenance.model_version.is_none()
             && candidate.provenance.prompt_hash.is_none()
-            && candidate.provenance.at == alfars_core::temporal::Timestamp::from_micros(0)
+            && candidate.provenance.at == alfars_core::time::Timestamp::from_micros(0)
     });
     if record.task_id != payload.task_fingerprint
         || record.request != payload.request
@@ -259,7 +256,7 @@ impl MineEngine {
                 &source_plan,
             ),
         )?;
-        let timestamp = alfars_core::temporal::Timestamp::from_micros(train.cutoff_micros);
+        let timestamp = alfars_core::time::Timestamp::from_micros(train.cutoff_micros);
         let provenance = search
             .candidates
             .iter()

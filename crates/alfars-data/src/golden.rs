@@ -36,7 +36,7 @@ use super::registry::{CompositeDatasetDecl, CompositeField, DatasetRegistry};
 use super::sources::{ClickHouseBatchSource, ParquetFileSource, stable_instrument_id};
 use super::store::Store;
 use super::types::*;
-use alfars_core::temporal::{Date, DateRange, ProdCtx, Timestamp, VisibilityCtx};
+use alfars_core::time::{Date, DateRange, ProdCtx, Timestamp, VisibilityCtx};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -441,7 +441,7 @@ fn register_all(
                 ready_by: "18:00".to_string(),
                 pit_rule: PitRule::EarliestKnowable,
             },
-            frequency: alfars_core::temporal::Frequency::D1,
+            frequency: alfars_core::time::Frequency::D1,
             source,
             storage: StorageHandle::new(storage), // 1d daily-mixed full-market layout (config shape)
         }
@@ -477,7 +477,7 @@ fn register_all(
                 ready_by: "18:00".to_string(),
                 pit_rule: PitRule::EarliestKnowable,
             },
-            frequency: alfars_core::temporal::Frequency::D1,
+            frequency: alfars_core::time::Frequency::D1,
             fields,
             rule_version: "v1".to_string(),
         })

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use rayon::prelude::*;
 
-use alfars_core::temporal::{DateRange, TradingDate};
+use alfars_core::time::{DateRange, TradingDate};
 use alfars_data::MissingReason;
 use alfars_diag::FactorLabelEvidence;
 use alfars_strat::{
@@ -367,7 +367,7 @@ impl AlfarsLab {
             .ok_or_else(|| resource("shape overflow"))?;
         let cutoff_date = self.cutoff.map(|ts| {
             let days = ts.micros().saturating_sub(1) / 86_400_000_000;
-            alfars_core::temporal::Date::from_days(days as u32)
+            alfars_core::time::Date::from_days(days as u32)
         });
         let (fit_start, _fit_end, inf_start, inf_end) =
             resolve_walkforward_windows(&dates, fit_window, inference_window, cutoff_date)?;

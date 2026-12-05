@@ -7,7 +7,7 @@
 
 pub use alfars_audit as audit;
 pub use alfars_book as book;
-pub use alfars_core::{build_info, resource, temporal};
+pub use alfars_core::{codec, provenance, time};
 pub use alfars_data as data;
 pub use alfars_diag as diag;
 pub use alfars_distributed as distributed;

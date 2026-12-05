@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use alfars_data::DatasetHandle;
 
 use super::registry::FactorContract;

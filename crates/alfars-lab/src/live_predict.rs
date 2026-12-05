@@ -11,7 +11,7 @@ use alfars_book::{
     KktSolveParams, ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, solve_kkt_section,
     solve_research_qp, solve_risk_budget,
 };
-use alfars_core::temporal::{Date, Timestamp, TradingDate};
+use alfars_core::time::{Date, Timestamp, TradingDate};
 use alfars_strat::{
     FeatureTransformKind, ImputePolicy, OnlineExpertConfig, live_weights_as_of,
     predict_online_live_row, transform_and_impute_cs_row, transform_cs_row_in_place,
@@ -1331,7 +1331,7 @@ pub fn resolve_live_as_of_index(
             }
             dates
                 .iter()
-                .rposition(|d| d.date() <= target)
+                .rposition(|d| *d <= TradingDate::from(target))
                 .ok_or_else(|| {
                     LabError::Internal(format!(
                         "predict_live: no trading session <= as_of={}",
@@ -1341,12 +1341,15 @@ pub fn resolve_live_as_of_index(
         }
         None => {
             if let Some(c) = cutoff_date {
-                dates.iter().rposition(|d| d.date() <= c).ok_or_else(|| {
-                    LabError::Internal(format!(
-                        "predict_live: no trading session <= cutoff={}",
-                        format_ymd(c)
-                    ))
-                })?
+                dates
+                    .iter()
+                    .rposition(|d| *d <= TradingDate::from(c))
+                    .ok_or_else(|| {
+                        LabError::Internal(format!(
+                            "predict_live: no trading session <= cutoff={}",
+                            format_ymd(c)
+                        ))
+                    })?
             } else {
                 dates.len() - 1
             }
@@ -1355,7 +1358,9 @@ pub fn resolve_live_as_of_index(
     let as_of_date = dates.get(idx).ok_or_else(|| {
         LabError::Internal("predict_live: resolved as_of index out of bounds".into())
     })?;
-    let as_of_str = format_ymd(as_of_date.date());
+    let as_of_civil = Date::try_from(*as_of_date)
+        .map_err(|e| LabError::Internal(format!("predict_live: invalid as_of_date: {e}")))?;
+    let as_of_str = format_ymd(as_of_civil);
     Ok((idx, as_of_str))
 }
 

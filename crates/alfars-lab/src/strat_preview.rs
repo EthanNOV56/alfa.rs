@@ -4,8 +4,7 @@ use std::mem::size_of;
 
 use super::records::{FactorValueRecord, NamedPanelInputLineage, StableCalendarLineage};
 use super::{AlfarsLab, LabError};
-use alfars_core::resource::{AllocationLedger, copy_string, reserve_vec_exact};
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 use alfars_data::{InstrumentId, MissingReason, PanelWire, StableCalendarVersion};
 use alfars_strat::{
     BuiltinMethod, MissingPolicy, PreviewMethod, SignalValues, StratContract, StratError,
@@ -274,13 +273,7 @@ impl AlfarsLab {
                 "requires {estimate} bytes, cap is {max_task_allocation_bytes}"
             )));
         }
-        let mut ledger = AllocationLedger::new(max_task_allocation_bytes);
-        ledger
-            .charge_capacity("preview carriers", inline)
-            .map_err(resource)?;
-        let mut lineage = Vec::new();
-        reserve_vec_exact(&mut ledger, &mut lineage, lineage_count, "preview lineage")
-            .map_err(resource)?;
+        let mut lineage = Vec::with_capacity(lineage_count);
         for factor in factors {
             lineage.extend(factor.input_version().inputs.iter());
         }
@@ -311,49 +304,25 @@ impl AlfarsLab {
         }) {
             return Err(invalid("preview shared Data input versions differ"));
         }
-        let mut panels = Vec::new();
-        reserve_vec_exact(&mut ledger, &mut panels, factors.len(), "preview panels")
-            .map_err(resource)?;
+        let mut panels = Vec::with_capacity(factors.len());
         panels.extend(factors.iter().map(|factor| factor.panel()));
-        let signal =
-            StratContract::preview_ext(method, &panels, weights, mask, missing_policy, &mut ledger)
-                .map_err(LabError::Strat)?;
-        let mut factor_fingerprints = Vec::new();
-        let mut input_version_fingerprints = Vec::new();
-        reserve_vec_exact(
-            &mut ledger,
-            &mut factor_fingerprints,
-            factors.len(),
-            "preview fingerprints",
+        let signal = StratContract::preview_ext(
+            method,
+            &panels,
+            weights,
+            mask,
+            missing_policy,
+            max_task_allocation_bytes,
         )
-        .map_err(resource)?;
-        reserve_vec_exact(
-            &mut ledger,
-            &mut input_version_fingerprints,
-            factors.len(),
-            "preview versions",
-        )
-        .map_err(resource)?;
+        .map_err(LabError::Strat)?;
+        let mut factor_fingerprints = Vec::with_capacity(factors.len());
+        let mut input_version_fingerprints = Vec::with_capacity(factors.len());
         for factor in factors {
-            factor_fingerprints.push(
-                copy_string(
-                    &mut ledger,
-                    factor.deterministic_fingerprint(),
-                    "preview fingerprint",
-                )
-                .map_err(resource)?,
-            );
-            input_version_fingerprints.push(
-                copy_string(
-                    &mut ledger,
-                    &factor.stable_input_version().fingerprint,
-                    "preview version",
-                )
-                .map_err(resource)?,
-            );
+            factor_fingerprints.push(factor.deterministic_fingerprint().to_owned());
+            input_version_fingerprints.push(factor.stable_input_version().fingerprint.clone());
         }
         Ok(StratPreview {
-            method: copy_string(&mut ledger, name, "preview method").map_err(resource)?,
+            method: name.to_owned(),
             factor_fingerprints,
             input_version_fingerprints,
             signal,

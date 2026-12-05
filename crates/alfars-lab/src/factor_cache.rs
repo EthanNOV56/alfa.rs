@@ -23,7 +23,7 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::{Date, DateRange, Frequency, TradingDate};
+use alfars_core::time::{Date, DateRange, Frequency, TradingDate};
 use alfars_data::tushare::hive::checked_partition_file;
 use alfars_data::tushare::source::TushareProduct;
 use alfars_data::{FieldName, MissingReason};
@@ -620,9 +620,12 @@ fn hash_file_list_content(
     Ok(content_digest)
 }
 
-fn format_date_ymd(date: Date) -> String {
-    let naive = date.as_naive();
-    naive.format("%Y%m%d").to_string()
+fn format_trading_date_ymd(td: TradingDate) -> Result<String, LabError> {
+    let date = Date::try_from(td)
+        .map_err(|e| LabError::Internal(format!("factor cache invalid trading date: {e}")))?;
+    let naive = chrono::NaiveDate::try_from(date)
+        .map_err(|e| LabError::Internal(format!("factor cache invalid date: {e}")))?;
+    Ok(naive.format("%Y%m%d").to_string())
 }
 
 fn collect_sorted_files(root: &Path) -> Result<Vec<(String, PathBuf)>, LabError> {
@@ -802,7 +805,7 @@ fn dataset_source_digest(
             .env
             .code_history_snapshot(
                 &source_name,
-                Some(alfars_core::temporal::Timestamp::from_micros(cutoff_micros)),
+                Some(alfars_core::time::Timestamp::from_micros(cutoff_micros)),
             )
             .map_err(|e| LabError::Internal(format!("factor cache code history: {e:?}")))?;
         let ch_digest = match ch_snap {
@@ -1018,9 +1021,10 @@ pub fn compute_raw_factor_cache_key(
         let ymds: Vec<String> = cal
             .semantics()
             .trading_days_in(window)
-            .into_iter()
-            .map(|d| format_date_ymd(d.date()))
-            .collect();
+            .iter()
+            .copied()
+            .map(format_trading_date_ymd)
+            .collect::<Result<Vec<_>, _>>()?;
 
         let mut instruments: BTreeSet<String> = BTreeSet::new();
         let mut all_datasets: BTreeSet<String> = BTreeSet::new();
@@ -1138,8 +1142,8 @@ pub fn compute_raw_factor_cache_key(
         factor_id,
         market,
         frequency: alfars_data::catalog_frequency_label(frequency),
-        window_start_days: window.start.days(),
-        window_end_days: window.end.days(),
+        window_start_days: window.start().days(),
+        window_end_days: window.end().days(),
         cutoff_micros,
         calendar: &calendar_lineage_json,
         price_basis: price_basis_tag,
@@ -1243,8 +1247,9 @@ pub fn compute_postprocess_mv_source_digest(
         // Postprocess row `t >= 1` strictly reads `dates[t - 1]`.
         let ymds: Vec<String> = dates[..dates.len().saturating_sub(1)]
             .iter()
-            .map(|d| format_date_ymd(d.date()))
-            .collect();
+            .copied()
+            .map(format_trading_date_ymd)
+            .collect::<Result<Vec<_>, _>>()?;
         (binding.dataset().to_string(), cal_tuple, ymds)
     };
 
@@ -1262,7 +1267,11 @@ pub fn compute_postprocess_mv_source_digest(
         return Ok(None);
     };
     let inst_u64: Vec<u64> = instruments.iter().map(|i| i.as_u64()).collect();
-    let date_days: Vec<u32> = dates.iter().map(|d| d.date().days()).collect();
+    let date_days: Vec<u32> = dates
+        .iter()
+        .map(|d| Date::try_from(*d).map(Date::days))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| LabError::Internal(format!("factor cache invalid date: {e}")))?;
     let digest = hash_json(&(
         "postprocess-mv-source.v1",
         &dataset_name,
@@ -1353,10 +1362,10 @@ pub fn compute_postprocess_cache_key(
 pub fn cached_pit_shenwan_source_digest(
     lab: &mut AlfarsLab,
     dates: &[TradingDate],
-    cutoff: alfars_core::temporal::Timestamp,
+    cutoff: alfars_core::time::Timestamp,
     ind_spec: IndustrySpec,
 ) -> Result<String, LabError> {
-    use alfars_core::temporal::{ResearchCtx, ResearchCutoff, VisibilityCtx};
+    use alfars_core::time::{ResearchCtx, ResearchCutoff, VisibilityCtx};
     use alfars_data::universe::ShenwanLevel;
 
     let level = match ind_spec {
@@ -1380,12 +1389,18 @@ pub fn cached_pit_shenwan_source_digest(
             .get(&cal_source)
             .cloned()
             .unwrap_or_default();
-        let need_sw2014 = dates
-            .iter()
-            .any(|d| super::t2_weights::date_to_ymd_i64(d.date()) < 20_211_213);
-        let need_sw2021 = dates
-            .iter()
-            .any(|d| super::t2_weights::date_to_ymd_i64(d.date()) >= 20_211_213);
+        let mut need_sw2014 = false;
+        let mut need_sw2021 = false;
+        for d in dates {
+            let civil = Date::try_from(*d).map_err(|e| {
+                LabError::Internal(format!("postprocess invalid trading date: {e}"))
+            })?;
+            if super::t2_weights::date_to_ymd_i64(civil) < 20_211_213 {
+                need_sw2014 = true;
+            } else {
+                need_sw2021 = true;
+            }
+        }
         let ccc_sha = data_env
             .env
             .code_change_catalog(&cal_source)

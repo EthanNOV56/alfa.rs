@@ -3,14 +3,14 @@
 use crate::error::PortfolioError;
 use crate::target::TargetPosition;
 use alfars_core::ids::InstrumentId;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
-pub use alfars_core::contracts::portfolio_t4::Side;
+pub use alfars_core::contracts::exec::OrderSide;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecutionStep {
     pub instrument: InstrumentId,
-    pub side: Side,
+    pub side: OrderSide,
     pub quantity: f64,
 }
 
@@ -82,7 +82,7 @@ pub fn plan_rebalance(
         if t.quantity() < 0.0 {
             sequence.push(ExecutionStep {
                 instrument: *t.instrument(),
-                side: Side::Sell,
+                side: OrderSide::Sell,
                 quantity: -t.quantity(),
             });
             sell_total += -t.value; // sell value negative -> proceeds positive
@@ -90,7 +90,7 @@ pub fn plan_rebalance(
         } else if t.quantity() > 0.0 {
             sequence.push(ExecutionStep {
                 instrument: *t.instrument(),
-                side: Side::Buy,
+                side: OrderSide::Buy,
                 quantity: t.quantity(),
             });
             event_at.get_or_insert(t.at);
@@ -136,8 +136,8 @@ pub fn chain_cash(
         let target = out.targets().iter().find(|t| {
             t.instrument() == &step.instrument
                 && match step.side {
-                    Side::Sell => t.quantity() < 0.0,
-                    Side::Buy => t.quantity() > 0.0,
+                    OrderSide::Sell => t.quantity() < 0.0,
+                    OrderSide::Buy => t.quantity() > 0.0,
                 }
         });
         let value = target

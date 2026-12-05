@@ -3,13 +3,13 @@
 use alfars_book::{FeasibilityError, Optimizer, RelaxCategory, RelaxEvent, RelaxStep};
 use alfars_core::contracts::audit_ids::ApprovalId;
 use alfars_core::contracts::decision_facts::{DecisionFact, RelaxDecisionFact};
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 #[test]
 fn book_relax_event_returns_structured_decision_fact_without_sink() {
     let opt = Optimizer::new();
     let base = RelaxEvent {
-        at: Timestamp::from_u64(100),
+        at: Timestamp::from_micros(100),
         level: 1,
         step: RelaxStep {
             category: RelaxCategory::PositionCap,
@@ -37,7 +37,7 @@ fn book_relax_event_returns_structured_decision_fact_without_sink() {
         DecisionFact::RelaxDecision(RelaxDecisionFact {
             actor: "opt".into(),
             event_id: None,
-            at: Timestamp::from_u64(100),
+            at: Timestamp::from_micros(100),
             level: 1,
             category: RelaxCategory::PositionCap,
             upper_limit: 0.9,

@@ -6,7 +6,7 @@ use std::{path::Path, sync::OnceLock};
 use arrow::array::{Array, Float64Array, StringArray};
 
 use super::*;
-use alfars_core::temporal::{Frequency, ProdCtx, ResearchCtx, ResearchCutoff, VisibilityCtx};
+use alfars_core::time::{Frequency, ProdCtx, ResearchCtx, ResearchCutoff, VisibilityCtx};
 use alfars_data::{
     AdjustmentAnchor, FieldName, MarketTradableState, Master, PanelInput, PanelPriceBasis,
     PanelSpec, ParticipationState, StablePanelVersion, StateBenchmark, SyncMode, Usage,

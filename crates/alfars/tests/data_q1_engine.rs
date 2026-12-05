@@ -10,7 +10,7 @@
 
 use alfars::data::{CanonicalFieldCatalog, catalog_frequency_label, frequency_from_catalog_label};
 use alfars::expr::{FactorError, OperatorRegistry, ValueType, parse_checked_expression};
-use alfars::temporal::Frequency;
+use alfars::time::Frequency;
 
 const BOOK_LEVERAGE: &str = "1q:total_assets / 1q:total_hldr_eqy_exc_min_int";
 

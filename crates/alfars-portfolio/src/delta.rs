@@ -192,11 +192,11 @@ pub fn plan_rebalance_from_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::Side;
+    use crate::plan::OrderSide;
     use crate::semantics::{PositionSemantics, PriceTiming, SemanticsKind};
     use alfars_core::contracts::account_snapshot::PositionTier;
     use alfars_core::contracts::risk_exec_facts::AccountId;
-    use alfars_core::temporal::Timestamp;
+    use alfars_core::time::Timestamp;
 
     fn semantics() -> PositionSemantics {
         PositionSemantics {
@@ -210,7 +210,7 @@ mod tests {
             InstrumentId::new(id),
             qty,
             semantics(),
-            Timestamp::from_u64(100),
+            Timestamp::from_micros(100),
             qty * price,
         )
     }
@@ -223,7 +223,7 @@ mod tests {
         let positions = tiers.into_iter().map(|t| (t.instrument, t)).collect();
         TieredAccountSnapshot::new(
             AccountId(1),
-            Timestamp::from_u64(100),
+            Timestamp::from_micros(100),
             cash_available,
             cash_reserved,
             positions,
@@ -316,7 +316,7 @@ mod tests {
         assert_eq!(deltas[0].reference_price, 25.0);
         assert_eq!(deltas[0].estimated_notional, -7500.0);
         assert_eq!(plan.sequence.len(), 1);
-        assert_eq!(plan.sequence[0].side, Side::Sell);
+        assert_eq!(plan.sequence[0].side, OrderSide::Sell);
         assert_eq!(plan.sequence[0].quantity, 300.0);
         assert_eq!(plan.cash_chain[0].amount, 7500.0);
     }

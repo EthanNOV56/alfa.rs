@@ -8,7 +8,7 @@ use super::factor_coverage::DailyFactorCoverage;
 use super::tushare::source::TushareHiveSource;
 use super::tushare::state::FetchLock;
 use super::*;
-use alfars_core::temporal::{DateRange, Frequency, Timestamp, TradingDate, VisibilityCtx};
+use alfars_core::time::{Date, DateRange, Frequency, Timestamp, TradingDate, VisibilityCtx};
 
 fn invalid(reason: impl Into<String>) -> DataError {
     DataError::Internal {
@@ -169,7 +169,7 @@ pub fn research_membership_allocation(
     let (dates, members) = coverage
         .days
         .iter()
-        .filter(|day| day.date >= window.start && day.date <= window.end)
+        .filter(|day| day.date >= window.start() && day.date <= window.end())
         .try_fold((0usize, 0usize), |(dates, members), day| {
             Some((dates.checked_add(1)?, members.checked_add(day.members)?))
         })
@@ -295,7 +295,7 @@ impl DailyFactorInputs {
         symbols: &BTreeMap<u64, String>,
         window: DateRange,
     ) -> Result<DailyFactorScope, DataError> {
-        if self.dates().last().map(|d| d.date()) != Some(window.end) {
+        if self.dates().last().copied() != Some(TradingDate::from(window.end())) {
             return Err(invalid(
                 "execution window must be a nonempty calculation suffix",
             ));
@@ -311,12 +311,12 @@ impl DailyFactorInputs {
         let first = self
             .dates()
             .iter()
-            .position(|d| d.date() == window.start)
+            .position(|&d| d == TradingDate::from(window.start()))
             .ok_or_else(|| invalid("window start is off the calculation axis"))?;
         let end = self
             .dates()
             .iter()
-            .position(|d| d.date() == window.end)
+            .position(|&d| d == TradingDate::from(window.end()))
             .map(|i| i + 1)
             .filter(|end| *end > first)
             .ok_or_else(|| invalid("window end is off the calculation axis"))?;
@@ -353,17 +353,20 @@ impl DailyFactorInputs {
             .iter()
             .zip(&self.participation[first..end])
             .map(|(date, members)| {
+                let civil = Date::try_from(*date)
+                    .map_err(|e| invalid(format!("invalid calculation trading date: {e}")))?;
                 let mut symbols = members
                     .iter()
                     .map(|id| symbol_by_id[id])
                     .collect::<Vec<_>>();
                 symbols.sort_unstable();
-                (date.date(), symbols)
-            });
+                Ok((civil, symbols))
+            })
+            .collect::<Result<Vec<_>, DataError>>()?;
         let mask_fingerprint = super::universe::UniverseLake::participation_fingerprint_rows(
             &self.resolved_base,
             &self.resolved_excludes,
-            participation,
+            participation.into_iter(),
         );
         Ok(DailyFactorScope {
             first,
@@ -417,7 +420,7 @@ impl DailyFactorInputs {
         // Reserve metadata and scope scratch before constructing either owner.
         // This is a diagnostic accessor, not a numerical panel or score importer.
         let calendar = self.raw.version().calendar();
-        let calendar_bytes = alfars_core::resource::live_bytes(&(
+        let calendar_bytes = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
             calendar.source(),
             calendar.market(),
             match calendar.kind() {
@@ -434,15 +437,18 @@ impl DailyFactorInputs {
             calendar.content_fingerprint(),
         ))
         .map_err(|error| invalid(error.to_string()))?;
-        let required = alfars_core::resource::live_bytes(&(&self.source_version, fields))
-            .map_err(|error| invalid(error.to_string()))?
-            .checked_mul(self.instruments().len())
-            .and_then(|n| n.checked_add(calendar_bytes))
-            .and_then(|n| n.checked_mul(8))
-            .and_then(|n| n.checked_add(self.dates().len().checked_mul(128)?))
-            .and_then(|n| n.checked_add(self.instruments().len().checked_mul(4096)?))
-            .and_then(|n| n.checked_add(2 * super::SNAPSHOT_OWNER_MAX_BYTES + 65536))
-            .ok_or_else(|| invalid("metadata-only execution version overflow"))?;
+        let required = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
+            &self.source_version,
+            fields,
+        ))
+        .map_err(|error| invalid(error.to_string()))?
+        .checked_mul(self.instruments().len())
+        .and_then(|n| n.checked_add(calendar_bytes))
+        .and_then(|n| n.checked_mul(8))
+        .and_then(|n| n.checked_add(self.dates().len().checked_mul(128)?))
+        .and_then(|n| n.checked_add(self.instruments().len().checked_mul(4096)?))
+        .and_then(|n| n.checked_add(2 * super::SNAPSHOT_OWNER_MAX_BYTES + 65536))
+        .ok_or_else(|| invalid("metadata-only execution version overflow"))?;
         if required > cap {
             return Err(DataError::ResourceLimit {
                 detail: format!("execution version metadata requires {required}; grant {cap}"),
@@ -510,7 +516,7 @@ impl DailyFactorInputs {
         let anchor = self
             .dates()
             .iter()
-            .position(|d| d.date() == window.start)
+            .position(|&d| d == TradingDate::from(window.start()))
             .ok_or_else(|| invalid("execution anchor absent from leased history"))?;
         let close = self.raw.field_values(&FieldName::new("close"))?;
         let missing = self.raw.field_missing(&FieldName::new("close"))?;
@@ -535,7 +541,9 @@ impl DailyFactorInputs {
             }
             first = first.min(seed);
         }
-        DateRange::new(self.dates()[first].date(), window.end)
+        let first_date = Date::try_from(self.dates()[first])
+            .map_err(|e| invalid(format!("invalid seeded execution start date: {e}")))?;
+        DateRange::new(first_date, window.end())
             .ok_or_else(|| invalid("invalid seeded execution window"))
     }
 
@@ -823,12 +831,13 @@ impl DailyFactorInputs {
         cap: u64,
     ) -> Result<Panel, DataError> {
         visibility
-            .check_query_point(&spec.as_of)
+            .check_query_point(spec.as_of)
             .map_err(|e| invalid(format!("panel visibility: {e}")))?;
         let dates = calendar
             .semantics()
             .trading_days_in(spec.window)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|d| visibility.admits_day(*d))
             .collect::<Vec<_>>();
         let scope = self.scope(env, spec.window)?;
@@ -1114,7 +1123,7 @@ impl AssembledDataEnv {
         planned: bool,
     ) -> Result<DailyFactorInputs, DataError> {
         visibility
-            .check_query_point(&as_of)
+            .check_query_point(as_of)
             .map_err(|e| invalid(format!("visibility: {e}")))?;
         let total_allocation_bytes = max_allocation_bytes;
         // Coverage recheck, query, validation snapshot, retained inputs owner
@@ -1142,15 +1151,20 @@ impl AssembledDataEnv {
         let read_lease =
             FetchLock::acquire(root).map_err(|e| invalid(format!("source is busy: {e}")))?;
         let calendar = self.bound_calendar()?;
+        let as_of_day = calendar
+            .semantics()
+            .trading_date_of(as_of)
+            .map_err(|e| invalid(format!("calendar cutoff: {e}")))?;
         if calendar.lineage().source() != coverage.source
-            || window.end > calendar.semantics().trading_date_of(&as_of).date()
+            || TradingDate::from(window.end()) > as_of_day
         {
             return Err(invalid("calendar or observation cutoff differs"));
         }
         let dates = calendar
             .semantics()
             .trading_days_in(window)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|date| visibility.admits_day(*date))
             .collect::<Vec<_>>();
         if dates.is_empty() {
@@ -1166,7 +1180,7 @@ impl AssembledDataEnv {
         for date in &dates {
             let day = coverage
                 .days
-                .binary_search_by_key(&date.date(), |day| day.date)
+                .binary_search_by_key(date, |day| TradingDate::from(day.date))
                 .ok()
                 .map(|i| &coverage.days[i])
                 .ok_or_else(|| invalid("calculation date is outside admitted coverage"))?;
@@ -1290,10 +1304,17 @@ impl AssembledDataEnv {
             ));
         };
         let resolved_base = selection.resolved_base().to_owned();
+        let civil_dates = dates
+            .iter()
+            .map(|&d| {
+                Date::try_from(d)
+                    .map_err(|e| invalid(format!("calculation date out of range: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         if resolved_base == "free_cap_top(4000)" {
             super::factor_coverage::ranked_members_budget(
                 root,
-                &dates.iter().map(|d| d.date()).collect::<Vec<_>>(),
+                &civil_dates,
                 if planned {
                     0
                 } else {
@@ -1315,11 +1336,7 @@ impl AssembledDataEnv {
             )?;
         }
         let participation = lake
-            .participation(
-                &resolved_base,
-                selection.sorted_excludes(),
-                &dates.iter().map(|d| d.date()).collect::<Vec<_>>(),
-            )
+            .participation(&resolved_base, selection.sorted_excludes(), &civil_dates)
             .map_err(|e| invalid(e.to_string()))?;
         let mask_fingerprint = super::universe::UniverseLake::participation_fingerprint(
             &resolved_base,
@@ -1425,7 +1442,12 @@ impl AssembledDataEnv {
             return Err(invalid("bounded source date axis differs"));
         }
         for (t, date) in dates.iter().enumerate() {
-            if read.date(t) != Some(date.date().as_naive().format("%Y%m%d").to_string().as_str()) {
+            let expected_ymd = Date::try_from(*date)
+                .and_then(chrono::NaiveDate::try_from)
+                .map_err(|e| invalid(format!("invalid bounded source trading date: {e}")))?
+                .format("%Y%m%d")
+                .to_string();
+            if read.date(t) != Some(expected_ymd.as_str()) {
                 return Err(invalid("bounded source trading date differs"));
             }
             let clean = self.feed.project_expr_corpus_batch(
@@ -1546,7 +1568,7 @@ impl AssembledDataEnv {
 fn native_coverage_workspace_real() {
     use crate::factor_coverage::tests::REAL_LAKE;
     use crate::universe::UniverseDefinition;
-    use alfars_core::temporal::{Date, ResearchCtx, ResearchCutoff};
+    use alfars_core::time::{ResearchCtx, ResearchCutoff};
     let _serial = REAL_LAKE.lock().unwrap();
     let config =
         std::path::PathBuf::from(std::env::var_os("ALFARS_TEST_RANKED_CATALOG_CONFIG").unwrap());
@@ -1601,9 +1623,17 @@ fn native_coverage_workspace_real() {
     )
     .unwrap();
     let origin_window =
-        DateRange::new(window.start, Date::from_civil(2011, 1, 7).unwrap()).unwrap();
+        Date::from_civil(2011, 1, 7).and_then(|end| DateRange::new(window.start(), end));
+    assert!(origin_window.is_some());
+    let Some(origin_window) = origin_window else {
+        return;
+    };
     let historical_window =
-        DateRange::new(window.start, Date::from_civil(2011, 1, 21).unwrap()).unwrap();
+        Date::from_civil(2011, 1, 21).and_then(|end| DateRange::new(window.start(), end));
+    assert!(historical_window.is_some());
+    let Some(historical_window) = historical_window else {
+        return;
+    };
     let origin_fields = BTreeMap::from([
         ("close".into(), "CNY".into()),
         ("adj_factor".into(), "1".into()),
@@ -1850,7 +1880,8 @@ pub use execution_demand::DataExecutionPrices;
 
 mod execution_demand {
     use super::*;
-    use alfars_core::resource::{AllocationLedger, BoundedJsonLimits, FixedNodeProbe};
+    use alfars_core::codec::canonical_json::{Sha256Sink, canonical_json_exact_len};
+    use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
     use serde::ser::SerializeSeq;
     use serde::{Deserialize, Serialize};
     use std::io::Write;
@@ -1883,23 +1914,18 @@ mod execution_demand {
             && s.bytes()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     }
-    fn charge(ledger: &mut AllocationLedger, bytes: usize) -> Result<(), DataError> {
-        ledger
-            .charge_capacity("execution demand", bytes)
-            .map_err(|_| limited())
+    fn spend(remaining: &mut usize, bytes: usize) -> Result<(), DataError> {
+        *remaining = remaining.checked_sub(bytes).ok_or_else(limited)?;
+        Ok(())
     }
-    fn reserve<T>(ledger: &mut AllocationLedger, n: usize) -> Result<Vec<T>, DataError> {
+    fn reserve<T>(remaining: &mut usize, n: usize) -> Result<Vec<T>, DataError> {
+        spend(remaining, mul(n, std::mem::size_of::<T>())?)?;
         let mut values = Vec::new();
-        alfars_core::resource::reserve_vec_exact(ledger, &mut values, n, "execution demand vector")
-            .map_err(|_| limited())?;
+        values.try_reserve_exact(n).map_err(|_| limited())?;
         Ok(values)
     }
-    fn filled<T: Clone>(
-        ledger: &mut AllocationLedger,
-        n: usize,
-        value: T,
-    ) -> Result<Vec<T>, DataError> {
-        let mut values = reserve(ledger, n)?;
+    fn filled<T: Clone>(remaining: &mut usize, n: usize, value: T) -> Result<Vec<T>, DataError> {
+        let mut values = reserve(remaining, n)?;
         values.resize(n, value);
         Ok(values)
     }
@@ -1927,33 +1953,23 @@ mod execution_demand {
     #[derive(Debug, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct CarrySource {
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
         source_name: String,
         as_of_micros: u64,
         security_code_history: Option<SecurityCodeHistorySnapshot>,
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
         fingerprint: String,
     }
     #[derive(Debug, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Metadata {
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
         schema: String,
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
         algorithm: String,
         parent_version: StablePanelVersion,
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
         parent_payload: String,
         output_start: u64,
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_vec_string")]
         symbols: Vec<String>,
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
         source_name: String,
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
         dataset: String,
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_vec_string_pair")]
         observation: Vec<(String, String)>,
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_vec_string_pair")]
         partitions: Vec<(String, String)>,
         carry_source: CarrySource,
     }
@@ -2178,7 +2194,7 @@ mod execution_demand {
             bytes(w, b"}")
         }
         fn encoded_len(&self) -> Result<usize, DataError> {
-            let mut sink = alfars_core::resource::Sha256Sink::new();
+            let mut sink = Sha256Sink::new();
             self.write(&mut sink)?;
             usize::try_from(sink.finish().0).map_err(|_| limited())
         }
@@ -2403,7 +2419,7 @@ mod execution_demand {
             floats(w, &self.share_scales)
         }
         fn computed_fingerprint(&self) -> Result<String, DataError> {
-            let mut sink = alfars_core::resource::Sha256Sink::new();
+            let mut sink = Sha256Sink::new();
             self.write_frame(&mut sink)?;
             let (length, hash) = sink.finish();
             if usize::try_from(length).map_err(|_| limited())?
@@ -2417,13 +2433,11 @@ mod execution_demand {
             &self,
             additional_allocation_bytes: usize,
         ) -> Result<Vec<u8>, DataError> {
-            let mut ledger = AllocationLedger::new(additional_allocation_bytes);
-            // B is already charged by the caller. Hash and serializer scalar
-            // scratch coexist with the admitted output, never a cloned owner.
-            charge(&mut ledger, SMALL_SCRATCH)?;
+            let mut remaining = additional_allocation_bytes;
+            spend(&mut remaining, SMALL_SCRATCH)?;
             self.validate_integrity()?;
             let length = self.wire_len(self.metadata.encoded_len()?)?;
-            let mut encoded = reserve(&mut ledger, length)?;
+            let mut encoded = reserve(&mut remaining, length)?;
             self.write_frame(&mut encoded)?;
             let hash = Sha256::digest(&encoded);
             encoded.extend_from_slice(&hash);
@@ -2563,7 +2577,7 @@ mod execution_demand {
             {
                 return Err(invalid("execution input source/role/axis mismatch"));
             }
-            let mut sink = alfars_core::resource::Sha256Sink::new();
+            let mut sink = Sha256Sink::new();
             json(&mut sink, &(s.role.as_str(), &s.current, &s.predecessors))?;
             if hex_digest(&sink.finish().1) != s.lineage_fingerprint {
                 return Err(invalid("execution source lineage fingerprint mismatch"));
@@ -2708,7 +2722,12 @@ mod execution_demand {
                 }
             }
             for (date, (path, hash)) in v.dates.iter().zip(&m.partitions) {
-                let ymd = date.date().as_naive().format("%Y%m%d");
+                let naive = Date::try_from(*date)
+                    .and_then(chrono::NaiveDate::try_from)
+                    .map_err(|e| {
+                        invalid(format!("invalid execution physical partition date: {e}"))
+                    })?;
+                let ymd = naive.format("%Y%m%d");
                 if *path != format!("adj_factor/trade_date={ymd}/{ymd}.parquet") || !digest(hash) {
                     return Err(invalid(
                         "execution physical factor partition identity mismatch",
@@ -3021,13 +3040,9 @@ mod execution_demand {
             }
             self.take(mul(n, element_bytes)?)
         }
-        fn floats(
-            &mut self,
-            n: usize,
-            ledger: &mut AllocationLedger,
-        ) -> Result<Vec<f64>, DataError> {
+        fn floats(&mut self, n: usize, remaining: &mut usize) -> Result<Vec<f64>, DataError> {
             let raw = self.array(n, 8)?;
-            let mut values = reserve(ledger, n)?;
+            let mut values = reserve(remaining, n)?;
             for word in raw.chunks_exact(8) {
                 values.push(f64::from_bits(u64::from_le_bytes(
                     word.try_into().map_err(|_| invalid("invalid float word"))?,
@@ -3035,13 +3050,9 @@ mod execution_demand {
             }
             Ok(values)
         }
-        fn ordinals(
-            &mut self,
-            n: usize,
-            ledger: &mut AllocationLedger,
-        ) -> Result<Vec<usize>, DataError> {
+        fn ordinals(&mut self, n: usize, remaining: &mut usize) -> Result<Vec<usize>, DataError> {
             let raw = self.array(n, 8)?;
-            let mut values = reserve(ledger, n)?;
+            let mut values = reserve(remaining, n)?;
             for word in raw.chunks_exact(8) {
                 values.push(
                     usize::try_from(u64::from_le_bytes(
@@ -3053,141 +3064,12 @@ mod execution_demand {
             }
             Ok(values)
         }
-        fn octets(
-            &mut self,
-            n: usize,
-            ledger: &mut AllocationLedger,
-        ) -> Result<Vec<u8>, DataError> {
+        fn octets(&mut self, n: usize, remaining: &mut usize) -> Result<Vec<u8>, DataError> {
             let raw = self.array(n, 1)?;
-            let mut values = reserve(ledger, n)?;
+            let mut values = reserve(remaining, n)?;
             values.extend_from_slice(raw);
             Ok(values)
         }
-    }
-    // Generic serde visitors move strings but grow typed Vec carriers outside
-    // the proxy ledger. Admit those concrete carriers before consuming the proxy.
-    fn metadata_field<'a>(
-        value: &'a alfars_core::resource::BoundedJsonValue,
-        name: &str,
-    ) -> Result<&'a alfars_core::resource::BoundedJsonValue, DataError> {
-        let alfars_core::resource::BoundedJsonValue::Object(fields) = value else {
-            return Err(invalid("execution metadata object required"));
-        };
-        fields
-            .entries()
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value)
-            .ok_or_else(|| invalid("required execution metadata field absent"))
-    }
-    fn metadata_array(
-        value: &alfars_core::resource::BoundedJsonValue,
-    ) -> Result<&[alfars_core::resource::BoundedJsonValue], DataError> {
-        let alfars_core::resource::BoundedJsonValue::Array(values) = value else {
-            return Err(invalid("execution metadata array required"));
-        };
-        Ok(values)
-    }
-    fn typed_vec_capacity<T>(len: usize) -> Result<usize, DataError> {
-        // Pinned reserve_owner_slot grows from empty through 1,2,4,...;
-        // try_reserve_exact/RawVec retains the requested element capacity.
-        let slots = if len == 0 {
-            0
-        } else {
-            len.checked_next_power_of_two().ok_or_else(limited)?
-        };
-        mul(slots, std::mem::size_of::<T>())
-    }
-    fn typed_metadata_capacity(
-        proxy: &alfars_core::resource::BoundedJsonValue,
-    ) -> Result<usize, DataError> {
-        use alfars_core::resource::BoundedJsonValue;
-        let parent = metadata_field(proxy, "parent_version")?;
-        if !matches!(metadata_field(parent, "universe")?, BoundedJsonValue::Null) {
-            return Err(invalid("execution parent must be Raw without universe"));
-        }
-        let basis = metadata_field(parent, "price_basis")?;
-        let BoundedJsonValue::Object(fields) = basis else {
-            return Err(invalid("execution parent must be Raw without universe"));
-        };
-        if fields.entries().len() != 1
-            || !matches!(metadata_field(basis, "kind")?, BoundedJsonValue::String(kind) if kind == "raw")
-        {
-            return Err(invalid("execution parent must be Raw without universe"));
-        }
-        // Tag-only Raw has no retained serde Content collection. All remaining
-        // variable carriers in these concrete metadata types are enumerated here.
-        let mut total =
-            typed_vec_capacity::<String>(metadata_array(metadata_field(proxy, "symbols")?)?.len())?;
-        for name in ["observation", "partitions"] {
-            total = add(
-                total,
-                typed_vec_capacity::<(String, String)>(
-                    metadata_array(metadata_field(proxy, name)?)?.len(),
-                )?,
-            )?;
-        }
-        total = add(
-            total,
-            typed_vec_capacity::<String>(metadata_array(metadata_field(parent, "fields")?)?.len())?,
-        )?;
-        total = add(
-            total,
-            typed_vec_capacity::<TradingDate>(
-                metadata_array(metadata_field(parent, "dates")?)?.len(),
-            )?,
-        )?;
-        total = add(
-            total,
-            typed_vec_capacity::<InstrumentId>(
-                metadata_array(metadata_field(parent, "instruments")?)?.len(),
-            )?,
-        )?;
-        let inputs = metadata_array(metadata_field(parent, "inputs")?)?;
-        total = add(
-            total,
-            typed_vec_capacity::<super::super::factor_state::StablePanelInputVersion>(
-                inputs.len(),
-            )?,
-        )?;
-        for input in inputs {
-            total = add(
-                total,
-                typed_vec_capacity::<String>(
-                    metadata_array(metadata_field(input, "fields")?)?.len(),
-                )?,
-            )?;
-            let source = metadata_field(input, "source")?;
-            total = add(
-                total,
-                typed_vec_capacity::<SourceRevision>(
-                    metadata_array(metadata_field(source, "predecessors")?)?.len(),
-                )?,
-            )?;
-        }
-        Ok(total)
-    }
-    fn metadata_vec_bytes(m: &Metadata) -> Result<usize, DataError> {
-        let v = &m.parent_version;
-        let mut total = add(
-            add(capacity(&m.symbols)?, capacity(&m.observation)?)?,
-            capacity(&m.partitions)?,
-        )?;
-        for bytes in [
-            capacity(&v.fields)?,
-            capacity(&v.dates)?,
-            capacity(&v.instruments)?,
-            capacity(&v.inputs)?,
-        ] {
-            total = add(total, bytes)?;
-        }
-        for input in &v.inputs {
-            total = add(
-                add(total, capacity(&input.fields)?)?,
-                capacity(&input.source.predecessors)?,
-            )?;
-        }
-        Ok(total)
     }
     fn metadata_heap_bytes(m: &Metadata) -> Result<usize, DataError> {
         let mut total = version_bytes(&m.parent_version)?;
@@ -3229,73 +3111,20 @@ mod execution_demand {
             )?,
         )
     }
-    fn metadata_limits(k: usize) -> BoundedJsonLimits {
-        BoundedJsonLimits {
-            max_input_bytes: k,
-            max_depth: 64,
-            max_string_bytes: k,
-            max_number_bytes: 32,
-            max_container_entries: k,
-            max_total_entries: k,
-            max_total_values: k,
-        }
-    }
     fn decode_execution_metadata(
         bytes: &[u8],
-        ledger: &mut AllocationLedger,
+        remaining: &mut usize,
     ) -> Result<Metadata, DataError> {
-        // The caller retains fixed Self/scratch/snapshot owners. Each parser
-        // reservation may transiently retain old and new backing allocations.
-        let parser_grant = ledger
-            .limit()
-            .checked_sub(ledger.current())
-            .ok_or_else(limited)?
-            / 2;
-        if parser_grant == 0 {
+        if *remaining == 0 || bytes.len() > *remaining {
             return Err(limited());
         }
-        let parser_escrow = mul(2, parser_grant)?;
-        charge(ledger, parser_escrow)?;
-        let mut parser = AllocationLedger::new(parser_grant);
-        let proxy = alfars_core::resource::parse_bounded_json(
-            bytes,
-            metadata_limits(bytes.len()),
-            &mut parser,
-        )
-        .map_err(|error| match error {
-            alfars_core::resource::BoundedJsonError::Allocation(_) => limited(),
+        let metadata: Metadata = deserialize_json_bounded(bytes, JsonLimits::new(*remaining, 64))
+            .map_err(|error| match error {
+            JsonError::InputTooLarge { .. } => limited(),
             other => invalid(other.to_string()),
         })?;
-        // Parser stack has dropped; the returned proxy retains P. Keep all of P
-        // charged outside serde even when its private ledger releases carriers.
-        let proxy_bytes = parser.current();
-        ledger.release(parser_escrow);
-        charge(ledger, proxy_bytes)?;
-        let typed_bytes = typed_metadata_capacity(&proxy)?;
-        let moving_bytes = mul(2, typed_bytes)?;
-        charge(ledger, moving_bytes)?;
-        let phase_bytes = add(proxy_bytes, moving_bytes)?;
-        // Isolate serde's logical fixed-node bookkeeping from the outer physical
-        // reservation. It cannot free spendable P or typed-growth escrow.
-        let mut conversion = AllocationLedger::new(add(metadata_fixed_bytes()?, phase_bytes)?);
-        charge(&mut conversion, proxy_bytes)?;
-        let metadata: Metadata = proxy
-            .deserialize_owned(&mut conversion, &mut FixedNodeProbe::disabled())
-            .map_err(|error| match error {
-                alfars_core::resource::BoundedJsonDeserializeError::Allocation(_) => limited(),
-                other => invalid(other.to_string()),
-            })?;
-        // No proxy remains. Settle actual typed owners, never conversion.current:
-        // generic fallible Vec visitors do not charge their destination vectors.
-        let snapshot_bytes = mul(4, super::super::SNAPSHOT_OWNER_MAX_BYTES)?;
         let heap_bytes = metadata_heap_bytes(&metadata)?;
-        if metadata_vec_bytes(&metadata)? > typed_bytes
-            || heap_bytes > add(add(proxy_bytes, typed_bytes)?, snapshot_bytes)?
-        {
-            return Err(limited());
-        }
-        ledger.release(add(phase_bytes, snapshot_bytes)?);
-        charge(ledger, heap_bytes)?;
+        spend(remaining, heap_bytes)?;
         Ok(metadata)
     }
     impl DataExecutionPrices {
@@ -3324,9 +3153,9 @@ mod execution_demand {
             if k == 0 {
                 return Err(invalid("empty execution metadata"));
             }
-            let mut ledger = AllocationLedger::new(additional_allocation_bytes);
-            charge(&mut ledger, metadata_fixed_bytes()?)?;
-            let metadata = decode_execution_metadata(metadata_bytes, &mut ledger)?;
+            let mut remaining = additional_allocation_bytes;
+            spend(&mut remaining, metadata_fixed_bytes()?)?;
+            let metadata = decode_execution_metadata(metadata_bytes, &mut remaining)?;
             let mut comparison = CompareWriter {
                 expected: metadata_bytes,
                 position: 0,
@@ -3346,12 +3175,12 @@ mod execution_demand {
             }
             let pn = mul(p, n)?;
             let rn = mul(r, n)?;
-            let factors = reader.floats(pn, &mut ledger)?;
-            let close_anchor_rows = reader.ordinals(n, &mut ledger)?;
-            let execution_anchor_rows = reader.ordinals(n, &mut ledger)?;
-            let anchors = reader.floats(n, &mut ledger)?;
-            let close_anchor_prices = reader.floats(n, &mut ledger)?;
-            let execution_anchor_prices = reader.floats(n, &mut ledger)?;
+            let factors = reader.floats(pn, &mut remaining)?;
+            let close_anchor_rows = reader.ordinals(n, &mut remaining)?;
+            let execution_anchor_rows = reader.ordinals(n, &mut remaining)?;
+            let anchors = reader.floats(n, &mut remaining)?;
+            let close_anchor_prices = reader.floats(n, &mut remaining)?;
+            let execution_anchor_prices = reader.floats(n, &mut remaining)?;
             let h = reader.word()?;
             if h > mul(start, n)? {
                 return Err(invalid("execution prefix length exceeds parent prefix"));
@@ -3361,7 +3190,7 @@ mod execution_demand {
                 bytes: prefix_bytes,
                 position: 0,
             };
-            let mut prefix_nodes = reserve(&mut ledger, h)?;
+            let mut prefix_nodes = reserve(&mut remaining, h)?;
             for _ in 0..h {
                 let row = prefix_reader.word()?;
                 let asset = prefix_reader.word()?;
@@ -3389,19 +3218,19 @@ mod execution_demand {
                     previous: usize::MAX,
                 });
             }
-            let prefix_tail = filled(&mut ledger, n, usize::MAX)?;
-            let output_whole_day = reader.octets(rn, &mut ledger)?;
-            let raw_close = reader.floats(rn, &mut ledger)?;
-            let raw_execution = reader.floats(rn, &mut ledger)?;
-            let adjusted_close = reader.floats(rn, &mut ledger)?;
-            let adjusted_execution = reader.floats(rn, &mut ledger)?;
-            let close_missing = reader.octets(rn, &mut ledger)?;
-            let execution_missing = reader.octets(rn, &mut ledger)?;
-            let effective_close = reader.floats(rn, &mut ledger)?;
-            let effective_execution = reader.floats(rn, &mut ledger)?;
-            let close_kind = reader.octets(rn, &mut ledger)?;
-            let execution_kind = reader.octets(rn, &mut ledger)?;
-            let share_scales = reader.floats(rn, &mut ledger)?;
+            let prefix_tail = filled(&mut remaining, n, usize::MAX)?;
+            let output_whole_day = reader.octets(rn, &mut remaining)?;
+            let raw_close = reader.floats(rn, &mut remaining)?;
+            let raw_execution = reader.floats(rn, &mut remaining)?;
+            let adjusted_close = reader.floats(rn, &mut remaining)?;
+            let adjusted_execution = reader.floats(rn, &mut remaining)?;
+            let close_missing = reader.octets(rn, &mut remaining)?;
+            let execution_missing = reader.octets(rn, &mut remaining)?;
+            let effective_close = reader.floats(rn, &mut remaining)?;
+            let effective_execution = reader.floats(rn, &mut remaining)?;
+            let close_kind = reader.octets(rn, &mut remaining)?;
+            let execution_kind = reader.octets(rn, &mut remaining)?;
+            let share_scales = reader.floats(rn, &mut remaining)?;
             if reader.position != body.len() {
                 return Err(invalid("trailing execution frame bytes"));
             }
@@ -3509,7 +3338,7 @@ mod execution_demand {
                 values: RawValues(self),
                 missing: RawMissing(self),
             };
-            let mut sink = alfars_core::resource::Sha256Sink::new();
+            let mut sink = Sha256Sink::new();
             json(&mut sink, &wire)?;
             Ok(hex_digest(&sink.finish().1))
         }
@@ -3561,18 +3390,18 @@ mod execution_demand {
             let first = self
                 .dates()
                 .iter()
-                .position(|d| d.date() == seeded.start)
+                .position(|&d| d == TradingDate::from(seeded.start()))
                 .ok_or_else(|| invalid("execution seed start absent"))?;
             let end = self
                 .dates()
                 .iter()
-                .position(|d| d.date() == seeded.end)
+                .position(|&d| d == TradingDate::from(seeded.end()))
                 .and_then(|i| i.checked_add(1))
                 .ok_or_else(|| invalid("execution seed end absent"))?;
             let output = self
                 .dates()
                 .iter()
-                .position(|d| d.date() == window.start)
+                .position(|&d| d == TradingDate::from(window.start()))
                 .ok_or_else(|| invalid("execution predecessor absent"))?;
             let p = end.checked_sub(first).ok_or_else(limited)?;
             let start = output.checked_sub(first).ok_or_else(limited)?;
@@ -3585,11 +3414,7 @@ mod execution_demand {
             let n = instruments.len();
             let pn = mul(p, n)?;
             let rn = mul(r, n)?;
-            let mut ledger = AllocationLedger::new(additional_allocation_bytes);
-            // This charge precedes source/version/index ownership. It bounds
-            // simultaneous runtime and stable source chains, key buffers, maps,
-            // scope vectors, calendar strings, observation snapshots, partition
-            // path strings, and metadata serializers. Dense owners are separate.
+            let mut remaining = additional_allocation_bytes;
             let calendar = self.raw.version().calendar();
             let context_budget = usize::try_from(env.code_history_budget(
                 calendar.source(),
@@ -3598,12 +3423,7 @@ mod execution_demand {
             )?)
             .map_err(|_| limited())?;
             let source_size =
-                alfars_core::resource::live_bytes(&self.source_version).map_err(|_| limited())?;
-            // DataVersion stores a handle, not the registry name. Stable source
-            // revisions own N*R names; runtime sort keys can retain two names
-            // per input at less than twice their encoded length. Two further
-            // names cover the current conversion temporary and Metadata.dataset.
-            // Hash writers stream and do not retain JSON-sized name copies.
+                canonical_json_exact_len(&self.source_version).map_err(|_| limited())?;
             let dataset_name_bytes = env
                 .registry
                 .panel_metadata(&self.source_version.dataset)?
@@ -3620,7 +3440,7 @@ mod execution_demand {
             }
             let dataset_name_copies = add(add(mul(n, revisions)?, mul(n, 4)?)?, 2)?;
             let dataset_name_bound = mul(dataset_name_copies, dataset_name_bytes)?;
-            let calendar_size = alfars_core::resource::live_bytes(&(
+            let calendar_size = canonical_json_exact_len(&(
                 calendar.source(),
                 calendar.market(),
                 calendar.rule_schema(),
@@ -3646,8 +3466,8 @@ mod execution_demand {
                 metadata_bound = add(metadata_bound, value)?;
             }
             metadata_bound = add(metadata_bound, context_budget)?;
-            charge(&mut ledger, metadata_bound)?;
-            charge(&mut ledger, std::mem::size_of::<DataExecutionPrices>())?;
+            spend(&mut remaining, metadata_bound)?;
+            spend(&mut remaining, std::mem::size_of::<DataExecutionPrices>())?;
             let columns = instruments
                 .iter()
                 .map(|id| {
@@ -3718,7 +3538,7 @@ mod execution_demand {
                 .ok_or_else(|| invalid("execution dataset not TuShare"))?;
             // The source reader owns a root PathBuf; unusual configured path
             // lengths are measured before that clone, not hidden in a constant.
-            charge(&mut ledger, mul(add(root.len(), source_name.len())?, 4)?)?;
+            spend(&mut remaining, mul(add(root.len(), source_name.len())?, 4)?)?;
             self.read_lease
                 .ensure_root(Path::new(root))
                 .map_err(|e| invalid(e.to_string()))?;
@@ -3795,20 +3615,15 @@ mod execution_demand {
                 ],
             };
             let parent_payload = projection.fingerprint()?;
-            let factors = filled(&mut ledger, pn, UNAVAILABLE)?;
-            let close_anchor_rows = filled(&mut ledger, n, usize::MAX)?;
-            let execution_anchor_rows = filled(&mut ledger, n, usize::MAX)?;
-            let anchors = filled(&mut ledger, n, UNAVAILABLE)?;
-            let close_anchor_prices = filled(&mut ledger, n, UNAVAILABLE)?;
-            let execution_anchor_prices = filled(&mut ledger, n, UNAVAILABLE)?;
-            let prefix_tail = filled(&mut ledger, n, usize::MAX)?;
-            // Suffix planes are not needed by either source decoder. Admit them
-            // only after the complete suspension support has actually dropped.
-            let mut row_factors = filled(&mut ledger, n, None::<f64>)?;
-            let partition_budget = ledger
-                .limit()
-                .checked_sub(ledger.current())
-                .ok_or_else(limited)?;
+            let factors = filled(&mut remaining, pn, UNAVAILABLE)?;
+            let close_anchor_rows = filled(&mut remaining, n, usize::MAX)?;
+            let execution_anchor_rows = filled(&mut remaining, n, usize::MAX)?;
+            let anchors = filled(&mut remaining, n, UNAVAILABLE)?;
+            let close_anchor_prices = filled(&mut remaining, n, UNAVAILABLE)?;
+            let execution_anchor_prices = filled(&mut remaining, n, UNAVAILABLE)?;
+            let prefix_tail = filled(&mut remaining, n, usize::MAX)?;
+            let mut row_factors = filled(&mut remaining, n, None::<f64>)?;
+            let partition_budget = remaining;
             if partition_budget == 0 {
                 return Err(limited());
             }
@@ -3872,9 +3687,13 @@ mod execution_demand {
             }
             let row_bytes = capacity(&row_factors)?;
             drop(row_factors);
-            ledger.release(row_bytes);
+            remaining = remaining
+                .saturating_add(row_bytes)
+                .min(additional_allocation_bytes);
             drop(index);
-            if result.retained_allocation_bytes()? > ledger.current() {
+            if result.retained_allocation_bytes()?
+                > additional_allocation_bytes.saturating_sub(remaining)
+            {
                 return Err(limited());
             }
             for i in 0..n {
@@ -3910,10 +3729,7 @@ mod execution_demand {
             // F is gone. Q gets only the remaining grant after the current
             // retained owners and metadata M/J. The helper admits all three masks
             // and source/decode scratch, not merely the retained whole_day mask.
-            let support_budget = ledger
-                .limit()
-                .checked_sub(ledger.current())
-                .ok_or_else(limited)?;
+            let support_budget = remaining;
             let support = env.daily_style_suspensions(
                 source_name,
                 projection.dates,
@@ -3921,7 +3737,7 @@ mod execution_demand {
                 as_of,
                 support_budget,
             )?;
-            charge(&mut ledger, support.retained_bytes())?;
+            spend(&mut remaining, support.retained_bytes())?;
             if support.whole_day.len() != pn
                 || support.security_code_history() != expected_context.as_ref()
             {
@@ -3950,7 +3766,7 @@ mod execution_demand {
                     }
                 }
             }
-            result.prefix_nodes = reserve(&mut ledger, h)?;
+            result.prefix_nodes = reserve(&mut remaining, h)?;
             for row in 0..start {
                 for (i, begin) in prefix_first.iter().enumerate() {
                     if row >= *begin {
@@ -3974,8 +3790,8 @@ mod execution_demand {
                 }
             }
             result.rebuild_prefix_index()?;
-            result.output_whole_day = filled(&mut ledger, rn, 0u8)?;
-            let mut prior_close = filled(&mut ledger, n, UNAVAILABLE)?;
+            result.output_whole_day = filled(&mut remaining, rn, 0u8)?;
+            let mut prior_close = filled(&mut remaining, n, UNAVAILABLE)?;
             for i in 0..n {
                 let mut prior = UNAVAILABLE;
                 if prefix_first[i] < start {
@@ -4004,22 +3820,24 @@ mod execution_demand {
                 }
             }
             #[cfg(test)]
-            tests::capture_support(&result, &support, source_name, as_of, &mut ledger)?;
+            tests::capture_support(&result, &support, source_name, as_of, &mut remaining)?;
             let support_bytes = support.retained_bytes();
             drop(support);
-            ledger.release(support_bytes);
+            remaining = remaining
+                .saturating_add(support_bytes)
+                .min(additional_allocation_bytes);
             drop(prefix_first);
-            result.raw_close = filled(&mut ledger, rn, UNAVAILABLE)?;
-            result.raw_execution = filled(&mut ledger, rn, UNAVAILABLE)?;
-            result.adjusted_close = filled(&mut ledger, rn, UNAVAILABLE)?;
-            result.adjusted_execution = filled(&mut ledger, rn, UNAVAILABLE)?;
-            result.close_missing = filled(&mut ledger, rn, 1u8)?;
-            result.execution_missing = filled(&mut ledger, rn, 1u8)?;
-            result.effective_close = filled(&mut ledger, rn, UNAVAILABLE)?;
-            result.effective_execution = filled(&mut ledger, rn, UNAVAILABLE)?;
-            result.close_kind = filled(&mut ledger, rn, 0u8)?;
-            result.execution_kind = filled(&mut ledger, rn, 0u8)?;
-            result.share_scales = filled(&mut ledger, rn, UNAVAILABLE)?;
+            result.raw_close = filled(&mut remaining, rn, UNAVAILABLE)?;
+            result.raw_execution = filled(&mut remaining, rn, UNAVAILABLE)?;
+            result.adjusted_close = filled(&mut remaining, rn, UNAVAILABLE)?;
+            result.adjusted_execution = filled(&mut remaining, rn, UNAVAILABLE)?;
+            result.close_missing = filled(&mut remaining, rn, 1u8)?;
+            result.execution_missing = filled(&mut remaining, rn, 1u8)?;
+            result.effective_close = filled(&mut remaining, rn, UNAVAILABLE)?;
+            result.effective_execution = filled(&mut remaining, rn, UNAVAILABLE)?;
+            result.close_kind = filled(&mut remaining, rn, 0u8)?;
+            result.execution_kind = filled(&mut remaining, rn, 0u8)?;
+            result.share_scales = filled(&mut remaining, rn, UNAVAILABLE)?;
             for (i, prior) in prior_close.iter().copied().enumerate() {
                 let mut prior = prior;
                 for row in start..p {
@@ -4051,13 +3869,10 @@ mod execution_demand {
             }
             let prior_bytes = capacity(&prior_close)?;
             drop(prior_close);
-            ledger.release(prior_bytes);
-            // Closing observation/context checks run under the original lease,
-            // after Q drops. They share F's remaining serial workspace.
-            let closing_budget = ledger
-                .limit()
-                .checked_sub(ledger.current())
-                .ok_or_else(limited)?;
+            remaining = remaining
+                .saturating_add(prior_bytes)
+                .min(additional_allocation_bytes);
+            let closing_budget = remaining;
             if source.bounded_observation_snapshot(closing_budget)? != result.metadata.observation
                 || env.code_history_snapshot(source_name, Some(as_of))? != expected_context
                 || env.code_history_snapshot(
@@ -4086,7 +3901,6 @@ mod execution_demand {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use alfars_core::temporal::Date;
 
         const CAP: usize = 512 * 1024 * 1024;
 
@@ -4226,7 +4040,7 @@ mod execution_demand {
             support: &super::super::super::daily_styles::DailyStyleSuspensions,
             source: &str,
             as_of: Timestamp,
-            ledger: &mut AllocationLedger,
+            remaining: &mut usize,
         ) -> Result<(), DataError> {
             use std::io::Write;
             if !SUPPORT_CAPTURE_ARMED.with(|armed| armed.replace(false)) {
@@ -4244,8 +4058,8 @@ mod execution_demand {
                 || support.security_code_history().is_some()
                 || !prices.symbols().iter().any(|symbol| symbol == "600018.SH")
                 || !prices.symbols().iter().any(|symbol| symbol == "000620.SZ")
-                || dates.first().map(|day| day.date()) != Date::from_civil(2006, 3, 17)
-                || dates.last().map(|day| day.date()) != Date::from_civil(2010, 1, 6)
+                || dates.first().copied() != Date::from_civil(2006, 3, 17).map(TradingDate::from)
+                || dates.last().copied() != Date::from_civil(2010, 1, 6).map(TradingDate::from)
             {
                 return Err(invalid(
                     "support capture differs from the existing golden axes/context",
@@ -4284,7 +4098,7 @@ mod execution_demand {
                 )?,
             )?;
             let scratch = add(capture_path_bytes(destination)?, add(scalar, iterators)?)?;
-            charge(ledger, scratch)?;
+            spend(remaining, scratch)?;
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -4338,14 +4152,14 @@ mod execution_demand {
             file.sync_all()
                 .map_err(|_| invalid("support capture flush failed"))?;
             drop(file);
-            ledger.release(scratch);
+            *remaining = remaining.saturating_add(scratch);
             // Closing source/context checks and the golden assertions still
             // follow. This file alone is never a successful capture receipt.
             Ok(())
         }
 
         struct RawCapture<'a> {
-            hash: &'a mut alfars_core::resource::Sha256Sink,
+            hash: &'a mut Sha256Sink,
             file: &'a mut std::fs::File,
         }
 
@@ -4641,10 +4455,10 @@ mod execution_demand {
             // Retain the bootstrap full-product allowance for the assembled
             // calendar/symbol context while a later full-product read overlaps.
             assert!(add(retained, fixture_metadata).unwrap() <= CAP);
-            let mut ledger = AllocationLedger::new(CAP);
-            charge(&mut ledger, add(fixture_metadata, lease_bytes).unwrap()).unwrap();
-            let mut values = filled(&mut ledger, slots, f64::NAN).unwrap();
-            let mut missing = filled(&mut ledger, slots, Some(MissingReason::Missing)).unwrap();
+            let mut remaining = CAP;
+            spend(&mut remaining, add(fixture_metadata, lease_bytes).unwrap()).unwrap();
+            let mut values = filled(&mut remaining, slots, f64::NAN).unwrap();
+            let mut missing = filled(&mut remaining, slots, Some(MissingReason::Missing)).unwrap();
             let actual_planes =
                 add(capacity(&values).unwrap(), capacity(&missing).unwrap()).unwrap();
             let logical_planes = mul(
@@ -4681,14 +4495,17 @@ mod execution_demand {
             }
             let admitted_live = add(retained, fixture_metadata)
                 .unwrap()
-                .max(ledger.current());
+                .max(CAP - remaining);
             let observation_grant = CAP.checked_sub(admitted_live).unwrap();
             fixture_partition_bound(&root, None, observation_grant);
             let read = source.begin_bounded_read(data.window).unwrap();
             assert_eq!(read.len(), dates.len());
             assert_eq!(read.received_at(), data.as_of);
             for (t, date) in dates.iter().enumerate() {
-                let day = date.date().as_naive().format("%Y%m%d").to_string();
+                let day = chrono::NaiveDate::try_from(Date::try_from(*date).unwrap())
+                    .unwrap()
+                    .format("%Y%m%d")
+                    .to_string();
                 assert_eq!(read.date(t), Some(day.as_str()));
                 fixture_partition_bound(&root, Some(&day), observation_grant);
                 let clean = data
@@ -4742,10 +4559,15 @@ mod execution_demand {
             assert_eq!(acquisition_observation, closing_observation);
             assert_eq!(execution_as_of, closing_as_of);
             drop(closing_observation);
-            let core =
-                PanelCore::try_new(fields.len(), dates, instruments.clone(), values, missing)
-                    .unwrap();
-            let mut sink = alfars_core::resource::Sha256Sink::new();
+            let core = PanelCore::try_new(
+                fields.len(),
+                dates.to_vec(),
+                instruments.clone(),
+                values,
+                missing,
+            )
+            .unwrap();
+            let mut sink = Sha256Sink::new();
             serde_json::to_writer(
                 &mut sink,
                 &(
@@ -4761,7 +4583,7 @@ mod execution_demand {
             .unwrap();
             core.write_canonical_wire(&mut sink).unwrap();
             let source_fingerprint = hex_digest(&sink.finish().1);
-            let mut observation_sink = alfars_core::resource::Sha256Sink::new();
+            let mut observation_sink = Sha256Sink::new();
             serde_json::to_writer(&mut observation_sink, &observation).unwrap();
             let observation_fingerprint = hex_digest(&observation_sink.finish().1);
             let source_version = DataVersion {
@@ -4821,8 +4643,8 @@ mod execution_demand {
             assert!(digest(expected));
             let path = Path::new(source);
             let path_bytes = add(capture_path_bytes(source).unwrap(), SMALL_SCRATCH).unwrap();
-            let mut ledger = AllocationLedger::new(CAP);
-            charge(&mut ledger, add(SEED_MAX, path_bytes).unwrap()).unwrap();
+            let mut remaining = CAP;
+            spend(&mut remaining, add(SEED_MAX, path_bytes).unwrap()).unwrap();
             let encoded = super::super::super::account_market::read_regular_nofollow(
                 path.parent().unwrap(),
                 path.file_name().unwrap().to_str().unwrap(),
@@ -4831,19 +4653,15 @@ mod execution_demand {
             .unwrap();
             assert!(encoded.capacity() <= SEED_MAX);
             assert_eq!(hex_digest(&Sha256::digest(&encoded)), expected);
-            let seed = DataExecutionPrices::reopen_evidence(
-                &encoded,
-                CAP.checked_sub(ledger.current()).unwrap(),
-            )
-            .unwrap();
+            let seed = DataExecutionPrices::reopen_evidence(&encoded, remaining).unwrap();
             let seed_bytes = seed.retained_allocation_bytes().unwrap();
-            charge(&mut ledger, seed_bytes).unwrap();
+            spend(&mut remaining, seed_bytes).unwrap();
             assert_eq!(seed.instruments().len(), 316);
             assert_eq!(seed.symbols().len(), 316);
             assert_eq!(seed.metadata.source_name, "tushare_daily");
             assert!(seed.instruments().windows(2).all(|pair| pair[0] < pair[1]));
-            let mut instruments = reserve(&mut ledger, 316).unwrap();
-            let mut symbols = reserve(&mut ledger, 316).unwrap();
+            let mut instruments = reserve(&mut remaining, 316).unwrap();
+            let mut symbols = reserve(&mut remaining, 316).unwrap();
             for (id, symbol) in seed.instruments().iter().zip(seed.symbols()) {
                 assert!(!symbol.is_empty() && symbol.len() <= 64);
                 assert_eq!(
@@ -4852,10 +4670,7 @@ mod execution_demand {
                 );
                 assert!(!symbols.iter().any(|prior: &String| prior == symbol));
                 instruments.push(*id);
-                symbols.push(
-                    alfars_core::resource::copy_string(&mut ledger, symbol, "large fixture roster")
-                        .unwrap(),
-                );
+                symbols.push(symbol.to_owned());
             }
             let roster_bytes = add(
                 capacity(&instruments).unwrap(),
@@ -4934,8 +4749,8 @@ mod execution_demand {
             )
             .unwrap();
             assert!(add(context, lease_bytes).unwrap() <= CAP);
-            let mut axis_ledger = AllocationLedger::new(axis_extra);
-            let mut symbol_refs = reserve(&mut axis_ledger, ASSETS).unwrap();
+            let mut axis_remaining = axis_extra;
+            let mut symbol_refs = reserve(&mut axis_remaining, ASSETS).unwrap();
             symbol_refs.extend(symbols.iter().map(String::as_str));
             let data = super::super::super::testkit::tushare_daily_symbols_window(
                 "execution_demand_large_capture_real",
@@ -4968,8 +4783,14 @@ mod execution_demand {
             assert!(execution_as_of >= data.as_of);
             let dates = data.calendar.semantics().trading_days_in(data.window);
             assert!((436..=MAX_DATES).contains(&dates.len()));
-            assert_eq!(dates.first().unwrap().date(), data.window.start);
-            assert_eq!(dates.last().unwrap().date(), data.window.end);
+            assert_eq!(
+                dates.first().copied().unwrap(),
+                TradingDate::from(data.window.start())
+            );
+            assert_eq!(
+                dates.last().copied().unwrap(),
+                TradingDate::from(data.window.end())
+            );
             let fields = ["adj_factor", "close", "vwap"].map(FieldName::new).to_vec();
             let cells = mul(dates.len(), ASSETS).unwrap();
             let slots = mul(cells, fields.len()).unwrap();
@@ -4983,12 +4804,12 @@ mod execution_demand {
             )
             .unwrap();
             assert!(add(retained, context).unwrap() <= CAP);
-            let mut ledger = AllocationLedger::new(CAP);
-            charge(&mut ledger, add(context, lease_bytes).unwrap()).unwrap();
-            let mut seen = filled(&mut ledger, ASSETS, 0u8).unwrap();
+            let mut remaining = CAP;
+            spend(&mut remaining, add(context, lease_bytes).unwrap()).unwrap();
+            let mut seen = filled(&mut remaining, ASSETS, 0u8).unwrap();
             assert!(capacity(&seen).unwrap() <= ASSETS);
-            let mut values = filled(&mut ledger, slots, f64::NAN).unwrap();
-            let mut missing = filled(&mut ledger, slots, Some(MissingReason::Missing)).unwrap();
+            let mut values = filled(&mut remaining, slots, f64::NAN).unwrap();
+            let mut missing = filled(&mut remaining, slots, Some(MissingReason::Missing)).unwrap();
             let actual_planes =
                 add(capacity(&values).unwrap(), capacity(&missing).unwrap()).unwrap();
             let logical_planes = mul(
@@ -5023,14 +4844,17 @@ mod execution_demand {
                 assert_eq!(table.as_str(), FIXTURE_OBSERVATION_TABLES[index]);
                 assert_eq!(observed, &acquisition_observation[index]);
             }
-            let admitted_live = add(retained, context).unwrap().max(ledger.current());
+            let admitted_live = add(retained, context).unwrap().max(CAP - remaining);
             let observation_grant = CAP.checked_sub(admitted_live).unwrap();
             fixture_partition_bound(&root, None, observation_grant);
             let read = source.begin_bounded_read(data.window).unwrap();
             assert_eq!(read.len(), dates.len());
             assert_eq!(read.received_at(), data.as_of);
             for (t, date) in dates.iter().enumerate() {
-                let day = date.date().as_naive().format("%Y%m%d").to_string();
+                let day = chrono::NaiveDate::try_from(Date::try_from(*date).unwrap())
+                    .unwrap()
+                    .format("%Y%m%d")
+                    .to_string();
                 assert_eq!(read.date(t), Some(day.as_str()));
                 fixture_partition_bound(&root, Some(&day), observation_grant);
                 let clean = data
@@ -5082,10 +4906,15 @@ mod execution_demand {
             assert_eq!(acquisition_observation, closing_observation);
             assert_eq!(execution_as_of, closing_as_of);
             drop(closing_observation);
-            let core =
-                PanelCore::try_new(fields.len(), dates, instruments.clone(), values, missing)
-                    .unwrap();
-            let mut sink = alfars_core::resource::Sha256Sink::new();
+            let core = PanelCore::try_new(
+                fields.len(),
+                dates.to_vec(),
+                instruments.clone(),
+                values,
+                missing,
+            )
+            .unwrap();
+            let mut sink = Sha256Sink::new();
             serde_json::to_writer(
                 &mut sink,
                 &(
@@ -5101,7 +4930,7 @@ mod execution_demand {
             .unwrap();
             core.write_canonical_wire(&mut sink).unwrap();
             let source_fingerprint = hex_digest(&sink.finish().1);
-            let mut observation_sink = alfars_core::resource::Sha256Sink::new();
+            let mut observation_sink = Sha256Sink::new();
             serde_json::to_writer(&mut observation_sink, &observation).unwrap();
             let source_version = DataVersion {
                 dataset: data.table.1,
@@ -5182,8 +5011,14 @@ mod execution_demand {
             assert_eq!(prices.instruments().len(), 316);
             assert_eq!(prices.output_start(), 0);
             assert_eq!(prices.parent_version().dates.as_slice(), prices.dates());
-            assert_eq!(prices.dates().first().unwrap().date(), window.start);
-            assert_eq!(prices.dates().last().unwrap().date(), window.end);
+            assert_eq!(
+                prices.dates().first().copied().unwrap(),
+                TradingDate::from(window.start())
+            );
+            assert_eq!(
+                prices.dates().last().copied().unwrap(),
+                TradingDate::from(window.end())
+            );
             assert!((436..=732).contains(&prices.dates().len()));
             assert!(prices.prefix_nodes.is_empty());
             for asset in 0..316 {
@@ -5307,7 +5142,7 @@ mod execution_demand {
             let observed = Capture {
                 schema: "execution-large-data-capture.v1",
                 origin: "data_attachment",
-                source_id: alfars_core::build_info::source_build_id(),
+                source_id: alfars_core::provenance::source_build_id(),
                 seed_sha256: option_env!("ALFARS_TEST_EXECUTION_LARGE_SEED_SHA256").unwrap(),
                 payload_sha256: &frame_sha256,
                 execution_fingerprint: prices.fingerprint(),
@@ -5338,7 +5173,7 @@ mod execution_demand {
             file.sync_all().unwrap();
             println!(
                 "EXECUTION_LARGE_DATA_CAPTURE source_id={} origin=data_attachment bytes={} chunk_bytes={} full_chunks={} remainder={} parent_dates={} output_start={} output_dates={} assets={} input_bytes={} owner_bytes={} lease_bytes={} context_bytes={}",
-                alfars_core::build_info::source_build_id(),
+                alfars_core::provenance::source_build_id(),
                 wire,
                 CHUNK,
                 wire / CHUNK,
@@ -5372,8 +5207,8 @@ mod execution_demand {
                 .unwrap();
             let column = inputs.instruments().binary_search(&instrument).unwrap();
             assert_eq!(
-                inputs.dates()[0].date(),
-                Date::from_civil(2006, 3, 17).unwrap()
+                inputs.dates()[0],
+                TradingDate::from(Date::from_civil(2006, 3, 17).unwrap())
             );
             assert_eq!(
                 inputs.raw.field_values(&FieldName::new("close")).unwrap()[column].to_bits(),
@@ -5413,8 +5248,8 @@ mod execution_demand {
                 .unwrap();
             assert_eq!(prices.symbols(), &["000620.SZ"]);
             assert_eq!(
-                prices.parent_version().dates[0].date(),
-                Date::from_civil(2006, 3, 17).unwrap()
+                prices.parent_version().dates[0],
+                TradingDate::from(Date::from_civil(2006, 3, 17).unwrap())
             );
             assert_eq!(prices.close_anchor_rows[0], 0);
             assert_eq!(prices.anchors[0].to_bits(), 1.974f64.to_bits());
@@ -5437,7 +5272,7 @@ mod execution_demand {
             let barrier = prices
                 .dates()
                 .iter()
-                .position(|date| date.date() == Date::from_civil(2006, 4, 3).unwrap())
+                .position(|&date| date == TradingDate::from(Date::from_civil(2006, 4, 3).unwrap()))
                 .unwrap();
             assert_eq!(prices.output_whole_day[barrier], 0);
             assert!(absent(prices.close()[barrier]));
@@ -5446,7 +5281,7 @@ mod execution_demand {
             assert_eq!(prices.execution_kind[barrier], 0);
             println!(
                 "EXECUTION_GENUINE_CARRY source_id={} as_of={} instrument={} parent_dates={} output_start={} output_dates={} prefix_nodes={} reset_raw_bits={:016x} factor_bits={:016x} carry_close_bits={:016x} carry_execution_bits={:016x} barrier_close_bits={:016x} barrier_execution_bits={:016x}",
-                alfars_core::build_info::source_build_id(),
+                alfars_core::provenance::source_build_id(),
                 prices.parent_version().as_of_micros,
                 instrument.as_u64(),
                 prices.parent_version().dates.len(),
@@ -5531,10 +5366,10 @@ mod execution_demand {
                 .position(|s| s == "000620.SZ")
                 .unwrap();
             assert_eq!(
-                prices.parent_version().dates[0].date(),
-                Date::from_civil(2006, 3, 17).unwrap()
+                prices.parent_version().dates[0],
+                TradingDate::from(Date::from_civil(2006, 3, 17).unwrap())
             );
-            assert_eq!(prices.dates()[0].date(), window.start);
+            assert_eq!(prices.dates()[0], TradingDate::from(window.start()));
             let raw_target = inputs
                 .instruments()
                 .binary_search(&instruments[target])
@@ -5551,13 +5386,13 @@ mod execution_demand {
                     .is_some()
             );
             assert!(absent(prices.factors[target]));
-            let expected_anchor = Date::from_civil(2006, 10, 26).unwrap();
+            let expected_anchor = TradingDate::from(Date::from_civil(2006, 10, 26).unwrap());
             assert_eq!(
-                prices.parent_version().dates[prices.close_anchor_rows[target]].date(),
+                prices.parent_version().dates[prices.close_anchor_rows[target]],
                 expected_anchor
             );
             assert_eq!(
-                prices.parent_version().dates[prices.execution_anchor_rows[target]].date(),
+                prices.parent_version().dates[prices.execution_anchor_rows[target]],
                 expected_anchor
             );
             assert_eq!(prices.anchors[target].to_bits(), 1.0f64.to_bits());
@@ -5617,7 +5452,7 @@ mod execution_demand {
                     &scope,
                 )
                 .unwrap();
-            let mut sink = alfars_core::resource::Sha256Sink::new();
+            let mut sink = Sha256Sink::new();
             if let Some(destination) = option_env!("ALFARS_TEST_EXECUTION_RAW_CAPTURE_PATH") {
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
@@ -5770,57 +5605,15 @@ mod execution_demand {
                     u64::from_le_bytes(encoded[MAGIC.len()..MAGIC.len() + 8].try_into().unwrap())
                         as usize;
                 let metadata_bytes = &encoded[MAGIC.len() + 8..MAGIC.len() + 8 + metadata_len];
-                let mut sizing = AllocationLedger::new(CAP);
-                let sublimit = sizing.limit() / 2;
-                let overlap = mul(2, sublimit).unwrap();
-                charge(&mut sizing, overlap).unwrap();
-                let mut probe = AllocationLedger::new(sublimit);
-                let proxy = alfars_core::resource::parse_bounded_json(
-                    metadata_bytes,
-                    metadata_limits(metadata_len),
-                    &mut probe,
-                )
-                .unwrap();
-                let typed_bytes = typed_metadata_capacity(&proxy).unwrap();
-                let fixed = metadata_fixed_bytes().unwrap();
-                let exact = add(fixed, mul(2, probe.peak()).unwrap()).unwrap().max(
-                    add(
-                        fixed,
-                        add(probe.current(), mul(2, typed_bytes).unwrap()).unwrap(),
-                    )
-                    .unwrap(),
-                );
-                drop(proxy);
-                sizing.release(overlap);
-                let mut admitted = AllocationLedger::new(exact);
-                charge(&mut admitted, fixed).unwrap();
+                let mut admitted = CAP;
                 let metadata = decode_execution_metadata(metadata_bytes, &mut admitted).unwrap();
                 assert_eq!(metadata.parent_version, prices.metadata.parent_version);
                 assert_eq!(metadata.symbols, prices.metadata.symbols);
-                assert_eq!(
-                    admitted.current(),
-                    add(
-                        add(std::mem::size_of::<DataExecutionPrices>(), SMALL_SCRATCH).unwrap(),
-                        metadata_heap_bytes(&metadata).unwrap()
-                    )
-                    .unwrap()
-                );
-                drop(metadata);
-                let mut short = AllocationLedger::new(exact - 1);
-                charge(&mut short, fixed).unwrap();
+                let mut short = metadata_len.saturating_sub(1);
                 assert!(matches!(
                     decode_execution_metadata(metadata_bytes, &mut short),
                     Err(DataError::ResourceLimit { .. })
                 ));
-                assert!(matches!(
-                    typed_vec_capacity::<String>(usize::MAX),
-                    Err(DataError::ResourceLimit { .. })
-                ));
-                println!(
-                    "EXECUTION_METADATA_ADMISSION exact={exact} short={} typed_backing={typed_bytes} parser_peak={} genuine_frame=true",
-                    exact - 1,
-                    probe.peak()
-                );
             }
             let copy = || DataExecutionPrices::reopen_evidence(&encoded, CAP).unwrap();
             let reject = |owner: &DataExecutionPrices| {

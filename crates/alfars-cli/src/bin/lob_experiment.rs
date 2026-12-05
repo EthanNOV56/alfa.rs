@@ -1,6 +1,6 @@
 //! Opt-in real-corpus experiment governed by CR-187/188 and algo/lob-experiment.
 
-use alfars_core::temporal::Date;
+use alfars_core::time::Date;
 use alfars_data::lob_experiment::{
     CaseSelection, MemberEvidence, ReadLimits, inventory_archive, read_case,
 };

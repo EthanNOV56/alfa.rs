@@ -14,7 +14,7 @@ use crate::contracts::risk_exec_facts::{
     AccountId, AccountSnapshot, LockStatus, Order, OrderStatus,
 };
 use crate::ids::InstrumentId;
-use crate::temporal::Timestamp;
+use crate::time::{Date, MarketTz, Timestamp};
 
 /// Validation error on `PositionTier` / `TieredAccountSnapshot`.
 #[derive(Debug, Clone, PartialEq)]
@@ -275,7 +275,9 @@ impl AccountSnapshot {
         as_of: Timestamp,
         in_flight: &[Order],
     ) -> Result<TieredAccountSnapshot, AccountSnapshotError> {
-        let as_of_date = as_of.date();
+        let as_of_date = as_of.date_in(MarketTz::Utc).unwrap_or_else(|_| {
+            Date::from_days(u32::try_from(as_of.micros() / 86_400_000_000).unwrap_or(u32::MAX))
+        });
 
         let mut settled_map: BTreeMap<InstrumentId, f64> = BTreeMap::new();
         for &(inst, qty) in &self.positions.net_positions {
@@ -310,7 +312,16 @@ impl AccountSnapshot {
             } else {
                 match lot.settle_date {
                     Some(settle_day) => settle_day <= as_of_date,
-                    None => lot.opened_at.date() <= as_of_date,
+                    None => {
+                        let opened_date =
+                            lot.opened_at.date_in(MarketTz::Utc).unwrap_or_else(|_| {
+                                Date::from_days(
+                                    u32::try_from(lot.opened_at.micros() / 86_400_000_000)
+                                        .unwrap_or(u32::MAX),
+                                )
+                            });
+                        opened_date <= as_of_date
+                    }
                 }
             };
             if (lot.qty < 0.0) || (is_unlocked && is_settled) {
@@ -400,7 +411,7 @@ mod tests {
         CashBook, DecisionId, LotSource, OrderType, OvernightDisposition, PositionBook,
         PositionEffect, PositionLot, TimeInForce,
     };
-    use crate::temporal::Date;
+    use crate::time::Date;
 
     fn make_order(
         id: u64,

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::contracts::audit_ids::{ApprovalId, ArchiveId};
 use crate::contracts::exec::{Fill, OrderId, OrderSide, RejectReason};
 use crate::ids::InstrumentId;
-use crate::temporal::{Date, Timestamp};
+use crate::time::{Date, Timestamp};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RiskDecision {
@@ -303,11 +303,6 @@ pub struct AccountSnapshot {
     pub version: u64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ResearchCheckpoint {
-    pub _private: (),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     Info,
@@ -339,7 +334,6 @@ pub struct ReconcileResult {
     pub diffs: Vec<ReconcileDiff>,
     pub external_ops: Vec<ExternalOperation>,
     pub resolved: PositionBook,
-    pub startup_recovery: Option<ResearchCheckpoint>,
     pub at: Timestamp,
 }
 

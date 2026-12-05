@@ -308,7 +308,7 @@ fn opt_compact_controls_reject_foreign_real() {
 
 #[test]
 fn opt_compact_controls_resource_real() {
-    use alfars_core::temporal::{Date, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
+    use alfars_core::time::{Date, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
     use alfars_data::universe::{UniverseDefinition, UniverseLake};
     use alfars_data::{Master, SyncMode};
     use alfars_risk::{ExposurePreprocessDeclaration, StyleExposureInput};

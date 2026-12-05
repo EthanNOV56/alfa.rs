@@ -44,7 +44,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use alfars_core::contracts::audit_ids::{ApprovalId, DecisionEventId};
-use alfars_core::temporal::{Duration, Frequency, Timestamp};
+use alfars_core::time::{Duration, Frequency, Timestamp};
 use alfars_data::{DataVersion, QualityMark};
 use alfars_expr::registry::{
     CoverageDecl, FactorContract, GateEvidence, MarketParamsDecl, PremiseDecl,
@@ -694,11 +694,11 @@ pub struct FactorContractId(pub u64);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreeWindowDecl {
-    pub train: alfars_core::temporal::DateRange,
-    pub validation: alfars_core::temporal::DateRange,
-    pub test: Option<alfars_core::temporal::DateRange>,
-    pub cutoff: alfars_core::temporal::ResearchCutoff,
-    pub fixed_anchor: Option<alfars_core::temporal::DateRange>,
+    pub train: alfars_core::time::DateRange,
+    pub validation: alfars_core::time::DateRange,
+    pub test: Option<alfars_core::time::DateRange>,
+    pub cutoff: alfars_core::time::ResearchCutoff,
+    pub fixed_anchor: Option<alfars_core::time::DateRange>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -715,7 +715,7 @@ pub struct MineFingerprint {
 pub struct RollingMineRule {
     pub slide: Duration,
     pub succession_criteria: String,
-    pub anchor: alfars_core::temporal::DateRange,
+    pub anchor: alfars_core::time::DateRange,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1130,7 +1130,7 @@ fn three_window_cutoff_check(window: &ThreeWindowDecl) -> Result<(), MineError> 
         .chain(std::iter::once(&window.validation))
         .chain(window.test.iter())
     {
-        let end = alfars_core::temporal::TradingDate::from_days(u64::from(range.end.0));
+        let end = alfars_core::time::TradingDate::from(range.end());
         if !window.cutoff.admits_research_date(end) {
             return Err(MineError::CutoffViolation);
         }

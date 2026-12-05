@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use alfars_core::ids::InstrumentId;
-use alfars_core::temporal::{Timestamp, TradingDate};
+use alfars_core::time::{Timestamp, TradingDate};
 
 use super::constraints::ConstraintSource;
 use super::error::FeasibilityError;
@@ -43,7 +43,6 @@ pub struct ConstraintViolation {
 pub struct NumericalQualityMarkers {
     pub condition_number: Option<f64>,
     pub solve_status: SolveStatus,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub constraint_violations: Vec<ConstraintViolation>,
 }
 
@@ -51,25 +50,16 @@ pub struct NumericalQualityMarkers {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Book {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     rebalance_dates: Vec<TradingDate>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     assets: Vec<InstrumentId>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     quality_markers: Vec<NumericalQualityMarkers>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     relax_events: Vec<RelaxEvent>,
     source: BookSource,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     weights_artifact: String,
     #[serde(default)]
     neutral_rebalance_at: Option<Timestamp>,
-    #[serde(
-        default,
-        deserialize_with = "alfars_core::resource::deserialize_option_string"
-    )]
+    #[serde(default)]
     neutral_signal_fingerprint: Option<String>,
 }
 
@@ -94,7 +84,11 @@ impl Book {
         let preimage = serde_json::to_vec(&(
             "alfars.opt-book.v1",
             rebalance_at.micros(),
-            assets.iter().map(InstrumentId::as_u64).collect::<Vec<_>>(),
+            assets
+                .iter()
+                .copied()
+                .map(InstrumentId::as_u64)
+                .collect::<Vec<_>>(),
             quality_markers,
             weight_artifact,
             signal_fingerprint,
@@ -124,11 +118,11 @@ impl Book {
             });
         }
         let rebalance_dates = vec![
-            alfars_core::temporal::shanghai_trading_date(rebalance_at).map_err(|error| {
-                FeasibilityError::Declaration {
+            rebalance_at
+                .trading_date_in(alfars_core::time::MarketTz::AsiaShanghai)
+                .map_err(|error| FeasibilityError::Declaration {
                     reason: format!("neutral Book rebalance date is invalid: {error}"),
-                }
-            })?,
+                })?,
         ];
         let quality_markers = vec![markers];
         let fingerprint = Self::verified_fingerprint(
@@ -165,13 +159,11 @@ impl Book {
         if self.source != BookSource::Optimized
             || !self.relax_events.is_empty()
             || self.rebalance_dates
-                != [
-                    alfars_core::temporal::shanghai_trading_date(rebalance_at).map_err(
-                        |error| FeasibilityError::Declaration {
-                            reason: format!("neutral Book rebalance date is invalid: {error}"),
-                        },
-                    )?,
-                ]
+                != [rebalance_at
+                    .trading_date_in(alfars_core::time::MarketTz::AsiaShanghai)
+                    .map_err(|error| FeasibilityError::Declaration {
+                        reason: format!("neutral Book rebalance date is invalid: {error}"),
+                    })?]
             || self.fingerprint
                 != Self::verified_fingerprint(
                     rebalance_at,

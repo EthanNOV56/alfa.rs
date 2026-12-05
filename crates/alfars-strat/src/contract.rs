@@ -6,7 +6,7 @@ use crate::stream::{FitAccumulator, StreamCombiner};
 use crate::synthesis;
 use crate::version::{SynthesisParamVersion, SynthesisParamVersionId};
 use crate::weight::{WeightAdjustmentRecord, WeightVersion};
-use alfars_core::temporal::{DateRange, Timestamp};
+use alfars_core::time::{DateRange, Timestamp};
 use alfars_data::ColumnSlice;
 use alfars_expr::FactorValue;
 use serde::{Deserialize, Serialize};
@@ -72,9 +72,9 @@ impl StratContract {
     pub fn preview(
         method: &crate::BuiltinMethod,
         panels: &[&alfars_data::PanelWire],
-        ledger: &mut alfars_core::resource::AllocationLedger,
+        max_bytes: usize,
     ) -> Result<SignalValues, StratError> {
-        synthesis::preview(method, panels, ledger)
+        synthesis::preview(method, panels, max_bytes)
     }
 
     /// Extended stateless preview with standardized methods, weights, PIT mask, and missing policy.
@@ -84,9 +84,9 @@ impl StratContract {
         weights: Option<&[f64]>,
         mask: Option<&[bool]>,
         missing_policy: synthesis::MissingPolicy,
-        ledger: &mut alfars_core::resource::AllocationLedger,
+        max_bytes: usize,
     ) -> Result<SignalValues, StratError> {
-        synthesis::preview_ext(method, panels, weights, mask, missing_policy, ledger)
+        synthesis::preview_ext(method, panels, weights, mask, missing_policy, max_bytes)
     }
 
     pub fn new(
@@ -104,7 +104,7 @@ impl StratContract {
             sampling,
             missing,
             // cr-047: contract-freeze timestamp awaits wiring injection (formal channel follows the global-seam CR; transfer registered)
-            frozen_at: Timestamp::from_u64(0),
+            frozen_at: Timestamp::from_micros(0),
         }
     }
 
@@ -154,7 +154,7 @@ impl StratContract {
                 let id = SynthesisParamVersionId::new(format!(
                     "{}#{:?}",
                     self.fingerprint(),
-                    forward_returns.window.start
+                    forward_returns.window.start()
                 ));
                 let version = WeightVersion::new(id, weights, record.clone());
                 let version = match payload {
@@ -241,8 +241,8 @@ pub fn window_from_factors(factors: &[FactorValue]) -> Result<DateRange, StratEr
     let end = dates.last().ok_or_else(|| StratError::FitInput {
         detail: "no dates for window derivation".into(),
     })?;
-    let start = alfars_core::temporal::Date::from_days(start.0 as u32);
-    let end = alfars_core::temporal::Date::from_days(end.0 as u32);
+    let start = alfars_core::time::Date::from_days(start.0 as u32);
+    let end = alfars_core::time::Date::from_days(end.0 as u32);
     DateRange::new(start, end).ok_or_else(|| StratError::FitInput {
         detail: "invalid window from factor rows".into(),
     })

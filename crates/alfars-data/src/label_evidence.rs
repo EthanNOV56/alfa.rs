@@ -1,15 +1,12 @@
 //! Shared factor label evidence DTOs used by both `strat` and `diag`.
 
 use crate::{StablePanelVersion, StablePriceBasis};
+use alfars_core::codec::wire::{WireError, canonical_wire, decode_canonical_wire};
 use alfars_core::ids::InstrumentId;
-use alfars_core::owner_wire::{
-    DiagError, canonical_owner_wire as canonical_wire,
-    decode_canonical_owner_wire as decode_canonical_wire,
-};
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 use sha2::{Digest, Sha256};
 
-fn digest<T: serde::Serialize>(value: &T) -> Result<String, DiagError> {
+fn digest<T: serde::Serialize>(value: &T) -> Result<String, WireError> {
     let bytes = canonical_wire(value)?;
     Ok(format!("{:x}", Sha256::digest(&bytes)))
 }
@@ -54,7 +51,7 @@ pub struct FactorLabelEvidence {
 }
 
 impl FactorLabelEvidence {
-    pub fn legacy_fingerprints_for_test(&self) -> Result<(String, String), DiagError> {
+    pub fn legacy_fingerprints_for_test(&self) -> Result<(String, String), WireError> {
         let panel_bytes = serde_json::to_vec(&(
             self.panel.schema_version.as_str(),
             &self.panel.dates,
@@ -62,7 +59,7 @@ impl FactorLabelEvidence {
             &self.panel.values,
             &self.panel.missing,
         ))
-        .map_err(|_| DiagError::InvalidInput)?;
+        .map_err(|_| WireError::InvalidInput)?;
         let evidence_bytes = serde_json::to_vec(&(
             self.schema_version.as_str(),
             self.caliber,
@@ -70,14 +67,14 @@ impl FactorLabelEvidence {
             &self.source_input_version,
             self.source_payload_fingerprint.as_str(),
         ))
-        .map_err(|_| DiagError::InvalidInput)?;
+        .map_err(|_| WireError::InvalidInput)?;
         Ok((
             format!("{:x}", Sha256::digest(panel_bytes)),
             format!("{:x}", Sha256::digest(evidence_bytes)),
         ))
     }
 
-    pub fn validate(&self) -> Result<(), DiagError> {
+    pub fn validate(&self) -> Result<(), WireError> {
         let panel_hash = digest(&(
             self.panel.schema_version.as_str(),
             &self.panel.dates,
@@ -97,7 +94,7 @@ impl FactorLabelEvidence {
             .dates
             .len()
             .checked_mul(self.panel.instruments.len())
-            .ok_or(DiagError::InvalidInput)?;
+            .ok_or(WireError::InvalidInput)?;
         if self.schema_version != "factor-label-evidence.v3"
             || self.panel.schema_version != "factor-label-panel.v3"
             || self.panel.values.len() != cells
@@ -117,21 +114,21 @@ impl FactorLabelEvidence {
             || panel_hash != self.panel.payload_fingerprint
             || evidence_hash != self.deterministic_fingerprint
         {
-            return Err(DiagError::InvalidInput);
+            return Err(WireError::InvalidInput);
         }
         Ok(())
     }
 
-    pub fn encode_canonical(&self) -> Result<Vec<u8>, DiagError> {
+    pub fn encode_canonical(&self) -> Result<Vec<u8>, WireError> {
         self.validate()?;
         canonical_wire(self)
     }
 
-    pub fn decode_canonical(bytes: &[u8]) -> Result<Self, DiagError> {
+    pub fn decode_canonical(bytes: &[u8]) -> Result<Self, WireError> {
         let value: Self = decode_canonical_wire(bytes)?;
         value.validate()?;
         if value.encode_canonical()? != bytes {
-            return Err(DiagError::InvalidInput);
+            return Err(WireError::NonCanonical);
         }
         Ok(value)
     }

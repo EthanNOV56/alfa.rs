@@ -17,13 +17,7 @@ impl fmt::Display for AuditIdError {
 
 impl std::error::Error for AuditIdError {}
 
-fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .as_bytes()
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-}
+use crate::ids::digest::is_valid_sha256_hex;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ApprovalId(pub u64);
@@ -58,7 +52,7 @@ impl DecisionEventId {
 
     pub fn parse(value: impl Into<String>) -> Result<Self, AuditIdError> {
         let value = value.into();
-        if !is_sha256_hex(&value) {
+        if !is_valid_sha256_hex(&value) {
             return Err(AuditIdError {
                 detail: "DecisionEventId must contain exactly 64 lowercase hexadecimal characters"
                     .into(),

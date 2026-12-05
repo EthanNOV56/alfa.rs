@@ -258,7 +258,7 @@ fn validate_sha256(value: &str, name: &str) -> Result<(), LabError> {
 mod lane6_tests {
     use super::*;
     use crate::{AlfarsLab, ErrorClass, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec};
-    use alfars_core::temporal::{Date, DateRange, FrozenClock, Timestamp};
+    use alfars_core::time::{Date, DateRange, FrozenClock, Timestamp};
     use alfars_data::{DatasetHandle, StorageHandle};
     use alfars_expr::registry::GateEvidence;
     use alfars_persistence::PersistenceStore;
@@ -893,12 +893,12 @@ mod lane6_tests {
         });
         pool.insert(
             alfars_data::InstrumentId::new(1),
-            alfars_core::temporal::TradingDate::from_days(1),
+            alfars_core::time::TradingDate::from_days(1),
             close,
         );
         pool.insert(
             alfars_data::InstrumentId::new(1),
-            alfars_core::temporal::TradingDate::from_days(2),
+            alfars_core::time::TradingDate::from_days(2),
             prices[1],
         );
         research.bind_data_pool(pool);
@@ -928,7 +928,7 @@ mod lane6_tests {
             retry: RetryPolicy {
                 error_class: ErrorClass::NonRetryable,
                 max_attempts: 0,
-                backoff: alfars_core::temporal::Duration::from_micros(0),
+                backoff: alfars_core::time::Duration::from_micros(0),
             },
             depends_on: vec![],
         };
@@ -1039,12 +1039,12 @@ mod lane6_tests {
         });
         prod_pool.insert(
             alfars_data::InstrumentId::new(1),
-            alfars_core::temporal::TradingDate::from_days(1),
+            alfars_core::time::TradingDate::from_days(1),
             close,
         );
         prod_pool.insert(
             alfars_data::InstrumentId::new(1),
-            alfars_core::temporal::TradingDate::from_days(2),
+            alfars_core::time::TradingDate::from_days(2),
             prices[1],
         );
         prod.bind_data_pool(prod_pool);
@@ -1136,7 +1136,7 @@ mod lane6_tests {
             retry: RetryPolicy {
                 error_class: ErrorClass::NonRetryable,
                 max_attempts: 0,
-                backoff: alfars_core::temporal::Duration::from_micros(0),
+                backoff: alfars_core::time::Duration::from_micros(0),
             },
             depends_on: vec![],
         };

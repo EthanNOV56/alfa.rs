@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use alfars_core::temporal::{Frequency, ResearchCutoff, TradingDate, VisibilityCtx};
+use alfars_core::time::{Frequency, ResearchCutoff, TradingDate, VisibilityCtx};
 use chrono::{Datelike, NaiveDateTime, TimeZone, Utc};
 
 use super::{
@@ -158,53 +158,30 @@ impl PortfolioMarketBoundaryCell {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountMarketSnapshot {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub source_name: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub market_dataset: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub source_configuration_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec_string_pair")]
     pub source_product_fingerprints: Vec<(String, String)>,
     pub research_cutoff_micros: u64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub calendar_fingerprint: String,
     pub predecessor_date: TradingDate,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub predecessor_close: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub predecessor_adjustment_factor: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub warmup_dates: Vec<TradingDate>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub warmup_close: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub warmup_previous_close: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub warmup_adjustment_factor: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub dates: Vec<TradingDate>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub instruments: Vec<InstrumentId>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub close: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub previous_close: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub vwap: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub raw_amount_cny: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub raw_volume_shares: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub adjustment_factor: Vec<Option<f64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub tradable_state: Vec<TradableState>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub panel_versions: Vec<StablePanelVersion>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub state_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 
@@ -542,11 +519,8 @@ pub enum SaleProceedsBuyingPower {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountExecutionRule {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub venue: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub security_type: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub board: String,
     pub minimum_order_quantity: u32,
     pub order_quantity_increment: u32,
@@ -556,9 +530,7 @@ pub struct AccountExecutionRule {
     pub effective_from: TradingDate,
     pub effective_to: Option<TradingDate>,
     pub published_at_micros: u64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub source_url: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub source_sha256: String,
 }
 
@@ -597,26 +569,16 @@ impl AccountExecutionRule {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountRuleSnapshot {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub rule_catalog: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub catalog_format: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub catalog_configuration_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub catalog_content_fingerprint: String,
     pub research_cutoff_micros: u64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub dates: Vec<TradingDate>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub instruments: Vec<InstrumentId>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub rules: Vec<AccountExecutionRule>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub cell_rule_indices: Vec<u32>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec_string_triple")]
     pub source_documents: Vec<(String, String, String)>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 
@@ -1070,8 +1032,10 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 }
 
 fn yyyymmdd(date: TradingDate) -> String {
-    let date = date.date().as_naive();
-    format!("{:04}{:02}{:02}", date.year(), date.month(), date.day())
+    alfars_core::time::Date::try_from(date)
+        .and_then(chrono::NaiveDate::try_from)
+        .map(|date| format!("{:04}{:02}{:02}", date.year(), date.month(), date.day()))
+        .unwrap_or_else(|_| format!("day{}", date.days()))
 }
 
 fn parse_yyyymmdd(value: &str) -> Result<TradingDate, DataError> {
@@ -1087,7 +1051,7 @@ fn parse_yyyymmdd(value: &str) -> Result<TradingDate, DataError> {
     let day = value[6..8]
         .parse::<u8>()
         .map_err(|error| owner_error(format!("invalid rule day: {error}")))?;
-    let date = alfars_core::temporal::Date::from_civil(year, month, day)
+    let date = alfars_core::time::Date::from_civil(year, month, day)
         .ok_or_else(|| owner_error(format!("invalid civil rule date {value:?}")))?;
     Ok(TradingDate::from_days(u64::from(date.days())))
 }
@@ -1794,7 +1758,7 @@ fn resolved_account_axes(
     trade_cal: &arrow::record_batch::RecordBatch,
     metadata: &[(InstrumentId, InstrumentMetadata)],
     instruments: &[InstrumentId],
-    window: alfars_core::temporal::DateRange,
+    window: alfars_core::time::DateRange,
     warmup_span: usize,
     maximum_dates: usize,
     maximum_cells: usize,
@@ -1847,7 +1811,7 @@ fn merge_account_venue_axes(
 
 fn select_account_axes(
     open_dates: &[TradingDate],
-    window: alfars_core::temporal::DateRange,
+    window: alfars_core::time::DateRange,
     warmup_span: usize,
     maximum_dates: usize,
     instruments: &[InstrumentId],
@@ -1860,7 +1824,7 @@ fn select_account_axes(
     }
     let mut dates = reserved_data_vec(maximum_dates.min(open_dates.len()), "requested dates")?;
     for date in open_dates {
-        if window.start <= date.date() && date.date() <= window.end {
+        if TradingDate::from(window.start()) <= *date && *date <= TradingDate::from(window.end()) {
             if dates.len() == maximum_dates {
                 return Err(DataError::ResourceLimit {
                     detail: "account market date axis exceeds max_dates".into(),
@@ -2033,17 +1997,10 @@ impl AssembledDataEnv {
             ));
         }
 
-        let output_bytes = alfars_core::resource::live_bytes(&(&bindings, &lookup))
-            .map_err(|error| owner_error(format!("symbol roster live-byte accounting: {error}")))?;
-        if output_bytes != owned_roster_bytes {
-            return Err(owner_error(
-                "account symbol roster differs from its preflight allocation",
-            ));
-        }
-        if output_bytes > allocation_budget_bytes {
+        if owned_roster_bytes > allocation_budget_bytes {
             return Err(DataError::ResourceLimit {
                 detail: format!(
-                    "account symbol roster needs {output_bytes} logical bytes above its {allocation_budget_bytes}-byte Data budget"
+                    "account symbol roster needs {owned_roster_bytes} logical bytes above its {allocation_budget_bytes}-byte Data budget"
                 ),
             });
         }
@@ -2054,7 +2011,7 @@ impl AssembledDataEnv {
     pub fn account_market_axes(
         &self,
         market_dataset: &str,
-        window: alfars_core::temporal::DateRange,
+        window: alfars_core::time::DateRange,
         visibility: &VisibilityCtx,
         instruments: &[InstrumentId],
         warmup_span: usize,
@@ -2080,13 +2037,13 @@ impl AssembledDataEnv {
             .and_then(|days| days.checked_add(32))
             .ok_or_else(|| owner_error("account calendar metadata window overflow"))?;
         let search_start = window
-            .start
+            .start()
             .add_days(
                 -i64::try_from(search_days)
                     .map_err(|_| owner_error("account calendar metadata window exceeds i64"))?,
             )
             .ok_or_else(|| owner_error("account calendar metadata window underflows"))?;
-        let search_window = alfars_core::temporal::DateRange::new(search_start, window.end)
+        let search_window = alfars_core::time::DateRange::new(search_start, window.end())
             .ok_or_else(|| owner_error("account calendar metadata window is reversed"))?;
         let open_dates = bound_calendar.semantics().trading_days_in(search_window);
         select_account_axes(
@@ -2103,7 +2060,7 @@ impl AssembledDataEnv {
     pub fn account_market_snapshot(
         &self,
         market_dataset: &str,
-        window: alfars_core::temporal::DateRange,
+        window: alfars_core::time::DateRange,
         visibility: &VisibilityCtx,
         instruments: &[InstrumentId],
         warmup_span: usize,
@@ -2483,7 +2440,7 @@ impl AssembledDataEnv {
         };
         output.deterministic_fingerprint = output.computed_fingerprint()?;
         output.validate_owner()?;
-        let live_bytes = alfars_core::resource::live_bytes(&(
+        let live_bytes = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
             &output,
             &metadata,
             &symbols,
@@ -2534,9 +2491,10 @@ impl AssembledDataEnv {
             reserved_data_vec(binding.documents.len(), "rule document roster")?;
         for document in &binding.documents {
             let retained =
-                alfars_core::resource::live_bytes(&source_documents).map_err(|error| {
-                    owner_error(format!("rule document live-byte accounting: {error}"))
-                })?;
+                alfars_core::codec::canonical_json::canonical_json_exact_len(&source_documents)
+                    .map_err(|error| {
+                        owner_error(format!("rule document size accounting: {error}"))
+                    })?;
             let remaining = allocation_budget_bytes
                 .checked_sub(retained)
                 .ok_or_else(|| DataError::ResourceLimit {
@@ -2775,10 +2733,10 @@ impl AssembledDataEnv {
         };
         output.deterministic_fingerprint = output.computed_fingerprint()?;
         output.validate_owner()?;
-        let live_bytes = alfars_core::resource::live_bytes(&(
+        let live_bytes = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
             &csv_bytes, &parsed, &metadata, &output,
         ))
-        .map_err(|error| owner_error(format!("rule owner live-byte accounting: {error}")))?;
+        .map_err(|error| owner_error(format!("rule owner size accounting: {error}")))?;
         if live_bytes > allocation_budget_bytes {
             return Err(DataError::ResourceLimit {
                 detail: format!(
@@ -2801,8 +2759,8 @@ pub fn real_account_test_owners(
     let owners = OWNERS.get_or_init(|| {
         let fixture = crate::testkit::tushare_daily_two_symbols_window(
             anchor,
-            alfars_core::temporal::Date::from_civil(2026, 8, 3).expect("valid real start"),
-            alfars_core::temporal::Date::from_civil(2026, 8, 5).expect("valid real end"),
+            alfars_core::time::Date::from_civil(2026, 8, 3).expect("valid real start"), // policy: allow-expect
+            alfars_core::time::Date::from_civil(2026, 8, 5).expect("valid real end"), // policy: allow-expect
             Some(3),
         );
         let mut instruments = fixture
@@ -2812,11 +2770,8 @@ pub fn real_account_test_owners(
             .collect::<Vec<_>>();
         instruments.sort_unstable();
         let cutoff = fixture.as_of;
-        let visibility = alfars_core::temporal::VisibilityCtx::Research(
-            alfars_core::temporal::ResearchCtx::new(
-                alfars_core::temporal::ResearchCutoff::at(cutoff),
-                0,
-            ),
+        let visibility = alfars_core::time::VisibilityCtx::Research(
+            alfars_core::time::ResearchCtx::new(alfars_core::time::ResearchCutoff::at(cutoff), 0),
         );
         let market = fixture
             .env
@@ -2855,8 +2810,8 @@ pub fn real_corporate_action_account_test_owners(
 
     static OWNERS: OnceLock<(AccountMarketSnapshot, AccountRuleSnapshot)> = OnceLock::new();
     let owners = OWNERS.get_or_init(|| {
-        let date = alfars_core::temporal::Date::from_civil(2024, 6, 14)
-            .expect("valid corporate-action date");
+        let date =
+            alfars_core::time::Date::from_civil(2024, 6, 14).expect("valid corporate-action date"); // policy: allow-expect
         let fixture = crate::testkit::tushare_daily_symbols_window(
             anchor,
             date,
@@ -2871,11 +2826,8 @@ pub fn real_corporate_action_account_test_owners(
             .collect::<Vec<_>>();
         instruments.sort_unstable();
         let cutoff = fixture.as_of;
-        let visibility = alfars_core::temporal::VisibilityCtx::Research(
-            alfars_core::temporal::ResearchCtx::new(
-                alfars_core::temporal::ResearchCutoff::at(cutoff),
-                0,
-            ),
+        let visibility = alfars_core::time::VisibilityCtx::Research(
+            alfars_core::time::ResearchCtx::new(alfars_core::time::ResearchCutoff::at(cutoff), 0),
         );
         let market = fixture
             .env
@@ -3142,8 +3094,8 @@ mod tests {
     fn data_account_symbol_resolver_uses_exact_pit_authority() {
         let fixture = crate::testkit::tushare_daily_two_symbols_window(
             "data_account_symbol_resolver_uses_exact_pit_authority",
-            alfars_core::temporal::Date::from_civil(2026, 8, 3).expect("valid real start"),
-            alfars_core::temporal::Date::from_civil(2026, 8, 5).expect("valid real end"),
+            alfars_core::time::Date::from_civil(2026, 8, 3).expect("valid real start"), // policy: allow-expect
+            alfars_core::time::Date::from_civil(2026, 8, 5).expect("valid real end"), // policy: allow-expect
             Some(3),
         );
         let mut expected = ["600000.SH", "000001.SZ"]
@@ -3166,14 +3118,10 @@ mod tests {
             !fixture.env.symbol_ids.contains_key(&unconfigured.as_u64()),
             "600000.SH must be resolved from stock_basic, not config declarations"
         );
-        let cutoff =
-            alfars_core::temporal::Timestamp::from_civil_utc(2026, 8, 27, 23, 59, 59, 999_999)
-                .expect("valid research cutoff");
-        let visibility = alfars_core::temporal::VisibilityCtx::Research(
-            alfars_core::temporal::ResearchCtx::new(
-                alfars_core::temporal::ResearchCutoff::at(cutoff),
-                0,
-            ),
+        let cutoff = alfars_core::time::Timestamp::from_civil_utc(2026, 8, 27, 23, 59, 59, 999_999)
+            .expect("valid research cutoff");
+        let visibility = alfars_core::time::VisibilityCtx::Research(
+            alfars_core::time::ResearchCtx::new(alfars_core::time::ResearchCutoff::at(cutoff), 0),
         );
         let mut expected_lookup = instruments
             .iter()
@@ -3181,8 +3129,13 @@ mod tests {
             .map(|(ordinal, instrument)| (*instrument, ordinal))
             .collect::<Vec<_>>();
         expected_lookup.sort_unstable_by_key(|(instrument, _)| *instrument);
-        let exact_owned_cap = alfars_core::resource::live_bytes(&(&expected, &expected_lookup))
-            .expect("exact symbol roster live bytes");
+        let exact_owned_cap = 2 * std::mem::size_of::<Vec<()>>()
+            + expected.len()
+                * (std::mem::size_of::<InstrumentId>()
+                    + std::mem::size_of::<String>()
+                    + 9
+                    + std::mem::size_of::<InstrumentId>()
+                    + std::mem::size_of::<usize>());
         assert!(exact_owned_cap > 1);
 
         // `stock_basic` is a nonempty real Arrow decoder result (both
@@ -3228,7 +3181,7 @@ mod tests {
                 .env
                 .resolve_account_instrument_symbols(
                     "stock_1d",
-                    &alfars_core::temporal::VisibilityCtx::Prod(alfars_core::temporal::ProdCtx),
+                    &alfars_core::time::VisibilityCtx::Prod(alfars_core::time::ProdCtx),
                     &instruments,
                     exact_owned_cap,
                 )
@@ -3300,8 +3253,8 @@ mod tests {
             .position(|instrument| instrument == &corporate_id)
             .expect("600406.SH is retained on the real owner axis");
         assert_eq!(
-            corporate_market.predecessor_date.date(),
-            alfars_core::temporal::Date::from_civil(2024, 6, 13).expect("valid predecessor date")
+            alfars_core::time::Date::try_from(corporate_market.predecessor_date).ok(),
+            alfars_core::time::Date::from_civil(2024, 6, 13)
         );
         assert_eq!(corporate_market.predecessor_close[asset], Some(24.14));
         assert_eq!(
@@ -3329,8 +3282,8 @@ mod tests {
 
         let fixture = crate::testkit::tushare_daily_two_symbols_window(
             "data_account_market_rule_owner_real_data_correction_restart_boundary",
-            alfars_core::temporal::Date::from_civil(2026, 8, 3).expect("valid real start"),
-            alfars_core::temporal::Date::from_civil(2026, 8, 5).expect("valid real end"),
+            alfars_core::time::Date::from_civil(2026, 8, 3).expect("valid real start"), // policy: allow-expect
+            alfars_core::time::Date::from_civil(2026, 8, 5).expect("valid real end"), // policy: allow-expect
             Some(3),
         );
         let mut instruments = fixture
@@ -3340,21 +3293,20 @@ mod tests {
             .collect::<Vec<_>>();
         instruments.sort_unstable();
         let before = TradingDate::from_days(u64::from(
-            alfars_core::temporal::Date::from_civil(2026, 7, 3)
+            alfars_core::time::Date::from_civil(2026, 7, 3)
                 .expect("valid pre-boundary date")
                 .days(),
         ));
         let boundary = TradingDate::from_days(u64::from(
-            alfars_core::temporal::Date::from_civil(2026, 7, 6)
+            alfars_core::time::Date::from_civil(2026, 7, 6)
                 .expect("valid boundary date")
                 .days(),
         ));
-        let boundary_visibility = alfars_core::temporal::VisibilityCtx::Research(
-            alfars_core::temporal::ResearchCtx::new(
-                alfars_core::temporal::ResearchCutoff::at(fixture.as_of),
+        let boundary_visibility =
+            alfars_core::time::VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
+                alfars_core::time::ResearchCutoff::at(fixture.as_of),
                 0,
-            ),
-        );
+            ));
         let boundary_rules = fixture
             .env
             .account_rule_snapshot(
@@ -3539,8 +3491,7 @@ mod tests {
             crate::testkit::require_tushare_root("data_account_calendar_pit_coverage_real_data");
         let cfg = pit_config(root.to_str().unwrap());
         let historical =
-            alfars_core::temporal::Timestamp::from_civil_utc(2026, 8, 27, 23, 59, 59, 999_999)
-                .unwrap();
+            alfars_core::time::Timestamp::from_civil_utc(2026, 8, 27, 23, 59, 59, 999_999).unwrap();
         for at in [historical, fixture.as_of] {
             let cutoff = compact_cutoff(at.micros()).unwrap();
             let (batch, identity, observed) =
@@ -3603,15 +3554,15 @@ mod tests {
         // one missing requested session is a hard rejection.
         let td = |year, month, day| {
             TradingDate::from_days(u64::from(
-                alfars_core::temporal::Date::from_civil(year, month, day)
+                alfars_core::time::Date::from_civil(year, month, day)
                     .expect("valid calendar fixture date")
                     .days(),
             ))
         };
         let instrument = market.instruments[0];
-        let window = alfars_core::temporal::DateRange::new(
-            alfars_core::temporal::Date::from_civil(2026, 8, 3).expect("valid start"),
-            alfars_core::temporal::Date::from_civil(2026, 8, 5).expect("valid end"),
+        let window = alfars_core::time::DateRange::new(
+            alfars_core::time::Date::from_civil(2026, 8, 3).expect("valid start"),
+            alfars_core::time::Date::from_civil(2026, 8, 5).expect("valid end"),
         )
         .expect("valid venue window");
         let sse = select_account_axes(
@@ -3686,8 +3637,8 @@ mod tests {
 
         let fixture = crate::testkit::tushare_daily_two_symbols_window(
             "data_account_rule_catalog_no_default_or_cross_source_lane",
-            alfars_core::temporal::Date::from_civil(2026, 8, 3).expect("valid real start"),
-            alfars_core::temporal::Date::from_civil(2026, 8, 5).expect("valid real end"),
+            alfars_core::time::Date::from_civil(2026, 8, 3).expect("valid real start"), // policy: allow-expect
+            alfars_core::time::Date::from_civil(2026, 8, 5).expect("valid real end"), // policy: allow-expect
             Some(3),
         );
         let mut instruments = fixture
@@ -3696,15 +3647,14 @@ mod tests {
             .map(|symbol| super::super::sources::stable_instrument_id(symbol))
             .collect::<Vec<_>>();
         instruments.sort_unstable();
-        let research_visibility = alfars_core::temporal::VisibilityCtx::Research(
-            alfars_core::temporal::ResearchCtx::new(
-                alfars_core::temporal::ResearchCutoff::at(fixture.as_of),
+        let research_visibility =
+            alfars_core::time::VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
+                alfars_core::time::ResearchCutoff::at(fixture.as_of),
                 0,
-            ),
-        );
-        let single_day = alfars_core::temporal::DateRange::new(
-            alfars_core::temporal::Date::from_civil(2026, 8, 3).expect("valid single day"),
-            alfars_core::temporal::Date::from_civil(2026, 8, 3).expect("valid single day"),
+            ));
+        let single_day = alfars_core::time::DateRange::new(
+            alfars_core::time::Date::from_civil(2026, 8, 3).expect("valid single day"),
+            alfars_core::time::Date::from_civil(2026, 8, 3).expect("valid single day"),
         )
         .expect("valid single-session window");
         let axes = fixture
@@ -3726,7 +3676,7 @@ mod tests {
                 .account_market_axes(
                     "stock_1d",
                     fixture.window,
-                    &alfars_core::temporal::VisibilityCtx::Prod(alfars_core::temporal::ProdCtx),
+                    &alfars_core::time::VisibilityCtx::Prod(alfars_core::time::ProdCtx),
                     &instruments,
                     0,
                     10,

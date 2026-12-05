@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::scheduler;
-use alfars_core::temporal::{Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp};
+use alfars_core::time::{Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp};
 use alfars_data::factor_coverage::{DailyFactorCoverage, tests::REAL_LAKE};
 use alfars_data::{
     AssembledDataEnv, FieldName, InstrumentId, MissingReason, Panel, PanelPriceBasis,

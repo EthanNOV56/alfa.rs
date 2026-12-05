@@ -1,21 +1,6 @@
-//! Portfolio errors, Side, and durable multi-Book Portfolio -> T4 declarations.
+//! Portfolio errors and durable multi-Book Portfolio -> T4 DTO declarations.
 
 use std::fmt;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Side {
-    Buy,
-    Sell,
-}
-
-impl From<Side> for crate::contracts::exec::OrderSide {
-    fn from(value: Side) -> Self {
-        match value {
-            Side::Buy => Self::Buy,
-            Side::Sell => Self::Sell,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PortfolioError {
@@ -81,16 +66,16 @@ use crate::contracts::exec_decls::{
 };
 use crate::contracts::opt_ids::OptRunId;
 use crate::ids::InstrumentId;
-use crate::temporal::{Date, DateRange, Timestamp};
+use crate::time::{DateRange, Timestamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 macro_rules! portfolio_id {
     ($name:ident) => {
         #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
-        pub struct $name(#[serde(deserialize_with = "crate::resource::deserialize_string")] String);
+        pub struct $name(String);
 
         impl $name {
             pub fn as_str(&self) -> &str {
@@ -123,11 +108,10 @@ fn invalid(detail: impl Into<String>) -> PortfolioError {
 }
 
 fn fingerprint<T: Serialize>(domain: &[u8], value: &T) -> Result<String, PortfolioError> {
-    let payload = crate::owner_wire::canonical_owner_wire(value).map_err(|error| {
-        PortfolioError::Internal {
+    let payload =
+        crate::codec::wire::canonical_wire(value).map_err(|error| PortfolioError::Internal {
             reason: format!("portfolio canonical encoding failed: {error:?}"),
-        }
-    })?;
+        })?;
     let mut hash = Sha256::new();
     hash.update(domain);
     hash.update((payload.len() as u64).to_be_bytes());
@@ -139,52 +123,11 @@ fn fixed_order_sum(values: &[f64]) -> f64 {
     values.iter().fold(0.0, |sum, value| sum + value)
 }
 
-pub fn project_long_only_weights(original: &[f64]) -> Result<Vec<f64>, PortfolioError> {
-    const TOLERANCE: f64 = 1e-12;
-    let mut effective = Vec::new();
-    effective
-        .try_reserve_exact(original.len())
-        .map_err(|_| PortfolioError::ResourceLimit {
-            detail: "effective long-only weight allocation failed".into(),
-        })?;
-    let mut projected_negative_mass = 0.0_f64;
-    for &weight in original {
-        if !weight.is_finite() || weight < -TOLERANCE {
-            return Err(invalid(format!(
-                "long-only weight lies outside the fixed numerical-zero bridge: weight={weight:.17e}"
-            )));
-        }
-        if weight <= 0.0 {
-            if weight < 0.0 {
-                projected_negative_mass += -weight;
-                if !projected_negative_mass.is_finite() || projected_negative_mass > TOLERANCE {
-                    return Err(invalid(format!(
-                        "aggregate projected negative mass exceeds the fixed numerical-zero bridge: mass={projected_negative_mass:.17e}"
-                    )));
-                }
-            }
-            effective.push(0.0);
-        } else {
-            effective.push(weight);
-        }
-    }
-    let effective_sum = fixed_order_sum(&effective);
-    if !effective_sum.is_finite() || (effective_sum - 1.0).abs() > TOLERANCE {
-        return Err(invalid(format!(
-            "effective long-only weights are not fully invested: sum={effective_sum:.17e}"
-        )));
-    }
-    Ok(effective)
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum PortfolioAllocationDecl {
     Equal,
-    Fixed {
-        #[serde(deserialize_with = "crate::resource::deserialize_vec")]
-        weights: Vec<f64>,
-    },
+    Fixed { weights: Vec<f64> },
 }
 
 impl PortfolioAllocationDecl {
@@ -195,7 +138,7 @@ impl PortfolioAllocationDecl {
         }
     }
 
-    fn resolved(&self, sleeves: usize) -> Result<Vec<f64>, PortfolioError> {
+    pub fn resolved(&self, sleeves: usize) -> Result<Vec<f64>, PortfolioError> {
         if sleeves == 0 {
             return Err(invalid("portfolio allocation requires at least one sleeve"));
         }
@@ -242,9 +185,7 @@ impl PortfolioAllocationDecl {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortfolioSleeveInput {
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     name: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
     ordered_opt_runs: Vec<OptRunId>,
 }
 
@@ -310,7 +251,7 @@ impl PortfolioReconstructionSegmentDecl {
         window: DateRange,
         reconstruction: PortfolioBookReconstructionDecl,
     ) -> Result<Self, PortfolioError> {
-        if window.start > window.end {
+        if window.start() > window.end() {
             return Err(invalid("reconstruction segment window is empty"));
         }
         Ok(Self {
@@ -331,13 +272,9 @@ impl PortfolioReconstructionSegmentDecl {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortfolioMarketDataDecl {
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     market_dataset: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     tick_dataset: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     rule_catalog: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
     reconstruction_segments: Vec<PortfolioReconstructionSegmentDecl>,
 }
 
@@ -363,7 +300,7 @@ impl PortfolioMarketDataDecl {
             return Err(invalid("at least one reconstruction segment is required"));
         }
         for pair in reconstruction_segments.windows(2) {
-            if pair[0].window.end >= pair[1].window.start {
+            if pair[0].window.end() >= pair[1].window.start() {
                 return Err(invalid(
                     "reconstruction segments must be sorted and disjoint",
                 ));
@@ -402,13 +339,15 @@ impl PortfolioMarketDataDecl {
             .reconstruction_segments
             .last()
             .expect("validated nonempty");
-        if first.window.start != request_window.start || last.window.end != request_window.end {
+        if first.window.start() != request_window.start()
+            || last.window.end() != request_window.end()
+        {
             return Err(invalid(
                 "reconstruction segments must cover the request window exactly",
             ));
         }
         for pair in self.reconstruction_segments.windows(2) {
-            if pair[0].window.end.add_days(1) != Some(pair[1].window.start) {
+            if pair[0].window.end().add_days(1) != Some(pair[1].window.start()) {
                 return Err(invalid(
                     "reconstruction segments must have no uncovered trading-day boundary",
                 ));
@@ -650,7 +589,6 @@ fn validate_matching(matching: &MatchingDecl) -> Result<(), PortfolioError> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortfolioRunRequest {
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
     sleeves: Vec<PortfolioSleeveInput>,
     allocation: PortfolioAllocationDecl,
     window: DateRange,
@@ -749,7 +687,7 @@ impl PortfolioRunRequest {
         {
             return Err(invalid("an OptRun id may occur only once in a request"));
         }
-        let window_end_micros = u64::from(window.end.days())
+        let window_end_micros = u64::from(window.end().days())
             .checked_add(1)
             .and_then(|days| days.checked_mul(86_400_000_000))
             .and_then(|next_day| next_day.checked_sub(1))
@@ -948,31 +886,20 @@ impl PortfolioRunRequest {
 #[serde(deny_unknown_fields)]
 pub struct PortfolioBookBinding {
     sleeve_ordinal: u32,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     sleeve_name: String,
     sleeve_book_ordinal: u32,
     opt_run_id: OptRunId,
     rebalance_at: Timestamp,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     book_id: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     weight_artifact_id: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     strat_run_id: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     opt_source_commitment: String,
     research_cutoff_micros: u64,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     research_scope_id: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     market: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     calendar_fingerprint: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     return_dataset_name: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     source_name: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     source_configuration_fingerprint: String,
 }
 
@@ -1032,16 +959,60 @@ impl PortfolioBookBinding {
         }
     }
 
-    fn deterministic_fingerprint(&self) -> Result<String, PortfolioError> {
+    pub fn deterministic_fingerprint(&self) -> Result<String, PortfolioError> {
         fingerprint(b"alfars.portfolio.book-binding\0", self)
+    }
+
+    pub fn sleeve_ordinal(&self) -> u32 {
+        self.sleeve_ordinal
+    }
+
+    pub fn sleeve_name(&self) -> &str {
+        &self.sleeve_name
+    }
+
+    pub fn sleeve_book_ordinal(&self) -> u32 {
+        self.sleeve_book_ordinal
     }
 
     pub fn opt_run_id(&self) -> &OptRunId {
         &self.opt_run_id
     }
 
+    pub fn rebalance_at(&self) -> Timestamp {
+        self.rebalance_at
+    }
+
     pub fn strat_run_id(&self) -> &str {
         &self.strat_run_id
+    }
+
+    pub fn research_cutoff_micros(&self) -> u64 {
+        self.research_cutoff_micros
+    }
+
+    pub fn research_scope_id(&self) -> &str {
+        &self.research_scope_id
+    }
+
+    pub fn market(&self) -> &str {
+        &self.market
+    }
+
+    pub fn calendar_fingerprint(&self) -> &str {
+        &self.calendar_fingerprint
+    }
+
+    pub fn return_dataset_name(&self) -> &str {
+        &self.return_dataset_name
+    }
+
+    pub fn source_name(&self) -> &str {
+        &self.source_name
+    }
+
+    pub fn source_configuration_fingerprint(&self) -> &str {
+        &self.source_configuration_fingerprint
     }
 
     pub fn matches_committed_source(&self, source: &PortfolioCommittedBookSource<'_>) -> bool {
@@ -1065,41 +1036,89 @@ impl PortfolioBookBinding {
 #[serde(deny_unknown_fields)]
 pub struct PortfolioDateBinding {
     at: Timestamp,
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
     active_opt_runs: Vec<OptRunId>,
 }
 
 impl PortfolioDateBinding {
+    pub fn new(at: Timestamp, active_opt_runs: Vec<OptRunId>) -> Self {
+        Self {
+            at,
+            active_opt_runs,
+        }
+    }
+
+    pub fn at(&self) -> Timestamp {
+        self.at
+    }
+
+    pub fn active_opt_runs(&self) -> &[OptRunId] {
+        &self.active_opt_runs
+    }
+
     pub fn deterministic_fingerprint(&self) -> Result<String, PortfolioError> {
         fingerprint(b"alfars.portfolio.date-binding\0", self)
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct PortfolioTargetInputs {
+    pub request_fingerprint: String,
+    pub allocation_weights: Vec<f64>,
+    pub input_bindings: Vec<PortfolioBookBinding>,
+    pub date_bindings: Vec<PortfolioDateBinding>,
+    pub dates: Vec<Timestamp>,
+    pub instruments: Vec<InstrumentId>,
+    pub weights: Vec<f64>,
+    pub producer_code_hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortfolioTargetSnapshot {
     id: PortfolioTargetId,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     request_fingerprint: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
     allocation_weights: Vec<f64>,
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
     input_bindings: Vec<PortfolioBookBinding>,
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
     date_bindings: Vec<PortfolioDateBinding>,
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
     dates: Vec<Timestamp>,
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
     instruments: Vec<InstrumentId>,
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
     weights: Vec<f64>,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     producer_code_hash: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     deterministic_fingerprint: String,
 }
 
 impl PortfolioTargetSnapshot {
+    pub fn new(inputs: PortfolioTargetInputs) -> Result<Self, PortfolioError> {
+        let deterministic_fingerprint = fingerprint(
+            b"alfars.portfolio.target\0",
+            &UnsignedPortfolioTarget {
+                request_fingerprint: &inputs.request_fingerprint,
+                allocation_weights: &inputs.allocation_weights,
+                input_bindings: &inputs.input_bindings,
+                date_bindings: &inputs.date_bindings,
+                dates: &inputs.dates,
+                instruments: &inputs.instruments,
+                weights: &inputs.weights,
+                producer_code_hash: &inputs.producer_code_hash,
+            },
+        )?;
+        let id = PortfolioTargetId::from_digest(deterministic_fingerprint.clone());
+        let snapshot = Self {
+            id,
+            request_fingerprint: inputs.request_fingerprint,
+            allocation_weights: inputs.allocation_weights,
+            input_bindings: inputs.input_bindings,
+            date_bindings: inputs.date_bindings,
+            dates: inputs.dates,
+            instruments: inputs.instruments,
+            weights: inputs.weights,
+            producer_code_hash: inputs.producer_code_hash,
+            deterministic_fingerprint,
+        };
+        snapshot.validate_owner()?;
+        Ok(snapshot)
+    }
+
     pub fn id(&self) -> &PortfolioTargetId {
         &self.id
     }
@@ -1308,239 +1327,13 @@ struct UnsignedPortfolioTarget<'a> {
     producer_code_hash: &'a str,
 }
 
-fn portfolio_producer_code_hash() -> String {
-    let mut hash = Sha256::new();
-    hash.update(b"alfars.portfolio.producer\0");
-    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hash.update(crate::build_info::git_hash().as_bytes());
-    format!("{:x}", hash.finalize())
-}
-
-pub fn build_portfolio_target(
-    request: &PortfolioRunRequest,
-    sleeve_books: &[Vec<ResolvedPortfolioBook>],
-) -> Result<PortfolioTargetSnapshot, PortfolioError> {
-    if sleeve_books.len() != request.sleeves.len() {
-        return Err(PortfolioError::SourceMismatch {
-            detail: "resolved sleeve count differs from the immutable request".into(),
-        });
-    }
-    let allocation_weights = request.allocation.resolved(request.sleeves.len())?;
-    let mut input_bindings = Vec::new();
-    input_bindings
-        .try_reserve_exact(
-            sleeve_books
-                .iter()
-                .try_fold(0usize, |sum, books| sum.checked_add(books.len()))
-                .ok_or_else(|| invalid("resolved input binding count overflows usize"))?,
-        )
-        .map_err(|_| PortfolioError::ResourceLimit {
-            detail: "unable to reserve Portfolio input bindings".into(),
-        })?;
-    let mut output_dates = BTreeSet::new();
-    let mut union_instruments = BTreeSet::new();
-    let mut common_first = None;
-    let mut common_source: Option<(u64, String, String, String, String, String, String)> = None;
-
-    for (sleeve_ordinal, (declared, books)) in request.sleeves.iter().zip(sleeve_books).enumerate()
-    {
-        if books.len() != declared.ordered_opt_runs.len() || books.is_empty() {
-            return Err(PortfolioError::SourceMismatch {
-                detail: format!("resolved Book roster differs for sleeve {}", declared.name),
-            });
-        }
-        if !books
-            .windows(2)
-            .all(|pair| pair[0].binding.rebalance_at < pair[1].binding.rebalance_at)
-        {
-            return Err(PortfolioError::SourceMismatch {
-                detail: format!(
-                    "rebalance instants are not strictly increasing for sleeve {}",
-                    declared.name
-                ),
-            });
-        }
-        let first = books[0].binding.rebalance_at;
-        if common_first
-            .replace(first)
-            .is_some_and(|expected| expected != first)
-        {
-            return Err(PortfolioError::SourceMismatch {
-                detail: "all sleeves must have the same first rebalance instant".into(),
-            });
-        }
-        for (book_ordinal, (expected_id, book)) in
-            declared.ordered_opt_runs.iter().zip(books).enumerate()
-        {
-            if &book.binding.opt_run_id != expected_id
-                || book.binding.sleeve_ordinal != sleeve_ordinal as u32
-                || book.binding.sleeve_book_ordinal != book_ordinal as u32
-                || book.binding.sleeve_name != declared.name
-            {
-                return Err(PortfolioError::SourceMismatch {
-                    detail: "resolved Book binding does not match request order".into(),
-                });
-            }
-            book.binding.deterministic_fingerprint()?;
-            let source_identity = (
-                book.binding.research_cutoff_micros,
-                book.binding.research_scope_id.clone(),
-                book.binding.market.clone(),
-                book.binding.calendar_fingerprint.clone(),
-                book.binding.return_dataset_name.clone(),
-                book.binding.source_name.clone(),
-                book.binding.source_configuration_fingerprint.clone(),
-            );
-            if source_identity.0 != request.research_cutoff.micros()
-                || source_identity.2 != "CN"
-                || source_identity.4 != request.data.market_dataset
-            {
-                return Err(PortfolioError::SourceMismatch {
-                    detail: "committed Book cutoff/market/daily dataset differs from the Portfolio request".into(),
-                });
-            }
-            if let Some(expected) = &common_source {
-                if expected != &source_identity {
-                    return Err(PortfolioError::SourceMismatch {
-                        detail: "committed Books do not share one cutoff/scope/market/calendar/daily-source identity".into(),
-                    });
-                }
-            } else {
-                common_source = Some(source_identity);
-            }
-            if book.instruments.len() != book.weights.len()
-                || book.instruments.is_empty()
-                || !book.instruments.windows(2).all(|pair| pair[0] < pair[1])
-            {
-                return Err(PortfolioError::SourceMismatch {
-                    detail: "resolved Book axis is empty, unsorted, duplicated, or misaligned"
-                        .into(),
-                });
-            }
-            let effective = project_long_only_weights(&book.weights)?;
-            if effective != book.weights {
-                return Err(PortfolioError::SourceMismatch {
-                    detail: "resolved Book weights were not projected through the shared numerical bridge".into(),
-                });
-            }
-            let date = Date::from_timestamp(&book.binding.rebalance_at);
-            if date >= request.window.start && date <= request.window.end {
-                output_dates.insert(book.binding.rebalance_at);
-            }
-            union_instruments.extend(book.instruments.iter().copied());
-            input_bindings.push(book.binding.clone());
-        }
-    }
-
-    let dates = output_dates.into_iter().collect::<Vec<_>>();
-    let instruments = union_instruments.into_iter().collect::<Vec<_>>();
-    if dates.is_empty() || dates.len() > request.max_rebalance_dates {
-        return Err(invalid(
-            "Portfolio target date count is empty or exceeds its cap",
-        ));
-    }
-    if instruments.is_empty() || instruments.len() > request.max_assets {
-        return Err(invalid("Portfolio target axis is empty or exceeds its cap"));
-    }
-    let cell_count = dates
-        .len()
-        .checked_mul(instruments.len())
-        .filter(|cells| *cells <= request.max_target_cells)
-        .ok_or_else(|| invalid("Portfolio target cell count exceeds its cap"))?;
-    let mut weights = Vec::new();
-    weights
-        .try_reserve_exact(cell_count)
-        .map_err(|_| PortfolioError::ResourceLimit {
-            detail: "unable to reserve Portfolio target cells".into(),
-        })?;
-    weights.resize(cell_count, 0.0);
-    let mut date_bindings = Vec::new();
-    date_bindings
-        .try_reserve_exact(dates.len())
-        .map_err(|_| PortfolioError::ResourceLimit {
-            detail: "unable to reserve Portfolio date bindings".into(),
-        })?;
-    let mut cursors = vec![0usize; sleeve_books.len()];
-    for (date_ordinal, at) in dates.iter().copied().enumerate() {
-        let mut active_opt_runs = Vec::new();
-        active_opt_runs
-            .try_reserve_exact(sleeve_books.len())
-            .map_err(|_| PortfolioError::ResourceLimit {
-                detail: "unable to reserve active OptRun roster".into(),
-            })?;
-        let row =
-            &mut weights[date_ordinal * instruments.len()..(date_ordinal + 1) * instruments.len()];
-        for (sleeve_ordinal, books) in sleeve_books.iter().enumerate() {
-            while cursors[sleeve_ordinal] + 1 < books.len()
-                && books[cursors[sleeve_ordinal] + 1].binding.rebalance_at <= at
-            {
-                cursors[sleeve_ordinal] += 1;
-            }
-            let active = &books[cursors[sleeve_ordinal]];
-            if active.binding.rebalance_at > at {
-                return Err(PortfolioError::SourceMismatch {
-                    detail: "a target date has no active Book in every sleeve".into(),
-                });
-            }
-            active_opt_runs.push(active.binding.opt_run_id.clone());
-            for (&instrument, &source_weight) in active.instruments.iter().zip(&active.weights) {
-                let target_index = instruments
-                    .binary_search(&instrument)
-                    .expect("union axis contains every source instrument");
-                row[target_index] += allocation_weights[sleeve_ordinal] * source_weight;
-            }
-        }
-        if row
-            .iter()
-            .any(|weight| !weight.is_finite() || *weight < 0.0)
-            || (fixed_order_sum(row) - 1.0).abs() > 1e-12
-        {
-            return Err(invalid(
-                "constructed Portfolio target row is not long-only and fully invested",
-            ));
-        }
-        let binding = PortfolioDateBinding {
-            at,
-            active_opt_runs,
-        };
-        binding.deterministic_fingerprint()?;
-        date_bindings.push(binding);
-    }
-
-    let request_fingerprint = request.deterministic_fingerprint()?;
-    let producer_code_hash = portfolio_producer_code_hash();
-    let unsigned = UnsignedPortfolioTarget {
-        request_fingerprint: &request_fingerprint,
-        allocation_weights: &allocation_weights,
-        input_bindings: &input_bindings,
-        date_bindings: &date_bindings,
-        dates: &dates,
-        instruments: &instruments,
-        weights: &weights,
-        producer_code_hash: &producer_code_hash,
-    };
-    let deterministic_fingerprint = fingerprint(b"alfars.portfolio.target\0", &unsigned)?;
-    let id = PortfolioTargetId::from_digest(deterministic_fingerprint.clone());
-    Ok(PortfolioTargetSnapshot {
-        id,
-        request_fingerprint,
-        allocation_weights,
-        input_bindings,
-        date_bindings,
-        dates,
-        instruments,
-        weights,
-        producer_code_hash,
-        deterministic_fingerprint,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::contracts::exec_decls::{
         MatchingLocalTimeOfDay as LocalTimeOfDay, SessionDecl, TriggerSemanticsDecl,
     };
+    use crate::time::Date;
 
     fn hash(byte: u8) -> String {
         format!("{byte:02x}").repeat(32)
@@ -1728,103 +1521,33 @@ mod tests {
     }
 
     #[test]
-    fn portfolio_t4_target_equal_fixed_owner_exact() {
+    fn portfolio_t4_target_snapshot_owner_validation_and_tamper_rejection() {
         let d1 = Date::from_civil(2025, 1, 2).unwrap();
-        let d2 = Date::from_civil(2025, 1, 3).unwrap();
-        let d3 = Date::from_civil(2025, 1, 6).unwrap();
         let a1 = OptRunId::parse(&hash(1)).unwrap();
-        let a2 = OptRunId::parse(&hash(2)).unwrap();
-        let b1 = OptRunId::parse(&hash(3)).unwrap();
-        let b2 = OptRunId::parse(&hash(4)).unwrap();
-        let declared = vec![
-            PortfolioSleeveInput::new("alpha".into(), vec![a1.clone(), a2.clone()]).unwrap(),
-            PortfolioSleeveInput::new("beta".into(), vec![b1.clone(), b2.clone()]).unwrap(),
-        ];
-        let fixed_request = request(
-            declared,
-            PortfolioAllocationDecl::Fixed {
-                weights: vec![0.25, 0.75],
-            },
-            d1,
-            d3,
-        );
-        let cutoff = fixed_request.research_cutoff();
-        let books = vec![
-            vec![
-                ResolvedPortfolioBook {
-                    binding: binding(0, "alpha", 0, &a1, at(d1), cutoff),
-                    instruments: vec![InstrumentId::new(1), InstrumentId::new(2)],
-                    weights: vec![0.6, 0.4],
-                },
-                ResolvedPortfolioBook {
-                    binding: binding(0, "alpha", 1, &a2, at(d2), cutoff),
-                    instruments: vec![InstrumentId::new(1), InstrumentId::new(2)],
-                    weights: vec![0.2, 0.8],
-                },
-            ],
-            vec![
-                ResolvedPortfolioBook {
-                    binding: binding(1, "beta", 0, &b1, at(d1), cutoff),
-                    instruments: vec![InstrumentId::new(2), InstrumentId::new(3)],
-                    weights: vec![0.5, 0.5],
-                },
-                ResolvedPortfolioBook {
-                    binding: binding(1, "beta", 1, &b2, at(d3), cutoff),
-                    instruments: vec![InstrumentId::new(1), InstrumentId::new(3)],
-                    weights: vec![0.5, 0.5],
-                },
-            ],
-        ];
-        let target = build_portfolio_target(&fixed_request, &books).unwrap();
-        target.validate_owner().unwrap();
-        assert_eq!(target.dates(), &[at(d1), at(d2), at(d3)]);
-        assert_eq!(
-            target.instruments(),
-            &[
-                InstrumentId::new(1),
-                InstrumentId::new(2),
-                InstrumentId::new(3)
-            ]
-        );
-        assert_eq!(
-            target.weights(),
-            &[0.15, 0.475, 0.375, 0.05, 0.575, 0.375, 0.425, 0.2, 0.375]
-        );
-        assert_eq!(
-            target.active_opt_runs(1).unwrap(),
-            &[a2.clone(), b1.clone()]
-        );
-        assert_eq!(
-            target.active_opt_runs(2).unwrap(),
-            &[a2.clone(), b2.clone()]
-        );
-        assert_eq!(target.id().as_str(), target.deterministic_fingerprint());
-
-        let equal_request = request(
-            vec![
-                PortfolioSleeveInput::new("alpha".into(), vec![a1.clone(), a2.clone()]).unwrap(),
-                PortfolioSleeveInput::new("beta".into(), vec![b1.clone(), b2.clone()]).unwrap(),
-            ],
+        let req = request(
+            vec![PortfolioSleeveInput::new("alpha".into(), vec![a1.clone()]).unwrap()],
             PortfolioAllocationDecl::Equal,
             d1,
-            d3,
-        );
-        let equal_target = build_portfolio_target(&equal_request, &books).unwrap();
-        assert_eq!(&equal_target.weights()[..3], &[0.3, 0.45, 0.25]);
-
-        let one_sleeve_request = request(
-            vec![PortfolioSleeveInput::new("alpha".into(), vec![a1, a2]).unwrap()],
-            PortfolioAllocationDecl::Equal,
             d1,
-            d3,
         );
-        let one_sleeve_target =
-            build_portfolio_target(&one_sleeve_request, &[books[0].clone()]).unwrap();
-        assert_eq!(one_sleeve_target.input_binding_count(), 2);
-        assert_eq!(&one_sleeve_target.weights()[..2], &[0.6, 0.4]);
+        let cutoff = req.research_cutoff();
+        let snapshot = PortfolioTargetSnapshot::new(PortfolioTargetInputs {
+            request_fingerprint: req.deterministic_fingerprint().unwrap(),
+            allocation_weights: vec![1.0],
+            input_bindings: vec![binding(0, "alpha", 0, &a1, at(d1), cutoff)],
+            date_bindings: vec![PortfolioDateBinding::new(at(d1), vec![a1.clone()])],
+            dates: vec![at(d1)],
+            instruments: vec![InstrumentId::new(1), InstrumentId::new(2)],
+            weights: vec![0.6, 0.4],
+            producer_code_hash: hash(99),
+        })
+        .unwrap();
+        snapshot.validate_owner().unwrap();
+        assert_eq!(snapshot.id().as_str(), snapshot.deterministic_fingerprint());
+        assert_eq!(snapshot.active_opt_runs(0).unwrap(), &[a1]);
 
-        let mut tampered = target.clone();
-        tampered.weights[0] = 0.14;
+        let mut tampered = snapshot.clone();
+        tampered.weights[0] = 0.59;
         assert!(tampered.validate_owner().is_err());
     }
 }

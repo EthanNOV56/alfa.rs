@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::DataError;
-use alfars_core::temporal::{Date, ResearchCutoff, Timestamp, VisibilityCtx};
+use alfars_core::time::{Date, ResearchCutoff, Timestamp, VisibilityCtx};
 
 const AUTHORITY_URL: &str = "https://static.cninfo.com.cn/finalpage/2019-12-16/1207164397.PDF";
 const SOURCE_NAME: &str = "tushare_daily";
@@ -1680,7 +1680,7 @@ fn security_code_history_two_issuer_wire_real() -> Result<(), DataError> {
 #[test]
 #[ignore = "Requires independently admitted genuine issuer evidence and a fresh output directory"]
 fn security_code_history_authority_real() -> Result<(), DataError> {
-    use alfars_core::temporal::ResearchCtx;
+    use alfars_core::time::ResearchCtx;
 
     let manifest_path = authority_test_manifest()?;
     let output = PathBuf::from(
@@ -1808,14 +1808,12 @@ fn security_code_history_authority_real() -> Result<(), DataError> {
         }
     }
     let date_ctx = VisibilityCtx::Research(ResearchCtx::new(
-        ResearchCutoff::Date(alfars_core::temporal::TradingDate::from_days(20732)),
+        ResearchCutoff::Date(alfars_core::time::TradingDate::from_days(20732)),
         1,
     ));
     assert!(inclusive_research_cutoff(&date_ctx).is_err());
-    assert!(
-        inclusive_research_cutoff(&VisibilityCtx::Prod(alfars_core::temporal::ProdCtx)).is_err()
-    );
-    let pseudo = VisibilityCtx::PseudoProd(alfars_core::temporal::PseudoProdCtx::starting_at(
+    assert!(inclusive_research_cutoff(&VisibilityCtx::Prod(alfars_core::time::ProdCtx)).is_err());
+    let pseudo = VisibilityCtx::PseudoProd(alfars_core::time::PseudoProdCtx::starting_at(
         Timestamp::from_micros(observed + 1),
     ));
     assert!(inclusive_research_cutoff(&pseudo).is_err());

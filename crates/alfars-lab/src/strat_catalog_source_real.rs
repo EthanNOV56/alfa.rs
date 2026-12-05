@@ -1,7 +1,7 @@
 //! Genuine-source owner and downstream consumer anchors (no invented observations).
 use super::*;
 use alfars_audit::{AuditEngine, SignerHandle};
-use alfars_core::temporal::{SystemClock, Timestamp};
+use alfars_core::time::{SystemClock, Timestamp};
 use alfars_data::StorageHandle;
 use alfars_persistence::PersistenceStore;
 
@@ -909,9 +909,12 @@ fn research_stage_allocation_real() {
             )
         })
         .collect::<Vec<_>>();
-    let benchmark_metadata =
-        alfars_core::resource::live_bytes(&(&plan, frozen, &coverage, &required)).unwrap() * 2
-            + 64 * 1024 * 1024;
+    let benchmark_metadata = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
+        &plan, frozen, &coverage, &required,
+    ))
+    .expect("canonical json len") // policy: allow-expect
+        * 2
+        + 64 * 1024 * 1024;
     let benchmark = BenchmarkAllocation::new(
         &coverage,
         inference_start - fit_start,
@@ -1284,7 +1287,7 @@ fn strat_catalog_plan_real() {
                 },
                 &ArtifactWriteContext {
                     attempted_at_micros: lab.clock.now().micros(),
-                    code_git_hash: alfars_core::build_info::git_hash().into(),
+                    code_git_hash: alfars_core::provenance::git_hash().into(),
                 },
             )
             .unwrap();

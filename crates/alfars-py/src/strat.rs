@@ -6,7 +6,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 
 use super::factor::PyFactor;
 use super::factor_warehouse::{format_factor_research_range, parse_factor_research_range};
@@ -447,7 +447,12 @@ pub struct PyStratResearchBacktest {
 impl PyStratResearchBacktest {
     #[getter]
     fn dates(&self) -> Vec<u64> {
-        self.inner.dates().iter().map(TradingDate::days).collect()
+        self.inner
+            .dates()
+            .iter()
+            .copied()
+            .map(TradingDate::days)
+            .collect()
     }
     #[getter]
     fn summary(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -544,6 +549,7 @@ impl PyStratFactorBenchmark {
         self.inner
             .fitted_dates()
             .iter()
+            .copied()
             .map(TradingDate::days)
             .collect()
     }
@@ -572,6 +578,7 @@ impl PyStratFactorBenchmark {
             .signal
             .rows
             .iter()
+            .copied()
             .map(TradingDate::days)
             .collect()
     }
@@ -582,6 +589,7 @@ impl PyStratFactorBenchmark {
             .signal
             .instruments
             .iter()
+            .copied()
             .map(alfars_data::InstrumentId::as_u64)
             .collect()
     }
@@ -758,6 +766,7 @@ impl PyStratLgbmResearch {
         self.inner
             .fitted_dates()
             .iter()
+            .copied()
             .map(TradingDate::days)
             .collect()
     }
@@ -820,6 +829,7 @@ impl PyStratLgbmResearch {
             .signal
             .rows
             .iter()
+            .copied()
             .map(TradingDate::days)
             .collect()
     }
@@ -829,6 +839,7 @@ impl PyStratLgbmResearch {
         match canonical_symbol_perm(&self.symbols) {
             None => insts
                 .iter()
+                .copied()
                 .map(alfars_data::InstrumentId::as_u64)
                 .collect(),
             Some(order) => order.into_iter().map(|i| insts[i].as_u64()).collect(),
@@ -919,9 +930,7 @@ impl PyStratLgbmResearch {
         for w in self.inner.windows() {
             let d = PyDict::new(py);
             let fmt = |days: u64| {
-                alfars_lab::t2_weights::format_ymd(alfars_core::temporal::Date::from_days(
-                    days as u32,
-                ))
+                alfars_lab::t2_weights::format_ymd(alfars_core::time::Date::from_days(days as u32))
             };
             d.set_item("training_start", fmt(w.training_start))?;
             d.set_item("training_end", fmt(w.training_end))?;
@@ -954,7 +963,7 @@ impl PyStratLgbmResearch {
             .signal
             .rows
             .iter()
-            .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
+            .map(fmt_trading_day)
             .collect()
     }
     #[getter]
@@ -1028,6 +1037,7 @@ impl PyStratLinearResearch {
         self.inner
             .fitted_dates()
             .iter()
+            .copied()
             .map(TradingDate::days)
             .collect()
     }
@@ -1076,6 +1086,7 @@ impl PyStratLinearResearch {
             .signal
             .rows
             .iter()
+            .copied()
             .map(TradingDate::days)
             .collect()
     }
@@ -1086,7 +1097,7 @@ impl PyStratLinearResearch {
             .signal
             .rows
             .iter()
-            .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
+            .map(fmt_trading_day)
             .collect()
     }
     #[getter]
@@ -1095,6 +1106,7 @@ impl PyStratLinearResearch {
         match canonical_symbol_perm(&self.symbols) {
             None => insts
                 .iter()
+                .copied()
                 .map(alfars_data::InstrumentId::as_u64)
                 .collect(),
             Some(order) => order.into_iter().map(|i| insts[i].as_u64()).collect(),
@@ -1196,9 +1208,7 @@ impl PyStratLinearResearch {
         for w in self.inner.windows() {
             let d = PyDict::new(py);
             let fmt = |days: u64| {
-                alfars_lab::t2_weights::format_ymd(alfars_core::temporal::Date::from_days(
-                    days as u32,
-                ))
+                alfars_lab::t2_weights::format_ymd(alfars_core::time::Date::from_days(days as u32))
             };
             d.set_item("training_start", fmt(w.training_start))?;
             d.set_item("training_end", fmt(w.training_end))?;
@@ -1277,6 +1287,7 @@ impl PyStratPreview {
             .signal
             .rows
             .iter()
+            .copied()
             .map(TradingDate::days)
             .collect()
     }
@@ -1287,6 +1298,7 @@ impl PyStratPreview {
         match canonical_symbol_perm(&self.symbols) {
             None => insts
                 .iter()
+                .copied()
                 .map(alfars_data::InstrumentId::as_u64)
                 .collect(),
             Some(order) => order.into_iter().map(|i| insts[i].as_u64()).collect(),
@@ -1338,12 +1350,7 @@ impl PyStratPreview {
 
     #[getter]
     fn date_strs(&self) -> Vec<String> {
-        self.inner
-            .signal
-            .rows
-            .iter()
-            .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
-            .collect()
+        self.inner.signal.rows.iter().map(fmt_trading_day).collect()
     }
 
     #[getter]
@@ -1430,6 +1437,7 @@ impl PyStrat {
             .signal
             .rows
             .iter()
+            .copied()
             .map(TradingDate::days)
             .collect()
     }
@@ -1440,6 +1448,7 @@ impl PyStrat {
             .signal
             .instruments
             .iter()
+            .copied()
             .map(alfars_data::InstrumentId::as_u64)
             .collect()
     }

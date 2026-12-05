@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use alfars_core::temporal::{ResearchCutoff, TradingDate};
+use alfars_core::time::{ResearchCutoff, TradingDate};
 use alfars_data::InstrumentId;
 
 use super::AlfarsLab;
@@ -206,13 +206,18 @@ pub fn compute_factor_corr_matrix(
     })?;
     let lab_rc = ResearchCutoff::at(lab_cutoff_ts);
 
+    let fmt_td = |td: alfars_core::time::TradingDate| {
+        alfars_core::time::Date::try_from(td)
+            .and_then(chrono::NaiveDate::try_from)
+            .map_or_else(|_| format!("day({})", td.days()), |nd| nd.to_string())
+    };
     if let Some(req_cutoff) = req.cutoff
         && !lab_rc.admits_research_date(req_cutoff)
     {
         return Err(LabError::Lookahead {
             detail: format!(
                 "compute_factor_corr_matrix cutoff ({}) exceeds lab.cutoff",
-                req_cutoff.date().as_naive()
+                fmt_td(req_cutoff)
             ),
         });
     }
@@ -220,15 +225,15 @@ pub fn compute_factor_corr_matrix(
         if w_start > w_end {
             return Err(LabError::Internal(format!(
                 "compute_factor_corr_matrix window start ({}) > end ({})",
-                w_start.date().as_naive(),
-                w_end.date().as_naive()
+                fmt_td(w_start),
+                fmt_td(w_end)
             )));
         }
         if !lab_rc.admits_research_date(w_end) {
             return Err(LabError::Lookahead {
                 detail: format!(
                     "compute_factor_corr_matrix window end ({}) exceeds lab.cutoff",
-                    w_end.date().as_naive()
+                    fmt_td(w_end)
                 ),
             });
         }
@@ -238,8 +243,8 @@ pub fn compute_factor_corr_matrix(
             return Err(LabError::Lookahead {
                 detail: format!(
                     "compute_factor_corr_matrix window end ({}) exceeds requested cutoff ({})",
-                    w_end.date().as_naive(),
-                    req_cutoff.date().as_naive()
+                    fmt_td(w_end),
+                    fmt_td(req_cutoff)
                 ),
             });
         }

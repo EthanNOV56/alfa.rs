@@ -5,7 +5,7 @@ use super::*;
 #[ignore = "requires genuine full-period replay source and export directory"]
 fn strat_research_full_period_real() {
     use alfars_audit::{AuditEngine, SignerHandle};
-    use alfars_core::temporal::{Date, SystemClock, Timestamp};
+    use alfars_core::time::{Date, SystemClock, Timestamp};
     use alfars_data::StorageHandle;
     use alfars_persistence::PersistenceStore;
 
@@ -95,7 +95,7 @@ fn strat_research_full_period_real() {
         ids.len(),
     );
     check_fitted_allocation(&ic.fitted, ic.baseline.signal.instruments.len(), ids.len());
-    let metadata = alfars_core::resource::live_bytes(&(
+    let metadata = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
         &equal.summary,
         &ic.summary,
         equal.origin.selection.inputs(),

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::{
+use alfars_core::time::{
     DateRange, Frequency, ResearchCtx, ResearchCutoff, Timestamp, TradingDate, VisibilityCtx,
 };
 use alfars_data::universe::ShenwanLevel;
@@ -338,8 +338,10 @@ fn load_or_cache_context(
         "postprocess context",
     )?;
 
-    let first = dates[0].date();
-    let last = dates[n_dates - 1].date();
+    let first = alfars_core::time::Date::try_from(dates[0])
+        .map_err(|e| LabError::Internal(format!("postprocess start date invalid: {e}")))?;
+    let last = alfars_core::time::Date::try_from(dates[n_dates - 1])
+        .map_err(|e| LabError::Internal(format!("postprocess end date invalid: {e}")))?;
     let window = DateRange::new(first, last)
         .ok_or_else(|| LabError::Internal("postprocess date range invalid".into()))?;
 
@@ -1391,7 +1393,8 @@ pub fn postprocess_factor_with_extras(
                     .into(),
             })?,
     };
-    let last_day_start = u64::from(dates[n_dates - 1].date().days())
+    let last_day_start = dates[n_dates - 1]
+        .days()
         .checked_mul(86_400_000_000)
         .ok_or_else(|| LabError::Internal("postprocess date timestamp overflow".into()))?;
     if last_day_start >= research_cutoff.micros() {
@@ -1797,7 +1800,8 @@ pub fn postprocess_factors_many_with_extras(
     let last_date = dates.last().ok_or_else(|| {
         LabError::Internal("postprocess_factors_many requires non-empty dates".into())
     })?;
-    let last_day_start = u64::from(last_date.date().days())
+    let last_day_start = last_date
+        .days()
         .checked_mul(86_400_000_000)
         .ok_or_else(|| LabError::Internal("postprocess date timestamp overflow".into()))?;
     if last_day_start >= research_cutoff.micros() {

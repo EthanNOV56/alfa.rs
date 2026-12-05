@@ -1,7 +1,7 @@
 //! CS pipeline (L2-P2; cr-l2-007 A-14).
 #![allow(clippy::needless_range_loop)] // index-heavy matrix kernels
 
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 use alfars_data::{MissingReason, PanelCore};
 use ndarray::Array2;
 

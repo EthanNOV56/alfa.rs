@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use alfars_core::temporal::{DateRange, Frequency, TradingDate};
+use alfars_core::time::{DateRange, Frequency, TradingDate};
 use alfars_data::{
     EventView, FieldName, InstrumentId, MissingReason, NeighborView, Panel, PanelCore,
     PanelVersion, QualityMark, VectorSlice,
@@ -4760,7 +4760,7 @@ fn nonnegative_parameter(
     Ok(value)
 }
 
-/// Unix epoch (`1970-01-01`) in proleptic Gregorian CE days (matching `alfars_core::temporal`).
+/// Unix epoch (`1970-01-01`) in proleptic Gregorian CE days (matching `alfars_core::time`).
 const CAL_EPOCH_CE_DAYS: i32 = 719_163;
 
 /// Decode a numeric calendar date operand (`f64`) into epoch days since `1970-01-01` (AF-082).
@@ -5305,7 +5305,7 @@ fn fast_panel_core_digest(panel: &PanelCore) -> [u8; 16] {
     let mut h1 = splitmix64_fp((dates.len() as u64).rotate_left(32) ^ (instruments.len() as u64));
     let mut h2 = splitmix64_fp(0x517c_c1b7_2722_0a95 ^ (dates.len() as u64));
     for d in dates {
-        let v = u64::from(d.date().days());
+        let v = d.days();
         h1 = splitmix64_fp(h1 ^ v);
         h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ v.rotate_left(11);
     }
@@ -5772,8 +5772,8 @@ mod evaluator_repair_tests {
         let panel = real_fixture_panel(
             alfars_data::testkit::tushare_daily_symbols_window(
                 "expr-terminal-membership",
-                alfars_core::temporal::Date::from_days(17757),
-                alfars_core::temporal::Date::from_days(17819),
+                alfars_core::time::Date::from_days(17757),
+                alfars_core::time::Date::from_days(17819),
                 Some(39),
                 &["000001.SZ", "000008.SZ"],
             ),
@@ -5988,8 +5988,8 @@ mod evaluator_repair_tests {
         let excluded = real_fixture_panel(
             alfars_data::testkit::tushare_daily_symbols_window(
                 "expr-terminal-empty-membership",
-                alfars_core::temporal::Date::from_days(17757),
-                alfars_core::temporal::Date::from_days(17819),
+                alfars_core::time::Date::from_days(17757),
+                alfars_core::time::Date::from_days(17819),
                 Some(39),
                 &["000008.SZ"],
             ),
@@ -6082,19 +6082,17 @@ mod evaluator_repair_tests {
         )
         .expect("real factor PanelSpec");
         pool.panel(
-            &alfars_core::temporal::VisibilityCtx::Research(
-                alfars_core::temporal::ResearchCtx::new(
-                    alfars_core::temporal::ResearchCutoff::Instant(
-                        alfars_core::temporal::Timestamp::from_micros(
-                            as_of
-                                .micros()
-                                .checked_add(1)
-                                .expect("real fixture as_of has a successor instant"),
-                        ),
+            &alfars_core::time::VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
+                alfars_core::time::ResearchCutoff::Instant(
+                    alfars_core::time::Timestamp::from_micros(
+                        as_of
+                            .micros()
+                            .checked_add(1)
+                            .expect("real fixture as_of has a successor instant"),
                     ),
-                    0,
                 ),
-            ),
+                0,
+            )),
             &calendar,
             &spec,
         )
@@ -6121,8 +6119,8 @@ mod evaluator_repair_tests {
         let panel = real_fixture_panel(
             alfars_data::testkit::tushare_daily_ohlc_two_symbols_window(
                 "expr-scalar-cache-largest-library",
-                alfars_core::temporal::Date::from_civil(2024, 1, 2).unwrap(),
-                alfars_core::temporal::Date::from_civil(2024, 6, 14).unwrap(),
+                alfars_core::time::Date::from_civil(2024, 1, 2).unwrap(),
+                alfars_core::time::Date::from_civil(2024, 6, 14).unwrap(),
                 None,
             ),
             &["high", "low"],
@@ -6629,7 +6627,7 @@ mod evaluator_repair_tests {
 
         let projected =
             crate::parse_checked_expression("1d:close", &registry).expect("valid language");
-        let day = alfars_core::temporal::Date::from_civil(2024, 6, 12).expect("valid date");
+        let day = alfars_core::time::Date::from_civil(2024, 6, 12).expect("valid date");
         assert!(matches!(
             PreparedEvalRequest::new(
                 FactorId::new(9_012),
@@ -6884,7 +6882,7 @@ mod evaluator_repair_tests {
     fn expr_window_request_fails_before_binding_or_evaluation() {
         let registry = OperatorRegistry::platform();
         let engine = EvalEngine::new(&registry);
-        let date = alfars_core::temporal::Date::from_civil(2024, 6, 12).expect("valid date");
+        let date = alfars_core::time::Date::from_civil(2024, 6, 12).expect("valid date");
         let mut request = eval_request(Expr::Column("1d:not_bound".to_string()), Vec::new());
         request.window = DateRange::new(date, date);
 

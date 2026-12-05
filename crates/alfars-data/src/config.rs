@@ -43,7 +43,7 @@ use super::sources::{ClickHouseBatchSource, CsvFileSource, ParquetFileSource};
 use super::store::Store;
 use super::tushare::source::{TushareHiveSource, TushareProduct};
 use super::types::*;
-use alfars_core::temporal::Frequency;
+use alfars_core::time::Frequency;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -1087,7 +1087,7 @@ impl AssembledDataEnv {
 
     pub fn universe_lake_as_of(
         &self,
-        inclusive_as_of: Option<alfars_core::temporal::Timestamp>,
+        inclusive_as_of: Option<alfars_core::time::Timestamp>,
     ) -> Result<super::universe::UniverseLake, DataError> {
         let calendar = self.bound_calendar()?;
         let source = calendar.lineage().source();
@@ -1124,7 +1124,7 @@ impl AssembledDataEnv {
     pub fn code_history_snapshot(
         &self,
         source: &str,
-        inclusive_as_of: Option<alfars_core::temporal::Timestamp>,
+        inclusive_as_of: Option<alfars_core::time::Timestamp>,
     ) -> Result<Option<super::SecurityCodeHistorySnapshot>, DataError> {
         self.security_code_history(source)
             .map(|owner| {
@@ -2686,7 +2686,7 @@ frequency = "1d"
             "unexpected error: {error:?}"
         );
     }
-    use alfars_core::temporal::{Date, DateRange, ProdCtx, VisibilityCtx};
+    use alfars_core::time::{Date, DateRange, ProdCtx, VisibilityCtx};
 
     /// The spec §C v1.5 finalized sample, verbatim. Two mechanical
     /// substitutions at test time:

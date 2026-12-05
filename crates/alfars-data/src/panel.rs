@@ -1,7 +1,7 @@
 use super::canonical::catalog_frequency_label;
 use super::registry::DatasetRegistry;
 use super::types::*;
-use alfars_core::temporal::{
+use alfars_core::time::{
     CalendarSemantics, CalendarSet, Date, DateRange, Frequency, Timestamp, TradingDate,
 };
 use chrono::Datelike;
@@ -115,7 +115,8 @@ fn digest_hex(hasher: Sha256) -> String {
 }
 
 pub fn cn_equity_sessions(date: Date) -> Result<Vec<(Timestamp, Timestamp)>, DataError> {
-    let civil = date.as_naive();
+    let civil = chrono::NaiveDate::try_from(date)
+        .map_err(|e| panel_error(format!("invalid CN session date: {e}")))?;
     let timestamp = |hour: u8, minute: u8| {
         Timestamp::from_civil_utc(
             civil.year(),
@@ -197,7 +198,8 @@ impl BoundCalendar {
             content_fingerprint,
         };
         let mut set = CalendarSet::new();
-        set.insert(facts);
+        set.insert(facts)
+            .map_err(|error| panel_error(format!("cannot insert BoundCalendar facts: {error}")))?;
         let semantics = CalendarSemantics::new(&set).map_err(|error| {
             panel_error(format!("cannot construct BoundCalendar semantics: {error}"))
         })?;
@@ -1294,7 +1296,7 @@ impl Panel {
         let as_of = core
             .dates
             .last()
-            .map(|d| Timestamp::from_micros(u64::from(d.date().days()) * 86_400_000_000))
+            .map(|d| Timestamp::from_micros(d.days().saturating_mul(86_400_000_000)))
             .unwrap_or_else(|| Timestamp::from_micros(0));
         let calendar = PanelCalendarLineage {
             source: "ephemeral".to_string(),
@@ -1797,7 +1799,7 @@ mod tests {
     use crate::{
         AssembledDataEnv, DatasetHandle, Master, Permission, Pool, PoolBase, SourceId, SyncMode,
     };
-    use alfars_core::temporal::{ProdCtx, VisibilityCtx};
+    use alfars_core::time::{ProdCtx, VisibilityCtx};
     use std::sync::Arc;
 
     struct RealPanelFixture {
@@ -2115,6 +2117,7 @@ mod tests {
         // Both neighboring authentic observations remain in the archive.
         // Prod admits every date, so only spec.window can exclude them.
         let middle = panel.dates()[1];
+        let middle_date = Date::try_from(middle).unwrap();
         let fields = vec![FieldName::new("close")];
         let spec = PanelSpec::try_new(
             &fixture.env.registry,
@@ -2122,7 +2125,7 @@ mod tests {
             "CN".to_string(),
             panel_inputs(&fixture, &fields, false),
             fields,
-            DateRange::new(middle.date(), middle.date()).unwrap(),
+            DateRange::new(middle_date, middle_date).unwrap(),
             fixture.as_of,
             Frequency::D1,
             Some(contract),

@@ -1,6 +1,6 @@
 //! Audit query surface (audit-surface §1.3; algo A-03).
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use std::sync::{Arc, Mutex};
 
 use super::AuditState;
@@ -8,7 +8,7 @@ use super::event::{AuditEventKind, EventId, SignedAuditEvent};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditQuery {
-    pub period: Option<alfars_core::temporal::DateRange>,
+    pub period: Option<alfars_core::time::DateRange>,
     pub kinds: Vec<AuditEventKind>,
     pub actor: Option<String>,
     pub subject: Option<String>,
@@ -138,7 +138,7 @@ mod lane4_tests {
     use super::*;
     use crate::{AuditEngine, AuditEventKind, AuditPayload, AuditQuery, SignerHandle};
     use alfars_core::ids::StorageHandle;
-    use alfars_core::temporal::FrozenClock;
+    use alfars_core::time::FrozenClock;
 
     fn engine() -> AuditEngine {
         AuditEngine::new(

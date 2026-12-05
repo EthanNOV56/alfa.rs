@@ -10,7 +10,7 @@ use crate::{
     LgbmArtifactSeries, LgbmTrainingDecl, LgbmWindowArtifact, NATIVE_LGBM_PACKAGE_VERSION,
     StratError, StratStage, StratTrainingBatch,
 };
-use alfars_core::temporal::{DateRange, TradingDate};
+use alfars_core::time::{DateRange, TradingDate};
 
 fn invalid(detail: impl Into<String>) -> StratError {
     StratError::InvalidRequest {
@@ -99,7 +99,8 @@ fn selected_date_rows(dates: &[TradingDate], window: DateRange) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(row, day)| {
-            (day.date() >= window.start && day.date() <= window.end).then_some(row)
+            (*day >= TradingDate::from(window.start()) && *day <= TradingDate::from(window.end()))
+                .then_some(row)
         })
         .collect()
 }

@@ -11,7 +11,7 @@ use super::scheduler::{
     FactorEvidenceJson, LabDataEnv, TaskId, TaskKind, materialize_on_demand_for_test,
     run_data_sync, run_factor_register, run_factor_run, run_node, sync_dataset,
 };
-use alfars_core::temporal::{
+use alfars_core::time::{
     Clock, Date, DateRange, Frequency, FrozenClock, ProdCtx, ResearchCtx, ResearchCutoff,
     Timestamp, VisibilityCtx,
 };
@@ -619,7 +619,7 @@ fn datasync_dispatch_wired() {
 #[test]
 fn datasync_dispatch_arm_routes_through_run_node() {
     let (mut env, h) = fixture_env();
-    let clock = FrozenClock::new(Timestamp::from_u64(1_000_000));
+    let clock = FrozenClock::new(Timestamp::from_micros(1_000_000));
     let mut audit = alfars_audit::AuditEngine::new(
         &clock,
         alfars_audit::SignerHandle::new(),
@@ -697,10 +697,10 @@ fn factor_evidence_json() -> String {
 
 fn fixture_days() -> (u32, u32) {
     (
-        alfars_core::temporal::Date::from_civil(2024, 1, 2)
+        alfars_core::time::Date::from_civil(2024, 1, 2)
             .unwrap()
             .days(),
-        alfars_core::temporal::Date::from_civil(2024, 1, 3)
+        alfars_core::time::Date::from_civil(2024, 1, 3)
             .unwrap()
             .days(),
     )
@@ -823,8 +823,8 @@ fn factor_run_pool_ref_sliced() {
     let task_id = TaskId::new("t-poolref");
     let (d1, d2) = fixture_days();
     let window = DateRange::new(
-        alfars_core::temporal::Date::from_civil(2024, 1, 2).unwrap(),
-        alfars_core::temporal::Date::from_civil(2024, 1, 3).unwrap(),
+        alfars_core::time::Date::from_civil(2024, 1, 2).unwrap(),
+        alfars_core::time::Date::from_civil(2024, 1, 3).unwrap(),
     )
     .unwrap();
 
@@ -1494,7 +1494,7 @@ partition_keys = ["trade_date"]
         )
     });
 
-    let clock = FrozenClock::new(Timestamp::from_u64(1_000_000));
+    let clock = FrozenClock::new(Timestamp::from_micros(1_000_000));
     let audit = alfars_audit::AuditEngine::new(
         &clock,
         alfars_audit::SignerHandle::new(),
@@ -1514,8 +1514,8 @@ partition_keys = ["trade_date"]
         .unwrap();
     lab.set_data_range(
         DateRange::new(
-            alfars_core::temporal::Date::from_civil(2011, 1, 3).unwrap(),
-            alfars_core::temporal::Date::from_civil(2011, 1, 31).unwrap(),
+            alfars_core::time::Date::from_civil(2011, 1, 3).unwrap(),
+            alfars_core::time::Date::from_civil(2011, 1, 31).unwrap(),
         )
         .unwrap(),
     )
@@ -1535,7 +1535,7 @@ partition_keys = ["trade_date"]
         retry: super::scheduler::RetryPolicy {
             error_class: super::scheduler::ErrorClass::NonRetryable,
             max_attempts: 0,
-            backoff: alfars_core::temporal::Duration::from_micros(0),
+            backoff: alfars_core::time::Duration::from_micros(0),
         },
         depends_on: vec![],
     };
@@ -1840,8 +1840,8 @@ fn assert_slice_eq_reference(
 #[test]
 fn on_demand_chunking_equivalence_and_cap_rollback() {
     let window = DateRange::new(
-        alfars_core::temporal::Date::from_civil(2024, 1, 2).unwrap(),
-        alfars_core::temporal::Date::from_civil(2024, 1, 3).unwrap(),
+        alfars_core::time::Date::from_civil(2024, 1, 2).unwrap(),
+        alfars_core::time::Date::from_civil(2024, 1, 3).unwrap(),
     )
     .unwrap();
     let clock = FrozenClock::new(Timestamp::from_micros(1_000_000));

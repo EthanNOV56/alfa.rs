@@ -65,7 +65,7 @@ use alfars_core::contracts::signal::{
     MappingShape, SignConvention, Signal, SignalCtx, SignalMapping, SignalValues,
 };
 use alfars_core::ids::InstrumentId;
-use alfars_core::temporal::{Timestamp, TradingDate};
+use alfars_core::time::{Timestamp, TradingDate};
 use alfars_risk::{ConstraintDecl, CovarianceView, PortfolioBudget, RiskModelId};
 use std::cell::RefCell;
 
@@ -234,7 +234,7 @@ impl Optimizer {
 
         // cr-047: evaluation timestamp = 0 placeholder (lab assembly has not injected a real at; transfer registered,
         // injected with the execution-plane parameter-wiring CR; no silence (transfer registered).
-        let at = Timestamp::from_u64(0);
+        let at = Timestamp::from_micros(0);
         let signal =
             signals
                 .evaluate(&SignalCtx::new(at))

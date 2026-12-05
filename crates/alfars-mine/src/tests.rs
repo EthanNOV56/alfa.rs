@@ -6,7 +6,7 @@ use super::source::{
     ManualSource,
 };
 use super::*;
-use alfars_core::temporal::{Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate};
+use alfars_core::time::{Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::{
     DataVersion, DatasetHandle, Disposition, FieldName, QualityMark, SchemaVersion, SourceId,
     StorageHandle,

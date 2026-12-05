@@ -11,7 +11,7 @@ use alfars::data::{
     PitRule, SourceKind, StartupConfig, SyncMode, assemble, frequency_from_catalog_label,
     from_config, load_config,
 };
-use alfars::temporal::Frequency;
+use alfars::time::Frequency;
 use std::path::{Path, PathBuf};
 
 const Q1_DATASET: &str = "cn_equity_financials_q1";

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use alfars_core::temporal::{Date, DateRange, TradingDate};
+use alfars_core::time::{Date, DateRange, TradingDate};
 use alfars_data::{InstrumentId, MissingReason};
 use alfars_diag::FactorLabelEvidence;
 use alfars_strat::{
@@ -391,24 +391,24 @@ impl AlfarsLab {
             None => {
                 let fit_start = dates
                     .iter()
-                    .position(|d| d.date() >= fit_window.start)
+                    .position(|d| *d >= TradingDate::from(fit_window.start()))
                     .ok_or_else(|| invalid("fit_window contains no trading sessions"))?;
                 let fit_end = dates
                     .iter()
-                    .rposition(|d| d.date() <= fit_window.end)
+                    .rposition(|d| *d <= TradingDate::from(fit_window.end()))
                     .ok_or_else(|| invalid("fit_window contains no trading sessions"))?;
                 if fit_start > fit_end {
                     return Err(invalid("fit_window contains no trading sessions"));
                 }
                 if let Some(cut) = cutoff_date
                     && let Some(end_date) = dates.get(fit_end)
-                    && end_date.date() > cut
+                    && *end_date > TradingDate::from(cut)
                 {
+                    let end_civil = Date::try_from(*end_date)
+                        .map_err(|e| invalid(format!("invalid fit_window end date: {e}")))?;
                     return Err(LabError::Lookahead {
                         detail: format!(
-                            "resolved fit_window end {:?} exceeds Lab research cutoff {:?}",
-                            end_date.date(),
-                            cut
+                            "resolved fit_window end {end_civil:?} exceeds Lab research cutoff {cut:?}"
                         ),
                     });
                 }
@@ -628,9 +628,9 @@ impl AlfarsLab {
             "label_required_purge_sessions": evaluated_label.required_purge_sessions,
             "min_online_purge_gap": min_online_purge_gap,
             "effective_purge_gap": effective_purge_gap,
-            "start_date": dates.get(start_idx).map(TradingDate::days).unwrap_or(0),
-            "score_start_date": dates.get(score_start).map(TradingDate::days).unwrap_or(0),
-            "score_end_date": dates.get(score_end).map(TradingDate::days).unwrap_or(0),
+            "start_date": dates.get(start_idx).copied().map_or(0, TradingDate::days),
+            "score_start_date": dates.get(score_start).copied().map_or(0, TradingDate::days),
+            "score_end_date": dates.get(score_end).copied().map_or(0, TradingDate::days),
             "n_experts": n_experts,
             "n_updates": out.n_updates,
             "mean_n_eff": mean_n_eff,
@@ -721,7 +721,7 @@ impl AlfarsLab {
         let start_idx = match fit_window {
             Some(fw) => dates
                 .iter()
-                .position(|d| d.date() >= fw.start)
+                .position(|d| *d >= TradingDate::from(fw.start()))
                 .ok_or_else(|| invalid("fit_window contains no trading sessions"))?,
             None => 0usize,
         };

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::Datelike;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use alfars_core::temporal::Date;
+use alfars_core::time::{Date, TradingDate};
 
 use super::super::factor_corr::FactorCorrMatrixReport;
 use super::super::records::FactorValueRecord;
@@ -375,13 +375,12 @@ pub(super) fn compute_window_rank_autocorr(
     let values = rec.values();
     let missing = rec.missing();
 
+    let win_start_td = TradingDate::from(win_start);
+    let win_end_td = TradingDate::from(win_end);
     let window_rows: Vec<usize> = dates
         .iter()
         .enumerate()
-        .filter(|(_, td)| {
-            let d = td.date();
-            d >= win_start && d <= win_end
-        })
+        .filter(|(_, td)| **td >= win_start_td && **td <= win_end_td)
         .map(|(t, _)| t)
         .collect();
     if window_rows.len() < 2 {
@@ -481,13 +480,16 @@ pub(super) fn compute_distribution_summary(
     let mut year_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut any_window_day = false;
 
+    let win_start_td = TradingDate::from(win_start);
+    let win_end_td = TradingDate::from(win_end);
     for (t, td) in dates.iter().enumerate() {
-        let d = td.date();
-        if d < win_start || d > win_end {
+        if *td < win_start_td || *td > win_end_td {
             continue;
         }
         any_window_day = true;
-        let yr = format!("{:04}", d.as_naive().year());
+        let d = Date::try_from(*td).ok()?;
+        let naive = chrono::NaiveDate::try_from(d).ok()?;
+        let yr = format!("{:04}", naive.year());
         let entry = year_counts.entry(yr).or_insert((0, 0));
         entry.0 += 1;
 

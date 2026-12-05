@@ -2,7 +2,7 @@ use super::canonical::{convert_text_unit, convert_typed_unit};
 use super::feed::event_timestamp;
 use super::store::Store;
 use super::types::*;
-use alfars_core::temporal::{DateRange, Timestamp, VisibilityCtx};
+use alfars_core::time::{DateRange, Timestamp, VisibilityCtx};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -466,11 +466,13 @@ impl Archive {
                     });
                 }
                 prev_at = Some(at.micros());
-                let date = at.date();
-                if date < window.start || date > window.end {
+                let Ok(date) = at.date_in(alfars_core::time::MarketTz::Utc) else {
+                    continue;
+                };
+                if date < window.start() || date > window.end() {
                     continue;
                 }
-                if !ctx.admits(&at) {
+                if !ctx.admits(at) {
                     continue;
                 }
                 stream.push(event);

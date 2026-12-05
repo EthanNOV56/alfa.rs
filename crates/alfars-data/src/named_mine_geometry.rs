@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::factor_coverage::DailyFactorCoverage;
 use super::universe::UniverseDefinition;
-use alfars_core::temporal::{Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate};
+use alfars_core::time::{Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate};
 
 const MAX_CAP: u64 = 8 * 1024 * 1024 * 1024;
 const METADATA_ALLOWANCE: u64 = 64 * 1024 * 1024;
@@ -203,7 +203,7 @@ fn named_mine_geometry_real() {
     write_json(
         &output.join("declaration.json"),
         &serde_json::json!({
-            "format_version":1, "source_build":alfars_core::build_info::source_build_id(),
+            "format_version":1, "source_build":alfars_core::provenance::source_build_id(),
             "cutoff_micros":cutoff_micros, "task_cap_bytes":cap,
             "inspector_cap_bytes":inspector_cap, "metadata_allowance_bytes":METADATA_ALLOWANCE,
             "output_file_cap_bytes":OUTPUT_FILE_CAP, "fields":fields, "universe":universe,
@@ -287,7 +287,10 @@ fn named_mine_geometry_real() {
         if baseline.is_none() {
             baseline = Some(coverage);
         }
-        let retained = alfars_core::resource::live_bytes(&(&baseline, &axes, &summaries)).unwrap();
+        let retained = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
+            &baseline, &axes, &summaries,
+        ))
+        .expect("canonical json len"); // policy: allow-expect
         assert!(
             retained as u64 <= METADATA_ALLOWANCE / 2,
             "retained diagnostic metadata exceeds reserved allowance"
@@ -309,7 +312,7 @@ fn named_mine_geometry_real() {
         &output.join("summary.json"),
         &serde_json::json!({
             "format_version":1, "status":"geometry_inspected_not_runtime_acceptance",
-            "source_build":alfars_core::build_info::source_build_id(), "cutoff_micros":cutoff_micros,
+            "source_build":alfars_core::provenance::source_build_id(), "cutoff_micros":cutoff_micros,
             "phases":summaries, "source_identities_equal":true,
             "train_validation_instrument_axes_equal":axes[0].symbols == axes[1].symbols,
             "train_validation_date_axes_equal":axes[0].dates == axes[1].dates,
@@ -574,7 +577,7 @@ mod listing_authority {
         }
         // Small remaining typed fields and BTree node overhead have a separate
         // serialization-derived logical allowance, with a checked multiplier.
-        let wire = alfars_core::resource::live_bytes(coverage)
+        let wire = alfars_core::codec::canonical_json::canonical_json_exact_len(coverage)
             .map_err(|_| "metadata measurement failed")? as u64;
         bytes
             .checked_add(wire.checked_mul(4).ok_or("metadata size overflow")?)
@@ -764,7 +767,7 @@ mod listing_authority {
                         .is_some_and(serde_json::Value::is_object),
                 "committed state envelope version or tables malformed",
             )?;
-            let retained = alfars_core::resource::live_bytes(&envelope)
+            let retained = alfars_core::codec::canonical_json::canonical_json_exact_len(&envelope)
                 .map_err(|_| "state envelope metadata measurement failed")?;
             require(
                 (retained as u64)
@@ -776,7 +779,7 @@ mod listing_authority {
         let state = tushare::state::FetchState::from_bytes(&bytes)
             .map_err(|_| "committed state malformed")?;
         require(state.version == 2, "unsupported committed state version")?;
-        let retained = alfars_core::resource::live_bytes(&state.tables)
+        let retained = alfars_core::codec::canonical_json::canonical_json_exact_len(&state.tables)
             .map_err(|_| "state metadata measurement failed")?;
         require(
             (retained as u64)
@@ -1211,7 +1214,7 @@ mod listing_authority {
             root: output_path,
             total: 0,
         };
-        output.json("declaration.json", &serde_json::json!({"format_version":1, "source_build":alfars_core::build_info::source_build_id(), "executable_sha256":executable_hash()?, "profile":"debug", "cutoff_micros":CUTOFF, "inputs":PINS, "union_symbols":5096, "requested_symbols":REQUESTED, "task_logical_cap_bytes":CAP, "metadata_allowance_bytes":META, "retained_coverage_logical_bytes":metadata_bytes, "output_file_cap_bytes":FILE_CAP, "artifact_cap_bytes":ARTIFACT_CAP, "aggregate_output_cap_bytes":32*1024*1024, "log_reservation_bytes":8*1024*1024, "observer_metadata_reservation_bytes":1024*1024, "physical_allocator_bound_claim":false, "full_membership_rescan":false, "financial_authority_changed":false, "provider_requests":0}))?;
+        output.json("declaration.json", &serde_json::json!({"format_version":1, "source_build":alfars_core::provenance::source_build_id(), "executable_sha256":executable_hash()?, "profile":"debug", "cutoff_micros":CUTOFF, "inputs":PINS, "union_symbols":5096, "requested_symbols":REQUESTED, "task_logical_cap_bytes":CAP, "metadata_allowance_bytes":META, "retained_coverage_logical_bytes":metadata_bytes, "output_file_cap_bytes":FILE_CAP, "artifact_cap_bytes":ARTIFACT_CAP, "aggregate_output_cap_bytes":32*1024*1024, "log_reservation_bytes":8*1024*1024, "observer_metadata_reservation_bytes":1024*1024, "physical_allocator_bound_claim":false, "full_membership_rescan":false, "financial_authority_changed":false, "provider_requests":0}))?;
         let mut evidence = output.open("evidence.jsonl")?;
         let config =
             config::load_config(&config_path).map_err(|_| "Data configuration parse failed")?;
@@ -1509,7 +1512,7 @@ mod listing_authority {
             complete,
             "requested typed evidence or source consistency incomplete; evidence retained",
         )?;
-        output.json("summary.json", &serde_json::json!({"format_version":1, "status":"complete_metadata_inventory", "source_build":alfars_core::build_info::source_build_id(), "cutoff_micros":CUTOFF, "union_count":5096, "all_union_symbols_accounted":true, "union_present_count":5096-missing.len(), "missing_count":missing.len(), "missing_set_sha256":missing_hash, "missing_set_complete":true, "requested_symbols":REQUESTED, "requested_row_status_records":8, "selected_current_schema_and_content_equal":true, "source_rechecks_equal":true, "age_source":coverage.listing_source, "backup_filtered_query_fingerprint":backup_hash, "backup_latest_observation_micros":backup_latest, "evidence_bytes":evidence_bytes, "evidence_sha256":evidence_hash, "financial_authority_changed":false, "strict_economic_availability_claim":false, "physical_allocator_bound_claim":false}))?;
+        output.json("summary.json", &serde_json::json!({"format_version":1, "status":"complete_metadata_inventory", "source_build":alfars_core::provenance::source_build_id(), "cutoff_micros":CUTOFF, "union_count":5096, "all_union_symbols_accounted":true, "union_present_count":5096-missing.len(), "missing_count":missing.len(), "missing_set_sha256":missing_hash, "missing_set_complete":true, "requested_symbols":REQUESTED, "requested_row_status_records":8, "selected_current_schema_and_content_equal":true, "source_rechecks_equal":true, "age_source":coverage.listing_source, "backup_filtered_query_fingerprint":backup_hash, "backup_latest_observation_micros":backup_latest, "evidence_bytes":evidence_bytes, "evidence_sha256":evidence_hash, "financial_authority_changed":false, "strict_economic_availability_claim":false, "physical_allocator_bound_claim":false}))?;
         drop(lake);
         drop(calendar);
         drop(env);

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use alfars_core::temporal::{Date, Frequency, Timestamp, TradingDate};
+use alfars_core::time::{Date, Frequency, Timestamp, TradingDate};
 use alfars_data::{
     AssetClass, BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion,
     CaliberDecl, DataVersion, DatasetDescriptor, DatasetRegistry, DisclosureDecl, FieldName,
@@ -24,7 +24,7 @@ fn make_panel(mut fields: Vec<(&str, Vec<Vec<f64>>)>) -> Panel {
     let row_count = fields[0].1.len();
     let instrument_count = fields[0].1[0].len();
     let dates: Vec<TradingDate> = (1..=row_count)
-        .map(|day| TradingDate::from_u64(19_000 + day as u64))
+        .map(|day| TradingDate::from_days(19_000 + day as u64))
         .collect();
     let instruments: Vec<InstrumentId> = (1..=instrument_count)
         .map(|id| InstrumentId::new(id as u64))

@@ -4,7 +4,6 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDateTime, PyTuple};
 
-use alfars_core::temporal::DateRange;
 use alfars_lab::{AlfarsLab, Report};
 
 use super::factor_warehouse::{
@@ -81,14 +80,14 @@ impl PyFactorResearchProfile {
             .iter()
             .map(|fold| {
                 (
-                    format_factor_research_range(DateRange {
-                        start: fold.train.start.date(),
-                        end: fold.train.end.date(),
-                    }),
-                    format_factor_research_range(DateRange {
-                        start: fold.validation.start.date(),
-                        end: fold.validation.end.date(),
-                    }),
+                    (
+                        fmt_trading_day(&fold.train.start),
+                        fmt_trading_day(&fold.train.end),
+                    ),
+                    (
+                        fmt_trading_day(&fold.validation.start),
+                        fmt_trading_day(&fold.validation.end),
+                    ),
                 )
             })
             .collect()

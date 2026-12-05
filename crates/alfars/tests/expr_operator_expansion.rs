@@ -17,7 +17,7 @@ use alfars::expr::{
     ConstructionDomain, FactorError, OperatorCapability, OperatorId, OperatorRegistry, TieRule,
     ValueDomain, ValueType, WindowFill, parse_checked_expression,
 };
-use alfars::temporal::Frequency;
+use alfars::time::Frequency;
 
 #[path = "../../alfars-expr/src/exact.rs"]
 mod exact;

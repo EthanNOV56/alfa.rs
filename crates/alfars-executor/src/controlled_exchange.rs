@@ -3,7 +3,7 @@ use super::{
     ExecError, PendingShareExchangeMark, ShareExchangeKernelInputs, ShareExchangeMarkKind,
     ShareExchangeResolution, TradableState, TradingDate,
 };
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::{Date, Timestamp};
 use alfars_data::ShareExchangeSnapshot;
 
 fn invalid(s: impl Into<String>) -> ExecError {
@@ -147,9 +147,8 @@ impl ControlledExchangeState {
             if let Some(predecessor) = symbols.iter().position(|s| *s == first.predecessor) {
                 for term in &source.terms()[start..end] {
                     let date = term.recognition_date();
-                    if date >= calendar[0].date()
-                        && date <= final_date.date()
-                        && !calendar.iter().any(|d| d.date() == date)
+                    let rec_td = TradingDate::from(date);
+                    if rec_td >= calendar[0] && rec_td <= final_date && !calendar.contains(&rec_td)
                     {
                         return Err(invalid("recognition date absent from calendar"));
                     }
@@ -306,8 +305,8 @@ impl<'a> ControlledExchangeRuntime<'a> {
             }
             if let Some(index) = event.selected {
                 let term = &self.state.source.terms()[index];
-                let missed = term.recognition_date() < date.date()
-                    || (close && term.rights_from == Some(date.date()));
+                let missed = TradingDate::from(term.recognition_date()) < date
+                    || (close && term.rights_from.map(TradingDate::from) == Some(date));
                 if missed && !event.converted {
                     return Err(invalid("before-trading recognition was missed"));
                 }
@@ -333,7 +332,8 @@ impl<'a> ControlledExchangeRuntime<'a> {
             .position(|s| *s == term.successor)
             .ok_or_else(|| invalid("held successor outside axis"))?;
         if self.state.source.terms().iter().any(|t| {
-            t.predecessor == term.successor && t.recognition_date() <= self.state.final_date.date()
+            t.predecessor == term.successor
+                && TradingDate::from(t.recognition_date()) <= self.state.final_date
         }) {
             return Err(invalid("overlapping exchange chain unsupported"));
         }
@@ -458,8 +458,8 @@ impl<'a> ControlledExchangeRuntime<'a> {
                         event.next += 1;
                     }
                     event.converted = event.selected.is_some_and(|i| {
-                        self.state.source.terms()[i].recognition_date()
-                            <= self.input.dates[0].date()
+                        TradingDate::from(self.state.source.terms()[i].recognition_date())
+                            <= self.input.dates[0]
                     });
                     self.state.retired[event.predecessor] |= event.converted;
                 }
@@ -487,7 +487,8 @@ impl<'a> ControlledExchangeRuntime<'a> {
                 }
             }
             self.advance(row, false)?;
-            let date = self.input.dates[row].date();
+            let date = Date::try_from(self.input.dates[row])
+                .map_err(|e| invalid(format!("trading date out of range: {e}")))?;
             for e in 0..self.state.events.len() {
                 let event = &self.state.events[e];
                 if !event.converted
@@ -604,7 +605,8 @@ impl<'a> ControlledExchangeRuntime<'a> {
         }
         self.observe(row, close, states);
         self.advance(row, true)?;
-        let date = self.input.dates[row].date();
+        let date = Date::try_from(self.input.dates[row])
+            .map_err(|e| invalid(format!("trading date out of range: {e}")))?;
         for e in 0..self.state.events.len() {
             let event = &self.state.events[e];
             if !event.converted

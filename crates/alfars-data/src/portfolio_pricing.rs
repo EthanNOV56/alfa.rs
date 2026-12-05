@@ -8,7 +8,7 @@ use alfars_core::contracts::portfolio_t4::{
     PortfolioError, PortfolioMarkPolicy, PortfolioMarketReplayId, PortfolioPriceSnapshotId,
     PortfolioSizingSourceDecl, PortfolioTargetId, PortfolioTargetSnapshot,
 };
-use alfars_core::temporal::{Timestamp, TradingDate};
+use alfars_core::time::{Timestamp, TradingDate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -77,7 +77,10 @@ impl PortfolioPriceCapture {
         request: &alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
         event: &PortfolioMarketEvent,
     ) -> Result<(), PortfolioError> {
-        let date = TradingDate::from_days(event.at.date().days() as u64);
+        let date = event
+            .at
+            .trading_date_in(alfars_core::time::MarketTz::Utc)
+            .map_err(|e| invalid(e.to_string()))?;
         let fingerprint = event.deterministic_fingerprint(
             request.max_artifact_bytes(),
             request.max_task_allocation_bytes(),
@@ -204,7 +207,9 @@ impl PortfolioPriceCapture {
         }
         let mut sizing = reserved_option_i64(target_cells, "Portfolio sizing prices")?;
         for at in target.dates() {
-            let date = TradingDate::from_days(at.date().days() as u64);
+            let date = at
+                .trading_date_in(alfars_core::time::MarketTz::Utc)
+                .map_err(|e| invalid(e.to_string()))?;
             for instrument in target.instruments() {
                 let price = match self.projection {
                     PortfolioSizingPriceProjection::PreviousSessionClose => {
@@ -312,21 +317,16 @@ impl PortfolioPriceCapture {
             "Portfolio completed price construction",
             &(request, target, replay, daily_market, &self, &snapshot),
         )?;
-        let (_, _, encoder_peak) = alfars_core::owner_wire::canonical_owner_wire_allocation(
-            &snapshot,
-        )
-        .map_err(|error| {
-            owner_wire_error(
-                "Portfolio completed price construction",
-                "allocation profiling",
-                error,
-            )
-        })?;
+        let encoder_len =
+            alfars_core::codec::wire::canonical_wire_len(&snapshot).map_err(|error| {
+                owner_wire_error(
+                    "Portfolio completed price construction",
+                    "length check",
+                    error,
+                )
+            })?;
         let completed_peak = completed_live
-            .checked_add(
-                usize::try_from(encoder_peak)
-                    .map_err(|_| resource("Portfolio price encoder peak exceeds usize"))?,
-            )
+            .checked_add(encoder_len)
             .ok_or_else(|| resource("Portfolio price construction peak overflow"))?;
         let peak_live_bytes = construction_peak.max(completed_peak);
         if peak_live_bytes > request.max_task_allocation_bytes() {
@@ -346,8 +346,8 @@ fn price_live_bytes<T: Serialize + ?Sized>(
     label: &str,
     value: &T,
 ) -> Result<usize, PortfolioError> {
-    alfars_core::resource::live_bytes(value)
-        .map_err(|error| resource(format!("{label} live-byte accounting failed: {error}")))
+    alfars_core::codec::canonical_json::canonical_json_exact_len(value)
+        .map_err(|error| resource(format!("{label} size check failed: {error}")))
 }
 
 fn daily_market_cell(
@@ -533,44 +533,27 @@ fn format_error(detail: impl Into<String>) -> PortfolioError {
 #[serde(deny_unknown_fields)]
 pub struct PortfolioPriceSnapshot {
     id: PortfolioPriceSnapshotId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     request_fingerprint: String,
     target_id: PortfolioTargetId,
     market_replay_id: PortfolioMarketReplayId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     target_dates: Vec<Timestamp>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     mark_sessions: Vec<TradingDate>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     instruments: Vec<InstrumentId>,
     sizing_source: PortfolioSizingSourceDecl,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     sizing_price_ticks: Vec<Option<i64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     opening_mark_ticks: Vec<Option<i64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     opening_mark_source_fingerprints: Vec<Option<String>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     closing_mark_ticks: Vec<Option<i64>>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     closing_mark_event_fingerprints: Vec<Option<String>>,
     mark_policy: PortfolioMarkPolicy,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec_string_pair")]
     source_product_fingerprints: Vec<(String, String)>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     daily_source_name: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     daily_market_dataset: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     daily_source_configuration_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec_string_pair")]
     daily_source_product_fingerprints: Vec<(String, String)>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     daily_calendar_fingerprint: String,
     daily_research_cutoff_micros: u64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     market_boundary_cells: Vec<PortfolioMarketBoundaryCell>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     deterministic_fingerprint: String,
 }
 
@@ -883,10 +866,9 @@ impl PortfolioPriceSnapshot {
             || self.daily_calendar_fingerprint.len() != 64
             || self.daily_research_cutoff_micros == 0
             || self.target_dates.iter().any(|at| {
-                !self
-                    .mark_sessions
-                    .iter()
-                    .any(|session| session.date() == at.date())
+                at.trading_date_in(alfars_core::time::MarketTz::Utc)
+                    .ok()
+                    .is_none_or(|target_td| !self.mark_sessions.contains(&target_td))
             })
         {
             return Err(invalid("Portfolio price owner shape/axis is invalid"));
@@ -989,10 +971,8 @@ fn chunk_fingerprint_with_domain<T: Serialize + ?Sized>(
     value: &T,
 ) -> Result<String, PortfolioError> {
     let label = "Portfolio price identity";
-    let (_, _, peak_bytes) = alfars_core::owner_wire::canonical_owner_wire_allocation(value)
-        .map_err(|error| owner_wire_error(label, "allocation profiling", error))?;
-    let payload = alfars_core::owner_wire::canonical_owner_wire_bounded(value, peak_bytes)
-        .map_err(|error| owner_wire_error(label, "profiled encoding", error))?;
+    let payload = alfars_core::codec::wire::canonical_wire(value)
+        .map_err(|error| owner_wire_error(label, "canonical encoding", error))?;
     fingerprint_payload(domain, &payload)
 }
 
@@ -1024,43 +1004,41 @@ fn bounded_owner_wire<T: Serialize + ?Sized>(
     max_task_allocation_bytes: usize,
     label: &str,
 ) -> Result<Vec<u8>, PortfolioError> {
-    let artifact_cap =
-        u64::try_from(max_artifact_bytes).map_err(|_| PortfolioError::ResourceLimit {
-            detail: format!("{label} artifact cap exceeds u64"),
-        })?;
-    let task_cap =
-        u64::try_from(max_task_allocation_bytes).map_err(|_| PortfolioError::ResourceLimit {
-            detail: format!("{label} task cap exceeds u64"),
-        })?;
-    let (payload_bytes, _, peak_bytes) =
-        alfars_core::owner_wire::canonical_owner_wire_allocation(value)
-            .map_err(|error| owner_wire_error(label, "allocation profiling", error))?;
-    if payload_bytes > artifact_cap {
+    let payload_bytes = alfars_core::codec::wire::canonical_wire_len(value)
+        .map_err(|error| owner_wire_error(label, "length check", error))?;
+    if payload_bytes > max_artifact_bytes {
         return Err(PortfolioError::ResourceLimit {
-            detail: format!("{label} encoding {payload_bytes} exceeds artifact cap {artifact_cap}"),
+            detail: format!(
+                "{label} encoding {payload_bytes} exceeds artifact cap {max_artifact_bytes}"
+            ),
         });
     }
-    if peak_bytes > task_cap {
+    if payload_bytes > max_task_allocation_bytes {
         return Err(PortfolioError::ResourceLimit {
-            detail: format!("{label} encoder peak {peak_bytes} exceeds task cap {task_cap}"),
+            detail: format!(
+                "{label} encoding {payload_bytes} exceeds task cap {max_task_allocation_bytes}"
+            ),
         });
     }
-    alfars_core::owner_wire::canonical_owner_wire_bounded(value, task_cap)
-        .map_err(|error| owner_wire_error(label, "bounded encoding", error))
+    alfars_core::codec::wire::canonical_wire_bounded(
+        value,
+        max_artifact_bytes.min(max_task_allocation_bytes),
+    )
+    .map_err(|error| owner_wire_error(label, "bounded encoding", error))
 }
 
 fn owner_wire_error(
     label: &str,
     stage: &str,
-    error: alfars_core::owner_wire::DiagError,
+    error: alfars_core::codec::wire::WireError,
 ) -> PortfolioError {
-    if matches!(error, alfars_core::owner_wire::DiagError::ResourceLimit) {
+    if matches!(error, alfars_core::codec::wire::WireError::SizeLimit) {
         PortfolioError::ResourceLimit {
             detail: format!("{label} {stage} exceeded its allocation bound"),
         }
     } else {
         PortfolioError::Internal {
-            reason: format!("{label} {stage} failed: {error:?}"),
+            reason: format!("{label} {stage} failed: {error}"),
         }
     }
 }

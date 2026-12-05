@@ -8,9 +8,9 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use crate::contracts::matrix::MissingReason;
+use crate::contracts::missing::MissingReason;
 use crate::ids::InstrumentId;
-use crate::temporal::{Timestamp, TradingDate};
+use crate::time::{Timestamp, TradingDate};
 
 /// Error surfaced by a read-only Data View boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]

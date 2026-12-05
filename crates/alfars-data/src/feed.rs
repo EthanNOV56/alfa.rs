@@ -5,7 +5,7 @@ use super::gateway::Gateway;
 use super::pool::Pool;
 use super::registry::DatasetRegistry;
 use super::types::*;
-use alfars_core::temporal::{Date, DateRange, Duration, Frequency, Timestamp, VisibilityCtx};
+use alfars_core::time::{Date, DateRange, Duration, Frequency, Timestamp, VisibilityCtx};
 use chrono::Datelike;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -192,11 +192,13 @@ impl Feed {
                 });
             }
             prev_at = Some(at.micros());
-            if !ctx.admits(&at) {
+            if !ctx.admits(at) {
                 continue;
             }
-            let date = at.date();
-            if date >= window.start && date <= window.end {
+            let Ok(date) = at.date_in(alfars_core::time::MarketTz::Utc) else {
+                continue;
+            };
+            if date >= window.start() && date <= window.end() {
                 stream.push(event.clone());
             }
         }
@@ -805,7 +807,7 @@ impl Feed {
         for cf in &decl.fields {
             for (date, instrument, fields, missing) in pool.column_rows(&cf.from) {
                 if let Some(w) = window
-                    && (date < w.start || date > w.end)
+                    && (date < w.start() || date > w.end())
                 {
                     continue;
                 }
@@ -1094,7 +1096,10 @@ fn normalize_ingest_dtypes(raw: RawBatch, contract: &DataContract) -> Result<Raw
                         *value = TypedValue::Integer(crate::sources::stable_category_hash_i64(s));
                     }
                     TypedValue::Day(d) if *dtype == FieldDType::Count => {
-                        let n = d.as_naive();
+                        let n =
+                            chrono::NaiveDate::try_from(*d).map_err(|e| DataError::Internal {
+                                reason: format!("invalid civil date: {e}"),
+                            })?;
                         *value = TypedValue::Integer(
                             n.year() as i64 * 10000 + n.month() as i64 * 100 + n.day() as i64,
                         );
@@ -1147,7 +1152,10 @@ fn normalize_ingest_dtypes(raw: RawBatch, contract: &DataContract) -> Result<Raw
                         *value = TypedValue::Integer(crate::sources::stable_category_hash_i64(s));
                     }
                     TypedValue::Day(d) if *dtype == FieldDType::Count => {
-                        let n = d.as_naive();
+                        let n =
+                            chrono::NaiveDate::try_from(*d).map_err(|e| DataError::Internal {
+                                reason: format!("invalid civil date: {e}"),
+                            })?;
                         *value = TypedValue::Integer(
                             n.year() as i64 * 10000 + n.month() as i64 * 100 + n.day() as i64,
                         );
@@ -1192,7 +1200,9 @@ fn normalize_ingest_dtypes(raw: RawBatch, contract: &DataContract) -> Result<Raw
                     *value = TypedValue::Integer(crate::sources::stable_category_hash_i64(s));
                 }
                 TypedValue::Day(d) if *dtype == FieldDType::Count => {
-                    let n = d.as_naive();
+                    let n = chrono::NaiveDate::try_from(*d).map_err(|e| DataError::Internal {
+                        reason: format!("invalid civil date: {e}"),
+                    })?;
                     *value = TypedValue::Integer(
                         n.year() as i64 * 10000 + n.month() as i64 * 100 + n.day() as i64,
                     );
@@ -1274,7 +1284,9 @@ fn dedup_trade_date(raw: RawBatch) -> Result<RawBatch, DataError> {
                     normalized_values.push(*i);
                 }
                 TypedValue::Day(d) => {
-                    let n = d.as_naive();
+                    let n = chrono::NaiveDate::try_from(*d).map_err(|e| DataError::Internal {
+                        reason: format!("invalid civil date: {e}"),
+                    })?;
                     normalized_values
                         .push(n.year() as i64 * 10000 + n.month() as i64 * 100 + n.day() as i64);
                 }
@@ -1719,7 +1731,7 @@ mod tests {
     use super::super::registry::CompositeField;
     use super::super::store::Store;
     use super::*;
-    use alfars_core::temporal::Frequency;
+    use alfars_core::time::Frequency;
 
     fn d(day: u8) -> Date {
         Date::from_civil(2024, 1, day).unwrap()
@@ -2319,7 +2331,7 @@ mod tests {
 
     use super::super::config::{AssembledDataEnv, from_config};
     use super::super::sources::{ClickHouseBatchSource, ParquetFileSource};
-    use alfars_core::temporal::ProdCtx;
+    use alfars_core::time::ProdCtx;
     use arrow::array::Array;
 
     /// The anchor window: four real trading days present in BOTH the 2011
@@ -2595,7 +2607,7 @@ frequency = "1d"
     /// yyyymmdd of a Pool row key (the pipeline's own encoding — anchors
     /// compare it against independently-derived references).
     fn yyyymmdd_of(date: Date) -> i64 {
-        let n = date.as_naive();
+        let n = chrono::NaiveDate::try_from(date).unwrap();
         n.year() as i64 * 10000 + n.month() as i64 * 100 + n.day() as i64
     }
 
@@ -2761,7 +2773,11 @@ frequency = "1d"
         slice: &ColumnSlice,
         reference: &BTreeMap<Date, Vec<(String, f64)>>,
     ) {
-        let days: Vec<Date> = slice.rows.iter().map(|t| t.date()).collect();
+        let days: Vec<Date> = slice
+            .rows
+            .iter()
+            .map(|t| Date::try_from(*t).unwrap())
+            .collect();
         let expected: Vec<Date> = reference.keys().copied().collect();
         assert_eq!(
             days, expected,

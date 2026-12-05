@@ -1,6 +1,6 @@
 //! Human decisions (audit-surface §1.4; algo A-05).
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecisionType {
@@ -29,7 +29,7 @@ mod lane4_tests {
     use super::*;
     use crate::{AuditEngine, AuditError, SignerHandle};
     use alfars_core::ids::StorageHandle;
-    use alfars_core::temporal::FrozenClock;
+    use alfars_core::time::FrozenClock;
 
     #[test]
     fn decision_validation_rules() {

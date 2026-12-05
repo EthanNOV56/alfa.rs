@@ -120,26 +120,11 @@ impl fmt::Display for ClosureError {
 impl std::error::Error for ClosureError {}
 
 fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .as_bytes()
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-}
-
-fn hex_digest(digest: [u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for byte in digest {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
+    crate::ids::digest::is_valid_sha256_hex(value)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
-    hex_digest(digest)
+    crate::ids::digest::Sha256Hex::<()>::from_bytes(Sha256::digest(bytes).into()).into_inner()
 }
 
 fn validate_nonempty_canonical(value: &str, name: &str) -> Result<(), ClosureError> {
@@ -222,7 +207,7 @@ impl CanonicalHasher {
     }
 
     fn finish_hex(self) -> String {
-        hex_digest(self.hash.finalize().into())
+        crate::ids::digest::Sha256Hex::<()>::from_bytes(self.hash.finalize().into()).into_inner()
     }
 }
 
@@ -329,7 +314,7 @@ impl<'de> Deserialize<'de> for ArtifactClosureId {
     where
         D: Deserializer<'de>,
     {
-        let value = crate::resource::deserialize_string(deserializer)?;
+        let value = String::deserialize(deserializer)?;
         Self::parse(value).map_err(serde::de::Error::custom)
     }
 }

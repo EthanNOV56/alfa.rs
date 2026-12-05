@@ -8,7 +8,7 @@ use alfars_core::contracts::signal::{
     SignalMapping, SignalValues,
 };
 use alfars_core::ids::InstrumentId;
-use alfars_core::temporal::{Timestamp, TradingDate};
+use alfars_core::time::{Timestamp, TradingDate};
 use alfars_risk::{CovarianceMatrix, CovarianceView, RiskModelId};
 use ndarray::Array2;
 
@@ -28,7 +28,7 @@ impl Signal for TestSignal {
         InfoSet::All
     }
     fn health(&self) -> SignalHealth {
-        SignalHealth::new(Some(Timestamp::from_u64(0)), 0.0)
+        SignalHealth::new(Some(Timestamp::from_micros(0)), 0.0)
     }
     fn version(&self) -> String {
         "test-v1".into()
@@ -36,7 +36,9 @@ impl Signal for TestSignal {
 }
 
 fn signal(rows: usize, assets: usize, values: &[f64]) -> TestSignal {
-    let dates: Vec<TradingDate> = (0..rows).map(|i| TradingDate::from_u64(i as u64)).collect();
+    let dates: Vec<TradingDate> = (0..rows)
+        .map(|i| TradingDate::from_days(i as u64))
+        .collect();
     let instruments: Vec<InstrumentId> = (0..assets).map(|i| InstrumentId::new(i as u64)).collect();
     let missing = vec![None; rows * assets];
     let sv = SignalValues::new(dates, instruments, values.to_vec(), missing).unwrap();
@@ -56,7 +58,7 @@ fn cov(diag: &[f64], off: f64) -> CovarianceView {
     }
     CovarianceView {
         model: RiskModelId::new(1),
-        at: Timestamp::from_u64(0),
+        at: Timestamp::from_micros(0),
         covariance: CovarianceMatrix::new(m),
         version: "v1".into(),
         asset_keys: Vec::new(),
@@ -444,7 +446,7 @@ fn lane3_quality_markers_travel_with_book() {
 fn lane3_relax_event_carries_reason_to_audit() {
     let opt = Optimizer::new();
     let event = RelaxEvent {
-        at: Timestamp::from_u64(0),
+        at: Timestamp::from_micros(0),
         level: 1,
         step: RelaxStep {
             category: RelaxCategory::PositionCap,
@@ -468,7 +470,7 @@ fn lane3_relax_event_carries_reason_to_audit() {
         DecisionFact::RelaxDecision(RelaxDecisionFact {
             actor: "opt".into(),
             event_id: None,
-            at: Timestamp::from_u64(0),
+            at: Timestamp::from_micros(0),
             level: 1,
             category: RelaxCategory::PositionCap,
             upper_limit: 0.9,
@@ -500,7 +502,7 @@ fn lane4_opt_cov_explicit_input() {
     let cov_view = cov(&[1.0, 1.0], 0.0);
     assert_eq!(cov_view.model, RiskModelId::new(1));
     // A-14: missing signal version is rejected at Book construction.
-    let dates = vec![TradingDate::from_u64(0)];
+    let dates = vec![TradingDate::from_days(0)];
     let assets = vec![InstrumentId::new(1), InstrumentId::new(2)];
     let markers = vec![NumericalQualityMarkers {
         condition_number: None,
@@ -545,7 +547,7 @@ fn lane3_backtest_prod_same_impl() {
 
 #[test]
 fn lane3_signal_direct_book_constructible() {
-    let dates = vec![TradingDate::from_u64(0)];
+    let dates = vec![TradingDate::from_days(0)];
     let assets = vec![InstrumentId::new(1), InstrumentId::new(2)];
     let markers = vec![NumericalQualityMarkers {
         condition_number: None,
@@ -694,7 +696,7 @@ fn lane3_mapping_rank_zscore_boxcox() {
         MappingShape, SignConvention, SignalMapping, SignalValues,
     };
     use alfars_core::ids::InstrumentId;
-    let rows = vec![alfars_core::temporal::TradingDate::from_days(1)];
+    let rows = vec![alfars_core::time::TradingDate::from_days(1)];
     let inst = vec![
         InstrumentId::new(1),
         InstrumentId::new(2),
@@ -735,7 +737,7 @@ fn lane3_direct_signal_proportional_weights() {
         MappingShape, SignConvention, SignalMapping, SignalValues,
     };
     use alfars_core::ids::InstrumentId;
-    let rows = vec![alfars_core::temporal::TradingDate::from_days(1)];
+    let rows = vec![alfars_core::time::TradingDate::from_days(1)];
     let inst = vec![
         InstrumentId::new(1),
         InstrumentId::new(2),
@@ -753,7 +755,7 @@ fn lane3_direct_signal_proportional_weights() {
 fn lane3_direct_volatility_inverse_weights() {
     use alfars_core::contracts::signal::SignalValues;
     use alfars_core::ids::InstrumentId;
-    let rows = vec![alfars_core::temporal::TradingDate::from_days(1)];
+    let rows = vec![alfars_core::time::TradingDate::from_days(1)];
     let inst = vec![
         InstrumentId::new(1),
         InstrumentId::new(2),
@@ -811,7 +813,7 @@ fn lane4_bl_views_dimension_gate() {
 
 #[test]
 fn lane4_book_fingerprint_signal_version() {
-    let dates = vec![TradingDate::from_u64(0)];
+    let dates = vec![TradingDate::from_days(0)];
     let assets = vec![InstrumentId::new(1), InstrumentId::new(2)];
     let markers = vec![NumericalQualityMarkers {
         condition_number: None,

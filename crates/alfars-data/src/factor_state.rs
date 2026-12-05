@@ -13,7 +13,7 @@ use arrow::array::{Array, Float64Array, Int64Array, LargeStringArray, StringArra
 use arrow::record_batch::RecordBatch;
 use chrono::Datelike;
 
-use alfars_core::temporal::{Date, Frequency, TradingDate};
+use alfars_core::time::{Date, Frequency, TradingDate};
 
 use super::tushare::hive::{partition_file, read_parquet};
 use super::{
@@ -22,7 +22,7 @@ use super::{
     PanelInputLineage, PanelPriceBasis, PanelVersion, PanelWire, PoolSnapshotVersion,
     SchemaVersion, config::AssembledDataEnv,
 };
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 fn state_error(reason: impl Into<String>) -> DataError {
     DataError::Internal {
@@ -84,13 +84,14 @@ pub fn daily_tradable_state_native_bound(
 
 fn daily_state_owner_bound(raw_benchmark: &VersionedPanelInput) -> Result<usize, DataError> {
     let native = daily_tradable_state_native_bound(raw_benchmark)?;
-    let metadata = alfars_core::resource::live_bytes(&raw_benchmark.version)
-        .map_err(|error| state_resource(error.to_string()))?
-        .checked_mul(8)
-        .and_then(|n| n.checked_add(raw_benchmark.core.dates().len().checked_mul(512)?))
-        .and_then(|n| n.checked_add(raw_benchmark.core.instruments().len().checked_mul(2048)?))
-        .and_then(|n| n.checked_add(1024 * 1024))
-        .ok_or_else(|| state_resource("daily state metadata allocation overflow"))?;
+    let metadata =
+        alfars_core::codec::canonical_json::canonical_json_exact_len(&raw_benchmark.version)
+            .map_err(|error| state_resource(error.to_string()))?
+            .checked_mul(8)
+            .and_then(|n| n.checked_add(raw_benchmark.core.dates().len().checked_mul(512)?))
+            .and_then(|n| n.checked_add(raw_benchmark.core.instruments().len().checked_mul(2048)?))
+            .and_then(|n| n.checked_add(1024 * 1024))
+            .ok_or_else(|| state_resource("daily state metadata allocation overflow"))?;
     native
         .checked_add(metadata)
         .ok_or_else(|| state_resource("daily state owner allocation overflow"))
@@ -117,30 +118,22 @@ fn payload_hash<T: serde::Serialize>(value: &T) -> Result<String, DataError> {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceRevision {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub dataset_key: String,
     pub sequence: u64,
-    #[serde(
-        default,
-        deserialize_with = "alfars_core::resource::deserialize_option_string"
-    )]
+    #[serde(default)]
     pub predecessor_fingerprint: Option<String>,
     pub source_schema_major: u32,
     pub source_schema_minor: u32,
     pub created_at_micros: u64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub content_fingerprint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceVersion {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub role: String,
     pub current: SourceRevision,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub predecessors: Vec<SourceRevision>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub lineage_fingerprint: String,
 }
 
@@ -231,18 +224,12 @@ impl SourceVersion {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StableCalendarVersion {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub source_name: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub market: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub calendar_kind: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub version_code: String,
     pub published_at_micros: u64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub rule_schema: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub content_fingerprint: String,
 }
 
@@ -295,23 +282,15 @@ impl StableCalendarVersion {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StableUniverseVersion {
-    Published {
-        source: SourceVersion,
-    },
-    ExplicitContract {
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
-        contract_fingerprint: String,
-    },
+    Published { source: SourceVersion },
+    ExplicitContract { contract_fingerprint: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StablePriceBasis {
     Raw,
-    BackwardAdjusted {
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
-        anchor: String,
-    },
+    BackwardAdjusted { anchor: String },
     UnitlessFactor,
 }
 
@@ -319,7 +298,6 @@ pub enum StablePriceBasis {
 #[serde(deny_unknown_fields)]
 pub struct StablePanelInputVersion {
     pub instrument: InstrumentId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec_string")]
     pub fields: Vec<String>,
     pub source: SourceVersion,
 }
@@ -327,27 +305,17 @@ pub struct StablePanelInputVersion {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StablePanelVersion {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub schema_version: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub market: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub frequency_code: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec_string")]
     pub fields: Vec<String>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub dates: Vec<TradingDate>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub instruments: Vec<InstrumentId>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub inputs: Vec<StablePanelInputVersion>,
     pub as_of_micros: u64,
     pub calendar: StableCalendarVersion,
     pub universe: Option<StableUniverseVersion>,
-    #[serde(
-        default,
-        deserialize_with = "alfars_core::resource::deserialize_option_string"
-    )]
+    #[serde(default)]
     pub participation_fingerprint: Option<String>,
     pub price_basis: StablePriceBasis,
     #[serde(
@@ -356,12 +324,8 @@ pub struct StablePanelVersion {
         deserialize_with = "super::security_code_history::deserialize_present_snapshot"
     )]
     pub security_code_history: Option<super::SecurityCodeHistorySnapshot>,
-    #[serde(
-        default,
-        deserialize_with = "alfars_core::resource::deserialize_option_string"
-    )]
+    #[serde(default)]
     pub methodology_version: Option<String>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub fingerprint: String,
 }
 
@@ -658,7 +622,7 @@ impl BoundCalendar {
             Frequency::D1 => "1d",
             _ => return Err(state_error("strict annualization wire requires D1")),
         };
-        let periods_per_year = self.semantics().periods_per_year(frequency);
+        let periods_per_year = self.semantics().periods_per_year(*frequency);
         if !periods_per_year.is_finite() || periods_per_year <= 0.0 {
             return Err(state_error(
                 "calendar periods_per_year must be finite positive",
@@ -830,7 +794,6 @@ pub struct ListingSnapshot {
 #[serde(deny_unknown_fields)]
 pub struct HistoricalListingDate {
     pub instrument: InstrumentId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub symbol: String,
     pub listing_date: Date,
 }
@@ -838,15 +801,11 @@ pub struct HistoricalListingDate {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoricalListingSnapshot {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub source_name: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub product: String,
     pub run_cutoff_micros: u64,
     pub latest_observation_micros: u64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub content_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub dates: Vec<HistoricalListingDate>,
 }
 
@@ -1192,7 +1151,7 @@ impl DailyTradableState {
                                 self.published_limits[index].observation,
                                 PublishedLimitObservation::NotRequiredDelisted { .. }
                             )
-                            || (date.date() < record.listing_date
+                            || (*date < TradingDate::from(record.listing_date)
                                 && (cell.participation != ParticipationState::OutsideParticipation
                                     || cell.market.is_some()))
                         {
@@ -1266,7 +1225,7 @@ impl DailyTradableState {
                             | "cn-listed-stock-state.v6"
                     ) || self.cells[index].market != Some(MarketTradableState::Delisted)
                         || !valid_date
-                        || *delist_date > expected_date.date()
+                        || TradingDate::from(*delist_date) > expected_date
                     {
                         return Err(state_error(
                             "terminal limit absence lacks effective Delisted state",
@@ -1404,7 +1363,9 @@ fn published_limit_snapshot(
     hasher.update(b"stk_limit");
     let hive = root.join("hive");
     for date in dates {
-        let naive = date.date().as_naive();
+        let naive = alfars_core::time::Date::try_from(*date)
+            .and_then(chrono::NaiveDate::try_from)
+            .map_err(|e| state_error(e.to_string()))?;
         let ymd = format!("{:04}{:02}{:02}", naive.year(), naive.month(), naive.day());
         hasher.update(ymd.as_bytes());
         update_file_hash(
@@ -2119,12 +2080,9 @@ pub(super) fn execution_source_symbols<'a>(
     };
     let naive =
         chrono::NaiveDate::parse_from_str(ymd, "%Y%m%d").map_err(|e| state_error(e.to_string()))?;
-    let date = alfars_core::temporal::Date::from_civil(
-        naive.year(),
-        naive.month() as u8,
-        naive.day() as u8,
-    )
-    .ok_or_else(|| state_error("invalid execution source date"))?;
+    let date =
+        alfars_core::time::Date::from_civil(naive.year(), naive.month() as u8, naive.day() as u8)
+            .ok_or_else(|| state_error("invalid execution source date"))?;
     if symbols
         .iter()
         .any(|symbol| context.canonical_symbol(symbol) != symbol)
@@ -2514,7 +2472,9 @@ impl AssembledDataEnv {
                     date
                 )));
             }
-            let naive = date.date().as_naive();
+            let naive = alfars_core::time::Date::try_from(*date)
+                .and_then(chrono::NaiveDate::try_from)
+                .map_err(|e| state_error(e.to_string()))?;
             let ymd =
                 (naive.year() as i64 * 10_000 + naive.month() as i64 * 100 + naive.day() as i64)
                     .to_string();
@@ -2674,7 +2634,7 @@ impl AssembledDataEnv {
 mod tests {
     use super::*;
     use crate::{FieldName, Master, PanelInput, PanelPriceBasis, PanelSpec, Pool, SyncMode, Usage};
-    use alfars_core::temporal::{Frequency, ProdCtx, VisibilityCtx};
+    use alfars_core::time::{Frequency, ProdCtx, VisibilityCtx};
     use serde::de::DeserializeOwned;
 
     struct RealStateFixture {
@@ -2830,9 +2790,9 @@ mod tests {
             "CN".into(),
             inputs,
             fields,
-            alfars_core::temporal::DateRange::new(
-                dates[first].date(),
-                dates.last().unwrap().date(),
+            alfars_core::time::DateRange::new(
+                Date::try_from(dates[first]).unwrap(),
+                Date::try_from(*dates.last().unwrap()).unwrap(),
             )
             .unwrap(),
             Timestamp::from_micros(original.version.as_of_micros),
@@ -2924,7 +2884,7 @@ mod tests {
                 .core
                 .dates()
                 .iter()
-                .map(|date| date.date())
+                .map(|date| Date::try_from(*date).unwrap())
                 .collect::<Vec<_>>(),
             dates,
             "{anchor}: bound panel dates must match the fixed genuine source window"
@@ -2989,7 +2949,11 @@ mod tests {
         let prices = fixture.input.core.channel_values(0).unwrap();
         let m = state.instruments.len();
         for (row, date) in state.dates.iter().enumerate() {
-            let ymd = date.date().as_naive().format("%Y%m%d").to_string();
+            let ymd = Date::try_from(*date)
+                .and_then(chrono::NaiveDate::try_from)
+                .unwrap()
+                .format("%Y%m%d")
+                .to_string();
             let members = symbols.clone();
             let opens = state
                 .instruments
@@ -3039,7 +3003,11 @@ mod tests {
         .unwrap();
         let mut daily_peak = 0;
         for day in &state.dates {
-            let ymd = day.date().as_naive().format("%Y%m%d").to_string();
+            let ymd = Date::try_from(*day)
+                .and_then(chrono::NaiveDate::try_from)
+                .unwrap()
+                .format("%Y%m%d")
+                .to_string();
             let mut hash = Sha256::new();
             let mut pair = 0;
             for table in ["suspend_d", "stk_limit"] {
@@ -3298,7 +3266,7 @@ mod tests {
                     .core
                     .dates()
                     .iter()
-                    .map(|date| date.date().days())
+                    .map(|date| Date::try_from(*date).unwrap().days())
                     .collect::<Vec<_>>();
                 std::fs::write(
                     output.join("missing-price-rejection.json"),
@@ -3334,7 +3302,7 @@ mod tests {
                     if mutation == 9 {
                         bad.published_limits[index].observation =
                             PublishedLimitObservation::NotRequiredDelisted {
-                                delist_date: bad.dates[0].date(),
+                                delist_date: Date::try_from(bad.dates[0]).unwrap(),
                             };
                     }
                 }
@@ -3362,7 +3330,7 @@ mod tests {
             .expect("genuine historical first-row participation witness");
         let mut before = state.clone();
         before.historical_listing_source.as_mut().unwrap().dates[record_index].listing_date =
-            state.dates[1].date();
+            Date::try_from(state.dates[1]).unwrap();
         before.payload_fingerprint = before.computed_payload_fingerprint().unwrap();
         assert!(
             matches!(before.validate_axes(), Err(DataError::Internal { reason })
@@ -3370,7 +3338,7 @@ mod tests {
         );
         let mut equal = state.clone();
         equal.historical_listing_source.as_mut().unwrap().dates[record_index].listing_date =
-            state.dates[0].date();
+            Date::try_from(state.dates[0]).unwrap();
         equal.payload_fingerprint = equal.computed_payload_fingerprint().unwrap();
         equal
             .validate_axes()
@@ -3867,7 +3835,9 @@ mod tests {
         let state = materialize(&fixture);
         let root = fixture.env.strict_tushare_root("tushare_daily").unwrap();
         let hive = root.join("hive");
-        let first_date = state.dates[0].date().as_naive();
+        let first_date = Date::try_from(state.dates[0])
+            .and_then(chrono::NaiveDate::try_from)
+            .unwrap();
         let ymd = format!(
             "{:04}{:02}{:02}",
             first_date.year(),
@@ -3929,7 +3899,9 @@ mod tests {
         let fixture = real_state_fixture("limit_source_missing_in_universe_reject_real_data");
         let state = materialize(&fixture);
         let root = fixture.env.strict_tushare_root("tushare_daily").unwrap();
-        let first_date = state.dates[0].date().as_naive();
+        let first_date = Date::try_from(state.dates[0])
+            .and_then(chrono::NaiveDate::try_from)
+            .unwrap();
         let ymd = format!(
             "{:04}{:02}{:02}",
             first_date.year(),
@@ -4344,7 +4316,7 @@ mod outside_participation_limit_tests {
 mod cr_203_generalized_state_tests {
     use super::*;
     use crate::{FieldName, Master, PanelInput, PanelPriceBasis, PanelSpec, SyncMode, Usage};
-    use alfars_core::temporal::{DateRange, Frequency, ProdCtx, VisibilityCtx};
+    use alfars_core::time::{DateRange, Frequency, ProdCtx, VisibilityCtx};
 
     #[test]
     fn suspend_timing_open_ended_and_overnight_generalized_real_data() {

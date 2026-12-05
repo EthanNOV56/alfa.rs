@@ -10,7 +10,7 @@ use super::{
     WeightRowState, exec_filled, exec_vec, serial_matrix_signed_factor_impl,
 };
 use alfars_core::contracts::corporate_actions::{CorporateActionEvent, ShareExchangeTerms};
-use alfars_core::temporal::{Date, Timestamp, TradingDate};
+use alfars_core::time::{Date, Timestamp, TradingDate};
 use alfars_data::ShareExchangeSnapshot;
 
 #[derive(Debug)]
@@ -114,10 +114,15 @@ fn current_real(state: TradableState) -> bool {
 }
 
 pub(super) fn close_cutoff(date: TradingDate) -> Result<Timestamp, ExecError> {
-    if date.date() > Date::from_civil(9999, 12, 31).expect("valid upper date") {
+    let civil = Date::try_from(date).map_err(|_| invalid("date outside supported calendar"))?;
+    let Some(upper) = Date::from_civil(9999, 12, 31) else {
+        return Err(invalid("date outside supported calendar"));
+    };
+    if civil > upper {
         return Err(invalid("date outside supported calendar"));
     }
-    let date = date.date().as_naive();
+    let date = chrono::NaiveDate::try_from(civil)
+        .map_err(|_| invalid("date outside supported calendar"))?;
     Timestamp::from_civil_utc(
         date.year(),
         date.month() as u8,
@@ -326,7 +331,8 @@ impl<'a> ShareExchangeState<'a> {
         position: &mut [f64],
         last_mark: &mut [Option<f64>],
     ) -> Result<(), ExecError> {
-        let date = self.input.dates[row].date();
+        let date = Date::try_from(self.input.dates[row])
+            .map_err(|e| invalid(format!("trading date out of range: {e}")))?;
         let cutoff = close_cutoff(self.input.dates[row])?;
         let assets = self.input.symbols.len();
         for e in 0..self.events.len() {
@@ -341,14 +347,10 @@ impl<'a> ShareExchangeState<'a> {
                         term.event_id
                     )));
                 }
-                if term.recognition_date() >= self.input.dates[0].date()
-                    && term.recognition_date()
-                        <= self.input.dates[self.input.dates.len() - 1].date()
-                    && !self
-                        .input
-                        .dates
-                        .iter()
-                        .any(|d| d.date() == term.recognition_date())
+                let rec_td = TradingDate::from(term.recognition_date());
+                if rec_td >= self.input.dates[0]
+                    && rec_td <= self.input.dates[self.input.dates.len() - 1]
+                    && !self.input.dates.contains(&rec_td)
                 {
                     return Err(invalid(format!(
                         "{} conversion session absent from axis",
@@ -482,8 +484,8 @@ impl<'a> ShareExchangeState<'a> {
             if self.events.iter().any(|event| {
                 event.predecessor == successor
                     && event.revisions.iter().any(|other| {
-                        other.recognition_date()
-                            <= self.input.dates[self.input.dates.len() - 1].date()
+                        TradingDate::from(other.recognition_date())
+                            <= self.input.dates[self.input.dates.len() - 1]
                     })
             }) {
                 return Err(invalid(
@@ -546,7 +548,8 @@ impl<'a> ShareExchangeState<'a> {
         last_mark: &[Option<f64>],
     ) -> Result<(), ExecError> {
         let assets = self.input.symbols.len();
-        let date = self.input.dates[row].date();
+        let date = Date::try_from(self.input.dates[row])
+            .map_err(|e| invalid(format!("trading date out of range: {e}")))?;
         for i in 0..assets {
             if current_real(self.states[row * assets + i]) && !self.converted[i] {
                 self.last_real_row[i] = Some(row);

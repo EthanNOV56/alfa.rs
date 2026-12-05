@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use alfars_core::temporal::{DateRange, Frequency, Timestamp};
+use alfars_core::time::{DateRange, Frequency, Timestamp};
 use alfars_data::DatasetHandle;
 
 use super::ast::Expr;

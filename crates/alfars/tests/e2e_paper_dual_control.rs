@@ -5,7 +5,7 @@ use alfars::audit::{AuditEngine, SignerHandle};
 use alfars::data::StorageHandle;
 use alfars::lab::{AlfarsLab, ErrorClass, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec};
 use alfars::persistence::PersistenceStore;
-use alfars::temporal::{Date, DateRange, FrozenClock, Timestamp};
+use alfars::time::{Date, DateRange, FrozenClock, Timestamp};
 
 fn new_lab() -> AlfarsLab {
     let clock = Box::new(FrozenClock::new(Timestamp::from_micros(1_000_000)));

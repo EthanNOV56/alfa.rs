@@ -3,7 +3,7 @@
 use sha2::{Digest, Sha256};
 
 use alfars_core::contracts::data_views::DailyReturnView;
-use alfars_core::temporal::{Timestamp, TradingDate};
+use alfars_core::time::{Timestamp, TradingDate};
 
 use super::{CovarianceMatrix, CovarianceView, RiskError, RiskModelId, RiskService};
 
@@ -30,7 +30,7 @@ pub(super) fn producer_code_hash() -> String {
     let mut hash = Sha256::new();
     hash.update(b"alfars.risk-producer\0");
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hash.update(alfars_core::build_info::git_hash().as_bytes());
+    hash.update(alfars_core::provenance::git_hash().as_bytes());
     finish(hash)
 }
 
@@ -1163,7 +1163,8 @@ impl RiskService {
         input: StyleExposureInput,
         at: Timestamp,
     ) -> Result<StyleExposureView, RiskError> {
-        let requested_day = alfars_core::temporal::shanghai_trading_date(at)
+        let requested_day = at
+            .trading_date_in(alfars_core::time::MarketTz::AsiaShanghai)
             .map_err(|error| RiskError::InvalidInput(error.to_string()))?;
         if input.at != requested_day {
             return Err(RiskError::InvalidInput(

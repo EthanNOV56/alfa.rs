@@ -12,7 +12,7 @@ use crate::order::{
 use crate::{
     ExecCtx, ExecEventId, ExecReport, ExecSession, Fill, FillStatus, PartialReason, RejectReason,
 };
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use alfars_data::{FeedStream, InstrumentId, Usage};
 use alfars_portfolio::TargetPosition;
 use std::cmp::Reverse;
@@ -489,7 +489,7 @@ impl MatchEngine {
                     crate::account::AccountId(0),
                     self.decl.clone(),
                     CostModelId(0),
-                    &alfars_core::temporal::FrozenClock::new(ctx.at),
+                    &alfars_core::time::FrozenClock::new(ctx.at),
                     None,
                 );
                 let mut rejects = vec![RejectReason::Venue(
@@ -523,7 +523,7 @@ impl MatchEngine {
                     crate::account::AccountId(0),
                     self.decl.clone(),
                     CostModelId(0),
-                    &alfars_core::temporal::FrozenClock::new(ctx.at),
+                    &alfars_core::time::FrozenClock::new(ctx.at),
                     None,
                 );
                 let mut rejects = vec![RejectReason::Venue(format!("{e:?}"))];
@@ -561,7 +561,7 @@ impl MatchEngine {
                 crate::account::AccountId(0),
                 self.decl.clone(),
                 CostModelId(0),
-                &alfars_core::temporal::FrozenClock::new(ctx.at),
+                &alfars_core::time::FrozenClock::new(ctx.at),
                 None,
             );
             let mut rejects = vec![reason];
@@ -663,7 +663,7 @@ impl MatchEngine {
             crate::account::AccountId(0),
             self.decl.clone(),
             CostModelId(0),
-            &alfars_core::temporal::FrozenClock::new(ctx.at),
+            &alfars_core::time::FrozenClock::new(ctx.at),
             None,
         );
         let account_after = snapshot_account_or_reject(&account, &mut rejects);
@@ -1390,7 +1390,7 @@ mod lane4_tests {
             crate::account::AccountId(0),
             tick_decl(),
             CostModelId(0),
-            &alfars_core::temporal::FrozenClock::new(at),
+            &alfars_core::time::FrozenClock::new(at),
             None,
         );
         ExecCtx {
@@ -1462,7 +1462,7 @@ mod lane4_tests {
             InstrumentId(7),
             6000.0,
             tick_semantics(),
-            Timestamp::from_u64(1),
+            Timestamp::from_micros(1),
             0.0,
         )];
         let report = m.match_point(&MatchInput::Tick(TickFeedView { stream }), &ctx, &targets);
@@ -1498,7 +1498,7 @@ mod lane4_tests {
             InstrumentId(7),
             1000.0,
             tick_semantics(),
-            Timestamp::from_u64(1),
+            Timestamp::from_micros(1),
             0.0,
         )];
         let report = m.match_point(&MatchInput::Tick(TickFeedView { stream }), &ctx, &targets);
@@ -1542,7 +1542,7 @@ mod lane4_tests {
             InstrumentId(7),
             1000.0,
             tick_semantics(),
-            Timestamp::from_u64(1),
+            Timestamp::from_micros(1),
             0.0,
         )];
         let report = m.match_point(&MatchInput::Tick(TickFeedView { stream }), &ctx, &targets);
@@ -1580,7 +1580,7 @@ mod lane4_tests {
             InstrumentId(7),
             1000.0,
             tick_semantics(),
-            Timestamp::from_u64(1),
+            Timestamp::from_micros(1),
             0.0,
         )];
         let report = m.match_point(&MatchInput::Tick(TickFeedView { stream }), &ctx, &targets);
@@ -1635,7 +1635,7 @@ mod lane4_tests {
             InstrumentId(7),
             1000.0,
             tick_semantics(),
-            Timestamp::from_u64(1),
+            Timestamp::from_micros(1),
             0.0,
         )];
         let report = m.match_point(&MatchInput::Tick(TickFeedView { stream }), &ctx, &targets);
@@ -1676,7 +1676,7 @@ mod lane4_tests {
             InstrumentId(7),
             1000.0,
             tick_semantics(),
-            Timestamp::from_u64(1),
+            Timestamp::from_micros(1),
             0.0,
         )];
         let report = m.match_point(&MatchInput::Tick(TickFeedView { stream }), &ctx, &targets);
@@ -1689,9 +1689,9 @@ mod lane4_tests {
         // a missing real root panics naming the anchor + the data source.
         let root = alfars_data::testkit::require_tick_root("lane_cr051_real_tick_streaming_match");
         let root = root.to_str().expect("tick root is utf-8");
-        let window = alfars_core::temporal::DateRange::new(
-            alfars_core::temporal::Date::from_civil(2017, 1, 3).unwrap(),
-            alfars_core::temporal::Date::from_civil(2017, 1, 3).unwrap(),
+        let window = alfars_core::time::DateRange::new(
+            alfars_core::time::Date::from_civil(2017, 1, 3).unwrap(),
+            alfars_core::time::Date::from_civil(2017, 1, 3).unwrap(),
         )
         .unwrap();
         // Data-face fixture (mirrors lane_cr050_real_tick_archive_e2e):
@@ -1785,7 +1785,7 @@ mod lane4_tests {
                 ready_by: "18:00".to_string(),
                 pit_rule: alfars_data::PitRule::EarliestKnowable,
             },
-            frequency: alfars_core::temporal::Frequency::D1,
+            frequency: alfars_core::time::Frequency::D1,
             source: alfars_data::SourceId(1),
             storage: alfars_data::StorageHandle(1),
         };
@@ -1816,7 +1816,7 @@ mod lane4_tests {
         // prod-side stream consumer, no research boundary (ProdCtx).
         let stream = feed
             .replay(
-                &alfars_core::temporal::VisibilityCtx::Prod(alfars_core::temporal::ProdCtx),
+                &alfars_core::time::VisibilityCtx::Prod(alfars_core::time::ProdCtx),
                 &ds,
                 window,
             )
@@ -1841,14 +1841,13 @@ mod lane4_tests {
             ],
         };
         let mut m = MatchEngine::new(d);
-        let day_end =
-            alfars_core::temporal::Timestamp::from_civil_utc(2017, 1, 4, 0, 0, 0, 0).unwrap();
+        let day_end = alfars_core::time::Timestamp::from_civil_utc(2017, 1, 4, 0, 0, 0, 0).unwrap();
         let ctx = tick_ctx(day_end, alfars_data::ZoneBasis::Utc);
         let targets = vec![TargetPosition::new(
             instrument,
             1000.0,
             tick_semantics(),
-            Timestamp::from_u64(1),
+            Timestamp::from_micros(1),
             0.0,
         )];
         let report = m.match_point(&MatchInput::Tick(TickFeedView { stream }), &ctx, &targets);

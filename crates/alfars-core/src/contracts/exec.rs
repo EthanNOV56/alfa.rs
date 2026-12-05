@@ -2,7 +2,7 @@
 //! `portfolio`, `executor`, `risk`, and `audit`.
 
 use crate::ids::InstrumentId;
-use crate::temporal::Timestamp;
+use crate::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct OrderId(pub u64);
@@ -10,7 +10,9 @@ pub struct OrderId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ExecEventId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum OrderSide {
     Buy,
     Sell,

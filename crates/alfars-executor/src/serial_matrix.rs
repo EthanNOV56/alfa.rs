@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::ExecError;
 use crate::research::T1CostDecl;
-use alfars_core::temporal::{DateRange, TradingDate};
+use alfars_core::time::{DateRange, TradingDate};
 use alfars_data::{
     CalendarAnnualization, DailyShareScale, DailyTradableState, InstrumentId, MarketTradableState,
     ParticipationState, ShareExchangeSnapshot, StablePanelVersion, StablePriceBasis,
@@ -2884,12 +2884,12 @@ pub fn summarize_additive_range(
     let first = result
         .dates
         .iter()
-        .position(|date| date.date() == range.start)
+        .position(|date| *date == TradingDate::from(range.start()))
         .ok_or_else(|| ExecError::Internal("additive range start is not on axis".into()))?;
     let last = result
         .dates
         .iter()
-        .position(|date| date.date() == range.end)
+        .position(|date| *date == TradingDate::from(range.end()))
         .ok_or_else(|| ExecError::Internal("additive range end is not on axis".into()))?;
     if first > last {
         return Err(ExecError::Internal(
@@ -4055,7 +4055,7 @@ mod tests {
     use crate::research::{
         BarComputeForm, NavMode, ResearchConfig, ResearchMode, t1_nav_flat_bench,
     };
-    use alfars_core::temporal::TradingDate;
+    use alfars_core::time::TradingDate;
 
     fn zero_cost() -> MatrixCostDecl {
         MatrixCostDecl {

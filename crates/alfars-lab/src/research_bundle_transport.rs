@@ -13,9 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
-use alfars_core::resource::{
-    AllocationLedger, Sha256Sink, copy_string, reserve_string_exact, reserve_vec_exact,
-};
+use alfars_core::codec::canonical_json::Sha256Sink;
 
 use super::{ResearchBundleError, ResearchBundleLimits};
 
@@ -53,22 +51,6 @@ pub(super) struct ValidatedResearchBundleArchive {
     pub(super) blobs: Vec<(String, Vec<u8>)>,
 }
 
-impl ValidatedResearchBundleArchive {
-    pub(super) fn release_allocation_charge(&self, ledger: &mut AllocationLedger) {
-        let mut bytes = self.manifest_bytes.capacity();
-        bytes = bytes.saturating_add(
-            self.blobs
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(String, Vec<u8>)>()),
-        );
-        for (digest, payload) in &self.blobs {
-            bytes = bytes.saturating_add(digest.capacity());
-            bytes = bytes.saturating_add(payload.capacity());
-        }
-        ledger.release(bytes);
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct RawEntry {
     name: String,
@@ -82,19 +64,6 @@ struct RawEntry {
 struct RawPreflight {
     entries: Vec<RawEntry>,
     central_sha256: [u8; 32],
-}
-
-impl RawPreflight {
-    fn release_allocation_charge(&self, ledger: &mut AllocationLedger) {
-        let mut bytes = self
-            .entries
-            .capacity()
-            .saturating_mul(std::mem::size_of::<RawEntry>());
-        for entry in &self.entries {
-            bytes = bytes.saturating_add(entry.name.capacity());
-        }
-        ledger.release(bytes);
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,37 +118,23 @@ struct WritePlan<'a> {
     archive_size: u64,
 }
 
-impl WritePlan<'_> {
-    fn release_allocation_charge(&self, ledger: &mut AllocationLedger) {
-        ledger.release(
-            self.entries
-                .capacity()
-                .saturating_mul(std::mem::size_of::<WriteEntry<'_>>()),
-        );
-    }
-}
-
 /// Emit, reopen-validate, and durably publish one exact bundle without
 /// replacing a different destination.
 pub(super) fn write_bundle_atomic(
     destination: &Path,
     members: &[ResearchBundleArchiveMember],
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
 ) -> Result<(), ResearchBundleError> {
     limits.validate()?;
     validate_bundle_path(destination)?;
-    let plan = plan_archive_charged(members, limits, ledger)?;
-    let result = write_bundle_with_plan(destination, &plan, limits, ledger);
-    plan.release_allocation_charge(ledger);
-    result
+    let plan = plan_archive(members, limits)?;
+    write_bundle_with_plan(destination, &plan, limits)
 }
 
 fn write_bundle_with_plan(
     destination: &Path,
     plan: &WritePlan<'_>,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
 ) -> Result<(), ResearchBundleError> {
     let parent = open_parent_directory(destination)?;
     validate_local_filesystem(&parent)?;
@@ -191,19 +146,16 @@ fn write_bundle_with_plan(
         .ok_or_else(|| invalid_request("bundle destination has no file name"))?;
     let expected_archive_sha256 = planned_archive_sha256(plan)?;
 
-    let (temp_name, temp_fd) = create_unique_temp(&parent, parent_stat.st_dev, ledger)?;
+    let (temp_name, temp_fd) = create_unique_temp(&parent, parent_stat.st_dev)?;
     let write_result = write_temp_archive(temp_fd, plan);
     if let Err(error) = write_result {
         let cleanup = cleanup_temp_durable(&parent, &temp_name);
-        ledger.release(temp_name.capacity());
         return cleanup.and(Err(error));
     }
 
     let validate_result = (|| {
         let temp = open_archive_at(&parent, Path::new(&temp_name), parent_stat.st_dev, limits)?;
-        validate_open_archive(temp, limits, ledger, false, |_, _| {
-            Ok(((), Vec::<String>::new()))
-        })?;
+        validate_open_archive(temp, limits, false, |_| Ok(((), Vec::<String>::new())))?;
         let mut temp = open_archive_at(&parent, Path::new(&temp_name), parent_stat.st_dev, limits)?;
         let size = FileIdentity::read(&temp, limits.max_archive_bytes)?.size;
         if hash_file(&mut temp, size)? != expected_archive_sha256 {
@@ -215,7 +167,6 @@ fn write_bundle_with_plan(
     })();
     if let Err(error) = validate_result {
         let cleanup = cleanup_temp_durable(&parent, &temp_name);
-        ledger.release(temp_name.capacity());
         return cleanup.and(Err(error));
     }
     if let Err(error) = preflight_archive_entry(
@@ -226,7 +177,6 @@ fn write_bundle_with_plan(
         false,
     ) {
         let cleanup = cleanup_temp_durable(&parent, &temp_name);
-        ledger.release(temp_name.capacity());
         return cleanup.and(Err(error));
     }
 
@@ -237,7 +187,7 @@ fn write_bundle_with_plan(
         destination_name,
         rustix::fs::RenameFlags::NOREPLACE,
     );
-    let result = match publication {
+    match publication {
         Ok(()) => rustix::fs::fsync(&parent).map_err(|error| {
             recovery_required(format!(
                 "bundle was installed but parent-directory fsync failed: {error}"
@@ -266,10 +216,7 @@ fn write_bundle_with_plan(
                 "no-clobber bundle publication failed: {error}"
             ))))
         }
-    };
-
-    ledger.release(temp_name.capacity());
-    result
+    }
 }
 
 /// Admit and validate an archive twice without extracting any member.
@@ -280,11 +227,7 @@ fn write_bundle_with_plan(
 pub(super) fn read_validate_bundle<T>(
     source: &Path,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
-    manifest_preflight: impl FnOnce(
-        &[u8],
-        &mut AllocationLedger,
-    ) -> Result<(T, Vec<String>), ResearchBundleError>,
+    manifest_preflight: impl FnOnce(&[u8]) -> Result<(T, Vec<String>), ResearchBundleError>,
 ) -> Result<(ValidatedResearchBundleArchive, T), ResearchBundleError> {
     limits.validate()?;
     validate_bundle_path(source)?;
@@ -321,7 +264,7 @@ pub(super) fn read_validate_bundle<T>(
     };
     validate_open_file_shape(&file, parent_stat.st_dev, limits)?;
     let (archive, manifest_preflight) =
-        validate_open_archive(file, limits, ledger, true, manifest_preflight)?;
+        validate_open_archive(file, limits, true, manifest_preflight)?;
     match (archive, manifest_preflight) {
         (Some(archive), Some(manifest_preflight)) => Ok((archive, manifest_preflight)),
         _ => Err(integrity(
@@ -333,77 +276,50 @@ pub(super) fn read_validate_bundle<T>(
 fn validate_open_archive<T>(
     mut file: File,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
     retain_payloads: bool,
-    manifest_preflight: impl FnOnce(
-        &[u8],
-        &mut AllocationLedger,
-    ) -> Result<(T, Vec<String>), ResearchBundleError>,
+    manifest_preflight: impl FnOnce(&[u8]) -> Result<(T, Vec<String>), ResearchBundleError>,
 ) -> Result<(Option<ValidatedResearchBundleArchive>, Option<T>), ResearchBundleError> {
     let first_identity = FileIdentity::read(&file, limits.max_archive_bytes)?;
-    let first = raw_preflight_charged(&mut file, first_identity.size, limits, ledger)?;
-    let first_result: Result<_, ResearchBundleError> = (|| {
-        zip_secondary_validate(&file, &first)?;
-        let archive_sha256 = hash_file(&mut file, first_identity.size)?;
-        let manifest_sha256 = verify_payload_pass(&mut file, &first, None)?;
-        Ok((archive_sha256, manifest_sha256, first.central_sha256))
-    })();
-    first.release_allocation_charge(ledger);
+    let first = raw_preflight(&mut file, first_identity.size, limits)?;
+    zip_secondary_validate(&file, &first)?;
+    let first_archive_sha256 = hash_file(&mut file, first_identity.size)?;
+    let first_manifest_sha256 = verify_payload_pass(&mut file, &first, None)?;
+    let first_central_sha256 = first.central_sha256;
     drop(first);
-    let (first_archive_sha256, first_manifest_sha256, first_central_sha256) = first_result?;
 
     let middle_identity = FileIdentity::read(&file, limits.max_archive_bytes)?;
     if middle_identity != first_identity {
         return Err(integrity("bundle source changed between validation passes"));
     }
-    let second = raw_preflight_charged(&mut file, middle_identity.size, limits, ledger)?;
+    let second = raw_preflight(&mut file, middle_identity.size, limits)?;
     if second.central_sha256 != first_central_sha256 {
-        second.release_allocation_charge(ledger);
         return Err(integrity(
             "bundle central directory changed between validation passes",
         ));
     }
-    let second_result: Result<_, ResearchBundleError> = (|| {
-        zip_secondary_validate(&file, &second)?;
-        let (owned, manifest_preflight, owned_charge) = if retain_payloads {
-            let (archive, manifest_preflight, charge) = read_owned_payloads_pending(
-                &mut file,
-                &second,
-                first_manifest_sha256,
-                limits,
-                ledger,
-                manifest_preflight,
-            )?;
-            (Some(archive), Some(manifest_preflight), charge)
-        } else {
-            let second_manifest_sha256 =
-                verify_payload_pass(&mut file, &second, Some(first_manifest_sha256))?;
-            if second_manifest_sha256 != first_manifest_sha256 {
-                return Err(integrity("manifest changed between validation passes"));
-            }
-            (None, None, 0)
-        };
-        let second_archive_sha256 = hash_file(&mut file, middle_identity.size)?;
-        let final_identity = FileIdentity::read(&file, limits.max_archive_bytes)?;
-        if final_identity != first_identity || second_archive_sha256 != first_archive_sha256 {
-            return Err(integrity("bundle source changed during validation"));
+    zip_secondary_validate(&file, &second)?;
+    let (owned, manifest_preflight) = if retain_payloads {
+        let (archive, manifest_preflight) = read_owned_payloads(
+            &mut file,
+            &second,
+            first_manifest_sha256,
+            limits,
+            manifest_preflight,
+        )?;
+        (Some(archive), Some(manifest_preflight))
+    } else {
+        let second_manifest_sha256 =
+            verify_payload_pass(&mut file, &second, Some(first_manifest_sha256))?;
+        if second_manifest_sha256 != first_manifest_sha256 {
+            return Err(integrity("manifest changed between validation passes"));
         }
-        Ok((owned, manifest_preflight, owned_charge))
-    })();
-    let (owned, manifest_preflight, owned_charge) = match second_result {
-        Ok(value) => value,
-        Err(error) => {
-            second.release_allocation_charge(ledger);
-            return Err(error);
-        }
+        (None, None)
     };
-    if owned_charge != 0
-        && let Err(error) = ledger.charge_capacity("bundle_owned_archive", owned_charge)
-    {
-        second.release_allocation_charge(ledger);
-        return Err(error.into());
+    let second_archive_sha256 = hash_file(&mut file, middle_identity.size)?;
+    let final_identity = FileIdentity::read(&file, limits.max_archive_bytes)?;
+    if final_identity != first_identity || second_archive_sha256 != first_archive_sha256 {
+        return Err(integrity("bundle source changed during validation"));
     }
-    second.release_allocation_charge(ledger);
     Ok((owned, manifest_preflight))
 }
 
@@ -411,7 +327,6 @@ fn raw_preflight(
     file: &mut File,
     archive_size: u64,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
 ) -> Result<RawPreflight, ResearchBundleError> {
     if archive_size < EOCD_BYTES {
         return Err(integrity("bundle is shorter than the classic ZIP EOCD"));
@@ -465,13 +380,7 @@ fn raw_preflight(
         ));
     }
 
-    let mut entries: Vec<RawEntry> = Vec::new();
-    reserve_vec_exact(
-        ledger,
-        &mut entries,
-        usize::from(entry_count),
-        "bundle_raw_entry_table",
-    )?;
+    let mut entries: Vec<RawEntry> = Vec::with_capacity(usize::from(entry_count));
     let mut cursor = central_offset;
     let mut payload_bytes = 0_u64;
     for index in 0..usize::from(entry_count) {
@@ -499,7 +408,7 @@ fn raw_preflight(
             &name_buffer[..name_len],
             entries.last().map(|entry| entry.name.as_str()),
         )?;
-        let owned_name = copy_string(ledger, name, "bundle_raw_member_name")?;
+        let owned_name = name.to_owned();
         let size = le_u32(&fixed, 24);
         if size == u32::MAX || le_u32(&fixed, 20) != size {
             return Err(integrity(
@@ -591,21 +500,6 @@ fn raw_preflight(
         entries,
         central_sha256,
     })
-}
-
-fn raw_preflight_charged(
-    file: &mut File,
-    archive_size: u64,
-    limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
-) -> Result<RawPreflight, ResearchBundleError> {
-    let baseline = ledger.current();
-    let remaining = ledger.limit().saturating_sub(baseline);
-    let mut scratch = AllocationLedger::new(remaining);
-    let result = raw_preflight(file, archive_size, limits, &mut scratch)
-        .map_err(|error| rebase_subledger_error(error, baseline, ledger.limit()))?;
-    ledger.charge_capacity("bundle_raw_preflight", scratch.current())?;
-    Ok(result)
 }
 
 fn validate_central_fixed(
@@ -773,32 +667,6 @@ fn verify_payload_pass(
     Ok(manifest_sha256)
 }
 
-fn read_owned_payloads_pending<T>(
-    file: &mut File,
-    raw: &RawPreflight,
-    expected_manifest_sha256: [u8; 32],
-    limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
-    manifest_preflight: impl FnOnce(
-        &[u8],
-        &mut AllocationLedger,
-    ) -> Result<(T, Vec<String>), ResearchBundleError>,
-) -> Result<(ValidatedResearchBundleArchive, T, usize), ResearchBundleError> {
-    let baseline = ledger.current();
-    let remaining = ledger.limit().saturating_sub(baseline);
-    let mut scratch = AllocationLedger::new(remaining);
-    let (archive, manifest_preflight) = read_owned_payloads(
-        file,
-        raw,
-        expected_manifest_sha256,
-        limits,
-        &mut scratch,
-        manifest_preflight,
-    )
-    .map_err(|error| rebase_subledger_error(error, baseline, ledger.limit()))?;
-    Ok((archive, manifest_preflight, scratch.current()))
-}
-
 fn validate_manifest_blob_roster(
     raw: &RawPreflight,
     expected_blob_digests: &[String],
@@ -823,32 +691,12 @@ fn validate_manifest_blob_roster(
     Ok(())
 }
 
-fn string_vec_allocation_charge(
-    values: &Vec<String>,
-    stage: &str,
-) -> Result<usize, ResearchBundleError> {
-    let mut bytes = values
-        .capacity()
-        .checked_mul(std::mem::size_of::<String>())
-        .ok_or_else(|| resource_limit(stage, u64::MAX, u64::MAX))?;
-    for value in values {
-        bytes = bytes
-            .checked_add(value.capacity())
-            .ok_or_else(|| resource_limit(stage, u64::MAX, u64::MAX))?;
-    }
-    Ok(bytes)
-}
-
 fn read_owned_payloads<T>(
     file: &mut File,
     raw: &RawPreflight,
     expected_manifest_sha256: [u8; 32],
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
-    manifest_preflight: impl FnOnce(
-        &[u8],
-        &mut AllocationLedger,
-    ) -> Result<(T, Vec<String>), ResearchBundleError>,
+    manifest_preflight: impl FnOnce(&[u8]) -> Result<(T, Vec<String>), ResearchBundleError>,
 ) -> Result<(ValidatedResearchBundleArchive, T), ResearchBundleError> {
     let manifest_entry = raw
         .entries
@@ -861,14 +709,15 @@ fn read_owned_payloads<T>(
             usize_u64(usize::MAX),
         )
     })?;
-    let mut manifest_bytes = Vec::new();
-    reserve_vec_exact(
-        ledger,
-        &mut manifest_bytes,
-        manifest_size,
-        "bundle_owned_manifest_bytes",
-    )?;
-    manifest_bytes.resize(manifest_size, 0);
+    let mut total_owned_bytes = manifest_size;
+    if total_owned_bytes > limits.max_task_allocation_bytes {
+        return Err(resource_limit(
+            "bundle_owned_manifest_bytes",
+            usize_u64(total_owned_bytes),
+            usize_u64(limits.max_task_allocation_bytes),
+        ));
+    }
+    let mut manifest_bytes = vec![0u8; manifest_size];
     read_exact_at(file, manifest_entry.payload_offset, &mut manifest_bytes)?;
     let manifest_sha256 = sha256_bytes(&manifest_bytes);
     if crc32fast::hash(&manifest_bytes) != manifest_entry.crc32 {
@@ -885,22 +734,11 @@ fn read_owned_payloads<T>(
         ));
     }
 
-    let (manifest_preflight, expected_blob_digests) = manifest_preflight(&manifest_bytes, ledger)?;
+    let (manifest_preflight, expected_blob_digests) = manifest_preflight(&manifest_bytes)?;
     validate_manifest_blob_roster(raw, &expected_blob_digests)?;
-    let roster_charge = string_vec_allocation_charge(
-        &expected_blob_digests,
-        "bundle_manifest_blob_roster_live_bytes",
-    )?;
     drop(expected_blob_digests);
-    ledger.release(roster_charge);
 
-    let mut blobs = Vec::new();
-    reserve_vec_exact(
-        ledger,
-        &mut blobs,
-        raw.entries.len().saturating_sub(1),
-        "bundle_owned_blob_table",
-    )?;
+    let mut blobs = Vec::with_capacity(raw.entries.len().saturating_sub(1));
     for entry in raw.entries.iter().skip(1) {
         let size = usize::try_from(entry.size).map_err(|_| {
             resource_limit(
@@ -909,9 +747,21 @@ fn read_owned_payloads<T>(
                 usize_u64(usize::MAX),
             )
         })?;
-        let mut payload = Vec::new();
-        reserve_vec_exact(ledger, &mut payload, size, "bundle_owned_blob_bytes")?;
-        payload.resize(size, 0);
+        total_owned_bytes = total_owned_bytes.checked_add(size).ok_or_else(|| {
+            resource_limit(
+                "bundle_owned_blob_bytes",
+                u64::MAX,
+                usize_u64(limits.max_task_allocation_bytes),
+            )
+        })?;
+        if total_owned_bytes > limits.max_task_allocation_bytes {
+            return Err(resource_limit(
+                "bundle_owned_blob_bytes",
+                usize_u64(total_owned_bytes),
+                usize_u64(limits.max_task_allocation_bytes),
+            ));
+        }
+        let mut payload = vec![0u8; size];
         read_exact_at(file, entry.payload_offset, &mut payload)?;
         let sha256 = sha256_bytes(&payload);
         let crc32 = crc32fast::hash(&payload);
@@ -921,11 +771,7 @@ fn read_owned_payloads<T>(
         if !digest_matches_hex(&sha256, &entry.name[BLOB_PREFIX.len()..]) {
             return Err(integrity("bundle blob changed on the owned pass"));
         }
-        let digest = copy_string(
-            ledger,
-            &entry.name[BLOB_PREFIX.len()..],
-            "bundle_owned_blob_digest",
-        )?;
+        let digest = entry.name[BLOB_PREFIX.len()..].to_owned();
         blobs.push((digest, payload));
     }
     Ok((
@@ -957,7 +803,6 @@ fn hash_member(file: &mut File, entry: &RawEntry) -> Result<([u8; 32], u32), Res
 fn plan_archive<'a>(
     members: &'a [ResearchBundleArchiveMember],
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
 ) -> Result<WritePlan<'a>, ResearchBundleError> {
     if members.is_empty() {
         return Err(invalid_request("bundle member roster is empty"));
@@ -976,13 +821,7 @@ fn plan_archive<'a>(
             usize_u64(maximum_members.min(usize::from(u16::MAX) - 1)),
         ));
     }
-    let mut entries = Vec::new();
-    reserve_vec_exact(
-        ledger,
-        &mut entries,
-        members.len(),
-        "bundle_write_entry_table",
-    )?;
+    let mut entries = Vec::with_capacity(members.len());
     let mut local_cursor = 0_u64;
     let mut payload_bytes = 0_u64;
     for (index, member) in members.iter().enumerate() {
@@ -1112,20 +951,6 @@ fn plan_archive<'a>(
         central_size: u32::try_from(central_size).expect("prechecked classic central size"),
         archive_size,
     })
-}
-
-fn plan_archive_charged<'a>(
-    members: &'a [ResearchBundleArchiveMember],
-    limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
-) -> Result<WritePlan<'a>, ResearchBundleError> {
-    let baseline = ledger.current();
-    let remaining = ledger.limit().saturating_sub(baseline);
-    let mut scratch = AllocationLedger::new(remaining);
-    let plan = plan_archive(members, limits, &mut scratch)
-        .map_err(|error| rebase_subledger_error(error, baseline, ledger.limit()))?;
-    ledger.charge_capacity("bundle_write_plan", scratch.current())?;
-    Ok(plan)
 }
 
 fn write_temp_archive(fd: OwnedFd, plan: &WritePlan<'_>) -> Result<(), ResearchBundleError> {
@@ -1315,14 +1140,12 @@ fn validate_bundle_path(path: &Path) -> Result<(), ResearchBundleError> {
 fn create_unique_temp(
     parent: &OwnedFd,
     expected_device: u64,
-    ledger: &mut AllocationLedger,
 ) -> Result<(String, OwnedFd), ResearchBundleError> {
     for _ in 0..TEMP_ATTEMPTS {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = rustix::process::getpid().as_raw_nonzero().get();
         let required = 32 + decimal_digits_i32(pid) + decimal_digits_u64(counter);
-        let mut name = String::new();
-        reserve_string_exact(ledger, &mut name, required, "bundle_temp_name")?;
+        let mut name = String::with_capacity(required);
         write!(&mut name, ".alfars-bundle.{pid}.{counter}.tmp")
             .map_err(|_| integrity("bundle temp-name formatting failed"))?;
         let opened = rustix::fs::openat(
@@ -1342,7 +1165,6 @@ fn create_unique_temp(
                     Err(error) => {
                         drop(fd);
                         cleanup_temp_best_effort(parent, &name);
-                        ledger.release(name.capacity());
                         return Err(io_error(format!("bundle temp fstat failed: {error}")));
                     }
                 };
@@ -1353,18 +1175,14 @@ fn create_unique_temp(
                 {
                     drop(fd);
                     cleanup_temp_best_effort(parent, &name);
-                    ledger.release(name.capacity());
                     return Err(integrity(
                         "new bundle temp is not a same-filesystem single-link regular file",
                     ));
                 }
                 return Ok((name, fd));
             }
-            Err(error) if error == rustix::io::Errno::EXIST => {
-                ledger.release(name.capacity());
-            }
+            Err(error) if error == rustix::io::Errno::EXIST => {}
             Err(error) => {
-                ledger.release(name.capacity());
                 return Err(io_error(format!("bundle temp creation failed: {error}")));
             }
         }
@@ -1657,35 +1475,6 @@ fn resource_limit(stage: &str, requested: u64, limit: u64) -> ResearchBundleErro
     }
 }
 
-fn rebase_subledger_error(
-    error: ResearchBundleError,
-    baseline: usize,
-    full_limit: usize,
-) -> ResearchBundleError {
-    match error {
-        ResearchBundleError::ResourceLimit {
-            stage, requested, ..
-        } if matches!(
-            stage.as_str(),
-            "bundle_raw_entry_table"
-                | "bundle_raw_member_name"
-                | "bundle_owned_blob_table"
-                | "bundle_owned_manifest_bytes"
-                | "bundle_owned_blob_bytes"
-                | "bundle_owned_blob_digest"
-                | "bundle_write_entry_table"
-        ) =>
-        {
-            ResearchBundleError::ResourceLimit {
-                stage,
-                requested: usize_u64(baseline).saturating_add(requested),
-                limit: usize_u64(full_limit),
-            }
-        }
-        other => other,
-    }
-}
-
 fn io_error(detail: impl Into<String>) -> ResearchBundleError {
     ResearchBundleError::Io {
         detail: detail.into(),
@@ -1737,17 +1526,8 @@ mod tests {
         ]
     }
 
-    fn admitted_blob_digests(
-        ledger: &mut AllocationLedger,
-    ) -> Result<Vec<String>, ResearchBundleError> {
-        let mut digests = Vec::new();
-        reserve_vec_exact(ledger, &mut digests, 1, "bundle_test_manifest_blob_roster")?;
-        digests.push(copy_string(
-            ledger,
-            TRANSPORT_PAYLOAD_DIGEST,
-            "bundle_test_manifest_blob_digest",
-        )?);
-        Ok(digests)
+    fn admitted_blob_digests() -> Vec<String> {
+        vec![TRANSPORT_PAYLOAD_DIGEST.to_owned()]
     }
 
     fn destination(directory: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
@@ -1759,12 +1539,9 @@ mod tests {
     fn read_transport(
         source: &Path,
         limits: &ResearchBundleLimits,
-        ledger: &mut AllocationLedger,
     ) -> Result<ValidatedResearchBundleArchive, ResearchBundleError> {
-        read_validate_bundle(source, limits, ledger, |_, ledger| {
-            Ok(((), admitted_blob_digests(ledger)?))
-        })
-        .map(|(archive, ())| archive)
+        read_validate_bundle(source, limits, |_| Ok(((), admitted_blob_digests())))
+            .map(|(archive, ())| archive)
     }
 
     #[test]
@@ -1772,15 +1549,12 @@ mod tests {
         let directory = tempfile::tempdir().expect("create transport directory");
         let path = destination(&directory, "exact");
         let limits = limits();
-        let mut ledger = AllocationLedger::new(limits.max_task_allocation_bytes);
-        write_bundle_atomic(&path, &members(), &limits, &mut ledger).expect("publish bundle");
-        let (archive, manifest_bytes) =
-            read_validate_bundle(&path, &limits, &mut ledger, |manifest, manifest_ledger| {
-                assert_eq!(manifest, b"{\"transport\":1}\n");
-                assert_eq!(manifest_ledger.current(), manifest.len());
-                Ok((manifest.len(), admitted_blob_digests(manifest_ledger)?))
-            })
-            .expect("read bundle");
+        write_bundle_atomic(&path, &members(), &limits).expect("publish bundle");
+        let (archive, manifest_bytes) = read_validate_bundle(&path, &limits, |manifest| {
+            assert_eq!(manifest, b"{\"transport\":1}\n");
+            Ok((manifest.len(), admitted_blob_digests()))
+        })
+        .expect("read bundle");
         assert_eq!(manifest_bytes, archive.manifest_bytes.len());
         assert_eq!(archive.manifest_bytes, b"{\"transport\":1}\n");
         assert_eq!(archive.blobs.len(), 1);
@@ -1798,8 +1572,6 @@ mod tests {
             le_u32(&bytes, bytes.len() - EOCD_BYTES as usize),
             EOCD_SIGNATURE
         );
-        archive.release_allocation_charge(&mut ledger);
-        assert_eq!(ledger.current(), 0);
     }
 
     #[test]
@@ -1807,8 +1579,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("create transport directory");
         let path = destination(&directory, "hostile");
         let limits = limits();
-        let mut ledger = AllocationLedger::new(limits.max_task_allocation_bytes);
-        write_bundle_atomic(&path, &members(), &limits, &mut ledger).expect("publish bundle");
+        write_bundle_atomic(&path, &members(), &limits).expect("publish bundle");
         let original = std::fs::read(&path).expect("read archive");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .expect("make hostile archive writable");
@@ -1821,10 +1592,9 @@ mod tests {
             mutated[offset] ^= 1;
             std::fs::write(&path, mutated).expect("write mutation");
             assert!(matches!(
-                read_transport(&path, &limits, &mut ledger),
+                read_transport(&path, &limits),
                 Err(ResearchBundleError::Integrity { .. })
             ));
-            assert_eq!(ledger.current(), 0);
         }
 
         let mut coherent_v20 = original.clone();
@@ -1850,7 +1620,7 @@ mod tests {
         }
         std::fs::write(&path, coherent_v20).expect("write coherent v20 mutation");
         assert!(matches!(
-            read_transport(&path, &limits, &mut ledger),
+            read_transport(&path, &limits),
             Err(ResearchBundleError::Integrity { .. })
         ));
 
@@ -1859,7 +1629,7 @@ mod tests {
         aliased_name[central + CENTRAL_HEADER_BYTES as usize] = b'M';
         std::fs::write(&path, aliased_name).expect("write name alias");
         assert!(matches!(
-            read_transport(&path, &limits, &mut ledger),
+            read_transport(&path, &limits),
             Err(ResearchBundleError::Integrity { .. })
         ));
 
@@ -1867,7 +1637,7 @@ mod tests {
         put_u32(&mut link_metadata, central + 38, 0xa1ff_0000);
         std::fs::write(&path, link_metadata).expect("write link metadata");
         assert!(matches!(
-            read_transport(&path, &limits, &mut ledger),
+            read_transport(&path, &limits),
             Err(ResearchBundleError::Integrity { .. })
         ));
 
@@ -1877,7 +1647,7 @@ mod tests {
         put_u16(&mut excessive_count, eocd + 10, 1_000);
         std::fs::write(&path, excessive_count).expect("write hostile member count");
         assert!(matches!(
-            read_transport(&path, &limits, &mut ledger),
+            read_transport(&path, &limits),
             Err(ResearchBundleError::ResourceLimit { .. })
         ));
 
@@ -1885,14 +1655,14 @@ mod tests {
         trailer.push(0);
         std::fs::write(&path, trailer).expect("write trailer");
         assert!(matches!(
-            read_transport(&path, &limits, &mut ledger),
+            read_transport(&path, &limits),
             Err(ResearchBundleError::Integrity { .. })
         ));
 
         let symlink_path = destination(&directory, "symlink");
         std::os::unix::fs::symlink(&path, &symlink_path).expect("create source symlink");
         assert!(matches!(
-            read_transport(&symlink_path, &limits, &mut ledger),
+            read_transport(&symlink_path, &limits),
             Err(ResearchBundleError::Integrity { .. })
         ));
 
@@ -1901,10 +1671,9 @@ mod tests {
         std::fs::write(&hard_source, &original).expect("write hard-link source");
         std::fs::hard_link(&hard_source, &hard_alias).expect("create hard-link alias");
         assert!(matches!(
-            read_transport(&hard_source, &limits, &mut ledger),
+            read_transport(&hard_source, &limits),
             Err(ResearchBundleError::Integrity { .. })
         ));
-        assert_eq!(ledger.current(), 0);
     }
 
     #[test]
@@ -1913,27 +1682,26 @@ mod tests {
         let path = destination(&directory, "caps");
         let limits = limits();
         let values = members();
-        let mut ledger = AllocationLedger::new(limits.max_task_allocation_bytes);
-        write_bundle_atomic(&path, &values, &limits, &mut ledger).expect("publish bundle");
-        write_bundle_atomic(&path, &values, &limits, &mut ledger).expect("idempotent publish");
+        write_bundle_atomic(&path, &values, &limits).expect("publish bundle");
+        write_bundle_atomic(&path, &values, &limits).expect("idempotent publish");
 
         let mut different = values;
         different[0].bytes.push(b' ');
         assert!(matches!(
-            write_bundle_atomic(&path, &different, &limits, &mut ledger),
+            write_bundle_atomic(&path, &different, &limits),
             Err(ResearchBundleError::Conflict { .. })
         ));
 
         let archive_len = std::fs::metadata(&path).expect("archive metadata").len();
         let mut exact_archive = limits.clone();
         exact_archive.max_archive_bytes = archive_len;
-        let exact =
-            read_transport(&path, &exact_archive, &mut ledger).expect("exact archive cap succeeds");
-        exact.release_allocation_charge(&mut ledger);
+        let exact = read_transport(&path, &exact_archive).expect("exact archive cap succeeds");
+        let total_owned =
+            exact.manifest_bytes.len() + exact.blobs.iter().map(|(_, p)| p.len()).sum::<usize>();
         let mut capped = limits.clone();
         capped.max_archive_bytes = archive_len - 1;
         assert!(matches!(
-            read_transport(&path, &capped, &mut ledger),
+            read_transport(&path, &capped),
             Err(ResearchBundleError::ResourceLimit { .. })
         ));
 
@@ -1947,33 +1715,20 @@ mod tests {
             let mut capped = limits.clone();
             mutate(&mut capped);
             assert!(matches!(
-                read_transport(&path, &capped, &mut ledger),
+                read_transport(&path, &capped),
                 Err(ResearchBundleError::ResourceLimit { .. })
             ));
         }
 
-        let mut probe = AllocationLedger::new(limits.max_task_allocation_bytes);
-        let archive = read_transport(&path, &limits, &mut probe).expect("probe task peak");
-        let exact_task_bytes = probe.peak();
-        archive.release_allocation_charge(&mut probe);
-        assert_eq!(probe.current(), 0);
-
         let mut exact_task = limits.clone();
-        exact_task.max_task_allocation_bytes = exact_task_bytes;
-        let mut exact_ledger = AllocationLedger::new(exact_task_bytes);
-        let archive =
-            read_transport(&path, &exact_task, &mut exact_ledger).expect("exact task cap succeeds");
-        archive.release_allocation_charge(&mut exact_ledger);
-        assert_eq!(exact_ledger.current(), 0);
+        exact_task.max_task_allocation_bytes = total_owned;
+        read_transport(&path, &exact_task).expect("exact task cap succeeds");
 
         let mut short_task = exact_task;
-        short_task.max_task_allocation_bytes = exact_task_bytes - 1;
-        let mut short_ledger = AllocationLedger::new(exact_task_bytes - 1);
+        short_task.max_task_allocation_bytes = total_owned - 1;
         assert!(matches!(
-            read_transport(&path, &short_task, &mut short_ledger),
+            read_transport(&path, &short_task),
             Err(ResearchBundleError::ResourceLimit { .. })
         ));
-        assert_eq!(short_ledger.current(), 0);
-        assert_eq!(ledger.current(), 0);
     }
 }

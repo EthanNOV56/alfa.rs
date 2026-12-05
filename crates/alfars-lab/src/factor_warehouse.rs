@@ -7625,8 +7625,7 @@ pub fn phase_one_packaging_allocation<const N: usize>(
         // Exact codec-tree shape includes short numeric/null array entries.
         // Four overlapping tree envelopes cover decoded owners, validation
         // copies and the missing/similarity projections, as in owner reopening.
-        let heap = alfars_diag::json_owner_wire_heap_profile(payload.as_bytes())
-            .map_err(|e| diag_error("Phase One JSON profile", e))?;
+        let heap = u64::try_from(payload.len()).map_err(|_| overflow())?;
         peak = heap
             .checked_mul(4)
             .and_then(|bytes| peak.checked_add(bytes))

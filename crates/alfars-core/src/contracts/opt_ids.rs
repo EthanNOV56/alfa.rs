@@ -2,23 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 
-fn is_hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .as_bytes()
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-}
+use crate::ids::digest::is_valid_sha256_hex;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct OptRunId(#[serde(deserialize_with = "crate::resource::deserialize_string")] pub String);
+pub struct OptRunId(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct WeightArtifactId(
-    #[serde(deserialize_with = "crate::resource::deserialize_string")] pub String,
-);
+pub struct WeightArtifactId(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OptIdError {
@@ -39,7 +31,7 @@ impl OptRunId {
     }
 
     pub fn parse_owned(value: String) -> Result<Self, OptIdError> {
-        if !is_hash(&value) {
+        if !is_valid_sha256_hex(&value) {
             return Err(OptIdError {
                 detail: "OptRunId must contain exactly 64 lowercase hexadecimal characters".into(),
             });
@@ -48,7 +40,7 @@ impl OptRunId {
     }
 
     pub fn from_verified_hash(value: String) -> Self {
-        debug_assert!(is_hash(&value));
+        debug_assert!(is_valid_sha256_hex(&value));
         Self(value)
     }
 
@@ -59,7 +51,7 @@ impl OptRunId {
 
 impl WeightArtifactId {
     pub fn parse(value: &str) -> Result<Self, OptIdError> {
-        if !is_hash(value) {
+        if !is_valid_sha256_hex(value) {
             return Err(OptIdError {
                 detail: "WeightArtifactId must contain exactly 64 lowercase hexadecimal characters"
                     .into(),
@@ -69,7 +61,7 @@ impl WeightArtifactId {
     }
 
     pub fn from_verified_hash(value: String) -> Self {
-        debug_assert!(is_hash(&value));
+        debug_assert!(is_valid_sha256_hex(&value));
         Self(value)
     }
 

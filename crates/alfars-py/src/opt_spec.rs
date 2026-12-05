@@ -4,7 +4,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 
 use super::factor::PyFactor;
 
@@ -1094,15 +1094,16 @@ impl PyOptResult {
     }
     #[getter]
     fn dates(&self) -> Vec<u64> {
-        self.inner.dates.iter().map(TradingDate::days).collect()
-    }
-    #[getter]
-    fn date_strs(&self) -> Vec<String> {
         self.inner
             .dates
             .iter()
-            .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
+            .copied()
+            .map(TradingDate::days)
             .collect()
+    }
+    #[getter]
+    fn date_strs(&self) -> Vec<String> {
+        self.inner.dates.iter().map(fmt_trading_day).collect()
     }
     #[getter]
     fn instruments(&self) -> Vec<u64> {
@@ -1248,7 +1249,7 @@ impl PyOptResult {
             .dates
             .get(row_idx)
             .ok_or_else(|| PyRuntimeError::new_err("OptResult row_idx out of bounds"))?;
-        let date_str = alfars_lab::t2_weights::format_ymd(row_date.date());
+        let date_str = fmt_trading_day(row_date);
         let mut entries: Vec<(&str, f64)> = self
             .inner
             .symbols
@@ -1292,7 +1293,7 @@ impl PyOptResult {
             .dates
             .get(row_idx)
             .ok_or_else(|| PyRuntimeError::new_err("OptResult row_idx out of bounds"))?;
-        let date_str = alfars_lab::t2_weights::format_ymd(target_date.date());
+        let date_str = fmt_trading_day(&target_date);
         let n_assets = self.inner.symbols.len();
         let off = row_idx * n_assets;
 
@@ -1475,10 +1476,11 @@ impl PyOptResult {
             None => Ok(self.inner.dates.len() - 1),
             Some(obj) => {
                 let d = parse_py_date_like(obj, arg)?;
+                let target_td = TradingDate::from(d);
                 self.inner
                     .dates
                     .iter()
-                    .position(|td| td.date() == d)
+                    .position(|&td| td == target_td)
                     .ok_or_else(|| {
                         PyValueError::new_err(format!(
                             "{arg} {} not found in OptResult dates",

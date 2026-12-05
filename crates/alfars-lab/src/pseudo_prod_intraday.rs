@@ -10,7 +10,7 @@ use arrow::array::Array;
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 
-use alfars_core::temporal::Date;
+use alfars_core::time::Date;
 use alfars_data::dataspec::io::load_table_raw;
 use alfars_data::dataspec::spec::{SessionClock, TableSource};
 use alfars_data::dataspec::table::{
@@ -145,7 +145,10 @@ impl IntradayMatchIndex {
     }
 
     pub fn has_session(&self, date: Date, symbol: &str) -> bool {
-        let key = (date_to_ymd_i32(date), symbol.to_string());
+        let Some(ymd) = try_date_to_ymd_i32(date) else {
+            return false;
+        };
+        let key = (ymd, symbol.to_string());
         match &self.payload {
             MatchIndexPayload::Snapshot(m) => m.contains_key(&key),
             MatchIndexPayload::Lob(m) => m.contains_key(&key),
@@ -153,7 +156,7 @@ impl IntradayMatchIndex {
     }
 
     pub fn snapshot_events(&self, date: Date, symbol: &str) -> Option<&[SnapshotBookEvent]> {
-        let key = (date_to_ymd_i32(date), symbol.to_string());
+        let key = (try_date_to_ymd_i32(date)?, symbol.to_string());
         match &self.payload {
             MatchIndexPayload::Snapshot(m) => m.get(&key).map(Vec::as_slice),
             MatchIndexPayload::Lob(_) => None,
@@ -161,7 +164,7 @@ impl IntradayMatchIndex {
     }
 
     pub fn mbo_events(&self, date: Date, symbol: &str) -> Option<&[MboEvent]> {
-        let key = (date_to_ymd_i32(date), symbol.to_string());
+        let key = (try_date_to_ymd_i32(date)?, symbol.to_string());
         match &self.payload {
             MatchIndexPayload::Lob(m) => m.get(&key).map(Vec::as_slice),
             MatchIndexPayload::Snapshot(_) => None,
@@ -338,8 +341,8 @@ fn naive_date_to_ymd_i32(d: NaiveDate) -> i32 {
 }
 
 #[inline]
-fn date_to_ymd_i32(date: Date) -> i32 {
-    naive_date_to_ymd_i32(date.as_naive())
+fn try_date_to_ymd_i32(date: Date) -> Option<i32> {
+    NaiveDate::try_from(date).ok().map(naive_date_to_ymd_i32)
 }
 
 #[inline]
@@ -966,7 +969,8 @@ fn build_snapshot_index(
     target_symbols: Option<&HashSet<String>>,
     default_clock: Option<&SessionClock>,
 ) -> Result<IntradayMatchIndex, LabError> {
-    let cutoff_naive = cutoff_date.as_naive();
+    let cutoff_naive = NaiveDate::try_from(cutoff_date)
+        .map_err(|e| LabError::Internal(format!("intraday: invalid cutoff_date: {e}")))?;
     let cutoff_ymd = naive_date_to_ymd_i32(cutoff_naive);
     let table = load_source_with_cutoff(primary_source, cutoff_naive, default_clock, "snapshot")?;
 
@@ -1764,7 +1768,8 @@ fn build_lob_index(
     target_symbols: Option<&HashSet<String>>,
     default_clock: Option<&SessionClock>,
 ) -> Result<IntradayMatchIndex, LabError> {
-    let cutoff_naive = cutoff_date.as_naive();
+    let cutoff_naive = NaiveDate::try_from(cutoff_date)
+        .map_err(|e| LabError::Internal(format!("intraday: invalid cutoff_date: {e}")))?;
     let cutoff_ymd = naive_date_to_ymd_i32(cutoff_naive);
     let mut buckets: BTreeMap<(i32, String), Vec<MboEvent>> = BTreeMap::new();
 
@@ -3580,7 +3585,9 @@ pub fn execute_intraday_rebalance_step_with_options(
     let min_commission = opts.min_commission;
     let allow_short = opts.allow_short;
 
-    let exec_ymd = date_to_ymd_i32(req.exec_date);
+    let exec_ymd = NaiveDate::try_from(req.exec_date)
+        .map(naive_date_to_ymd_i32)
+        .map_err(|e| LabError::Internal(format!("intraday: invalid exec_date: {e}")))?;
     if exec_ymd > index.cutoff_ymd {
         return Err(LabError::Lookahead {
             detail: format!(
@@ -4326,10 +4333,10 @@ mod tests {
     ) -> IntradayMatchIndex {
         let mut map = BTreeMap::new();
         for (d, sym, evts) in entries {
-            map.insert((date_to_ymd_i32(d), sym.to_string()), evts);
+            map.insert((try_date_to_ymd_i32(d).unwrap(), sym.to_string()), evts);
         }
         IntradayMatchIndex {
-            cutoff_ymd: date_to_ymd_i32(cutoff),
+            cutoff_ymd: try_date_to_ymd_i32(cutoff).unwrap(),
             payload: MatchIndexPayload::Snapshot(map),
         }
     }

@@ -1,6 +1,6 @@
 //! Initial-fit diagnostics; only their sealed parent authorizes CR-167 replay.
 use super::{LabError, buffer, resource};
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 use alfars_data::MissingReason;
 
 pub(super) const PREDICTION_ROWS: usize = 1024;
@@ -142,7 +142,7 @@ impl FittedScores {
                 .and_then(|bytes| total.checked_add(bytes))
                 .ok_or_else(|| resource("native fitted retained planes overflow"))
         })?;
-        alfars_core::resource::live_bytes(&self.summary)
+        alfars_core::codec::canonical_json::canonical_json_exact_len(&self.summary)
             .map_err(resource)?
             .checked_mul(8)
             .and_then(|bytes| bytes.checked_add(planes))
@@ -162,7 +162,8 @@ impl FittedScores {
                     .and_then(|n| bytes.checked_add(n))
             })
             .ok_or_else(|| resource("fitted retained planes overflow"))?;
-        let metadata = alfars_core::resource::live_bytes(&self.summary).map_err(resource)?;
+        let metadata = alfars_core::codec::canonical_json::canonical_json_exact_len(&self.summary)
+            .map_err(resource)?;
         metadata
             .checked_mul(8)
             .and_then(|n| planes.checked_add(n))

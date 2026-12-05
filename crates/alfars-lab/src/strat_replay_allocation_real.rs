@@ -1,7 +1,7 @@
 //! Full authentic market preparation under the campaign cap, without inventing
 //! scores or repeating selection/training. No portfolio result is produced.
 use super::*;
-use alfars_core::temporal::{Date, SystemClock, Timestamp};
+use alfars_core::time::{Date, SystemClock, Timestamp};
 use alfars_data::factor_inputs::daily_factor_input_allocation;
 use serde::ser::SerializeMap;
 use std::io::Write;
@@ -155,7 +155,7 @@ fn caller_bound(
     // all label lineage and the replay summary copies. The explicit feature
     // allowance covers the two methods' four arrays per window plus repeated
     // baseline fingerprints; it is applied outside the 32x metadata allowance.
-    let measured_metadata = alfars_core::resource::live_bytes(&(
+    let measured_metadata = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
         frozen,
         coverage,
         required,
@@ -235,14 +235,20 @@ fn native_caller_bound(
         mul(days, 128).unwrap(),
         16 * 1024,
         mul(
-            alfars_core::resource::live_bytes(&(calendar, &coverage.security_code_history))
-                .unwrap(),
+            alfars_core::codec::canonical_json::canonical_json_exact_len(&(
+                calendar,
+                &coverage.security_code_history,
+            ))
+            .expect("canonical json len"), // policy: allow-expect
             8,
         )
         .unwrap(),
     ])
     .unwrap();
-    let measured = alfars_core::resource::live_bytes(&(frozen, coverage, required, plan)).unwrap();
+    let measured = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
+        frozen, coverage, required, plan,
+    ))
+    .expect("canonical json len"); // policy: allow-expect
     let metadata = sum(&[
         mul(add(measured, label_wire_bound).unwrap(), 32).unwrap(),
         mul(mul(windows, features).unwrap(), 4096).unwrap(),
@@ -494,7 +500,7 @@ pub(super) fn verify_native(
     plan: &crate::strat_catalog_source::StratCatalogPlanSummary,
     frozen: crate::strat_catalog_source::CatalogInputs<'_>,
     env: &mut alfars_data::AssembledDataEnv,
-    context: alfars_core::temporal::ResearchCtx,
+    context: alfars_core::time::ResearchCtx,
     cap: usize,
     permit: super::native_replay_real::NativeReplayPermit,
     candidate_count: usize,
@@ -515,7 +521,7 @@ fn market_allocation(
     plan: &crate::strat_catalog_source::StratCatalogPlanSummary,
     frozen: crate::strat_catalog_source::CatalogInputs<'_>,
     env: &mut alfars_data::AssembledDataEnv,
-    context: alfars_core::temporal::ResearchCtx,
+    context: alfars_core::time::ResearchCtx,
     cap: usize,
     opt: bool,
     native_profile: Option<(super::native_replay_real::NativeReplayPermit, usize)>,
@@ -598,8 +604,9 @@ fn market_allocation(
         .map(|day| day.date)
         .collect::<Vec<_>>();
     let membership_window = DateRange::new(replay_dates[0], calculation.end).unwrap();
-    let membership_grant =
-        coverage_grant - 2 * alfars_core::resource::live_bytes(&(&coverage, &required)).unwrap();
+    let membership_grant = coverage_grant
+        - 2 * alfars_core::codec::canonical_json::canonical_json_exact_len(&(&coverage, &required))
+            .expect("canonical json len"); // policy: allow-expect
     let membership_bytes = alfars_data::factor_inputs::research_membership_allocation(
         &coverage,
         membership_window,
@@ -677,7 +684,7 @@ fn market_allocation(
         report
             .serialize_entry(
                 "compiled_source",
-                alfars_core::build_info::source_build_id(),
+                alfars_core::provenance::source_build_id(),
             )
             .unwrap();
         report.serialize_entry("plan_id", &plan.plan_id).unwrap();
@@ -792,7 +799,7 @@ fn market_allocation(
         writer.flush().unwrap();
         writer.writer.get_ref().sync_all().unwrap();
     }
-    let metadata = alfars_core::resource::live_bytes(&(
+    let metadata = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
         &coverage,
         &required,
         &dependency_symbols,
@@ -828,7 +835,10 @@ fn market_allocation(
         );
         let pair_metadata = add(
             mul(
-                alfars_core::resource::live_bytes(&(plan, frozen, &coverage, &required)).unwrap(),
+                alfars_core::codec::canonical_json::canonical_json_exact_len(&(
+                    plan, frozen, &coverage, &required,
+                ))
+                .expect("canonical json len"), // policy: allow-expect
                 2,
             )
             .unwrap(),
@@ -981,7 +991,9 @@ fn market_allocation(
     let caller_proof =
         match native_caller {
             Some(mut proof) => {
-                let measured = alfars_core::resource::live_bytes(&label_version).unwrap();
+                let measured =
+                    alfars_core::codec::canonical_json::canonical_json_exact_len(&label_version)
+                        .expect("canonical json len"); // policy: allow-expect
                 assert!(measured <= proof["label_wire_bound"].as_u64().unwrap() as usize);
                 assert!(label_version.inputs.iter().all(
                     |input| input.source.predecessors.is_empty()

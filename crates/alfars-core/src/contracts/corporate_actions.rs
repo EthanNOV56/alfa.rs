@@ -6,7 +6,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::temporal::{Date, Timestamp};
+use crate::time::{Date, Timestamp};
 
 /// Validation or conversion error on L0 corporate-action contracts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,13 +116,10 @@ fn validate_revision(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShareExchangeTerms {
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     pub event_id: String,
     pub revision: u32,
     pub supersedes_revision: Option<u32>,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     pub predecessor: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     pub successor: String,
     pub ratio_mantissa: u64,
     pub ratio_scale: u32,
@@ -130,11 +127,8 @@ pub struct ShareExchangeTerms {
     pub visible_from: Timestamp,
     pub conversion_after_close: Option<Date>,
     pub available_from: Option<Date>,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     pub source_url: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     pub source_sha256: String,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     pub source_pages: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rights_from: Option<Date>,
@@ -142,11 +136,7 @@ pub struct ShareExchangeTerms {
     pub ratio_denominator: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub availability_is_scheduled: bool,
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "crate::resource::deserialize_vec_string"
-    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supporting_source_urls: Vec<String>,
 }
 
@@ -240,7 +230,6 @@ pub enum CorporateActionKind {
     ShareExchange(ShareExchangeTerms),
     CashDividend {
         cash_per_share: f64,
-        #[serde(deserialize_with = "crate::resource::deserialize_string")]
         currency: String,
     },
     StockSplit {
@@ -271,11 +260,9 @@ impl CorporateActionKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CorporateActionEvent {
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     pub event_id: String,
     pub revision: u32,
     pub supersedes_revision: Option<u32>,
-    #[serde(deserialize_with = "crate::resource::deserialize_string")]
     pub subject_symbol: String,
     pub announced_on: Date,
     pub visible_from: Timestamp,

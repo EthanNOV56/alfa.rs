@@ -1,6 +1,6 @@
 //! Typed Phase Two factor research runtime and query projections.
 
-use alfars_core::temporal::DateRange;
+use alfars_core::time::DateRange;
 use alfars_expr::registry::{FactorId, GateEvidence};
 use alfars_expr::{
     FactorAdmissionRejection, FactorCandidateId, FactorDefinitionId, FactorDirection,
@@ -1201,10 +1201,10 @@ fn profile_error(detail: impl Into<String>) -> super::LabError {
     super::LabError::Internal(format!("factor warehouse config: {}", detail.into()))
 }
 
-fn parse_profile_date(value: &str) -> Result<alfars_core::temporal::Date, super::LabError> {
+fn parse_profile_date(value: &str) -> Result<alfars_core::time::Date, super::LabError> {
     let parsed = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
         .map_err(|error| profile_error(format!("invalid date {value:?}: {error}")))?;
-    alfars_core::temporal::Date::from_civil(
+    alfars_core::time::Date::from_civil(
         chrono::Datelike::year(&parsed),
         chrono::Datelike::month(&parsed) as u8,
         chrono::Datelike::day(&parsed) as u8,
@@ -1309,31 +1309,25 @@ pub fn load_factor_warehouse_config(
         "by" => FalseDiscoveryRateMethod::BenjaminiYekutieli,
         _ => return Err(profile_error("fdr_method must be bh|by")),
     };
-    let folds =
-        raw.research
-            .folds
-            .iter()
-            .map(|fold| {
-                let train = parse_profile_range(&fold[0])?;
-                let validation = parse_profile_range(&fold[1])?;
-                Ok(ChronologicalFold {
-                    train: super::records::FactorDateRange {
-                        start: alfars_core::temporal::TradingDate::from_days(
-                            train.start.days() as u64
-                        ),
-                        end: alfars_core::temporal::TradingDate::from_days(train.end.days() as u64),
-                    },
-                    validation: super::records::FactorDateRange {
-                        start: alfars_core::temporal::TradingDate::from_days(
-                            validation.start.days() as u64,
-                        ),
-                        end: alfars_core::temporal::TradingDate::from_days(
-                            validation.end.days() as u64
-                        ),
-                    },
-                })
+    let folds = raw
+        .research
+        .folds
+        .iter()
+        .map(|fold| {
+            let train = parse_profile_range(&fold[0])?;
+            let validation = parse_profile_range(&fold[1])?;
+            Ok(ChronologicalFold {
+                train: super::records::FactorDateRange {
+                    start: alfars_core::time::TradingDate::from(train.start()),
+                    end: alfars_core::time::TradingDate::from(train.end()),
+                },
+                validation: super::records::FactorDateRange {
+                    start: alfars_core::time::TradingDate::from(validation.start()),
+                    end: alfars_core::time::TradingDate::from(validation.end()),
+                },
             })
-            .collect::<Result<Vec<_>, super::LabError>>()?;
+        })
+        .collect::<Result<Vec<_>, super::LabError>>()?;
     let mut profile = FactorResearchProfile {
         family_alias: raw.research.family_alias,
         family_description: raw.research.family_description,
@@ -1678,12 +1672,8 @@ impl super::AlfarsLab {
             evaluation_plan: super::records::ChronologicalEvaluationPlan {
                 folds: request.folds.clone(),
                 final_holdout: super::records::FactorDateRange {
-                    start: alfars_core::temporal::TradingDate::from_days(
-                        request.final_holdout.start.days() as u64,
-                    ),
-                    end: alfars_core::temporal::TradingDate::from_days(
-                        request.final_holdout.end.days() as u64,
-                    ),
+                    start: alfars_core::time::TradingDate::from(request.final_holdout.start()),
+                    end: alfars_core::time::TradingDate::from(request.final_holdout.end()),
                 },
             },
         })
@@ -1746,7 +1736,7 @@ impl super::AlfarsLab {
         let retry = super::RetryPolicy {
             error_class: super::ErrorClass::NonRetryable,
             max_attempts: 0,
-            backoff: alfars_core::temporal::Duration::from_micros(0),
+            backoff: alfars_core::time::Duration::from_micros(0),
         };
         let graph = super::TaskGraph {
             tasks: vec![
@@ -2161,7 +2151,7 @@ impl super::AlfarsLab {
         }
         let context = alfars_warehouse::ArtifactWriteContext {
             attempted_at_micros: submitted_at_micros,
-            code_git_hash: alfars_core::build_info::git_hash().to_string(),
+            code_git_hash: alfars_core::provenance::git_hash().to_string(),
         };
         let mut products = Vec::new();
         let mut family_lease = None;
@@ -2430,7 +2420,7 @@ impl super::AlfarsLab {
         .map_err(|error| profile_error(format!("factor policy revision invalid: {error:?}")))?;
         let context = alfars_warehouse::ArtifactWriteContext {
             attempted_at_micros: submitted_at_micros,
-            code_git_hash: alfars_core::build_info::git_hash().to_string(),
+            code_git_hash: alfars_core::provenance::git_hash().to_string(),
         };
         let input = alfars_warehouse::W2PolicyResourcePlanInput {
             family: &current.family,

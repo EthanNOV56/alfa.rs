@@ -1,7 +1,7 @@
 //! Compliance register and disclosure binding (audit-surface §1.5).
 
 use alfars_core::ids::DatasetHandle;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 use super::ApprovalId;
 

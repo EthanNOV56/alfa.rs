@@ -7,7 +7,7 @@ use alfars_core::contracts::portfolio_t4::{
     PortfolioBookAction, PortfolioBookReconstructionDecl, PortfolioError, PortfolioMarketChunkId,
     PortfolioMarketReplayId, PortfolioReconstructionSegmentDecl, PortfolioTargetSnapshot,
 };
-use alfars_core::temporal::{DateRange, Timestamp, TradingDate};
+use alfars_core::time::{DateRange, Timestamp, TradingDate};
 use chrono::Datelike;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::{Field, Row};
@@ -22,9 +22,7 @@ use std::path::{Path, PathBuf};
 #[serde(deny_unknown_fields)]
 pub struct PortfolioDepth10 {
     pub instrument: InstrumentId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub bids: Vec<(i64, u64)>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub asks: Vec<(i64, u64)>,
     pub previous_close_ticks: i64,
 }
@@ -94,9 +92,7 @@ pub struct PortfolioMarketEventChunk {
     ordinal: u32,
     first_at: Timestamp,
     last_at: Timestamp,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     events: Vec<PortfolioMarketEvent>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     deterministic_fingerprint: String,
 }
 
@@ -108,7 +104,6 @@ pub struct PortfolioMarketChunkRef {
     pub first_at: Timestamp,
     pub last_at: Timestamp,
     pub event_count: usize,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 
@@ -219,18 +214,13 @@ pub enum PortfolioIncrementalOrderingKind {
 pub struct PortfolioResolvedReconstructionSegment {
     pub window: DateRange,
     pub reconstruction: PortfolioBookReconstructionDecl,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub source_name: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub venue: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub instrument_class: String,
     pub capability_effective_from: TradingDate,
     pub capability_effective_to: Option<TradingDate>,
     pub ordering_contract_kind: PortfolioIncrementalOrderingKind,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub ordering_contract_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_option_string")]
     pub reconciliation_contract_fingerprint: Option<String>,
 }
 
@@ -268,8 +258,9 @@ impl PortfolioResolvedReconstructionSegment {
             return Err(invalid("reconstruction capability evidence is incomplete"));
         }
         if capability_effective_to.is_some_and(|end| end < capability_effective_from)
-            || declared.window().start < capability_effective_from.date()
-            || capability_effective_to.is_some_and(|end| declared.window().end > end.date())
+            || TradingDate::from(declared.window().start()) < capability_effective_from
+            || capability_effective_to
+                .is_some_and(|end| TradingDate::from(declared.window().end()) > end)
         {
             return Err(PortfolioError::UnsupportedCapability {
                 detail: "reconstruction segment lies outside its source capability epoch".into(),
@@ -306,34 +297,22 @@ impl PortfolioResolvedReconstructionSegment {
 #[serde(deny_unknown_fields)]
 pub struct PortfolioMarketReplaySnapshot {
     id: PortfolioMarketReplayId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     request_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     market: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     source_name: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     tick_dataset: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     source_configuration_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     source_product_fingerprints: Vec<(String, String)>,
     data_version: DataVersion,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     calendar_fingerprint: String,
     research_cutoff_micros: u64,
     window: DateRange,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     instruments: Vec<InstrumentId>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     reconstruction_segments: Vec<PortfolioResolvedReconstructionSegment>,
     price_scale: i64,
     event_count: usize,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     chunks: Vec<PortfolioMarketChunkRef>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     producer_code_hash: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     deterministic_fingerprint: String,
 }
 
@@ -527,10 +506,12 @@ impl PortfolioMarketReplaySnapshot {
         &self,
         date: TradingDate,
     ) -> Result<PortfolioBookReconstructionDecl, PortfolioError> {
-        let day = date.date();
         self.reconstruction_segments
             .iter()
-            .find(|segment| segment.window.start <= day && day <= segment.window.end)
+            .find(|segment| {
+                TradingDate::from(segment.window.start()) <= date
+                    && date <= TradingDate::from(segment.window.end())
+            })
             .map(|segment| segment.reconstruction)
             .ok_or_else(|| PortfolioError::SourceMismatch {
                 detail: "Portfolio replay has no reconstruction capability for the event date"
@@ -619,12 +600,12 @@ impl PortfolioMarketReplaySnapshot {
             .first()
             .ok_or_else(|| invalid("market replay has no reconstruction segment"))?;
         let last_segment = self.reconstruction_segments.last().expect("nonempty");
-        if first_segment.window.start != self.window.start
-            || last_segment.window.end != self.window.end
+        if first_segment.window.start() != self.window.start()
+            || last_segment.window.end() != self.window.end()
             || self
                 .reconstruction_segments
                 .windows(2)
-                .any(|pair| pair[0].window.end.add_days(1) != Some(pair[1].window.start))
+                .any(|pair| pair[0].window.end().add_days(1) != Some(pair[1].window.start()))
             || self
                 .reconstruction_segments
                 .iter()
@@ -825,13 +806,17 @@ impl<'a> PortfolioChunkWriter<'a> {
         )?;
         let chunk_refs =
             vec_allocation_live_bytes("Portfolio chunk-reference roster", &self.chunk_refs)?;
-        let pricing = alfars_core::resource::live_bytes(&self.pricing).map_err(|error| {
+        let pricing = alfars_core::codec::canonical_json::canonical_json_exact_len(&self.pricing)
+            .map_err(|error| {
             resource(format!(
                 "Portfolio price-capture accounting failed: {error}"
             ))
         })?;
-        let scalar = alfars_core::resource::live_bytes(&(self.event_count, self.last_ordering_key))
-            .map_err(|error| resource(format!("Portfolio writer accounting failed: {error}")))?;
+        let scalar = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
+            self.event_count,
+            self.last_ordering_key,
+        ))
+        .map_err(|error| resource(format!("Portfolio writer accounting failed: {error}")))?;
         checked_source_live_add(
             "Portfolio retained replay writer",
             checked_source_live_add("Portfolio retained replay writer", events, chunk_refs)?,
@@ -1101,7 +1086,10 @@ impl super::AssembledDataEnv {
                 detail: "tick replay calendar differs from the committed Opt/Strat calendar".into(),
             });
         }
-        let dates = calendar.semantics().trading_days_in(request.window());
+        let dates = calendar
+            .semantics()
+            .trading_days_in(request.window())
+            .to_vec();
         if dates.is_empty() {
             return Err(invalid("Portfolio replay window has no trading sessions"));
         }
@@ -1390,8 +1378,8 @@ impl super::AssembledDataEnv {
                 source_name.clone(),
                 venue.clone(),
                 "CN-cash-equity".into(),
-                TradingDate::from_days(declared.window().start.days() as u64),
-                Some(TradingDate::from_days(declared.window().end.days() as u64)),
+                TradingDate::from(declared.window().start()),
+                Some(TradingDate::from(declared.window().end())),
                 PortfolioIncrementalOrderingKind::SnapshotAtomic,
                 ordering_contract_fingerprint.clone(),
                 None,
@@ -1655,8 +1643,8 @@ fn replay_capture_live_bytes<T: Serialize + ?Sized>(
     label: &str,
     value: &T,
 ) -> Result<usize, PortfolioError> {
-    alfars_core::resource::live_bytes(value)
-        .map_err(|error| resource(format!("{label} live-byte accounting failed: {error}")))
+    alfars_core::codec::canonical_json::canonical_json_exact_len(value)
+        .map_err(|error| resource(format!("{label} size accounting failed: {error}")))
 }
 
 fn vec_backing_live_bytes<T>(capacity: usize) -> Result<usize, PortfolioError> {
@@ -1693,8 +1681,8 @@ fn vec_allocation_live_bytes<T: Serialize>(
     label: &str,
     values: &Vec<T>,
 ) -> Result<usize, PortfolioError> {
-    let populated = alfars_core::resource::live_bytes(values)
-        .map_err(|error| resource(format!("{label} live-byte accounting failed: {error}")))?;
+    let populated = alfars_core::codec::canonical_json::canonical_json_exact_len(values)
+        .map_err(|error| resource(format!("{label} size accounting failed: {error}")))?;
     let spare = values
         .capacity()
         .checked_sub(values.len())
@@ -1998,11 +1986,12 @@ fn complete_file_book_live_bytes(
         vec_allocation_live_bytes("complete-file reconstruction asks", &book.asks)?,
     )?;
     let previous_close =
-        alfars_core::resource::live_bytes(&book.previous_close_ticks).map_err(|error| {
-            resource(format!(
-                "complete-file previous-close accounting failed: {error}"
-            ))
-        })?;
+        alfars_core::codec::canonical_json::canonical_json_exact_len(&book.previous_close_ticks)
+            .map_err(|error| {
+                resource(format!(
+                    "complete-file previous-close accounting failed: {error}"
+                ))
+            })?;
     checked_source_live_add("complete-file reconstruction book", levels, previous_close)
 }
 
@@ -2017,8 +2006,12 @@ fn complete_file_scratch_live_bytes(
 }
 
 fn complete_file_group_live_bytes(group: &CompleteFileDeltaGroup) -> Result<usize, PortfolioError> {
-    let header = alfars_core::resource::live_bytes(&(group.id, group.at, group.channel))
-        .map_err(|error| resource(format!("complete-file group accounting failed: {error}")))?;
+    let header = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
+        group.id,
+        group.at,
+        group.channel,
+    ))
+    .map_err(|error| resource(format!("complete-file group accounting failed: {error}")))?;
     checked_source_live_add(
         "complete-file pending group",
         header,
@@ -2045,12 +2038,14 @@ fn reconstruction_for_date(
     request: &alfars_core::contracts::portfolio_t4::PortfolioRunRequest,
     date: TradingDate,
 ) -> Result<PortfolioBookReconstructionDecl, PortfolioError> {
-    let day = date.date();
     request
         .data()
         .reconstruction_segments()
         .iter()
-        .find(|segment| segment.window().start <= day && day <= segment.window().end)
+        .find(|segment| {
+            TradingDate::from(segment.window().start()) <= date
+                && date <= TradingDate::from(segment.window().end())
+        })
         .map(PortfolioReconstructionSegmentDecl::reconstruction)
         .ok_or_else(|| PortfolioError::SourceMismatch {
             detail: "Portfolio reconstruction roster has no capability for a trading date".into(),
@@ -2548,8 +2543,8 @@ fn build_complete_file_incremental_replay(
                 let segment_contracts = admitted
                     .iter()
                     .filter(|source| {
-                        let day = source.date.date();
-                        declared.window().start <= day && day <= declared.window().end
+                        TradingDate::from(declared.window().start()) <= source.date
+                            && source.date <= TradingDate::from(declared.window().end())
                     })
                     .map(|source| {
                         (
@@ -2601,8 +2596,8 @@ fn build_complete_file_incremental_replay(
             source_name.to_string(),
             venue.clone(),
             "CN-cash-equity".into(),
-            TradingDate::from_days(declared.window().start.days() as u64),
-            Some(TradingDate::from_days(declared.window().end.days() as u64)),
+            TradingDate::from(declared.window().start()),
+            Some(TradingDate::from(declared.window().end())),
             ordering_kind,
             ordering_fingerprint,
             reconciliation_fingerprint,
@@ -3938,7 +3933,10 @@ fn valid_source_symbol(symbol: &str) -> bool {
 }
 
 fn trading_date_text(date: TradingDate) -> Result<String, PortfolioError> {
-    let value = date.date().as_naive();
+    let civil = alfars_core::time::Date::try_from(date)
+        .map_err(|_| format_error("Portfolio trading date is outside Date range"))?;
+    let value = chrono::NaiveDate::try_from(civil)
+        .map_err(|_| format_error("Portfolio trading date is outside calendar range"))?;
     let year = u32::try_from(value.year())
         .ok()
         .filter(|year| *year <= 9_999)
@@ -4194,13 +4192,19 @@ fn snapshot_continuous_sessions<'a>(
     if !include_close_auction {
         return Ok(declared);
     }
-    let observed_profile_date =
-        alfars_core::temporal::Date::from_civil(2025, 12, 31).expect("valid observed profile date");
-    if !symbol.ends_with(".SZ") || date.date() != observed_profile_date {
+    let Some(observed_profile_date) = alfars_core::time::Date::from_civil(2025, 12, 31) else {
+        return Err(PortfolioError::UnsupportedCapability {
+            detail: "invalid observed closing-auction profile date".into(),
+        });
+    };
+    if !symbol.ends_with(".SZ") || date != TradingDate::from(observed_profile_date) {
+        let date_label = alfars_core::time::Date::try_from(date)
+            .and_then(chrono::NaiveDate::try_from)
+            .map(|naive| naive.to_string())
+            .unwrap_or_else(|_| format!("day({})", date.days()));
         return Err(PortfolioError::UnsupportedCapability {
             detail: format!(
-                "observed closing-auction replay has no registered date-effective phase profile for {symbol} on {}",
-                date.date().as_naive()
+                "observed closing-auction replay has no registered date-effective phase profile for {symbol} on {date_label}"
             ),
         });
     }
@@ -4857,7 +4861,7 @@ fn data_portfolio_producer_code_hash() -> String {
     let mut hash = Sha256::new();
     hash.update(b"alfars.portfolio.data-producer\0");
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hash.update(alfars_core::build_info::git_hash().as_bytes());
+    hash.update(alfars_core::provenance::git_hash().as_bytes());
     format!("{:x}", hash.finalize())
 }
 
@@ -5100,47 +5104,43 @@ fn bounded_owner_wire<T: Serialize + ?Sized>(
     max_task_allocation_bytes: usize,
     label: &str,
 ) -> Result<Vec<u8>, PortfolioError> {
-    let max_artifact_bytes = u64::try_from(max_artifact_bytes)
-        .map_err(|_| resource(format!("{label} artifact cap exceeds u64")))?;
-    let max_task_allocation_bytes = u64::try_from(max_task_allocation_bytes)
-        .map_err(|_| resource(format!("{label} task cap exceeds u64")))?;
-    let (payload_bytes, _, peak_bytes) =
-        alfars_core::owner_wire::canonical_owner_wire_allocation(value)
-            .map_err(|error| owner_wire_error(label, "allocation profiling", error))?;
+    let payload_bytes = alfars_core::codec::wire::canonical_wire_len(value)
+        .map_err(|error| owner_wire_error(label, "length check", error))?;
     if payload_bytes > max_artifact_bytes {
         return Err(resource(format!(
             "{label} encoding {payload_bytes} exceeds artifact cap {max_artifact_bytes}"
         )));
     }
-    if peak_bytes > max_task_allocation_bytes {
+    if payload_bytes > max_task_allocation_bytes {
         return Err(resource(format!(
-            "{label} encoder peak {peak_bytes} exceeds task cap {max_task_allocation_bytes}"
+            "{label} encoding {payload_bytes} exceeds task cap {max_task_allocation_bytes}"
         )));
     }
-    alfars_core::owner_wire::canonical_owner_wire_bounded(value, max_task_allocation_bytes)
-        .map_err(|error| owner_wire_error(label, "bounded encoding", error))
+    alfars_core::codec::wire::canonical_wire_bounded(
+        value,
+        max_artifact_bytes.min(max_task_allocation_bytes),
+    )
+    .map_err(|error| owner_wire_error(label, "bounded encoding", error))
 }
 
 fn profiled_owner_wire<T: Serialize + ?Sized>(
     value: &T,
     label: &str,
 ) -> Result<Vec<u8>, PortfolioError> {
-    let (_, _, peak_bytes) = alfars_core::owner_wire::canonical_owner_wire_allocation(value)
-        .map_err(|error| owner_wire_error(label, "allocation profiling", error))?;
-    alfars_core::owner_wire::canonical_owner_wire_bounded(value, peak_bytes)
-        .map_err(|error| owner_wire_error(label, "profiled encoding", error))
+    alfars_core::codec::wire::canonical_wire(value)
+        .map_err(|error| owner_wire_error(label, "canonical encoding", error))
 }
 
 fn owner_wire_error(
     label: &str,
     stage: &str,
-    error: alfars_core::owner_wire::DiagError,
+    error: alfars_core::codec::wire::WireError,
 ) -> PortfolioError {
-    if matches!(error, alfars_core::owner_wire::DiagError::ResourceLimit) {
+    if matches!(error, alfars_core::codec::wire::WireError::SizeLimit) {
         resource(format!("{label} {stage} exceeded its allocation bound"))
     } else {
         PortfolioError::Internal {
-            reason: format!("{label} {stage} failed: {error:?}"),
+            reason: format!("{label} {stage} failed: {error}"),
         }
     }
 }
@@ -5157,7 +5157,7 @@ mod tests {
     use crate::DatasetHandle;
     use crate::executor::portfolio_t4::PortfolioReplayEngine;
     use alfars_core::contracts::exec_decls::MatchingLocalTimeOfDay;
-    use alfars_core::temporal::Date;
+    use alfars_core::time::Date;
 
     fn xml_tag_values<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
         let open = format!("<{tag}>");
@@ -6370,7 +6370,7 @@ mod tests {
     #[test]
     fn portfolio_t4_market_manifest_capability_and_chunk_roster_exact() {
         let at = Timestamp::from_micros(1);
-        let date = Date::from_timestamp(&at);
+        let date = at.date_in(alfars_core::time::MarketTz::Utc).unwrap();
         let window = DateRange::new(date, date).unwrap();
         let declared = PortfolioReconstructionSegmentDecl::new(
             window,

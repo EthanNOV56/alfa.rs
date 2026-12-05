@@ -9,7 +9,7 @@ use crate::{
     AlfarsLab, ErrorClass, GateKind, GateRequest, GateVerdict, LabError, RetryPolicy, TaskGraph,
     TaskId, TaskKind, TaskSpec, scheduler,
 };
-use alfars_core::temporal::{DateRange, Duration};
+use alfars_core::time::{DateRange, Duration};
 use alfars_data::factor_inputs::DailyFactorInputs;
 use alfars_diag::{
     FactorEvidenceInput, FactorPanelEvidence, LabelCaliber, SensitivityDeclaration,
@@ -644,9 +644,9 @@ impl NamedMineEconomicRecordV1 {
         let report = &projection.strict_report;
         let cutoff_fingerprint = alfars_mine::source::simple_hash(&format!(
             "{:?}|{}",
-            alfars_core::temporal::ResearchCutoff::at(
-                alfars_core::temporal::Timestamp::from_micros(economic.cutoff_micros,)
-            ),
+            alfars_core::time::ResearchCutoff::at(alfars_core::time::Timestamp::from_micros(
+                economic.cutoff_micros,
+            )),
             economic.generation,
         ))
         .to_string();

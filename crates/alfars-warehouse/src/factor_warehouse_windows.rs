@@ -803,40 +803,17 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("admitted warehouse λ");
         let store = FactorWarehouseStore::open(&config(&root, "execution-native-owners")).unwrap();
-        let mut absent =
-            alfars_core::resource::AllocationLedger::new(store.config().max_batch_metadata_bytes);
         assert!(matches!(
-            store.execution_verify_initialized(&mut absent),
+            store.execution_verify_initialized(),
             Err(PersistenceError::NotFound)
         ));
-        assert_eq!(absent.current(), 0);
         assert!(!root.exists());
         store.initialize().unwrap();
         let before = store.read_publication_generation().unwrap();
-        let mut verification =
-            alfars_core::resource::AllocationLedger::new(store.config().max_batch_metadata_bytes);
+        store.execution_verify_initialized().unwrap();
         store
-            .execution_verify_initialized(&mut verification)
+            .with_writer_lock(|| store.advance_execution_publication_generation())
             .unwrap();
-        assert_eq!(verification.current(), 0);
-        let exact = verification.peak();
-        let mut exact_ledger = alfars_core::resource::AllocationLedger::new(exact);
-        store
-            .execution_verify_initialized(&mut exact_ledger)
-            .unwrap();
-        assert_eq!(exact_ledger.current(), 0);
-        let mut short = alfars_core::resource::AllocationLedger::new(exact - 1);
-        assert!(matches!(
-            store.execution_verify_initialized(&mut short),
-            Err(PersistenceError::LimitExceeded(_))
-        ));
-        assert_eq!(short.current(), 0);
-        // This observed boundary is a regression probe, never a production
-        // sizing allowance; production admission uses the source-derived graph.
-        store
-            .with_writer_lock(|| store.advance_execution_publication_generation(&mut verification))
-            .unwrap();
-        assert_eq!(verification.current(), 0);
         let after = store.read_publication_generation().unwrap();
         assert_eq!(after.generation, before.generation + 1);
         assert_eq!(
@@ -845,11 +822,8 @@ mod tests {
         );
         let fresh = FactorWarehouseStore::open(store.config()).unwrap();
         assert!(fresh.inner.windows_root.lock().is_none());
-        fresh
-            .execution_verify_initialized(&mut verification)
-            .unwrap();
+        fresh.execution_verify_initialized().unwrap();
         assert!(fresh.inner.windows_root.lock().is_none());
-        assert_eq!(verification.current(), 0);
     }
 
     #[test]
@@ -860,39 +834,23 @@ mod tests {
         store.initialize().unwrap();
         let path = store.publication_generation_path();
         let genuine = fs::read(&path).unwrap();
-        let mut ledger =
-            alfars_core::resource::AllocationLedger::new(store.config().max_batch_metadata_bytes);
-        let file = execution_open_file(&path, &mut ledger).unwrap();
-        assert_eq!(ledger.current(), execution_file_owned(&file).unwrap());
+        let file = execution_open_file(&path).unwrap();
         let mut actual = vec![0u8; genuine.len()];
         file.execution_read_exact_at(&mut actual, 0).unwrap();
         assert_eq!(actual, genuine);
-        let binding = PreparedBinding::open_execution(&path, &file, &mut ledger).unwrap();
-        let binding_owned = execution_add(
-            std::mem::size_of::<PreparedBinding>(),
-            binding.retained_heap_bytes().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            ledger.current(),
-            execution_file_owned(&file).unwrap() + binding_owned
-        );
+        let binding = PreparedBinding::open_execution(&path, &file).unwrap();
         assert!(OpenOptions::new().write(true).open(&path).is_err());
         assert!(fs::rename(&path, path.with_extension("held")).is_err());
-        let file_owned = execution_file_owned(&file).unwrap();
         drop(file);
-        ledger.release(file_owned);
         drop(binding);
-        ledger.release(binding_owned);
-        assert_eq!(ledger.current(), 0);
         let absent_path = directory.path().join("heads").join("not-present.head");
         assert!(
-            execution_open_checkpoint_head_optional(&absent_path, &mut ledger)
+            execution_open_checkpoint_head_optional(&absent_path)
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(ledger.current(), 0);
     }
+
     #[test]
     fn execution_windows_writer_contends_with_ordinary_and_alias_calls() {
         let directory = tempfile::tempdir().unwrap();
@@ -901,70 +859,39 @@ mod tests {
         store.initialize().unwrap();
         let alias_root = PathBuf::from(directory.path().to_string_lossy().to_uppercase());
         let alias = FactorWarehouseStore::open(&config(&alias_root, "execution-writer")).unwrap();
-        let mut ledger =
-            alfars_core::resource::AllocationLedger::new(store.config().max_batch_metadata_bytes);
         store
             .with_writer_lock(|| {
                 assert!(matches!(
-                    alias.with_execution_writer_lock(&mut ledger, |_| Ok(())),
+                    alias.with_execution_writer_lock(|| Ok(())),
                     Err(PersistenceError::WriterBusy)
                 ));
-                assert_eq!(ledger.current(), 0);
                 Ok(())
             })
             .unwrap();
         let file = store
-            .with_execution_writer_lock(&mut ledger, |ledger| {
+            .with_execution_writer_lock(|| {
                 assert!(matches!(
                     alias.with_writer_lock(|| Ok(())),
                     Err(PersistenceError::WriterBusy)
                 ));
-                let mut nested = alfars_core::resource::AllocationLedger::new(
-                    store.config().max_batch_metadata_bytes,
-                );
                 assert!(matches!(
-                    alias.with_execution_writer_lock(&mut nested, |_| Ok(())),
+                    alias.with_execution_writer_lock(|| Ok(())),
                     Err(PersistenceError::WriterBusy)
                 ));
-                assert_eq!(nested.current(), 0);
-                // A real operation owner escapes the gate; its charge must remain.
-                execution_open_file(&store.publication_generation_path(), ledger)
+                execution_open_file(&store.publication_generation_path())
             })
             .unwrap();
-        let owned = execution_file_owned(&file).unwrap();
-        assert_eq!(ledger.current(), owned);
         drop(file);
-        ledger.release(owned);
-        assert_eq!(ledger.current(), 0);
         alias.with_writer_lock(|| Ok(())).unwrap();
         let authority =
             open_lock(&store.root_join("locks/distributed-authority.lock"), false).unwrap();
         authority.try_lock().unwrap();
         assert!(matches!(
-            store.with_execution_writer_lock(&mut ledger, |_| Ok(())),
+            store.with_execution_writer_lock(|| Ok(())),
             Err(PersistenceError::AuthorityBusy)
         ));
-        assert_eq!(ledger.current(), 0);
         drop(authority);
-        store
-            .with_execution_writer_lock(&mut ledger, |_| Ok(()))
-            .unwrap();
-        assert_eq!(ledger.current(), 0);
-        let mut gate_probe =
-            alfars_core::resource::AllocationLedger::new(store.config().max_batch_metadata_bytes);
-        store
-            .with_execution_writer_lock(&mut gate_probe, |_| Ok(()))
-            .unwrap();
-        let mut exact_gate = alfars_core::resource::AllocationLedger::new(gate_probe.peak());
-        store
-            .with_execution_writer_lock(&mut exact_gate, |_| Ok(()))
-            .unwrap();
-        let mut short_gate = alfars_core::resource::AllocationLedger::new(gate_probe.peak() - 1);
-        assert!(matches!(
-            store.with_execution_writer_lock(&mut short_gate, |_| Ok(())),
-            Err(PersistenceError::LimitExceeded(_))
-        ));
-        assert_eq!(short_gate.current(), 0);
+        store.with_execution_writer_lock(|| Ok(())).unwrap();
     }
 
     #[test]
@@ -981,27 +908,13 @@ mod tests {
         fs::copy(&source, &second).unwrap();
         let foreign = store.root_join("heads/foreign-entry");
         fs::copy(&source, &foreign).unwrap();
-        let mut ledger =
-            alfars_core::resource::AllocationLedger::new(store.config().max_batch_metadata_bytes);
-        assert!(
-            store
-                .with_execution_writer_lock(&mut ledger, |_| Ok(()))
-                .is_err()
-        );
-        assert_eq!(ledger.current(), 0);
+        assert!(store.with_execution_writer_lock(|| Ok(())).is_err());
         assert!(first.exists() && second.exists());
         fs::remove_file(&foreign).unwrap();
-        store
-            .with_execution_writer_lock(&mut ledger, |_| Ok(()))
-            .unwrap();
-        assert_eq!(ledger.current(), 0);
+        store.with_execution_writer_lock(|| Ok(())).unwrap();
         assert!(!first.exists() && !second.exists());
         fs::hard_link(&source, &second).unwrap();
-        assert!(
-            store
-                .with_execution_writer_lock(&mut ledger, |_| Ok(()))
-                .is_err()
-        );
+        assert!(store.with_execution_writer_lock(|| Ok(())).is_err());
         assert!(second.exists());
         fs::remove_file(&second).unwrap();
         {
@@ -1010,34 +923,23 @@ mod tests {
                 .root_join("heads")
                 .join(std::ffi::OsString::from_wide(&[0xd800]));
             fs::copy(&source, &non_unicode).unwrap();
-            assert!(
-                store
-                    .with_execution_writer_lock(&mut ledger, |_| Ok(()))
-                    .is_err()
-            );
-            assert_eq!(ledger.current(), 0);
+            assert!(store.with_execution_writer_lock(|| Ok(())).is_err());
             fs::remove_file(non_unicode).unwrap();
         }
-        store.execution_verify_initialized(&mut ledger).unwrap();
+        store.execution_verify_initialized().unwrap();
         let marker = store.root_join("distributed-authority-binding-v1");
         fs::copy(&source, &marker).unwrap();
         assert!(matches!(
-            store.execution_verify_initialized(&mut ledger),
+            store.execution_verify_initialized(),
             Err(PersistenceError::UnsupportedFilesystem(_))
         ));
         fs::remove_file(&marker).unwrap();
         fs::create_dir(&marker).unwrap();
         assert!(matches!(
-            store.execution_verify_initialized(&mut ledger),
+            store.execution_verify_initialized(),
             Err(PersistenceError::UnsupportedFilesystem(_))
         ));
         fs::remove_dir(&marker).unwrap();
-        let mut zero = alfars_core::resource::AllocationLedger::new(0);
-        assert!(matches!(
-            store.with_execution_writer_lock(&mut zero, |_| Ok(())),
-            Err(PersistenceError::LimitExceeded(_))
-        ));
-        assert_eq!(zero.current(), 0);
     }
 
     #[test]
@@ -1049,12 +951,9 @@ mod tests {
             let root = PathBuf::from(root);
             let store =
                 FactorWarehouseStore::open(&config(&root, "execution-process-gate")).unwrap();
-            let mut ledger = alfars_core::resource::AllocationLedger::new(
-                store.config().max_batch_metadata_bytes,
-            );
-            store.execution_verify_initialized(&mut ledger).unwrap();
+            store.execution_verify_initialized().unwrap();
             store
-                .with_execution_writer_lock(&mut ledger, |_| -> Result<(), PersistenceError> {
+                .with_execution_writer_lock(|| -> Result<(), PersistenceError> {
                     // The harness readiness signal is a copy of actual generated
                     // metadata, outside the admitted operation's owner assertion.
                     fs::copy(
@@ -1106,14 +1005,12 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let mut ledger =
-            alfars_core::resource::AllocationLedger::new(store.config().max_batch_metadata_bytes);
         assert!(matches!(
             store.with_writer_lock(|| Ok(())),
             Err(PersistenceError::WriterBusy)
         ));
         assert!(matches!(
-            store.with_execution_writer_lock(&mut ledger, |_| Ok(())),
+            store.with_execution_writer_lock(|| Ok(())),
             Err(PersistenceError::WriterBusy)
         ));
         child.0.as_mut().unwrap().kill().unwrap();
@@ -1121,10 +1018,7 @@ mod tests {
         child.0 = None;
         let fresh = FactorWarehouseStore::open(store.config()).unwrap();
         assert!(fresh.inner.windows_root.lock().is_none());
-        fresh
-            .with_execution_writer_lock(&mut ledger, |_| Ok(()))
-            .unwrap();
-        assert_eq!(ledger.current(), 0);
+        fresh.with_execution_writer_lock(|| Ok(())).unwrap();
         fresh.with_writer_lock(|| Ok(())).unwrap();
     }
     fn family() -> WarehouseForeignId {
@@ -1443,9 +1337,6 @@ mod tests {
 // CR-183a retained owners; acquisition admission is a separate precondition.
 pub(super) fn execution_directory_error(error: WindowsExecutionError) -> PersistenceError {
     match error {
-        WindowsExecutionError::Allocation(error) => {
-            PersistenceError::LimitExceeded(error.to_string())
-        }
         WindowsExecutionError::Capacity(reason) => PersistenceError::LimitExceeded(reason.into()),
         WindowsExecutionError::Io(error) => execution_io_error(error),
         WindowsExecutionError::Filesystem(reason) => fs_error(win_error(reason)),
@@ -1460,27 +1351,6 @@ fn execution_io_error(error: io::Error) -> PersistenceError {
     }
 }
 
-fn execution_charge_windows(
-    ledger: &mut alfars_core::resource::AllocationLedger,
-    bytes: usize,
-) -> Result<(), PersistenceError> {
-    ledger
-        .charge_capacity("execution Windows file owners", bytes)
-        .map_err(|error| PersistenceError::LimitExceeded(error.to_string()))
-}
-
-fn execution_window_scope<T>(
-    ledger: &mut alfars_core::resource::AllocationLedger,
-    operation: impl FnOnce(&mut alfars_core::resource::AllocationLedger) -> Result<T, PersistenceError>,
-) -> Result<T, PersistenceError> {
-    let start = ledger.current();
-    let result = operation(ledger);
-    if result.is_err() {
-        ledger.release(ledger.current() - start);
-    }
-    result
-}
-
 pub(super) fn execution_identity_scratch_bytes() -> Result<usize, PersistenceError> {
     alfars_core::fs_util::windows_worker_fs::execution_identity_scratch_bytes()
         .map_err(execution_directory_error)
@@ -1491,32 +1361,16 @@ pub(super) fn execution_metadata_scratch_bytes() -> Result<usize, PersistenceErr
         .map_err(execution_directory_error)
 }
 
-pub(super) fn execution_file_length(
-    file: &WarehouseFile,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-) -> Result<u64, PersistenceError> {
-    let scratch = execution_metadata_scratch_bytes()?;
-    execution_charge_windows(ledger, scratch)?;
-    let result = file
-        .metadata()
+pub(super) fn execution_file_length(file: &WarehouseFile) -> Result<u64, PersistenceError> {
+    file.metadata()
         .map(|metadata| metadata.len())
-        .map_err(fs_error);
-    ledger.release(scratch);
-    result
+        .map_err(fs_error)
 }
 
-fn execution_file_readonly(
-    file: &WarehouseFile,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-) -> Result<bool, PersistenceError> {
-    let scratch = execution_metadata_scratch_bytes()?;
-    execution_charge_windows(ledger, scratch)?;
-    let result = file
-        .metadata()
+fn execution_file_readonly(file: &WarehouseFile) -> Result<bool, PersistenceError> {
+    file.metadata()
         .map(|metadata| metadata.permissions().readonly())
-        .map_err(fs_error);
-    ledger.release(scratch);
-    result
+        .map_err(fs_error)
 }
 pub(super) fn execution_path_shape(
     root: &Path,
@@ -1525,32 +1379,16 @@ pub(super) fn execution_path_shape(
     WindowsExecutionPathShape::derive(root, suffix).map_err(execution_directory_error)
 }
 
-pub(super) fn execution_path(
-    root: &Path,
-    suffix: &[&str],
-    ledger: &mut alfars_core::resource::AllocationLedger,
-) -> Result<PathBuf, PersistenceError> {
-    execution_window_scope(ledger, |ledger| {
-        let shape = execution_path_shape(root, suffix)?;
-        execution_charge_windows(
-            ledger,
-            execution_add(std::mem::size_of::<PathBuf>(), shape.path_bytes)?,
-        )?;
-        let mut path = PathBuf::new();
-        path.try_reserve_exact(shape.path_bytes)
-            .map_err(|_| execution_limit())?;
-        execution_charge_windows(
-            ledger,
-            path.capacity()
-                .checked_sub(shape.path_bytes)
-                .ok_or_else(execution_limit)?,
-        )?;
-        path.push(root);
-        for component in suffix {
-            path.push(component);
-        }
-        Ok(path)
-    })
+pub(super) fn execution_path(root: &Path, suffix: &[&str]) -> Result<PathBuf, PersistenceError> {
+    let shape = execution_path_shape(root, suffix)?;
+    let mut path = PathBuf::new();
+    path.try_reserve_exact(shape.path_bytes)
+        .map_err(|_| execution_limit())?;
+    path.push(root);
+    for component in suffix {
+        path.push(component);
+    }
+    Ok(path)
 }
 
 pub(super) fn execution_file_owned(file: &WarehouseFile) -> Result<usize, PersistenceError> {
@@ -1590,93 +1428,71 @@ impl WarehouseFile {
         write: bool,
         create: bool,
         share: u32,
-        ledger: &mut alfars_core::resource::AllocationLedger,
     ) -> Result<Self, PersistenceError> {
-        execution_window_scope(ledger, |ledger| {
-            let shape = execution_path_shape(path, &[])?;
-            let parent_path = path
-                .parent()
-                .ok_or_else(|| integrity("execution file has no parent"))?;
-            execution_charge_windows(ledger, std::mem::size_of::<Self>())?;
-            let parent = WindowsStableDirectory::open_execution(parent_path, ledger)
-                .map_err(execution_directory_error)?;
-            execution_charge_windows(ledger, execution_arc_overhead::<WindowsStableDirectory>()?)?;
-            let parent = Arc::new(parent);
-            let native = shape.native_bytes().map_err(execution_directory_error)?;
-            execution_charge_windows(ledger, native)?;
-            let opened = OpenOptions::new()
-                .read(true)
-                .write(write)
-                .create_new(create)
-                .share_mode(share)
-                .custom_flags(OPEN_REPARSE_POINT)
-                .open(path);
-            ledger.release(native);
-            let file = opened.map_err(execution_io_error)?;
-            let identity = execution_inspect_physical_object(
-                &file,
-                WindowsNodeKind::File,
-                Some(parent.volume_serial()),
-                ledger,
-            )
+        let _shape = execution_path_shape(path, &[])?;
+        let parent_path = path
+            .parent()
+            .ok_or_else(|| integrity("execution file has no parent"))?;
+        let parent = Arc::new(
+            WindowsStableDirectory::open_execution(parent_path)
+                .map_err(execution_directory_error)?,
+        );
+        let file = OpenOptions::new()
+            .read(true)
+            .write(write)
+            .create_new(create)
+            .share_mode(share)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(execution_io_error)?;
+        let identity = execution_inspect_physical_object(
+            &file,
+            WindowsNodeKind::File,
+            Some(parent.volume_serial()),
+        )
+        .map_err(execution_directory_error)?;
+        parent
+            .revalidate_execution()
             .map_err(execution_directory_error)?;
-            parent
-                .revalidate_execution(ledger)
-                .map_err(execution_directory_error)?;
-            Ok(Self {
-                file,
-                parent,
-                identity,
-            })
+        Ok(Self {
+            file,
+            parent,
+            identity,
         })
     }
 
-    pub(super) fn sync_all_execution(
-        &self,
-        ledger: &mut alfars_core::resource::AllocationLedger,
-    ) -> Result<(), PersistenceError> {
+    pub(super) fn sync_all_execution(&self) -> Result<(), PersistenceError> {
         self.file.sync_all().map_err(fs_error)?;
         self.parent
-            .revalidate_execution(ledger)
+            .revalidate_execution()
             .map_err(execution_directory_error)
     }
 
-    pub(super) fn sync_parent_execution(
-        &self,
-        ledger: &mut alfars_core::resource::AllocationLedger,
-    ) -> Result<(), PersistenceError> {
+    pub(super) fn sync_parent_execution(&self) -> Result<(), PersistenceError> {
         self.parent
-            .revalidate_execution(ledger)
+            .revalidate_execution()
             .map_err(execution_directory_error)
     }
 }
 
-pub(super) fn execution_open_file(
-    path: &Path,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-) -> Result<WarehouseFile, PersistenceError> {
-    WarehouseFile::open_execution(path, false, false, SHARE_READ, ledger)
+pub(super) fn execution_open_file(path: &Path) -> Result<WarehouseFile, PersistenceError> {
+    WarehouseFile::open_execution(path, false, false, SHARE_READ)
 }
 
-pub(super) fn execution_create_file(
-    path: &Path,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-) -> Result<WarehouseFile, PersistenceError> {
-    WarehouseFile::open_execution(path, true, true, SHARE_READ, ledger)
+pub(super) fn execution_create_file(path: &Path) -> Result<WarehouseFile, PersistenceError> {
+    WarehouseFile::open_execution(path, true, true, SHARE_READ)
 }
 
 pub(super) fn execution_open_checkpoint_head(
     path: &Path,
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<WarehouseFile, PersistenceError> {
-    WarehouseFile::open_execution(path, false, false, SHARE_READ | SHARE_DELETE, ledger)
+    WarehouseFile::open_execution(path, false, false, SHARE_READ | SHARE_DELETE)
 }
 
 pub(super) fn execution_open_checkpoint_head_optional(
     path: &Path,
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<Option<WarehouseFile>, PersistenceError> {
-    match execution_open_checkpoint_head(path, ledger) {
+    match execution_open_checkpoint_head(path) {
         Ok(file) => Ok(Some(file)),
         Err(PersistenceError::NotFound) => Ok(None),
         Err(error) => Err(error),
@@ -1685,9 +1501,8 @@ pub(super) fn execution_open_checkpoint_head_optional(
 
 pub(super) fn execution_open_file_optional(
     path: &Path,
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<Option<WarehouseFile>, PersistenceError> {
-    match execution_open_file(path, ledger) {
+    match execution_open_file(path) {
         Ok(file) => Ok(Some(file)),
         Err(PersistenceError::NotFound) => Ok(None),
         Err(error) => Err(error),
@@ -1697,139 +1512,83 @@ pub(super) fn execution_open_file_optional(
 pub(super) fn execution_open_lock(
     path: &Path,
     create: bool,
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<WarehouseFile, PersistenceError> {
     if create {
-        return execution_open_lock_create(path, ledger);
+        return execution_open_lock_create(path);
     }
-    WarehouseFile::open_execution(path, true, false, SHARE_READ | SHARE_WRITE, ledger)
+    WarehouseFile::open_execution(path, true, false, SHARE_READ | SHARE_WRITE)
 }
 
-fn execution_open_lock_create(
-    path: &Path,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-) -> Result<WarehouseFile, PersistenceError> {
-    // Preserve create-new followed by existing-open on AlreadyExists. The
-    // same admitted parent graph stays held across that finite retry.
-    execution_window_scope(ledger, |ledger| {
-        let shape = execution_path_shape(path, &[])?;
-        execution_charge_windows(ledger, std::mem::size_of::<WarehouseFile>())?;
-        let parent = WindowsStableDirectory::open_execution(
+fn execution_open_lock_create(path: &Path) -> Result<WarehouseFile, PersistenceError> {
+    let _shape = execution_path_shape(path, &[])?;
+    let parent = Arc::new(
+        WindowsStableDirectory::open_execution(
             path.parent()
                 .ok_or_else(|| integrity("execution lock has no parent"))?,
-            ledger,
         )
-        .map_err(execution_directory_error)?;
-        execution_charge_windows(ledger, execution_arc_overhead::<WindowsStableDirectory>()?)?;
-        let parent = Arc::new(parent);
-        let native = shape.native_bytes().map_err(execution_directory_error)?;
-        execution_charge_windows(ledger, native)?;
-        let opened = OpenOptions::new()
+        .map_err(execution_directory_error)?,
+    );
+    let opened = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(SHARE_READ | SHARE_WRITE)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => OpenOptions::new()
             .read(true)
             .write(true)
-            .create_new(true)
             .share_mode(SHARE_READ | SHARE_WRITE)
             .custom_flags(OPEN_REPARSE_POINT)
-            .open(path);
-        ledger.release(native);
-        let file = match opened {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                execution_charge_windows(ledger, native)?;
-                let opened = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .share_mode(SHARE_READ | SHARE_WRITE)
-                    .custom_flags(OPEN_REPARSE_POINT)
-                    .open(path);
-                ledger.release(native);
-                opened.map_err(fs_error)?
-            }
-            Err(error) => return Err(fs_error(error)),
-        };
-        let identity = execution_inspect_physical_object(
-            &file,
-            WindowsNodeKind::File,
-            Some(parent.volume_serial()),
-            ledger,
-        )
+            .open(path)
+            .map_err(fs_error)?,
+        Err(error) => return Err(fs_error(error)),
+    };
+    let identity = execution_inspect_physical_object(
+        &file,
+        WindowsNodeKind::File,
+        Some(parent.volume_serial()),
+    )
+    .map_err(execution_directory_error)?;
+    parent
+        .revalidate_execution()
         .map_err(execution_directory_error)?;
-        parent
-            .revalidate_execution(ledger)
-            .map_err(execution_directory_error)?;
-        Ok(WarehouseFile {
-            file,
-            parent,
-            identity,
-        })
+    Ok(WarehouseFile {
+        file,
+        parent,
+        identity,
     })
 }
 
-pub(super) fn execution_create_dirs(
-    path: &Path,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-) -> Result<(), PersistenceError> {
-    execution_window_scope(ledger, |ledger| {
-        let directory = WindowsStableDirectory::create_all_execution(path, ledger)
-            .map_err(execution_directory_error)?;
-        let owned = directory
-            .retained_allocation_bytes()
-            .map_err(|_| execution_limit())?;
-        drop(directory);
-        ledger.release(owned);
-        Ok(())
-    })
+pub(super) fn execution_create_dirs(path: &Path) -> Result<(), PersistenceError> {
+    let _directory =
+        WindowsStableDirectory::create_all_execution(path).map_err(execution_directory_error)?;
+    Ok(())
 }
 
-pub(super) fn execution_sync_dir(
-    path: &Path,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-) -> Result<(), PersistenceError> {
-    execution_window_scope(ledger, |ledger| {
-        let directory = WindowsStableDirectory::open_execution(path, ledger)
-            .map_err(execution_directory_error)?;
-        directory
-            .sync_all_execution(ledger)
-            .map_err(execution_directory_error)?;
-        let owned = directory
-            .retained_allocation_bytes()
-            .map_err(|_| execution_limit())?;
-        drop(directory);
-        ledger.release(owned);
-        Ok(())
-    })
+pub(super) fn execution_sync_dir(path: &Path) -> Result<(), PersistenceError> {
+    let directory =
+        WindowsStableDirectory::open_execution(path).map_err(execution_directory_error)?;
+    directory
+        .sync_all_execution()
+        .map_err(execution_directory_error)?;
+    Ok(())
 }
 
 impl PreparedBinding {
     pub(super) fn open_execution(
         path: &Path,
         strong: &WarehouseFile,
-        ledger: &mut alfars_core::resource::AllocationLedger,
     ) -> Result<Self, PersistenceError> {
-        execution_window_scope(ledger, |ledger| {
-            execution_charge_windows(
-                ledger,
-                execution_sum(&[
-                    std::mem::size_of::<Self>(),
-                    execution_arc_overhead::<WarehouseFile>()?,
-                    execution_arc_overhead::<parking_lot::Mutex<Option<Arc<WarehouseFile>>>>()?,
-                    std::mem::size_of::<parking_lot::Mutex<Option<Arc<WarehouseFile>>>>(),
-                ])?,
-            )?;
-            let file = WarehouseFile::open_execution(
-                path,
-                false,
-                false,
-                SHARE_READ | SHARE_DELETE,
-                ledger,
-            )?;
-            if file.identity != strong.identity {
-                return Err(PersistenceError::FingerprintMismatch);
-            }
-            Ok(Self {
-                source: Arc::new(file),
-                collision: Arc::new(parking_lot::Mutex::new(None)),
-            })
+        let file = WarehouseFile::open_execution(path, false, false, SHARE_READ | SHARE_DELETE)?;
+        if file.identity != strong.identity {
+            return Err(PersistenceError::FingerprintMismatch);
+        }
+        Ok(Self {
+            source: Arc::new(file),
+            collision: Arc::new(parking_lot::Mutex::new(None)),
         })
     }
 }
@@ -1862,246 +1621,171 @@ fn execution_path_owned(path: &PathBuf) -> Result<usize, PersistenceError> {
 }
 
 impl FactorWarehouseStore {
-    pub(super) fn execution_verify_initialized(
-        &self,
-        ledger: &mut alfars_core::resource::AllocationLedger,
-    ) -> Result<(), PersistenceError> {
-        let start = ledger.current();
-        let result = (|| {
-            // Store::open already verifies NTFS on this fixed drive. Every
-            // admitted chain rejects intervening reparse/mount substitutions.
-            let root = WindowsStableDirectory::open_execution(&self.inner.canonical_root, ledger)
-                .map_err(execution_directory_error)?;
-            {
-                let slot = self.inner.windows_root.lock();
-                if let Some(expected) = slot.as_ref() {
-                    if expected.identity() != root.identity() {
-                        return Err(PersistenceError::FingerprintMismatch);
-                    }
-                    expected
-                        .revalidate_execution(ledger)
-                        .map_err(execution_directory_error)?;
+    pub(super) fn execution_verify_initialized(&self) -> Result<(), PersistenceError> {
+        let root = WindowsStableDirectory::open_execution(&self.inner.canonical_root)
+            .map_err(execution_directory_error)?;
+        {
+            let slot = self.inner.windows_root.lock();
+            if let Some(expected) = slot.as_ref() {
+                if expected.identity() != root.identity() {
+                    return Err(PersistenceError::FingerprintMismatch);
                 }
+                expected
+                    .revalidate_execution()
+                    .map_err(execution_directory_error)?;
             }
-            self.execution_reject_authority_marker(ledger)?;
-            let before_format = ledger.current();
-            {
-                let path = execution_path(&self.inner.canonical_root, &["format"], ledger)?;
-                let file = execution_open_file(&path, ledger)?;
-                execution_charge_windows(ledger, 128)?;
-                let length = usize::try_from(execution_file_length(&file, ledger)?)
-                    .map_err(|_| execution_limit())?;
-                if length != LOCAL_STORE_FORMAT.len() || length > 128 {
-                    return Err(integrity("unknown local factor-warehouse format"));
-                }
-                let mut bytes = [0u8; 128];
-                file.execution_read_exact_at(&mut bytes[..length], 0)
-                    .map_err(fs_error)?;
-                if &bytes[..length] != LOCAL_STORE_FORMAT.as_bytes() {
-                    return Err(integrity("unknown local factor-warehouse format"));
-                }
+        }
+        self.execution_reject_authority_marker()?;
+        {
+            let path = execution_path(&self.inner.canonical_root, &["format"])?;
+            let file = execution_open_file(&path)?;
+            let length =
+                usize::try_from(execution_file_length(&file)?).map_err(|_| execution_limit())?;
+            if length != LOCAL_STORE_FORMAT.len() || length > 128 {
+                return Err(integrity("unknown local factor-warehouse format"));
             }
-            ledger.release(ledger.current() - before_format);
-            for name in [
-                "writer.lock",
-                "maintenance.lock",
-                "distributed-authority.lock",
-            ] {
-                let before = ledger.current();
-                {
-                    let path =
-                        execution_path(&self.inner.canonical_root, &["locks", name], ledger)?;
-                    let file = execution_open_lock(&path, false, ledger)?;
-                    file.sync_parent_execution(ledger)?;
-                }
-                ledger.release(ledger.current() - before);
-            }
-            self.execution_read_publication_generation(ledger)?;
-            root.revalidate_execution(ledger)
-                .map_err(execution_directory_error)?;
-            Ok(())
-        })();
-        // All verification-only locals have dropped on either exit.
-        ledger.release(ledger.current() - start);
-        result
-    }
-
-    fn execution_reject_authority_marker(
-        &self,
-        ledger: &mut alfars_core::resource::AllocationLedger,
-    ) -> Result<(), PersistenceError> {
-        let start = ledger.current();
-        let result = (|| {
-            let path = execution_path(
-                &self.inner.canonical_root,
-                &["distributed-authority-binding-v1"],
-                ledger,
-            )?;
-            let native = execution_path_shape(&path, &[])?
-                .native_bytes()
-                .map_err(execution_directory_error)?;
-            // Both callers retain the admitted root. Open the marker itself
-            // without following reparse points, including directory markers;
-            // any successfully opened node refuses the local route. This
-            // requires only a File and native path, not path-metadata parsing.
-            execution_charge_windows(ledger, execution_add(native, std::mem::size_of::<File>())?)?;
-            match OpenOptions::new()
-                .read(true)
-                .access_mode(READ_ATTRIBUTES)
-                .share_mode(SHARE_READ | SHARE_WRITE | SHARE_DELETE)
-                .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
-                .open(&path)
-            {
-                Ok(file) => {
-                    drop(file);
-                    Err(PersistenceError::UnsupportedFilesystem(
-                        "Windows local warehouse cannot open a distributed authority root".into(),
-                    ))
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(fs_error(error)),
-            }
-        })();
-        ledger.release(ledger.current() - start);
-        result
-    }
-
-    fn execution_read_publication_generation(
-        &self,
-        ledger: &mut alfars_core::resource::AllocationLedger,
-    ) -> Result<u64, PersistenceError> {
-        let start = ledger.current();
-        let result = (|| {
-            let path = execution_path(
-                &self.inner.canonical_root,
-                &["heads", "publication-generation.meta"],
-                ledger,
-            )?;
-            let file = execution_open_checkpoint_head(&path, ledger)?;
-            execution_charge_windows(
-                ledger,
-                execution_sum(&[
-                    EXECUTION_GENERATION_MAX,
-                    std::mem::size_of::<Canonical>(),
-                    32,
-                ])?,
-            )?;
-            let length = usize::try_from(execution_file_length(&file, ledger)?)
-                .map_err(|_| execution_limit())?;
-            if length > EXECUTION_GENERATION_MAX
-                || length > self.inner.config.max_batch_metadata_bytes
-            {
-                return Err(integrity("publication generation exceeds canonical bound"));
-            }
-            let mut bytes = [0u8; EXECUTION_GENERATION_MAX];
+            let mut bytes = [0u8; 128];
             file.execution_read_exact_at(&mut bytes[..length], 0)
                 .map_err(fs_error)?;
-            let body = bytes[..length]
-                .strip_prefix(EXECUTION_GENERATION_PREFIX)
-                .ok_or_else(|| integrity("noncanonical publication generation"))?;
-            let count = body.iter().take_while(|byte| byte.is_ascii_digit()).count();
-            if count == 0 || count > 20 || (count > 1 && body[0] == b'0') {
-                return Err(integrity("invalid publication generation number"));
+            if &bytes[..length] != LOCAL_STORE_FORMAT.as_bytes() {
+                return Err(integrity("unknown local factor-warehouse format"));
             }
-            let generation = body[..count].iter().try_fold(0u64, |value, digit| {
-                value
-                    .checked_mul(10)
-                    .and_then(|value| value.checked_add(u64::from(*digit - b'0')))
-                    .ok_or_else(|| integrity("publication generation overflow"))
-            })?;
-            let digest = body[count..]
-                .strip_prefix(EXECUTION_GENERATION_HASH)
-                .and_then(|value| value.strip_suffix(b"\"}"))
-                .ok_or_else(|| integrity("noncanonical publication generation fingerprint"))?;
-            if !execution_hex_matches(&execution_generation_digest(generation), digest) {
-                return Err(PersistenceError::FingerprintMismatch);
+        }
+        for name in [
+            "writer.lock",
+            "maintenance.lock",
+            "distributed-authority.lock",
+        ] {
+            let path = execution_path(&self.inner.canonical_root, &["locks", name])?;
+            let file = execution_open_lock(&path, false)?;
+            file.sync_parent_execution()?;
+        }
+        self.execution_read_publication_generation()?;
+        root.revalidate_execution()
+            .map_err(execution_directory_error)?;
+        Ok(())
+    }
+
+    fn execution_reject_authority_marker(&self) -> Result<(), PersistenceError> {
+        let path = execution_path(
+            &self.inner.canonical_root,
+            &["distributed-authority-binding-v1"],
+        )?;
+        match OpenOptions::new()
+            .read(true)
+            .access_mode(READ_ATTRIBUTES)
+            .share_mode(SHARE_READ | SHARE_WRITE | SHARE_DELETE)
+            .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+            .open(&path)
+        {
+            Ok(file) => {
+                drop(file);
+                Err(PersistenceError::UnsupportedFilesystem(
+                    "Windows local warehouse cannot open a distributed authority root".into(),
+                ))
             }
-            file.sync_parent_execution(ledger)?;
-            Ok(generation)
-        })();
-        ledger.release(ledger.current() - start);
-        result
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(fs_error(error)),
+        }
+    }
+
+    fn execution_read_publication_generation(&self) -> Result<u64, PersistenceError> {
+        let path = execution_path(
+            &self.inner.canonical_root,
+            &["heads", "publication-generation.meta"],
+        )?;
+        let file = execution_open_checkpoint_head(&path)?;
+        let length =
+            usize::try_from(execution_file_length(&file)?).map_err(|_| execution_limit())?;
+        if length > EXECUTION_GENERATION_MAX || length > self.inner.config.max_batch_metadata_bytes
+        {
+            return Err(integrity("publication generation exceeds canonical bound"));
+        }
+        let mut bytes = [0u8; EXECUTION_GENERATION_MAX];
+        file.execution_read_exact_at(&mut bytes[..length], 0)
+            .map_err(fs_error)?;
+        let body = bytes[..length]
+            .strip_prefix(EXECUTION_GENERATION_PREFIX)
+            .ok_or_else(|| integrity("noncanonical publication generation"))?;
+        let count = body.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        if count == 0 || count > 20 || (count > 1 && body[0] == b'0') {
+            return Err(integrity("invalid publication generation number"));
+        }
+        let generation = body[..count].iter().try_fold(0u64, |value, digit| {
+            value
+                .checked_mul(10)
+                .and_then(|value| value.checked_add(u64::from(*digit - b'0')))
+                .ok_or_else(|| integrity("publication generation overflow"))
+        })?;
+        let digest = body[count..]
+            .strip_prefix(EXECUTION_GENERATION_HASH)
+            .and_then(|value| value.strip_suffix(b"\"}"))
+            .ok_or_else(|| integrity("noncanonical publication generation fingerprint"))?;
+        if !execution_hex_matches(&execution_generation_digest(generation), digest) {
+            return Err(PersistenceError::FingerprintMismatch);
+        }
+        file.sync_parent_execution()?;
+        Ok(generation)
     }
 }
+
 fn execution_hash_matches(
     file: &WarehouseFile,
     expected_length: u64,
     expected: &str,
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<bool, PersistenceError> {
-    let start = ledger.current();
-    let result = (|| {
-        execution_charge_windows(
-            ledger,
-            execution_sum(&[4096, std::mem::size_of::<Sha256>(), 32])?,
-        )?;
-        if execution_file_length(file, ledger)? != expected_length {
-            return Ok(false);
-        }
-        let mut buffer = [0u8; 4096];
-        let mut hasher = Sha256::new();
-        let mut offset = 0u64;
-        while offset < expected_length {
-            let count = usize::try_from((expected_length - offset).min(buffer.len() as u64))
-                .map_err(|_| execution_limit())?;
-            file.execution_read_exact_at(&mut buffer[..count], offset)
-                .map_err(fs_error)?;
-            hasher.update(&buffer[..count]);
-            offset = offset
-                .checked_add(count as u64)
-                .ok_or_else(execution_limit)?;
-        }
-        Ok(execution_hex_matches(
-            &hasher.finalize().into(),
-            expected.as_bytes(),
-        ))
-    })();
-    ledger.release(ledger.current() - start);
-    result
+    if execution_file_length(file)? != expected_length {
+        return Ok(false);
+    }
+    let mut buffer = [0u8; 4096];
+    let mut hasher = Sha256::new();
+    let mut offset = 0u64;
+    while offset < expected_length {
+        let count = usize::try_from((expected_length - offset).min(buffer.len() as u64))
+            .map_err(|_| execution_limit())?;
+        file.execution_read_exact_at(&mut buffer[..count], offset)
+            .map_err(fs_error)?;
+        hasher.update(&buffer[..count]);
+        offset = offset
+            .checked_add(count as u64)
+            .ok_or_else(execution_limit)?;
+    }
+    Ok(execution_hex_matches(
+        &hasher.finalize().into(),
+        expected.as_bytes(),
+    ))
 }
 
 pub(super) fn execution_validate_binding(
     object: &PreparedObject,
     path: &Path,
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<(), PersistenceError> {
-    execution_window_scope(ledger, |ledger| {
-        let source = execution_open_file(path, ledger)?;
-        if source.identity != object.binding.source.identity {
-            return Err(PersistenceError::FingerprintMismatch);
-        }
-        let source_owned = execution_file_owned(&source)?;
-        drop(source);
-        ledger.release(source_owned);
-        let Some(file) = execution_open_checkpoint_head_optional(&object.final_path, ledger)?
-        else {
-            return Ok(());
-        };
-        if !execution_hash_matches(&file, object.byte_len, &object.file_sha256, ledger)? {
-            return Err(PersistenceError::Collision(
-                "existing immutable object differs".into(),
-            ));
-        }
-        if object
-            .binding
-            .collision
-            .lock()
-            .as_ref()
-            .is_some_and(|held| held.identity == file.identity)
-        {
-            let owned = execution_file_owned(&file)?;
-            drop(file);
-            ledger.release(owned);
-            return Ok(());
-        }
-        execution_charge_windows(ledger, execution_arc_overhead::<WarehouseFile>()?)?;
-        // The old target is caller-held until replacement. The new complete
-        // target remains charged for the caller's post-call owner settlement.
-        let next = Arc::new(file);
-        let previous = object.binding.collision.lock().replace(next);
-        drop(previous);
-        Ok(())
-    })
+    let source = execution_open_file(path)?;
+    if source.identity != object.binding.source.identity {
+        return Err(PersistenceError::FingerprintMismatch);
+    }
+    drop(source);
+    let Some(file) = execution_open_checkpoint_head_optional(&object.final_path)? else {
+        return Ok(());
+    };
+    if !execution_hash_matches(&file, object.byte_len, &object.file_sha256)? {
+        return Err(PersistenceError::Collision(
+            "existing immutable object differs".into(),
+        ));
+    }
+    if object
+        .binding
+        .collision
+        .lock()
+        .as_ref()
+        .is_some_and(|held| held.identity == file.identity)
+    {
+        return Ok(());
+    }
+    let next = Arc::new(file);
+    let previous = object.binding.collision.lock().replace(next);
+    drop(previous);
+    Ok(())
 }
 
 fn execution_move_file(
@@ -2109,461 +1793,283 @@ fn execution_move_file(
     target: &Path,
     replace: bool,
     expected: WindowsFileIdentity,
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<(), PersistenceError> {
-    let start = ledger.current();
-    let result = (|| {
-        let source_parent = WindowsStableDirectory::open_execution(
-            source
-                .parent()
-                .ok_or_else(|| integrity("source has no parent"))?,
-            ledger,
+    let source_parent = WindowsStableDirectory::open_execution(
+        source
+            .parent()
+            .ok_or_else(|| integrity("source has no parent"))?,
+    )
+    .map_err(execution_directory_error)?;
+    let target_parent = WindowsStableDirectory::open_execution(
+        target
+            .parent()
+            .ok_or_else(|| integrity("target has no parent"))?,
+    )
+    .map_err(execution_directory_error)?;
+    if source_parent.volume_serial() != target_parent.volume_serial() {
+        return Err(integrity("warehouse move crosses volumes"));
+    }
+    let source_guard = execution_open_checkpoint_head(source)?;
+    if source_guard.identity != expected {
+        return Err(PersistenceError::FingerprintMismatch);
+    }
+    let target_guard = if replace {
+        execution_open_checkpoint_head_optional(target)?
+    } else {
+        None
+    };
+    if let Some(file) = &target_guard
+        && execution_file_readonly(file)?
+    {
+        return Err(fs_error(io::Error::from(io::ErrorKind::PermissionDenied)));
+    }
+    let moved = if replace {
+        fs::rename(source, target).map_err(fs_error)
+    } else {
+        winsafe::MoveFileEx(
+            path_text(source)?,
+            Some(path_text(target)?),
+            winsafe::co::MOVEFILE::WRITE_THROUGH,
         )
+        .map_err(|error| fs_error(io::Error::other(error)))
+    };
+    source_parent
+        .revalidate_execution()
         .map_err(execution_directory_error)?;
-        let target_parent = WindowsStableDirectory::open_execution(
-            target
-                .parent()
-                .ok_or_else(|| integrity("target has no parent"))?,
-            ledger,
-        )
+    target_parent
+        .revalidate_execution()
         .map_err(execution_directory_error)?;
-        if source_parent.volume_serial() != target_parent.volume_serial() {
-            return Err(integrity("warehouse move crosses volumes"));
-        }
-        let source_guard = execution_open_checkpoint_head(source, ledger)?;
-        if source_guard.identity != expected {
-            return Err(PersistenceError::FingerprintMismatch);
-        }
-        let target_guard = if replace {
-            execution_open_checkpoint_head_optional(target, ledger)?
-        } else {
-            None
-        };
-        if let Some(file) = &target_guard {
-            let readonly = execution_file_readonly(file, ledger)?;
-            if readonly {
-                return Err(fs_error(io::Error::from(io::ErrorKind::PermissionDenied)));
-            }
-        }
-        let source_shape = execution_path_shape(source, &[])?;
-        let target_shape = execution_path_shape(target, &[])?;
-        let rename_prefix = execution_layout(&[
-            execution_layout_field::<u32>(),
-            execution_layout_field::<*mut core::ffi::c_void>(),
-            execution_layout_field::<u32>(),
-            execution_layout_field::<[u16; 1]>(),
-        ])?;
-        let native = execution_sum(&[
-            source_shape
-                .native_bytes()
-                .map_err(execution_directory_error)?,
-            target_shape
-                .native_bytes()
-                .map_err(execution_directory_error)?,
-            rename_prefix,
-            execution_mul(2, execution_add(target_shape.path_bytes, 1)?)?,
-            execution_mul(2, std::mem::size_of::<winsafe::WString>())?,
-            execution_mul(2, execution_add(source_shape.path_bytes, 1)?)?,
-            execution_mul(2, execution_add(target_shape.path_bytes, 1)?)?,
-        ])?;
-        execution_charge_windows(ledger, native)?;
-        let moved = if replace {
-            fs::rename(source, target).map_err(fs_error)
-        } else {
-            winsafe::MoveFileEx(
-                path_text(source)?,
-                Some(path_text(target)?),
-                winsafe::co::MOVEFILE::WRITE_THROUGH,
-            )
-            .map_err(|error| fs_error(io::Error::other(error)))
-        };
-        ledger.release(native);
-        source_parent
-            .revalidate_execution(ledger)
-            .map_err(execution_directory_error)?;
-        target_parent
-            .revalidate_execution(ledger)
-            .map_err(execution_directory_error)?;
-        moved?;
-        let final_guard = execution_open_file(target, ledger)?;
-        if final_guard.identity != expected {
-            return Err(PersistenceError::FingerprintMismatch);
-        }
-        #[cfg(test)]
-        if replace
-            && (target
-                .extension()
-                .is_some_and(|extension| extension == "head")
-                || target.file_name().is_some_and(|name| name == "head"))
-            && tests::FAIL_AFTER_REPLACEMENT.with(|armed| armed.replace(false))
+    moved?;
+    let final_guard = execution_open_file(target)?;
+    if final_guard.identity != expected {
+        return Err(PersistenceError::FingerprintMismatch);
+    }
+    #[cfg(test)]
+    if replace
+        && (target
+            .extension()
+            .is_some_and(|extension| extension == "head")
+            || target.file_name().is_some_and(|name| name == "head"))
+        && tests::FAIL_AFTER_REPLACEMENT.with(|armed| armed.replace(false))
+    {
+        return Err(fs_error(io::Error::other(
+            "injected post-replacement flush failure",
+        )));
+    }
+    source_parent
+        .sync_all_execution()
+        .map_err(execution_directory_error)?;
+    target_parent
+        .sync_all_execution()
+        .map_err(execution_directory_error)
+}
+
+pub(super) fn execution_promote_immutable(object: &PreparedObject) -> Result<(), PersistenceError> {
+    execution_create_dirs(
+        object
+            .final_path
+            .parent()
+            .ok_or_else(|| integrity("object has no parent"))?,
+    )?;
+    if let Some(file) = execution_open_file_optional(&object.final_path)? {
+        let collision = object.binding.collision.lock();
+        if file.identity != object.binding.source.identity
+            && collision
+                .as_ref()
+                .is_none_or(|held| held.identity != file.identity)
         {
-            return Err(fs_error(io::Error::other(
-                "injected post-replacement flush failure",
-            )));
+            return Err(PersistenceError::Conflict(
+                "immutable destination appeared after prevalidation; revalidate before retry"
+                    .into(),
+            ));
         }
-        source_parent
-            .sync_all_execution(ledger)
-            .map_err(execution_directory_error)?;
-        target_parent
-            .sync_all_execution(ledger)
-            .map_err(execution_directory_error)
-    })();
-    ledger.release(ledger.current() - start);
-    result
-}
-
-pub(super) fn execution_promote_immutable(
-    object: &PreparedObject,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-) -> Result<(), PersistenceError> {
-    let start = ledger.current();
-    let result = (|| {
-        execution_create_dirs(
-            object
-                .final_path
-                .parent()
-                .ok_or_else(|| integrity("object has no parent"))?,
-            ledger,
-        )?;
-        if let Some(file) = execution_open_file_optional(&object.final_path, ledger)? {
-            let collision = object.binding.collision.lock();
-            if file.identity != object.binding.source.identity
-                && collision
-                    .as_ref()
-                    .is_none_or(|held| held.identity != file.identity)
-            {
-                return Err(PersistenceError::Conflict(
-                    "immutable destination appeared after prevalidation; revalidate before retry"
-                        .into(),
-                ));
-            }
-            if execution_file_length(&file, ledger)? != object.byte_len {
-                return Err(PersistenceError::FingerprintMismatch);
-            }
-            return Ok(());
-        }
-        let source = execution_open_file(&object.staged_path, ledger)?;
-        if source.identity != object.binding.source.identity {
+        if execution_file_length(&file)? != object.byte_len {
             return Err(PersistenceError::FingerprintMismatch);
         }
-        let source_owned = execution_file_owned(&source)?;
-        drop(source);
-        ledger.release(source_owned);
-        execution_move_file(
-            &object.staged_path,
-            &object.final_path,
-            false,
-            object.binding.source.identity,
-            ledger,
-        )?;
-        let final_file = execution_open_file(&object.final_path, ledger)?;
-        if final_file.identity != object.binding.source.identity {
-            return Err(PersistenceError::FingerprintMismatch);
-        }
-        Ok(())
-    })();
-    ledger.release(ledger.current() - start);
-    result
+        return Ok(());
+    }
+    let source = execution_open_file(&object.staged_path)?;
+    if source.identity != object.binding.source.identity {
+        return Err(PersistenceError::FingerprintMismatch);
+    }
+    drop(source);
+    execution_move_file(
+        &object.staged_path,
+        &object.final_path,
+        false,
+        object.binding.source.identity,
+    )?;
+    let final_file = execution_open_file(&object.final_path)?;
+    if final_file.identity != object.binding.source.identity {
+        return Err(PersistenceError::FingerprintMismatch);
+    }
+    Ok(())
 }
 
-fn execution_remove_file_optional(
-    path: &Path,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-) -> Result<(), PersistenceError> {
-    let start = ledger.current();
-    let result = (|| {
-        let Some(file) = execution_open_checkpoint_head_optional(path, ledger)? else {
-            return Ok(());
-        };
-        let native = execution_path_shape(path, &[])?
-            .native_bytes()
-            .map_err(execution_directory_error)?;
-        execution_charge_windows(ledger, native)?;
-        let removed = fs::remove_file(path).map_err(fs_error);
-        ledger.release(native);
-        removed?;
-        file.parent
-            .sync_all_execution(ledger)
-            .map_err(execution_directory_error)
-    })();
-    ledger.release(ledger.current() - start);
-    result
+fn execution_remove_file_optional(path: &Path) -> Result<(), PersistenceError> {
+    let Some(file) = execution_open_checkpoint_head_optional(path)? else {
+        return Ok(());
+    };
+    fs::remove_file(path).map_err(fs_error)?;
+    file.parent
+        .sync_all_execution()
+        .map_err(execution_directory_error)
 }
 
 fn execution_write_head(
     target: &Path,
     temporary_name: &str,
     bytes: &[u8],
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<(), PersistenceError> {
-    let start = ledger.current();
-    let result = (|| {
-        let parent_path = target
-            .parent()
-            .ok_or_else(|| integrity("head has no parent"))?;
-        let parent = WindowsStableDirectory::open_execution(parent_path, ledger)
-            .map_err(execution_directory_error)?;
-        let temporary = execution_path(parent_path, &[temporary_name], ledger)?;
-        execution_remove_file_optional(&temporary, ledger)?;
-        let mut file = execution_create_file(&temporary, ledger)?;
-        file.write_all(bytes).map_err(fs_error)?;
-        file.sync_all_execution(ledger)?;
-        let identity = file.identity;
-        let owned = execution_file_owned(&file)?;
-        drop(file);
-        ledger.release(owned);
-        execution_move_file(&temporary, target, true, identity, ledger)?;
-        parent
-            .sync_all_execution(ledger)
-            .map_err(execution_directory_error)
-    })();
-    ledger.release(ledger.current() - start);
-    result
+    let parent_path = target
+        .parent()
+        .ok_or_else(|| integrity("head has no parent"))?;
+    let parent =
+        WindowsStableDirectory::open_execution(parent_path).map_err(execution_directory_error)?;
+    let temporary = execution_path(parent_path, &[temporary_name])?;
+    execution_remove_file_optional(&temporary)?;
+    let mut file = execution_create_file(&temporary)?;
+    file.write_all(bytes).map_err(fs_error)?;
+    file.sync_all_execution()?;
+    let identity = file.identity;
+    drop(file);
+    execution_move_file(&temporary, target, true, identity)?;
+    parent
+        .sync_all_execution()
+        .map_err(execution_directory_error)
 }
 
 pub(super) fn execution_write_checkpoint_head(
     directory: &Path,
     bytes: &[u8],
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<(), PersistenceError> {
-    let start = ledger.current();
-    let result = (|| {
-        let target = execution_path(directory, &["head"], ledger)?;
-        execution_write_head(&target, ".head.tmp", bytes, ledger)
-    })();
-    ledger.release(ledger.current() - start);
-    result
+    let target = execution_path(directory, &["head"])?;
+    execution_write_head(&target, ".head.tmp", bytes)
 }
 
 impl FactorWarehouseStore {
-    pub(super) fn advance_execution_publication_generation(
-        &self,
-        ledger: &mut alfars_core::resource::AllocationLedger,
-    ) -> Result<(), PersistenceError> {
-        let start = ledger.current();
-        let result = (|| {
-            let next = self
-                .execution_read_publication_generation(ledger)?
-                .checked_add(1)
-                .ok_or_else(|| integrity("publication generation overflow"))?;
-            execution_charge_windows(
-                ledger,
-                execution_sum(&[
-                    EXECUTION_GENERATION_MAX,
-                    20,
-                    std::mem::size_of::<Canonical>(),
-                    32,
-                ])?,
-            )?;
-            let mut output = [0u8; EXECUTION_GENERATION_MAX];
-            let mut digits = [0u8; 20];
-            let mut value = next;
-            let mut begin = digits.len();
-            loop {
-                begin -= 1;
-                digits[begin] = b'0' + (value % 10) as u8;
-                value /= 10;
-                if value == 0 {
-                    break;
-                }
+    pub(super) fn advance_execution_publication_generation(&self) -> Result<(), PersistenceError> {
+        let next = self
+            .execution_read_publication_generation()?
+            .checked_add(1)
+            .ok_or_else(|| integrity("publication generation overflow"))?;
+        let mut output = [0u8; EXECUTION_GENERATION_MAX];
+        let mut digits = [0u8; 20];
+        let mut value = next;
+        let mut begin = digits.len();
+        loop {
+            begin -= 1;
+            digits[begin] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
             }
-            let mut position = 0;
-            for slice in [
-                EXECUTION_GENERATION_PREFIX,
-                &digits[begin..],
-                EXECUTION_GENERATION_HASH,
-            ] {
-                output[position..position + slice.len()].copy_from_slice(slice);
-                position += slice.len();
-            }
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            for byte in execution_generation_digest(next) {
-                output[position] = HEX[usize::from(byte >> 4)];
-                output[position + 1] = HEX[usize::from(byte & 15)];
-                position += 2;
-            }
-            output[position..position + 2].copy_from_slice(b"\"}");
+        }
+        let mut position = 0;
+        for slice in [
+            EXECUTION_GENERATION_PREFIX,
+            &digits[begin..],
+            EXECUTION_GENERATION_HASH,
+        ] {
+            output[position..position + slice.len()].copy_from_slice(slice);
+            position += slice.len();
+        }
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for byte in execution_generation_digest(next) {
+            output[position] = HEX[usize::from(byte >> 4)];
+            output[position + 1] = HEX[usize::from(byte & 15)];
             position += 2;
-            if position > self.inner.config.max_batch_metadata_bytes {
-                return Err(execution_limit());
-            }
-            let target = execution_path(
-                &self.inner.canonical_root,
-                &["heads", "publication-generation.meta"],
-                ledger,
-            )?;
-            execution_write_head(
-                &target,
-                ".publication-generation.tmp",
-                &output[..position],
-                ledger,
-            )
-        })();
-        ledger.release(ledger.current() - start);
-        result
+        }
+        output[position..position + 2].copy_from_slice(b"\"}");
+        position += 2;
+        if position > self.inner.config.max_batch_metadata_bytes {
+            return Err(execution_limit());
+        }
+        let target = execution_path(
+            &self.inner.canonical_root,
+            &["heads", "publication-generation.meta"],
+        )?;
+        execution_write_head(&target, ".publication-generation.tmp", &output[..position])
     }
 }
+
 impl FactorWarehouseStore {
-    fn execution_validate_heads_directory_shape(
-        &self,
-        ledger: &mut alfars_core::resource::AllocationLedger,
-    ) -> Result<(), PersistenceError> {
-        let start = ledger.current();
-        let result = (|| {
-            let path = execution_path(&self.inner.canonical_root, &["heads"], ledger)?;
-            let parent = WindowsStableDirectory::open_execution(&path, ledger)
-                .map_err(execution_directory_error)?;
-            let x = execution_path_shape(&path, &[])?.path_bytes;
-            // Installed std ReadDir owns one shared root and a fixed find-data
-            // record. Entries clone only that Arc; no inventory is collected.
-            const FIND_DATA: usize = 4 + 3 * 8 + 4 * 4 + 2 * 260 + 2 * 14;
-            let retained = execution_sum(&[
-                std::mem::size_of::<fs::ReadDir>(),
-                execution_arc_overhead::<PathBuf>()?,
-                std::mem::size_of::<PathBuf>(),
-                x,
-            ])?;
-            let wildcard = execution_add(x, 2)?;
-            let constructor = execution_sum(&[
-                std::mem::size_of::<PathBuf>(),
-                x,
-                8usize.max(execution_mul(2, x)?).max(wildcard),
-                FIND_DATA,
-                execution_add(execution_mul(6, wildcard)?, 1038)?,
-            ])?;
-            execution_charge_windows(ledger, execution_add(retained, constructor)?)?;
-            let opened = fs::read_dir(&path);
-            ledger.release(constructor);
-            let mut entries = opened.map_err(fs_error)?;
-            loop {
-                let entry_start = ledger.current();
-                execution_charge_windows(
-                    ledger,
-                    execution_sum(&[
-                        std::mem::size_of::<fs::DirEntry>(),
-                        FIND_DATA,
-                        std::mem::size_of::<std::ffi::OsString>(),
-                        1560,
-                    ])?,
-                )?;
-                let Some(entry) = entries.next() else {
-                    ledger.release(ledger.current() - entry_start);
-                    break;
-                };
-                {
-                    let entry = entry.map_err(fs_error)?;
-                    let name = entry.file_name();
-                    if name.capacity() > 1560 {
-                        execution_charge_windows(ledger, name.capacity() - 1560)?;
-                    } else {
-                        ledger.release(1560 - name.capacity());
-                    }
-                    let name = name
-                        .into_string()
-                        .map_err(|_| integrity("non-Unicode head name"))?;
-                    let namespace_head = name.strip_suffix(".head").is_some_and(|id| {
-                        id.len() == 64
-                            && id
-                                .bytes()
-                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                    });
-                    if !matches!(
-                        name.as_str(),
-                        "publication-generation.meta"
-                            | ".publication-generation.tmp"
-                            | ".namespace-head.tmp"
-                    ) && !namespace_head
-                    {
-                        return Err(integrity("heads directory contains a foreign entry"));
-                    }
-                    let member = execution_path(&path, &[&name], ledger)?;
-                    let file = execution_open_checkpoint_head(&member, ledger)?;
-                    // All current entry/name/path/file owners drop together.
-                    drop(file);
-                    drop(member);
-                    drop(name);
-                    drop(entry);
-                }
-                ledger.release(ledger.current() - entry_start);
+    fn execution_validate_heads_directory_shape(&self) -> Result<(), PersistenceError> {
+        let path = execution_path(&self.inner.canonical_root, &["heads"])?;
+        let parent =
+            WindowsStableDirectory::open_execution(&path).map_err(execution_directory_error)?;
+        for entry in fs::read_dir(&path).map_err(fs_error)? {
+            let entry = entry.map_err(fs_error)?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| integrity("non-Unicode head name"))?;
+            let namespace_head = name.strip_suffix(".head").is_some_and(|id| {
+                id.len() == 64
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            });
+            if !matches!(
+                name.as_str(),
+                "publication-generation.meta"
+                    | ".publication-generation.tmp"
+                    | ".namespace-head.tmp"
+            ) && !namespace_head
+            {
+                return Err(integrity("heads directory contains a foreign entry"));
             }
-            drop(entries);
-            ledger.release(retained);
-            parent
-                .revalidate_execution(ledger)
-                .map_err(execution_directory_error)
-        })();
-        ledger.release(ledger.current() - start);
-        result
+            let member = execution_path(&path, &[&name])?;
+            let _file = execution_open_checkpoint_head(&member)?;
+        }
+        parent
+            .revalidate_execution()
+            .map_err(execution_directory_error)
     }
 
     pub(super) fn with_execution_writer_lock<T>(
         &self,
-        ledger: &mut alfars_core::resource::AllocationLedger,
-        operation: impl FnOnce(
-            &mut alfars_core::resource::AllocationLedger,
-        ) -> Result<T, PersistenceError>,
+        operation: impl FnOnce() -> Result<T, PersistenceError>,
     ) -> Result<T, PersistenceError> {
-        execution_window_scope(ledger, |ledger| {
-            let start = ledger.current();
-            let root = WindowsStableDirectory::open_execution(&self.inner.canonical_root, ledger)
-                .map_err(execution_directory_error)?;
-            {
-                let cached = self.inner.windows_root.lock();
-                if let Some(expected) = cached.as_ref() {
-                    if expected.identity() != root.identity() {
-                        return Err(PersistenceError::FingerprintMismatch);
-                    }
-                    expected
-                        .revalidate_execution(ledger)
-                        .map_err(execution_directory_error)?;
+        let root = WindowsStableDirectory::open_execution(&self.inner.canonical_root)
+            .map_err(execution_directory_error)?;
+        {
+            let cached = self.inner.windows_root.lock();
+            if let Some(expected) = cached.as_ref() {
+                if expected.identity() != root.identity() {
+                    return Err(PersistenceError::FingerprintMismatch);
                 }
+                expected
+                    .revalidate_execution()
+                    .map_err(execution_directory_error)?;
             }
-            let authority_path = execution_path(
-                &self.inner.canonical_root,
-                &["locks", "distributed-authority.lock"],
-                ledger,
-            )?;
-            let authority = execution_open_lock(&authority_path, false, ledger)?;
-            authority
-                .try_lock_shared()
-                .map_err(|error| lock_error(error, true))?;
-            self.execution_reject_authority_marker(ledger)?;
-            let writer_path = execution_path(
-                &self.inner.canonical_root,
-                &["locks", "writer.lock"],
-                ledger,
-            )?;
-            let writer = execution_open_lock(&writer_path, false, ledger)?;
-            writer
-                .try_lock()
-                .map_err(|error| lock_error(error, false))?;
-            self.execution_validate_heads_directory_shape(ledger)?;
-            // Complete validation precedes the first deletion, as in A-09.
-            for name in [".publication-generation.tmp", ".namespace-head.tmp"] {
-                let temporary =
-                    execution_path(&self.inner.canonical_root, &["heads", name], ledger)?;
-                execution_remove_file_optional(&temporary, ledger)?;
-                let owned = execution_path_owned(&temporary)?;
-                drop(temporary);
-                ledger.release(owned);
-            }
-            let gate_owned = ledger
-                .current()
-                .checked_sub(start)
-                .ok_or_else(execution_limit)?;
-            let result = operation(ledger);
-            root.revalidate_execution(ledger)
-                .map_err(execution_directory_error)?;
-            // Descriptor Drop is the only unlock. Returned operation owners and
-            // newly retained collision targets keep their ledger charges.
-            drop(writer);
-            drop(writer_path);
-            drop(authority);
-            drop(authority_path);
-            drop(root);
-            ledger.release(gate_owned);
-            result
-        })
+        }
+        let authority_path = execution_path(
+            &self.inner.canonical_root,
+            &["locks", "distributed-authority.lock"],
+        )?;
+        let authority = execution_open_lock(&authority_path, false)?;
+        authority
+            .try_lock_shared()
+            .map_err(|error| lock_error(error, true))?;
+        self.execution_reject_authority_marker()?;
+        let writer_path = execution_path(&self.inner.canonical_root, &["locks", "writer.lock"])?;
+        let writer = execution_open_lock(&writer_path, false)?;
+        writer
+            .try_lock()
+            .map_err(|error| lock_error(error, false))?;
+        self.execution_validate_heads_directory_shape()?;
+        for name in [".publication-generation.tmp", ".namespace-head.tmp"] {
+            let temporary = execution_path(&self.inner.canonical_root, &["heads", name])?;
+            execution_remove_file_optional(&temporary)?;
+        }
+        let result = operation();
+        root.revalidate_execution()
+            .map_err(execution_directory_error)?;
+        drop(writer);
+        drop(authority);
+        drop(root);
+        result
     }
 }
 impl WarehouseFile {

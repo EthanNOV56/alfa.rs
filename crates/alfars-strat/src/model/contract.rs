@@ -3,7 +3,7 @@
 use crate::error::StratError;
 use crate::model::version::{ModelSnapshot, ModelVersion};
 use crate::signal::SignalValues;
-use alfars_core::temporal::DateRange;
+use alfars_core::time::DateRange;
 use alfars_data::{ColumnSlice, FieldName, PanelCore};
 
 pub trait ModelContract: Send + Sync {

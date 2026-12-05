@@ -101,7 +101,7 @@ pub use serial_matrix::{
 };
 
 use crate::cost::BuiltinCostModel;
-use alfars_core::temporal::{Clock, FrozenClock, Timestamp};
+use alfars_core::time::{Clock, FrozenClock, Timestamp};
 use alfars_data::InstrumentId;
 use alfars_portfolio::TargetPosition;
 use std::collections::HashMap;
@@ -359,7 +359,7 @@ mod lane4_tests {
     use crate::cost::{CostConfig, CostModelId};
     use crate::matching::MatchingDecl;
     use crate::research::{BarComputeForm, MarketInput, ResearchConfig, ResearchMode};
-    use alfars_core::temporal::{Date, DateRange, FrozenClock, Timestamp, TradingDate};
+    use alfars_core::time::{Date, DateRange, FrozenClock, Timestamp, TradingDate};
     use alfars_data::{ColumnSlice, DataVersion, DatasetHandle, FieldName, SchemaVersion};
     use alfars_portfolio::RebalancePlan;
     use alfars_portfolio::TargetPosition;
@@ -386,7 +386,7 @@ mod lane4_tests {
                 kind: alfars_portfolio::SemanticsKind::Weight,
                 price_timing: alfars_portfolio::PriceTiming::PrevClose,
             },
-            Timestamp::from_u64(1),
+            Timestamp::from_micros(1),
             qty,
         )
     }

@@ -114,7 +114,7 @@ fn run_native_campaign(stage: CampaignStage) {
                 CampaignStage::Full => "private-native-full-campaign.v1",
                 CampaignStage::SelectedAdmission => "private-native-selected-admission.v1",
             }, "run_id":uuid::Uuid::new_v4().to_string(),
-            "compiled_source":alfars_core::build_info::source_build_id(), "plan":plan,
+            "compiled_source":alfars_core::provenance::source_build_id(), "plan":plan,
             "binding":binding,"cutoff":binding.cutoff_exclusive(),
             "security_code_history":&history_context,
             "binding_reservation_bytes":FULL_DRIVER_BINDING_BYTES,
@@ -134,7 +134,8 @@ fn run_native_campaign(stage: CampaignStage) {
     println!("NATIVE_CAMPAIGN_STAGE selection");
     let selection_driver = 128 * 1024 * 1024
         + FULL_DRIVER_BINDING_BYTES
-        + 8 * alfars_core::resource::live_bytes(&(&original, &plan)).unwrap()
+        + 8 * alfars_core::codec::canonical_json::canonical_json_exact_len(&(&original, &plan))
+            .expect("canonical json len") // policy: allow-expect
         + termination.estimated_allocation_bytes();
     let selection = lab
         .select_lgbm_catalog(
@@ -152,7 +153,7 @@ fn run_native_campaign(stage: CampaignStage) {
         .collect();
     let driver_bytes = 128 * 1024 * 1024
         + FULL_DRIVER_BINDING_BYTES
-        + 8 * alfars_core::resource::live_bytes(&(&original, &plan, &selected, selection.summary()))
+        + 8 * alfars_core::codec::canonical_json::canonical_json_exact_len(&(&original, &plan, &selected, selection.summary()))
             .unwrap()
         + termination.estimated_allocation_bytes();
     let grant = CAP.checked_sub(driver_bytes).unwrap();
@@ -173,7 +174,7 @@ fn run_native_campaign(stage: CampaignStage) {
             &output.join("admission.json"),
             &serde_json::json!({
                 "schema":"private-native-selected-admission-result.v1",
-                "compiled_source":alfars_core::build_info::source_build_id(), "run_identity":identity,
+                "compiled_source":alfars_core::provenance::source_build_id(), "run_identity":identity,
                 "binding":binding,"cutoff":binding.cutoff_exclusive(),
                 "plan_id":plan.plan_id, "selected_count":selected.len(),
                 "selected_definition_ids":selected,

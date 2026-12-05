@@ -2,7 +2,7 @@
 
 use crate::merge::NetInstruction;
 use alfars_core::ids::InstrumentId;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 pub use alfars_core::contracts::strat_risk_ids::NetPositionView;
 

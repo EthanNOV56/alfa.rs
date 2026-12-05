@@ -27,7 +27,7 @@
 #![allow(dead_code)]
 
 use super::*;
-use alfars_core::temporal::{
+use alfars_core::time::{
     Date, DateRange, DayKind, Frequency, Timestamp, TradingDate, VisibilityCtx,
 };
 use arrow::array::{
@@ -273,7 +273,7 @@ fn admit_candidate(
     candidate: Q1SelectedRow,
     decision_day: TradingDate,
 ) -> Result<(), DataError> {
-    if candidate.visible_date > decision_day.date() {
+    if TradingDate::from(candidate.visible_date) > decision_day {
         return Ok(());
     }
     match selected.entry((instrument, end_date)) {
@@ -311,7 +311,7 @@ fn validate_selected_row(
     end_date: Date,
     row: &Q1SelectedRow,
 ) -> Result<(), DataError> {
-    if row.visible_date > decision_day.date() {
+    if TradingDate::from(row.visible_date) > decision_day {
         return Err(q1_error(format!(
             "selected row end_date {:?} is not visible at decision day {:?}",
             end_date, decision_day
@@ -374,7 +374,7 @@ pub fn assemble_q1_panel(
         )));
     }
     visibility
-        .check_query_point(&spec.as_of)
+        .check_query_point(spec.as_of)
         .map_err(|error| DataError::VisibilityBreach {
             reason: format!("q1 panel.as_of: {error}"),
         })?;
@@ -383,7 +383,7 @@ pub fn assemble_q1_panel(
     // a report visible on the cutoff day cannot leak.
     let decision_day = calendar
         .semantics()
-        .admitted_trading_day(visibility)
+        .admitted_trading_day(*visibility)
         .ok_or_else(|| DataError::VisibilityBreach {
             reason: "Q1 panel requires a bounded visibility cutoff with an admitted trading day"
                 .to_string(),
@@ -495,14 +495,21 @@ pub fn assemble_q1_panel(
     // CR-201 §3.2 axis: the calendar quarter-end grid up to the decision day.
     // An empty grid is an error (no silent empty panel); the grid date is a
     // report-period label and is never consulted as a visibility key.
-    let grid_end = std::cmp::min(spec.window.end, decision_day.date());
-    let grid_range = DateRange::new(spec.window.start, grid_end)
+    let decision_civil = Date::try_from(decision_day).map_err(|_| {
+        q1_error(format!(
+            "decision day {:?} is outside civil Date range",
+            decision_day
+        ))
+    })?;
+    let grid_end = std::cmp::min(spec.window.end(), decision_civil);
+    let grid_range = DateRange::new(spec.window.start(), grid_end)
         .ok_or_else(|| q1_error("Q1 window starts after the decision day"))?;
-    let grid = alfars_core::temporal::quarter_ends_in(grid_range);
+    let grid = alfars_core::time::quarter_ends_in(grid_range);
     if grid.is_empty() {
         return Err(q1_error(format!(
             "Q1 window {:?}..{:?} contains no calendar quarter end",
-            spec.window.start, grid_end
+            spec.window.start(),
+            grid_end
         )));
     }
     let panel_dates: Vec<TradingDate> = grid.iter().map(|date| trading_date(*date)).collect();
@@ -665,7 +672,7 @@ pub fn assemble_q1_panel(
             let announced_on = parse_yyyymmdd(announced_text, "announced_on")?;
             let visible_date = parse_yyyymmdd(visible_text, "visible_date")?;
             // The sole visibility gate. `end_date` above is never consulted.
-            if visible_date > decision_day.date() {
+            if TradingDate::from(visible_date) > decision_day {
                 continue;
             }
             let report_type = number_at(report_type_array, row)?;
@@ -724,8 +731,7 @@ pub fn assemble_q1_panel(
         }
     }
     for (instrument, (end_date, _announced_on)) in &last_report_periods {
-        let age = decision_day
-            .date()
+        let age = decision_civil
             .days()
             .checked_sub(end_date.days())
             .ok_or_else(|| {
@@ -846,13 +852,13 @@ pub fn assemble_q1_asof_d1_panel(
         )));
     }
     visibility
-        .check_query_point(&spec.as_of)
+        .check_query_point(spec.as_of)
         .map_err(|error| DataError::VisibilityBreach {
             reason: format!("q1 as-of panel.as_of: {error}"),
         })?;
     let decision_day = calendar
         .semantics()
-        .admitted_trading_day(visibility)
+        .admitted_trading_day(*visibility)
         .ok_or_else(|| DataError::VisibilityBreach {
             reason:
                 "q1 as-of panel requires a bounded visibility cutoff with an admitted trading day"
@@ -984,7 +990,13 @@ pub fn assemble_q1_asof_d1_panel(
         instrument_index.insert(*instrument, index);
     }
 
-    let grid_end = std::cmp::min(spec.window.end, decision_day.date());
+    let decision_civil = Date::try_from(decision_day).map_err(|_| {
+        q1_error(format!(
+            "decision day {:?} is outside civil Date range",
+            decision_day
+        ))
+    })?;
+    let grid_end = std::cmp::min(spec.window.end(), decision_civil);
     let file_version = q1_file_version(source_id, dataset, Path::new(&root))?;
     let file = File::open(&root)
         .map_err(|error| q1_source_error(source_id, format!("panel file {root}: {error}")))?;
@@ -1076,9 +1088,7 @@ pub fn assemble_q1_asof_d1_panel(
             // never a visibility key).
             let period_range = DateRange::new(end_date, end_date)
                 .ok_or_else(|| q1_error("q1 as-of end_date range"))?;
-            if alfars_core::temporal::quarter_ends_in(period_range).is_empty()
-                || end_date > grid_end
-            {
+            if alfars_core::time::quarter_ends_in(period_range).is_empty() || end_date > grid_end {
                 continue;
             }
             // CR-201 §3.5 step 0: consolidated-company rows only; a missing
@@ -1108,7 +1118,7 @@ pub fn assemble_q1_asof_d1_panel(
             let visible_date = parse_yyyymmdd(visible_text, "visible_date")?;
             // The sole visibility gate: a row visible after the projection
             // cutoff is not known yet and can never leak backwards.
-            if visible_date > decision_day.date() {
+            if TradingDate::from(visible_date) > decision_day {
                 continue;
             }
             if visible_date <= announced_on {
@@ -1176,13 +1186,14 @@ pub fn assemble_q1_asof_d1_panel(
         rows.sort_by_key(|row| (row.visible_date, row.announced_on, row.end_date));
     }
 
-    let range = DateRange::new(spec.window.start, grid_end)
+    let range = DateRange::new(spec.window.start(), grid_end)
         .ok_or_else(|| q1_error("q1 as-of window starts after the decision day"))?;
     let days = calendar.semantics().trading_days_in(range);
     if days.is_empty() {
         return Err(q1_error(format!(
             "q1 as-of window {:?}..{:?} contains no admitted trading day",
-            spec.window.start, grid_end
+            spec.window.start(),
+            grid_end
         )));
     }
 
@@ -1206,7 +1217,7 @@ pub fn assemble_q1_asof_d1_panel(
     missing.resize(scalar_cells, Some(MissingReason::Missing));
     for (day_index, day) in days.iter().enumerate() {
         for (instrument, rows) in &rows_by_instrument {
-            let visible = rows.partition_point(|row| row.visible_date <= day.date());
+            let visible = rows.partition_point(|row| TradingDate::from(row.visible_date) <= *day);
             if visible == 0 {
                 continue;
             }
@@ -1272,7 +1283,13 @@ pub fn assemble_q1_asof_d1_panel(
         &instruments,
         None,
     )?;
-    let core = PanelCore::try_new(spec.output_fields.len(), days, instruments, values, missing)?;
+    let core = PanelCore::try_new(
+        spec.output_fields.len(),
+        days.to_vec(),
+        instruments,
+        values,
+        missing,
+    )?;
     Panel::try_new(core, Vec::new(), version)
 }
 
@@ -1383,7 +1400,7 @@ mod tests {
     use crate::config::default_contract;
     use crate::sources::stable_instrument_id;
     use crate::testkit;
-    use alfars_core::temporal::{CalendarFacts, CalendarVersion, ResearchCtx, ResearchCutoff};
+    use alfars_core::time::{CalendarFacts, CalendarVersion, ResearchCtx, ResearchCutoff};
     use arrow::array::ArrayRef;
     use arrow::datatypes::{Field, Schema};
     use arrow::record_batch::RecordBatch;

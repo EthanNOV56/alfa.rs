@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::account_market::{hash_owner, read_regular_nofollow};
 use super::{AssembledDataEnv, DataError};
-use alfars_core::temporal::{Date, ResearchCutoff, Timestamp, VisibilityCtx};
+use alfars_core::time::{Date, ResearchCutoff, Timestamp, VisibilityCtx};
 
 const FORMAT: &str = "alfars-cn-share-exchange-v1";
 const SCHEMA: &str = "share-exchange-snapshot.v1";
@@ -70,18 +70,12 @@ pub use alfars_core::contracts::corporate_actions::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShareExchangeSnapshot {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     schema: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     catalog: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     csv_digest: String,
     run_cutoff: Timestamp,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec_string_pair")]
     documents: Vec<(String, String)>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     terms: Vec<ShareExchangeTerms>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     fingerprint: String,
 }
 
@@ -100,11 +94,12 @@ fn is_a_share(value: &str) -> bool {
 }
 
 fn civil(date: Date) -> Result<NaiveDate, DataError> {
-    // Date's wire is an integer; check before its infallible as_naive accessor.
-    if date > Date::from_civil(9999, 12, 31).expect("calendar upper boundary") {
+    let naive =
+        NaiveDate::try_from(date).map_err(|_| invalid("civil date outside supported range"))?;
+    if chrono::Datelike::year(&naive) > 9999 {
         return Err(invalid("civil date outside supported range"));
     }
-    Ok(date.as_naive())
+    Ok(naive)
 }
 
 fn publication_boundary(date: Date) -> Result<Timestamp, DataError> {
@@ -564,7 +559,7 @@ impl AssembledDataEnv {
         }
         // Reserve the source roster/owner plus worst-case UTF-8 JSON escaping
         // and CSV decoding before allocating rows; PDFs are read one at a time.
-        let metadata = alfars_core::resource::live_bytes(binding)
+        let metadata = alfars_core::codec::canonical_json::canonical_json_exact_len(binding)
             .map_err(|_| resource())?
             .checked_mul(8)
             .and_then(|n| n.checked_add(65536))
@@ -643,7 +638,7 @@ impl AssembledDataEnv {
 mod tests {
     use super::*;
     use crate::{assemble, load_config};
-    use alfars_core::temporal::ResearchCtx;
+    use alfars_core::time::ResearchCtx;
 
     const CATALOG: &str = "cn_public_share_exchange_v1";
     const BUDGET: usize = 2 * 1024 * 1024;

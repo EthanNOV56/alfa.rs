@@ -27,7 +27,7 @@ use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::{Date, DateRange, Frequency, TradingDate};
+use alfars_core::time::{Date, DateRange, Frequency, TradingDate};
 use alfars_data::{
     ExprCorpusCarrier, InstrumentId, MissingReason, PanelCore, rebind_expr_corpus_carrier,
 };
@@ -8022,7 +8022,7 @@ mod tests {
         assert!(!left.is_empty(), "integrity vectors are non-empty");
 
         let date = Date::from_civil(2024, 6, 12).expect("integrity calendar date");
-        let dates = vec![alfars_core::temporal::TradingDate::from_days(u64::from(
+        let dates = vec![alfars_core::time::TradingDate::from_days(u64::from(
             date.days(),
         ))];
         let instruments = (1..=left.len())
@@ -8084,7 +8084,7 @@ mod tests {
         let input_version = alfars_data::DataVersion::new(
             dataset,
             "expr-corpus-pointwise-integrity-v1",
-            alfars_core::temporal::Timestamp::from_micros(1),
+            alfars_core::time::Timestamp::from_micros(1),
         );
         let lineages = instruments
             .iter()
@@ -8097,7 +8097,7 @@ mod tests {
             })
             .collect();
         let session = |hour, minute| {
-            alfars_core::temporal::Timestamp::from_civil_utc(2024, 6, 12, hour, minute, 0, 0)
+            alfars_core::time::Timestamp::from_civil_utc(2024, 6, 12, hour, minute, 0, 0)
                 .expect("integrity calendar session")
         };
         let calendar = alfars_data::BoundCalendar::try_new(
@@ -8114,7 +8114,7 @@ mod tests {
                     ],
                     tags: Vec::new(),
                 }],
-                published_at: alfars_core::temporal::Timestamp::from_micros(1),
+                published_at: alfars_core::time::Timestamp::from_micros(1),
             }),
         )
         .expect("bind pointwise integrity calendar");
@@ -8122,7 +8122,7 @@ mod tests {
             &data_registry,
             fields.to_vec(),
             lineages,
-            alfars_core::temporal::Timestamp::from_civil_utc(2024, 6, 13, 0, 0, 0, 0)
+            alfars_core::time::Timestamp::from_civil_utc(2024, 6, 13, 0, 0, 0, 0)
                 .expect("integrity carrier as-of"),
             calendar.lineage().clone(),
             None,
@@ -8287,7 +8287,7 @@ mod tests {
         );
         assert_eq!(missing, vec![0; 6]);
 
-        let integrity_date = alfars_core::temporal::TradingDate::from_days(1);
+        let integrity_date = alfars_core::time::TradingDate::from_days(1);
         let integrity_instrument = alfars_data::InstrumentId::new(1);
         for (label, values) in [
             ("NaN in left operand", [f64::NAN, 1.0]),

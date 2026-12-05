@@ -38,7 +38,7 @@ fn reopen(config: &Path) -> AlfarsLab {
 }
 
 fn reopen_at(config: &Path, warehouse_root: Option<&Path>) -> AlfarsLab {
-    let clock = alfars_core::temporal::SystemClock::new();
+    let clock = alfars_core::time::SystemClock::new();
     let audit = alfars_audit::AuditEngine::new(
         &clock,
         alfars_audit::SignerHandle::new(),

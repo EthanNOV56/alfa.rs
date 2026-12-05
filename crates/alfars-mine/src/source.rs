@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use alfars_expr::OperatorRegistry;
 
 use super::gp::Individual;

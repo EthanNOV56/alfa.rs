@@ -20,7 +20,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use alfars_core::temporal::{Date, DateRange, Frequency, Timestamp, TradingDate};
+use alfars_core::time::{Date, DateRange, Frequency, Timestamp, TradingDate};
 use alfars_data::dataspec::{
     ColumnData, DataTable, InMemoryEnvOptions, TableSource, load_calendar_dates,
     naive_date_to_epoch_days,
@@ -92,6 +92,13 @@ fn invalid_arg(detail: impl Into<String>) -> LabError {
     LabError::Strat(StratError::InvalidRequest {
         detail: detail.into(),
     })
+}
+
+#[inline]
+fn format_trading_ymd(td: TradingDate) -> String {
+    Date::try_from(td)
+        .map(format_ymd)
+        .unwrap_or_else(|_| format!("day-{}", td.days()))
 }
 
 #[inline]
@@ -187,7 +194,7 @@ impl ExternalFactorPanel {
         let date_strs: Vec<String> = record
             .dates()
             .iter()
-            .map(|d| format_ymd(d.date()))
+            .map(|d| format_trading_ymd(*d))
             .collect();
         let raw_syms: Vec<String> = match symbols {
             Some(syms) => syms,
@@ -270,7 +277,7 @@ impl RawMatrix {
         let dates: Vec<String> = record
             .dates()
             .iter()
-            .map(|d| format_ymd(d.date()))
+            .map(|d| format_trading_ymd(*d))
             .collect();
         let symbols: Vec<String> =
             resolve_symbols(lab, record.instruments()).unwrap_or_else(|_| {
@@ -298,7 +305,7 @@ impl RawMatrix {
     }
 
     pub fn from_opt_result(opt: &ResearchOptResult) -> Self {
-        let dates: Vec<String> = opt.dates.iter().map(|d| format_ymd(d.date())).collect();
+        let dates: Vec<String> = opt.dates.iter().map(|d| format_trading_ymd(*d)).collect();
         Self {
             dates,
             symbols: opt.symbols.clone(),
@@ -886,7 +893,7 @@ pub fn eval_universe_mask_raw(lab: &mut AlfarsLab, mask_name: &str) -> Result<Ra
     let eff_bytes = lab.budget_max_bytes().unwrap_or(8_589_934_592);
     let eff_threads = lab.budget_max_threads();
     let out = eval_universe_mask_matrix(lab, mask_name, eff_bytes, eff_threads)?;
-    let dates: Vec<String> = out.dates.iter().map(|d| format_ymd(d.date())).collect();
+    let dates: Vec<String> = out.dates.iter().map(|d| format_trading_ymd(*d)).collect();
     Ok(RawMatrix {
         dates,
         symbols: out.codes,
@@ -965,21 +972,23 @@ pub fn factor_record_from_matrix(
     }
 
     let as_of = if let Some(cut_as_of) = lab.research_as_of()? {
-        let cutoff_day = (cut_as_of.micros() / 86_400_000_000) as u32;
+        let cutoff_day = cut_as_of.micros() / 86_400_000_000;
         if let Some(last) = trading_dates.last()
-            && last.date().days() > cutoff_day
+            && last.days() > cutoff_day
         {
             return Err(LabError::Lookahead {
                 detail: format!(
                     "from_matrix max date {} exceeds Lab research cutoff",
-                    format_ymd(last.date())
+                    format_trading_ymd(*last)
                 ),
             });
         }
         cut_as_of
     } else {
-        let last_day = trading_dates.last().map_or(0, |d| d.date().days() + 1);
-        Timestamp::from_micros(u64::from(last_day).saturating_mul(86_400_000_000))
+        let last_day = trading_dates
+            .last()
+            .map_or(0, |d| d.days().saturating_add(1));
+        Timestamp::from_micros(last_day.saturating_mul(86_400_000_000))
     };
     let calendar = lab
         .bound_calendar_lineage()
@@ -1769,7 +1778,9 @@ pub fn resolve_rebalance_anchor_idx_live(
         && let Ok(nd) = NaiveDate::parse_from_str(anchor_str.trim(), "%Y-%m-%d")
             .or_else(|_| NaiveDate::parse_from_str(anchor_str.trim(), "%Y%m%d"))
         && let Ok(anchor_date) = naive_date_to_temporal(nd)
-        && let Some(idx) = dates.iter().position(|d| d.date() >= anchor_date)
+        && let Some(idx) = dates
+            .iter()
+            .position(|d| *d >= TradingDate::from(anchor_date))
     {
         return Some(idx);
     }
@@ -2103,7 +2114,7 @@ pub fn build_hoisted_live_context_pure(
         }
     }
 
-    let date_strs: Vec<String> = dates.iter().map(|d| format_ymd(d.date())).collect();
+    let date_strs: Vec<String> = dates.iter().map(|d| format_trading_ymd(*d)).collect();
     let instruments: Vec<InstrumentId> = codes
         .iter()
         .map(|c| alfars_data::sources::stable_instrument_id(c))
@@ -3924,7 +3935,11 @@ pub fn extract_routing_symbol_panel(
     let cutoff_days = cutoff_date.map(naive_date_to_epoch_days);
     let mut date_to_row: HashMap<i32, usize> = HashMap::with_capacity(all_dates.len());
     for (t, d) in all_dates.iter().enumerate() {
-        let ed = naive_date_to_epoch_days(d.date().as_naive());
+        let civil =
+            Date::try_from(*d).map_err(|_| invalid_arg("trading date out of civil Date range"))?;
+        let nd = NaiveDate::try_from(civil)
+            .map_err(|_| invalid_arg("trading date out of NaiveDate range"))?;
+        let ed = naive_date_to_epoch_days(nd);
         if cutoff_days.is_none_or(|c| ed <= c) {
             date_to_row.insert(ed, t);
         }
@@ -4681,7 +4696,7 @@ pub fn run_pseudo_prod_pure(
             let ws_core = naive_date_to_temporal(ws)?;
             all_dates
                 .iter()
-                .position(|d| d.date() >= ws_core)
+                .position(|d| *d >= TradingDate::from(ws_core))
                 .ok_or_else(|| invalid_arg("run_pseudo_prod window contains no trading sessions"))?
         }
         None => match fit_end_opt {
@@ -4689,7 +4704,7 @@ pub fn run_pseudo_prod_pure(
                 let fe_core = naive_date_to_temporal(fe)?;
                 all_dates
                     .iter()
-                    .position(|d| d.date() > fe_core)
+                    .position(|d| *d > TradingDate::from(fe_core))
                     .ok_or_else(|| {
                         invalid_arg("run_pseudo_prod has no trading sessions after fit_window end")
                     })?
@@ -4702,14 +4717,17 @@ pub fn run_pseudo_prod_pure(
             let we_core = naive_date_to_temporal(we)?;
             all_dates
                 .iter()
-                .rposition(|d| d.date() <= we_core)
+                .rposition(|d| *d <= TradingDate::from(we_core))
                 .ok_or_else(|| invalid_arg("run_pseudo_prod window contains no trading sessions"))?
         }
         None => n_all_dates - 1,
     };
     if let Some(c) = cutoff_date {
         let c_core = naive_date_to_temporal(c)?;
-        if let Some(c_idx) = all_dates.iter().rposition(|d| d.date() <= c_core) {
+        if let Some(c_idx) = all_dates
+            .iter()
+            .rposition(|d| *d <= TradingDate::from(c_core))
+        {
             win_end_idx = win_end_idx.min(c_idx);
         } else {
             return Err(invalid_arg(
@@ -4750,10 +4768,15 @@ pub fn run_pseudo_prod_pure(
         {
             let eff_cutoff_date: Date = match cutoff_date {
                 Some(c) => naive_date_to_temporal(c)?,
-                None => all_dates
-                    .last()
-                    .map(|d| d.date())
-                    .ok_or_else(|| invalid_arg("run_pseudo_prod has no trading sessions"))?,
+                None => {
+                    let last = all_dates
+                        .last()
+                        .copied()
+                        .ok_or_else(|| invalid_arg("run_pseudo_prod has no trading sessions"))?;
+                    Date::try_from(last).map_err(|_| {
+                        invalid_arg("run_pseudo_prod last trading date out of range")
+                    })?
+                }
             };
             let mut target_sym_set: HashSet<String> = canon_symbols.iter().cloned().collect();
             if let Some(ref rpanel) = routing_panel {
@@ -4816,7 +4839,7 @@ pub fn run_pseudo_prod_pure(
                 LabError::Internal("run_pseudo_prod failed resolving cadence anchor date".into())
             })?;
             let mut cloned = opt_spec.clone();
-            cloned.spec.rebalance_anchor = Some(format_ymd(anchor_date.date()));
+            cloned.spec.rebalance_anchor = Some(format_trading_ymd(*anchor_date));
             Some(cloned)
         }
         other => other.cloned(),
@@ -4824,11 +4847,11 @@ pub fn run_pseudo_prod_pure(
 
     let win_start_iso = all_dates
         .get(win_start_idx)
-        .map(|d| format_ymd(d.date()))
+        .map(|d| format_trading_ymd(*d))
         .unwrap_or_default();
     let win_end_iso = all_dates
         .get(win_end_idx)
-        .map(|d| format_ymd(d.date()))
+        .map(|d| format_trading_ymd(*d))
         .unwrap_or_default();
     let cache_key: Option<PseudoProdCacheKey> = if cache_eligible
         && let Some(ref cc) = req.cache_context
@@ -4974,8 +4997,8 @@ pub fn run_pseudo_prod_pure(
         let exec_date = all_dates
             .get(t_exec)
             .ok_or_else(|| LabError::Internal("run_pseudo_prod t_exec out of bounds".into()))?;
-        let as_of_str = format_ymd(as_of_date.date());
-        let exec_date_str = format_ymd(exec_date.date());
+        let as_of_str = format_trading_ymd(*as_of_date);
+        let exec_date_str = format_trading_ymd(*exec_date);
         let exec_ymd: i64 = exec_date_str.replace('-', "").parse::<i64>().unwrap_or(0);
 
         if use_drift_trigger && drift_has_rebalanced {
@@ -5420,8 +5443,10 @@ pub fn run_pseudo_prod_pure(
                     .unwrap_or(base_cost);
                 let buy_rate = cost_t.buy_fee + cost_t.buy_slippage;
                 let sell_rate = cost_t.sell_fee + cost_t.sell_slippage;
+                let exec_civil = Date::try_from(*exec_date)
+                    .map_err(|_| invalid_arg("run_pseudo_prod exec_date out of range"))?;
                 let split = resolve_commission_and_extra_rates(
-                    exec_date.date(),
+                    exec_civil,
                     &base_cost,
                     fee_schedule_val,
                     None,
@@ -5450,7 +5475,7 @@ pub fn run_pseudo_prod_pure(
                     let day_res = execute_intraday_rebalance_step_with_options(
                         idx,
                         IntradayDayExecutionRequest {
-                            exec_date: exec_date.date(),
+                            exec_date: exec_civil,
                             symbols: &canon_symbols,
                             shares: &mut shares,
                             cash,
@@ -6010,7 +6035,7 @@ impl PipelineSignalOutput {
         models: &[(String, PipelineModelOutput)],
     ) -> Result<RawMatrix, LabError> {
         let sig = self.to_research_signal_input(lab, models)?;
-        let dates: Vec<String> = sig.dates.iter().map(|d| format_ymd(d.date())).collect();
+        let dates: Vec<String> = sig.dates.iter().map(|d| format_trading_ymd(*d)).collect();
         Ok(RawMatrix {
             dates,
             symbols: sig.symbols,
@@ -6168,8 +6193,8 @@ fn resolve_backtest_window_pure(
             ),
         });
     }
-    let i0 = dates.iter().position(|d| d.date() >= start_d);
-    let i1 = dates.iter().rposition(|d| d.date() <= end_d);
+    let i0 = dates.iter().position(|d| *d >= TradingDate::from(start_d));
+    let i1 = dates.iter().rposition(|d| *d <= TradingDate::from(end_d));
     match (i0, i1) {
         (Some(a), Some(b)) if b > a => Ok(Some((a, b))),
         _ => Err(invalid_arg(format!(
@@ -6200,7 +6225,11 @@ fn resolve_req_contract_multipliers_pure(
             if symbols.is_empty() {
                 return Ok(Some(Vec::new()));
             }
-            let window = DateRange::new(first_d.date(), last_d.date())
+            let first_civil = Date::try_from(*first_d)
+                .map_err(|_| invalid_arg("contract_multiplier window start invalid"))?;
+            let last_civil = Date::try_from(*last_d)
+                .map_err(|_| invalid_arg("contract_multiplier window end invalid"))?;
+            let window = DateRange::new(first_civil, last_civil)
                 .ok_or_else(|| invalid_arg("contract_multiplier window invalid"))?;
             let panel = load_market_panel(
                 lab,
@@ -6345,7 +6374,7 @@ impl PipelineRunner {
                     let ds: Vec<String> = first_rec
                         .dates()
                         .iter()
-                        .map(|d| format_ymd(d.date()))
+                        .map(|d| format_trading_ymd(*d))
                         .collect();
                     let cs: Vec<String> = resolve_symbols(lab, first_rec.instruments())
                         .unwrap_or_else(|_| {
@@ -6372,7 +6401,7 @@ impl PipelineRunner {
                     let ds: Vec<String> = raw_axis
                         .dates
                         .iter()
-                        .map(|d| format_ymd(d.date()))
+                        .map(|d| format_trading_ymd(*d))
                         .collect();
                     (ds, raw_axis.codes)
                 };
@@ -7144,8 +7173,11 @@ impl PipelineRunner {
                     .clone()
                     .or_else(|| spec.name.clone())
                     .unwrap_or_else(|| format!("pipeline_{pipe_fp}"));
-                let dates_vec: Vec<String> =
-                    report.dates.iter().map(|d| format_ymd(d.date())).collect();
+                let dates_vec: Vec<String> = report
+                    .dates
+                    .iter()
+                    .map(|d| format_trading_ymd(*d))
+                    .collect();
                 let rets_vec = report.returns.clone();
                 if !dates_vec.is_empty() && dates_vec.len() == rets_vec.len() {
                     let scope_win = opts
@@ -7355,13 +7387,13 @@ impl PipelineRunner {
             .physical_date_col
             .clone()
             .unwrap_or_else(|| full_built.meta.physical_date_col.clone());
-        let (orig_start, orig_end) = full_built
-            .lab
-            .data_range
-            .map(|dr| (dr.start.as_naive(), dr.end.as_naive()))
-            .ok_or_else(|| {
-                invalid_arg("audit_truncation_table requires non-empty data_range on table")
-            })?;
+        let data_range = full_built.lab.data_range.ok_or_else(|| {
+            invalid_arg("audit_truncation_table requires non-empty data_range on table")
+        })?;
+        let orig_start = NaiveDate::try_from(data_range.start())
+            .map_err(|_| invalid_arg("audit_truncation_table data_range start out of range"))?;
+        let orig_end = NaiveDate::try_from(data_range.end())
+            .map_err(|_| invalid_arg("audit_truncation_table data_range end out of range"))?;
         if full_built.lab.epoch_snapshot().is_none() {
             full_built
                 .lab

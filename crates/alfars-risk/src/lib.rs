@@ -61,7 +61,7 @@ pub use style_neutral_risk::{
 use alfars_core::contracts::audit_ids::ApprovalId;
 use alfars_core::contracts::decision_facts::{DecisionFact, RiskInterventionFact};
 use alfars_core::contracts::strat_risk_ids::NetPositionView;
-use alfars_core::temporal::{Clock, Timestamp};
+use alfars_core::time::{Clock, Timestamp};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -231,7 +231,7 @@ mod lane4_tests {
     use alfars_core::contracts::risk_exec_facts::AccountId;
     use alfars_core::contracts::strat_risk_ids::RelaxEventId;
     use alfars_core::ids::InstrumentId;
-    use alfars_core::temporal::{FrozenClock, Timestamp};
+    use alfars_core::time::{FrozenClock, Timestamp};
 
     fn controller() -> RiskController {
         RiskController::new(&FrozenClock::new(Timestamp(1)))

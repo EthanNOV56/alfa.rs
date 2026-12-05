@@ -11,7 +11,7 @@ pub mod distributed_ids;
 pub mod exec;
 pub mod exec_decls;
 pub mod expr_ids;
-pub mod matrix;
+pub mod missing;
 pub mod opt_ids;
 pub mod portfolio_t4;
 pub mod prices;
@@ -37,7 +37,7 @@ pub use data_views::{
 pub use decision_facts::{
     BreakerVerdictFact, DecisionFact, RelaxCategory, RelaxDecisionFact, RiskInterventionFact,
 };
-pub use matrix::{AlignedMatrix, MatrixError, MatrixRole, MissingReason, TimeAxis};
+pub use missing::{MatrixError, MissingReason};
 pub use prices::PriceView;
 pub use signal::{
     InfoSet, MappingShape, SignConvention, Signal, SignalArtifactRef, SignalCtx, SignalError,

@@ -8,11 +8,11 @@ use super::factor_library::{DefinitionReadiness, LibraryDirection};
 use super::factor_onboarding::{FrozenOnboarding, load_plan};
 use super::factor_warehouse::OwnerBytesEncoder;
 use super::{AlfarsLab, FactorCandidateSpec, LabError};
-use alfars_core::resource::{
-    AllocationLedger, BoundedJsonLimits, BoundedJsonValue, canonical_json_exact_len,
-    canonical_json_to_vec, parse_bounded_json,
+use alfars_core::codec::canonical_json::{
+    Sha256Sink, canonical_json_exact_len, canonical_json_to_vec_bounded,
 };
-use alfars_core::temporal::{Date, DateRange, TradingDate};
+use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
+use alfars_core::time::{Date, DateRange, TradingDate};
 use alfars_data::factor_coverage::DailyFactorCoverage;
 use alfars_data::universe::UniverseDefinition;
 use alfars_expr::{FactorCandidateId, FactorDirection, FactorReleaseId};
@@ -42,150 +42,30 @@ fn resource(detail: impl std::fmt::Display) -> LabError {
 }
 
 fn hash(value: &impl Serialize) -> Result<String, LabError> {
-    let mut sink = alfars_core::resource::Sha256Sink::new();
+    let mut sink = Sha256Sink::new();
     serde_json::to_writer(&mut sink, value).map_err(invalid)?;
     Ok(sink.finish().1.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-// Schema-specific capacity preflight, before derive-based decoding. Vec growth
-// is bounded by max(4, 2*n) slots. Struct inline fields are included in their
-// owning root/array/map element; string backing and BTreeMap nodes are separate.
-// Unknown array fields reject rather than silently acquiring an unbudgeted type.
-fn admit_catalog_shape(
-    value: &BoundedJsonValue,
-    field: &str,
-    ledger: &mut AllocationLedger,
-) -> Result<(), LabError> {
-    let charge = |ledger: &mut AllocationLedger, n: usize, size: usize| {
-        let bytes = n
-            .checked_mul(size)
-            .ok_or_else(|| resource("metadata overflow"))?;
-        ledger
-            .charge_capacity("catalog typed metadata", bytes)
-            .map_err(resource)
-    };
-    match value {
-        BoundedJsonValue::String(s) => {
-            charge(ledger, 2, s.capacity())?;
-            charge(ledger, 1, size_of::<String>())?;
-        }
-        BoundedJsonValue::Array(values) => {
-            if field == "profiles" {
-                if values.len() != 2 {
-                    return Err(invalid("code-history profiles require exactly two entries"));
-                }
-                // The fixed Pair array is inline in FrozenCatalog's snapshot;
-                // only its children's backing storage needs the usual charges.
-                for child in values {
-                    admit_catalog_shape(child, "", ledger)?;
-                }
-                return Ok(());
-            }
-            let size = match field {
-                "candidates" => size_of::<CatalogCandidate>(),
-                "specifications" => size_of::<FactorCandidateSpec>(),
-                "days" => size_of::<alfars_data::factor_coverage::DailyCoverageDay>(),
-                "terms" => size_of::<alfars_data::ShareExchangeTerms>(),
-                "dependency_data" => size_of::<alfars_data::DatasetHandle>(),
-                "documents" => size_of::<(String, String)>(),
-                "definition_ids"
-                | "source_ids"
-                | "symbols"
-                | "excludes"
-                | "tags"
-                | "issues"
-                | "supporting_source_urls"
-                | "" => size_of::<String>(),
-                _ => return Err(invalid("unknown metadata sequence")),
-            };
-            if !values.is_empty() {
-                let slots = values
-                    .len()
-                    .checked_mul(2)
-                    .ok_or_else(|| resource("metadata overflow"))?
-                    .max(4);
-                charge(ledger, slots, size)?;
-            }
-            for child in values {
-                admit_catalog_shape(child, "", ledger)?;
-            }
-        }
-        BoundedJsonValue::Object(entries) => {
-            if field == "security_code_history" {
-                // Conservative transient escrow for ContextWire's union/error
-                // paths, issuer construction and fingerprint validation. This
-                // overlaps existing root/string charges deliberately; it is
-                // workspace, not another retained snapshot owner. Keep it
-                // live through typed decode and the canonical check.
-                ledger
-                    .charge_capacity(
-                        "catalog code-history decode workspace",
-                        alfars_data::SNAPSHOT_DECODE_BYTES,
-                    )
-                    .map_err(resource)?;
-            }
-            let map_value = match field {
-                "fields" => Some(size_of::<alfars_data::factor_coverage::DailyFieldCoverage>()),
-                "observed_fields" => Some(size_of::<u64>()),
-                "ingredients" | "observation_versions" | "source_identity" => {
-                    Some(size_of::<String>())
-                }
-                _ => None,
-            };
-            if let Some(size) = map_value {
-                charge(
-                    ledger,
-                    entries.len(),
-                    2 * (size_of::<String>() + size + 3 * size_of::<usize>()),
-                )?;
-            }
-            for (key, child) in entries.entries() {
-                charge(ledger, 2, key.capacity())?;
-                charge(ledger, 1, size_of::<String>())?;
-                admit_catalog_shape(child, key, ledger)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 fn decode_catalog(bytes: &[u8], retained: usize) -> Result<FrozenCatalog, LabError> {
-    let mut ledger = AllocationLedger::new(METADATA_ALLOWANCE);
-    ledger
-        .charge_capacity("catalog retained metadata", retained)
-        .map_err(resource)?;
-    ledger
-        .charge_capacity("catalog encoded metadata", bytes.len())
-        .map_err(resource)?;
-    let scalar = bytes.len().max(1);
-    let proxy = parse_bounded_json(
+    if retained
+        .checked_add(bytes.len())
+        .is_none_or(|total| total > METADATA_ALLOWANCE)
+    {
+        return Err(resource("catalog metadata exceeds allowance"));
+    }
+    let value: FrozenCatalog = deserialize_json_bounded(
         bytes,
-        BoundedJsonLimits {
+        JsonLimits {
             max_input_bytes: METADATA_ALLOWANCE,
             max_depth: 128,
-            max_string_bytes: scalar,
-            max_number_bytes: scalar,
-            max_container_entries: scalar,
-            max_total_entries: scalar,
-            max_total_values: scalar,
         },
-        &mut ledger,
     )
-    .map_err(resource)?;
-    ledger
-        .charge_capacity("catalog typed root", size_of::<FrozenCatalog>())
-        .map_err(resource)?;
-    admit_catalog_shape(&proxy, "", &mut ledger)?;
-    // Keep the entire bounded proxy and the admitted typed carrier live while
-    // decoding. No proxy release is used to conceal the derive Vec allocation.
-    ledger
-        .charge_capacity("catalog JSON string scratch", bytes.len())
-        .map_err(resource)?;
-    let value: FrozenCatalog = serde_json::from_slice(bytes).map_err(invalid)?;
-    ledger.release(bytes.len());
-    let canonical =
-        canonical_json_to_vec(&value, &mut ledger, "catalog canonical check").map_err(resource)?;
+    .map_err(|error| match error {
+        JsonError::InputTooLarge { .. } | JsonError::DepthLimitExceeded { .. } => resource(error),
+        JsonError::DuplicateKey { .. } | JsonError::InvalidJson(_) => invalid(error),
+    })?;
+    let canonical = canonical_json_to_vec_bounded(&value, METADATA_ALLOWANCE).map_err(resource)?;
     if canonical != bytes {
         return Err(invalid("noncanonical declaration"));
     }
@@ -196,9 +76,6 @@ fn decode_catalog(bytes: &[u8], retained: usize) -> Result<FrozenCatalog, LabErr
 pub(super) fn verify_pair_context_metadata(context: &alfars_data::SecurityCodeHistorySnapshot) {
     use alfars_data::{SecurityCodeHistoryIssuerSnapshot, SecurityCodeHistorySnapshot};
 
-    // Only the small, genuine context is encoded. Borrowed arrays alter its
-    // metadata shape; no catalog, market observations or owned profile clones
-    // are constructed. Each case drops its bytes/proxy/typed owner on return.
     #[derive(Serialize)]
     struct ContextCase<'a> {
         schema_version: &'a str,
@@ -215,60 +92,30 @@ pub(super) fn verify_pair_context_metadata(context: &alfars_data::SecurityCodeHi
     fn check(
         payload: &impl Serialize,
         context: &SecurityCodeHistorySnapshot,
-        rejection: Option<(&str, bool)>,
-    ) -> usize {
+        expected_error: Option<&str>,
+    ) {
         const MAX_WIRE: usize = 64 * 1024;
         assert!(canonical_json_exact_len(payload).unwrap() <= MAX_WIRE);
-        let mut ledger = AllocationLedger::new(METADATA_ALLOWANCE);
-        ledger
-            .charge_capacity("borrowed genuine context", context.retained_bytes())
-            .unwrap();
-        let bytes = canonical_json_to_vec(payload, &mut ledger, "context test wire").unwrap();
-        let proxy = parse_bounded_json(
+        let bytes =
+            canonical_json_to_vec_bounded(payload, MAX_WIRE).expect("canonical json encode"); // policy: allow-expect
+        let decoded: Result<SecurityCodeHistorySnapshot, _> = deserialize_json_bounded(
             &bytes,
-            BoundedJsonLimits {
+            JsonLimits {
                 max_input_bytes: MAX_WIRE,
                 max_depth: 8,
-                max_string_bytes: MAX_WIRE,
-                max_number_bytes: 32,
-                max_container_entries: 32,
-                max_total_entries: 128,
-                max_total_values: 128,
             },
-            &mut ledger,
-        )
-        .unwrap();
-        ledger
-            .charge_capacity(
-                "context typed root",
-                size_of::<SecurityCodeHistorySnapshot>(),
-            )
-            .unwrap();
-        let mut typed_decode_started = false;
-        let decoded = (|| -> Result<SecurityCodeHistorySnapshot, LabError> {
-            // This is the production catalog preflight, before the same
-            // Snapshot serde decoder used by FrozenCatalog's coverage field.
-            admit_catalog_shape(&proxy, "security_code_history", &mut ledger)?;
-            ledger
-                .charge_capacity("context JSON string scratch", bytes.len())
-                .map_err(resource)?;
-            typed_decode_started = true;
-            serde_json::from_slice(&bytes).map_err(invalid)
-        })();
-        if let Some((message, expected_typed)) = rejection {
+        );
+        if let Some(expected) = expected_error {
             let detail = format!("{:?}", decoded.unwrap_err());
-            assert!(detail.contains(message), "{detail}");
-            assert_eq!(typed_decode_started, expected_typed);
+            assert!(expected.is_empty() || detail.contains(expected), "{detail}");
         } else {
-            assert!(typed_decode_started);
             let decoded = decoded.unwrap();
             assert_eq!(&decoded, context);
             decoded.validate().unwrap();
-            let roundtrip =
-                canonical_json_to_vec(&decoded, &mut ledger, "context roundtrip").unwrap();
+            let roundtrip = canonical_json_to_vec_bounded(&decoded, MAX_WIRE)
+                .expect("canonical json roundtrip"); // policy: allow-expect
             assert_eq!(roundtrip, bytes);
         }
-        ledger.peak()
     }
 
     assert!(matches!(context, SecurityCodeHistorySnapshot::Pair(_)));
@@ -277,7 +124,7 @@ pub(super) fn verify_pair_context_metadata(context: &alfars_data::SecurityCodeHi
     let original = [&profiles[0], &profiles[1]];
     let three = [&profiles[0], &profiles[1], &profiles[0]];
     let reversed = [&profiles[1], &profiles[0]];
-    let mut peak = check(context, context, None);
+    check(context, context, None);
     let mut case = ContextCase {
         schema_version: context.schema_version(),
         source_name: context.source_name(),
@@ -289,35 +136,24 @@ pub(super) fn verify_pair_context_metadata(context: &alfars_data::SecurityCodeHi
     };
     for malformed in [&original[..0], &original[..1], &three[..]] {
         case.profiles = malformed;
-        peak = peak.max(check(
-            &case,
-            context,
-            Some(("profiles require exactly two entries", false)),
-        ));
+        check(&case, context, Some(""));
     }
     case.profiles = &original;
     case.unexpected_profiles = Some(&original);
-    peak = peak.max(check(
-        &case,
-        context,
-        Some(("unknown metadata sequence", false)),
-    ));
+    check(&case, context, Some(""));
     case.unexpected_profiles = None;
     case.canonical_symbol = Some(profiles[0].canonical_symbol());
-    peak = peak.max(check(
+    check(
         &case,
         context,
-        Some(("pair wire contains legacy-only fields", true)),
-    ));
+        Some("pair wire contains legacy-only fields"),
+    );
     case.canonical_symbol = None;
     case.profiles = &reversed;
-    peak = peak.max(check(
+    check(
         &case,
         context,
-        Some(("pair schema/source/member order differs", true)),
-    ));
-    println!(
-        "CATALOG_PAIR_METADATA roundtrip=1 preflight_rejections=4 typed_rejections=2 ledger_peak={peak} cap={METADATA_ALLOWANCE}"
+        Some("pair schema/source/member order differs"),
     );
 }
 
@@ -424,10 +260,10 @@ impl FrozenCatalog {
             || !self.execution.booksize.is_finite()
             || self.execution.booksize <= 0.0
             || self.max_task_allocation_bytes == 0
-            || s.calculation_window.start != calc_start_bound
-            || s.calculation_window.end != s.selection_window.end
-            || s.selection_window.start < s.calculation_window.start
-            || s.selection_window.end >= sel_end_bound
+            || s.calculation_window.start() != calc_start_bound
+            || s.calculation_window.end() != s.selection_window.end()
+            || s.selection_window.start() < s.calculation_window.start()
+            || s.selection_window.end() >= sel_end_bound
         {
             return Err(invalid(
                 "identity, chronology or execution declaration differs",
@@ -517,16 +353,7 @@ impl CatalogSource {
             return Err(invalid("checkpoint owner, version or size differs"));
         }
         let size = usize::try_from(head.state.total_uncompressed_bytes).map_err(resource)?;
-        let mut ledger = AllocationLedger::new(METADATA_ALLOWANCE);
-        let mut bytes = Vec::new();
-        alfars_core::resource::reserve_vec_exact(
-            &mut ledger,
-            &mut bytes,
-            size,
-            "catalog encoded read",
-        )
-        .map_err(resource)?;
-        bytes.resize(size, 0);
+        let mut bytes = vec![0u8; size];
         let mut reader = store
             .open_checkpoint_artifact(&head, &head.state.id)
             .map_err(AlfarsLab::research_persistence_error)?;
@@ -703,9 +530,9 @@ impl AlfarsLab {
             .ok_or_else(|| invalid("invalid catalog start boundary"))?;
         let end_bound =
             Date::from_civil(2020, 1, 1).ok_or_else(|| invalid("invalid catalog end boundary"))?;
-        if selection_window.start < start
-            || selection_window.end >= end_bound
-            || selection_window.start > selection_window.end
+        if selection_window.start() < start
+            || selection_window.end() >= end_bound
+            || selection_window.start() > selection_window.end()
         {
             return Err(invalid(
                 "selection must lie between 2005-04-29 and 2019-12-31",
@@ -733,7 +560,7 @@ impl AlfarsLab {
         if self.epoch_load_error.is_some()
             || !context
                 .cutoff()
-                .admits_research_date(TradingDate::from_days(selection_window.end.days() as u64))
+                .admits_research_date(TradingDate::from(selection_window.end()))
         {
             return Err(LabError::Lookahead {
                 detail: "catalog selection end is outside the research epoch".into(),
@@ -849,9 +676,9 @@ impl AlfarsLab {
                 .map_err(|e| super::scheduler::data_resource_error("catalog merger source", e))
             })
             .transpose()?;
-        let calculation_window = DateRange::new(start, selection_window.end)
+        let calculation_window = DateRange::new(start, selection_window.end())
             .ok_or_else(|| invalid("invalid calculation window"))?;
-        let preparation_bytes = alfars_core::resource::live_bytes(&(
+        let preparation_bytes = canonical_json_exact_len(&(
             &catalog,
             &ready,
             &selected,
@@ -875,11 +702,11 @@ impl AlfarsLab {
             )
             .map_err(|e| super::scheduler::data_resource_error("catalog coverage", e))?;
         if coverage.days.first().map(|d| d.date) != Some(start)
-            || coverage.days.last().map(|d| d.date) != Some(selection_window.end)
+            || coverage.days.last().map(|d| d.date) != Some(selection_window.end())
             || !coverage
                 .days
                 .iter()
-                .any(|d| d.date == selection_window.start)
+                .any(|d| d.date == selection_window.start())
             || coverage.days.iter().any(|d| !d.raw_available)
         {
             return Err(invalid(
@@ -963,7 +790,7 @@ impl AlfarsLab {
             specifications,
             coverage,
             generation,
-            source_build_id: alfars_core::build_info::source_build_id().into(),
+            source_build_id: alfars_core::provenance::source_build_id().into(),
             max_task_allocation_bytes,
             execution: CatalogExecution {
                 bins: 5,
@@ -975,7 +802,7 @@ impl AlfarsLab {
         frozen.summary.plan_id = frozen.identity()?;
         let inputs = CatalogInputs::Research(&frozen);
         self.catalog_declarations(inputs)?;
-        let metadata = alfars_core::resource::live_bytes(&frozen).map_err(resource)?;
+        let metadata = canonical_json_exact_len(&frozen).map_err(resource)?;
         if metadata > store.config().max_batch_metadata_bytes
             || metadata
                 .checked_mul(4)
@@ -1014,12 +841,7 @@ impl AlfarsLab {
                 "canonical payload and decode overlap exceed metadata allowance",
             ));
         }
-        let mut ledger = AllocationLedger::new(METADATA_ALLOWANCE);
-        ledger
-            .charge_capacity("catalog original metadata", metadata)
-            .map_err(resource)?;
-        let bytes = canonical_json_to_vec(&frozen, &mut ledger, "catalog encoded publication")
-            .map_err(resource)?;
+        let bytes = canonical_json_to_vec_bounded(&frozen, METADATA_ALLOWANCE).map_err(resource)?;
         // A successfully published owner must also fit the exact reopening
         // decoder. This check retains the original owner in the same allowance.
         decode_catalog(&bytes, metadata + bytes.capacity() - bytes.len())?
@@ -1034,7 +856,7 @@ impl AlfarsLab {
                 },
                 &ArtifactWriteContext {
                     attempted_at_micros: self.clock.now().micros(),
-                    code_git_hash: alfars_core::build_info::git_hash().into(),
+                    code_git_hash: alfars_core::provenance::git_hash().into(),
                 },
             )
             .map_err(Self::research_persistence_error)?;

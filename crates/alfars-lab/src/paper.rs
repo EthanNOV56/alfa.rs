@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::error::LabError;
 use crate::records::StoredPlanJson;
 use alfars_audit::{ArchiveId, AuditEventKind, AuditPayload, AuditSink, AuditSinkHandle};
-use alfars_core::temporal::{DateRange, FrozenClock, Timestamp};
+use alfars_core::time::{DateRange, FrozenClock, Timestamp};
 use alfars_data::{DataVersion, InstrumentId};
 use alfars_executor::account::AccountId;
 use alfars_executor::cost::CostModelId;
@@ -187,10 +187,11 @@ impl PaperSession {
         // window is the declared execution window (lab-surface §1.8): the plan timestamp must
         // fall inside it (consumes temporal duration_since; DEBT-040 write-off point).
         let window_start =
-            Timestamp::from_micros(u64::from(self.window.start.days()) * 86_400_000_000);
-        let window_end = Timestamp::from_micros(u64::from(self.window.end.days()) * 86_400_000_000);
+            Timestamp::from_micros(u64::from(self.window.start().days()) * 86_400_000_000);
+        let window_end =
+            Timestamp::from_micros(u64::from(self.window.end().days()) * 86_400_000_000);
         if at < window_start
-            || at.duration_since(&window_end) > alfars_core::temporal::Duration::from_micros(0)
+            || at.duration_since(window_end) > alfars_core::time::Duration::from_micros(0)
         {
             return Err(LabError::Internal(
                 "plan at outside paper session window (lab I-21 family)".into(),
@@ -229,7 +230,7 @@ impl PaperSession {
                 let tick_ctx = ExecCtx {
                     session: ctx.session.clone(),
                     at: Timestamp::from_micros(
-                        (u64::from(self.window.end.days()) + 1) * 86_400_000_000,
+                        (u64::from(self.window.end().days()) + 1) * 86_400_000_000,
                     ),
                     decision_id: ctx.decision_id,
                     idempotency_key: ctx.idempotency_key.clone(),
@@ -326,8 +327,8 @@ mod lane5_tests {
         AlfarsLab, ErrorClass, GateKind, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
     };
     use alfars_audit::{AuditQuery, SignerHandle};
-    use alfars_core::temporal::TradingDate;
-    use alfars_core::temporal::{Date, DateRange, FrozenClock};
+    use alfars_core::time::TradingDate;
+    use alfars_core::time::{Date, DateRange, FrozenClock};
     use alfars_data::{DataPool, DataVersion, DatasetHandle, SchemaVersion, StorageHandle};
     use alfars_persistence::{Checkpoint, CheckpointStore, PersistenceStore};
 
@@ -396,7 +397,7 @@ mod lane5_tests {
             retry: RetryPolicy {
                 error_class: ErrorClass::NonRetryable,
                 max_attempts: 0,
-                backoff: alfars_core::temporal::Duration::from_micros(0),
+                backoff: alfars_core::time::Duration::from_micros(0),
             },
             depends_on: vec![],
         }
@@ -719,13 +720,12 @@ mod lane5_tests {
         // cr-055: epoch cutoff at the replay day start (u64::MAX retired) —
         // the pseudo-prod water is carried by the lane-entry ctx below.
         lab.set_cutoff(
-            alfars_core::temporal::Timestamp::from_civil_utc(2025, 12, 31, 0, 0, 0, 0).unwrap(),
+            alfars_core::time::Timestamp::from_civil_utc(2025, 12, 31, 0, 0, 0, 0).unwrap(),
         )
         .unwrap();
         lab.set_data_range(win).unwrap();
         lab.set_capital(1_000_000.0);
-        let day_end =
-            alfars_core::temporal::Timestamp::from_civil_utc(2026, 1, 1, 0, 0, 0, 0).unwrap();
+        let day_end = alfars_core::time::Timestamp::from_civil_utc(2026, 1, 1, 0, 0, 0, 0).unwrap();
         let ctx = lab.enter_pseudo_prod(day_end);
         let (pool, dv) = lab
             .ingest_replay_to_pool(&fx.feed, &fx.dataset, win, &ctx)
@@ -737,7 +737,7 @@ mod lane5_tests {
         let stream = fx
             .feed
             .replay(
-                &alfars_core::temporal::VisibilityCtx::PseudoProd(ctx),
+                &alfars_core::time::VisibilityCtx::PseudoProd(ctx),
                 &fx.dataset,
                 win,
             )
@@ -775,7 +775,7 @@ mod lane5_tests {
             retry: RetryPolicy {
                 error_class: ErrorClass::NonRetryable,
                 max_attempts: 0,
-                backoff: alfars_core::temporal::Duration::from_micros(0),
+                backoff: alfars_core::time::Duration::from_micros(0),
             },
             depends_on: vec![],
         };
@@ -819,7 +819,7 @@ mod lane5_tests {
         PlanId,
         DataVersion,
         DateRange,
-        alfars_core::temporal::PseudoProdCtx,
+        alfars_core::time::PseudoProdCtx,
     ) {
         let root = alfars_data::testkit::require_tick_root(
             "real_tick_chain (lane6 paper real-tick anchors)",
@@ -848,13 +848,12 @@ mod lane5_tests {
         // cr-055: epoch cutoff at the replay day start (u64::MAX retired) —
         // the pseudo-prod water is carried by the lane-entry ctx.
         lab.set_cutoff(
-            alfars_core::temporal::Timestamp::from_civil_utc(2025, 12, 31, 0, 0, 0, 0).unwrap(),
+            alfars_core::time::Timestamp::from_civil_utc(2025, 12, 31, 0, 0, 0, 0).unwrap(),
         )
         .unwrap();
         lab.set_data_range(win).unwrap();
         lab.set_capital(1_000_000.0);
-        let day_end =
-            alfars_core::temporal::Timestamp::from_civil_utc(2026, 1, 1, 0, 0, 0, 0).unwrap();
+        let day_end = alfars_core::time::Timestamp::from_civil_utc(2026, 1, 1, 0, 0, 0, 0).unwrap();
         let ctx = lab.enter_pseudo_prod(day_end);
         let (pool, dv) = lab
             .ingest_replay_to_pool(&fx.feed, &fx.dataset, win, &ctx)
@@ -900,8 +899,7 @@ mod lane5_tests {
             .expect("sync");
         let lab = new_lab();
         // 11:00 local = 03:00 UTC — the pseudo-prod water (lane-entry ctx).
-        let water =
-            alfars_core::temporal::Timestamp::from_civil_utc(2025, 12, 31, 3, 0, 0, 0).unwrap();
+        let water = alfars_core::time::Timestamp::from_civil_utc(2025, 12, 31, 3, 0, 0, 0).unwrap();
         let ctx = lab.enter_pseudo_prod(water);
         // cr-057: the water's own day row is not visible, so this branch
         // migrates from the day-row face (`DataPool::prices`) to the
@@ -910,7 +908,7 @@ mod lane5_tests {
         let stream = fx
             .feed
             .replay(
-                &alfars_core::temporal::VisibilityCtx::PseudoProd(ctx),
+                &alfars_core::time::VisibilityCtx::PseudoProd(ctx),
                 &fx.dataset,
                 win,
             )
@@ -926,10 +924,10 @@ mod lane5_tests {
         pool.insert_events(fx.dataset, vec![(fx.instrument, events)]);
         let view = pool
             .event_view(
-                &alfars_core::temporal::VisibilityCtx::PseudoProd(ctx),
+                &alfars_core::time::VisibilityCtx::PseudoProd(ctx),
                 &fx.dataset,
                 &[fx.instrument],
-                alfars_core::temporal::Duration::from_micros(86_400_000_000),
+                alfars_core::time::Duration::from_micros(86_400_000_000),
                 water,
                 Some(alfars_data::EventFilter::ByType(
                     alfars_data::FeedEventKind::Trade,
@@ -948,15 +946,14 @@ mod lane5_tests {
             6.74,
             "event face: last print <= water still yields the 11:00 print"
         );
-        let day_end =
-            alfars_core::temporal::Timestamp::from_civil_utc(2026, 1, 1, 0, 0, 0, 0).unwrap();
+        let day_end = alfars_core::time::Timestamp::from_civil_utc(2026, 1, 1, 0, 0, 0, 0).unwrap();
         let ctx2 = lab.enter_pseudo_prod(day_end);
         let (pool2, _) = lab
             .ingest_replay_to_pool(&fx.feed, &fx.dataset, win, &ctx2)
             .expect("ingest full day");
         let view2 = pool2
             .prices(
-                &alfars_core::temporal::VisibilityCtx::PseudoProd(ctx2),
+                &alfars_core::time::VisibilityCtx::PseudoProd(ctx2),
                 &[fx.instrument],
                 win,
             )
@@ -996,8 +993,7 @@ mod lane5_tests {
             Date::from_civil(2025, 12, 30).unwrap(),
         )
         .unwrap();
-        let water =
-            alfars_core::temporal::Timestamp::from_civil_utc(2026, 1, 1, 0, 0, 0, 0).unwrap();
+        let water = alfars_core::time::Timestamp::from_civil_utc(2026, 1, 1, 0, 0, 0, 0).unwrap();
         let ctx = lab.enter_pseudo_prod(water);
         let err = lab
             .ingest_replay_to_pool(&fx.feed, &fx.dataset, outside, &ctx)
@@ -1014,7 +1010,7 @@ mod lane5_tests {
         let stream = fx
             .feed
             .replay(
-                &alfars_core::temporal::VisibilityCtx::PseudoProd(ctx),
+                &alfars_core::time::VisibilityCtx::PseudoProd(ctx),
                 &fx.dataset,
                 win,
             )
@@ -1028,7 +1024,7 @@ mod lane5_tests {
         let s1 = fx
             .feed
             .replay(
-                &alfars_core::temporal::VisibilityCtx::PseudoProd(ctx),
+                &alfars_core::time::VisibilityCtx::PseudoProd(ctx),
                 &fx.dataset,
                 win,
             )
@@ -1036,7 +1032,7 @@ mod lane5_tests {
         let s2 = fx
             .feed
             .replay(
-                &alfars_core::temporal::VisibilityCtx::PseudoProd(ctx),
+                &alfars_core::time::VisibilityCtx::PseudoProd(ctx),
                 &fx.dataset,
                 win,
             )
@@ -1053,7 +1049,7 @@ mod lane5_tests {
         let stream = fx
             .feed
             .replay(
-                &alfars_core::temporal::VisibilityCtx::PseudoProd(ctx),
+                &alfars_core::time::VisibilityCtx::PseudoProd(ctx),
                 &fx.dataset,
                 win,
             )
@@ -1080,7 +1076,7 @@ mod lane5_tests {
         let stream = fx
             .feed
             .replay(
-                &alfars_core::temporal::VisibilityCtx::PseudoProd(ctx),
+                &alfars_core::time::VisibilityCtx::PseudoProd(ctx),
                 &fx.dataset,
                 win,
             )
@@ -1103,7 +1099,7 @@ mod lane5_tests {
         let stream = fx
             .feed
             .replay(
-                &alfars_core::temporal::VisibilityCtx::PseudoProd(ctx),
+                &alfars_core::time::VisibilityCtx::PseudoProd(ctx),
                 &fx.dataset,
                 win,
             )
@@ -1126,7 +1122,7 @@ mod lane5_tests {
             retry: RetryPolicy {
                 error_class: ErrorClass::NonRetryable,
                 max_attempts: 0,
-                backoff: alfars_core::temporal::Duration::from_micros(0),
+                backoff: alfars_core::time::Duration::from_micros(0),
             },
             depends_on: vec![],
         };

@@ -57,7 +57,7 @@ use crate::InstrumentId;
 use crate::tushare::hive::{
     count_rows, full_product, partition_file, read_parquet, validate_path_component,
 };
-use alfars_core::temporal::{Date, TradingDate};
+use alfars_core::time::{Date, TradingDate};
 
 #[cfg(test)]
 #[path = "universe_code_history_tests.rs"]
@@ -161,7 +161,7 @@ fn listed_lt_years(excludes: &[String]) -> Option<i32> {
 /// Civil-year addition with the 2/29 → 2/28 collapse (mirrors the
 /// cr-061 `civil_anniversary` arithmetic, parameterized).
 fn add_civil_years(date: Date, years: i32) -> Option<Date> {
-    let naive = date.as_naive();
+    let naive = chrono::NaiveDate::try_from(date).ok()?;
     let (month, day) = (naive.month(), naive.day());
     let clamped = if month == 2 && day == 29 { 28 } else { day };
     Date::from_civil(naive.year().checked_add(years)?, month as u8, clamped as u8)
@@ -309,7 +309,7 @@ pub struct UniverseLake {
     code_change_catalog: Option<std::sync::Arc<super::CodeChangeCatalog>>,
     security_code_history:
         Option<std::sync::Arc<super::security_code_history::SecurityCodeHistory>>,
-    security_code_history_as_of: Option<alfars_core::temporal::Timestamp>,
+    security_code_history_as_of: Option<alfars_core::time::Timestamp>,
     listing_context: Option<std::sync::Arc<listing::ListingContext>>,
     projection_pit_cache: Option<ProjectionPitCache>,
     /// cr-066 §2.6 amortization: per-organ-lifetime memoization. The lake
@@ -420,8 +420,9 @@ fn ymd_to_date(v: i64) -> Option<Date> {
 }
 
 pub fn date_to_ymd(d: Date) -> i64 {
-    let naive = d.as_naive();
-    naive.year() as i64 * 10_000 + naive.month() as i64 * 100 + naive.day() as i64
+    chrono::NaiveDate::try_from(d)
+        .map(|naive| naive.year() as i64 * 10_000 + naive.month() as i64 * 100 + naive.day() as i64)
+        .unwrap_or(0)
 }
 
 fn membership_active_on(
@@ -473,10 +474,8 @@ fn cell_date_ymd(
     Ok(Some(value))
 }
 
-pub fn visibility_cutoff(
-    ctx: &alfars_core::temporal::VisibilityCtx,
-) -> Result<String, UniverseError> {
-    use alfars_core::temporal::{ResearchCutoff, VisibilityCtx};
+pub fn visibility_cutoff(ctx: &alfars_core::time::VisibilityCtx) -> Result<String, UniverseError> {
+    use alfars_core::time::{ResearchCutoff, VisibilityCtx};
     let micros = match ctx {
         VisibilityCtx::Research(research) => match research.cutoff() {
             ResearchCutoff::Instant(timestamp) => timestamp.micros().saturating_sub(1),
@@ -578,7 +577,7 @@ impl UniverseLake {
     pub fn with_security_code_history(
         mut self,
         context: Option<std::sync::Arc<super::security_code_history::SecurityCodeHistory>>,
-        inclusive_as_of: Option<alfars_core::temporal::Timestamp>,
+        inclusive_as_of: Option<alfars_core::time::Timestamp>,
     ) -> Result<Self, UniverseError> {
         if let (Some(owner), Some(as_of)) = (&context, inclusive_as_of) {
             owner.at_cutoff(as_of).map_err(listing::error)?;
@@ -617,7 +616,7 @@ impl UniverseLake {
 
     fn code_history_visibility(
         &self,
-        ctx: &alfars_core::temporal::VisibilityCtx,
+        ctx: &alfars_core::time::VisibilityCtx,
     ) -> Result<(), UniverseError> {
         self.require_code_history_cutoff()?;
         if self.security_code_history.is_some() {
@@ -666,9 +665,9 @@ impl UniverseLake {
     pub fn benchmark_universe(
         &self,
         pool: &crate::Pool,
-        ctx: &alfars_core::temporal::VisibilityCtx,
+        ctx: &alfars_core::time::VisibilityCtx,
         selection: &ResolvedUniverseSelection,
-        at: alfars_core::temporal::Timestamp,
+        at: alfars_core::time::Timestamp,
     ) -> Result<crate::BenchmarkUniverseSnapshot, UniverseError> {
         self.benchmark_universe_with_industry(pool, ctx, selection, at, false, false)
     }
@@ -683,9 +682,9 @@ impl UniverseLake {
     pub fn historical_benchmark_universe(
         &self,
         pool: &crate::Pool,
-        ctx: &alfars_core::temporal::VisibilityCtx,
+        ctx: &alfars_core::time::VisibilityCtx,
         selection: &ResolvedUniverseSelection,
-        at: alfars_core::temporal::Timestamp,
+        at: alfars_core::time::Timestamp,
     ) -> Result<crate::BenchmarkUniverseSnapshot, UniverseError> {
         let day = date_to_ymd(shanghai_date(at)?);
         self.benchmark_universe_with_industry(
@@ -701,9 +700,9 @@ impl UniverseLake {
     fn benchmark_universe_with_industry(
         &self,
         pool: &crate::Pool,
-        ctx: &alfars_core::temporal::VisibilityCtx,
+        ctx: &alfars_core::time::VisibilityCtx,
         selection: &ResolvedUniverseSelection,
-        at: alfars_core::temporal::Timestamp,
+        at: alfars_core::time::Timestamp,
         legacy_sw2014: bool,
         official_gaps: bool,
     ) -> Result<crate::BenchmarkUniverseSnapshot, UniverseError> {
@@ -713,7 +712,7 @@ impl UniverseLake {
                     .into(),
             });
         }
-        ctx.check_query_point(&at)
+        ctx.check_query_point(at)
             .map_err(|error| UniverseError::Coverage {
                 detail: format!("benchmark query point violates visibility: {error}"),
             })?;
@@ -812,12 +811,12 @@ impl UniverseLake {
 
     pub fn benchmark_weights_at(
         &self,
-        ctx: &alfars_core::temporal::VisibilityCtx,
-        at: alfars_core::temporal::Timestamp,
+        ctx: &alfars_core::time::VisibilityCtx,
+        at: alfars_core::time::Timestamp,
         base: &str,
     ) -> Result<(crate::BenchmarkWeightSnapshot, BTreeMap<u64, String>), UniverseError> {
         self.code_history_visibility(ctx)?;
-        ctx.check_query_point(&at)
+        ctx.check_query_point(at)
             .map_err(|e| UniverseError::Coverage {
                 detail: e.to_string(),
             })?;
@@ -912,8 +911,8 @@ impl UniverseLake {
 
     pub fn historical_industries(
         &self,
-        ctx: &alfars_core::temporal::VisibilityCtx,
-        at: alfars_core::temporal::Timestamp,
+        ctx: &alfars_core::time::VisibilityCtx,
+        at: alfars_core::time::Timestamp,
         source_code_by_asset: &BTreeMap<u64, String>,
     ) -> Result<crate::IndustryMembershipSnapshot, UniverseError> {
         let day = date_to_ymd(shanghai_date(at)?);
@@ -929,15 +928,15 @@ impl UniverseLake {
 
     fn industry_membership_with_policy(
         &self,
-        ctx: &alfars_core::temporal::VisibilityCtx,
-        at: alfars_core::temporal::Timestamp,
+        ctx: &alfars_core::time::VisibilityCtx,
+        at: alfars_core::time::Timestamp,
         source_code_by_asset: &BTreeMap<u64, String>,
         legacy_sw2014: bool,
         official_gaps: bool,
         allow_missing: bool,
     ) -> Result<crate::IndustryMembershipSnapshot, UniverseError> {
         self.code_history_visibility(ctx)?;
-        ctx.check_query_point(&at)
+        ctx.check_query_point(at)
             .map_err(|e| UniverseError::Coverage {
                 detail: e.to_string(),
             })?;
@@ -1248,7 +1247,7 @@ impl UniverseLake {
     /// requested dates in O(D * N) in memory.
     pub fn pit_shenwan_industry_panel(
         &self,
-        ctx: &alfars_core::temporal::VisibilityCtx,
+        ctx: &alfars_core::time::VisibilityCtx,
         dates: &[TradingDate],
         symbols: &[String],
         level: ShenwanLevel,
@@ -1263,11 +1262,10 @@ impl UniverseLake {
                 source_digest: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
             });
         }
-        let last_day = dates[dates.len() - 1].date();
-        let last_at = alfars_core::temporal::Timestamp::from_micros(
-            u64::from(last_day.days()).saturating_mul(86_400_000_000),
+        let last_at = alfars_core::time::Timestamp::from_micros(
+            dates[dates.len() - 1].days().saturating_mul(86_400_000_000),
         );
-        ctx.check_query_point(&last_at)
+        ctx.check_query_point(last_at)
             .map_err(|e| UniverseError::Coverage {
                 detail: e.to_string(),
             })?;
@@ -1280,7 +1278,16 @@ impl UniverseLake {
         })?);
 
         const SW2021_START_YMD: i64 = 20_211_213;
-        let date_ymds: Vec<i64> = dates.iter().map(|d| date_to_ymd(d.date())).collect();
+        let date_ymds: Vec<i64> = dates
+            .iter()
+            .map(|d| {
+                Date::try_from(*d)
+                    .map(date_to_ymd)
+                    .map_err(|e| UniverseError::Coverage {
+                        detail: e.to_string(),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let need_sw2014 = date_ymds.iter().any(|&y| y < SW2021_START_YMD);
         let need_sw2021 = date_ymds.iter().any(|&y| y >= SW2021_START_YMD);
 
@@ -1591,7 +1598,7 @@ impl UniverseLake {
     /// as `pit_shenwan_industry_panel` and produces the identical `source_digest`.
     pub fn pit_shenwan_source_digest(
         &self,
-        ctx: &alfars_core::temporal::VisibilityCtx,
+        ctx: &alfars_core::time::VisibilityCtx,
         dates: &[TradingDate],
         level: ShenwanLevel,
     ) -> Result<String, UniverseError> {
@@ -1601,11 +1608,10 @@ impl UniverseLake {
             h.update(b"pit-shenwan-source-digest.v1\0empty");
             return Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect());
         }
-        let last_day = dates[dates.len() - 1].date();
-        let last_at = alfars_core::temporal::Timestamp::from_micros(
-            u64::from(last_day.days()).saturating_mul(86_400_000_000),
+        let last_at = alfars_core::time::Timestamp::from_micros(
+            dates[dates.len() - 1].days().saturating_mul(86_400_000_000),
         );
-        ctx.check_query_point(&last_at)
+        ctx.check_query_point(last_at)
             .map_err(|e| UniverseError::Coverage {
                 detail: e.to_string(),
             })?;
@@ -1617,7 +1623,16 @@ impl UniverseLake {
         })?);
 
         const SW2021_START_YMD: i64 = 20_211_213;
-        let date_ymds: Vec<i64> = dates.iter().map(|d| date_to_ymd(d.date())).collect();
+        let date_ymds: Vec<i64> = dates
+            .iter()
+            .map(|d| {
+                Date::try_from(*d)
+                    .map(date_to_ymd)
+                    .map_err(|e| UniverseError::Coverage {
+                        detail: e.to_string(),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let need_sw2014 = date_ymds.iter().any(|&y| y < SW2021_START_YMD);
         let need_sw2021 = date_ymds.iter().any(|&y| y >= SW2021_START_YMD);
 
@@ -2933,17 +2948,19 @@ impl UniverseLake {
 }
 
 pub fn shanghai_trading_date(
-    at: alfars_core::temporal::Timestamp,
+    at: alfars_core::time::Timestamp,
 ) -> Result<TradingDate, UniverseError> {
-    alfars_core::temporal::shanghai_trading_date(at).map_err(|detail| UniverseError::Coverage {
-        detail: detail.into(),
-    })
+    at.trading_date_in(alfars_core::time::MarketTz::AsiaShanghai)
+        .map_err(|detail| UniverseError::Coverage {
+            detail: detail.to_string(),
+        })
 }
 
-fn shanghai_date(at: alfars_core::temporal::Timestamp) -> Result<Date, UniverseError> {
-    alfars_core::temporal::shanghai_date(at).map_err(|detail| UniverseError::Coverage {
-        detail: detail.into(),
-    })
+fn shanghai_date(at: alfars_core::time::Timestamp) -> Result<Date, UniverseError> {
+    at.date_in(alfars_core::time::MarketTz::AsiaShanghai)
+        .map_err(|detail| UniverseError::Coverage {
+            detail: detail.to_string(),
+        })
 }
 
 #[cfg(test)]

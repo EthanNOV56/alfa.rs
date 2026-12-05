@@ -29,9 +29,7 @@ use super::{
     ResearchWorkerLeaseRequest, ResearchWorkerLeaseResponse, ResearchWorkerOperatingSystem,
     ResearchWorkerPlatform, ResearchWorkerSession,
 };
-use alfars_core::resource::{
-    AllocationLedger, BoundedJsonLimits, FixedNodeProbe, parse_bounded_json,
-};
+use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
 use alfars_data::{MiningDataSnapshotManifest, MiningDateImage};
 use alfars_persistence::{
     ResearchTransferBlobDescriptor, ResearchTransferMediaType, ResearchTransferStore,
@@ -95,34 +93,12 @@ fn decode_json<T: DeserializeOwned>(bytes: &[u8], maximum: usize) -> Result<T, L
             "worker response exceeds its byte cap",
         ));
     }
-    let mut ledger = AllocationLedger::new(maximum);
-    let value = parse_bounded_json(
-        bytes,
-        BoundedJsonLimits {
-            max_input_bytes: maximum,
-            max_depth: 128,
-            max_string_bytes: 4_096,
-            max_number_bytes: 64,
-            max_container_entries: 2_000_000,
-            max_total_entries: 2_000_000,
-            max_total_values: 4_000_000,
-        },
-        &mut ledger,
-    )
-    .map_err(|error| {
+    deserialize_json_bounded(bytes, JsonLimits::new(maximum, 128)).map_err(|error| {
         worker_error(
             DistributedResearchErrorCode::InvalidRequest,
-            format!("bounded worker response parse failed: {error}"),
+            format!("bounded worker response decode failed: {error}"),
         )
-    })?;
-    value
-        .deserialize_owned(&mut ledger, &mut FixedNodeProbe::disabled())
-        .map_err(|error| {
-            worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                format!("bounded worker response decode failed: {error}"),
-            )
-        })
+    })
 }
 
 #[derive(Debug)]
@@ -690,7 +666,7 @@ fn worker_declaration(
     #[cfg(feature = "gpu")]
     feature.update(b"gpu\n");
     let feature_fingerprint = format!("{:x}", feature.finalize());
-    let code_git_hash = alfars_core::build_info::git_hash().to_string();
+    let code_git_hash = alfars_core::provenance::git_hash().to_string();
     if code_git_hash.len() != 40 || !valid_sha256(&cargo_lock_sha256) {
         return Err(worker_error(
             DistributedResearchErrorCode::UnsupportedCapability,
@@ -703,7 +679,7 @@ fn worker_declaration(
         build: ResearchWorkerBuild {
             code_git_hash,
             cargo_lock_sha256,
-            rustc_semver: alfars_core::build_info::rustc_semver().to_string(),
+            rustc_semver: alfars_core::provenance::rustc_semver().to_string(),
             feature_fingerprint,
             binary_sha256,
         },

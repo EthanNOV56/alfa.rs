@@ -2,7 +2,7 @@
 use super::*;
 use crate::tushare::{hive, state::FetchLock};
 use crate::{account_market, backup_listings, factor_coverage, factor_state};
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -453,7 +453,7 @@ mod tests {
         let calendar = bound_calendar
             .semantics()
             .trading_days_in(
-                alfars_core::temporal::DateRange::new(
+                alfars_core::time::DateRange::new(
                     Date::from_civil(2009, 12, 1).unwrap(),
                     Date::from_civil(2025, 12, 31).unwrap(),
                 )

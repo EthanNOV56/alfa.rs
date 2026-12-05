@@ -1,7 +1,7 @@
 //! Rituals: tickets, incidents and false-positive closure (audit-surface §1.7;
 //! algo A-07).
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RitualKind {
@@ -54,7 +54,7 @@ mod lane4_tests {
     use super::*;
     use crate::{AuditEngine, SignerHandle};
     use alfars_core::ids::StorageHandle;
-    use alfars_core::temporal::FrozenClock;
+    use alfars_core::time::FrozenClock;
 
     #[test]
     fn ritual_false_positive_closed() {

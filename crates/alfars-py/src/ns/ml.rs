@@ -11,7 +11,7 @@ use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyModule, PyString};
 
-use alfars_core::temporal::Date;
+use alfars_core::time::{MarketTz, TradingDate};
 use alfars_data::MissingReason;
 use alfars_data::dataspec::redact_sensitive;
 use alfars_lab::{
@@ -536,15 +536,17 @@ impl PyMlNS {
                 "ml.export_bundle requires a research cutoff (call lab.set_cutoff(...) first)",
             )
         })?;
-        let cutoff_day = (cutoff_as_of.micros() / 86_400_000_000) as u32;
-        let cutoff_date = Date::from_days(cutoff_day);
+        let cutoff_date = cutoff_as_of
+            .date_in(MarketTz::Utc)
+            .map_err(|e| PyValueError::new_err(format!("research cutoff out of range: {e}")))?;
+        let cutoff_td = TradingDate::from(cutoff_date);
         if let Some(last_date) = dates.last()
-            && last_date.date() > cutoff_date
+            && *last_date > cutoff_td
         {
             return Err(lab_err(LabError::Lookahead {
                 detail: format!(
                     "ml.export_bundle: factor max date {} exceeds Lab research cutoff {}",
-                    alfars_lab::t2_weights::format_ymd(last_date.date()),
+                    crate::conversions::fmt_trading_day(last_date),
                     alfars_lab::t2_weights::format_ymd(cutoff_date),
                 ),
             }));
@@ -655,7 +657,7 @@ impl PyMlNS {
             .collect();
         let date_strs: Vec<String> = dates
             .iter()
-            .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
+            .map(crate::conversions::fmt_trading_day)
             .collect();
 
         let tnf = tn

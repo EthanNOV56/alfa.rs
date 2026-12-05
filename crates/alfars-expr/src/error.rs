@@ -1,6 +1,6 @@
 //! Unified error type for the expression module (expr-surface §1.8).
 
-use alfars_core::temporal::{Frequency, TradingDate};
+use alfars_core::time::{Frequency, TradingDate};
 
 use super::version::{FactorVersion, GoldenDiffReport};
 

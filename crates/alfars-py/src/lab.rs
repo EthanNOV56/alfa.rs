@@ -14,7 +14,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDateTime, PyDict, PyString, PyType};
 
 use alfars_audit::{AuditEngine, SignerHandle};
-use alfars_core::temporal::{Clock, DateRange, SystemClock, Timestamp};
+use alfars_core::time::{Clock, DateRange, SystemClock, Timestamp};
 use alfars_data::StorageHandle;
 use alfars_data::dataspec::UniverseSpec;
 use alfars_lab::{AlfarsLab, LabError, TaskId, TaskKind};
@@ -956,8 +956,8 @@ impl PyLab {
     fn refresh(&self, portfolio_id: String, window: (u64, u64)) -> PyResult<String> {
         let mut lab = checked_lab(&self.inner)?;
         let range = DateRange::new(
-            alfars_core::temporal::Date::from_days(window.0 as u32),
-            alfars_core::temporal::Date::from_days(window.1 as u32),
+            alfars_core::time::Date::from_days(window.0 as u32),
+            alfars_core::time::Date::from_days(window.1 as u32),
         )
         .ok_or_else(|| PyValueError::new_err("window start > end"))?;
         Ok(lab
@@ -970,8 +970,8 @@ impl PyLab {
     fn paper_session(&self, plan_id: String, window: (u64, u64)) -> PyResult<PyPaperSession> {
         let mut lab = checked_lab(&self.inner)?;
         let range = DateRange::new(
-            alfars_core::temporal::Date::from_days(window.0 as u32),
-            alfars_core::temporal::Date::from_days(window.1 as u32),
+            alfars_core::time::Date::from_days(window.0 as u32),
+            alfars_core::time::Date::from_days(window.1 as u32),
         )
         .ok_or_else(|| PyValueError::new_err("window start > end"))?;
         Ok(PyPaperSession {

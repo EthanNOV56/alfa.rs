@@ -15,7 +15,7 @@ use arrow::array::Array;
 use chrono::NaiveDate;
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::{Date, DateRange, Frequency, Timestamp};
+use alfars_core::time::{Date, DateRange, Frequency, Timestamp};
 
 use crate::config::{assemble_schema_map, derive_dataset_contract};
 use crate::sources::{ParquetFileSource, stable_category_hash_i64, stable_instrument_id};
@@ -393,7 +393,7 @@ impl DataSource for InMemoryTableSource {
             }
             let row_date = Date::from_days(day_i32 as u32);
             if let Some(w) = window
-                && (row_date < w.start || row_date > w.end)
+                && (row_date < w.start() || row_date > w.end())
             {
                 continue;
             }

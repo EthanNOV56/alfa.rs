@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use alfars_core::temporal::{Date, Frequency, Timestamp, TradingDate};
+use alfars_core::time::{Date, Frequency, Timestamp, TradingDate};
 use alfars_data::sources::stable_category_hash_i64;
 use alfars_data::{
     AssetClass, BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion,
@@ -121,7 +121,7 @@ fn make_panel_with_dates(dates: Vec<TradingDate>, mut fields: Vec<(&str, Vec<Vec
 fn make_panel(fields: Vec<(&str, Vec<Vec<f64>>)>) -> Panel {
     let row_count = fields[0].1.len();
     let dates = (1..=row_count)
-        .map(|day| TradingDate::from_u64(19_000 + day as u64))
+        .map(|day| TradingDate::from_days(19_000 + day as u64))
         .collect::<Vec<_>>();
     make_panel_with_dates(dates, fields)
 }
@@ -316,7 +316,7 @@ fn af066_ts_core_ops_min_samples_parity_and_nan_comparisons() {
     ];
     let td: Vec<TradingDate> = dates
         .iter()
-        .map(|d| TradingDate::from_u64(d.days() as u64))
+        .map(|d| TradingDate::from_days(d.days() as u64))
         .collect();
     let d_start = vec![
         vec![dates[0].days() as f64],
@@ -1084,7 +1084,7 @@ fn af082_cal_trading_days_between_yyyymmdd_and_truncation_invariance() {
         .iter()
         .map(|&(y, m, d)| {
             let day = Date::from_civil(y, m, d).expect("valid civil date");
-            TradingDate::from_u64(u64::from(day.days()))
+            TradingDate::from_days(u64::from(day.days()))
         })
         .collect();
     let full_cal: Arc<[i32]> = Arc::from(

@@ -12,7 +12,7 @@ use super::{
     AssembledDataEnv, DataError, InstrumentId, PanelCore, PanelWire, StablePanelVersion,
     StablePriceBasis, VersionedPanelInput,
 };
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 
 #[cfg(any(test, feature = "test-support"))]
 #[path = "share_scale_tests.rs"]
@@ -240,7 +240,10 @@ impl DailyShareScale {
             return Err(invalid("owner declaration or shape mismatch"));
         }
         for (date, (path, fingerprint)) in self.dates.iter().zip(&self.partitions) {
-            let ymd = date.date().as_naive().format("%Y%m%d");
+            let ymd = alfars_core::time::Date::try_from(*date)
+                .and_then(chrono::NaiveDate::try_from)
+                .map_err(|e| invalid(e.to_string()))?
+                .format("%Y%m%d");
             if *path != format!("adj_factor/trade_date={ymd}/{ymd}.parquet") || !digest(fingerprint)
             {
                 return Err(invalid("partition identity differs from date axis"));
@@ -322,7 +325,11 @@ pub(super) fn read_factors(
     output: &mut [Option<f64>],
     budget: usize,
 ) -> Result<(String, String), DataError> {
-    let ymd = date.date().as_naive().format("%Y%m%d").to_string();
+    let ymd = alfars_core::time::Date::try_from(date)
+        .and_then(chrono::NaiveDate::try_from)
+        .map_err(|e| invalid(e.to_string()))?
+        .format("%Y%m%d")
+        .to_string();
     let logical = format!("adj_factor/trade_date={ymd}/{ymd}.parquet");
     let bytes =
         super::account_market::read_regular_nofollow(root, &format!("hive/{logical}"), budget / 4)?;
@@ -422,8 +429,11 @@ impl AssembledDataEnv {
             allocation_budget_bytes as u64,
         )? as usize;
         let versions_size = panels.iter().try_fold(0usize, |sum, p| {
-            sum.checked_add(alfars_core::resource::live_bytes(&p.version).map_err(|_| resource())?)
-                .ok_or_else(resource)
+            sum.checked_add(
+                alfars_core::codec::canonical_json::canonical_json_exact_len(&p.version)
+                    .map_err(|_| resource())?,
+            )
+            .ok_or_else(resource)
         })?;
         let retained = cells
             .checked_mul(160)
@@ -443,7 +453,7 @@ impl AssembledDataEnv {
         let versions = panels.map(|p| p.version.clone());
         let expected_context = self.code_history_snapshot(
             &close.version.calendar.source_name,
-            Some(alfars_core::temporal::Timestamp::from_micros(
+            Some(alfars_core::time::Timestamp::from_micros(
                 close.version.as_of_micros,
             )),
         )?;
@@ -491,7 +501,7 @@ impl AssembledDataEnv {
         {
             return Err(invalid("dataset/source handle mismatch"));
         }
-        let as_of = alfars_core::temporal::Timestamp::from_micros(versions[0].as_of_micros);
+        let as_of = alfars_core::time::Timestamp::from_micros(versions[0].as_of_micros);
         if source_name != &close.version.calendar.source_name
             && (self.security_code_history(source_name).is_some()
                 || self

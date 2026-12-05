@@ -618,7 +618,7 @@ fn controlled_opt_complete_input_replay_real() {
 
 fn replay_real(across_boundary: bool) {
     use alfars_audit::{AuditEngine, SignerHandle};
-    use alfars_core::temporal::{Date, SystemClock, Timestamp};
+    use alfars_core::time::{Date, SystemClock, Timestamp};
     use alfars_data::StorageHandle;
     use alfars_persistence::PersistenceStore;
 
@@ -915,7 +915,7 @@ fn controlled_opt_report_reopen_real(
                 ((2020, 1, 2), "603799.SH", true),
                 ((2020, 1, 3), "603799.SH", false),
             ] {
-                let date = alfars_core::temporal::Date::from_civil(date.0, date.1, date.2).unwrap();
+                let date = alfars_core::time::Date::from_civil(date.0, date.1, date.2).unwrap();
                 if diagnostic["date"].as_u64() != Some(date.days().into()) {
                     continue;
                 }

@@ -34,7 +34,7 @@ pub enum PreemptionPolicy {
 pub struct CascadeControl {
     pub max_recompute: usize,
     pub storm_guard: bool,
-    pub at: alfars_core::temporal::Timestamp,
+    pub at: alfars_core::time::Timestamp,
 }
 
 /// Convenience constructor used by tests and bindings.

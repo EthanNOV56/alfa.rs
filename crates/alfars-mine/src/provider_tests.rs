@@ -5,7 +5,7 @@ use super::*;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use alfars_core::temporal::{Date, DateRange};
+use alfars_core::time::{Date, DateRange};
 
 const DEEPSEEK_CONFIG: &str = r#"
 [mine.providers.deepseek]

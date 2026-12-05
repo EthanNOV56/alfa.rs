@@ -11,7 +11,7 @@ use chrono::NaiveDate;
 use regex::Regex;
 
 use alfars_audit::{AuditEngine, SignerHandle};
-use alfars_core::temporal::{Clock, Date, DateRange, SystemClock, Timestamp};
+use alfars_core::time::{Clock, Date, DateRange, SystemClock, Timestamp};
 use alfars_data::dataspec::{
     AssembledDataSpec, ColumnData, DataSpec, DataTable, ForeignAsset, InMemoryEnvMeta,
     InMemoryEnvOptions, Stage1Output, TableSource, apply_post_derived_and_finalize,
@@ -54,7 +54,7 @@ pub fn cutoff_date_to_timestamp(d: NaiveDate) -> Timestamp {
     Timestamp::from_micros(micros)
 }
 
-/// Convert a `NaiveDate` to `alfars_core::temporal::Date`.
+/// Convert a `NaiveDate` to `alfars_core::time::Date`.
 pub fn naive_date_to_core_date(d: NaiveDate) -> Date {
     Date::from_days(naive_date_to_epoch_days(d).max(0) as u32)
 }
@@ -986,10 +986,11 @@ impl AlfarsLab {
         };
 
         if let Some((start, end)) = effective_data_range {
-            lab.set_data_range(DateRange {
-                start: naive_date_to_core_date(start),
-                end: naive_date_to_core_date(end),
+            let dr = DateRange::new(naive_date_to_core_date(start), naive_date_to_core_date(end))
+                .ok_or_else(|| {
+                LabError::Internal("effective data range is descending".into())
             })?;
+            lab.set_data_range(dr)?;
         }
 
         Ok(DirectLabBuildResult {

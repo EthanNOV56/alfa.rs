@@ -375,7 +375,7 @@ impl AlfarsLab {
             phase_owners: phase_owners.into_iter().collect(),
             required_fields: declaration.required_fields,
             cutoff_micros: cutoff.micros(),
-            source_build: alfars_core::build_info::source_build_id().into(),
+            source_build: alfars_core::provenance::source_build_id().into(),
             namespace: journal.journal.store.config().research_namespace.clone(),
             warehouse_root: journal
                 .journal
@@ -451,7 +451,7 @@ impl AlfarsLab {
             || plan.profile != *profile
             || plan.namespace != store.config().research_namespace
             || plan.warehouse_root != store.config().root.to_string_lossy()
-            || plan.source_build != alfars_core::build_info::source_build_id()
+            || plan.source_build != alfars_core::provenance::source_build_id()
             || self
                 .cutoff
                 .is_some_and(|cutoff| cutoff.micros() != plan.cutoff_micros)
@@ -511,6 +511,7 @@ impl AlfarsLab {
                 .candidate_panel
                 .instruments
                 .iter()
+                .copied()
                 .map(alfars_data::InstrumentId::as_u64)
                 .collect(),
             generation: owner.input.generation,
@@ -669,6 +670,7 @@ impl AlfarsLab {
             .instruments
             .iter()
             .chain(&validation.input.candidate_panel.instruments)
+            .copied()
             .map(alfars_data::InstrumentId::as_u64)
             .collect::<BTreeSet<_>>();
         if union

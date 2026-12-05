@@ -2,7 +2,7 @@
 //! event-archive.md scope exclusion).
 
 use alfars_core::contracts::diag_ids::{DiagReportId, LifecycleLabel, LifecycleTransition};
-use alfars_core::temporal::{DateRange, Timestamp};
+use alfars_core::time::{DateRange, Timestamp};
 use std::sync::{Arc, Mutex};
 
 use super::AuditState;

@@ -2,7 +2,7 @@
 //! algo lab-orchestration A-06).
 
 use alfars_audit::ApprovalId;
-use alfars_core::temporal::{DateRange, Timestamp};
+use alfars_core::time::{DateRange, Timestamp};
 
 /// Release plan. B4 finalizes `version`/`config_version` as required inputs:
 /// design 14 F44/G19 bind the release version with the config version before

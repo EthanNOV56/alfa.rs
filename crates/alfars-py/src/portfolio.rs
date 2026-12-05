@@ -4,7 +4,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDateTime, PyModule, PyTuple};
 
-use alfars_core::temporal::{DateRange, Duration, Timestamp};
+use alfars_core::time::{DateRange, Duration, Timestamp};
 use alfars_lab::{RetryPolicy, TaskId, TaskKind, TaskSpec};
 
 use super::factor::PyBacktestReport;
@@ -50,6 +50,7 @@ impl PyBook {
             PyBookInner::Neutral { book, .. } => book
                 .assets()
                 .iter()
+                .copied()
                 .map(alfars_data::InstrumentId::as_u64)
                 .collect(),
         }
@@ -518,10 +519,10 @@ impl PyPortfolioConfig {
     }
 }
 
-pub(super) fn portfolio_side_name(side: alfars_portfolio::Side) -> &'static str {
+pub(super) fn portfolio_side_name(side: alfars_portfolio::OrderSide) -> &'static str {
     match side {
-        alfars_portfolio::Side::Buy => "buy",
-        alfars_portfolio::Side::Sell => "sell",
+        alfars_portfolio::OrderSide::Buy => "buy",
+        alfars_portfolio::OrderSide::Sell => "sell",
     }
 }
 
@@ -785,6 +786,7 @@ impl PyPortfolio {
             .map(|assets| {
                 assets
                     .iter()
+                    .copied()
                     .map(alfars_data::InstrumentId::as_u64)
                     .collect()
             })

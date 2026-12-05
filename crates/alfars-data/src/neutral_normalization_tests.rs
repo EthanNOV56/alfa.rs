@@ -8,7 +8,7 @@ use super::{BenchmarkWeightSnapshot, PitSourceIdentity};
 use crate::sources::stable_instrument_id;
 use crate::tushare::{hive, source::required_date_text};
 use crate::universe::{cell_f64, cell_str};
-use alfars_core::temporal::{Date, TradingDate};
+use alfars_core::time::{Date, TradingDate};
 
 #[derive(Deserialize)]
 struct Golden {

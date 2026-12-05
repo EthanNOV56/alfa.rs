@@ -2,7 +2,7 @@
 //! algo A-04).
 
 use alfars_core::ids::DataVersion;
-use alfars_core::temporal::{DateRange, ResearchCutoff, Timestamp};
+use alfars_core::time::{DateRange, ResearchCutoff, Timestamp};
 use std::sync::{Arc, Mutex};
 
 use super::error::PersistenceError;
@@ -46,7 +46,7 @@ pub struct ExperimentInputs {
 /// cr-055 (T3): the code git hash embedded by build.rs ("unknown" when the
 /// build ran without .git — declared fallback, never guessed).
 pub fn code_git_hash() -> &'static str {
-    alfars_core::build_info::git_hash()
+    alfars_core::provenance::git_hash()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,14 +193,14 @@ impl ExperimentStore {
         cmp(
             "inputs",
             "range.start",
-            stored.inputs.range.start.0 as f64,
-            record.inputs.range.start.0 as f64,
+            stored.inputs.range.start().days() as f64,
+            record.inputs.range.start().days() as f64,
         );
         cmp(
             "inputs",
             "range.end",
-            stored.inputs.range.end.0 as f64,
-            record.inputs.range.end.0 as f64,
+            stored.inputs.range.end().days() as f64,
+            record.inputs.range.end().days() as f64,
         );
         cmp(
             "inputs",
@@ -248,7 +248,7 @@ fn bool_num(b: bool) -> f64 {
 mod lane4_tests {
     use super::*;
     use alfars_core::ids::{DatasetHandle, SchemaVersion, StorageHandle};
-    use alfars_core::temporal::{Date, Timestamp};
+    use alfars_core::time::{Date, Timestamp};
 
     fn store() -> PersistenceStore {
         PersistenceStore::new(StorageHandle(1), "v1".into())
@@ -271,7 +271,7 @@ mod lane4_tests {
                     created_at: Timestamp(1),
                     supersedes: None,
                 },
-                range: alfars_core::temporal::DateRange {
+                range: alfars_core::time::DateRange {
                     start: Date(1),
                     end: Date(2),
                 },

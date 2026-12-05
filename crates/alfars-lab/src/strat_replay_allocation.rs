@@ -30,14 +30,15 @@ pub(super) fn panel_bytes(panel: &VersionedPanelInput) -> Result<usize, LabError
         )?,
         mul(
             core.dates.capacity(),
-            std::mem::size_of::<alfars_core::temporal::TradingDate>(),
+            std::mem::size_of::<alfars_core::time::TradingDate>(),
         )?,
         mul(
             core.instruments.capacity(),
             std::mem::size_of::<alfars_data::InstrumentId>(),
         )?,
         mul(
-            alfars_core::resource::live_bytes(&panel.version).map_err(resource)?,
+            alfars_core::codec::canonical_json::canonical_json_exact_len(&panel.version)
+                .map_err(resource)?,
             8,
         )?,
     ])

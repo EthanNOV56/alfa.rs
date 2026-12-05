@@ -1,7 +1,7 @@
 //! Constraints and budgets (risk-surface §1.2; algo constraints A-01).
 
 use alfars_core::contracts::strat_risk_ids::NetPositionView;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 use super::RiskDecision;
 

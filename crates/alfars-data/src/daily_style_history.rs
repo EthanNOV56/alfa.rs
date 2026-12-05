@@ -2,7 +2,7 @@
 use super::*;
 use crate::factor_inputs::DailyFactorInputs;
 use crate::universe::{ResolvedUniverseSelection, UniverseLake};
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 use std::ops::Range;
 
 pub struct DailyStyleHistory<'a> {
@@ -99,7 +99,7 @@ pub(super) fn benchmark_budget(
     ] {
         if !dates
             .iter()
-            .any(|day| (day.date() < sw2021_cutoff) == legacy)
+            .any(|day| (*day < TradingDate::from(sw2021_cutoff)) == legacy)
         {
             continue;
         }
@@ -205,7 +205,7 @@ impl AssembledDataEnv {
                 .map(Timestamp::from_micros)
                 .ok_or_else(|| invalid("benchmark date overflow"))?;
             visibility
-                .check_query_point(&at)
+                .check_query_point(at)
                 .map_err(|e| invalid(e.to_string()))?;
             let (benchmark, codes) = lake
                 .benchmark_weights_at(visibility, at, "000300.SH")
@@ -338,7 +338,7 @@ impl AssembledDataEnv {
             .iter()
             .map(|at| {
                 visibility
-                    .check_query_point(at)
+                    .check_query_point(*at)
                     .map_err(|e| invalid(e.to_string()))?;
                 shanghai_trading_date(*at).map_err(|e| invalid(e.to_string()))
             })
@@ -352,8 +352,9 @@ impl AssembledDataEnv {
         let last_day = days
             .last()
             .ok_or_else(|| invalid("at least one rebalance date is required"))?;
+        let last_day_date = Date::try_from(*last_day).map_err(|e| invalid(e.to_string()))?;
         let all_dates = calendar.semantics().trading_days_in(
-            DateRange::new(Date::from_days(0), last_day.date())
+            DateRange::new(Date::from_days(0), last_day_date)
                 .ok_or_else(|| invalid("invalid rebalance date"))?,
         );
         let mut windows = days
@@ -385,8 +386,11 @@ impl AssembledDataEnv {
         let (Some(first_date), Some(last_date)) = (dates.first(), dates.last()) else {
             return Err(invalid("at least two prior trading dates are required"));
         };
-        let window = DateRange::new(first_date.date(), last_date.date())
-            .ok_or_else(|| invalid("invalid history date range"))?;
+        let window = DateRange::new(
+            Date::try_from(*first_date).map_err(|e| invalid(e.to_string()))?,
+            Date::try_from(*last_date).map_err(|e| invalid(e.to_string()))?,
+        )
+        .ok_or_else(|| invalid("invalid history date range"))?;
         let context_budget =
             self.code_history_budget(calendar.lineage().source(), 4, cap as u64)? as usize;
         let planning_lake = self.universe_lake_as_of(Some(as_of))?;
@@ -447,6 +451,8 @@ impl AssembledDataEnv {
             })?);
         }
         for (row, day) in days.iter().enumerate() {
+            let rank_date =
+                Date::try_from(dates[windows[row].end - 1]).map_err(|e| invalid(e.to_string()))?;
             if ranked {
                 let remaining = cap
                     .checked_sub(report_reserve)
@@ -454,20 +460,21 @@ impl AssembledDataEnv {
                     .ok_or_else(|| limited("rank planning owners exceed cap"))?;
                 super::super::factor_coverage::ranked_members_budget(
                     &ranking_root,
-                    &[dates[windows[row].end - 1].date()],
+                    &[rank_date],
                     4000,
                     remaining as u64,
                 )?;
             }
+            let member_date = if ranked {
+                rank_date
+            } else {
+                Date::try_from(*day).map_err(|e| invalid(e.to_string()))?
+            };
             let current = planning_lake
                 .members(
                     selection.resolved_base(),
                     selection.sorted_excludes(),
-                    if ranked {
-                        dates[windows[row].end - 1].date()
-                    } else {
-                        day.date()
-                    },
+                    member_date,
                 )
                 .map_err(|e| invalid(e.to_string()))?
                 .into_iter()
@@ -689,7 +696,8 @@ impl DailyStyleHistory<'_> {
             .times
             .get(row)
             .ok_or_else(|| invalid("projection row out of bounds"))?;
-        let ranking_day = self.inputs.dates()[self.windows[row].end - 1].date();
+        let ranking_day = Date::try_from(self.inputs.dates()[self.windows[row].end - 1])
+            .map_err(|e| invalid(e.to_string()))?;
         if self.selection.resolved_base() == "free_cap_top(4000)" {
             let root = self
                 .env
@@ -701,18 +709,18 @@ impl DailyStyleHistory<'_> {
                 cap as u64,
             )?;
         }
+        let member_date = if self.selection.resolved_base() == "000300.SH" {
+            let td = shanghai_trading_date(at).map_err(|e| invalid(e.to_string()))?;
+            Date::try_from(td).map_err(|e| invalid(e.to_string()))?
+        } else {
+            ranking_day
+        };
         let current = self
             .lake
             .members(
                 self.selection.resolved_base(),
                 self.selection.sorted_excludes(),
-                if self.selection.resolved_base() == "000300.SH" {
-                    shanghai_trading_date(at)
-                        .map_err(|e| invalid(e.to_string()))?
-                        .date()
-                } else {
-                    ranking_day
-                },
+                member_date,
             )
             .map_err(|e| invalid(e.to_string()))?
             .into_iter()
@@ -1044,9 +1052,10 @@ impl DailyStyleHistory<'_> {
             let root = self
                 .env
                 .strict_tushare_root(self.env.bound_calendar()?.lineage().source())?;
+            let last_civil = Date::try_from(*last_date).map_err(|e| invalid(e.to_string()))?;
             super::super::factor_coverage::ranked_members_budget(
                 &root,
-                &[last_date.date()],
+                &[last_civil],
                 4000,
                 cap as u64,
             )?;
@@ -1055,7 +1064,7 @@ impl DailyStyleHistory<'_> {
                 .members(
                     self.selection.resolved_base(),
                     self.selection.sorted_excludes(),
-                    last_date.date(),
+                    last_civil,
                 )
                 .map_err(|e| invalid(e.to_string()))?
                 .into_iter()
@@ -1112,8 +1121,11 @@ impl DailyStyleHistory<'_> {
         let grant = cap
             .checked_sub(metadata)
             .ok_or_else(|| limited("style slice metadata exceeds cap"))?;
-        let slice_range = DateRange::new(first_date.date(), last_date.date())
-            .ok_or_else(|| invalid("invalid style history slice window"))?;
+        let slice_range = DateRange::new(
+            Date::try_from(*first_date).map_err(|e| invalid(e.to_string()))?,
+            Date::try_from(*last_date).map_err(|e| invalid(e.to_string()))?,
+        )
+        .ok_or_else(|| invalid("invalid style history slice window"))?;
         let panel = self.inputs.research_window_panel(
             self.env,
             &["close", "total_mv", "turnover_rate", "pb"].map(FieldName::new),

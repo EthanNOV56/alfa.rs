@@ -7,7 +7,7 @@ use super::super::strat_lgbm_research::{StratResearchWindow, check_label_version
 use super::super::{AlfarsLab, LabError, StratLgbmResearch, StratLibrarySelection, StratPreview};
 use super::parallel::{FeatureJob, ResearchPool, Workers, feature_batch, feature_stream};
 use super::{FittedScores, PREDICTION_ROWS};
-use alfars_core::temporal::DateRange;
+use alfars_core::time::DateRange;
 use alfars_data::{FieldName, MissingReason, PanelPriceBasis, StablePanelVersion};
 use alfars_diag::{LabelCaliber, build_factor_label_evidence};
 use alfars_expr::eval::{EvalEngine, ExprInput, PreparedEvalRequest, ScalarPartition};
@@ -439,7 +439,7 @@ pub(crate) fn library_labels(
     factor: &FactorValueRecord,
     calculation_window: DateRange,
     remaining: u64,
-    context: alfars_core::temporal::ResearchCtx,
+    context: alfars_core::time::ResearchCtx,
 ) -> Result<alfars_diag::FactorLabelEvidence, LabError> {
     env.onboarding_inputs = Some(Arc::clone(inputs));
     env.onboarding_execution_window = Some(calculation_window);
@@ -478,7 +478,7 @@ fn dump_catalog_oracle(
     else {
         return Ok(());
     };
-    if inference_window.end != alfars_core::temporal::Date::from_civil(2020, 1, 17).unwrap()
+    if Some(inference_window.end()) != alfars_core::time::Date::from_civil(2020, 1, 17)
         && std::env::var_os("ALFARS_TEST_RANKED_CATALOG_CONFIG").is_none()
     {
         return Ok(());
@@ -667,9 +667,9 @@ struct PreparedLibraryResearch {
     )>,
     required: BTreeMap<String, String>,
     calculation_window: DateRange,
-    context: alfars_core::temporal::ResearchCtx,
-    as_of: alfars_core::temporal::Timestamp,
-    visibility: alfars_core::temporal::VisibilityCtx,
+    context: alfars_core::time::ResearchCtx,
+    as_of: alfars_core::time::Timestamp,
+    visibility: alfars_core::time::VisibilityCtx,
     coverage: alfars_data::factor_coverage::DailyFactorCoverage,
     date_count: usize,
     assets: usize,
@@ -689,8 +689,8 @@ fn validate_catalog_windows(
     fit_window: DateRange,
     inference_window: DateRange,
 ) -> Result<(), LabError> {
-    if fit_window.end < selection.summary.selection_window.end
-        || inference_window.start <= selection.summary.selection_window.end
+    if fit_window.end() < selection.summary.selection_window.end()
+        || inference_window.start() <= selection.summary.selection_window.end()
     {
         return Err(invalid(
             "catalog selection window must end before inference and no later than fit end",
@@ -801,7 +801,7 @@ impl AlfarsLab {
         }
         Ok(serde_json::json!({
             "schema": "selected-library-preparation-admission.v1",
-            "compiled_source": alfars_core::build_info::source_build_id(),
+            "compiled_source": alfars_core::provenance::source_build_id(),
             "plan_id": selection.summary.plan_id,
             "selected_definition_ids": selection.summary.selected.iter()
                 .map(|entry| &entry.definition_id).collect::<Vec<_>>(),
@@ -896,7 +896,7 @@ impl AlfarsLab {
             ("close".to_string(), "CNY".to_string()),
             ("prev_close".to_string(), "CNY".to_string()),
         ]);
-        let mut calculation_start = fit_window.start;
+        let mut calculation_start = fit_window.start();
         let mut maximum_warmup = 0_u64;
         for index in indices {
             let selected = frozen.candidate(index);
@@ -910,7 +910,7 @@ impl AlfarsLab {
                 )));
             }
             maximum_warmup = maximum_warmup.max(definition.warmup.minimum_observations);
-            calculation_start = calculation_start.min(selected.calculation_window.start);
+            calculation_start = calculation_start.min(selected.calculation_window.start());
             let saved = &frozen.specifications()[index];
             let candidate = self.factor_library_candidate(
                 selected.definition_id,
@@ -951,9 +951,9 @@ impl AlfarsLab {
             declarations.push((candidate, reservation));
         }
         if let super::ResearchSelection::Catalog(catalog) = &selection {
-            calculation_start = catalog.summary.calculation_window.start;
+            calculation_start = catalog.summary.calculation_window.start();
         }
-        let calculation_window = DateRange::new(calculation_start, inference_window.end)
+        let calculation_window = DateRange::new(calculation_start, inference_window.end())
             .ok_or_else(|| invalid("calculation window is empty"))?;
         let context = self
             .research_ctx()
@@ -968,7 +968,9 @@ impl AlfarsLab {
         }
         eprintln!(
             "LightGBM Data preparation: {} features; {:?} through {:?}",
-            features, calculation_window.start, calculation_window.end
+            features,
+            calculation_window.start(),
+            calculation_window.end()
         );
         let coverage = env
             .env
@@ -1016,10 +1018,10 @@ impl AlfarsLab {
                 .position(|record| record.date == day)
                 .ok_or_else(|| invalid("window endpoint is not an observed trading date"))
         };
-        let fit_start = row_of(fit_window.start)?;
-        let fit_end = row_of(fit_window.end)?;
-        let inference_start = row_of(inference_window.start)?;
-        let inference_end = row_of(inference_window.end)?;
+        let fit_start = row_of(fit_window.start())?;
+        let fit_end = row_of(fit_window.end())?;
+        let inference_start = row_of(inference_window.start())?;
+        let inference_end = row_of(inference_window.end())?;
         if fit_start > fit_end
             || fit_end + 1 != inference_start
             || inference_end + 1 != date_count

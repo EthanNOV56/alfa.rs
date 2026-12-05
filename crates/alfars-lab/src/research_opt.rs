@@ -20,7 +20,7 @@ use alfars_book::{
     KktSolveParams, ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, solve_kkt_section,
     solve_research_qp, solve_risk_budget,
 };
-use alfars_core::temporal::{Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, TradingDate};
+use alfars_core::time::{Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::{InstrumentId, PanelPriceBasis};
 use alfars_executor::{NavAccountConfig, RebalanceSchedule, run_nav_account_closed_loop};
 use alfars_risk::{
@@ -1125,7 +1125,11 @@ fn preload_bare_lagged_fields(
         return Ok((lagged_map, None));
     }
 
-    let window = DateRange::new(dates[0].date(), dates[dates.len() - 1].date())
+    let first_date = Date::try_from(dates[0])
+        .map_err(|e| LabError::Internal(format!("opt preload start date invalid: {e}")))?;
+    let last_date = Date::try_from(dates[dates.len() - 1])
+        .map_err(|e| LabError::Internal(format!("opt preload end date invalid: {e}")))?;
+    let window = DateRange::new(first_date, last_date)
         .ok_or_else(|| LabError::Internal("opt preload window invalid".into()))?;
     materialize_dataset_columns_on_demand(
         env,
@@ -1543,8 +1547,10 @@ fn prepare_opt_context(
         }
     } else if let Some(ref map) = spec.target_sum_by_date {
         let mut out = Vec::with_capacity(n_dates);
-        for d in dates {
-            let ds = format_ymd(d.date());
+        for &d in dates {
+            let ds = Date::try_from(d)
+                .map(format_ymd)
+                .unwrap_or_else(|_| format!("day-{}", d.days()));
             out.push(map.get(&ds).copied().unwrap_or(target_sum_default));
         }
         Some(out)
@@ -1578,8 +1584,10 @@ fn prepare_opt_context(
         }
     } else if let Some(ref map) = spec.gross_limit_by_date {
         let mut out = Vec::with_capacity(n_dates);
-        for d in dates {
-            let ds = format_ymd(d.date());
+        for &d in dates {
+            let ds = Date::try_from(d)
+                .map(format_ymd)
+                .unwrap_or_else(|_| format!("day-{}", d.days()));
             out.push(map.get(&ds).copied().unwrap_or(gross_limit_default));
         }
         Some(out)
@@ -2689,25 +2697,25 @@ fn resolve_date_slice(
         return Err(LabError::Internal("Opt signal has no dates".into()));
     }
     if let Some(target_day) = at {
-        let idx = dates
-            .iter()
-            .position(|d| d.date() == target_day)
-            .ok_or_else(|| {
-                LabError::Internal(format!(
-                    "requested optimization date {} not found in signal dates",
-                    format_ymd(target_day)
-                ))
-            })?;
+        let target_td = TradingDate::from(target_day);
+        let idx = dates.iter().position(|&d| d == target_td).ok_or_else(|| {
+            LabError::Internal(format!(
+                "requested optimization date {} not found in signal dates",
+                format_ymd(target_day)
+            ))
+        })?;
         return Ok((idx, idx));
     }
     if let Some(win) = window {
+        let win_start = TradingDate::from(win.start());
+        let win_end = TradingDate::from(win.end());
         let start = dates
             .iter()
-            .position(|d| d.date() >= win.start)
+            .position(|&d| d >= win_start)
             .ok_or_else(|| LabError::Internal("Opt window contains no trading sessions".into()))?;
         let end = dates
             .iter()
-            .rposition(|d| d.date() <= win.end)
+            .rposition(|&d| d <= win_end)
             .ok_or_else(|| LabError::Internal("Opt window contains no trading sessions".into()))?;
         if start > end {
             return Err(LabError::Internal(
@@ -2838,8 +2846,8 @@ pub(crate) fn resolve_rebalance_anchor_from_dates(
     {
         let epoch_days = (nd - chrono::DateTime::UNIX_EPOCH.date_naive()).num_days();
         if let Ok(days_u32) = u32::try_from(epoch_days) {
-            let anchor_date = Date::from_days(days_u32);
-            if let Some(idx) = dates.iter().position(|d| d.date() >= anchor_date) {
+            let anchor_td = TradingDate::from(Date::from_days(days_u32));
+            if let Some(idx) = dates.iter().position(|&d| d >= anchor_td) {
                 return Some(idx);
             }
         }
@@ -3021,7 +3029,9 @@ pub fn run_research_opt(
         });
     }
     let (start_idx, end_idx) = resolve_date_slice(&signal.dates, window, at)?;
-    check_lookahead(signal.dates[end_idx].date(), cutoff)?;
+    let end_civil = Date::try_from(signal.dates[end_idx])
+        .map_err(|e| LabError::Internal(format!("opt end date out of range: {e}")))?;
+    check_lookahead(end_civil, cutoff)?;
 
     let n = signal.instruments.len();
     if let Some(iw) = initial_weights
@@ -3066,7 +3076,9 @@ pub fn run_research_opt(
             .get(t)
             .copied()
             .ok_or_else(|| LabError::Internal("opt date index out of bounds".into()))?;
-        let d_str = format_ymd(d.date());
+        let d_str = Date::try_from(d)
+            .map(format_ymd)
+            .unwrap_or_else(|_| format!("day-{}", d.days()));
         let (w_t, status, max_res) = if !use_drift_trigger {
             if is_rebalance_day(t, anchor_idx, spec) {
                 let sol = solve_single_date(
@@ -3259,7 +3271,9 @@ pub fn run_closed_loop_opt_backtest(
         .dates
         .get(end_idx)
         .ok_or_else(|| LabError::Internal("end_idx out of bounds".into()))?;
-    check_lookahead(end_date.date(), base_req.research_cutoff)?;
+    let end_civil = Date::try_from(*end_date)
+        .map_err(|e| LabError::Internal(format!("opt backtest end date out of range: {e}")))?;
+    check_lookahead(end_civil, base_req.research_cutoff)?;
 
     let n_assets = signal.instruments.len();
     let slice_dates = signal
@@ -3336,7 +3350,14 @@ pub fn run_closed_loop_opt_backtest(
     };
 
     let mut diag = OptDiagnostics {
-        dates: slice_dates.iter().map(|d| format_ymd(d.date())).collect(),
+        dates: slice_dates
+            .iter()
+            .map(|&d| {
+                Date::try_from(d)
+                    .map(format_ymd)
+                    .unwrap_or_else(|_| format!("day-{}", d.days()))
+            })
+            .collect(),
         n_holdings: vec![0; n_dates],
         turnover_1way: vec![0.0; n_dates],
         turnover_2way: vec![0.0; n_dates],

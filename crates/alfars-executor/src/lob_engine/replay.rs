@@ -8,7 +8,7 @@ use crate::lob_experiment::{
     NativeReplayCursor, NativeState, PROFILE_ID, ReconstructionAvailability, ReconstructionReport,
     Variant, continuous, error,
 };
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use alfars_data::lob_experiment::CorpusCase;
 
 /// Incremental native replay of one immutable, admitted finite corpus selection.

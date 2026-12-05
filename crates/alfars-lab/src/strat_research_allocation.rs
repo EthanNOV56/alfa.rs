@@ -46,7 +46,8 @@ fn bounded_labels(coverage: &DailyFactorCoverage) -> Result<usize, LabError> {
         product(coverage.days.len(), 4096)?,
         product(coverage.symbols.len(), 8192)?,
         product(
-            alfars_core::resource::live_bytes(coverage).map_err(resource)?,
+            alfars_core::codec::canonical_json::canonical_json_exact_len(coverage)
+                .map_err(resource)?,
             8,
         )?,
         8 * alfars_data::SNAPSHOT_OWNER_MAX_BYTES + 2 * alfars_data::SNAPSHOT_DECODE_BYTES,
@@ -194,7 +195,8 @@ impl ResearchAllocation {
             product(days, 128)?,
             product(assets, 2048)?,
             product(
-                alfars_core::resource::live_bytes(coverage).map_err(resource)?,
+                alfars_core::codec::canonical_json::canonical_json_exact_len(coverage)
+                    .map_err(resource)?,
                 8,
             )?,
         ])?;

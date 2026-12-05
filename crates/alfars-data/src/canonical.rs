@@ -16,7 +16,7 @@
 //! the whole seed — value-domain rules belong to a later independent CR.
 
 use super::types::*;
-use alfars_core::temporal::Frequency;
+use alfars_core::time::Frequency;
 use std::collections::HashMap;
 
 /// cr-057alpha §A-ter: code-level seed table, keyed `(frequency, field)`.
@@ -606,7 +606,7 @@ fn derive_vwap_text(row: &mut RawRow) -> Result<(), DataError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_core::temporal::Timestamp;
+    use alfars_core::time::Timestamp;
 
     /// Official Tushare `daily` sample for 000001.SZ / 2018-07-18:
     /// vol=525152.77 hands and amount=460697.377 thousand CNY.

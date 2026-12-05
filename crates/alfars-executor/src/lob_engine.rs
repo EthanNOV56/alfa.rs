@@ -6,7 +6,7 @@
 use crate::lob_experiment::{
     ExperimentError, PROFILE_ID, SourceEndpoint, TargetCommand, error, validate_case,
 };
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use alfars_data::lob_experiment::{
     CaseSelection, CorpusCase, LobVenue, MemberEvidence, MemberKind, RowMeta,
 };
@@ -222,7 +222,8 @@ fn validate_admission(
     if symbol.len() != 9 || !symbol[..6].iter().all(u8::is_ascii_digit) || &symbol[6..] != suffix {
         return Err(error("selection symbol and venue disagree"));
     }
-    let date = case.selection.date.as_naive();
+    let date = chrono::NaiveDate::try_from(case.selection.date)
+        .map_err(|e| error(format!("selection date out of range: {e}")))?;
     let midnight = date
         .and_hms_opt(0, 0, 0)
         .expect("validated date midnight")

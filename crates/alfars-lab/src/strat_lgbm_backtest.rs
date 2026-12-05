@@ -12,7 +12,7 @@ use super::{
     AlfarsLab, LabError, LibraryExecutionOrigin, StratFactorBenchmark, StratLgbmResearch, invalid,
     resource,
 };
-use alfars_core::temporal::{DateRange, TradingDate};
+use alfars_core::time::{Date, DateRange, TradingDate};
 use alfars_data::{
     AdjustmentAnchor, FieldName, InstrumentId, MarketTradableState, PanelPriceBasis,
     ParticipationState, StablePanelVersion, StateBenchmark, VersionedPanelInput,
@@ -86,12 +86,12 @@ fn prepare_execution_prices(
     let parent_first = inputs
         .dates()
         .iter()
-        .position(|day| day.date() == parent_window.start)
+        .position(|day| *day == TradingDate::from(parent_window.start()))
         .ok_or_else(|| invalid("execution demand seeded parent start absent"))?;
     let parent_end = inputs
         .dates()
         .iter()
-        .position(|day| day.date() == parent_window.end)
+        .position(|day| *day == TradingDate::from(parent_window.end()))
         .and_then(|row| row.checked_add(1))
         .ok_or_else(|| invalid("execution demand seeded parent end absent"))?;
     let factory_grant = budget.grant("execution demand factory, inputs still retained");
@@ -353,7 +353,7 @@ impl<'a> FittedScoreSpan<'a> {
         let end = signal
             .rows
             .iter()
-            .position(|date| date.date() == origin.inference_window.start)
+            .position(|date| *date == TradingDate::from(origin.inference_window.start()))
             .filter(|row| *row > first)
             .ok_or_else(|| invalid("fitted replay lacks its adjacent inference boundary"))?;
         let cells = (end - first)
@@ -622,13 +622,13 @@ impl AlfarsLab {
         let frozen = selection.inputs();
         let summary_bytes = match selection {
             super::ResearchSelection::Admitted(value) => {
-                alfars_core::resource::live_bytes(&value.summary)
+                alfars_core::codec::canonical_json::canonical_json_exact_len(&value.summary)
             }
             super::ResearchSelection::Catalog(value) => {
-                alfars_core::resource::live_bytes(&value.summary)
+                alfars_core::codec::canonical_json::canonical_json_exact_len(&value.summary)
             }
             super::ResearchSelection::CatalogRoster(value) => {
-                alfars_core::resource::live_bytes(&value.summary)
+                alfars_core::codec::canonical_json::canonical_json_exact_len(&value.summary)
             }
         }
         .map_err(resource)?;
@@ -641,10 +641,10 @@ impl AlfarsLab {
         let inference_first = signal
             .rows
             .iter()
-            .position(|day| day.date() == origin.inference_window.start)
+            .position(|day| *day == TradingDate::from(origin.inference_window.start()))
             .filter(|row| *row > 0)
             .ok_or_else(|| invalid("model lacks the prior execution session"))?;
-        if signal.rows.last().map(|day| day.date()) != Some(origin.inference_window.end) {
+        if signal.rows.last().copied() != Some(TradingDate::from(origin.inference_window.end())) {
             return Err(invalid("model inference end differs from its origin"));
         }
         let (first, end) = if let Some(window) = opt_window {
@@ -652,8 +652,8 @@ impl AlfarsLab {
                 .fitted
                 .as_ref()
                 .map_or(inference_first, |span| span.first);
-            if window.start < signal.rows[earliest].date()
-                || window.end > origin.inference_window.end
+            if TradingDate::from(window.start()) < signal.rows[earliest]
+                || window.end() > origin.inference_window.end()
             {
                 return Err(invalid(
                     "Opt window must lie inside the native fitted/inference interval",
@@ -662,13 +662,13 @@ impl AlfarsLab {
             let start = signal
                 .rows
                 .iter()
-                .position(|d| d.date() == window.start)
+                .position(|d| *d == TradingDate::from(window.start()))
                 .filter(|row| *row >= earliest)
                 .ok_or_else(|| invalid("Opt start must be a native score session"))?;
             let end = signal
                 .rows
                 .iter()
-                .position(|d| d.date() == window.end)
+                .position(|d| *d == TradingDate::from(window.end()))
                 .map(|row| row + 1)
                 .ok_or_else(|| invalid("Opt end must be an inference session"))?;
             if end - start < 2 {
@@ -688,23 +688,30 @@ impl AlfarsLab {
         let (Some(first_date), Some(last_date)) = (dates.first(), dates.last()) else {
             return Err(invalid("empty execution window"));
         };
-        let window = DateRange::new(first_date.date(), last_date.date())
+        let first_civil =
+            Date::try_from(*first_date).map_err(|_| invalid("invalid execution window start"))?;
+        let last_civil =
+            Date::try_from(*last_date).map_err(|_| invalid("invalid execution window end"))?;
+        let window = DateRange::new(first_civil, last_civil)
             .ok_or_else(|| invalid("invalid execution window"))?;
-        let metadata =
-            alfars_core::resource::live_bytes(&(frozen, &origin.coverage, &origin.required_fields))
-                .map_err(resource)?
-                .checked_add(
-                    summary_bytes
-                        .checked_mul(8)
-                        .ok_or_else(|| resource("replay summary overflow"))?,
-                )
-                .and_then(|bytes| {
-                    dates
-                        .len()
-                        .checked_mul(128)
-                        .and_then(|rows| bytes.checked_add(rows))
-                })
-                .ok_or_else(|| resource("replay metadata overflow"))?;
+        let metadata = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
+            frozen,
+            &origin.coverage,
+            &origin.required_fields,
+        ))
+        .map_err(resource)?
+        .checked_add(
+            summary_bytes
+                .checked_mul(8)
+                .ok_or_else(|| resource("replay summary overflow"))?,
+        )
+        .and_then(|bytes| {
+            dates
+                .len()
+                .checked_mul(128)
+                .and_then(|rows| bytes.checked_add(rows))
+        })
+        .ok_or_else(|| resource("replay metadata overflow"))?;
         let termination_bytes = origin
             .termination_notices
             .as_ref()
@@ -823,13 +830,18 @@ impl AlfarsLab {
         }
         let membership_grant = coverage_grant
             .checked_sub(mul(
-                alfars_core::resource::live_bytes(&(&coverage, &required)).map_err(resource)?,
+                alfars_core::codec::canonical_json::canonical_json_exact_len(&(
+                    &coverage, &required,
+                ))
+                .map_err(resource)?,
                 2,
             )?)
             .ok_or_else(|| resource("execution coverage owners exceed cap"))?;
+        let membership_start = Date::try_from(signal.rows[first])
+            .map_err(|_| invalid("invalid replay membership start"))?;
         let membership_bytes = alfars_data::factor_inputs::research_membership_allocation(
             &coverage,
-            DateRange::new(signal.rows[first].date(), window.end)
+            DateRange::new(membership_start, window.end())
                 .ok_or_else(|| invalid("invalid replay membership interval"))?,
             membership_grant,
         )
@@ -850,15 +862,12 @@ impl AlfarsLab {
         } else {
             membership_lake
         };
+        let participation_dates = signal.rows[first..end]
+            .iter()
+            .map(|d| Date::try_from(*d).map_err(|_| invalid("invalid execution membership date")))
+            .collect::<Result<Vec<_>, _>>()?;
         let participation = membership_lake
-            .participation(
-                &universe.base,
-                &universe.excludes,
-                &signal.rows[first..end]
-                    .iter()
-                    .map(|d| d.date())
-                    .collect::<Vec<_>>(),
-            )
+            .participation(&universe.base, &universe.excludes, &participation_dates)
             .map_err(|e| invalid(format!("execution membership: {e}")))?;
         drop(membership_lake);
         drop(membership_lease);
@@ -879,8 +888,8 @@ impl AlfarsLab {
         loop {
             let before = dependency_symbols.len();
             for term in exchange.terms() {
-                if term.recognition_date() >= window.start
-                    && term.recognition_date() <= window.end
+                if term.recognition_date() >= window.start()
+                    && term.recognition_date() <= window.end()
                     && dependency_symbols.contains(&term.predecessor)
                 {
                     successors.insert(term.successor.clone());
@@ -894,7 +903,7 @@ impl AlfarsLab {
         // Coverage's temporary readers have gone before dense inputs are built.
         // Charge its returned metadata and the exchange owner, then let Data
         // use the whole remaining acquisition grant, including its closing check.
-        let preparation_retained = alfars_core::resource::live_bytes(&(
+        let preparation_retained = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
             &coverage,
             &required,
             &dependency_symbols,
@@ -974,7 +983,9 @@ impl AlfarsLab {
         loop {
             let count = ids.len();
             for term in exchange.terms() {
-                if term.recognition_date() < window.start || term.recognition_date() > window.end {
+                if term.recognition_date() < window.start()
+                    || term.recognition_date() > window.end()
+                {
                     continue;
                 }
                 let predecessor = symbol_to_id
@@ -1038,7 +1049,7 @@ impl AlfarsLab {
         let price_first = inputs
             .dates()
             .iter()
-            .position(|d| d.date() == price_window.start)
+            .position(|d| *d == TradingDate::from(price_window.start()))
             .ok_or_else(|| invalid("execution price start missing"))?;
         let cells = n
             .checked_mul(assets)
@@ -1048,7 +1059,9 @@ impl AlfarsLab {
         } else {
             price_first
         };
-        let state_window = DateRange::new(signal.rows[state_first].date(), window.end)
+        let state_start = Date::try_from(signal.rows[state_first])
+            .map_err(|_| invalid("invalid score-state history start"))?;
+        let state_window = DateRange::new(state_start, window.end())
             .ok_or_else(|| invalid("invalid score-state history window"))?;
         let state_cells = mul(end - state_first, assets)?;
         let participation_bytes = mul(state_cells, std::mem::size_of::<ParticipationState>())?;
@@ -1496,7 +1509,7 @@ impl AlfarsLab {
             "termination_selection":termination_selection,
             "scope":"retrospective continuous T2 research; no borrow availability or financing model",
             "selection": selection_summary, "selection_origin": selection.origin_name(), "anchor": dates[0].days(),
-            "inference_start": origin.inference_window.start.days(), "inference_end": origin.inference_window.end.days(),
+            "inference_start": origin.inference_window.start().days(), "inference_end": origin.inference_window.end().days(),
             "selected_factors": selection.count(), "booksize":booksize,
             "gross_target_exposure":2.0, "net_target_exposure":0.0, "bins":bins, "cost":cost,
             "return_convention":"fixed-capital additive", "benchmark":benchmark,
@@ -1791,8 +1804,11 @@ mod tests {
             assert!((base.normalized_wealth[t] - (1.0 + cumulative)).abs() <= 1e-12);
             previous_value = value;
         }
-        let rights_date = alfars_core::temporal::Date::from_civil(2025, 3, 4).unwrap();
-        if let Some(rights) = dates.iter().position(|day| day.date() == rights_date) {
+        let rights_date = alfars_core::time::Date::from_civil(2025, 3, 4).unwrap();
+        if let Some(rights) = dates
+            .iter()
+            .position(|day| *day == TradingDate::from(rights_date))
+        {
             let old = symbols.iter().position(|s| s == "600837.SH").unwrap();
             let new = symbols.iter().position(|s| s == "601211.SH").unwrap();
             let term = exchange
@@ -1835,12 +1851,12 @@ mod tests {
                 let release = resolution
                     .release_row
                     .expect("genuine March interval releases shares");
-                let available = alfars_core::temporal::Date::from_civil(2025, 3, 17).unwrap();
+                let available = alfars_core::time::Date::from_civil(2025, 3, 17).unwrap();
                 assert_eq!(
                     resolution.release_terms.as_ref().unwrap().available_from,
                     Some(available)
                 );
-                assert!(dates[release].date() >= available);
+                assert!(dates[release] >= TradingDate::from(available));
                 near(
                     resolution.successor_quantity.unwrap(),
                     entitlement / scales[release * assets + new],
@@ -1936,7 +1952,7 @@ mod tests {
     #[test]
     #[ignore = "requires genuine six-factor catalog via ALFARS_TEST_FACTOR_BENCHMARK_CONFIG, PLAN and SELECTION"]
     fn strat_factor_benchmarks_real() {
-        use alfars_core::temporal::Date;
+        use alfars_core::time::Date;
         let (mut lab, plan) = real_lab(
             "ALFARS_TEST_FACTOR_BENCHMARK_CONFIG",
             "ALFARS_TEST_FACTOR_BENCHMARK_PLAN",
@@ -2015,8 +2031,11 @@ mod tests {
                 .backtest_factor_benchmark_interval(score, cap, false)
                 .unwrap();
             assert_eq!(result.dates.len(), 13);
-            assert_eq!(result.dates[0].date(), fit.end);
-            assert_eq!(result.dates.last().unwrap().date(), inference.end);
+            assert_eq!(result.dates[0], TradingDate::from(fit.end()));
+            assert_eq!(
+                *result.dates.last().unwrap(),
+                TradingDate::from(inference.end())
+            );
             assert_eq!(result.nav[0], 1.0);
             assert_eq!(result.gross_nav[0], 1.0);
             assert_eq!(result.benchmark_nav[0], 1.0);
@@ -2092,7 +2111,7 @@ mod tests {
         plan_env: &str,
     ) -> (AlfarsLab, crate::factor_onboarding::OnboardingPlan) {
         use alfars_audit::{AuditEngine, SignerHandle};
-        use alfars_core::temporal::{SystemClock, Timestamp};
+        use alfars_core::time::{SystemClock, Timestamp};
         use alfars_data::StorageHandle;
         use alfars_persistence::PersistenceStore;
         let config = std::path::PathBuf::from(std::env::var_os(config_env).unwrap());
@@ -2129,7 +2148,7 @@ mod tests {
         selection: &super::super::ResearchSelection,
         merger: bool,
     ) {
-        use alfars_core::temporal::Date;
+        use alfars_core::time::Date;
         let cap = 16 * 1024 * 1024 * 1024;
         assert!(
             selection.count() >= 2,
@@ -2177,7 +2196,12 @@ mod tests {
         if merger {
             for day in [4, 17] {
                 let expected = Date::from_civil(2025, 3, day).unwrap();
-                assert!(result.dates.iter().any(|date| date.date() == expected));
+                assert!(
+                    result
+                        .dates
+                        .iter()
+                        .any(|date| *date == TradingDate::from(expected))
+                );
             }
         }
         assert_eq!(result.nav[0], 1.0);

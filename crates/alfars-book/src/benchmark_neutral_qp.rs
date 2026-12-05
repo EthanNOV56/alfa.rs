@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use alfars_core::contracts::data_views::{BenchmarkWeightView, IndustryMembershipView};
 use alfars_core::contracts::expr_ids::FactorReleaseId;
 use alfars_core::contracts::signal::{SignalArtifactRef, SignalValues};
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use alfars_risk::{CovarianceView, ExposurePreprocessDeclaration, StyleExposureView};
 
 use super::{FeasibilityError, Optimizer};
@@ -47,7 +47,7 @@ fn producer_code_hash() -> String {
     let mut hash = Sha256::new();
     hash.update(b"alfars.opt-clarabel-producer\0");
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hash.update(alfars_core::build_info::git_hash().as_bytes());
+    hash.update(alfars_core::provenance::git_hash().as_bytes());
     hash.update(b"clarabel-0.11.1-qdldl");
     finish(hash)
 }
@@ -82,7 +82,6 @@ pub fn derive_weight_artifact_id(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChinaStyleExposureDimension {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub name: String,
     pub release_id: FactorReleaseId,
     pub preprocess: ExposurePreprocessDeclaration,
@@ -91,7 +90,6 @@ pub struct ChinaStyleExposureDimension {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChinaStyleExposureSet {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub dimensions: Vec<ChinaStyleExposureDimension>,
 }
 
@@ -121,13 +119,10 @@ pub struct NeutralConstraintDeclaration {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptRunRequest {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub strat_fingerprint: String,
     pub rebalance_at: Timestamp,
     pub previous_run: Option<OptRunId>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub universe_name: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub return_dataset_name: String,
     pub style_set: ChinaStyleExposureSet,
     pub covariance: alfars_risk::LedoitWolfDeclaration,
@@ -266,7 +261,9 @@ impl NeutralOptInput {
                 reason: "Strat signal has no rebalance row or assets".into(),
             });
         }
-        let rebalance_date = alfars_core::temporal::shanghai_trading_date(request.rebalance_at)
+        let rebalance_date = request
+            .rebalance_at
+            .trading_date_in(alfars_core::time::MarketTz::AsiaShanghai)
             .map_err(|error| FeasibilityError::Declaration {
                 reason: format!("Opt rebalance date is invalid: {error}"),
             })?;
@@ -425,33 +422,21 @@ fn exact_json_bytes(value: &impl Serialize) -> Result<usize, FeasibilityError> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptProblemArtifact {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     request_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     problem_fingerprint: String,
     p_rows: usize,
     p_columns: usize,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     p_colptr: Vec<usize>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     p_rowval: Vec<usize>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     p_nzval: Vec<f64>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     q: Vec<f64>,
     a_rows: usize,
     a_columns: usize,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     a_colptr: Vec<usize>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     a_rowval: Vec<usize>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     a_nzval: Vec<f64>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     b: Vec<f64>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec_string")]
     cones: Vec<String>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     settings: String,
 }
 
@@ -507,11 +492,8 @@ impl OptResourcePlan {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptSolveEvidence {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     request_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     problem_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     status: String,
     iterations: usize,
     objective_value: f64,
@@ -519,21 +501,13 @@ pub struct OptSolveEvidence {
     max_industry_residual: f64,
     max_style_residual: f64,
     max_bound_residual: f64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     covariance_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     membership_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     benchmark_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     style_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     strat_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     signal_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     solver_producer_code_hash: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     weight_content_id: String,
     resource_plan: OptResourcePlan,
 }
@@ -931,7 +905,7 @@ pub fn preflight_neutral_resource_plan(
         checked_add(
             axis_bytes,
             3 * 64
-                + std::mem::size_of::<alfars_core::temporal::TradingDate>()
+                + std::mem::size_of::<alfars_core::time::TradingDate>()
                 + std::mem::size_of::<super::NumericalQualityMarkers>(),
             cap,
             "Opt Book backing carriers",
@@ -1481,9 +1455,7 @@ pub mod tests {
     use std::sync::Arc;
 
     use crate::diag::DiagEngine;
-    use alfars_core::temporal::{
-        FrozenClock, ResearchCtx, ResearchCutoff, TradingDate, VisibilityCtx,
-    };
+    use alfars_core::time::{FrozenClock, ResearchCtx, ResearchCutoff, TradingDate, VisibilityCtx};
     use alfars_data::universe::{UniverseDefinition, UniverseLake};
     use alfars_data::{Archive, DatasetRegistry, Master, Pool, Store};
     use alfars_risk::{CovarianceMatrix, RiskModelId, RiskService, StyleExposureInput};

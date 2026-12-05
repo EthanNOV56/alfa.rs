@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{AlfarsLab, FactorResearchProfile, LabError, scheduler};
-use alfars_core::temporal::DateRange;
+use alfars_core::time::DateRange;
 use alfars_data::factor_coverage::DailyFactorCoverage;
 use alfars_data::{DatasetRegistry, FieldName, PanelPriceBasis};
 use alfars_expr::eval::Participation;

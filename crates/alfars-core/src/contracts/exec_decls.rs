@@ -265,8 +265,7 @@ impl OrderExecutionModel {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BacktestReport {
-    #[serde(deserialize_with = "crate::resource::deserialize_vec")]
-    pub dates: Vec<crate::temporal::TradingDate>,
+    pub dates: Vec<crate::time::TradingDate>,
     pub annualized_return: f64,
     pub sharpe_ratio: f64,
     pub max_drawdown: f64,

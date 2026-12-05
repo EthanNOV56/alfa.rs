@@ -3,13 +3,13 @@
 use crate::matching::LocalTimeOfDay as SessionTimeOfDay;
 use crate::order::OrderSide;
 use crate::{AuctionPhase, DeadlinePolicy, ExecutionBenchmark, ParticipationDecl, SizingPolicy};
-use alfars_core::temporal::{Timestamp, TradingDate};
+use alfars_core::time::{Timestamp, TradingDate};
 use alfars_portfolio::{
     PortfolioBookAction, PortfolioBookReconstructionDecl, PortfolioCancelReason, PortfolioCostDecl,
     PortfolioDailySnapshot, PortfolioError, PortfolioExecutionRecord, PortfolioFillId,
     PortfolioFillRecord, PortfolioLotRecord, PortfolioOrderDisposition, PortfolioOrderId,
     PortfolioOrderRecord, PortfolioPreparationRecord, PortfolioRejectReason, PortfolioRunRequest,
-    PortfolioTargetPositionRecord, PortfolioTargetSnapshot, Side,
+    PortfolioTargetPositionRecord, PortfolioTargetSnapshot,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -84,7 +84,7 @@ impl PortfolioFeeAccumulator {
     pub fn charge_fill(
         &mut self,
         declaration: PortfolioCostDecl,
-        side: Side,
+        side: OrderSide,
         notional_cny: f64,
     ) -> Result<f64, PortfolioError> {
         if !notional_cny.is_finite() || notional_cny <= 0.0 {
@@ -98,7 +98,7 @@ impl PortfolioFeeAccumulator {
         }
         let commission = (declaration.commission_rate() * self.cumulative_notional_cny)
             .max(declaration.minimum_commission());
-        let stamp = if side == Side::Sell {
+        let stamp = if side == OrderSide::Sell {
             declaration.sell_stamp_rate() * self.cumulative_notional_cny
         } else {
             0.0
@@ -617,7 +617,7 @@ struct T4ParentPlan {
     target_date: TradingDate,
     date_binding_fingerprint: String,
     instrument: InstrumentId,
-    side: Side,
+    side: OrderSide,
     total_quantity: u64,
     scheduled_quantity: u64,
     minimum_quantity: u64,
@@ -634,7 +634,7 @@ struct T4LiveOrder {
     child_ordinal: u32,
     date_binding_fingerprint: String,
     instrument: InstrumentId,
-    side: Side,
+    side: OrderSide,
     requested_quantity: u64,
     released_quantity: u64,
     filled_quantity: u64,
@@ -669,7 +669,7 @@ impl T4LiveOrder {
         child_ordinal: u32,
         date_binding_fingerprint: String,
         instrument: InstrumentId,
-        side: Side,
+        side: OrderSide,
         requested_quantity: u64,
         submitted_at: Timestamp,
         deadline_at: Timestamp,
@@ -1410,7 +1410,7 @@ where
         terminal_nav_cny,
         report,
     )?;
-    let encoded = alfars_core::owner_wire::canonical_owner_wire(&record).map_err(|error| {
+    let encoded = alfars_core::codec::wire::canonical_wire(&record).map_err(|error| {
         PortfolioError::Internal {
             reason: format!("Portfolio execution canonical encoding failed: {error:?}"),
         }
@@ -1463,7 +1463,7 @@ fn enforce_session_market_boundaries(
             .iter()
             .enumerate()
             .any(|(target_ordinal, at)| {
-                if at.date() != date.date() {
+                if at.trading_date_in(alfars_core::time::MarketTz::Utc).ok() != Some(date) {
                     return false;
                 }
                 let index = target_ordinal
@@ -1576,7 +1576,10 @@ fn validate_t4_inputs(
 }
 
 fn event_date(event: &PortfolioMarketEvent) -> TradingDate {
-    TradingDate::from_days(event.at.date().days() as u64)
+    event
+        .at
+        .trading_date_in(alfars_core::time::MarketTz::Utc)
+        .unwrap_or_else(|_| TradingDate::from_days(event.at.micros() / 86_400_000_000))
 }
 
 fn local_millis_of_day(at: Timestamp) -> u32 {
@@ -1877,7 +1880,11 @@ fn activate_target(
         .ok_or_else(|| PortfolioError::OwnerConflict {
             detail: "Portfolio target ordinal is absent".into(),
         })?;
-    let date = TradingDate::from_days(at.date().days() as u64);
+    let date = at
+        .trading_date_in(alfars_core::time::MarketTz::Utc)
+        .map_err(|e| PortfolioError::OwnerConflict {
+            detail: format!("Portfolio target timestamp out of range: {e}"),
+        })?;
     let current_positions = aggregate_positions(&account.lots)?;
     let mut nav = account.cash_cny;
     for (instrument, quantity) in &current_positions {
@@ -1936,9 +1943,9 @@ fn activate_target(
             .map(|index| current_positions[index].1)
             .unwrap_or(0);
         let (side, quantity) = if desired > held {
-            (Side::Buy, desired - held)
+            (OrderSide::Buy, desired - held)
         } else if held > desired {
-            (Side::Sell, held - desired)
+            (OrderSide::Sell, held - desired)
         } else {
             continue;
         };
@@ -1961,7 +1968,7 @@ fn activate_target(
             quantity_increment: increment,
             maximum_marketable_quantity: u64::from(rule.maximum_marketable_order_quantity()),
             maximum_auction_quantity: u64::from(rule.maximum_auction_order_quantity()),
-            odd_lot_full_exit: side == Side::Sell
+            odd_lot_full_exit: side == OrderSide::Sell
                 && desired == 0
                 && rule.odd_lot_sell_only_full_exit(),
         });
@@ -1972,7 +1979,7 @@ fn activate_target(
             ));
         }
     }
-    plans.sort_by_key(|plan| (plan.side == Side::Buy, plan.instrument));
+    plans.sort_by_key(|plan| (plan.side == OrderSide::Buy, plan.instrument));
     Ok(())
 }
 
@@ -2284,7 +2291,7 @@ fn match_book_orders(
         }
         let remaining = orders[index].remaining()?;
         let side = orders[index].side;
-        let mut candidates = book.take_marketable(side.into(), remaining, None)?;
+        let mut candidates = book.take_marketable(side, remaining, None)?;
         let mut stopped = false;
         for (level, (ticks, candidate)) in candidates.iter_mut().enumerate() {
             if stopped {
@@ -2307,7 +2314,7 @@ fn match_book_orders(
             if executable == 0 {
                 if orders[index].filled_quantity == 0 {
                     orders[index].terminal = Some(PortfolioOrderDisposition::Rejected {
-                        reason: if side == Side::Buy {
+                        reason: if side == OrderSide::Buy {
                             PortfolioRejectReason::InsufficientCash
                         } else {
                             PortfolioRejectReason::InsufficientAvailablePosition
@@ -2371,7 +2378,7 @@ fn match_auction_orders(
         if executable == 0 {
             if orders[index].filled_quantity == 0 {
                 orders[index].terminal = Some(PortfolioOrderDisposition::Rejected {
-                    reason: if orders[index].side == Side::Buy {
+                    reason: if orders[index].side == OrderSide::Buy {
                         PortfolioRejectReason::InsufficientCash
                     } else {
                         PortfolioRejectReason::InsufficientAvailablePosition
@@ -2408,7 +2415,7 @@ fn constrained_quantity(
     account: &T4Account,
     cost: PortfolioCostDecl,
 ) -> Result<u64, PortfolioError> {
-    let position_cap = if order.side == Side::Sell {
+    let position_cap = if order.side == OrderSide::Sell {
         available_quantity(&account.lots, order.instrument, date)?.min(candidate)
     } else {
         candidate
@@ -2423,7 +2430,7 @@ fn constrained_quantity(
         let notional = quantity as f64 * price_ticks as f64 / price_scale as f64;
         let mut fee = order.fee;
         let charge = fee.charge_fill(cost, order.side, notional)?;
-        let next_cash = if order.side == Side::Buy {
+        let next_cash = if order.side == OrderSide::Buy {
             account.cash_cny - notional - charge
         } else {
             account.cash_cny + notional - charge
@@ -2471,7 +2478,7 @@ fn record_fill(
     let fee = order
         .fee
         .charge_fill(request.execution().cost(), order.side, notional)?;
-    let next_cash = if order.side == Side::Buy {
+    let next_cash = if order.side == OrderSide::Buy {
         account.cash_cny - notional - fee
     } else {
         account.cash_cny + notional - fee
@@ -2481,7 +2488,7 @@ fn record_fill(
             detail: "Portfolio fill would make cash negative".into(),
         });
     }
-    if order.side == Side::Sell {
+    if order.side == OrderSide::Sell {
         consume_available_lots(&mut account.lots, order.instrument, date, quantity)?;
     }
     account.cash_cny = if next_cash < 0.0 { 0.0 } else { next_cash };
@@ -2506,7 +2513,7 @@ fn record_fill(
         .filled_quantity
         .checked_add(quantity)
         .ok_or_else(|| resource("Portfolio filled quantity overflow"))?;
-    if order.side == Side::Buy {
+    if order.side == OrderSide::Buy {
         account.lots.push(T4LiveLot {
             instrument: order.instrument,
             acquired_on: date,
@@ -2521,14 +2528,14 @@ fn record_fill(
 
 fn restore_depth(
     book: &mut PortfolioLevelBook,
-    side: Side,
+    side: OrderSide,
     price_ticks: i64,
     quantity: u64,
 ) -> Result<(), PortfolioError> {
     if quantity == 0 {
         return Ok(());
     }
-    let displayed_side = if side == Side::Buy {
+    let displayed_side = if side == OrderSide::Buy {
         OrderSide::Sell
     } else {
         OrderSide::Buy
@@ -2725,7 +2732,7 @@ mod tests {
     };
     use crate::{LocalTimeOfDay as BenchmarkTimeOfDay, OrderExecutionModel};
     use alfars_core::contracts::opt_ids::OptRunId;
-    use alfars_core::temporal::{
+    use alfars_core::time::{
         Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx,
     };
     use alfars_data::lob_replay::{
@@ -2890,7 +2897,7 @@ mod tests {
     fn execution_anchor_live_order(
         seed: u8,
         instrument: InstrumentId,
-        side: Side,
+        side: OrderSide,
         quantity: u64,
         submitted_at: Timestamp,
     ) -> T4LiveOrder {
@@ -3074,7 +3081,7 @@ mod tests {
                 child_ordinal: 0,
                 date_binding_fingerprint: "33".repeat(32),
                 instrument,
-                side: Side::Buy,
+                side: OrderSide::Buy,
                 requested_quantity: 20_000,
                 released_quantity: 20_000,
                 filled_quantity: 0,
@@ -3089,7 +3096,7 @@ mod tests {
                 child_ordinal: 1,
                 date_binding_fingerprint: "34".repeat(32),
                 instrument,
-                side: Side::Buy,
+                side: OrderSide::Buy,
                 requested_quantity: 30_000,
                 released_quantity: 30_000,
                 filled_quantity: 0,
@@ -3195,7 +3202,7 @@ mod tests {
         let cost = PortfolioCostDecl::new(0.0003, 5.0, 0.0, 0.001).unwrap();
         let notional = 100.0;
         let fee = PortfolioFeeAccumulator::default()
-            .charge_fill(cost, Side::Buy, notional)
+            .charge_fill(cost, OrderSide::Buy, notional)
             .unwrap();
         assert_eq!(fee, 5.0);
         let cash = 1_000.0 - notional - fee;
@@ -3504,7 +3511,7 @@ mod tests {
         let mut orders = vec![execution_anchor_live_order(
             40,
             instrument,
-            Side::Buy,
+            OrderSide::Buy,
             70,
             execution_anchor_at(9, 59, 59),
         )];
@@ -3539,7 +3546,7 @@ mod tests {
         orders.push(execution_anchor_live_order(
             41,
             instrument,
-            Side::Buy,
+            OrderSide::Buy,
             70,
             at,
         ));
@@ -3577,7 +3584,7 @@ mod tests {
             0,
             0,
             instrument,
-            Side::Buy,
+            OrderSide::Buy,
             70,
             10_000,
             0.0,
@@ -3590,7 +3597,7 @@ mod tests {
             0,
             1,
             instrument,
-            Side::Buy,
+            OrderSide::Buy,
             30,
             10_000,
             0.0,
@@ -3608,7 +3615,7 @@ mod tests {
                 0,
                 0,
                 instrument,
-                Side::Buy,
+                OrderSide::Buy,
                 70,
                 10_000,
                 0.0,
@@ -3827,7 +3834,7 @@ mod tests {
             target_date: date,
             date_binding_fingerprint: execution_anchor_hash(50),
             instrument,
-            side: Side::Buy,
+            side: OrderSide::Buy,
             total_quantity: 1_000,
             scheduled_quantity: 0,
             minimum_quantity: 100,
@@ -3973,7 +3980,7 @@ mod tests {
         let mut orders = vec![execution_anchor_live_order(
             60,
             instrument,
-            Side::Buy,
+            OrderSide::Buy,
             600,
             at(day_one, 0),
         )];
@@ -4018,7 +4025,7 @@ mod tests {
         orders.push(execution_anchor_live_order(
             61,
             instrument,
-            Side::Sell,
+            OrderSide::Sell,
             600,
             at(day_one, 2),
         ));
@@ -4051,7 +4058,7 @@ mod tests {
         orders.push(execution_anchor_live_order(
             62,
             instrument,
-            Side::Sell,
+            OrderSide::Sell,
             600,
             at(day_two, 0),
         ));
@@ -4086,7 +4093,7 @@ mod tests {
         orders.push(execution_anchor_live_order(
             63,
             instrument,
-            Side::Buy,
+            OrderSide::Buy,
             600,
             at(day_two, 1),
         ));
@@ -4130,7 +4137,7 @@ mod tests {
             target_date: day_one,
             date_binding_fingerprint: execution_anchor_hash(70),
             instrument,
-            side: Side::Buy,
+            side: OrderSide::Buy,
             total_quantity: 2_500,
             scheduled_quantity: 0,
             minimum_quantity: u64::from(official.minimum_order_quantity),
@@ -4154,7 +4161,7 @@ mod tests {
         );
         let odd_exit = T4ParentPlan {
             odd_lot_full_exit: true,
-            side: Side::Sell,
+            side: OrderSide::Sell,
             ..split_plan
         };
         assert_eq!(next_child_quantity(&odd_exit, 50, 1_000), (50, None));
@@ -4562,7 +4569,7 @@ mod tests {
             child_ordinal: 0,
             date_binding_fingerprint: plans[0].date_binding_fingerprint.clone(),
             instrument,
-            side: Side::Buy,
+            side: OrderSide::Buy,
             requested_quantity: child_quantity,
             released_quantity: child_quantity,
             filled_quantity: 0,

@@ -3,7 +3,7 @@
 use crate::Fill;
 use crate::account::AccountId;
 use crate::error::ExecError;
-use alfars_core::temporal::{Duration, Timestamp};
+use alfars_core::time::{Duration, Timestamp};
 use alfars_data::InstrumentId;
 use std::collections::HashMap;
 
@@ -161,7 +161,7 @@ mod lane4_tests {
     use super::*;
     use crate::DecisionId;
     use crate::algo::ScheduleToken;
-    use alfars_core::temporal::Timestamp;
+    use alfars_core::time::Timestamp;
 
     fn base_order(id: u64) -> Order {
         Order::new(

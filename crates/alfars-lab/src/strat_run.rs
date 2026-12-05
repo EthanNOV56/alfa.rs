@@ -2,11 +2,9 @@
 
 use std::borrow::Cow;
 
-use alfars_core::resource::{
-    AllocationLedger, BoundedJsonDeserializeError, BoundedJsonLimits, FixedNodeProbe,
-    parse_bounded_json,
-};
-use alfars_core::temporal::{DateRange, ResearchCutoff, Timestamp, TradingDate};
+use alfars_core::codec::canonical_json::canonical_json_exact_len;
+use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
+use alfars_core::time::{Date, DateRange, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::PanelCore;
 use alfars_diag::{DiagEngine, StratBenchmarkComparison, StratBenchmarkComparisonInput};
 use alfars_persistence::{Checkpoint, CheckpointInsert, PersistenceError};
@@ -61,7 +59,6 @@ pub(super) struct CommittedStratProjection {
     pub(super) comparison: StratBenchmarkComparison,
     pub(super) reference: Option<StratTrainingBatch>,
     pub(super) model: Option<LgbmArtifactSeries>,
-    pub(super) live_bytes: usize,
     pub(super) replay_phase_bytes: usize,
 }
 
@@ -151,83 +148,53 @@ fn committed_strat_json_error(context: &'static str, error: impl std::fmt::Displ
 fn decode_committed_strat_owner_bytes<T>(
     bytes: Cow<'_, [u8]>,
     artifact_cap: usize,
-    ledger: &mut AllocationLedger,
-    probe: &mut FixedNodeProbe,
-) -> Result<(T, usize), LabError>
+    budget_remaining: usize,
+) -> Result<(T, usize, usize), LabError>
 where
     T: serde::de::DeserializeOwned + serde::Serialize,
 {
-    if bytes.len() > artifact_cap {
+    let encoded_len = bytes.len();
+    if encoded_len > artifact_cap {
         return Err(LabError::ResourceLimit {
             detail: format!(
-                "committed Strat owner requires {} bytes above the {}-byte artifact cap",
-                bytes.len(),
-                artifact_cap
+                "committed Strat owner requires {encoded_len} bytes above the {artifact_cap}-byte artifact cap",
             ),
         });
     }
-    let before = ledger.current();
-    let owned_capacity = match &bytes {
-        Cow::Borrowed(_) => 0,
-        Cow::Owned(value) => value.capacity(),
-    };
-    if owned_capacity != 0 {
-        ledger
-            .charge_capacity("committed Strat encoded owner", owned_capacity)
-            .map_err(|error| committed_strat_json_error("encoded owner admission", error))?;
+    if encoded_len > budget_remaining {
+        return Err(LabError::ResourceLimit {
+            detail: format!(
+                "committed Strat owner requires {encoded_len} bytes above the {budget_remaining}-byte task budget",
+            ),
+        });
     }
-    let scalar_bound = bytes.len().max(1);
-    let proxy = parse_bounded_json(
+    let owner: T = deserialize_json_bounded(
         bytes.as_ref(),
-        BoundedJsonLimits {
-            max_input_bytes: artifact_cap,
-            max_depth: scalar_bound,
-            max_string_bytes: scalar_bound,
-            max_number_bytes: scalar_bound,
-            max_container_entries: scalar_bound,
-            max_total_entries: scalar_bound,
-            max_total_values: scalar_bound,
+        JsonLimits {
+            max_input_bytes: artifact_cap.min(budget_remaining),
+            max_depth: 128,
         },
-        ledger,
     )
-    .map_err(|error| {
-        if error.allocation().is_some() {
+    .map_err(|error| match error {
+        JsonError::InputTooLarge { .. } | JsonError::DepthLimitExceeded { .. } => {
             committed_strat_json_error("bounded JSON preflight", error)
-        } else {
+        }
+        JsonError::DuplicateKey { .. } | JsonError::InvalidJson(_) => {
             strat_error(alfars_strat::StratError::OwnerMismatch {
                 detail: format!("committed Strat owner is not exact JSON: {error}"),
             })
         }
     })?;
-    let owner = proxy
-        .deserialize_owned::<T>(ledger, probe)
-        .map_err(|error| match error {
-            BoundedJsonDeserializeError::Allocation(_) => {
-                committed_strat_json_error("bounded owner decode", error)
-            }
-            BoundedJsonDeserializeError::Invalid(_) => {
-                strat_error(alfars_strat::StratError::OwnerMismatch {
-                    detail: format!("committed Strat bounded owner decode failed: {error}"),
-                })
-            }
-        })?;
-    if owned_capacity != 0 {
-        ledger.release(owned_capacity);
-    }
-    let logical_live = alfars_core::resource::live_bytes(&owner)
+    let logical_live = canonical_json_exact_len(&owner)
         .map_err(|error| committed_strat_json_error("decoded-owner accounting failed", error))?;
-    let charged = ledger
-        .current()
-        .checked_sub(before)
-        .ok_or_else(|| LabError::ResourceLimit {
-            detail: "committed Strat decoded-owner ledger underflow".into(),
-        })?;
-    if charged < logical_live {
-        ledger
-            .charge_capacity("committed Strat decoded owner", logical_live - charged)
-            .map_err(|error| committed_strat_json_error("decoded owner admission", error))?;
+    if logical_live > budget_remaining {
+        return Err(LabError::ResourceLimit {
+            detail: format!(
+                "committed Strat decoded owner requires {logical_live} bytes above the {budget_remaining}-byte task budget",
+            ),
+        });
     }
-    Ok((owner, ledger.current() - before))
+    Ok((owner, logical_live, encoded_len))
 }
 
 fn committed_strat_signal_fingerprint(signal: &SignalValues) -> Result<String, LabError> {
@@ -258,7 +225,8 @@ fn selected_rows(dates: &[TradingDate], window: DateRange) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(index, date)| {
-            (date.date() >= window.start && date.date() <= window.end).then_some(index)
+            (*date >= TradingDate::from(window.start()) && *date <= TradingDate::from(window.end()))
+                .then_some(index)
         })
         .collect()
 }
@@ -421,13 +389,28 @@ fn walk_forward_windows(
                 detail: "walk-forward training predecessor is absent".into(),
             }));
         }
+        let fit_end = Date::try_from(dates[start - 1]).map_err(|_| {
+            strat_error(alfars_strat::StratError::InvalidRequest {
+                detail: "walk-forward training end date is out of range".into(),
+            })
+        })?;
+        let inf_start = Date::try_from(dates[start]).map_err(|_| {
+            strat_error(alfars_strat::StratError::InvalidRequest {
+                detail: "walk-forward inference start date is out of range".into(),
+            })
+        })?;
+        let inf_end = Date::try_from(dates[end]).map_err(|_| {
+            strat_error(alfars_strat::StratError::InvalidRequest {
+                detail: "walk-forward inference end date is out of range".into(),
+            })
+        })?;
         windows.push((
-            DateRange::new(fit.start, dates[start - 1].date()).ok_or_else(|| {
+            DateRange::new(fit.start(), fit_end).ok_or_else(|| {
                 strat_error(alfars_strat::StratError::InvalidRequest {
                     detail: "walk-forward training range is invalid".into(),
                 })
             })?,
-            DateRange::new(dates[start].date(), dates[end].date()).ok_or_else(|| {
+            DateRange::new(inf_start, inf_end).ok_or_else(|| {
                 strat_error(alfars_strat::StratError::InvalidRequest {
                     detail: "walk-forward inference range is invalid".into(),
                 })
@@ -546,14 +529,14 @@ impl AlfarsLab {
         }
         let fit_rows = selected_rows(&first.panel.dates, request.fit_window);
         let inference_rows = selected_rows(&first.panel.dates, request.inference_window);
-        if fit_rows.is_empty()
-            || inference_rows.is_empty()
-            || fit_rows.last().copied().and_then(|row| row.checked_add(1))
-                != inference_rows.first().copied()
-            || first.panel.dates[*fit_rows.last().expect("nonempty")].date()
-                != request.fit_window.end
-            || first.panel.dates[*inference_rows.first().expect("nonempty")].date()
-                != request.inference_window.start
+        let (Some(&fit_last), Some(&inf_first)) = (fit_rows.last(), inference_rows.first()) else {
+            return Err(strat_error(alfars_strat::StratError::InvalidRequest {
+                detail: "fit_window.end must be the owner-calendar predecessor of inference_window.start".into(),
+            }));
+        };
+        if fit_last.checked_add(1) != Some(inf_first)
+            || first.panel.dates[fit_last] != TradingDate::from(request.fit_window.end())
+            || first.panel.dates[inf_first] != TradingDate::from(request.inference_window.start())
         {
             return Err(strat_error(alfars_strat::StratError::InvalidRequest {
                 detail: "fit_window.end must be the owner-calendar predecessor of inference_window.start".into(),
@@ -1240,19 +1223,11 @@ impl AlfarsLab {
                 detail: "committed Strat replay received invalid resource bounds".into(),
             });
         }
-        let mut ledger = AllocationLedger::new(task_cap);
-        ledger
-            .charge_capacity(
-                "committed Strat caller-retained baseline",
-                retained_baseline_bytes,
-            )
-            .map_err(|error| committed_strat_json_error("baseline admission", error))?;
-        let mut probe = FixedNodeProbe::disabled();
+        let available_task_budget = task_cap - retained_baseline_bytes;
         self.decode_committed_strat_projection(
             fingerprint,
             artifact_cap,
-            &mut ledger,
-            &mut probe,
+            available_task_budget,
             |key, maximum_bytes| {
                 self.checkpoint_store()
                     .load_bounded(&Checkpoint::new(key), maximum_bytes)
@@ -1281,31 +1256,44 @@ impl AlfarsLab {
         &self,
         fingerprint: &str,
         artifact_cap: usize,
-        ledger: &mut AllocationLedger,
-        probe: &mut FixedNodeProbe,
+        task_budget: usize,
         mut source: F,
     ) -> Result<CommittedStratProjection, LabError>
     where
         F: FnMut(&str, usize) -> Result<Cow<'a, [u8]>, LabError>,
     {
-        if artifact_cap == 0 || ledger.limit() == 0 || ledger.current() > ledger.limit() {
+        if artifact_cap == 0 || task_budget == 0 {
             return Err(LabError::ResourceLimit {
                 detail: "committed Strat decoder received invalid resource bounds".into(),
             });
         }
-        let starting_live = ledger.current();
+        let mut live_bytes = 0usize;
+        let mut replay_phase_bytes = 0usize;
         macro_rules! reopen_owner {
             ($owner:ty, $key:expr, $label:literal) => {{
                 let key = $key;
-                let available = ledger
-                    .limit()
-                    .checked_sub(ledger.current())
-                    .ok_or_else(|| LabError::ResourceLimit {
-                        detail: concat!("committed Strat ", $label, " has no task budget").into(),
-                    })?;
+                let available =
+                    task_budget
+                        .checked_sub(live_bytes)
+                        .ok_or_else(|| LabError::ResourceLimit {
+                            detail: concat!("committed Strat ", $label, " has no task budget")
+                                .into(),
+                        })?;
                 let bytes = source(&key, artifact_cap.min(available))?;
-                let (owner, _live): ($owner, _) =
-                    decode_committed_strat_owner_bytes(bytes, artifact_cap, ledger, probe)?;
+                let (owner, owner_live, encoded_len): ($owner, _, _) =
+                    decode_committed_strat_owner_bytes(bytes, artifact_cap, available)?;
+                let step_peak = live_bytes
+                    .checked_add(encoded_len.max(owner_live))
+                    .ok_or_else(|| LabError::ResourceLimit {
+                        detail: concat!("committed Strat ", $label, " peak overflow").into(),
+                    })?;
+                replay_phase_bytes = replay_phase_bytes.max(step_peak);
+                live_bytes =
+                    live_bytes
+                        .checked_add(owner_live)
+                        .ok_or_else(|| LabError::ResourceLimit {
+                            detail: concat!("committed Strat ", $label, " live overflow").into(),
+                        })?;
                 owner
             }};
         }
@@ -1572,14 +1560,13 @@ impl AlfarsLab {
             model_owner = Some(series);
         }
 
-        let live_bytes =
-            ledger
-                .current()
-                .checked_sub(starting_live)
-                .ok_or_else(|| LabError::ResourceLimit {
-                    detail: "committed Strat projection ledger underflow".into(),
-                })?;
-        let replay_phase_bytes = ledger.peak().saturating_sub(starting_live);
+        if live_bytes > task_budget {
+            return Err(LabError::ResourceLimit {
+                detail: format!(
+                    "committed Strat projection requires {live_bytes} bytes above the {task_budget}-byte task budget"
+                ),
+            });
+        }
         Ok(CommittedStratProjection {
             run: record,
             input: snapshot,
@@ -1587,7 +1574,6 @@ impl AlfarsLab {
             comparison,
             reference: reference_owner,
             model: model_owner,
-            live_bytes,
             replay_phase_bytes,
         })
     }
@@ -1618,7 +1604,6 @@ mod tests {
 
     #[derive(Debug, serde::Serialize, serde::Deserialize)]
     struct StratDecodeProbe {
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
         cells: Vec<u64>,
     }
 
@@ -1626,15 +1611,13 @@ mod tests {
     fn committed_strat_owner_decode_reservation_failure_is_typed() {
         let bytes = serde_json::to_vec(&StratDecodeProbe { cells: vec![1] })
             .expect("probe Strat owner encode");
-        alfars_core::resource::fail_next_owner_reservation_for_test();
-        let mut ledger = AllocationLedger::new(1024 * 1024);
+        let tight_cap = bytes.len().saturating_sub(1);
         let error = decode_committed_strat_owner_bytes::<StratDecodeProbe>(
             Cow::Owned(bytes),
+            tight_cap,
             1024 * 1024,
-            &mut ledger,
-            &mut FixedNodeProbe::disabled(),
         )
-        .expect_err("injected committed Strat reservation must fail");
+        .expect_err("oversized committed Strat owner must fail");
         assert!(matches!(error, LabError::ResourceLimit { .. }));
     }
 
@@ -1681,15 +1664,23 @@ mod tests {
         let dates = trading_dates();
         let windows = walk_forward_windows(
             &dates,
-            DateRange::new(dates[0].date(), dates[2].date()).unwrap(),
-            DateRange::new(dates[3].date(), dates[5].date()).unwrap(),
+            DateRange::new(
+                Date::try_from(dates[0]).unwrap(),
+                Date::try_from(dates[2]).unwrap(),
+            )
+            .unwrap(),
+            DateRange::new(
+                Date::try_from(dates[3]).unwrap(),
+                Date::try_from(dates[5]).unwrap(),
+            )
+            .unwrap(),
             2,
         )
         .unwrap();
-        assert_eq!(windows[0].0.end, dates[2].date());
-        assert_eq!(windows[0].1.start, dates[3].date());
-        assert_eq!(windows[1].0.end, dates[4].date());
-        assert_eq!(windows[1].1.start, dates[5].date());
+        assert_eq!(TradingDate::from(windows[0].0.end()), dates[2]);
+        assert_eq!(TradingDate::from(windows[0].1.start()), dates[3]);
+        assert_eq!(TradingDate::from(windows[1].0.end()), dates[4]);
+        assert_eq!(TradingDate::from(windows[1].1.start()), dates[5]);
     }
 
     #[test]
@@ -1697,15 +1688,23 @@ mod tests {
         let dates = trading_dates();
         let windows = walk_forward_windows(
             &dates,
-            DateRange::new(dates[0].date(), dates[2].date()).unwrap(),
-            DateRange::new(dates[3].date(), dates[5].date()).unwrap(),
+            DateRange::new(
+                Date::try_from(dates[0]).unwrap(),
+                Date::try_from(dates[2]).unwrap(),
+            )
+            .unwrap(),
+            DateRange::new(
+                Date::try_from(dates[3]).unwrap(),
+                Date::try_from(dates[5]).unwrap(),
+            )
+            .unwrap(),
             2,
         )
         .unwrap();
         assert!(
             windows
                 .iter()
-                .all(|(fit, inference, _)| fit.end < inference.start)
+                .all(|(fit, inference, _)| fit.end() < inference.start())
         );
         assert_eq!(windows.iter().map(|(_, _, rows)| *rows).sum::<usize>(), 3);
     }
@@ -1715,8 +1714,16 @@ mod tests {
         let dates = trading_dates();
         let windows = walk_forward_windows(
             &dates,
-            DateRange::new(dates[0].date(), dates[2].date()).unwrap(),
-            DateRange::new(dates[3].date(), dates[5].date()).unwrap(),
+            DateRange::new(
+                Date::try_from(dates[0]).unwrap(),
+                Date::try_from(dates[2]).unwrap(),
+            )
+            .unwrap(),
+            DateRange::new(
+                Date::try_from(dates[3]).unwrap(),
+                Date::try_from(dates[5]).unwrap(),
+            )
+            .unwrap(),
             2,
         )
         .unwrap();
@@ -1730,8 +1737,16 @@ mod tests {
         let dates = trading_dates();
         let windows = walk_forward_windows(
             &dates,
-            DateRange::new(dates[0].date(), dates[2].date()).unwrap(),
-            DateRange::new(dates[3].date(), dates[5].date()).unwrap(),
+            DateRange::new(
+                Date::try_from(dates[0]).unwrap(),
+                Date::try_from(dates[2]).unwrap(),
+            )
+            .unwrap(),
+            DateRange::new(
+                Date::try_from(dates[3]).unwrap(),
+                Date::try_from(dates[5]).unwrap(),
+            )
+            .unwrap(),
             2,
         )
         .unwrap();

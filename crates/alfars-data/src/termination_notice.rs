@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::account_market::{hash_owner, read_regular_nofollow};
 use super::{AssembledDataEnv, DataError};
-use alfars_core::temporal::{Date, ResearchCutoff, Timestamp, VisibilityCtx};
+use alfars_core::time::{Date, ResearchCutoff, Timestamp, VisibilityCtx};
 
 const SCHEMA: &str = "termination-notice-snapshot.v1";
 const FORMAT: &str = "alfars-cn-termination-notices-v1";
@@ -34,11 +34,12 @@ fn resource() -> DataError {
 }
 
 fn boundary(date: Date) -> Result<Timestamp, DataError> {
-    if date > Date::from_civil(9999, 12, 31).expect("calendar limit") {
+    let naive = chrono::NaiveDate::try_from(date)
+        .map_err(|_| invalid("civil date outside supported range"))?;
+    if chrono::Datelike::year(&naive) > 9999 {
         return Err(invalid("civil date outside supported range"));
     }
-    let next = date
-        .as_naive()
+    let next = naive
         .succ_opt()
         .and_then(|d| d.and_hms_opt(0, 0, 0))
         .ok_or_else(|| invalid("publication date overflow"))?;
@@ -350,7 +351,7 @@ impl AssembledDataEnv {
         if binding.format != FORMAT || !binding.documents.is_empty() {
             return Err(invalid("citation catalog format or custody mismatch"));
         }
-        let metadata = alfars_core::resource::live_bytes(binding)
+        let metadata = alfars_core::codec::canonical_json::canonical_json_exact_len(binding)
             .map_err(|_| resource())?
             .checked_mul(8)
             .and_then(|n| n.checked_add(65536))
@@ -431,7 +432,7 @@ impl AssembledDataEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_core::temporal::ResearchCtx;
+    use alfars_core::time::ResearchCtx;
 
     fn fixture() -> (AssembledDataEnv, VisibilityCtx) {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
@@ -481,7 +482,8 @@ mod tests {
         compact.validate().unwrap();
         let binding = &env.rule_catalogs["cn_termination_short_v1"];
         let csv = std::fs::read(Path::new(&binding.root).join(&binding.relative_path)).unwrap();
-        let exact = alfars_core::resource::live_bytes(binding).unwrap() * 8
+        let exact = alfars_core::codec::canonical_json::canonical_json_exact_len(binding).unwrap()
+            * 8
             + 65536
             + csv.len() * 16
             + (csv.iter().filter(|&&b| b == b'\n').count() + 1) * 2048;

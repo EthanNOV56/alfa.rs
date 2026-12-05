@@ -5,7 +5,7 @@
 //! Parquet files and `Pool` staging while preserving exact `stable_instrument_id`
 //! ordering, `MissingReason` invariants, and cumulative `adj_factor` semantics.
 
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 use rayon::prelude::*;
 
 use crate::panel::{

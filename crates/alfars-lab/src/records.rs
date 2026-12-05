@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use alfars_core::temporal::{Date, DateRange, Frequency, Timestamp, TradingDate};
+use alfars_core::time::{Date, DateRange, Frequency, Timestamp, TradingDate};
 use alfars_data::{
     AdjustmentAnchor, CalendarKind, CalendarVersion, DataError, DataVersion, DatasetRegistry,
     FieldName, InstrumentId, PanelCalendarLineage, PanelInputLineage, PanelPriceBasis,
@@ -131,7 +131,7 @@ fn canonical_positive_factor_id(value: &str) -> bool {
 }
 
 fn record_hash<T: serde::Serialize>(value: &T) -> Result<String, DataError> {
-    let mut sink = alfars_core::resource::Sha256Sink::new();
+    let mut sink = alfars_core::codec::canonical_json::Sha256Sink::new();
     serde_json::to_writer(&mut sink, value)
         .map_err(|error| record_error(format!("record hash serialization failed: {error}")))?;
     let (_, digest) = sink.finish();
@@ -174,7 +174,7 @@ pub fn fast_panel_wire_digest(panel: &PanelWire) -> String {
         h2 = splitmix64_panel(h2 ^ u64::from(b));
     }
     for d in &panel.dates {
-        let v = u64::from(d.date().days());
+        let v = d.days();
         h1 = splitmix64_panel(h1 ^ v);
         h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ v.rotate_left(11);
     }
@@ -2891,9 +2891,7 @@ pub enum StoredPlanSource {
     PortfolioT4 {
         portfolio_run_id: alfars_portfolio::PortfolioRunId,
         target_id: alfars_portfolio::PortfolioTargetId,
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
         target_fingerprint: String,
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
         date_binding_fingerprint: String,
     },
 }
@@ -3233,8 +3231,8 @@ impl alfars_warehouse::W2BacktestDeclarationView for FactorBacktestSpec {
     fn final_holdout(
         &self,
     ) -> (
-        alfars_core::temporal::TradingDate,
-        alfars_core::temporal::TradingDate,
+        alfars_core::time::TradingDate,
+        alfars_core::time::TradingDate,
     ) {
         (
             self.evaluation_plan.final_holdout.start,

@@ -3,7 +3,7 @@ use super::*;
 use crate::records::{
     ChronologicalEvaluationPlan, ChronologicalEvaluationRecord, FactorBacktestSpec,
 };
-use alfars_core::temporal::{DateRange, TradingDate};
+use alfars_core::time::{DateRange, TradingDate};
 use alfars_data::{CalendarAnnualization, InstrumentId, StablePanelVersion};
 use alfars_diag::StrictFactorTestReport;
 use alfars_executor::{AdditiveBacktestReport, FixedBooksizeAdditive, MeasurementMask};

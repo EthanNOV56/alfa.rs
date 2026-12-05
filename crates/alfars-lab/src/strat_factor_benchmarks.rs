@@ -9,7 +9,7 @@ use super::{
     StratFactorBenchmark, StratFactorBenchmarks, StratPreview, check_label_version, invalid,
     resource,
 };
-use alfars_core::temporal::DateRange;
+use alfars_core::time::DateRange;
 use alfars_data::MissingReason;
 use alfars_expr::OperatorRegistry;
 use alfars_strat::SignalValues;
@@ -141,8 +141,8 @@ impl AlfarsLab {
         };
         let frozen = selection.inputs();
         let compatibility = super::super::research_stage_cache::Compatibility::for_inputs(frozen);
-        if fit_window.end < frozen.selection_window().end
-            || inference_window.start <= frozen.selection_window().end
+        if fit_window.end() < frozen.selection_window().end()
+            || inference_window.start() <= frozen.selection_window().end()
         {
             return Err(invalid("benchmark roster window must end before inference"));
         }
@@ -151,8 +151,8 @@ impl AlfarsLab {
             frozen
                 .candidate(roster.selected_indices[0])
                 .calculation_window
-                .start,
-            inference_window.end,
+                .start(),
+            inference_window.end(),
         )
         .ok_or_else(|| invalid("benchmark calculation window is empty"))?;
         let mut required = BTreeMap::from([
@@ -196,12 +196,15 @@ impl AlfarsLab {
             return Err(invalid("another bounded preparation is active"));
         }
         eprintln!("Factor benchmarks: preparing genuine Data for {features} features");
-        let coverage_retained =
-            alfars_core::resource::live_bytes(&(&selection.summary_json()?, frozen, &required))
-                .map_err(resource)?
-                .checked_mul(2)
-                .and_then(|bytes| bytes.checked_add(64 * 1024 * 1024))
-                .ok_or_else(|| resource("benchmark coverage metadata overflow"))?;
+        let coverage_retained = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
+            &selection.summary_json()?,
+            frozen,
+            &required,
+        ))
+        .map_err(resource)?
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(64 * 1024 * 1024))
+        .ok_or_else(|| resource("benchmark coverage metadata overflow"))?;
         let coverage_grant = max_task_allocation_bytes
             .checked_sub(coverage_retained)
             .ok_or_else(|| resource("benchmark coverage metadata exceeds cap"))?;
@@ -249,10 +252,10 @@ impl AlfarsLab {
                 .position(|entry| entry.date == day)
                 .ok_or_else(|| invalid("benchmark endpoint is not an observed trading date"))
         };
-        let fit_start = row_of(fit_window.start)?;
-        let fit_end = row_of(fit_window.end)?;
-        let inference_start = row_of(inference_window.start)?;
-        let inference_end = row_of(inference_window.end)?;
+        let fit_start = row_of(fit_window.start())?;
+        let fit_end = row_of(fit_window.end())?;
+        let inference_start = row_of(inference_window.start())?;
+        let inference_end = row_of(inference_window.end())?;
         if fit_start > fit_end
             || fit_end + 1 != inference_start
             || inference_end + 1 != date_count
@@ -264,7 +267,7 @@ impl AlfarsLab {
             .step_by(cadence_days)
             .collect::<Vec<_>>();
         let windows_count = starts.len();
-        let metadata = alfars_core::resource::live_bytes(&(
+        let metadata = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
             &selection.summary_json()?,
             frozen,
             &coverage,

@@ -4,7 +4,7 @@ use crate::error::PortfolioError;
 use crate::merge::NetInstruction;
 use crate::semantics::PositionSemantics;
 use crate::target::TargetPosition;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllocationRounding {
@@ -104,7 +104,7 @@ pub fn allocate_capital(
                     kind: crate::semantics::SemanticsKind::Weight,
                     price_timing: crate::semantics::PriceTiming::PrevClose,
                 },
-                Timestamp::from_u64(0),
+                Timestamp::from_micros(0),
                 q,
             ));
             let _ = name;

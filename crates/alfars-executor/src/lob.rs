@@ -8,7 +8,7 @@
 //! and `apply_snapshot` keeps the previous state (cr-l4-016 conservative
 //! default, P7 F-1).
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use alfars_data::{Disposition, InstrumentId, QualityMark, SourceId};
 
 #[derive(Debug, Clone, PartialEq)]

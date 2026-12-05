@@ -133,7 +133,7 @@ use std::sync::Mutex;
 
 use alfars_audit::exchange::{ExchangeAuditEntry, ExchangeKind};
 use alfars_audit::{ArchiveId, AuditEngine, AuditEventKind, AuditPayload};
-use alfars_core::temporal::{
+use alfars_core::time::{
     Clock, Date, DateRange, ProdCtx, PseudoProdCtx, ResearchCtx, ResearchCutoff, Timestamp,
     TradingDate,
 };
@@ -423,10 +423,8 @@ impl LabPersistence {
 pub(crate) fn bound_calendar_epoch_days(
     calendar: &alfars_data::BoundCalendar,
 ) -> Option<std::sync::Arc<[i32]>> {
-    let days = calendar.semantics().trading_days_in(DateRange {
-        start: Date::from_days(0),
-        end: Date::from_days(u32::MAX),
-    });
+    let range = DateRange::new(Date::from_days(0), Date::from_days(u32::MAX))?;
+    let days = calendar.semantics().trading_days_in(range);
     if days.is_empty() {
         return None;
     }
@@ -831,8 +829,8 @@ impl AlfarsLab {
         // run work (D1 keeps its invariant "cn-equity-daily" version).
         let output_freq = expression.root_frequency();
         let market_params_version = match output_freq {
-            alfars_core::temporal::Frequency::D1 => "cn-equity-daily",
-            alfars_core::temporal::Frequency::Q1 => "cn-equity-q1-v1",
+            alfars_core::time::Frequency::D1 => "cn-equity-daily",
+            alfars_core::time::Frequency::Q1 => "cn-equity-q1-v1",
             other => {
                 return Err(LabError::Internal(format!(
                     "factor candidate expression frequency {other:?} is not executable \
@@ -1022,12 +1020,14 @@ impl AlfarsLab {
         at: Timestamp,
     ) -> Result<ArchiveId, LabError> {
         self.append_ritual(label, kind)?;
-        let day = alfars_core::temporal::Date::from_timestamp(&at);
+        let day = at
+            .date_in(alfars_core::time::MarketTz::Utc)
+            .map_err(|e| LabError::Internal(format!("invalid archive timestamp: {e}")))?;
         let range = DateRange::new(day, day)
             .ok_or_else(|| LabError::Internal("invalid archive day".into()))?;
         let policy = alfars_audit::RetentionPolicy {
             kind: alfars_audit::RetentionKind::Permanent,
-            duration: alfars_core::temporal::Duration::from_micros(0),
+            duration: alfars_core::time::Duration::from_micros(0),
             backup_required: false,
         };
         self.audit
@@ -1442,7 +1442,7 @@ impl AlfarsLab {
     fn factor_run_data_refs_for_fields(
         &mut self,
         referenced_fields: &[alfars_data::FieldName],
-        output_frequency: alfars_core::temporal::Frequency,
+        output_frequency: alfars_core::time::Frequency,
         universe_ref: Option<&str>,
     ) -> Result<scheduler::FactorDataRefs, LabError> {
         let range = self.data_range.as_ref().ok_or_else(|| {
@@ -1517,7 +1517,7 @@ impl AlfarsLab {
         // when the routed dataset supplies `adj_factor` (equities/funds). Non-equity
         // 1d datasets without split adjustments (e.g. convertible bonds) stay `Raw`
         // rather than forcing a synthetic `adj_factor` column.
-        let base_has_adj_factor = output_frequency == alfars_core::temporal::Frequency::D1
+        let base_has_adj_factor = output_frequency == alfars_core::time::Frequency::D1
             && base_dataset.as_deref().is_some_and(|ds_name| {
                 env.env
                     .registry
@@ -1581,13 +1581,10 @@ impl AlfarsLab {
                 }
             }
         };
-        let fmt_day = |d: &alfars_core::temporal::Date| {
-            format!(
-                "{}",
-                alfars_core::temporal::Date::from_days(d.days())
-                    .as_naive()
-                    .format("%Y-%m-%d")
-            )
+        let fmt_day = |d: &alfars_core::time::Date| {
+            chrono::NaiveDate::try_from(*d)
+                .map(|nd| nd.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|_| format!("day-{}", d.days()))
         };
         // cr-064: one mixed table, every declared instrument reads it
         // through its own ref — the panel axis is the supply set. The
@@ -1597,15 +1594,14 @@ impl AlfarsLab {
         let research_end = self
             .cutoff
             .map(|c| {
-                let last =
-                    alfars_core::temporal::Timestamp::from_micros(c.micros().saturating_sub(1));
-                alfars_core::temporal::Date::from_days((last.micros() / 86_400_000_000) as u32)
+                let last = alfars_core::time::Timestamp::from_micros(c.micros().saturating_sub(1));
+                alfars_core::time::Date::from_days((last.micros() / 86_400_000_000) as u32)
             })
-            .unwrap_or(range.end);
-        let window_end = if range.end > research_end {
+            .unwrap_or(range.end());
+        let window_end = if range.end() > research_end {
             research_end
         } else {
-            range.end
+            range.end()
         };
         // cr-066: per-run universe injection — when the envelope names a
         // universe, the ref enumeration domain is that universe's window
@@ -1649,14 +1645,17 @@ impl AlfarsLab {
                         "universe injection requires the BoundCalendar: {e:?}"
                     ))
                 })?;
-                let window = alfars_core::temporal::DateRange::new(range.start, window_end)
+                let window = alfars_core::time::DateRange::new(range.start(), window_end)
                     .ok_or_else(|| LabError::Internal("injection window start > end".into()))?;
-                let days: Vec<alfars_core::temporal::Date> = calendar
+                let days: Vec<alfars_core::time::Date> = calendar
                     .semantics()
                     .trading_days_in(window)
-                    .into_iter()
-                    .map(|day| day.date())
-                    .collect();
+                    .iter()
+                    .map(|day| {
+                        alfars_core::time::Date::try_from(*day)
+                            .map_err(|e| LabError::Internal(format!("invalid trading date: {e}")))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 let lake = self.configured_universe_lake()?;
                 let selection = lake.resolve_selection(def).map_err(Self::universe_err)?;
                 // Reuse the session-level participation cache when universe,
@@ -1665,7 +1664,7 @@ impl AlfarsLab {
                     c.universe_name == *name
                         && c.resolved_base == selection.resolved_base()
                         && c.sorted_excludes == selection.sorted_excludes()
-                        && c.window_start == range.start
+                        && c.window_start == range.start()
                         && c.window_end == window_end
                         && c.cutoff == self.cutoff
                 });
@@ -1756,7 +1755,7 @@ impl AlfarsLab {
                         universe_name: name.clone(),
                         resolved_base: selection.resolved_base().to_string(),
                         sorted_excludes: selection.sorted_excludes().to_vec(),
-                        window_start: range.start,
+                        window_start: range.start(),
                         window_end,
                         cutoff: self.cutoff,
                         mask: mask.clone(),
@@ -1796,7 +1795,7 @@ impl AlfarsLab {
                     "pool": {
                         "dataset": dataset,
                         "instrument": instrument,
-                        "window": [fmt_day(&range.start), fmt_day(&window_end)],
+                        "window": [fmt_day(&range.start()), fmt_day(&window_end)],
                         "columns": asof_columns,
                     }
                 }));
@@ -1806,7 +1805,7 @@ impl AlfarsLab {
                     "pool": {
                         "dataset": dataset,
                         "instrument": instrument,
-                        "window": [fmt_day(&range.start), fmt_day(&window_end)],
+                        "window": [fmt_day(&range.start()), fmt_day(&window_end)],
                         "columns": base_columns,
                     }
                 }));
@@ -2811,14 +2810,14 @@ impl AlfarsLab {
         feed: &alfars_data::Feed,
         dataset: &alfars_data::DatasetHandle,
         window: DateRange,
-        ctx: &alfars_core::temporal::PseudoProdCtx,
+        ctx: &alfars_core::time::PseudoProdCtx,
     ) -> Result<(DataPool, alfars_data::DataVersion), LabError> {
         let version = feed.archive_current_version(dataset).ok_or_else(|| {
             LabError::Internal(format!("no event archive for {dataset:?} (sync first)"))
         })?;
         let stream = feed
             .replay(
-                &alfars_core::temporal::VisibilityCtx::PseudoProd(*ctx),
+                &alfars_core::time::VisibilityCtx::PseudoProd(*ctx),
                 dataset,
                 window,
             )
@@ -2832,7 +2831,11 @@ impl AlfarsLab {
             if tick.at.micros() > ctx.water().micros() {
                 break; // archive order is non-decreasing (cr-050)
             }
-            let day = alfars_core::temporal::TradingDate::from_days(tick.at.date().days() as u64);
+            let day_civil = tick
+                .at
+                .date_in(alfars_core::time::MarketTz::Utc)
+                .map_err(|e| LabError::Internal(format!("invalid trade timestamp: {e}")))?;
+            let day = alfars_core::time::TradingDate::from(day_civil);
             pool.insert(
                 tick.instrument,
                 day,
@@ -2920,7 +2923,7 @@ impl AlfarsLab {
                 "data_range not configured (set_data_range before refresh)".into(),
             ));
         };
-        if window.start < dr.start || window.end > dr.end {
+        if window.start() < dr.start() || window.end() > dr.end() {
             return Err(LabError::Internal(
                 "refresh window outside data_range (lab I-21)".into(),
             ));
@@ -2970,13 +2973,13 @@ impl AlfarsLab {
         // pre-cr-055 behavior).
         let price_view = pool
             .prices(
-                &alfars_core::temporal::VisibilityCtx::Prod(alfars_core::temporal::ProdCtx),
+                &alfars_core::time::VisibilityCtx::Prod(alfars_core::time::ProdCtx),
                 &instruments,
                 window,
             )
             .map_err(|e| LabError::Internal(format!("reference price unavailable: {e:?}")))?;
         let row = &weights[0];
-        let at_micros = u64::from(window.start.days()) * 86_400_000_000;
+        let at_micros = u64::from(window.start().days()) * 86_400_000_000;
         let mut targets = Vec::new();
         for (j, asset) in assets.iter().enumerate() {
             let w = row.get(j).copied().unwrap_or(0.0);
@@ -3387,12 +3390,15 @@ impl AlfarsLab {
         // failure as the set_data_range direction; the range must be reset
         // first). The end stays unconstrained (PP/P tail legitimacy).
         if let Some(range) = self.data_range {
-            let cutoff_day = Date::from_timestamp(&dt);
-            if cutoff_day < range.start {
+            let cutoff_day = dt
+                .date_in(alfars_core::time::MarketTz::Utc)
+                .map_err(|e| LabError::Internal(format!("invalid cutoff timestamp: {e}")))?;
+            if cutoff_day < range.start() {
                 return Err(LabError::Internal(format!(
                     "cutoff day {} lies before the persisted data_range start {} \
                      (epoch mutual validation, cr-061): reset the data_range first",
-                    cutoff_day.0, range.start.0
+                    cutoff_day.0,
+                    range.start().0
                 )));
             }
         }
@@ -3427,14 +3433,17 @@ impl AlfarsLab {
         // lives in the same window (paper lane reserve; the boundary is
         // enforced per query by the visibility ctx, not by this window).
         if let Some(cutoff) = self.cutoff {
-            let cutoff_day = Date::from_timestamp(&cutoff);
-            if cutoff_day < range.start {
+            let cutoff_day = cutoff
+                .date_in(alfars_core::time::MarketTz::Utc)
+                .map_err(|e| LabError::Internal(format!("invalid cutoff timestamp: {e}")))?;
+            if cutoff_day < range.start() {
                 return Err(LabError::Internal(format!(
                     "data_range starts {} after the epoch boundary day {} \
                      (epoch mutual validation, cr-061): the research window would \
                      be disjoint from the data window — set the cutoff to cover \
                      the range start, or move the range",
-                    range.start.0, cutoff_day.0
+                    range.start().0,
+                    cutoff_day.0
                 )));
             }
         }
@@ -3444,7 +3453,11 @@ impl AlfarsLab {
         self.data_range = Some(range);
         self.persist_epoch()?;
         self.append_ritual(
-            &format!("set_data_range:{}:{}", range.start.days(), range.end.days()),
+            &format!(
+                "set_data_range:{}:{}",
+                range.start().days(),
+                range.end().days()
+            ),
             &AuditEventKind::ParamChange,
         )
     }
@@ -3816,7 +3829,11 @@ impl AlfarsLab {
             let max_bytes = self.budget_max_bytes().unwrap_or(8_589_934_592);
             let max_threads = self.budget_max_threads();
             let raw = factor_matrix::eval_universe_mask_matrix(self, name, max_bytes, max_threads)?;
-            let Some(row_idx) = raw.dates.iter().position(|d| d.date() == day) else {
+            let Some(row_idx) = raw
+                .dates
+                .iter()
+                .position(|d| *d == alfars_core::time::TradingDate::from(day))
+            else {
                 return Ok(Vec::new());
             };
             let n_codes = raw.codes.len();
@@ -4084,22 +4101,36 @@ impl AlfarsLab {
         let cutoff_end_day =
             Date::from_days((cutoff.micros().saturating_sub(1) / 86_400_000_000) as u32);
         for d in dates {
-            if d.date() > cutoff_end_day {
+            if *d > alfars_core::time::TradingDate::from(cutoff_end_day) {
+                let d_str = Date::try_from(*d)
+                    .ok()
+                    .and_then(|c| chrono::NaiveDate::try_from(c).ok())
+                    .map(|nd| nd.format("%Y-%m-%d").to_string())
+                    .unwrap_or_else(|| format!("day-{}", d.days()));
                 return Err(LabError::Lookahead {
                     detail: format!(
-                        "backtest date {} is beyond research cutoff (fail-closed, no clamp)",
-                        d.date().as_naive().format("%Y-%m-%d")
+                        "backtest date {d_str} is beyond research cutoff (fail-closed, no clamp)",
                     ),
                 });
             }
         }
         let lake = self.configured_universe_lake()?;
         let selection = lake.resolve_selection(def).map_err(Self::universe_err)?;
-        let decision_days: Vec<Date> = dates[..n_dates - 1].iter().map(|d| d.date()).collect();
+        let decision_days: Vec<Date> = dates[..n_dates - 1]
+            .iter()
+            .map(|d| {
+                Date::try_from(*d)
+                    .map_err(|e| LabError::Internal(format!("invalid backtest decision date: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let decision_strs: Vec<String> = decision_days
             .iter()
-            .map(|d| d.as_naive().format("%Y-%m-%d").to_string())
-            .collect();
+            .map(|d| {
+                chrono::NaiveDate::try_from(*d)
+                    .map(|nd| nd.format("%Y-%m-%d").to_string())
+                    .map_err(|e| LabError::Internal(format!("invalid backtest decision date: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         // Try reusing the session participation cache if it matches the exact universe
         // selection and cutoff and contains every required decision day.
@@ -4245,19 +4276,19 @@ impl AlfarsLab {
                 "pseudo-prod acceptance requires a research epoch (set_cutoff first)".into(),
             ));
         };
-        let start_micros = eval_window.start.days() as u64 * 86_400_000_000;
+        let start_micros = eval_window.start().days() as u64 * 86_400_000_000;
         if start_micros <= cutoff.micros() {
             self.append_ritual(
                 &format!(
                     "pp_accept:rejected:in-sample:{}:{}",
-                    eval_window.start.days(),
-                    eval_window.end.days()
+                    eval_window.start().days(),
+                    eval_window.end().days()
                 ),
                 &AuditEventKind::ParamChange,
             )?;
             return Err(LabError::Internal(format!(
                 "evaluation window must be strictly out-of-sample (start day {} <= cutoff {}; acceptance rejected)",
-                eval_window.start.days(),
+                eval_window.start().days(),
                 cutoff.micros()
             )));
         }
@@ -4266,8 +4297,8 @@ impl AlfarsLab {
             generation: self.generation,
             data_version: data_version.to_string(),
             git_hash: alfars_persistence::experiment::code_git_hash().to_string(),
-            eval_start_days: eval_window.start.days(),
-            eval_end_days: eval_window.end.days(),
+            eval_start_days: eval_window.start().days(),
+            eval_end_days: eval_window.end().days(),
         };
         let json = serde_json::to_vec(&rec)
             .map_err(|e| LabError::Internal(format!("pp acceptance serialize failed: {e}")))?;
@@ -4277,8 +4308,8 @@ impl AlfarsLab {
         self.append_ritual(
             &format!(
                 "pp_accept:ok:{}:{}:gen{}",
-                eval_window.start.days(),
-                eval_window.end.days(),
+                eval_window.start().days(),
+                eval_window.end().days(),
                 self.generation
             ),
             &AuditEventKind::ParamChange,
@@ -4341,7 +4372,7 @@ impl AlfarsLab {
                 "stained pseudo-prod acceptance (research epoch re-adjudicated after acceptance)",
             );
         }
-        if replay_window.start.days() <= pp.eval_end_days {
+        if replay_window.start().days() <= pp.eval_end_days {
             return reject(
                 self,
                 "replay window overlaps the pseudo-prod evaluation window (start <= PP eval end)",
@@ -4351,8 +4382,8 @@ impl AlfarsLab {
         self.append_ritual(
             &format!(
                 "enter_prod:{}:{}",
-                replay_window.start.days(),
-                replay_window.end.days()
+                replay_window.start().days(),
+                replay_window.end().days()
             ),
             &AuditEventKind::ParamChange,
         )?;
@@ -4376,11 +4407,11 @@ impl AlfarsLab {
 mod lane4_tests {
     use super::*;
     use alfars_audit::{AuditQuery, SignerHandle};
-    use alfars_core::temporal::{Duration, FrozenClock};
+    use alfars_core::time::{Duration, FrozenClock};
     use alfars_data::StorageHandle;
 
     fn clock() -> Box<dyn Clock> {
-        Box::new(FrozenClock::new(Timestamp::from_u64(1_000_000)))
+        Box::new(FrozenClock::new(Timestamp::from_micros(1_000_000)))
     }
 
     fn store() -> PersistenceStore {
@@ -4423,13 +4454,13 @@ mod lane4_tests {
         // acceptance windows used downstream (2024-01-02..) stay strictly
         // out-of-sample.
         lab.set_cutoff(
-            alfars_core::temporal::Timestamp::from_civil_utc(2024, 1, 1, 0, 0, 0, 0).unwrap(),
+            alfars_core::time::Timestamp::from_civil_utc(2024, 1, 1, 0, 0, 0, 0).unwrap(),
         )
         .unwrap();
         lab.set_data_range(
             DateRange::new(
-                alfars_core::temporal::Date::from_civil(2024, 1, 1).unwrap(),
-                alfars_core::temporal::Date::from_civil(2024, 12, 31).unwrap(),
+                alfars_core::time::Date::from_civil(2024, 1, 1).unwrap(),
+                alfars_core::time::Date::from_civil(2024, 12, 31).unwrap(),
             )
             .unwrap(),
         )
@@ -4569,7 +4600,7 @@ mod lane4_tests {
                 .load(&AlfarsLab::checkpoint_key(&TaskId::new("graph-1"))),
             Err(_)
         ));
-        assert!(lab.telemetry(Timestamp::from_u64(u64::MAX)).is_empty());
+        assert!(lab.telemetry(Timestamp::from_micros(u64::MAX)).is_empty());
 
         // After configuration the same graph submits and succeeds.
         let mut lab = configured(new_lab());
@@ -4590,7 +4621,7 @@ mod lane4_tests {
         assert_eq!(node.state, TaskState::Succeeded);
         assert_eq!(node.attempts, 1);
         let finished_first = node.finished_at;
-        let telemetry_before = lab.telemetry(Timestamp::from_u64(u64::MAX)).len();
+        let telemetry_before = lab.telemetry(Timestamp::from_micros(u64::MAX)).len();
 
         let report = lab.rerun(&id).unwrap();
         assert_eq!(report.state, TaskState::Succeeded);
@@ -4601,7 +4632,7 @@ mod lane4_tests {
             "succeeded node must not re-run"
         );
         assert_eq!(stored.nodes[0].finished_at, finished_first);
-        let telemetry_after = lab.telemetry(Timestamp::from_u64(u64::MAX)).len();
+        let telemetry_after = lab.telemetry(Timestamp::from_micros(u64::MAX)).len();
         assert_eq!(
             telemetry_after,
             telemetry_before + 1,
@@ -4689,8 +4720,8 @@ mod lane4_tests {
     fn lab_rituals_all_audited() {
         let mut lab = configured(new_lab());
         let range = DateRange::new(
-            alfars_core::temporal::Date::from_civil(2024, 1, 1).unwrap(),
-            alfars_core::temporal::Date::from_civil(2024, 12, 31).unwrap(),
+            alfars_core::time::Date::from_civil(2024, 1, 1).unwrap(),
+            alfars_core::time::Date::from_civil(2024, 12, 31).unwrap(),
         )
         .unwrap();
         let plan = ReleasePlan {
@@ -4766,8 +4797,8 @@ mod lane4_tests {
 
     fn test_range() -> DateRange {
         DateRange::new(
-            alfars_core::temporal::Date::from_civil(2024, 1, 1).unwrap(),
-            alfars_core::temporal::Date::from_civil(2024, 12, 31).unwrap(),
+            alfars_core::time::Date::from_civil(2024, 1, 1).unwrap(),
+            alfars_core::time::Date::from_civil(2024, 12, 31).unwrap(),
         )
         .unwrap()
     }
@@ -4778,10 +4809,10 @@ mod lane4_tests {
         // is not forbidden but bumps generation and appends an audit event
         // (append-only).
         let mut lab = new_lab();
-        let ctx = lab.set_cutoff(Timestamp::from_u64(1)).unwrap();
+        let ctx = lab.set_cutoff(Timestamp::from_micros(1)).unwrap();
         assert_eq!(ctx.generation(), 0);
-        assert_eq!(ctx.cutoff(), ResearchCutoff::at(Timestamp::from_u64(1)));
-        let ctx = lab.set_cutoff(Timestamp::from_u64(2)).unwrap();
+        assert_eq!(ctx.cutoff(), ResearchCutoff::at(Timestamp::from_micros(1)));
+        let ctx = lab.set_cutoff(Timestamp::from_micros(2)).unwrap();
         assert_eq!(ctx.generation(), 1);
         let labels = param_change_audit(&lab);
         for label in ["set_cutoff:1:gen0", "set_cutoff:2:gen1"] {
@@ -4832,7 +4863,7 @@ mod lane4_tests {
         let clock = clock();
         let audit = AuditEngine::new(clock.as_ref(), SignerHandle::new(), StorageHandle(1));
         let mut lab = AlfarsLab::new(clock, store, audit);
-        let err = lab.set_cutoff(Timestamp::from_u64(1)).unwrap_err();
+        let err = lab.set_cutoff(Timestamp::from_micros(1)).unwrap_err();
         assert!(
             matches!(err, LabError::Internal(ref m) if m.contains("corrupt")),
             "set_cutoff err: {err:?}"
@@ -4890,8 +4921,8 @@ mod lane4_tests {
         let cutoff = Timestamp::from_civil_utc(2024, 1, 1, 0, 0, 0, 0).unwrap();
         lab.set_cutoff(cutoff).unwrap();
         let after = DateRange::new(
-            alfars_core::temporal::Date::from_civil(2024, 6, 1).unwrap(),
-            alfars_core::temporal::Date::from_civil(2024, 12, 31).unwrap(),
+            alfars_core::time::Date::from_civil(2024, 6, 1).unwrap(),
+            alfars_core::time::Date::from_civil(2024, 12, 31).unwrap(),
         )
         .unwrap();
         let err = lab.set_data_range(after).unwrap_err();
@@ -5001,7 +5032,7 @@ mod lane4_tests {
         );
         // Members: deterministic projection; excludes bite on the probed
         // real date (2018-06-01: ST∩hs300 = {600074.SH, 600871.SH}).
-        let day = alfars_core::temporal::Date::from_civil(2018, 6, 1).unwrap();
+        let day = alfars_core::time::Date::from_civil(2018, 6, 1).unwrap();
         let with_st = lab.universe_members("hs300_ex_st", day).unwrap();
         let no_st = {
             let mut l2 = new_lab();
@@ -5014,7 +5045,7 @@ mod lane4_tests {
         assert_eq!(with_st.len(), no_st.len() - 2);
         assert!(!with_st.contains(&"600074.SH".to_string()));
         // Beyond-cutoff day = Lookahead, never clamped.
-        let future = alfars_core::temporal::Date::from_civil(2025, 1, 6).unwrap();
+        let future = alfars_core::time::Date::from_civil(2025, 1, 6).unwrap();
         let err = lab.universe_members("hs300_ex_st", future).unwrap_err();
         assert!(
             matches!(err, LabError::Lookahead { ref detail } if detail.contains("beyond the research cutoff")),
@@ -5080,8 +5111,8 @@ mod lane4_tests {
 
     fn civil_range(y1: i32, m1: u8, d1: u8, y2: i32, m2: u8, d2: u8) -> DateRange {
         DateRange::new(
-            alfars_core::temporal::Date::from_civil(y1, m1, d1).unwrap(),
-            alfars_core::temporal::Date::from_civil(y2, m2, d2).unwrap(),
+            alfars_core::time::Date::from_civil(y1, m1, d1).unwrap(),
+            alfars_core::time::Date::from_civil(y2, m2, d2).unwrap(),
         )
         .unwrap()
     }
@@ -5093,8 +5124,7 @@ mod lane4_tests {
         // (cutoff, generation, data_version, git hash) + window end are
         // persisted as the PP acceptance metadata.
         let mut lab = new_lab();
-        let cutoff =
-            alfars_core::temporal::Timestamp::from_civil_utc(2024, 6, 30, 0, 0, 0, 0).unwrap();
+        let cutoff = alfars_core::time::Timestamp::from_civil_utc(2024, 6, 30, 0, 0, 0, 0).unwrap();
         lab.set_cutoff(cutoff).unwrap();
         // start == cutoff instant → rejected (not strictly greater).
         let err = lab
@@ -5122,7 +5152,7 @@ mod lane4_tests {
         assert!(!pp.git_hash.is_empty(), "git hash embedded or 'unknown'");
         assert_eq!(
             pp.eval_end_days,
-            alfars_core::temporal::Date::from_civil(2024, 7, 31)
+            alfars_core::time::Date::from_civil(2024, 7, 31)
                 .unwrap()
                 .days()
         );
@@ -5199,8 +5229,8 @@ mod lane4_tests {
         // cr-055 T1: the lane entry is the single PseudoProdCtx construction
         // point; water starts at the replay window start.
         let lab = new_lab();
-        let ctx = lab.enter_pseudo_prod(Timestamp::from_u64(1_000_000));
-        assert_eq!(ctx.water(), Timestamp::from_u64(1_000_000));
+        let ctx = lab.enter_pseudo_prod(Timestamp::from_micros(1_000_000));
+        assert_eq!(ctx.water(), Timestamp::from_micros(1_000_000));
     }
 
     #[test]
@@ -5240,7 +5270,7 @@ mod lane4_tests {
             )
         };
         let day = 86_400_000_000u64;
-        let feb_15 = alfars_core::temporal::Date::from_civil(2024, 2, 15)
+        let feb_15 = alfars_core::time::Date::from_civil(2024, 2, 15)
             .unwrap()
             .days() as u64
             * day;
@@ -5250,7 +5280,7 @@ mod lane4_tests {
             .extend(vec![mk(feb_15 + 100), mk(feb_15 + 200)]);
         let stream = feed
             .replay(
-                &alfars_core::temporal::VisibilityCtx::Prod(prod_ctx),
+                &alfars_core::time::VisibilityCtx::Prod(prod_ctx),
                 &ds,
                 prod_window,
             )

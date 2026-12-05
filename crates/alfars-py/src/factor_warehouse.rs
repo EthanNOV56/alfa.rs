@@ -2,7 +2,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use sha2::Digest;
 
-use alfars_core::temporal::{Date, DateRange, Duration, TradingDate};
+use alfars_core::time::{Date, DateRange, Duration, TradingDate};
 use alfars_lab::RetryPolicy;
 
 use super::tasks::{PyRetryPolicy, PyTaskSpec};
@@ -269,7 +269,7 @@ impl PyFactorReserveConfig {
                 inner: RetryPolicy {
                     error_class: alfars_lab::ErrorClass::NonRetryable,
                     max_attempts: 0,
-                    backoff: alfars_core::temporal::Duration::from_micros(0),
+                    backoff: alfars_core::time::Duration::from_micros(0),
                 },
             },
             vec![],
@@ -327,13 +327,15 @@ pub(super) fn parse_factor_research_range(value: &(String, String)) -> PyResult<
 }
 
 pub(super) fn format_factor_research_date(value: Date) -> String {
-    value.as_naive().format("%Y-%m-%d").to_string()
+    chrono::NaiveDate::try_from(value)
+        .map(|nd| nd.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|_| format!("day-{}", value.days()))
 }
 
 pub(super) fn format_factor_research_range(value: DateRange) -> (String, String) {
     (
-        format_factor_research_date(value.start),
-        format_factor_research_date(value.end),
+        format_factor_research_date(value.start()),
+        format_factor_research_date(value.end()),
     )
 }
 
@@ -418,12 +420,12 @@ impl PyFactorBatchTestConfig {
                 let validation = parse_factor_research_range(validation)?;
                 Ok(alfars_lab::records::ChronologicalFold {
                     train: alfars_lab::records::FactorDateRange {
-                        start: TradingDate::from_days(train.start.days() as u64),
-                        end: TradingDate::from_days(train.end.days() as u64),
+                        start: TradingDate::from(train.start()),
+                        end: TradingDate::from(train.end()),
                     },
                     validation: alfars_lab::records::FactorDateRange {
-                        start: TradingDate::from_days(validation.start.days() as u64),
-                        end: TradingDate::from_days(validation.end.days() as u64),
+                        start: TradingDate::from(validation.start()),
+                        end: TradingDate::from(validation.end()),
                     },
                 })
             })

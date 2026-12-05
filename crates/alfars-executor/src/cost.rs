@@ -1,7 +1,7 @@
 //! Cost model (executor-surface §1.4; algo cost).
 
 use crate::algo::OrderIntent;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CostModelId(pub u64);

@@ -8,7 +8,7 @@ use pyo3::types::{
     PyTzInfo,
 };
 
-use alfars_core::temporal::{Date, Timestamp, TradingDate};
+use alfars_core::time::{Date, MarketTz, Timestamp, TradingDate};
 use alfars_lab::{ErrorDisposition, GateKind, GateVerdict, LabError, Report, TaskKind};
 
 use super::{AlfarsError, LookaheadError};
@@ -480,10 +480,14 @@ pub(super) fn date_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Date> {
             return Date::from_civil(year, month, day)
                 .ok_or_else(|| PyValueError::new_err(format!("invalid YYYYMMDD date: {val}")));
         }
-        return Ok(Date::from_timestamp(&Timestamp::from_micros(val)));
+        return Timestamp::from_micros(val)
+            .date_in(MarketTz::Utc)
+            .map_err(|e| PyValueError::new_err(format!("invalid timestamp date: {e}")));
     }
     if obj.hasattr("timestamp")? {
-        return Ok(Date::from_timestamp(&ts_from_py(obj)?));
+        return ts_from_py(obj)?
+            .date_in(MarketTz::Utc)
+            .map_err(|e| PyValueError::new_err(format!("invalid timestamp date: {e}")));
     }
     let year: i32 = obj.getattr("year")?.extract()?;
     let month: u8 = obj.getattr("month")?.extract()?;
@@ -606,11 +610,11 @@ pub(super) fn verdict_str(v: &GateVerdict) -> String {
 // ---------------------------------------------------------------------------
 
 /// cr-068: trading-day -> YYYY-MM-DD (the established report-face format).
-pub(super) fn fmt_trading_day(d: &TradingDate) -> String {
-    Date::from_days(d.days() as u32)
-        .as_naive()
-        .format("%Y-%m-%d")
-        .to_string()
+pub(crate) fn fmt_trading_day(d: &TradingDate) -> String {
+    Date::try_from(*d)
+        .and_then(chrono::NaiveDate::try_from)
+        .map(|nd| nd.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|_| format!("day-{}", d.days()))
 }
 
 pub(super) fn freeze_py_value(
@@ -658,7 +662,9 @@ pub(super) fn trading_date_to_py<'py>(
     py: Python<'py>,
     date: TradingDate,
 ) -> PyResult<Bound<'py, PyDate>> {
-    let value = date.date().as_naive();
+    let value = Date::try_from(date)
+        .and_then(chrono::NaiveDate::try_from)
+        .map_err(|e| PyValueError::new_err(format!("trading date out of range: {e}")))?;
     PyDate::new(py, value.year(), value.month() as u8, value.day() as u8)
 }
 
@@ -695,7 +701,9 @@ pub(super) fn trading_date_time_to_py<'py>(
     py: Python<'py>,
     date: TradingDate,
 ) -> PyResult<Bound<'py, PyDateTime>> {
-    let value = date.date().as_naive();
+    let value = Date::try_from(date)
+        .and_then(chrono::NaiveDate::try_from)
+        .map_err(|e| PyValueError::new_err(format!("trading date out of range: {e}")))?;
     let timezone = utc_tzinfo(py)?;
     PyDateTime::new(
         py,
@@ -1281,7 +1289,7 @@ pub(super) fn extract_signal_matrix(
     signal: &Bound<'_, PyAny>,
     fn_name: &str,
 ) -> PyResult<(
-    Vec<alfars_core::temporal::TradingDate>,
+    Vec<alfars_core::time::TradingDate>,
     Vec<alfars_data::InstrumentId>,
     Vec<f64>,
     Vec<bool>,
@@ -1517,11 +1525,7 @@ pub(super) fn explicit_report_to_py_dict(
     let dict = PyDict::new(py);
     dict.set_item(
         "dates",
-        report
-            .dates
-            .iter()
-            .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
-            .collect::<Vec<_>>(),
+        report.dates.iter().map(fmt_trading_day).collect::<Vec<_>>(),
     )?;
     dict.set_item("returns", report.returns.clone())?;
     dict.set_item("nav", report.nav.clone())?;
@@ -1567,8 +1571,10 @@ pub(super) fn resolve_backtest_window(
             "backtest window end {end_s} exceeds research cutoff"
         )));
     }
-    let i0 = dates.iter().position(|d| d.date() >= start_d);
-    let i1 = dates.iter().rposition(|d| d.date() <= end_d);
+    let start_td = TradingDate::from(start_d);
+    let end_td = TradingDate::from(end_d);
+    let i0 = dates.iter().position(|&d| d >= start_td);
+    let i1 = dates.iter().rposition(|&d| d <= end_td);
     match (i0, i1) {
         (Some(a), Some(b)) if b > a => Ok(Some((a, b))),
         _ => Err(PyValueError::new_err(format!(

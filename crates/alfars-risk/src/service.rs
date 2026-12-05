@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 use super::RiskError;
 use super::model::{CovarianceView, Exposure, RiskModel, RiskModelId};
@@ -68,7 +68,7 @@ impl Default for RiskService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_core::temporal::Timestamp;
+    use alfars_core::time::Timestamp;
     use ndarray::Array2;
 
     struct StubModel;
@@ -119,7 +119,7 @@ mod tests {
         let svc = RiskService::new();
         let id = RiskModelId::new(7);
         svc.register(id, Box::new(StubModel));
-        let at = Timestamp::from_u64(1);
+        let at = Timestamp::from_micros(1);
         let cov = svc.covariance(&id, at).unwrap();
         assert_eq!(cov.model, id);
         assert_eq!(cov.at, at);
@@ -136,7 +136,7 @@ mod tests {
         let id = RiskModelId::new(7);
         svc.register(id, Box::new(StubModel));
         let ex = svc
-            .exposure(&id, &[1.0, 2.0], Timestamp::from_u64(1))
+            .exposure(&id, &[1.0, 2.0], Timestamp::from_micros(1))
             .unwrap();
         assert_eq!(ex.len(), 1);
         assert_eq!(ex[0].dimension, "market");
@@ -203,9 +203,9 @@ mod tests_extra {
         let b = RiskService::new();
         let id = RiskModelId::new(7);
         a.register(id, Box::new(StubModel));
-        assert!(a.covariance(&id, Timestamp::from_u64(1)).is_ok());
+        assert!(a.covariance(&id, Timestamp::from_micros(1)).is_ok());
         assert!(matches!(
-            b.covariance(&id, Timestamp::from_u64(1)),
+            b.covariance(&id, Timestamp::from_micros(1)),
             Err(RiskError::UnknownModel(_))
         ));
     }

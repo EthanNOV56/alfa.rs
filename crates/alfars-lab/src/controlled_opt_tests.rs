@@ -1,6 +1,6 @@
 //! Genuine-data witnesses; exported scores are validation probes, not model results.
 use super::*;
-use alfars_core::temporal::{Date, ResearchCutoff};
+use alfars_core::time::{Date, ResearchCutoff};
 use alfars_data::factor_coverage::tests::{REAL_LAKE, configured_fixture};
 use std::sync::OnceLock;
 

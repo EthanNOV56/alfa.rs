@@ -3,7 +3,7 @@
 //! Original GBK member bytes supply the fingerprints. Decoding preserves code
 //! strings exactly; the executor owns order/trade interpretation and book state.
 
-use alfars_core::temporal::{Date, Timestamp};
+use alfars_core::time::{Date, Timestamp};
 use csv::StringRecord;
 use encoding_rs::GBK;
 use serde::Serialize;
@@ -528,11 +528,10 @@ fn row_meta(
         return Err(LobDataError::new(format!("invalid HHMMSSmmm: {packed}")));
     }
     let time_ms = ((hour * 3600 + minute * 60 + second) * 1000 + millisecond) as u32;
-    let midnight = selection
-        .date
-        .as_naive()
+    let midnight = chrono::NaiveDate::try_from(selection.date)
+        .map_err(|err| LobDataError::new(format!("invalid selection date: {err}")))?
         .and_hms_opt(0, 0, 0)
-        .expect("midnight")
+        .ok_or_else(|| LobDataError::new("invalid midnight timestamp"))?
         .and_utc()
         .timestamp_micros();
     let utc = midnight

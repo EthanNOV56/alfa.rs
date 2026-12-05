@@ -140,7 +140,7 @@ impl ModelContract for LinearModel {
     ) -> Result<SignalValues, StratError> {
         // A-01 causality invariant: inference window strictly later than
         // training window; overlap/reverse rejected (no lookahead).
-        if input.window.start <= version.snapshot.data_window.end {
+        if input.window.start() <= version.snapshot.data_window.end() {
             return Err(StratError::Model {
                 detail: format!(
                     "inference window {:?} must be strictly later than training window {:?}",

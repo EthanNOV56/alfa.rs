@@ -15,7 +15,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use super::DataError;
-use alfars_core::temporal::Date;
+use alfars_core::time::Date;
 
 pub const BUILTIN_CN_ASHARE_V1: &str = "cn_ashare_v1";
 const BUILTIN_CN_ASHARE_V1_CSV: &str =
@@ -675,7 +675,7 @@ frequency = "1d"
         let dataset = env.datasets[0].1;
         let master = crate::Master::new(&env.archive, &env.registry);
         let pool = env.pool(&master);
-        let window = alfars_core::temporal::DateRange::new(day, day).unwrap();
+        let window = alfars_core::time::DateRange::new(day, day).unwrap();
         env.feed
             .sync(
                 &pool,
@@ -689,7 +689,7 @@ frequency = "1d"
         // Retired codes must NOT appear in the synced Pool.
         let prev_id = crate::sources::stable_instrument_id("000043.SZ");
         let canon_id = crate::sources::stable_instrument_id("001914.SZ");
-        let ctx = alfars_core::temporal::VisibilityCtx::Prod(alfars_core::temporal::ProdCtx);
+        let ctx = alfars_core::time::VisibilityCtx::Prod(alfars_core::time::ProdCtx);
         let cols = [crate::FieldName::new("close")];
         let prev_rows = pool
             .slice(&ctx, &dataset, prev_id, window, &cols)
@@ -885,7 +885,7 @@ frequency = "1d"
             let dataset = env.datasets[0].1;
             let master = crate::Master::new(&env.archive, &env.registry);
             let pool = env.pool(&master);
-            let window = alfars_core::temporal::DateRange::new(
+            let window = alfars_core::time::DateRange::new(
                 Date::from_civil(2019, 12, 13).unwrap(),
                 Date::from_civil(2019, 12, 16).unwrap(),
             )
@@ -898,7 +898,7 @@ frequency = "1d"
                 Some(window),
             )?;
             let id = crate::sources::stable_instrument_id("001914.SZ");
-            let ctx = alfars_core::temporal::VisibilityCtx::Prod(alfars_core::temporal::ProdCtx);
+            let ctx = alfars_core::time::VisibilityCtx::Prod(alfars_core::time::ProdCtx);
             let cols = [crate::FieldName::new("close")];
             Ok(pool.slice(&ctx, &dataset, id, window, &cols)?.rows.len())
         }

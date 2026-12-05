@@ -1,6 +1,6 @@
 //! Computation cache (persistence-surface §1.2; algo A-02/A-07).
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use std::sync::{Arc, Mutex};
 
 use super::error::PersistenceError;

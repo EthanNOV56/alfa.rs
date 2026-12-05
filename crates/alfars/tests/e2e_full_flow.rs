@@ -6,7 +6,7 @@ use alfars::audit::{AuditEngine, SignerHandle};
 use alfars::data::StorageHandle;
 use alfars::lab::{AlfarsLab, ErrorClass, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec};
 use alfars::persistence::PersistenceStore;
-use alfars::temporal::{Date, DateRange, FrozenClock, Timestamp};
+use alfars::time::{Date, DateRange, FrozenClock, Timestamp};
 use parquet::file::reader::FileReader;
 use serde_json::json;
 
@@ -48,7 +48,7 @@ fn spec(id: &str, kind: TaskKind, inputs: Vec<&str>) -> TaskSpec {
         retry: RetryPolicy {
             error_class: ErrorClass::NonRetryable,
             max_attempts: 0,
-            backoff: alfars::temporal::Duration::from_micros(0),
+            backoff: alfars::time::Duration::from_micros(0),
         },
         depends_on: vec![],
     }

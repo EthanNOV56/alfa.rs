@@ -8,7 +8,7 @@ use crate::error::ExecError;
 use crate::matching::DeadlinePolicy;
 use crate::order::{Order, OrderId, OrderSide};
 use crate::{Fill, FillStatus};
-use alfars_core::temporal::{Duration, Timestamp};
+use alfars_core::time::{Duration, Timestamp};
 use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

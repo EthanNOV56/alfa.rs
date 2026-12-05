@@ -1,7 +1,7 @@
 //! Genuine formation-incomplete owners. No execution or performance is invented.
 use super::*;
 use crate::records::FactorBacktestSpec;
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 use alfars_diag::{FactorLabelEvidence, FactorLabelSource, LabelCaliber};
 use alfars_expr::FactorError;
 
@@ -579,7 +579,7 @@ mod tests {
         AlfarsLab, ErrorClass, Report, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
     };
     use alfars_audit::{AuditEngine, SignerHandle};
-    use alfars_core::temporal::{Date, DateRange, Duration, FrozenClock, Timestamp};
+    use alfars_core::time::{Date, DateRange, Duration, FrozenClock, Timestamp};
     use alfars_data::StorageHandle;
     use alfars_persistence::PersistenceStore;
     use alfars_warehouse::FactorWarehouseConfig;

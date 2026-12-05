@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::contracts::audit_ids::ApprovalId;
 use crate::contracts::risk_exec_facts::{InterventionMode, RiskDecision};
 use crate::contracts::strat_risk_ids::RelaxEventId;
-use crate::temporal::Timestamp;
+use crate::time::Timestamp;
 
 /// Relaxation ladder category shared between `alfars-book` and L0 `DecisionFact`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

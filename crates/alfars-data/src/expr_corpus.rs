@@ -13,7 +13,7 @@ use super::factor_state::SourceVersion;
 use super::tushare::source::TushareHiveSource;
 use super::tushare::state::{FetchState, get_str};
 use super::*;
-use alfars_core::temporal::{
+use alfars_core::time::{
     Date, Frequency, ResearchCtx, ResearchCutoff, Timestamp, TradingDate, VisibilityCtx,
 };
 use arrow::array::{
@@ -1323,8 +1323,8 @@ fn stable_data_contract(value: &DataContract) -> StableDataContractV1 {
             .gaps
             .iter()
             .map(|gap| StableDateRangeV1 {
-                start_days: gap.start.days(),
-                end_days: gap.end.days(),
+                start_days: gap.start().days(),
+                end_days: gap.end().days(),
             })
             .collect(),
         rounding_method: match value.rounding.method {
@@ -3048,20 +3048,21 @@ fn symbol_authority_digest(authority: &[(String, u64)]) -> Result<String, DataEr
 }
 
 fn date_ymd(date: Date) -> String {
-    let date = date.as_naive();
-    format!("{:04}{:02}{:02}", date.year(), date.month(), date.day())
+    chrono::NaiveDate::try_from(date)
+        .map(|date| format!("{:04}{:02}{:02}", date.year(), date.month(), date.day()))
+        .unwrap_or_else(|_| format!("day{}", date.days()))
 }
 
 fn runtime_contract_dates(
     calendar: &BoundCalendar,
     query: &ExprCorpusQueryContract,
 ) -> Result<Vec<TradingDate>, DataError> {
-    let window = alfars_core::temporal::DateRange::new(
+    let window = alfars_core::time::DateRange::new(
         parse_civil_date(&query.history_start)?,
         parse_civil_date(&query.end)?,
     )
     .ok_or_else(|| corpus_error("carrier query window is inverted"))?;
-    let dates = calendar.semantics().trading_days_in(window);
+    let dates = calendar.semantics().trading_days_in(window).to_vec();
     if dates.len() as u64 != query.expected_date_count {
         return Err(corpus_error(format!(
             "Data calendar produced {} dates, expected {}",
@@ -3098,7 +3099,11 @@ fn checked_participation_authority(
     dates: &[TradingDate],
     contract: &ExprCorpusDataContract,
 ) -> Result<ParticipationAuthority, DataError> {
-    let date_values = dates.iter().map(TradingDate::date).collect::<Vec<_>>();
+    let date_values = dates
+        .iter()
+        .copied()
+        .map(|td| Date::try_from(td).map_err(|e| corpus_error(e.to_string())))
+        .collect::<Result<Vec<_>, _>>()?;
     for date in &date_values {
         let batch = selected_partition(root, "daily_basic", *date)?;
         for row in 0..batch.num_rows() {
@@ -3350,6 +3355,7 @@ fn prepare_carrier_export(
     let stable_pool = StablePoolContractV1 {
         instrument_ids: instruments
             .iter()
+            .copied()
             .map(InstrumentId::as_u64)
             .map(|id| id.to_string())
             .collect(),
@@ -5049,7 +5055,11 @@ fn required_overlap_spans(dates: &[TradingDate]) -> Result<Vec<OverlapSpan>, Dat
     }
     let year_boundary = dates
         .windows(2)
-        .position(|pair| pair[0].date().as_naive().year() != pair[1].date().as_naive().year())
+        .position(|pair| {
+            let a = Date::try_from(pair[0]).and_then(chrono::NaiveDate::try_from);
+            let b = Date::try_from(pair[1]).and_then(chrono::NaiveDate::try_from);
+            matches!((a, b), (Ok(a), Ok(b)) if a.year() != b.year())
+        })
         .ok_or_else(|| corpus_error("authentic overlap coverage has no year boundary"))?
         .checked_add(1)
         .ok_or_else(|| resource_error("year-boundary index overflow"))?;
@@ -5264,9 +5274,17 @@ fn verify_bounded_overlap(
     let source = sources[0];
     let master = Master::new(env.archive.as_ref(), &env.registry);
     let pool = env.pool(&master);
-    let first = overlap.dates.first().expect("nonempty overlap").date();
-    let last = overlap.dates.last().expect("nonempty overlap").date();
-    let window = alfars_core::temporal::DateRange::new(first, last)
+    let first = overlap
+        .dates
+        .first()
+        .ok_or_else(|| corpus_error("bounded overlap dates are empty"))
+        .and_then(|td| Date::try_from(*td).map_err(|e| corpus_error(e.to_string())))?;
+    let last = overlap
+        .dates
+        .last()
+        .ok_or_else(|| corpus_error("bounded overlap dates are empty"))
+        .and_then(|td| Date::try_from(*td).map_err(|e| corpus_error(e.to_string())))?;
+    let window = alfars_core::time::DateRange::new(first, last)
         .ok_or_else(|| corpus_error("bounded overlap window is inverted"))?;
     let receipt = env.feed.sync(
         &pool,
@@ -5674,7 +5692,11 @@ fn verify_alternate_row_group_layouts(
     let boundary = overlap
         .dates
         .windows(2)
-        .position(|pair| pair[0].date().as_naive().year() != pair[1].date().as_naive().year())
+        .position(|pair| {
+            let a = Date::try_from(pair[0]).and_then(chrono::NaiveDate::try_from);
+            let b = Date::try_from(pair[1]).and_then(chrono::NaiveDate::try_from);
+            matches!((a, b), (Ok(a), Ok(b)) if a.year() != b.year())
+        })
         .ok_or_else(|| corpus_error("row-group probe overlap lacks a year boundary"))?
         .checked_add(1)
         .ok_or_else(|| resource_error("row-group probe boundary overflow"))?;
@@ -5803,7 +5825,7 @@ fn write_daily_carrier(
         .tempdir_in(output)
         .map_err(|error| io_error("create bounded fingerprint directory", error))?
         .keep();
-    let window = alfars_core::temporal::DateRange::new(
+    let window = alfars_core::time::DateRange::new(
         parse_civil_date(&contract.query.history_start)?,
         parse_civil_date(&contract.query.end)?,
     )
@@ -5861,7 +5883,10 @@ fn write_daily_carrier(
         }
         let mut fingerprint_rows = Vec::new();
         for date_index in day_start..day_end {
-            let expected_date = date_ymd(prepared.dates[date_index].date());
+            let expected_date = date_ymd(
+                Date::try_from(prepared.dates[date_index])
+                    .map_err(|e| corpus_error(e.to_string()))?,
+            );
             if bounded.date(date_index) != Some(expected_date.as_str()) {
                 return Err(corpus_error(format!(
                     "bounded source date {} does not match calendar date {expected_date}",
@@ -7049,7 +7074,8 @@ fn rebind_expr_corpus_carrier_inner(
                         })
                 })
                 .collect::<Result<BTreeSet<_>, DataError>>()?;
-            Ok((date.date(), symbols))
+            let civil_date = Date::try_from(*date).map_err(|e| corpus_error(e.to_string()))?;
+            Ok((civil_date, symbols))
         })
         .collect::<Result<Vec<_>, DataError>>()?;
     let participation_owner = super::universe::UniverseLake::participation_fingerprint(
@@ -7083,6 +7109,7 @@ fn rebind_expr_corpus_carrier_inner(
         || manifest_value.pool_contract.instrument_ids
             != instruments
                 .iter()
+                .copied()
                 .map(InstrumentId::as_u64)
                 .map(|id| id.to_string())
                 .collect::<Vec<_>>()
@@ -7292,10 +7319,15 @@ pub(super) fn governed_overlap_window_anchor() {
         }
     );
     assert_eq!(spans[2].label, "year_boundary");
-    assert!(
-        dates[spans[2].start].date().as_naive().year()
-            < dates[spans[2].end - 1].date().as_naive().year()
-    );
+    let start_year = Date::try_from(dates[spans[2].start])
+        .and_then(chrono::NaiveDate::try_from)
+        .ok()
+        .map(|d| d.year());
+    let end_year = Date::try_from(dates[spans[2].end - 1])
+        .and_then(chrono::NaiveDate::try_from)
+        .ok()
+        .map(|d| d.year());
+    assert!(start_year.is_some() && start_year < end_year);
 }
 
 #[cfg(test)]

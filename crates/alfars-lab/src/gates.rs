@@ -1,6 +1,6 @@
 //! Gate evaluation (lab-surface §1.4; algo lab-orchestration A-02).
 
-use alfars_core::temporal::{DateRange, ResearchCtx, Timestamp};
+use alfars_core::time::{DateRange, ResearchCtx, Timestamp};
 use alfars_persistence::{Checkpoint, CheckpointStore, PersistenceStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

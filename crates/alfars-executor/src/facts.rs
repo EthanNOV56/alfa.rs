@@ -3,7 +3,7 @@
 
 use crate::Fill;
 use crate::account::{AccountId, PositionBook};
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PositionReceipt {
@@ -45,12 +45,12 @@ mod lane4_tests {
             price: 10.0,
             fees: 1.0,
             status: FillStatus::Filled,
-            at: alfars_core::temporal::Timestamp(1),
+            at: alfars_core::time::Timestamp(1),
             event_id: Some(ExecEventId(1)),
         };
         let fact = ExecFact {
             kind: ExecFactKind::Fill,
-            at: alfars_core::temporal::Timestamp(1),
+            at: alfars_core::time::Timestamp(1),
             payload: ExecFactPayload::Fill(fill.clone()),
             signature_id: Some("sig-1".into()),
         };

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alfars_core::temporal::{Date, DateRange, Frequency, ResearchCtx, TradingDate};
+use alfars_core::time::{Date, DateRange, Frequency, ResearchCtx, TradingDate};
 use alfars_data::{
     FieldName, InstrumentId, MissingReason, Panel, PanelCore, PanelInput, PanelInputLineage,
     PanelPriceBasis, PanelSpec, PanelVersion, Pool, StablePanelVersion, Usage,
@@ -322,41 +322,44 @@ pub(crate) fn resolve_walkforward_windows(
     if dates.is_empty() {
         return Err(invalid("walk-forward dates axis is empty"));
     }
-    if fit_window.end >= inference_window.start {
+    if fit_window.end() >= inference_window.start() {
         return Err(invalid(
             "fit_window must strictly precede inference_window without overlap",
         ));
     }
+    let fit_start_td = TradingDate::from(fit_window.start());
+    let fit_end_td = TradingDate::from(fit_window.end());
+    let inf_start_td = TradingDate::from(inference_window.start());
+    let inf_end_td = TradingDate::from(inference_window.end());
     let fit_start = dates
         .iter()
-        .position(|d| d.date() >= fit_window.start)
+        .position(|&d| d >= fit_start_td)
         .ok_or_else(|| invalid("fit_window contains no trading sessions"))?;
     let fit_end = dates
         .iter()
-        .rposition(|d| d.date() <= fit_window.end)
+        .rposition(|&d| d <= fit_end_td)
         .ok_or_else(|| invalid("fit_window contains no trading sessions"))?;
     if fit_start > fit_end {
         return Err(invalid("fit_window contains no trading sessions"));
     }
     let inf_start = dates
         .iter()
-        .position(|d| d.date() >= inference_window.start)
+        .position(|&d| d >= inf_start_td)
         .ok_or_else(|| invalid("inference_window contains no trading sessions"))?;
     let inf_end = dates
         .iter()
-        .rposition(|d| d.date() <= inference_window.end)
+        .rposition(|&d| d <= inf_end_td)
         .ok_or_else(|| invalid("inference_window contains no trading sessions"))?;
     if inf_start > inf_end {
         return Err(invalid("inference_window contains no trading sessions"));
     }
     if let Some(cut) = cutoff_date
-        && dates[inf_end].date() > cut
+        && dates[inf_end] > TradingDate::from(cut)
     {
         return Err(LabError::Lookahead {
             detail: format!(
                 "resolved inference_window end {:?} exceeds Lab research cutoff {:?}",
-                dates[inf_end].date(),
-                cut
+                dates[inf_end], cut
             ),
         });
     }
@@ -496,11 +499,11 @@ pub fn resolve_live_refit_train_window(
         Some(fw) => {
             let fs = dates
                 .iter()
-                .position(|d| d.date() >= fw.start)
+                .position(|&d| d >= TradingDate::from(fw.start()))
                 .ok_or_else(|| invalid("fit_window contains no trading sessions"))?;
             let fe = dates
                 .iter()
-                .rposition(|d| d.date() <= fw.end)
+                .rposition(|&d| d <= TradingDate::from(fw.end()))
                 .ok_or_else(|| invalid("fit_window contains no trading sessions"))?;
             if fs > fe {
                 return Err(invalid("fit_window contains no trading sessions"));

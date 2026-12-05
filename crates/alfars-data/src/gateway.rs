@@ -291,10 +291,16 @@ impl Gateway {
                 _ => {}
             }
         }
-        let calendar_ok = calendar
-            .days
-            .iter()
-            .any(|d| d.date == batch.received_at.date() && !d.sessions.is_empty());
+        let calendar_ok = batch
+            .received_at
+            .date_in(alfars_core::time::MarketTz::Utc)
+            .ok()
+            .is_some_and(|received_date| {
+                calendar
+                    .days
+                    .iter()
+                    .any(|d| d.date == received_date && !d.sessions.is_empty())
+            });
         if !calendar_ok && !rows.is_empty() {
             marks.push(QualityMark {
                 rule: "calendar.not_tradable".to_string(),

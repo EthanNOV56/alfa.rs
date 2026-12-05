@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::DataError;
-use alfars_core::temporal::{Date, SessionWindow, Timestamp};
+use alfars_core::time::{Date, SessionWindow, Timestamp};
 
 /// Expand leading `~` and canonicalize `path` when it exists on disk (falling back to
 /// lexical absolute normalization so `to_json()` never fails on symbolic/future paths).
@@ -690,19 +690,19 @@ impl SessionClock {
                 // 09:30 CST = 01:30 UTC (5_400s); 15:00 CST = 07:00 UTC (25_200s)
                 let open = from_offset(5_400 * SEC_US)?;
                 let close = from_offset(25_200 * SEC_US)?;
-                Some(SessionWindow { open, close })
+                SessionWindow::new(open, close)
             }
             Self::CnFutures => {
                 // 20:00 CST on date-1 = 12:00 UTC on date-1 (-12h = -43_200s);
                 // 15:00 CST on date = 07:00 UTC on date (+7h = +25_200s)
                 let open = from_offset(-43_200 * SEC_US)?;
                 let close = from_offset(25_200 * SEC_US)?;
-                Some(SessionWindow { open, close })
+                SessionWindow::new(open, close)
             }
             Self::Utc24x7 => {
                 let open = from_offset(0)?;
                 let close = from_offset(DAY_US - 1)?;
-                Some(SessionWindow { open, close })
+                SessionWindow::new(open, close)
             }
             Self::Custom { sessions, .. } => {
                 if sessions.is_empty() {
@@ -724,7 +724,7 @@ impl SessionClock {
                 }
                 let open = from_offset(i64::from(min_open_sec) * SEC_US)?;
                 let close = from_offset(i64::from(max_close_sec) * SEC_US)?;
-                Some(SessionWindow { open, close })
+                SessionWindow::new(open, close)
             }
         }
     }

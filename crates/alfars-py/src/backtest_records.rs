@@ -2,7 +2,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyTuple};
 
-use alfars_core::temporal::{DateRange, Timestamp};
+use alfars_core::time::{DateRange, Timestamp};
 use alfars_lab::RetryPolicy;
 
 use super::factor::PyBacktestReport;
@@ -568,7 +568,7 @@ impl PyBacktestConfig {
                 inner: RetryPolicy {
                     error_class: alfars_lab::ErrorClass::NonRetryable,
                     max_attempts: 0,
-                    backoff: alfars_core::temporal::Duration::from_micros(0),
+                    backoff: alfars_core::time::Duration::from_micros(0),
                 },
             },
             vec![],
@@ -599,7 +599,7 @@ impl PyReconcileConfig {
                 inner: RetryPolicy {
                     error_class: alfars_lab::ErrorClass::NonRetryable,
                     max_attempts: 0,
-                    backoff: alfars_core::temporal::Duration::from_micros(0),
+                    backoff: alfars_core::time::Duration::from_micros(0),
                 },
             },
             vec![],

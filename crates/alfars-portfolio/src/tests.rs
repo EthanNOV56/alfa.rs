@@ -6,13 +6,13 @@ use crate::*;
 use alfars_book::{Book, BookSource, NumericalQualityMarkers, SolveStatus};
 use alfars_core::contracts::prices::PriceView;
 use alfars_core::ids::{DataVersion, DatasetHandle, InstrumentId, SchemaVersion};
-use alfars_core::temporal::{
+use alfars_core::time::{
     CalendarFacts, CalendarKind, CalendarSemantics, CalendarSet, CalendarVersion, Timestamp,
     TradingDate,
 };
 
 fn book(weights: &[f64]) -> Book {
-    let dates = vec![TradingDate::from_u64(0)];
+    let dates = vec![TradingDate::from_days(0)];
     let assets: Vec<InstrumentId> = (1..=weights.len() as u64).map(InstrumentId::new).collect();
     let markers = vec![NumericalQualityMarkers {
         condition_number: None,
@@ -34,13 +34,13 @@ fn book(weights: &[f64]) -> Book {
 fn price_view() -> PriceView {
     PriceView {
         instruments: vec![InstrumentId::new(1), InstrumentId::new(2)],
-        dates: vec![TradingDate::from_u64(0)],
+        dates: vec![TradingDate::from_days(0)],
         prices: vec![10.0, 20.0],
         data_version: DataVersion {
             dataset: DatasetHandle(0),
             schema: SchemaVersion { major: 1, minor: 0 },
             fingerprint: "pv".into(),
-            created_at: Timestamp::from_u64(0),
+            created_at: Timestamp::from_micros(0),
             supersedes: None,
         },
     }
@@ -53,13 +53,14 @@ fn calendar() -> CalendarSemantics {
         version: CalendarVersion::Official,
         market: "CN".to_string(),
         days: vec![],
-        published_at: Timestamp::from_u64(0),
-    }));
+        published_at: Timestamp::from_micros(0),
+    }))
+    .unwrap();
     CalendarSemantics::new(&set).unwrap()
 }
 
 fn at() -> Timestamp {
-    Timestamp::from_u64(0)
+    Timestamp::from_micros(0)
 }
 
 fn weight_semantics() -> PositionSemantics {
@@ -331,9 +332,14 @@ fn lane3_go6_rebalance_plan_and_cash_chain() {
     let targets = vec![target(2, 0.3), target(1, -0.2), target(3, 0.4)];
     let plan = plan_rebalance(&targets, 0.5).unwrap();
     // Sells come before buys; sequence sorted by instrument id.
-    assert_eq!(plan.sequence[0].side, Side::Sell);
+    assert_eq!(plan.sequence[0].side, OrderSide::Sell);
     assert_eq!(plan.sequence[0].instrument, InstrumentId::new(1));
-    assert!(plan.sequence.iter().skip(1).all(|s| s.side == Side::Buy));
+    assert!(
+        plan.sequence
+            .iter()
+            .skip(1)
+            .all(|s| s.side == OrderSide::Buy)
+    );
     assert_eq!(plan.cash_chain.len(), 1);
     assert_eq!(plan.cash_chain[0].amount, 0.2);
     let settlement = vec![

@@ -1,7 +1,7 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use alfars_core::temporal::Date;
+use alfars_core::time::Date;
 use alfars_data::universe::UniverseDefinition;
 use alfars_lab::RetryPolicy;
 
@@ -262,7 +262,7 @@ impl PyDataSyncConfig {
                 inner: RetryPolicy {
                     error_class: alfars_lab::ErrorClass::NonRetryable,
                     max_attempts: 0,
-                    backoff: alfars_core::temporal::Duration::from_micros(0),
+                    backoff: alfars_core::time::Duration::from_micros(0),
                 },
             },
             vec![],

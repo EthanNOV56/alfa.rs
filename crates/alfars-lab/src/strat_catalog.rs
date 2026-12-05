@@ -12,7 +12,7 @@ use super::strat_lgbm_research::parallel::{
     FeatureJob, ResearchPool, Workers, feature_batch, feature_stream,
 };
 use super::{AlfarsLab, LabError};
-use alfars_core::temporal::DateRange;
+use alfars_core::time::{DateRange, TradingDate};
 use alfars_expr::{FactorDirection, OperatorRegistry};
 
 const ORIGIN: &str = "experimental_unadmitted_catalog";
@@ -311,10 +311,10 @@ impl AlfarsLab {
             .next()
             .ok_or_else(|| invalid("frozen pool is empty"))?;
         let calculation_window = first.calculation_window;
-        if calculation_window.end != frozen.selection_window().end
-            || calculation_window.start > frozen.selection_window().start
-            || frozen.coverage().days.first().map(|d| d.date) != Some(calculation_window.start)
-            || frozen.coverage().days.last().map(|d| d.date) != Some(calculation_window.end)
+        if calculation_window.end() != frozen.selection_window().end()
+            || calculation_window.start() > frozen.selection_window().start()
+            || frozen.coverage().days.first().map(|d| d.date) != Some(calculation_window.start())
+            || frozen.coverage().days.last().map(|d| d.date) != Some(calculation_window.end())
             || frozen
                 .candidates()
                 .any(|c| c.calculation_window != calculation_window)
@@ -360,7 +360,7 @@ impl AlfarsLab {
             .coverage()
             .days
             .iter()
-            .position(|d| d.date == frozen.selection_window().start)
+            .position(|d| d.date == frozen.selection_window().start())
             .ok_or_else(|| invalid("selection start is not a measured trading date"))?;
         let mut declarations = Vec::with_capacity(ids.len());
         for id in ids {
@@ -580,7 +580,7 @@ impl AlfarsLab {
             .coverage()
             .days
             .iter()
-            .filter(|d| d.date >= selection_window.start && d.date <= selection_window.end)
+            .filter(|d| d.date >= selection_window.start() && d.date <= selection_window.end())
             .try_fold(0usize, |n, d| n.checked_add(d.members))
             .ok_or_else(|| resource("member shape overflow"))?;
         if rows == 0 || rows > u32::MAX as usize {
@@ -672,7 +672,7 @@ impl AlfarsLab {
                 .dates()
                 .iter()
                 .zip(&frozen.coverage().days)
-                .any(|(date, day)| date.date() != day.date)
+                .any(|(date, day)| *date != TradingDate::from(day.date))
         {
             return Err(invalid(
                 "materialized axes differ from frozen catalog coverage",
@@ -682,8 +682,8 @@ impl AlfarsLab {
         row_cells.try_reserve_exact(rows).map_err(resource)?;
         let mut day_offsets = Vec::with_capacity(days + 1);
         for (t, members) in inputs.participation.iter().enumerate() {
-            if inputs.dates()[t].date() < selection_window.start
-                || inputs.dates()[t].date() > selection_window.end
+            if inputs.dates()[t] < TradingDate::from(selection_window.start())
+                || inputs.dates()[t] > TradingDate::from(selection_window.end())
             {
                 continue;
             }
@@ -1103,7 +1103,7 @@ fn strat_catalog_correlation_real_witness() {
     let start = selection["selection_window"]["start"].as_i64().unwrap();
     let end = selection["selection_window"]["end"].as_i64().unwrap();
     assert!(
-        end < alfars_core::temporal::Date::from_civil(2020, 1, 1)
+        end < alfars_core::time::Date::from_civil(2020, 1, 1)
             .unwrap()
             .days() as i64
     );

@@ -3,7 +3,7 @@
 // ---------------------------------------------------------------------------
 
 use super::*;
-use alfars_core::temporal::{
+use alfars_core::time::{
     CalendarSemantics, CalendarSet, Date, DateRange, Duration, Frequency, Timestamp, TradingDate,
     VisibilityCtx,
 };
@@ -308,7 +308,7 @@ fn expr_reference_clickhouse_longer_presence() {
 #[ignore = "explicit one-shot trend13 support-only preflight"]
 fn expr_reference_trend13_support_preflight() {
     use super::universe::{UniverseError, UniverseLake};
-    use alfars_core::temporal::{ResearchCtx, ResearchCutoff};
+    use alfars_core::time::{ResearchCtx, ResearchCutoff};
     use std::collections::BTreeSet;
     use std::io::Write;
 
@@ -533,7 +533,7 @@ fn expr_reference_trend13_support_preflight() {
 #[test]
 #[ignore = "reads genuine Tushare history; run the reviewed support preflight explicitly"]
 fn expr_reference_trend_complete_case_support_preflight() {
-    use alfars_core::temporal::{ResearchCtx, ResearchCutoff};
+    use alfars_core::time::{ResearchCtx, ResearchCutoff};
 
     fn data_stage<T>(result: Result<T, DataError>, stage: &str) -> T {
         result.unwrap_or_else(|_| panic!("trend12 stage={stage}; read details suppressed"))
@@ -721,7 +721,7 @@ fn sy() -> crate::types::InstrumentId {
 /// pin window/merge/order mechanics, not visibility). The three-lane
 /// visibility dispatch has its own dedicated tests (lane1_visibility_*).
 fn no_boundary() -> VisibilityCtx {
-    VisibilityCtx::Prod(alfars_core::temporal::ProdCtx)
+    VisibilityCtx::Prod(alfars_core::time::ProdCtx)
 }
 
 fn test_contract() -> DataContract {
@@ -2669,23 +2669,23 @@ fn lane_cr050_real_tick_archive_e2e() {
 /// Research ctx at an Instant cutoff (generation 0 — these tests exercise
 /// the data-layer dispatch directly, bypassing the lab's set_cutoff).
 fn research_at(ts: Timestamp) -> VisibilityCtx {
-    VisibilityCtx::Research(alfars_core::temporal::ResearchCtx::new(
-        alfars_core::temporal::ResearchCutoff::at(ts),
+    VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
+        alfars_core::time::ResearchCutoff::at(ts),
         0,
     ))
 }
 
 /// Research ctx at a Date cutoff (cr-053 day-granularity semantics).
 fn research_on(date: Date) -> VisibilityCtx {
-    VisibilityCtx::Research(alfars_core::temporal::ResearchCtx::new(
-        alfars_core::temporal::ResearchCutoff::on(TradingDate::from_days(date.days() as u64)),
+    VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
+        alfars_core::time::ResearchCutoff::on(TradingDate::from_days(date.days() as u64)),
         0,
     ))
 }
 
 /// Pseudo-prod ctx with the given water level (lane-entry construction).
 fn pseudo_prod_at(water: Timestamp) -> VisibilityCtx {
-    VisibilityCtx::PseudoProd(alfars_core::temporal::PseudoProdCtx::starting_at(water))
+    VisibilityCtx::PseudoProd(alfars_core::time::PseudoProdCtx::starting_at(water))
 }
 
 fn civil(y: i32, mo: u8, d: u8, h: u8, mi: u8) -> Timestamp {

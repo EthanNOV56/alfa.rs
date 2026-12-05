@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::{DateRange, TradingDate};
+use alfars_core::time::{DateRange, TradingDate};
 use alfars_data::InstrumentId;
 use alfars_expr::FactorResearchScopeId;
 use alfars_strat::{SignalValues, StratBenchmarkDecl, StratCommonLabel, StratInputSnapshot};
@@ -67,15 +67,11 @@ fn pearson(left: &[f64], right: &[f64]) -> Option<f64> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StratBenchmarkScore {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub method: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub signal_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub dated_rank_ic: Vec<(TradingDate, Option<f64>)>,
     pub measured_dates: u64,
     pub mean_rank_ic: Option<f64>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 
@@ -161,24 +157,18 @@ impl StratBenchmarkScore {
 #[serde(deny_unknown_fields)]
 pub struct StratBenchmarkComparison {
     pub format_version: u16,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub preparation_id: String,
     pub research_scope_id: FactorResearchScopeId,
     pub inference_window: DateRange,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub dates: Vec<TradingDate>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub instruments: Vec<InstrumentId>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub common_label_fingerprint: String,
     pub subject: StratBenchmarkScore,
     pub equal_weight: StratBenchmarkScore,
     pub ic_weighted: StratBenchmarkScore,
     pub inverse_volatility: StratBenchmarkScore,
     pub seed: Option<u64>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_option_string")]
     pub package_version: Option<String>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub deterministic_fingerprint: String,
 }
 
@@ -315,7 +305,7 @@ mod tests {
     use alfars_data::{MissingReason, StableCalendarVersion, StablePanelVersion, StablePriceBasis};
 
     #[test]
-    fn strat_benchmark_score_final_vec_reservation_is_fallible() {
+    fn strat_benchmark_score_bounded_json_roundtrip() {
         let score = StratBenchmarkScore {
             method: "subject".into(),
             signal_fingerprint: "a".repeat(64),
@@ -325,10 +315,19 @@ mod tests {
             deterministic_fingerprint: "b".repeat(64),
         };
         let bytes = serde_json::to_vec(&score).expect("benchmark score wire");
-        alfars_core::resource::fail_next_owner_reservation_for_test();
-        let error = serde_json::from_slice::<StratBenchmarkScore>(&bytes)
-            .expect_err("injected benchmark carrier reservation must reject");
-        assert!(error.to_string().contains("resource limit:"));
+        let decoded: StratBenchmarkScore = alfars_core::codec::json::deserialize_json_bounded(
+            &bytes,
+            alfars_core::codec::json::JsonLimits::new(bytes.len(), 16),
+        )
+        .expect("bounded benchmark score");
+        assert_eq!(decoded, score);
+        assert!(
+            alfars_core::codec::json::deserialize_json_bounded::<StratBenchmarkScore>(
+                &bytes,
+                alfars_core::codec::json::JsonLimits::new(bytes.len() - 1, 16),
+            )
+            .is_err()
+        );
     }
 
     #[test]

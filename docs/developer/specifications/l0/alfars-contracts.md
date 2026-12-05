@@ -2,7 +2,7 @@
 
 > Layer: **L0b (`alfars-contracts`)** · Architecture: [alfars-contracts.md](../../architecture/modules/l0/alfars-contracts.md) · Governing ADR: [ADR-007](../../decisions/ADR-007-l0-core-contracts-decomposition.md)
 
-This specification defines the public domain contracts, strongly typed cross-domain IDs, object-safe read-only views, invariant validators, pruning decisions, legacy quarantine boundary, and deprecation plan for `alfars-contracts`.
+This specification defines the public domain contracts, strongly typed cross-domain IDs, object-safe read-only views, invariant validators, pruning decisions, and legacy quarantine boundary for `alfars-contracts` (prepared in-place under `alfars-core::contracts` in ADR-007 Stage 1d, to be split physically in Stage 2).
 
 ### Lint & Dependency Compliance Baseline
 - `#![forbid(unsafe_code)]`, `no_build_rs = true`, strict L0 `deny` lint baseline ([l0/README.md](../../architecture/modules/l0/README.md)).
@@ -31,12 +31,23 @@ All 64-char SHA-256 hex identity types compose over `alfars_core::ids::Sha256Hex
 
 ### `market/missing.rs` (Extracted Leaf — Breaks Legacy `matrix ↔ signal` Cycle)
 ```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum MissingReason { /* canonical missingness codes */ }
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MissingReason {
+    Missing,
+    NotTradable,
+    Zero,
+    NotInUniverse,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MatrixError { /* shape overflow, length mismatch, non-finite/bare NaN */ }
+pub enum MatrixError {
+    ShapeOverflow { rows: usize, assets: usize },
+    ShapeMismatch { rows: usize, assets: usize, values_len: usize, missing_len: usize },
+    BareNaN { index: usize },
+}
 // Implements `fmt::Display` and `std::error::Error`.
+// Zero imports from `signal.rs`. `AlignedMatrix`, `MatrixRole`, `TimeAxis`, and
+// `MatrixError::IncompatibleAxis` are deleted (0 external callers).
 ```
 
 ### `market/data_views.rs`
@@ -90,7 +101,7 @@ Decouples `alfars-book` from `alfars-strat` / `lightgbm3`:
 
 ### `trading/exec.rs`
 - `OrderId(pub u64)`, `ExecEventId(pub u64)`
-- `OrderSide { Buy, Sell }` — **single canonical side enum across the workspace**
+- `OrderSide { Buy, Sell }` (`Debug + Clone + Copy + PartialEq + Eq + PartialOrd + Ord + Hash + Serialize + Deserialize`) — **single canonical side enum across the workspace** (`portfolio_t4::Side` deleted via zero-`#[deprecated]` direct cut; identical Serde unit-variant wire format `"Buy"` / `"Sell"`)
 - `Fill`, `FillStatus`, `PartialReason`, `RejectReason`
 
 ### `trading/account_snapshot.rs`
@@ -117,7 +128,7 @@ Pure-value decision facts returned by L2 engines (`alfars-risk`, `alfars-book`) 
 Strongly typed audit-ledger fact DTOs shared across `risk`, `executor`, `portfolio`, and `audit`:
 - Risk facts: `RiskDecision`, `InterventionMode`, `InterventionTrigger`, `InterventionPlan`, `InterventionRecord`
 - Account & order ledger facts: `AccountId`, `DecisionId`, `OrderVersion`, `PositionEffect`, `OrderType`, `TimeInForce`, `OrderStatus`, `PositionBasis`, `DeliveryMonthRule`, `ExpiryRule`, `OvernightDisposition`, `TriggerCondition`, `TriggerType`, `TriggerSpec`, `LegGroup`, `LockStatus`, `LotSource`, `OrderDisposition`, `Order`, `CashBook`, `PositionLot`, `PositionBook`, `AccountState`, `AccountSnapshot`
-- Reconciliation & execution facts: `Severity`, `ReconcileDiff`, `ExternalOperation`, `ReconcileResult`, `ExecFactPayload`, `ExecFactKind`, `ExecFact`
+- Reconciliation & execution facts: `Severity`, `ReconcileDiff`, `ExternalOperation`, `ReconcileResult` (dead `startup_recovery: Option<ResearchCheckpoint>` field and `ResearchCheckpoint` struct deleted), `ExecFactPayload`, `ExecFactKind`, `ExecFact`
 
 ### `governance/artifact_closure.rs`
 Immutable Research (RW) → Production (RO) promotion contracts:
@@ -136,26 +147,28 @@ Exists solely because L1 `alfars-data` currently hosts misplaced L2 replay/prici
 
 | Quarantined Submodule | Held Pure DTOs | Mandatory Exit Condition |
 |---|---|---|
-| `legacy/portfolio_t4_dto.rs` | `PortfolioError`, `PortfolioAllocationDecl`, `PortfolioSleeveInput`, `PortfolioBookReconstructionDecl`, `PortfolioBookAction`, `PortfolioReconstructionSegmentDecl`, `PortfolioMarketDataDecl`, `PortfolioSizingSourceDecl`, `PortfolioMarkPolicy`, `PortfolioCostDecl`, `PortfolioT4Decl`, `PortfolioRunRequest`, `PortfolioBookBinding`, `PortfolioCommittedBookSource<'a>`, `PortfolioTargetSnapshot`, `ResolvedPortfolioBook` | Delete entire module once `alfars-data` migrates `lob_replay.rs`, `portfolio_pricing.rs`, `execution_rules.rs`, and `account_market.rs` portfolio error paths into L2 `alfars-portfolio` / `alfars-executor` |
+| `legacy/portfolio_t4_dto.rs` | `PortfolioError`, `PortfolioAllocationDecl` (including pure `resolved` validation), `PortfolioSleeveInput`, `PortfolioBookReconstructionDecl`, `PortfolioBookAction`, `PortfolioReconstructionSegmentDecl`, `PortfolioMarketDataDecl`, `PortfolioSizingSourceDecl`, `PortfolioMarkPolicy`, `PortfolioCostDecl`, `PortfolioT4Decl`, `PortfolioRunRequest`, `PortfolioBookBinding`, `PortfolioCommittedBookSource<'a>`, `PortfolioDateBinding`, `PortfolioTargetInputs`, `PortfolioTargetSnapshot` (validated constructor `new` + `validate_owner` + canonical SHA-256 fingerprint), `ResolvedPortfolioBook` | Delete entire module once `alfars-data` migrates `lob_replay.rs`, `portfolio_pricing.rs`, `execution_rules.rs`, and `account_market.rs` portfolio error paths into L2 `alfars-portfolio` / `alfars-executor` |
 | `legacy/exec_decls.rs` | `ExecError`, `MatchMode`, `ParticipationDecl`, `LimitMoveDecl`, `AuctionDecl`, `AuctionPhase`, `ReopeningDecl`, `ZeroSharePolicy`, `TriggerSemanticsDecl`, `DeadlinePolicy`, `QueueingDecl`, `CrossBookDecl`, `BarPathDecl`, `BarSegment`, `BlockBasketDecl`, `MatchingLocalTimeOfDay`, `SessionDecl`, `MatchingDecl`, `SerialLocalTimeOfDay`, `ExecutionBenchmark`, `SizingPolicy`, `OrderExecutionModel`, `BacktestReport` | Delete entire module and return to `alfars-executor` once `alfars-data/src/lob_replay.rs` moves to L2 |
 
 ---
 
-## 7. Surface Pruning, Re-Homing & Deprecation Summary
+## 7. Surface Pruning, Re-Homing & Direct-Cut Summary (Stage 1d Completed)
 
-### Deleted (Zero External Callers)
-- `AlignedMatrix`, `MatrixRole`, `TimeAxis` (0 external callers across workspace; only `MissingReason` & `MatrixError` are consumed and moved to `market/missing.rs` — re-introduce when `expr`/`strat`/`book` adopt a unified runtime matrix)
-- `ResearchCheckpoint` (`risk_exec_facts.rs`)
-- `PortfolioDateBinding` (`portfolio_t4.rs`)
+### Deleted (Zero External Callers / Duplicate Enums — Zero `#[deprecated]` Shims)
+- `AlignedMatrix`, `MatrixRole`, `TimeAxis`, and `MatrixError::IncompatibleAxis` (0 external callers across workspace; `MissingReason` & `MatrixError` moved to leaf `contracts/missing.rs` with zero imports from `signal.rs`)
+- `portfolio_t4::Side` and `impl From<Side> for OrderSide` (unified directly onto `contracts::exec::OrderSide` across `alfars-portfolio`, `alfars-executor`, and `alfars-py` with zero JSON/wire regression)
+- `ResearchCheckpoint` and `ReconcileResult::startup_recovery` (`risk_exec_facts.rs`; never serialized, always hardcoded `None` in `alfars-executor/src/reconcile.rs`)
 
-### Re-Homed Out of L0 Immediately
-- `project_long_only_weights` → **L2 `alfars-portfolio`**
-- `build_portfolio_target` → **L2 `alfars-portfolio`**
+### Retained as Pure DTO (Canonical Digest & Invariant Participant)
+- `PortfolioDateBinding` (`portfolio_t4.rs`): retained as a pure validated DTO with `new` / `at` / `active_opt_runs` / `deterministic_fingerprint` because `PortfolioTargetSnapshot` persists `date_bindings: Vec<PortfolioDateBinding>` in `validate_owner()` and canonical SHA-256 fingerprinting (`alfars.portfolio.target\0`).
 
-### Deprecated (Active External Callers — Retained for Coordinated Migration)
+### Re-Homed Out of L0 into L2 `alfars-portfolio`
+- `project_long_only_weights` → **L2 `alfars-portfolio`** (`crates/alfars-portfolio/src/t4_target.rs`, re-exported at `alfars_portfolio::project_long_only_weights`)
+- `build_portfolio_target` → **L2 `alfars-portfolio`** (`crates/alfars-portfolio/src/t4_target.rs`, re-exported at `alfars_portfolio::build_portfolio_target`, constructing snapshots through invariant-preserving `PortfolioTargetSnapshot::new(PortfolioTargetInputs)`)
 
-| Deprecated Item | Canonical Replacement |
+### Planned Stage 2 / Legacy Transitions (Zero `#[deprecated]` Policy)
+
+| Transitional Surface | Target End-State |
 |---|---|
-| `alfars_core::contracts` (module re-export during crate split) | `alfars_contracts::*` |
-| `portfolio_t4::Side` | `alfars_contracts::trading::exec::OrderSide` (`impl From<Side> for OrderSide` kept until callers migrate) |
-| `alfars_contracts::legacy::*` | Re-home callers and delete `legacy/` upon L1 `alfars-data` cleanup |
+| `alfars_core::contracts::*` | Physical split into `alfars_contracts::*` in ADR-007 Stage 2 via direct cut |
+| `alfars_contracts::legacy::*` | Re-home `alfars-data` replay/pricing callers into L2 and delete `legacy/` |

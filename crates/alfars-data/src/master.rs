@@ -1,7 +1,7 @@
 use super::archive::Archive;
 use super::registry::DatasetRegistry;
 use super::types::*;
-use alfars_core::temporal::{
+use alfars_core::time::{
     Date, DateRange, Frequency, TemporalError, Timestamp, TradingDate, VisibilityCtx,
 };
 use std::collections::{HashMap, HashSet};
@@ -393,7 +393,10 @@ impl Adjustment {
             VisibilityCtx::Research(rc) => rc
                 .cutoff()
                 .admits_research_date(TradingDate::from_days(day.days() as u64)),
-            VisibilityCtx::PseudoProd(pp) => day < pp.water().date(),
+            VisibilityCtx::PseudoProd(pp) => pp
+                .water()
+                .date_in(alfars_core::time::MarketTz::Utc)
+                .is_ok_and(|water_date| day < water_date),
             VisibilityCtx::Prod(_) => true,
         };
         if ok {
@@ -423,7 +426,7 @@ impl Adjustment {
         // knowable_at wins, same-knowable_at tie = Err) → usage dispatch
         // (`Execution` = unit-factor sequence on the same merged date set,
         // knowable_at retained).
-        Self::check_day_landing(ctx, window.end, "factor_series.window.end")?;
+        Self::check_day_landing(ctx, window.end(), "factor_series.window.end")?;
         let visible: Vec<FactorPoint> = self
             .factors
             .read()
@@ -434,8 +437,8 @@ impl Adjustment {
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .filter(|p| p.date >= window.start && p.date <= window.end)
-            .filter(|p| ctx.admits(&p.knowable_at))
+            .filter(|p| p.date >= window.start() && p.date <= window.end())
+            .filter(|p| ctx.admits(p.knowable_at))
             .collect();
         let mut factors = merge_factor_points(visible)?;
         if usage == Usage::Execution {
@@ -539,7 +542,7 @@ impl Pit<'_> {
         // cr-055: query point ≤ ctx visible upper bound (fail-closed, no
         // silent clamp); the `knowable_at ≤ as_of` row filter below then
         // implies `knowable_at ≤ bound`, so no separate row pass is needed.
-        ctx.check_query_point(&as_of)
+        ctx.check_query_point(as_of)
             .map_err(|e| DataError::VisibilityBreach {
                 reason: format!("facts.as_of: {e}"),
             })?;

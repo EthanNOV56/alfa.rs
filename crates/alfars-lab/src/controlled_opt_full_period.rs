@@ -264,7 +264,7 @@ fn execution_publication_context(
 ) -> Result<(ArtifactWriteContext, WarehouseForeignId, usize), LabError> {
     use std::fmt::Write;
     use std::mem::size_of;
-    let code = alfars_core::build_info::git_hash();
+    let code = alfars_core::provenance::git_hash();
     let prefix = "alfars.controlled-opt-attempt.v1:";
     let fixed = add(
         size_of::<ArtifactWriteContext>(),
@@ -555,7 +555,8 @@ fn decision(
         .map_err(|e| invalid(e.to_string()))?;
     let solve_grant = grant(
         cap,
-        alfars_core::resource::live_bytes(&pure_diagnostic).map_err(resource)?,
+        alfars_core::codec::canonical_json::canonical_json_exact_len(&pure_diagnostic)
+            .map_err(resource)?,
         "Opt retained pure diagnostics",
     )?;
     let control = controls();
@@ -695,19 +696,11 @@ fn publish(
     cap: usize,
     kind: &'static str,
 ) -> Result<PreparedArtifact, LabError> {
-    let size = alfars_core::resource::canonical_json_exact_len(value).map_err(resource)?;
-    grant(
-        cap,
-        add(
-            alfars_core::resource::live_bytes(value).map_err(resource)?,
-            mul(size, 4)?,
-        )?,
-        "Opt report encoding/publication",
-    )?;
-    let mut ledger = alfars_core::resource::AllocationLedger::new(cap);
-    let bytes =
-        alfars_core::resource::canonical_json_to_vec(value, &mut ledger, "Opt report encoding")
-            .map_err(resource)?;
+    let size =
+        alfars_core::codec::canonical_json::canonical_json_exact_len(value).map_err(resource)?;
+    grant(cap, mul(size, 4)?, "Opt report encoding/publication")?;
+    let bytes = alfars_core::codec::canonical_json::canonical_json_to_vec_bounded(value, cap)
+        .map_err(resource)?;
     store
         .put_artifact(
             &crate::factor_warehouse::OwnerBytesEncoder {
@@ -995,9 +988,9 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
     let mut pure_cumulative = vec![[Some(0.0); 7]];
     let mut closing_value = 0.0;
     let mut start = 0;
-    let split = dates
-        .iter()
-        .position(|d| d.date() == research.origin.inference_window.start);
+    let split = dates.iter().position(|d| {
+        *d == alfars_core::time::TradingDate::from(research.origin.inference_window.start())
+    });
     let mut carry = serde_json::Value::Null;
     while start < n - 1 {
         let caller_artifacts = grant(
@@ -1420,7 +1413,9 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
         "mean_executed_turnover":out.turnover[start..end].iter().sum::<f64>()/(end-start) as f64})
     };
     let boundary = split.unwrap_or_else(|| {
-        if dates[n - 1].date() < research.origin.inference_window.start {
+        if dates[n - 1]
+            < alfars_core::time::TradingDate::from(research.origin.inference_window.start())
+        {
             n
         } else {
             1

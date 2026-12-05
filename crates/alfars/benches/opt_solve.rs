@@ -10,7 +10,7 @@ use alfars::book::{
 };
 use alfars::data::InstrumentId;
 use alfars::strat::{InfoSet, Signal, SignalCtx, SignalError, SignalHealth, SignalValues};
-use alfars::temporal::{Clock, SystemClock, TradingDate};
+use alfars::time::{Clock, SystemClock, TradingDate};
 use criterion::{Criterion, criterion_group, criterion_main};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::Field;

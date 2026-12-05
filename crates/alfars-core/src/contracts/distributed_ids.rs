@@ -42,13 +42,7 @@ impl fmt::Display for DistributedIdError {
 
 impl std::error::Error for DistributedIdError {}
 
-fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .as_bytes()
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-}
+use crate::ids::digest::is_valid_sha256_hex;
 
 macro_rules! distributed_id {
     ($name:ident, $label:literal) => {
@@ -58,7 +52,7 @@ macro_rules! distributed_id {
         impl $name {
             pub fn parse(value: impl Into<String>) -> Result<Self, DistributedIdError> {
                 let value = value.into();
-                if !valid_sha256(&value) {
+                if !is_valid_sha256_hex(&value) {
                     return Err(DistributedIdError {
                         code: DistributedResearchErrorCode::InvalidRequest,
                         detail: concat!($label, " must be lowercase SHA-256").into(),
@@ -72,7 +66,7 @@ macro_rules! distributed_id {
             }
 
             pub fn from_sha256(value: String) -> Self {
-                debug_assert!(valid_sha256(&value));
+                debug_assert!(is_valid_sha256_hex(&value));
                 Self(value)
             }
         }
@@ -97,7 +91,7 @@ macro_rules! distributed_id {
             where
                 D: serde::Deserializer<'de>,
             {
-                let value = crate::resource::deserialize_string(deserializer)?;
+                let value = String::deserialize(deserializer)?;
                 Self::parse(value).map_err(serde::de::Error::custom)
             }
         }

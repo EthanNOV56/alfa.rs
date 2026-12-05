@@ -1,6 +1,6 @@
 //! Fresh-process planning delegates physical acquisition to Data and keeps
 //! the established Mine participation/label assembly in the scheduler.
-use alfars_core::temporal::ResearchCtx;
+use alfars_core::time::ResearchCtx;
 use alfars_data::InstrumentId;
 use alfars_mine::{MinePhase, MinePhaseInputRecord, MineRunRequest};
 
@@ -57,7 +57,7 @@ pub(super) fn assemble_local_mine_phase(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_core::temporal::{Date, ResearchCutoff};
+    use alfars_core::time::{Date, ResearchCutoff};
     use alfars_data::SyncMode;
 
     #[test]

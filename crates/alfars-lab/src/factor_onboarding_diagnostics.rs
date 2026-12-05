@@ -1,7 +1,7 @@
 //! Read-only reproduction using the failed cohort's authentic Data inputs.
 
 use super::*;
-use alfars_core::temporal::{ResearchCtx, ResearchCutoff, Timestamp};
+use alfars_core::time::{ResearchCtx, ResearchCutoff, Timestamp};
 use alfars_data::{FieldName, PanelPriceBasis};
 use alfars_expr::{EvalEngine, ExprInput, FactorError, FactorId, PreparedEvalRequest};
 use std::io::Write;
@@ -317,7 +317,7 @@ fn factor_library_alpha190_frozen_inputs_diagnostic() {
     drop(root);
     let report = serde_json::json!({"plan_id": projection.plan_id, "candidate_id": progress.current_candidate,
         "definition_id": frozen.projection.candidates[index].definition_id,
-        "frozen_source_build": frozen.source_build_id, "diagnostic_source_build": alfars_core::build_info::source_build_id(),
+        "frozen_source_build": frozen.source_build_id, "diagnostic_source_build": alfars_core::provenance::source_build_id(),
         "scope": "exact frozen Data acquisition; unlagged terminal with authentic participation; pre-log diagnostic output mask omitted explicitly",
         "dates": panel.dates().len(), "instruments": width, "data_retained_bytes": inputs.retained_allocation_bytes,
         "allocation_cap": CAP, "root_error": root_error, "zero_log_arguments": zero_offsets.len(), "witnesses": witnesses});
@@ -544,7 +544,7 @@ fn factor_library_signed_frozen_inputs_diagnostic() {
         witness["signed_missing"] = serde_json::json!(format!("{:?}", reverse.missing()[offset]));
     }
     std::fs::write(path.with_file_name("alpha190-signed-diagnostic.json"), serde_json::to_vec_pretty(&serde_json::json!({
-        "plan_id": projection.plan_id, "candidate": candidate.name, "source_build": alfars_core::build_info::source_build_id(),
+        "plan_id": projection.plan_id, "candidate": candidate.name, "source_build": alfars_core::provenance::source_build_id(),
         "cells": cells, "finite_cells": finite, "exact_sign_and_missing_parity": true,
         "allocation_cap": CAP, "witnesses": witnesses,
     })).unwrap()).unwrap();
@@ -612,7 +612,7 @@ fn preflight_frozen_roster(
         let state = |status: &str, results: &Vec<serde_json::Value>, failures: usize| {
             let report = serde_json::json!({"status": status, "plan_id": frozen.projection.plan_id,
                 "worker_pid": std::process::id(),
-                "source_build": alfars_core::build_info::source_build_id(), "total_unique_expressions": total,
+                "source_build": alfars_core::provenance::source_build_id(), "total_unique_expressions": total,
                 "completed_unique_expressions": results.len(), "frozen_candidates": frozen.request.candidates.len(),
                 "current_candidate": candidate.name, "failures": failures, "elapsed_seconds": started.elapsed().as_secs(),
                 "allocation_cap": cap, "production_direction_normalized": signed, "results": results});
@@ -1162,7 +1162,7 @@ fn factor_library_alpha190_domain_missing() {
 
     // The old plan supplies authentic frozen Data only; it is never executed,
     // resumed, relabeled, or converted into a revised plan by this test.
-    let clock = Box::new(alfars_core::temporal::SystemClock::new());
+    let clock = Box::new(alfars_core::time::SystemClock::new());
     let audit = alfars_audit::AuditEngine::new(
         clock.as_ref(),
         alfars_audit::SignerHandle::new(),

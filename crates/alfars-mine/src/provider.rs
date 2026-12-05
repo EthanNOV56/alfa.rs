@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use alfars_expr::OperatorRegistry;
 
 use super::{
@@ -366,11 +366,13 @@ pub fn prepare_provider_request(
             "provider scoring adapter must be neutral and exclude holdout",
         ));
     }
-    let dates = |range: alfars_core::temporal::DateRange| {
-        (
-            range.start.as_naive().to_string(),
-            range.end.as_naive().to_string(),
-        )
+    let dates = |range: alfars_core::time::DateRange| {
+        let fmt = |d: alfars_core::time::Date| {
+            chrono::NaiveDate::try_from(d)
+                .map(|nd| nd.to_string())
+                .unwrap_or_else(|_| format!("day-{}", d.days()))
+        };
+        (fmt(range.start()), fmt(range.end()))
     };
     let user = serde_json::to_string(&ProviderPrompt {
         objective: &request.objective,

@@ -290,7 +290,7 @@ fn pipeline_runner_end_to_end_run_predict_live_and_pseudo_prod_parity() {
     let mat_rets: HashMap<String, f64> = bt
         .dates
         .iter()
-        .map(|d| format_ymd(d.date()))
+        .map(|d| format_ymd(alfars_core::time::Date::try_from(*d).unwrap()))
         .zip(bt.returns.iter().copied())
         .collect();
 

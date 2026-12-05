@@ -75,7 +75,8 @@ impl FactorValueRecord {
         let values = std::mem::take(&mut self.panel.values);
         let missing = std::mem::take(&mut self.panel.missing);
         let result = (|| {
-            let bytes = alfars_core::resource::live_bytes(self).map_err(error)?;
+            let bytes = alfars_core::codec::canonical_json::canonical_json_exact_len(self)
+                .map_err(error)?;
             if bytes as u64 > METADATA_LIMIT {
                 return Err(error("metadata exceeds 32 MiB"));
             }

@@ -1,6 +1,6 @@
 //! Shared risk model (risk-surface §1.9; algo risk-model).
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 use super::error::RiskError;
 use super::report::RiskAssessment;
@@ -206,7 +206,7 @@ impl RiskModel for FixedRiskModel {
 #[cfg(test)]
 mod lane4_tests {
     use super::*;
-    use alfars_core::temporal::Timestamp;
+    use alfars_core::time::Timestamp;
 
     fn model(cov: CovarianceMatrix, weights: Vec<f64>) -> FixedRiskModel {
         FixedRiskModel {

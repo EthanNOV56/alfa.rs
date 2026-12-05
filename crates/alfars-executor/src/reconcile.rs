@@ -1,7 +1,7 @@
 //! Reconcile policies (executor-surface §1.8; algo reconcile-facts).
 
 use crate::account::PositionBook;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 pub use alfars_core::contracts::risk_exec_facts::{
     ExternalOperation, ReconcileDiff, ReconcileResult, Severity,
@@ -31,7 +31,6 @@ impl ReconcilePolicy for SyncToBookPolicy {
             diffs: diff_books(expected, actual, _tolerance),
             external_ops: Vec::new(),
             resolved: expected.clone(),
-            startup_recovery: None,
             at: Timestamp(0),
         }
     }
@@ -48,7 +47,6 @@ impl ReconcilePolicy for SyncToActualPolicy {
             diffs: diff_books(expected, actual, _tolerance),
             external_ops: Vec::new(),
             resolved: actual.clone(),
-            startup_recovery: None,
             at: Timestamp(0),
         }
     }
@@ -65,7 +63,6 @@ impl ReconcilePolicy for FailPolicy {
             diffs: diff_books(expected, actual, tolerance),
             external_ops: Vec::new(),
             resolved: expected.clone(),
-            startup_recovery: None,
             at: Timestamp(0),
         }
     }
@@ -107,7 +104,7 @@ fn diff_books(
 mod lane4_tests {
     use super::*;
     use crate::account::{AccountId, PositionBook};
-    use alfars_core::temporal::Timestamp;
+    use alfars_core::time::Timestamp;
     use alfars_data::InstrumentId;
 
     fn book(qty: f64) -> PositionBook {

@@ -12,7 +12,7 @@ use arrow::array::StringArray;
 use chrono::{Datelike, Duration, NaiveDate};
 use tempfile::TempDir;
 
-use alfars_core::temporal::TradingDate;
+use alfars_core::time::TradingDate;
 use alfars_data::MissingReason;
 use alfars_data::dataspec::{ColumnData, DataTable, InMemoryEnvOptions, naive_date_to_epoch_days};
 use alfars_lab::dataspec::DirectLabOptions;
@@ -119,7 +119,7 @@ fn eval_factors(lab: &mut AlfarsLab, specs: &[(&str, &str)]) -> Vec<(String, Fac
     let req = FactorMatrixRequest {
         universe: None,
         mask: None,
-        frequency: alfars_core::temporal::Frequency::D1,
+        frequency: alfars_core::time::Frequency::D1,
         market: "CN",
         candidates: &candidates,
         max_task_allocation_bytes: 2 * 1024 * 1024 * 1024,
@@ -415,7 +415,7 @@ fn af074_postprocess_factors_many_matches_single_factor_and_handles_heterogeneou
 
     // Strict cutoff guard: requesting cutoff > lab.cutoff must fail with Lookahead.
     let (lab_ts, _) = lab.epoch_snapshot().expect("cutoff set");
-    let future_ts = alfars_core::temporal::Timestamp::from_micros(lab_ts.micros() + 86_400_000_000);
+    let future_ts = alfars_core::time::Timestamp::from_micros(lab_ts.micros() + 86_400_000_000);
     let refs: Vec<(String, &FactorValueRecord)> =
         modded.iter().map(|(n, r)| (n.clone(), r)).collect();
     let err = postprocess_factors_many_with_extras(

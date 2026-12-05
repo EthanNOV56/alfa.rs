@@ -8,7 +8,7 @@ use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use alfars_lab::LabError;
 
 use crate::conversions::lab_err;
@@ -47,7 +47,7 @@ pub(crate) fn eval_factor_inner(
     let request = alfars_lab::factor_matrix::FactorMatrixRequest {
         universe: universe.as_deref(),
         mask: mask.as_deref(),
-        frequency: alfars_core::temporal::Frequency::D1,
+        frequency: alfars_core::time::Frequency::D1,
         market,
         candidates: &candidates,
         max_task_allocation_bytes: eff_bytes,
@@ -230,7 +230,7 @@ pub(crate) fn eval_factors_inner(
                 let request = alfars_lab::factor_matrix::FactorMatrixRequest {
                     universe: u_ref,
                     mask: m_ref,
-                    frequency: alfars_core::temporal::Frequency::D1,
+                    frequency: alfars_core::time::Frequency::D1,
                     market,
                     candidates: &chunk,
                     max_task_allocation_bytes: eff_bytes,
@@ -275,7 +275,7 @@ pub(crate) fn eval_factors_inner(
                         let request = alfars_lab::factor_matrix::FactorMatrixRequest {
                             universe: universe.as_deref(),
                             mask: mask.as_deref(),
-                            frequency: alfars_core::temporal::Frequency::D1,
+                            frequency: alfars_core::time::Frequency::D1,
                             market,
                             candidates: &single,
                             max_task_allocation_bytes: eff_bytes,
@@ -453,11 +453,11 @@ pub(crate) fn factor_from_matrix_raw(
             codes.len()
         )));
     }
-    let raw_dates: Vec<alfars_core::temporal::TradingDate> = date_strs
+    let raw_dates: Vec<alfars_core::time::TradingDate> = date_strs
         .iter()
         .map(|d| {
             alfars_lab::scheduler::parse_date(d)
-                .map(|date| alfars_core::temporal::TradingDate::from_days(u64::from(date.days())))
+                .map(|date| alfars_core::time::TradingDate::from_days(u64::from(date.days())))
                 .map_err(|e| PyValueError::new_err(format!("invalid date {d:?}: {e:?}")))
         })
         .collect::<PyResult<_>>()?;
@@ -484,7 +484,7 @@ pub(crate) fn factor_from_matrix_raw(
             return Err(PyValueError::new_err("from_matrix codes must be unique"));
         }
     }
-    let trading_dates: Vec<alfars_core::temporal::TradingDate> = row_order
+    let trading_dates: Vec<alfars_core::time::TradingDate> = row_order
         .iter()
         .filter_map(|&r| raw_dates.get(r).copied())
         .collect();
@@ -506,21 +506,25 @@ pub(crate) fn factor_from_matrix_raw(
 
     let lab = checked_lab(&lab_ref.inner)?;
     let as_of = if let Some(cut_as_of) = lab.research_as_of().map_err(lab_err)? {
-        let cutoff_day = (cut_as_of.micros() / 86_400_000_000) as u32;
+        let cutoff_td = cut_as_of
+            .trading_date_in(alfars_core::time::MarketTz::Utc)
+            .map_err(|e| PyValueError::new_err(format!("research cutoff out of range: {e}")))?;
         if let Some(last) = trading_dates.last()
-            && last.date().days() > cutoff_day
+            && *last > cutoff_td
         {
             return Err(lab_err(LabError::Lookahead {
                 detail: format!(
                     "from_matrix max date {} exceeds Lab research cutoff",
-                    alfars_lab::t2_weights::format_ymd(last.date())
+                    crate::conversions::fmt_trading_day(last)
                 ),
             }));
         }
         cut_as_of
     } else {
-        let last_day = trading_dates.last().map_or(0, |d| d.date().days() + 1);
-        Timestamp::from_micros(u64::from(last_day).saturating_mul(86_400_000_000))
+        let last_day = trading_dates
+            .last()
+            .map_or(0u64, |d| d.days().saturating_add(1));
+        Timestamp::from_micros(last_day.saturating_mul(86_400_000_000))
     };
     let calendar =
         lab.bound_calendar_lineage()

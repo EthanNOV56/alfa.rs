@@ -6,7 +6,7 @@
 
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::{DateRange, Frequency, Timestamp, TradingDate, VisibilityCtx};
+use alfars_core::time::{DateRange, Frequency, Timestamp, TradingDate, VisibilityCtx};
 
 use super::universe::UniverseError;
 use super::{
@@ -655,6 +655,7 @@ impl BenchmarkUniverseSnapshot {
         let pool_axis: Vec<u64> = pool_snapshot
             .members
             .iter()
+            .copied()
             .map(InstrumentId::as_u64)
             .collect();
         if pool_axis != benchmark.asset_keys || pool_axis != industries.asset_keys {
@@ -1473,7 +1474,7 @@ impl Pool {
                 reason: "neutral daily-return ownership is research-lane only".into(),
             });
         }
-        ctx.check_query_point(&rebalance_at)
+        ctx.check_query_point(rebalance_at)
             .map_err(|error| DataError::VisibilityBreach {
                 reason: format!("daily_simple_returns.rebalance_at: {error}"),
             })?;
@@ -1487,11 +1488,17 @@ impl Pool {
                 reason: "daily return owner requires a sorted, unique asset axis".into(),
             });
         }
-        let rebalance_day = crate::universe::shanghai_trading_date(rebalance_at)
-            .map_err(|error| DataError::Internal {
-                reason: format!("rebalance Asia/Shanghai date is invalid: {error}"),
-            })?
-            .date();
+        let rebalance_td =
+            crate::universe::shanghai_trading_date(rebalance_at).map_err(|error| {
+                DataError::Internal {
+                    reason: format!("rebalance Asia/Shanghai date is invalid: {error}"),
+                }
+            })?;
+        let rebalance_day = alfars_core::time::Date::try_from(rebalance_td).map_err(|error| {
+            DataError::Internal {
+                reason: format!("rebalance Asia/Shanghai date out of range: {error}"),
+            }
+        })?;
         let calendar = self
             .bound_panel_calendar()
             .ok_or_else(|| DataError::Internal {
@@ -1547,11 +1554,9 @@ impl Pool {
             .iter()
             .rev()
             .take_while(|date| {
-                axis.iter().all(|asset| {
-                    row_complete
-                        .get(&(date.date(), *asset))
-                        .copied()
-                        .unwrap_or(false)
+                alfars_core::time::Date::try_from(**date).is_ok_and(|civil| {
+                    axis.iter()
+                        .all(|asset| row_complete.get(&(civil, *asset)).copied().unwrap_or(false))
                 })
             })
             .count();
@@ -1579,17 +1584,25 @@ impl Pool {
             mask_fingerprint: Some(universe_fingerprint.to_string()),
         };
         let contract_fingerprint = super::pool::pool_contract_fingerprint(&contract)?;
+        let first_price_day =
+            alfars_core::time::Date::try_from(selected_prices[0]).map_err(|error| {
+                DataError::Internal {
+                    reason: format!("daily return Panel start date out of range: {error}"),
+                }
+            })?;
+        let last_price_day = alfars_core::time::Date::try_from(
+            selected_prices[selected_prices.len() - 1],
+        )
+        .map_err(|error| DataError::Internal {
+            reason: format!("daily return Panel end date out of range: {error}"),
+        })?;
         let spec = PanelSpec::try_new(
             self.panel_registry(),
             &symbol_ids,
             "CN".into(),
             inputs,
             vec![FieldName::new("close")],
-            DateRange::new(
-                selected_prices[0].date(),
-                selected_prices[selected_prices.len() - 1].date(),
-            )
-            .ok_or_else(|| DataError::Internal {
+            DateRange::new(first_price_day, last_price_day).ok_or_else(|| DataError::Internal {
                 reason: "daily return Panel range is empty".into(),
             })?,
             rebalance_at,
@@ -1697,9 +1710,7 @@ mod tests {
 
     use crate::universe::UniverseDefinition;
     use crate::{Archive, DatasetRegistry, Master, Store};
-    use alfars_core::temporal::{
-        ProdCtx, PseudoProdCtx, ResearchCtx, ResearchCutoff, VisibilityCtx,
-    };
+    use alfars_core::time::{ProdCtx, PseudoProdCtx, ResearchCtx, ResearchCutoff, VisibilityCtx};
 
     use super::*;
 

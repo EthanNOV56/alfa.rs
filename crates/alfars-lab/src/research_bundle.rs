@@ -13,7 +13,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use alfars_book::OptRunId;
-use alfars_core::resource::{AllocationLedger, FixedNodeProbe};
+use alfars_core::codec::canonical_json::{CanonicalJsonError, canonical_json_to_vec_bounded};
+use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
 use alfars_executor::{AccountBacktestId, AccountBacktestRecord};
 use alfars_persistence::checkpoint::CheckpointBatchEntry;
 use alfars_persistence::{Checkpoint, PersistenceError};
@@ -451,13 +452,9 @@ pub struct ResearchBundleManifest {
     pub media_type: String,
     pub composition: ResearchBundleComposition,
     pub producer: ResearchBundleProducer,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub roots: Vec<ResearchBundleRoot>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub owners: Vec<ResearchBundleOwnerDescriptor>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub edges: Vec<ResearchBundleEdge>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub code_hashes: Vec<ResearchBundleCodeHash>,
     pub blob_count: u64,
     pub payload_bytes: u64,
@@ -543,62 +540,6 @@ impl DerivedResearchBundleGraph {
             .sort_unstable_by(|left, right| left.key.as_bytes().cmp(right.key.as_bytes()));
         self.edges.sort_unstable_by(compare_edges);
         self.code_hashes.sort_unstable_by(compare_code_hashes);
-    }
-
-    fn allocation_charge(&self) -> Result<usize, ResearchBundleError> {
-        let mut bytes = self
-            .owners
-            .capacity()
-            .checked_mul(std::mem::size_of::<ResearchBundleOwnerSpec>())
-            .and_then(|value| {
-                self.edges
-                    .capacity()
-                    .checked_mul(std::mem::size_of::<ResearchBundleEdge>())
-                    .and_then(|edges| value.checked_add(edges))
-            })
-            .and_then(|value| {
-                self.code_hashes
-                    .capacity()
-                    .checked_mul(std::mem::size_of::<ResearchBundleCodeHash>())
-                    .and_then(|hashes| value.checked_add(hashes))
-            })
-            .ok_or_else(|| resource_limit_u64("bundle_graph_live_bytes", u64::MAX, u64::MAX))?;
-        for owner in &self.owners {
-            bytes = bytes
-                .checked_add(owner.id.capacity())
-                .and_then(|value| value.checked_add(owner.key.capacity()))
-                .ok_or_else(|| resource_limit_u64("bundle_graph_live_bytes", u64::MAX, u64::MAX))?;
-        }
-        for edge in &self.edges {
-            bytes = bytes
-                .checked_add(edge.from_key.capacity())
-                .ok_or_else(|| resource_limit_u64("bundle_graph_live_bytes", u64::MAX, u64::MAX))?;
-            bytes = match &edge.target {
-                ResearchBundleEdgeTarget::Checkpoint { key } => bytes.checked_add(key.capacity()),
-                ResearchBundleEdgeTarget::External {
-                    id,
-                    codec,
-                    fingerprint,
-                } => bytes
-                    .checked_add(id.capacity())
-                    .and_then(|value| value.checked_add(codec.capacity()))
-                    .and_then(|value| value.checked_add(fingerprint.capacity())),
-            }
-            .ok_or_else(|| resource_limit_u64("bundle_graph_live_bytes", u64::MAX, u64::MAX))?;
-        }
-        for code_hash in &self.code_hashes {
-            bytes = bytes
-                .checked_add(code_hash.owner_key.capacity())
-                .and_then(|value| value.checked_add(code_hash.value.capacity()))
-                .ok_or_else(|| resource_limit_u64("bundle_graph_live_bytes", u64::MAX, u64::MAX))?;
-        }
-        Ok(bytes)
-    }
-
-    fn release_allocation_charge(&self, ledger: &mut AllocationLedger) {
-        if let Ok(bytes) = self.allocation_charge() {
-            ledger.release(bytes);
-        }
     }
 }
 
@@ -1005,21 +946,11 @@ fn owner_kind_from_contract(
     Ok((kind, codec))
 }
 
-fn joined_key(
-    prefix: &str,
-    id: &str,
-    ledger: &mut AllocationLedger,
-    stage: &'static str,
-) -> Result<String, ResearchBundleError> {
-    let required = prefix
-        .len()
-        .checked_add(id.len())
-        .ok_or_else(|| resource_limit_u64(stage, u64::MAX, u64::MAX))?;
-    let mut output = String::new();
-    alfars_core::resource::reserve_string_exact(ledger, &mut output, required, stage)?;
+fn joined_key(prefix: &str, id: &str) -> String {
+    let mut output = String::with_capacity(prefix.len() + id.len());
     output.push_str(prefix);
     output.push_str(id);
-    Ok(output)
+    output
 }
 
 fn add_owner_spec(
@@ -1028,7 +959,6 @@ fn add_owner_spec(
     id: &str,
     codec: &str,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
 ) -> Result<(), ResearchBundleError> {
     validate_name(id, limits, "bundle_owner_id")?;
     let (kind, codec) = owner_kind_from_contract(prefix, codec)?;
@@ -1058,18 +988,11 @@ fn add_owner_spec(
             resource_limit_u64("bundle_owners", u64::MAX, limits.max_entries as u64)
         })?;
     check_count("bundle_owners", requested, limits.max_entries)?;
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut graph.owners,
-        1,
-        "bundle_owner_spec_roster",
-    )?;
-    let id = alfars_core::resource::copy_string(ledger, id, "bundle_owner_spec_id")?;
-    let key = joined_key(prefix, &id, ledger, "bundle_owner_spec_key")?;
+    let key = joined_key(prefix, id);
     validate_name(&key, limits, "bundle_owner_key")?;
     graph.owners.push(ResearchBundleOwnerSpec {
         kind,
-        id,
+        id: id.to_owned(),
         key,
         codec,
     });
@@ -1091,7 +1014,6 @@ fn add_checkpoint_edge(
     target_prefix: &str,
     target_id: &str,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
 ) -> Result<(), ResearchBundleError> {
     let ordinal = checked_edge_ordinal(ordinal)?;
     if let Some(existing) = graph.edges.iter().find(|edge| {
@@ -1116,9 +1038,8 @@ fn add_checkpoint_edge(
         .checked_add(1)
         .ok_or_else(|| resource_limit_u64("bundle_edges", u64::MAX, limits.max_edges as u64))?;
     check_count("bundle_edges", requested, limits.max_edges)?;
-    alfars_core::resource::reserve_vec_exact(ledger, &mut graph.edges, 1, "bundle_edge_roster")?;
-    let from_key = joined_key(from_prefix, from_id, ledger, "bundle_edge_source_key")?;
-    let target_key = joined_key(target_prefix, target_id, ledger, "bundle_edge_target_key")?;
+    let from_key = joined_key(from_prefix, from_id);
+    let target_key = joined_key(target_prefix, target_id);
     graph.edges.push(ResearchBundleEdge {
         from_key,
         ordinal,
@@ -1137,7 +1058,6 @@ fn add_external_edge(
     role: ResearchBundleEdgeRole,
     external_id: &str,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
 ) -> Result<(), ResearchBundleError> {
     let ordinal = checked_edge_ordinal(ordinal)?;
     let codec = external_codec(&role).ok_or_else(|| ResearchBundleError::Integrity {
@@ -1170,20 +1090,15 @@ fn add_external_edge(
         .checked_add(1)
         .ok_or_else(|| resource_limit_u64("bundle_edges", u64::MAX, limits.max_edges as u64))?;
     check_count("bundle_edges", requested, limits.max_edges)?;
-    alfars_core::resource::reserve_vec_exact(ledger, &mut graph.edges, 1, "bundle_edge_roster")?;
-    let from_key = joined_key(from_prefix, from_id, ledger, "bundle_edge_source_key")?;
+    let from_key = joined_key(from_prefix, from_id);
     graph.edges.push(ResearchBundleEdge {
         from_key,
         ordinal,
         role,
         target: ResearchBundleEdgeTarget::External {
-            id: alfars_core::resource::copy_string(ledger, external_id, "bundle_edge_external_id")?,
-            codec: alfars_core::resource::copy_string(ledger, codec, "bundle_edge_external_codec")?,
-            fingerprint: alfars_core::resource::copy_string(
-                ledger,
-                external_id,
-                "bundle_edge_external_fingerprint",
-            )?,
+            id: external_id.to_owned(),
+            codec: codec.to_owned(),
+            fingerprint: external_id.to_owned(),
         },
     });
     Ok(())
@@ -1198,7 +1113,6 @@ fn add_code_hash(
     role: ResearchBundleCodeHashRole,
     value: &str,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
 ) -> Result<(), ResearchBundleError> {
     let ordinal = checked_edge_ordinal(ordinal)?;
     if let Some(existing) = graph.code_hashes.iter().find(|row| {
@@ -1221,17 +1135,11 @@ fn add_code_hash(
         )
     })?;
     check_count("bundle_code_hashes", requested, limits.max_code_hashes)?;
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut graph.code_hashes,
-        1,
-        "bundle_code_hash_roster",
-    )?;
     graph.code_hashes.push(ResearchBundleCodeHash {
-        owner_key: joined_key(owner_prefix, owner_id, ledger, "bundle_code_hash_owner_key")?,
+        owner_key: joined_key(owner_prefix, owner_id),
         ordinal,
         role,
-        value: alfars_core::resource::copy_string(ledger, value, "bundle_code_hash_value")?,
+        value: value.to_owned(),
     });
     Ok(())
 }
@@ -1275,7 +1183,6 @@ fn child_graph_depth(depth: usize, limits: &ResearchBundleLimits) -> Result<usiz
 fn canonical_roots(
     roots: &[ResearchBundleRoot],
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
 ) -> Result<Vec<ResearchBundleRoot>, LabError> {
     if roots.is_empty() {
         return Err(LabError::ResearchBundle(
@@ -1285,15 +1192,7 @@ fn canonical_roots(
         ));
     }
     check_count("bundle_roots", roots.len(), limits.max_roots).map_err(LabError::ResearchBundle)?;
-    let mut canonical = Vec::new();
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut canonical,
-        roots.len(),
-        "bundle_root_roster",
-    )
-    .map_err(ResearchBundleError::from)
-    .map_err(LabError::ResearchBundle)?;
+    let mut canonical = Vec::with_capacity(roots.len());
     for root in roots {
         let root = match root {
             ResearchBundleRoot::StratRun { fingerprint } => {
@@ -1302,24 +1201,14 @@ fn canonical_roots(
                 validate_name(fingerprint, limits, "bundle_root_id")
                     .map_err(LabError::ResearchBundle)?;
                 ResearchBundleRoot::StratRun {
-                    fingerprint: alfars_core::resource::copy_string(
-                        ledger,
-                        fingerprint,
-                        "bundle_root_id",
-                    )
-                    .map_err(ResearchBundleError::from)
-                    .map_err(LabError::ResearchBundle)?,
+                    fingerprint: fingerprint.clone(),
                 }
             }
             ResearchBundleRoot::OptRun { id } => {
                 validate_name(id.as_str(), limits, "bundle_root_id")
                     .map_err(LabError::ResearchBundle)?;
-                let copied =
-                    alfars_core::resource::copy_string(ledger, id.as_str(), "bundle_root_id")
-                        .map_err(ResearchBundleError::from)
-                        .map_err(LabError::ResearchBundle)?;
                 ResearchBundleRoot::OptRun {
-                    id: OptRunId::parse_owned(copied).map_err(|error| {
+                    id: OptRunId::parse_owned(id.as_str().to_owned()).map_err(|error| {
                         LabError::ResearchBundle(ResearchBundleError::InvalidRequest {
                             detail: format!("invalid OptRun bundle root: {error}"),
                         })
@@ -1329,16 +1218,14 @@ fn canonical_roots(
             ResearchBundleRoot::AccountBacktest { id } => {
                 validate_name(id.as_str(), limits, "bundle_root_id")
                     .map_err(LabError::ResearchBundle)?;
-                let copied =
-                    alfars_core::resource::copy_string(ledger, id.as_str(), "bundle_root_id")
-                        .map_err(ResearchBundleError::from)
-                        .map_err(LabError::ResearchBundle)?;
                 ResearchBundleRoot::AccountBacktest {
-                    id: AccountBacktestId::parse_owned(copied).map_err(|error| {
-                        LabError::ResearchBundle(ResearchBundleError::InvalidRequest {
-                            detail: format!("invalid AccountBacktest bundle root: {error}"),
-                        })
-                    })?,
+                    id: AccountBacktestId::parse_owned(id.as_str().to_owned()).map_err(
+                        |error| {
+                            LabError::ResearchBundle(ResearchBundleError::InvalidRequest {
+                                detail: format!("invalid AccountBacktest bundle root: {error}"),
+                            })
+                        },
+                    )?,
                 }
             }
         };
@@ -1362,8 +1249,6 @@ fn derive_strat_graph_from_source<'a, F>(
     depth: usize,
     graph: &mut DerivedResearchBundleGraph,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
-    probe: &mut FixedNodeProbe,
     source: &mut F,
 ) -> Result<(), LabError>
 where
@@ -1375,8 +1260,7 @@ where
         .decode_committed_strat_projection(
             fingerprint,
             usize::try_from(limits.max_blob_bytes).unwrap_or(usize::MAX),
-            ledger,
-            probe,
+            limits.max_task_allocation_bytes,
             |key, maximum_bytes| source(key, maximum_bytes),
         )
         .map_err(|error| bundle_owner_error("committed Strat closure", error))?;
@@ -1384,7 +1268,7 @@ where
     let mut endpoint_error = None;
     projection.visit_materialized_endpoints(|prefix, id, codec| {
         if endpoint_error.is_none() {
-            endpoint_error = add_owner_spec(graph, prefix, id, codec, limits, ledger).err();
+            endpoint_error = add_owner_spec(graph, prefix, id, codec, limits).err();
         }
     });
     if let Some(error) = endpoint_error {
@@ -1405,7 +1289,6 @@ where
         STRAT_INPUT_KEY_PREFIX,
         &projection.run.preparation_id,
         limits,
-        ledger,
     )
     .map_err(LabError::ResearchBundle)?;
     add_checkpoint_edge(
@@ -1417,7 +1300,6 @@ where
         STRAT_COMPARISON_KEY_PREFIX,
         &projection.run.benchmark_comparison_fingerprint,
         limits,
-        ledger,
     )
     .map_err(LabError::ResearchBundle)?;
     if projection.reference.is_some() {
@@ -1430,7 +1312,6 @@ where
             STRAT_REFERENCE_KEY_PREFIX,
             &projection.run.preparation_id,
             limits,
-            ledger,
         )
         .map_err(LabError::ResearchBundle)?;
     }
@@ -1444,7 +1325,6 @@ where
             STRAT_MODEL_KEY_PREFIX,
             &model.deterministic_fingerprint,
             limits,
-            ledger,
         )
         .map_err(LabError::ResearchBundle)?;
     }
@@ -1459,7 +1339,6 @@ where
         STRAT_LABEL_KEY_PREFIX,
         &projection.input.common_label_fingerprint,
         limits,
-        ledger,
     )
     .map_err(LabError::ResearchBundle)?;
     add_external_edge(
@@ -1470,7 +1349,6 @@ where
         ResearchBundleEdgeRole::StratResearchScope,
         projection.input.research_scope_id.as_str(),
         limits,
-        ledger,
     )
     .map_err(LabError::ResearchBundle)?;
     for (index, input) in projection.input.inputs.iter().enumerate() {
@@ -1529,7 +1407,6 @@ where
                 role,
                 id,
                 limits,
-                ledger,
             )
             .map_err(LabError::ResearchBundle)?;
         }
@@ -1544,7 +1421,6 @@ where
             ResearchBundleCodeHashRole::StratTrainingProducer,
             reference.training.producer_code_hash(),
             limits,
-            ledger,
         )
         .map_err(LabError::ResearchBundle)?;
     }
@@ -1557,7 +1433,6 @@ where
             ResearchBundleCodeHashRole::StratModelProducer,
             &model.producer_code_hash,
             limits,
-            ledger,
         )
         .map_err(LabError::ResearchBundle)?;
     }
@@ -1570,12 +1445,10 @@ where
             ResearchBundleCodeHashRole::StratModelCodeCommit,
             &version.snapshot.code_commit,
             limits,
-            ledger,
         )
         .map_err(LabError::ResearchBundle)?;
     }
 
-    ledger.release(projection.live_bytes);
     Ok(())
 }
 
@@ -1587,8 +1460,6 @@ fn derive_opt_graph_from_source<'a, F>(
     require_root_account_source: bool,
     graph: &mut DerivedResearchBundleGraph,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
-    probe: &mut FixedNodeProbe,
     source: &mut F,
 ) -> Result<(), LabError>
 where
@@ -1602,12 +1473,11 @@ where
             limits.max_depth,
         ))
     })?;
-    let retained_baseline = ledger.current();
     super::opt_run::walk_committed_opt_ids(
         root_id,
         local_max_depth,
-        ledger.limit(),
-        retained_baseline,
+        limits.max_task_allocation_bytes,
+        0,
         |id, local_depth, _node_baseline| {
             let actual_depth = base_depth.checked_add(local_depth).ok_or_else(|| {
                 LabError::ResearchBundle(resource_limit_u64(
@@ -1621,8 +1491,7 @@ where
             let node = super::opt_run::decode_committed_opt_node_from_source(
                 id,
                 usize::try_from(limits.max_blob_bytes).unwrap_or(usize::MAX),
-                ledger,
-                probe,
+                limits.max_task_allocation_bytes,
                 require_root_account_source && local_depth == 0,
                 |key, maximum_bytes| source(key, maximum_bytes),
             )
@@ -1633,7 +1502,7 @@ where
                 .visit_materialized_endpoints(|prefix, endpoint_id, codec| {
                     if endpoint_error.is_none() {
                         endpoint_error =
-                            add_owner_spec(graph, prefix, endpoint_id, codec, limits, ledger).err();
+                            add_owner_spec(graph, prefix, endpoint_id, codec, limits).err();
                     }
                 });
             if let Some(error) = endpoint_error {
@@ -1670,7 +1539,6 @@ where
                     prefix,
                     target_id,
                     limits,
-                    ledger,
                 )
                 .map_err(LabError::ResearchBundle)?;
             }
@@ -1715,7 +1583,6 @@ where
                     role,
                     external_id,
                     limits,
-                    ledger,
                 )
                 .map_err(LabError::ResearchBundle)?;
             }
@@ -1762,7 +1629,6 @@ where
                     prefix,
                     target_id,
                     limits,
-                    ledger,
                 )
                 .map_err(LabError::ResearchBundle)?;
             }
@@ -1796,7 +1662,6 @@ where
                         role,
                         external_id,
                         limits,
-                        ledger,
                     )
                     .map_err(LabError::ResearchBundle)?;
                     next_ordinal = next_ordinal.checked_add(1).ok_or_else(|| {
@@ -1818,7 +1683,6 @@ where
                     OPT_RUN_KEY_PREFIX,
                     previous.as_str(),
                     limits,
-                    ledger,
                 )
                 .map_err(LabError::ResearchBundle)?;
                 next_ordinal = next_ordinal.checked_add(1).ok_or_else(|| {
@@ -1839,7 +1703,6 @@ where
                     OPT_ACCOUNT_SOURCE_KEY_PREFIX,
                     run_id,
                     limits,
-                    ledger,
                 )
                 .map_err(LabError::ResearchBundle)?;
             }
@@ -1851,7 +1714,6 @@ where
                 ResearchBundleCodeHashRole::OptSolverProducer,
                 node.projection.evidence.solver_producer_code_hash(),
                 limits,
-                ledger,
             )
             .map_err(LabError::ResearchBundle)?;
 
@@ -1861,47 +1723,14 @@ where
                 strat_depth,
                 graph,
                 limits,
-                ledger,
-                probe,
                 source,
             )?;
 
-            let retained_with_node =
-                ledger
-                    .current()
-                    .checked_sub(retained_baseline)
-                    .ok_or_else(|| {
-                        LabError::ResearchBundle(resource_limit_u64(
-                            "bundle_opt_retained_bytes",
-                            u64::MAX,
-                            u64::try_from(limits.max_task_allocation_bytes).unwrap_or(u64::MAX),
-                        ))
-                    })?;
-            let retained_root_bytes =
-                retained_with_node
-                    .checked_sub(node.live_bytes)
-                    .ok_or_else(|| {
-                        LabError::ResearchBundle(ResearchBundleError::Integrity {
-                            detail: "committed Opt node live bytes exceed the bundle ledger".into(),
-                        })
-                    })?;
-            let maximum_copy_bytes = limits
-                .max_task_allocation_bytes
-                .checked_sub(ledger.current())
-                .ok_or_else(|| {
-                    LabError::ResearchBundle(resource_limit_u64(
-                        "bundle_opt_previous_id",
-                        u64::MAX,
-                        u64::try_from(limits.max_task_allocation_bytes).unwrap_or(u64::MAX),
-                    ))
-                })?;
-            let visit = super::opt_run::CommittedOptVisit::from_previous(
+            super::opt_run::CommittedOptVisit::from_previous(
                 run.request.previous_run.as_ref(),
-                retained_root_bytes,
-                maximum_copy_bytes,
-            )?;
-            ledger.release(node.live_bytes);
-            Ok(visit)
+                0,
+                limits.max_task_allocation_bytes,
+            )
         },
     )
     .map_err(|error| bundle_owner_error("committed Opt dependency walk", error))
@@ -1914,8 +1743,6 @@ fn derive_account_graph_from_source<'a, F>(
     depth: usize,
     graph: &mut DerivedResearchBundleGraph,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
-    probe: &mut FixedNodeProbe,
     source: &mut F,
 ) -> Result<(), LabError>
 where
@@ -1926,8 +1753,7 @@ where
     let projection = super::account_backtest::decode_committed_account_projection_from_source(
         id,
         usize::try_from(limits.max_blob_bytes).unwrap_or(usize::MAX),
-        ledger,
-        probe,
+        limits.max_task_allocation_bytes,
         |key, maximum_bytes| source(key, maximum_bytes),
     )
     .map_err(|error| bundle_owner_error("committed AccountBacktest closure", error))?;
@@ -1935,8 +1761,7 @@ where
     let mut endpoint_error = None;
     projection.visit_materialized_endpoints(|prefix, endpoint_id, codec| {
         if endpoint_error.is_none() {
-            endpoint_error =
-                add_owner_spec(graph, prefix, endpoint_id, codec, limits, ledger).err();
+            endpoint_error = add_owner_spec(graph, prefix, endpoint_id, codec, limits).err();
         }
     });
     if let Some(error) = endpoint_error {
@@ -1977,7 +1802,6 @@ where
             prefix,
             target_id,
             limits,
-            ledger,
         )
         .map_err(LabError::ResearchBundle)?;
     }
@@ -2073,21 +1897,10 @@ where
                 prefix,
                 target_id,
                 limits,
-                ledger,
             )
             .map_err(LabError::ResearchBundle)?;
         }
-        derive_opt_graph_from_source(
-            lab,
-            opt_id,
-            child_depth,
-            true,
-            graph,
-            limits,
-            ledger,
-            probe,
-            source,
-        )?;
+        derive_opt_graph_from_source(lab, opt_id, child_depth, true, graph, limits, source)?;
     }
     let producer_edge = projection.run.dependency_edges().last().ok_or_else(|| {
         LabError::ResearchBundle(ResearchBundleError::Integrity {
@@ -2110,11 +1923,9 @@ where
         ResearchBundleCodeHashRole::AccountBacktestProducer,
         projection.run.producer_code_hash(),
         limits,
-        ledger,
     )
     .map_err(LabError::ResearchBundle)?;
 
-    ledger.release(projection.live_bytes);
     Ok(())
 }
 
@@ -2122,8 +1933,6 @@ fn derive_research_bundle_graph<'a, F>(
     lab: &AlfarsLab,
     roots: &[ResearchBundleRoot],
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
-    probe: &mut FixedNodeProbe,
     source: &mut F,
 ) -> Result<DerivedResearchBundleGraph, LabError>
 where
@@ -2132,109 +1941,41 @@ where
     let mut graph = DerivedResearchBundleGraph::new();
     for root in roots {
         match root {
-            ResearchBundleRoot::StratRun { fingerprint } => derive_strat_graph_from_source(
-                lab,
-                fingerprint,
-                0,
-                &mut graph,
-                limits,
-                ledger,
-                probe,
-                source,
-            )?,
-            ResearchBundleRoot::OptRun { id } => derive_opt_graph_from_source(
-                lab, id, 0, false, &mut graph, limits, ledger, probe, source,
-            )?,
-            ResearchBundleRoot::AccountBacktest { id } => derive_account_graph_from_source(
-                lab, id, 0, &mut graph, limits, ledger, probe, source,
-            )?,
+            ResearchBundleRoot::StratRun { fingerprint } => {
+                derive_strat_graph_from_source(lab, fingerprint, 0, &mut graph, limits, source)?
+            }
+            ResearchBundleRoot::OptRun { id } => {
+                derive_opt_graph_from_source(lab, id, 0, false, &mut graph, limits, source)?
+            }
+            ResearchBundleRoot::AccountBacktest { id } => {
+                derive_account_graph_from_source(lab, id, 0, &mut graph, limits, source)?
+            }
         }
     }
     graph.canonicalize();
     Ok(graph)
 }
 
-fn checkpoint_roster_charge(checkpoints: &Vec<Checkpoint>) -> Result<usize, ResearchBundleError> {
-    let mut bytes = checkpoints
-        .capacity()
-        .checked_mul(std::mem::size_of::<Checkpoint>())
-        .ok_or_else(|| resource_limit_u64("bundle_checkpoint_roster_bytes", u64::MAX, u64::MAX))?;
-    for checkpoint in checkpoints {
-        bytes = bytes.checked_add(checkpoint.0.capacity()).ok_or_else(|| {
-            resource_limit_u64("bundle_checkpoint_roster_bytes", u64::MAX, u64::MAX)
-        })?;
-    }
-    Ok(bytes)
-}
-
-fn checkpoint_batch_charge(
-    entries: &Vec<CheckpointBatchEntry>,
-) -> Result<usize, ResearchBundleError> {
-    let mut bytes = entries
-        .capacity()
-        .checked_mul(std::mem::size_of::<CheckpointBatchEntry>())
-        .ok_or_else(|| resource_limit_u64("bundle_checkpoint_batch_bytes", u64::MAX, u64::MAX))?;
-    for entry in entries {
-        bytes = bytes
-            .checked_add(entry.checkpoint.0.capacity())
-            .and_then(|value| value.checked_add(entry.state.capacity()))
-            .ok_or_else(|| {
-                resource_limit_u64("bundle_checkpoint_batch_bytes", u64::MAX, u64::MAX)
-            })?;
-    }
-    Ok(bytes)
-}
-
 fn snapshot_graph_checkpoints(
     lab: &AlfarsLab,
     graph: &DerivedResearchBundleGraph,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
 ) -> Result<Vec<CheckpointBatchEntry>, LabError> {
-    let mut checkpoints = Vec::new();
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut checkpoints,
-        graph.owners.len(),
-        "bundle_checkpoint_roster",
-    )
-    .map_err(ResearchBundleError::from)
-    .map_err(LabError::ResearchBundle)?;
-    for owner in &graph.owners {
-        checkpoints.push(Checkpoint::new(
-            alfars_core::resource::copy_string(ledger, &owner.key, "bundle_checkpoint_key")
-                .map_err(ResearchBundleError::from)
-                .map_err(LabError::ResearchBundle)?,
-        ));
-    }
-    let available = ledger
-        .limit()
-        .checked_sub(ledger.current())
-        .ok_or_else(|| {
-            LabError::ResearchBundle(resource_limit_u64(
-                "bundle_checkpoint_snapshot_bytes",
-                u64::MAX,
-                u64::try_from(ledger.limit()).unwrap_or(u64::MAX),
-            ))
-        })?;
+    let checkpoints: Vec<Checkpoint> = graph
+        .owners
+        .iter()
+        .map(|owner| Checkpoint::new(owner.key.clone()))
+        .collect();
     let batch = lab
         .checkpoint_store()
         .snapshot_exact_batch(
             &checkpoints,
             graph.owners.len(),
             limits.max_blob_bytes,
-            u64::try_from(available).unwrap_or(u64::MAX),
-            available,
+            u64::try_from(limits.max_task_allocation_bytes).unwrap_or(u64::MAX),
+            limits.max_task_allocation_bytes,
         )
         .map_err(|error| checkpoint_error(error, "ResearchBundle owner closure"))?;
-    let batch_charge = checkpoint_batch_charge(&batch).map_err(LabError::ResearchBundle)?;
-    ledger
-        .charge_capacity("bundle_checkpoint_snapshot_bytes", batch_charge)
-        .map_err(ResearchBundleError::from)
-        .map_err(LabError::ResearchBundle)?;
-    let roster_charge = checkpoint_roster_charge(&checkpoints).map_err(LabError::ResearchBundle)?;
-    ledger.release(roster_charge);
-    drop(checkpoints);
     if batch.len() != graph.owners.len()
         || batch
             .iter()
@@ -2274,22 +2015,13 @@ fn owner_descriptors_from_batch(
     graph: &DerivedResearchBundleGraph,
     batch: &[CheckpointBatchEntry],
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
 ) -> Result<Vec<ResearchBundleOwnerDescriptor>, LabError> {
     if graph.owners.len() != batch.len() {
         return Err(LabError::ResearchBundle(ResearchBundleError::Integrity {
             detail: "owner descriptor roster differs from checkpoint snapshot".into(),
         }));
     }
-    let mut descriptors = Vec::new();
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut descriptors,
-        graph.owners.len(),
-        "bundle_owner_descriptor_roster",
-    )
-    .map_err(ResearchBundleError::from)
-    .map_err(LabError::ResearchBundle)?;
+    let mut descriptors = Vec::with_capacity(graph.owners.len());
     for owner in &graph.owners {
         let entry = batch
             .iter()
@@ -2301,16 +2033,11 @@ fn owner_descriptors_from_batch(
             })?;
         let descriptor = owner_descriptor_from_bytes(
             owner.kind.clone(),
-            alfars_core::resource::copy_string(ledger, &owner.id, "bundle_owner_descriptor_id")
-                .map_err(ResearchBundleError::from)
-                .map_err(LabError::ResearchBundle)?,
-            alfars_core::resource::copy_string(ledger, &owner.key, "bundle_owner_descriptor_key")
-                .map_err(ResearchBundleError::from)
-                .map_err(LabError::ResearchBundle)?,
+            owner.id.clone(),
+            owner.key.clone(),
             owner.codec.clone(),
             &entry.state,
             limits,
-            ledger,
         )
         .map_err(LabError::ResearchBundle)?;
         if let Some(previous) = descriptors
@@ -2335,39 +2062,6 @@ fn owner_descriptors_from_batch(
         descriptors.push(descriptor);
     }
     Ok(descriptors)
-}
-
-fn owner_specs_charge(owners: &Vec<ResearchBundleOwnerSpec>) -> Result<usize, ResearchBundleError> {
-    let mut bytes = owners
-        .capacity()
-        .checked_mul(std::mem::size_of::<ResearchBundleOwnerSpec>())
-        .ok_or_else(|| resource_limit_u64("bundle_owner_spec_bytes", u64::MAX, u64::MAX))?;
-    for owner in owners {
-        bytes = bytes
-            .checked_add(owner.id.capacity())
-            .and_then(|value| value.checked_add(owner.key.capacity()))
-            .ok_or_else(|| resource_limit_u64("bundle_owner_spec_bytes", u64::MAX, u64::MAX))?;
-    }
-    Ok(bytes)
-}
-
-fn owner_descriptors_charge(
-    descriptors: &Vec<ResearchBundleOwnerDescriptor>,
-) -> Result<usize, ResearchBundleError> {
-    let mut bytes = descriptors
-        .capacity()
-        .checked_mul(std::mem::size_of::<ResearchBundleOwnerDescriptor>())
-        .ok_or_else(|| resource_limit_u64("bundle_owner_descriptor_bytes", u64::MAX, u64::MAX))?;
-    for descriptor in descriptors {
-        bytes = bytes
-            .checked_add(descriptor.id.capacity())
-            .and_then(|value| value.checked_add(descriptor.key.capacity()))
-            .and_then(|value| value.checked_add(descriptor.sha256.capacity()))
-            .ok_or_else(|| {
-                resource_limit_u64("bundle_owner_descriptor_bytes", u64::MAX, u64::MAX)
-            })?;
-    }
-    Ok(bytes)
 }
 
 fn distinct_blob_totals(
@@ -2406,7 +2100,6 @@ fn distinct_blob_totals(
 
 fn manifest_blob_digest_roster(
     manifest: &ResearchBundleManifest,
-    ledger: &mut AllocationLedger,
 ) -> Result<Vec<String>, ResearchBundleError> {
     let expected = usize::try_from(manifest.blob_count).map_err(|_| {
         resource_limit_u64(
@@ -2415,22 +2108,12 @@ fn manifest_blob_digest_roster(
             u64::try_from(manifest.owners.len()).unwrap_or(u64::MAX),
         )
     })?;
-    let mut digests = Vec::new();
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut digests,
-        expected,
-        "bundle_manifest_blob_roster",
-    )?;
+    let mut digests = Vec::with_capacity(expected);
     for owner in &manifest.owners {
         if digests.iter().any(|digest| digest == &owner.sha256) {
             continue;
         }
-        digests.push(alfars_core::resource::copy_string(
-            ledger,
-            &owner.sha256,
-            "bundle_manifest_blob_digest",
-        )?);
+        digests.push(owner.sha256.clone());
     }
     digests.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
     if digests.len() != expected {
@@ -2446,13 +2129,10 @@ fn verify_graph_against_manifest(
     manifest: &ResearchBundleManifest,
     batch: &[CheckpointBatchEntry],
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
-    probe: &mut FixedNodeProbe,
 ) -> Result<(), LabError> {
     let mut source = |key: &str, maximum_bytes: usize| batch_owner_bytes(batch, key, maximum_bytes);
-    let graph =
-        derive_research_bundle_graph(lab, &manifest.roots, limits, ledger, probe, &mut source)?;
-    let descriptors = owner_descriptors_from_batch(&graph, batch, limits, ledger)?;
+    let graph = derive_research_bundle_graph(lab, &manifest.roots, limits, &mut source)?;
+    let descriptors = owner_descriptors_from_batch(&graph, batch, limits)?;
     if descriptors != manifest.owners
         || graph.edges != manifest.edges
         || graph.code_hashes != manifest.code_hashes
@@ -2461,11 +2141,6 @@ fn verify_graph_against_manifest(
             detail: "ResearchBundle manifest differs from the rederived owner closure".into(),
         }));
     }
-    let descriptor_charge =
-        owner_descriptors_charge(&descriptors).map_err(LabError::ResearchBundle)?;
-    ledger.release(descriptor_charge);
-    drop(descriptors);
-    graph.release_allocation_charge(ledger);
     Ok(())
 }
 
@@ -2474,35 +2149,17 @@ fn build_export_manifest(
     graph: DerivedResearchBundleGraph,
     batch: &[CheckpointBatchEntry],
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
 ) -> Result<(ResearchBundleManifest, Vec<u8>, String), LabError> {
-    let descriptors = owner_descriptors_from_batch(&graph, batch, limits, ledger)?;
+    let descriptors = owner_descriptors_from_batch(&graph, batch, limits)?;
     let (blob_count, payload_bytes) =
         distinct_blob_totals(&descriptors, limits).map_err(LabError::ResearchBundle)?;
     let DerivedResearchBundleGraph {
-        owners,
-        edges,
-        code_hashes,
+        edges, code_hashes, ..
     } = graph;
-    let spec_charge = owner_specs_charge(&owners).map_err(LabError::ResearchBundle)?;
-    ledger.release(spec_charge);
-    drop(owners);
     let mut manifest = ResearchBundleManifest {
-        format: alfars_core::resource::copy_string(
-            ledger,
-            RESEARCH_BUNDLE_FORMAT,
-            "bundle_manifest_format",
-        )
-        .map_err(ResearchBundleError::from)
-        .map_err(LabError::ResearchBundle)?,
+        format: RESEARCH_BUNDLE_FORMAT.to_owned(),
         format_version: RESEARCH_BUNDLE_FORMAT_VERSION,
-        media_type: alfars_core::resource::copy_string(
-            ledger,
-            RESEARCH_BUNDLE_MEDIA_TYPE,
-            "bundle_manifest_media_type",
-        )
-        .map_err(ResearchBundleError::from)
-        .map_err(LabError::ResearchBundle)?,
+        media_type: RESEARCH_BUNDLE_MEDIA_TYPE.to_owned(),
         composition: ResearchBundleComposition::ComposedIndependentEvidence,
         producer: ResearchBundleProducer::current().map_err(LabError::ResearchBundle)?,
         roots,
@@ -2514,33 +2171,14 @@ fn build_export_manifest(
         bundle_id: String::new(),
     };
     let (manifest_bytes, manifest_sha256) =
-        seal_manifest(&mut manifest, limits, ledger).map_err(LabError::ResearchBundle)?;
+        seal_manifest(&mut manifest, limits).map_err(LabError::ResearchBundle)?;
     Ok((manifest, manifest_bytes, manifest_sha256))
-}
-
-fn archive_members_charge(
-    members: &Vec<super::research_bundle_transport::ResearchBundleArchiveMember>,
-) -> Result<usize, ResearchBundleError> {
-    let mut bytes = members
-        .capacity()
-        .checked_mul(std::mem::size_of::<
-            super::research_bundle_transport::ResearchBundleArchiveMember,
-        >())
-        .ok_or_else(|| resource_limit_u64("bundle_archive_member_bytes", u64::MAX, u64::MAX))?;
-    for member in members {
-        bytes = bytes
-            .checked_add(member.name.capacity())
-            .and_then(|value| value.checked_add(member.bytes.capacity()))
-            .ok_or_else(|| resource_limit_u64("bundle_archive_member_bytes", u64::MAX, u64::MAX))?;
-    }
-    Ok(bytes)
 }
 
 fn build_archive_members(
     manifest_bytes: Vec<u8>,
     manifest: &ResearchBundleManifest,
     batch: &[CheckpointBatchEntry],
-    ledger: &mut AllocationLedger,
 ) -> Result<Vec<super::research_bundle_transport::ResearchBundleArchiveMember>, LabError> {
     let member_count = usize::try_from(manifest.blob_count)
         .ok()
@@ -2552,24 +2190,10 @@ fn build_archive_members(
                 u64::try_from(manifest.owners.len()).unwrap_or(u64::MAX),
             ))
         })?;
-    let mut members = Vec::new();
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut members,
-        member_count,
-        "bundle_archive_member_roster",
-    )
-    .map_err(ResearchBundleError::from)
-    .map_err(LabError::ResearchBundle)?;
+    let mut members = Vec::with_capacity(member_count);
     members.push(
         super::research_bundle_transport::ResearchBundleArchiveMember {
-            name: alfars_core::resource::copy_string(
-                ledger,
-                "manifest.json",
-                "bundle_manifest_member_name",
-            )
-            .map_err(ResearchBundleError::from)
-            .map_err(LabError::ResearchBundle)?,
+            name: "manifest.json".to_owned(),
             bytes: manifest_bytes,
         },
     );
@@ -2588,18 +2212,13 @@ fn build_archive_members(
                     id: descriptor.key.clone(),
                 })
             })?;
-        let name = joined_key(
-            "blobs/sha256/",
-            &descriptor.sha256,
-            ledger,
-            "bundle_blob_member_name",
-        )
-        .map_err(LabError::ResearchBundle)?;
-        let bytes =
-            alfars_core::resource::copy_bytes(ledger, &entry.state, "bundle_blob_member_bytes")
-                .map_err(ResearchBundleError::from)
-                .map_err(LabError::ResearchBundle)?;
-        members.push(super::research_bundle_transport::ResearchBundleArchiveMember { name, bytes });
+        let name = joined_key("blobs/sha256/", &descriptor.sha256);
+        members.push(
+            super::research_bundle_transport::ResearchBundleArchiveMember {
+                name,
+                bytes: entry.state.clone(),
+            },
+        );
     }
     if members.len() != member_count {
         return Err(LabError::ResearchBundle(ResearchBundleError::Integrity {
@@ -2643,7 +2262,6 @@ fn owner_descriptor_from_bytes(
     codec: ResearchBundleOwnerCodec,
     bytes: &[u8],
     limits: &ResearchBundleLimits,
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<ResearchBundleOwnerDescriptor, ResearchBundleError> {
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     if size > limits.max_blob_bytes {
@@ -2663,7 +2281,7 @@ fn owner_descriptor_from_bytes(
         codec,
         version: 1,
         size,
-        sha256: lower_hex_digest(&digest_bytes, ledger, "bundle_owner_sha256_bytes")?,
+        sha256: lower_hex_digest(&digest_bytes),
     };
     validate_owner_descriptor(&descriptor, limits)?;
     Ok(descriptor)
@@ -2845,41 +2463,23 @@ fn compare_code_hashes(left: &ResearchBundleCodeHash, right: &ResearchBundleCode
         .then_with(|| left.value.as_bytes().cmp(right.value.as_bytes()))
 }
 
-fn lower_hex_digest(
-    digest: &[u8; 32],
-    ledger: &mut alfars_core::resource::AllocationLedger,
-    stage: &'static str,
-) -> Result<String, ResearchBundleError> {
+fn lower_hex_digest(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::new();
-    alfars_core::resource::reserve_string_exact(ledger, &mut output, 64, stage)?;
+    let mut output = String::with_capacity(64);
     for byte in digest {
         output.push(char::from(HEX[usize::from(byte >> 4)]));
         output.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
-    Ok(output)
+    output
 }
 
 fn bundle_identity_id(
     manifest: &ResearchBundleManifest,
     limits: &ResearchBundleLimits,
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<String, ResearchBundleError> {
     let identity = ResearchBundleIdentity::from(manifest);
-    let identity_bytes = alfars_core::resource::canonical_json_to_vec(
-        &identity,
-        ledger,
-        "bundle_identity_json_bytes",
-    )?;
-    if u64::try_from(identity_bytes.len()).unwrap_or(u64::MAX) > limits.max_manifest_bytes {
-        let error = resource_limit_u64(
-            "bundle_identity_json_bytes",
-            u64::try_from(identity_bytes.len()).unwrap_or(u64::MAX),
-            limits.max_manifest_bytes,
-        );
-        ledger.release(identity_bytes.capacity());
-        return Err(error);
-    }
+    let max_bytes = usize::try_from(limits.max_manifest_bytes).unwrap_or(usize::MAX);
+    let identity_bytes = canonical_json_to_vec_bounded(&identity, max_bytes)?;
     let mut hasher = Sha256::new();
     hasher.update(RESEARCH_BUNDLE_ID_DOMAIN);
     hasher.update(
@@ -2894,29 +2494,19 @@ fn bundle_identity_id(
             .to_be_bytes(),
     );
     hasher.update(&identity_bytes);
-    ledger.release(identity_bytes.capacity());
-    drop(identity_bytes);
     let digest = hasher.finalize();
     let mut bytes = [0_u8; 32];
     bytes.copy_from_slice(&digest);
-    let suffix = lower_hex_digest(&bytes, ledger, "bundle_id_bytes")?;
-    let mut output = String::new();
-    alfars_core::resource::reserve_string_exact(
-        ledger,
-        &mut output,
-        RESEARCH_BUNDLE_ID_PREFIX.len() + suffix.len(),
-        "bundle_id_bytes",
-    )?;
+    let suffix = lower_hex_digest(&bytes);
+    let mut output = String::with_capacity(RESEARCH_BUNDLE_ID_PREFIX.len() + suffix.len());
     output.push_str(RESEARCH_BUNDLE_ID_PREFIX);
     output.push_str(&suffix);
-    ledger.release(suffix.capacity());
     Ok(output)
 }
 
 fn seal_manifest(
     manifest: &mut ResearchBundleManifest,
     limits: &ResearchBundleLimits,
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<(Vec<u8>, String), ResearchBundleError> {
     manifest.canonicalize();
     manifest.validate_shape(limits)?;
@@ -2925,25 +2515,14 @@ fn seal_manifest(
             detail: "unsealed ResearchBundle manifest already has an id".into(),
         });
     }
-    manifest.bundle_id = bundle_identity_id(manifest, limits, ledger)?;
+    manifest.bundle_id = bundle_identity_id(manifest, limits)?;
     manifest.validate_bundle_id()?;
-    let bytes = alfars_core::resource::canonical_json_to_vec(
-        manifest,
-        ledger,
-        "bundle_manifest_json_bytes",
-    )?;
-    let manifest_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if manifest_len > limits.max_manifest_bytes {
-        return Err(resource_limit_u64(
-            "bundle_manifest_json_bytes",
-            manifest_len,
-            limits.max_manifest_bytes,
-        ));
-    }
+    let max_bytes = usize::try_from(limits.max_manifest_bytes).unwrap_or(usize::MAX);
+    let bytes = canonical_json_to_vec_bounded(manifest, max_bytes)?;
     let digest = Sha256::digest(&bytes);
     let mut digest_bytes = [0_u8; 32];
     digest_bytes.copy_from_slice(&digest);
-    let manifest_sha256 = lower_hex_digest(&digest_bytes, ledger, "bundle_manifest_sha256_bytes")?;
+    let manifest_sha256 = lower_hex_digest(&digest_bytes);
     Ok((bytes, manifest_sha256))
 }
 
@@ -2951,7 +2530,6 @@ fn validate_manifest_bytes(
     manifest: &ResearchBundleManifest,
     encoded: &[u8],
     limits: &ResearchBundleLimits,
-    ledger: &mut alfars_core::resource::AllocationLedger,
 ) -> Result<String, ResearchBundleError> {
     manifest.validate_shape(limits)?;
     manifest.validate_bundle_id()?;
@@ -2963,190 +2541,28 @@ fn validate_manifest_bytes(
             limits.max_manifest_bytes,
         ));
     }
-    let canonical = alfars_core::resource::canonical_json_to_vec(
-        manifest,
-        ledger,
-        "bundle_manifest_validation_bytes",
-    )?;
+    let max_bytes = usize::try_from(limits.max_manifest_bytes).unwrap_or(usize::MAX);
+    let canonical = canonical_json_to_vec_bounded(manifest, max_bytes)?;
     if canonical.as_slice() != encoded {
-        ledger.release(canonical.capacity());
         return Err(ResearchBundleError::Integrity {
             detail: "ResearchBundle manifest JSON is not canonical".into(),
         });
     }
-    ledger.release(canonical.capacity());
-    let expected_id = bundle_identity_id(manifest, limits, ledger)?;
+    let expected_id = bundle_identity_id(manifest, limits)?;
     if expected_id != manifest.bundle_id {
-        ledger.release(expected_id.capacity());
         return Err(ResearchBundleError::Integrity {
             detail: "ResearchBundle id does not match its canonical identity".into(),
         });
     }
-    ledger.release(expected_id.capacity());
     let digest = Sha256::digest(encoded);
     let mut digest_bytes = [0_u8; 32];
     digest_bytes.copy_from_slice(&digest);
-    lower_hex_digest(
-        &digest_bytes,
-        ledger,
-        "bundle_manifest_sha256_validation_bytes",
-    )
-}
-
-fn checked_json_budget(
-    limits: &ResearchBundleLimits,
-) -> Result<(usize, usize), ResearchBundleError> {
-    let weighted_entries = limits
-        .max_roots
-        .checked_mul(3)
-        .and_then(|value| {
-            limits
-                .max_entries
-                .checked_mul(8)
-                .and_then(|owners| value.checked_add(owners))
-        })
-        .and_then(|value| {
-            limits
-                .max_edges
-                .checked_mul(9)
-                .and_then(|edges| value.checked_add(edges))
-        })
-        .and_then(|value| {
-            limits
-                .max_code_hashes
-                .checked_mul(5)
-                .and_then(|hashes| value.checked_add(hashes))
-        })
-        .and_then(|value| value.checked_add(32))
-        .ok_or_else(|| {
-            resource_limit_u64(
-                "bundle_manifest_json_entries",
-                u64::MAX,
-                u64::try_from(limits.max_task_allocation_bytes).unwrap_or(u64::MAX),
-            )
-        })?;
-    let values = weighted_entries.checked_add(1).ok_or_else(|| {
-        resource_limit_u64(
-            "bundle_manifest_json_values",
-            u64::MAX,
-            u64::try_from(limits.max_task_allocation_bytes).unwrap_or(u64::MAX),
-        )
-    })?;
-    Ok((weighted_entries, values))
-}
-
-const BOUNDED_RESEARCH_BUNDLE_DECODE_FAILED: &str = "bounded JSON typed deserialization failed";
-
-fn required_bounded_field<T>(
-    field: Option<T>,
-) -> Result<T, alfars_core::resource::BoundedJsonDeserializeError> {
-    field.ok_or(alfars_core::resource::BoundedJsonDeserializeError::Invalid(
-        BOUNDED_RESEARCH_BUNDLE_DECODE_FAILED,
-    ))
-}
-
-fn decode_manifest_value(
-    value: alfars_core::resource::BoundedJsonValue,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-    probe: &mut alfars_core::resource::FixedNodeProbe,
-) -> Result<ResearchBundleManifest, alfars_core::resource::BoundedJsonDeserializeError> {
-    alfars_core::resource::deserialize_bounded_object_with(
-        value,
-        ledger,
-        probe,
-        |fields, ledger, probe| {
-            let mut format = None;
-            let mut format_version = None;
-            let mut media_type = None;
-            let mut composition = None;
-            let mut producer = None;
-            let mut roots = None;
-            let mut owners = None;
-            let mut edges = None;
-            let mut code_hashes = None;
-            let mut blob_count = None;
-            let mut payload_bytes = None;
-            let mut bundle_id = None;
-
-            for (key, value) in fields {
-                match key.as_str() {
-                    "format" => format = Some(value.deserialize_owned(ledger, probe)?),
-                    "format_version" => {
-                        format_version = Some(value.deserialize_owned(ledger, probe)?);
-                    }
-                    "media_type" => media_type = Some(value.deserialize_owned(ledger, probe)?),
-                    "composition" => {
-                        composition = Some(value.deserialize_owned(ledger, probe)?);
-                    }
-                    "producer" => producer = Some(value.deserialize_owned(ledger, probe)?),
-                    "roots" => {
-                        roots = Some(alfars_core::resource::deserialize_bounded_vec(
-                            value,
-                            ledger,
-                            probe,
-                            "typed owner sequence",
-                        )?);
-                    }
-                    "owners" => {
-                        owners = Some(alfars_core::resource::deserialize_bounded_vec(
-                            value,
-                            ledger,
-                            probe,
-                            "typed owner sequence",
-                        )?);
-                    }
-                    "edges" => {
-                        edges = Some(alfars_core::resource::deserialize_bounded_vec(
-                            value,
-                            ledger,
-                            probe,
-                            "typed owner sequence",
-                        )?);
-                    }
-                    "code_hashes" => {
-                        code_hashes = Some(alfars_core::resource::deserialize_bounded_vec(
-                            value,
-                            ledger,
-                            probe,
-                            "typed owner sequence",
-                        )?);
-                    }
-                    "blob_count" => blob_count = Some(value.deserialize_owned(ledger, probe)?),
-                    "payload_bytes" => {
-                        payload_bytes = Some(value.deserialize_owned(ledger, probe)?);
-                    }
-                    "bundle_id" => bundle_id = Some(value.deserialize_owned(ledger, probe)?),
-                    _ => {
-                        return Err(alfars_core::resource::BoundedJsonDeserializeError::Invalid(
-                            BOUNDED_RESEARCH_BUNDLE_DECODE_FAILED,
-                        ));
-                    }
-                }
-            }
-
-            Ok(ResearchBundleManifest {
-                format: required_bounded_field(format)?,
-                format_version: required_bounded_field(format_version)?,
-                media_type: required_bounded_field(media_type)?,
-                composition: required_bounded_field(composition)?,
-                producer: required_bounded_field(producer)?,
-                roots: required_bounded_field(roots)?,
-                owners: required_bounded_field(owners)?,
-                edges: required_bounded_field(edges)?,
-                code_hashes: required_bounded_field(code_hashes)?,
-                blob_count: required_bounded_field(blob_count)?,
-                payload_bytes: required_bounded_field(payload_bytes)?,
-                bundle_id: required_bounded_field(bundle_id)?,
-            })
-        },
-    )
+    Ok(lower_hex_digest(&digest_bytes))
 }
 
 fn decode_manifest(
     encoded: &[u8],
     limits: &ResearchBundleLimits,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-    probe: &mut alfars_core::resource::FixedNodeProbe,
 ) -> Result<ResearchBundleManifest, ResearchBundleError> {
     let maximum_input = usize::try_from(limits.max_manifest_bytes).map_err(|_| {
         resource_limit_u64(
@@ -3162,83 +2578,49 @@ fn decode_manifest(
             maximum_input,
         ));
     }
-    let (max_total_entries, max_total_values) = checked_json_budget(limits)?;
-    let max_container_entries = [
-        limits.max_roots,
-        limits.max_entries,
-        limits.max_edges,
-        limits.max_code_hashes,
-        16,
-    ]
-    .into_iter()
-    .max()
-    .unwrap_or(16);
-    let value = alfars_core::resource::parse_bounded_json(
+    deserialize_json_bounded(
         encoded,
-        alfars_core::resource::BoundedJsonLimits {
+        JsonLimits {
             max_input_bytes: maximum_input,
             max_depth: 8,
-            max_string_bytes: limits.max_name_bytes,
-            max_number_bytes: 20,
-            max_container_entries,
-            max_total_entries,
-            max_total_values,
         },
-        ledger,
     )
     .map_err(|error| match error {
-        alfars_core::resource::BoundedJsonError::Allocation(error) => error.into(),
-        alfars_core::resource::BoundedJsonError::Invalid { offset, detail } => {
-            ResearchBundleError::Integrity {
-                detail: format!("invalid ResearchBundle manifest at byte {offset}: {detail}"),
-            }
+        JsonError::InputTooLarge { actual, limit } => {
+            resource_limit("bundle_manifest_json_bytes", actual, limit)
         }
-    })?;
-    decode_manifest_value(value, ledger, probe).map_err(|error| match error {
-        alfars_core::resource::BoundedJsonDeserializeError::Allocation(error) => error.into(),
-        alfars_core::resource::BoundedJsonDeserializeError::Invalid(detail) => {
+        JsonError::DepthLimitExceeded { limit } => {
+            resource_limit("bundle_manifest_json_depth", limit + 1, limit)
+        }
+        JsonError::DuplicateKey { .. } | JsonError::InvalidJson(_) => {
             ResearchBundleError::Integrity {
-                detail: format!("ResearchBundle manifest decode failed: {detail}"),
+                detail: format!("ResearchBundle manifest decode failed: {error}"),
             }
         }
     })
 }
 
-fn import_marker_key(
-    bundle_id: &str,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-) -> Result<String, ResearchBundleError> {
-    let required = "lab.research-bundle."
-        .len()
-        .checked_add(bundle_id.len())
-        .ok_or_else(|| resource_limit_u64("bundle_marker_key_bytes", u64::MAX, u64::MAX))?;
-    let mut key = String::new();
-    alfars_core::resource::reserve_string_exact(
-        ledger,
-        &mut key,
-        required,
-        "bundle_marker_key_bytes",
-    )?;
+fn import_marker_key(bundle_id: &str) -> String {
+    let mut key = String::with_capacity("lab.research-bundle.".len() + bundle_id.len());
     key.push_str("lab.research-bundle.");
     key.push_str(bundle_id);
-    Ok(key)
+    key
 }
 
 fn encode_import_marker(
     manifest: &ResearchBundleManifest,
     manifest_sha256: &str,
-    ledger: &mut alfars_core::resource::AllocationLedger,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, ResearchBundleError> {
     validate_sha256(manifest_sha256, "bundle_marker_manifest_sha256")?;
-    alfars_core::resource::canonical_json_to_vec(
+    canonical_json_to_vec_bounded(
         &ResearchBundleImportMarkerRef {
             format: RESEARCH_BUNDLE_IMPORT_FORMAT,
             version: RESEARCH_BUNDLE_IMPORT_VERSION,
             manifest_sha256,
             manifest,
         },
-        ledger,
-        "bundle_import_marker_json_bytes",
+        max_bytes,
     )
     .map_err(Into::into)
 }
@@ -3304,53 +2686,10 @@ fn marker_lookup_limits(
     }
 }
 
-fn decode_import_marker_value(
-    value: alfars_core::resource::BoundedJsonValue,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-    probe: &mut alfars_core::resource::FixedNodeProbe,
-) -> Result<ResearchBundleImportMarker, alfars_core::resource::BoundedJsonDeserializeError> {
-    alfars_core::resource::deserialize_bounded_object_with(
-        value,
-        ledger,
-        probe,
-        |fields, ledger, probe| {
-            let mut format = None;
-            let mut version = None;
-            let mut manifest_sha256 = None;
-            let mut manifest = None;
-
-            for (key, value) in fields {
-                match key.as_str() {
-                    "format" => format = Some(value.deserialize_owned(ledger, probe)?),
-                    "version" => version = Some(value.deserialize_owned(ledger, probe)?),
-                    "manifest_sha256" => {
-                        manifest_sha256 = Some(value.deserialize_owned(ledger, probe)?);
-                    }
-                    "manifest" => manifest = Some(decode_manifest_value(value, ledger, probe)?),
-                    _ => {
-                        return Err(alfars_core::resource::BoundedJsonDeserializeError::Invalid(
-                            BOUNDED_RESEARCH_BUNDLE_DECODE_FAILED,
-                        ));
-                    }
-                }
-            }
-
-            Ok(ResearchBundleImportMarker {
-                format: required_bounded_field(format)?,
-                version: required_bounded_field(version)?,
-                manifest_sha256: required_bounded_field(manifest_sha256)?,
-                manifest: required_bounded_field(manifest)?,
-            })
-        },
-    )
-}
-
 fn decode_import_marker(
     encoded: &[u8],
     max_artifact_bytes: usize,
     max_task_allocation_bytes: usize,
-    ledger: &mut alfars_core::resource::AllocationLedger,
-    probe: &mut alfars_core::resource::FixedNodeProbe,
 ) -> Result<ResearchBundleImportMarker, ResearchBundleError> {
     if max_artifact_bytes == 0 || max_task_allocation_bytes == 0 {
         return Err(ResearchBundleError::InvalidRequest {
@@ -3364,32 +2703,23 @@ fn decode_import_marker(
             max_artifact_bytes,
         ));
     }
-    let value = alfars_core::resource::parse_bounded_json(
+    let marker: ResearchBundleImportMarker = deserialize_json_bounded(
         encoded,
-        alfars_core::resource::BoundedJsonLimits {
+        JsonLimits {
             max_input_bytes: max_artifact_bytes,
             max_depth: 10,
-            max_string_bytes: max_artifact_bytes,
-            max_number_bytes: 20,
-            max_container_entries: max_artifact_bytes,
-            max_total_entries: max_artifact_bytes,
-            max_total_values: max_artifact_bytes,
         },
-        ledger,
     )
     .map_err(|error| match error {
-        alfars_core::resource::BoundedJsonError::Allocation(error) => error.into(),
-        alfars_core::resource::BoundedJsonError::Invalid { offset, detail } => {
-            ResearchBundleError::Integrity {
-                detail: format!("invalid ResearchBundle marker at byte {offset}: {detail}"),
-            }
+        JsonError::InputTooLarge { actual, limit } => {
+            resource_limit("bundle_import_marker_json_bytes", actual, limit)
         }
-    })?;
-    let marker = decode_import_marker_value(value, ledger, probe).map_err(|error| match error {
-        alfars_core::resource::BoundedJsonDeserializeError::Allocation(error) => error.into(),
-        alfars_core::resource::BoundedJsonDeserializeError::Invalid(detail) => {
+        JsonError::DepthLimitExceeded { limit } => {
+            resource_limit("bundle_import_marker_json_depth", limit + 1, limit)
+        }
+        JsonError::DuplicateKey { .. } | JsonError::InvalidJson(_) => {
             ResearchBundleError::Integrity {
-                detail: format!("ResearchBundle marker decode failed: {detail}"),
+                detail: format!("ResearchBundle marker decode failed: {error}"),
             }
         }
     })?;
@@ -3401,43 +2731,33 @@ fn decode_import_marker(
         });
     }
     validate_sha256(&marker.manifest_sha256, "bundle_marker_manifest_sha256")?;
-    let canonical = alfars_core::resource::canonical_json_to_vec(
+    let canonical = canonical_json_to_vec_bounded(
         &ResearchBundleImportMarkerRef {
             format: &marker.format,
             version: marker.version,
             manifest_sha256: &marker.manifest_sha256,
             manifest: &marker.manifest,
         },
-        ledger,
-        "bundle_import_marker_validation_bytes",
+        max_artifact_bytes,
     )?;
     if canonical.as_slice() != encoded {
-        ledger.release(canonical.capacity());
         return Err(ResearchBundleError::Integrity {
             detail: "ResearchBundle import marker is not canonical".into(),
         });
     }
-    ledger.release(canonical.capacity());
     let lookup_limits = marker_lookup_limits(
         &marker.manifest,
         max_artifact_bytes,
         max_task_allocation_bytes,
     );
-    let manifest_bytes = alfars_core::resource::canonical_json_to_vec(
-        &marker.manifest,
-        ledger,
-        "bundle_marker_manifest_validation_bytes",
-    )?;
+    let manifest_bytes = canonical_json_to_vec_bounded(&marker.manifest, max_artifact_bytes)?;
     let manifest_sha256 =
-        validate_manifest_bytes(&marker.manifest, &manifest_bytes, &lookup_limits, ledger)?;
-    ledger.release(manifest_bytes.capacity());
+        validate_manifest_bytes(&marker.manifest, &manifest_bytes, &lookup_limits)?;
     if manifest_sha256 != marker.manifest_sha256 {
-        ledger.release(manifest_sha256.capacity());
         return Err(ResearchBundleError::Integrity {
             detail: "ResearchBundle marker manifest digest mismatch".into(),
         });
     }
-    ledger.release(manifest_sha256.capacity());
     Ok(marker)
 }
 
@@ -3550,17 +2870,8 @@ fn owner_descriptors_from_archive(
     archive: &super::research_bundle_transport::ValidatedResearchBundleArchive,
     manifest: &ResearchBundleManifest,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
 ) -> Result<Vec<ResearchBundleOwnerDescriptor>, LabError> {
-    let mut descriptors = Vec::new();
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut descriptors,
-        graph.owners.len(),
-        "bundle_owner_descriptor_roster",
-    )
-    .map_err(ResearchBundleError::from)
-    .map_err(LabError::ResearchBundle)?;
+    let mut descriptors = Vec::with_capacity(graph.owners.len());
     for owner in &graph.owners {
         let bytes = archive_blob_bytes(
             archive,
@@ -3571,20 +2882,11 @@ fn owner_descriptors_from_archive(
         descriptors.push(
             owner_descriptor_from_bytes(
                 owner.kind.clone(),
-                alfars_core::resource::copy_string(ledger, &owner.id, "bundle_owner_descriptor_id")
-                    .map_err(ResearchBundleError::from)
-                    .map_err(LabError::ResearchBundle)?,
-                alfars_core::resource::copy_string(
-                    ledger,
-                    &owner.key,
-                    "bundle_owner_descriptor_key",
-                )
-                .map_err(ResearchBundleError::from)
-                .map_err(LabError::ResearchBundle)?,
+                owner.id.clone(),
+                owner.key.clone(),
                 owner.codec.clone(),
                 &bytes,
                 limits,
-                ledger,
             )
             .map_err(LabError::ResearchBundle)?,
         );
@@ -3597,14 +2899,11 @@ fn verify_archive_graph(
     archive: &super::research_bundle_transport::ValidatedResearchBundleArchive,
     manifest: &ResearchBundleManifest,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
-    probe: &mut FixedNodeProbe,
 ) -> Result<(), LabError> {
     let mut source =
         |key: &str, maximum_bytes: usize| archive_blob_bytes(archive, manifest, key, maximum_bytes);
-    let graph =
-        derive_research_bundle_graph(lab, &manifest.roots, limits, ledger, probe, &mut source)?;
-    let descriptors = owner_descriptors_from_archive(&graph, archive, manifest, limits, ledger)?;
+    let graph = derive_research_bundle_graph(lab, &manifest.roots, limits, &mut source)?;
+    let descriptors = owner_descriptors_from_archive(&graph, archive, manifest, limits)?;
     if descriptors != manifest.owners
         || graph.edges != manifest.edges
         || graph.code_hashes != manifest.code_hashes
@@ -3613,33 +2912,14 @@ fn verify_archive_graph(
             detail: "ResearchBundle manifest differs from its decoded archive closure".into(),
         }));
     }
-    let descriptor_charge =
-        owner_descriptors_charge(&descriptors).map_err(LabError::ResearchBundle)?;
-    ledger.release(descriptor_charge);
-    drop(descriptors);
-    graph.release_allocation_charge(ledger);
     Ok(())
 }
 
 fn dependency_first_owner_order(
     manifest: &ResearchBundleManifest,
-    ledger: &mut AllocationLedger,
 ) -> Result<Vec<usize>, ResearchBundleError> {
-    let mut placed = Vec::new();
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut placed,
-        manifest.owners.len(),
-        "bundle_dependency_state",
-    )?;
-    placed.resize(manifest.owners.len(), 0_u8);
-    let mut order = Vec::new();
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut order,
-        manifest.owners.len(),
-        "bundle_dependency_order",
-    )?;
+    let mut placed = vec![0_u8; manifest.owners.len()];
+    let mut order = Vec::with_capacity(manifest.owners.len());
     while order.len() < manifest.owners.len() {
         let before = order.len();
         for (index, owner) in manifest.owners.iter().enumerate() {
@@ -3667,14 +2947,11 @@ fn dependency_first_owner_order(
             }
         }
         if order.len() == before {
-            ledger.release(placed.capacity());
             return Err(ResearchBundleError::Integrity {
                 detail: "ResearchBundle checkpoint dependency graph contains a cycle".into(),
             });
         }
     }
-    ledger.release(placed.capacity());
-    drop(placed);
     Ok(order)
 }
 
@@ -3682,9 +2959,9 @@ fn checkpoint_entries_from_archive(
     archive: &super::research_bundle_transport::ValidatedResearchBundleArchive,
     manifest: &ResearchBundleManifest,
     manifest_sha256: &str,
-    ledger: &mut AllocationLedger,
+    limits: &ResearchBundleLimits,
 ) -> Result<Vec<CheckpointBatchEntry>, LabError> {
-    let order = dependency_first_owner_order(manifest, ledger).map_err(LabError::ResearchBundle)?;
+    let order = dependency_first_owner_order(manifest).map_err(LabError::ResearchBundle)?;
     let entry_count = manifest.owners.len().checked_add(1).ok_or_else(|| {
         LabError::ResearchBundle(resource_limit_u64(
             "bundle_import_checkpoint_entries",
@@ -3692,53 +2969,19 @@ fn checkpoint_entries_from_archive(
             u64::try_from(manifest.owners.len()).unwrap_or(u64::MAX),
         ))
     })?;
-    let mut entries = Vec::new();
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut entries,
-        entry_count,
-        "bundle_import_checkpoint_entries",
-    )
-    .map_err(ResearchBundleError::from)
-    .map_err(LabError::ResearchBundle)?;
+    let mut entries = Vec::with_capacity(entry_count);
     for index in &order {
         let owner = &manifest.owners[*index];
         let bytes = archive_blob_bytes(archive, manifest, &owner.key, usize::MAX)?;
         entries.push(CheckpointBatchEntry {
-            checkpoint: Checkpoint::new(
-                alfars_core::resource::copy_string(
-                    ledger,
-                    &owner.key,
-                    "bundle_import_checkpoint_key",
-                )
-                .map_err(ResearchBundleError::from)
-                .map_err(LabError::ResearchBundle)?,
-            ),
-            state: alfars_core::resource::copy_bytes(
-                ledger,
-                &bytes,
-                "bundle_import_checkpoint_state",
-            )
-            .map_err(ResearchBundleError::from)
-            .map_err(LabError::ResearchBundle)?,
+            checkpoint: Checkpoint::new(owner.key.clone()),
+            state: bytes.into_owned(),
         });
     }
-    let order_charge = order
-        .capacity()
-        .checked_mul(std::mem::size_of::<usize>())
-        .ok_or_else(|| {
-            LabError::ResearchBundle(resource_limit_u64(
-                "bundle_dependency_order",
-                u64::MAX,
-                u64::try_from(ledger.limit()).unwrap_or(u64::MAX),
-            ))
-        })?;
-    ledger.release(order_charge);
-    drop(order);
-    let marker_key =
-        import_marker_key(&manifest.bundle_id, ledger).map_err(LabError::ResearchBundle)?;
-    let marker_bytes = encode_import_marker(manifest, manifest_sha256, ledger)
-        .map_err(LabError::ResearchBundle)?;
+    let marker_key = import_marker_key(&manifest.bundle_id);
+    let marker_bytes =
+        encode_import_marker(manifest, manifest_sha256, limits.max_task_allocation_bytes)
+            .map_err(LabError::ResearchBundle)?;
     entries.push(CheckpointBatchEntry {
         checkpoint: Checkpoint::new(marker_key),
         state: marker_bytes,
@@ -3767,52 +3010,22 @@ fn snapshot_manifest_checkpoints(
     lab: &AlfarsLab,
     manifest: &ResearchBundleManifest,
     limits: &ResearchBundleLimits,
-    ledger: &mut AllocationLedger,
 ) -> Result<Vec<CheckpointBatchEntry>, LabError> {
-    let mut checkpoints = Vec::new();
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut checkpoints,
-        manifest.owners.len(),
-        "bundle_lookup_checkpoint_roster",
-    )
-    .map_err(ResearchBundleError::from)
-    .map_err(LabError::ResearchBundle)?;
-    for owner in &manifest.owners {
-        checkpoints.push(Checkpoint::new(
-            alfars_core::resource::copy_string(ledger, &owner.key, "bundle_lookup_checkpoint_key")
-                .map_err(ResearchBundleError::from)
-                .map_err(LabError::ResearchBundle)?,
-        ));
-    }
-    let available = ledger
-        .limit()
-        .checked_sub(ledger.current())
-        .ok_or_else(|| {
-            LabError::ResearchBundle(resource_limit_u64(
-                "bundle_lookup_checkpoint_snapshot",
-                u64::MAX,
-                u64::try_from(ledger.limit()).unwrap_or(u64::MAX),
-            ))
-        })?;
+    let checkpoints: Vec<Checkpoint> = manifest
+        .owners
+        .iter()
+        .map(|owner| Checkpoint::new(owner.key.clone()))
+        .collect();
     let batch = lab
         .checkpoint_store()
         .snapshot_exact_batch(
             &checkpoints,
             manifest.owners.len(),
             limits.max_blob_bytes,
-            u64::try_from(available).unwrap_or(u64::MAX),
-            available,
+            u64::try_from(limits.max_task_allocation_bytes).unwrap_or(u64::MAX),
+            limits.max_task_allocation_bytes,
         )
         .map_err(|error| checkpoint_error(error, "ResearchBundle imported owner closure"))?;
-    let batch_charge = checkpoint_batch_charge(&batch).map_err(LabError::ResearchBundle)?;
-    ledger
-        .charge_capacity("bundle_lookup_checkpoint_snapshot", batch_charge)
-        .map_err(ResearchBundleError::from)
-        .map_err(LabError::ResearchBundle)?;
-    let roster_charge = checkpoint_roster_charge(&checkpoints).map_err(LabError::ResearchBundle)?;
-    ledger.release(roster_charge);
-    drop(checkpoints);
     if batch.len() != manifest.owners.len()
         || batch
             .iter()
@@ -3830,9 +3043,9 @@ fn load_validated_import_marker(
     lab: &AlfarsLab,
     bundle_id: &str,
     max_artifact_bytes: usize,
-    ledger: &mut AllocationLedger,
+    max_task_allocation_bytes: usize,
 ) -> Result<ResearchBundleImportMarker, LabError> {
-    if max_artifact_bytes == 0 || ledger.limit() == 0 {
+    if max_artifact_bytes == 0 || max_task_allocation_bytes == 0 {
         return Err(LabError::ResearchBundle(
             ResearchBundleError::InvalidRequest {
                 detail: "bundle lookup caps must be positive".into(),
@@ -3849,27 +3062,8 @@ fn load_validated_import_marker(
     validate_sha256(suffix, "bundle_lookup_id").map_err(LabError::ResearchBundle)?;
     lab.research_local_persistence("research_bundle_manifest")?;
 
-    let marker_key = import_marker_key(bundle_id, ledger).map_err(LabError::ResearchBundle)?;
-    let mut marker_checkpoints = Vec::new();
-    alfars_core::resource::reserve_vec_exact(
-        ledger,
-        &mut marker_checkpoints,
-        1,
-        "bundle_marker_checkpoint_roster",
-    )
-    .map_err(ResearchBundleError::from)
-    .map_err(LabError::ResearchBundle)?;
-    marker_checkpoints.push(Checkpoint::new(marker_key));
-    let available = ledger
-        .limit()
-        .checked_sub(ledger.current())
-        .ok_or_else(|| {
-            LabError::ResearchBundle(resource_limit_u64(
-                "bundle_marker_checkpoint_snapshot",
-                u64::MAX,
-                u64::try_from(ledger.limit()).unwrap_or(u64::MAX),
-            ))
-        })?;
+    let marker_key = import_marker_key(bundle_id);
+    let marker_checkpoints = vec![Checkpoint::new(marker_key)];
     let marker_batch = lab
         .checkpoint_store()
         .snapshot_exact_batch(
@@ -3877,31 +3071,18 @@ fn load_validated_import_marker(
             1,
             u64::try_from(max_artifact_bytes).unwrap_or(u64::MAX),
             u64::try_from(max_artifact_bytes).unwrap_or(u64::MAX),
-            available,
+            max_task_allocation_bytes,
         )
         .map_err(|error| checkpoint_error(error, bundle_id))?;
-    let marker_batch_charge =
-        checkpoint_batch_charge(&marker_batch).map_err(LabError::ResearchBundle)?;
-    ledger
-        .charge_capacity("bundle_marker_checkpoint_snapshot", marker_batch_charge)
-        .map_err(ResearchBundleError::from)
-        .map_err(LabError::ResearchBundle)?;
-    let marker_roster_charge =
-        checkpoint_roster_charge(&marker_checkpoints).map_err(LabError::ResearchBundle)?;
-    ledger.release(marker_roster_charge);
-    drop(marker_checkpoints);
     let marker_entry = marker_batch.first().ok_or_else(|| {
         LabError::ResearchBundle(ResearchBundleError::MissingOwner {
             id: bundle_id.into(),
         })
     })?;
-    let mut probe = FixedNodeProbe::disabled();
     let marker = decode_import_marker(
         &marker_entry.state,
         max_artifact_bytes,
-        ledger.limit(),
-        ledger,
-        &mut probe,
+        max_task_allocation_bytes,
     )
     .map_err(LabError::ResearchBundle)?;
     if marker.manifest.bundle_id != bundle_id {
@@ -3909,28 +3090,19 @@ fn load_validated_import_marker(
             detail: "ResearchBundle marker key and manifest id differ".into(),
         }));
     }
-    ledger.release(marker_batch_charge);
     drop(marker_batch);
 
-    let lookup_limits = marker_lookup_limits(&marker.manifest, max_artifact_bytes, ledger.limit());
+    let lookup_limits = marker_lookup_limits(
+        &marker.manifest,
+        max_artifact_bytes,
+        max_task_allocation_bytes,
+    );
     marker
         .manifest
         .validate_shape(&lookup_limits)
         .map_err(LabError::ResearchBundle)?;
-    let owner_batch = snapshot_manifest_checkpoints(lab, &marker.manifest, &lookup_limits, ledger)?;
-    let mut closure_probe = FixedNodeProbe::disabled();
-    verify_graph_against_manifest(
-        lab,
-        &marker.manifest,
-        &owner_batch,
-        &lookup_limits,
-        ledger,
-        &mut closure_probe,
-    )?;
-    let owner_batch_charge =
-        checkpoint_batch_charge(&owner_batch).map_err(LabError::ResearchBundle)?;
-    ledger.release(owner_batch_charge);
-    drop(owner_batch);
+    let owner_batch = snapshot_manifest_checkpoints(lab, &marker.manifest, &lookup_limits)?;
+    verify_graph_against_manifest(lab, &marker.manifest, &owner_batch, &lookup_limits)?;
     Ok(marker)
 }
 
@@ -4000,26 +3172,20 @@ fn checkpoint_error(error: PersistenceError, missing_id: &str) -> LabError {
     }
 }
 
-impl From<alfars_core::resource::AllocationError> for ResearchBundleError {
-    fn from(error: alfars_core::resource::AllocationError) -> Self {
-        Self::ResourceLimit {
-            stage: error.stage.to_string(),
-            requested: error.requested,
-            limit: error.limit,
-        }
-    }
-}
-
-impl From<alfars_core::resource::CanonicalJsonError> for ResearchBundleError {
-    fn from(error: alfars_core::resource::CanonicalJsonError) -> Self {
+impl From<CanonicalJsonError> for ResearchBundleError {
+    fn from(error: CanonicalJsonError) -> Self {
         match error {
-            alfars_core::resource::CanonicalJsonError::Allocation(error) => error.into(),
-            alfars_core::resource::CanonicalJsonError::LengthOverflow => Self::ResourceLimit {
+            CanonicalJsonError::LengthOverflow => Self::ResourceLimit {
                 stage: "canonical_json_length".into(),
                 requested: u64::MAX,
                 limit: u64::MAX,
             },
-            alfars_core::resource::CanonicalJsonError::OutputTooSmall {
+            CanonicalJsonError::SizeLimit { required, limit } => Self::ResourceLimit {
+                stage: "canonical_json_output".into(),
+                requested: u64::try_from(required).unwrap_or(u64::MAX),
+                limit: u64::try_from(limit).unwrap_or(u64::MAX),
+            },
+            CanonicalJsonError::OutputTooSmall {
                 required,
                 available,
             } => Self::ResourceLimit {
@@ -4027,16 +3193,14 @@ impl From<alfars_core::resource::CanonicalJsonError> for ResearchBundleError {
                 requested: u64::try_from(required).unwrap_or(u64::MAX),
                 limit: u64::try_from(available).unwrap_or(u64::MAX),
             },
-            alfars_core::resource::CanonicalJsonError::Serialization(error) => Self::Integrity {
+            CanonicalJsonError::Serialization(error) => Self::Integrity {
                 detail: format!("canonical JSON serialization failed: {error}"),
             },
-            alfars_core::resource::CanonicalJsonError::LengthMismatch { expected, written } => {
-                Self::Integrity {
-                    detail: format!(
-                        "canonical JSON length mismatch: expected {expected}, wrote {written}"
-                    ),
-                }
-            }
+            CanonicalJsonError::LengthMismatch { expected, written } => Self::Integrity {
+                detail: format!(
+                    "canonical JSON length mismatch: expected {expected}, wrote {written}"
+                ),
+            },
         }
     }
 }
@@ -4050,57 +3214,26 @@ impl AlfarsLab {
     ) -> Result<ResearchBundleManifest, LabError> {
         ResearchBundleProducer::current().map_err(LabError::ResearchBundle)?;
         limits.validate().map_err(LabError::ResearchBundle)?;
-        let mut ledger = AllocationLedger::new(limits.max_task_allocation_bytes);
-        let roots = canonical_roots(roots, limits, &mut ledger)?;
-        let mut discovery_probe = FixedNodeProbe::disabled();
+        let roots = canonical_roots(roots, limits)?;
         let mut discovery_source = |key: &str, maximum_bytes: usize| {
             self.checkpoint_store()
                 .load_bounded(&Checkpoint::new(key), maximum_bytes)
                 .map(Cow::Owned)
                 .map_err(|error| checkpoint_error(error, key))
         };
-        let discovery = derive_research_bundle_graph(
-            self,
-            &roots,
-            limits,
-            &mut ledger,
-            &mut discovery_probe,
-            &mut discovery_source,
-        )?;
-        let batch = snapshot_graph_checkpoints(self, &discovery, limits, &mut ledger)?;
-        discovery.release_allocation_charge(&mut ledger);
+        let discovery = derive_research_bundle_graph(self, &roots, limits, &mut discovery_source)?;
+        let batch = snapshot_graph_checkpoints(self, &discovery, limits)?;
         drop(discovery);
 
-        let mut authoritative_probe = FixedNodeProbe::disabled();
         let mut authoritative_source =
             |key: &str, maximum_bytes: usize| batch_owner_bytes(&batch, key, maximum_bytes);
-        let authoritative = derive_research_bundle_graph(
-            self,
-            &roots,
-            limits,
-            &mut ledger,
-            &mut authoritative_probe,
-            &mut authoritative_source,
-        )?;
-        let (manifest, manifest_bytes, manifest_sha256) =
-            build_export_manifest(roots, authoritative, &batch, limits, &mut ledger)?;
-        let members = build_archive_members(manifest_bytes, &manifest, &batch, &mut ledger)?;
-        super::research_bundle_transport::write_bundle_atomic(
-            destination,
-            &members,
-            limits,
-            &mut ledger,
-        )
-        .map_err(LabError::ResearchBundle)?;
-
-        let member_charge = archive_members_charge(&members).map_err(LabError::ResearchBundle)?;
-        ledger.release(member_charge);
-        drop(members);
-        let batch_charge = checkpoint_batch_charge(&batch).map_err(LabError::ResearchBundle)?;
-        ledger.release(batch_charge);
-        drop(batch);
-        ledger.release(manifest_sha256.capacity());
-        drop(manifest_sha256);
+        let authoritative =
+            derive_research_bundle_graph(self, &roots, limits, &mut authoritative_source)?;
+        let (manifest, manifest_bytes, _manifest_sha256) =
+            build_export_manifest(roots, authoritative, &batch, limits)?;
+        let members = build_archive_members(manifest_bytes, &manifest, &batch)?;
+        super::research_bundle_transport::write_bundle_atomic(destination, &members, limits)
+            .map_err(LabError::ResearchBundle)?;
         Ok(manifest)
     }
 
@@ -4112,37 +3245,25 @@ impl AlfarsLab {
         ResearchBundleProducer::current().map_err(LabError::ResearchBundle)?;
         limits.validate().map_err(LabError::ResearchBundle)?;
         self.research_local_persistence("import_research_bundle")?;
-        let mut ledger = AllocationLedger::new(limits.max_task_allocation_bytes);
         let (archive, (manifest, manifest_sha256)) =
             super::research_bundle_transport::read_validate_bundle(
                 source,
                 limits,
-                &mut ledger,
-                |manifest_bytes, ledger| {
-                    let mut manifest_probe = FixedNodeProbe::disabled();
-                    let manifest =
-                        decode_manifest(manifest_bytes, limits, ledger, &mut manifest_probe)?;
+                |manifest_bytes| {
+                    let manifest = decode_manifest(manifest_bytes, limits)?;
                     let manifest_sha256 =
-                        validate_manifest_bytes(&manifest, manifest_bytes, limits, ledger)?;
-                    let digest_roster = manifest_blob_digest_roster(&manifest, ledger)?;
+                        validate_manifest_bytes(&manifest, manifest_bytes, limits)?;
+                    let digest_roster = manifest_blob_digest_roster(&manifest)?;
                     Ok(((manifest, manifest_sha256), digest_roster))
                 },
             )
             .map_err(LabError::ResearchBundle)?;
         validate_archive_blob_roster(&archive, &manifest, limits)
             .map_err(LabError::ResearchBundle)?;
-        let mut closure_probe = FixedNodeProbe::disabled();
-        verify_archive_graph(
-            self,
-            &archive,
-            &manifest,
-            limits,
-            &mut ledger,
-            &mut closure_probe,
-        )?;
+        verify_archive_graph(self, &archive, &manifest, limits)?;
 
         let entries =
-            checkpoint_entries_from_archive(&archive, &manifest, &manifest_sha256, &mut ledger)?;
+            checkpoint_entries_from_archive(&archive, &manifest, &manifest_sha256, limits)?;
         let expected_entries = manifest.owners.len().checked_add(1).ok_or_else(|| {
             LabError::ResearchBundle(resource_limit_u64(
                 "bundle_import_checkpoint_entries",
@@ -4157,24 +3278,6 @@ impl AlfarsLab {
         }
         let (maximum_record_bytes, total_record_bytes) =
             checkpoint_entries_total(&entries).map_err(LabError::ResearchBundle)?;
-        let entry_charge = checkpoint_batch_charge(&entries).map_err(LabError::ResearchBundle)?;
-        let available = ledger
-            .limit()
-            .checked_sub(ledger.current())
-            .ok_or_else(|| {
-                LabError::ResearchBundle(resource_limit_u64(
-                    "bundle_import_checkpoint_transaction",
-                    u64::MAX,
-                    u64::try_from(ledger.limit()).unwrap_or(u64::MAX),
-                ))
-            })?;
-        let checkpoint_task_limit = available.checked_add(entry_charge).ok_or_else(|| {
-            LabError::ResearchBundle(resource_limit_u64(
-                "bundle_import_checkpoint_transaction",
-                u64::MAX,
-                u64::try_from(ledger.limit()).unwrap_or(u64::MAX),
-            ))
-        })?;
         let receipt = self
             .checkpoint_store()
             .insert_if_absent_exact_batch(
@@ -4182,7 +3285,7 @@ impl AlfarsLab {
                 expected_entries,
                 maximum_record_bytes,
                 total_record_bytes,
-                checkpoint_task_limit,
+                limits.max_task_allocation_bytes,
             )
             .map_err(AlfarsLab::research_persistence_error)?;
         if receipt.inserted.checked_add(receipt.existing_same) != Some(expected_entries) {
@@ -4211,7 +3314,6 @@ impl AlfarsLab {
             }));
         }
 
-        archive.release_allocation_charge(&mut ledger);
         drop(archive);
         let ResearchBundleManifest {
             roots,
@@ -4252,9 +3354,12 @@ impl AlfarsLab {
         max_task_allocation_bytes: usize,
     ) -> Result<ResearchBundleManifest, LabError> {
         ResearchBundleProducer::current().map_err(LabError::ResearchBundle)?;
-        let mut ledger = AllocationLedger::new(max_task_allocation_bytes);
-        let marker =
-            load_validated_import_marker(self, bundle_id, max_artifact_bytes, &mut ledger)?;
+        let marker = load_validated_import_marker(
+            self,
+            bundle_id,
+            max_artifact_bytes,
+            max_task_allocation_bytes,
+        )?;
         Ok(marker.manifest)
     }
 
@@ -4266,12 +3371,11 @@ impl AlfarsLab {
         max_task_allocation_bytes: usize,
     ) -> Result<ResearchBundleRootRecord, LabError> {
         ResearchBundleProducer::current().map_err(LabError::ResearchBundle)?;
-        let mut ledger = AllocationLedger::new(max_task_allocation_bytes);
         let marker = load_validated_import_marker(
             self,
             &manifest.bundle_id,
             max_artifact_bytes,
-            &mut ledger,
+            max_task_allocation_bytes,
         )?;
         if marker.manifest != *manifest {
             return Err(LabError::ResearchBundle(ResearchBundleError::Integrity {
@@ -4312,7 +3416,7 @@ mod tests;
 mod unsupported_platform_tests {
     use super::*;
     use alfars_audit::{AuditEngine, SignerHandle};
-    use alfars_core::temporal::{FrozenClock, Timestamp};
+    use alfars_core::time::{FrozenClock, Timestamp};
     use alfars_data::StorageHandle;
     use alfars_persistence::PersistenceStore;
 

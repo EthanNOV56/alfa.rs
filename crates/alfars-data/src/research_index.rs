@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use super::tushare::{hive, state::FetchState};
 use super::{AssembledDataEnv, DataError};
-use alfars_core::temporal::{Timestamp, TradingDate};
+use alfars_core::time::{Timestamp, TradingDate};
 
 #[derive(Debug, Serialize)]
 pub struct ResearchIndexClose {
@@ -45,9 +45,12 @@ pub(super) fn read_index_close(
     if calendar.lineage().source() != source {
         return Err(invalid("calendar and model source differ"));
     }
-    let window =
-        alfars_core::temporal::DateRange::new(dates[0].date(), dates[dates.len() - 1].date())
-            .ok_or_else(|| invalid("invalid date range"))?;
+    let first_date =
+        alfars_core::time::Date::try_from(dates[0]).map_err(|e| invalid(e.to_string()))?;
+    let last_date = alfars_core::time::Date::try_from(dates[dates.len() - 1])
+        .map_err(|e| invalid(e.to_string()))?;
+    let window = alfars_core::time::DateRange::new(first_date, last_date)
+        .ok_or_else(|| invalid("invalid date range"))?;
     if calendar.semantics().trading_days_in(window) != dates {
         return Err(invalid(
             "requested dates are not the complete actual trading axis",
@@ -151,7 +154,11 @@ pub(super) fn read_index_close(
             detail: e.to_string(),
         })?;
     for day in dates {
-        let date = day.date().as_naive().format("%Y%m%d").to_string();
+        let date = alfars_core::time::Date::try_from(*day)
+            .and_then(chrono::NaiveDate::try_from)
+            .map_err(|e| invalid(e.to_string()))?
+            .format("%Y%m%d")
+            .to_string();
         let row = *positions
             .get(date.as_str())
             .ok_or_else(|| invalid(format!("missing CSI 300 close on {date}")))?;
@@ -181,7 +188,7 @@ mod tests {
     use super::*;
     use crate::factor_coverage::tests::configured_fixture;
     use crate::tushare::state::FetchLock;
-    use alfars_core::temporal::{Date, DateRange};
+    use alfars_core::time::{Date, DateRange};
 
     #[test]
     fn data_research_index_close_real() {
@@ -249,7 +256,11 @@ mod tests {
             .downcast_ref::<Float64Array>()
             .unwrap();
         for (day, value) in dates.iter().zip(&actual.close) {
-            let date = day.date().as_naive().format("%Y%m%d").to_string();
+            let date = alfars_core::time::Date::try_from(*day)
+                .and_then(chrono::NaiveDate::try_from)
+                .unwrap()
+                .format("%Y%m%d")
+                .to_string();
             let positions = (0..batch.num_rows())
                 .filter(|i| raw_date(*i) == date)
                 .collect::<Vec<_>>();

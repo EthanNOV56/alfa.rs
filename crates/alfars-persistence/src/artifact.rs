@@ -1,7 +1,7 @@
 //! First-class computed artifacts with mandatory exchange format
 //! (persistence-surface §1.4; algo A-05).
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
@@ -156,7 +156,7 @@ impl ArtifactStore {
 mod lane4_tests {
     use super::*;
     use alfars_core::ids::StorageHandle;
-    use alfars_core::temporal::Timestamp;
+    use alfars_core::time::Timestamp;
 
     fn store() -> PersistenceStore {
         PersistenceStore::new(StorageHandle(1), "v1".into())

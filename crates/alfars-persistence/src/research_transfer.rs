@@ -230,7 +230,6 @@ impl ResearchTransferStoreConfig {
 #[serde(deny_unknown_fields)]
 pub struct ResearchTransferBlobDescriptor {
     pub format_version: u16,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub sha256: String,
     pub byte_len: u64,
     pub media_type: ResearchTransferMediaType,
@@ -254,18 +253,12 @@ pub struct ResearchCoordinatorAuthorityBinding {
     pub format_version: u16,
     pub authority_id: ResearchCoordinatorAuthorityId,
     pub journal_id: ResearchCoordinatorJournalId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub journal_schema: String,
     pub warehouse_format_version: u16,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub warehouse_research_namespace: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub warehouse_root_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub transfer_root_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub credential_set_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub worker_policy_fingerprint: String,
 }
 

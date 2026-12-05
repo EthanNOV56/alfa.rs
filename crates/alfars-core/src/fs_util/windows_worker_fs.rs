@@ -1,9 +1,12 @@
 //! Closed Windows filesystem predicate for the reconstructible worker cache.
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowsPathKind {
+enum WindowsPathKind {
     FixedLocalDrive,
+    #[cfg(test)]
     NetworkOrUnc,
+    #[cfg(test)]
     Unsupported,
 }
 
@@ -13,8 +16,9 @@ pub enum WindowsNodeKind {
     Directory,
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowsAccessContract {
+enum WindowsAccessContract {
     FileAllAccess,
     FileReadSynchronize,
 }
@@ -26,6 +30,7 @@ enum WindowsCredentialDeletionAcl {
     FileReadSynchronize,
 }
 
+#[cfg(any(windows, test))]
 impl WindowsAccessContract {
     fn sddl_right(self) -> &'static str {
         match self {
@@ -35,12 +40,14 @@ impl WindowsAccessContract {
     }
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WindowsLexicalPath {
+pub(super) struct WindowsLexicalPath {
     drive: u8,
     members: Vec<String>,
 }
 
+#[cfg(any(windows, test))]
 fn reserved_dos_basename(member: &str) -> bool {
     let stem = member
         .split('.')
@@ -62,7 +69,8 @@ fn reserved_dos_basename(member: &str) -> bool {
         })
 }
 
-pub fn parse_windows_fixed_path_text(value: &str) -> Result<WindowsLexicalPath, String> {
+#[cfg(any(windows, test))]
+pub(super) fn parse_windows_fixed_path_text(value: &str) -> Result<WindowsLexicalPath, String> {
     let bytes = value.as_bytes();
     if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
         return Err("Windows worker path must use ordinary X:\\name drive syntax".into());
@@ -168,16 +176,17 @@ fn require_same_windows_identity(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WindowsObjectFacts {
-    pub path_kind: WindowsPathKind,
-    pub node_kind: WindowsNodeKind,
-    pub reparse_point: bool,
-    pub link_count: Option<u64>,
-    pub volume_serial: Option<u64>,
-    pub file_index: Option<u64>,
-    pub owner_sid: Option<String>,
-    pub dacl_sddl: Option<String>,
+struct WindowsObjectFacts {
+    path_kind: WindowsPathKind,
+    node_kind: WindowsNodeKind,
+    reparse_point: bool,
+    link_count: Option<u64>,
+    volume_serial: Option<u64>,
+    file_index: Option<u64>,
+    owner_sid: Option<String>,
+    dacl_sddl: Option<String>,
 }
 
 #[cfg(windows)]
@@ -228,7 +237,8 @@ impl std::io::Read for WindowsCredentialFile {
     }
 }
 
-pub fn validate_windows_physical_facts(
+#[cfg(any(windows, test))]
+fn validate_windows_physical_facts(
     facts: &WindowsObjectFacts,
     expected_kind: WindowsNodeKind,
     expected_volume: Option<u64>,
@@ -258,40 +268,6 @@ pub fn validate_windows_physical_facts(
         volume_serial,
         file_index,
     })
-}
-
-pub fn validate_windows_object_facts(
-    facts: &WindowsObjectFacts,
-    expected_kind: WindowsNodeKind,
-    expected_access: WindowsAccessContract,
-    expected_sid: &str,
-    expected_volume: Option<u64>,
-) -> Result<WindowsFileIdentity, String> {
-    let expected_sddl = format!("D:P(A;;{};;;{expected_sid})", expected_access.sddl_right());
-    validate_windows_object_facts_with_sddl(
-        facts,
-        expected_kind,
-        expected_sid,
-        &expected_sddl,
-        expected_volume,
-    )
-}
-
-fn validate_windows_object_facts_with_sddl(
-    facts: &WindowsObjectFacts,
-    expected_kind: WindowsNodeKind,
-    expected_sid: &str,
-    expected_sddl: &str,
-    expected_volume: Option<u64>,
-) -> Result<WindowsFileIdentity, String> {
-    let identity = validate_windows_physical_facts(facts, expected_kind, expected_volume)?;
-    if facts.owner_sid.as_deref() != Some(expected_sid) {
-        return Err("object owner is not the process-token user SID".into());
-    }
-    if facts.dacl_sddl.as_deref() != Some(expected_sddl) {
-        return Err("object DACL is not the exact protected current-user grant".into());
-    }
-    Ok(identity)
 }
 
 #[cfg(any(windows, test))]
@@ -781,7 +757,6 @@ mod platform {
     // This is a closed inventory, not a depth-independent workspace allowance.
     #[derive(Debug)]
     pub enum WindowsExecutionError {
-        Allocation(crate::resource::AllocationError),
         Capacity(&'static str),
         Io(std::io::Error),
         Filesystem(String),
@@ -820,84 +795,28 @@ mod platform {
             ))
     }
 
-    fn execution_charge(
-        ledger: &mut crate::resource::AllocationLedger,
-        bytes: usize,
-    ) -> Result<(), WindowsExecutionError> {
-        ledger
-            .charge_capacity("execution Windows path owners", bytes)
-            .map_err(WindowsExecutionError::Allocation)
-    }
-
-    fn execution_rollback(ledger: &mut crate::resource::AllocationLedger, start: usize) {
-        ledger.release(ledger.current() - start);
-    }
-
-    fn execution_vec<T>(
-        ledger: &mut crate::resource::AllocationLedger,
-        count: usize,
-    ) -> Result<Vec<T>, WindowsExecutionError> {
-        let requested = execution_size_mul(count, std::mem::size_of::<T>())?;
-        execution_charge(ledger, requested)?;
+    fn execution_vec<T>(count: usize) -> Result<Vec<T>, WindowsExecutionError> {
         let mut values = Vec::new();
         values
             .try_reserve_exact(count)
             .map_err(|_| WindowsExecutionError::Capacity("Windows execution reserve failed"))?;
-        let actual = execution_size_mul(values.capacity(), std::mem::size_of::<T>())?;
-        execution_charge(
-            ledger,
-            actual
-                .checked_sub(requested)
-                .ok_or(WindowsExecutionError::Capacity(
-                    "Windows execution capacity below request",
-                ))?,
-        )?;
         Ok(values)
     }
 
-    fn execution_string(
-        ledger: &mut crate::resource::AllocationLedger,
-        value: &str,
-    ) -> Result<String, WindowsExecutionError> {
-        execution_charge(ledger, value.len())?;
+    fn execution_string(value: &str) -> Result<String, WindowsExecutionError> {
         let mut output = String::new();
         output.try_reserve_exact(value.len()).map_err(|_| {
             WindowsExecutionError::Capacity("Windows execution string reserve failed")
         })?;
-        execution_charge(
-            ledger,
-            output
-                .capacity()
-                .checked_sub(value.len())
-                .ok_or(WindowsExecutionError::Capacity(
-                    "Windows execution string capacity below request",
-                ))?,
-        )?;
         output.push_str(value);
         Ok(output)
     }
 
-    fn execution_path(
-        ledger: &mut crate::resource::AllocationLedger,
-        bytes: usize,
-    ) -> Result<PathBuf, WindowsExecutionError> {
-        execution_charge(
-            ledger,
-            execution_size_add(std::mem::size_of::<PathBuf>(), bytes)?,
-        )?;
+    fn execution_path(bytes: usize) -> Result<PathBuf, WindowsExecutionError> {
         let mut output = PathBuf::new();
         output.try_reserve_exact(bytes).map_err(|_| {
             WindowsExecutionError::Capacity("Windows execution path reserve failed")
         })?;
-        execution_charge(
-            ledger,
-            output
-                .capacity()
-                .checked_sub(bytes)
-                .ok_or(WindowsExecutionError::Capacity(
-                    "Windows execution path capacity below request",
-                ))?,
-        )?;
         Ok(output)
     }
 
@@ -1080,50 +999,29 @@ mod platform {
         file: &File,
         node_kind: WindowsNodeKind,
         expected_volume: Option<u64>,
-        ledger: &mut crate::resource::AllocationLedger,
     ) -> Result<WindowsFileIdentity, WindowsExecutionError> {
-        let scratch = execution_identity_scratch_bytes()?;
-        execution_charge(ledger, scratch)?;
-        let result = inspect_physical_object(file, node_kind, expected_volume);
-        ledger.release(scratch);
-        result.map_err(WindowsExecutionError::Filesystem)
-    }
-    fn execution_chain_owned(chain: &DirectoryChain) -> Result<usize, WindowsExecutionError> {
-        execution_size_add(
-            std::mem::size_of::<DirectoryChain>(),
-            execution_size_add(
-                execution_size_mul(
-                    chain.identities.capacity(),
-                    std::mem::size_of::<WindowsFileIdentity>(),
-                )?,
-                execution_size_mul(chain.guards.capacity(), std::mem::size_of::<File>())?,
-            )?,
-        )
+        inspect_physical_object(file, node_kind, expected_volume)
+            .map_err(WindowsExecutionError::Filesystem)
     }
 
     fn execution_open_chain(
         lexical: &WindowsLexicalPath,
         source_guard: bool,
-        ledger: &mut crate::resource::AllocationLedger,
     ) -> Result<DirectoryChain, WindowsExecutionError> {
-        execution_charge(ledger, std::mem::size_of::<DirectoryChain>())?;
         let count = execution_size_add(lexical.members.len(), 1)?;
-        let mut identities = execution_vec(ledger, count)?;
-        let mut guards = execution_vec(ledger, count)?;
+        let mut identities = execution_vec(count)?;
+        let mut guards = execution_vec(count)?;
         let length = lexical.members.iter().try_fold(3usize, |bytes, member| {
             execution_size_add(
                 bytes,
                 execution_size_add(member.len(), usize::from(bytes > 3))?,
             )
         })?;
-        let mut current = execution_path(ledger, length)?;
+        let mut current = execution_path(length)?;
         let root = [lexical.drive, b':', b'\\'];
         let root = std::str::from_utf8(&root)
             .map_err(|_| "Windows execution drive is invalid".to_string())?;
-        let drive_scratch = execution_size_add(std::mem::size_of::<winsafe::WString>(), 8)?;
-        execution_charge(ledger, drive_scratch)?;
         let drive_type = winsafe::GetDriveType(Some(root));
-        ledger.release(drive_scratch);
         if drive_type != winsafe::co::DRIVE::FIXED {
             return Err("Windows execution path is not a fixed local drive".into());
         }
@@ -1132,8 +1030,6 @@ mod platform {
             if index > 0 {
                 current.push(&lexical.members[index - 1]);
             }
-            let native = WindowsExecutionPathShape::derive(&current, &[])?.native_bytes()?;
-            execution_charge(ledger, native)?;
             let opened = if source_guard {
                 OpenOptions::new()
                     .read(true)
@@ -1144,7 +1040,6 @@ mod platform {
             } else {
                 open_directory(&current, false)
             };
-            ledger.release(native);
             let file = opened.map_err(WindowsExecutionError::Io)?;
             let volume = identities
                 .first()
@@ -1153,207 +1048,134 @@ mod platform {
                 &file,
                 WindowsNodeKind::Directory,
                 volume,
-                ledger,
             )?);
             guards.push(file);
         }
-        let path_owned = execution_size_add(std::mem::size_of::<PathBuf>(), current.capacity())?;
-        drop(current);
-        ledger.release(path_owned);
+        let identity = *identities
+            .last()
+            .ok_or(WindowsExecutionError::Capacity("missing drive guard"))?;
         Ok(DirectoryChain {
-            identity: *identities.last().expect("drive guard"),
+            identity,
             identities,
             guards,
         })
     }
 
     impl WindowsStableDirectory {
-        pub fn open_execution(
-            path: &Path,
-            ledger: &mut crate::resource::AllocationLedger,
-        ) -> Result<Self, WindowsExecutionError> {
-            let start = ledger.current();
-            let result: Result<_, WindowsExecutionError> = (|| {
-                let shape = WindowsExecutionPathShape::derive(path, &[])?;
-                execution_charge(ledger, std::mem::size_of::<Self>())?;
-                let text = path.to_str().expect("validated Unicode path");
-                let mut members = execution_vec(ledger, shape.member_count)?;
-                if text.len() > 3 {
-                    for member in text[3..].split('\\') {
-                        members.push(execution_string(ledger, member)?);
-                    }
+        pub fn open_execution(path: &Path) -> Result<Self, WindowsExecutionError> {
+            let shape = WindowsExecutionPathShape::derive(path, &[])?;
+            let text = path
+                .to_str()
+                .ok_or_else(|| "Windows execution path must be Unicode".to_string())?;
+            let mut members = execution_vec(shape.member_count)?;
+            if text.len() > 3 {
+                for member in text[3..].split('\\') {
+                    members.push(execution_string(member)?);
                 }
-                let lexical = WindowsLexicalPath {
-                    drive: text.as_bytes()[0].to_ascii_uppercase(),
-                    members,
-                };
-                let chain = execution_open_chain(&lexical, true, ledger)?;
-                // The completed chain header moves into Self, already counted.
-                ledger.release(std::mem::size_of::<DirectoryChain>());
-                let binding = Self { lexical, chain };
-                binding.revalidate_execution(ledger)?;
-                Ok(binding)
-            })();
-            if result.is_err() {
-                execution_rollback(ledger, start);
             }
-            result
+            let lexical = WindowsLexicalPath {
+                drive: text.as_bytes()[0].to_ascii_uppercase(),
+                members,
+            };
+            let chain = execution_open_chain(&lexical, true)?;
+            let binding = Self { lexical, chain };
+            binding.revalidate_execution()?;
+            Ok(binding)
         }
 
-        pub fn revalidate_execution(
-            &self,
-            ledger: &mut crate::resource::AllocationLedger,
-        ) -> Result<(), WindowsExecutionError> {
-            let start = ledger.current();
-            let result: Result<_, WindowsExecutionError> = (|| {
-                if self.chain.guards.len() != self.chain.identities.len()
-                    || self.chain.guards.len() != self.lexical.members.len() + 1
-                {
-                    return Err("Windows execution directory has incomplete guards".into());
-                }
-                for (guard, expected) in self.chain.guards.iter().zip(&self.chain.identities) {
-                    let observed = execution_inspect_physical_object(
-                        guard,
-                        WindowsNodeKind::Directory,
-                        Some(self.chain.identity.volume_serial),
-                        ledger,
-                    )?;
-                    require_same_windows_identity(
-                        *expected,
-                        observed,
-                        "execution directory ancestor",
-                    )?;
-                }
-                let rebound = execution_open_chain(&self.lexical, false, ledger)?;
-                let matches = rebound.identities == self.chain.identities;
-                let owned = execution_chain_owned(&rebound)?;
-                drop(rebound);
-                ledger.release(owned);
-                if !matches {
-                    return Err("Windows execution directory path identity changed".into());
-                }
-                Ok(())
-            })();
-            if result.is_err() {
-                execution_rollback(ledger, start);
+        pub fn revalidate_execution(&self) -> Result<(), WindowsExecutionError> {
+            if self.chain.guards.len() != self.chain.identities.len()
+                || self.chain.guards.len() != self.lexical.members.len() + 1
+            {
+                return Err("Windows execution directory has incomplete guards".into());
             }
-            result
-        }
-
-        pub fn sync_all_execution(
-            &self,
-            ledger: &mut crate::resource::AllocationLedger,
-        ) -> Result<(), WindowsExecutionError> {
-            let start = ledger.current();
-            let result: Result<_, WindowsExecutionError> = (|| {
-                self.revalidate_execution(ledger)?;
-                let length = self
-                    .lexical
-                    .members
-                    .iter()
-                    .try_fold(3usize, |bytes, member| {
-                        execution_size_add(
-                            bytes,
-                            execution_size_add(member.len(), usize::from(bytes > 3))?,
-                        )
-                    })?;
-                let mut path = execution_path(ledger, length)?;
-                let root = [self.lexical.drive, b':', b'\\'];
-                path.push(std::str::from_utf8(&root).expect("ASCII drive"));
-                for member in &self.lexical.members {
-                    path.push(member);
-                }
-                let native = WindowsExecutionPathShape::derive(&path, &[])?.native_bytes()?;
-                execution_charge(
-                    ledger,
-                    execution_size_add(native, std::mem::size_of::<File>())?,
-                )?;
-                let opened = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .access_mode(GENERIC_READ | GENERIC_WRITE)
-                    .share_mode(FILE_SHARE_READ_WRITE)
-                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(&path);
-                ledger.release(native);
-                let directory = opened
-                    .map_err(|error| os_error("open execution directory for flush", error))?;
+            for (guard, expected) in self.chain.guards.iter().zip(&self.chain.identities) {
                 let observed = execution_inspect_physical_object(
-                    &directory,
+                    guard,
                     WindowsNodeKind::Directory,
                     Some(self.chain.identity.volume_serial),
-                    ledger,
                 )?;
-                require_same_windows_identity(
-                    self.chain.identity,
-                    observed,
-                    "execution directory flush",
-                )?;
-                directory
-                    .sync_all()
-                    .map_err(|error| os_error("flush execution directory", error))?;
-                drop(directory);
-                ledger.release(std::mem::size_of::<File>());
-                let owned = execution_size_add(std::mem::size_of::<PathBuf>(), path.capacity())?;
-                drop(path);
-                ledger.release(owned);
-                self.revalidate_execution(ledger)
-            })();
-            if result.is_err() {
-                execution_rollback(ledger, start);
+                require_same_windows_identity(*expected, observed, "execution directory ancestor")?;
             }
-            result
+            let rebound = execution_open_chain(&self.lexical, false)?;
+            if rebound.identities != self.chain.identities {
+                return Err("Windows execution directory path identity changed".into());
+            }
+            Ok(())
         }
 
-        pub fn create_all_execution(
-            path: &Path,
-            ledger: &mut crate::resource::AllocationLedger,
-        ) -> Result<Self, WindowsExecutionError> {
-            let start = ledger.current();
-            let result: Result<_, WindowsExecutionError> = (|| {
-                let shape = WindowsExecutionPathShape::derive(path, &[])?;
-                let text = path.to_str().expect("validated Unicode path");
-                let mut current = execution_path(ledger, shape.path_bytes)?;
-                current.push(&text[..3]);
-                let mut binding = Self::open_execution(&current, ledger)?;
-                if text.len() > 3 {
-                    for member in text[3..].split('\\') {
-                        binding.revalidate_execution(ledger)?;
-                        current.push(member);
-                        let native =
-                            WindowsExecutionPathShape::derive(&current, &[])?.native_bytes()?;
-                        execution_charge(ledger, native)?;
-                        let created = std::fs::create_dir(&current);
-                        ledger.release(native);
-                        let created = match created {
-                            Ok(()) => true,
-                            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-                            Err(error) => {
-                                return Err(os_error("create execution directory", error).into());
-                            }
-                        };
-                        let next = Self::open_execution(&current, ledger)?;
-                        if created {
-                            binding.sync_all_execution(ledger)?;
-                            next.sync_all_execution(ledger)?;
-                        }
-                        let old = binding.retained_allocation_bytes().map_err(|_| {
-                            WindowsExecutionError::Capacity("Windows directory capacity overflow")
-                        })?;
-                        drop(binding);
-                        ledger.release(old);
-                        binding = next;
-                    }
-                }
-                let owned = execution_size_add(std::mem::size_of::<PathBuf>(), current.capacity())?;
-                drop(current);
-                ledger.release(owned);
-                Ok(binding)
-            })();
-            if result.is_err() {
-                execution_rollback(ledger, start);
+        pub fn sync_all_execution(&self) -> Result<(), WindowsExecutionError> {
+            self.revalidate_execution()?;
+            let length = self
+                .lexical
+                .members
+                .iter()
+                .try_fold(3usize, |bytes, member| {
+                    execution_size_add(
+                        bytes,
+                        execution_size_add(member.len(), usize::from(bytes > 3))?,
+                    )
+                })?;
+            let mut path = execution_path(length)?;
+            let root = [self.lexical.drive, b':', b'\\'];
+            let root_str = std::str::from_utf8(&root)
+                .map_err(|_| "Windows execution drive is invalid".to_string())?;
+            path.push(root_str);
+            for member in &self.lexical.members {
+                path.push(member);
             }
-            result
+            let directory = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .access_mode(GENERIC_READ | GENERIC_WRITE)
+                .share_mode(FILE_SHARE_READ_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+                .map_err(|error| os_error("open execution directory for flush", error))?;
+            let observed = execution_inspect_physical_object(
+                &directory,
+                WindowsNodeKind::Directory,
+                Some(self.chain.identity.volume_serial),
+            )?;
+            require_same_windows_identity(
+                self.chain.identity,
+                observed,
+                "execution directory flush",
+            )?;
+            directory
+                .sync_all()
+                .map_err(|error| os_error("flush execution directory", error))?;
+            self.revalidate_execution()
+        }
+
+        pub fn create_all_execution(path: &Path) -> Result<Self, WindowsExecutionError> {
+            let shape = WindowsExecutionPathShape::derive(path, &[])?;
+            let text = path
+                .to_str()
+                .ok_or_else(|| "Windows execution path must be Unicode".to_string())?;
+            let mut current = execution_path(shape.path_bytes)?;
+            current.push(&text[..3]);
+            let mut binding = Self::open_execution(&current)?;
+            if text.len() > 3 {
+                for member in text[3..].split('\\') {
+                    binding.revalidate_execution()?;
+                    current.push(member);
+                    let created = match std::fs::create_dir(&current) {
+                        Ok(()) => true,
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                        Err(error) => {
+                            return Err(os_error("create execution directory", error).into());
+                        }
+                    };
+                    let next = Self::open_execution(&current)?;
+                    if created {
+                        binding.sync_all_execution()?;
+                        next.sync_all_execution()?;
+                    }
+                    binding = next;
+                }
+            }
+            Ok(binding)
         }
     }
 
@@ -4488,42 +4310,8 @@ mod tests {
         }
     }
 
-    fn validate(facts: &WindowsObjectFacts) -> Result<WindowsFileIdentity, String> {
-        validate_windows_object_facts(
-            facts,
-            WindowsNodeKind::File,
-            WindowsAccessContract::FileReadSynchronize,
-            "S-1-5-21-7",
-            Some(17),
-        )
-    }
-
     #[test]
     fn distributed_mining_windows_filesystem_facts_exact_contract() {
-        assert_eq!(
-            validate(&exact_facts()).unwrap(),
-            WindowsFileIdentity {
-                volume_serial: 17,
-                file_index: 23,
-            }
-        );
-        let mut root = exact_facts();
-        root.node_kind = WindowsNodeKind::Directory;
-        root.dacl_sddl = Some("D:P(A;;FA;;;S-1-5-21-7)".into());
-        assert_eq!(
-            validate_windows_object_facts(
-                &root,
-                WindowsNodeKind::Directory,
-                WindowsAccessContract::FileAllAccess,
-                "S-1-5-21-7",
-                Some(17),
-            )
-            .unwrap(),
-            WindowsFileIdentity {
-                volume_serial: 17,
-                file_index: 23,
-            }
-        );
         let mut child = exact_facts();
         child.owner_sid = None;
         child.dacl_sddl = None;
@@ -4534,34 +4322,36 @@ mod tests {
                 file_index: 23,
             }
         );
+        let mut dir = child;
+        dir.node_kind = WindowsNodeKind::Directory;
+        assert_eq!(
+            validate_windows_physical_facts(&dir, WindowsNodeKind::Directory, Some(17)).unwrap(),
+            WindowsFileIdentity {
+                volume_serial: 17,
+                file_index: 23,
+            }
+        );
     }
 
     #[test]
     fn distributed_mining_windows_filesystem_facts_reject_every_relaxation() {
-        let mutations: Vec<Box<dyn Fn(&mut WindowsObjectFacts)>> = vec![
-            Box::new(|facts| facts.path_kind = WindowsPathKind::NetworkOrUnc),
-            Box::new(|facts| facts.path_kind = WindowsPathKind::Unsupported),
-            Box::new(|facts| facts.node_kind = WindowsNodeKind::Directory),
-            Box::new(|facts| facts.reparse_point = true),
-            Box::new(|facts| facts.link_count = Some(2)),
-            Box::new(|facts| facts.link_count = None),
-            Box::new(|facts| facts.volume_serial = Some(18)),
-            Box::new(|facts| facts.volume_serial = None),
-            Box::new(|facts| facts.file_index = None),
-            Box::new(|facts| facts.owner_sid = Some("S-1-5-21-8".into())),
-            Box::new(|facts| facts.dacl_sddl = Some("D:(A;;FR;;;S-1-5-21-7)".into())),
-            Box::new(|facts| facts.dacl_sddl = Some("D:P(A;CI;FR;;;S-1-5-21-7)".into())),
-            Box::new(|facts| facts.dacl_sddl = Some("D:P(A;CR;FR;;;S-1-5-21-7)".into())),
-            Box::new(|facts| {
-                facts.dacl_sddl = Some("D:P(A;;FR;;;S-1-5-21-7)(A;;FR;;;S-1-5-18)".into())
-            }),
-            Box::new(|facts| facts.dacl_sddl = Some("D:P(D;;FR;;;S-1-5-21-7)".into())),
-            Box::new(|facts| facts.dacl_sddl = Some("D:P(A;;FA;;;S-1-5-21-7)".into())),
+        let mutations: &[fn(&mut WindowsObjectFacts)] = &[
+            |facts| facts.path_kind = WindowsPathKind::NetworkOrUnc,
+            |facts| facts.path_kind = WindowsPathKind::Unsupported,
+            |facts| facts.node_kind = WindowsNodeKind::Directory,
+            |facts| facts.reparse_point = true,
+            |facts| facts.link_count = Some(2),
+            |facts| facts.link_count = None,
+            |facts| facts.volume_serial = Some(18),
+            |facts| facts.volume_serial = None,
+            |facts| facts.file_index = None,
         ];
         for mutate in mutations {
             let mut facts = exact_facts();
             mutate(&mut facts);
-            assert!(validate(&facts).is_err());
+            assert!(
+                validate_windows_physical_facts(&facts, WindowsNodeKind::File, Some(17)).is_err()
+            );
         }
     }
 
@@ -4594,15 +4384,15 @@ mod tests {
             (identity, WindowsCredentialDeletionAcl::FileAllAccess)
         );
 
-        let hostile_mutations: Vec<Box<dyn Fn(&mut WindowsObjectFacts)>> = vec![
-            Box::new(|facts| facts.path_kind = WindowsPathKind::NetworkOrUnc),
-            Box::new(|facts| facts.node_kind = WindowsNodeKind::Directory),
-            Box::new(|facts| facts.reparse_point = true),
-            Box::new(|facts| facts.link_count = Some(2)),
-            Box::new(|facts| facts.volume_serial = Some(18)),
-            Box::new(|facts| facts.owner_sid = Some("S-1-5-21-8".into())),
-            Box::new(|facts| facts.dacl_sddl = Some("D:P(A;;FW;;;S-1-5-21-7)".into())),
-            Box::new(|facts| facts.dacl_sddl = Some("D:(A;;FA;;;S-1-5-21-7)".into())),
+        let hostile_mutations: &[fn(&mut WindowsObjectFacts)] = &[
+            |facts| facts.path_kind = WindowsPathKind::NetworkOrUnc,
+            |facts| facts.node_kind = WindowsNodeKind::Directory,
+            |facts| facts.reparse_point = true,
+            |facts| facts.link_count = Some(2),
+            |facts| facts.volume_serial = Some(18),
+            |facts| facts.owner_sid = Some("S-1-5-21-8".into()),
+            |facts| facts.dacl_sddl = Some("D:P(A;;FW;;;S-1-5-21-7)".into()),
+            |facts| facts.dacl_sddl = Some("D:(A;;FA;;;S-1-5-21-7)".into()),
         ];
         for mutate in hostile_mutations {
             let mut facts = exact_facts();
@@ -4633,10 +4423,23 @@ mod tests {
 
     #[test]
     fn distributed_mining_windows_filesystem_rejects_every_raw_ace_flag() {
+        let identity = WindowsFileIdentity {
+            volume_serial: 17,
+            file_index: 23,
+        };
         for flag in ["OI", "CI", "NP", "IO", "ID", "SA", "FA", "TP", "CR"] {
             let mut facts = exact_facts();
             facts.dacl_sddl = Some(format!("D:P(A;{flag};FR;;;S-1-5-21-7)"));
-            assert!(validate(&facts).is_err(), "unexpectedly admitted {flag}");
+            assert!(
+                validate_windows_credential_deletion_facts(
+                    &facts,
+                    "S-1-5-21-7",
+                    17,
+                    Some(identity),
+                )
+                .is_err(),
+                "unexpectedly admitted {flag}"
+            );
         }
     }
 

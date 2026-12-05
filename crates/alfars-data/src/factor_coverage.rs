@@ -14,7 +14,7 @@ use super::tushare::source::TushareHiveSource;
 use super::tushare::state::{FetchState, get_str};
 use super::universe::UniverseDefinition;
 use super::{AssembledDataEnv, CleanRows, DataError, TypedValue};
-use alfars_core::temporal::{Date, DateRange, Frequency};
+use alfars_core::time::{Date, DateRange, Frequency};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,12 +84,10 @@ pub struct DailyFactorCoverage {
 }
 
 impl DailyFactorCoverage {
-    pub fn research_as_of(&self) -> Option<alfars_core::temporal::Timestamp> {
+    pub fn research_as_of(&self) -> Option<alfars_core::time::Timestamp> {
         self.security_code_history
             .as_ref()
-            .map(|context| {
-                alfars_core::temporal::Timestamp::from_micros(context.run_cutoff_micros())
-            })
+            .map(|context| alfars_core::time::Timestamp::from_micros(context.run_cutoff_micros()))
             .or_else(|| self.listing_source.as_ref().map(|source| source.as_of))
     }
 }
@@ -359,7 +357,10 @@ impl AssembledDataEnv {
         let query_open_peak = stock.max(calendar);
         let mut canonical_peak = query_open_peak;
         for day in &expected.days {
-            let ymd = day.date.as_naive().format("%Y%m%d").to_string();
+            let ymd = chrono::NaiveDate::try_from(day.date)
+                .map_err(|e| error(e.to_string()))?
+                .format("%Y%m%d")
+                .to_string();
             let mut canonical = 0_u64;
             for table in ["daily", "adj_factor", "stk_limit", "suspend_d"]
                 .into_iter()
@@ -457,7 +458,10 @@ pub(super) fn ranked_members_budget(
         })?;
     let mut digest = Sha256::new();
     for day in dates {
-        let ymd = day.as_naive().format("%Y%m%d").to_string();
+        let ymd = chrono::NaiveDate::try_from(*day)
+            .map_err(|e| error(e.to_string()))?
+            .format("%Y%m%d")
+            .to_string();
         let path = partition_file(&root.join("hive"), "daily_basic", "trade_date", &ymd);
         inspect_file(&path, "rank daily_basic", &mut digest, available)?;
         let batch = super::tushare::hive::read_parquet(&path).map_err(|e| error(e.to_string()))?;
@@ -471,7 +475,7 @@ fn ranked_symbol_union(
     root: &Path,
     base: &str,
     excludes: &[String],
-    dates: &[alfars_core::temporal::TradingDate],
+    dates: &[alfars_core::time::TradingDate],
     cap: u64,
 ) -> Result<BTreeSet<String>, DataError> {
     let mut symbols = BTreeSet::new();
@@ -482,9 +486,10 @@ fn ranked_symbol_union(
             .len()
             .checked_add(4000)
             .ok_or_else(|| error("rank union allocation overflow"))?;
-        ranked_members_budget(root, &[date.date()], retained, cap)?;
+        let civil = alfars_core::time::Date::try_from(*date).map_err(|e| error(e.to_string()))?;
+        ranked_members_budget(root, &[civil], retained, cap)?;
         symbols.extend(
-            lake.members(base, excludes, date.date())
+            lake.members(base, excludes, civil)
                 .map_err(|e| error(e.to_string()))?,
         );
     }
@@ -857,7 +862,7 @@ impl AssembledDataEnv {
         required: &BTreeMap<String, String>,
         window: DateRange,
         cap: u64,
-        as_of: alfars_core::temporal::Timestamp,
+        as_of: alfars_core::time::Timestamp,
     ) -> Result<DailyFactorCoverage, DataError> {
         self.inspect_factor_coverage(universe, required, window, cap, None, None, Some(as_of))
     }
@@ -871,7 +876,7 @@ impl AssembledDataEnv {
         required: &BTreeMap<String, String>,
         window: DateRange,
         cap: u64,
-        as_of: alfars_core::temporal::Timestamp,
+        as_of: alfars_core::time::Timestamp,
     ) -> Result<(DailyFactorCoverage, super::tushare::state::FetchLock), DataError> {
         let dataset = self.market_input("CN", Frequency::D1)?.dataset();
         let source = self
@@ -1060,7 +1065,7 @@ impl AssembledDataEnv {
         max_allocation_bytes: u64,
         expected: Option<&DailyFactorCoverage>,
         lease: Option<&super::tushare::state::FetchLock>,
-        as_of: Option<alfars_core::temporal::Timestamp>,
+        as_of: Option<alfars_core::time::Timestamp>,
     ) -> Result<DailyFactorCoverage, DataError> {
         self.inspect_factor_coverage_planned(
             universe,
@@ -1083,7 +1088,7 @@ impl AssembledDataEnv {
         max_allocation_bytes: u64,
         expected: Option<&DailyFactorCoverage>,
         lease: Option<&super::tushare::state::FetchLock>,
-        as_of: Option<alfars_core::temporal::Timestamp>,
+        as_of: Option<alfars_core::time::Timestamp>,
         plan: Option<&CoverageRecheckPlan>,
     ) -> Result<DailyFactorCoverage, DataError> {
         if max_allocation_bytes < 64 * 1024 * 1024 || required.is_empty() {
@@ -1287,9 +1292,13 @@ impl AssembledDataEnv {
         trace_coverage("static_files", &digest, || serde_json::json!({}));
         let rank_dates = calendar.semantics().trading_days_in(window);
         if ranked && let Some(prior) = expected {
+            let rank_civil_dates = rank_dates
+                .iter()
+                .map(|d| alfars_core::time::Date::try_from(*d).map_err(|e| error(e.to_string())))
+                .collect::<Result<Vec<_>, _>>()?;
             ranked_members_budget(
                 root,
-                &rank_dates.iter().map(|d| d.date()).collect::<Vec<_>>(),
+                &rank_civil_dates,
                 prior
                     .symbols
                     .len()
@@ -1312,7 +1321,10 @@ impl AssembledDataEnv {
                 .semantics()
                 .trading_days_in(window)
                 .into_iter()
-                .filter_map(|date| lake.members("000300.SH", &[], date.date()).ok())
+                .filter_map(|date| {
+                    let civil = alfars_core::time::Date::try_from(*date).ok()?;
+                    lake.members("000300.SH", &[], civil).ok()
+                })
                 .flatten()
                 .collect(),
         };
@@ -1668,8 +1680,7 @@ pub mod tests {
         universe.base_alias = universe.base.clone();
         universe.ingredients = lake.ingredient_fingerprints(&universe.base).unwrap();
         universe.excludes = vec!["listed_lt:2y".into()];
-        let at =
-            alfars_core::temporal::Timestamp::from_civil_utc(2026, 10, 4, 3, 22, 30, 0).unwrap();
+        let at = alfars_core::time::Timestamp::from_civil_utc(2026, 10, 4, 3, 22, 30, 0).unwrap();
         let window = DateRange::new(
             Date::from_civil(2012, 8, 23).unwrap(),
             Date::from_civil(2012, 8, 28).unwrap(),
@@ -1714,7 +1725,7 @@ pub mod tests {
     #[test]
     fn ranked_listing_consumers_real() {
         use crate::{FieldName, PanelPriceBasis};
-        use alfars_core::temporal::{ProdCtx, Timestamp, VisibilityCtx};
+        use alfars_core::time::{ProdCtx, Timestamp, VisibilityCtx};
         let _guard = REAL_LAKE.lock().unwrap();
         let (mut env, mut universe, root) = configured_fixture();
         let lake = env.universe_lake().unwrap();
@@ -1896,25 +1907,35 @@ pub mod tests {
         let lease = super::super::tushare::state::FetchLock::acquire(&root).unwrap();
         let original = dates
             .iter()
-            .map(|date| lake.members(&universe.base, &[], date.date()).unwrap())
+            .map(|date| {
+                lake.members(&universe.base, &[], Date::try_from(*date).unwrap())
+                    .unwrap()
+            })
             .collect::<Vec<_>>();
         assert!(original.windows(2).any(|pair| pair[0] != pair[1]));
         let expected = original.iter().flatten().cloned().collect::<BTreeSet<_>>();
         let mut largest = 0;
-        for date in &dates {
-            let ymd = date.date().as_naive().format("%Y%m%d").to_string();
+        for date in dates {
+            let ymd = Date::try_from(*date)
+                .and_then(chrono::NaiveDate::try_from)
+                .unwrap()
+                .format("%Y%m%d")
+                .to_string();
             let path = partition_file(&root.join("hive"), "daily_basic", "trade_date", &ymd);
             largest = largest.max(
                 inspect_file(&path, "rank daily_basic", &mut Sha256::new(), u64::MAX).unwrap(),
             );
         }
         let cap = largest + (expected.len() as u64 + 4000) * 128 + 65536;
-        let streamed = ranked_symbol_union(&lake, &root, &universe.base, &[], &dates, cap).unwrap();
+        let streamed = ranked_symbol_union(&lake, &root, &universe.base, &[], dates, cap).unwrap();
         assert_eq!(streamed, expected);
         assert!(
             ranked_members_budget(
                 &root,
-                &dates.iter().map(|d| d.date()).collect::<Vec<_>>(),
+                &dates
+                    .iter()
+                    .map(|d| Date::try_from(*d).unwrap())
+                    .collect::<Vec<_>>(),
                 dates.len() * 4000,
                 cap
             )
@@ -2019,7 +2040,7 @@ dataset = "daily"
     #[test]
     fn factor_library_binding_historical_member_missing_real_data() {
         use crate::{FieldName, MissingReason, PanelPriceBasis};
-        use alfars_core::temporal::{ProdCtx, Timestamp, VisibilityCtx};
+        use alfars_core::time::{ProdCtx, Timestamp, VisibilityCtx};
         use arrow::array::{Array, Float64Array, StringArray};
         let _guard = REAL_LAKE.lock().unwrap();
         let (mut env, universe, root) = configured_fixture();
@@ -2096,8 +2117,8 @@ dataset = "daily"
             .unwrap()
             .semantics()
             .trading_days_in(DateRange::new(day, execution_day).unwrap())
-            .into_iter()
-            .map(|date| date.date())
+            .iter()
+            .map(|date| Date::try_from(*date).unwrap())
             .collect::<Vec<_>>();
         let participation = env
             .universe_lake()
@@ -2159,7 +2180,7 @@ dataset = "daily"
     fn factor_library_binding_partial_history_materializes_field_masks() {
         use super::super::tushare::hive;
         use crate::{AdjustmentAnchor, FieldName, MissingReason, PanelPriceBasis};
-        use alfars_core::temporal::{ProdCtx, Timestamp, VisibilityCtx};
+        use alfars_core::time::{ProdCtx, Timestamp, VisibilityCtx};
         use arrow::array::{Float64Array, StringArray};
         let _guard = REAL_LAKE.lock().unwrap();
         let (_, _, original) = configured_fixture();
@@ -2521,7 +2542,7 @@ dataset = "daily"
     fn daily_state_suspended_missing_limits_real_data() {
         let _guard = REAL_LAKE.lock().unwrap();
         use crate::*;
-        use alfars_core::temporal::{ProdCtx, Timestamp, VisibilityCtx};
+        use alfars_core::time::{ProdCtx, Timestamp, VisibilityCtx};
         let (mut env, universe, _) = configured_fixture();
         let required = BTreeMap::from([
             ("open".to_string(), "CNY".to_string()),
@@ -2662,7 +2683,7 @@ dataset = "daily"
     fn daily_state_delisting_effective_date_real_data() {
         let _guard = REAL_LAKE.lock().unwrap();
         use crate::*;
-        use alfars_core::temporal::{ProdCtx, Timestamp, VisibilityCtx};
+        use alfars_core::time::{ProdCtx, Timestamp, VisibilityCtx};
         let (mut env, universe, _) = configured_fixture();
         let required = BTreeMap::from([("open".to_string(), "CNY".to_string())]);
         let cap = 4 * 1024 * 1024 * 1024;
@@ -2820,7 +2841,7 @@ dataset = "daily"
     fn factor_library_binding_bounded_panel_matches_pool() {
         let _guard = REAL_LAKE.lock().unwrap();
         use crate::*;
-        use alfars_core::temporal::{Frequency, ProdCtx, Timestamp, VisibilityCtx};
+        use alfars_core::time::{Frequency, ProdCtx, Timestamp, VisibilityCtx};
         let (mut env, universe, _) = configured_fixture();
         let window = DateRange::new(
             Date::from_civil(2024, 5, 27).unwrap(),
@@ -2874,13 +2895,16 @@ dataset = "daily"
             .position(|days| days[0] != days[1])
             .expect("real CSI 300 membership transition in the observed window")
             + 1;
-        let execution_window =
-            DateRange::new(bounded.dates()[transition].date(), window.end).unwrap();
+        let execution_window = DateRange::new(
+            Date::try_from(bounded.dates()[transition]).unwrap(),
+            window.end(),
+        )
+        .unwrap();
         for selected_window in [window, execution_window] {
             let first = bounded
                 .dates()
                 .iter()
-                .position(|d| d.date() == selected_window.start)
+                .position(|d| *d == alfars_core::time::TradingDate::from(selected_window.start()))
                 .unwrap();
             let selected_ids = bounded.participation[first..]
                 .iter()
@@ -3006,7 +3030,7 @@ dataset = "daily"
         let first = value
             .dates()
             .iter()
-            .position(|d| d.date() == execution_window.start)
+            .position(|d| *d == alfars_core::time::TradingDate::from(execution_window.start()))
             .unwrap();
         let selected = projected
             .instruments()
@@ -3051,7 +3075,7 @@ dataset = "daily"
             Err(DataError::ResourceLimit { .. })
         ));
         let non_suffix =
-            DateRange::new(window.start, Date::from_civil(2024, 6, 14).unwrap()).unwrap();
+            DateRange::new(window.start(), Date::from_civil(2024, 6, 14).unwrap()).unwrap();
         assert!(
             bounded
                 .project_factor(

@@ -261,7 +261,7 @@ fn tushare_targeted_real_empty_schema_bootstrap() -> Result<()> {
 fn tushare_targeted_real_universe_and_benchmark_owner() -> Result<()> {
     use crate::universe::{UniverseDefinition, UniverseLake};
     use crate::{Archive, DatasetRegistry, Master, Pool, Store};
-    use alfars_core::temporal::{Date, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
+    use alfars_core::time::{Date, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
 
     let lake = UniverseLake::from_root(real_root());
     let definition = UniverseDefinition {

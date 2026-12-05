@@ -1,6 +1,6 @@
 //! Stress scenarios (risk-surface §1.5; algo stress-governance).
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventRiskKind {
@@ -166,7 +166,7 @@ pub fn run(scenario: &StressScenario, nav: f64, at: Timestamp) -> StressTestResu
 #[cfg(test)]
 mod lane4_tests {
     use super::*;
-    use alfars_core::temporal::Timestamp;
+    use alfars_core::time::Timestamp;
 
     #[test]
     fn stress_presets_parameters_landed() {

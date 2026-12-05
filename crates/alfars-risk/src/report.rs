@@ -1,6 +1,6 @@
 //! Risk assessment report (risk-surface §1.1; algo risk-model A-02).
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 use super::model::RiskModelId;
 

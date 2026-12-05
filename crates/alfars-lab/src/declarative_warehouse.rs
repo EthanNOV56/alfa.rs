@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use alfars_core::finmath::{norm_cdf, norm_inv_scalar};
-use alfars_core::temporal::{Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate};
+use alfars_core::time::{Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate};
 use alfars_expr::OperatorRegistry;
 
 use super::AlfarsLab;
@@ -158,7 +158,9 @@ fn naive_to_date(nd: NaiveDate) -> Result<Date, LabError> {
 }
 
 fn date_to_iso(d: Date) -> String {
-    d.as_naive().format("%Y-%m-%d").to_string()
+    NaiveDate::try_from(d)
+        .map(|nd| nd.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|_| format!("day-{}", d.days()))
 }
 
 fn end_of_day_timestamp(d: Date) -> Result<Timestamp, LabError> {
@@ -908,11 +910,10 @@ impl<'a> LabWindowGuard<'a> {
             Some(c) if c < end_ts => Some(c),
             _ => Some(end_ts),
         };
-        let clamped_start = orig_data_range.map_or(fallback_start, |dr| dr.start.min(end_date));
-        let clamped_range = DateRange::new(clamped_start, end_date).unwrap_or(DateRange {
-            start: end_date,
-            end: end_date,
-        });
+        let clamped_start = orig_data_range.map_or(fallback_start, |dr| dr.start().min(end_date));
+        let clamped_range = DateRange::new(clamped_start, end_date)
+            .or_else(|| DateRange::new(end_date, end_date))
+            .ok_or_else(|| LabError::Internal("invalid clamped DateRange".into()))?;
         lab.set_cutoff_raw_internal(clamped_cutoff);
         lab.set_data_range_raw_internal(Some(clamped_range));
         Ok(Self {
@@ -3459,8 +3460,10 @@ fn resolve_and_enforce_train_window(
             validate_iso_date(e, "window[1]")?,
         )
     } else if let Some(dr) = lab.data_range {
-        let s = dr.start.as_naive();
-        let mut e = dr.end.as_naive();
+        let s = NaiveDate::try_from(dr.start())
+            .map_err(|e| LabError::Internal(format!("invalid data_range start: {e}")))?;
+        let mut e = NaiveDate::try_from(dr.end())
+            .map_err(|e| LabError::Internal(format!("invalid data_range end: {e}")))?;
         if let Some(te) = train_end_nd
             && e > te
         {
@@ -3553,12 +3556,16 @@ fn snap_window_end_to_trading_session(
         )));
     }
     let cutoff_as_of = Timestamp::from_micros(cutoff_ts.micros().saturating_sub(1));
-    let as_of_day = calendar.semantics().trading_date_of(&cutoff_as_of);
+    let as_of_day = calendar
+        .semantics()
+        .trading_date_of(cutoff_as_of)
+        .map_err(|error| LabError::Internal(format!("FactorWarehouse cutoff lookup: {error}")))?;
     let cutoff_rc = ResearchCutoff::at(cutoff_ts);
     let snapped_td = trading_days
-        .into_iter()
+        .iter()
+        .copied()
         .rev()
-        .find(|td| td.date() <= as_of_day.date() && cutoff_rc.admits_research_date(*td))
+        .find(|td| *td <= as_of_day && cutoff_rc.admits_research_date(*td))
         .ok_or_else(|| {
             LabError::Internal(format!(
                 "FactorWarehouse eval window ({}, {}) contains no trading sessions admitted on or before cutoff",
@@ -3566,7 +3573,8 @@ fn snap_window_end_to_trading_session(
                 date_to_iso(raw_win_end),
             ))
         })?;
-    Ok(snapped_td.date())
+    Date::try_from(snapped_td)
+        .map_err(|e| LabError::Internal(format!("snapped trading date out of range: {e}")))
 }
 
 fn compute_window_hygiene(rec: &FactorValueRecord, win_start: Date, win_end: Date) -> (f64, f64) {
@@ -3583,9 +3591,10 @@ fn compute_window_hygiene(rec: &FactorValueRecord, win_start: Date, win_end: Dat
     let mut active_cells = 0usize;
     let mut finite_cells = 0usize;
 
-    for (t, td) in dates.iter().enumerate() {
-        let d = td.date();
-        if d < win_start || d > win_end {
+    let win_start_td = TradingDate::from(win_start);
+    let win_end_td = TradingDate::from(win_end);
+    for (t, &td) in dates.iter().enumerate() {
+        if td < win_start_td || td > win_end_td {
             continue;
         }
         total_window_days += 1;
@@ -3637,11 +3646,14 @@ fn run_internal_cutoff_truncation_check(
     eff_bytes: u64,
     eff_threads: Option<usize>,
 ) -> Result<f64, LabError> {
+    let win_start_td = TradingDate::from(win_start);
+    let win_end_td = TradingDate::from(win_end);
     let window_dates: Vec<Date> = full_rec
         .dates()
         .iter()
-        .map(|td| td.date())
-        .filter(|&d| d >= win_start && d <= win_end)
+        .copied()
+        .filter(|&td| td >= win_start_td && td <= win_end_td)
+        .filter_map(|td| Date::try_from(td).ok())
         .collect();
     // B2: fail closed on degenerate < 2-day windows rather than falsely passing tol=0.0.
     if window_dates.len() < 2 {
@@ -3695,11 +3707,11 @@ fn run_internal_cutoff_truncation_check(
         .enumerate()
         .map(|(i, id)| (*id, i))
         .collect();
-    let full_date_pos: HashMap<Date, usize> = full_rec
+    let full_date_pos: HashMap<TradingDate, usize> = full_rec
         .dates()
         .iter()
         .enumerate()
-        .map(|(t, td)| (td.date(), t))
+        .map(|(t, &td)| (td, t))
         .collect();
 
     let full_n_inst = full_rec.instruments().len();
@@ -3707,13 +3719,13 @@ fn run_internal_cutoff_truncation_check(
     let full_vals = full_rec.values();
     let trunc_vals = trunc_rec.values();
 
+    let t_mid_td = TradingDate::from(t_mid);
     let mut max_diff = 0.0_f64;
-    for (t_tr, td) in trunc_rec.dates().iter().enumerate() {
-        let d = td.date();
-        if d > t_mid {
+    for (t_tr, &td) in trunc_rec.dates().iter().enumerate() {
+        if td > t_mid_td {
             continue;
         }
-        let Some(&t_full) = full_date_pos.get(&d) else {
+        let Some(&t_full) = full_date_pos.get(&td) else {
             return Ok(f64::INFINITY);
         };
         for (i_tr, inst) in trunc_rec.instruments().iter().enumerate() {
@@ -3763,10 +3775,11 @@ fn run_alpha_quantile_eval(
 
     // Restrict dates strictly to <= win_end so quantile backtest never peeks past eval_window.
     let n_inst = instruments.len();
+    let win_end_td = TradingDate::from(win_end);
     let keep_indices: Vec<usize> = dates
         .iter()
         .enumerate()
-        .filter(|(_, td)| td.date() <= win_end)
+        .filter(|&(_, &td)| td <= win_end_td)
         .map(|(t, _)| t)
         .collect();
     if keep_indices.len() < 2 {
@@ -3818,9 +3831,10 @@ fn run_alpha_quantile_eval(
         }
     }
 
+    let win_start_td = TradingDate::from(win_start);
     let warmup = sliced_dates
         .iter()
-        .position(|td| td.date() >= win_start)
+        .position(|&td| td >= win_start_td)
         .unwrap_or(1)
         .max(1);
 

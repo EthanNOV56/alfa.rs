@@ -14,7 +14,7 @@ use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::{
+use alfars_core::time::{
     Date, DateRange, Frequency, ResearchCtx, ResearchCutoff, Timestamp, TradingDate,
 };
 use alfars_data::tushare::source::TushareProduct;
@@ -192,8 +192,19 @@ fn default_turnover_convention() -> String {
 }
 
 pub fn date_to_ymd_i64(date: Date) -> i64 {
-    let naive = date.as_naive();
-    i64::from(naive.year()) * 10_000 + i64::from(naive.month()) * 100 + i64::from(naive.day())
+    chrono::NaiveDate::try_from(date)
+        .map(|naive| {
+            i64::from(naive.year()) * 10_000
+                + i64::from(naive.month()) * 100
+                + i64::from(naive.day())
+        })
+        .unwrap_or(0)
+}
+
+fn format_trading_ymd(td: TradingDate) -> String {
+    Date::try_from(td)
+        .map(format_ymd)
+        .unwrap_or_else(|_| format!("day-{}", td.days()))
 }
 
 pub(crate) fn explicit_execution_field_name(execution: ExplicitExecution) -> &'static str {
@@ -237,7 +248,7 @@ pub(crate) fn enrich_executor_coords(
     };
     let date_str = dates
         .get(t_idx)
-        .map(|d| format_ymd(d.date()))
+        .map(|d| format_trading_ymd(*d))
         .unwrap_or_else(|| format!("t={t_idx}"));
     let sym_str = symbols
         .get(i_idx)
@@ -423,7 +434,7 @@ pub fn resolve_daily_costs(
                 .iter()
                 .map(|d| {
                     cn_ashare_pit_cost_sided(
-                        d.date(),
+                        Date::try_from(*d).unwrap_or_else(|_| Date::from_days(u32::MAX)),
                         base.buy_fee,
                         base.sell_fee,
                         base.buy_slippage,
@@ -437,7 +448,7 @@ pub fn resolve_daily_costs(
                 .iter()
                 .map(|d| {
                     cn_cb_pit_cost_sided(
-                        d.date(),
+                        Date::try_from(*d).unwrap_or_else(|_| Date::from_days(u32::MAX)),
                         base.buy_fee,
                         base.sell_fee,
                         base.buy_slippage,
@@ -679,7 +690,9 @@ fn validate(req: &ExplicitWeightsRequest) -> Result<(usize, ExplicitMode, usize)
             "backtest date/instrument axes must be strictly increasing".into(),
         ));
     }
-    check_lookahead(req.dates[req.dates.len() - 1].date(), req.research_cutoff)?;
+    let last_civil = Date::try_from(req.dates[req.dates.len() - 1])
+        .map_err(|_| LabError::Internal("backtest end date out of civil Date range".into()))?;
+    check_lookahead(last_civil, req.research_cutoff)?;
     let cells = req
         .dates
         .len()
@@ -1202,7 +1215,11 @@ pub(crate) fn load_optional_adv_plane(
         .data_env
         .as_mut()
         .ok_or_else(|| LabError::Internal("adv loading requires configured Data".into()))?;
-    let window = DateRange::new(req.dates[0].date(), req.dates[req.dates.len() - 1].date())
+    let first_civil = Date::try_from(req.dates[0])
+        .map_err(|_| LabError::Internal("adv start date out of civil Date range".into()))?;
+    let last_civil = Date::try_from(req.dates[req.dates.len() - 1])
+        .map_err(|_| LabError::Internal("adv end date out of civil Date range".into()))?;
+    let window = DateRange::new(first_civil, last_civil)
         .ok_or_else(|| LabError::Internal("adv window invalid".into()))?;
     super::scheduler::materialize_dataset_columns_on_demand(
         env,
@@ -1274,8 +1291,10 @@ fn build_market(
             .entry(instrument.as_u64())
             .or_insert_with(|| symbol.clone());
     }
-    let first = req.dates[0].date();
-    let last = req.dates[req.dates.len() - 1].date();
+    let first = Date::try_from(req.dates[0])
+        .map_err(|_| LabError::Internal("backtest start date out of civil Date range".into()))?;
+    let last = Date::try_from(req.dates[req.dates.len() - 1])
+        .map_err(|_| LabError::Internal("backtest end date out of civil Date range".into()))?;
     let window = DateRange::new(first, last)
         .ok_or_else(|| LabError::Internal("backtest window invalid".into()))?;
     let market_dataset = resolve_market_dataset(&env.env)?;
@@ -1700,8 +1719,12 @@ fn build_market(
         let date_ymds: Vec<i64> = req
             .dates
             .iter()
-            .map(|d| date_to_ymd_i64(d.date()))
-            .collect();
+            .map(|d| {
+                Date::try_from(*d)
+                    .map(date_to_ymd_i64)
+                    .map_err(|_| LabError::Internal("backtest date out of civil Date range".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::with_capacity(cells);
         for idx in 0..cells {
             let c_ok = close_values[idx].is_finite() && close_values[idx] > 0.0;
@@ -1833,7 +1856,10 @@ fn build_market(
             .as_deref()
             .filter(|mask| mask.len() == cells);
         for (t, d) in req.dates.iter().enumerate() {
-            let ymd = date_to_ymd_i64(d.date());
+            let ymd =
+                date_to_ymd_i64(Date::try_from(*d).map_err(|_| {
+                    LabError::Internal("backtest date out of civil Date range".into())
+                })?);
             let row_off = t * n_assets;
             for (i, &ld_opt) in list_delist_ymds.iter().enumerate() {
                 let idx = row_off + i;
@@ -1885,7 +1911,9 @@ fn build_market(
                     // stays pinned until resumption or delisting rather than failing as
                     // non-existent OutsideParticipation. Pre-listing and limit-free trading
                     // days (finite bar) remain strictly OutsideParticipation.
-                    let ymd = date_to_ymd_i64(req.dates[t].date());
+                    let ymd = date_to_ymd_i64(Date::try_from(req.dates[t]).map_err(|_| {
+                        LabError::Internal("backtest date out of civil Date range".into())
+                    })?);
                     let listed_pre_delist = list_delist_ymds[i].is_some_and(|(listed, delist)| {
                         ymd >= listed && delist.is_none_or(|d| ymd < d)
                     });
@@ -2331,7 +2359,9 @@ pub fn signal_to_weights_with_prices_and_skip(
         }
 
         let mut target = vec![0.0; n_assets];
-        let day_days = dates[t].date().days();
+        let day_days = Date::try_from(dates[t])
+            .map_err(|_| LabError::Internal("backtest date out of civil Date range".into()))?
+            .days();
         match alloc.top_k {
             Some(top_k) => {
                 if top_k == 0 {
@@ -3059,7 +3089,9 @@ pub fn run_signal_backtest(
             "backtest requires at least 2 dates and 1 instrument".into(),
         ));
     }
-    check_lookahead(dates[n_dates - 1].date(), base_req.research_cutoff)?;
+    let last_civil = Date::try_from(dates[n_dates - 1])
+        .map_err(|_| LabError::Internal("backtest end date out of civil Date range".into()))?;
+    check_lookahead(last_civil, base_req.research_cutoff)?;
     base_req.dates = dates;
     base_req.instruments = instruments;
     base_req.symbols = symbols;
@@ -3993,7 +4025,7 @@ fn build_quantile_assignment(
             }
         }
         found.ok_or_else(|| {
-            let start_date_str = format_ymd(dates[min_start_t].date());
+            let start_date_str = format_trading_ymd(dates[min_start_t]);
             LabError::Internal(format!(
                 "{f_prefix}quantile backtest found no session >= trade_date={start_date_str} with at least groups={groups} valid priceable instruments"
             ))
@@ -4040,7 +4072,7 @@ fn build_quantile_assignment(
         if m < groups {
             match min_obs_policy {
                 QuantileMinObsPolicy::Raise => {
-                    let trade_date = format_ymd(dates[t].date());
+                    let trade_date = format_trading_ymd(dates[t]);
                     return Err(LabError::Internal(format!(
                         "{f_prefix}quantile backtest on trade_date={trade_date} has only {m} valid instruments (< groups={groups})"
                     )));
@@ -4064,7 +4096,11 @@ fn build_quantile_assignment(
         // Ascending order: Q1 (index 0) = lowest score, Q{groups} = highest.
         // Deterministic hash tie-breaking over (date, symbol) avoids systematic
         // SZ-vs-SH ticker-prefix bias on binary or discrete factors (CR-205).
-        let day_days = dates[t].date().days();
+        let day_days = Date::try_from(dates[t])
+            .map_err(|_| {
+                LabError::Internal("quantile backtest date out of civil Date range".into())
+            })?
+            .days();
         candidates.sort_by(|a, b| {
             a.0.total_cmp(&b.0).then_with(|| {
                 tie_break_hash(day_days, &symbols[a.1])
@@ -4090,7 +4126,7 @@ fn build_quantile_assignment(
     }
 
     if prev_rebal_t.is_none() {
-        let start_date_str = format_ymd(dates[start_t].date());
+        let start_date_str = format_trading_ymd(dates[start_t]);
         return Err(LabError::Internal(format!(
             "{f_prefix}quantile backtest found no rebalance session >= trade_date={start_date_str} with at least groups={groups} valid priceable instruments"
         )));
@@ -4608,13 +4644,13 @@ fn summarize_rank_ic_streaming(
             if end_t >= n_dates {
                 continue;
             }
-            (t * n_assets, end_t * n_assets, dates[end_t].date())
+            (t * n_assets, end_t * n_assets, dates[end_t])
         } else {
             let end_t = t.saturating_add(h - 1);
             if t == 0 || end_t >= n_dates {
                 continue;
             }
-            ((t - 1) * n_assets, end_t * n_assets, dates[end_t].date())
+            ((t - 1) * n_assets, end_t * n_assets, dates[end_t])
         };
         let row_off = t * n_assets;
         f_buf.clear();
@@ -4643,12 +4679,16 @@ fn summarize_rank_ic_streaming(
         if let Some(ic) = alfars_diag::rank_ic(&f_buf, &r_buf) {
             ics.push(ic);
             if return_series {
-                ic_dates.push(format_ymd(settle_date));
+                ic_dates.push(format_trading_ymd(settle_date));
             }
-            let yr = format!("{:04}", settle_date.as_naive().year());
+            let yr = Date::try_from(settle_date)
+                .ok()
+                .and_then(|d| chrono::NaiveDate::try_from(d).ok())
+                .map(|nd| format!("{:04}", nd.year()))
+                .unwrap_or_else(|| "0000".to_string());
             by_year_raw.entry(yr).or_default().push(ic);
             if let Some(split) = oos_start {
-                if settle_date < split {
+                if settle_date < TradingDate::from(split) {
                     is_ics.push(ic);
                 } else {
                     oos_ics.push(ic);
@@ -4782,7 +4822,7 @@ fn summarize_rank_autocorr_lag(
             sum_all += rho;
             n_all += 1;
             if let Some(split) = oos_start {
-                if dates[t].date() < split {
+                if dates[t] < TradingDate::from(split) {
                     sum_is += rho;
                     n_is += 1;
                 } else {
@@ -4917,7 +4957,10 @@ fn validate_quantile_request(
             "quantile backtest date/instrument axes must be strictly increasing".into(),
         ));
     }
-    check_lookahead(req.dates[n_dates - 1].date(), req.research_cutoff)?;
+    let last_civil = Date::try_from(req.dates[n_dates - 1]).map_err(|_| {
+        LabError::Internal("quantile backtest end date out of civil Date range".into())
+    })?;
+    check_lookahead(last_civil, req.research_cutoff)?;
     for (name, val) in [
         ("buy_fee", req.cost.buy_fee),
         ("sell_fee", req.cost.sell_fee),
@@ -5214,7 +5257,7 @@ fn run_quantile_backtest_with_market(
             Some(
                 req.dates[start_t..]
                     .iter()
-                    .map(|d| format_ymd(d.date()))
+                    .map(|d| format_trading_ymd(*d))
                     .collect(),
             )
         } else {
@@ -5224,12 +5267,12 @@ fn run_quantile_backtest_with_market(
             n_dates_total: n_dates,
             n_instruments: n_assets,
             window_full: [
-                format_ymd(req.dates[0].date()),
-                format_ymd(req.dates[n_dates - 1].date()),
+                format_trading_ymd(req.dates[0]),
+                format_trading_ymd(req.dates[n_dates - 1]),
             ],
             window_active: [
-                format_ymd(req.dates[start_t].date()),
-                format_ymd(req.dates[n_dates - 1].date()),
+                format_trading_ymd(req.dates[start_t]),
+                format_trading_ymd(req.dates[n_dates - 1]),
             ],
             effective_warmup: start_t,
             groups: req.groups,
@@ -5399,7 +5442,7 @@ fn run_quantile_backtest_with_market(
     let n_jobs = req.groups + if req.include_reverse_ls { 4 } else { 2 };
     let oos_t = req
         .oos_start
-        .map(|split| req.dates.partition_point(|d| d.date() < split));
+        .map(|split| req.dates.partition_point(|d| *d < TradingDate::from(split)));
     let mut workers = Workers::resolve(eff_max_threads, true)?.capped(n_jobs);
     // Gracefully reduce worker thread count if thread stacks alone would push
     // a single concurrent job over `max_task_allocation_bytes`.
@@ -6044,7 +6087,7 @@ fn run_quantile_backtest_with_market(
         Some(
             req.dates[start_t..]
                 .iter()
-                .map(|d| format_ymd(d.date()))
+                .map(|d| format_trading_ymd(*d))
                 .collect(),
         )
     } else {
@@ -6055,12 +6098,12 @@ fn run_quantile_backtest_with_market(
         n_dates_total: n_dates,
         n_instruments: n_assets,
         window_full: [
-            format_ymd(req.dates[0].date()),
-            format_ymd(req.dates[n_dates - 1].date()),
+            format_trading_ymd(req.dates[0]),
+            format_trading_ymd(req.dates[n_dates - 1]),
         ],
         window_active: [
-            format_ymd(req.dates[start_t].date()),
-            format_ymd(req.dates[n_dates - 1].date()),
+            format_trading_ymd(req.dates[start_t]),
+            format_trading_ymd(req.dates[n_dates - 1]),
         ],
         effective_warmup: start_t,
         groups: req.groups,
@@ -6303,7 +6346,7 @@ pub fn load_market_panel(
             )
         })?,
     };
-    check_lookahead(window.end, cutoff)?;
+    check_lookahead(window.end(), cutoff)?;
 
     let env: &mut LabDataEnv = lab.data_env.as_mut().ok_or_else(|| {
         LabError::Internal(
@@ -6404,7 +6447,7 @@ pub fn load_market_panel(
         .map_err(|e| LabError::Internal(format!("panel calendar: {e:?}")))?
         .clone();
     let semantics = calendar.semantics();
-    let dates: Vec<TradingDate> = (window.start.days()..=window.end.days())
+    let dates: Vec<TradingDate> = (window.start().days()..=window.end().days())
         .map(|d| TradingDate::from_days(u64::from(d)))
         .filter(|&td| !semantics.sessions_of(td).is_empty())
         .collect();
@@ -6912,7 +6955,7 @@ mod tests {
         assert_eq!(ic_h3_fwd.scored_days, n_dates - 4);
         assert_eq!(
             ic_h3_fwd.dates.as_ref().unwrap()[0],
-            format_ymd(dates[4].date())
+            format_trading_ymd(dates[4])
         );
         assert_eq!(
             ic_fwd.is_summary.as_ref().unwrap().days + ic_fwd.oos_summary.as_ref().unwrap().days,

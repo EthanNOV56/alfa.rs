@@ -9,11 +9,9 @@ use alfars_book::{
     Book, NeutralOptInput, NeutralityInputs, NumericalQualityMarkers, OptProblemArtifact, OptRunId,
     OptRunRequest, OptSolveEvidence, OptSolveOutput, Optimizer, SolveStatus, WeightArtifactId,
 };
-use alfars_core::resource::{
-    AllocationLedger, BoundedJsonDeserializeError, BoundedJsonLimits, FixedNodeProbe,
-    parse_bounded_json,
-};
-use alfars_core::temporal::{ResearchCutoff, VisibilityCtx};
+use alfars_core::codec::canonical_json::canonical_json_exact_len;
+use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
+use alfars_core::time::{ResearchCutoff, VisibilityCtx};
 use alfars_data::universe::UniverseLake;
 use alfars_diag::{DiagEngine, OptCmpReport};
 use alfars_persistence::{Checkpoint, CheckpointInsert};
@@ -109,7 +107,7 @@ fn replayed_style_owner_bytes(
         panel
             .dates
             .len()
-            .checked_mul(std::mem::size_of::<alfars_core::temporal::TradingDate>())
+            .checked_mul(std::mem::size_of::<alfars_core::time::TradingDate>())
             .ok_or_else(|| LabError::ResourceLimit {
                 detail: "Opt style date owner size overflow".into(),
             })?,
@@ -148,7 +146,6 @@ fn replayed_style_owner_bytes(
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OptOwnerEnvelope<T> {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     format: String,
     version: u8,
     payload: T,
@@ -212,11 +209,8 @@ fn load_owner<T: serde::de::DeserializeOwned>(
 #[serde(deny_unknown_fields)]
 pub(super) struct OptWeightArtifact {
     pub(super) id: WeightArtifactId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) problem_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub(super) asset_keys: Vec<u64>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub(super) weights: Vec<f64>,
 }
 
@@ -240,9 +234,7 @@ impl OptWeightArtifact {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OptDependencyEdge {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) role: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) owner_id: String,
 }
 
@@ -252,7 +244,6 @@ pub(super) struct OptStyleOwnerEndpoint {
     pub(super) release_id: alfars_expr::FactorReleaseId,
     pub(super) value_id: alfars_core::contracts::warehouse_ids::FactorValueId,
     pub(super) value_content_id: alfars_core::contracts::warehouse_ids::FactorValueContentId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) factor_value_fingerprint: String,
 }
 
@@ -260,26 +251,16 @@ pub(super) struct OptStyleOwnerEndpoint {
 #[serde(deny_unknown_fields)]
 pub(super) struct OptAccountSourceBinding {
     pub(super) opt_run_id: OptRunId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) request_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) strat_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) return_fingerprint: String,
     pub(super) research_cutoff_micros: u64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) research_scope_id: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) calendar_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) return_dataset_name: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) source_name: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) source_configuration_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) source_commitment: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) deterministic_fingerprint: String,
 }
 
@@ -476,86 +457,56 @@ fn decode_committed_opt_owner_bytes<T>(
     bytes: Cow<'_, [u8]>,
     expected_format: &str,
     artifact_cap: usize,
-    ledger: &mut AllocationLedger,
-    probe: &mut FixedNodeProbe,
-) -> Result<(T, usize), LabError>
+    budget_remaining: usize,
+) -> Result<(T, usize, usize), LabError>
 where
     T: serde::de::DeserializeOwned + Serialize,
 {
-    if bytes.len() > artifact_cap {
+    let encoded_len = bytes.len();
+    if encoded_len > artifact_cap {
         return Err(LabError::ResourceLimit {
             detail: format!(
-                "committed Opt owner requires {} bytes above the {}-byte artifact cap",
-                bytes.len(),
-                artifact_cap
+                "committed Opt owner requires {encoded_len} bytes above the {artifact_cap}-byte artifact cap",
             ),
         });
     }
-    let before = ledger.current();
-    let owned_capacity = match &bytes {
-        Cow::Borrowed(_) => 0,
-        Cow::Owned(value) => value.capacity(),
-    };
-    if owned_capacity != 0 {
-        ledger
-            .charge_capacity("committed Opt encoded owner", owned_capacity)
-            .map_err(|error| committed_opt_json_error("encoded owner admission", error))?;
+    if encoded_len > budget_remaining {
+        return Err(LabError::ResourceLimit {
+            detail: format!(
+                "committed Opt owner requires {encoded_len} bytes above the {budget_remaining}-byte task budget",
+            ),
+        });
     }
-    let scalar_bound = bytes.len().max(1);
-    let proxy = parse_bounded_json(
+    let envelope: OptOwnerEnvelope<T> = deserialize_json_bounded(
         bytes.as_ref(),
-        BoundedJsonLimits {
-            max_input_bytes: artifact_cap,
-            max_depth: scalar_bound,
-            max_string_bytes: scalar_bound,
-            max_number_bytes: scalar_bound,
-            max_container_entries: scalar_bound,
-            max_total_entries: scalar_bound,
-            max_total_values: scalar_bound,
+        JsonLimits {
+            max_input_bytes: artifact_cap.min(budget_remaining),
+            max_depth: 128,
         },
-        ledger,
     )
-    .map_err(|error| {
-        if error.allocation().is_some() {
+    .map_err(|error| match error {
+        JsonError::InputTooLarge { .. } | JsonError::DepthLimitExceeded { .. } => {
             committed_opt_json_error("bounded JSON preflight", error)
-        } else {
-            LabError::UnsupportedFormat {
-                found: "non-JSON-or-legacy".into(),
-            }
         }
+        JsonError::DuplicateKey { .. } | JsonError::InvalidJson(_) => LabError::UnsupportedFormat {
+            found: "non-JSON-or-legacy".into(),
+        },
     })?;
-    let envelope = proxy
-        .deserialize_owned::<OptOwnerEnvelope<T>>(ledger, probe)
-        .map_err(|error| match error {
-            BoundedJsonDeserializeError::Allocation(_) => {
-                committed_opt_json_error("bounded owner decode", error)
-            }
-            BoundedJsonDeserializeError::Invalid(_) => LabError::UnsupportedFormat {
-                found: "non-JSON-or-legacy".into(),
-            },
-        })?;
-    if owned_capacity != 0 {
-        ledger.release(owned_capacity);
-    }
     if envelope.format != expected_format || envelope.version != OWNER_CODEC_VERSION {
         return Err(LabError::UnsupportedFormat {
             found: format!("{}@{}", envelope.format, envelope.version),
         });
     }
-    let logical_live = alfars_core::resource::live_bytes(&envelope.payload)
+    let logical_live = canonical_json_exact_len(&envelope.payload)
         .map_err(|error| committed_opt_json_error("decoded-owner accounting failed", error))?;
-    let charged = ledger
-        .current()
-        .checked_sub(before)
-        .ok_or_else(|| LabError::ResourceLimit {
-            detail: "committed Opt decoded-owner ledger underflow".into(),
-        })?;
-    if charged < logical_live {
-        ledger
-            .charge_capacity("committed Opt decoded owner", logical_live - charged)
-            .map_err(|error| committed_opt_json_error("decoded owner admission", error))?;
+    if logical_live > budget_remaining {
+        return Err(LabError::ResourceLimit {
+            detail: format!(
+                "committed Opt decoded owner requires {logical_live} bytes above the {budget_remaining}-byte task budget",
+            ),
+        });
     }
-    Ok((envelope.payload, ledger.current() - before))
+    Ok((envelope.payload, logical_live, encoded_len))
 }
 
 pub struct CommittedOptAccountProjection {
@@ -1073,19 +1024,11 @@ fn load_committed_opt_node(
             detail: "committed Opt node received invalid resource bounds".into(),
         });
     }
-    let mut ledger = AllocationLedger::new(task_cap);
-    ledger
-        .charge_capacity(
-            "committed Opt caller-retained baseline",
-            retained_baseline_bytes,
-        )
-        .map_err(|error| committed_opt_json_error("baseline admission", error))?;
-    let mut probe = FixedNodeProbe::disabled();
+    let available_task_budget = task_cap - retained_baseline_bytes;
     decode_committed_opt_node_from_source(
         id,
         artifact_cap,
-        &mut ledger,
-        &mut probe,
+        available_task_budget,
         require_account_source,
         |key, maximum_bytes| {
             lab.checkpoint_store()
@@ -1111,32 +1054,44 @@ fn load_committed_opt_node(
 pub(super) fn decode_committed_opt_node_from_source<'a, F>(
     id: &OptRunId,
     artifact_cap: usize,
-    ledger: &mut AllocationLedger,
-    probe: &mut FixedNodeProbe,
+    task_budget: usize,
     require_account_source: bool,
     mut source: F,
 ) -> Result<CommittedOptNode, LabError>
 where
     F: FnMut(&str, usize) -> Result<Cow<'a, [u8]>, LabError>,
 {
-    if artifact_cap == 0 || ledger.limit() == 0 || ledger.current() > ledger.limit() {
+    if artifact_cap == 0 || task_budget == 0 {
         return Err(LabError::ResourceLimit {
             detail: "committed Opt decoder received invalid resource bounds".into(),
         });
     }
-    let starting_live = ledger.current();
+    let mut live_bytes = 0usize;
+    let mut phase_peak_bytes = 0usize;
     macro_rules! load_endpoint {
         ($owner:ty, $key:expr, $codec:expr, $label:literal) => {{
             let key = $key;
-            let available = ledger
-                .limit()
-                .checked_sub(ledger.current())
-                .ok_or_else(|| LabError::ResourceLimit {
-                    detail: concat!("committed Opt ", $label, " has no task budget").into(),
-                })?;
+            let available =
+                task_budget
+                    .checked_sub(live_bytes)
+                    .ok_or_else(|| LabError::ResourceLimit {
+                        detail: concat!("committed Opt ", $label, " has no task budget").into(),
+                    })?;
             let bytes = source(&key, artifact_cap.min(available))?;
-            let (owner, _live): ($owner, _) =
-                decode_committed_opt_owner_bytes(bytes, $codec, artifact_cap, ledger, probe)?;
+            let (owner, owner_live, encoded_len): ($owner, _, _) =
+                decode_committed_opt_owner_bytes(bytes, $codec, artifact_cap, available)?;
+            let step_peak = live_bytes
+                .checked_add(encoded_len.max(owner_live))
+                .ok_or_else(|| LabError::ResourceLimit {
+                    detail: concat!("committed Opt ", $label, " peak overflow").into(),
+                })?;
+            phase_peak_bytes = phase_peak_bytes.max(step_peak);
+            live_bytes =
+                live_bytes
+                    .checked_add(owner_live)
+                    .ok_or_else(|| LabError::ResourceLimit {
+                        detail: concat!("committed Opt ", $label, " live overflow").into(),
+                    })?;
             owner
         }};
     }
@@ -1291,38 +1246,24 @@ where
             book,
             account_source,
         },
-        live_bytes: ledger.current().checked_sub(starting_live).ok_or_else(|| {
-            LabError::ResourceLimit {
-                detail: "committed Opt node ledger underflow".into(),
-            }
-        })?,
-        phase_peak_bytes: ledger.peak().saturating_sub(starting_live),
+        live_bytes,
+        phase_peak_bytes,
     })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptPreparation {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) id: String,
     pub(super) request: OptRunRequest,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) request_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) strat_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) universe_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) membership_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) benchmark_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) return_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) covariance_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) style_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub(super) style_owners: Vec<OptStyleOwnerEndpoint>,
     pub(super) resource_plan: alfars_book::OptResourcePlan,
 }
@@ -1394,42 +1335,26 @@ impl OptPreparation {
 #[serde(deny_unknown_fields)]
 pub struct OptRunRecord {
     pub(super) id: OptRunId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) preparation_id: String,
     pub(super) request: OptRunRequest,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) request_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) strat_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) universe_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) membership_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) benchmark_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) return_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) covariance_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) style_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub(super) style_owners: Vec<OptStyleOwnerEndpoint>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) problem_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) solve_evidence_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub(super) asset_keys: Vec<u64>,
     pub(super) weights_artifact: WeightArtifactId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub(super) weights: Vec<f64>,
     pub(super) evidence: OptSolveEvidence,
     pub(super) comparison: OptCmpReport,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     pub(super) book_fingerprint: String,
     pub(super) book: Book,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pub(super) dependency_edges: Vec<OptDependencyEdge>,
 }
 
@@ -1670,6 +1595,7 @@ impl AlfarsLab {
                     .panel
                     .instruments
                     .iter()
+                    .copied()
                     .map(alfars_data::InstrumentId::as_u64)
                     .eq(expected_axis.iter().copied())
             {
@@ -1908,7 +1834,7 @@ impl AlfarsLab {
         problem: &OptProblemArtifact,
         weight: &OptWeightArtifact,
         evidence: &OptSolveEvidence,
-        cutoff: alfars_core::temporal::Timestamp,
+        cutoff: alfars_core::time::Timestamp,
     ) -> Result<(OptCmpReport, Book), LabError> {
         weight.validate_owner()?;
         if problem.request_fingerprint() != preparation.request_fingerprint
@@ -2340,7 +2266,7 @@ impl AlfarsLab {
         &self,
         id: &OptRunId,
         visited: &mut std::collections::BTreeSet<String>,
-        cutoff: alfars_core::temporal::Timestamp,
+        cutoff: alfars_core::time::Timestamp,
     ) -> Result<OptRunRecord, LabError> {
         if !visited.insert(id.as_str().to_string()) {
             return Err(LabError::Internal(
@@ -2463,7 +2389,7 @@ impl AlfarsLab {
                 "OptRun dependency edge set is missing, extra, reordered, or foreign".into(),
             ));
         }
-        let visibility = VisibilityCtx::Research(alfars_core::temporal::ResearchCtx::new(
+        let visibility = VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
             ResearchCutoff::at(cutoff),
             0,
         ));
@@ -2547,7 +2473,7 @@ pub mod tests {
     use alfars_book::{
         Book, NeutralityInputs, NumericalQualityMarkers, Optimizer, SolveStatus, WeightArtifactId,
     };
-    use alfars_core::temporal::{FrozenClock, ResearchCutoff};
+    use alfars_core::time::{FrozenClock, ResearchCutoff};
     use alfars_data::StorageHandle;
     use alfars_diag::DiagEngine;
     use alfars_persistence::PersistenceStore;
@@ -2556,7 +2482,6 @@ pub mod tests {
 
     #[derive(Debug, Serialize, Deserialize)]
     struct AccountOptDecodeProbe {
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
         cells: Vec<u64>,
     }
 
@@ -2622,16 +2547,14 @@ pub mod tests {
             payload: AccountOptDecodeProbe { cells: vec![1] },
         })
         .expect("probe Opt owner encode");
-        alfars_core::resource::fail_next_owner_reservation_for_test();
-        let mut ledger = AllocationLedger::new(1024 * 1024);
+        let tight_cap = bytes.len().saturating_sub(1);
         let error = decode_committed_opt_owner_bytes::<AccountOptDecodeProbe>(
             Cow::Owned(bytes),
             "alfars-opt-account-decode-probe-v1",
+            tight_cap,
             1024 * 1024,
-            &mut ledger,
-            &mut FixedNodeProbe::disabled(),
         )
-        .expect_err("injected committed Opt reservation must fail");
+        .expect_err("oversized committed Opt owner must fail");
         assert!(matches!(error, LabError::ResourceLimit { .. }));
     }
 
@@ -2667,7 +2590,7 @@ pub mod tests {
 
     #[test]
     fn opt_owner_codec_unknown_and_legacy_reject_typed() {
-        let at = alfars_core::temporal::Timestamp::from_micros(83);
+        let at = alfars_core::time::Timestamp::from_micros(83);
         let clock = FrozenClock::new(at);
         let persistence =
             PersistenceStore::new(StorageHandle::new(83), "opt-codec-test".to_string());
@@ -2921,22 +2844,18 @@ pub mod tests {
         }
 
         let corporate_date =
-            alfars_core::temporal::Date::from_civil(2024, 6, 14).expect("corporate-action date");
-        let corporate_window =
-            alfars_core::temporal::DateRange::new(corporate_date, corporate_date)
-                .expect("single authentic corporate-action session");
+            alfars_core::time::Date::from_civil(2024, 6, 14).expect("corporate-action date");
+        let corporate_window = alfars_core::time::DateRange::new(corporate_date, corporate_date)
+            .expect("single authentic corporate-action session");
         let corporate_instrument = alfars_data::sources::stable_instrument_id("600406.SH");
-        let corporate_visibility = alfars_core::temporal::VisibilityCtx::Research(
-            alfars_core::temporal::ResearchCtx::new(
-                alfars_core::temporal::ResearchCutoff::at(
-                    alfars_core::temporal::Timestamp::from_civil_utc(
-                        2026, 8, 27, 23, 59, 59, 999_999,
-                    )
-                    .expect("account research cutoff"),
+        let corporate_visibility =
+            alfars_core::time::VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
+                alfars_core::time::ResearchCutoff::at(
+                    alfars_core::time::Timestamp::from_civil_utc(2026, 8, 27, 23, 59, 59, 999_999)
+                        .expect("account research cutoff"),
                 ),
                 0,
-            ),
-        );
+            ));
         let corporate_owner = fixture
             .lab
             .data_env
@@ -2962,16 +2881,16 @@ pub mod tests {
         fixture
             .lab
             .set_cutoff(
-                alfars_core::temporal::Timestamp::from_civil_utc(2026, 8, 28, 12, 0, 0, 0)
+                alfars_core::time::Timestamp::from_civil_utc(2026, 8, 28, 12, 0, 0, 0)
                     .expect("different Lab session cutoff"),
             )
             .expect("move the Lab session beyond the request-owned cutoff");
         let rebalance_date = fixture.run.book().rebalance_dates()[0].date();
         let request = alfars_executor::AccountBacktestRequest {
             ordered_opt_runs: vec![fixture.run.id().clone()],
-            window: alfars_core::temporal::DateRange::new(rebalance_date, rebalance_date)
+            window: alfars_core::time::DateRange::new(rebalance_date, rebalance_date)
                 .expect("single-session account window"),
-            research_cutoff: alfars_core::temporal::Timestamp::from_civil_utc(
+            research_cutoff: alfars_core::time::Timestamp::from_civil_utc(
                 2026, 8, 27, 23, 59, 59, 999_999,
             )
             .expect("account research cutoff"),

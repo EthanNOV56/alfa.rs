@@ -6,6 +6,7 @@ use crate::online::{InitWeights, MwuConfig, MwuLoss};
 use crate::signal::SignalValues;
 use crate::version::SynthesisParamVersion;
 use crate::weight::{BuiltinPayload, WeightVersion};
+use alfars_core::time::TradingDate;
 use alfars_data::{ColumnSlice, MissingReason};
 use alfars_expr::{FactorId, FactorValue};
 use ndarray::{Array1, Array2};
@@ -1566,7 +1567,7 @@ pub fn preview_ext(
     weights: Option<&[f64]>,
     mask: Option<&[bool]>,
     missing_policy: MissingPolicy,
-    ledger: &mut alfars_core::resource::AllocationLedger,
+    max_bytes: usize,
 ) -> Result<SignalValues, StratError> {
     if weights.is_none()
         && mask.is_none()
@@ -1581,21 +1582,39 @@ pub fn preview_ext(
             PreviewMethod::RankAverage => BuiltinMethod::RankAverage,
             _ => unreachable!(),
         };
-        return preview(&builtin, panels, ledger);
+        return preview(&builtin, panels, max_bytes);
     }
 
-    use alfars_core::resource::reserve_vec_exact;
-    let allocation_error =
-        |error: alfars_core::resource::AllocationError| StratError::ResourceLimit {
-            requested: error.requested,
-            limit: error.limit,
-            stage: crate::StratStage::SignalAssembly,
-        };
     let first = panels[0];
     let n_dates = first.dates.len();
     let assets = first.instruments.len();
     let cells = first.values.len();
     let k = panels.len();
+    let limit_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let required = cells
+        .checked_mul(std::mem::size_of::<f64>() + std::mem::size_of::<Option<MissingReason>>())
+        .and_then(|n| {
+            n.checked_add(
+                k.checked_mul(assets)?
+                    .checked_mul(std::mem::size_of::<f64>())?,
+            )
+        })
+        .and_then(|n| n.checked_add(n_dates.checked_mul(std::mem::size_of::<TradingDate>())?))
+        .and_then(|n| {
+            n.checked_add(assets.checked_mul(std::mem::size_of::<alfars_data::InstrumentId>())?)
+        })
+        .ok_or(StratError::ResourceLimit {
+            requested: u64::MAX,
+            limit: limit_u64,
+            stage: crate::StratStage::SignalAssembly,
+        })?;
+    if required > max_bytes {
+        return Err(StratError::ResourceLimit {
+            requested: u64::try_from(required).unwrap_or(u64::MAX),
+            limit: limit_u64,
+            stage: crate::StratStage::SignalAssembly,
+        });
+    }
     let w_vec: Vec<f64> = match weights {
         Some(ws) => {
             if ws.len() != k {
@@ -1630,13 +1649,9 @@ pub fn preview_ext(
         });
     }
 
-    let mut values = Vec::new();
-    let mut missing = Vec::new();
-    let mut row = Vec::new();
-    reserve_vec_exact(ledger, &mut values, cells, "preview values").map_err(allocation_error)?;
-    reserve_vec_exact(ledger, &mut missing, cells, "preview missing").map_err(allocation_error)?;
-    reserve_vec_exact(ledger, &mut row, k * assets, "preview row").map_err(allocation_error)?;
-    row.resize(k * assets, f64::NAN);
+    let mut values = Vec::with_capacity(cells);
+    let mut missing = Vec::with_capacity(cells);
+    let mut row = vec![f64::NAN; k * assets];
 
     let transform = match method {
         PreviewMethod::EqualWeight => crate::model::FeatureTransformKind::None,
@@ -1744,13 +1759,8 @@ pub fn preview_ext(
             missing.push(reason);
         }
     }
-    let mut dates = Vec::new();
-    let mut instruments = Vec::new();
-    reserve_vec_exact(ledger, &mut dates, n_dates, "preview dates").map_err(allocation_error)?;
-    reserve_vec_exact(ledger, &mut instruments, assets, "preview instruments")
-        .map_err(allocation_error)?;
-    dates.extend_from_slice(&first.dates);
-    instruments.extend_from_slice(&first.instruments);
+    let dates = first.dates.clone();
+    let instruments = first.instruments.clone();
     Ok(SignalValues::new(dates, instruments, values, missing)?)
 }
 
@@ -1758,36 +1768,58 @@ pub fn preview_ext(
 pub fn preview(
     method: &BuiltinMethod,
     panels: &[&alfars_data::PanelWire],
-    ledger: &mut alfars_core::resource::AllocationLedger,
+    max_bytes: usize,
 ) -> Result<SignalValues, StratError> {
-    use alfars_core::resource::reserve_vec_exact;
-    let allocation_error =
-        |error: alfars_core::resource::AllocationError| StratError::ResourceLimit {
-            requested: error.requested,
-            limit: error.limit,
-            stage: crate::StratStage::SignalAssembly,
-        };
     // The sole caller in Lab validates shape, value/mask pairs and lineage.
     let first = panels[0];
     let assets = first.instruments.len();
     let cells = first.values.len();
     let ranked = matches!(method, BuiltinMethod::RankAverage);
-    let mut values = Vec::new();
-    let mut missing = Vec::new();
-    let mut row = Vec::new();
-    let mut pairs = Vec::new();
-    reserve_vec_exact(ledger, &mut values, cells, "preview values").map_err(allocation_error)?;
-    reserve_vec_exact(ledger, &mut missing, cells, "preview missing").map_err(allocation_error)?;
-    reserve_vec_exact(ledger, &mut row, panels.len() * assets, "preview row")
-        .map_err(allocation_error)?;
-    reserve_vec_exact(
-        ledger,
-        &mut pairs,
-        if ranked { assets } else { 0 },
-        "preview ranks",
-    )
-    .map_err(allocation_error)?;
-    row.resize(panels.len() * assets, f64::NAN);
+    let limit_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let required = cells
+        .checked_mul(std::mem::size_of::<f64>() + std::mem::size_of::<Option<MissingReason>>())
+        .and_then(|n| {
+            n.checked_add(
+                panels
+                    .len()
+                    .checked_mul(assets)?
+                    .checked_mul(std::mem::size_of::<f64>())?,
+            )
+        })
+        .and_then(|n| {
+            n.checked_add(if ranked {
+                assets.checked_mul(std::mem::size_of::<(usize, f64)>())?
+            } else {
+                0
+            })
+        })
+        .and_then(|n| {
+            n.checked_add(
+                first
+                    .dates
+                    .len()
+                    .checked_mul(std::mem::size_of::<TradingDate>())?,
+            )
+        })
+        .and_then(|n| {
+            n.checked_add(assets.checked_mul(std::mem::size_of::<alfars_data::InstrumentId>())?)
+        })
+        .ok_or(StratError::ResourceLimit {
+            requested: u64::MAX,
+            limit: limit_u64,
+            stage: crate::StratStage::SignalAssembly,
+        })?;
+    if required > max_bytes {
+        return Err(StratError::ResourceLimit {
+            requested: u64::try_from(required).unwrap_or(u64::MAX),
+            limit: limit_u64,
+            stage: crate::StratStage::SignalAssembly,
+        });
+    }
+    let mut values = Vec::with_capacity(cells);
+    let mut missing = Vec::with_capacity(cells);
+    let mut row = vec![f64::NAN; panels.len() * assets];
+    let mut pairs = Vec::with_capacity(if ranked { assets } else { 0 });
     for date in 0..first.dates.len() {
         for (factor, panel) in panels.iter().enumerate() {
             let factor_row = &mut row[factor * assets..(factor + 1) * assets];
@@ -1834,14 +1866,8 @@ pub fn preview(
             missing.push(reason);
         }
     }
-    let mut dates = Vec::new();
-    let mut instruments = Vec::new();
-    reserve_vec_exact(ledger, &mut dates, first.dates.len(), "preview dates")
-        .map_err(allocation_error)?;
-    reserve_vec_exact(ledger, &mut instruments, assets, "preview instruments")
-        .map_err(allocation_error)?;
-    dates.extend_from_slice(&first.dates);
-    instruments.extend_from_slice(&first.instruments);
+    let dates = first.dates.clone();
+    let instruments = first.instruments.clone();
     Ok(SignalValues::new(dates, instruments, values, missing)?)
 }
 
@@ -1851,8 +1877,8 @@ pub fn synthesize_owner_builtin(
     method: &BuiltinMethod,
     panels: &[crate::OwnerFactorPanel],
     label: &crate::StratCommonLabel,
-    fit_window: alfars_core::temporal::DateRange,
-    inference_window: alfars_core::temporal::DateRange,
+    fit_window: alfars_core::time::DateRange,
+    inference_window: alfars_core::time::DateRange,
     governance: crate::StratOwnerSynthesisRecord,
 ) -> Result<(WeightVersion, SignalValues), StratError> {
     label.validate()?;
@@ -1896,15 +1922,18 @@ pub fn synthesize_owner_builtin(
         .iter()
         .enumerate()
         .filter_map(|(row, date)| {
-            (date.date() >= fit_window.start && date.date() <= fit_window.end).then_some(row)
+            (*date >= TradingDate::from(fit_window.start())
+                && *date <= TradingDate::from(fit_window.end()))
+            .then_some(row)
         })
         .collect::<Vec<_>>();
     let inference_rows = dates
         .iter()
         .enumerate()
         .filter_map(|(row, date)| {
-            (date.date() >= inference_window.start && date.date() <= inference_window.end)
-                .then_some(row)
+            (*date >= TradingDate::from(inference_window.start())
+                && *date <= TradingDate::from(inference_window.end()))
+            .then_some(row)
         })
         .collect::<Vec<_>>();
     if fit_rows.is_empty() || inference_rows.is_empty() || fit_rows.last() >= inference_rows.first()

@@ -315,8 +315,8 @@ pub trait W2BacktestDeclarationView: Serialize {
     fn final_holdout(
         &self,
     ) -> (
-        alfars_core::temporal::TradingDate,
-        alfars_core::temporal::TradingDate,
+        alfars_core::time::TradingDate,
+        alfars_core::time::TradingDate,
     );
     fn test_declaration_fingerprint_str(&self) -> Result<String, DiagError>;
 }
@@ -609,7 +609,7 @@ pub fn plan_streamed_w2_cohort_resources(
     validate_canonical_text(input.code_git_hash)?;
     if input.family_alias.family_id != input.family.id
         || input.ordered_candidates.len() != input.cohort.ordered_candidate_ids.len()
-        || input.reference_window.start > input.reference_window.end
+        || input.reference_window.start() > input.reference_window.end()
         || input.inference_declaration.method.trim().is_empty()
     {
         return Err(DiagError::InvalidInput);
@@ -643,12 +643,17 @@ pub fn plan_streamed_w2_cohort_resources(
     }
     // Output owners contain metadata only. The base bounds the largest
     // supplied owner/attempt, not their sum or a decoded market matrix.
+    let wire_len = |len: usize| u64::try_from(len).map_err(|_| DiagError::ResourceLimit);
     let mut output_base = [
-        alfars_core::owner_wire::canonical_owner_wire_len(input.family)?,
-        alfars_core::owner_wire::canonical_owner_wire_len(input.family_alias)?,
-        alfars_core::owner_wire::canonical_owner_wire_len(input.policy)?,
-        alfars_core::owner_wire::canonical_owner_wire_len(input.cohort)?,
-        alfars_core::owner_wire::canonical_owner_wire_len(input.inference_declaration)?,
+        wire_len(alfars_core::codec::wire::canonical_wire_len(input.family)?)?,
+        wire_len(alfars_core::codec::wire::canonical_wire_len(
+            input.family_alias,
+        )?)?,
+        wire_len(alfars_core::codec::wire::canonical_wire_len(input.policy)?)?,
+        wire_len(alfars_core::codec::wire::canonical_wire_len(input.cohort)?)?,
+        wire_len(alfars_core::codec::wire::canonical_wire_len(
+            input.inference_declaration,
+        )?)?,
         4096,
     ]
     .into_iter()
@@ -660,7 +665,9 @@ pub fn plan_streamed_w2_cohort_resources(
         .map(|c| &c.attempt)
         .chain(input.prior_attempts)
     {
-        output_base = output_base.max(alfars_core::owner_wire::canonical_owner_wire_len(attempt)?);
+        output_base = output_base.max(wire_len(alfars_core::codec::wire::canonical_wire_len(
+            attempt,
+        )?)?);
     }
     let mut candidate_bounds = Vec::new();
     candidate_bounds

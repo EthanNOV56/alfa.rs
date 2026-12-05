@@ -1,7 +1,7 @@
 //! Content addressing keys and build fingerprints (persistence-surface §1.2;
 //! algo A-01 / A-03).
 
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use sha2::{Digest, Sha256};
 
 use super::error::PersistenceError;
@@ -138,7 +138,7 @@ impl BuildFingerprint {
 #[cfg(test)]
 mod lane4_tests {
     use super::*;
-    use alfars_core::temporal::Timestamp;
+    use alfars_core::time::Timestamp;
 
     #[test]
     fn build_fingerprint_verified_before_reuse() {

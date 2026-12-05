@@ -13,7 +13,7 @@ use super::{from_distributed_config, load_distributed_research_config};
 #[cfg(target_os = "linux")]
 use alfars_audit::{AuditEngine, SignerHandle};
 #[cfg(target_os = "linux")]
-use alfars_core::temporal::{Clock, SystemClock};
+use alfars_core::time::{Clock, SystemClock};
 #[cfg(target_os = "linux")]
 use alfars_data::StorageHandle;
 use alfars_lab::LabError;

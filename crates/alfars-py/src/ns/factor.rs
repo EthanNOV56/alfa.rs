@@ -15,7 +15,7 @@ use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError, PyValueError}
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule, PyString, PyTuple};
 
-use alfars_core::temporal::{Timestamp, TradingDate};
+use alfars_core::time::{Timestamp, TradingDate};
 use alfars_data::dataspec::DataTable;
 use alfars_lab::factor_corr::{FactorCorrMatrixReport, FactorCorrMethod, FactorCorrRequest};
 use alfars_lab::factor_postprocess::{
@@ -625,7 +625,7 @@ impl PyFactorNS {
         let date_strs: Vec<String> = raw
             .dates
             .iter()
-            .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
+            .map(crate::conversions::fmt_trading_day)
             .collect();
         // AF-057: canonicalize column order to deterministic lexicographical symbol order
         let mut order: Vec<usize> = (0..n_codes).collect();
@@ -777,7 +777,7 @@ impl PyFactorNS {
         let date_strs: Vec<String> = raw
             .dates
             .iter()
-            .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
+            .map(crate::conversions::fmt_trading_day)
             .collect();
         // AF-057: canonicalize column order to deterministic lexicographical symbol order
         let mut order: Vec<usize> = (0..n_codes).collect();

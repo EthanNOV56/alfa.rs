@@ -26,7 +26,7 @@ pub(super) fn invalid(detail: impl std::fmt::Display) -> LabError {
 fn producer_from(override_value: Option<&str>) -> String {
     match override_value.map(str::trim) {
         Some(value) if !value.is_empty() => value.to_string(),
-        _ => alfars_core::build_info::source_build_id().to_string(),
+        _ => alfars_core::provenance::source_build_id().to_string(),
     }
 }
 
@@ -43,7 +43,7 @@ pub(super) fn key(value: &impl Serialize) -> Result<String, LabError> {
 }
 
 fn producer_key(producer: &str, value: &impl Serialize) -> Result<String, LabError> {
-    let mut sink = alfars_core::resource::Sha256Sink::new();
+    let mut sink = alfars_core::codec::canonical_json::Sha256Sink::new();
     serde_json::to_writer(&mut sink, &("research-units-v1", producer, value)).map_err(invalid)?;
     Ok(sink.finish().1.iter().map(|b| format!("{b:02x}")).collect())
 }
@@ -109,7 +109,7 @@ impl Unit {
         }
         let mut unit_identity = key(&(kind, identity))?;
         let mut path = root.join(format!("{kind}-{unit_identity}"));
-        let mut producer = alfars_core::build_info::source_build_id();
+        let mut producer = alfars_core::provenance::source_build_id();
         if !path.exists()
             && let (Some(permit), Some(previous)) = (compatibility, previous_identity)
         {
@@ -137,7 +137,7 @@ impl Unit {
         eprintln!(
             "RESEARCH_CACHE_IDENTITY kind={kind} producer={} consumer={} unit={}",
             self.producer,
-            alfars_core::build_info::source_build_id(),
+            alfars_core::provenance::source_build_id(),
             self.identity
         );
     }
@@ -167,7 +167,7 @@ impl Unit {
         &self,
         write: impl FnOnce(&Path) -> Result<String, LabError>,
     ) -> Result<(), LabError> {
-        if self.producer != alfars_core::build_info::source_build_id() {
+        if self.producer != alfars_core::provenance::source_build_id() {
             return Err(invalid("historical units are read-only"));
         }
         let temporary = self
@@ -290,7 +290,7 @@ pub(super) fn fit<T: Serialize>(
         }
         output.flush().map_err(invalid)?;
         output.get_ref().sync_all().map_err(invalid)?;
-        fit_digest(alfars_core::build_info::source_build_id(), &result)
+        fit_digest(alfars_core::provenance::source_build_id(), &result)
     })?;
     eprintln!("RESEARCH_CACHE_PUBLISHED kind=fit rows={rows}");
     Ok(result)
@@ -351,11 +351,11 @@ mod producer_tests {
         assert_eq!(producer_from(Some("abc")), "abc");
         assert_eq!(
             producer_from(Some("  ")),
-            alfars_core::build_info::source_build_id()
+            alfars_core::provenance::source_build_id()
         );
         assert_eq!(
             producer_from(None),
-            alfars_core::build_info::source_build_id()
+            alfars_core::provenance::source_build_id()
         );
     }
 }

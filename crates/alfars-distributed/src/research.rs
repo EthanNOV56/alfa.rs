@@ -12,7 +12,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::{Duration, Timestamp};
+use alfars_core::time::{Duration, Timestamp};
 use alfars_data::{MiningDataSnapshotId, MiningDateImage};
 use alfars_expr::FactorResearchScopeId;
 use alfars_mine::MineRunRequest;
@@ -315,10 +315,13 @@ impl MiningWaveSpec {
             request.validate().map_err(|detail| {
                 distributed_error(DistributedResearchErrorCode::InvalidRequest, detail)
             })?;
-            let dates_match = request.train.start == fold.train.start.date()
-                && request.train.end == fold.train.end.date()
-                && request.validation.start == fold.validation.start.date()
-                && request.validation.end == fold.validation.end.date();
+            let dates_match = alfars_core::time::TradingDate::from(request.train.start())
+                == fold.train.start
+                && alfars_core::time::TradingDate::from(request.train.end()) == fold.train.end
+                && alfars_core::time::TradingDate::from(request.validation.start())
+                    == fold.validation.start
+                && alfars_core::time::TradingDate::from(request.validation.end())
+                    == fold.validation.end;
             let declaration_match = request.objective == first.objective
                 && request.universe == first.universe
                 && request.operators == first.operators
@@ -1827,7 +1830,7 @@ impl DistributedResearchCoordinator {
 
 #[cfg(not(target_os = "linux"))]
 pub fn from_distributed_config(
-    clock: Box<dyn alfars_core::temporal::Clock>,
+    clock: Box<dyn alfars_core::time::Clock>,
     launch: DistributedResearchLaunchConfig,
     data_env: alfars_data::AssembledDataEnv,
     factor_warehouse: alfars_warehouse::FactorWarehouseConfig,
@@ -1843,7 +1846,7 @@ pub fn from_distributed_config(
 
 #[cfg(target_os = "linux")]
 pub fn from_distributed_config(
-    clock: Box<dyn alfars_core::temporal::Clock>,
+    clock: Box<dyn alfars_core::time::Clock>,
     mut launch: DistributedResearchLaunchConfig,
     data_env: alfars_data::AssembledDataEnv,
     factor_warehouse: alfars_warehouse::FactorWarehouseConfig,
@@ -2351,7 +2354,7 @@ impl DistributedResearchCoordinator {
                 "create_mining_snapshot requires an adjudicated research cutoff",
             )
         })?;
-        let visibility = alfars_core::temporal::VisibilityCtx::Research(research);
+        let visibility = alfars_core::time::VisibilityCtx::Research(research);
         let definitions = lab.load_universes()?;
         let definition = definitions.get(&profile.universe).ok_or_else(|| {
             distributed_error(
@@ -2407,9 +2410,16 @@ impl DistributedResearchCoordinator {
         let dates = calendar
             .semantics()
             .trading_days_in(profile.window)
-            .into_iter()
-            .map(|day| day.date())
-            .collect::<Vec<_>>();
+            .iter()
+            .copied()
+            .map(alfars_core::time::Date::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                distributed_error(
+                    DistributedResearchErrorCode::InvalidRequest,
+                    format!("calendar trading date out of range: {e}"),
+                )
+            })?;
         let participation = lake
             .participation(
                 selection.resolved_base(),
@@ -2513,7 +2523,7 @@ impl DistributedResearchCoordinator {
         let research_scope_id = alfars_expr::factor_warehouse::derive_research_scope_id(
             &market_params,
             &stable_universe,
-            alfars_core::temporal::Frequency::D1,
+            alfars_core::time::Frequency::D1,
         )
         .map_err(|error| {
             distributed_error(
@@ -2537,33 +2547,56 @@ impl DistributedResearchCoordinator {
                     "fold ordinal exceeds u32",
                 )
             })?;
+            let fold_train_start =
+                alfars_core::time::Date::try_from(fold.train.start).map_err(|e| {
+                    distributed_error(
+                        DistributedResearchErrorCode::InvalidRequest,
+                        format!("invalid profile train fold start: {e}"),
+                    )
+                })?;
+            let fold_train_end =
+                alfars_core::time::Date::try_from(fold.train.end).map_err(|e| {
+                    distributed_error(
+                        DistributedResearchErrorCode::InvalidRequest,
+                        format!("invalid profile train fold end: {e}"),
+                    )
+                })?;
             date_images.push(MiningDateImage {
                 role: alfars_data::MiningDateImageRole::Train,
                 fold_ordinal: Some(ordinal),
-                range: alfars_core::temporal::DateRange::new(
-                    fold.train.start.date(),
-                    fold.train.end.date(),
-                )
-                .ok_or_else(|| {
+                range: alfars_core::time::DateRange::new(fold_train_start, fold_train_end)
+                    .ok_or_else(|| {
+                        distributed_error(
+                            DistributedResearchErrorCode::InvalidRequest,
+                            "invalid profile train fold",
+                        )
+                    })?,
+            });
+            let fold_val_start =
+                alfars_core::time::Date::try_from(fold.validation.start).map_err(|e| {
                     distributed_error(
                         DistributedResearchErrorCode::InvalidRequest,
-                        "invalid profile train fold",
+                        format!("invalid profile validation fold start: {e}"),
                     )
-                })?,
-            });
+                })?;
+            let fold_val_end =
+                alfars_core::time::Date::try_from(fold.validation.end).map_err(|e| {
+                    distributed_error(
+                        DistributedResearchErrorCode::InvalidRequest,
+                        format!("invalid profile validation fold end: {e}"),
+                    )
+                })?;
             date_images.push(MiningDateImage {
                 role: alfars_data::MiningDateImageRole::Validation,
                 fold_ordinal: Some(ordinal),
-                range: alfars_core::temporal::DateRange::new(
-                    fold.validation.start.date(),
-                    fold.validation.end.date(),
-                )
-                .ok_or_else(|| {
-                    distributed_error(
-                        DistributedResearchErrorCode::InvalidRequest,
-                        "invalid profile validation fold",
-                    )
-                })?,
+                range: alfars_core::time::DateRange::new(fold_val_start, fold_val_end).ok_or_else(
+                    || {
+                        distributed_error(
+                            DistributedResearchErrorCode::InvalidRequest,
+                            "invalid profile validation fold",
+                        )
+                    },
+                )?,
             });
         }
         date_images.push(MiningDateImage {
@@ -2582,7 +2615,7 @@ impl DistributedResearchCoordinator {
                     cutoff,
                     generation: epoch_generation,
                     market: profile.market.clone(),
-                    frequency: alfars_core::temporal::Frequency::D1,
+                    frequency: alfars_core::time::Frequency::D1,
                     universe_selection_fingerprint,
                     instrument_ids: instrument_ids.clone(),
                     date_images,
@@ -3042,7 +3075,7 @@ impl DistributedResearchCoordinator {
                 "start_mining_discovery requires an adjudicated research cutoff",
             )
         })?;
-        let visibility = alfars_core::temporal::VisibilityCtx::Research(research);
+        let visibility = alfars_core::time::VisibilityCtx::Research(research);
         let (spec, manifest, manifest_descriptor, existing_wave) = {
             let coordinator = &mut *self;
             let wave = coordinator.journal.waves.get(id).cloned().ok_or_else(|| {
@@ -3925,14 +3958,13 @@ impl DistributedResearchCoordinator {
                 "wave profile, scope, snapshot, or authority epoch drifted before admission",
             ));
         }
-        let visibility = alfars_core::temporal::VisibilityCtx::Research(
-            lab.research_ctx().ok_or_else(|| {
+        let visibility =
+            alfars_core::time::VisibilityCtx::Research(lab.research_ctx().ok_or_else(|| {
                 distributed_error(
                     DistributedResearchErrorCode::ScopeMismatch,
                     "admission requires an adjudicated research cutoff",
                 )
-            })?,
-        );
+            })?);
         let data_env = lab.data_env().ok_or_else(|| {
             distributed_error(
                 DistributedResearchErrorCode::CoordinatorUnavailable,
@@ -3983,7 +4015,7 @@ impl DistributedResearchCoordinator {
                 evidence: alfars_expr::GateEvidence {
                     definition_doc: "CR-092 distributed Mine discovery".to_string(),
                     inspection_report: format!("mine-run:{}", candidate.source_owner_id),
-                    code_id: alfars_core::build_info::git_hash().to_string(),
+                    code_id: alfars_core::provenance::git_hash().to_string(),
                     dependency_data: vec![dataset],
                     version: "distributed-mine-v1".to_string(),
                     author: spec.profile.actor.clone(),
@@ -5342,7 +5374,7 @@ impl DistributedLab {
     }
 
     pub fn from_distributed_config(
-        clock: Box<dyn alfars_core::temporal::Clock>,
+        clock: Box<dyn alfars_core::time::Clock>,
         launch: DistributedResearchLaunchConfig,
         data_env: alfars_data::AssembledDataEnv,
         factor_warehouse: alfars_warehouse::FactorWarehouseConfig,
@@ -5724,7 +5756,7 @@ mod tests {
 
     use super::*;
     use alfars_audit::{AuditEngine, SignerHandle};
-    use alfars_core::temporal::{Date, DateRange, FrozenClock, TradingDate};
+    use alfars_core::time::{Date, DateRange, FrozenClock, TradingDate};
     use alfars_data::StorageHandle;
     use alfars_lab::records::{ChronologicalFold, FactorDateRange};
     use alfars_mine::MineRunSourceDecl;
@@ -5801,11 +5833,11 @@ mod tests {
                         .unwrap(),
                     },
                 ];
-                let research = alfars_core::temporal::ResearchCtx::new(
-                    alfars_core::temporal::ResearchCutoff::Instant(fixture.as_of),
+                let research = alfars_core::time::ResearchCtx::new(
+                    alfars_core::time::ResearchCutoff::Instant(fixture.as_of),
                     1,
                 );
-                let visibility = alfars_core::temporal::VisibilityCtx::Research(research);
+                let visibility = alfars_core::time::VisibilityCtx::Research(research);
                 let task_cap = 1024usize * 1024 * 1024;
                 let manifest = fixture
                     .env
@@ -5818,7 +5850,7 @@ mod tests {
                             cutoff: fixture.as_of,
                             generation: 1,
                             market: "CN".into(),
-                            frequency: alfars_core::temporal::Frequency::D1,
+                            frequency: alfars_core::time::Frequency::D1,
                             universe_selection_fingerprint: "f".repeat(64),
                             instrument_ids: instrument_ids.clone(),
                             date_images: date_images.clone(),
@@ -6908,7 +6940,7 @@ mod tests {
         assert_eq!(manifest.id, evidence.lease.envelope.data_snapshot_id);
         assert_eq!(manifest.generation, 1);
         assert_eq!(manifest.market, "CN");
-        assert_eq!(manifest.frequency, alfars_core::temporal::Frequency::D1);
+        assert_eq!(manifest.frequency, alfars_core::time::Frequency::D1);
         assert_eq!(manifest.date_images.len(), 3);
         assert_eq!(manifest.members.len(), evidence.member_count);
         assert!(

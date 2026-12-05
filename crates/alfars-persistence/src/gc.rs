@@ -1,6 +1,6 @@
 //! Conservative GC and lifecycle metadata (persistence-surface §1.7; algo A-03).
 
-use alfars_core::temporal::{Duration, Timestamp};
+use alfars_core::time::{Duration, Timestamp};
 use std::sync::{Arc, Mutex};
 
 use super::error::PersistenceError;
@@ -113,7 +113,7 @@ mod lane4_tests {
     use crate::chunk::{ChunkMeta, ChunkStore, Manifest};
     use crate::keys::{ContentKey, KeySpec};
     use alfars_core::ids::StorageHandle;
-    use alfars_core::temporal::{Frequency, Timestamp};
+    use alfars_core::time::{Frequency, Timestamp};
 
     fn store() -> PersistenceStore {
         PersistenceStore::new(StorageHandle(1), "v1".into())

@@ -5,11 +5,9 @@ use std::io::{self, Write};
 
 use serde::{Deserialize, Serialize};
 
-use alfars_core::resource::{
-    AllocationLedger, BoundedJsonDeserializeError, BoundedJsonLimits, FixedNodeProbe,
-    parse_bounded_json,
-};
-use alfars_core::temporal::{ResearchCtx, ResearchCutoff, VisibilityCtx};
+use alfars_core::codec::canonical_json::canonical_json_exact_len;
+use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
+use alfars_core::time::{ResearchCtx, ResearchCutoff, VisibilityCtx};
 use alfars_data::{AccountMarketSnapshot, AccountRuleSnapshot, DataError};
 use alfars_executor::account_matrix::{
     AccountMatrixBook, plan_account_matrix, preflight_account_matrix_dimensions, run_account_matrix,
@@ -103,7 +101,6 @@ struct OwnerEnvelopeRef<'a, T> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OwnerEnvelope<T> {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     format: String,
     version: u16,
     payload: T,
@@ -202,8 +199,7 @@ fn decode_committed_account_owner_bytes<T>(
     bytes: Cow<'_, [u8]>,
     expected_format: &str,
     artifact_cap: usize,
-    ledger: &mut AllocationLedger,
-    probe: &mut FixedNodeProbe,
+    budget_remaining: usize,
 ) -> Result<(T, usize, usize), LabError>
 where
     T: serde::de::DeserializeOwned + Serialize,
@@ -216,71 +212,43 @@ where
             ),
         });
     }
-    let before = ledger.current();
-    let owned_capacity = match &bytes {
-        Cow::Borrowed(_) => 0,
-        Cow::Owned(value) => value.capacity(),
-    };
-    if owned_capacity != 0 {
-        ledger
-            .charge_capacity("committed account encoded owner", owned_capacity)
-            .map_err(|error| committed_account_json_error("encoded owner admission", error))?;
+    if encoded_len > budget_remaining {
+        return Err(LabError::ResourceLimit {
+            detail: format!(
+                "committed account owner requires {encoded_len} bytes above the {budget_remaining}-byte task budget"
+            ),
+        });
     }
-    let scalar_bound = encoded_len.max(1);
-    let proxy = parse_bounded_json(
+    let envelope: OwnerEnvelope<T> = deserialize_json_bounded(
         bytes.as_ref(),
-        BoundedJsonLimits {
-            max_input_bytes: artifact_cap,
-            max_depth: scalar_bound,
-            max_string_bytes: scalar_bound,
-            max_number_bytes: scalar_bound,
-            max_container_entries: scalar_bound,
-            max_total_entries: scalar_bound,
-            max_total_values: scalar_bound,
+        JsonLimits {
+            max_input_bytes: artifact_cap.min(budget_remaining),
+            max_depth: 128,
         },
-        ledger,
     )
-    .map_err(|error| {
-        if error.allocation().is_some() {
+    .map_err(|error| match error {
+        JsonError::InputTooLarge { .. } | JsonError::DepthLimitExceeded { .. } => {
             committed_account_json_error("bounded JSON preflight", error)
-        } else {
-            LabError::UnsupportedFormat {
-                found: "non-JSON-or-legacy account owner".into(),
-            }
         }
+        JsonError::DuplicateKey { .. } | JsonError::InvalidJson(_) => LabError::UnsupportedFormat {
+            found: "non-JSON-or-legacy account owner".into(),
+        },
     })?;
-    let envelope = proxy
-        .deserialize_owned::<OwnerEnvelope<T>>(ledger, probe)
-        .map_err(|error| match error {
-            BoundedJsonDeserializeError::Allocation(_) => {
-                committed_account_json_error("bounded owner decode", error)
-            }
-            BoundedJsonDeserializeError::Invalid(_) => LabError::UnsupportedFormat {
-                found: "non-JSON-or-legacy account owner".into(),
-            },
-        })?;
-    if owned_capacity != 0 {
-        ledger.release(owned_capacity);
-    }
     if envelope.format != expected_format || envelope.version != OWNER_VERSION {
         return Err(LabError::UnsupportedFormat {
             found: format!("{}@{}", envelope.format, envelope.version),
         });
     }
-    let logical_live = alfars_core::resource::live_bytes(&envelope.payload)
+    let logical_live = canonical_json_exact_len(&envelope.payload)
         .map_err(|error| committed_account_json_error("decoded-owner accounting failed", error))?;
-    let charged = ledger
-        .current()
-        .checked_sub(before)
-        .ok_or_else(|| LabError::ResourceLimit {
-            detail: "committed account decoded-owner ledger underflow".into(),
-        })?;
-    if charged < logical_live {
-        ledger
-            .charge_capacity("committed account decoded owner", logical_live - charged)
-            .map_err(|error| committed_account_json_error("decoded owner admission", error))?;
+    if logical_live > budget_remaining {
+        return Err(LabError::ResourceLimit {
+            detail: format!(
+                "committed account decoded owner requires {logical_live} bytes above the {budget_remaining}-byte task budget"
+            ),
+        });
     }
-    Ok((envelope.payload, ledger.current() - before, encoded_len))
+    Ok((envelope.payload, logical_live, encoded_len))
 }
 
 fn load_committed_account_projection(
@@ -294,13 +262,10 @@ fn load_committed_account_projection(
             detail: "committed account reopen received invalid resource bounds".into(),
         });
     }
-    let mut ledger = AllocationLedger::new(task_cap);
-    let mut probe = FixedNodeProbe::disabled();
     decode_committed_account_projection_from_source(
         id,
         artifact_cap,
-        &mut ledger,
-        &mut probe,
+        task_cap,
         |key, maximum_bytes| {
             lab.checkpoint_store()
                 .load_bounded(&Checkpoint::new(key), maximum_bytes)
@@ -316,29 +281,25 @@ fn load_committed_account_projection(
 pub(super) fn decode_committed_account_projection_from_source<'a, F>(
     id: &AccountBacktestId,
     caller_artifact_cap: usize,
-    ledger: &mut AllocationLedger,
-    probe: &mut FixedNodeProbe,
+    caller_task_budget: usize,
     mut source: F,
 ) -> Result<CommittedAccountBacktestProjection, LabError>
 where
     F: FnMut(&str, usize) -> Result<Cow<'a, [u8]>, LabError>,
 {
-    if caller_artifact_cap == 0 || ledger.limit() == 0 || ledger.current() > ledger.limit() {
+    if caller_artifact_cap == 0 || caller_task_budget == 0 {
         return Err(LabError::ResourceLimit {
             detail: "committed account decoder received invalid resource bounds".into(),
         });
     }
-    let starting_live = ledger.current();
-    let caller_task_budget = ledger.limit() - starting_live;
     let run_key = format!("{ACCOUNT_RUN_KEY_PREFIX}{}", id.as_str());
     let run_bytes = source(&run_key, caller_artifact_cap.min(caller_task_budget))?;
-    let (run, _run_live, run_encoded_len): (AccountBacktestRecord, _, _) =
+    let (run, run_live, run_encoded_len): (AccountBacktestRecord, _, _) =
         decode_committed_account_owner_bytes(
             run_bytes,
             ACCOUNT_RUN_CODEC,
             caller_artifact_cap,
-            ledger,
-            probe,
+            caller_task_budget,
         )?;
     run.validate_owner()
         .map_err(|error| LabError::Internal(format!("account run owner: {error}")))?;
@@ -354,14 +315,9 @@ where
     }
     let effective_artifact_cap = caller_artifact_cap.min(stored_artifact_cap);
     let effective_task_cap = caller_task_budget.min(stored_task_cap);
-    let operation_live =
-        ledger
-            .current()
-            .checked_sub(starting_live)
-            .ok_or_else(|| LabError::ResourceLimit {
-                detail: "committed account run ledger underflow".into(),
-            })?;
-    if run_encoded_len > effective_artifact_cap || operation_live > effective_task_cap {
+    let mut live_bytes = run_live;
+    let mut peak_bytes = run_live.max(run_encoded_len);
+    if run_encoded_len > effective_artifact_cap || live_bytes > effective_task_cap {
         return Err(LabError::ResourceLimit {
             detail: "committed account run exceeds the tightened stored resource bounds".into(),
         });
@@ -370,38 +326,31 @@ where
     macro_rules! load_endpoint {
         ($owner:ty, $key:expr, $codec:expr, $label:literal) => {{
             let key = $key;
-            let operation_live = ledger.current().checked_sub(starting_live).ok_or_else(|| {
+            let available = effective_task_cap.checked_sub(live_bytes).ok_or_else(|| {
                 LabError::ResourceLimit {
-                    detail: concat!("committed account ", $label, " ledger underflow").into(),
+                    detail: concat!("committed account ", $label, " has no task budget").into(),
                 }
             })?;
-            let operation_available =
-                effective_task_cap
-                    .checked_sub(operation_live)
+            let bytes = source(&key, effective_artifact_cap.min(available))?;
+            let (owner, owner_live, encoded_len): ($owner, _, _) =
+                decode_committed_account_owner_bytes(
+                    bytes,
+                    $codec,
+                    effective_artifact_cap,
+                    available,
+                )?;
+            let step_peak = live_bytes
+                .checked_add(encoded_len.max(owner_live))
+                .ok_or_else(|| LabError::ResourceLimit {
+                    detail: concat!("committed account ", $label, " peak overflow").into(),
+                })?;
+            peak_bytes = peak_bytes.max(step_peak);
+            live_bytes =
+                live_bytes
+                    .checked_add(owner_live)
                     .ok_or_else(|| LabError::ResourceLimit {
-                        detail: concat!("committed account ", $label, " has no task budget").into(),
+                        detail: concat!("committed account ", $label, " live overflow").into(),
                     })?;
-            let global_available =
-                ledger
-                    .limit()
-                    .checked_sub(ledger.current())
-                    .ok_or_else(|| LabError::ResourceLimit {
-                        detail: concat!("committed account ", $label, " exceeds global budget")
-                            .into(),
-                    })?;
-            let bytes = source(
-                &key,
-                effective_artifact_cap
-                    .min(operation_available)
-                    .min(global_available),
-            )?;
-            let (owner, _live, _encoded): ($owner, _, _) = decode_committed_account_owner_bytes(
-                bytes,
-                $codec,
-                effective_artifact_cap,
-                ledger,
-                probe,
-            )?;
             owner
         }};
     }
@@ -436,13 +385,6 @@ where
         .validate_owner()
         .map_err(|error| LabError::Internal(format!("account rules reopen: {error:?}")))?;
 
-    let live_bytes =
-        ledger
-            .current()
-            .checked_sub(starting_live)
-            .ok_or_else(|| LabError::ResourceLimit {
-                detail: "committed account projection ledger underflow".into(),
-            })?;
     if live_bytes > effective_task_cap {
         return Err(LabError::ResourceLimit {
             detail: "committed account projection exceeds the tightened task cap".into(),
@@ -456,7 +398,7 @@ where
         effective_artifact_cap,
         effective_task_cap,
         live_bytes,
-        replay_phase_bytes: ledger.peak().saturating_sub(starting_live),
+        replay_phase_bytes: peak_bytes,
     })
 }
 
@@ -644,12 +586,11 @@ impl AlfarsLab {
                 detail: "account Book roster allocation failed".into(),
             })?;
         for id in &request.ordered_opt_runs {
-            let retained =
-                alfars_core::resource::live_bytes(&(&request, &books)).map_err(|error| {
-                    LabError::ResourceLimit {
-                        detail: format!("account Opt metadata accounting failed: {error}"),
-                    }
-                })?;
+            let retained = canonical_json_exact_len(&(&request, &books)).map_err(|error| {
+                LabError::ResourceLimit {
+                    detail: format!("account Opt metadata accounting failed: {error}"),
+                }
+            })?;
             let projection = self.get_opt_committed_for_account(
                 id,
                 request.max_artifact_bytes,
@@ -657,7 +598,9 @@ impl AlfarsLab {
                 retained,
             )?;
             let book = to_matrix_book(projection)?;
-            if book.date.date() < request.window.start || book.date.date() > request.window.end {
+            if book.date < alfars_core::time::TradingDate::from(request.window.start())
+                || book.date > alfars_core::time::TradingDate::from(request.window.end())
+            {
                 return Err(LabError::Internal(
                     "Opt Book rebalance date lies outside account request window".into(),
                 ));
@@ -727,7 +670,7 @@ impl AlfarsLab {
         )
         .map_err(|error| account_exec_error("account pre-Data resource plan", error))?;
         drop(axes);
-        let retained_before_market = alfars_core::resource::live_bytes(&(&request, &books, &union))
+        let retained_before_market = canonical_json_exact_len(&(&request, &books, &union))
             .map_err(|error| {
                 LabError::Internal(format!("account retained-byte accounting: {error}"))
             })?;
@@ -762,10 +705,10 @@ impl AlfarsLab {
                 "Opt Books do not share the account market source/calendar/scope/cutoff".into(),
             ));
         }
-        let retained_before_rules =
-            alfars_core::resource::live_bytes(&(&request, &books, &union, &market)).map_err(
-                |error| LabError::Internal(format!("account retained-byte accounting: {error}")),
-            )?;
+        let retained_before_rules = canonical_json_exact_len(&(&request, &books, &union, &market))
+            .map_err(|error| {
+                LabError::Internal(format!("account retained-byte accounting: {error}"))
+            })?;
         let rule_budget = request
             .max_task_allocation_bytes
             .checked_sub(retained_before_rules)
@@ -923,11 +866,10 @@ impl AlfarsLab {
                 detail: "account restart Book roster allocation failed".into(),
             })?;
         for run_id in projection.run.ordered_opt_runs() {
-            let book_live = alfars_core::resource::live_bytes(&books).map_err(|error| {
-                LabError::ResourceLimit {
+            let book_live =
+                canonical_json_exact_len(&books).map_err(|error| LabError::ResourceLimit {
                     detail: format!("account restart Book accounting failed: {error}"),
-                }
-            })?;
+                })?;
             let retained = projection
                 .live_bytes
                 .checked_add(book_live)
@@ -1004,7 +946,6 @@ impl AlfarsLab {
 mod tests {
     use std::borrow::Cow;
 
-    use alfars_core::resource::{AllocationLedger, FixedNodeProbe};
     use serde::{Deserialize, Serialize};
 
     use super::{
@@ -1014,7 +955,6 @@ mod tests {
 
     #[derive(Debug, Serialize, Deserialize)]
     struct DecodeOwnerProbe {
-        #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
         cells: Vec<u64>,
     }
 
@@ -1070,16 +1010,14 @@ mod tests {
             payload: &payload,
         })
         .expect("probe owner encode");
-        alfars_core::resource::fail_next_owner_reservation_for_test();
-        let mut ledger = AllocationLedger::new(1024 * 1024);
+        let tight_cap = bytes.len().saturating_sub(1);
         let error = decode_committed_account_owner_bytes::<DecodeOwnerProbe>(
             Cow::Owned(bytes),
             "alfars-account-decode-probe-v1",
+            tight_cap,
             1024 * 1024,
-            &mut ledger,
-            &mut FixedNodeProbe::disabled(),
         )
-        .expect_err("injected owner reservation must fail");
+        .expect_err("oversized owner must fail with ResourceLimit");
         assert!(matches!(error, LabError::ResourceLimit { .. }));
     }
 }

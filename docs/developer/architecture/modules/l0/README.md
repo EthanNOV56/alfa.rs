@@ -14,9 +14,9 @@
 4. **Error vs. Panic Iron Law**:
    - **Recoverable errors (`Result` / `Option`)**: All caller-supplied invalid inputs, boundary/range violations, assembly conflicts, resource limits, and wire/format failures.
    - **Fail-fast panic**: Reserved strictly for unrecoverable invariant corruption where continuing execution would silently cause worse financial or semantic damage.
-5. **Minimal Surface & Clean Evolution**:
+5. **Minimal Surface & Direct-Cut Clean Evolution**:
    - Unused speculative surfaces (zero external callers) are deleted rather than carried forward speculatively.
-   - Legacy unsafe or ambiguous surfaces with active callers are retained solely as `#[deprecated]` for coordinated workspace migration.
+   - Because all 19 crates live in one internal workspace, legacy unsafe or ambiguous L0 surfaces are migrated via clean direct cut rather than carrying long-lived `#[deprecated]` shims or relaxing Clippy `-D warnings`.
 6. **Strict L0 Lint Gate (Rollout Starting from `alfars-core`)**:
    - Non-test code in L0 crates enforces strict `deny` lints on top of `#![forbid(unsafe_code)]`:
      - **Safety & numeric integrity**: `clippy::unwrap_used`, `clippy::expect_used`, `clippy::panic`, `clippy::cast_possible_truncation`, `clippy::cast_sign_loss`, `clippy::cast_possible_wrap`.

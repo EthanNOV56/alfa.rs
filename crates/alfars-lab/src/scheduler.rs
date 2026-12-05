@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use sha2::{Digest, Sha256};
 
 use alfars_audit::{AuditEngine, AuditEventKind, AuditPayload};
-use alfars_core::temporal::{Clock, Frequency, ResearchCtx, TradingDate, VisibilityCtx};
-use alfars_core::temporal::{Date, DateRange, Duration, ResearchCutoff, Timestamp};
+use alfars_core::time::{Clock, Frequency, ResearchCtx, TradingDate, VisibilityCtx};
+use alfars_core::time::{Date, DateRange, Duration, ResearchCutoff, Timestamp};
 use alfars_data::{
     AssembledDataEnv, ColumnSlice, DataError, DataVersion, DatasetHandle, FieldName, InstrumentId,
     MissingReason, PanelInput, PanelPriceBasis, PanelSpec, PanelWire, ParticipationState,
@@ -300,44 +300,29 @@ pub fn encode_portfolio_request_envelope(
     let maximum_bytes = request
         .max_artifact_bytes()
         .min(PORTFOLIO_REQUEST_MAX_CANONICAL_BYTES);
-    let canonical_len = usize::try_from(alfars_diag::canonical_owner_wire_len(request).map_err(
-        |error| {
-            LabError::Portfolio(alfars_portfolio::PortfolioError::Internal {
-                reason: format!("Portfolio request canonical length failed: {error:?}"),
-            })
-        },
-    )?)
-    .map_err(|_| {
-        portfolio_transport_resource("Portfolio request canonical length exceeds usize")
+    let canonical_len = alfars_core::codec::wire::canonical_wire_len(request).map_err(|error| {
+        LabError::Portfolio(alfars_portfolio::PortfolioError::Internal {
+            reason: format!("Portfolio request canonical length failed: {error}"),
+        })
     })?;
     if canonical_len > maximum_bytes {
         return Err(portfolio_transport_resource(format!(
             "Portfolio request canonical bytes exceed the {maximum_bytes}-byte request cap"
         )));
     }
-    let (profiled_payload, _, encoder_peak) = alfars_diag::canonical_owner_wire_allocation(request)
-        .map_err(|error| {
-            LabError::Portfolio(alfars_portfolio::PortfolioError::Internal {
-                reason: format!("Portfolio request allocation profile failed: {error:?}"),
-            })
-        })?;
-    if profiled_payload != canonical_len as u64 {
-        return Err(LabError::Internal(
-            "Portfolio request canonical allocation profile changed its payload length".into(),
-        ));
-    }
-    let task_cap = request.max_task_allocation_bytes() as u64;
-    if encoder_peak > task_cap {
+    let task_cap = request.max_task_allocation_bytes();
+    if canonical_len > task_cap {
         return Err(portfolio_transport_resource(format!(
-            "Portfolio request encoder requires {encoder_peak} bytes, task cap is {task_cap}"
+            "Portfolio request encoder requires {canonical_len} bytes, task cap is {task_cap}"
         )));
     }
     let canonical =
-        alfars_diag::canonical_owner_wire_bounded(request, encoder_peak).map_err(|error| {
-            LabError::Portfolio(alfars_portfolio::PortfolioError::Internal {
-                reason: format!("Portfolio request canonical encoding failed: {error:?}"),
-            })
-        })?;
+        alfars_core::codec::wire::canonical_wire_bounded(request, maximum_bytes.min(task_cap))
+            .map_err(|error| {
+                LabError::Portfolio(alfars_portfolio::PortfolioError::Internal {
+                    reason: format!("Portfolio request canonical encoding failed: {error}"),
+                })
+            })?;
     if canonical.len() != canonical_len {
         return Err(LabError::Internal(
             "Portfolio request canonical length changed during encoding".into(),
@@ -376,7 +361,7 @@ pub fn decode_portfolio_request_envelope(
     }
     let canonical = decode_base64url_no_pad(payload, PORTFOLIO_REQUEST_MAX_CANONICAL_BYTES)?;
     let request: alfars_portfolio::PortfolioRunRequest =
-        alfars_diag::decode_canonical_owner_wire(&canonical).map_err(|_| {
+        alfars_core::codec::wire::decode_canonical_wire(&canonical).map_err(|_| {
             portfolio_transport_format("noncanonical alfars-portfolio-request-v1 owner wire")
         })?;
     request.validate().map_err(LabError::Portfolio)?;
@@ -1076,12 +1061,12 @@ pub fn run_book(inputs: &[String]) -> Result<String, LabError> {
     }
     let sig: serde_json::Value = serde_json::from_str(&inputs[0])
         .map_err(|e| LabError::Internal(format!("signals json invalid: {e}")))?;
-    let rows: Vec<alfars_core::temporal::TradingDate> = sig["rows"]
+    let rows: Vec<alfars_core::time::TradingDate> = sig["rows"]
         .as_array()
         .map(|a| {
             a.iter()
                 .filter_map(|v| v.as_u64())
-                .map(alfars_core::temporal::TradingDate::from_days)
+                .map(alfars_core::time::TradingDate::from_days)
                 .collect()
         })
         .unwrap_or_default();
@@ -1112,7 +1097,7 @@ pub fn run_book(inputs: &[String]) -> Result<String, LabError> {
     let covv: serde_json::Value = serde_json::from_str(&inputs[5])
         .map_err(|e| LabError::Internal(format!("cov json invalid: {e}")))?;
     let model = alfars_risk::model::RiskModelId::new(covv["model"].as_u64().unwrap_or(0));
-    let at = alfars_core::temporal::Timestamp::from_u64(covv["at"].as_u64().unwrap_or(0));
+    let at = alfars_core::time::Timestamp::from_micros(covv["at"].as_u64().unwrap_or(0));
     let flat: Vec<f64> = covv["matrix"]
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
@@ -1210,7 +1195,7 @@ impl alfars_strat::Signal for StaticSignal {
         alfars_strat::InfoSet::All
     }
     fn health(&self) -> alfars_strat::SignalHealth {
-        alfars_strat::SignalHealth::new(Some(alfars_core::temporal::Timestamp::from_u64(0)), 0.0)
+        alfars_strat::SignalHealth::new(Some(alfars_core::time::Timestamp::from_micros(0)), 0.0)
     }
     fn version(&self) -> String {
         self.version.clone()
@@ -1850,7 +1835,11 @@ fn mine_phase_evaluator_inputs(
     let last = dates
         .last()
         .ok_or_else(|| LabError::Internal("Mine label date axis is empty".into()))?;
-    let window = DateRange::new(first.date(), last.date())
+    let first_date = Date::try_from(*first)
+        .map_err(|e| LabError::Internal(format!("Mine label start date invalid: {e}")))?;
+    let last_date = Date::try_from(*last)
+        .map_err(|e| LabError::Internal(format!("Mine label end date invalid: {e}")))?;
+    let window = DateRange::new(first_date, last_date)
         .ok_or_else(|| LabError::Internal("Mine label window is invalid".into()))?;
     let mut returns = Vec::new();
     returns
@@ -2486,11 +2475,16 @@ fn run_mine_with_wire(
         .map_err(|error| LabError::Internal(format!("MineRun request invalid: {error}")))?;
     preflight_mine_operator_request(&request)?;
     let cutoff_date = match research_ctx.cutoff() {
-        ResearchCutoff::Instant(value) => Date::from_timestamp(&value),
-        ResearchCutoff::Date(value) => value.date(),
+        ResearchCutoff::Instant(value) => value
+            .date_in(alfars_core::time::MarketTz::Utc)
+            .map_err(|e| LabError::Internal(format!("research cutoff out of range: {e}")))?,
+        ResearchCutoff::Date(value) => Date::try_from(value)
+            .map_err(|e| LabError::Internal(format!("research cutoff out of range: {e}")))?,
     };
-    if request.validation.end > cutoff_date
-        || request.test.is_some_and(|window| window.end > cutoff_date)
+    if request.validation.end() > cutoff_date
+        || request
+            .test
+            .is_some_and(|window| window.end() > cutoff_date)
     {
         return Err(LabError::Lookahead {
             detail: "MineRun validation/test declaration exceeds the research cutoff".into(),
@@ -3658,7 +3652,7 @@ pub fn assemble_factor_panel(
         None => None,
         Some(mask) => {
             let mut by_day: std::collections::BTreeMap<
-                alfars_core::temporal::Date,
+                alfars_core::time::Date,
                 std::collections::BTreeSet<InstrumentId>,
             > = std::collections::BTreeMap::new();
             for (day, bits) in mask.days.iter().zip(mask.members.iter()) {
@@ -3675,14 +3669,17 @@ pub fn assemble_factor_panel(
             let members = panel
                 .dates()
                 .iter()
-                .map(|td| {
-                    by_day.get(&td.date()).cloned().ok_or_else(|| {
-                        LabError::Internal(
-                            "participation mask day mismatch: panel date absent from the \
-                             mask axis (cr-066 calendar divergence)"
-                                .into(),
-                        )
-                    })
+                .map(|&td| {
+                    Date::try_from(td)
+                        .ok()
+                        .and_then(|d| by_day.get(&d).cloned())
+                        .ok_or_else(|| {
+                            LabError::Internal(
+                                "participation mask day mismatch: panel date absent from the \
+                                 mask axis (cr-066 calendar divergence)"
+                                    .into(),
+                            )
+                        })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             Some(alfars_expr::eval::Participation {
@@ -4216,8 +4213,9 @@ fn materialization_chunks(
     let days: Vec<Date> = calendar
         .semantics()
         .trading_days_in(window)
-        .into_iter()
-        .map(|day| day.date())
+        .iter()
+        .copied()
+        .filter_map(|day| Date::try_from(day).ok())
         .collect();
     chunk_trading_days(&days, chunk_sessions, window)
 }
@@ -4440,8 +4438,9 @@ pub fn materialize_dataset_columns_on_demand(
         .map(|cal| {
             cal.semantics()
                 .trading_days_in(window)
-                .into_iter()
-                .map(|day| day.date())
+                .iter()
+                .copied()
+                .filter_map(|day| Date::try_from(day).ok())
                 .collect()
         })
         .unwrap_or_default();
@@ -4595,8 +4594,8 @@ fn audit_materialization(
                 "ondemand-materialize:{}:{}:{}..{}:{}",
                 task_id.as_str(),
                 dataset,
-                window.start.days(),
-                window.end.days(),
+                window.start().days(),
+                window.end().days(),
                 version.fingerprint
             )),
         )
@@ -4929,10 +4928,10 @@ pub fn validate_task_windows(
                             |error| LabError::Internal(format!("MineRun request invalid: {error}")),
                         )?;
                         DateRange::new(
-                            request.train.start,
+                            request.train.start(),
                             request
                                 .test
-                                .map_or(request.validation.end, |window| window.end),
+                                .map_or(request.validation.end(), |window| window.end()),
                         )
                         .ok_or_else(|| LabError::Internal("MineRun window invalid".into()))
                     })
@@ -4941,7 +4940,7 @@ pub fn validate_task_windows(
             _ => None,
         };
         if let Some(r) = range
-            && (r.start < dr.start || r.end > dr.end)
+            && (r.start() < dr.start() || r.end() > dr.end())
         {
             return Err(LabError::Internal(format!(
                 "task '{}' window outside data_range (lab I-21)",
@@ -5987,7 +5986,8 @@ pub(super) fn factor_allocation_plan_with_source(
     let cells = (dates as u64)
         .checked_mul(instruments as u64)
         .ok_or_else(overflow)?;
-    let source_bytes = alfars_core::resource::live_bytes(source).map_err(|_| overflow())? as u64;
+    let source_bytes = alfars_core::codec::canonical_json::canonical_json_exact_len(source)
+        .map_err(|_| overflow())? as u64;
     let axes = (dates as u64)
         .checked_mul(8192)
         .and_then(|v| v.checked_add((instruments as u64).checked_mul(32768)?))
@@ -6892,7 +6892,7 @@ pub(super) fn assemble_factor_backtest_record(
         mask_fingerprint: factor.mask_fingerprint(),
         cutoff_fingerprint,
         generation: research_ctx.generation() as u64,
-        code_git_hash: alfars_core::build_info::git_hash().into(),
+        code_git_hash: alfars_core::provenance::git_hash().into(),
         config: spec,
         test_declaration_fingerprint,
         return_caliber: caliber,
@@ -7111,7 +7111,7 @@ mod tests {
 
     use super::*;
     use crate::records::{FactorBacktestEngine, FactorResearchPriceCoordinate};
-    use alfars_core::temporal::FrozenClock;
+    use alfars_core::time::FrozenClock;
     use alfars_data::StorageHandle;
     use alfars_executor::FactorLag;
     use alfars_expr::deps::DependencyGraph;
@@ -8539,7 +8539,7 @@ mod tests {
         // cr-057beta §E: the station signature carries the dispatch context
         // (data env / audit / task id / clock); the inline path uses none of
         // them beyond pass-through.
-        let clock = alfars_core::temporal::FrozenClock::new(Timestamp::from_u64(1_000_000));
+        let clock = alfars_core::time::FrozenClock::new(Timestamp::from_micros(1_000_000));
         let mut audit = AuditEngine::new(
             &clock,
             alfars_audit::SignerHandle::new(),
@@ -8736,7 +8736,7 @@ mod tests {
                 price: 10.0,
                 fees: 0.0,
                 status: alfars_executor::FillStatus::Filled,
-                at: alfars_core::temporal::Timestamp::from_micros(86_400_000_000),
+                at: alfars_core::time::Timestamp::from_micros(86_400_000_000),
                 event_id: None,
             },
             alfars_executor::Fill {
@@ -8746,7 +8746,7 @@ mod tests {
                 price: 20.0,
                 fees: 0.0,
                 status: alfars_executor::FillStatus::Filled,
-                at: alfars_core::temporal::Timestamp::from_micros(86_400_000_000),
+                at: alfars_core::time::Timestamp::from_micros(86_400_000_000),
                 event_id: None,
             },
         ];
@@ -8845,7 +8845,7 @@ mod tests {
     fn matrix_screen_legacy_fill_shape_rejected() {
         // CR-060 retires inline matrices and all fill-forward normalization.
         // The old envelope is retained only as a rejection anchor.
-        let clock = FrozenClock::new(Timestamp::from_u64(1_000_000));
+        let clock = FrozenClock::new(Timestamp::from_micros(1_000_000));
         let error = run_matrix_screen(
             &matrix_screen_inputs("Compound"),
             &[],
@@ -8859,7 +8859,7 @@ mod tests {
     #[test]
     fn matrix_screen_legacy_envelope_rejected() {
         // A persisted pre-CR-060 matrix envelope cannot enter a fresh run.
-        let clock = FrozenClock::new(Timestamp::from_u64(1_000_000));
+        let clock = FrozenClock::new(Timestamp::from_micros(1_000_000));
         let inputs = matrix_screen_inputs("Compound");
         assert!(run_matrix_screen(&inputs, &[], None, test_research_ctx(&clock)).is_err());
         assert!(run_matrix_screen(&inputs[..4], &[], None, test_research_ctx(&clock)).is_err());
@@ -8870,7 +8870,7 @@ mod tests {
 
     #[test]
     fn matrix_screen_legacy_additive_envelope_rejected() {
-        let clock = FrozenClock::new(Timestamp::from_u64(1_000_000));
+        let clock = FrozenClock::new(Timestamp::from_micros(1_000_000));
         assert!(
             run_matrix_screen(
                 &matrix_screen_inputs("Additive"),
@@ -9516,7 +9516,7 @@ mod tests {
             let slice = env
                 .pool
                 .slice(
-                    &VisibilityCtx::Prod(alfars_core::temporal::ProdCtx),
+                    &VisibilityCtx::Prod(alfars_core::time::ProdCtx),
                     &dataset,
                     alfars_data::sources::stable_instrument_id(symbol),
                     window,
@@ -10300,8 +10300,8 @@ mod tests {
                 .map(|s| alfars_data::sources::stable_instrument_id(s))
                 .collect::<Vec<_>>();
             axis.sort();
-            let visibility = alfars_core::temporal::ResearchCtx::new(
-                alfars_core::temporal::ResearchCutoff::Instant(as_of),
+            let visibility = alfars_core::time::ResearchCtx::new(
+                alfars_core::time::ResearchCutoff::Instant(as_of),
                 1,
             );
             let observed = factor_market_role(
@@ -10420,7 +10420,7 @@ mod tests {
             GateEvidence {
                 definition_doc: "Phase One immutable owner input".into(),
                 inspection_report: "strict factor report".into(),
-                code_id: alfars_core::build_info::git_hash().into(),
+                code_id: alfars_core::provenance::git_hash().into(),
                 dependency_data: vec![DatasetHandle::new(1)],
                 version: "phase-one-owner-1".into(),
                 author: "alfars".into(),
@@ -11587,7 +11587,7 @@ mod tests {
         let binding_bytes = binding.encode_canonical().expect("binding owner encode");
         assert_eq!(
             binding_bytes,
-            alfars_diag::canonical_owner_wire(&binding)
+            alfars_core::codec::wire::canonical_wire(&binding)
                 .expect("streaming binding codec preserves canonical bytes")
         );
         let phase_one = crate::factor_warehouse::prepare_phase_one_artifacts(
@@ -11608,32 +11608,6 @@ mod tests {
                 binding: binding.clone(),
             };
             let strict_json = strict_output.encode().expect("real strict task payload");
-            for (json, expected_heap) in [
-                (
-                    &factor_json,
-                    alfars_diag::canonical_owner_wire_allocation(&factor)
-                        .unwrap()
-                        .1,
-                ),
-                (
-                    &backtest_json,
-                    alfars_diag::canonical_owner_wire_allocation(&backtest)
-                        .unwrap()
-                        .1,
-                ),
-                (
-                    &strict_json,
-                    alfars_diag::canonical_owner_wire_allocation(&strict_output)
-                        .unwrap()
-                        .1,
-                ),
-            ] {
-                assert_eq!(
-                    alfars_diag::json_owner_wire_heap_profile(json.as_bytes()).unwrap(),
-                    expected_heap,
-                    "JSON scan must retain the complete real owner's codec shape",
-                );
-            }
             assert!(
                 factor_json.contains("null"),
                 "real lagged input carries missing cells"
@@ -15113,7 +15087,7 @@ frequency = "1d"
             FieldName::new("total_assets_q_asof"),
             FieldName::new("total_hldr_eqy_exc_min_int_asof"),
         ];
-        let raw_window = alfars_core::temporal::DateRange::new(
+        let raw_window = alfars_core::time::DateRange::new(
             parse_date(WINDOW.0).expect("window start"),
             parse_date(WINDOW.1).expect("window end"),
         )

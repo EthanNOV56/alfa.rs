@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
-use alfars_core::temporal::{Frequency, ResampleRule};
+use alfars_core::time::{Frequency, ResampleRule};
 use alfars_data::FieldName;
 
 use super::ast::{
@@ -964,7 +964,7 @@ fn validate_node(
             // pure-Q1 subtree, but a mixed subtree already failed at its own
             // node; the boundary does not exempt descendants.
             let from = child(0).frequency;
-            alfars_core::temporal::check_frequency(&from, target, rule)
+            alfars_core::time::check_frequency(from, *target, *rule)
                 .map_err(|_| FactorError::FrequencyGuardrail { from, to: *target })?;
             NodeMeta {
                 dtype: child(0).dtype,

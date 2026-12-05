@@ -8,7 +8,7 @@ use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
-use alfars_core::temporal::{Date, DateRange, Timestamp};
+use alfars_core::time::{Date, DateRange, Timestamp};
 use alfars_lab::{
     AlfarsLab, ErrorClass, LabError, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
 };
@@ -125,7 +125,7 @@ pub(crate) fn load_market_panel_py(
     let date_strs: Vec<String> = panel
         .dates
         .iter()
-        .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
+        .map(crate::conversions::fmt_trading_day)
         .collect();
     dict.set_item("dates", date_strs)?;
     dict.set_item("codes", panel.codes)?;
@@ -173,7 +173,7 @@ impl PyDataNS {
             retry: RetryPolicy {
                 error_class: ErrorClass::NonRetryable,
                 max_attempts: 0,
-                backoff: alfars_core::temporal::Duration::from_micros(0),
+                backoff: alfars_core::time::Duration::from_micros(0),
             },
             depends_on: Vec::new(),
         };
@@ -281,10 +281,17 @@ impl PyDataNS {
         let lab_ref = self.lab.borrow(py);
         let cutoff_date = {
             let lab = checked_lab(&lab_ref.inner)?;
-            lab.research_as_of().map_err(lab_err)?.map(|as_of| {
-                let day = (as_of.micros() / 86_400_000_000) as u32;
-                Date::from_days(day).as_naive()
-            })
+            lab.research_as_of()
+                .map_err(lab_err)?
+                .map(|as_of| {
+                    as_of
+                        .date_in(alfars_core::time::MarketTz::Utc)
+                        .and_then(chrono::NaiveDate::try_from)
+                        .map_err(|e| {
+                            PyValueError::new_err(format!("research cutoff out of range: {e}"))
+                        })
+                })
+                .transpose()?
         };
         let session_range = lab_ref
             .session
@@ -337,15 +344,20 @@ impl PyDataNS {
         let cal = env
             .bound_calendar()
             .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
-        let full_range = DateRange {
-            start: Date::from_days(0),
-            end: Date::from_days(u32::MAX),
-        };
+        let full_range = DateRange::new(Date::from_days(0), Date::from_days(u32::MAX))
+            .ok_or_else(|| PyRuntimeError::new_err("invalid full date range"))?;
         let dates: Vec<chrono::NaiveDate> = cal
             .semantics()
             .trading_days_in(full_range)
+            .iter()
+            .copied()
+            .map(|d| {
+                Date::try_from(d)
+                    .and_then(chrono::NaiveDate::try_from)
+                    .map_err(|e| PyValueError::new_err(format!("trading date out of range: {e}")))
+            })
+            .collect::<PyResult<Vec<_>>>()?
             .into_iter()
-            .map(|d| d.date().as_naive())
             .filter(|&d| {
                 eff_start.is_none_or(|s| d >= s)
                     && eff_end.is_none_or(|e| d <= e)

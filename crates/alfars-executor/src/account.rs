@@ -4,7 +4,7 @@ use crate::error::ExecError;
 use crate::facts::PositionReceipt;
 use crate::order::{Order, OrderSide};
 use crate::{ExecReport, Fill, FillStatus};
-use alfars_core::temporal::{Date, Timestamp};
+use alfars_core::time::{Date, Timestamp};
 use alfars_data::InstrumentId;
 use std::sync::{Arc, Mutex};
 
@@ -281,7 +281,7 @@ mod lane4_tests {
                 AccountId(1),
                 MatchingDecl::default_bar(),
                 CostModelId(0),
-                &alfars_core::temporal::FrozenClock::new(Timestamp(1)),
+                &alfars_core::time::FrozenClock::new(Timestamp(1)),
                 None,
             ),
             at: Timestamp(1),

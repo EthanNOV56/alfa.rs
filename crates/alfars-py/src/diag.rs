@@ -1,7 +1,7 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use alfars_core::temporal::{Duration, TradingDate};
+use alfars_core::time::{Duration, TradingDate};
 use alfars_lab::{DiagReport, RetryPolicy};
 
 use super::factor::{

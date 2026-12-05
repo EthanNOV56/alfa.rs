@@ -13,7 +13,7 @@ pub use factor_evidence::*;
 pub use strat::*;
 
 use alfars_core::contracts::audit_ids::ArchiveId;
-use alfars_core::temporal::{Clock, DateRange, ResearchCutoff, Timestamp, TradingDate};
+use alfars_core::time::{Clock, DateRange, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::{ColumnSlice, InstrumentId, MissingReason};
 use alfars_executor::research::{BacktestReport, FreezeEvent};
 use alfars_executor::{ExecSessionId, Fill, FillStatus};
@@ -183,10 +183,11 @@ impl DiagEngine {
         factor: &alfars_expr::FactorId,
         retired_flat_form: bool,
     ) -> FactorTestReport {
-        let window = DateRange {
-            start: alfars_core::temporal::Date(1),
-            end: alfars_core::temporal::Date(100),
-        };
+        let window = DateRange::new(
+            alfars_core::time::Date::from_days(1),
+            alfars_core::time::Date::from_days(100),
+        )
+        .expect("constant DateRange(1..=100) is valid"); // policy: allow-expect
         let leak = self.violates_cutoff(TradingDate(100));
         let mut checks = Vec::new();
         if retired_flat_form {
@@ -239,9 +240,12 @@ impl DiagEngine {
                 threshold: 0.0,
                 reason,
             });
-            let window = panel_window(panel).unwrap_or(DateRange {
-                start: alfars_core::temporal::Date(1),
-                end: alfars_core::temporal::Date(1),
+            let window = panel_window(panel).unwrap_or_else(|| {
+                DateRange::new(
+                    alfars_core::time::Date::from_days(1),
+                    alfars_core::time::Date::from_days(1),
+                )
+                .expect("constant DateRange(1..=1) is valid") // policy: allow-expect
             });
             return self.report_skeleton(
                 factor,
@@ -795,12 +799,26 @@ pub struct DiagReportParts {
     pub parts: Vec<DiagPart>,
 }
 
-pub use alfars_core::owner_wire::{
-    DiagError, canonical_owner_wire, canonical_owner_wire_allocation, canonical_owner_wire_bounded,
-    canonical_owner_wire_decode_allocation, canonical_owner_wire_len,
-    canonical_owner_wire_scratch_upper_bound, decode_canonical_owner_wire,
-    json_owner_wire_heap_profile,
-};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagError {
+    CutoffViolation,
+    UnknownSubject,
+    OosReuse,
+    InvalidInput,
+    ResourceLimit,
+    Internal,
+}
+
+impl From<alfars_core::codec::wire::WireError> for DiagError {
+    fn from(error: alfars_core::codec::wire::WireError) -> Self {
+        match error {
+            alfars_core::codec::wire::WireError::InvalidInput
+            | alfars_core::codec::wire::WireError::NonCanonical => Self::InvalidInput,
+            alfars_core::codec::wire::WireError::SizeLimit => Self::ResourceLimit,
+            alfars_core::codec::wire::WireError::Internal => Self::Internal,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactorTestReport {
@@ -1878,8 +1896,8 @@ fn panel_window(panel: &FactorPanelInput) -> Option<DateRange> {
     let first = panel.dates.first()?;
     let last = panel.dates.last()?;
     DateRange::new(
-        alfars_core::temporal::Date::from_days(first.days() as u32),
-        alfars_core::temporal::Date::from_days(last.days() as u32),
+        alfars_core::time::Date::from_days(first.days() as u32),
+        alfars_core::time::Date::from_days(last.days() as u32),
     )
 }
 
@@ -2414,7 +2432,7 @@ pub fn layer_metrics_of(factor: &[f64], fwd: &[f64], quantiles: usize) -> LayerM
 #[cfg(test)]
 mod lane4_tests {
     use super::*;
-    use alfars_core::temporal::{Date, FrozenClock, Timestamp};
+    use alfars_core::time::{Date, FrozenClock, Timestamp};
     use alfars_executor::ExecSessionId;
     use alfars_risk::RiskModelId;
 
@@ -3278,7 +3296,7 @@ mod lane4_tests {
     #[test]
     fn lane5_exec_cmp_real_measurement() {
         // diag I-16: registered real fill stream -> real computation; unregistered -> explicit NaN.
-        let clock = alfars_core::temporal::FrozenClock::new(Timestamp::from_micros(1_000_000));
+        let clock = alfars_core::time::FrozenClock::new(Timestamp::from_micros(1_000_000));
         let mut engine = DiagEngine::new(&clock, ResearchCutoff::Instant(Timestamp(0)));
         let session = ExecSessionId(7);
         let fills = vec![
@@ -3357,7 +3375,7 @@ mod lane4_tests {
         let returns: Vec<f64> = prices.windows(2).map(|w| w[1] / w[0] - 1.0).collect();
         let model = alfars_risk::RiskModelId(3);
         let mut engine = DiagEngine::new(
-            &alfars_core::temporal::FrozenClock::new(Timestamp::from_micros(1_000_000)),
+            &alfars_core::time::FrozenClock::new(Timestamp::from_micros(1_000_000)),
             ResearchCutoff::Instant(Timestamp(0)),
         );
         engine.register_risk_series(model, returns.clone());
@@ -3381,7 +3399,7 @@ mod lane4_tests {
     #[test]
     fn lane5_autopsy_real_metrics() {
         // diag I-18: failure_mode/confidence computed by formula (hand-computed golden).
-        let clock = alfars_core::temporal::FrozenClock::new(Timestamp::from_micros(2_000_000));
+        let clock = alfars_core::time::FrozenClock::new(Timestamp::from_micros(2_000_000));
         let engine = DiagEngine::new(&clock, ResearchCutoff::Instant(Timestamp(0)));
         let id = crate::HypothesisId(1);
         let terminal = TerminalMetrics {

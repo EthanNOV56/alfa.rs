@@ -11,7 +11,7 @@ use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError, PyValueError}
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyModule, PyTuple};
 
-use alfars_core::temporal::{DateRange, Timestamp};
+use alfars_core::time::{DateRange, Timestamp};
 use alfars_lab::LabError;
 use alfars_lab::reports::ExecutionSpec;
 use alfars_lab::trial_ledger::{StrategyTrialRecord, TrialLedgerMode, TrialSplitRole};
@@ -58,7 +58,7 @@ pub(crate) fn parse_execution(
 fn resolve_req_contract_multipliers(
     lab: &mut alfars_lab::AlfarsLab,
     spec: &Option<alfars_lab::ContractMultiplierSpec>,
-    dates: &[alfars_core::temporal::TradingDate],
+    dates: &[alfars_core::time::TradingDate],
     symbols: &[String],
     research_cutoff: Timestamp,
     max_bytes: u64,
@@ -75,7 +75,13 @@ fn resolve_req_contract_multipliers(
             if symbols.is_empty() {
                 return Ok(Some(Vec::new()));
             }
-            let window = DateRange::new(first_d.date(), last_d.date())
+            let first_civil = alfars_core::time::Date::try_from(*first_d).map_err(|e| {
+                PyValueError::new_err(format!("contract_multiplier start date invalid: {e}"))
+            })?;
+            let last_civil = alfars_core::time::Date::try_from(*last_d).map_err(|e| {
+                PyValueError::new_err(format!("contract_multiplier end date invalid: {e}"))
+            })?;
+            let window = DateRange::new(first_civil, last_civil)
                 .ok_or_else(|| PyValueError::new_err("contract_multiplier window invalid"))?;
             let panel = alfars_lab::t2_weights::load_market_panel(
                 lab,
@@ -293,11 +299,13 @@ fn run_closed_loop_opt_dict(
         }
         None => None,
     };
-    let mult_dates: Vec<alfars_core::temporal::TradingDate> = if let Some(wr) = win_range {
+    let mult_dates: Vec<alfars_core::time::TradingDate> = if let Some(wr) = win_range {
+        let start_td = alfars_core::time::TradingDate::from(wr.start());
+        let end_td = alfars_core::time::TradingDate::from(wr.end());
         dates
             .iter()
             .copied()
-            .filter(|d| d.date() >= wr.start && d.date() <= wr.end)
+            .filter(|&d| d >= start_td && d <= end_td)
             .collect()
     } else {
         dates.clone()
@@ -613,7 +621,7 @@ fn run_explicit_weights_dict(
     for date in &dates {
         let parsed = alfars_lab::scheduler::parse_date(date)
             .map_err(|error| PyValueError::new_err(format!("{error:?}")))?;
-        parsed_dates.push(alfars_core::temporal::TradingDate::from_days(u64::from(
+        parsed_dates.push(alfars_core::time::TradingDate::from_days(u64::from(
             parsed.days(),
         )));
     }
@@ -1007,7 +1015,7 @@ pub(crate) fn backtest_impl<'py>(
             .inner
             .dates
             .iter()
-            .map(|d| alfars_lab::t2_weights::format_ymd(d.date()))
+            .map(crate::conversions::fmt_trading_day)
             .collect();
         let syms = opt_res.inner.symbols.clone();
         let vals = opt_res.inner.values.clone();

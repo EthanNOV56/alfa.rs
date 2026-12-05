@@ -310,7 +310,7 @@ impl PyOptimizeConfig {
                 retry: alfars_lab::RetryPolicy {
                     error_class: alfars_lab::ErrorClass::NonRetryable,
                     max_attempts: 0,
-                    backoff: alfars_core::temporal::Duration::from_micros(0),
+                    backoff: alfars_core::time::Duration::from_micros(0),
                 },
                 depends_on: vec![],
             },

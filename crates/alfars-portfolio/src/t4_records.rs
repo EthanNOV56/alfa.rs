@@ -1,14 +1,14 @@
 //! Durable T4 order, fill, account, resource, and root result carriers.
 
 use super::{
-    PortfolioExecutionId, PortfolioFillId, PortfolioMarketReplayId, PortfolioOrderId,
+    OrderSide, PortfolioExecutionId, PortfolioFillId, PortfolioMarketReplayId, PortfolioOrderId,
     PortfolioPreparationId, PortfolioPriceSnapshotId, PortfolioRuleSnapshotId, PortfolioRunId,
-    PortfolioRunRequest, PortfolioTargetId, PortfolioTargetSnapshot, Side,
+    PortfolioRunRequest, PortfolioTargetId, PortfolioTargetSnapshot,
 };
 use crate::PortfolioError;
 use alfars_core::contracts::exec_decls::{BacktestReport, OrderExecutionModel};
 use alfars_core::ids::InstrumentId;
-use alfars_core::temporal::{Timestamp, TradingDate};
+use alfars_core::time::{Timestamp, TradingDate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,18 +59,16 @@ pub enum PortfolioRejectReason {
 pub struct PortfolioOrderRecord {
     order_id: PortfolioOrderId,
     target_id: PortfolioTargetId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     date_binding_fingerprint: String,
     parent_ordinal: u32,
     child_ordinal: u32,
     instrument: InstrumentId,
-    side: Side,
+    side: OrderSide,
     requested_quantity: u64,
     released_quantity: u64,
     submitted_at: Timestamp,
     deadline_at: Timestamp,
     disposition: PortfolioOrderDisposition,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     deterministic_fingerprint: String,
 }
 
@@ -82,7 +80,7 @@ struct PortfolioOrderIdentity<'a> {
     parent_ordinal: u32,
     child_ordinal: u32,
     instrument: InstrumentId,
-    side: Side,
+    side: OrderSide,
     requested_quantity: u64,
     submitted_at: Timestamp,
     deadline_at: Timestamp,
@@ -97,7 +95,7 @@ struct UnsignedPortfolioOrder<'a> {
     parent_ordinal: u32,
     child_ordinal: u32,
     instrument: InstrumentId,
-    side: Side,
+    side: OrderSide,
     requested_quantity: u64,
     released_quantity: u64,
     submitted_at: Timestamp,
@@ -115,7 +113,7 @@ impl PortfolioOrderRecord {
         parent_ordinal: u32,
         child_ordinal: u32,
         instrument: InstrumentId,
-        side: Side,
+        side: OrderSide,
         requested_quantity: u64,
         released_quantity: u64,
         submitted_at: Timestamp,
@@ -163,7 +161,7 @@ impl PortfolioOrderRecord {
     pub fn instrument(&self) -> InstrumentId {
         self.instrument
     }
-    pub fn side(&self) -> Side {
+    pub fn side(&self) -> OrderSide {
         self.side
     }
     pub fn requested_quantity(&self) -> u64 {
@@ -315,15 +313,13 @@ impl PortfolioOrderRecord {
 pub struct PortfolioFillRecord {
     fill_id: PortfolioFillId,
     order_id: PortfolioOrderId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     event_fingerprint: String,
     instrument: InstrumentId,
-    side: Side,
+    side: OrderSide,
     quantity: u64,
     price_ticks: i64,
     fee_cny: f64,
     at: Timestamp,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     deterministic_fingerprint: String,
 }
 
@@ -345,7 +341,7 @@ struct UnsignedPortfolioFill<'a> {
     order_id: &'a PortfolioOrderId,
     event_fingerprint: &'a str,
     instrument: InstrumentId,
-    side: Side,
+    side: OrderSide,
     quantity: u64,
     price_ticks: i64,
     fee_cny_bits: u64,
@@ -360,7 +356,7 @@ impl PortfolioFillRecord {
         level_ordinal: u32,
         fill_ordinal: u32,
         instrument: InstrumentId,
-        side: Side,
+        side: OrderSide,
         quantity: u64,
         price_ticks: i64,
         fee_cny: f64,
@@ -398,7 +394,7 @@ impl PortfolioFillRecord {
     pub fn instrument(&self) -> InstrumentId {
         self.instrument
     }
-    pub fn side(&self) -> Side {
+    pub fn side(&self) -> OrderSide {
         self.side
     }
     pub fn quantity(&self) -> u64 {
@@ -504,7 +500,6 @@ impl PortfolioFillRecord {
 pub struct PortfolioTargetPositionRecord {
     target_id: PortfolioTargetId,
     at: Timestamp,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     date_binding_fingerprint: String,
     instrument: InstrumentId,
     quantity: u64,
@@ -512,7 +507,6 @@ pub struct PortfolioTargetPositionRecord {
     sizing_price_ticks: i64,
     price_scale: i64,
     value_cny: f64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     deterministic_fingerprint: String,
 }
 
@@ -645,13 +639,9 @@ pub struct PortfolioDailySnapshot {
     date: TradingDate,
     cash_cny: f64,
     nav_cny: f64,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     positions: Vec<(InstrumentId, u64)>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     available_positions: Vec<(InstrumentId, u64)>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     pending_order_ids: Vec<PortfolioOrderId>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     deterministic_fingerprint: String,
 }
 
@@ -778,7 +768,6 @@ pub struct PortfolioLotRecord {
     available_on: TradingDate,
     quantity: u64,
     source_fill_id: PortfolioFillId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     deterministic_fingerprint: String,
 }
 
@@ -1007,26 +996,18 @@ impl PortfolioResourcePlan {
 #[serde(deny_unknown_fields)]
 pub struct PortfolioPreparationRecord {
     id: PortfolioPreparationId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     request_fingerprint: String,
     target_id: PortfolioTargetId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     target_fingerprint: String,
     market_replay_id: PortfolioMarketReplayId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     market_replay_fingerprint: String,
     price_snapshot_id: PortfolioPriceSnapshotId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     price_snapshot_fingerprint: String,
     rule_snapshot_id: PortfolioRuleSnapshotId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     rule_snapshot_fingerprint: String,
     resource_plan: PortfolioResourcePlan,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     input_binding_fingerprints: Vec<String>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     producer_code_hash: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     deterministic_fingerprint: String,
 }
 
@@ -1065,7 +1046,7 @@ impl PortfolioPreparationRecord {
             b"alfars.portfolio.producer\0",
             &(
                 env!("CARGO_PKG_VERSION"),
-                alfars_core::build_info::git_hash(),
+                alfars_core::provenance::git_hash(),
                 "portfolio-t4-preparation-v1",
             ),
         )?;
@@ -1229,7 +1210,7 @@ fn portfolio_owner_fingerprint<T: Serialize>(
     domain: &[u8],
     value: &T,
 ) -> Result<String, PortfolioError> {
-    let payload = alfars_core::owner_wire::canonical_owner_wire(value).map_err(|error| {
+    let payload = alfars_core::codec::wire::canonical_wire(value).map_err(|error| {
         PortfolioError::Internal {
             reason: format!("Portfolio owner canonical encoding failed: {error:?}"),
         }
@@ -1264,17 +1245,12 @@ pub enum PortfolioDependencyRole {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortfolioDependencyEdge {
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     from_commitment: String,
     ordinal: u32,
     role: PortfolioDependencyRole,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     to_kind: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     to_id: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     to_fingerprint: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     deterministic_fingerprint: String,
 }
 
@@ -1381,22 +1357,15 @@ pub struct PortfolioExecutionRecord {
     market_replay_id: PortfolioMarketReplayId,
     price_snapshot_id: PortfolioPriceSnapshotId,
     rule_snapshot_id: PortfolioRuleSnapshotId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     target_positions: Vec<PortfolioTargetPositionRecord>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     orders: Vec<PortfolioOrderRecord>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     fills: Vec<PortfolioFillRecord>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     terminal_lots: Vec<PortfolioLotRecord>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     daily: Vec<PortfolioDailySnapshot>,
     terminal_cash_cny: f64,
     terminal_nav_cny: f64,
     report: BacktestReport,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     producer_code_hash: String,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     deterministic_fingerprint: String,
 }
 
@@ -1439,7 +1408,7 @@ impl PortfolioExecutionRecord {
             b"alfars.portfolio.producer\0",
             &(
                 env!("CARGO_PKG_VERSION"),
-                alfars_core::build_info::git_hash(),
+                alfars_core::provenance::git_hash(),
                 "portfolio-t4-execution-v1",
             ),
         )?;
@@ -1732,31 +1701,22 @@ impl PortfolioExecutionRecord {
 #[serde(deny_unknown_fields)]
 pub struct PortfolioRunRecord {
     id: PortfolioRunId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     semantic_commitment: String,
     preparation_id: PortfolioPreparationId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     request_fingerprint: String,
     request: PortfolioRunRequest,
     target_id: PortfolioTargetId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     target_fingerprint: String,
     market_replay_id: PortfolioMarketReplayId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     market_replay_fingerprint: String,
     price_snapshot_id: PortfolioPriceSnapshotId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     price_snapshot_fingerprint: String,
     rule_snapshot_id: PortfolioRuleSnapshotId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     rule_snapshot_fingerprint: String,
     execution_id: PortfolioExecutionId,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     execution_fingerprint: String,
     resource_plan: PortfolioResourcePlan,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_vec")]
     dependency_edges: Vec<PortfolioDependencyEdge>,
-    #[serde(deserialize_with = "alfars_core::resource::deserialize_string")]
     producer_code_hash: String,
     #[serde(skip, default)]
     resolved_target: Option<PortfolioTargetSnapshot>,
@@ -2313,7 +2273,7 @@ fn portfolio_run_producer_code_hash() -> Result<String, PortfolioError> {
         b"alfars.portfolio.producer\0",
         &(
             env!("CARGO_PKG_VERSION"),
-            alfars_core::build_info::git_hash(),
+            alfars_core::provenance::git_hash(),
             "portfolio-t4-run-v1",
         ),
     )
@@ -2324,7 +2284,7 @@ mod target_position_tests {
     use super::PortfolioTargetPositionRecord;
     use crate::PortfolioTargetId;
     use alfars_core::ids::InstrumentId;
-    use alfars_core::temporal::Timestamp;
+    use alfars_core::time::Timestamp;
 
     #[test]
     fn portfolio_t4_target_position_plan_projection_exact() {

@@ -10,7 +10,7 @@ use std::path::Path;
 
 use arrow::array::StringArray;
 
-use alfars_core::temporal::Date;
+use alfars_core::time::Date;
 use alfars_data::dataspec::{ColumnData, DataTable, SessionClock, TableSource};
 use alfars_executor::LotRoundingPolicy;
 use alfars_lab::LabError;

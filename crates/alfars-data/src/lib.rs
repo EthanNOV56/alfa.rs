@@ -106,7 +106,7 @@ mod types;
 pub mod universe;
 
 pub use account_market::*;
-pub use alfars_core::temporal::FieldArrival;
+pub use alfars_core::time::FieldArrival;
 pub use archive::*;
 pub use canonical::*;
 pub use config::*;

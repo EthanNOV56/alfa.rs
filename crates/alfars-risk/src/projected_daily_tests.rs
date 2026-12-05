@@ -29,7 +29,7 @@ fn report(year: i32) -> Arc<DailyStyleReport> {
 
 #[test]
 fn risk_normalization_basis_real() {
-    use alfars_core::temporal::{ResearchCtx, ResearchCutoff, VisibilityCtx};
+    use alfars_core::time::{ResearchCtx, ResearchCutoff, VisibilityCtx};
     use alfars_data::{InstrumentId, Master};
     let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
         .lock()
@@ -340,8 +340,8 @@ fn risk_projected_daily_styles_real_reference() {
     let master = alfars_data::Master::new(&env.archive, &env.registry);
     let pool = env.pool(&master);
     let visibility =
-        alfars_core::temporal::VisibilityCtx::Research(alfars_core::temporal::ResearchCtx::new(
-            alfars_core::temporal::ResearchCutoff::at(
+        alfars_core::time::VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
+            alfars_core::time::ResearchCutoff::at(
                 Timestamp::from_civil_utc(2026, 10, 4, 1, 39, 27, 0).unwrap(),
             ),
             0,

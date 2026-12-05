@@ -2,7 +2,7 @@
 
 use alfars_core::contracts::audit_ids::ApprovalId;
 use alfars_core::contracts::decision_facts::{BreakerVerdictFact, DecisionFact};
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 
 use super::RiskDecision;
 
@@ -28,7 +28,7 @@ pub enum DisposalStep {
         ratio: f64,
     },
     Suspend {
-        duration: alfars_core::temporal::Duration,
+        duration: alfars_core::time::Duration,
     },
     Close,
 }

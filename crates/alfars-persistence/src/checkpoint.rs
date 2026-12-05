@@ -2,7 +2,7 @@
 //! (persistence-surface §1.3/§1.5; algo A-01/A-02).
 
 use alfars_core::ids::DataVersion;
-use alfars_core::temporal::Timestamp;
+use alfars_core::time::Timestamp;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
@@ -1043,7 +1043,7 @@ mod lane4_tests {
     use crate::cache::{CacheMode, CachePolicy, CacheStore};
     use alfars_core::ids::DataVersion;
     use alfars_core::ids::{DatasetHandle, SchemaVersion, StorageHandle};
-    use alfars_core::temporal::{Date, DateRange, ResearchCutoff, Timestamp};
+    use alfars_core::time::{Date, DateRange, ResearchCutoff, Timestamp};
 
     fn store() -> PersistenceStore {
         PersistenceStore::new(StorageHandle(1), "v1".into())
