@@ -341,7 +341,7 @@ def _strat_warehouse_config(tmp_path: Path) -> Path:
 
 def _evidence() -> al.GateEvidence:
     return al.GateEvidence(
-        definition_doc="docs/architecture/verification-and-oracles.md",
+        definition_doc="docs/developer/architecture/verification-and-oracles.md",
         inspection_report="tests/oracles/README.md",
         code_id="src/expr/factor_warehouse.rs",
         dependency_data=[1],

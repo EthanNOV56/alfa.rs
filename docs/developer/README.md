@@ -1,0 +1,11 @@
+# Developer Documentation (`docs/developer/`)
+
+Engineering documentation for `alfa.rs` contributors and maintainers, organized orthogonally into **living design docs** (`architecture/`, `specifications/`, `algorithms/`), an **append-only decision timeline** (`decisions/`), and **internal reference notes** (`reference/`).
+
+| Directory | Scope |
+|---|---|
+| [Architecture](architecture/overview.md) | 19-crate L0→L4 workspace DAG, [per-module target architectures](architecture/modules/README.md), [verification & oracles](architecture/verification-and-oracles.md), and [engineering workflow](architecture/engineering-workflow.md) |
+| [Specifications](specifications/README.md) | Public interface contracts, invariants, truth tables, and wire/serialization specifications |
+| [Algorithms](algorithms/README.md) | Computer-science algorithms, data structures, indexing, complexity, and memory layouts |
+| [Decisions](decisions/README.md) | Append-only timeline of irreversible architecture, specification, and algorithm trade-offs (`ADR-001`–`ADR-007`) |
+| [Reference](reference/lob-experiment.md) | Financial/mathematical model references ([`finmath-models.md`](reference/finmath-models.md), [`lob-experiment.md`](reference/lob-experiment.md)) |

@@ -37,7 +37,7 @@
   <a href="https://github.com/EthanNOV56/alfa.rs/releases">Releases</a>
   |
   <b>Docs</b>:
-  <a href="docs/architecture/overview.md">Architecture</a> ·
+  <a href="docs/developer/architecture/overview.md">Architecture</a> ·
   <a href="docs/user-guide/pit-and-causality.md">PIT &amp; Causality</a> ·
   <a href="docs/user-guide/expression-engine.md">Expressions</a> ·
   <a href="docs/user-guide/optimization-and-risk.md">Optimization</a> ·
@@ -49,7 +49,7 @@
   |
   <b>Workflow</b>:
   <a href="AGENTS.md">AGENTS.md</a> ·
-  <a href="docs/architecture/engineering-workflow.md">Roadmap</a>
+  <a href="docs/developer/architecture/engineering-workflow.md">Roadmap</a>
 </p>
 
 ## alfa.rs: Point-in-Time Quantitative Engine in Rust
@@ -150,7 +150,7 @@ See [`py-alfars/benches/README.md`](py-alfars/benches/README.md) to reproduce al
 
 ## Architecture
 
-`alfa.rs` is structured as a pure virtual **19-crate Cargo workspace** (`crates/*`, `L0` → `L4`) paired with a dedicated `py-alfars/` Python subproject (see [ADR-005](docs/architecture/decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md) and [ADR-006](docs/architecture/decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md)), isolating heavy dependencies (`datafusion`, `lightgbm3`, `clarabel`, `pyo3`, `axum`, `cudarc`) to their owning crates and enforcing layer boundaries mechanically via [`tools/check_policy.py`](tools/check_policy.py).
+`alfa.rs` is structured as a pure virtual **19-crate Cargo workspace** (`crates/*`, `L0` → `L4`) paired with a dedicated `py-alfars/` Python subproject (see [ADR-005](docs/developer/decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md) and [ADR-006](docs/developer/decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md)), isolating heavy dependencies (`datafusion`, `lightgbm3`, `clarabel`, `pyo3`, `axum`, `cudarc`) to their owning crates and enforcing layer boundaries mechanically via [`tools/check_policy.py`](tools/check_policy.py).
 
 <details>
 <summary><b>Workspace DAG &amp; repository layout</b></summary>
@@ -178,10 +178,10 @@ flowchart TB
 | `py-alfars/` | Python package (`alfars/`, `.pyi` stubs), pytest suites, independent math oracles (`tests/oracles/`), Python benchmarks |
 | `examples/` | End-to-end public demos (live AkShare ETFs or `--synthetic` offline fixtures) & example TOML configs |
 | `assets/` | Curated public benchmark catalog (`factor_library/daily-v1.json`: 41 Alpha101/158/191 formulas) & exchange rules |
-| `docs/` | Role-oriented guides (`user-guide/`, `architecture/`, `architecture/decisions/`, `reference/`) |
+| `docs/` | Audience-split documentation (`user-guide/` and `developer/{architecture, specifications, algorithms, decisions, reference}/`) |
 | `tools/` | Minimal workspace policy guard (`check_policy.py`, `policy.toml`: DAG, unsafe audit, diff guard, hygiene) |
 
-Read [`docs/architecture/overview.md`](docs/architecture/overview.md) for the complete crate table and design trade-offs.
+Read [`docs/developer/architecture/overview.md`](docs/developer/architecture/overview.md) for the complete crate table and design trade-offs.
 
 </details>
 
@@ -233,7 +233,7 @@ make bench   # Reproducible Python-vs-Rust benchmark
 
 ## Engineering Discipline & Roadmap
 
-`alfa.rs` is built under a transparent **human-in-the-loop (carbon-silicon)** workflow codified in [`AGENTS.md`](AGENTS.md) and [`docs/architecture/engineering-workflow.md`](docs/architecture/engineering-workflow.md): humans define financial invariants, crate boundaries, and independent mathematical oracles; standard toolchains (`rustfmt`, `clippy`, `cargo-deny`, `ruff`, `pytest`) handle formatting, linting, and advisories, while a minimal [`tools/check_policy.py`](tools/check_policy.py) guards crate layering, `unsafe` allowlists, diff regressions, and OSS hygiene.
+`alfa.rs` is built under a transparent **human-in-the-loop (carbon-silicon)** workflow codified in [`AGENTS.md`](AGENTS.md) and [`docs/developer/architecture/engineering-workflow.md`](docs/developer/architecture/engineering-workflow.md): humans define financial invariants, crate boundaries, and independent mathematical oracles; standard toolchains (`rustfmt`, `clippy`, `cargo-deny`, `ruff`, `pytest`) handle formatting, linting, and advisories, while a minimal [`tools/check_policy.py`](tools/check_policy.py) guards crate layering, `unsafe` allowlists, diff regressions, and OSS hygiene.
 
 Active Phase 2 priorities:
 - Expanding human-authored pure-Python reference oracles (`tests/oracles/`) across PIT joins, Ledoit-Wolf + WLS neutralization, CVXPY/SciPy QP solving, and T+1 execution.

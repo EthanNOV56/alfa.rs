@@ -1,6 +1,6 @@
-# Architecture Decision Records (ADRs)
+# Decision Records (`docs/developer/decisions/`)
 
-Short, durable notes recording **why** non-trivial architectural and financial semantics trade-offs were chosen, and what alternatives were rejected.
+Append-only timeline of durable records explaining **why** non-trivial trade-offs across **architecture**, **specifications**, and **algorithms** were chosen — and what alternatives were rejected. Living current-state documents live separately in [`architecture/`](../architecture/overview.md), [`specifications/`](../specifications/README.md), and [`algorithms/`](../algorithms/README.md).
 
 ## Index
 
@@ -12,6 +12,7 @@ Short, durable notes recording **why** non-trivial architectural and financial s
 | [ADR-004](ADR-004-static-safety-ratchet-and-oracles.md) | Static Safety Ratchet, Supply-Chain Policy & External Math Oracles | Accepted |
 | [ADR-005](ADR-005-virtual-workspace-and-py-alfars-layout.md) | Pure Virtual Cargo Workspace & `py-alfars/` Subproject Layout | Accepted |
 | [ADR-006](ADR-006-orthogonal-primitives-and-vertical-workflows.md) | Orthogonal Quant Primitives, Vertical L3 Workflows & Pure Value-Returning L2 Engines | Implemented (Phase 2 Complete — v0.5.0) |
+| [ADR-007](ADR-007-l0-core-contracts-decomposition.md) | First-Principles L0 Decomposition (`alfars-core`, `alfars-contracts`, `alfars-finmath`) & Legacy Quarantine | Accepted (Target Architecture — Post-v0.5.0) |
 
 ## Format
 

@@ -778,7 +778,7 @@ mod tests {
             candidate.name = format!("genuine {case} boundary");
             candidate.evidence.definition_doc = "docs/user-guide/expression-engine.md".into();
             candidate.evidence.inspection_report =
-                "docs/architecture/verification-and-oracles.md".into();
+                "docs/developer/architecture/verification-and-oracles.md".into();
         }
         let reservation = lab.reserve_factor_candidate(&candidate).unwrap();
         let release = lab
@@ -1249,7 +1249,7 @@ mod tests {
             .into(),
             evidence: alfars_expr::registry::GateEvidence {
                 definition_doc: "docs/user-guide/expression-engine.md".into(),
-                inspection_report: "docs/architecture/verification-and-oracles.md".into(),
+                inspection_report: "docs/developer/architecture/verification-and-oracles.md".into(),
                 code_id: "src/expr/rank.rs".into(),
                 dependency_data: vec![alfars_data::DatasetHandle::new(1)],
                 version: "genuine-mixed-cohort".into(),

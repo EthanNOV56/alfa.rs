@@ -1,0 +1,127 @@
+# ADR-007: First-Principles L0 Decomposition (`alfars-core`, `alfars-contracts`, `alfars-finmath`) & Legacy Quarantine
+
+Status: Accepted (Target Architecture — Post-v0.5.0; amends [ADR-001](ADR-001-layered-rust-workspace.md) and [ADR-006](ADR-006-orthogonal-primitives-and-vertical-workflows.md))
+
+## Problem
+
+[ADR-006](ADR-006-orthogonal-primitives-and-vertical-workflows.md) successfully decoupled L1–L4 crates by sinking shared views, identity types, and cross-layer DTOs into L0 (`alfars-core`). However, because `alfars-core` has workspace in-degree `18/18`, using it as a catch-all sink caused it to grow to **21.3k LOC across 31 files** and exposed five structural defects when audited from first principles:
+
+1. **Conflating platform-agnostic physics with evolving domain contracts**: Stable foundation primitives (`temporal`, `resource`, `owner_wire`, `ids`) live in the same compilation root as higher-churn financial domain models (`contracts/*`), so any domain DTO edit invalidates compilation across all 18 downstream crates.
+2. **Semantic inversion (upward domain vocabulary leaking into L0)**:
+   - `alfars_core::owner_wire::DiagError` embeds L2 diagnostic error semantics (`CutoffViolation`, `UnknownSubject`, `OosReuse`) inside an L0 generic binary wire codec, forcing unrelated crates (`portfolio`, `warehouse`, `lab`) to handle diagnostic error variants.
+   - `alfars_core::fs_util::{corpus_fs, windows_worker_fs}` names low-level OS primitives after upper-layer domain concepts (`expr::corpus`, `warehouse::worker`), and carries 4.8k LOC of Windows path/ACL/credential policy inside the global root.
+3. **Business algorithms & duplicate invariants inside L0**:
+   - `contracts::portfolio_t4` (1.8k LOC) hosts multi-book optimization and weight-projection algorithms (`project_long_only_weights`, `build_portfolio_target`) that belong in L2 `alfars-portfolio`.
+   - `contracts::matrix` and `contracts::signal` have an intra-module mutual dependency; `contracts::portfolio_t4::Side` duplicates `contracts::exec::OrderSide`; six `*_ids.rs` modules duplicate 64-char SHA-256 hex newtype validation; and `temporal.rs` mixes UTC and Shanghai calendar conversions alongside unchecked `u32` truncation/underflow paths (`Date::from_civil` pre-1970 wrap, `Date::as_naive` `.expect`, `TradingDate(u64) as u32`).
+4. **Narrow-audience numerical library on the global root**: `finmath.rs` (1.9k LOC) is only consumed by 3 crates (`alfars-data`, `alfars-expr`, `alfars-lab`), yet forces `libm` and scalar option/bond pricing solvers onto the compilation root of all 19 crates.
+5. **Pseudo-shared legacy dependencies mistaken for true L0 requirements**: Auditing existing upper-layer edges reveals that two large "shared" surfaces exist in L0 only because of unresolved upper-layer legacy code smells:
+   - `alfars-data` imports `contracts::portfolio_t4` and `contracts::exec_decls` only because `lob_replay.rs`, `portfolio_pricing.rs`, `execution_rules.rs`, and `account_market.rs` host L2 portfolio/execution replay logic inside L1.
+   - L2 pure-compute crates (`alfars-expr/src/corpus.rs`, `alfars-expr/src/bulk.rs`, `alfars-strat/src/model/scratch.rs`) and `alfars-data/src/expr_corpus.rs` call `fs_util` directly instead of delegating physical disk durability to L1 `alfars-persistence`.
+
+## Decision
+
+Adopt a **first-principles L0 decomposition** inspired by proven Rust multi-crate workspaces (NautilusTrader's `core` vs. `model` split, Polars's compilation-profile isolation for narrow-audience primitives, and DataFusion's restraint against micro-crate proliferation), strictly governed by a **legitimate-dependency audit** that quarantines legacy smells rather than codifying them into permanent L0 contracts.
+
+### Target Topology
+
+```mermaid
+flowchart TB
+    subgraph L0A["L0a · alfars-core (Pure Cross-Platform Primitives · Zero Domain Vocabulary · No build.rs)"]
+        core_time["time/<br/>date · timestamp · calendar · visibility (R/PP/P + FieldArrival) · clock"]
+        core_codec["codec/<br/>limits · serde_guard · bounded_json · canonical_json · wire (WireError)"]
+        core_ids["ids/<br/>InstrumentId · DataVersion · unified Sha256Hex&lt;Tag&gt;"]
+        core_prov["provenance<br/>source_build_id · git_hash · rustc_semver"]
+        core_ids --> core_time
+        core_ids --> core_codec
+    end
+
+    subgraph L0B["L0b · alfars-contracts (Pure Financial Domain Contracts · Zero Business Algorithms)"]
+        c_ids["domain_ids/<br/>audit · warehouse · expr · diag · opt · strat_risk · distributed"]
+        c_mkt["market/<br/>missing · data_views · prices · corporate_actions · matrix"]
+        c_alpha["alpha/<br/>signal"]
+        c_trade["trading/<br/>exec (single OrderSide) · account_snapshot"]
+        c_gov["governance/<br/>decision_facts · risk_exec_facts · artifact_closure"]
+        c_legacy["legacy/ [Quarantined · No New Callers]<br/>portfolio_t4_dto · exec_decls"]
+
+        c_alpha --> c_mkt
+        c_trade --> c_mkt
+        c_gov --> c_trade
+    end
+
+    subgraph EXTRACTED["Extracted / Re-Homed Out of L0a Root"]
+        finmath["alfars-finmath [Standalone Pure-Rust Math]<br/>Exclusive owner of libm · consumed only by data / expr / lab"]
+        os_fs["OS Atomic FS Primitives (ex-fs_util)<br/>Target home: L1 alfars-persistence (Control-Plane)"]
+        rehomed["Re-Homed Upper Logic<br/>portfolio_t4 algos → alfars-portfolio<br/>DiagError semantics → alfars-diag"]
+    end
+
+    L0B --> L0A
+```
+
+### Architectural Tree & Ownership Boundaries
+
+```text
+[L0a] crates/alfars-core        # Pure cross-platform primitives (~6–7k LOC target)
+│                               # Allowed deps: chrono, serde, serde_json, sha2
+│                               # Forbidden: domain terms, libm, OS/ACL crates (end-state)
+├── time/                       # date, timestamp, tz, frequency, visibility (R/PP/P), clock, calendar
+├── codec/                      # limits, serde_guard, bounded_json, canonical_json, wire (zero DiagError)
+├── ids/                        # core scalar surrogate IDs + generic Sha256Hex<Tag> primitive
+└── provenance                  # lightweight runtime build provenance (no build.rs)
+
+[L0b] crates/alfars-contracts   # Pure cross-layer financial DTOs & read-only views
+│                               # Depends strictly on alfars-core; zero algorithms
+├── domain_ids/                 # audit, warehouse, expr, diag, opt, strat_risk, distributed
+├── market/                     # missing, data_views, prices, corporate_actions, matrix
+├── alpha/                      # signal (unidirectional dependency on market::missing)
+├── trading/                    # exec (canonical OrderSide), account_snapshot
+├── governance/                 # decision_facts, risk_exec_facts, artifact_closure
+└── legacy/                     # Explicit quarantine with exit criteria (forbid new callers):
+                                #   - portfolio_t4_dto (exit: move lob_replay/pricing out of data)
+                                #   - exec_decls       (exit: move lob_replay out of data)
+
+[Independent] crates/alfars-finmath
+                                # Scalar financial math (BS/Black76/Bachelier IV, Bond YTM,
+                                # TF binomial CB, Merton DD); exclusive owner of libm;
+                                # consumed only by alfars-data, alfars-expr, alfars-lab
+
+[Re-Homed Out of L0]
+├── portfolio_t4 algorithms (project_long_only_weights, build_portfolio_target)
+│     ──▶ L2 alfars-portfolio
+├── DiagError domain variants (CutoffViolation, UnknownSubject, OosReuse)
+│     ──▶ L2 alfars-diag (via From<WireError>)
+└── OS atomic filesystem primitives (ex-fs_util: corpus_fs + windows_worker_fs)
+      ──▶ Target home: L1 alfars-persistence (after retiring direct disk I/O in
+          alfars-expr/corpus.rs, alfars-expr/bulk.rs, alfars-strat/model/scratch.rs,
+          and alfars-data/expr_corpus.rs)
+```
+
+### Non-Negotiable Structural Invariants
+
+1. **Compiler-enforced semantic hygiene**: Because `alfars-core` cannot depend on `alfars-contracts` or any L1–L4 crate, upper-layer domain concepts (`DiagError`, `PortfolioRunRequest`, `ArtifactClosure`, `corpus`, `worker`) are physically impossible to introduce into L0a.
+2. **Acyclic internal stratification**:
+   - Inside `alfars-core`: `ids` → `{time, codec}`; `time`, `codec`, and `provenance` are independent leaves.
+   - Inside `alfars-contracts`: `governance` → `trading` → `market`; `alpha` → `market`; zero circular imports (breaking the legacy `matrix ↔ signal` cycle via `market::missing`).
+3. **Pure-contract discipline**: `alfars-contracts` permits only data structures, invariant validators (`validate`), read-only traits, and deterministic fingerprinting/serialization — never optimization, projection, or simulation algorithms.
+4. **Honest legacy quarantine**: `alfars-contracts::legacy` is explicitly gated against new consumers (`tools/check_policy.py` policy rule once created) and exists solely until L1 `alfars-data` sheds its misplaced L2 replay/pricing modules (`lob_replay.rs`, `portfolio_pricing.rs`, `execution_rules.rs`).
+5. **Explicit temporal safety**: All date/timestamp constructors and conversions in `alfars-core::time` return checked `Option`/`Result` with explicit timezone semantics (UTC vs. Asia/Shanghai) and zero unchecked `as u32` casts or `.expect(...)` panics.
+
+## Alternatives Rejected
+
+- **Keeping a monolithic `alfars-core` with only internal submodules**: Leaves platform-agnostic primitives coupled to evolving financial DTOs inside one compilation root, provides no compiler boundary against semantic inversion, and keeps `libm` and OS filesystem dependencies attached to every crate.
+- **Polars-style micro-crate explosion (`alfars-error`, `alfars-time`, `alfars-mem`, `alfars-wire`, `alfars-ids`, ...)**: Introduces unnecessary workspace management overhead and Rust orphan-rule friction for a ~20-crate repository without proportional incremental-build gains beyond the clean `core` / `contracts` / `finmath` three-way cut.
+- **Promoting `portfolio_t4` and `exec_decls` into permanent `contracts::trading`**: Immortalizes an L1-knows-L2 legacy layering violation (`alfars-data` hosting portfolio replay/pricing) as a permanent contract surface.
+- **Permanently retaining `fs_util` (5.2k LOC + `rustix`/`winsafe`/`cap-std`) in `alfars-core`**: Perpetuates the smell that pure-compute L2 crates (`expr`, `strat`) perform direct OS filesystem publication instead of routing state durability through L1 `alfars-persistence`.
+
+## Consequences
+
+- **Benefits**:
+  - Shrinks the universal L0a root (`alfars-core`) from 21.3k LOC to a pure cross-platform ~6–7k LOC kernel with only 4 lightweight external crates (`chrono`, `serde`, `serde_json`, `sha2`).
+  - Isolates `libm` and scalar pricing solvers in `alfars-finmath` (3 consumers instead of 19).
+  - Isolates domain DTO churn inside `alfars-contracts` and mechanically prevents upper-layer vocabulary from leaking back into L0a.
+  - Makes remaining L1/L2 legacy debts (`alfars-data` replay/pricing, L2 direct disk I/O) explicit, measurable, and bounded by clear exit criteria.
+- **Trade-offs & Staged Execution**:
+  - Increases the workspace from 19 to 21 crates (`alfars-core`, `alfars-contracts`, `alfars-finmath`), updating `tools/policy.toml` layers (`L0a`/`L0b` or `0`/`1` ordering with explicit `no_build_rs` and `#![forbid(unsafe_code)]` on all three).
+  - Executed incrementally so every commit keeps `make check` and `make test` green:
+    1. **Stage 1 (In-place hygiene & bug fixes inside L0)**: Fix `temporal.rs` underflow/panic bugs, decouple `WireError` from `DiagError`, move `portfolio_t4` algorithms back to `alfars-portfolio`, break `matrix ↔ signal`, unify `OrderSide` and `Sha256Hex<Tag>`.
+    2. **Stage 2 (Extract `alfars-finmath` & split `alfars-contracts`)**: Carve out `alfars-finmath` (sole `libm` owner) and `alfars-contracts` (with explicit `legacy/` quarantine) and decompose monolithic `temporal.rs`/`resource.rs`/`owner_wire/` into `time/` and `codec/`.
+    3. **Stage 3 (Retire `fs_util` from L0a)**: Quarantine OS filesystem primitives behind an isolated transitional boundary while L1/L2 direct-disk callers (`expr/corpus.rs`, `strat/model/scratch.rs`, `data/expr_corpus.rs`) migrate onto L1 `alfars-persistence`, then remove `fs_util` and all platform-specific crates from `alfars-core`.

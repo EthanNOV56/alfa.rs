@@ -1046,7 +1046,7 @@ fn expr_mass_selection_descriptor_closure() {
     let carriers = alfars_data::oracle_export::cs_rank_reference_carriers().unwrap();
     let evidence = GateEvidence {
         definition_doc: "docs/user-guide/expression-engine.md".into(),
-        inspection_report: "docs/architecture/verification-and-oracles.md".into(),
+        inspection_report: "docs/developer/architecture/verification-and-oracles.md".into(),
         code_id: "CR-109 codec verification".into(),
         dependency_data: carriers.products[0]
             .panel
@@ -1384,7 +1384,7 @@ fn expr_fma_descriptor_closure() {
         Vec::new(),
         GateEvidence {
             definition_doc: "docs/user-guide/expression-engine.md".into(),
-            inspection_report: "docs/architecture/verification-and-oracles.md".into(),
+            inspection_report: "docs/developer/architecture/verification-and-oracles.md".into(),
             code_id: "CR-112 construction closure".into(),
             dependency_data: carriers.products[0]
                 .panel

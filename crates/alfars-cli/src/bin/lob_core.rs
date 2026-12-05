@@ -16,7 +16,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 
-const ALGORITHM: &str = include_str!("../../../../docs/reference/lob-experiment.md");
+const ALGORITHM: &str = include_str!("../../../../docs/developer/reference/lob-experiment.md");
 
 #[derive(Serialize)]
 struct CaseResult {

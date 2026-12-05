@@ -32,7 +32,7 @@ Code is organized as a pure virtual 19-crate Cargo workspace (`crates/*`) paired
 ## Living Documentation
 
 - `docs/user-guide/`: Update affected user guides (`pit-and-causality.md`, `expression-engine.md`, `optimization-and-risk.md`, `execution-and-backtest.md`) whenever financial semantics or algorithms change.
-- `docs/architecture/`: Update `overview.md`, `verification-and-oracles.md`, `engineering-workflow.md`, and `decisions/` ADRs ("why this, why not alternatives") whenever workspace boundaries or governance change.
+- `docs/developer/`: Keep living architecture boundaries (`architecture/overview.md`, `architecture/modules/`, `architecture/verification-and-oracles.md`, `architecture/engineering-workflow.md`), behavioral specifications (`specifications/`), algorithm design notes (`algorithms/`), and append-only decision records (`decisions/`: "why this, why not alternatives") in sync whenever workspace boundaries, contracts, or algorithms change.
 
 ## Verification Commands
 

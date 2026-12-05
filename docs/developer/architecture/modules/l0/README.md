@@ -1,0 +1,43 @@
+# L0 Foundation Architecture (`alfars-core`, `alfars-contracts`, `alfars-finmath`)
+
+> Governing decision: [ADR-007](../../../decisions/ADR-007-l0-core-contracts-decomposition.md).
+> Scope: **Pure architectural boundaries & topology only** — concrete API specs, symbol inventories, and implementation details are defined separately after architecture lock.
+
+## Architectural Principles
+
+1. **Legitimate Dependencies Only**: Existing cross-crate edges are audited before drawing boundaries. Upper-layer legacy violations (L1 hosting L2 logic, L2 performing direct OS disk I/O) are isolated in explicit quarantine with exit criteria rather than codified as permanent L0 surfaces.
+2. **Physics vs. Domain Contracts Separation**:
+   - **L0a (`alfars-core`)**: Platform-agnostic physics and system primitives with zero financial domain vocabulary, zero heavy or OS-conditional dependencies in end-state, no `build.rs`, and `#![forbid(unsafe_code)]`.
+   - **L0b (`alfars-contracts`)**: Pure cross-layer financial domain DTOs and read-only view traits depending strictly on `alfars-core`, with zero business algorithms and `#![forbid(unsafe_code)]`.
+   - **Standalone (`alfars-finmath`)**: Pure-Rust scalar financial mathematics isolated out of the universal L0a compilation root, owning `libm` exclusively.
+3. **Rust 2024 Edition Layout**: All crates and submodules follow modern Rust layout (`foo.rs` + `foo/*.rs`), eliminating `mod.rs`.
+4. **Error vs. Panic Iron Law**:
+   - **Recoverable errors (`Result` / `Option`)**: All caller-supplied invalid inputs, boundary/range violations, assembly conflicts, resource limits, and wire/format failures.
+   - **Fail-fast panic**: Reserved strictly for unrecoverable invariant corruption where continuing execution would silently cause worse financial or semantic damage.
+5. **Minimal Surface & Clean Evolution**:
+   - Unused speculative surfaces (zero external callers) are deleted rather than carried forward speculatively.
+   - Legacy unsafe or ambiguous surfaces with active callers are retained solely as `#[deprecated]` for coordinated workspace migration.
+6. **Strict L0 Lint Gate (Rollout Starting from `alfars-core`)**:
+   - Non-test code in L0 crates enforces strict `deny` lints on top of `#![forbid(unsafe_code)]`:
+     - **Safety & numeric integrity**: `clippy::unwrap_used`, `clippy::expect_used`, `clippy::panic`, `clippy::cast_possible_truncation`, `clippy::cast_sign_loss`, `clippy::cast_possible_wrap`.
+     - **API quality & ergonomics**: `missing_debug_implementations`, `clippy::derive_partial_eq_without_eq`, `clippy::trivially_copy_pass_by_ref`, `clippy::must_use_candidate`, `clippy::missing_const_for_fn`.
+
+## Module Index
+
+| Target Crate | Module | Architecture Doc |
+|---|---|---|
+| `alfars-core` (`L0a`) | `time` | [alfars-core/time.md](alfars-core/time.md) |
+| `alfars-core` (`L0a`) | `codec` | [alfars-core/codec.md](alfars-core/codec.md) |
+| `alfars-core` (`L0a`) | `ids`, `provenance` & `fs_util` exit | [alfars-core/ids.md](alfars-core/ids.md) |
+| `alfars-contracts` (`L0b`) | Domain contracts & legacy quarantine | [alfars-contracts.md](alfars-contracts.md) |
+| `alfars-finmath` | Standalone scalar financial math | [alfars-finmath.md](alfars-finmath.md) |
+
+## Cross-Crate L0 Topology
+
+```text
+alfars-core (L0a)          # Pure cross-platform primitives (time · codec · ids · provenance)
+      ▲
+alfars-contracts (L0b)     # Pure cross-layer financial DTOs & read-only views (+ legacy quarantine)
+
+alfars-finmath             # Independent pure-Rust scalar financial math (exclusive libm owner)
+```

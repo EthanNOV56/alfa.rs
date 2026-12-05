@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 const DATES: [&str; 3] = ["20170106", "20251231", "20260724"];
-const ALGORITHM: &str = include_str!("../../../../docs/reference/lob-experiment.md");
+const ALGORITHM: &str = include_str!("../../../../docs/developer/reference/lob-experiment.md");
 
 struct Options {
     data_root: PathBuf,

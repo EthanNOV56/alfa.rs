@@ -174,7 +174,7 @@ max_task_allocation_bytes = 2147483648
 
     let evidence = alfars_expr::GateEvidence {
         definition_doc: "docs/user-guide/expression-engine.md".into(),
-        inspection_report: "docs/architecture/verification-and-oracles.md".into(),
+        inspection_report: "docs/developer/architecture/verification-and-oracles.md".into(),
         code_id: "src/expr/factor_warehouse.rs".into(),
         dependency_data: vec![dataset],
         version: "phase-two".into(),

@@ -15,7 +15,7 @@
      - **Suspension freeze** (suspended instruments hold zero $\Delta w$, valued at last valid price with 0% synthetic return until resumption; new entries during suspension stay in cash).
      - **Sided fees & slippage** (commission, stamp duty on sells, proportional slippage).
 3. **Intraday Snapshot & LOB Replay (`lob_engine/`)**:
-   - Replays L1/L2 snapshots and order/execution streams with FIFO queue priority, partial fills, and price-level sweeps. See [reference/lob-experiment.md](../reference/lob-experiment.md) for matching assumptions.
+   - Replays L1/L2 snapshots and order/execution streams with FIFO queue priority, partial fills, and price-level sweeps. See [developer/reference/lob-experiment.md](../developer/reference/lob-experiment.md) for matching assumptions.
 
 ## Three-Tier Account Snapshot & Two-Stage Order Generation
 

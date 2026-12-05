@@ -524,7 +524,7 @@ def test_lab_submit_gate_smoke():
 
 def _surface_evidence() -> al.GateEvidence:
     return al.GateEvidence(
-        definition_doc="docs/architecture/verification-and-oracles.md",
+        definition_doc="docs/developer/architecture/verification-and-oracles.md",
         inspection_report="tests/oracles/README.md",
         code_id="crates/alfars-expr/src/factor_warehouse.rs",
         dependency_data=[1],

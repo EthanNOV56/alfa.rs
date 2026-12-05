@@ -1,0 +1,161 @@
+# `alfars-contracts` Specification
+
+> Layer: **L0b (`alfars-contracts`)** · Architecture: [alfars-contracts.md](../../architecture/modules/l0/alfars-contracts.md) · Governing ADR: [ADR-007](../../decisions/ADR-007-l0-core-contracts-decomposition.md)
+
+This specification defines the public domain contracts, strongly typed cross-domain IDs, object-safe read-only views, invariant validators, pruning decisions, legacy quarantine boundary, and deprecation plan for `alfars-contracts`.
+
+### Lint & Dependency Compliance Baseline
+- `#![forbid(unsafe_code)]`, `no_build_rs = true`, strict L0 `deny` lint baseline ([l0/README.md](../../architecture/modules/l0/README.md)).
+- Workspace dependencies: **strictly `alfars-core` only** (zero L1–L4 deps, zero heavy external deps).
+- Pure-contract discipline: data representations, invariant validators (`validate`), read-only traits, and deterministic fingerprinting only — **zero business algorithms**.
+
+---
+
+## 1. Cross-Domain Identity Contracts (`domain_ids/`)
+
+All 64-char SHA-256 hex identity types compose over `alfars_core::ids::Sha256Hex<Tag>` (eliminating 6 duplicate hex validators).
+
+| Submodule | Canonical Public Types |
+|---|---|
+| `domain_ids/audit.rs` | `AuditIdError`, `ApprovalId(pub u64)`, `ArchiveId(pub u64)`, `DecisionEventId` (SHA-256 hex) |
+| `domain_ids/warehouse.rs` | `WarehouseIdError`, `FactorValueId`, `FactorValueContentId`, `PerformanceSnapshotId`, `WarehouseBatchId`, `CanonicalMissingReason`, `CanonicalFactorValueInput<'a>` |
+| `domain_ids/expr.rs` | `FactorIdError`, `FactorId(pub u64)`, `FactorReleaseId`, `FactorEvaluationId`, `FactorResearchScopeId`, `FactorLifecycle`, `FactorFreshness`, `FactorAdmissionVerdict`, `FactorAdmissionRejection`, `FactorAdmissionDisposition`, `FactorDueReason`, `FactorFreshnessVerdict` |
+| `domain_ids/diag.rs` | `DiagReportId(pub u64)`, `HypothesisId(pub u64)`, `LifecycleLabel`, `LifecycleTransition`, `OptCmpReport` |
+| `domain_ids/opt.rs` | `OptIdError`, `OptRunId`, `WeightArtifactId` |
+| `domain_ids/strat_risk.rs` | `StratId(pub u64)`, `SamplingSemantics`, `RelaxEventId(pub u64)`, `NetPositionView` |
+| `domain_ids/distributed.rs` | `DistributedResearchErrorCode`, `DistributedIdError` |
+
+---
+
+## 2. Market Domain (`market/`)
+
+### `market/missing.rs` (Extracted Leaf — Breaks Legacy `matrix ↔ signal` Cycle)
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MissingReason { /* canonical missingness codes */ }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatrixError { /* shape overflow, length mismatch, non-finite/bare NaN */ }
+// Implements `fmt::Display` and `std::error::Error`.
+```
+
+### `market/data_views.rs`
+Object-safe read-only view traits allowing L2 pure-math crates (`alfars-risk`, `alfars-book`, `alfars-portfolio`) to consume sealed `alfars-data` snapshots with zero `datafusion` dependency while preserving exact SHA-256 owner fingerprints:
+- `DataViewError` (`Debug + Clone + PartialEq + Eq + Display + Error`)
+- `EffectiveChannelView<'a>`
+- Object-safe traits:
+  - `DailyReturnView`
+  - `IndustryMembershipView`
+  - `BenchmarkWeightView`
+  - `DailyStyleObservationsView`
+  - `DailyStyleInputView`
+  - `DailyStyleProjectionView`
+  - `TerminationNoticeView`
+
+### `market/prices.rs`
+```rust
+#[derive(Debug, Clone, PartialEq)]
+pub struct PriceView {
+    pub instruments: Vec<InstrumentId>,
+    pub dates: Vec<TradingDate>,
+    pub prices: Vec<f64>, // row-major: dates × instruments
+    pub data_version: DataVersion,
+}
+```
+
+### `market/corporate_actions.rs`
+- `CorporateActionError` (`Debug + Clone + PartialEq + Eq + Display + Error`)
+- `ShareExchangeTerms` (validated conversion ratio, cash component, rounding/fractional handling)
+- `CorporateActionKind`
+- `CorporateActionEvent` (immutable PIT-safe corporate action with revision lineage and canonical SHA-256 wire digest)
+
+---
+
+## 3. Alpha Domain (`alpha/signal.rs`, → `market::missing`)
+
+Decouples `alfars-book` from `alfars-strat` / `lightgbm3`:
+- `SignalError` (`ShapeOverflow`, `ShapeMismatch`, `BareNaN`, `Evaluation`, `Internal`)
+- `SignalCtx`, `SignalValues`, `SignalArtifactRef<'a>`
+- `InfoSet`, `SignalHealth`
+- `trait Signal`
+- `MappingShape`, `SignConvention`, `SignalMapping`
+
+### Invariants
+- `SignalValues` forbids bare `f64::NAN` without a corresponding explicit `MissingReason`.
+- Dimensions `(dates.len(), instruments.len())` are checked for overflow on construction (`ShapeOverflow` / `ShapeMismatch`).
+
+---
+
+## 4. Trading Domain (`trading/`, → `market`)
+
+### `trading/exec.rs`
+- `OrderId(pub u64)`, `ExecEventId(pub u64)`
+- `OrderSide { Buy, Sell }` — **single canonical side enum across the workspace**
+- `Fill`, `FillStatus`, `PartialReason`, `RejectReason`
+
+### `trading/account_snapshot.rs`
+Three-tier real-account snapshot allowing `alfars-portfolio` to compute rebalance deltas without depending on `alfars-executor`:
+- `AccountSnapshotError`
+- `PositionTier` (`settled_qty`, `sellable_qty`, `pending_buy_qty`, `pending_sell_qty`, plus `remaining_sellable_qty`)
+- `TieredAccountSnapshot` (`account`, `as_of`, `cash_available`, `cash_reserved`, `positions`, `nav`, `version`; `new(...) -> Result<Self, AccountSnapshotError>` and `validate(&self) -> Result<(), AccountSnapshotError>`)
+
+### Invariants
+- All cash, NAV, and quantity fields must be finite.
+- `pending_buy_qty >= 0.0`, `pending_sell_qty >= 0.0`, `0.0 <= sellable_qty <= settled_qty` for long A-share T+1 inventory, and `cash_reserved >= 0.0`.
+
+---
+
+## 5. Governance Domain (`governance/`, → `trading`, `domain_ids`)
+
+### `governance/decision_facts.rs`
+Pure-value decision facts returned by L2 engines (`alfars-risk`, `alfars-book`) and persisted by L3 orchestrators into `alfars-audit`:
+- `RelaxCategory`
+- `RiskInterventionFact`, `RelaxDecisionFact`, `BreakerVerdictFact`
+- `DecisionFact { RiskIntervention(..), RelaxDecision(..), BreakerVerdict(..) }`
+
+### `governance/risk_exec_facts.rs`
+Strongly typed audit-ledger fact DTOs shared across `risk`, `executor`, `portfolio`, and `audit`:
+- Risk facts: `RiskDecision`, `InterventionMode`, `InterventionTrigger`, `InterventionPlan`, `InterventionRecord`
+- Account & order ledger facts: `AccountId`, `DecisionId`, `OrderVersion`, `PositionEffect`, `OrderType`, `TimeInForce`, `OrderStatus`, `PositionBasis`, `DeliveryMonthRule`, `ExpiryRule`, `OvernightDisposition`, `TriggerCondition`, `TriggerType`, `TriggerSpec`, `LegGroup`, `LockStatus`, `LotSource`, `OrderDisposition`, `Order`, `CashBook`, `PositionLot`, `PositionBook`, `AccountState`, `AccountSnapshot`
+- Reconciliation & execution facts: `Severity`, `ReconcileDiff`, `ExternalOperation`, `ReconcileResult`, `ExecFactPayload`, `ExecFactKind`, `ExecFact`
+
+### `governance/artifact_closure.rs`
+Immutable Research (RW) → Production (RO) promotion contracts:
+- `ARTIFACT_CLOSURE_FORMAT_VERSION: u16 = 1`
+- `WarehouseMode { ResearchRw, ProductionRo }`
+- `ArtifactKind`, `ClosureError`
+- `ArtifactClosureId`, `ArtifactClosureIdInputs<'a>`, `ArtifactClosureInput`, `ArtifactClosure`
+- `PromotionBinding`, `PromotionReceipt`
+- **Canonical identity invariant**: `ArtifactClosure`'s content-addressed SHA-256 explicitly excludes `materialized_cache_hint`.
+
+---
+
+## 6. Quarantined Legacy Surface (`legacy/` — No New Consumers)
+
+Exists solely because L1 `alfars-data` currently hosts misplaced L2 replay/pricing modules (`lob_replay.rs`, `portfolio_pricing.rs`, `execution_rules.rs`, `account_market.rs`).
+
+| Quarantined Submodule | Held Pure DTOs | Mandatory Exit Condition |
+|---|---|---|
+| `legacy/portfolio_t4_dto.rs` | `PortfolioError`, `PortfolioAllocationDecl`, `PortfolioSleeveInput`, `PortfolioBookReconstructionDecl`, `PortfolioBookAction`, `PortfolioReconstructionSegmentDecl`, `PortfolioMarketDataDecl`, `PortfolioSizingSourceDecl`, `PortfolioMarkPolicy`, `PortfolioCostDecl`, `PortfolioT4Decl`, `PortfolioRunRequest`, `PortfolioBookBinding`, `PortfolioCommittedBookSource<'a>`, `PortfolioTargetSnapshot`, `ResolvedPortfolioBook` | Delete entire module once `alfars-data` migrates `lob_replay.rs`, `portfolio_pricing.rs`, `execution_rules.rs`, and `account_market.rs` portfolio error paths into L2 `alfars-portfolio` / `alfars-executor` |
+| `legacy/exec_decls.rs` | `ExecError`, `MatchMode`, `ParticipationDecl`, `LimitMoveDecl`, `AuctionDecl`, `AuctionPhase`, `ReopeningDecl`, `ZeroSharePolicy`, `TriggerSemanticsDecl`, `DeadlinePolicy`, `QueueingDecl`, `CrossBookDecl`, `BarPathDecl`, `BarSegment`, `BlockBasketDecl`, `MatchingLocalTimeOfDay`, `SessionDecl`, `MatchingDecl`, `SerialLocalTimeOfDay`, `ExecutionBenchmark`, `SizingPolicy`, `OrderExecutionModel`, `BacktestReport` | Delete entire module and return to `alfars-executor` once `alfars-data/src/lob_replay.rs` moves to L2 |
+
+---
+
+## 7. Surface Pruning, Re-Homing & Deprecation Summary
+
+### Deleted (Zero External Callers)
+- `AlignedMatrix`, `MatrixRole`, `TimeAxis` (0 external callers across workspace; only `MissingReason` & `MatrixError` are consumed and moved to `market/missing.rs` — re-introduce when `expr`/`strat`/`book` adopt a unified runtime matrix)
+- `ResearchCheckpoint` (`risk_exec_facts.rs`)
+- `PortfolioDateBinding` (`portfolio_t4.rs`)
+
+### Re-Homed Out of L0 Immediately
+- `project_long_only_weights` → **L2 `alfars-portfolio`**
+- `build_portfolio_target` → **L2 `alfars-portfolio`**
+
+### Deprecated (Active External Callers — Retained for Coordinated Migration)
+
+| Deprecated Item | Canonical Replacement |
+|---|---|
+| `alfars_core::contracts` (module re-export during crate split) | `alfars_contracts::*` |
+| `portfolio_t4::Side` | `alfars_contracts::trading::exec::OrderSide` (`impl From<Side> for OrderSide` kept until callers migrate) |
+| `alfars_contracts::legacy::*` | Re-home callers and delete `legacy/` upon L1 `alfars-data` cleanup |
