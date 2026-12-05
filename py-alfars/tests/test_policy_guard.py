@@ -110,7 +110,9 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert cfg["architecture"]["layers"]["alfars-contracts"] == 0
     assert cfg["architecture"]["heavy_deps"]["libm"] == ["alfars-finmath"]
     assert ["alfars-core", "alfars-contracts"] in cfg["architecture"]["unidirectional_pipelines"]
-    assert cfg["architecture"]["zero_workspace_deps"] == ["alfars-finmath"]
+    assert ["alfars-persistence", "alfars-data"] in cfg["architecture"]["unidirectional_pipelines"]
+    assert cfg["architecture"]["zero_workspace_deps"] == ["alfars-core", "alfars-finmath"]
+    assert cfg["architecture"]["heavy_deps"]["windows-permissions"] == ["alfars-persistence"]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_contracts::legacy"] == [
         "alfars-data",
         "alfars-executor",
@@ -160,6 +162,18 @@ def test_legacy_quarantine_blocks_new_consumers(tmp_path: Path) -> None:
     assert "alfars-data/src/ok.rs" not in joined
     assert "comment_only.rs" not in joined
     assert "alfars-contracts/src/legacy/ok.rs" not in joined
+
+
+def test_alfars_core_is_pure_platform_agnostic() -> None:
+    import tomllib
+
+    manifest_path = REPO_ROOT / "crates" / "alfars-core" / "Cargo.toml"
+    manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    direct_deps = set(manifest.get("dependencies", {}).keys())
+    assert direct_deps <= {"chrono", "serde", "serde_json", "sha2"}
+    assert not any(dep.startswith("alfars-") for dep in direct_deps)
+    assert "target" not in manifest
+    assert not (manifest_path.parent / "build.rs").exists()
 
 
 def test_cargo_to_pep440_prerelease_mapping() -> None:

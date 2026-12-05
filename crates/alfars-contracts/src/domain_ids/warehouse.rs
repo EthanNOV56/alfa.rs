@@ -8,7 +8,8 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use alfars_core::ids::Sha256Hex;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,15 +33,6 @@ fn integrity(reason: impl Into<String>) -> WarehouseIdError {
     WarehouseIdError::Integrity(reason.into())
 }
 
-fn validate_sha256_hex(value: &str, name: &str) -> Result<(), WarehouseIdError> {
-    if !alfars_core::ids::digest::is_valid_sha256_hex(value) {
-        return Err(integrity(format!(
-            "{name} must be canonical lowercase SHA-256 hex"
-        )));
-    }
-    Ok(())
-}
-
 fn validate_nonempty_canonical(value: &str, name: &str) -> Result<(), WarehouseIdError> {
     if value.is_empty() || value.trim() != value || value.contains('\0') {
         return Err(integrity(format!(
@@ -48,10 +40,6 @@ fn validate_nonempty_canonical(value: &str, name: &str) -> Result<(), WarehouseI
         )));
     }
     Ok(())
-}
-
-fn hex_digest(digest: [u8; 32]) -> String {
-    alfars_core::ids::digest::Sha256Hex::<()>::from_bytes(digest).into_inner()
 }
 
 struct Canonical {
@@ -96,73 +84,63 @@ impl Canonical {
 }
 
 macro_rules! warehouse_id {
-    ($name:ident) => {
-        warehouse_id!(@common $name);
+    ($name:ident, $tag:ident) => {
+        warehouse_id!(@common $name, $tag);
 
         impl $name {
+            #[must_use]
             pub fn from_digest(digest: [u8; 32]) -> Self {
-                Self(hex_digest(digest))
+                Self(Sha256Hex::from_bytes(digest))
             }
         }
     };
-    (foreign $name:ident) => {
-        warehouse_id!(@common $name);
+    (foreign $name:ident, $tag:ident) => {
+        warehouse_id!(@common $name, $tag);
     };
-    (@common $name:ident) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(String);
+    (@common $name:ident, $tag:ident) => {
+        struct $tag;
+
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(Sha256Hex<$tag>);
 
         impl $name {
+            #[must_use]
             pub fn as_str(&self) -> &str {
-                &self.0
+                self.0.as_str()
             }
 
-            pub fn heap_capacity(&self) -> usize {
-                self.0.capacity()
+            #[must_use]
+            pub const fn heap_capacity(&self) -> usize {
+                self.0.heap_capacity()
             }
 
             pub fn parse(value: impl Into<String>) -> Result<Self, WarehouseIdError> {
-                let value = value.into();
-                validate_sha256_hex(&value, stringify!($name))?;
-                Ok(Self(value))
+                Sha256Hex::parse(value).map(Self).map_err(|_| {
+                    integrity(concat!(
+                        stringify!($name),
+                        " must be canonical lowercase SHA-256 hex"
+                    ))
+                })
             }
         }
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.0)
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                serializer.serialize_str(&self.0)
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let value = String::deserialize(deserializer)?;
-                Self::parse(value).map_err(serde::de::Error::custom)
+                f.write_str(self.as_str())
             }
         }
     };
 }
 
-warehouse_id!(foreign WarehouseForeignId);
-warehouse_id!(FactorValueId);
-warehouse_id!(FactorValueContentId);
-warehouse_id!(PerformanceSnapshotId);
-warehouse_id!(WarehouseArtifactId);
-warehouse_id!(WarehouseBatchId);
-warehouse_id!(NamespaceHeadKey);
-warehouse_id!(WarehouseDependencyEdgeId);
+warehouse_id!(foreign WarehouseForeignId, WarehouseForeignTag);
+warehouse_id!(FactorValueId, FactorValueTag);
+warehouse_id!(FactorValueContentId, FactorValueContentTag);
+warehouse_id!(PerformanceSnapshotId, PerformanceSnapshotTag);
+warehouse_id!(WarehouseArtifactId, WarehouseArtifactTag);
+warehouse_id!(WarehouseBatchId, WarehouseBatchTag);
+warehouse_id!(NamespaceHeadKey, NamespaceHeadKeyTag);
+warehouse_id!(WarehouseDependencyEdgeId, WarehouseDependencyEdgeTag);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanonicalMissingReason {
@@ -173,7 +151,7 @@ pub enum CanonicalMissingReason {
 }
 
 impl CanonicalMissingReason {
-    fn tag(self) -> u8 {
+    const fn tag(self) -> u8 {
         match self {
             Self::Missing => 1,
             Self::NotTradable => 2,
@@ -185,6 +163,7 @@ impl CanonicalMissingReason {
 
 /// Owner-validated factor values projected into the exact warehouse content
 /// identity. Stable panel bytes include axes and complete PIT lineage.
+#[derive(Debug)]
 pub struct CanonicalFactorValueInput<'a> {
     pub value_semantics_fingerprint: &'a str,
     pub stable_panel_version: &'a [u8],

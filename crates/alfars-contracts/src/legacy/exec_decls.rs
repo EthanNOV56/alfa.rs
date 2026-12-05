@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecError {
     InvalidTarget,
     UnknownOrder,
@@ -60,7 +60,7 @@ pub enum LimitMoveDecl {
     Disabled,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AuctionDecl {
     Exclude,
     Include { phases: Vec<AuctionPhase> },
@@ -143,6 +143,7 @@ pub struct MatchingLocalTimeOfDay(pub u32);
 impl MatchingLocalTimeOfDay {
     pub const MAX_MS_OF_DAY: u32 = 86_399_999;
 
+    #[must_use]
     pub fn from_hms(h: u32, m: u32, s: u32) -> Self {
         let ms = (h * 3600 + m * 60 + s) * 1000;
         assert!(ms <= Self::MAX_MS_OF_DAY, "LocalTimeOfDay out of range");
@@ -150,7 +151,7 @@ impl MatchingLocalTimeOfDay {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionDecl {
     pub market: String,
     pub continuous: Vec<(MatchingLocalTimeOfDay, MatchingLocalTimeOfDay)>,
@@ -174,6 +175,7 @@ pub struct MatchingDecl {
 }
 
 impl MatchingDecl {
+    #[must_use]
     pub fn default_bar() -> Self {
         Self {
             mode: MatchMode::Bar,

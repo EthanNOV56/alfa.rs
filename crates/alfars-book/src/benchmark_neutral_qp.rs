@@ -76,7 +76,7 @@ pub fn derive_weight_artifact_id(
         hash.update(asset.to_be_bytes());
         hash.update(weight.to_bits().to_be_bytes());
     }
-    Ok(WeightArtifactId::from_verified_hash(finish(hash)))
+    Ok(WeightArtifactId::from_digest(hash.finalize().into()))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

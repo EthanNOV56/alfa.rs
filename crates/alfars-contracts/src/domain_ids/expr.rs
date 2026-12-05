@@ -2,7 +2,8 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use alfars_core::ids::Sha256Hex;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,83 +23,74 @@ impl std::error::Error for FactorIdError {}
 pub struct FactorId(pub u64);
 
 impl FactorId {
-    pub fn new(v: u64) -> Self {
+    #[must_use]
+    pub const fn new(v: u64) -> Self {
         Self(v)
     }
 
+    #[must_use]
     pub const fn unassigned() -> Self {
         Self(0)
     }
 
-    pub fn as_u64(&self) -> u64 {
+    #[must_use]
+    pub const fn as_u64(&self) -> u64 {
         self.0
     }
 
-    pub fn from_persisted(v: u64) -> Option<Self> {
-        (v != 0).then_some(Self(v))
+    #[must_use]
+    pub const fn from_persisted(v: u64) -> Option<Self> {
+        if v != 0 { Some(Self(v)) } else { None }
     }
-}
-
-fn hex_sha256(bytes: &[u8]) -> String {
-    alfars_core::ids::digest::Sha256Hex::<()>::from_bytes(Sha256::digest(bytes).into()).into_inner()
-}
-
-fn validate_sha256_hex(value: &str, label: &str) -> Result<(), FactorIdError> {
-    if !alfars_core::ids::digest::is_valid_sha256_hex(value) {
-        return Err(FactorIdError {
-            detail: format!("{label} must be canonical lowercase SHA-256 hex"),
-        });
-    }
-    Ok(())
 }
 
 macro_rules! stable_factor_id {
-    ($name:ident, $label:literal) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(pub String);
+    ($name:ident, $tag:ident, $label:literal) => {
+        struct $tag;
+
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(Sha256Hex<$tag>);
 
         impl $name {
+            #[must_use]
             pub fn as_str(&self) -> &str {
-                &self.0
+                self.0.as_str()
             }
 
             pub fn parse(value: impl Into<String>) -> Result<Self, FactorIdError> {
-                let value = value.into();
-                validate_sha256_hex(&value, $label)?;
-                Ok(Self(value))
+                Sha256Hex::parse(value)
+                    .map(Self)
+                    .map_err(|_| FactorIdError {
+                        detail: concat!($label, " must be canonical lowercase SHA-256 hex").into(),
+                    })
             }
 
+            #[must_use]
             pub fn from_digest(bytes: &[u8]) -> Self {
-                Self(hex_sha256(bytes))
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                serializer.serialize_str(self.as_str())
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let value = String::deserialize(deserializer)?;
-                Self::parse(value).map_err(|error| serde::de::Error::custom(format!("{error:?}")))
+                Self(Sha256Hex::from_bytes(Sha256::digest(bytes).into()))
             }
         }
     };
 }
 
-stable_factor_id!(FactorDefinitionId, "FactorDefinitionId");
-stable_factor_id!(FactorEvaluationId, "FactorEvaluationId");
-stable_factor_id!(FactorReleaseId, "FactorReleaseId");
-stable_factor_id!(FactorCandidateId, "FactorCandidateId");
-stable_factor_id!(FactorResearchScopeId, "factor research scope id");
+stable_factor_id!(
+    FactorDefinitionId,
+    FactorDefinitionTag,
+    "FactorDefinitionId"
+);
+stable_factor_id!(
+    FactorEvaluationId,
+    FactorEvaluationTag,
+    "FactorEvaluationId"
+);
+stable_factor_id!(FactorReleaseId, FactorReleaseTag, "FactorReleaseId");
+stable_factor_id!(FactorCandidateId, FactorCandidateTag, "FactorCandidateId");
+stable_factor_id!(
+    FactorResearchScopeId,
+    FactorResearchScopeTag,
+    "factor research scope id"
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FactorLifecycle {
@@ -151,4 +143,23 @@ pub enum FactorFreshnessVerdict {
     Keep,
     MarkDue { reason: FactorDueReason },
     Revalidate,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_factor_ids_compose_sha256_hex_and_preserve_serde_wire() {
+        let rel = FactorReleaseId::from_digest(b"factor-release-v1");
+        assert_eq!(rel.as_str().len(), 64);
+        let encoded = serde_json::to_string(&rel).expect("serialize");
+        let decoded: FactorReleaseId = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, rel);
+        assert!(FactorEvaluationId::parse("G".repeat(64)).is_err());
+        assert!(
+            serde_json::from_str::<FactorResearchScopeId>(&format!("\"{}\"", "A".repeat(64)))
+                .is_err()
+        );
+    }
 }

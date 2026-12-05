@@ -316,10 +316,11 @@ mod tests {
         ZeroSharePolicy,
     };
     use alfars_contracts::legacy::portfolio_t4_dto::{
-        PortfolioAllocationDecl, PortfolioBookBinding, PortfolioBookReconstructionDecl,
-        PortfolioCostDecl, PortfolioMarkPolicy, PortfolioMarketDataDecl,
-        PortfolioReconstructionSegmentDecl, PortfolioRunRequest, PortfolioSizingSourceDecl,
-        PortfolioSleeveInput, PortfolioT4Decl, ResolvedPortfolioBook,
+        PortfolioAllocationDecl, PortfolioBookBinding, PortfolioBookBindingInit,
+        PortfolioBookReconstructionDecl, PortfolioCostDecl, PortfolioMarkPolicy,
+        PortfolioMarketDataDecl, PortfolioReconstructionSegmentDecl, PortfolioRunLimits,
+        PortfolioRunRequest, PortfolioSizingSourceDecl, PortfolioSleeveInput, PortfolioT4Decl,
+        ResolvedPortfolioBook,
     };
     use alfars_core::ids::InstrumentId;
     use alfars_core::time::{Date, DateRange, Timestamp};
@@ -402,25 +403,27 @@ mod tests {
                 1_000_000.0,
             )
             .unwrap(),
-            4,
-            16,
-            16,
-            16,
-            256,
-            4,
-            10_000,
-            100,
-            100,
-            100,
-            100,
-            16,
-            256,
-            160_000,
-            10_000,
-            10_000,
-            1_000,
-            1_000_000,
-            16_000_000,
+            PortfolioRunLimits {
+                max_sleeves: 4,
+                max_input_books: 16,
+                max_rebalance_dates: 16,
+                max_assets: 16,
+                max_target_cells: 256,
+                max_reconstruction_segments: 4,
+                max_market_events: 10_000,
+                max_event_chunks: 100,
+                max_events_per_chunk: 100,
+                max_book_levels: 100,
+                max_reconciliation_snapshots: 100,
+                max_mark_sessions: 16,
+                max_mark_cells: 256,
+                max_release_schedule_cells: 160_000,
+                max_orders: 10_000,
+                max_fills: 10_000,
+                max_dependency_edges: 1_000,
+                max_artifact_bytes: 1_000_000,
+                max_task_allocation_bytes: 16_000_000,
+            },
         )
         .unwrap()
     }
@@ -433,24 +436,24 @@ mod tests {
         rebalance_at: Timestamp,
         research_cutoff: Timestamp,
     ) -> PortfolioBookBinding {
-        PortfolioBookBinding::from_committed(
-            sleeve,
-            name.into(),
-            book,
-            run.clone(),
+        PortfolioBookBinding::from_committed(PortfolioBookBindingInit {
+            sleeve_ordinal: sleeve,
+            sleeve_name: name.into(),
+            sleeve_book_ordinal: book,
+            opt_run_id: run.clone(),
             rebalance_at,
-            hash(20 + sleeve as u8),
-            hash(30 + book as u8),
-            hash(40 + sleeve as u8),
-            hash(50 + book as u8),
-            research_cutoff.micros(),
-            hash(60),
-            "CN".into(),
-            hash(61),
-            "cn-daily".into(),
-            "tushare".into(),
-            hash(62),
-        )
+            book_id: hash(20 + sleeve as u8),
+            weight_artifact_id: hash(30 + book as u8),
+            strat_run_id: hash(40 + sleeve as u8),
+            opt_source_commitment: hash(50 + book as u8),
+            research_cutoff_micros: research_cutoff.micros(),
+            research_scope_id: hash(60),
+            market: "CN".into(),
+            calendar_fingerprint: hash(61),
+            return_dataset_name: "cn-daily".into(),
+            source_name: "tushare".into(),
+            source_configuration_fingerprint: hash(62),
+        })
     }
 
     #[test]

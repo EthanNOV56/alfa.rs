@@ -14,8 +14,8 @@
 
 ```text
 crates/alfars-contracts/src/
-├── lib.rs                           # Crate root (`#![forbid(unsafe_code)]`, depends strictly on `alfars-core`)
-├── domain_ids.rs                    # Cross-domain strongly typed IDs built on `alfars_core::ids::digest`
+├── lib.rs                           # Crate root (`#![forbid(unsafe_code)]`, 11 crate-level strict L0 `deny` lints, 0 `#[allow]`, depends strictly on `alfars-core`)
+├── domain_ids.rs                    # Cross-domain strongly typed IDs composing `alfars_core::ids::Sha256Hex<Tag>`
 ├── domain_ids/
 │   └── {audit, warehouse, expr, diag, opt, strat_risk, distributed}.rs
 ├── market.rs                        # [Domain 1] Market facts, missingness ontology & read-only data-view traits
@@ -50,4 +50,6 @@ crates/alfars-contracts/src/
 - **Pure-contract discipline**: Permits data representations, invariant validators, read-only traits, and deterministic fingerprinting only — all portfolio-construction and projection algorithms move back to L2 `alfars-portfolio`.
 - **Single canonical representation**: Duplicate domain enums (e.g., side representations) collapse directly onto one authoritative type with zero deprecated shims.
 - **Honest legacy quarantine**: `legacy` forbids new callers and carries a concrete exit condition — complete deletion once L1 `alfars-data` sheds its misplaced L2 replay and pricing modules.
+- **Unified strict L0 lint gate**: Crate root enforces `#![forbid(unsafe_code)]` plus all 11 strict L0 `deny` lints with **0 `#[allow]`** across all 26 source files (matching `alfars-core` and `alfars-finmath`).
+- **Unbreakable SHA-256 identity composition**: All 34 SHA-256 hex domain IDs (`domain_ids/*` and `ArtifactClosureId`) compose `alfars_core::ids::Sha256Hex<Tag>` behind private tuple fields with `#[serde(transparent)]`, preventing unvalidated string forgery on construction or deserialization while preserving exact lowercase 64-char hex wire format and domain error types.
 - **Error vs. panic boundary**: All contract construction, deserialization, and invariant validation return **recoverable domain errors** (zero production panics).

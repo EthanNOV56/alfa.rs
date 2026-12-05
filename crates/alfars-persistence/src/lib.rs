@@ -13,7 +13,7 @@ pub mod cache;
 pub mod checkpoint;
 pub mod chunk;
 pub mod config;
-pub use alfars_core::fs_util::corpus_fs;
+pub mod corpus_fs;
 pub mod error;
 pub mod event_log;
 pub mod exchange;
@@ -24,7 +24,7 @@ pub mod keys;
 pub mod research_local;
 pub mod research_transfer;
 #[cfg(any(windows, test))]
-pub use alfars_core::fs_util::windows_worker_fs;
+pub mod windows_worker_fs;
 
 pub use artifact::{ArtifactStore, ComputedArtifact};
 pub use cache::{CacheHit, CacheMode, CachePolicy, CacheStore};
@@ -195,10 +195,7 @@ mod lane4_tests {
     }
 
     fn range(v: u32) -> DateRange {
-        DateRange {
-            start: Date(v),
-            end: Date(v + 1),
-        }
+        DateRange::new(Date(v), Date(v + 1)).expect("valid test date range")
     }
 
     fn record(run_id: &str, config_hash: &str) -> ExperimentRecord {

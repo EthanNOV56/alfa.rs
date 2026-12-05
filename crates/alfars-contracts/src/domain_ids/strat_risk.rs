@@ -9,7 +9,8 @@ use alfars_core::time::Timestamp;
 pub struct StratId(pub u64);
 
 impl StratId {
-    pub fn new(v: u64) -> Self {
+    #[must_use]
+    pub const fn new(v: u64) -> Self {
         Self(v)
     }
 }
@@ -32,7 +33,8 @@ pub struct NetPositionView {
 }
 
 impl NetPositionView {
-    pub fn new(
+    #[must_use]
+    pub const fn new(
         net_positions: Vec<(InstrumentId, f64)>,
         structure: Vec<(String, f64)>,
         at: Timestamp,
@@ -44,15 +46,18 @@ impl NetPositionView {
         }
     }
 
+    #[must_use]
     pub fn net_positions(&self) -> &[(InstrumentId, f64)] {
         &self.net_positions
     }
 
+    #[must_use]
     pub fn structure(&self) -> &[(String, f64)] {
         &self.structure
     }
 
-    pub fn at(&self) -> Timestamp {
+    #[must_use]
+    pub const fn at(&self) -> Timestamp {
         self.at
     }
 }

@@ -1043,7 +1043,7 @@ mod lane4_tests {
     use crate::cache::{CacheMode, CachePolicy, CacheStore};
     use alfars_core::ids::DataVersion;
     use alfars_core::ids::{DatasetHandle, SchemaVersion, StorageHandle};
-    use alfars_core::time::{Date, DateRange, ResearchCutoff, Timestamp};
+    use alfars_core::time::Timestamp;
 
     fn store() -> PersistenceStore {
         PersistenceStore::new(StorageHandle(1), "v1".into())

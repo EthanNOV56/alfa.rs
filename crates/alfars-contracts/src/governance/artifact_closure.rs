@@ -7,7 +7,8 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use alfars_core::ids::Sha256Hex;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::domain_ids::audit::ApprovalId;
@@ -28,11 +29,13 @@ pub enum WarehouseMode {
 }
 
 impl WarehouseMode {
-    pub fn is_read_only(self) -> bool {
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
         matches!(self, Self::ProductionRo)
     }
 
-    pub fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::ResearchRw => "research_rw",
             Self::ProductionRo => "production_ro",
@@ -54,7 +57,8 @@ pub enum ArtifactKind {
 }
 
 impl ArtifactKind {
-    pub fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Factor => "factor",
             Self::Model => "model",
@@ -119,12 +123,12 @@ impl fmt::Display for ClosureError {
 
 impl std::error::Error for ClosureError {}
 
-fn is_sha256_hex(value: &str) -> bool {
+const fn is_sha256_hex(value: &str) -> bool {
     alfars_core::ids::digest::is_valid_sha256_hex(value)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    alfars_core::ids::digest::Sha256Hex::<()>::from_bytes(Sha256::digest(bytes).into()).into_inner()
+    Sha256Hex::<()>::from_bytes(Sha256::digest(bytes).into()).into_inner()
 }
 
 fn validate_nonempty_canonical(value: &str, name: &str) -> Result<(), ClosureError> {
@@ -206,20 +210,27 @@ impl CanonicalHasher {
         }
     }
 
+    fn finish_bytes(self) -> [u8; 32] {
+        self.hash.finalize().into()
+    }
+
     fn finish_hex(self) -> String {
-        alfars_core::ids::digest::Sha256Hex::<()>::from_bytes(self.hash.finalize().into())
-            .into_inner()
+        Sha256Hex::<()>::from_bytes(self.finish_bytes()).into_inner()
     }
 }
 
+struct ArtifactClosureTag;
+
 /// Content-addressed 64-char lowercase hex SHA-256 identity of an `ArtifactClosure`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ArtifactClosureId(String);
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ArtifactClosureId(Sha256Hex<ArtifactClosureTag>);
 
 /// Borrowed canonical inputs for deriving an [`ArtifactClosureId`].
 ///
 /// Explicitly excludes `materialized_cache_hint`: materialized tables/paths
 /// are strictly caches and never authoritative closure identity (ADR-006).
+#[derive(Debug)]
 pub struct ArtifactClosureIdInputs<'a> {
     pub format_version: u16,
     pub kind: ArtifactKind,
@@ -236,18 +247,17 @@ pub struct ArtifactClosureIdInputs<'a> {
 }
 
 impl ArtifactClosureId {
+    #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     pub fn parse(value: impl Into<String>) -> Result<Self, ClosureError> {
-        let value = value.into();
-        if !is_sha256_hex(&value) {
-            return Err(ClosureError::InvalidField(
+        Sha256Hex::parse(value).map(Self).map_err(|_| {
+            ClosureError::InvalidField(
                 "ArtifactClosureId must be 64 lowercase hexadecimal characters".to_string(),
-            ));
-        }
-        Ok(Self(value))
+            )
+        })
     }
 
     pub fn derive(inputs: &ArtifactClosureIdInputs<'_>) -> Result<Self, ClosureError> {
@@ -291,32 +301,13 @@ impl ArtifactClosureId {
         hasher.u64(inputs.payload_bytes);
         hasher.string(inputs.code_git_hash)?;
         hasher.u64(inputs.created_at_micros);
-        Ok(Self(hasher.finish_hex()))
+        Ok(Self(Sha256Hex::from_bytes(hasher.finish_bytes())))
     }
 }
 
 impl fmt::Display for ArtifactClosureId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl Serialize for ArtifactClosureId {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for ArtifactClosureId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        Self::parse(value).map_err(serde::de::Error::custom)
+        f.write_str(self.as_str())
     }
 }
 
@@ -397,6 +388,7 @@ impl ArtifactClosure {
         })
     }
 
+    #[must_use]
     pub fn with_materialized_cache_hint(mut self, hint: Option<String>) -> Self {
         self.materialized_cache_hint = hint;
         self
@@ -510,6 +502,7 @@ impl PromotionReceipt {
         Ok(hasher.finish_hex())
     }
 
+    #[must_use]
     pub fn binding(&self) -> PromotionBinding {
         PromotionBinding {
             closure_id: self.closure_id.clone(),

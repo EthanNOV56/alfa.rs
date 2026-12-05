@@ -4593,7 +4593,7 @@ fn sync_parent(path: &Path) -> Result<(), DataError> {
     let parent = path
         .parent()
         .ok_or_else(|| corpus_error("published path has no parent"))?;
-    alfars_core::fs_util::corpus_fs::sync_directory(parent)
+    alfars_persistence::corpus_fs::sync_directory(parent)
         .map_err(|error| io_error("fsync carrier parent", error))
 }
 
@@ -6590,7 +6590,7 @@ fn filesystem_free_bytes(path: &Path) -> Result<u64, DataError> {
     }
     #[cfg(windows)]
     {
-        alfars_core::fs_util::corpus_fs::windows_free_bytes(path)
+        alfars_persistence::corpus_fs::windows_free_bytes(path)
             .map_err(|error| io_error("query carrier filesystem free space", error))
     }
     #[cfg(not(any(unix, windows)))]
@@ -6724,9 +6724,9 @@ fn publish_run_root(
         .parent()
         .ok_or_else(|| corpus_error("carrier staging root has no parent"))?;
     let staging_parent_handle =
-        alfars_core::fs_util::corpus_fs::CorpusDirectory::open(staging_parent)
+        alfars_persistence::corpus_fs::CorpusDirectory::open(staging_parent)
             .map_err(|error| io_error("open carrier staging parent", error))?;
-    let output_parent_handle = alfars_core::fs_util::corpus_fs::CorpusDirectory::open(parent)
+    let output_parent_handle = alfars_persistence::corpus_fs::CorpusDirectory::open(parent)
         .map_err(|error| io_error("open carrier publication parent", error))?;
     check_actual_artifact_transition(
         parent,
@@ -6740,7 +6740,7 @@ fn publish_run_root(
     let output_name = output
         .file_name()
         .ok_or_else(|| corpus_error("carrier output has no filename"))?;
-    alfars_core::fs_util::corpus_fs::rename_no_replace(
+    alfars_persistence::corpus_fs::rename_no_replace(
         &staging_parent_handle,
         staging_name,
         &output_parent_handle,

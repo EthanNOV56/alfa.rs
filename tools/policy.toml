@@ -4,9 +4,10 @@
 
 [architecture]
 no_build_rs = ["alfars-core", "alfars-contracts", "alfars-finmath"]
-zero_workspace_deps = ["alfars-finmath"]
+zero_workspace_deps = ["alfars-core", "alfars-finmath"]
 unidirectional_pipelines = [
     ["alfars-core", "alfars-contracts"],
+    ["alfars-persistence", "alfars-data"],
     ["alfars-risk", "alfars-book", "alfars-portfolio", "alfars-executor"],
 ]
 
@@ -45,6 +46,11 @@ lightgbm3-sys = ["alfars-strat"]
 clarabel = ["alfars-book"]
 amd = ["alfars-book"]
 cudarc = ["alfars-executor", "alfars-mine"]
+cap-std = ["alfars-persistence", "alfars-data"]
+cap-fs-ext = ["alfars-persistence", "alfars-data"]
+windows-permissions = ["alfars-persistence"]
+winsafe = ["alfars-persistence", "alfars-warehouse", "alfars-distributed"]
+zeroize = ["alfars-persistence", "alfars-distributed", "alfars-mine"]
 
 [architecture.legacy_quarantine]
 "alfars_contracts::legacy" = ["alfars-data", "alfars-executor", "alfars-portfolio"]

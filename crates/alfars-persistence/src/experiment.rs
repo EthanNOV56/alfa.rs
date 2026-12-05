@@ -271,10 +271,8 @@ mod lane4_tests {
                     created_at: Timestamp(1),
                     supersedes: None,
                 },
-                range: alfars_core::time::DateRange {
-                    start: Date(1),
-                    end: Date(2),
-                },
+                range: alfars_core::time::DateRange::new(Date(1), Date(2))
+                    .expect("valid test date range"),
                 universe: "u".into(),
                 sampling: Some(SamplingDecl {
                     method: SamplingMethod::TimeWindow,

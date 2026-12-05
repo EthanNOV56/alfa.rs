@@ -50,13 +50,14 @@ impl From<MatrixError> for SignalError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalCtx {
     pub at: Timestamp,
 }
 
 impl SignalCtx {
-    pub fn new(at: Timestamp) -> Self {
+    #[must_use]
+    pub const fn new(at: Timestamp) -> Self {
         Self { at }
     }
 }
@@ -110,6 +111,7 @@ impl SignalValues {
         })
     }
 
+    #[must_use]
     pub fn cell(&self, t: usize, a: usize) -> (f64, Option<MissingReason>) {
         let i = t * self.instruments.len() + a;
         (self.values[i], self.missing[i].clone())
@@ -125,7 +127,7 @@ pub struct SignalArtifactRef<'a> {
     pub signal: &'a SignalValues,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InfoSet {
     All,
     Event {
@@ -144,7 +146,8 @@ pub struct SignalHealth {
 }
 
 impl SignalHealth {
-    pub fn new(last_evaluated_at: Option<Timestamp>, missing_ratio: f64) -> Self {
+    #[must_use]
+    pub const fn new(last_evaluated_at: Option<Timestamp>, missing_ratio: f64) -> Self {
         Self {
             last_evaluated_at,
             missing_ratio,
@@ -201,7 +204,8 @@ pub struct SignalMapping {
 }
 
 impl SignalMapping {
-    pub fn new(shape: MappingShape, clip: Option<(f64, f64)>, sign: SignConvention) -> Self {
+    #[must_use]
+    pub const fn new(shape: MappingShape, clip: Option<(f64, f64)>, sign: SignConvention) -> Self {
         Self { shape, clip, sign }
     }
 }

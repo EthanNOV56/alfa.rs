@@ -5,7 +5,7 @@
 This specification defines the public domain contracts, strongly typed cross-domain IDs, object-safe read-only views, invariant validators, pruning decisions, and legacy quarantine boundary for `alfars-contracts` (physically extracted as L0b `crates/alfars-contracts` in ADR-007 Stage 2b via zero-`#[deprecated]` direct cut).
 
 ### Lint & Dependency Compliance Baseline
-- `#![forbid(unsafe_code)]`, `no_build_rs = true`, strict L0 `deny` lint baseline ([l0/README.md](../../architecture/modules/l0/README.md)).
+- `#![forbid(unsafe_code)]`, `no_build_rs = true`, and all **11 strict L0 `deny` lints enforced at crate root (`lib.rs`) with 0 `#[allow]`** across all 26 source files ([l0/README.md](../../architecture/modules/l0/README.md)).
 - Workspace dependencies: **strictly `alfars-core` only** (zero L1–L4 deps, zero heavy external deps).
 - Pure-contract discipline: data representations, invariant validators (`validate`), read-only traits, and deterministic fingerprinting only — **zero business algorithms**.
 
@@ -13,17 +13,17 @@ This specification defines the public domain contracts, strongly typed cross-dom
 
 ## 1. Cross-Domain Identity Contracts (`domain_ids/`)
 
-All 64-char SHA-256 hex identity types compose over `alfars_core::ids::Sha256Hex<Tag>` (eliminating 6 duplicate hex validators).
+All 33 SHA-256 hex identity types under `domain_ids/` (plus `governance::artifact_closure::ArtifactClosureId`, 34 total) directly compose `alfars_core::ids::Sha256Hex<Tag>` behind private tuple fields with `#[serde(transparent)]` — guaranteeing canonical 64-char lowercase hex on both construction (`parse` / `from_digest`) and wire deserialization while preserving exact domain error types and JSON string representation.
 
 | Submodule | Canonical Public Types |
 |---|---|
-| `domain_ids/audit.rs` | `AuditIdError`, `ApprovalId(pub u64)`, `ArchiveId(pub u64)`, `DecisionEventId` (SHA-256 hex) |
-| `domain_ids/warehouse.rs` | `WarehouseIdError`, `FactorValueId`, `FactorValueContentId`, `PerformanceSnapshotId`, `WarehouseBatchId`, `CanonicalMissingReason`, `CanonicalFactorValueInput<'a>` |
-| `domain_ids/expr.rs` | `FactorIdError`, `FactorId(pub u64)`, `FactorReleaseId`, `FactorEvaluationId`, `FactorResearchScopeId`, `FactorLifecycle`, `FactorFreshness`, `FactorAdmissionVerdict`, `FactorAdmissionRejection`, `FactorAdmissionDisposition`, `FactorDueReason`, `FactorFreshnessVerdict` |
-| `domain_ids/diag.rs` | `DiagReportId(pub u64)`, `HypothesisId(pub u64)`, `LifecycleLabel`, `LifecycleTransition`, `OptCmpReport` |
-| `domain_ids/opt.rs` | `OptIdError`, `OptRunId`, `WeightArtifactId` |
+| `domain_ids/audit.rs` | `AuditIdError`, `ApprovalId(pub u64)`, `ArchiveId(pub u64)`, `DecisionEventId` (`Sha256Hex`) |
+| `domain_ids/warehouse.rs` | `WarehouseIdError`, `WarehouseForeignId`, `FactorValueId`, `FactorValueContentId`, `PerformanceSnapshotId`, `WarehouseArtifactId`, `WarehouseBatchId`, `NamespaceHeadKey`, `WarehouseDependencyEdgeId` (all `Sha256Hex`), `CanonicalMissingReason`, `CanonicalFactorValueInput<'a>` |
+| `domain_ids/expr.rs` | `FactorIdError`, `FactorId(pub u64)`, `FactorDefinitionId`, `FactorEvaluationId`, `FactorReleaseId`, `FactorCandidateId`, `FactorResearchScopeId` (all `Sha256Hex`), `FactorLifecycle`, `FactorFreshness`, `FactorAdmissionVerdict`, `FactorAdmissionRejection`, `FactorAdmissionDisposition`, `FactorDueReason`, `FactorFreshnessVerdict` |
+| `domain_ids/diag.rs` | `DiagReportId(pub u64)`, `HypothesisId(pub u64)`, `LifecycleLabel`, `LifecycleTransition`, `HypothesisFamilyId`, `FamilyAliasId`, `FamilyPolicyId`, `HypothesisAttemptId`, `CohortAttemptLinkId`, `CohortId`, `MultipleTestingSnapshotId`, `OutOfSampleLedgerEntryId`, `SimilaritySnapshotId`, `W2StatisticalRunId` (all `Sha256Hex`), `OptCmpReport` |
+| `domain_ids/opt.rs` | `OptIdError`, `OptRunId`, `WeightArtifactId` (both `Sha256Hex`) |
 | `domain_ids/strat_risk.rs` | `StratId(pub u64)`, `SamplingSemantics`, `RelaxEventId(pub u64)`, `NetPositionView` |
-| `domain_ids/distributed.rs` | `DistributedResearchErrorCode`, `DistributedIdError` |
+| `domain_ids/distributed.rs` | `DistributedResearchErrorCode`, `DistributedIdError`, `MiningWaveSpecId`, `MiningWaveId`, `ResearchTaskId`, `ResearchWorkerId`, `ResearchWorkerSessionId`, `ResearchTaskCheckpointId`, `ResearchTaskReceiptId` (all `Sha256Hex`) |
 
 ---
 
@@ -76,8 +76,8 @@ pub struct PriceView {
 
 ### `market/corporate_actions.rs`
 - `CorporateActionError` (`Debug + Clone + PartialEq + Eq + Display + Error`)
-- `ShareExchangeTerms` (validated conversion ratio, cash component, rounding/fractional handling)
-- `CorporateActionKind`
+- `ShareExchangeTerms` (validated conversion ratio, cash component, rounding/fractional handling; panic-free `const fn recognition_date` & checked `try_recognition_date`)
+- `CorporateActionKind` (`ShareExchange(Box<ShareExchangeTerms>)` keeps stack footprint compact with bit-exact Serde JSON)
 - `CorporateActionEvent` (immutable PIT-safe corporate action with revision lineage and canonical SHA-256 wire digest)
 
 ---
@@ -127,7 +127,7 @@ Pure-value decision facts returned by L2 engines (`alfars-risk`, `alfars-book`) 
 ### `governance/risk_exec_facts.rs`
 Strongly typed audit-ledger fact DTOs shared across `risk`, `executor`, `portfolio`, and `audit`:
 - Risk facts: `RiskDecision`, `InterventionMode`, `InterventionTrigger`, `InterventionPlan`, `InterventionRecord`
-- Account & order ledger facts: `AccountId`, `DecisionId`, `OrderVersion`, `PositionEffect`, `OrderType`, `TimeInForce`, `OrderStatus`, `PositionBasis`, `DeliveryMonthRule`, `ExpiryRule`, `OvernightDisposition`, `TriggerCondition`, `TriggerType`, `TriggerSpec`, `LegGroup`, `LockStatus`, `LotSource`, `OrderDisposition`, `Order`, `CashBook`, `PositionLot`, `PositionBook`, `AccountState`, `AccountSnapshot`
+- Account & order ledger facts: `AccountId`, `DecisionId`, `OrderVersion`, `PositionEffect`, `OrderType`, `TimeInForce`, `OrderStatus`, `PositionBasis`, `DeliveryMonthRule`, `ExpiryRule`, `OvernightDisposition`, `TriggerCondition`, `TriggerType`, `TriggerSpec`, `LegGroup`, `LockStatus`, `LotSource`, `OrderDisposition`, `OrderInit`, `Order`, `CashBook`, `PositionLot`, `PositionBook`, `AccountState`, `AccountSnapshot`
 - Reconciliation & execution facts: `Severity`, `ReconcileDiff`, `ExternalOperation`, `ReconcileResult` (dead `startup_recovery: Option<ResearchCheckpoint>` field and `ResearchCheckpoint` struct deleted), `ExecFactPayload`, `ExecFactKind`, `ExecFact`
 
 ### `governance/artifact_closure.rs`
@@ -147,7 +147,7 @@ Exists solely because L1 `alfars-data` currently hosts misplaced L2 replay/prici
 
 | Quarantined Submodule | Held Pure DTOs | Mandatory Exit Condition |
 |---|---|---|
-| `legacy/portfolio_t4_dto.rs` | `PortfolioError`, `PortfolioAllocationDecl` (including pure `resolved` validation), `PortfolioSleeveInput`, `PortfolioBookReconstructionDecl`, `PortfolioBookAction`, `PortfolioReconstructionSegmentDecl`, `PortfolioMarketDataDecl`, `PortfolioSizingSourceDecl`, `PortfolioMarkPolicy`, `PortfolioCostDecl`, `PortfolioT4Decl`, `PortfolioRunRequest`, `PortfolioBookBinding`, `PortfolioCommittedBookSource<'a>`, `PortfolioDateBinding`, `PortfolioTargetInputs`, `PortfolioTargetSnapshot` (validated constructor `new` + `validate_owner` + canonical SHA-256 fingerprint), `ResolvedPortfolioBook` | Delete entire module once `alfars-data` migrates `lob_replay.rs`, `portfolio_pricing.rs`, `execution_rules.rs`, and `account_market.rs` portfolio error paths into L2 `alfars-portfolio` / `alfars-executor` |
+| `legacy/portfolio_t4_dto.rs` | `PortfolioError`, `PortfolioAllocationDecl` (including pure `resolved` validation), `PortfolioSleeveInput`, `PortfolioBookReconstructionDecl`, `PortfolioBookAction`, `PortfolioReconstructionSegmentDecl`, `PortfolioMarketDataDecl`, `PortfolioSizingSourceDecl`, `PortfolioMarkPolicy`, `PortfolioCostDecl`, `PortfolioT4Decl`, `PortfolioRunLimits`, `PortfolioRunRequest`, `PortfolioBookBindingInit`, `PortfolioBookBinding`, `PortfolioCommittedBookSource<'a>`, `PortfolioDateBinding`, `PortfolioTargetInputs`, `PortfolioTargetSnapshot` (validated constructor `new` + `validate_owner` + canonical SHA-256 fingerprint), `ResolvedPortfolioBook` | Delete entire module once `alfars-data` migrates `lob_replay.rs`, `portfolio_pricing.rs`, `execution_rules.rs`, and `account_market.rs` portfolio error paths into L2 `alfars-portfolio` / `alfars-executor` |
 | `legacy/exec_decls.rs` | `ExecError`, `MatchMode`, `ParticipationDecl`, `LimitMoveDecl`, `AuctionDecl`, `AuctionPhase`, `ReopeningDecl`, `ZeroSharePolicy`, `TriggerSemanticsDecl`, `DeadlinePolicy`, `QueueingDecl`, `CrossBookDecl`, `BarPathDecl`, `BarSegment`, `BlockBasketDecl`, `MatchingLocalTimeOfDay`, `SessionDecl`, `MatchingDecl`, `SerialLocalTimeOfDay`, `ExecutionBenchmark`, `SizingPolicy`, `OrderExecutionModel`, `BacktestReport` | Delete entire module and return to `alfars-executor` once `alfars-data/src/lob_replay.rs` moves to L2 |
 
 ---

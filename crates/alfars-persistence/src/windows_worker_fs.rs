@@ -42,7 +42,7 @@ impl WindowsAccessContract {
 
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct WindowsLexicalPath {
+pub(crate) struct WindowsLexicalPath {
     drive: u8,
     members: Vec<String>,
 }
@@ -70,7 +70,7 @@ fn reserved_dos_basename(member: &str) -> bool {
 }
 
 #[cfg(any(windows, test))]
-pub(super) fn parse_windows_fixed_path_text(value: &str) -> Result<WindowsLexicalPath, String> {
+pub(crate) fn parse_windows_fixed_path_text(value: &str) -> Result<WindowsLexicalPath, String> {
     let bytes = value.as_bytes();
     if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
         return Err("Windows worker path must use ordinary X:\\name drive syntax".into());

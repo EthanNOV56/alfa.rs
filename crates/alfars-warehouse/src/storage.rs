@@ -5887,7 +5887,7 @@ struct LocalWarehouseInner {
     coordinator_authority_state: AtomicU8,
     #[cfg(windows)]
     windows_root: parking_lot::Mutex<
-        Option<Arc<alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory>>,
+        Option<Arc<alfars_persistence::windows_worker_fs::WindowsStableDirectory>>,
     >,
 }
 
@@ -8480,7 +8480,7 @@ fn collect_namespace_heads(
     sorter: &mut ExternalLineSorter,
 ) -> Result<(), PersistenceError> {
     #[cfg(windows)]
-    let heads_guard = alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory::open(
+    let heads_guard = alfars_persistence::windows_worker_fs::WindowsStableDirectory::open(
         &store.root_join("heads"),
     )
     .map_err(|e| fs_error(io::Error::other(e)))?;
@@ -8593,13 +8593,13 @@ fn collect_content_files(
     mut observe: impl FnMut(&str, Option<u128>) -> Result<(), PersistenceError>,
 ) -> Result<(), PersistenceError> {
     #[cfg(windows)]
-    let root_guard = alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory::open(root)
+    let root_guard = alfars_persistence::windows_worker_fs::WindowsStableDirectory::open(root)
         .map_err(|e| fs_error(io::Error::other(e)))?;
     for prefix in fs::read_dir(root).map_err(fs_error)? {
         let prefix = prefix.map_err(fs_error)?;
         #[cfg(windows)]
         let prefix_guard =
-            alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory::open(&prefix.path())
+            alfars_persistence::windows_worker_fs::WindowsStableDirectory::open(&prefix.path())
                 .map_err(|e| fs_error(io::Error::other(e)))?;
         let metadata = fs::symlink_metadata(prefix.path()).map_err(fs_error)?;
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -8643,13 +8643,13 @@ fn collect_content_files(
 #[cfg(any(target_os = "linux", windows))]
 fn content_domain_nonempty(root: &Path) -> Result<bool, PersistenceError> {
     #[cfg(windows)]
-    let root_guard = alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory::open(root)
+    let root_guard = alfars_persistence::windows_worker_fs::WindowsStableDirectory::open(root)
         .map_err(|e| fs_error(io::Error::other(e)))?;
     for prefix in fs::read_dir(root).map_err(fs_error)? {
         let prefix = prefix.map_err(fs_error)?;
         #[cfg(windows)]
         let prefix_guard =
-            alfars_core::fs_util::windows_worker_fs::WindowsStableDirectory::open(&prefix.path())
+            alfars_persistence::windows_worker_fs::WindowsStableDirectory::open(&prefix.path())
                 .map_err(|e| fs_error(io::Error::other(e)))?;
         let metadata = fs::symlink_metadata(prefix.path()).map_err(fs_error)?;
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -11232,7 +11232,7 @@ fn bounded_decimal(value: &str, minimum_width: usize) -> bool {
 }
 
 fn sync_dir(path: &Path) -> Result<(), PersistenceError> {
-    alfars_core::fs_util::corpus_fs::sync_directory(path).map_err(fs_error)
+    alfars_persistence::corpus_fs::sync_directory(path).map_err(fs_error)
 }
 
 fn sha256_file(path: &Path) -> Result<String, PersistenceError> {

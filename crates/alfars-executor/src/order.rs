@@ -11,8 +11,8 @@ pub use alfars_contracts::trading::exec::{OrderId, OrderSide};
 
 pub use alfars_contracts::governance::risk_exec_facts::{
     DeliveryMonthRule, ExpiryRule, LegGroup, LockStatus, LotSource, Order, OrderDisposition,
-    OrderStatus, OrderType, OrderVersion, OvernightDisposition, PositionBasis, PositionEffect,
-    TimeInForce, TriggerCondition, TriggerSpec, TriggerType,
+    OrderInit, OrderStatus, OrderType, OrderVersion, OvernightDisposition, PositionBasis,
+    PositionEffect, TimeInForce, TriggerCondition, TriggerSpec, TriggerType,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -164,23 +164,23 @@ mod lane4_tests {
     use alfars_core::time::Timestamp;
 
     fn base_order(id: u64) -> Order {
-        Order::new(
-            OrderId(id),
-            AccountId(1),
-            InstrumentId(0),
-            OrderSide::Buy,
-            PositionEffect::Open,
-            Some(PositionBasis::Auto),
-            10.0,
-            OrderType::Market,
-            TimeInForce::Day,
-            None,
-            None,
-            OvernightDisposition::Carry,
-            None,
-            None,
-            DecisionId(1),
-        )
+        Order::new(OrderInit {
+            id: OrderId(id),
+            account: AccountId(1),
+            instrument: InstrumentId(0),
+            side: OrderSide::Buy,
+            effect: PositionEffect::Open,
+            position_basis: Some(PositionBasis::Auto),
+            qty: 10.0,
+            order_type: OrderType::Market,
+            time_in_force: TimeInForce::Day,
+            delivery_month_rule: None,
+            expiry_rule: None,
+            overnight_disposition: OvernightDisposition::Carry,
+            approval: None,
+            leg_group: None,
+            decision_id: DecisionId(1),
+        })
     }
 
     #[test]

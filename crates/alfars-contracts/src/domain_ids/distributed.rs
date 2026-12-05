@@ -42,66 +42,82 @@ impl fmt::Display for DistributedIdError {
 
 impl std::error::Error for DistributedIdError {}
 
-use alfars_core::ids::digest::is_valid_sha256_hex;
+use alfars_core::ids::Sha256Hex;
 
 macro_rules! distributed_id {
-    ($name:ident, $label:literal) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(pub String);
+    ($name:ident, $tag:ident, $label:literal) => {
+        struct $tag;
+
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(Sha256Hex<$tag>);
 
         impl $name {
             pub fn parse(value: impl Into<String>) -> Result<Self, DistributedIdError> {
-                let value = value.into();
-                if !is_valid_sha256_hex(&value) {
-                    return Err(DistributedIdError {
+                Sha256Hex::parse(value)
+                    .map(Self)
+                    .map_err(|_| DistributedIdError {
                         code: DistributedResearchErrorCode::InvalidRequest,
                         detail: concat!($label, " must be lowercase SHA-256").into(),
-                    });
-                }
-                Ok(Self(value))
+                    })
             }
 
+            #[must_use]
             pub fn as_str(&self) -> &str {
-                &self.0
+                self.0.as_str()
             }
 
-            pub fn from_sha256(value: String) -> Self {
-                debug_assert!(is_valid_sha256_hex(&value));
-                Self(value)
+            #[must_use]
+            pub fn from_digest(digest: [u8; 32]) -> Self {
+                Self(Sha256Hex::from_bytes(digest))
             }
         }
 
         impl fmt::Display for $name {
             fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str(&self.0)
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-            where
-                S: serde::Serializer,
-            {
-                serializer.serialize_str(&self.0)
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                let value = String::deserialize(deserializer)?;
-                Self::parse(value).map_err(serde::de::Error::custom)
+                formatter.write_str(self.as_str())
             }
         }
     };
 }
 
-distributed_id!(MiningWaveSpecId, "mining wave spec id");
-distributed_id!(MiningWaveId, "mining wave id");
-distributed_id!(ResearchTaskId, "research task id");
-distributed_id!(ResearchWorkerId, "research worker id");
-distributed_id!(ResearchWorkerSessionId, "research worker session id");
-distributed_id!(ResearchTaskCheckpointId, "research task checkpoint id");
-distributed_id!(ResearchTaskReceiptId, "research task receipt id");
+distributed_id!(MiningWaveSpecId, MiningWaveSpecTag, "mining wave spec id");
+distributed_id!(MiningWaveId, MiningWaveTag, "mining wave id");
+distributed_id!(ResearchTaskId, ResearchTaskTag, "research task id");
+distributed_id!(ResearchWorkerId, ResearchWorkerTag, "research worker id");
+distributed_id!(
+    ResearchWorkerSessionId,
+    ResearchWorkerSessionTag,
+    "research worker session id"
+);
+distributed_id!(
+    ResearchTaskCheckpointId,
+    ResearchTaskCheckpointTag,
+    "research task checkpoint id"
+);
+distributed_id!(
+    ResearchTaskReceiptId,
+    ResearchTaskReceiptTag,
+    "research task receipt id"
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distributed_ids_compose_sha256_hex_and_preserve_domain_errors() {
+        let id = MiningWaveId::from_digest([0xab; 32]);
+        assert_eq!(id.as_str(), "ab".repeat(32));
+        let encoded = serde_json::to_string(&id).expect("serialize");
+        assert_eq!(encoded, format!("\"{}\"", "ab".repeat(32)));
+        let decoded: MiningWaveId = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, id);
+
+        let err = ResearchTaskId::parse("AB".repeat(32)).expect_err("uppercase rejected");
+        assert_eq!(err.code, DistributedResearchErrorCode::InvalidRequest);
+        assert!(
+            serde_json::from_str::<ResearchTaskId>(&format!("\"{}\"", "AB".repeat(32))).is_err()
+        );
+    }
+}

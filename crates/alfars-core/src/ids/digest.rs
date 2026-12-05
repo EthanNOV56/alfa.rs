@@ -101,6 +101,12 @@ impl<Tag> Sha256Hex<Tag> {
         &self.hex
     }
 
+    /// Allocated heap byte capacity of the underlying hex buffer.
+    #[must_use]
+    pub const fn heap_capacity(&self) -> usize {
+        self.hex.capacity()
+    }
+
     /// Consume the wrapper and return the owned canonical lowercase hex string.
     #[must_use]
     pub fn into_inner(self) -> String {

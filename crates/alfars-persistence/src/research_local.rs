@@ -2971,10 +2971,8 @@ mod tests {
                 cutoff: ResearchCutoff::at(Timestamp::from_micros(generation)),
                 generation: u32::try_from(generation).expect("small infrastructure generation"),
                 data_version: infrastructure_data_version(generation, "experiment"),
-                range: DateRange {
-                    start: Date::from_days(0),
-                    end: Date::from_days(0),
-                },
+                range: DateRange::new(Date::from_days(0), Date::from_days(0))
+                    .expect("valid test date range"),
                 universe: "persistence-infrastructure-only".into(),
                 sampling: None,
                 config_hash: format!("persistence-infrastructure-config-{generation}"),
@@ -3454,11 +3452,11 @@ mod tests {
             .expect("read canonical state");
         let golden_format = include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/golden/research_local_v1/FORMAT"
+            "/../../py-alfars/tests/golden/research_local_v1/FORMAT"
         ));
         let golden_state = include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/golden/research_local_v1/state-v1.bin"
+            "/../../py-alfars/tests/golden/research_local_v1/state-v1.bin"
         ));
         let reopened =
             ResearchLocalPersistenceStore::open(&config, "alfars-research-local-golden-v1".into())

@@ -99,7 +99,7 @@ fn valid_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn hash_canonical<T: Serialize>(domain: &[u8], value: &T) -> Result<String, LabError> {
+fn hash_canonical_bytes<T: Serialize>(domain: &[u8], value: &T) -> Result<[u8; 32], LabError> {
     let bytes = serde_json::to_vec(value).map_err(|error| {
         distributed_error(
             DistributedResearchErrorCode::Internal,
@@ -110,7 +110,14 @@ fn hash_canonical<T: Serialize>(domain: &[u8], value: &T) -> Result<String, LabE
     digest.update(domain);
     digest.update((bytes.len() as u64).to_be_bytes());
     digest.update(bytes);
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(digest.finalize().into())
+}
+
+fn hash_canonical<T: Serialize>(domain: &[u8], value: &T) -> Result<String, LabError> {
+    Ok(
+        alfars_core::ids::Sha256Hex::<()>::from_bytes(hash_canonical_bytes(domain, value)?)
+            .into_inner(),
+    )
 }
 
 pub use alfars_contracts::domain_ids::distributed::{
@@ -261,7 +268,7 @@ impl MiningWaveSpec {
     ) -> Result<Self, LabError> {
         let mut value = Self {
             format_version: FORMAT_VERSION,
-            spec_id: MiningWaveSpecId::from_sha256("0".repeat(64)),
+            spec_id: MiningWaveSpecId::from_digest([0u8; 32]),
             research_namespace,
             profile,
             research_scope_id,
@@ -269,13 +276,13 @@ impl MiningWaveSpec {
             discovery_requests,
             limits,
         };
-        value.spec_id = MiningWaveSpecId::from_sha256(value.recompute_id()?);
+        value.spec_id = value.recompute_id()?;
         value.validate()?;
         Ok(value)
     }
 
-    fn recompute_id(&self) -> Result<String, LabError> {
-        hash_canonical(
+    fn recompute_id(&self) -> Result<MiningWaveSpecId, LabError> {
+        Ok(MiningWaveSpecId::from_digest(hash_canonical_bytes(
             b"alfars.mining-wave-spec\0",
             &MiningWaveSpecIdentity {
                 format_version: self.format_version,
@@ -286,7 +293,7 @@ impl MiningWaveSpec {
                 discovery_requests: &self.discovery_requests,
                 limits: &self.limits,
             },
-        )
+        )?))
     }
 
     pub fn validate(&self) -> Result<(), LabError> {
@@ -298,7 +305,7 @@ impl MiningWaveSpec {
             || self.discovery_requests.is_empty()
             || self.discovery_requests.len() != self.profile.folds.len()
             || self.discovery_requests.len() > self.limits.max_wave_tasks
-            || self.spec_id.as_str() != self.recompute_id()?
+            || self.spec_id != self.recompute_id()?
         {
             return Err(distributed_error(
                 DistributedResearchErrorCode::InvalidRequest,
@@ -2746,7 +2753,7 @@ impl DistributedResearchCoordinator {
                 "mining wave sequence overflow",
             )
         })?;
-        let id = MiningWaveId::from_sha256(hash_canonical(
+        let id = MiningWaveId::from_digest(hash_canonical_bytes(
             b"alfars.mining-wave\0",
             &(spec.research_namespace.as_str(), sequence, &spec.spec_id),
         )?);
@@ -2863,7 +2870,7 @@ impl DistributedResearchCoordinator {
                     "performance wave sequence overflow",
                 )
             })?;
-            let id = MiningWaveId::from_sha256(hash_canonical(
+            let id = MiningWaveId::from_digest(hash_canonical_bytes(
                 b"alfars.mining-wave\0",
                 &(spec.research_namespace.as_str(), sequence, &spec.spec_id),
             )?);
@@ -3178,7 +3185,7 @@ impl DistributedResearchCoordinator {
                     "discovery task input roster exceeds its cap",
                 ));
             }
-            let task_id = ResearchTaskId::from_sha256(hash_canonical(
+            let task_id = ResearchTaskId::from_digest(hash_canonical_bytes(
                 b"alfars.research-task\0",
                 &(
                     id,
@@ -4227,7 +4234,7 @@ impl DistributedResearchCoordinator {
                         "worker node is absent from the credential roster",
                     )
                 })?;
-        let worker_id = ResearchWorkerId::from_sha256(hash_canonical(
+        let worker_id = ResearchWorkerId::from_digest(hash_canonical_bytes(
             b"alfars.research-worker\0",
             &(node_name.as_str(), credential_fingerprint.as_str()),
         )?);
@@ -4288,7 +4295,7 @@ impl DistributedResearchCoordinator {
                 )
             })?;
         next.session_ordinals.insert(worker_id.clone(), ordinal);
-        let session_id = ResearchWorkerSessionId::from_sha256(hash_canonical(
+        let session_id = ResearchWorkerSessionId::from_digest(hash_canonical_bytes(
             b"alfars.research-worker-session\0",
             &(&worker_id, next.coordinator_generation, ordinal),
         )?);
@@ -4776,7 +4783,7 @@ impl DistributedResearchCoordinator {
                 ));
             }
         }
-        let checkpoint_id = ResearchTaskCheckpointId::from_sha256(hash_canonical(
+        let checkpoint_id = ResearchTaskCheckpointId::from_digest(hash_canonical_bytes(
             b"alfars.research-task-checkpoint\0",
             &(
                 &checkpoint.task_id,
@@ -5102,7 +5109,7 @@ impl DistributedResearchCoordinator {
                 "Mine result owner failed canonical validation",
             ));
         }
-        let receipt_id = ResearchTaskReceiptId::from_sha256(hash_canonical(
+        let receipt_id = ResearchTaskReceiptId::from_digest(hash_canonical_bytes(
             b"alfars.research-task-result-receipt\0",
             &(
                 &result.task_id,
@@ -5930,8 +5937,8 @@ mod tests {
                 };
                 request.validate().unwrap();
                 let request_fingerprint = request.deterministic_fingerprint().unwrap();
-                let task_id = ResearchTaskId::from_sha256(
-                    hash_canonical(
+                let task_id = ResearchTaskId::from_digest(
+                    hash_canonical_bytes(
                         b"alfars.authentic-distributed-test-task\0",
                         &(manifest.id.as_str(), request_fingerprint.as_str()),
                     )
@@ -6232,8 +6239,8 @@ mod tests {
         coordinator: &mut DistributedResearchCoordinator,
     ) -> (ResearchTaskLease, ResearchBlobLeaseAuthorization) {
         let task_id = ResearchTaskId::parse("1".repeat(64)).unwrap();
-        let worker_id = ResearchWorkerId::from_sha256(
-            hash_canonical(
+        let worker_id = ResearchWorkerId::from_digest(
+            hash_canonical_bytes(
                 b"alfars.research-worker\0",
                 &("linux-one", "c".repeat(64).as_str()),
             )

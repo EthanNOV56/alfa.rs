@@ -1,15 +1,30 @@
-//! L0a foundation crate for `alfa.rs`.
+//! L0a pure platform-agnostic foundation crate for `alfa.rs`.
 //!
-//! Holds zero-heavy-dependency primitives, temporal/calendar types, bounded
-//! JSON/canonical-JSON/binary-wire codecs, scalar/digest IDs, runtime build
-//! provenance, and transitional OS filesystem helpers. Pure financial domain
-//! contracts live in L0b `alfars-contracts`.
+//! Holds zero-OS-dependency primitives: temporal/calendar types (`time`),
+//! bounded JSON/canonical-JSON/binary-wire codecs (`codec`), scalar/digest IDs
+//! (`ids`), and runtime build provenance (`provenance`). Pure financial domain
+//! contracts live in L0b `alfars-contracts`, and OS filesystem durability
+//! primitives live in L1 `alfars-persistence`.
 
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        missing_debug_implementations,
+        clippy::derive_partial_eq_without_eq,
+        clippy::trivially_copy_pass_by_ref,
+        clippy::must_use_candidate,
+        clippy::missing_const_for_fn,
+    )
+)]
 
 pub mod codec;
-pub mod fs_util;
 pub mod ids;
 pub mod provenance;
 pub mod time;

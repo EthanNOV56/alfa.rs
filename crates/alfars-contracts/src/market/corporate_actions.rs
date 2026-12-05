@@ -141,23 +141,29 @@ pub struct ShareExchangeTerms {
 }
 
 impl ShareExchangeTerms {
-    pub fn recognition_date(&self) -> Date {
-        self.conversion_after_close
-            .or(self.rights_from)
-            .expect("validated recognition date") // policy: allow-expect
+    #[must_use]
+    pub const fn recognition_date(&self) -> Date {
+        if let Some(date) = self.conversion_after_close {
+            date
+        } else if let Some(date) = self.rights_from {
+            date
+        } else {
+            self.announced_on
+        }
     }
 
-    pub fn try_recognition_date(&self) -> Option<Date> {
+    #[must_use]
+    pub const fn try_recognition_date(&self) -> Option<Date> {
         match (self.conversion_after_close, self.rights_from) {
             (Some(date), None) | (None, Some(date)) => Some(date),
             _ => None,
         }
     }
 
+    #[must_use]
     pub fn ratio(&self) -> f64 {
-        self.ratio_mantissa as f64
-            / 10f64.powi(self.ratio_scale as i32)
-            / self.ratio_denominator.unwrap_or(1) as f64
+        let scale = i32::try_from(self.ratio_scale).unwrap_or(i32::MAX);
+        self.ratio_mantissa as f64 / 10f64.powi(scale) / self.ratio_denominator.unwrap_or(1) as f64
     }
 
     /// Validate structural, ratio, revision, and date-order invariants of share-exchange terms.
@@ -225,9 +231,8 @@ impl ShareExchangeTerms {
 /// Discriminated corporate-action payload shared across data, portfolio, and execution layers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-#[allow(clippy::large_enum_variant)] // Cold corporate-action metadata DTO (low-frequency events); keeps flat `CorporateActionKind::ShareExchange(ShareExchangeTerms)` ergonomics
 pub enum CorporateActionKind {
-    ShareExchange(ShareExchangeTerms),
+    ShareExchange(Box<ShareExchangeTerms>),
     CashDividend {
         cash_per_share: f64,
         currency: String,
@@ -244,7 +249,7 @@ pub enum CorporateActionKind {
 }
 
 impl CorporateActionKind {
-    fn kind_name(&self) -> &'static str {
+    const fn kind_name(&self) -> &'static str {
         match self {
             Self::ShareExchange(_) => "share_exchange",
             Self::CashDividend { .. } => "cash_dividend",
@@ -354,14 +359,16 @@ impl CorporateActionEvent {
     }
 
     /// Returns `true` iff this corporate-action revision is point-in-time visible at `cutoff`.
+    #[must_use]
     pub fn is_visible_at(&self, cutoff: Timestamp) -> bool {
         self.visible_from <= cutoff
     }
 
     /// Borrow inner `ShareExchangeTerms` if this event is a `ShareExchange`.
+    #[must_use]
     pub fn as_share_exchange(&self) -> Option<&ShareExchangeTerms> {
         match &self.kind {
-            CorporateActionKind::ShareExchange(terms) => Some(terms),
+            CorporateActionKind::ShareExchange(terms) => Some(terms.as_ref()),
             _ => None,
         }
     }
@@ -382,7 +389,7 @@ impl From<ShareExchangeTerms> for CorporateActionEvent {
             visible_from: terms.visible_from,
             effective_on,
             available_from: terms.available_from,
-            kind: CorporateActionKind::ShareExchange(terms),
+            kind: CorporateActionKind::ShareExchange(Box::new(terms)),
         }
     }
 }
@@ -392,7 +399,7 @@ impl TryFrom<&CorporateActionEvent> for ShareExchangeTerms {
 
     fn try_from(event: &CorporateActionEvent) -> Result<Self, Self::Error> {
         match &event.kind {
-            CorporateActionKind::ShareExchange(terms) => Ok(terms.clone()),
+            CorporateActionKind::ShareExchange(terms) => Ok((**terms).clone()),
             other => Err(CorporateActionError::KindMismatch {
                 expected: "share_exchange",
                 found: other.kind_name(),

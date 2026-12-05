@@ -17,7 +17,7 @@ pub struct CorpusDirectory {
     #[cfg(windows)]
     path: PathBuf,
     #[cfg(windows)]
-    binding: super::windows_worker_fs::WindowsStableDirectory,
+    binding: crate::windows_worker_fs::WindowsStableDirectory,
 }
 
 impl CorpusDirectory {
@@ -25,7 +25,7 @@ impl CorpusDirectory {
         #[cfg(windows)]
         {
             let path = windows_lexical_absolute(path).map_err(io::Error::other)?;
-            let binding = super::windows_worker_fs::WindowsStableDirectory::open(&path)
+            let binding = crate::windows_worker_fs::WindowsStableDirectory::open(&path)
                 .map_err(io::Error::other)?;
             Ok(Self { path, binding })
         }
@@ -106,7 +106,7 @@ pub fn windows_lexical_absolute(path: &Path) -> Result<PathBuf, String> {
             .map_err(|error| format!("read current directory: {error}"))?
             .join(normalized)
     };
-    super::windows_worker_fs::parse_windows_fixed_path_text(
+    crate::windows_worker_fs::parse_windows_fixed_path_text(
         absolute
             .to_str()
             .ok_or("Windows corpus path must be Unicode")?,

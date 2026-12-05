@@ -13,7 +13,7 @@ flowchart TB
     L2A["L2 Compute & Analytics<br/>alfars-expr · alfars-strat · alfars-diag"]
     L2B["L2 Allocation & Execution Pipeline<br/>alfars-risk → alfars-book → alfars-portfolio → alfars-executor"]
     L1["L1 Physical IO & Data Primitives<br/>alfars-data (Data-Plane) · alfars-persistence (Control-Plane)"]
-    L0["L0 Foundation<br/>alfars-core (L0a: Calendars · Codec · IDs · OS Atomic FS) · alfars-contracts (L0b: Domain Contracts &amp; Views) · alfars-finmath (Scalar Math · Exclusive libm)"]
+    L0["L0 Foundation<br/>alfars-core (L0a: Calendars · Codec · IDs · Provenance) · alfars-contracts (L0b: Domain Contracts &amp; Views) · alfars-finmath (Scalar Math · Exclusive libm)"]
 
     L4 --> L3
     L3 --> L2A
@@ -29,11 +29,11 @@ Heavy native, solver, query-engine, and runtime dependencies are isolated to a s
 
 | Layer | Crate | Architectural Role | Isolated Heavy Deps |
 |---|---|---|---|
-| **L0a** | `alfars-core` | Platform-agnostic primitives: trading calendars and PIT visibility semantics, canonical wire/JSON codecs, scalar/digest IDs, build provenance, and transitional OS-level atomic filesystem primitives. | None (pure Rust) |
+| **L0a** | `alfars-core` | Pure platform-agnostic primitives: trading calendars and PIT visibility semantics, canonical wire/JSON codecs, scalar/digest IDs, and runtime build provenance with zero OS or workspace deps. | None (pure Rust) |
 | **L0b** | `alfars-contracts` | Pure cross-layer financial domain DTOs, strongly typed cross-domain IDs, object-safe read-only data-view traits, governance facts, and policy-quarantined legacy DTOs depending strictly on `alfars-core`. | None (pure Rust) |
 | **L0** | `alfars-finmath` | Pure-Rust scalar financial mathematics solvers (distributions, BSM/Black-76/Bachelier options & IV, bond YTM/IRR, Tsiveriotis-Fernandes CB tree, Merton DD) with zero workspace deps. | `libm` (exclusive) |
 | **L1** | `alfars-data` | Data-plane market ingestion, declarative panel queries, point-in-time joins, universe masking, and unified batch/streaming market feeds. | `arrow`, `parquet`, `datafusion` (exclusive), `reqwest` |
-| **L1** | `alfars-persistence` | Control-plane state durability providing atomic LZ4 checkpoints, content-addressed blobs, hash-chained WAL, and garbage collection without columnar or async runtimes. | `lz4` |
+| **L1** | `alfars-persistence` | Control-plane state durability and OS-level atomic filesystem primitives providing atomic checkpoints, content-addressed blobs, hash-chained WAL, garbage collection, and cross-platform durable directory/file guards without columnar or async runtimes. | `windows-permissions` (exclusive), OS FS primitives |
 | **L2** | `alfars-expr` | Expression parser, checked AST-to-DAG compiler, common subexpression elimination, exact superaccumulator summation, and rolling/cross-sectional kernels. | None |
 | **L2** | `alfars-strat` | Walk-forward linear models, online expert aggregation, and native gradient-boosted decision tree training and inference. | `lightgbm3` (C++ build) |
 | **L2** | `alfars-risk` | Shrinkage covariance estimation, weighted least-squares style neutralization, and pre-trade risk bounds decoupled from market-data engines via L0 views. | `nalgebra`, `ndarray` |
@@ -55,8 +55,8 @@ Heavy native, solver, query-engine, and runtime dependencies are isolated to a s
 
 Physical I/O is partitioned across layers by workload and dependency profile (see [ADR-006](../decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md)):
 
-- **L0 (`alfars-core`)**: Sole home for OS-level atomic filesystem primitives (directory sync, non-replacing atomic rename, and stable cross-platform file handles) with zero heavy dependencies.
-- **L1 `alfars-persistence` (Control-Plane State Durability)**: Sole physical executor for internal state durability (atomic checkpoints, content-addressed blobs, hash-chained WAL, and garbage collection), keeping **zero** `datafusion`, `parquet`, `arrow`, or `tokio` dependencies.
+- **L0 (`alfars-core`)**: 100% platform-agnostic value primitives with **zero** OS or filesystem dependencies.
+- **L1 `alfars-persistence` (Control-Plane State Durability & OS Atomic FS)**: Sole physical executor for internal state durability and OS-level atomic filesystem primitives (directory sync, non-replacing atomic rename, stable cross-platform file handles, atomic checkpoints, content-addressed blobs, hash-chained WAL, and garbage collection), keeping **zero** `alfars-data`, `datafusion`, `parquet`, `arrow`, or `tokio` dependencies (unidirectional `alfars-persistence ← alfars-data` enforced in `tools/policy.toml`).
 - **L1 `alfars-data` (Data-Plane Columnar Market Scans)**: Sole physical executor for external read-only market-fact ingestion, vectorized columnar scans, point-in-time joins, and unified batch/streaming feed semantics — maintaining exclusive ownership of `datafusion`.
 - **L3 `alfars-warehouse` (Passive Registry Intent & Domain Cache)**: Manages artifact registry metadata, physically isolated research vs. production modes, and signed closure promotion by delegating durable state to `alfars-persistence` and using lightweight synchronous Parquet leaf indexing with zero direct `datafusion` or `tokio`.
 

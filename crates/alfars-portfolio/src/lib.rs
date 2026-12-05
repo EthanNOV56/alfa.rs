@@ -37,12 +37,13 @@ pub use t4::{
     PortfolioExecutionId, PortfolioFillId, PortfolioMarkPolicy, PortfolioMarketChunkId,
     PortfolioMarketDataDecl, PortfolioMarketReplayId, PortfolioOrderId, PortfolioPreparationId,
     PortfolioPriceSnapshotId, PortfolioReconstructionSegmentDecl, PortfolioRuleSnapshotId,
-    PortfolioRunId, PortfolioRunRequest, PortfolioSizingSourceDecl, PortfolioSleeveInput,
-    PortfolioT4Decl, PortfolioTargetId, PortfolioTargetSnapshot,
+    PortfolioRunId, PortfolioRunLimits, PortfolioRunRequest, PortfolioSizingSourceDecl,
+    PortfolioSleeveInput, PortfolioT4Decl, PortfolioTargetId, PortfolioTargetSnapshot,
 };
 pub use t4::{
-    PortfolioBookAction, PortfolioBookBinding, PortfolioCommittedBookSource, PortfolioDateBinding,
-    PortfolioTargetInputs, ResolvedPortfolioBook,
+    PortfolioBookAction, PortfolioBookBinding, PortfolioBookBindingInit,
+    PortfolioCommittedBookSource, PortfolioDateBinding, PortfolioTargetInputs,
+    ResolvedPortfolioBook,
 };
 pub use t4_records::{
     PortfolioCancelReason, PortfolioDailySnapshot, PortfolioDependencyEdge,

@@ -2,11 +2,11 @@
 
 > Layer: **L0a (`alfars-core`)** · Architecture: [ids.md](../../../architecture/modules/l0/alfars-core/ids.md) · Governing ADR: [ADR-007](../../../decisions/ADR-007-l0-core-contracts-decomposition.md)
 
-This specification defines the public contracts for `alfars-core::ids`, `alfars-core::provenance`, and the transitional quarantine boundary of `fs_util` prior to its exit into L1 `alfars-persistence`.
+This specification defines the public contracts for `alfars-core::ids`, `alfars-core::provenance`, and records the completed exit of `fs_util` into L1 `alfars-persistence`.
 
 ### Lint & Layout Compliance Baseline
-- All non-test code in `ids/` and `provenance.rs` compiles cleanly with **0 `#[allow(...)]`** and **0 `#[deprecated]` shims** under `#![forbid(unsafe_code)]` and the 11 strict L0 `deny` lints defined in [l0/README.md](../../../architecture/modules/l0/README.md).
-- Rust 2024 module layout: zero `mod.rs` files anywhere under `crates/alfars-core/src/` (`ids.rs`, `contracts.rs`, `fs_util.rs`, `time.rs`, `codec.rs`).
+- All non-test code across `alfars-core` compiles cleanly with **0 `#[allow(...)]`** and **0 `#[deprecated]` shims** under crate-level `#![forbid(unsafe_code)]` and the 11 strict L0 `deny` lints in `crates/alfars-core/src/lib.rs` (defined in [l0/README.md](../../../architecture/modules/l0/README.md)).
+- Rust 2024 module layout: zero `mod.rs` files anywhere under `crates/alfars-core/src/` (`time.rs`, `codec.rs`, `ids.rs`, `provenance.rs`).
 
 ---
 
@@ -175,23 +175,16 @@ pub fn rustc_semver() -> &'static str;
 
 ---
 
-## 5. Transitional `fs_util` Quarantine & Exit Contract
+## 5. `fs_util` Exit to L1 `alfars-persistence` (**COMPLETE — Stage 3**)
 
-While legacy L1/L2 direct-disk paths (`alfars-expr/src/corpus.rs`, `alfars-expr/src/bulk.rs`, `alfars-strat/src/model/scratch.rs`, `alfars-data/src/expr_corpus.rs`) are migrated onto L1 `alfars-persistence`, `crates/alfars-core/src/fs_util.rs` (`corpus_fs`, `windows_worker_fs`) underwent a cross-platform caller audit in Stage 1c:
+In ADR-007 Stage 3, `fs_util` was removed completely from L0a `alfars-core` with zero `#[deprecated]` shims:
 
-### Deleted Dead Code (Zero External & Zero `#[cfg(windows)] mod platform` Callers)
-- `validate_windows_object_facts`
-- `validate_windows_object_facts_with_sddl`
-
-### Demoted from `pub` to Internal (`#[cfg(any(windows, test))]`, Zero External Crate Callers)
-- Private to `windows_worker_fs.rs`: `WindowsPathKind`, `WindowsAccessContract`, `WindowsObjectFacts`, `validate_windows_physical_facts`
-- Crate-sibling `pub(super)` (consumed only by `fs_util::corpus_fs` and `mod platform`): `WindowsLexicalPath`, `parse_windows_fixed_path_text`
-
-### Retained `pub` Surface (Verified External Callers Pending Stage 3 Exit to L1 `alfars-persistence`)
-- `fs_util::corpus_fs`: `CorpusDirectory`, `sync_directory`, `rename_no_replace`, plus `#[cfg(windows)]` path/free-space helpers (`windows_free_bytes`, `windows_lexical_absolute`, `windows_canonical_path`)
-- `fs_util::windows_worker_fs`:
-  - Cross-platform value types referenced by `alfars-warehouse`: `WindowsNodeKind`, `WindowsFileIdentity`
-  - `#[cfg(windows)]` types referenced by `alfars-persistence` / `alfars-distributed`: `WindowsPublishError` (returned by `WindowsCacheContext::publish_no_replace`), `WindowsCredentialFile` (returned by `open_credential`)
-  - `#[cfg(windows)]` platform exports referenced by `alfars-warehouse`, `alfars-expr`, `alfars-strat`, `alfars-persistence`, `alfars-distributed`: `WindowsCacheContext`, `WindowsExecutionError`, `WindowsExecutionPathShape`, `WindowsStableDirectory`, `WindowsStableInput`, `execution_identity_scratch_bytes`, `execution_inspect_physical_object`, `execution_metadata_scratch_bytes`, `inspect_physical_object`, `open_credential`, `open_stable_input`, `open_stable_source_input`, `provision_worker_credential`, `seal_worker_root` (plus `#[cfg(all(windows, test))]` test helpers `secure_test_cache_root`, `secure_test_cache_root_read_only`, `secure_test_credential`)
-- **Policy gate**: No new non-`alfars-persistence` caller may import `fs_util`.
-- **Exit milestone (Stage 3)**: Remove the entire `fs_util` module and all OS-conditional dependencies (`rustix`, `cap-std`, `cap-fs-ext`, `windows-permissions`, `winsafe`, `rand`, `zeroize`) from `alfars-core` once those legacy direct-disk callers route through L1 `alfars-persistence`.
+- **Moved to L1 `alfars-persistence`**: `corpus_fs.rs` and `windows_worker_fs.rs` now live directly at `crates/alfars-persistence/src/{corpus_fs, windows_worker_fs}.rs` (zero `mod.rs`), exported as `alfars_persistence::corpus_fs` and `#[cfg(any(windows, test))] alfars_persistence::windows_worker_fs`.
+- **Direct-cut callers**: All external callers (`alfars-warehouse`, `alfars-strat`, `alfars-expr`, `alfars-data`) were direct-cut onto `alfars_persistence::{corpus_fs, windows_worker_fs}`.
+- **Platform-agnostic `alfars-core` end-state**:
+  - Removed all OS-conditional dependencies (`rustix`, `cap-std`, `cap-fs-ext`, `windows-permissions`, `winsafe`, `rand`, `zeroize`) and `tempfile` dev-dependency from `crates/alfars-core/Cargo.toml`.
+  - Direct `[dependencies]` of `alfars-core` are strictly `{chrono, serde, serde_json, sha2}` with zero workspace crate deps and zero `build.rs`.
+  - All 11 strict L0 `deny` lints are enforced at crate root (`crates/alfars-core/src/lib.rs`) with `0` `#[allow]`.
+- **Policy locks (`tools/policy.toml` + `py-alfars/tests/test_policy_guard.py`)**:
+  - Unidirectional L1 pipeline `["alfars-persistence", "alfars-data"]` prevents Control-Plane `alfars-persistence` from ever depending on Data-Plane `alfars-data`.
+  - `zero_workspace_deps = ["alfars-core", "alfars-finmath"]` and isolated OS heavy deps (`cap-std`, `cap-fs-ext`, `windows-permissions`, `winsafe`, `zeroize`) plus `test_alfars_core_is_pure_platform_agnostic` prevent OS dependency regression back into L0a.

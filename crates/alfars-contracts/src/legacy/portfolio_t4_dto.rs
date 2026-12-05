@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortfolioError {
     ConservationViolated {
         detail: String,
@@ -132,6 +132,7 @@ pub enum PortfolioAllocationDecl {
 }
 
 impl PortfolioAllocationDecl {
+    #[must_use]
     pub fn weights(&self) -> Option<&[f64]> {
         match self {
             Self::Equal => None,
@@ -217,10 +218,12 @@ impl PortfolioSleeveInput {
         })
     }
 
+    #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    #[must_use]
     pub fn ordered_opt_runs(&self) -> &[OptRunId] {
         &self.ordered_opt_runs
     }
@@ -261,11 +264,13 @@ impl PortfolioReconstructionSegmentDecl {
         })
     }
 
-    pub fn window(&self) -> DateRange {
+    #[must_use]
+    pub const fn window(&self) -> DateRange {
         self.window
     }
 
-    pub fn reconstruction(&self) -> PortfolioBookReconstructionDecl {
+    #[must_use]
+    pub const fn reconstruction(&self) -> PortfolioBookReconstructionDecl {
         self.reconstruction
     }
 }
@@ -315,18 +320,22 @@ impl PortfolioMarketDataDecl {
         })
     }
 
+    #[must_use]
     pub fn market_dataset(&self) -> &str {
         &self.market_dataset
     }
 
+    #[must_use]
     pub fn tick_dataset(&self) -> &str {
         &self.tick_dataset
     }
 
+    #[must_use]
     pub fn rule_catalog(&self) -> &str {
         &self.rule_catalog
     }
 
+    #[must_use]
     pub fn reconstruction_segments(&self) -> &[PortfolioReconstructionSegmentDecl] {
         &self.reconstruction_segments
     }
@@ -410,16 +419,20 @@ impl PortfolioCostDecl {
         })
     }
 
-    pub fn commission_rate(&self) -> f64 {
+    #[must_use]
+    pub const fn commission_rate(&self) -> f64 {
         self.commission_rate
     }
-    pub fn minimum_commission(&self) -> f64 {
+    #[must_use]
+    pub const fn minimum_commission(&self) -> f64 {
         self.minimum_commission
     }
-    pub fn fixed_fee_per_order(&self) -> f64 {
+    #[must_use]
+    pub const fn fixed_fee_per_order(&self) -> f64 {
         self.fixed_fee_per_order
     }
-    pub fn sell_stamp_rate(&self) -> f64 {
+    #[must_use]
+    pub const fn sell_stamp_rate(&self) -> f64 {
         self.sell_stamp_rate
     }
 }
@@ -500,27 +513,33 @@ impl PortfolioT4Decl {
         })
     }
 
-    pub fn matching(&self) -> &MatchingDecl {
+    #[must_use]
+    pub const fn matching(&self) -> &MatchingDecl {
         &self.matching
     }
 
-    pub fn order_execution_model(&self) -> OrderExecutionModel {
+    #[must_use]
+    pub const fn order_execution_model(&self) -> OrderExecutionModel {
         self.order_execution_model
     }
 
-    pub fn sizing_source(&self) -> PortfolioSizingSourceDecl {
+    #[must_use]
+    pub const fn sizing_source(&self) -> PortfolioSizingSourceDecl {
         self.sizing_source
     }
 
-    pub fn mark_policy(&self) -> PortfolioMarkPolicy {
+    #[must_use]
+    pub const fn mark_policy(&self) -> PortfolioMarkPolicy {
         self.mark_policy
     }
 
-    pub fn cost(&self) -> PortfolioCostDecl {
+    #[must_use]
+    pub const fn cost(&self) -> PortfolioCostDecl {
         self.cost
     }
 
-    pub fn initial_cash(&self) -> f64 {
+    #[must_use]
+    pub const fn initial_cash(&self) -> f64 {
         self.initial_cash
     }
 }
@@ -617,8 +636,31 @@ pub struct PortfolioRunRequest {
     max_task_allocation_bytes: usize,
 }
 
+/// Resource caps enforced on a [`PortfolioRunRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortfolioRunLimits {
+    pub max_sleeves: usize,
+    pub max_input_books: usize,
+    pub max_rebalance_dates: usize,
+    pub max_assets: usize,
+    pub max_target_cells: usize,
+    pub max_reconstruction_segments: usize,
+    pub max_market_events: usize,
+    pub max_event_chunks: usize,
+    pub max_events_per_chunk: usize,
+    pub max_book_levels: usize,
+    pub max_reconciliation_snapshots: usize,
+    pub max_mark_sessions: usize,
+    pub max_mark_cells: usize,
+    pub max_release_schedule_cells: usize,
+    pub max_orders: usize,
+    pub max_fills: usize,
+    pub max_dependency_edges: usize,
+    pub max_artifact_bytes: usize,
+    pub max_task_allocation_bytes: usize,
+}
+
 impl PortfolioRunRequest {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         sleeves: Vec<PortfolioSleeveInput>,
         allocation: PortfolioAllocationDecl,
@@ -626,58 +668,40 @@ impl PortfolioRunRequest {
         research_cutoff: Timestamp,
         data: PortfolioMarketDataDecl,
         execution: PortfolioT4Decl,
-        max_sleeves: usize,
-        max_input_books: usize,
-        max_rebalance_dates: usize,
-        max_assets: usize,
-        max_target_cells: usize,
-        max_reconstruction_segments: usize,
-        max_market_events: usize,
-        max_event_chunks: usize,
-        max_events_per_chunk: usize,
-        max_book_levels: usize,
-        max_reconciliation_snapshots: usize,
-        max_mark_sessions: usize,
-        max_mark_cells: usize,
-        max_release_schedule_cells: usize,
-        max_orders: usize,
-        max_fills: usize,
-        max_dependency_edges: usize,
-        max_artifact_bytes: usize,
-        max_task_allocation_bytes: usize,
+        limits: PortfolioRunLimits,
     ) -> Result<Self, PortfolioError> {
         let maxima = [
-            max_sleeves,
-            max_input_books,
-            max_rebalance_dates,
-            max_assets,
-            max_target_cells,
-            max_reconstruction_segments,
-            max_market_events,
-            max_event_chunks,
-            max_events_per_chunk,
-            max_book_levels,
-            max_reconciliation_snapshots,
-            max_mark_sessions,
-            max_mark_cells,
-            max_release_schedule_cells,
-            max_orders,
-            max_fills,
-            max_dependency_edges,
-            max_artifact_bytes,
-            max_task_allocation_bytes,
+            limits.max_sleeves,
+            limits.max_input_books,
+            limits.max_rebalance_dates,
+            limits.max_assets,
+            limits.max_target_cells,
+            limits.max_reconstruction_segments,
+            limits.max_market_events,
+            limits.max_event_chunks,
+            limits.max_events_per_chunk,
+            limits.max_book_levels,
+            limits.max_reconciliation_snapshots,
+            limits.max_mark_sessions,
+            limits.max_mark_cells,
+            limits.max_release_schedule_cells,
+            limits.max_orders,
+            limits.max_fills,
+            limits.max_dependency_edges,
+            limits.max_artifact_bytes,
+            limits.max_task_allocation_bytes,
         ];
         if maxima.contains(&0) {
             return Err(invalid("all Portfolio request caps must be positive"));
         }
-        if sleeves.is_empty() || sleeves.len() > max_sleeves {
+        if sleeves.is_empty() || sleeves.len() > limits.max_sleeves {
             return Err(invalid("sleeve count exceeds the declared cap"));
         }
         let book_count = sleeves.iter().try_fold(0usize, |sum, sleeve| {
             sum.checked_add(sleeve.ordered_opt_runs.len())
                 .ok_or_else(|| invalid("input Book count overflows usize"))
         })?;
-        if book_count == 0 || book_count > max_input_books {
+        if book_count == 0 || book_count > limits.max_input_books {
             return Err(invalid("input Book count exceeds the declared cap"));
         }
         let mut all_runs = HashSet::new();
@@ -696,7 +720,7 @@ impl PortfolioRunRequest {
         if research_cutoff.micros() < window_end_micros {
             return Err(invalid("research cutoff precedes the request window end"));
         }
-        if data.reconstruction_segments.len() > max_reconstruction_segments {
+        if data.reconstruction_segments.len() > limits.max_reconstruction_segments {
             return Err(invalid(
                 "reconstruction segment count exceeds the declared cap",
             ));
@@ -710,25 +734,25 @@ impl PortfolioRunRequest {
             research_cutoff,
             data,
             execution,
-            max_sleeves,
-            max_input_books,
-            max_rebalance_dates,
-            max_assets,
-            max_target_cells,
-            max_reconstruction_segments,
-            max_market_events,
-            max_event_chunks,
-            max_events_per_chunk,
-            max_book_levels,
-            max_reconciliation_snapshots,
-            max_mark_sessions,
-            max_mark_cells,
-            max_release_schedule_cells,
-            max_orders,
-            max_fills,
-            max_dependency_edges,
-            max_artifact_bytes,
-            max_task_allocation_bytes,
+            max_sleeves: limits.max_sleeves,
+            max_input_books: limits.max_input_books,
+            max_rebalance_dates: limits.max_rebalance_dates,
+            max_assets: limits.max_assets,
+            max_target_cells: limits.max_target_cells,
+            max_reconstruction_segments: limits.max_reconstruction_segments,
+            max_market_events: limits.max_market_events,
+            max_event_chunks: limits.max_event_chunks,
+            max_events_per_chunk: limits.max_events_per_chunk,
+            max_book_levels: limits.max_book_levels,
+            max_reconciliation_snapshots: limits.max_reconciliation_snapshots,
+            max_mark_sessions: limits.max_mark_sessions,
+            max_mark_cells: limits.max_mark_cells,
+            max_release_schedule_cells: limits.max_release_schedule_cells,
+            max_orders: limits.max_orders,
+            max_fills: limits.max_fills,
+            max_dependency_edges: limits.max_dependency_edges,
+            max_artifact_bytes: limits.max_artifact_bytes,
+            max_task_allocation_bytes: limits.max_task_allocation_bytes,
         };
         request.checked_static_products()?;
         Ok(request)
@@ -742,25 +766,27 @@ impl PortfolioRunRequest {
             self.research_cutoff,
             self.data.clone(),
             self.execution.clone(),
-            self.max_sleeves,
-            self.max_input_books,
-            self.max_rebalance_dates,
-            self.max_assets,
-            self.max_target_cells,
-            self.max_reconstruction_segments,
-            self.max_market_events,
-            self.max_event_chunks,
-            self.max_events_per_chunk,
-            self.max_book_levels,
-            self.max_reconciliation_snapshots,
-            self.max_mark_sessions,
-            self.max_mark_cells,
-            self.max_release_schedule_cells,
-            self.max_orders,
-            self.max_fills,
-            self.max_dependency_edges,
-            self.max_artifact_bytes,
-            self.max_task_allocation_bytes,
+            PortfolioRunLimits {
+                max_sleeves: self.max_sleeves,
+                max_input_books: self.max_input_books,
+                max_rebalance_dates: self.max_rebalance_dates,
+                max_assets: self.max_assets,
+                max_target_cells: self.max_target_cells,
+                max_reconstruction_segments: self.max_reconstruction_segments,
+                max_market_events: self.max_market_events,
+                max_event_chunks: self.max_event_chunks,
+                max_events_per_chunk: self.max_events_per_chunk,
+                max_book_levels: self.max_book_levels,
+                max_reconciliation_snapshots: self.max_reconciliation_snapshots,
+                max_mark_sessions: self.max_mark_sessions,
+                max_mark_cells: self.max_mark_cells,
+                max_release_schedule_cells: self.max_release_schedule_cells,
+                max_orders: self.max_orders,
+                max_fills: self.max_fills,
+                max_dependency_edges: self.max_dependency_edges,
+                max_artifact_bytes: self.max_artifact_bytes,
+                max_task_allocation_bytes: self.max_task_allocation_bytes,
+            },
         )?;
         Ok(())
     }
@@ -806,79 +832,104 @@ impl PortfolioRunRequest {
         fingerprint(b"alfars.portfolio.request\0", self)
     }
 
+    #[must_use]
     pub fn sleeves(&self) -> &[PortfolioSleeveInput] {
         &self.sleeves
     }
-    pub fn allocation(&self) -> &PortfolioAllocationDecl {
+    #[must_use]
+    pub const fn allocation(&self) -> &PortfolioAllocationDecl {
         &self.allocation
     }
-    pub fn window(&self) -> DateRange {
+    #[must_use]
+    pub const fn window(&self) -> DateRange {
         self.window
     }
-    pub fn research_cutoff(&self) -> Timestamp {
+    #[must_use]
+    pub const fn research_cutoff(&self) -> Timestamp {
         self.research_cutoff
     }
-    pub fn data(&self) -> &PortfolioMarketDataDecl {
+    #[must_use]
+    pub const fn data(&self) -> &PortfolioMarketDataDecl {
         &self.data
     }
-    pub fn execution(&self) -> &PortfolioT4Decl {
+    #[must_use]
+    pub const fn execution(&self) -> &PortfolioT4Decl {
         &self.execution
     }
-    pub fn max_sleeves(&self) -> usize {
+    #[must_use]
+    pub const fn max_sleeves(&self) -> usize {
         self.max_sleeves
     }
-    pub fn max_input_books(&self) -> usize {
+    #[must_use]
+    pub const fn max_input_books(&self) -> usize {
         self.max_input_books
     }
-    pub fn max_rebalance_dates(&self) -> usize {
+    #[must_use]
+    pub const fn max_rebalance_dates(&self) -> usize {
         self.max_rebalance_dates
     }
-    pub fn max_assets(&self) -> usize {
+    #[must_use]
+    pub const fn max_assets(&self) -> usize {
         self.max_assets
     }
-    pub fn max_target_cells(&self) -> usize {
+    #[must_use]
+    pub const fn max_target_cells(&self) -> usize {
         self.max_target_cells
     }
-    pub fn max_reconstruction_segments(&self) -> usize {
+    #[must_use]
+    pub const fn max_reconstruction_segments(&self) -> usize {
         self.max_reconstruction_segments
     }
-    pub fn max_market_events(&self) -> usize {
+    #[must_use]
+    pub const fn max_market_events(&self) -> usize {
         self.max_market_events
     }
-    pub fn max_event_chunks(&self) -> usize {
+    #[must_use]
+    pub const fn max_event_chunks(&self) -> usize {
         self.max_event_chunks
     }
-    pub fn max_events_per_chunk(&self) -> usize {
+    #[must_use]
+    pub const fn max_events_per_chunk(&self) -> usize {
         self.max_events_per_chunk
     }
-    pub fn max_book_levels(&self) -> usize {
+    #[must_use]
+    pub const fn max_book_levels(&self) -> usize {
         self.max_book_levels
     }
-    pub fn max_reconciliation_snapshots(&self) -> usize {
+    #[must_use]
+    pub const fn max_reconciliation_snapshots(&self) -> usize {
         self.max_reconciliation_snapshots
     }
-    pub fn max_mark_sessions(&self) -> usize {
+    #[must_use]
+    pub const fn max_mark_sessions(&self) -> usize {
         self.max_mark_sessions
     }
-    pub fn max_mark_cells(&self) -> usize {
+    #[must_use]
+    pub const fn max_mark_cells(&self) -> usize {
         self.max_mark_cells
     }
-    pub fn max_release_schedule_cells(&self) -> usize {
+    #[must_use]
+    pub const fn max_release_schedule_cells(&self) -> usize {
         self.max_release_schedule_cells
     }
-    pub fn max_orders(&self) -> usize {
+    #[must_use]
+    pub const fn max_orders(&self) -> usize {
         self.max_orders
     }
-    pub fn max_fills(&self) -> usize {
+    #[must_use]
+    pub const fn max_fills(&self) -> usize {
         self.max_fills
     }
-    pub fn max_dependency_edges(&self) -> usize {
+    #[must_use]
+    pub const fn max_dependency_edges(&self) -> usize {
         self.max_dependency_edges
     }
-    pub fn max_artifact_bytes(&self) -> usize {
+    #[must_use]
+    pub const fn max_artifact_bytes(&self) -> usize {
         self.max_artifact_bytes
     }
-    pub fn max_task_allocation_bytes(&self) -> usize {
+    #[must_use]
+    pub const fn max_task_allocation_bytes(&self) -> usize {
         self.max_task_allocation_bytes
     }
 }
@@ -904,6 +955,27 @@ pub struct PortfolioBookBinding {
     source_configuration_fingerprint: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortfolioBookBindingInit {
+    pub sleeve_ordinal: u32,
+    pub sleeve_name: String,
+    pub sleeve_book_ordinal: u32,
+    pub opt_run_id: OptRunId,
+    pub rebalance_at: Timestamp,
+    pub book_id: String,
+    pub weight_artifact_id: String,
+    pub strat_run_id: String,
+    pub opt_source_commitment: String,
+    pub research_cutoff_micros: u64,
+    pub research_scope_id: String,
+    pub market: String,
+    pub calendar_fingerprint: String,
+    pub return_dataset_name: String,
+    pub source_name: String,
+    pub source_configuration_fingerprint: String,
+}
+
+#[derive(Debug)]
 pub struct PortfolioCommittedBookSource<'a> {
     pub opt_run_id: &'a OptRunId,
     pub rebalance_at: Timestamp,
@@ -921,42 +993,25 @@ pub struct PortfolioCommittedBookSource<'a> {
 }
 
 impl PortfolioBookBinding {
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_committed(
-        sleeve_ordinal: u32,
-        sleeve_name: String,
-        sleeve_book_ordinal: u32,
-        opt_run_id: OptRunId,
-        rebalance_at: Timestamp,
-        book_id: String,
-        weight_artifact_id: String,
-        strat_run_id: String,
-        opt_source_commitment: String,
-        research_cutoff_micros: u64,
-        research_scope_id: String,
-        market: String,
-        calendar_fingerprint: String,
-        return_dataset_name: String,
-        source_name: String,
-        source_configuration_fingerprint: String,
-    ) -> Self {
+    #[must_use]
+    pub fn from_committed(init: PortfolioBookBindingInit) -> Self {
         Self {
-            sleeve_ordinal,
-            sleeve_name,
-            sleeve_book_ordinal,
-            opt_run_id,
-            rebalance_at,
-            book_id,
-            weight_artifact_id,
-            strat_run_id,
-            opt_source_commitment,
-            research_cutoff_micros,
-            research_scope_id,
-            market,
-            calendar_fingerprint,
-            return_dataset_name,
-            source_name,
-            source_configuration_fingerprint,
+            sleeve_ordinal: init.sleeve_ordinal,
+            sleeve_name: init.sleeve_name,
+            sleeve_book_ordinal: init.sleeve_book_ordinal,
+            opt_run_id: init.opt_run_id,
+            rebalance_at: init.rebalance_at,
+            book_id: init.book_id,
+            weight_artifact_id: init.weight_artifact_id,
+            strat_run_id: init.strat_run_id,
+            opt_source_commitment: init.opt_source_commitment,
+            research_cutoff_micros: init.research_cutoff_micros,
+            research_scope_id: init.research_scope_id,
+            market: init.market,
+            calendar_fingerprint: init.calendar_fingerprint,
+            return_dataset_name: init.return_dataset_name,
+            source_name: init.source_name,
+            source_configuration_fingerprint: init.source_configuration_fingerprint,
         }
     }
 
@@ -964,58 +1019,72 @@ impl PortfolioBookBinding {
         fingerprint(b"alfars.portfolio.book-binding\0", self)
     }
 
-    pub fn sleeve_ordinal(&self) -> u32 {
+    #[must_use]
+    pub const fn sleeve_ordinal(&self) -> u32 {
         self.sleeve_ordinal
     }
 
+    #[must_use]
     pub fn sleeve_name(&self) -> &str {
         &self.sleeve_name
     }
 
-    pub fn sleeve_book_ordinal(&self) -> u32 {
+    #[must_use]
+    pub const fn sleeve_book_ordinal(&self) -> u32 {
         self.sleeve_book_ordinal
     }
 
-    pub fn opt_run_id(&self) -> &OptRunId {
+    #[must_use]
+    pub const fn opt_run_id(&self) -> &OptRunId {
         &self.opt_run_id
     }
 
-    pub fn rebalance_at(&self) -> Timestamp {
+    #[must_use]
+    pub const fn rebalance_at(&self) -> Timestamp {
         self.rebalance_at
     }
 
+    #[must_use]
     pub fn strat_run_id(&self) -> &str {
         &self.strat_run_id
     }
 
-    pub fn research_cutoff_micros(&self) -> u64 {
+    #[must_use]
+    pub const fn research_cutoff_micros(&self) -> u64 {
         self.research_cutoff_micros
     }
 
+    #[must_use]
     pub fn research_scope_id(&self) -> &str {
         &self.research_scope_id
     }
 
+    #[must_use]
     pub fn market(&self) -> &str {
         &self.market
     }
 
+    #[must_use]
     pub fn calendar_fingerprint(&self) -> &str {
         &self.calendar_fingerprint
     }
 
+    #[must_use]
     pub fn return_dataset_name(&self) -> &str {
         &self.return_dataset_name
     }
 
+    #[must_use]
     pub fn source_name(&self) -> &str {
         &self.source_name
     }
 
+    #[must_use]
     pub fn source_configuration_fingerprint(&self) -> &str {
         &self.source_configuration_fingerprint
     }
 
+    #[must_use]
     pub fn matches_committed_source(&self, source: &PortfolioCommittedBookSource<'_>) -> bool {
         &self.opt_run_id == source.opt_run_id
             && self.rebalance_at == source.rebalance_at
@@ -1041,17 +1110,20 @@ pub struct PortfolioDateBinding {
 }
 
 impl PortfolioDateBinding {
-    pub fn new(at: Timestamp, active_opt_runs: Vec<OptRunId>) -> Self {
+    #[must_use]
+    pub const fn new(at: Timestamp, active_opt_runs: Vec<OptRunId>) -> Self {
         Self {
             at,
             active_opt_runs,
         }
     }
 
-    pub fn at(&self) -> Timestamp {
+    #[must_use]
+    pub const fn at(&self) -> Timestamp {
         self.at
     }
 
+    #[must_use]
     pub fn active_opt_runs(&self) -> &[OptRunId] {
         &self.active_opt_runs
     }
@@ -1120,24 +1192,31 @@ impl PortfolioTargetSnapshot {
         Ok(snapshot)
     }
 
-    pub fn id(&self) -> &PortfolioTargetId {
+    #[must_use]
+    pub const fn id(&self) -> &PortfolioTargetId {
         &self.id
     }
+    #[must_use]
     pub fn request_fingerprint(&self) -> &str {
         &self.request_fingerprint
     }
+    #[must_use]
     pub fn allocation_weights(&self) -> &[f64] {
         &self.allocation_weights
     }
+    #[must_use]
     pub fn dates(&self) -> &[Timestamp] {
         &self.dates
     }
+    #[must_use]
     pub fn instruments(&self) -> &[InstrumentId] {
         &self.instruments
     }
+    #[must_use]
     pub fn weights(&self) -> &[f64] {
         &self.weights
     }
+    #[must_use]
     pub fn active_opt_runs(&self, date_ordinal: usize) -> Option<&[OptRunId]> {
         self.date_bindings
             .get(date_ordinal)
@@ -1152,14 +1231,17 @@ impl PortfolioTargetSnapshot {
             })?
             .deterministic_fingerprint()
     }
+    #[must_use]
     pub fn deterministic_fingerprint(&self) -> &str {
         &self.deterministic_fingerprint
     }
 
-    pub fn input_binding_count(&self) -> usize {
+    #[must_use]
+    pub const fn input_binding_count(&self) -> usize {
         self.input_bindings.len()
     }
 
+    #[must_use]
     pub fn input_bindings(&self) -> &[PortfolioBookBinding] {
         &self.input_bindings
     }
@@ -1196,7 +1278,6 @@ impl PortfolioTargetSnapshot {
         Ok(&first.calendar_fingerprint)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn validate_daily_market_authority(
         &self,
         research_cutoff_micros: u64,
@@ -1303,7 +1384,8 @@ pub struct ResolvedPortfolioBook {
 }
 
 impl ResolvedPortfolioBook {
-    pub fn new(
+    #[must_use]
+    pub const fn new(
         binding: PortfolioBookBinding,
         instruments: Vec<InstrumentId>,
         weights: Vec<f64>,
@@ -1412,25 +1494,27 @@ mod tests {
                 1_000_000.0,
             )
             .unwrap(),
-            4,
-            16,
-            16,
-            16,
-            256,
-            4,
-            10_000,
-            100,
-            100,
-            100,
-            100,
-            16,
-            256,
-            160_000,
-            10_000,
-            10_000,
-            1_000,
-            1_000_000,
-            16_000_000,
+            PortfolioRunLimits {
+                max_sleeves: 4,
+                max_input_books: 16,
+                max_rebalance_dates: 16,
+                max_assets: 16,
+                max_target_cells: 256,
+                max_reconstruction_segments: 4,
+                max_market_events: 10_000,
+                max_event_chunks: 100,
+                max_events_per_chunk: 100,
+                max_book_levels: 100,
+                max_reconciliation_snapshots: 100,
+                max_mark_sessions: 16,
+                max_mark_cells: 256,
+                max_release_schedule_cells: 160_000,
+                max_orders: 10_000,
+                max_fills: 10_000,
+                max_dependency_edges: 1_000,
+                max_artifact_bytes: 1_000_000,
+                max_task_allocation_bytes: 16_000_000,
+            },
         )
         .unwrap()
     }

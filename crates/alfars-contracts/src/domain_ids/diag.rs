@@ -5,6 +5,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use alfars_core::codec::wire::WireError;
+use alfars_core::ids::Sha256Hex;
 use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -21,7 +22,7 @@ pub enum LifecycleLabel {
     Archived,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LifecycleTransition {
     pub subject: HypothesisId,
     pub from: LifecycleLabel,
@@ -29,46 +30,45 @@ pub struct LifecycleTransition {
     pub at: Timestamp,
 }
 
-fn validate_sha256(value: &str) -> Result<(), WireError> {
-    alfars_core::ids::digest::validate_sha256_hex(value).map_err(|_| WireError::InvalidInput)
-}
-
 macro_rules! statistical_id {
-    ($name:ident) => {
+    ($name:ident, $tag:ident) => {
+        struct $tag;
+
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
-        pub struct $name(pub String);
+        pub struct $name(Sha256Hex<$tag>);
 
         impl $name {
+            #[must_use]
             pub fn as_str(&self) -> &str {
-                &self.0
+                self.0.as_str()
             }
 
             pub fn parse(value: impl Into<String>) -> Result<Self, WireError> {
-                let value = value.into();
-                validate_sha256(&value)?;
-                Ok(Self(value))
+                Sha256Hex::parse(value)
+                    .map(Self)
+                    .map_err(|_| WireError::InvalidInput)
             }
         }
 
         impl fmt::Display for $name {
             fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str(&self.0)
+                formatter.write_str(self.as_str())
             }
         }
     };
 }
 
-statistical_id!(HypothesisFamilyId);
-statistical_id!(FamilyAliasId);
-statistical_id!(FamilyPolicyId);
-statistical_id!(HypothesisAttemptId);
-statistical_id!(CohortAttemptLinkId);
-statistical_id!(CohortId);
-statistical_id!(MultipleTestingSnapshotId);
-statistical_id!(OutOfSampleLedgerEntryId);
-statistical_id!(SimilaritySnapshotId);
-statistical_id!(W2StatisticalRunId);
+statistical_id!(HypothesisFamilyId, HypothesisFamilyTag);
+statistical_id!(FamilyAliasId, FamilyAliasTag);
+statistical_id!(FamilyPolicyId, FamilyPolicyTag);
+statistical_id!(HypothesisAttemptId, HypothesisAttemptTag);
+statistical_id!(CohortAttemptLinkId, CohortAttemptLinkTag);
+statistical_id!(CohortId, CohortTag);
+statistical_id!(MultipleTestingSnapshotId, MultipleTestingSnapshotTag);
+statistical_id!(OutOfSampleLedgerEntryId, OutOfSampleLedgerEntryTag);
+statistical_id!(SimilaritySnapshotId, SimilaritySnapshotTag);
+statistical_id!(W2StatisticalRunId, W2StatisticalRunTag);
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +85,7 @@ pub struct OptCmpReport {
 }
 
 impl OptCmpReport {
+    #[must_use]
     pub fn computed_fingerprint(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
@@ -109,6 +110,7 @@ impl OptCmpReport {
         format!("{:x}", hash.finalize())
     }
 
+    #[must_use]
     pub fn validate_owner(&self) -> bool {
         let residuals = [
             self.weight_sum_residual,
@@ -135,31 +137,62 @@ impl OptCmpReport {
             && self.deterministic_fingerprint == self.computed_fingerprint()
     }
 
+    #[must_use]
     pub fn solve_evidence_fingerprint(&self) -> &str {
         &self.solve_evidence_fingerprint
     }
+    #[must_use]
     pub fn weight_artifact_fingerprint(&self) -> &str {
         &self.weight_artifact_fingerprint
     }
+    #[must_use]
     pub fn status(&self) -> &str {
         &self.status
     }
-    pub fn weight_sum_residual(&self) -> f64 {
+    #[must_use]
+    pub const fn weight_sum_residual(&self) -> f64 {
         self.weight_sum_residual
     }
-    pub fn max_industry_residual(&self) -> f64 {
+    #[must_use]
+    pub const fn max_industry_residual(&self) -> f64 {
         self.max_industry_residual
     }
-    pub fn max_style_residual(&self) -> f64 {
+    #[must_use]
+    pub const fn max_style_residual(&self) -> f64 {
         self.max_style_residual
     }
-    pub fn max_bound_residual(&self) -> f64 {
+    #[must_use]
+    pub const fn max_bound_residual(&self) -> f64 {
         self.max_bound_residual
     }
-    pub fn tolerance(&self) -> f64 {
+    #[must_use]
+    pub const fn tolerance(&self) -> f64 {
         self.tolerance
     }
+    #[must_use]
     pub fn deterministic_fingerprint(&self) -> &str {
         &self.deterministic_fingerprint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statistical_ids_compose_sha256_hex_and_reject_invalid_wire() {
+        let valid = "0123456789abcdef".repeat(4);
+        let id = HypothesisFamilyId::parse(valid.clone()).expect("valid sha256");
+        assert_eq!(id.as_str(), valid);
+        let encoded = serde_json::to_string(&id).expect("serialize");
+        assert_eq!(encoded, format!("\"{valid}\""));
+        let decoded: HypothesisFamilyId = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, id);
+
+        assert_eq!(
+            W2StatisticalRunId::parse("A".repeat(64)),
+            Err(WireError::InvalidInput)
+        );
+        assert!(serde_json::from_str::<CohortId>(&format!("\"{}\"", "A".repeat(64))).is_err());
     }
 }

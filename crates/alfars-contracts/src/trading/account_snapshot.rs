@@ -154,12 +154,14 @@ impl PositionTier {
 
     /// Net projected quantity after active in-flight buys and sells complete:
     /// `settled_qty + pending_buy_qty - pending_sell_qty`.
+    #[must_use]
     pub fn net_effective_qty(&self) -> f64 {
         self.settled_qty + self.pending_buy_qty - self.pending_sell_qty
     }
 
     /// Remaining unlocked T+1 sellable quantity after deducting already-submitted
     /// pending sell orders: `(sellable_qty - pending_sell_qty).max(0.0)`.
+    #[must_use]
     pub fn remaining_sellable_qty(&self) -> f64 {
         (self.sellable_qty - self.pending_sell_qty).max(0.0)
     }
@@ -179,7 +181,6 @@ pub struct TieredAccountSnapshot {
 }
 
 impl TieredAccountSnapshot {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         account: AccountId,
         as_of: Timestamp,
@@ -234,22 +235,26 @@ impl TieredAccountSnapshot {
         Ok(())
     }
 
+    #[must_use]
     pub fn position(&self, instrument: InstrumentId) -> Option<&PositionTier> {
         self.positions.get(&instrument)
     }
 
+    #[must_use]
     pub fn net_effective_qty(&self, instrument: InstrumentId) -> f64 {
         self.positions
             .get(&instrument)
             .map_or(0.0, PositionTier::net_effective_qty)
     }
 
+    #[must_use]
     pub fn remaining_sellable_qty(&self, instrument: InstrumentId) -> f64 {
         self.positions
             .get(&instrument)
             .map_or(0.0, PositionTier::remaining_sellable_qty)
     }
 
+    #[must_use]
     pub fn total_cash(&self) -> f64 {
         self.cash_available + self.cash_reserved
     }
@@ -407,7 +412,7 @@ impl AccountSnapshot {
 mod tests {
     use super::*;
     use crate::governance::risk_exec_facts::{
-        CashBook, DecisionId, LotSource, OrderType, OvernightDisposition, PositionBook,
+        CashBook, DecisionId, LotSource, OrderInit, OrderType, OvernightDisposition, PositionBook,
         PositionEffect, PositionLot, TimeInForce,
     };
     use crate::trading::exec::OrderId;
@@ -421,23 +426,23 @@ mod tests {
         qty: f64,
         status: OrderStatus,
     ) -> Order {
-        let mut order = Order::new(
-            OrderId(id),
+        let mut order = Order::new(OrderInit {
+            id: OrderId(id),
             account,
             instrument,
             side,
-            PositionEffect::Open,
-            None,
+            effect: PositionEffect::Open,
+            position_basis: None,
             qty,
-            OrderType::Limit,
-            TimeInForce::Day,
-            None,
-            None,
-            OvernightDisposition::Cancel,
-            None,
-            None,
-            DecisionId(1),
-        );
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Day,
+            delivery_month_rule: None,
+            expiry_rule: None,
+            overnight_disposition: OvernightDisposition::Cancel,
+            approval: None,
+            leg_group: None,
+            decision_id: DecisionId(1),
+        });
         order.status = status;
         order
     }

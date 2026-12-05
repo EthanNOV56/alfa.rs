@@ -10,11 +10,11 @@ use alfars_data::portfolio_pricing::PortfolioSizingPriceProjection;
 use alfars_executor::ExecutionBenchmark;
 use alfars_persistence::{Checkpoint, CheckpointInsert, PersistenceError};
 use alfars_portfolio::{
-    PortfolioBookBinding, PortfolioCommittedBookSource, PortfolioDependencyEdge,
-    PortfolioDependencyRole, PortfolioError, PortfolioExecutionRecord, PortfolioPreparationRecord,
-    PortfolioResourceInputs, PortfolioResourcePlan, PortfolioRunId, PortfolioRunRecord,
-    PortfolioRunRequest, PortfolioTargetSnapshot, PreparedPortfolioRun, ResolvedPortfolioBook,
-    build_portfolio_target, project_long_only_weights,
+    PortfolioBookBinding, PortfolioBookBindingInit, PortfolioCommittedBookSource,
+    PortfolioDependencyEdge, PortfolioDependencyRole, PortfolioError, PortfolioExecutionRecord,
+    PortfolioPreparationRecord, PortfolioResourceInputs, PortfolioResourcePlan, PortfolioRunId,
+    PortfolioRunRecord, PortfolioRunRequest, PortfolioTargetSnapshot, PreparedPortfolioRun,
+    ResolvedPortfolioBook, build_portfolio_target, project_long_only_weights,
 };
 
 const OWNER_VERSION: u16 = 1;
@@ -1938,24 +1938,24 @@ impl AlfarsLab {
                                 ),
                             })
                         })?;
-                let binding = PortfolioBookBinding::from_committed(
-                    sleeve_ordinal as u32,
-                    sleeve.name().to_string(),
-                    book_ordinal as u32,
-                    projection.run.id().clone(),
+                let binding = PortfolioBookBinding::from_committed(PortfolioBookBindingInit {
+                    sleeve_ordinal: sleeve_ordinal as u32,
+                    sleeve_name: sleeve.name().to_string(),
+                    sleeve_book_ordinal: book_ordinal as u32,
+                    opt_run_id: projection.run.id().clone(),
                     rebalance_at,
-                    projection.run.book().fingerprint().to_string(),
-                    projection.run.weights_artifact().as_str().to_string(),
-                    projection.strat_fingerprint,
-                    projection.source_commitment,
-                    projection.research_cutoff_micros,
-                    projection.research_scope_id,
-                    "CN".into(),
-                    projection.calendar_fingerprint,
-                    projection.return_dataset_name,
-                    projection.source_name,
-                    projection.source_configuration_fingerprint,
-                );
+                    book_id: projection.run.book().fingerprint().to_string(),
+                    weight_artifact_id: projection.run.weights_artifact().as_str().to_string(),
+                    strat_run_id: projection.strat_fingerprint,
+                    opt_source_commitment: projection.source_commitment,
+                    research_cutoff_micros: projection.research_cutoff_micros,
+                    research_scope_id: projection.research_scope_id,
+                    market: "CN".into(),
+                    calendar_fingerprint: projection.calendar_fingerprint,
+                    return_dataset_name: projection.return_dataset_name,
+                    source_name: projection.source_name,
+                    source_configuration_fingerprint: projection.source_configuration_fingerprint,
+                });
                 let owner_bytes = projection
                     .run
                     .book()
@@ -2031,11 +2031,11 @@ mod tests {
         ParticipationDecl, QueueingDecl, ReopeningDecl, SizingPolicy, ZeroSharePolicy,
     };
     use alfars_portfolio::{
-        PortfolioAllocationDecl, PortfolioBookBinding, PortfolioBookReconstructionDecl,
-        PortfolioCostDecl, PortfolioError, PortfolioMarkPolicy, PortfolioMarketDataDecl,
-        PortfolioReconstructionSegmentDecl, PortfolioRunRequest, PortfolioSizingSourceDecl,
-        PortfolioSleeveInput, PortfolioT4Decl, ResolvedPortfolioBook, build_portfolio_target,
-        project_long_only_weights,
+        PortfolioAllocationDecl, PortfolioBookBinding, PortfolioBookBindingInit,
+        PortfolioBookReconstructionDecl, PortfolioCostDecl, PortfolioError, PortfolioMarkPolicy,
+        PortfolioMarketDataDecl, PortfolioReconstructionSegmentDecl, PortfolioRunLimits,
+        PortfolioRunRequest, PortfolioSizingSourceDecl, PortfolioSleeveInput, PortfolioT4Decl,
+        ResolvedPortfolioBook, build_portfolio_target, project_long_only_weights,
     };
 
     fn matching() -> MatchingDecl {
@@ -2134,25 +2134,27 @@ mod tests {
                 1_000_000.0,
             )
             .expect("historical CN T4 declaration"),
-            2,
-            2,
-            1,
-            max_assets,
-            max_target_cells,
-            1,
-            2_000_000,
-            256,
-            10_000,
-            100,
-            1,
-            1,
-            max_assets,
-            160_000,
-            100_000,
-            100_000,
-            64,
-            512 * 1024 * 1024,
-            2 * 1024 * 1024 * 1024,
+            PortfolioRunLimits {
+                max_sleeves: 2,
+                max_input_books: 2,
+                max_rebalance_dates: 1,
+                max_assets,
+                max_target_cells,
+                max_reconstruction_segments: 1,
+                max_market_events: 2_000_000,
+                max_event_chunks: 256,
+                max_events_per_chunk: 10_000,
+                max_book_levels: 100,
+                max_reconciliation_snapshots: 1,
+                max_mark_sessions: 1,
+                max_mark_cells: max_assets,
+                max_release_schedule_cells: 160_000,
+                max_orders: 100_000,
+                max_fills: 100_000,
+                max_dependency_edges: 64,
+                max_artifact_bytes: 512 * 1024 * 1024,
+                max_task_allocation_bytes: 2 * 1024 * 1024 * 1024,
+            },
         )
     }
 
@@ -2184,32 +2186,33 @@ mod tests {
         source_override: Option<&str>,
     ) -> ResolvedPortfolioBook {
         let run = &projection.run;
-        let binding = PortfolioBookBinding::from_committed(
+        let binding = PortfolioBookBinding::from_committed(PortfolioBookBindingInit {
             sleeve_ordinal,
-            sleeve_name.into(),
-            0,
-            run.id().clone(),
-            run.book()
+            sleeve_name: sleeve_name.into(),
+            sleeve_book_ordinal: 0,
+            opt_run_id: run.id().clone(),
+            rebalance_at: run
+                .book()
                 .neutral_rebalance_at()
                 .expect("accepted B19 neutral rebalance"),
-            run.book().fingerprint().into(),
-            run.weights_artifact().as_str().into(),
-            projection.strat_fingerprint.clone(),
-            projection.source_commitment.clone(),
-            projection.research_cutoff_micros,
-            scope_override
+            book_id: run.book().fingerprint().into(),
+            weight_artifact_id: run.weights_artifact().as_str().into(),
+            strat_run_id: projection.strat_fingerprint.clone(),
+            opt_source_commitment: projection.source_commitment.clone(),
+            research_cutoff_micros: projection.research_cutoff_micros,
+            research_scope_id: scope_override
                 .unwrap_or(&projection.research_scope_id)
                 .into(),
-            "CN".into(),
-            calendar_override
+            market: "CN".into(),
+            calendar_fingerprint: calendar_override
                 .unwrap_or(&projection.calendar_fingerprint)
                 .into(),
-            projection.return_dataset_name.clone(),
-            projection.source_name.clone(),
-            source_override
+            return_dataset_name: projection.return_dataset_name.clone(),
+            source_name: projection.source_name.clone(),
+            source_configuration_fingerprint: source_override
                 .unwrap_or(&projection.source_configuration_fingerprint)
                 .into(),
-        );
+        });
         ResolvedPortfolioBook::new(
             binding,
             run.book().assets().to_vec(),

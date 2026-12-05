@@ -20,7 +20,7 @@ pub enum RelaxCategory {
 }
 
 /// Structured fact emitted by `alfars-risk` for each executed intervention action.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RiskInterventionFact {
     pub actor: String,
     pub at: Timestamp,
@@ -44,7 +44,7 @@ pub struct RelaxDecisionFact {
 }
 
 /// Structured fact emitted by `alfars-risk` when a circuit-breaker verdict is evaluated.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BreakerVerdictFact {
     pub actor: String,
     pub at: Timestamp,
@@ -65,6 +65,7 @@ pub enum DecisionFact {
 }
 
 impl DecisionFact {
+    #[must_use]
     pub fn actor(&self) -> &str {
         match self {
             Self::RiskIntervention(f) => &f.actor,
@@ -73,7 +74,8 @@ impl DecisionFact {
         }
     }
 
-    pub fn at(&self) -> Timestamp {
+    #[must_use]
+    pub const fn at(&self) -> Timestamp {
         match self {
             Self::RiskIntervention(f) => f.at,
             Self::RelaxDecision(f) => f.at,
@@ -81,7 +83,8 @@ impl DecisionFact {
         }
     }
 
-    pub fn approval(&self) -> Option<&ApprovalId> {
+    #[must_use]
+    pub const fn approval(&self) -> Option<&ApprovalId> {
         match self {
             Self::RiskIntervention(f) => f.approval.as_ref(),
             Self::RelaxDecision(f) => f.approval.as_ref(),

@@ -655,23 +655,23 @@ mod lane4_tests {
     }
 
     fn parent(qty: f64) -> Order {
-        Order::new(
-            OrderId(1),
-            crate::account::AccountId(1),
-            alfars_data::InstrumentId(7),
-            OrderSide::Buy,
-            PositionEffect::Open,
-            Some(PositionBasis::Auto),
+        Order::new(crate::order::OrderInit {
+            id: OrderId(1),
+            account: crate::account::AccountId(1),
+            instrument: alfars_data::InstrumentId(7),
+            side: OrderSide::Buy,
+            effect: PositionEffect::Open,
+            position_basis: Some(PositionBasis::Auto),
             qty,
-            crate::order::OrderType::Market,
-            TimeInForce::Day,
-            None,
-            None,
-            crate::order::OvernightDisposition::Carry,
-            None,
-            None,
-            DecisionId(1),
-        )
+            order_type: crate::order::OrderType::Market,
+            time_in_force: TimeInForce::Day,
+            delivery_month_rule: None,
+            expiry_rule: None,
+            overnight_disposition: crate::order::OvernightDisposition::Carry,
+            approval: None,
+            leg_group: None,
+            decision_id: DecisionId(1),
+        })
     }
 
     fn run(s: AlgoSpec) -> AlgoRuntime {

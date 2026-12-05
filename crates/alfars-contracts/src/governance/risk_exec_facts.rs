@@ -7,7 +7,7 @@ use crate::trading::exec::{Fill, OrderId, OrderSide, RejectReason};
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, Timestamp};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RiskDecision {
     Pass,
     Block { reason: String },
@@ -100,7 +100,7 @@ pub enum PositionBasis {
     Auto,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryMonthRule {
     FrontMonth,
     NearestExpiry,
@@ -121,7 +121,7 @@ pub enum OvernightDisposition {
     MarkForReview,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerCondition {
     Above,
     Below,
@@ -140,14 +140,14 @@ pub struct TriggerSpec {
     pub trigger_type: TriggerType,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegGroup {
     pub group_id: OrderId,
     pub legs: Vec<OrderId>,
     pub atomic: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockStatus {
     Unlocked,
     Locked {
@@ -199,51 +199,56 @@ pub struct Order {
     pub updated_at: Timestamp,
 }
 
+/// Initialization parameters for constructing a pending [`Order`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderInit {
+    pub id: OrderId,
+    pub account: AccountId,
+    pub instrument: InstrumentId,
+    pub side: OrderSide,
+    pub effect: PositionEffect,
+    pub position_basis: Option<PositionBasis>,
+    pub qty: f64,
+    pub order_type: OrderType,
+    pub time_in_force: TimeInForce,
+    pub delivery_month_rule: Option<DeliveryMonthRule>,
+    pub expiry_rule: Option<ExpiryRule>,
+    pub overnight_disposition: OvernightDisposition,
+    pub approval: Option<ApprovalId>,
+    pub leg_group: Option<OrderId>,
+    pub decision_id: DecisionId,
+}
+
 impl Order {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        id: OrderId,
-        account: AccountId,
-        instrument: InstrumentId,
-        side: OrderSide,
-        effect: PositionEffect,
-        position_basis: Option<PositionBasis>,
-        qty: f64,
-        order_type: OrderType,
-        time_in_force: TimeInForce,
-        delivery_month_rule: Option<DeliveryMonthRule>,
-        expiry_rule: Option<ExpiryRule>,
-        overnight_disposition: OvernightDisposition,
-        approval: Option<ApprovalId>,
-        leg_group: Option<OrderId>,
-        decision_id: DecisionId,
-    ) -> Self {
+    #[must_use]
+    pub fn new(init: OrderInit) -> Self {
         Self {
-            id,
-            account,
-            instrument,
-            side,
-            effect,
-            position_basis,
-            qty,
-            order_type,
-            time_in_force,
+            id: init.id,
+            account: init.account,
+            instrument: init.instrument,
+            side: init.side,
+            effect: init.effect,
+            position_basis: init.position_basis,
+            qty: init.qty,
+            order_type: init.order_type,
+            time_in_force: init.time_in_force,
             limit_price: None,
             trigger: None,
-            delivery_month_rule,
-            expiry_rule,
-            overnight_disposition,
-            approval,
-            leg_group,
+            delivery_month_rule: init.delivery_month_rule,
+            expiry_rule: init.expiry_rule,
+            overnight_disposition: init.overnight_disposition,
+            approval: init.approval,
+            leg_group: init.leg_group,
             status: OrderStatus::PendingSubmit,
             version: OrderVersion(0),
             parent: None,
-            decision_id,
+            decision_id: init.decision_id,
             created_at: Timestamp(0),
             updated_at: Timestamp(0),
         }
     }
 
+    #[must_use]
     pub fn signed_qty(&self) -> f64 {
         match self.side {
             OrderSide::Buy => self.qty,

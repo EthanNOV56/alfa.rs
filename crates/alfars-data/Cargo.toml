@@ -15,6 +15,7 @@ ahash.workspace = true
 alfars-contracts.workspace = true
 alfars-core.workspace = true
 alfars-finmath.workspace = true
+alfars-persistence.workspace = true
 anyhow.workspace = true
 arrow.workspace = true
 bytes.workspace = true

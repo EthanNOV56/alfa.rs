@@ -71,6 +71,7 @@ pub trait BenchmarkWeightView {
 }
 
 /// Suspension-aware effective channel slice returned by `DailyStyleObservationsView`.
+#[derive(Debug)]
 pub struct EffectiveChannelView<'a> {
     pub values: Cow<'a, [f64]>,
     pub missing: Cow<'a, [Option<MissingReason>]>,

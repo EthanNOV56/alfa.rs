@@ -210,23 +210,23 @@ fn wave5_executor_account_to_tiered_snapshot_and_portfolio_rebalance_loop() {
     // - Pending buy of 100 on inst_c => effective = 100
     // - Filled order on inst_b => ignored
     let make_order = |id, inst, side, qty, status| {
-        let mut o = Order::new(
-            OrderId(id),
-            acct_id,
-            inst,
+        let mut o = Order::new(alfars_executor::order::OrderInit {
+            id: OrderId(id),
+            account: acct_id,
+            instrument: inst,
             side,
-            PositionEffect::Open,
-            None,
+            effect: PositionEffect::Open,
+            position_basis: None,
             qty,
-            OrderType::Limit,
-            TimeInForce::Day,
-            None,
-            None,
-            OvernightDisposition::Cancel,
-            None,
-            None,
-            DecisionId(7),
-        );
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Day,
+            delivery_month_rule: None,
+            expiry_rule: None,
+            overnight_disposition: OvernightDisposition::Cancel,
+            approval: None,
+            leg_group: None,
+            decision_id: DecisionId(7),
+        });
         o.status = status;
         o
     };
