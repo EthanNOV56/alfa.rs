@@ -453,8 +453,6 @@ impl Archive {
                     stage: "event_stream-deserialize".to_string(),
                     reason: e.to_string(),
                 })?;
-            // DEBT-062: unclosed bars (closed=false) pass through unfiltered —
-            // asymmetric with Feed::replay's in-memory branch (I-09).
             for event in events {
                 let at = event_timestamp(&event);
                 if let Some(p) = prev_at
@@ -466,6 +464,11 @@ impl Archive {
                     });
                 }
                 prev_at = Some(at.micros());
+                if matches!(&event, FeedEvent::Bar { bar, .. } if !bar.closed)
+                    && !matches!(ctx, VisibilityCtx::Prod(_))
+                {
+                    continue;
+                }
                 let Ok(date) = at.date_in(alfars_core::time::MarketTz::Utc) else {
                     continue;
                 };

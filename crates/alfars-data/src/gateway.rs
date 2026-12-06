@@ -46,7 +46,7 @@ impl Gateway {
                             .map(|(_, v)| v.clone());
                         match value {
                             Some(v) if !v.is_empty() => match v.parse::<f64>() {
-                                Ok(num) => {
+                                Ok(num) if num.is_finite() => {
                                     if let Some(range) = &spec.range {
                                         if let Some(min) = range.min
                                             && num < min
@@ -75,16 +75,17 @@ impl Gateway {
                                     }
                                     fields.push((spec.name.clone(), num));
                                 }
-                                Err(_) => {
+                                Ok(_) | Err(_) => {
                                     violations += 1;
+                                    missing = Some(MissingReason::Missing);
                                     marks.push(QualityMark {
                                         rule: format!("parse:{}", spec.name.as_str()),
                                         disposition: Disposition::Repaired,
-                                        missing: None,
+                                        missing: Some(MissingReason::Missing),
                                         source: batch.source,
                                         at: batch.received_at,
                                     });
-                                    fields.push((spec.name.clone(), 0.0)); // DEBT-038: parse/dtype failure zero-fill must be removed
+                                    fields.push((spec.name.clone(), f64::NAN));
                                 }
                             },
                             _ => {
@@ -159,14 +160,15 @@ impl Gateway {
                                     if spec.dtype == FieldDType::Text => {}
                                 Some(_) => {
                                     violations += 1;
+                                    missing = Some(MissingReason::Missing);
                                     marks.push(QualityMark {
                                         rule: format!("dtype:{}", spec.name.as_str()),
                                         disposition: Disposition::Repaired,
-                                        missing: None,
+                                        missing: Some(MissingReason::Missing),
                                         source: batch.source,
                                         at: batch.received_at,
                                     });
-                                    fields.push((spec.name.clone(), 0.0)); // DEBT-038: parse/dtype failure zero-fill must be removed
+                                    fields.push((spec.name.clone(), f64::NAN));
                                 }
                                 None => {
                                     missing = Some(MissingReason::Missing);

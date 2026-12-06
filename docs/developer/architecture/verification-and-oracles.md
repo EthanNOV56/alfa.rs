@@ -24,7 +24,7 @@ Rather than testing Rust solely against Rust (which can hide shared conceptual b
 
 Automated policy gates configured in [`tools/policy.toml`](../../../tools/policy.toml) and [`deny.toml`](../../../deny.toml):
 
-- **Layer DAG & heavy-dep isolation**: Rejects any upward or cyclic dependency across L0–L4 crates and locks heavy dependencies (`pyo3`, `datafusion`, `lightgbm3`, `clarabel`, `axum`, `cudarc`) to their owning crates.
+- **Layer DAG & heavy-dep isolation**: Rejects any upward or cyclic dependency across L0–L4 crates and locks heavy dependencies (`pyo3`, `lightgbm3`, `clarabel`, `axum`, `cudarc`) to their owning crates.
 - **Safety lint baseline & diff guard**: Workspace `unsafe_code = "deny"` (with `#![forbid(unsafe_code)]` on 13/19 core crates including `alfars-lab`, `alfars-warehouse`, and `alfars-distributed`, zero `DEBT` `unsafe`, and 4 audited FFI/GPU files in `tools/policy.toml`), plus a git-diff guard preventing any new `.unwrap()`, `.expect()`, `panic!`, `todo!()`, or unapproved `unsafe` in added production lines.
 - **Supply-chain & license gate**: `cargo deny check advisories bans sources licenses` configured in [`deny.toml`](../../../deny.toml).
 - **Public OSS hygiene guard**: Deterministically scans every tracked file via `git ls-files` for leaked personal paths, emails, secrets, regional mirror URLs, dangling internal doc links, and Cargo/Python version drift.

@@ -2237,10 +2237,10 @@ impl Pool {
             .map(|(id, evs)| {
                 let filtered: Vec<FeedEvent> = evs
                     .into_iter()
-                    // DEBT-062: unclosed bars (closed=false) are not filtered
-                    // here — I-09 is only enforced in Feed::replay's
-                    // in-memory branch.
                     .filter(|e| {
+                        if matches!(e, FeedEvent::Bar { bar, .. } if !bar.closed) {
+                            return false;
+                        }
                         let t = event_timestamp(e);
                         t.micros() <= at.micros()
                             && t.micros() + window.micros() >= at.micros()

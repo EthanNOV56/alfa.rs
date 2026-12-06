@@ -1,6 +1,6 @@
 use super::canonical::CanonicalFieldCatalog;
 use super::types::*;
-use alfars_core::time::{Frequency, Timestamp};
+use alfars_core::time::Frequency;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// cr-057alpha §A: field → single authoritative member mapping. Dimension
@@ -51,12 +51,10 @@ pub struct PanelDatasetMetadata<'a> {
 }
 
 #[derive(Clone)]
-#[allow(dead_code)] // DEBT-038: field pending wiring (enabled when B5 wiring lands)
 pub struct DatasetRegistry {
     next: u64,
     descriptors: HashMap<DatasetHandle, DatasetDescriptor>,
     composites: HashMap<DatasetHandle, CompositeRegistration>,
-    changes: Vec<SupplyChange>,
     /// cr-057alpha §A-ter: canonical contract catalog, seeded at
     /// construction so every startup path (`from_env`/`from_config`)
     /// registers the same code-level seed; contract derivation looks up
@@ -87,7 +85,6 @@ impl DatasetRegistry {
             next: 1,
             descriptors: HashMap::new(),
             composites: HashMap::new(),
-            changes: Vec::new(),
             catalog: CanonicalFieldCatalog::seed(),
             research_only_sources: BTreeSet::new(),
             q1_asof: HashSet::new(),
@@ -380,16 +377,6 @@ impl DatasetRegistry {
     /// unregistered handle into an explicit `DataError`, not a panic.
     pub fn find(&self, handle: &DatasetHandle) -> Option<&DatasetDescriptor> {
         self.descriptors.get(handle)
-    }
-
-    #[expect(
-        clippy::todo,
-        reason = "DEBT-038: placeholder explicit-fail until B5 supply_changes wiring lands; never return fake empty vec"
-    )]
-    pub fn supply_changes(&self, _since: Timestamp) -> Vec<SupplyChange> {
-        todo!(
-            "DEBT-038: DatasetRegistry::supply_changes not wired (always empty, register records no changes); full wiring belongs to B5"
-        )
     }
 
     pub fn has(&self, handle: &DatasetHandle) -> bool {

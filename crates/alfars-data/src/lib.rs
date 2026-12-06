@@ -3,7 +3,7 @@
 
 pub mod label_evidence;
 pub use label_evidence::{FactorLabelEvidence, LabelCaliber, LabelMissingReason, LabelPanel};
-// Point-in-Time data layer: declarative DataSpec, Arrow/Parquet/DataFusion IO,
+// Point-in-Time data layer: declarative DataSpec, native Arrow/Parquet IO,
 // backward AsOf/fundamental joins, universe masks, and canonical PanelCore.
 
 mod account_market;
@@ -23,30 +23,11 @@ pub mod dataspec;
 pub mod dense_panel;
 pub mod execution_rules;
 mod expr_corpus;
-#[cfg(test)]
-mod expr_corpus_export_tests {
-    #[test]
-    fn gateway_marks_compose_to_one_full_batch_receipt() {
-        super::expr_corpus::governed_gateway_mark_composition_anchor();
-    }
-
-    #[test]
-    fn overlap_plan_covers_one_day_seventeen_days_and_year_boundary() {
-        super::expr_corpus::governed_overlap_window_anchor();
-    }
-
-    #[test]
-    fn run_root_publication_is_atomic_and_live_set_is_checked() {
-        super::expr_corpus::governed_atomic_run_root_anchor();
-    }
-}
 pub mod factor_coverage;
 pub mod factor_inputs;
 mod factor_state;
 mod feed;
 mod gateway;
-#[cfg(test)]
-mod golden;
 mod legacy_industry;
 /// CR-187: bounded real-corpus reader for the opt-in LOB assumption experiment.
 pub mod lob_experiment;
@@ -58,8 +39,6 @@ mod master;
 /// the data contract surface).
 pub mod migrate;
 mod mining_snapshot;
-#[cfg(test)]
-mod named_mine_geometry;
 mod official_industry;
 pub mod oracle_export;
 mod panel;
@@ -110,8 +89,6 @@ pub use alfars_core::time::FieldArrival;
 pub use archive::*;
 pub use canonical::*;
 pub use config::*;
-#[doc(hidden)]
-pub use expr_corpus::run_expr_corpus_export_cli;
 pub use expr_corpus::{
     ExprCorpusCarrier, rebind_expr_corpus_carrier, rebind_expr_corpus_carrier_for_diagnostics,
 };

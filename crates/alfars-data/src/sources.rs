@@ -292,15 +292,11 @@ pub struct ParquetFileSource {
     schema_map: SourceSchemaMap,
     /// cr-057alpha §D batch 4: hive partition keys declared by the TOML
     /// config. Empty = positional date-leaf family (manual scan, migration
-    /// period); non-empty = hive family (DataFusion engine). The engine
+    /// period); non-empty = hive family (native Arrow/Parquet engine). The engine
     /// choice is declaration-driven, never directory-shape sniffing.
     partition_keys: Vec<String>,
     /// Declared storage layout (config `params.layout`), never sniffed.
     layout: ParquetLayout,
-    /// DataFusion is async; the source owns a tokio runtime and bridges
-    /// with `block_on`, the same pattern as ClickHouseBatchSource (no
-    /// shared runtime exists in the codebase). Only built for hive sources.
-    hive_runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl ParquetFileSource {
@@ -313,7 +309,6 @@ impl ParquetFileSource {
             schema_map: SourceSchemaMap { entries: vec![] },
             partition_keys: vec![],
             layout: ParquetLayout::DateLeafOrHive,
-            hive_runtime: None,
         }
     }
 
@@ -336,13 +331,6 @@ impl ParquetFileSource {
                 ),
             });
         }
-        self.hive_runtime =
-            Some(
-                tokio::runtime::Runtime::new().map_err(|e| DataError::Transport {
-                    source: self.id,
-                    reason: format!("tokio runtime init (hive scan): {e}"),
-                })?,
-            );
         self.partition_keys = keys.to_vec();
         Ok(self)
     }
@@ -1642,50 +1630,54 @@ impl ParquetFileSource {
         None
     }
 
-    /// DataFusion hive scan (cr-057alpha §D batch 4): ListingTable with
-    /// hive partition discovery (partition columns declared as string —
-    /// lexicographic order = time order for fixed-width `YYYYMMDD`), the
-    /// window mapped onto string `trade_date` predicates (partition
-    /// pruning), the bound symbol mapped onto a row-level `code` predicate
-    /// (single-symbol filtering is row-level, never file re-partitioning),
-    /// and optional column projection. Rows stream out via
-    /// `execute_stream` — batches are converted chunk by chunk, never
-    /// collected whole (OOM discipline).
+    /// Native Arrow/Parquet hive scan (ADR-008 Stage 1a; replaces DataFusion):
+    /// deterministic hive partition discovery (`trade_date=YYYYMMDD/` or
+    /// `year=YYYY/trade_date=YYYYMMDD/`), lexicographic window pruning before
+    /// opening Parquet footers, bounded schema sampling with fail-closed column
+    /// projection via `ProjectionMask`, row-level `code` symbol filtering, and
+    /// chunked `RecordBatch` streaming (zero DataFusion, zero Tokio runtime).
     #[allow(dead_code)] // DEBT-040: production wiring pending (cr-057alpha batch 4 config path); called via pull_batch
     pub fn hive_scan(
         &self,
         window: Option<DateRange>,
         fields: Option<&[String]>,
     ) -> Result<Vec<TypedRawRow>, DataError> {
-        use datafusion::datasource::file_format::parquet::ParquetFormat;
-        use datafusion::datasource::listing::{
-            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-        };
-        use datafusion::prelude::{SessionContext, col, lit};
-        use futures::StreamExt;
-        use std::sync::Arc;
-
         let transport = |reason: String| DataError::Transport {
             source: self.id,
             reason,
         };
-        let runtime = self
-            .hive_runtime
-            .as_ref()
-            .ok_or_else(|| DataError::Internal {
+        if self.partition_keys.is_empty() {
+            return Err(DataError::Internal {
                 reason: "hive_scan without hive partition keys (engine mismatch)".to_string(),
-            })?;
-        // Bounded schema sampling (cr-057alpha batch 5): whole-root
-        // `infer_schema` merges every discovered file and breaks on the
-        // real lake's cross-year Utf8/LargeUtf8 mix; ONE in-window file's
-        // schema is supplied instead — DataFusion coerces individual files
-        // to it at scan time (hive discovery/pruning/pushdown unchanged).
-        let file_schema = sample_hive_schema(&self.root, &self.partition_keys, window, self.id)?;
-        // Fail-closed projection validation (cr-057alpha batch 5): a
-        // requested column the file schema does not carry (and that is no
-        // partition key) is a hard error, never a silently absent field.
-        if let Some(fields) = &fields {
-            for field in fields.iter() {
+            });
+        }
+        let bound = match window {
+            Some(w) => {
+                let start = chrono::NaiveDate::try_from(w.start())
+                    .map_err(|e| transport(format!("window start out of range: {e}")))?
+                    .format("%Y%m%d")
+                    .to_string();
+                let end = chrono::NaiveDate::try_from(w.end())
+                    .map_err(|e| transport(format!("window end out of range: {e}")))?
+                    .format("%Y%m%d")
+                    .to_string();
+                Some((start, end))
+            }
+            None => None,
+        };
+
+        let leaves = discover_hive_leaves(&self.root, &self.partition_keys, self.id)?;
+        // Bounded schema sampling (cr-057alpha batch 5): sample ONE in-window
+        // file (or any leaf for empty-window scans) so cross-year Utf8/LargeUtf8
+        // drift does not abort schema inspection.
+        let file_schema =
+            sample_hive_schema_from_leaves(&leaves, bound.as_ref(), &self.root, self.id)?;
+
+        // Fail-closed projection validation (cr-057alpha batch 5): a requested
+        // column the file schema does not carry (and that is no partition key)
+        // is a hard error, never a silently absent field.
+        if let Some(fields) = fields {
+            for field in fields {
                 if file_schema.field_with_name(field).is_err()
                     && !self.partition_keys.iter().any(|k| k == field)
                 {
@@ -1698,89 +1690,137 @@ impl ParquetFileSource {
                 }
             }
         }
-        let root = self.root.clone();
-        let keys = self.partition_keys.clone();
-        let symbol = self.symbol.clone();
-        let fields = fields.map(<[String]>::to_vec);
-        let id = self.id;
-        runtime.block_on(async move {
-            let ctx = SessionContext::new();
-            let url = ListingTableUrl::parse(&root).map_err(|e| transport(e.to_string()))?;
-            let partition_cols: Vec<(String, arrow::datatypes::DataType)> = keys
-                .iter()
-                .map(|k| (k.clone(), arrow::datatypes::DataType::Utf8))
-                .collect();
-            let options = ListingOptions::new(Arc::new(ParquetFormat::default()))
-                .with_file_extension(".parquet")
-                .with_table_partition_cols(partition_cols);
-            let config = ListingTableConfig::new(url)
-                .with_listing_options(options)
-                .with_schema(file_schema);
-            let table = ListingTable::try_new(config).map_err(|e| transport(e.to_string()))?;
-            ctx.register_table("hive", Arc::new(table))
-                .map_err(|e| transport(e.to_string()))?;
-            let mut df = ctx
-                .table("hive")
-                .await
-                .map_err(|e| transport(e.to_string()))?;
-            if let Some(w) = &window {
-                // String predicates on the fixed-width YYYYMMDD partition
-                // column: lexicographic order = time order, and DataFusion
-                // prunes whole partition dirs from the scan.
-                let start = chrono::NaiveDate::try_from(w.start())
-                    .map_err(|e| transport(format!("window start out of range: {e}")))?
-                    .format("%Y%m%d")
-                    .to_string();
-                let end = chrono::NaiveDate::try_from(w.end())
-                    .map_err(|e| transport(format!("window end out of range: {e}")))?
-                    .format("%Y%m%d")
-                    .to_string();
-                df = df
-                    .filter(
-                        col("trade_date")
-                            .gt_eq(lit(start))
-                            .and(col("trade_date").lt_eq(lit(end))),
-                    )
-                    .map_err(|e| transport(e.to_string()))?;
+        if self.symbol.is_some() && file_schema.field_with_name("code").is_err() {
+            return Err(DataError::UnknownReference {
+                kind: ReferenceKind::Field,
+                key: "code (hive symbol row filter)".to_string(),
+            });
+        }
+
+        let has_trade_date_key = self.partition_keys.iter().any(|k| k == "trade_date");
+        let requested_set: Option<std::collections::HashSet<&str>> =
+            fields.map(|fs| fs.iter().map(String::as_str).collect());
+        let mut rows = Vec::new();
+
+        for (day_str, dir) in &leaves {
+            if let Some((start, end)) = &bound
+                && (day_str.as_str() < start.as_str() || day_str.as_str() > end.as_str())
+            {
+                continue;
             }
-            if let Some(sym) = &symbol {
-                // Single-symbol binding = row-level filter on the daily-mixed
-                // `code` column (cr-050 L2 semantics); fail-closed when the
-                // file schema carries no code column.
-                let has_code = df.schema().fields().iter().any(|f| f.name() == "code");
-                if !has_code {
+            let day_i64: i64 = if has_trade_date_key {
+                day_str.parse().map_err(|_| {
+                    transport(format!(
+                        "trade_date partition value {day_str:?} not YYYYMMDD"
+                    ))
+                })?
+            } else {
+                0
+            };
+
+            let mut parquet_files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+                .map_err(|e| transport(format!("read {}: {e}", dir.display())))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "parquet"))
+                .collect();
+            parquet_files.sort();
+
+            for path in parquet_files {
+                let file = std::fs::File::open(&path)
+                    .map_err(|e| transport(format!("{}: {e}", path.display())))?;
+                let builder =
+                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+                        .map_err(|e| transport(format!("{}: {e}", path.display())))?;
+                let arrow_schema = builder.schema().clone();
+
+                if self.symbol.is_some() && arrow_schema.field_with_name("code").is_err() {
                     return Err(DataError::UnknownReference {
                         kind: ReferenceKind::Field,
                         key: "code (hive symbol row filter)".to_string(),
                     });
                 }
-                df = df
-                    .filter(col("code").eq(lit(sym.clone())))
-                    .map_err(|e| transport(e.to_string()))?;
-            }
-            if let Some(fields) = &fields {
-                // Column projection (physical names; the rename increment
-                // applies downstream via the schema map). The trade_date
-                // partition column is always kept for the Integer injection.
-                let mut select: Vec<&str> = fields.iter().map(String::as_str).collect();
-                if !select.contains(&"trade_date") {
-                    select.push("trade_date");
+
+                let reader = if let Some(req) = &requested_set {
+                    let mut root_indices = Vec::new();
+                    for (idx, field) in arrow_schema.fields().iter().enumerate() {
+                        let name = field.name().as_str();
+                        let needed_for_output =
+                            req.contains(name) && !self.partition_keys.iter().any(|k| k == name);
+                        let needed_for_symbol = self.symbol.is_some() && name == "code";
+                        if needed_for_output || needed_for_symbol {
+                            root_indices.push(idx);
+                        }
+                    }
+                    let mask = parquet::arrow::ProjectionMask::roots(
+                        builder.parquet_schema(),
+                        root_indices,
+                    );
+                    builder
+                        .with_projection(mask)
+                        .with_batch_size(16_384)
+                        .build()
+                        .map_err(|e| transport(format!("{}: {e}", path.display())))?
+                } else {
+                    builder
+                        .with_batch_size(16_384)
+                        .build()
+                        .map_err(|e| transport(format!("{}: {e}", path.display())))?
+                };
+
+                for batch_res in reader {
+                    let batch =
+                        batch_res.map_err(|e| transport(format!("{}: {e}", path.display())))?;
+                    let batch_schema = batch.schema();
+                    let code_col_idx = self
+                        .symbol
+                        .as_ref()
+                        .and_then(|_| batch_schema.index_of("code").ok());
+                    let emit_cols: Vec<(usize, String)> = batch_schema
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(c, f)| {
+                            let name = f.name().as_str();
+                            if self.partition_keys.iter().any(|k| k == name) {
+                                return None;
+                            }
+                            if let Some(req) = &requested_set
+                                && !req.contains(name)
+                            {
+                                return None;
+                            }
+                            Some((c, name.to_string()))
+                        })
+                        .collect();
+
+                    for r in 0..batch.num_rows() {
+                        if let Some(sym) = &self.symbol {
+                            let Some(ci) = code_col_idx else {
+                                return Err(DataError::UnknownReference {
+                                    kind: ReferenceKind::Field,
+                                    key: "code (hive symbol row filter)".to_string(),
+                                });
+                            };
+                            if arrow_str_at(batch.column(ci).as_ref(), r) != Some(sym.as_str()) {
+                                continue;
+                            }
+                        }
+                        let mut values =
+                            Vec::with_capacity(emit_cols.len() + usize::from(has_trade_date_key));
+                        for (c, name) in &emit_cols {
+                            push_arrow_scalar(batch.column(*c).as_ref(), r, name, &mut values);
+                        }
+                        if has_trade_date_key {
+                            values
+                                .push((FieldName::new("trade_date"), TypedValue::Integer(day_i64)));
+                        }
+                        rows.push(TypedRawRow { values });
+                    }
                 }
-                df = df
-                    .select_columns(&select)
-                    .map_err(|e| transport(format!("projection {select:?}: {e}")))?;
             }
-            let mut stream = df
-                .execute_stream()
-                .await
-                .map_err(|e| transport(e.to_string()))?;
-            let mut rows = Vec::new();
-            while let Some(batch) = stream.next().await {
-                let batch = batch.map_err(|e| transport(e.to_string()))?;
-                hive_rows_of_batch(&batch, &keys, id, &mut rows)?;
-            }
-            Ok(rows)
-        })
+        }
+        Ok(rows)
     }
 }
 // (date leaf required, optional year/month parents, layout shapes,
@@ -2453,40 +2493,40 @@ fn validate_hive_layout(root: &str, keys: &[String], source: SourceId) -> Result
     Ok(())
 }
 
-/// Bounded schema sampling (cr-057alpha batch 5): read ONE in-window
-/// parquet file's arrow schema (whole-root `infer_schema` merges every
-/// discovered file and breaks on the real lake's cross-year Utf8/LargeUtf8
-/// mix; DataFusion coerces individual files to the supplied schema at scan
-/// time). An empty-window scan samples any leaf — the result is empty by
-/// pruning but the table still needs a schema.
-#[allow(dead_code)] // called via hive_scan
-fn sample_hive_schema(
+/// Extract a UTF-8 string scalar from any Arrow string or dictionary column.
+fn arrow_str_at<'a>(col: &'a dyn Array, row: usize) -> Option<&'a str> {
+    if col.is_null(row) {
+        return None;
+    }
+    if let Some(a) = col.as_any().downcast_ref::<arrow::array::StringArray>() {
+        return Some(a.value(row));
+    }
+    if let Some(a) = col
+        .as_any()
+        .downcast_ref::<arrow::array::LargeStringArray>()
+    {
+        return Some(a.value(row));
+    }
+    if let Some(a) = col.as_any().downcast_ref::<arrow::array::StringViewArray>() {
+        return Some(a.value(row));
+    }
+    extract_arrow_dict_str(col, row)
+}
+
+/// Deterministically discover hive leaf partition directories `(YYYYMMDD, dir_path)`.
+fn discover_hive_leaves(
     root: &str,
     keys: &[String],
-    window: Option<DateRange>,
     source: SourceId,
-) -> Result<arrow::datatypes::SchemaRef, DataError> {
+) -> Result<Vec<(String, std::path::PathBuf)>, DataError> {
     let transport = |reason: String| DataError::Transport { source, reason };
-    let bound = match window {
-        Some(w) => {
-            let start = chrono::NaiveDate::try_from(w.start())
-                .map_err(|e| transport(format!("window start out of range: {e}")))?
-                .format("%Y%m%d")
-                .to_string();
-            let end = chrono::NaiveDate::try_from(w.end())
-                .map_err(|e| transport(format!("window end out of range: {e}")))?
-                .format("%Y%m%d")
-                .to_string();
-            Some((start, end))
-        }
-        None => None,
-    };
-    // Leaf partition dirs (day value, dir path): single level
-    // `trade_date=YYYYMMDD/` or two-level `year=YYYY/trade_date=YYYYMMDD/`.
     let mut leaves: Vec<(String, std::path::PathBuf)> = Vec::new();
     if keys.len() == 2 {
         for year in std::fs::read_dir(root).map_err(|e| transport(format!("read {root}: {e}")))? {
             let year = year.map_err(|e| transport(e.to_string()))?;
+            if !year.path().is_dir() {
+                continue;
+            }
             for sub in std::fs::read_dir(year.path()).map_err(|e| transport(e.to_string()))? {
                 let sub = sub.map_err(|e| transport(e.to_string()))?;
                 let name = sub.file_name().to_string_lossy().to_string();
@@ -2505,16 +2545,31 @@ fn sample_hive_schema(
         }
     }
     leaves.sort();
+    Ok(leaves)
+}
+
+/// Bounded schema sampling (cr-057alpha batch 5): read ONE in-window
+/// parquet file's arrow schema (or any leaf for empty-window scans).
+fn sample_hive_schema_from_leaves(
+    leaves: &[(String, std::path::PathBuf)],
+    bound: Option<&(String, String)>,
+    root: &str,
+    source: SourceId,
+) -> Result<arrow::datatypes::SchemaRef, DataError> {
+    let transport = |reason: String| DataError::Transport { source, reason };
     let first_parquet = |dir: &std::path::Path| -> Option<std::path::PathBuf> {
-        std::fs::read_dir(dir)
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
             .ok()?
             .flatten()
             .map(|e| e.path())
-            .find(|p| p.extension().is_some_and(|x| x == "parquet"))
+            .filter(|p| p.extension().is_some_and(|x| x == "parquet"))
+            .collect();
+        files.sort();
+        files.into_iter().next()
     };
     let mut any: Option<std::path::PathBuf> = None;
     let mut in_window: Option<std::path::PathBuf> = None;
-    for (day, dir) in &leaves {
+    for (day, dir) in leaves {
         let Some(file) = first_parquet(dir) else {
             continue;
         };
@@ -2537,54 +2592,6 @@ fn sample_hive_schema(
     let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
         .map_err(|e| transport(format!("{}: {e}", sample.display())))?;
     Ok(builder.schema().clone())
-}
-
-/// Convert one hive-scanned record batch into typed rows, mirroring the
-/// manual scan's scalar conversion (Float64 → Number, Int64 → Integer,
-/// Utf8 → Text, Boolean → Flag; nulls skipped). The hive `trade_date`
-/// partition column (string YYYYMMDD) lands as the injected `trade_date`
-/// Integer — identical in shape and value to the positional family's
-/// path-derived injection. Other partition keys (e.g. `year`) are path
-/// metadata and are not emitted as fields.
-#[allow(dead_code)] // DEBT-040: production wiring pending (cr-057alpha batch 4 config path); called via hive_scan
-fn hive_rows_of_batch(
-    batch: &arrow::record_batch::RecordBatch,
-    partition_keys: &[String],
-    source: SourceId,
-    rows: &mut Vec<TypedRawRow>,
-) -> Result<(), DataError> {
-    let names: Vec<String> = batch
-        .schema()
-        .fields()
-        .iter()
-        .map(|f| f.name().to_string())
-        .collect();
-    for r in 0..batch.num_rows() {
-        let mut values = Vec::new();
-        for (c, col) in batch.columns().iter().enumerate() {
-            let name = names.get(c).cloned().unwrap_or_else(|| format!("col{c}"));
-            if name == "trade_date" && partition_keys.iter().any(|k| k == "trade_date") {
-                // Partition column: string YYYYMMDD → injected Integer,
-                // same shape as the positional family's path derivation.
-                if let Some(a) = col.as_any().downcast_ref::<arrow::array::StringArray>()
-                    && !a.is_null(r)
-                {
-                    let day: i64 = a.value(r).parse().map_err(|_| DataError::Transport {
-                        source,
-                        reason: format!("trade_date partition value {:?} not YYYYMMDD", a.value(r)),
-                    })?;
-                    values.push((FieldName::new("trade_date"), TypedValue::Integer(day)));
-                }
-                continue;
-            }
-            if partition_keys.contains(&name) {
-                continue; // other partition keys (year) are path metadata
-            }
-            push_arrow_scalar(col.as_ref(), r, &name, &mut values);
-        }
-        rows.push(TypedRawRow { values });
-    }
-    Ok(())
 }
 #[allow(dead_code)] // DEBT-040: production wiring pending (B5/DEBT-032 family); called via locate
 fn collect_year(

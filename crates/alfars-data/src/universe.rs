@@ -672,11 +672,6 @@ impl UniverseLake {
         self.benchmark_universe_with_industry(pool, ctx, selection, at, false, false)
     }
 
-    /// Download and publish one immutable observation of the official workbook.
-    pub fn acquire_shenwan_history(&self) -> Result<PathBuf, UniverseError> {
-        super::official_industry::acquire(&self.root)
-    }
-
     /// Reconstructed dated industry history. The legacy era is explicitly
     /// industry-index membership; SW2021 retains its original owner identity.
     pub fn historical_benchmark_universe(

@@ -15,9 +15,6 @@ pub use alfars_core::ids::{InstrumentId, SourceId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IssuerId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct VarietyId(pub u64);
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct SourceCode {
     pub source: SourceId,
@@ -55,45 +52,6 @@ pub struct TimeVaryingParam {
     pub value: ParamValue,
     pub effective_at: Timestamp,
     pub version: DataVersion,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum BoardKind {
-    Main,
-    STAR,
-    ChiNext,
-    BSE,
-    Future(VarietyId),
-    Option(VarietyId),
-    Bond,
-    ConvertibleBond,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct LimitRule {
-    pub base_pct: f64,
-    pub expansion: Option<ExpansionRule>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ExpansionRule {
-    pub trigger: String,
-    pub steps: Vec<f64>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum SettlementCycle {
-    T0,
-    T1,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RuleSet {
-    pub board: BoardKind,
-    pub limit_rule: LimitRule,
-    pub settlement: SettlementCycle,
-    pub lot_size: u32,
-    pub cancel_windows: Vec<(Timestamp, Timestamp)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,21 +111,6 @@ pub struct CorrectionRequest {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum CorrectionStage {
-    Submitted,
-    UnderReview,
-    Approved,
-    Applied(DataVersion),
-    Rejected,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CorrectionTicket {
-    pub id: String,
-    pub stage: CorrectionStage,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub enum DayPriceKind {
     Settlement,
     Close,
@@ -185,135 +128,6 @@ pub enum LimitBenchmark {
 pub struct PriceBasisDecl {
     pub day_price: DayPriceKind,
     pub limit_benchmark: LimitBenchmark,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum StitchRule {
-    Plain,
-    GapShift,
-    RatioScale,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum SwitchRule {
-    VolumeLead,
-    OpenInterestLead,
-    FixedLead,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ContinuousRule {
-    pub stitch: StitchRule,
-    pub switch: SwitchRule,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct OptionContractEntry {
-    pub instrument: InstrumentId,
-    pub strike: f64,
-    pub expiry: Date,
-    pub listed_on: Date,
-    pub delisted_on: Option<Date>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct OptionChainSnap {
-    pub underlying: InstrumentId,
-    pub as_of: Date,
-    pub contracts: Vec<OptionContractEntry>,
-    pub version: DataVersion,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum SpreadKind {
-    Spread,
-    Basis,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum LegSelector {
-    FrontMonth,
-    BackMonth,
-    Month(u8),
-    Spot(InstrumentId),
-    Fixed(InstrumentId),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum RollRule {
-    IndependentRoll,
-    SynchronizedRoll,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum SignConvention {
-    Leg1MinusLeg2,
-    Leg2MinusLeg1,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SpreadDecl {
-    pub kind: SpreadKind,
-    pub legs: (LegSelector, LegSelector),
-    pub roll: RollRule,
-    pub sign: SignConvention,
-    pub unit: String,
-    pub rule_version: DataVersion,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum TaxonomyScheme {
-    SW,
-    CITIC,
-    Exchange,
-    Custom(String),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct IndustryTaxonomy {
-    pub scheme: TaxonomyScheme,
-    pub version: DataVersion,
-    pub effective_from: Date,
-    pub effective_to: Option<Date>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum BenchmarkReturnKind {
-    PriceIndex,
-    TotalReturn,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum WeightingKind {
-    FreeFloatCap,
-    TotalCap,
-    Equal,
-    Other(String),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct MethodologyVersion {
-    pub version: DataVersion,
-    pub effective_from: Date,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct BenchmarkDecl {
-    pub return_kind: BenchmarkReturnKind,
-    pub weighting: WeightingKind,
-    pub rebalance: Frequency,
-    pub methodology: MethodologyVersion,
-    pub tradable: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct IndexConstituentEvent {
-    pub index: InstrumentId,
-    pub announced_at: Timestamp,
-    pub effective: Date,
-    pub adds: Vec<(InstrumentId, f64)>,
-    pub removes: Vec<InstrumentId>,
-    pub weight_updates: Vec<(InstrumentId, f64)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,113 +881,6 @@ pub enum PanelPriceBasis {
     BackwardAdjusted { anchor: AdjustmentAnchor },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CorporateActionEventId(pub u64);
-
-/// cr-057 (spec §1.6): a single-day adjustment factor point. `date` = the
-/// ex-event day; `knowable_at` = the announcement/disclosure instant (the
-/// event day is not the knowable day — the ex-day announcement precedes the
-/// ex day). Supply-side producer duty (same PIT model as §1.7): the writer
-/// must provide a semantically correct `knowable_at`; the query side does no
-/// content validation — the merge tie Err is the backstop.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FactorPoint {
-    pub date: Date,
-    pub factor: f64,
-    pub knowable_at: Timestamp,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct AdjustmentSeries {
-    pub instrument: InstrumentId,
-    pub usage: Usage,
-    pub factors: Vec<FactorPoint>,
-    pub version: DataVersion,
-    pub last_event: CorporateActionEventId,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ActionKind {
-    Dividend,
-    Split,
-    RightsIssue,
-    ShareChange,
-    OptionTermAdjust,
-    Delisting,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ActionPhase {
-    Proposal,
-    Review,
-    Implementation,
-    Cancelled,
-    Amended,
-    Postponed,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct DisclosureEvent {
-    pub instrument: InstrumentId,
-    pub action: ActionKind,
-    pub phase: ActionPhase,
-    pub terms: String,
-    pub disclosed_at: Timestamp,
-    pub effective: Option<Date>,
-}
-
-// ---------------------------------------------------------------------------
-// §1.7 PIT types
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum FactEntity {
-    Instrument(InstrumentId),
-    Issuer(IssuerId),
-    Macro(String),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum DisclosureStage {
-    Forecast,
-    Express,
-    Final,
-    Initial,
-    Revised,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ChainVersion {
-    pub stage: DisclosureStage,
-    pub revision: u32,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Qualifier {
-    Consolidated,
-    ParentOnly,
-    Standard(String),
-    AuditOpinion(String),
-    CaliberAdjusted,
-    OriginalDisclosure,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct FactPayload {
-    pub fields: Vec<(FieldName, f64)>,
-    pub qualifiers: Vec<Qualifier>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct DatedFact {
-    pub dataset: DatasetHandle,
-    pub entity: FactEntity,
-    pub fact_date: Date,
-    pub knowable_at: Timestamp,
-    pub chain_version: ChainVersion,
-    pub payload: FactPayload,
-}
-
 // ---------------------------------------------------------------------------
 // §1.8 archive/version/dataset types
 // ---------------------------------------------------------------------------
@@ -1226,22 +933,6 @@ pub struct DatasetDescriptor {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum SupplyChangeKind {
-    FieldDiscontinued { field: FieldName },
-    FieldAdded { field: FieldName },
-    InstrumentDiscontinued { instrument: InstrumentId },
-    FrequencyChanged,
-    SourceCaliberChanged,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SupplyChange {
-    pub dataset: DatasetHandle,
-    pub kind: SupplyChangeKind,
-    pub at: Timestamp,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct LineageStep {
     pub stage: String,
     pub input: Option<DataVersion>,
@@ -1251,16 +942,6 @@ pub struct LineageStep {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lineage {
     pub steps: Vec<LineageStep>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SourceProfile {
-    pub source: SourceId,
-    pub semantics: Vec<(String, String)>,
-    pub error_rate: f64,
-    pub latency_ms_p50: f64,
-    pub missing_rate: f64,
-    pub last_reviewed: Timestamp,
 }
 
 // ---------------------------------------------------------------------------

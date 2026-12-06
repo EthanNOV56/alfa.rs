@@ -150,7 +150,7 @@ See [`py-alfars/benches/README.md`](py-alfars/benches/README.md) to reproduce al
 
 ## Architecture
 
-`alfa.rs` is structured as a pure virtual **19-crate Cargo workspace** (`crates/*`, `L0` → `L4`) paired with a dedicated `py-alfars/` Python subproject (see [ADR-005](docs/developer/decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md) and [ADR-006](docs/developer/decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md)), isolating heavy dependencies (`datafusion`, `lightgbm3`, `clarabel`, `pyo3`, `axum`, `cudarc`) to their owning crates and enforcing layer boundaries mechanically via [`tools/check_policy.py`](tools/check_policy.py).
+`alfa.rs` is structured as a pure virtual **21-crate Cargo workspace** (`crates/*`, `L0` → `L4`) paired with a dedicated `py-alfars/` Python subproject (see [ADR-005](docs/developer/decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md), [ADR-006](docs/developer/decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md), [ADR-007](docs/developer/decisions/ADR-007-l0-core-contracts-decomposition.md), and [ADR-008](docs/developer/decisions/ADR-008-l1-data-plane-decomposition.md)), isolating heavy dependencies (`lightgbm3`, `clarabel`, `pyo3`, `axum`, `cudarc`) to their owning crates and enforcing layer boundaries mechanically via [`tools/check_policy.py`](tools/check_policy.py).
 
 <details>
 <summary><b>Workspace DAG &amp; repository layout</b></summary>
@@ -161,7 +161,7 @@ flowchart TB
     L3["L3 Vertical Workflows & Governance<br/>alfars-lab (AlfarsLab · Epoch Guard · Pure-Rust PipelineRunner · Scheduler) · alfars-warehouse (Passive Registry) · alfars-distributed · alfars-audit · alfars-mine (GPU sim)"]
     L2A["L2 Compute & Models (Zero Audit Deps)<br/>alfars-expr (AST/DAG · Exact Kernels) · alfars-strat (Linear WF · Hedge · LightGBM) · alfars-diag"]
     L2B["L2 Allocation & Execution (Zero Audit Deps)<br/>alfars-risk → alfars-book (Clarabel · KKT · ERC) → alfars-portfolio → alfars-executor (T+1 · LOB · GPU)"]
-    L1["L1 Physical IO & Data (2 Crates)<br/>alfars-data (Arrow/Parquet/DataFusion/PIT) · alfars-persistence (LZ4 · Zero DataFusion)"]
+    L1["L1 Physical IO & Data (2 Crates)<br/>alfars-data (Native Arrow/Parquet/PIT · Zero DataFusion) · alfars-persistence (LZ4 · Atomic FS)"]
     L0["L0 Foundation (Zero heavy deps)<br/>alfars-core (fs_util · Calendars · DecisionFact · data_views/PriceView · Contracts · Canonical Wire · Resource Caps)"]
 
     L4 --> L3

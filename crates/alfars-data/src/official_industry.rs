@@ -1,10 +1,10 @@
 //! CR-145: original official Shenwan history; only absent primary memberships.
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use calamine::{Data, DataType, Reader, Xls};
-use chrono::{Datelike, NaiveDateTime, Utc};
+use chrono::{Datelike, NaiveDateTime};
 use sha2::{Digest, Sha256};
 
 use super::pit_neutral_snapshots::PitSourceIdentity;
@@ -168,36 +168,6 @@ fn read_bounded(reader: impl Read) -> Result<Vec<u8>, UniverseError> {
     Ok(bytes)
 }
 
-pub(super) fn acquire(root: &Path) -> Result<PathBuf, UniverseError> {
-    let previous = observations(root)?;
-    if previous.len() >= MAX_OBSERVATIONS {
-        return Err(error("source observation limit reached"));
-    }
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(error)?;
-    let response = client.get(URL).send().map_err(error)?;
-    if !response.status().is_success() {
-        return Err(error(format!("download HTTP {}", response.status())));
-    }
-    let bytes = read_bounded(response)?;
-    let observed_at = Utc::now().format(TIME_FORMAT).to_string();
-    if previous.last().is_some_and(|v| v.0 >= observed_at) {
-        return Err(error("observation clock did not advance"));
-    }
-    parse(&bytes, observed_at.clone())?;
-    let directory = root.join("reference/shenwan");
-    std::fs::create_dir_all(&directory).map_err(error)?;
-    let mut staging = tempfile::NamedTempFile::new_in(&directory).map_err(error)?;
-    staging.write_all(&bytes).map_err(error)?;
-    staging.as_file().sync_all().map_err(error)?;
-    let destination = directory.join(format!("{observed_at}.xls"));
-    staging.persist_noclobber(&destination).map_err(error)?;
-    Ok(destination)
-}
-
 impl OfficialHistory {
     pub(super) fn load(root: &Path, cutoff: &str) -> Result<Self, UniverseError> {
         let (observed_at, path) = observations(root)?
@@ -252,14 +222,6 @@ impl OfficialHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    #[ignore = "explicit real-source acquisition; requires official HTTPS access"]
-    fn data_official_industry_acquire_real() {
-        let root = crate::testkit::require_tushare_root("official history acquisition");
-        let path = acquire(&root).expect("download genuine official history");
-        eprintln!("OFFICIAL_SHENWAN_OBSERVATION={}", path.display());
-    }
 
     #[test]
     fn data_official_industry_parser_real() {
