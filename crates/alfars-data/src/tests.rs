@@ -108,7 +108,7 @@ fn expr_reference_clickhouse_longer_presence() {
     // before its expect/require-root diagnostics can disclose config text.
     let calendar_root = match std::env::var_os("ALFARS_TEST_TUSHARE_ROOT") {
         Some(root) => std::path::PathBuf::from(root),
-        None => at_stage(tushare::TushareConfig::load(None), "calendar_config").save_dir,
+        None => at_stage(tushare::default_save_dir(), "calendar_config"),
     };
     assert!(
         calendar_root.is_dir(),
@@ -347,8 +347,8 @@ fn expr_reference_trend13_support_preflight() {
     let end = Date::from_civil(2024, 6, 14).expect("fixed end and roster date");
     let root = match std::env::var_os("ALFARS_TEST_TUSHARE_ROOT") {
         Some(root) => std::path::PathBuf::from(root),
-        None => match tushare::TushareConfig::load(None) {
-            Ok(config) => config.save_dir,
+        None => match tushare::default_save_dir() {
+            Ok(save_dir) => save_dir,
             Err(_) => panic!("trend13 stage=config category=config; details suppressed"),
         },
     };

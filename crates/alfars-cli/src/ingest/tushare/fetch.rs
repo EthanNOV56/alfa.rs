@@ -4,27 +4,32 @@
 //! reviewed Python prototype (69951d9:scripts/tushare_fetch.py, retired)
 //! and design 08 v5.2.
 
-use crate::tushare::client::{DEFAULT_SLEEP, TableData, TushareClient, TushareError};
-use crate::tushare::config::TushareConfig;
-#[cfg(test)]
-use crate::tushare::hive::partition_file;
-use crate::tushare::hive::{
-    archive_table_change_set, atomic_swap_table, checked_join_component, checked_partition_dir,
-    checked_partition_exists, checked_partition_file, checkpoint_logical_path, count_rows_tree,
-    delete_file_versioned, full_logical_path, full_product, latest_pit_observed_at,
-    normalize_partition_col, normalize_to_schema, partition_layout_is_canonical,
-    partition_logical_path, pit_observed_at, publish_file_versioned, read_parquet, read_schema,
-    rows_to_batch, schema_hash_of, seed_current_version, strip_partition_key, unify_shard_schema,
-    validate_date_component, validate_path_component, walkdir_parquet, write_parquet,
-    write_partition,
+use crate::ingest::tushare::client::{DEFAULT_SLEEP, TableData, TushareClient, TushareError};
+use crate::ingest::tushare::config::TushareConfig;
+use crate::ingest::tushare::hive_write::{
+    FULL_DAILY, FULL_WEEKLY, archive_table_change_set, atomic_swap_table, col_min_max_str,
+    count_rows_tree, migrate_table, normalize_partition_col, normalize_to_schema,
+    partition_layout_is_canonical, read_schema, rows_to_batch, schema_hash_of,
+    seed_observed_empty_version, strip_partition_key, unify_shard_schema, verify_table,
+    walkdir_parquet, write_partition,
 };
-use crate::tushare::state::{
+use crate::ingest::tushare::table::{
+    AssetTarget, Group, TABLES, TableKind, TableSpec, full_calls, lookup, partition_key,
+    prioritized_index_codes, stock_calls,
+};
+#[cfg(test)]
+use alfars_data::tushare::hive::partition_file;
+use alfars_data::tushare::hive::{
+    bucket_indices, canonical_partition_value, checked_join_component, checked_partition_dir,
+    checked_partition_exists, checked_partition_file, checkpoint_logical_path, concat_batches,
+    count_rows, delete_file_versioned, full_logical_path, full_product, latest_pit_observed_at,
+    partition_logical_path, pit_observed_at, publish_file_versioned, read_parquet,
+    seed_current_version, select_rows, validate_date_component, validate_path_component,
+    write_parquet,
+};
+use alfars_data::tushare::state::{
     self, FetchState, get_bool, get_str, get_str_list, instances, log_fail, set_bool, set_str,
     set_str_list, set_u64,
-};
-use crate::tushare::table::{
-    AssetTarget, Group, TableKind, TableSpec, full_calls, lookup, prioritized_index_codes,
-    stock_calls,
 };
 use anyhow::{Context, Result, bail};
 use arrow::array::{Array, Float64Array, StringArray};
@@ -65,16 +70,13 @@ struct RawOnlyContext {
 /// Resolve target (table | asset | group | all) to table names.
 pub fn resolve_names(target: &str) -> Result<Vec<&'static str>> {
     if target == "all" {
-        return Ok(crate::tushare::table::TABLES
-            .iter()
-            .map(|t| t.name)
-            .collect());
+        return Ok(TABLES.iter().map(|t| t.name).collect());
     }
     if let Some(asset) = AssetTarget::parse(target) {
         return Ok(asset.tables());
     }
     if let Some(g) = Group::parse(target) {
-        return Ok(crate::tushare::table::TABLES
+        return Ok(TABLES
             .iter()
             .filter(|t| t.group == g)
             .map(|t| t.name)
@@ -199,8 +201,8 @@ fn run_table_with_context(
         spec.kind
     );
     if opts.migrate {
-        crate::tushare::hive::migrate_table(cfg, name, state)?;
-        crate::tushare::hive::verify_table(cfg, name, state)?;
+        migrate_table(cfg, name, state)?;
+        verify_table(cfg, name, state)?;
         ensure_checkpoint_pit_baseline(cfg, spec, state)?;
         return Ok(());
     }
@@ -356,7 +358,7 @@ fn ensure_checkpoint_pit_baseline(
                 continue;
             };
             let logical = checkpoint_logical_path(stem)?;
-            crate::tushare::hive::seed_observed_empty_version(
+            seed_observed_empty_version(
                 &cfg.pit_dir(),
                 spec.name,
                 &logical,
@@ -382,8 +384,7 @@ fn ensure_pit_baseline(
         checked_join_component(&cfg.hive_dir(), "table", spec.name)?
     };
     if !matches!(spec.kind, TableKind::Full | TableKind::Classify) && current_root.exists() {
-        let key = crate::tushare::table::partition_key(spec.name)
-            .context("partition key required for PIT baseline")?;
+        let key = partition_key(spec.name).context("partition key required for PIT baseline")?;
         if !partition_layout_is_canonical(&current_root, key)? {
             bail!(
                 "[{}] noncanonical Hive partition layout; run the explicit migration before a normal fetch",
@@ -605,7 +606,10 @@ fn read_str_col(path: &Path, col: &str) -> Result<Vec<String>> {
         .index_of(col)
         .with_context(|| format!("column {col} missing in {}", path.display()))?;
     let arr = compute::cast(batch.column(idx).as_ref(), &DataType::Utf8)?;
-    let arr = arr.as_any().downcast_ref::<StringArray>().expect("utf8");
+    let arr = arr
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .context("utf8 cast did not produce StringArray")?;
     Ok((0..arr.len())
         .filter(|i| !arr.is_null(*i))
         .map(|i| arr.value(i).to_string())
@@ -637,7 +641,7 @@ fn run_full(
         return Ok(true);
     }
     let ref_schema = if out.exists() {
-        crate::tushare::hive::read_schema(&out).ok()
+        read_schema(&out).ok()
     } else {
         None
     };
@@ -687,7 +691,7 @@ fn run_full(
     set_str(
         entry,
         "refresh_schedule",
-        if crate::tushare::hive::FULL_DAILY.contains(&spec.name) {
+        if FULL_DAILY.contains(&spec.name) {
             "daily"
         } else {
             "weekly"
@@ -714,7 +718,7 @@ fn restore_full_metadata(
     set_str(
         entry,
         "refresh_schedule",
-        if crate::tushare::hive::FULL_DAILY.contains(&spec.name) {
+        if FULL_DAILY.contains(&spec.name) {
             "daily"
         } else {
             "weekly"
@@ -722,11 +726,7 @@ fn restore_full_metadata(
     );
     set_str(entry, "schema_hash", &schema_hash_of(&schema));
     set_str(entry, "schema_hash_base", "product_file_schema");
-    set_u64(
-        entry,
-        "rows_total",
-        crate::tushare::hive::count_rows(product)?,
-    );
+    set_u64(entry, "rows_total", count_rows(product)?);
     let logical = full_logical_path(spec.name)?;
     if let Some(observed_at) = latest_pit_observed_at(pit, spec.name, &logical)? {
         // A metadata-only recovery must not make an old product appear freshly
@@ -766,13 +766,11 @@ fn full_should_fetch(
 }
 
 fn full_due(entry: &Map<String, Value>, name: &str, today: &str) -> bool {
-    if !crate::tushare::hive::FULL_DAILY.contains(&name)
-        && !crate::tushare::hive::FULL_WEEKLY.contains(&name)
-    {
+    if !FULL_DAILY.contains(&name) && !FULL_WEEKLY.contains(&name) {
         return true;
     }
     let last = state::norm_yyyymmdd(&get_str(entry, "last_refresh").unwrap_or_default());
-    if crate::tushare::hive::FULL_DAILY.contains(&name) {
+    if FULL_DAILY.contains(&name) {
         return last != today;
     }
     // Weekly products refresh on Sunday only. A missing product is handled by
@@ -798,8 +796,7 @@ fn run_date(
         .end
         .map(str::to_string)
         .unwrap_or_else(|| today.clone());
-    let key = crate::tushare::table::partition_key(spec.name)
-        .context("date table without partition key")?;
+    let key = partition_key(spec.name).context("date table without partition key")?;
     let full_revision_scan = date_full_revision_scan(spec, state.entry(spec.name), opts, &today);
     if full_revision_scan && opts.incremental && !opts.force {
         let reason = if matches!(spec.name, "adj_factor" | "fund_adj") {
@@ -1289,7 +1286,7 @@ fn run_index(
         let checkpoint_exists = shard.exists() || empty.exists();
         if checkpoint_exists && get_str(&inst_map, "merged_until").is_none() && shard.exists() {
             let batch = read_parquet(&shard)?;
-            if let Some((lo, hi)) = crate::tushare::hive::col_min_max_str(&batch, "trade_date")? {
+            if let Some((lo, hi)) = col_min_max_str(&batch, "trade_date")? {
                 set_str(&mut inst_map, "start", &lo);
                 set_str(&mut inst_map, "merged_until", &hi);
             }
@@ -1390,7 +1387,7 @@ fn run_index(
         let effective_incoming = if replacement_batches.is_empty() {
             None
         } else {
-            Some(crate::tushare::hive::concat_batches(&replacement_batches)?)
+            Some(concat_batches(&replacement_batches)?)
         };
         let merged = replace_index_window(
             existing.as_ref(),
@@ -1402,7 +1399,7 @@ fn run_index(
         let observed_at = pit_observed_at();
         let logical = checkpoint_logical_path(&code)?;
         if let Some(batch) = merged {
-            if let Some((lo, _)) = crate::tushare::hive::col_min_max_str(&batch, "trade_date")? {
+            if let Some((lo, _)) = col_min_max_str(&batch, "trade_date")? {
                 actual_start = lo;
             }
             if empty.exists() {
@@ -1461,13 +1458,16 @@ fn update_index_instance(
     code: &str,
     instance: Map<String, Value>,
 ) {
-    state
+    let slot = state
         .entry(table)
         .entry("instances".to_string())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .expect("instances is initialized as an object")
-        .insert(code.to_string(), Value::Object(instance));
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !slot.is_object() {
+        *slot = Value::Object(Map::new());
+    }
+    if let Some(map) = slot.as_object_mut() {
+        map.insert(code.to_string(), Value::Object(instance));
+    }
 }
 
 fn index_trade_dates(batch: &arrow::record_batch::RecordBatch) -> Result<Vec<String>> {
@@ -1537,7 +1537,7 @@ fn replace_index_window(
     if batches.is_empty() {
         return Ok(None);
     }
-    Ok(Some(crate::tushare::hive::concat_batches(&batches)?))
+    Ok(Some(concat_batches(&batches)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -1574,21 +1574,16 @@ fn merge_stock_pages(pages: Vec<TableData>) -> TableData {
     let width = fields.len();
     let mut rows = Vec::new();
     for page in pages {
-        let positions: Vec<usize> = page
+        let positions: Vec<Option<usize>> = page
             .fields
             .iter()
-            .map(|name| {
-                fields
-                    .iter()
-                    .position(|field| field == name)
-                    .expect("field union contains every page field")
-            })
+            .map(|name| fields.iter().position(|field| field == name))
             .collect();
         for row in page.rows {
             let mut aligned = vec![Value::Null; width];
             for (src, dst) in positions.iter().enumerate() {
-                if let Some(value) = row.get(src) {
-                    aligned[*dst] = value.clone();
+                if let (Some(dst), Some(value)) = (*dst, row.get(src)) {
+                    aligned[dst] = value.clone();
                 }
             }
             rows.push(aligned);
@@ -1898,8 +1893,7 @@ pub fn compact_shards_to_hive(
         return Ok(());
     }
     shards.sort();
-    let key = crate::tushare::table::partition_key(spec.name)
-        .context("no partition key for compaction")?;
+    let key = partition_key(spec.name).context("no partition key for compaction")?;
     let unified = unify_shard_schema(&shards)?;
     let file_schema = if unified.index_of(key).is_ok() {
         Arc::new(Schema::new(
@@ -1932,9 +1926,8 @@ pub fn compact_shards_to_hive(
         let batch = normalize_to_schema(&batch, &unified)?;
         let batch = normalize_partition_col(&batch, key)?;
         total_rows += batch.num_rows() as u64;
-        for (value, idxs) in crate::tushare::hive::bucket_indices(&batch, key)? {
-            let part =
-                strip_partition_key(&crate::tushare::hive::select_rows(&batch, &idxs)?, key)?;
+        for (value, idxs) in bucket_indices(&batch, key)? {
+            let part = strip_partition_key(&select_rows(&batch, &idxs)?, key)?;
             let directory =
                 checked_join_component(&staging, "partition directory", &format!("{key}={value}"))?;
             write_parquet(
@@ -1959,7 +1952,7 @@ pub fn compact_shards_to_hive(
             .and_then(|n| n.to_str())
             .and_then(|n| n.split_once('=').map(|(_, v)| v.to_string()))
             .unwrap_or_default();
-        let value = crate::tushare::hive::canonical_partition_value(key, &value)?;
+        let value = canonical_partition_value(key, &value)?;
         let mut files: Vec<PathBuf> = std::fs::read_dir(&part_dir)?
             .flatten()
             .map(|e| e.path())
@@ -1970,7 +1963,7 @@ pub fn compact_shards_to_hive(
             .iter()
             .map(|f| read_parquet(f))
             .collect::<Result<_>>()?;
-        let merged = crate::tushare::hive::concat_batches(&batches)?;
+        let merged = concat_batches(&batches)?;
         write_parquet(
             &checked_join_component(&part_dir, "partition file", &format!("{value}.parquet"))?,
             &merged,
@@ -2073,7 +2066,7 @@ pub fn refresh_backup_listing_date(
     client: &TushareClient,
     trade_date: &str,
 ) -> Result<()> {
-    crate::tushare::hive::validate_date_component("trade_date", trade_date)?;
+    validate_date_component("trade_date", trade_date)?;
     client.set_raw_dir(cfg.raw_dir());
     let params = [("trade_date".into(), Value::String(trade_date.into()))]
         .into_iter()
@@ -2084,8 +2077,13 @@ pub fn refresh_backup_listing_date(
         Some("trade_date,ts_code,name,list_date"),
     )?;
     let batch = backup_listing_batch(data)?;
-    crate::backup_listings::publish(cfg, trade_date, &pit_observed_at(), &batch)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    alfars_data::tushare::publish_backup_listing(
+        &cfg.save_dir,
+        trade_date,
+        &pit_observed_at(),
+        &batch,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
     tracing::info!(
         "[bak_basic] published {trade_date}: {} rows",
         batch.num_rows()
@@ -2249,7 +2247,7 @@ fn run_index_weight(
             has_pending_confirmation
         );
     }
-    let f = crate::tushare::hive::full_product(&cfg.hive_dir(), "index_basic");
+    let f = full_product(&cfg.hive_dir(), "index_basic");
     if !f.exists() {
         tracing::info!("[bootstrap] index_basic missing -> fetching full index_basic first");
         run_target(cfg, client, "index_basic", &RunOptions::default(), state)?;
@@ -2549,14 +2547,14 @@ fn classification_rows(spec: &TableSpec, batch: &RecordBatch) -> Result<Vec<(Str
     }
     if legacy {
         let mut codes = rows.into_iter().map(|(_, code)| code).collect();
-        crate::legacy_industry::extend_codes(&mut codes);
+        alfars_data::tushare::extend_legacy_industry_codes(&mut codes);
         rows = codes.into_iter().map(|code| ("l2".into(), code)).collect();
     }
     Ok(rows)
 }
 
 fn missing_retired_classifications(cfg: &TushareConfig, root: &Path) -> Result<bool> {
-    for code in crate::legacy_industry::RETIRED_L2_CODES {
+    for code in alfars_data::tushare::LEGACY_RETIRED_L2_CODES {
         for flag in ["N", "Y"] {
             let unit = format!("l2_{code}_{flag}");
             if !checkpoint_complete(
@@ -2664,7 +2662,7 @@ fn run_classify(
         );
     }
     let prerequisite = classification_source(spec);
-    let f = crate::tushare::hive::full_product(&cfg.hive_dir(), prerequisite);
+    let f = full_product(&cfg.hive_dir(), prerequisite);
     if !f.exists() {
         tracing::info!("[bootstrap] {prerequisite} missing -> fetching full prerequisite first");
         run_target(cfg, client, prerequisite, &RunOptions::default(), state)?;
@@ -3114,7 +3112,7 @@ impl RawOnlyContext {
             }
             self.tables.insert(name, table);
         }
-        Ok(self.tables.get(name).expect("raw prerequisite inserted"))
+        self.tables.get(name).context("raw prerequisite inserted")
     }
 }
 
@@ -3456,7 +3454,7 @@ mod tests {
         let cutoff = "20260820T000000000000000Z";
         for invalid in ["CON", "bad:name", "trailing."] {
             assert!(checked_join_component(root, "table", invalid).is_err());
-            assert!(crate::tushare::hive::checked_full_product(root, invalid).is_err());
+            assert!(alfars_data::tushare::hive::checked_full_product(root, invalid).is_err());
             assert!(checked_partition_file(root, "daily", "trade_date", invalid).is_err());
             assert!(checkpoint_path(root, invalid, "parquet").is_err());
             assert!(refresh_marker_root(&test_config(root, "http://unused"), invalid).is_err());
@@ -3478,12 +3476,12 @@ mod tests {
                 )
                 .is_err()
             );
-            assert!(crate::tushare::PitQuery::full(invalid, cutoff).is_err());
+            assert!(alfars_data::tushare::PitQuery::full(invalid, cutoff).is_err());
             assert!(
-                crate::tushare::PitQuery::partition("daily", "trade_date", invalid, cutoff,)
+                alfars_data::tushare::PitQuery::partition("daily", "trade_date", invalid, cutoff,)
                     .is_err()
             );
-            assert!(crate::tushare::PitQuery::checkpoint("income", invalid, cutoff).is_err());
+            assert!(alfars_data::tushare::PitQuery::checkpoint("income", invalid, cutoff).is_err());
         }
     }
 
@@ -3580,7 +3578,7 @@ mod tests {
                         serde_json::json!([["L1", "801010.SI"]]),
                     ),
                     _ if derived_contract => {
-                        if let Some(key) = crate::tushare::table::partition_key(api) {
+                        if let Some(key) = partition_key(api) {
                             let value = request["params"]
                                 .get(key)
                                 .and_then(Value::as_str)
@@ -3754,7 +3752,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn tushare_stock_pages_trim_padded_date_columns_only() {
         let mut page = TableData {
             fields: vec!["ts_code".into(), "ann_date".into(), "end_date".into()],
@@ -3770,6 +3767,7 @@ mod tests {
         assert_eq!(page.rows[0][0].as_str(), Some("000004.SZ "));
     }
 
+    #[test]
     fn tushare_statement_pages_merge_all_types_and_preserve_duplicates() {
         let page = |report_type: i64| TableData {
             fields: vec!["ts_code".into(), "report_type".into(), "revenue".into()],
@@ -3883,13 +3881,13 @@ mod tests {
         assert!(complete.exists());
         assert!(cfg.hive_dir().join("income").exists());
         assert!(!state.tables["income"].contains_key("pending_run"));
-        let snapshot = crate::tushare::PitQuery::checkpoint(
+        let snapshot = alfars_data::tushare::PitQuery::checkpoint(
             "income",
             "000001.SZ",
             "20990101T000000000000000Z",
         )
         .unwrap()
-        .run(&cfg)
+        .run(&cfg.save_dir)
         .unwrap()
         .unwrap();
         assert!(snapshot.is_deleted);
@@ -3959,13 +3957,13 @@ mod tests {
             .downcast_ref::<StringArray>()
             .unwrap();
         assert_eq!(source.value(0), "income");
-        let snapshot = crate::tushare::PitQuery::checkpoint(
+        let snapshot = alfars_data::tushare::PitQuery::checkpoint(
             "income",
             "000001.SZ",
             "20990101T000000000000000Z",
         )
         .unwrap()
-        .run(&cfg)
+        .run(&cfg.save_dir)
         .unwrap()
         .unwrap();
         assert!(!snapshot.is_deleted);
@@ -4122,13 +4120,13 @@ mod tests {
         assert!(checkpoint_root.join("l1_801010.SI_Y.empty").exists());
         assert!(complete.exists());
         assert!(!state.tables["index_member_all"].contains_key("pending_run"));
-        let snapshot = crate::tushare::PitQuery::checkpoint(
+        let snapshot = alfars_data::tushare::PitQuery::checkpoint(
             "index_member_all",
             "l1_801010.SI_Y",
             "20990101T000000000000000Z",
         )
         .unwrap()
-        .run(&cfg)
+        .run(&cfg.save_dir)
         .unwrap()
         .unwrap();
         assert!(snapshot.is_deleted);
@@ -4156,13 +4154,13 @@ mod tests {
 
         ensure_checkpoint_pit_baseline(&cfg, lookup("income").unwrap(), &mut state).unwrap();
 
-        let snapshot = crate::tushare::PitQuery::checkpoint(
+        let snapshot = alfars_data::tushare::PitQuery::checkpoint(
             "income",
             "000001.SZ",
             "20990101T000000000000000Z",
         )
         .unwrap()
-        .run(&cfg)
+        .run(&cfg.save_dir)
         .unwrap();
         assert!(snapshot.is_some());
     }
@@ -4239,9 +4237,9 @@ mod tests {
         publish_file_versioned(&shard, &cfg.pit_dir(), "income", logical, t2, &second).unwrap();
         publish_file_versioned(&shard, &cfg.pit_dir(), "income", logical, t3, &third).unwrap();
 
-        let snapshot = crate::tushare::PitQuery::checkpoint("income", "000001.SZ", t2)
+        let snapshot = alfars_data::tushare::PitQuery::checkpoint("income", "000001.SZ", t2)
             .unwrap()
-            .run(&cfg)
+            .run(&cfg.save_dir)
             .unwrap()
             .unwrap();
         let values = snapshot
@@ -4654,12 +4652,15 @@ mod tests {
 
         assert!(!stale.exists());
         assert!(!stale_empty.exists());
-        let snapshot =
-            crate::tushare::PitQuery::checkpoint("index_member_all", "l3_801010_SI_Y", removed_at)
-                .unwrap()
-                .run(&cfg)
-                .unwrap()
-                .unwrap();
+        let snapshot = alfars_data::tushare::PitQuery::checkpoint(
+            "index_member_all",
+            "l3_801010_SI_Y",
+            removed_at,
+        )
+        .unwrap()
+        .run(&cfg.save_dir)
+        .unwrap()
+        .unwrap();
         assert!(snapshot.is_deleted);
     }
 
@@ -4721,13 +4722,13 @@ mod tests {
         assert!(restored.exists());
         assert!(!checkpoint_root.join("000001.SZ.stale-pending").exists());
         assert_eq!(universe_codes_static(&cfg).unwrap(), vec!["000001.SZ"]);
-        let snapshot = crate::tushare::PitQuery::checkpoint(
+        let snapshot = alfars_data::tushare::PitQuery::checkpoint(
             "income",
             "000001.SZ",
             "20990101T000000000000000Z",
         )
         .unwrap()
-        .run(&cfg)
+        .run(&cfg.save_dir)
         .unwrap()
         .unwrap();
         assert!(!snapshot.is_deleted);
@@ -4817,7 +4818,7 @@ mod tests {
         assert_eq!(file_count(&cfg.raw_dir().join("shibor")), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
-            crate::tushare::state::get_u64(
+            alfars_data::tushare::state::get_u64(
                 recovered_state.tables.get("shibor").unwrap(),
                 "rows_total"
             ),
@@ -4955,12 +4956,12 @@ mod tests {
             ..Default::default()
         };
         let mut state = FetchState::default();
-        for spec in crate::tushare::table::TABLES {
+        for spec in TABLES {
             begin_pending_run(state.entry(spec.name), &force);
         }
         state.save(&path).unwrap();
         let mut recovered = FetchState::load(&path).unwrap();
-        for spec in crate::tushare::table::TABLES {
+        for spec in TABLES {
             let options =
                 pending_run_options(recovered.entry(spec.name), &RunOptions::default()).unwrap();
             assert!(options.force, "{} lost force generation", spec.name);
@@ -5097,7 +5098,7 @@ mod tests {
         let product = full_product(&cfg.hive_dir(), "shibor");
         assert_eq!(read_parquet(&product).unwrap().num_rows(), 1);
         assert_eq!(
-            crate::tushare::state::get_u64(state.tables.get("shibor").unwrap(), "rows_total"),
+            alfars_data::tushare::state::get_u64(state.tables.get("shibor").unwrap(), "rows_total"),
             Some(1)
         );
         assert_eq!(file_count(&cfg.raw_dir().join("shibor")), 2);
@@ -5455,8 +5456,9 @@ mod tests {
     /// on identical shards must NOT double the hive row count.
     #[test]
     fn tushare_compact_shards_is_idempotent() {
-        use crate::tushare::hive::{count_rows_tree, rows_to_batch, write_parquet};
-        use crate::tushare::state::FetchState;
+        use crate::ingest::tushare::hive_write::{count_rows_tree, rows_to_batch};
+        use alfars_data::tushare::hive::write_parquet;
+        use alfars_data::tushare::state::FetchState;
         let dir = tempfile::tempdir().unwrap();
         let save = dir.path().join("data");
         let cfg = TushareConfig {
@@ -5518,27 +5520,27 @@ mod tests {
             "rerun compact must be idempotent (reject-2 F4)"
         );
         assert_eq!(
-            crate::tushare::state::get_u64(state.tables.get("income").unwrap(), "rows_total"),
+            alfars_data::tushare::state::get_u64(state.tables.get("income").unwrap(), "rows_total"),
             Some(4)
         );
-        let parts = crate::tushare::hive::walkdir_parquet(&save.join("hive/income"));
-        let schema = crate::tushare::hive::read_schema(&parts[0]).unwrap();
+        let parts = walkdir_parquet(&save.join("hive/income"));
+        let schema = read_schema(&parts[0]).unwrap();
         assert!(
             schema.index_of("end_date").is_err(),
             "hive partition key must live only in the directory path"
         );
         let entry = state.tables.get("income").unwrap();
         assert_eq!(
-            crate::tushare::state::get_str(entry, "schema_hash").as_deref(),
-            Some(crate::tushare::hive::schema_hash_of(&schema).as_str())
+            alfars_data::tushare::state::get_str(entry, "schema_hash").as_deref(),
+            Some(schema_hash_of(&schema).as_str())
         );
-        assert!(crate::tushare::state::get_str(entry, "last_full_refresh").is_none());
+        assert!(alfars_data::tushare::state::get_str(entry, "last_full_refresh").is_none());
     }
 
     #[test]
     #[ignore = "requires the repository-local real Tushare stk_holdernumber checkpoint corpus"]
     fn tushare_stk_holdernumber_real_corpus_compaction() {
-        use crate::tushare::state::get_u64;
+        use alfars_data::tushare::state::get_u64;
 
         const TABLE: &str = "stk_holdernumber";
         const KEY: &str = "ann_date";
@@ -5642,7 +5644,7 @@ mod tests {
                     panic!("unexpected real ann_date value {value:?}")
                 };
                 assert_eq!(
-                    crate::tushare::hive::canonical_partition_value(KEY, value)
+                    canonical_partition_value(KEY, value)
                         .expect("production canonicalization accepts real ann_date"),
                     day
                 );
@@ -5688,7 +5690,7 @@ mod tests {
 
         let table_root = cfg.hive_dir().join(TABLE);
         let mut actual_rows_by_day = BTreeMap::new();
-        for path in crate::tushare::hive::walkdir_parquet(&table_root) {
+        for path in walkdir_parquet(&table_root) {
             let relative = path
                 .strip_prefix(&table_root)
                 .expect("derived product stays under its table root");
@@ -5715,18 +5717,14 @@ mod tests {
                 actual_rows_by_day
                     .insert(
                         day.to_string(),
-                        crate::tushare::hive::count_rows(&path)
-                            .expect("count derived partition rows"),
+                        count_rows(&path).expect("count derived partition rows"),
                     )
                     .is_none(),
                 "one canonical file per day"
             );
         }
         assert_eq!(actual_rows_by_day, expected_rows_by_day);
-        assert_eq!(
-            crate::tushare::hive::count_rows_tree(&table_root).unwrap(),
-            EXPECTED_ROWS
-        );
+        assert_eq!(count_rows_tree(&table_root).unwrap(), EXPECTED_ROWS);
         let entry = state.tables.get(TABLE).expect("compaction state entry");
         assert_eq!(get_u64(entry, "rows_total"), Some(EXPECTED_ROWS));
         assert_eq!(
@@ -5735,7 +5733,7 @@ mod tests {
         );
 
         for root in [cfg.hive_dir(), cfg.pit_dir()] {
-            for path in crate::tushare::hive::walkdir_parquet(&root) {
+            for path in walkdir_parquet(&root) {
                 for component in path
                     .strip_prefix(&root)
                     .expect("derived product stays under its owner root")
@@ -5755,18 +5753,18 @@ mod tests {
 
         let cutoff = get_str(entry, "last_observed_at").expect("compaction observation time");
         let timestamp_query =
-            crate::tushare::PitQuery::partition(TABLE, KEY, TRIGGER, &cutoff).unwrap();
+            alfars_data::tushare::PitQuery::partition(TABLE, KEY, TRIGGER, &cutoff).unwrap();
         let canonical_query =
-            crate::tushare::PitQuery::partition(TABLE, KEY, TRIGGER_DAY, &cutoff).unwrap();
+            alfars_data::tushare::PitQuery::partition(TABLE, KEY, TRIGGER_DAY, &cutoff).unwrap();
         let expected_logical = PathBuf::from("ann_date=20250512/20250512.parquet");
-        assert_eq!(timestamp_query.logical, expected_logical);
-        assert_eq!(canonical_query.logical, expected_logical);
+        assert_eq!(timestamp_query.logical_path(), expected_logical);
+        assert_eq!(canonical_query.logical_path(), expected_logical);
         let timestamp_snapshot = timestamp_query
-            .run(&cfg)
+            .run(&cfg.save_dir)
             .unwrap()
             .expect("timestamp-form PIT query resolves");
         let canonical_snapshot = canonical_query
-            .run(&cfg)
+            .run(&cfg.save_dir)
             .unwrap()
             .expect("canonical PIT query resolves");
         assert!(!timestamp_snapshot.is_deleted);
@@ -5942,5 +5940,38 @@ mod tests {
             value,
             serde_json::json!({"date": "2026-08-14", "calls": 17})
         );
+    }
+
+    #[test]
+    fn tushare_backup_listing_batch_wire_shape_synthetic() {
+        // Synthetic representation/shape contract test for `backup_listing_batch`.
+        let fields = ["trade_date", "ts_code", "name", "list_date"]
+            .map(str::to_owned)
+            .to_vec();
+        let row = vec![
+            Value::String("20180102".into()),
+            Value::String("603161.SH".into()),
+            Value::String("SYNTH".into()),
+            Value::String("0".into()),
+        ];
+        let valid = TableData {
+            fields: fields.clone(),
+            rows: vec![row.clone()],
+        };
+        let batch = backup_listing_batch(valid.clone()).unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(batch.num_columns(), 4);
+
+        let mut numeric = valid.clone();
+        numeric.rows[0][3] = Value::from(0_i64);
+        assert!(backup_listing_batch(numeric).is_err());
+
+        let mut short = valid.clone();
+        short.rows[0].pop();
+        assert!(backup_listing_batch(short).is_err());
+
+        let mut dup_header = valid;
+        dup_header.fields[3] = dup_header.fields[0].clone();
+        assert!(backup_listing_batch(dup_header).is_err());
     }
 }

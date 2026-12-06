@@ -1,8 +1,8 @@
 //! Real-input regression anchors for CR-114. Only authentic observations are
 //! copied; duplicate/deleted rows exercise rejection and absence semantics.
 use super::*;
-use crate::tushare::PitQuery;
-use crate::tushare::hive::seed_observed_empty_version;
+use crate::ingest::tushare::hive_write::seed_observed_empty_version;
+use alfars_data::tushare::PitQuery;
 
 const CODE: &str = "000300.SH";
 const T1: &str = "20260920T010000000000000Z";
@@ -18,8 +18,10 @@ fn tushare_historical_suspension_range_real() -> Result<()> {
     assert_eq!(spec.cap, Some(5000));
     assert_eq!(spec.page, None);
     let cfg = config(&real_root());
-    let cutoff = crate::account_market::compact_cutoff(
-        crate::daily_styles::projection_tests::projection_cutoff().micros(),
+    let cutoff = alfars_data::compact_cutoff(
+        alfars_core::time::Timestamp::from_civil_utc(2026, 10, 4, 23, 59, 59, 999_999)
+            .unwrap()
+            .micros(),
     )?;
     let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join(
         ".artifacts/verification/projected-daily-risk/suspension-history-probe/raw/suspend_d/observed_date=20261004",
@@ -41,7 +43,7 @@ fn tushare_historical_suspension_range_real() -> Result<()> {
         let date_column = fields.iter().position(|f| f == "trade_date").unwrap();
         assert!(rows.iter().all(|row| row[date_column] == day));
         let snapshot = PitQuery::partition("suspend_d", "trade_date", day, &cutoff)?
-            .run(&cfg)?
+            .run(&cfg.save_dir)?
             .expect("authentic historical source publication");
         assert!(!snapshot.is_deleted);
         let reference = strip_partition_key(
@@ -54,7 +56,7 @@ fn tushare_historical_suspension_range_real() -> Result<()> {
         );
         assert!(
             PitQuery::partition("suspend_d", "trade_date", day, "20261004T013927000000000Z")?
-                .run(&cfg)?
+                .run(&cfg.save_dir)?
                 .is_none()
         );
         println!(
@@ -72,18 +74,18 @@ fn tushare_retired_industry_roster_real() -> Result<()> {
     let cfg = config(&real_root());
     let cutoff = "20261004T013927000000000Z";
     let taxonomy = PitQuery::full("index_classify_sw2014", cutoff)?
-        .run(&cfg)?
+        .run(&cfg.save_dir)?
         .unwrap();
     let rows = classification_rows(lookup("index_member").unwrap(), &taxonomy.batch)?;
     assert_eq!(rows.len(), 115);
     assert!(rows.iter().all(|(level, _)| level == "l2"));
     let codes: BTreeSet<_> = rows.into_iter().map(|(_, code)| code).collect();
-    for code in crate::legacy_industry::RETIRED_L2_CODES {
+    for code in alfars_data::tushare::LEGACY_RETIRED_L2_CODES {
         assert!(codes.contains(code));
         for flag in ["N", "Y"] {
             let snapshot =
                 PitQuery::checkpoint("index_member", &format!("l2_{code}_{flag}"), cutoff)?
-                    .run(&cfg)?
+                    .run(&cfg.save_dir)?
                     .expect("independently observed supplemental unit");
             if flag == "Y" {
                 assert!(snapshot.is_deleted);
@@ -114,12 +116,12 @@ fn tushare_retired_industry_roster_real() -> Result<()> {
 }
 
 fn real_root() -> PathBuf {
-    crate::testkit::require_tushare_root("tushare_targeted_real")
+    alfars_data::testkit::require_tushare_root("tushare_targeted_real")
 }
 
 fn config(root: &Path) -> TushareConfig {
     TushareConfig {
-        endpoint: crate::tushare::config::DEFAULT_ENDPOINT.into(),
+        endpoint: crate::ingest::tushare::config::DEFAULT_ENDPOINT.into(),
         token: None,
         save_dir: root.to_path_buf(),
         config_path: None,
@@ -151,7 +153,7 @@ fn tushare_targeted_real_publication_isolation_and_clock() -> Result<()> {
     publish_index_weight_code(&cfg, CODE, Some(&candidate), T2)?;
     assert_eq!(read_parquet(&shard)?, candidate);
     let old = PitQuery::checkpoint("index_weight", CODE, T1)?
-        .run(&cfg)?
+        .run(&cfg.save_dir)?
         .unwrap();
     assert_eq!(old.batch, baseline);
     publish_index_weight_code(&cfg, CODE, Some(&candidate), T3)?;
@@ -186,7 +188,7 @@ fn tushare_targeted_real_invalid_candidates_preserve_checkpoint() -> Result<()> 
     }
     assert_eq!(
         PitQuery::checkpoint("index_weight", CODE, T3)?
-            .run(&cfg)?
+            .run(&cfg.save_dir)?
             .unwrap()
             .observed_at,
         T1
@@ -210,13 +212,13 @@ fn tushare_targeted_real_empty_confirmation_and_recovery() -> Result<()> {
     assert!(shard.with_extension("empty").exists());
     assert!(
         PitQuery::checkpoint("index_weight", CODE, T2)?
-            .run(&cfg)?
+            .run(&cfg.save_dir)?
             .unwrap()
             .is_deleted
     );
     assert_eq!(
         PitQuery::checkpoint("index_weight", CODE, T1)?
-            .run(&cfg)?
+            .run(&cfg.save_dir)?
             .unwrap()
             .batch,
         real
@@ -234,7 +236,7 @@ fn tushare_targeted_real_empty_confirmation_and_recovery() -> Result<()> {
     publish_index_weight_code(&cfg, CODE, None, T2)?;
     assert!(
         PitQuery::checkpoint("index_weight", CODE, T3)?
-            .run(&cfg)?
+            .run(&cfg.save_dir)?
             .is_none()
     );
     Ok(())
@@ -249,7 +251,7 @@ fn tushare_targeted_real_empty_schema_bootstrap() -> Result<()> {
     seed_observed_empty_version(&cfg.pit_dir(), "index_weight", &logical, &source, T1)?;
     seed_observed_empty_version(&cfg.pit_dir(), "index_weight", &logical, &source, T2)?;
     let snapshot = PitQuery::checkpoint("index_weight", CODE, T3)?
-        .run(&cfg)?
+        .run(&cfg.save_dir)?
         .unwrap();
     assert!(snapshot.is_deleted);
     assert_eq!(snapshot.observed_at, T1);
@@ -259,9 +261,9 @@ fn tushare_targeted_real_empty_schema_bootstrap() -> Result<()> {
 
 #[test]
 fn tushare_targeted_real_universe_and_benchmark_owner() -> Result<()> {
-    use crate::universe::{UniverseDefinition, UniverseLake};
-    use crate::{Archive, DatasetRegistry, Master, Pool, Store};
     use alfars_core::time::{Date, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
+    use alfars_data::universe::{UniverseDefinition, UniverseLake};
+    use alfars_data::{Archive, DatasetRegistry, Master, Pool, Store};
 
     let lake = UniverseLake::from_root(real_root());
     let definition = UniverseDefinition {
@@ -309,7 +311,7 @@ fn tushare_targeted_real_universe_and_benchmark_owner() -> Result<()> {
     for row in 0..real.num_rows() {
         if dates.value(row) == last {
             expected.insert(
-                crate::sources::stable_instrument_id(codes.value(row)).as_u64(),
+                alfars_data::sources::stable_instrument_id(codes.value(row)).as_u64(),
                 weights.value(row).to_bits(),
             );
             expected_codes.insert(codes.value(row).to_string());

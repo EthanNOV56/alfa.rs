@@ -110,14 +110,29 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert cfg["architecture"]["layers"]["alfars-contracts"] == 0
     assert cfg["architecture"]["heavy_deps"]["libm"] == ["alfars-finmath"]
     assert ["alfars-core", "alfars-contracts"] in cfg["architecture"]["unidirectional_pipelines"]
-    assert ["alfars-persistence", "alfars-data"] in cfg["architecture"]["unidirectional_pipelines"]
+    assert (
+        ["alfars-persistence", "alfars-data"]
+        not in cfg["architecture"]["unidirectional_pipelines"]
+    )
+    assert ["alfars-data", "alfars-persistence"] in cfg["architecture"]["independent_siblings"]
     assert cfg["architecture"]["zero_workspace_deps"] == ["alfars-core", "alfars-finmath"]
     assert cfg["architecture"]["heavy_deps"]["windows-permissions"] == ["alfars-persistence"]
+    assert cfg["architecture"]["heavy_deps"]["tracing-appender"] == ["alfars-cli"]
+    assert cfg["architecture"]["heavy_deps"]["time"] == ["alfars-cli"]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_contracts::legacy"] == [
         "alfars-data",
         "alfars-executor",
         "alfars-portfolio",
     ]
+
+
+def test_independent_siblings_blocks_both_directions() -> None:
+    siblings = [["alfars-data", "alfars-persistence"]]
+    assert cp.check_independent_siblings({"alfars-data": {"alfars-core"}}, siblings) == []
+    fwd = cp.check_independent_siblings({"alfars-data": {"alfars-persistence"}}, siblings)
+    rev = cp.check_independent_siblings({"alfars-persistence": {"alfars-data"}}, siblings)
+    assert len(fwd) == 1 and "`alfars-data` -> `alfars-persistence`" in fwd[0]
+    assert len(rev) == 1 and "`alfars-persistence` -> `alfars-data`" in rev[0]
 
 
 def test_legacy_quarantine_blocks_new_consumers(tmp_path: Path) -> None:

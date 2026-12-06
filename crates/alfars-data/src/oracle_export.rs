@@ -261,7 +261,7 @@ struct RealOracleEnv {
 
 impl RealOracleEnv {
     fn new(start: Date, end: Date) -> anyhow::Result<Self> {
-        let root = super::tushare::TushareConfig::load(None)?.save_dir;
+        let root = super::tushare::default_save_dir()?;
         let root_text = serde_json::to_string(&root.to_string_lossy())?;
         let declarations = SYMBOLS
             .iter()
@@ -957,7 +957,7 @@ pub fn expr_oracle_test_carriers() -> anyhow::Result<ExprOracleTestCarriers> {
         include_bytes!("../../tests/golden/math_dossier/expr_carrier_daily_ohlc_vector_v1.json"),
         "fbea0dc245dd1ea0be14b3fb9806bfa72de824542526122bf46bccdbf1217d55",
     )?;
-    let root = super::tushare::TushareConfig::load(None)?.save_dir;
+    let root = super::tushare::default_save_dir()?;
     let state_before = sha256_file(&root.join("_fetch_state.json"))?;
     let observation_times = super::tushare::source::real_oracle_observation_times(&root)?;
     let ohlc_products = source_hashes(&root, source_locators_ohlc())?;

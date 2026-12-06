@@ -1141,7 +1141,7 @@ mod tests {
 
     #[test]
     fn tushare_sw2014_manifest() {
-        let all = crate::tushare::fetch::resolve_names("all").unwrap();
+        let all = crate::ingest::tushare::fetch::resolve_names("all").unwrap();
         assert_eq!(all.len(), 74);
         assert!(all.contains(&"index_member") && all.contains(&"index_classify_sw2014"));
         assert_eq!(
@@ -1442,5 +1442,78 @@ mod tests {
                 spec.name
             );
         }
+    }
+
+    #[test]
+    fn tushare_cross_asset_af079_af080_af088_and_backup_listing_manifest() {
+        let cb_tables = AssetTarget::Cb.tables();
+        for t in [
+            "trade_cal",
+            "cb_basic",
+            "cb_issue",
+            "cb_daily",
+            "cb_call",
+            "cb_price_chg",
+            "cb_rate",
+            "cb_share",
+        ] {
+            assert!(cb_tables.contains(&t), "CB target missing {t}");
+            assert!(lookup(t).is_some(), "TABLES missing {t}");
+        }
+        assert_eq!(lookup("cb_daily").unwrap().group, Group::Cb);
+
+        for t in [
+            "index_member_all",
+            "fina_mainbz",
+            "fina_audit",
+            "hk_hold",
+            "stk_managers",
+            "index_daily",
+            "index_weight",
+            "stk_holdernumber",
+            "stk_holdertrade",
+            "pledge_stat",
+            "share_float",
+            "repurchase",
+            "top10_holders",
+            "top10_floatholders",
+            "dividend",
+            "namechange",
+            "moneyflow",
+            "margin_detail",
+            "block_trade",
+            "top_list",
+            "top_inst",
+            "stk_limit",
+            "suspend_d",
+            "forecast",
+            "express",
+            "report_rc",
+            "fut_daily",
+            "fut_basic",
+            "fut_mapping",
+            "fut_holding",
+            "fut_wsr",
+            "fut_settle",
+            "opt_daily",
+            "opt_basic",
+            "fund_daily",
+            "fund_basic",
+            "fund_nav",
+            "fund_share",
+            "fund_portfolio",
+            "fund_div",
+            "fund_adj",
+        ] {
+            assert!(lookup(t).is_some(), "missing Tushare table spec {t}");
+        }
+
+        // `bak_basic` is a targeted backup-listing table partitioned by trade_date
+        // and intentionally excluded from the default `TABLES` full-run manifest.
+        assert_eq!(partition_key("bak_basic"), Some("trade_date"));
+        assert!(lookup("bak_basic").is_none());
+        // Keep `SUSPEND_D_SUPPORT_START` in L1 `alfars-data` synchronized with the manifest.
+        assert_eq!(lookup("suspend_d").and_then(|s| s.start), Some("20000103"));
+        assert_eq!(alfars_data::tushare::SUSPEND_D_SUPPORT_START, 20000103);
     }
 }

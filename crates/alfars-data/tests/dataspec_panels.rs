@@ -33,10 +33,7 @@ use alfars_data::dataspec::{
 use alfars_data::{
     DataSource, FieldDType, FieldName, Master, Pool, SchemaMapEntry, SourceId, SourceSchemaMap,
     SyncMode, derive_call_last_trading_date, from_config,
-    tushare::{
-        TushareHiveSource, TushareProduct,
-        table::{AssetTarget, Group, lookup},
-    },
+    tushare::{TushareHiveSource, TushareProduct},
 };
 
 fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -927,52 +924,8 @@ fn test_af079_af080_from_config_cb_index_intraday_and_call_last_td_helper() {
         None
     );
 
-    // 2) Tushare table registry has CB target & all AF-080 tables including moneyflow
-    let cb_tables = AssetTarget::Cb.tables();
-    for t in [
-        "trade_cal",
-        "cb_basic",
-        "cb_issue",
-        "cb_daily",
-        "cb_call",
-        "cb_price_chg",
-        "cb_rate",
-        "cb_share",
-    ] {
-        assert!(cb_tables.contains(&t), "CB target missing {t}");
-        assert!(lookup(t).is_some(), "TABLES missing {t}");
-    }
-    assert_eq!(lookup("cb_daily").unwrap().group, Group::Cb);
-    for t in [
-        "index_member_all",
-        "fina_mainbz",
-        "fina_audit",
-        "hk_hold",
-        "stk_managers",
-        "index_daily",
-        "index_weight",
-        "stk_holdernumber",
-        "stk_holdertrade",
-        "pledge_stat",
-        "share_float",
-        "repurchase",
-        "top10_holders",
-        "top10_floatholders",
-        "dividend",
-        "namechange",
-        "moneyflow",
-        "margin_detail",
-        "block_trade",
-        "top_list",
-        "top_inst",
-        "stk_limit",
-        "suspend_d",
-        "forecast",
-        "express",
-        "report_rc",
-    ] {
-        assert!(lookup(t).is_some(), "AF-080 table missing: {t}");
-    }
+    // 2) Tushare fetch manifest checks (AF-079/AF-080 CB & moneyflow tables) moved
+    //    to `alfars-cli::ingest::tushare::table` under ADR-008 Stage 1b.
 
     // 3) Synthetic mini Tushare lake for product="cb" and product="index" + 1m/5m parquet config
     let dir = tempdir().unwrap();

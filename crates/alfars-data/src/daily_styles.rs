@@ -145,11 +145,7 @@ impl AssembledDataEnv {
             security_code_history.as_ref(),
         )?;
         hash.update(as_of.micros().to_le_bytes());
-        let support_start = super::tushare::table::lookup("suspend_d")
-            .and_then(|spec| spec.start)
-            .ok_or_else(|| invalid("suspend_d lacks its registered acquisition start"))?
-            .parse::<i64>()
-            .map_err(|e| invalid(e.to_string()))?;
+        let support_start = super::tushare::SUSPEND_D_SUPPORT_START;
         if partial {
             hash.update(b"qualified-before-table-start.v1\0");
             hash.update(support_start.to_le_bytes());
@@ -159,7 +155,7 @@ impl AssembledDataEnv {
                          digest: &mut Sha256|
          -> Result<usize, DataError> {
             let (_, path) =
-                super::tushare::hive::pit_file_as_of(&cfg.pit_dir(), table, logical, &cutoff)
+                super::tushare::hive::pit_file_as_of(&cfg.join("pit"), table, logical, &cutoff)
                     .map_err(|e| invalid(e.to_string()))?
                     .ok_or_else(|| {
                         let logical = logical.to_str().expect("canonical ASCII logical path");

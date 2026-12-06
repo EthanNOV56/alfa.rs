@@ -76,7 +76,7 @@ pub(super) fn benchmark_budget(
     }
     let mut hash = Sha256::new();
     let mut inspect = |table: &str, logical: std::path::PathBuf| -> Result<(), DataError> {
-        let (_, path) = hive::pit_file_as_of(&cfg.pit_dir(), table, &logical, &cutoff)
+        let (_, path) = hive::pit_file_as_of(&cfg.join("pit"), table, &logical, &cutoff)
             .map_err(|e| invalid(e.to_string()))?
             .ok_or_else(|| invalid(format!("missing benchmark source {table}/{logical:?}")))?;
         let bound =

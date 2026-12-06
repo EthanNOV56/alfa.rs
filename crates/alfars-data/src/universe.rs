@@ -651,11 +651,10 @@ impl UniverseLake {
     /// Resolve the lake root through the Tushare config chain
     /// (explicit path > `~/.alfars/config.toml` > `<cwd>/.data/tushare`).
     pub fn from_config_root() -> Result<Self, UniverseError> {
-        let cfg =
-            crate::tushare::TushareConfig::load(None).map_err(|e| UniverseError::Coverage {
-                detail: format!("tushare config load failed: {e:#}"),
-            })?;
-        Ok(Self::from_root(cfg.save_dir))
+        let save_dir = crate::tushare::default_save_dir().map_err(|e| UniverseError::Coverage {
+            detail: format!("tushare config load failed: {e:#}"),
+        })?;
+        Ok(Self::from_root(save_dir))
     }
 
     /// Resolve the benchmark axis, SW2021-L2 membership and benchmark weights
@@ -781,7 +780,7 @@ impl UniverseLake {
         table: &str,
         unit: Option<&str>,
         cutoff: &str,
-        cfg: &crate::tushare::TushareConfig,
+        root: &Path,
     ) -> anyhow::Result<Option<crate::tushare::hive::PitSnapshot>> {
         let key = (table.to_owned(), unit.map(str::to_owned), cutoff.to_owned());
         if let Some(cache) = &self.projection_pit_cache
@@ -794,7 +793,7 @@ impl UniverseLake {
         } else {
             crate::tushare::PitQuery::full(table, cutoff)?
         };
-        let result = query.run(cfg)?;
+        let result = query.run(root)?;
         if let (Some(cache), Some(snapshot)) = (&self.projection_pit_cache, &result) {
             cache
                 .write()
@@ -818,12 +817,7 @@ impl UniverseLake {
         let day = shanghai_date(at)?;
         let target_ymd = date_to_ymd(day);
         let cutoff = visibility_cutoff(ctx)?;
-        let cfg = crate::tushare::TushareConfig {
-            endpoint: crate::tushare::config::DEFAULT_ENDPOINT.to_string(),
-            token: None,
-            save_dir: self.root.clone(),
-            config_path: None,
-        };
+        let cfg = self.root.clone();
 
         let weight_snapshot = self
             .projection_pit("index_weight", Some(base), &cutoff, &cfg)

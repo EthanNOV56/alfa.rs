@@ -42,7 +42,7 @@ Heavy native, solver, query-engine, and runtime dependencies are isolated to a s
 | **L0a** | `alfars-core` | Pure platform-agnostic primitives: trading calendars and PIT visibility semantics, canonical wire/JSON codecs, scalar/digest IDs, and runtime build provenance with zero OS or workspace deps. | None (pure Rust) |
 | **L0b** | `alfars-contracts` | Pure cross-layer financial domain DTOs, strongly typed cross-domain IDs, object-safe read-only data-view traits, governance facts, and policy-quarantined legacy DTOs depending strictly on `alfars-core`. | None (pure Rust) |
 | **L0** | `alfars-finmath` | Pure-Rust scalar financial mathematics solvers (distributions, BSM/Black-76/Bachelier options & IV, bond YTM/IRR, Tsiveriotis-Fernandes CB tree, Merton DD) with zero workspace deps. | `libm` (exclusive) |
-| **L1** | `alfars-data` | Data-plane market ingestion, native Arrow/Parquet Hive scans, declarative panel queries, point-in-time joins, universe masking, and unified batch/streaming market feeds (zero `datafusion`). | `arrow`, `parquet`, `reqwest` |
+| **L1** | `alfars-data` | Read-only data-plane market scans, native Arrow/Parquet Hive pruning, declarative panel queries, point-in-time joins, universe masking, and unified batch/streaming market feeds (zero `datafusion`, zero `alfars-persistence`). | `arrow`, `parquet`, `reqwest` |
 | **L1** | `alfars-persistence` | Control-plane state durability and OS-level atomic filesystem primitives providing atomic checkpoints, content-addressed blobs, hash-chained WAL, garbage collection, and cross-platform durable directory/file guards without columnar or async runtimes. | `windows-permissions` (exclusive), OS FS primitives |
 | **L2** | `alfars-expr` | Expression parser, checked AST-to-DAG compiler, common subexpression elimination, exact superaccumulator summation, and rolling/cross-sectional kernels. | None |
 | **L2** | `alfars-strat` | Walk-forward linear models, online expert aggregation, and native gradient-boosted decision tree training and inference. | `lightgbm3` (C++ build) |
@@ -59,7 +59,7 @@ Heavy native, solver, query-engine, and runtime dependencies are isolated to a s
 | **L4** | `alfars` | Pure-Rust facade crate re-exporting workspace APIs with zero Python dependencies. | None |
 | **L4** | `alfars-py` | Thin PyO3 and NumPy extension (`alfars._core`) delegating GIL-free pipeline and compute execution to Rust. | `pyo3`, `numpy` |
 | **L4** | `alfars-server` | Lightweight HTTP server for inspecting factor boards and research artifacts. | `axum`, `tower-http` |
-| **L4** | `alfars-cli` | Diagnostic, migration, and worker CLI binaries with zero-dependency argument parsing. | None |
+| **L4** | `alfars-cli` | Write-side vendor data acquisition (`fetch-tushare`), Hive lake migration (`migrate_lake`), diagnostic, and cluster worker/coordinator CLI binaries (`#![forbid(unsafe_code)]` shared `ingest` lib). | `tracing-appender`, `time`, `lz4`, `zip` |
 
 ## Single Authoritative Capability Ownership & Negative Boundaries
 
@@ -75,7 +75,7 @@ To prevent cross-layer duplication and scope creep, every recurring capability h
 | Expression DSL, rolling/CS kernels, single-panel `1D→1W/1M/1Q` calendar resampling | Execution (L2) | `alfars-expr` | Expanding a parallel expression DSL or duplicating `calendar_resample` in L1 |
 | Risk estimation, QP construction, multi-sleeve allocation, T+1/LOB execution simulation | Execution (L2) | `alfars-risk` → `alfars-book` → `alfars-portfolio` → `alfars-executor` | Hosting LOB replay, account rules, style projections, or portfolio pricing in L1 `alfars-data` |
 | Named research universes, cutoff enforcement, multi-stage orchestration & cache/promotion policies | Business / Intent (L3) | `alfars-lab` & `alfars-warehouse` | Hardcoding equity filter strings (`"st"`, `"bse"`, `ShenwanLevel`) or ML splits (`Train/Val/Holdout`) in L1 |
-| Write-side external vendor fetching, rate-limiting, raw archival & lake migration | Physical Write Tooling (L4) | `alfars-cli` (target under [ADR-008](../decisions/ADR-008-l1-data-plane-decomposition.md)) | Coupling outbound vendor scrapers or migration CLIs into L1 library crates |
+| Write-side external vendor fetching, rate-limiting, raw archival & lake migration | Physical Write Tooling (L4) | `alfars-cli` ([ADR-008](../decisions/ADR-008-l1-data-plane-decomposition.md)) | Coupling outbound vendor scrapers or migration CLIs into L1 library crates |
 
 ## Physical File-IO Boundary (Control-Plane vs. Data-Plane)
 

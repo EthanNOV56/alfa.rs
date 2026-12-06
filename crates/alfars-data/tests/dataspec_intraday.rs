@@ -38,8 +38,7 @@ use alfars_data::dataspec::{
 use alfars_data::{
     FUND_NAV_T1_REQUIRED_COLS, OPT_CONTRACT_ADJ_REQUIRED_COLS, catalog_frequency_label,
     frequency_from_catalog_label, from_config, fund_nav_t1_asof_join, opt_contract_adj_asof_join,
-    tushare::{TushareProduct, table::lookup},
-    validate_fund_nav_t1_columns, validate_opt_contract_adj_columns,
+    tushare::TushareProduct, validate_fund_nav_t1_columns, validate_opt_contract_adj_columns,
 };
 
 fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -858,31 +857,8 @@ fn test_af088_af089_cross_asset_dataenv_tushare_tables_and_pit_contracts() {
     assert_eq!(TushareProduct::Option.daily_table(), "opt_daily");
     assert_eq!(TushareProduct::Macro.daily_table(), "shibor");
 
-    // All AF-088 Tushare Pro tables registered
-    for table_name in [
-        "fut_daily",
-        "fut_basic",
-        "fut_mapping",
-        "fut_holding",
-        "fut_wsr",
-        "fut_settle",
-        "opt_daily",
-        "opt_basic",
-        "fund_daily",
-        "fund_basic",
-        "fund_nav",
-        "fund_share",
-        "fund_portfolio",
-        "fund_div",
-        "fund_adj",
-    ] {
-        assert!(
-            lookup(table_name).is_some(),
-            "missing Tushare table spec {table_name}"
-        );
-    }
-
     // DataEnv from_config accepts futures/option/macro products and 1h/8h routes
+    // (AF-088 Tushare fetch manifest checks moved to `alfars-cli::ingest::tushare::table`).
     let dir = tempdir().unwrap();
     let ts_root = dir.path().join("tushare");
     let hive = ts_root.join("hive");

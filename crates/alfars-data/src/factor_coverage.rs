@@ -2486,32 +2486,6 @@ dataset = "daily"
                 );
             }
         }
-        if std::env::var("ALFARS_LIVE_SUSPENSION_PROBE").as_deref() == Ok("1") {
-            use crate::tushare::{TushareClient, TushareConfig};
-            let cfg = TushareConfig::load(Some(Path::new(".alfars/config.toml"))).unwrap();
-            let client = TushareClient::new(
-                &cfg.endpoint,
-                cfg.token
-                    .as_deref()
-                    .expect("configured provider credential"),
-            )
-            .unwrap();
-            client.set_raw_dir(Path::new("target/factor-library-suspension-probe-raw").into());
-            let response = client
-                .query(
-                    "suspend_d",
-                    serde_json::json!({"ts_code":"601238.SH","trade_date":"20260915"})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                    Some("ts_code,trade_date,suspend_timing,suspend_type"),
-                )
-                .expect("bounded current provider suspension query");
-            println!(
-                "current provider suspension: {}",
-                serde_json::json!({"fields":response.fields,"rows":response.rows})
-            );
-        }
         let field = env
             .registry
             .descriptor(&env.registry.resolve("daily").unwrap())

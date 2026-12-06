@@ -8,7 +8,7 @@
 //! mine). It never overwrites an existing file. Other project subcommands
 //! (fetch, lab, ...) can be added here as the CLI grows.
 
-use alfars_data::tushare::config::{default_config_path, init_config};
+use alfars_cli::ingest::tushare::config::{default_config_path, init_config};
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 use std::process;

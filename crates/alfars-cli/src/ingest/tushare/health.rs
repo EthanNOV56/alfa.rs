@@ -2,16 +2,19 @@
 //! v5.2 §5.4: date family + index_date + full family get real checks;
 //! stock/index_weight/index_member_all report `n/a` with refresh age.
 
-use crate::tushare::config::TushareConfig;
-use crate::tushare::fetch::trade_dates_static;
-use crate::tushare::hive::{
-    canonical_partition_value, checked_join_component, checked_partition_exists, count_rows,
-    full_product, read_schema, schema_hash_of, walkdir_parquet,
+use crate::ingest::tushare::config::TushareConfig;
+use crate::ingest::tushare::fetch::trade_dates_static;
+use crate::ingest::tushare::hive_write::{
+    FULL_DAILY, read_schema, schema_hash_of, walkdir_parquet,
 };
-use crate::tushare::state::{
+use crate::ingest::tushare::table::{TABLES, TableKind, TableSpec};
+use alfars_data::tushare::hive::{
+    EMPTY_PART, canonical_partition_value, checked_join_component, checked_partition_exists,
+    count_rows, full_product,
+};
+use alfars_data::tushare::state::{
     self, FetchState, count_failures_24h_for, get_bool, get_str, get_str_list, get_u64,
 };
-use crate::tushare::table::{TABLES, TableKind, TableSpec};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::Value;
@@ -113,7 +116,7 @@ fn check_full(
         .unwrap_or(false);
     let last = state::norm_yyyymmdd(&get_str(entry, "last_refresh").unwrap_or_default());
     let today = state::today_yyyymmdd();
-    let fresh = if crate::tushare::hive::FULL_DAILY.contains(&spec.name) {
+    let fresh = if FULL_DAILY.contains(&spec.name) {
         last == today
     } else {
         weekly_fresh(&last, &today)
@@ -134,7 +137,7 @@ fn check_full(
 /// Weekly freshness (reject-2 F5): fresh iff `last_refresh` is within the
 /// last 7 calendar days of `today` (and non-empty). Empty/missing is stale.
 fn weekly_fresh(last: &str, today: &str) -> bool {
-    !last.is_empty() && crate::tushare::fetch::window_start_str(today, 8).as_str() <= last
+    !last.is_empty() && crate::ingest::tushare::fetch::window_start_str(today, 8).as_str() <= last
 }
 
 fn check_date(
@@ -144,7 +147,7 @@ fn check_date(
     failures_24h: u64,
 ) -> Result<TableHealth> {
     let today = state::today_yyyymmdd();
-    let key = crate::tushare::table::partition_key(spec.name).unwrap_or("trade_date");
+    let key = crate::ingest::tushare::table::partition_key(spec.name).unwrap_or("trade_date");
     let end: String = spec
         .end
         .map(str::to_string)
@@ -178,7 +181,7 @@ fn check_date(
                 .entry(value.clone())
                 .and_modify(|count| *count += rows)
                 .or_insert(rows);
-            if value != crate::tushare::hive::EMPTY_PART && value.as_str() > max_date.as_str() {
+            if value != EMPTY_PART && value.as_str() > max_date.as_str() {
                 max_date = value;
             }
         }
@@ -246,7 +249,7 @@ fn check_index_date(
 ) -> Result<TableHealth> {
     let today = state::today_yyyymmdd();
     let key = "trade_date";
-    let insts = crate::tushare::state::instances(entry);
+    let insts = alfars_data::tushare::state::instances(entry);
     let mut missing = Vec::new();
     let mut actual_last = String::new();
     let mut expected_last = String::new();

@@ -1,4 +1,4 @@
-//! Parquet lake hive-layout migration CLI (thin wrapper over `alfars_data::migrate`).
+//! Parquet lake hive-layout migration CLI (thin wrapper over `alfars_cli::ingest::migrate`).
 //!
 //! Usage:
 //!   migrate_lake [--src ROOT] [--out ROOT] [--years 2011,2012]
@@ -10,7 +10,9 @@
 //! semantics — the source tree is never destroyed; the value-level gate blocks
 //! a divergent migration with a non-zero exit.
 
-use alfars_data::migrate::{MigrationReport, migrate_all, migrate_year};
+use alfars_cli::ingest::migrate::{
+    MigrateError, MigrationReport, VerifyMode, migrate_all, migrate_year,
+};
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
@@ -72,15 +74,15 @@ fn main() {
 
     println!("migrate_lake: src={} out={}", src.display(), out.display());
     let started = Instant::now();
-    let run = || -> Result<MigrationReport, alfars_data::migrate::MigrateError> {
+    let run = || -> Result<MigrationReport, MigrateError> {
         match years {
             Some(years) => {
                 let mut reports = Vec::new();
                 for year in &years {
                     let verify = if full_verify.contains(year) {
-                        alfars_data::migrate::VerifyMode::All
+                        VerifyMode::All
                     } else {
-                        alfars_data::migrate::VerifyMode::Sample(sample)
+                        VerifyMode::Sample(sample)
                     };
                     reports.push(migrate_year(&src, &out, year, verify)?);
                 }

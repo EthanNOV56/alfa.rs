@@ -1603,13 +1603,8 @@ pub fn observed_at_micros(observed_at: &str) -> Result<u64, DataError> {
         .map_err(|_| owner_error("PIT observed_at is before the supported epoch"))
 }
 
-pub fn pit_config(root: &str) -> super::tushare::TushareConfig {
-    super::tushare::TushareConfig {
-        endpoint: super::tushare::config::DEFAULT_ENDPOINT.to_string(),
-        token: None,
-        save_dir: Path::new(root).to_path_buf(),
-        config_path: None,
-    }
+pub fn pit_config(root: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(root)
 }
 
 fn pit_content_fingerprint(
@@ -1651,12 +1646,12 @@ fn pit_content_fingerprint(
 
 pub(super) fn required_pit_snapshot(
     query: super::tushare::PitQuery,
-    cfg: &super::tushare::TushareConfig,
+    root: &Path,
     logical_path: &str,
     allow_observed_empty: bool,
 ) -> Result<(arrow::record_batch::RecordBatch, (String, String), u64), DataError> {
     let snapshot = query
-        .run(cfg)
+        .run(root)
         .map_err(|error| owner_error(format!("PIT read {logical_path} failed: {error:#}")))?
         .ok_or_else(|| {
             owner_error(format!(
@@ -1680,25 +1675,25 @@ pub(super) fn required_pit_snapshot(
 pub fn full_pit_snapshot(
     table: &str,
     cutoff: &str,
-    cfg: &super::tushare::TushareConfig,
+    root: &Path,
 ) -> Result<(arrow::record_batch::RecordBatch, (String, String), u64), DataError> {
     let logical = format!("{table}/{table}.parquet");
     let query = super::tushare::PitQuery::full(table, cutoff)
         .map_err(|error| owner_error(format!("PIT full query {table} rejected: {error:#}")))?;
-    required_pit_snapshot(query, cfg, &logical, false)
+    required_pit_snapshot(query, root, &logical, false)
 }
 
 fn partition_pit_snapshot(
     table: &str,
     ymd: &str,
     cutoff: &str,
-    cfg: &super::tushare::TushareConfig,
+    root: &Path,
     allow_observed_empty: bool,
 ) -> Result<(arrow::record_batch::RecordBatch, (String, String), u64), DataError> {
     let logical = format!("{table}/trade_date={ymd}/{ymd}.parquet");
     let query = super::tushare::PitQuery::partition(table, "trade_date", ymd, cutoff)
         .map_err(|error| owner_error(format!("PIT partition query rejected: {error:#}")))?;
-    required_pit_snapshot(query, cfg, &logical, allow_observed_empty)
+    required_pit_snapshot(query, root, &logical, allow_observed_empty)
 }
 
 fn open_calendar_dates(

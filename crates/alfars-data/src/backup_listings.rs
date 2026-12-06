@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use arrow::record_batch::RecordBatch;
 use sha2::{Digest, Sha256};
 
-use super::tushare::{TushareConfig, hive};
+use super::tushare::hive;
 use super::{DataError, factor_coverage, universe};
 
 const TABLE: &str = "bak_basic";
@@ -347,19 +347,19 @@ pub(super) fn listing_workspace(
 }
 
 pub fn publish(
-    cfg: &TushareConfig,
+    root: &Path,
     day: &str,
     observed: &str,
     batch: &RecordBatch,
 ) -> Result<(), DataError> {
     timestamp(observed)?;
     validate_batch(batch, day)?;
-    let dates = partitions(&cfg.save_dir, PUBLISH_CAP)?;
+    let dates = partitions(root, PUBLISH_CAP)?;
     if !dates.iter().any(|date| date == day) && dates.len() == MAX_DATES {
         return Err(limited("new snapshot would exceed 64 dates"));
     }
-    let (latest, count) = revision(&cfg.save_dir, day, "99991231T235959999999999Z", PUBLISH_CAP)?;
-    let current = hive::partition_file(&cfg.hive_dir(), TABLE, "trade_date", day);
+    let (latest, count) = revision(root, day, "99991231T235959999999999Z", PUBLISH_CAP)?;
+    let current = hive::partition_file(&root.join("hive"), TABLE, "trade_date", day);
     let logical = hive::partition_logical_path("trade_date", day).map_err(invalid)?;
     let mut hash = Sha256::new();
     let prior = latest
@@ -386,8 +386,15 @@ pub fn publish(
             return Err(limited("new observation would exceed 256 revisions"));
         }
     }
-    hive::publish_file_versioned(&current, &cfg.pit_dir(), TABLE, &logical, observed, batch)
-        .map_err(invalid)?;
+    hive::publish_file_versioned(
+        &current,
+        &root.join("pit"),
+        TABLE,
+        &logical,
+        observed,
+        batch,
+    )
+    .map_err(invalid)?;
     Ok(())
 }
 
@@ -411,10 +418,8 @@ mod tests {
         .expect("fetch the genuine 2018-01-02 backup listing snapshot first")
     }
 
-    fn config(root: &Path) -> TushareConfig {
-        let mut cfg = TushareConfig::load(None).unwrap();
-        cfg.save_dir = root.to_owned();
-        cfg
+    fn config(root: &Path) -> PathBuf {
+        root.to_owned()
     }
 
     #[test]
@@ -484,46 +489,6 @@ mod tests {
                 .to_string()
                 .contains("duplicate")
         );
-        assert_eq!(
-            super::super::tushare::table::partition_key(TABLE),
-            Some("trade_date")
-        );
-        assert!(super::super::tushare::table::lookup(TABLE).is_none());
-    }
-
-    #[test]
-    fn data_style_listing_wire_types_real() {
-        use super::super::tushare::{client::TableData, fetch::backup_listing_batch};
-        let batch = genuine();
-        let row = (0..batch.num_rows())
-            .find(|&row| universe::cell_str(&batch, "ts_code", row).as_deref() == Some("603161.SH"))
-            .unwrap();
-        let fields = ["trade_date", "ts_code", "name", "list_date"]
-            .map(str::to_owned)
-            .to_vec();
-        let values: Vec<_> = fields
-            .iter()
-            .map(|field| serde_json::Value::String(universe::cell_str(&batch, field, row).unwrap()))
-            .collect();
-        assert_eq!(values[3], serde_json::Value::String("0".into()));
-        let genuine_response = || TableData {
-            fields: fields.clone(),
-            rows: vec![values.clone()],
-        };
-        let decoded = backup_listing_batch(genuine_response()).unwrap();
-        assert!(validate_batch(&decoded, "20180102").unwrap().is_empty());
-        // Representation/shape counterchecks around an authentic unavailable
-        // observation; no replacement financial date or value is manufactured.
-        let mut numeric = genuine_response();
-        numeric.rows[0][3] =
-            serde_json::Value::from(values[3].as_str().unwrap().parse::<i64>().unwrap());
-        assert!(backup_listing_batch(numeric).is_err());
-        let mut short = genuine_response();
-        short.rows[0].pop();
-        assert!(backup_listing_batch(short).is_err());
-        let mut duplicate_header = genuine_response();
-        duplicate_header.fields[3] = duplicate_header.fields[0].clone();
-        assert!(backup_listing_batch(duplicate_header).is_err());
     }
 
     #[test]
@@ -599,7 +564,7 @@ mod tests {
         let cfg = config(scratch.path());
         let stamp = "20261001T010000000000000Z";
         publish(&cfg, "20180102", stamp, &batch).unwrap();
-        let current = hive::partition_file(&cfg.hive_dir(), TABLE, "trade_date", "20180102");
+        let current = hive::partition_file(&cfg.join("hive"), TABLE, "trade_date", "20180102");
         let original = std::fs::read(&current).unwrap();
         for earlier in ["20260930T010000000000000Z", stamp] {
             assert!(

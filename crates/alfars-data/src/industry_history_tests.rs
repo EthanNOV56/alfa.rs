@@ -1,7 +1,7 @@
 //! Authentic TuShare histories, including a separate raw-response join.
 
 use super::*;
-use crate::tushare::{PitQuery, TushareConfig};
+use crate::tushare::PitQuery;
 use crate::{Archive, DatasetRegistry, Master, Pool, Store};
 use alfars_core::time::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
 use std::io::Read as _;
@@ -150,12 +150,7 @@ fn data_earlier_official_industry_gap_real() {
 #[test]
 fn data_legacy_industry_inclusive_endpoint_real() {
     let root = crate::testkit::require_tushare_root("legacy inclusive industry endpoint");
-    let cfg = TushareConfig {
-        endpoint: String::new(),
-        token: None,
-        save_dir: root,
-        config_path: None,
-    };
+    let cfg = root;
     let interval = |table, unit, symbol_field, closed| {
         let snapshot = PitQuery::checkpoint(table, unit, CUTOFF)
             .unwrap()
@@ -288,12 +283,7 @@ fn data_official_industry_gaps_real() {
 #[test]
 fn data_historical_retired_industry_real() {
     let root = crate::testkit::require_tushare_root("historical retired industries");
-    let cfg = TushareConfig {
-        endpoint: String::new(),
-        token: None,
-        save_dir: root.clone(),
-        config_path: None,
-    };
+    let cfg = root.clone();
     let lake = UniverseLake::from_root(root.clone());
     let selection = lake
         .resolve_selection(&UniverseDefinition {
@@ -595,12 +585,7 @@ fn data_historical_industry_membership_real() {
         owner.industries().source_revision(),
         "SW2014-retired-L2-index-member-inclusive-v2"
     );
-    let cfg = TushareConfig {
-        endpoint: String::new(),
-        token: None,
-        save_dir: root.clone(),
-        config_path: None,
-    };
+    let cfg = root.clone();
     let taxonomy = PitQuery::full("index_classify_sw2014", CUTOFF)
         .unwrap()
         .run(&cfg)
@@ -711,7 +696,7 @@ fn data_historical_industry_membership_real() {
         Err(UniverseError::IngredientMissing { .. })
     ));
 
-    let state = crate::tushare::FetchState::load(&cfg.state_path()).unwrap();
+    let state = crate::tushare::FetchState::load(&cfg.join("_fetch_state.json")).unwrap();
     let bootstrap_at = state.tables["index_member"]["pit_baseline_at"]
         .as_str()
         .unwrap();

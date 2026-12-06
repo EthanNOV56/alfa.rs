@@ -54,7 +54,8 @@ struct RawPaths {
 pub const DEFAULT_ENDPOINT: &str = "http://api.tushare.pro";
 
 /// Embedded template (single source of truth with `examples/configs/config.example.toml`).
-pub const EXAMPLE_CONFIG: &str = include_str!("../../../../examples/configs/config.example.toml");
+pub const EXAMPLE_CONFIG: &str =
+    include_str!("../../../../../examples/configs/config.example.toml");
 
 /// User home directory: `$HOME` on Unix and Git Bash, `%USERPROFILE%` on
 /// native Windows shells (cmd/PowerShell do not set HOME); last resort "."
@@ -235,7 +236,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn with_tmp_file(name: &str, content: &str) -> (tempfile::NamedTempFile, PathBuf) {
+    fn with_tmp_file(_name: &str, content: &str) -> (tempfile::NamedTempFile, PathBuf) {
         let mut f = tempfile::NamedTempFile::new().unwrap();
         write!(f, "{content}").unwrap();
         let p = f.path().to_path_buf();

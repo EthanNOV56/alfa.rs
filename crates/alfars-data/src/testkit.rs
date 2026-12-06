@@ -223,9 +223,7 @@ pub fn tushare_root() -> std::path::PathBuf {
     match std::env::var("ALFARS_TEST_TUSHARE_ROOT") {
         Ok(path) => std::path::PathBuf::from(path),
         Err(_) => {
-            crate::tushare::TushareConfig::load(None)
-                .expect("real Tushare config is required")
-                .save_dir
+            crate::tushare::default_save_dir().expect("real Tushare config is required") // policy: allow-expect
         }
     }
 }

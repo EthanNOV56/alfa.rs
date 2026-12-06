@@ -24,7 +24,7 @@ fn lock_infallible<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 use std::time::{Duration, Instant};
 
-use crate::tushare::hive::validate_path_component;
+use alfars_data::tushare::hive::validate_path_component;
 
 pub const RETRIES: usize = 3;
 pub const DEFAULT_SLEEP: f64 = 0.13;
@@ -393,7 +393,7 @@ impl TushareClient {
                     .map_err(|_| TushareError::Raw("fail_log lock poisoned".to_string()))?
                     .clone();
                 if let Some(log) = fail_log {
-                    let _ = crate::tushare::state::log_fail(&log, api, &params_json, &err);
+                    let _ = alfars_data::tushare::state::log_fail(&log, api, &params_json, &err);
                 }
                 return Err(err);
             }

@@ -1,5 +1,5 @@
 //! fetch-tushare — Tushare fetch capability CLI (thin wrapper over
-//! `alfars_data::tushare`).
+//! `alfars_cli::ingest::tushare`).
 //!
 //! Usage:
 //!   fetch-tushare <table|asset|group|all> [--config PATH] [--sample N] [--force]
@@ -16,12 +16,12 @@
 //! env > .env. Raw responses: <save_dir>/raw/...; derived products:
 //! <save_dir>/hive/... + _fetch_state.json.
 
-use alfars_data::tushare::client::TushareClient;
-use alfars_data::tushare::config::TushareConfig;
-use alfars_data::tushare::fetch::{
+use alfars_cli::ingest::tushare::client::TushareClient;
+use alfars_cli::ingest::tushare::config::TushareConfig;
+use alfars_cli::ingest::tushare::fetch::{
     RunOptions, refresh_backup_listing_date, refresh_index_weight_code, resolve_names, run_target,
 };
-use alfars_data::tushare::health::run_health;
+use alfars_cli::ingest::tushare::health::run_health;
 use alfars_data::tushare::state::{FetchLocks, FetchState};
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
@@ -29,7 +29,7 @@ use std::process;
 
 fn main() {
     if let Err(e) = run() {
-        if alfars_data::tushare::logging::is_initialized() {
+        if alfars_cli::ingest::tushare::logging::is_initialized() {
             tracing::error!("error: {e:#}");
         } else {
             eprintln!("error: {e:#}");
@@ -168,7 +168,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    let log_dir = alfars_data::tushare::logging::init(&cfg.logs_dir())?;
+    let log_dir = alfars_cli::ingest::tushare::logging::init(&cfg.logs_dir())?;
     tracing::info!("[startup] log_dir={}", log_dir.display());
     if migrate && force {
         tracing::info!("[migrate] --force has no effect: --migrate-hive always rebuilds");

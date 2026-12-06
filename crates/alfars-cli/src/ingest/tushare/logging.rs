@@ -15,11 +15,9 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// Log timestamps in China Standard Time (UTC+8), keeping the RFC3339 shape
 /// (`2026-08-17T09:49:58.316887+08:00`) so existing log tooling still parses.
-fn log_timer() -> OffsetTime<Rfc3339> {
-    OffsetTime::new(
-        UtcOffset::from_hms(8, 0, 0).expect("+08:00 is a valid UTC offset"),
-        Rfc3339,
-    )
+fn log_timer() -> Result<OffsetTime<Rfc3339>> {
+    let offset = UtcOffset::from_hms(8, 0, 0).context("+08:00 must be a valid UTC offset")?;
+    Ok(OffsetTime::new(offset, Rfc3339))
 }
 
 fn file_appender(logs_dir: &Path) -> Result<RollingFileAppender> {
@@ -34,21 +32,24 @@ fn file_appender(logs_dir: &Path) -> Result<RollingFileAppender> {
 /// Initialize console and daily rolling-file logging under `<save_dir>/logs`.
 pub fn init(logs_dir: &Path) -> Result<PathBuf> {
     let file_appender = file_appender(logs_dir)?;
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("warn,alfars::data::tushare=info,fetch_tushare=info"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new("warn,alfars_cli::ingest=info,alfars::data::tushare=info,fetch_tushare=info")
+    });
+    let stderr_timer = log_timer()?;
+    let file_timer = log_timer()?;
 
     tracing_subscriber::registry()
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
-                .with_timer(log_timer())
+                .with_timer(stderr_timer)
                 .with_writer(std::io::stderr)
                 .with_ansi(false)
                 .with_target(false),
         )
         .with(
             tracing_subscriber::fmt::layer()
-                .with_timer(log_timer())
+                .with_timer(file_timer)
                 .with_writer(file_appender)
                 .with_ansi(false)
                 .with_target(false),

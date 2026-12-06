@@ -184,6 +184,23 @@ def scan_legacy_quarantine(
     return findings
 
 
+def check_independent_siblings(
+    adj: dict[str, set[str]], independent_siblings: list[list[str]]
+) -> list[str]:
+    """Forbid any dependency edge in either direction between independent sibling crates."""
+    findings: list[str] = []
+    for group in independent_siblings:
+        group_set = set(group)
+        for crate in group:
+            for dep in sorted(adj.get(crate, set())):
+                if dep in group_set and dep != crate:
+                    findings.append(
+                        f"independent sibling edge: `{crate}` -> `{dep}` "
+                        f"(siblings {group} must be mutually independent)"
+                    )
+    return findings
+
+
 def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
     t0 = time.monotonic()
     res = run_cmd(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=repo_root)
@@ -195,6 +212,7 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
     layers: dict[str, int] = arch["layers"]
     heavy_deps: dict[str, list[str]] = arch["heavy_deps"]
     pipelines: list[list[str]] = arch.get("unidirectional_pipelines", [])
+    independent_siblings: list[list[str]] = arch.get("independent_siblings", [])
     no_build_rs: set[str] = set(arch.get("no_build_rs", []))
     zero_ws_deps: set[str] = set(arch.get("zero_workspace_deps", []))
     legacy_quarantine: dict[str, list[str]] = arch.get("legacy_quarantine", {})
@@ -235,6 +253,7 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
                 if dep in pos and pos[dep] > pos[crate]:
                     findings.append(f"reverse pipeline edge: `{crate}` -> `{dep}`")
 
+    findings.extend(check_independent_siblings(adj, independent_siblings))
     findings.extend(scan_legacy_quarantine(legacy_quarantine, repo_root))
 
     return CheckResult(

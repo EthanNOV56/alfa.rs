@@ -34,10 +34,6 @@ pub mod lob_experiment;
 pub mod lob_replay;
 mod local_mine_inputs;
 mod master;
-/// cr-057alpha §D batch 4: parquet lake hive-layout migration tool
-/// (library home of the `migrate_lake` binary; tool surface, not part of
-/// the data contract surface).
-pub mod migrate;
 mod mining_snapshot;
 mod official_industry;
 pub mod oracle_export;
@@ -72,11 +68,8 @@ mod store;
 pub mod testkit;
 #[cfg(test)]
 mod tests;
-/// Tushare fetch capability (tool surface; not part of the data contract
-/// surface). Rust home of the reviewed Python prototype behavior
-/// (69951d9:scripts/tushare_fetch.py, retired): rate-limited Pro API
-/// client, direct-to-hive fetch, bootstrap migration, incremental refresh
-/// and health check.
+/// Read-side Tushare Hive/PIT adapter and `FetchLock`/`FetchState` coordination seam.
+/// Write-side fetchers, rate-limiters, and lake migrators live in L4 `alfars-cli`.
 pub mod tushare;
 mod types;
 /// cr-061: PIT universe organ — closed-vocabulary membership over the
