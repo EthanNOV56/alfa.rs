@@ -12,7 +12,8 @@ Append-only timeline of durable records explaining **why** non-trivial trade-off
 | [ADR-004](ADR-004-static-safety-ratchet-and-oracles.md) | Static Safety Ratchet, Supply-Chain Policy & External Math Oracles | Accepted |
 | [ADR-005](ADR-005-virtual-workspace-and-py-alfars-layout.md) | Pure Virtual Cargo Workspace & `py-alfars/` Subproject Layout | Accepted |
 | [ADR-006](ADR-006-orthogonal-primitives-and-vertical-workflows.md) | Orthogonal Quant Primitives, Vertical L3 Workflows & Pure Value-Returning L2 Engines | Implemented (Phase 2 Complete — v0.5.0) |
-| [ADR-007](ADR-007-l0-core-contracts-decomposition.md) | First-Principles L0 Decomposition (`alfars-core`, `alfars-contracts`, `alfars-finmath`) & Legacy Quarantine | Accepted (Target Architecture — Post-v0.5.0) |
+| [ADR-007](ADR-007-l0-core-contracts-decomposition.md) | First-Principles L0 Decomposition (`alfars-core`, `alfars-contracts`, `alfars-finmath`) & Legacy Quarantine | Accepted / Implemented (Stages 1–3 Complete) |
+| [ADR-008](ADR-008-l1-data-plane-decomposition.md) | First-Principles L1 Data-Plane Decomposition (`alfars-data`), Source/Ingest Split & Legacy Quarantine | Accepted (Target Architecture) |
 
 ## Format
 

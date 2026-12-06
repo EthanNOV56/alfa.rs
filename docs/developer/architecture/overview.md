@@ -1,6 +1,16 @@
 # Workspace Architecture
 
-`alfa.rs` organizes its quantitative research, optimization, and backtesting stack into a pure virtual **21-crate Cargo workspace** (`crates/*`) paired with a dedicated Python subproject (`py-alfars/`), following the physical separation documented in [ADR-005](../decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md) and the L0 decomposition in [ADR-007](../decisions/ADR-007-l0-core-contracts-decomposition.md).
+`alfa.rs` organizes its quantitative research, optimization, and backtesting stack into a pure virtual **21-crate Cargo workspace** (`crates/*`) paired with a dedicated Python subproject (`py-alfars/`), following the physical separation documented in [ADR-005](../decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md), the L0 decomposition in [ADR-007](../decisions/ADR-007-l0-core-contracts-decomposition.md), and the L1 data-plane decomposition in [ADR-008](../decisions/ADR-008-l1-data-plane-decomposition.md).
+
+## Three-Plane Separation Principle (Business · Execution · Physical)
+
+Every requirement in `alfa.rs` is decomposed strictly along **three orthogonal planes** before assigning code to a crate. **Pipeline execution order never determines architectural layer ownership**: a workflow step that runs early (e.g., disk caching, universe screening, or computing Black-Scholes IV) is still split across planes and orchestrated from above rather than sunk into L1.
+
+| Plane | Question Answered | Workspace Layers | Strict Rule (Owns vs. Forbidden) |
+|---|---|---|---|
+| **Business / Intent Plane** | *What policy, workflow, or product rule applies?* | **L3** (`lab`, `warehouse`, `audit`, `mine`, `distributed`) & **L4** (`py`, `cli`, `server`, `alfars`) | Owns research epochs/cutoffs, named universe policies (e.g., equity screening presets), multi-stage orchestration, caching/promotion policies, compliance rules, and CLI/HTTP/Python entry points. **Forbidden**: embedding low-level Parquet/OS file mechanics or duplicating pure math/compute kernels. |
+| **Execution / Compute Plane** | *How is a deterministic transformation or model computed?* | **L2** (`expr`, `strat`, `risk`, `book`, `portfolio`, `executor`, `diag`) & **L0** (`core`, `contracts`, `finmath`) | Owns pure, deterministic, I/O-free computation and contracts: time/visibility semantics, domain DTOs, scalar pricing (`finmath`), expression DAGs & calendar resampling (`expr`), ML (`strat`), risk/QP/allocation (`risk`→`book`→`portfolio`), simulation (`executor`), and diagnostics (`diag`). **Forbidden**: raw disk/network I/O, OS locks, vendor lake layouts, or research-session state. |
+| **Physical Plane** | *Where and how do bytes, files, streams, and OS resources move?* | **L1** (`alfars-data` Data-Plane · `alfars-persistence` Control-Plane) & write-side external ingest tools in **L4 `alfars-cli`** | Owns physical storage formats, read-only market source parsing, PIT multi-table alignment, market feeds (`alfars-data`), and OS atomic FS / durable checkpoints / content-addressed blobs & caches / WAL (`alfars-persistence`). **Forbidden**: research screening vocabularies, ML split semantics, L2 pricing/optimization/execution engines, or ad-hoc cross-plane duplication. |
 
 ## Layering (L0 → L4 Acyclic DAG)
 
@@ -50,6 +60,22 @@ Heavy native, solver, query-engine, and runtime dependencies are isolated to a s
 | **L4** | `alfars-py` | Thin PyO3 and NumPy extension (`alfars._core`) delegating GIL-free pipeline and compute execution to Rust. | `pyo3`, `numpy` |
 | **L4** | `alfars-server` | Lightweight HTTP server for inspecting factor boards and research artifacts. | `axum`, `tower-http` |
 | **L4** | `alfars-cli` | Diagnostic, migration, and worker CLI binaries with zero-dependency argument parsing. | None |
+
+## Single Authoritative Capability Ownership & Negative Boundaries
+
+To prevent cross-layer duplication and scope creep, every recurring capability has **exactly one authoritative owner** across the workspace (complementing heavy-dependency isolation in `tools/policy.toml`):
+
+| Capability | Plane | Single Authoritative Owner | Explicitly Forbidden Elsewhere |
+|---|---|---|---|
+| Calendars, civil/trading date math, timezones, `VisibilityCtx` | Execution (L0a) | `alfars-core::time` | Re-implementing calendar indices or duplicate epoch-day converters in L1–L4 |
+| Cross-layer financial DTOs & read-only views | Execution (L0b) | `alfars-contracts` | Re-exporting L0 types through L1 roots or hosting business algorithms in L0b |
+| Scalar financial pricing (IV, Greeks, YTM, CB, Merton) | Execution (L0 / L2) | `alfars-finmath` (invoked by `alfars-expr` / L2) | Adding new pricing models into L1 `alfars-data` (existing Stage-1 calls frozen under ADR-008) |
+| Disk durability, content-addressed caches, atomic writes, OS locks | Physical Control-Plane (L1) | `alfars-persistence` | Hand-rolling disk caches, atomic renames, or `rustix`/`cap-std` I/O inside `alfars-data` or L2 compute crates |
+| Read-only market I/O, source parsing, PIT multi-table/cross-freq alignment, `(T × N)` panels, feeds | Physical Data-Plane (L1) | `alfars-data` | Bundling write-side vendor scrapers, lake migration, L2 execution/pricing, or L3 screening rules in `alfars-data` |
+| Expression DSL, rolling/CS kernels, single-panel `1D→1W/1M/1Q` calendar resampling | Execution (L2) | `alfars-expr` | Expanding a parallel expression DSL or duplicating `calendar_resample` in L1 |
+| Risk estimation, QP construction, multi-sleeve allocation, T+1/LOB execution simulation | Execution (L2) | `alfars-risk` → `alfars-book` → `alfars-portfolio` → `alfars-executor` | Hosting LOB replay, account rules, style projections, or portfolio pricing in L1 `alfars-data` |
+| Named research universes, cutoff enforcement, multi-stage orchestration & cache/promotion policies | Business / Intent (L3) | `alfars-lab` & `alfars-warehouse` | Hardcoding equity filter strings (`"st"`, `"bse"`, `ShenwanLevel`) or ML splits (`Train/Val/Holdout`) in L1 |
+| Write-side external vendor fetching, rate-limiting, raw archival & lake migration | Physical Write Tooling (L4) | `alfars-cli` (target under [ADR-008](../decisions/ADR-008-l1-data-plane-decomposition.md)) | Coupling outbound vendor scrapers or migration CLIs into L1 library crates |
 
 ## Physical File-IO Boundary (Control-Plane vs. Data-Plane)
 
