@@ -133,12 +133,13 @@ use std::sync::Mutex;
 
 use alfars_audit::exchange::{ExchangeAuditEntry, ExchangeKind};
 use alfars_audit::{ArchiveId, AuditEngine, AuditEventKind, AuditPayload};
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{
     Clock, Date, DateRange, ProdCtx, PseudoProdCtx, ResearchCtx, ResearchCutoff, Timestamp,
     TradingDate,
 };
-use alfars_data::universe::{UniverseDefinition, UniverseError, UniverseLake};
-use alfars_data::{DataPool, InstrumentId};
+use alfars_data::DataPool;
+use alfars_data::legacy::research::universe::{UniverseDefinition, UniverseError, UniverseLake};
 use alfars_executor::ExecSessionId;
 use alfars_expr::OperatorRegistry;
 use alfars_expr::deps::DependencyGraph;
@@ -344,12 +345,13 @@ pub struct AlfarsLab {
     // through it. None under from_env construction (no config, no env); the
     // DataSync station is then an explicit Err, never a panic.
     data_env: Option<scheduler::LabDataEnv>,
-    research_termination: Option<Option<std::sync::Arc<alfars_data::TerminationNoticeSnapshot>>>,
+    research_termination:
+        Option<Option<std::sync::Arc<alfars_data::legacy::research::TerminationNoticeSnapshot>>>,
     factor_warehouse: Option<alfars_warehouse::FactorWarehouseStore>,
     factor_research_profile: Option<FactorResearchProfile>,
     onboarding_inputs: Option<(
         String,
-        std::sync::Arc<alfars_data::factor_inputs::DailyFactorInputs>,
+        std::sync::Arc<alfars_data::legacy::research::factor_inputs::DailyFactorInputs>,
     )>,
     strat_models: Mutex<alfars_strat::ModelRegistry>,
     capital: Option<f64>,
@@ -458,7 +460,7 @@ impl AlfarsLab {
         self.factor_research_profile = None;
         self.scheduler_checkpoint_store = None;
         self.persistence = LabPersistence::Memory(PersistenceStore::new(
-            alfars_data::StorageHandle::new(0),
+            alfars_core::ids::StorageHandle::new(0),
             "closed".into(),
         ));
         self.strat_models = Mutex::new(alfars_strat::ModelRegistry::new());
@@ -1701,7 +1703,7 @@ impl AlfarsLab {
                         )
                         .map_err(Self::universe_err)?;
                     let fingerprint =
-                        alfars_data::universe::UniverseLake::participation_fingerprint(
+                        alfars_data::legacy::research::universe::UniverseLake::participation_fingerprint(
                             selection.resolved_base(),
                             selection.sorted_excludes(),
                             &mask_rows,
@@ -2808,10 +2810,10 @@ impl AlfarsLab {
     pub fn ingest_replay_to_pool(
         &self,
         feed: &alfars_data::Feed,
-        dataset: &alfars_data::DatasetHandle,
+        dataset: &alfars_core::ids::DatasetHandle,
         window: DateRange,
         ctx: &alfars_core::time::PseudoProdCtx,
-    ) -> Result<(DataPool, alfars_data::DataVersion), LabError> {
+    ) -> Result<(DataPool, alfars_core::ids::DataVersion), LabError> {
         let version = feed.archive_current_version(dataset).ok_or_else(|| {
             LabError::Internal(format!("no event archive for {dataset:?} (sync first)"))
         })?;
@@ -3590,7 +3592,7 @@ impl AlfarsLab {
             });
         }
         for e in &excludes {
-            if !alfars_data::universe::exclude_is_valid(e) {
+            if !alfars_data::legacy::research::universe::exclude_is_valid(e) {
                 return Err(LabError::Universe {
                     detail: format!(
                         "unknown exclude {e:?}: closed vocabulary [\"st\", \"suspended\", \
@@ -4214,11 +4216,12 @@ impl AlfarsLab {
                         .collect()
                 })
                 .collect();
-            let fingerprint = alfars_data::universe::UniverseLake::participation_fingerprint(
-                selection.resolved_base(),
-                selection.sorted_excludes(),
-                &mask_rows,
-            );
+            let fingerprint =
+                alfars_data::legacy::research::universe::UniverseLake::participation_fingerprint(
+                    selection.resolved_base(),
+                    selection.sorted_excludes(),
+                    &mask_rows,
+                );
             let est_bytes = (axis.iter().map(|s| s.len() + 24).sum::<usize>()
                 + member_bits.iter().map(|s| s.len() + 24).sum::<usize>()
                 + decision_strs.iter().map(|s| s.len() + 24).sum::<usize>()
@@ -4407,8 +4410,8 @@ impl AlfarsLab {
 mod lane4_tests {
     use super::*;
     use alfars_audit::{AuditQuery, SignerHandle};
+    use alfars_core::ids::StorageHandle;
     use alfars_core::time::{Duration, FrozenClock};
-    use alfars_data::StorageHandle;
 
     fn clock() -> Box<dyn Clock> {
         Box::new(FrozenClock::new(Timestamp::from_micros(1_000_000)))
@@ -5251,7 +5254,7 @@ mod lane4_tests {
         let registry = alfars_data::DatasetRegistry::new();
         let gateway = alfars_data::Gateway::new();
         let feed = alfars_data::Feed::new(&registry, &gateway);
-        let ds = alfars_data::DatasetHandle::new(1);
+        let ds = alfars_core::ids::DatasetHandle::new(1);
         let mk = |micros: u64| {
             (
                 ds,
@@ -5264,7 +5267,7 @@ mod lane4_tests {
                         direction: alfars_data::DirectionCaliber(0),
                         bust: false,
                     },
-                    source: alfars_data::SourceId(1),
+                    source: alfars_core::ids::SourceId(1),
                     mark: None,
                 },
             )

@@ -1117,13 +1117,16 @@ fn lane2_parser_golden() {
 
 use approx::assert_relative_eq;
 
+use alfars_contracts::market::missing::MissingReason;
+use alfars_core::ids::{
+    DataVersion, DatasetHandle, InstrumentId, SchemaVersion, SourceId, StorageHandle,
+};
+use alfars_core::time::{CalendarDay, CalendarFacts, CalendarKind, CalendarVersion};
 use alfars_core::time::{Date, DateRange, Timestamp, TradingDate};
 use alfars_data::{
-    AssetClass, BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion,
-    CaliberDecl, DataVersion, DatasetDescriptor, DatasetHandle, DatasetRegistry, DisclosureDecl,
-    FieldName, InstrumentId, MissingReason, NeighborEntry, NeighborView, Panel, PanelCore,
-    PanelInputLineage, PanelPriceBasis, PanelVersion, PitRule, SchemaVersion, SourceId,
-    StorageHandle, VectorField, VectorSlice,
+    AssetClass, BoundCalendar, CaliberDecl, DatasetDescriptor, DatasetRegistry, DisclosureDecl,
+    FieldName, NeighborEntry, NeighborView, Panel, PanelCore, PanelInputLineage, PanelPriceBasis,
+    PanelVersion, PitRule, VectorField, VectorSlice,
 };
 
 use super::cs::{
@@ -1385,7 +1388,7 @@ fn rolling_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_j
     assert_eq!(missing.len(), values.len());
     assert!(missing.iter().all(Option::is_none));
     assert!(values.iter().all(|value| value.is_finite() && *value > 0.0));
-    let stable = alfars_data::StablePanelVersion::from_runtime(
+    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
         panel.version(),
         panel.dates(),
         panel.instruments(),
@@ -1398,7 +1401,7 @@ fn rolling_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_j
     let wire = panel.core().to_wire();
     let wire_bytes = serde_json::to_vec(&wire).unwrap();
     let decoded_wire = serde_json::from_slice(&wire_bytes).unwrap();
-    let decoded_stable: alfars_data::StablePanelVersion =
+    let decoded_stable: alfars_data::legacy::research::StablePanelVersion =
         serde_json::from_slice(&serde_json::to_vec(&stable).unwrap()).unwrap();
     let replay = decoded_stable
         .try_into_panel(&decoded_wire, registry)
@@ -1498,7 +1501,7 @@ fn joint_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_jso
         assert_eq!(planes[field], previous["values"][field]);
     }
     assert_eq!(planes["volume"], volume["values"]["volume"]);
-    let stable = alfars_data::StablePanelVersion::from_runtime(
+    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
         panel.version(),
         panel.dates(),
         panel.instruments(),
@@ -1519,7 +1522,7 @@ fn joint_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_jso
     let wire = panel.core().to_wire();
     let wire_bytes = serde_json::to_vec(&wire).unwrap();
     let decoded_wire = serde_json::from_slice(&wire_bytes).unwrap();
-    let decoded_stable: alfars_data::StablePanelVersion =
+    let decoded_stable: alfars_data::legacy::research::StablePanelVersion =
         serde_json::from_slice(&serde_json::to_vec(&stable).unwrap()).unwrap();
     let replay = decoded_stable
         .try_into_panel(&decoded_wire, registry)
@@ -1612,7 +1615,7 @@ fn extrema_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_j
     for index in 0..cells {
         assert!(low[index] <= close[index] && close[index] <= high[index]);
     }
-    let stable = alfars_data::StablePanelVersion::from_runtime(
+    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
         panel.version(),
         panel.dates(),
         panel.instruments(),
@@ -1625,7 +1628,7 @@ fn extrema_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_j
     let wire = panel.core().to_wire();
     let wire_bytes = serde_json::to_vec(&wire).unwrap();
     let decoded_wire = serde_json::from_slice(&wire_bytes).unwrap();
-    let decoded_stable: alfars_data::StablePanelVersion =
+    let decoded_stable: alfars_data::legacy::research::StablePanelVersion =
         serde_json::from_slice(&serde_json::to_vec(&stable).unwrap()).unwrap();
     let replay = decoded_stable
         .try_into_panel(&decoded_wire, registry)
@@ -2589,7 +2592,7 @@ fn volume_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_js
             serde_json::json!({"value_f64_bits": format!("{:016x}", value.to_bits()), "missing_reason": reason})
         }).collect::<Vec<_>>()));
     }
-    let stable = alfars_data::StablePanelVersion::from_runtime(
+    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
         panel.version(),
         panel.dates(),
         panel.instruments(),
@@ -2602,7 +2605,7 @@ fn volume_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_js
     let wire = panel.core().to_wire();
     let wire_bytes = serde_json::to_vec(&wire).unwrap();
     let decoded_wire = serde_json::from_slice(&wire_bytes).unwrap();
-    let decoded_stable: alfars_data::StablePanelVersion =
+    let decoded_stable: alfars_data::legacy::research::StablePanelVersion =
         serde_json::from_slice(&serde_json::to_vec(&stable).unwrap()).unwrap();
     let replay = decoded_stable
         .try_into_panel(&decoded_wire, registry)
@@ -2868,7 +2871,7 @@ fn price_volume_reference_input(panel: &Panel, registry: &DatasetRegistry) -> se
             serde_json::json!({"value_f64_bits": format!("{:016x}", value.to_bits()), "missing_reason": reason})
         }).collect::<Vec<_>>()));
     }
-    let stable = alfars_data::StablePanelVersion::from_runtime(
+    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
         panel.version(),
         panel.dates(),
         panel.instruments(),
@@ -2881,7 +2884,7 @@ fn price_volume_reference_input(panel: &Panel, registry: &DatasetRegistry) -> se
     let wire = panel.core().to_wire();
     let wire_bytes = serde_json::to_vec(&wire).unwrap();
     let decoded_wire = serde_json::from_slice(&wire_bytes).unwrap();
-    let decoded_stable: alfars_data::StablePanelVersion =
+    let decoded_stable: alfars_data::legacy::research::StablePanelVersion =
         serde_json::from_slice(&serde_json::to_vec(&stable).unwrap()).unwrap();
     let replay = decoded_stable
         .try_into_panel(&decoded_wire, registry)
@@ -4367,7 +4370,7 @@ fn strict_qcut_value(anchor: &str, expression: Expr) -> FactorValue {
     let mut value = engine
         .evaluate_batch(&request)
         .expect("strict qcut real panel evaluates");
-    let wire = alfars_data::StablePanelVersion::from_runtime(
+    let wire = alfars_data::legacy::research::StablePanelVersion::from_runtime(
         value.input_version(),
         value.dates(),
         value.instruments(),
@@ -6641,8 +6644,9 @@ fn seam_serde_roundtrip_identity_types() {
     use crate::FactorId;
     use crate::audit::ApprovalId;
     use crate::risk::{ConstraintDeclId, Exposure, RiskModelId};
+    use alfars_contracts::market::missing::MissingReason;
+    use alfars_core::ids::InstrumentId;
     use alfars_core::time::{Date, DateRange, Timestamp, TradingDate};
-    use alfars_data::{InstrumentId, MissingReason};
     let cases: Vec<(String, serde_json::Value)> = vec![
         (
             "TradingDate".into(),
@@ -7359,11 +7363,11 @@ fn lake_close_series(root: &std::path::Path, symbol: &str, days: &[i64]) -> Vec<
             .join("daily")
             .join(format!("trade_date={day}"))
             .join(format!("{day}.parquet"));
-        let batch = alfars_data::universe::read_batch(&path, "hive/daily")
+        let batch = alfars_data::legacy::research::universe::read_batch(&path, "hive/daily")
             .unwrap_or_else(|e| panic!("lake day file {path:?} unreadable: {e:?}"));
         let mut hit: Option<f64> = None;
         for row in 0..batch.num_rows() {
-            let code = alfars_data::universe::cell_str(&batch, "ts_code", row)
+            let code = alfars_data::legacy::research::universe::cell_str(&batch, "ts_code", row)
                 .unwrap_or_else(|| panic!("ts_code missing on row {row}"));
             if code != symbol {
                 continue;
@@ -7401,7 +7405,8 @@ fn real_participation(
     symbols: &[String],
     extra: &str,
 ) -> crate::eval::Participation {
-    let organ = alfars_data::universe::UniverseLake::from_config_root().expect("organ");
+    let organ =
+        alfars_data::legacy::research::universe::UniverseLake::from_config_root().expect("organ");
     let dates: Vec<Date> = rows
         .iter()
         .map(|r| Date::from_days(r.days() as u32))
@@ -7426,7 +7431,11 @@ fn real_participation(
         })
         .collect();
     let fingerprint =
-        alfars_data::universe::UniverseLake::participation_fingerprint("000300.SH", &[], &mask);
+        alfars_data::legacy::research::universe::UniverseLake::participation_fingerprint(
+            "000300.SH",
+            &[],
+            &mask,
+        );
     crate::eval::Participation {
         members,
         min_count: 0,
@@ -7442,7 +7451,8 @@ fn cs_rank_universe_mask_per_day_real_data() {
     let mut instruments = panel.instruments().to_vec();
     let mut symbols = vec!["000001.SZ".to_string(), "000002.SZ".to_string()];
     // A real non-member: first candidate the organ itself excludes today.
-    let organ = alfars_data::universe::UniverseLake::from_config_root().expect("organ");
+    let organ =
+        alfars_data::legacy::research::universe::UniverseLake::from_config_root().expect("organ");
     let d0 = Date::from_days(rows[0].days() as u32);
     let day0_members: std::collections::BTreeSet<String> = organ
         .members("000300.SH", &[], d0)
@@ -7521,7 +7531,8 @@ fn cs_rank_universe_mask_per_day_real_data() {
     let mask = real_participation(&rows, &sorted_instruments, &sorted_symbols, extra);
     // Participation counts recomputed independently: the organ's day set
     // intersected with the two fixture symbols (the extra is excluded).
-    let organ2 = alfars_data::universe::UniverseLake::from_config_root().expect("organ");
+    let organ2 =
+        alfars_data::legacy::research::universe::UniverseLake::from_config_root().expect("organ");
     for (r, row) in rows.iter().enumerate() {
         let d = Date::from_days(row.days() as u32);
         let names: std::collections::BTreeSet<String> = organ2
@@ -8369,7 +8380,7 @@ fn expr_operator_oracle_construction_and_hygiene_closure() {
     ));
     let oracle: serde_json::Value = serde_json::from_str(ORACLE).expect("kernel oracle JSON");
     let registry = platform();
-    let carriers = alfars_data::oracle_export::expr_oracle_test_carriers()
+    let carriers = alfars_data::legacy::research::oracle_export::expr_oracle_test_carriers()
         .expect("approved authentic Tushare carrier");
     let mut checked = 0;
     for row in oracle["operators"].as_array().expect("kernel rows") {
@@ -8559,7 +8570,7 @@ fn expr_operator_oracle_public_closure() {
     let cases = oracle["operators"].as_array().expect("operator rows");
     assert_eq!(cases.len(), 68, "approved CR-100 public roster");
 
-    let carriers = alfars_data::oracle_export::expr_oracle_test_carriers()
+    let carriers = alfars_data::legacy::research::oracle_export::expr_oracle_test_carriers()
         .expect("approved authentic Tushare carriers");
     let registry = platform();
     let engine = EvalEngine::new(&registry);

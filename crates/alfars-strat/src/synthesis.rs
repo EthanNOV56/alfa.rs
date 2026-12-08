@@ -6,8 +6,9 @@ use crate::online::{InitWeights, MwuConfig, MwuLoss};
 use crate::signal::SignalValues;
 use crate::version::SynthesisParamVersion;
 use crate::weight::{BuiltinPayload, WeightVersion};
+use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::TradingDate;
-use alfars_data::{ColumnSlice, MissingReason};
+use alfars_data::ColumnSlice;
 use alfars_expr::{FactorId, FactorValue};
 use ndarray::{Array1, Array2};
 use sha2::{Digest, Sha256};
@@ -1601,7 +1602,9 @@ pub fn preview_ext(
         })
         .and_then(|n| n.checked_add(n_dates.checked_mul(std::mem::size_of::<TradingDate>())?))
         .and_then(|n| {
-            n.checked_add(assets.checked_mul(std::mem::size_of::<alfars_data::InstrumentId>())?)
+            n.checked_add(
+                assets.checked_mul(std::mem::size_of::<alfars_core::ids::InstrumentId>())?,
+            )
         })
         .ok_or(StratError::ResourceLimit {
             requested: u64::MAX,
@@ -1802,7 +1805,9 @@ pub fn preview(
             )
         })
         .and_then(|n| {
-            n.checked_add(assets.checked_mul(std::mem::size_of::<alfars_data::InstrumentId>())?)
+            n.checked_add(
+                assets.checked_mul(std::mem::size_of::<alfars_core::ids::InstrumentId>())?,
+            )
         })
         .ok_or(StratError::ResourceLimit {
             requested: u64::MAX,

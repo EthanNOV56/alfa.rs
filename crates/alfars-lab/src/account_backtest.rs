@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use alfars_core::codec::canonical_json::canonical_json_exact_len;
 use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
 use alfars_core::time::{ResearchCtx, ResearchCutoff, VisibilityCtx};
-use alfars_data::{AccountMarketSnapshot, AccountRuleSnapshot, DataError};
+use alfars_data::DataError;
+use alfars_data::legacy::execution::{AccountMarketSnapshot, AccountRuleSnapshot};
 use alfars_executor::account_matrix::{
     AccountMatrixBook, plan_account_matrix, preflight_account_matrix_dimensions, run_account_matrix,
 };

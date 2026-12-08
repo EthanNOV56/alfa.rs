@@ -14,7 +14,7 @@ use super::factor_warehouse::{self, OwnerBytesEncoder};
 use super::records::{ChronologicalFold, FactorDateRange};
 use super::{AlfarsLab, LabError};
 use alfars_core::time::{Date, DateRange, TradingDate};
-use alfars_data::factor_coverage::DailyFactorCoverage;
+use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
 use alfars_expr::{FactorCandidateId, FactorDirection, FactorReleaseId, OperatorRegistry};
 use alfars_warehouse::{
     ArtifactWriteContext, FactorCohort, FactorFamily, FactorFamilyAlias, FactorFamilyPolicy,
@@ -1054,7 +1054,7 @@ fn factor_library_onboarding_suspended_start_real() {
             for index in [i, cell] {
                 assert_eq!(
                     actual.state.cells[index].market,
-                    Some(alfars_data::MarketTradableState::Suspended)
+                    Some(alfars_data::legacy::research::MarketTradableState::Suspended)
                 );
                 assert_eq!(actual.result.executed_delta.quantities[index], 0.0);
                 assert_eq!(actual.result.ending_position.quantities[index], 0.0);
@@ -1457,7 +1457,7 @@ impl AlfarsLab {
     fn resource_revision_inputs(
         &mut self,
         plan: &FrozenOnboarding,
-    ) -> Result<alfars_data::factor_inputs::DailyFactorInputs, LabError> {
+    ) -> Result<alfars_data::legacy::research::factor_inputs::DailyFactorInputs, LabError> {
         self.onboarding_inputs = None;
         let research = self
             .research_ctx()
@@ -2329,8 +2329,9 @@ impl AlfarsLab {
             .and_then(|n| {
                 n.checked_mul(
                     (std::mem::size_of::<f64>()
-                        + std::mem::size_of::<Option<alfars_data::MissingReason>>())
-                        as u64,
+                        + std::mem::size_of::<
+                            Option<alfars_contracts::market::missing::MissingReason>,
+                        >()) as u64,
                 )
             })
             .ok_or_else(|| invalid("input matrix size overflow"))?;
@@ -2338,14 +2339,15 @@ impl AlfarsLab {
             .iter()
             .try_fold(0usize, |n, day| n.checked_add(day.members))
             .ok_or_else(|| invalid("membership size overflow"))?;
-        let input_retained_bytes = alfars_data::factor_inputs::daily_factor_input_allocation(
-            coverage.days.len() - calculation_index,
-            coverage.symbols.len(),
-            required.len(),
-            membership_entries,
-            max_allocation_bytes,
-        )
-        .map_err(|e| invalid(format!("Data allocation: {e:?}")))?;
+        let input_retained_bytes =
+            alfars_data::legacy::research::factor_inputs::daily_factor_input_allocation(
+                coverage.days.len() - calculation_index,
+                coverage.symbols.len(),
+                required.len(),
+                membership_entries,
+                max_allocation_bytes,
+            )
+            .map_err(|e| invalid(format!("Data allocation: {e:?}")))?;
         let context_bytes = self
             .data_env
             .as_ref()

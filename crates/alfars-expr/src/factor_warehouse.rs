@@ -11,11 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
+use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion};
 use alfars_core::time::{Date, DateRange, Frequency, ResampleRule, Timestamp};
-use alfars_data::universe::ResolvedUniverseSelection;
-use alfars_data::{
-    DataVersion, DatasetHandle, FieldName, ResolvedExplicitUniverseSelection, SchemaVersion,
-};
+use alfars_data::legacy::research::universe::ResolvedUniverseSelection;
+use alfars_data::{FieldName, ResolvedExplicitUniverseSelection};
 
 use super::ast::{Expr, GroupKeyDecl, Literal, ValueType, VecReduceOp};
 use super::cs::{
@@ -3140,21 +3139,23 @@ fn data_version_from_wire(wire: DataVersionWire) -> DataVersion {
     }
 }
 
-fn missing_reason_tag(reason: &alfars_data::MissingReason) -> u16 {
+fn missing_reason_tag(reason: &alfars_contracts::market::missing::MissingReason) -> u16 {
     match reason {
-        alfars_data::MissingReason::Missing => 1,
-        alfars_data::MissingReason::NotTradable => 2,
-        alfars_data::MissingReason::Zero => 3,
-        alfars_data::MissingReason::NotInUniverse => 4,
+        alfars_contracts::market::missing::MissingReason::Missing => 1,
+        alfars_contracts::market::missing::MissingReason::NotTradable => 2,
+        alfars_contracts::market::missing::MissingReason::Zero => 3,
+        alfars_contracts::market::missing::MissingReason::NotInUniverse => 4,
     }
 }
 
-fn missing_reason_from_tag(tag: u16) -> Result<alfars_data::MissingReason, FactorError> {
+fn missing_reason_from_tag(
+    tag: u16,
+) -> Result<alfars_contracts::market::missing::MissingReason, FactorError> {
     match tag {
-        1 => Ok(alfars_data::MissingReason::Missing),
-        2 => Ok(alfars_data::MissingReason::NotTradable),
-        3 => Ok(alfars_data::MissingReason::Zero),
-        4 => Ok(alfars_data::MissingReason::NotInUniverse),
+        1 => Ok(alfars_contracts::market::missing::MissingReason::Missing),
+        2 => Ok(alfars_contracts::market::missing::MissingReason::NotTradable),
+        3 => Ok(alfars_contracts::market::missing::MissingReason::Zero),
+        4 => Ok(alfars_contracts::market::missing::MissingReason::NotInUniverse),
         _ => Err(contract_error("unknown missing reason")),
     }
 }
@@ -3414,10 +3415,10 @@ fn encode_cs_pipeline(
         out.len(pipeline.missing.mapping.len())?;
         for (reason, action) in &pipeline.missing.mapping {
             out.u16(match reason {
-                alfars_data::MissingReason::Missing => 1,
-                alfars_data::MissingReason::NotTradable => 2,
-                alfars_data::MissingReason::Zero => 3,
-                alfars_data::MissingReason::NotInUniverse => 4,
+                alfars_contracts::market::missing::MissingReason::Missing => 1,
+                alfars_contracts::market::missing::MissingReason::NotTradable => 2,
+                alfars_contracts::market::missing::MissingReason::Zero => 3,
+                alfars_contracts::market::missing::MissingReason::NotInUniverse => 4,
             });
             out.u16(match action {
                 MissingAction::Leave => 1,
@@ -3737,7 +3738,8 @@ mod tests {
         CheckedFactorContract, CoverageDecl, FactorContract, FactorId, GateEvidence, MarketParams,
         MarketParamsDecl, PremiseDecl, parse_expression,
     };
-    use alfars_data::{Archive, DatasetHandle, DatasetRegistry, Master, Pool, Store};
+    use alfars_core::ids::DatasetHandle;
+    use alfars_data::{Archive, DatasetRegistry, Master, Pool, Store};
 
     fn evidence() -> GateEvidence {
         GateEvidence {
@@ -4584,9 +4586,9 @@ mod tests {
     fn factor_warehouse_universe_explicit_contract_owner_resolved() {
         let first = alfars_data::PoolContract {
             base: alfars_data::PoolBase::Explicit(vec![
-                alfars_data::InstrumentId::new(2),
-                alfars_data::InstrumentId::new(1),
-                alfars_data::InstrumentId::new(1),
+                alfars_core::ids::InstrumentId::new(2),
+                alfars_core::ids::InstrumentId::new(1),
+                alfars_core::ids::InstrumentId::new(1),
             ]),
             include_delisted: false,
             permission_floor: alfars_data::Permission::Full,
@@ -4594,8 +4596,8 @@ mod tests {
         };
         let reordered = alfars_data::PoolContract {
             base: alfars_data::PoolBase::Explicit(vec![
-                alfars_data::InstrumentId::new(1),
-                alfars_data::InstrumentId::new(2),
+                alfars_core::ids::InstrumentId::new(1),
+                alfars_core::ids::InstrumentId::new(2),
             ]),
             ..first.clone()
         };
@@ -4619,7 +4621,7 @@ mod tests {
     #[test]
     fn factor_warehouse_scope_construction_requires_data_owner() {
         let contract = alfars_data::PoolContract {
-            base: alfars_data::PoolBase::Explicit(vec![alfars_data::InstrumentId::new(1)]),
+            base: alfars_data::PoolBase::Explicit(vec![alfars_core::ids::InstrumentId::new(1)]),
             include_delisted: false,
             permission_floor: alfars_data::Permission::Full,
             mask_fingerprint: None,
@@ -4642,7 +4644,7 @@ mod tests {
         // Construction from a persisted wire is module-private; the public
         // surface accepts only Data-owned capabilities.
         let contract = alfars_data::PoolContract {
-            base: alfars_data::PoolBase::Explicit(vec![alfars_data::InstrumentId::new(1)]),
+            base: alfars_data::PoolBase::Explicit(vec![alfars_core::ids::InstrumentId::new(1)]),
             include_delisted: false,
             permission_floor: alfars_data::Permission::Full,
             mask_fingerprint: None,

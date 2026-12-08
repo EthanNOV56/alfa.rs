@@ -211,7 +211,7 @@ pub(super) fn covariance_workspace(assets: usize) -> Result<usize, LabError> {
 
 #[cfg(test)]
 pub(super) fn prepare(
-    input: alfars_data::DailyStyleInput,
+    input: alfars_data::legacy::research::DailyStyleInput,
     axis: &[u64],
     declaration: &DailyStyleDeclaration,
     cap: usize,
@@ -271,7 +271,7 @@ pub(super) fn prepare(
 
 #[cfg(test)]
 pub(super) fn prepare_with_pins(
-    input: &alfars_data::DailyStyleInput,
+    input: &alfars_data::legacy::research::DailyStyleInput,
     axis: &[u64],
     declaration: &DailyStyleDeclaration,
     cap: usize,
@@ -280,7 +280,7 @@ pub(super) fn prepare_with_pins(
 }
 
 pub(super) fn prepare_compact_with_pins(
-    input: &alfars_data::DailyStyleInput,
+    input: &alfars_data::legacy::research::DailyStyleInput,
     axis: &[u64],
     declaration: &DailyStyleDeclaration,
     cap: usize,
@@ -289,7 +289,7 @@ pub(super) fn prepare_compact_with_pins(
 }
 
 fn prepare_pinned<C: StreamCovariance>(
-    input: &alfars_data::DailyStyleInput,
+    input: &alfars_data::legacy::research::DailyStyleInput,
     axis: &[u64],
     declaration: &DailyStyleDeclaration,
     cap: usize,

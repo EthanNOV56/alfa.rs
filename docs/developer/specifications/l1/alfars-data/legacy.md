@@ -35,9 +35,19 @@ This specification defines the temporary quarantine boundary for misplaced L2/L3
     "alfars-strat",
     "alfars-warehouse",
 ]
+
+[architecture.legacy_internal_seams]
+# 0 internal seams for `legacy::execution`; 4 pre-Stage-3 seams for `legacy::research`
+# (`security_code_history` on `AssembledDataEnv`/`PanelVersion`/`TushareHiveSource` and `lake_lock::FetchState` on `TushareHiveSource`).
+"alfars_data::legacy::research" = [
+    "crates/alfars-data/src/config.rs",
+    "crates/alfars-data/src/panel.rs",
+    "crates/alfars-data/src/tushare/source.rs",
+    "crates/alfars-data/src/types.rs",
+]
 ```
 
-Allowlists shrink monotonically as external consumers migrate out; empty allowlists trigger module deletion.
+Allowlists and internal seams shrink monotonically as external consumers and Stage 3 seams migrate out; empty allowlists trigger module deletion.
 
 ---
 

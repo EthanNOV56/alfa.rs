@@ -4,7 +4,7 @@
 use crate::order::OrderSide;
 use crate::portfolio_t4::PortfolioLevelBook;
 use alfars_core::time::{Date, Timestamp};
-use alfars_data::lob_experiment::{
+use alfars_data::legacy::execution::lob_experiment::{
     CaseSelection, CorpusCase, LobVenue, OrderRow, QuoteRow, TradeRow,
 };
 use serde::Serialize;
@@ -1638,7 +1638,9 @@ pub fn run_matching(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_data::lob_experiment::{ReadLimits, inventory_archive, read_case};
+    use alfars_data::legacy::execution::lob_experiment::{
+        ReadLimits, inventory_archive, read_case,
+    };
     use std::path::PathBuf;
 
     fn real_case(year: i32, month: u8, day: u8, symbol: &str) -> CorpusCase {

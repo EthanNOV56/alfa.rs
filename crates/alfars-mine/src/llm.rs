@@ -760,8 +760,8 @@ fn payload_fingerprint(domain: &[u8], payload: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::MineRunSourceDecl;
+    use alfars_core::ids::StorageHandle;
     use alfars_core::time::{Date, DateRange};
-    use alfars_data::StorageHandle;
     use alfars_persistence::PersistenceStore;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -99,7 +99,7 @@ pub(crate) fn alias_record_to_py_candidate(a: DeclarativeAliasRecord) -> PyFacto
                 definition_doc: "declarative".to_string(),
                 inspection_report: "declarative".to_string(),
                 code_id: "declarative".to_string(),
-                dependency_data: vec![alfars_data::DatasetHandle(0)],
+                dependency_data: vec![alfars_core::ids::DatasetHandle(0)],
                 version: "1".to_string(),
                 author: "researcher".to_string(),
             },

@@ -23,10 +23,11 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::{Date, DateRange, Frequency, TradingDate};
+use alfars_data::FieldName;
 use alfars_data::tushare::hive::checked_partition_file;
 use alfars_data::tushare::source::TushareProduct;
-use alfars_data::{FieldName, MissingReason};
 
 use super::AlfarsLab;
 use super::error::LabError;
@@ -731,7 +732,7 @@ fn tushare_observation_snapshot(
     tushare_root: &str,
     prereq_tables: &[&str],
 ) -> Result<BTreeMap<String, String>, LabError> {
-    use alfars_data::tushare::state::{FetchState, get_str};
+    use alfars_data::legacy::research::lake_lock::{FetchState, get_str};
 
     let state_path = Path::new(tushare_root).join("_fetch_state.json");
     let state = FetchState::load(&state_path).map_err(|e| {
@@ -1214,7 +1215,7 @@ fn canonical_postprocess_config(cfg: &PostprocessConfig) -> CanonicalPostprocess
 pub fn compute_postprocess_mv_source_digest(
     lab: &mut AlfarsLab,
     dates: &[TradingDate],
-    instruments: &[alfars_data::InstrumentId],
+    instruments: &[alfars_core::ids::InstrumentId],
     mv_field: &str,
     cutoff_micros: u64,
     max_threads: Option<usize>,
@@ -1366,7 +1367,7 @@ pub fn cached_pit_shenwan_source_digest(
     ind_spec: IndustrySpec,
 ) -> Result<String, LabError> {
     use alfars_core::time::{ResearchCtx, ResearchCutoff, VisibilityCtx};
-    use alfars_data::universe::ShenwanLevel;
+    use alfars_data::legacy::research::universe::ShenwanLevel;
 
     let level = match ind_spec {
         IndustrySpec::SwL1 => ShenwanLevel::L1,

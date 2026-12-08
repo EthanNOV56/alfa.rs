@@ -13,8 +13,8 @@ use alfars_core::codec::canonical_json::{
 };
 use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
 use alfars_core::time::{Date, DateRange, TradingDate};
-use alfars_data::factor_coverage::DailyFactorCoverage;
-use alfars_data::universe::UniverseDefinition;
+use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
+use alfars_data::legacy::research::universe::UniverseDefinition;
 use alfars_expr::{FactorCandidateId, FactorDirection, FactorReleaseId};
 use alfars_warehouse::{ArtifactWriteContext, FactorWarehouseStore, WarehouseForeignId};
 
@@ -73,8 +73,12 @@ fn decode_catalog(bytes: &[u8], retained: usize) -> Result<FrozenCatalog, LabErr
 }
 
 #[cfg(test)]
-pub(super) fn verify_pair_context_metadata(context: &alfars_data::SecurityCodeHistorySnapshot) {
-    use alfars_data::{SecurityCodeHistoryIssuerSnapshot, SecurityCodeHistorySnapshot};
+pub(super) fn verify_pair_context_metadata(
+    context: &alfars_data::legacy::research::SecurityCodeHistorySnapshot,
+) {
+    use alfars_data::legacy::research::{
+        SecurityCodeHistoryIssuerSnapshot, SecurityCodeHistorySnapshot,
+    };
 
     #[derive(Serialize)]
     struct ContextCase<'a> {
@@ -194,7 +198,7 @@ struct CatalogExecution {
     booksize: f64,
     // Version pins A-27's fixed AlphaBaseline/lag/coordinate/T2 declaration.
     version: String,
-    share_exchange: Option<alfars_data::ShareExchangeSnapshot>,
+    share_exchange: Option<alfars_data::legacy::research::ShareExchangeSnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -505,7 +509,7 @@ impl<'a> CatalogInputs<'a> {
     }
     pub(super) fn verify_exchange(
         self,
-        current: &alfars_data::ShareExchangeSnapshot,
+        current: &alfars_data::legacy::research::ShareExchangeSnapshot,
     ) -> Result<(), LabError> {
         if let Self::Research(p) = self
             && p.execution.share_exchange.as_ref().map(|s| s.fingerprint())
@@ -718,14 +722,15 @@ impl AlfarsLab {
             .iter()
             .try_fold(0usize, |n, d| n.checked_add(d.members))
             .ok_or_else(|| resource("membership overflow"))?;
-        let data_bytes = alfars_data::factor_inputs::daily_factor_input_allocation(
-            coverage.days.len(),
-            coverage.symbols.len(),
-            required.len(),
-            members,
-            max_task_allocation_bytes as u64,
-        )
-        .map_err(|e| super::scheduler::data_resource_error("catalog input sizing", e))?;
+        let data_bytes =
+            alfars_data::legacy::research::factor_inputs::daily_factor_input_allocation(
+                coverage.days.len(),
+                coverage.symbols.len(),
+                required.len(),
+                members,
+                max_task_allocation_bytes as u64,
+            )
+            .map_err(|e| super::scheduler::data_resource_error("catalog input sizing", e))?;
         let data_bytes = data_bytes
             .checked_add(
                 env.code_history_budget(&coverage.source, 5, max_task_allocation_bytes as u64)

@@ -18,7 +18,7 @@ fn tushare_historical_suspension_range_real() -> Result<()> {
     assert_eq!(spec.cap, Some(5000));
     assert_eq!(spec.page, None);
     let cfg = config(&real_root());
-    let cutoff = alfars_data::compact_cutoff(
+    let cutoff = alfars_data::legacy::execution::compact_cutoff(
         alfars_core::time::Timestamp::from_civil_utc(2026, 10, 4, 23, 59, 59, 999_999)
             .unwrap()
             .micros(),
@@ -80,7 +80,7 @@ fn tushare_retired_industry_roster_real() -> Result<()> {
     assert_eq!(rows.len(), 115);
     assert!(rows.iter().all(|(level, _)| level == "l2"));
     let codes: BTreeSet<_> = rows.into_iter().map(|(_, code)| code).collect();
-    for code in alfars_data::tushare::LEGACY_RETIRED_L2_CODES {
+    for code in alfars_data::legacy::research::LEGACY_RETIRED_L2_CODES {
         assert!(codes.contains(code));
         for flag in ["N", "Y"] {
             let snapshot =
@@ -262,7 +262,7 @@ fn tushare_targeted_real_empty_schema_bootstrap() -> Result<()> {
 #[test]
 fn tushare_targeted_real_universe_and_benchmark_owner() -> Result<()> {
     use alfars_core::time::{Date, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
-    use alfars_data::universe::{UniverseDefinition, UniverseLake};
+    use alfars_data::legacy::research::universe::{UniverseDefinition, UniverseLake};
     use alfars_data::{Archive, DatasetRegistry, Master, Pool, Store};
 
     let lake = UniverseLake::from_root(real_root());

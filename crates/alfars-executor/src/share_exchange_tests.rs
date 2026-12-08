@@ -7,10 +7,12 @@ use arrow::array::{Array, Float64Array, StringArray};
 
 use super::*;
 use alfars_core::time::{Frequency, ProdCtx, ResearchCtx, ResearchCutoff, VisibilityCtx};
-use alfars_data::{
-    AdjustmentAnchor, FieldName, MarketTradableState, Master, PanelInput, PanelPriceBasis,
-    PanelSpec, ParticipationState, StablePanelVersion, StateBenchmark, SyncMode, Usage,
+use alfars_data::legacy::research::{
+    MarketTradableState, ParticipationState, StablePanelVersion, StateBenchmark,
     VersionedPanelInput,
+};
+use alfars_data::{
+    AdjustmentAnchor, FieldName, Master, PanelInput, PanelPriceBasis, PanelSpec, SyncMode, Usage,
 };
 
 const BUDGET: u64 = 64 * 1024 * 1024;

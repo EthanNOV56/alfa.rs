@@ -258,8 +258,8 @@ fn validate_sha256(value: &str, name: &str) -> Result<(), LabError> {
 mod lane6_tests {
     use super::*;
     use crate::{AlfarsLab, ErrorClass, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec};
+    use alfars_core::ids::{DatasetHandle, StorageHandle};
     use alfars_core::time::{Date, DateRange, FrozenClock, Timestamp};
-    use alfars_data::{DatasetHandle, StorageHandle};
     use alfars_expr::registry::GateEvidence;
     use alfars_persistence::PersistenceStore;
 
@@ -405,9 +405,9 @@ mod lane6_tests {
     }
 
     fn bind_pool(lab: &mut AlfarsLab) {
-        let pool = alfars_data::DataPool::new(alfars_data::DataVersion {
+        let pool = alfars_data::DataPool::new(alfars_core::ids::DataVersion {
             dataset: DatasetHandle::new(1),
-            schema: alfars_data::SchemaVersion { major: 1, minor: 0 },
+            schema: alfars_core::ids::SchemaVersion { major: 1, minor: 0 },
             fingerprint: "data-v1".into(),
             created_at: Timestamp::from_micros(0),
             supersedes: None,
@@ -641,9 +641,9 @@ mod lane6_tests {
         let good = r#"{"fingerprint_ref":"fp","release_diff_summary":"d","gate_conclusion_ref":"g","approver":"e","at":1000000}"#;
         lab.approve("pkgpin", "1", "e", good).unwrap();
         lab.deploy_package("pkgpin", "1").unwrap();
-        let pool2 = alfars_data::DataPool::new(alfars_data::DataVersion {
+        let pool2 = alfars_data::DataPool::new(alfars_core::ids::DataVersion {
             dataset: DatasetHandle::new(1),
-            schema: alfars_data::SchemaVersion { major: 1, minor: 0 },
+            schema: alfars_core::ids::SchemaVersion { major: 1, minor: 0 },
             fingerprint: "data-v2".into(),
             created_at: Timestamp::from_micros(0),
             supersedes: None,
@@ -884,20 +884,20 @@ mod lane6_tests {
             .set_data_range(DateRange::new(Date::from_days(1), Date::from_days(2)).unwrap())
             .unwrap();
         research.set_capital(1_000_000.0);
-        let pool = alfars_data::DataPool::new(alfars_data::DataVersion {
+        let pool = alfars_data::DataPool::new(alfars_core::ids::DataVersion {
             dataset: DatasetHandle::new(1),
-            schema: alfars_data::SchemaVersion { major: 1, minor: 0 },
+            schema: alfars_core::ids::SchemaVersion { major: 1, minor: 0 },
             fingerprint: "e2e-v1".into(),
             created_at: Timestamp::from_micros(0),
             supersedes: None,
         });
         pool.insert(
-            alfars_data::InstrumentId::new(1),
+            alfars_core::ids::InstrumentId::new(1),
             alfars_core::time::TradingDate::from_days(1),
             close,
         );
         pool.insert(
-            alfars_data::InstrumentId::new(1),
+            alfars_core::ids::InstrumentId::new(1),
             alfars_core::time::TradingDate::from_days(2),
             prices[1],
         );
@@ -1030,20 +1030,20 @@ mod lane6_tests {
             .unwrap();
         prod.set_data_range(range).unwrap();
         prod.set_capital(1_000_000.0);
-        let prod_pool = alfars_data::DataPool::new(alfars_data::DataVersion {
+        let prod_pool = alfars_data::DataPool::new(alfars_core::ids::DataVersion {
             dataset: DatasetHandle::new(1),
-            schema: alfars_data::SchemaVersion { major: 1, minor: 0 },
+            schema: alfars_core::ids::SchemaVersion { major: 1, minor: 0 },
             fingerprint: "e2e-v1".into(),
             created_at: Timestamp::from_micros(0),
             supersedes: None,
         });
         prod_pool.insert(
-            alfars_data::InstrumentId::new(1),
+            alfars_core::ids::InstrumentId::new(1),
             alfars_core::time::TradingDate::from_days(1),
             close,
         );
         prod_pool.insert(
-            alfars_data::InstrumentId::new(1),
+            alfars_core::ids::InstrumentId::new(1),
             alfars_core::time::TradingDate::from_days(2),
             prices[1],
         );
@@ -1096,9 +1096,9 @@ mod lane6_tests {
             )
             .unwrap();
         let mut session = prod_trade.paper_session(prod_plan.as_str(), range).unwrap();
-        let dv = alfars_data::DataVersion {
+        let dv = alfars_core::ids::DataVersion {
             dataset: DatasetHandle::new(1),
-            schema: alfars_data::SchemaVersion { major: 1, minor: 0 },
+            schema: alfars_core::ids::SchemaVersion { major: 1, minor: 0 },
             fingerprint: "e2e-v1".into(),
             created_at: Timestamp::from_micros(0),
             supersedes: None,
@@ -1106,7 +1106,7 @@ mod lane6_tests {
         session.inject_bars(
             dv,
             std::collections::HashMap::from([(
-                alfars_data::InstrumentId::new(1),
+                alfars_core::ids::InstrumentId::new(1),
                 alfars_executor::MarketBar {
                     price: close,
                     volume: 1e9,

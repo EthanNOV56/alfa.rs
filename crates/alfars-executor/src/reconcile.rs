@@ -104,8 +104,8 @@ fn diff_books(
 mod lane4_tests {
     use super::*;
     use crate::account::{AccountId, PositionBook};
+    use alfars_core::ids::InstrumentId;
     use alfars_core::time::Timestamp;
-    use alfars_data::InstrumentId;
 
     fn book(qty: f64) -> PositionBook {
         PositionBook {

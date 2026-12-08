@@ -11,6 +11,7 @@ use chrono::NaiveDate;
 use regex::Regex;
 
 use alfars_audit::{AuditEngine, SignerHandle};
+use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion, StorageHandle};
 use alfars_core::time::{Clock, Date, DateRange, SystemClock, Timestamp};
 use alfars_data::dataspec::{
     AssembledDataSpec, ColumnData, DataSpec, DataTable, ForeignAsset, InMemoryEnvMeta,
@@ -22,7 +23,7 @@ use alfars_data::dataspec::{
     slim_source_columns, write_cached_view_atomic,
 };
 use alfars_data::dense_panel::EphemeralChannel;
-use alfars_data::{DataError, DataPool, DataVersion, DatasetHandle, SchemaVersion, StorageHandle};
+use alfars_data::{DataError, DataPool};
 use alfars_persistence::PersistenceStore;
 
 use crate::ephemeral_eval::{EphemeralUniverseSpec, eval_and_project_ephemeral_with_calendar};

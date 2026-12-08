@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use alfars_contracts::domain_ids::opt::OptRunId;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, Timestamp, TradingDate};
-use alfars_data::{
-    AccountExecutionRule, AccountMarketSnapshot, AccountRuleSnapshot, InstrumentId, TradableState,
+use alfars_data::legacy::execution::{
+    AccountExecutionRule, AccountMarketSnapshot, AccountRuleSnapshot, TradableState,
 };
 
 use super::{BacktestReport, ExecError};
@@ -2096,8 +2097,10 @@ mod tests {
         AccountRuleSnapshot,
         Vec<AccountMatrixBook>,
     ) {
-        let (market, rules) =
-            alfars_data::real_account_test_owners("account_matrix_real_owner_fixture", 3);
+        let (market, rules) = alfars_data::legacy::execution::real_account_test_owners(
+            "account_matrix_real_owner_fixture",
+            3,
+        );
         let research_cutoff = Timestamp::from_civil_utc(2026, 8, 27, 23, 59, 59, 999_999)
             .expect("valid research cutoff");
         let first_id = OptRunId::parse(&"1".repeat(64)).expect("valid first Opt id");
@@ -2779,7 +2782,7 @@ mod tests {
         let (mut authentic_request, _, _, mut authentic_books) =
             request_and_books(false, false, 1.0);
         let (authentic_market, authentic_rules) =
-            alfars_data::real_corporate_action_account_test_owners(
+            alfars_data::legacy::execution::real_corporate_action_account_test_owners(
                 "account_matrix_corporate_action_terminal_fail_closed_600406",
             );
         let authentic_date = authentic_market.dates[0];

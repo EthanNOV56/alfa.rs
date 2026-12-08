@@ -1,14 +1,14 @@
 //! Genuine public-entry regression; isolated metadata store, no campaign run.
 use super::*;
 use alfars_audit::{AuditEngine, SignerHandle};
+use alfars_core::ids::StorageHandle;
 use alfars_core::time::{Date, DateRange, SystemClock, Timestamp};
-use alfars_data::StorageHandle;
 use alfars_persistence::PersistenceStore;
 
 #[test]
 #[ignore = "Requires admitted issuer evidence and genuine TuShare/catalog configuration"]
 fn security_code_history_lab_entry_real() {
-    let _serial = alfars_data::factor_coverage::tests::REAL_LAKE
+    let _serial = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
         .lock()
         .unwrap();
     let config_path =
@@ -166,7 +166,7 @@ fn public_entry_case(config_path: &std::path::Path, output: &std::path::Path, pa
         strat_catalog_source::verify_pair_context_metadata(context);
         assert!(matches!(
             context,
-            alfars_data::SecurityCodeHistorySnapshot::Pair(_)
+            alfars_data::legacy::research::SecurityCodeHistorySnapshot::Pair(_)
         ));
         assert_eq!(context.schema_version(), "security-code-history-context.v2");
         assert_eq!(context.source_name(), "tushare_daily");
@@ -189,7 +189,7 @@ fn public_entry_case(config_path: &std::path::Path, output: &std::path::Path, pa
     } else {
         assert!(matches!(
             context,
-            alfars_data::SecurityCodeHistorySnapshot::Legacy(_)
+            alfars_data::legacy::research::SecurityCodeHistorySnapshot::Legacy(_)
         ));
     }
     let operators = alfars_expr::OperatorRegistry::platform();

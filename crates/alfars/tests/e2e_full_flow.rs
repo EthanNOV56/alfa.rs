@@ -3,10 +3,10 @@
 //! Gate: cargo test --test e2e_full_flow; missing real data = hard fail (panic naming the
 //! anchor + the data source, cr-057alpha T-1 / cr-057beta batch 6 — never a silent skip).
 use alfars::audit::{AuditEngine, SignerHandle};
-use alfars::data::StorageHandle;
 use alfars::lab::{AlfarsLab, ErrorClass, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec};
 use alfars::persistence::PersistenceStore;
 use alfars::time::{Date, DateRange, FrozenClock, Timestamp};
+use alfars_core::ids::StorageHandle;
 use parquet::file::reader::FileReader;
 use serde_json::json;
 

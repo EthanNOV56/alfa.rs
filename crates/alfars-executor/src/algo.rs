@@ -129,7 +129,7 @@ impl AlgoSpec {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderIntent {
-    pub instrument: alfars_data::InstrumentId,
+    pub instrument: alfars_core::ids::InstrumentId,
     pub qty: f64,
     pub limit_price: Option<f64>,
     pub at: Timestamp,
@@ -161,7 +161,7 @@ struct RuntimeState {
     filled: f64,
     chase_count: usize,
     side: OrderSide,
-    instrument: alfars_data::InstrumentId,
+    instrument: alfars_core::ids::InstrumentId,
     terminated: bool,
     replan_required: bool,
 }
@@ -478,7 +478,7 @@ fn evaluate_deviation(
             let remaining_qty = plan.children.iter().map(|c| c.qty).sum::<f64>() - planned_sent;
             let remaining_slices = plan.children.len().saturating_sub(next_index).max(1);
             let template = plan.children.first().cloned().unwrap_or(OrderIntent {
-                instrument: alfars_data::InstrumentId(0),
+                instrument: alfars_core::ids::InstrumentId(0),
                 qty: 0.0,
                 limit_price: None,
                 at: Timestamp(0),
@@ -658,7 +658,7 @@ mod lane4_tests {
         Order::new(crate::order::OrderInit {
             id: OrderId(1),
             account: crate::account::AccountId(1),
-            instrument: alfars_data::InstrumentId(7),
+            instrument: alfars_core::ids::InstrumentId(7),
             side: OrderSide::Buy,
             effect: PositionEffect::Open,
             position_basis: Some(PositionBasis::Auto),
@@ -918,7 +918,7 @@ mod lane4_tests {
         assert_eq!(step[0].qty, 50.0);
         assert_eq!(
             step[0].instrument,
-            alfars_data::InstrumentId(7),
+            alfars_core::ids::InstrumentId(7),
             "instrument from plan, not a placeholder"
         );
         // Remaining decays: next step min(50, 500*0.1) = 50.

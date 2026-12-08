@@ -20,11 +20,13 @@ use std::sync::Arc;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
+use alfars_contracts::market::missing::MissingReason;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{
     DateRange, Frequency, ResearchCtx, ResearchCutoff, Timestamp, TradingDate, VisibilityCtx,
 };
-use alfars_data::universe::ShenwanLevel;
-use alfars_data::{InstrumentId, MissingReason, PanelPriceBasis};
+use alfars_data::PanelPriceBasis;
+use alfars_data::legacy::research::universe::ShenwanLevel;
 
 use super::AlfarsLab;
 use super::error::LabError;

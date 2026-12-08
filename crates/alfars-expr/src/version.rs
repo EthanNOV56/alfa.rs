@@ -40,7 +40,7 @@ pub struct GoldenDiffReport {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GoldenViolation {
     pub at: alfars_core::time::TradingDate,
-    pub instrument: alfars_data::InstrumentId,
+    pub instrument: alfars_core::ids::InstrumentId,
     pub delta: f64,
 }
 
@@ -52,9 +52,9 @@ pub struct GoldenBaseline {
 #[derive(Clone)]
 struct BaselineSnapshot {
     rows: Vec<alfars_core::time::TradingDate>,
-    instruments: Vec<alfars_data::InstrumentId>,
+    instruments: Vec<alfars_core::ids::InstrumentId>,
     values: Vec<f64>,
-    missing: Vec<Option<alfars_data::MissingReason>>,
+    missing: Vec<Option<alfars_contracts::market::missing::MissingReason>>,
 }
 
 impl GoldenBaseline {

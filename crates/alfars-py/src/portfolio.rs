@@ -51,7 +51,7 @@ impl PyBook {
                 .assets()
                 .iter()
                 .copied()
-                .map(alfars_data::InstrumentId::as_u64)
+                .map(alfars_core::ids::InstrumentId::as_u64)
                 .collect(),
         }
     }
@@ -789,7 +789,7 @@ impl PyPortfolio {
                 assets
                     .iter()
                     .copied()
-                    .map(alfars_data::InstrumentId::as_u64)
+                    .map(alfars_core::ids::InstrumentId::as_u64)
                     .collect()
             })
             .ok_or_else(|| PyRuntimeError::new_err("Portfolio result is not hydrated"))

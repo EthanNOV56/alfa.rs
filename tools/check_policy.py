@@ -127,24 +127,43 @@ def is_test_rs(rel: str) -> bool:
 
 
 def scan_legacy_quarantine(
-    legacy_quarantine: dict[str, list[str]], repo_root: Path = REPO_ROOT
+    legacy_quarantine: dict[str, list[str]],
+    repo_root: Path = REPO_ROOT,
+    internal_seams: dict[str, list[str]] | None = None,
 ) -> list[str]:
     """Block any crate outside the explicit allowlist from importing quarantined legacy paths."""
     crates_dir = repo_root / "crates"
     if not legacy_quarantine or not crates_dir.is_dir():
         return []
 
+    seams_by_prefix = {k: set(v) for k, v in (internal_seams or {}).items()}
     rules: list[tuple[str, set[str], str, str | None, re.Pattern[str], re.Pattern[str] | None]] = []
     for prefix, allowed_crates in sorted(legacy_quarantine.items()):
         allowed_set = set(allowed_crates)
         if "::" in prefix:
+            parts = prefix.split("::")
+            owner_crate = parts[0].replace("_", "-")
+            top_mod = parts[1]
+            subpath_rs = "::".join(parts[1:])
             root, leaf = prefix.rsplit("::", 1)
-            owner_crate = prefix.split("::", 1)[0].replace("_", "-")
             ext_rx = re.compile(
-                rf"\b{re.escape(prefix)}\b|\b{re.escape(root)}::\{{[^}}]*\b{re.escape(leaf)}\b"
+                rf"\b{re.escape(prefix)}\b"
+                rf"|\b{re.escape(root)}::\{{[^}}]*\b{re.escape(leaf)}\b"
+                rf"|\b{re.escape(root)}::\*"
             )
-            int_rx = re.compile(rf"\b(?:crate|super)::{re.escape(leaf)}\b")
-            rules.append((prefix, allowed_set, owner_crate, leaf, ext_rx, int_rx))
+            if len(parts) == 2:
+                int_rx = re.compile(
+                    rf"\b(?:crate|super)::{re.escape(leaf)}\b"
+                    rf"|\b(?:crate|super)::\{{[^}}]*\b{re.escape(leaf)}\b"
+                )
+            else:
+                int_root = "::".join(parts[1:-1])
+                int_rx = re.compile(
+                    rf"\b(?:crate|super)::{re.escape(subpath_rs)}\b"
+                    rf"|\b(?:crate|super)::{re.escape(int_root)}::\{{[^}}]*\b{re.escape(leaf)}\b"
+                    rf"|\b(?:crate|super)::{re.escape(int_root)}::\*"
+                )
+            rules.append((prefix, allowed_set, owner_crate, top_mod, ext_rx, int_rx))
         else:
             owner_crate = prefix.replace("_", "-")
             ext_rx = re.compile(rf"\b{re.escape(prefix)}\b")
@@ -158,22 +177,28 @@ def scan_legacy_quarantine(
             continue
         crate_name = parts[1]
         src = rs.read_text(encoding="utf-8")
-        for prefix, allowed_set, owner_crate, leaf, ext_rx, int_rx in rules:
+        for prefix, allowed_set, owner_crate, top_mod, ext_rx, int_rx in rules:
             if crate_name in allowed_set:
                 continue
             is_owner = crate_name == owner_crate
             is_quarantine_mod = (
                 is_owner
-                and leaf is not None
+                and top_mod is not None
                 and (
                     rel == f"crates/{owner_crate}/src/lib.rs"
-                    or rel == f"crates/{owner_crate}/src/{leaf}.rs"
-                    or rel.startswith(f"crates/{owner_crate}/src/{leaf}/")
+                    or rel == f"crates/{owner_crate}/src/{top_mod}.rs"
+                    or rel.startswith(f"crates/{owner_crate}/src/{top_mod}/")
+                    or rel == f"crates/{owner_crate}/src/testkit.rs"
+                    or is_test_rs(rel)
+                    or rel in seams_by_prefix.get(prefix, set())
                 )
             )
             if is_quarantine_mod:
                 continue
-            for lineno, line in enumerate(src.splitlines(), start=1):
+            lines = src.splitlines()
+            if is_owner:
+                lines = lines[: production_prefix_end_line(src) - 1]
+            for lineno, line in enumerate(lines, start=1):
                 code = line.split("//", 1)[0]
                 if ext_rx.search(code) or (is_owner and int_rx is not None and int_rx.search(code)):
                     findings.append(
@@ -216,6 +241,7 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
     no_build_rs: set[str] = set(arch.get("no_build_rs", []))
     zero_ws_deps: set[str] = set(arch.get("zero_workspace_deps", []))
     legacy_quarantine: dict[str, list[str]] = arch.get("legacy_quarantine", {})
+    legacy_internal_seams: dict[str, list[str]] = arch.get("legacy_internal_seams", {})
 
     ws_pkgs = {p["name"]: p for p in meta["packages"]}
     findings: list[str] = []
@@ -254,7 +280,7 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
                     findings.append(f"reverse pipeline edge: `{crate}` -> `{dep}`")
 
     findings.extend(check_independent_siblings(adj, independent_siblings))
-    findings.extend(scan_legacy_quarantine(legacy_quarantine, repo_root))
+    findings.extend(scan_legacy_quarantine(legacy_quarantine, repo_root, legacy_internal_seams))
 
     return CheckResult(
         "arch",

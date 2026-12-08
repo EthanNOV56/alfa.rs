@@ -6,7 +6,7 @@ use super::{
     ControlledMatrixTrace, ExecError, MatrixCostDecl, SerialMatrixOutput,
     ShareExchangeKernelInputs, TradableState, TradingDate,
 };
-use alfars_data::ShareExchangeSnapshot;
+use alfars_data::legacy::research::ShareExchangeSnapshot;
 
 #[derive(Clone)]
 pub(super) struct ControlledCarry {

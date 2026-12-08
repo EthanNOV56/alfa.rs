@@ -1,6 +1,7 @@
 //! Read-only evidence for the first CR181 Opt return-history rejection.
 use super::*;
-use alfars_data::{FieldName, MissingReason};
+use alfars_data::FieldName;
+use alfars_contracts::market::missing::MissingReason;
 use alfars_risk::{DailyStyleDeclaration, RiskService};
 use alfars_core::time::VisibilityCtx;
 
@@ -33,7 +34,7 @@ fn record(output: &mut BoundedOutput, value: &impl serde::Serialize) {
 
 #[test]
 #[ignore = "requires the preserved genuine CR181 plan and accepted Data configuration"]
-fn first_opt_return_history_real() {
+fn first_opt_return_history_real() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(std::env::var_os("ALFARS_TEST_OPT_HISTORY_ROOT").unwrap());
     let plan_path = PathBuf::from(std::env::var_os("ALFARS_TEST_OPT_HISTORY_PLAN").unwrap());
     assert!(std::fs::metadata(&plan_path).unwrap().len() <= OUTPUT_LIMIT as u64);
@@ -116,7 +117,7 @@ fn first_opt_return_history_real() {
         .err()
         .expect("the preserved first-decision rejection must reproduce");
     let error_text = format!("{admission_error:?}");
-    let channel = alfars_data::daily_styles::effective_channel(input, "close").unwrap();
+    let channel = alfars_data::legacy::research::daily_styles::effective_channel(input, "close")?;
     let valid = |t: usize, i: usize| {
         let j = t * n + i;
         channel.missing[j].is_none() && channel.values[j].is_finite() && channel.values[j] > 0.0
@@ -218,4 +219,5 @@ fn first_opt_return_history_real() {
     println!(
         "OPT_HISTORY_DIAGNOSTIC complete available={available} required=60 offenders={offenders}"
     );
+    Ok(())
 }

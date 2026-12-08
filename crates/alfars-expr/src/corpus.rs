@@ -27,10 +27,11 @@ use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use sha2::{Digest, Sha256};
 
+use alfars_contracts::market::missing::MissingReason;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, Frequency, TradingDate};
-use alfars_data::{
-    ExprCorpusCarrier, InstrumentId, MissingReason, PanelCore, rebind_expr_corpus_carrier,
-};
+use alfars_data::PanelCore;
+use alfars_data::legacy::research::{ExprCorpusCarrier, rebind_expr_corpus_carrier};
 
 use super::ast::split_field;
 use super::checked::CheckedExpr;
@@ -4348,7 +4349,7 @@ fn checked_cases(
 fn register_cases(
     prepared: Vec<PreparedCorpusCase>,
     operators: &OperatorRegistry,
-    dataset: alfars_data::DatasetHandle,
+    dataset: alfars_core::ids::DatasetHandle,
     contract: &RustHarnessContract,
     review_sha256: &str,
 ) -> Result<(FactorRegistry, Vec<RegisteredCase>), FactorError> {
@@ -8026,7 +8027,7 @@ mod tests {
             date.days(),
         ))];
         let instruments = (1..=left.len())
-            .map(|offset| alfars_data::InstrumentId::new(offset as u64))
+            .map(|offset| alfars_core::ids::InstrumentId::new(offset as u64))
             .collect::<Vec<_>>();
         let fields = [
             alfars_data::FieldName::new("left"),
@@ -8077,11 +8078,11 @@ mod tests {
                     pit_rule: alfars_data::PitRule::EarliestKnowable,
                 },
                 frequency: Frequency::D1,
-                source: alfars_data::SourceId(1),
-                storage: alfars_data::StorageHandle::new(1),
+                source: alfars_core::ids::SourceId(1),
+                storage: alfars_core::ids::StorageHandle::new(1),
             })
             .expect("register pointwise integrity carrier");
-        let input_version = alfars_data::DataVersion::new(
+        let input_version = alfars_core::ids::DataVersion::new(
             dataset,
             "expr-corpus-pointwise-integrity-v1",
             alfars_core::time::Timestamp::from_micros(1),
@@ -8102,11 +8103,11 @@ mod tests {
         };
         let calendar = alfars_data::BoundCalendar::try_new(
             "expr-corpus-pointwise-integrity-calendar".to_string(),
-            Arc::new(alfars_data::CalendarFacts {
-                kind: alfars_data::CalendarKind::Trading,
-                version: alfars_data::CalendarVersion::Official,
+            Arc::new(alfars_core::time::CalendarFacts {
+                kind: alfars_core::time::CalendarKind::Trading,
+                version: alfars_core::time::CalendarVersion::Official,
                 market: "CN".to_string(),
-                days: vec![alfars_data::CalendarDay {
+                days: vec![alfars_core::time::CalendarDay {
                     date,
                     sessions: vec![
                         (session(1, 30), session(3, 30)),
@@ -8288,7 +8289,7 @@ mod tests {
         assert_eq!(missing, vec![0; 6]);
 
         let integrity_date = alfars_core::time::TradingDate::from_days(1);
-        let integrity_instrument = alfars_data::InstrumentId::new(1);
+        let integrity_instrument = alfars_core::ids::InstrumentId::new(1);
         for (label, values) in [
             ("NaN in left operand", [f64::NAN, 1.0]),
             ("NaN in right operand", [1.0, f64::NAN]),

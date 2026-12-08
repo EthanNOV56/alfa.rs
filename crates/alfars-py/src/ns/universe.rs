@@ -19,7 +19,7 @@ use crate::lab::{PyLab, checked_lab};
 #[pyclass(name = "_UniverseHandle")]
 pub struct PyUniverseHandle {
     pub(crate) lab: Py<PyLab>,
-    pub(crate) def: alfars_data::universe::UniverseDefinition,
+    pub(crate) def: alfars_data::legacy::research::universe::UniverseDefinition,
 }
 
 #[pymethods]

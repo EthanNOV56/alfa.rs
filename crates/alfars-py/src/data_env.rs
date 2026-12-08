@@ -2,7 +2,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use alfars_core::time::Date;
-use alfars_data::universe::UniverseDefinition;
+use alfars_data::legacy::research::universe::UniverseDefinition;
 use alfars_lab::RetryPolicy;
 
 use super::tasks::{PyRetryPolicy, PyTaskSpec};

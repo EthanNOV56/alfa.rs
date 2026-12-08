@@ -6,14 +6,17 @@ use std::collections::{HashMap, HashSet};
 use sha2::{Digest, Sha256};
 
 use alfars_audit::{AuditEngine, AuditEventKind, AuditPayload};
+use alfars_contracts::market::missing::MissingReason;
+use alfars_core::ids::{DataVersion, DatasetHandle, InstrumentId, SchemaVersion};
 use alfars_core::time::{Clock, Frequency, ResearchCtx, TradingDate, VisibilityCtx};
 use alfars_core::time::{Date, DateRange, Duration, ResearchCutoff, Timestamp};
-use alfars_data::{
-    AssembledDataEnv, ColumnSlice, DataError, DataVersion, DatasetHandle, FieldName, InstrumentId,
-    MissingReason, PanelInput, PanelPriceBasis, PanelSpec, PanelWire, ParticipationState,
-    Permission, PoolBase, PoolContract, SchemaVersion,
-    StablePanelVersion as DataStablePanelVersion, StateBenchmark, SyncMode, SyncReceipt,
+use alfars_data::legacy::research::{
+    ParticipationState, StablePanelVersion as DataStablePanelVersion, StateBenchmark,
     VersionedPanelInput,
+};
+use alfars_data::{
+    AssembledDataEnv, ColumnSlice, DataError, FieldName, PanelInput, PanelPriceBasis, PanelSpec,
+    PanelWire, Permission, PoolBase, PoolContract, SyncMode, SyncReceipt,
 };
 use alfars_diag::{
     DiagEngine, FactorEvidenceInput, FactorLabelSource, FactorPanelEvidence, LabelCaliber,
@@ -1070,12 +1073,12 @@ pub fn run_book(inputs: &[String]) -> Result<String, LabError> {
                 .collect()
         })
         .unwrap_or_default();
-    let instruments: Vec<alfars_data::InstrumentId> = sig["instruments"]
+    let instruments: Vec<alfars_core::ids::InstrumentId> = sig["instruments"]
         .as_array()
         .map(|a| {
             a.iter()
                 .filter_map(|v| v.as_u64())
-                .map(alfars_data::InstrumentId::new)
+                .map(alfars_core::ids::InstrumentId::new)
                 .collect()
         })
         .unwrap_or_default();
@@ -1814,7 +1817,7 @@ fn mine_phase_evaluator_inputs(
     (
         alfars_data::Panel,
         Vec<ColumnSlice>,
-        alfars_data::DataVersion,
+        alfars_core::ids::DataVersion,
     ),
     LabError,
 > {
@@ -2375,7 +2378,7 @@ pub fn retained_mine_performance_fixture()
     )
     .unwrap();
     let persistence = alfars_persistence::PersistenceStore::new(
-        alfars_data::StorageHandle::new(1),
+        alfars_core::ids::StorageHandle::new(1),
         anchor.into(),
     );
     let research = ResearchCtx::new(ResearchCutoff::at(fixture.as_of), 0);
@@ -3269,7 +3272,7 @@ fn resolve_factor_panel_inputs_with_options(
     let mut has_derived_refs = false;
     let mut panel_inputs = Vec::new();
     let mut panel_window: Option<DateRange> = None;
-    let mut probed_datasets: std::collections::HashSet<alfars_data::DatasetHandle> =
+    let mut probed_datasets: std::collections::HashSet<alfars_core::ids::DatasetHandle> =
         std::collections::HashSet::new();
     for input in &refs.inputs {
         let pool_ref = &input.pool;
@@ -3888,7 +3891,7 @@ pub fn run_factor_run(
                 })
                 .collect::<Vec<_>>();
             let expected_fingerprint =
-                alfars_data::universe::UniverseLake::participation_fingerprint(
+                alfars_data::legacy::research::universe::UniverseLake::participation_fingerprint(
                     resolved_base,
                     sorted_excludes,
                     &expected,
@@ -4009,7 +4012,7 @@ pub fn run_factor_run(
         .map_err(|e| factor_resource_error("projected factor owner", e))?;
     }
     let data_registry = &env.env.registry;
-    let input_version_wire = alfars_data::StablePanelVersion::from_runtime(
+    let input_version_wire = alfars_data::legacy::research::StablePanelVersion::from_runtime(
         &value.input_version,
         value.dates(),
         value.instruments(),
@@ -4972,7 +4975,8 @@ pub struct LabDataEnv {
     pub universe: Option<String>,
     pub universe_symbols: Vec<String>,
     /// Installed only while a private, frozen onboarding candidate executes.
-    pub onboarding_inputs: Option<std::sync::Arc<alfars_data::factor_inputs::DailyFactorInputs>>,
+    pub onboarding_inputs:
+        Option<std::sync::Arc<alfars_data::legacy::research::factor_inputs::DailyFactorInputs>>,
     pub onboarding_execution_window: Option<DateRange>,
     /// Bounded on-demand Data materialization: the recorded peak of the
     /// retained Pool/Archive plus one chunk transient. `None` = no on-demand
@@ -5861,13 +5865,14 @@ pub(super) fn onboarding_expression_allocation_with_code_history(
     instruments: usize,
     retained_input_bytes: u64,
     max_task_allocation_bytes: u64,
-    context: Option<&alfars_data::SecurityCodeHistorySnapshot>,
+    context: Option<&alfars_data::legacy::research::SecurityCodeHistorySnapshot>,
 ) -> Result<u64, LabError> {
     let extra = if let Some(context) = context {
         context
             .validate()
             .map_err(|e| data_resource_error("feature context", e))?;
-        (8 * alfars_data::SNAPSHOT_OWNER_MAX_BYTES + 2 * alfars_data::SNAPSHOT_DECODE_BYTES) as u64
+        (8 * alfars_data::legacy::research::SNAPSHOT_OWNER_MAX_BYTES
+            + 2 * alfars_data::legacy::research::SNAPSHOT_DECODE_BYTES) as u64
     } else {
         0
     };
@@ -5928,15 +5933,16 @@ pub(super) fn factor_allocation_plan_with_retained_inputs(
                 _ => None,
             };
             if let Some((inputs, outputs, basis)) = role {
-                let required = alfars_data::factor_inputs::daily_factor_panel_allocation(
-                    dates,
-                    instruments,
-                    inputs,
-                    outputs,
-                    basis,
-                    remaining,
-                )
-                .map_err(|error| data_resource_error("strict Data panel allocation", error))?;
+                let required =
+                    alfars_data::legacy::research::factor_inputs::daily_factor_panel_allocation(
+                        dates,
+                        instruments,
+                        inputs,
+                        outputs,
+                        basis,
+                        remaining,
+                    )
+                    .map_err(|error| data_resource_error("strict Data panel allocation", error))?;
                 allocation.requested_capacity_bytes =
                     allocation.requested_capacity_bytes.max(required);
                 allocation.allocation_budget_bytes = allocation.requested_capacity_bytes;
@@ -5969,7 +5975,7 @@ pub(super) fn factor_allocation_plan_with_source(
     instruments: usize,
     retained_input_bytes: u64,
     max_task_allocation_bytes: u64,
-    source: Option<&alfars_data::ShareExchangeSnapshot>,
+    source: Option<&alfars_data::legacy::research::ShareExchangeSnapshot>,
 ) -> Result<FactorBacktestResourcePlan, LabError> {
     let mut plan = factor_allocation_plan_with_retained_inputs(
         dates,
@@ -6060,8 +6066,8 @@ pub(super) fn factor_allocation_plan_with_code_history(
     instruments: usize,
     retained_input_bytes: u64,
     max_task_allocation_bytes: u64,
-    source: Option<&alfars_data::ShareExchangeSnapshot>,
-    context: Option<&alfars_data::SecurityCodeHistorySnapshot>,
+    source: Option<&alfars_data::legacy::research::ShareExchangeSnapshot>,
+    context: Option<&alfars_data::legacy::research::SecurityCodeHistorySnapshot>,
 ) -> Result<FactorBacktestResourcePlan, LabError> {
     let mut plan = factor_allocation_plan_with_source(
         dates,
@@ -6076,8 +6082,8 @@ pub(super) fn factor_allocation_plan_with_code_history(
     context
         .validate()
         .map_err(|e| data_resource_error("factor plan context", e))?;
-    let owner = alfars_data::SNAPSHOT_OWNER_MAX_BYTES as u64;
-    let wire = alfars_data::SNAPSHOT_DECODE_BYTES as u64;
+    let owner = alfars_data::legacy::research::SNAPSHOT_OWNER_MAX_BYTES as u64;
+    let wire = alfars_data::legacy::research::SNAPSHOT_DECODE_BYTES as u64;
     let overflow = || LabError::ResourceLimit {
         detail: "factor custody plan overflow".into(),
     };
@@ -7111,8 +7117,8 @@ mod tests {
 
     use super::*;
     use crate::records::{FactorBacktestEngine, FactorResearchPriceCoordinate};
+    use alfars_core::ids::StorageHandle;
     use alfars_core::time::FrozenClock;
-    use alfars_data::StorageHandle;
     use alfars_executor::FactorLag;
     use alfars_expr::deps::DependencyGraph;
     use alfars_expr::registry::FactorRegistry;
@@ -8444,7 +8450,7 @@ mod tests {
             version: "1".into(),
             source: "risk".into(),
             group: Some(GroupDecl {
-                members: vec![alfars_data::InstrumentId::new(1)],
+                members: vec![alfars_core::ids::InstrumentId::new(1)],
                 min_weight: None,
                 max_weight: Some(0.4),
             }),
@@ -8545,7 +8551,7 @@ mod tests {
         let mut audit = AuditEngine::new(
             &clock,
             alfars_audit::SignerHandle::new(),
-            alfars_data::StorageHandle::new(1),
+            alfars_core::ids::StorageHandle::new(1),
         );
         let task_id = TaskId::new("t-factor");
         let art = run_factor_register(
@@ -8628,7 +8634,7 @@ mod tests {
         let mut audit = AuditEngine::new(
             &clock,
             alfars_audit::SignerHandle::new(),
-            alfars_data::StorageHandle::new(1),
+            alfars_core::ids::StorageHandle::new(1),
         );
         let task_id = TaskId::new("factor-run-contract-mismatch");
 
@@ -8733,7 +8739,7 @@ mod tests {
         let fills = vec![
             alfars_executor::Fill {
                 order_id: alfars_executor::order::OrderId(0),
-                instrument: alfars_data::InstrumentId::new(1),
+                instrument: alfars_core::ids::InstrumentId::new(1),
                 filled_qty: 80.0,
                 price: 10.0,
                 fees: 0.0,
@@ -8743,7 +8749,7 @@ mod tests {
             },
             alfars_executor::Fill {
                 order_id: alfars_executor::order::OrderId(0),
-                instrument: alfars_data::InstrumentId::new(2),
+                instrument: alfars_core::ids::InstrumentId::new(2),
                 filled_qty: -50.0,
                 price: 20.0,
                 fees: 0.0,
@@ -9067,7 +9073,7 @@ mod tests {
 
     #[test]
     fn factor_warehouse_real_top4000_union_axis_gt4000() {
-        let lake = alfars_data::universe::UniverseLake::from_config_root()
+        let lake = alfars_data::legacy::research::universe::UniverseLake::from_config_root()
             .expect("real Tushare universe lake");
         let excludes = [
             "st".to_string(),
@@ -11066,7 +11072,7 @@ mod tests {
                     false,
                     Some(merchants),
                 );
-            let f = alfars_data::share_scale_testkit::fixture(merchants, false);
+            let f = alfars_data::legacy::research::share_scale_testkit::fixture(merchants, false);
             let market = SerialMarketInputs {
                 close: f.close,
                 execution_price: f.execution.clone(),
@@ -13627,14 +13633,14 @@ mod tests {
         let (record, _) = strict_factor_products_real_data();
         assert!(matches!(
             record.state.mandatory_exit_source,
-            alfars_data::TerminalEvidenceSource::Unavailable {
-                reason: alfars_data::TerminalEvidenceUnavailableReason::NotRegisteredForRun
+            alfars_data::legacy::research::TerminalEvidenceSource::Unavailable {
+                reason: alfars_data::legacy::research::TerminalEvidenceUnavailableReason::NotRegisteredForRun
             }
         ));
         assert!(matches!(
             record.state.terminal_recovery_source,
-            alfars_data::TerminalEvidenceSource::Unavailable {
-                reason: alfars_data::TerminalEvidenceUnavailableReason::NotRegisteredForRun
+            alfars_data::legacy::research::TerminalEvidenceSource::Unavailable {
+                reason: alfars_data::legacy::research::TerminalEvidenceUnavailableReason::NotRegisteredForRun
             }
         ));
         assert_eq!(
@@ -13652,13 +13658,9 @@ mod tests {
                 .all(|value| *value == 0.0)
         );
         assert!(record.result.delisting_resolutions.is_empty());
-        assert!(
-            record
-                .state
-                .cells
-                .iter()
-                .all(|cell| { cell.market != Some(alfars_data::MarketTradableState::Delisted) })
-        );
+        assert!(record.state.cells.iter().all(|cell| {
+            cell.market != Some(alfars_data::legacy::research::MarketTradableState::Delisted)
+        }));
 
         let assert_fixed_unavailable_reject = |result: &alfars_executor::SerialFactorResult| {
             let error = result
@@ -13781,15 +13783,15 @@ mod tests {
         );
         assert!(matches!(
             record.result.input_versions.close.price_basis,
-            alfars_data::StablePriceBasis::BackwardAdjusted { .. }
+            alfars_data::legacy::research::StablePriceBasis::BackwardAdjusted { .. }
         ));
         assert!(matches!(
             record.result.input_versions.execution_price.price_basis,
-            alfars_data::StablePriceBasis::BackwardAdjusted { .. }
+            alfars_data::legacy::research::StablePriceBasis::BackwardAdjusted { .. }
         ));
         assert_eq!(
             record.result.input_versions.raw_amount.price_basis,
-            alfars_data::StablePriceBasis::Raw
+            alfars_data::legacy::research::StablePriceBasis::Raw
         );
     }
 
@@ -14037,19 +14039,19 @@ mod tests {
         let (record, _) = strict_factor_products_real_data();
         assert!(matches!(
             record.result.input_versions.close.price_basis,
-            alfars_data::StablePriceBasis::BackwardAdjusted { .. }
+            alfars_data::legacy::research::StablePriceBasis::BackwardAdjusted { .. }
         ));
         assert!(matches!(
             record.result.input_versions.execution_price.price_basis,
-            alfars_data::StablePriceBasis::BackwardAdjusted { .. }
+            alfars_data::legacy::research::StablePriceBasis::BackwardAdjusted { .. }
         ));
         assert_eq!(
             record.result.input_versions.raw_amount.price_basis,
-            alfars_data::StablePriceBasis::Raw
+            alfars_data::legacy::research::StablePriceBasis::Raw
         );
         assert_eq!(
             record.state.input_version.price_basis,
-            alfars_data::StablePriceBasis::Raw
+            alfars_data::legacy::research::StablePriceBasis::Raw
         );
     }
 
@@ -14251,7 +14253,8 @@ mod tests {
         assert!(!record.state.payload_fingerprint.is_empty());
         assert!(record.state.cells.iter().all(|cell| {
             cell.market.is_some()
-                || cell.participation == alfars_data::ParticipationState::OutsideParticipation
+                || cell.participation
+                    == alfars_data::legacy::research::ParticipationState::OutsideParticipation
         }));
     }
 

@@ -1,7 +1,7 @@
 //! A-33: charge owners that coexist, rather than summing successive phases.
 use super::{FittedScores, LabError, PREDICTION_ROWS, resource};
-use alfars_data::MissingReason;
-use alfars_data::factor_coverage::DailyFactorCoverage;
+use alfars_contracts::market::missing::MissingReason;
+use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
 use alfars_diag::LabelMissingReason;
 
 #[derive(Debug, serde::Serialize)]
@@ -50,7 +50,8 @@ fn bounded_labels(coverage: &DailyFactorCoverage) -> Result<usize, LabError> {
                 .map_err(resource)?,
             8,
         )?,
-        8 * alfars_data::SNAPSHOT_OWNER_MAX_BYTES + 2 * alfars_data::SNAPSHOT_DECODE_BYTES,
+        8 * alfars_data::legacy::research::SNAPSHOT_OWNER_MAX_BYTES
+            + 2 * alfars_data::legacy::research::SNAPSHOT_DECODE_BYTES,
         1024 * 1024,
     ])
 }
@@ -96,7 +97,7 @@ impl BenchmarkAllocation {
                 3 * size_of::<f64>() + size_of::<usize>() + reason + size_of::<bool>() + label,
             )?,
         ])?;
-        let data = alfars_data::factor_inputs::daily_factor_input_allocation(
+        let data = alfars_data::legacy::research::factor_inputs::daily_factor_input_allocation(
             days,
             assets,
             coverage.fields.len(),
@@ -211,7 +212,7 @@ impl ResearchAllocation {
                 reason + size_of::<bool>() + size_of::<f64>() + size_of::<usize>() + label,
             )?,
         ])?;
-        let data = alfars_data::factor_inputs::daily_factor_input_allocation(
+        let data = alfars_data::legacy::research::factor_inputs::daily_factor_input_allocation(
             days,
             assets,
             coverage.fields.len(),

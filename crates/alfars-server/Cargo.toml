@@ -14,7 +14,6 @@ path = "src/main.rs"
 [dependencies]
 alfars-audit.workspace = true
 alfars-core.workspace = true
-alfars-data.workspace = true
 alfars-lab.workspace = true
 alfars-persistence.workspace = true
 axum.workspace = true

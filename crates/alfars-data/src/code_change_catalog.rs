@@ -622,7 +622,7 @@ mod tests {
         let cat = CodeChangeCatalog::load(BUILTIN_CN_ASHARE_V1).unwrap();
 
         // 1. UniverseLake with CodeChangeCatalog deduplicates retired codes even WITHOUT listed_lt.
-        let lake = crate::universe::UniverseLake::from_root(root.clone())
+        let lake = crate::legacy::research::universe::UniverseLake::from_root(root.clone())
             .with_code_change_catalog(Some(cat));
         let day = Date::from_civil(2014, 7, 1).unwrap();
         let members = lake

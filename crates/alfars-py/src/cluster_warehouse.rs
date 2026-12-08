@@ -250,7 +250,7 @@ impl PyMiningWaveSpec {
     ) -> PyResult<Self> {
         let scope = alfars_expr::FactorResearchScopeId::parse(research_scope_id)
             .map_err(|error| PyValueError::new_err(format!("invalid research scope: {error:?}")))?;
-        let snapshot = alfars_data::MiningDataSnapshotId::parse(data_snapshot_id)
+        let snapshot = alfars_data::legacy::research::MiningDataSnapshotId::parse(data_snapshot_id)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         alfars_distributed::MiningWaveSpec::new(
             research_namespace,

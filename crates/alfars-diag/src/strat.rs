@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, TradingDate};
-use alfars_data::InstrumentId;
 use alfars_expr::FactorResearchScopeId;
 use alfars_strat::{SignalValues, StratBenchmarkDecl, StratCommonLabel, StratInputSnapshot};
 
@@ -302,7 +302,10 @@ impl DiagEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_data::{MissingReason, StableCalendarVersion, StablePanelVersion, StablePriceBasis};
+    use alfars_contracts::market::missing::MissingReason;
+    use alfars_data::legacy::research::{
+        StableCalendarVersion, StablePanelVersion, StablePriceBasis,
+    };
 
     #[test]
     fn strat_benchmark_score_bounded_json_roundtrip() {

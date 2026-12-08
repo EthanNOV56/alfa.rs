@@ -17,6 +17,10 @@ use crate::ingest::tushare::table::{
     AssetTarget, Group, TABLES, TableKind, TableSpec, full_calls, lookup, partition_key,
     prioritized_index_codes, stock_calls,
 };
+use alfars_data::legacy::research::lake_lock::{
+    self as state, FetchState, get_bool, get_str, get_str_list, instances, log_fail, set_bool,
+    set_str, set_str_list, set_u64,
+};
 #[cfg(test)]
 use alfars_data::tushare::hive::partition_file;
 use alfars_data::tushare::hive::{
@@ -26,10 +30,6 @@ use alfars_data::tushare::hive::{
     partition_logical_path, pit_observed_at, publish_file_versioned, read_parquet,
     seed_current_version, select_rows, validate_date_component, validate_path_component,
     write_parquet,
-};
-use alfars_data::tushare::state::{
-    self, FetchState, get_bool, get_str, get_str_list, instances, log_fail, set_bool, set_str,
-    set_str_list, set_u64,
 };
 use anyhow::{Context, Result, bail};
 use arrow::array::{Array, Float64Array, StringArray};
@@ -2077,7 +2077,7 @@ pub fn refresh_backup_listing_date(
         Some("trade_date,ts_code,name,list_date"),
     )?;
     let batch = backup_listing_batch(data)?;
-    alfars_data::tushare::publish_backup_listing(
+    alfars_data::legacy::research::publish_backup_listing(
         &cfg.save_dir,
         trade_date,
         &pit_observed_at(),
@@ -2547,14 +2547,14 @@ fn classification_rows(spec: &TableSpec, batch: &RecordBatch) -> Result<Vec<(Str
     }
     if legacy {
         let mut codes = rows.into_iter().map(|(_, code)| code).collect();
-        alfars_data::tushare::extend_legacy_industry_codes(&mut codes);
+        alfars_data::legacy::research::extend_legacy_industry_codes(&mut codes);
         rows = codes.into_iter().map(|code| ("l2".into(), code)).collect();
     }
     Ok(rows)
 }
 
 fn missing_retired_classifications(cfg: &TushareConfig, root: &Path) -> Result<bool> {
-    for code in alfars_data::tushare::LEGACY_RETIRED_L2_CODES {
+    for code in alfars_data::legacy::research::LEGACY_RETIRED_L2_CODES {
         for flag in ["N", "Y"] {
             let unit = format!("l2_{code}_{flag}");
             if !checkpoint_complete(
@@ -4818,7 +4818,7 @@ mod tests {
         assert_eq!(file_count(&cfg.raw_dir().join("shibor")), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
-            alfars_data::tushare::state::get_u64(
+            alfars_data::legacy::research::lake_lock::get_u64(
                 recovered_state.tables.get("shibor").unwrap(),
                 "rows_total"
             ),
@@ -5098,7 +5098,10 @@ mod tests {
         let product = full_product(&cfg.hive_dir(), "shibor");
         assert_eq!(read_parquet(&product).unwrap().num_rows(), 1);
         assert_eq!(
-            alfars_data::tushare::state::get_u64(state.tables.get("shibor").unwrap(), "rows_total"),
+            alfars_data::legacy::research::lake_lock::get_u64(
+                state.tables.get("shibor").unwrap(),
+                "rows_total"
+            ),
             Some(1)
         );
         assert_eq!(file_count(&cfg.raw_dir().join("shibor")), 2);
@@ -5457,8 +5460,8 @@ mod tests {
     #[test]
     fn tushare_compact_shards_is_idempotent() {
         use crate::ingest::tushare::hive_write::{count_rows_tree, rows_to_batch};
+        use alfars_data::legacy::research::lake_lock::FetchState;
         use alfars_data::tushare::hive::write_parquet;
-        use alfars_data::tushare::state::FetchState;
         let dir = tempfile::tempdir().unwrap();
         let save = dir.path().join("data");
         let cfg = TushareConfig {
@@ -5520,7 +5523,10 @@ mod tests {
             "rerun compact must be idempotent (reject-2 F4)"
         );
         assert_eq!(
-            alfars_data::tushare::state::get_u64(state.tables.get("income").unwrap(), "rows_total"),
+            alfars_data::legacy::research::lake_lock::get_u64(
+                state.tables.get("income").unwrap(),
+                "rows_total"
+            ),
             Some(4)
         );
         let parts = walkdir_parquet(&save.join("hive/income"));
@@ -5531,16 +5537,18 @@ mod tests {
         );
         let entry = state.tables.get("income").unwrap();
         assert_eq!(
-            alfars_data::tushare::state::get_str(entry, "schema_hash").as_deref(),
+            alfars_data::legacy::research::lake_lock::get_str(entry, "schema_hash").as_deref(),
             Some(schema_hash_of(&schema).as_str())
         );
-        assert!(alfars_data::tushare::state::get_str(entry, "last_full_refresh").is_none());
+        assert!(
+            alfars_data::legacy::research::lake_lock::get_str(entry, "last_full_refresh").is_none()
+        );
     }
 
     #[test]
     #[ignore = "requires the repository-local real Tushare stk_holdernumber checkpoint corpus"]
     fn tushare_stk_holdernumber_real_corpus_compaction() {
-        use alfars_data::tushare::state::get_u64;
+        use alfars_data::legacy::research::lake_lock::get_u64;
 
         const TABLE: &str = "stk_holdernumber";
         const KEY: &str = "ann_date";

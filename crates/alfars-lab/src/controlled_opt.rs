@@ -8,7 +8,7 @@ use alfars_book::{
 };
 use alfars_core::time::{ResearchCtx, Timestamp, VisibilityCtx};
 #[cfg(test)]
-use alfars_data::{BenchmarkUniverseSnapshot, DailyReturnSnapshot};
+use alfars_data::legacy::research::{BenchmarkUniverseSnapshot, DailyReturnSnapshot};
 use alfars_executor::serial_matrix::{
     ControlledChunkBudget, ControlledChunkInput, ControlledMatrixSession,
 };
@@ -57,7 +57,7 @@ fn controls() -> LongOnlyControls {
 fn risk_days(
     env: &mut crate::scheduler::LabDataEnv,
     context: ResearchCtx,
-    universe: &alfars_data::universe::UniverseDefinition,
+    universe: &alfars_data::legacy::research::universe::UniverseDefinition,
     dates: &[TradingDate],
     axis: &[u64],
     cap: usize,
@@ -218,12 +218,12 @@ pub(super) fn replay(
     research: &ResearchScoreView<'_>,
     first: usize,
     dates: &[TradingDate],
-    instruments: &[alfars_data::InstrumentId],
+    instruments: &[alfars_core::ids::InstrumentId],
     columns: &[Option<usize>],
     close: &VersionedPanelInput,
     execution: &VersionedPanelInput,
     tradable: &[TradableState],
-    benchmark: &alfars_data::ResearchIndexClose,
+    benchmark: &alfars_data::legacy::research::ResearchIndexClose,
     cost: &alfars_executor::MatrixCostDecl,
     selection: &serde_json::Value,
     cap: usize,

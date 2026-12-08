@@ -8,12 +8,12 @@ use crate::ingest::tushare::hive_write::{
     FULL_DAILY, read_schema, schema_hash_of, walkdir_parquet,
 };
 use crate::ingest::tushare::table::{TABLES, TableKind, TableSpec};
+use alfars_data::legacy::research::lake_lock::{
+    self as state, FetchState, count_failures_24h_for, get_bool, get_str, get_str_list, get_u64,
+};
 use alfars_data::tushare::hive::{
     EMPTY_PART, canonical_partition_value, checked_join_component, checked_partition_exists,
     count_rows, full_product,
-};
-use alfars_data::tushare::state::{
-    self, FetchState, count_failures_24h_for, get_bool, get_str, get_str_list, get_u64,
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -249,7 +249,7 @@ fn check_index_date(
 ) -> Result<TableHealth> {
     let today = state::today_yyyymmdd();
     let key = "trade_date";
-    let insts = alfars_data::tushare::state::instances(entry);
+    let insts = alfars_data::legacy::research::lake_lock::instances(entry);
     let mut missing = Vec::new();
     let mut actual_last = String::new();
     let mut expected_last = String::new();

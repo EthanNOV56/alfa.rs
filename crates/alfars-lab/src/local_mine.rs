@@ -13,7 +13,7 @@ use super::factor_research::FactorBatchTestRequest;
 use super::factor_warehouse::OwnerBytesEncoder;
 use super::{AlfarsLab, FactorResearchProfile, LabError};
 use alfars_core::time::{Frequency, Timestamp, TradingDate};
-use alfars_data::factor_coverage::DailyFactorCoverage;
+use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
 use alfars_mine::provider::{MineProviderProfileV2, ProviderCheckpointStore};
 use alfars_mine::{MinePhase, MinePhaseInputRecord, MineRunRequest, MineRunSourceDecl};
 use alfars_warehouse::{ArtifactWriteContext, FactorWarehouseStore, WarehouseForeignId};
@@ -844,7 +844,7 @@ impl AlfarsLab {
             .universe
             .iter()
             .copied()
-            .map(alfars_data::InstrumentId::new)
+            .map(alfars_core::ids::InstrumentId::new)
             .collect::<Vec<_>>();
         env.local_mine_symbols(&instruments, Some(&coverage))
             .map_err(|e| super::scheduler::data_resource_error("discovery universe", e))?;
@@ -853,14 +853,15 @@ impl AlfarsLab {
             .iter()
             .try_fold(0usize, |sum, d| sum.checked_add(d.members))
             .ok_or_else(|| resource("membership count overflow"))?;
-        let input_retained_bytes = alfars_data::factor_inputs::daily_factor_input_allocation(
-            coverage.days.len(),
-            coverage.symbols.len(),
-            required.len(),
-            members,
-            request.max_task_allocation_bytes,
-        )
-        .map_err(|e| resource(format!("Data allocation: {e:?}")))?;
+        let input_retained_bytes =
+            alfars_data::legacy::research::factor_inputs::daily_factor_input_allocation(
+                coverage.days.len(),
+                coverage.symbols.len(),
+                required.len(),
+                members,
+                request.max_task_allocation_bytes,
+            )
+            .map_err(|e| resource(format!("Data allocation: {e:?}")))?;
         let acquisition_peak = input_retained_bytes
             .checked_add(coverage.largest_partition_allocation_bytes)
             .and_then(|v| v.checked_add(64 * 1024 * 1024))

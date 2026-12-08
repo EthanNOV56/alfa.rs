@@ -538,13 +538,15 @@ relative_path = "documents/szse_rules_2026_citation.txt"
     }
 }
 
-pub fn tushare_daily_two_symbols_returns(anchor: &str) -> crate::DailyReturnSnapshot {
+pub fn tushare_daily_two_symbols_returns(
+    anchor: &str,
+) -> crate::legacy::research::DailyReturnSnapshot {
     tushare_daily_two_symbols_returns_with_expected(anchor).0
 }
 
 pub fn tushare_daily_two_symbols_returns_with_expected(
     anchor: &str,
-) -> (crate::DailyReturnSnapshot, Vec<f64>) {
+) -> (crate::legacy::research::DailyReturnSnapshot, Vec<f64>) {
     let mut fixture = tushare_daily_two_symbols_window(
         anchor,
         Date::from_civil(2024, 1, 2).expect("valid real fixture start"),

@@ -1,6 +1,6 @@
 use super::*;
-use alfars_data::daily_styles::effective_channel;
-use alfars_data::daily_styles::projection_tests::{CAP, real_projection};
+use alfars_data::legacy::research::daily_styles::effective_channel;
+use alfars_data::legacy::research::daily_styles::projection_tests::{CAP, real_projection};
 use std::io::{BufWriter, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
@@ -29,12 +29,14 @@ fn report(year: i32) -> Arc<DailyStyleReport> {
 
 #[test]
 fn risk_normalization_basis_real() {
+    use alfars_core::ids::InstrumentId;
     use alfars_core::time::{ResearchCtx, ResearchCutoff, VisibilityCtx};
-    use alfars_data::{InstrumentId, Master};
-    let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
+    use alfars_data::Master;
+    let _guard = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
         .lock()
         .unwrap();
-    let (mut env, mut universe, _) = alfars_data::factor_coverage::tests::configured_fixture();
+    let (mut env, mut universe, _) =
+        alfars_data::legacy::research::factor_coverage::tests::configured_fixture();
     universe.base = "free_cap_top(4000)".into();
     universe.base_alias = universe.base.clone();
     universe.excludes = vec!["listed_lt:2y".into()];
@@ -45,7 +47,7 @@ fn risk_normalization_basis_real() {
         .unwrap();
     let master = Master::new(&env.archive, &env.registry);
     let pool = env.pool(&master);
-    let cutoff = alfars_data::daily_styles::projection_tests::projection_cutoff();
+    let cutoff = alfars_data::legacy::research::daily_styles::projection_tests::projection_cutoff();
     let visibility = VisibilityCtx::Research(ResearchCtx::new(ResearchCutoff::at(cutoff), 0));
     let times = [
         Timestamp::from_civil_utc(2020, 1, 2, 1, 0, 0, 0).unwrap(),
@@ -268,7 +270,9 @@ fn risk_projected_daily_styles_real_reference() {
             "parent":input.fingerprint(),"report":report.fingerprint()});
         // Exercise the strict return subset independently of style availability.
         // This is a calculation witness, not a change to production C support.
-        let channel = alfars_data::daily_styles::effective_channel(observations, "close").unwrap();
+        let channel =
+            alfars_data::legacy::research::daily_styles::effective_channel(observations, "close")
+                .unwrap();
         let n = observations.symbols().len();
         let h = observations.panel().dates().len();
         let return_rows: Vec<_> = (0..n)
@@ -336,7 +340,8 @@ fn risk_projected_daily_styles_real_reference() {
     }
     assert!(report(2020).covariance_rows(real_projection(2010)).is_err());
     // Same population is the existing ordinary Risk route's numerical lower bound.
-    let (mut env, universe, _) = alfars_data::factor_coverage::tests::configured_fixture();
+    let (mut env, universe, _) =
+        alfars_data::legacy::research::factor_coverage::tests::configured_fixture();
     let master = alfars_data::Master::new(&env.archive, &env.registry);
     let pool = env.pool(&master);
     let visibility =

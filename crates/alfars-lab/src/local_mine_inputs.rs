@@ -1,7 +1,7 @@
 //! Fresh-process planning delegates physical acquisition to Data and keeps
 //! the established Mine participation/label assembly in the scheduler.
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::ResearchCtx;
-use alfars_data::InstrumentId;
 use alfars_mine::{MinePhase, MinePhaseInputRecord, MineRunRequest};
 
 use super::LabError;
@@ -16,7 +16,7 @@ pub(super) fn assemble_local_mine_phase(
     env: &mut LabDataEnv,
     research_ctx: ResearchCtx,
     allocation_grant: u64,
-    coverage: Option<&alfars_data::factor_coverage::DailyFactorCoverage>,
+    coverage: Option<&alfars_data::legacy::research::factor_coverage::DailyFactorCoverage>,
 ) -> Result<MinePhaseInputRecord, LabError> {
     let window = match phase {
         MinePhase::Train => request.train,

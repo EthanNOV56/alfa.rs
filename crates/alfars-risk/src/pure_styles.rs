@@ -451,7 +451,7 @@ impl RiskService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_data::daily_styles::tests::{CAP, real_input, suspension_input};
+    use alfars_data::legacy::research::daily_styles::tests::{CAP, real_input, suspension_input};
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -617,10 +617,11 @@ mod tests {
         for (month, day, warmup, symbol, accepts) in
             [(1, 2, 0, "600482.SH", true), (4, 23, 5, "600816.SH", false)]
         {
-            let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
+            let _guard = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
                 .lock()
                 .unwrap();
-            let (mut env, universe, _) = alfars_data::factor_coverage::tests::configured_fixture();
+            let (mut env, universe, _) =
+                alfars_data::legacy::research::factor_coverage::tests::configured_fixture();
             let pool = env.pool(&Master::new(&env.archive, &env.registry));
             let visibility = VisibilityCtx::Research(ResearchCtx::new(
                 ResearchCutoff::at(Timestamp::from_civil_utc(2026, 10, 2, 0, 0, 0, 0).unwrap()),

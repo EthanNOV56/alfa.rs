@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use alfars_core::ids::DatasetHandle;
 use alfars_core::time::{DateRange, Frequency, Timestamp};
-use alfars_data::DatasetHandle;
 
 use super::ast::Expr;
 use super::checked::{CheckedExpr, OperatorConstructionClosureEntry};
@@ -1392,7 +1392,7 @@ mod warehouse_tests {
         FactorCandidate, FactorDefinition, FactorReleaseDependency, UniverseSelectionDecl,
         parse_expression,
     };
-    use alfars_data::DatasetHandle;
+    use alfars_core::ids::DatasetHandle;
 
     fn gate() -> GateEvidence {
         GateEvidence {

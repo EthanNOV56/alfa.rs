@@ -1,7 +1,9 @@
 //! Genuine Data/Risk owners; prior holdings are actual solved portfolios.
 use super::*;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
-use alfars_data::{DailyReturnSnapshot, DailyStyleProjection, InstrumentId, Master};
+use alfars_data::Master;
+use alfars_data::legacy::research::{DailyReturnSnapshot, DailyStyleProjection};
 use alfars_risk::{DailyStyleDeclaration, LedoitWolfDeclaration, RiskService};
 use std::io::{BufWriter, Write};
 use std::process::{Command, Stdio};
@@ -19,10 +21,11 @@ struct Case {
 }
 
 fn acquire(top: bool, age_filter: bool, modern: bool, held: &[InstrumentId]) -> Case {
-    let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
+    let _guard = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
         .lock()
         .unwrap();
-    let (mut env, mut universe, _) = alfars_data::factor_coverage::tests::configured_fixture();
+    let (mut env, mut universe, _) =
+        alfars_data::legacy::research::factor_coverage::tests::configured_fixture();
     if top {
         universe.base = "free_cap_top(4000)".into();
         universe.base_alias = universe.base.clone();
@@ -39,7 +42,7 @@ fn acquire(top: bool, age_filter: bool, modern: bool, held: &[InstrumentId]) -> 
     };
     let master = Master::new(&env.archive, &env.registry);
     let pool = env.pool(&master);
-    let cutoff = alfars_data::daily_styles::projection_tests::projection_cutoff();
+    let cutoff = alfars_data::legacy::research::daily_styles::projection_tests::projection_cutoff();
     let visibility = VisibilityCtx::Research(ResearchCtx::new(ResearchCutoff::at(cutoff), 0));
     let at = if modern {
         Timestamp::from_civil_utc(2024, 6, 17, 1, 0, 0, 0).unwrap()
@@ -95,8 +98,11 @@ fn acquire(top: bool, age_filter: bool, modern: bool, held: &[InstrumentId]) -> 
         )
         .unwrap();
     let n = styles.asset_keys().len();
-    let channel =
-        alfars_data::daily_styles::effective_channel(projection.observations(), "close").unwrap();
+    let channel = alfars_data::legacy::research::daily_styles::effective_channel(
+        projection.observations(),
+        "close",
+    )
+    .unwrap();
     let offset = channel.values.len() - n;
     let mut prices = vec![None; n];
     for &i in projection.eligible_rows() {

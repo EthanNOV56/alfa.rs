@@ -925,7 +925,7 @@ pub struct AssembledDataEnv {
     /// Product family (`Stock` | `Fund`) declared for each registered Tushare source.
     pub tushare_products: BTreeMap<String, TushareProduct>,
     security_code_histories:
-        BTreeMap<String, Arc<super::security_code_history::SecurityCodeHistory>>,
+        BTreeMap<String, Arc<crate::legacy::research::security_code_history::SecurityCodeHistory>>,
     code_change_catalogs: BTreeMap<String, Arc<super::CodeChangeCatalog>>,
     pub datasets: Vec<(String, DatasetHandle)>,
     /// Dataset registry key -> its declared physical source key. Auxiliary
@@ -1079,32 +1079,6 @@ impl AssembledDataEnv {
         })
     }
 
-    /// Universe ingredients must come from the same configured source as the
-    /// daily calendar. A process-wide fetch default can point at another lake.
-    pub fn universe_lake(&self) -> Result<super::universe::UniverseLake, DataError> {
-        self.universe_lake_as_of(None)
-    }
-
-    pub fn universe_lake_as_of(
-        &self,
-        inclusive_as_of: Option<alfars_core::time::Timestamp>,
-    ) -> Result<super::universe::UniverseLake, DataError> {
-        let calendar = self.bound_calendar()?;
-        let source = calendar.lineage().source();
-        let root = self.tushare_roots.get(source).ok_or_else(|| {
-            config_err(format!(
-                "universe calendar source {source:?} is not a configured Tushare lake"
-            ))
-        })?;
-        super::universe::UniverseLake::from_root(root.into())
-            .with_code_change_catalog(self.code_change_catalog(source).cloned())
-            .with_security_code_history(
-                self.security_code_history(source).cloned(),
-                inclusive_as_of,
-            )
-            .map_err(|error| config_err(error.to_string()))
-    }
-
     pub fn tushare_dataset_product(&self, dataset_name: &str) -> Option<TushareProduct> {
         let source_name = self.dataset_sources.get(dataset_name)?;
         self.tushare_products.get(source_name).copied()
@@ -1113,7 +1087,7 @@ impl AssembledDataEnv {
     pub fn security_code_history(
         &self,
         source: &str,
-    ) -> Option<&Arc<super::security_code_history::SecurityCodeHistory>> {
+    ) -> Option<&Arc<crate::legacy::research::security_code_history::SecurityCodeHistory>> {
         self.security_code_histories.get(source)
     }
 
@@ -1125,7 +1099,10 @@ impl AssembledDataEnv {
         &self,
         source: &str,
         inclusive_as_of: Option<alfars_core::time::Timestamp>,
-    ) -> Result<Option<super::SecurityCodeHistorySnapshot>, DataError> {
+    ) -> Result<
+        Option<crate::legacy::research::security_code_history::SecurityCodeHistorySnapshot>,
+        DataError,
+    > {
         self.security_code_history(source)
             .map(|owner| {
                 let as_of = inclusive_as_of.ok_or_else(|| {
@@ -1150,7 +1127,9 @@ impl AssembledDataEnv {
         simultaneous_snapshots: usize,
         cap: u64,
     ) -> Result<u64, DataError> {
-        use super::security_code_history::{SNAPSHOT_DECODE_BYTES, SNAPSHOT_OWNER_MAX_BYTES};
+        use crate::legacy::research::security_code_history::{
+            SNAPSHOT_DECODE_BYTES, SNAPSHOT_OWNER_MAX_BYTES,
+        };
         if self.security_code_history(source).is_none() {
             return Ok(0);
         }
@@ -1631,13 +1610,14 @@ pub fn assemble(config: &StartupConfig) -> Result<AssembledDataEnv, DataError> {
         ) {
             (None, None) => {}
             (Some(path), Some(digest)) if source.kind == SourceKind::Tushare => {
-                let owner = super::security_code_history::load_security_code_history(
-                    Path::new(path),
-                    digest,
-                    &source.name,
-                    second,
-                    super::security_code_history::ACQUISITION_MAX_BYTES,
-                )?;
+                let owner =
+                    crate::legacy::research::security_code_history::load_security_code_history(
+                        Path::new(path),
+                        digest,
+                        &source.name,
+                        second,
+                        crate::legacy::research::security_code_history::ACQUISITION_MAX_BYTES,
+                    )?;
                 if security_code_histories
                     .insert(source.name.clone(), owner)
                     .is_some()

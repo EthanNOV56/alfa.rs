@@ -37,7 +37,8 @@ fn json_encoded_len<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize, La
 
 use sha2::{Digest, Sha256};
 
-use alfars_data::{DatasetRegistry, MissingReason};
+use alfars_contracts::market::missing::MissingReason;
+use alfars_data::DatasetRegistry;
 use alfars_diag::{StrictFactorTestBinding, StrictFactorTestReport};
 use alfars_expr::{
     CheckedFactorReleaseInput, CommittedAdmissionEvidence, CommittedAdmissionInput,

@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::scheduler;
+use alfars_contracts::market::missing::MissingReason;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp};
-use alfars_data::factor_coverage::{DailyFactorCoverage, tests::REAL_LAKE};
-use alfars_data::{
-    AssembledDataEnv, FieldName, InstrumentId, MissingReason, Panel, PanelPriceBasis,
-};
+use alfars_data::legacy::research::factor_coverage::{DailyFactorCoverage, tests::REAL_LAKE};
+use alfars_data::{AssembledDataEnv, FieldName, Panel, PanelPriceBasis};
 use alfars_expr::eval::{EvalEngine, ExprInput, Participation, PreparedEvalRequest};
 use alfars_expr::registry::FactorId;
 use alfars_expr::{CheckedExpr, OperatorRegistry, parse_checked_expression};
@@ -41,7 +41,8 @@ fn required_fields() -> BTreeMap<String, String> {
 }
 
 fn coverage_fixture(windows: &[DateRange]) -> (AssembledDataEnv, Vec<DailyFactorCoverage>) {
-    let (env, mut universe, _) = alfars_data::factor_coverage::tests::configured_fixture();
+    let (env, mut universe, _) =
+        alfars_data::legacy::research::factor_coverage::tests::configured_fixture();
     let lake = env.universe_lake().unwrap();
     universe.name = "named-mine-anniversary-real".into();
     universe.base = "free_cap_top(4000)".into();
@@ -134,11 +135,12 @@ fn capture(
             )
         })
         .collect::<Vec<_>>();
-    let expected_fingerprint = alfars_data::universe::UniverseLake::participation_fingerprint(
-        &coverage.universe.base,
-        &coverage.universe.excludes,
-        &expected,
-    );
+    let expected_fingerprint =
+        alfars_data::legacy::research::universe::UniverseLake::participation_fingerprint(
+            &coverage.universe.base,
+            &coverage.universe.excludes,
+            &expected,
+        );
     drop(lake);
     let inputs = env
         .materialize_daily_factor_inputs(

@@ -2,7 +2,7 @@
 //! scores or repeating selection/training. No portfolio result is produced.
 use super::*;
 use alfars_core::time::{Date, SystemClock, Timestamp};
-use alfars_data::factor_inputs::daily_factor_input_allocation;
+use alfars_data::legacy::research::factor_inputs::daily_factor_input_allocation;
 use serde::ser::SerializeMap;
 use std::io::Write;
 
@@ -30,7 +30,7 @@ impl Write for SupportWriter {
 }
 
 struct ClosureTerms<'a> {
-    exchange: &'a alfars_data::ShareExchangeSnapshot,
+    exchange: &'a alfars_data::legacy::research::ShareExchangeSnapshot,
     symbols: &'a BTreeSet<String>,
     start: Date,
     end: Date,
@@ -47,7 +47,7 @@ impl serde::Serialize for ClosureTerms<'_> {
 }
 
 struct BenchmarkSources<'a> {
-    owner: &'a alfars_data::ResearchBenchmarkDependencies,
+    owner: &'a alfars_data::legacy::research::ResearchBenchmarkDependencies,
     dates: &'a [TradingDate],
 }
 
@@ -72,7 +72,9 @@ pub(super) fn caller_envelope(
     model_bytes: usize,
 ) -> (usize, usize) {
     let cells = mul(dates, assets).unwrap();
-    let cell_bytes = 2 * (size_of::<f64>() + size_of::<Option<alfars_data::MissingReason>>())
+    let cell_bytes = 2
+        * (size_of::<f64>()
+            + size_of::<Option<alfars_contracts::market::missing::MissingReason>>())
         + size_of::<Option<f64>>()
         + size_of::<Option<alfars_diag::LabelMissingReason>>();
     let planes = sum(&[
@@ -103,7 +105,7 @@ pub(super) fn caller_envelope(
 fn caller_bound(
     plan: &crate::strat_catalog_source::StratCatalogPlanSummary,
     frozen: crate::strat_catalog_source::CatalogInputs<'_>,
-    coverage: &alfars_data::factor_coverage::DailyFactorCoverage,
+    coverage: &alfars_data::legacy::research::factor_coverage::DailyFactorCoverage,
     required: &BTreeMap<String, String>,
     label_version: &StablePanelVersion,
     dates: &[TradingDate],
@@ -185,7 +187,7 @@ fn caller_bound(
 fn native_caller_bound(
     plan: &crate::strat_catalog_source::StratCatalogPlanSummary,
     frozen: crate::strat_catalog_source::CatalogInputs<'_>,
-    coverage: &alfars_data::factor_coverage::DailyFactorCoverage,
+    coverage: &alfars_data::legacy::research::factor_coverage::DailyFactorCoverage,
     required: &BTreeMap<String, String>,
     assets: usize,
     calendar: &alfars_data::PanelCalendarLineage,
@@ -194,13 +196,13 @@ fn native_caller_bound(
         calendar.source(),
         calendar.market(),
         match calendar.kind() {
-            alfars_data::CalendarKind::Trading => "trading",
-            alfars_data::CalendarKind::Publication => "publication",
-            alfars_data::CalendarKind::ConnectChannel => "connect_channel",
+            alfars_core::time::CalendarKind::Trading => "trading",
+            alfars_core::time::CalendarKind::Publication => "publication",
+            alfars_core::time::CalendarKind::ConnectChannel => "connect_channel",
         },
         match calendar.version() {
-            alfars_data::CalendarVersion::Official => "official",
-            alfars_data::CalendarVersion::Forecast => "forecast",
+            alfars_core::time::CalendarVersion::Official => "official",
+            alfars_core::time::CalendarVersion::Forecast => "forecast",
         },
         calendar.published_at().micros(),
         calendar.rule_schema(),
@@ -298,12 +300,12 @@ fn research_coverage_identity_diagnostic_real() {
     let audit = alfars_audit::AuditEngine::new(
         clock.as_ref(),
         alfars_audit::SignerHandle::new(),
-        alfars_data::StorageHandle(0),
+        alfars_core::ids::StorageHandle(0),
     );
     let mut lab = AlfarsLab::new(
         clock,
         alfars_persistence::PersistenceStore::new(
-            alfars_data::StorageHandle(0),
+            alfars_core::ids::StorageHandle(0),
             "coverage-identity-diagnostic".into(),
         ),
         audit,
@@ -352,7 +354,9 @@ fn research_coverage_identity_diagnostic_real() {
     assert!(coverage.listing_source.is_some());
     assert!(coverage.symbols.iter().any(|symbol| symbol == "000022.SZ"));
     if mode == "short" {
-        use alfars_data::factor_coverage::{DailyFactorCoverage, ExecutionFingerprintVersion};
+        use alfars_data::legacy::research::factor_coverage::{
+            DailyFactorCoverage, ExecutionFingerprintVersion,
+        };
         assert_eq!(
             coverage.execution_fingerprint_version,
             ExecutionFingerprintVersion::HistoricalV5
@@ -480,12 +484,12 @@ fn research_replay_market_allocation_real() {
     let audit = alfars_audit::AuditEngine::new(
         clock.as_ref(),
         alfars_audit::SignerHandle::new(),
-        alfars_data::StorageHandle(0),
+        alfars_core::ids::StorageHandle(0),
     );
     let mut lab = AlfarsLab::new(
         clock,
         alfars_persistence::PersistenceStore::new(
-            alfars_data::StorageHandle(0),
+            alfars_core::ids::StorageHandle(0),
             "replay-allocation-real".into(),
         ),
         audit,
@@ -607,14 +611,15 @@ fn market_allocation(
     let membership_grant = coverage_grant
         - 2 * alfars_core::codec::canonical_json::canonical_json_exact_len(&(&coverage, &required))
             .expect("canonical json len"); // policy: allow-expect
-    let membership_bytes = alfars_data::factor_inputs::research_membership_allocation(
-        &coverage,
-        membership_window,
-        membership_grant,
-    )
-    .unwrap();
+    let membership_bytes =
+        alfars_data::legacy::research::factor_inputs::research_membership_allocation(
+            &coverage,
+            membership_window,
+            membership_grant,
+        )
+        .expect("membership allocation"); // policy: allow-expect
     assert_eq!(
-        alfars_data::factor_inputs::research_membership_allocation(
+        alfars_data::legacy::research::factor_inputs::research_membership_allocation(
             &coverage,
             membership_window,
             membership_bytes,
@@ -623,7 +628,7 @@ fn market_allocation(
         membership_bytes
     );
     assert!(
-        alfars_data::factor_inputs::research_membership_allocation(
+        alfars_data::legacy::research::factor_inputs::research_membership_allocation(
             &coverage,
             membership_window,
             membership_bytes - 1,

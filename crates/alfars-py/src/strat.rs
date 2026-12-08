@@ -590,7 +590,7 @@ impl PyStratFactorBenchmark {
             .instruments
             .iter()
             .copied()
-            .map(alfars_data::InstrumentId::as_u64)
+            .map(alfars_core::ids::InstrumentId::as_u64)
             .collect()
     }
     #[getter]
@@ -840,7 +840,7 @@ impl PyStratLgbmResearch {
             None => insts
                 .iter()
                 .copied()
-                .map(alfars_data::InstrumentId::as_u64)
+                .map(alfars_core::ids::InstrumentId::as_u64)
                 .collect(),
             Some(order) => order.into_iter().map(|i| insts[i].as_u64()).collect(),
         }
@@ -1107,7 +1107,7 @@ impl PyStratLinearResearch {
             None => insts
                 .iter()
                 .copied()
-                .map(alfars_data::InstrumentId::as_u64)
+                .map(alfars_core::ids::InstrumentId::as_u64)
                 .collect(),
             Some(order) => order.into_iter().map(|i| insts[i].as_u64()).collect(),
         }
@@ -1299,7 +1299,7 @@ impl PyStratPreview {
             None => insts
                 .iter()
                 .copied()
-                .map(alfars_data::InstrumentId::as_u64)
+                .map(alfars_core::ids::InstrumentId::as_u64)
                 .collect(),
             Some(order) => order.into_iter().map(|i| insts[i].as_u64()).collect(),
         }
@@ -1449,7 +1449,7 @@ impl PyStrat {
             .instruments
             .iter()
             .copied()
-            .map(alfars_data::InstrumentId::as_u64)
+            .map(alfars_core::ids::InstrumentId::as_u64)
             .collect()
     }
 

@@ -13,8 +13,8 @@ use super::strat_label::{
 };
 use super::strat_linear_research::prepare_feature_matrix;
 use super::{AlfarsLab, LabError, StratPreview};
+use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::DateRange;
-use alfars_data::MissingReason;
 use alfars_diag::FactorLabelEvidence;
 use alfars_strat::{
     FeatureTransformKind, LgbmTrainingDecl, PreviewMethod, ResearchLgbmParams, StratError,
@@ -276,9 +276,9 @@ impl AlfarsLab {
 
 #[derive(Debug)]
 struct LibraryExecutionOrigin {
-    termination_notices: Option<Arc<alfars_data::TerminationNoticeSnapshot>>,
+    termination_notices: Option<Arc<alfars_data::legacy::research::TerminationNoticeSnapshot>>,
     selection: ResearchSelection,
-    coverage: alfars_data::factor_coverage::DailyFactorCoverage,
+    coverage: alfars_data::legacy::research::factor_coverage::DailyFactorCoverage,
     required_fields: BTreeMap<String, String>,
     calculation_window: DateRange,
     inference_window: DateRange,
@@ -369,11 +369,11 @@ fn factor_benchmark_pair_owner_bytes(
         ),
         (
             left.instruments.capacity(),
-            size_of::<alfars_data::InstrumentId>(),
+            size_of::<alfars_core::ids::InstrumentId>(),
         ),
         (
             right.instruments.capacity(),
-            size_of::<alfars_data::InstrumentId>(),
+            size_of::<alfars_core::ids::InstrumentId>(),
         ),
         (label.panel.values.capacity(), size_of::<Option<f64>>()),
         (
@@ -386,7 +386,7 @@ fn factor_benchmark_pair_owner_bytes(
         ),
         (
             label.panel.instruments.capacity(),
-            size_of::<alfars_data::InstrumentId>(),
+            size_of::<alfars_core::ids::InstrumentId>(),
         ),
     ]
     .into_iter()
@@ -813,8 +813,8 @@ fn unavailable(factors: &[&FactorValueRecord], cell: usize) -> Option<MissingRea
 }
 
 pub(crate) fn check_label_version(
-    label: &alfars_data::StablePanelVersion,
-    feature: &alfars_data::StablePanelVersion,
+    label: &alfars_data::legacy::research::StablePanelVersion,
+    feature: &alfars_data::legacy::research::StablePanelVersion,
 ) -> Result<(), LabError> {
     check_label_version_with_pool(label, feature, None)
 }
@@ -1382,10 +1382,8 @@ mod tests {
     use alfars_core::time::{
         Date, Frequency, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx,
     };
-    use alfars_data::{
-        FieldName, Master, PanelInput, PanelPriceBasis, PanelSpec, StablePanelVersion, SyncMode,
-        Usage,
-    };
+    use alfars_data::legacy::research::StablePanelVersion;
+    use alfars_data::{FieldName, Master, PanelInput, PanelPriceBasis, PanelSpec, SyncMode, Usage};
 
     #[test]
     fn strat_research_label_version_real_data() {

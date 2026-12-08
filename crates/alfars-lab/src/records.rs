@@ -4,11 +4,12 @@
 
 use std::collections::HashMap;
 
+use alfars_core::ids::{DataVersion, InstrumentId, SchemaVersion};
+use alfars_core::time::{CalendarKind, CalendarVersion};
 use alfars_core::time::{Date, DateRange, Frequency, Timestamp, TradingDate};
 use alfars_data::{
-    AdjustmentAnchor, CalendarKind, CalendarVersion, DataError, DataVersion, DatasetRegistry,
-    FieldName, InstrumentId, PanelCalendarLineage, PanelInputLineage, PanelPriceBasis,
-    PanelVersion, PanelWire, PoolSnapshotVersion, SchemaVersion,
+    AdjustmentAnchor, DataError, DatasetRegistry, FieldName, PanelCalendarLineage,
+    PanelInputLineage, PanelPriceBasis, PanelVersion, PanelWire, PoolSnapshotVersion,
 };
 use alfars_executor::research::BacktestReport;
 use alfars_executor::{
@@ -103,15 +104,17 @@ pub struct StablePanelVersion {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_panel_code_history"
     )]
-    pub security_code_history: Option<alfars_data::SecurityCodeHistorySnapshot>,
+    pub security_code_history: Option<alfars_data::legacy::research::SecurityCodeHistorySnapshot>,
     pub fingerprint: String,
 }
 
 fn deserialize_panel_code_history<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<alfars_data::SecurityCodeHistorySnapshot>, D::Error> {
-    <alfars_data::SecurityCodeHistorySnapshot as serde::Deserialize>::deserialize(deserializer)
-        .map(Some)
+) -> Result<Option<alfars_data::legacy::research::SecurityCodeHistorySnapshot>, D::Error> {
+    <alfars_data::legacy::research::SecurityCodeHistorySnapshot as serde::Deserialize>::deserialize(
+        deserializer,
+    )
+    .map(Some)
 }
 
 fn record_error(reason: impl Into<String>) -> DataError {
@@ -147,13 +150,13 @@ fn splitmix64_panel(mut x: u64) -> u64 {
 }
 
 #[inline]
-fn missing_tag(m: Option<&alfars_data::MissingReason>) -> u64 {
+fn missing_tag(m: Option<&alfars_contracts::market::missing::MissingReason>) -> u64 {
     match m {
         None => 0,
-        Some(alfars_data::MissingReason::Missing) => 1,
-        Some(alfars_data::MissingReason::NotTradable) => 2,
-        Some(alfars_data::MissingReason::Zero) => 3,
-        Some(alfars_data::MissingReason::NotInUniverse) => 4,
+        Some(alfars_contracts::market::missing::MissingReason::Missing) => 1,
+        Some(alfars_contracts::market::missing::MissingReason::NotTradable) => 2,
+        Some(alfars_contracts::market::missing::MissingReason::Zero) => 3,
+        Some(alfars_contracts::market::missing::MissingReason::NotInUniverse) => 4,
     }
 }
 
@@ -229,10 +232,17 @@ fn lag_panel_core_to_wire(panel: &alfars_data::PanelCore) -> Result<PanelWire, D
     // Row 0: blanked by 1-session lag, preserving NotInUniverse mask cells.
     for m in &src_miss[..n_inst] {
         values.push(None);
-        if matches!(m, Some(alfars_data::MissingReason::NotInUniverse)) {
-            missing.push(Some(alfars_data::MissingReason::NotInUniverse));
+        if matches!(
+            m,
+            Some(alfars_contracts::market::missing::MissingReason::NotInUniverse)
+        ) {
+            missing.push(Some(
+                alfars_contracts::market::missing::MissingReason::NotInUniverse,
+            ));
         } else {
-            missing.push(Some(alfars_data::MissingReason::Missing));
+            missing.push(Some(
+                alfars_contracts::market::missing::MissingReason::Missing,
+            ));
         }
     }
     // Rows 1..T: shifted directly from rows 0..T-1 in one contiguous pass.
@@ -243,7 +253,9 @@ fn lag_panel_core_to_wire(panel: &alfars_data::PanelCore) -> Result<PanelWire, D
             missing.push(None);
         } else {
             values.push(None);
-            missing.push(m.clone().or(Some(alfars_data::MissingReason::Missing)));
+            missing.push(m.clone().or(Some(
+                alfars_contracts::market::missing::MissingReason::Missing,
+            )));
         }
     }
     Ok(PanelWire {
@@ -428,7 +440,7 @@ pub enum FactorResearchPriceCoordinate {
 pub struct FactorBacktestSpec {
     pub schema_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub share_exchange: Option<alfars_data::ShareExchangeSnapshot>,
+    pub share_exchange: Option<alfars_data::legacy::research::ShareExchangeSnapshot>,
     pub expected_factor_id: String,
     pub expected_base_factor_key: String,
     pub expected_market: String,
@@ -515,7 +527,7 @@ impl FactorBacktestSpec {
         struct FixedTestDeclaration<'a> {
             schema_version: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
-            share_exchange: &'a Option<alfars_data::ShareExchangeSnapshot>,
+            share_exchange: &'a Option<alfars_data::legacy::research::ShareExchangeSnapshot>,
             expected_market: &'a str,
             bins: usize,
             engine: FactorBacktestEngine,
@@ -701,7 +713,7 @@ pub struct FactorBacktestRecord {
     pub dates: Vec<TradingDate>,
     pub instruments: Vec<InstrumentId>,
     pub factor_version_seq: usize,
-    pub factor_input_version: alfars_data::StablePanelVersion,
+    pub factor_input_version: alfars_data::legacy::research::StablePanelVersion,
     pub mask_fingerprint: Option<String>,
     pub cutoff_fingerprint: String,
     pub generation: u64,
@@ -712,7 +724,7 @@ pub struct FactorBacktestRecord {
     pub qcut_labels: QcutLabels,
     pub long_short_weights: FactorWeightMatrix,
     pub weight_execution: FactorWeightExecution,
-    pub state: alfars_data::DailyTradableState,
+    pub state: alfars_data::legacy::research::DailyTradableState,
     pub result: SerialFactorResult,
     pub evaluation: ChronologicalEvaluationRecord,
     pub resource_plan: FactorBacktestResourcePlan,
@@ -1156,7 +1168,7 @@ impl alfars_diag::BacktestEvidence for FactorBacktestRecord {
         &self.qcut_labels
     }
 
-    fn state(&self) -> &alfars_data::DailyTradableState {
+    fn state(&self) -> &alfars_data::legacy::research::DailyTradableState {
         &self.state
     }
 
@@ -1749,7 +1761,7 @@ pub struct FactorValueRecord {
     market: String,
     panel: PanelWire,
     input_version: StablePanelVersion,
-    stable_input_version: alfars_data::StablePanelVersion,
+    stable_input_version: alfars_data::legacy::research::StablePanelVersion,
     version_seq: usize,
     provenance: FactorValueProvenance,
     direction: String,
@@ -1793,7 +1805,8 @@ impl FactorValueRecord {
         let cells = self.panel.values.capacity().max(self.panel.values.len()) as u64;
         let cell_bytes = cells.saturating_mul(
             (std::mem::size_of::<Option<f64>>()
-                + std::mem::size_of::<Option<alfars_data::MissingReason>>()) as u64,
+                + std::mem::size_of::<Option<alfars_contracts::market::missing::MissingReason>>())
+                as u64,
         );
         let axes_bytes = (self.panel.dates.capacity() as u64)
             .saturating_mul(std::mem::size_of::<TradingDate>() as u64)
@@ -1851,7 +1864,7 @@ impl FactorValueRecord {
     pub fn attach_cached_cells(
         mut self,
         values: Vec<Option<f64>>,
-        missing: Vec<Option<alfars_data::MissingReason>>,
+        missing: Vec<Option<alfars_contracts::market::missing::MissingReason>>,
     ) -> Result<Self, DataError> {
         let expected_cells = self
             .panel
@@ -1939,7 +1952,7 @@ impl FactorValueRecord {
     pub fn with_postprocessed_panel(
         &self,
         values: Vec<Option<f64>>,
-        missing: Vec<Option<alfars_data::MissingReason>>,
+        missing: Vec<Option<alfars_contracts::market::missing::MissingReason>>,
         normalization: String,
     ) -> Result<Self, DataError> {
         let cells = self.panel.values.len();
@@ -2066,10 +2079,11 @@ impl FactorValueRecord {
         }
         let sign = if direction == "reverse" { -1.0 } else { 1.0 };
         let mut values: Vec<Option<f64>> = vec![None; cells];
-        let mut missing: Vec<Option<alfars_data::MissingReason>> = vec![None; cells];
+        let mut missing: Vec<Option<alfars_contracts::market::missing::MissingReason>> =
+            vec![None; cells];
         if apply_lag {
             for c in 0..n_assets {
-                missing[c] = Some(alfars_data::MissingReason::Missing);
+                missing[c] = Some(alfars_contracts::market::missing::MissingReason::Missing);
             }
             for t in 1..n_dates {
                 let src_off = (t - 1) * n_assets;
@@ -2079,7 +2093,8 @@ impl FactorValueRecord {
                     if v.is_finite() {
                         values[dst_off + c] = Some(sign * v);
                     } else {
-                        missing[dst_off + c] = Some(alfars_data::MissingReason::Missing);
+                        missing[dst_off + c] =
+                            Some(alfars_contracts::market::missing::MissingReason::Missing);
                     }
                 }
             }
@@ -2092,14 +2107,14 @@ impl FactorValueRecord {
                 ));
             }
             for c in 0..n_assets {
-                missing[c] = Some(alfars_data::MissingReason::Missing);
+                missing[c] = Some(alfars_contracts::market::missing::MissingReason::Missing);
             }
             for idx in n_assets..cells {
                 let v = raw_values[idx];
                 if v.is_finite() {
                     values[idx] = Some(sign * v);
                 } else {
-                    missing[idx] = Some(alfars_data::MissingReason::Missing);
+                    missing[idx] = Some(alfars_contracts::market::missing::MissingReason::Missing);
                 }
             }
         }
@@ -2125,7 +2140,7 @@ impl FactorValueRecord {
             security_code_history: None,
             fingerprint: panel_fp.clone(),
         };
-        let stable_input_version = alfars_data::StablePanelVersion {
+        let stable_input_version = alfars_data::legacy::research::StablePanelVersion {
             schema_version: "stable-panel-version.v1".to_string(),
             market: market.clone(),
             frequency_code: "1d".to_string(),
@@ -2134,7 +2149,7 @@ impl FactorValueRecord {
             instruments,
             inputs: Vec::new(),
             as_of_micros: as_of.micros(),
-            calendar: alfars_data::StableCalendarVersion {
+            calendar: alfars_data::legacy::research::StableCalendarVersion {
                 source_name: calendar.source().to_string(),
                 market: calendar.market().to_string(),
                 calendar_kind: match calendar.kind() {
@@ -2154,7 +2169,7 @@ impl FactorValueRecord {
             },
             universe: None,
             participation_fingerprint: None,
-            price_basis: alfars_data::StablePriceBasis::Raw,
+            price_basis: alfars_data::legacy::research::StablePriceBasis::Raw,
             security_code_history: None,
             methodology_version: None,
             fingerprint: panel_fp.clone(),
@@ -2206,12 +2221,12 @@ impl FactorValueRecord {
         dates: Vec<TradingDate>,
         instruments: Vec<InstrumentId>,
         raw_values: &[f64],
-        raw_missing: &[Option<alfars_data::MissingReason>],
+        raw_missing: &[Option<alfars_contracts::market::missing::MissingReason>],
         name: String,
         market: String,
         as_of_micros: u64,
         calendar: StableCalendarLineage,
-        stable_calendar: alfars_data::StableCalendarVersion,
+        stable_calendar: alfars_data::legacy::research::StableCalendarVersion,
     ) -> Result<Self, DataError> {
         let n_dates = dates.len();
         let n_assets = instruments.len();
@@ -2229,7 +2244,9 @@ impl FactorValueRecord {
                 missing.push(None);
             } else {
                 values.push(None);
-                missing.push(m.clone().or(Some(alfars_data::MissingReason::Missing)));
+                missing.push(m.clone().or(Some(
+                    alfars_contracts::market::missing::MissingReason::Missing,
+                )));
             }
         }
         let panel = PanelWire {
@@ -2253,7 +2270,7 @@ impl FactorValueRecord {
             security_code_history: None,
             fingerprint: panel_fp.clone(),
         };
-        let stable_input_version = alfars_data::StablePanelVersion {
+        let stable_input_version = alfars_data::legacy::research::StablePanelVersion {
             schema_version: "stable-panel-version.v1".to_string(),
             market: market.clone(),
             frequency_code: "1d".to_string(),
@@ -2265,7 +2282,7 @@ impl FactorValueRecord {
             calendar: stable_calendar,
             universe: None,
             participation_fingerprint: None,
-            price_basis: alfars_data::StablePriceBasis::Raw,
+            price_basis: alfars_data::legacy::research::StablePriceBasis::Raw,
             security_code_history: None,
             methodology_version: None,
             fingerprint: panel_fp.clone(),
@@ -2518,7 +2535,7 @@ impl FactorValueRecord {
         &self.input_version
     }
 
-    pub fn stable_input_version(&self) -> &alfars_data::StablePanelVersion {
+    pub fn stable_input_version(&self) -> &alfars_data::legacy::research::StablePanelVersion {
         &self.stable_input_version
     }
 
@@ -3011,10 +3028,11 @@ mod stored_plan_tests {
 #[cfg(test)]
 mod q1_record_tests {
     use super::*;
+    use alfars_core::ids::{SchemaVersion, SourceId, StorageHandle};
+    use alfars_core::time::{CalendarKind, CalendarVersion};
     use alfars_data::{
-        AssetClass, CalendarKind, CalendarVersion, CaliberDecl, CanonicalFieldCatalog,
-        DatasetDescriptor, DisclosureDecl, PanelCalendarLineage, PanelCore, PanelInputLineage,
-        PanelPriceBasis, PanelVersion, PitRule, SchemaVersion, SourceId, StorageHandle,
+        AssetClass, CaliberDecl, CanonicalFieldCatalog, DatasetDescriptor, DisclosureDecl,
+        PanelCalendarLineage, PanelCore, PanelInputLineage, PanelPriceBasis, PanelVersion, PitRule,
     };
 
     /// CR-201 P2 §3.5: a Q1 panel produces a format-3 / lag-0 factor value
@@ -3138,7 +3156,7 @@ mod q1_record_tests {
             None,
         )
         .expect("Q1 FactorValue");
-        let wire = alfars_data::StablePanelVersion::from_runtime(
+        let wire = alfars_data::legacy::research::StablePanelVersion::from_runtime(
             &version,
             &dates,
             &instruments,
@@ -3199,7 +3217,7 @@ impl alfars_warehouse::W2FactorValueView for FactorValueRecord {
     fn deterministic_fingerprint(&self) -> &str {
         FactorValueRecord::deterministic_fingerprint(self)
     }
-    fn stable_input_version(&self) -> &alfars_data::StablePanelVersion {
+    fn stable_input_version(&self) -> &alfars_data::legacy::research::StablePanelVersion {
         FactorValueRecord::stable_input_version(self)
     }
     fn lag_sessions(&self) -> u8 {

@@ -10,8 +10,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::opt_run::tests::{complete_real_research_bundle_roots, real_opt_fixture};
 use alfars_audit::{AuditEngine, SignerHandle};
+use alfars_core::ids::StorageHandle;
 use alfars_core::time::{FrozenClock, Timestamp};
-use alfars_data::StorageHandle;
 use alfars_executor::AccountBacktestRecord;
 use alfars_persistence::{PersistenceLimits, ResearchLocalPersistenceConfig};
 use alfars_strat::StratRecord;

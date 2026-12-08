@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{AlfarsLab, FactorResearchProfile, LabError, scheduler};
 use alfars_core::time::DateRange;
-use alfars_data::factor_coverage::DailyFactorCoverage;
+use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
 use alfars_data::{DatasetRegistry, FieldName, PanelPriceBasis};
 use alfars_expr::eval::Participation;
 use alfars_mine::{MinePhase, MineRunRequest, PanelFitnessEvaluator};
@@ -187,15 +187,16 @@ pub(super) fn capture_named_phase(
         .iter()
         .map(FieldName::new)
         .collect::<Vec<_>>();
-    let candidate_grant = alfars_data::factor_inputs::daily_factor_panel_allocation(
-        inputs.dates().len(),
-        inputs.instruments().len(),
-        candidate_fields.len(),
-        candidate_fields.len(),
-        PanelPriceBasis::Raw,
-        remaining,
-    )
-    .map_err(|error| scheduler::data_resource_error("named candidate grant", error))?;
+    let candidate_grant =
+        alfars_data::legacy::research::factor_inputs::daily_factor_panel_allocation(
+            inputs.dates().len(),
+            inputs.instruments().len(),
+            candidate_fields.len(),
+            candidate_fields.len(),
+            PanelPriceBasis::Raw,
+            remaining,
+        )
+        .map_err(|error| scheduler::data_resource_error("named candidate grant", error))?;
     let label_grant = remaining
         .checked_sub(candidate_grant)
         .ok_or_else(|| resource("candidate panel exhausts phase grant"))?;
@@ -265,25 +266,26 @@ pub(super) fn validate_named_phase_mask(phase: &NamedMinePhaseV1) -> Result<(), 
     let mut excludes = phase.coverage.universe.excludes.clone();
     excludes.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
     excludes.dedup();
-    let actual = alfars_data::universe::UniverseLake::participation_fingerprint_rows(
-        &phase.coverage.universe.base,
-        &excludes,
-        phase
-            .input
-            .candidate_panel
-            .dates
-            .iter()
-            .zip(&phase.participation)
-            .map(|(day, members)| {
-                (
-                    day.date(),
-                    symbols
-                        .iter()
-                        .filter(move |(id, _)| members.contains(id))
-                        .map(|(_, symbol)| *symbol),
-                )
-            }),
-    );
+    let actual =
+        alfars_data::legacy::research::universe::UniverseLake::participation_fingerprint_rows(
+            &phase.coverage.universe.base,
+            &excludes,
+            phase
+                .input
+                .candidate_panel
+                .dates
+                .iter()
+                .zip(&phase.participation)
+                .map(|(day, members)| {
+                    (
+                        day.date(),
+                        symbols
+                            .iter()
+                            .filter(move |(id, _)| members.contains(id))
+                            .map(|(_, symbol)| *symbol),
+                    )
+                }),
+        );
     if actual != phase.mask_fingerprint {
         return Err(invalid("Data participation fingerprint differs"));
     }

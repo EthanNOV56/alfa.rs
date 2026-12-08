@@ -1,7 +1,7 @@
 //! Initial-fit diagnostics; only their sealed parent authorizes CR-167 replay.
 use super::{LabError, buffer, resource};
+use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::TradingDate;
-use alfars_data::MissingReason;
 
 pub(super) const PREDICTION_ROWS: usize = 1024;
 

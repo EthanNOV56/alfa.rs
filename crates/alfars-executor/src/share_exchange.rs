@@ -11,7 +11,7 @@ use super::{
 };
 use alfars_contracts::market::corporate_actions::{CorporateActionEvent, ShareExchangeTerms};
 use alfars_core::time::{Date, Timestamp, TradingDate};
-use alfars_data::ShareExchangeSnapshot;
+use alfars_data::legacy::research::ShareExchangeSnapshot;
 
 #[derive(Debug)]
 pub struct ShareExchangeKernelInputs<'a> {

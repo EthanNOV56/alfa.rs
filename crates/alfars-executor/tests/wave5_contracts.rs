@@ -35,8 +35,10 @@ use alfars_portfolio::{
     plan_rebalance_from_snapshot,
 };
 
-fn build_synthetic_v2_share_exchange_snapshot()
--> (tempfile::TempDir, alfars_data::ShareExchangeSnapshot) {
+fn build_synthetic_v2_share_exchange_snapshot() -> (
+    tempfile::TempDir,
+    alfars_data::legacy::research::ShareExchangeSnapshot,
+) {
     let dir = tempfile::tempdir().expect("tempdir");
     // Synthetic staged V2 event with two revisions:
     // rev 0 announced 20240501 (visible_from 2024-05-01 16:00 UTC = 2024-05-02 00:00 CST),

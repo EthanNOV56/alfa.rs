@@ -393,7 +393,12 @@ impl TushareClient {
                     .map_err(|_| TushareError::Raw("fail_log lock poisoned".to_string()))?
                     .clone();
                 if let Some(log) = fail_log {
-                    let _ = alfars_data::tushare::state::log_fail(&log, api, &params_json, &err);
+                    let _ = alfars_data::legacy::research::lake_lock::log_fail(
+                        &log,
+                        api,
+                        &params_json,
+                        &err,
+                    );
                 }
                 return Err(err);
             }

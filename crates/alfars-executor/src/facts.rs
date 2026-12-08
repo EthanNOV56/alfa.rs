@@ -32,7 +32,7 @@ mod lane4_tests {
         TimeInForce,
     };
     use crate::{AccountId, DecisionId, ExecEventId, Fill, FillStatus, IdempotencyKey};
-    use alfars_data::InstrumentId;
+    use alfars_core::ids::InstrumentId;
 
     #[test]
     fn execution_facts_auditable_no_bypass() {

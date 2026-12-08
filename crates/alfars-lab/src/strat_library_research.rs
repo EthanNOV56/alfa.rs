@@ -7,8 +7,10 @@ use super::super::strat_lgbm_research::{StratResearchWindow, check_label_version
 use super::super::{AlfarsLab, LabError, StratLgbmResearch, StratLibrarySelection, StratPreview};
 use super::parallel::{FeatureJob, ResearchPool, Workers, feature_batch, feature_stream};
 use super::{FittedScores, PREDICTION_ROWS};
+use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::DateRange;
-use alfars_data::{FieldName, MissingReason, PanelPriceBasis, StablePanelVersion};
+use alfars_data::legacy::research::StablePanelVersion;
+use alfars_data::{FieldName, PanelPriceBasis};
 use alfars_diag::{LabelCaliber, build_factor_label_evidence};
 use alfars_expr::eval::{EvalEngine, ExprInput, PreparedEvalRequest, ScalarPartition};
 use alfars_expr::{FactorDirection, OperatorRegistry, parse_checked_program};
@@ -55,7 +57,7 @@ pub(crate) fn partitioned_feature_allocation(
     assets: usize,
     retained: u64,
     cap: u64,
-    context: Option<&alfars_data::SecurityCodeHistorySnapshot>,
+    context: Option<&alfars_data::legacy::research::SecurityCodeHistorySnapshot>,
 ) -> Result<(ScalarPartition, u64), LabError> {
     let warmup = super::super::factor_library::candidate_warmup(candidate)?;
     let partition = ScalarPartition::new(
@@ -73,7 +75,8 @@ pub(crate) fn partitioned_feature_allocation(
         context.validate().map_err(|error| {
             super::super::scheduler::data_resource_error("partition context", error)
         })?;
-        (8 * alfars_data::SNAPSHOT_OWNER_MAX_BYTES + 2 * alfars_data::SNAPSHOT_DECODE_BYTES) as u64
+        (8 * alfars_data::legacy::research::SNAPSHOT_OWNER_MAX_BYTES
+            + 2 * alfars_data::legacy::research::SNAPSHOT_DECODE_BYTES) as u64
     } else {
         0
     };
@@ -114,7 +117,7 @@ pub(crate) fn partitioned_feature_allocation(
 // acquiring full Data planes or evaluating any feature.
 pub(crate) fn preflight_library_features<'a>(
     candidates: impl Iterator<Item = &'a super::super::factor_research::FactorCandidateSpec>,
-    coverage: &alfars_data::factor_coverage::DailyFactorCoverage,
+    coverage: &alfars_data::legacy::research::factor_coverage::DailyFactorCoverage,
     fields: usize,
     retained_bytes: u64,
     workers: Workers,
@@ -125,7 +128,7 @@ pub(crate) fn preflight_library_features<'a>(
         .iter()
         .try_fold(0usize, |n, day| n.checked_add(day.members))
         .ok_or_else(|| resource("preflight membership size overflow"))?;
-    let data_bytes = alfars_data::factor_inputs::daily_factor_input_allocation(
+    let data_bytes = alfars_data::legacy::research::factor_inputs::daily_factor_input_allocation(
         coverage.days.len(),
         coverage.symbols.len(),
         fields,
@@ -137,8 +140,8 @@ pub(crate) fn preflight_library_features<'a>(
     // another 512 KiB. Match the five-snapshot Data acquisition reservation.
     let context_bytes = if coverage.security_code_history.is_some() {
         (1024 * 1024
-            + 5 * alfars_data::SNAPSHOT_OWNER_MAX_BYTES
-            + alfars_data::SNAPSHOT_DECODE_BYTES) as u64
+            + 5 * alfars_data::legacy::research::SNAPSHOT_OWNER_MAX_BYTES
+            + alfars_data::legacy::research::SNAPSHOT_DECODE_BYTES) as u64
     } else {
         0
     };
@@ -190,7 +193,7 @@ pub(crate) fn preflight_library_features<'a>(
 // exactly-once-lagged FactorRun path used by library model fitting.
 pub(crate) fn factor_cache_unit(
     job: &FeatureJob<'_>,
-    inputs: &alfars_data::factor_inputs::DailyFactorInputs,
+    inputs: &alfars_data::legacy::research::factor_inputs::DailyFactorInputs,
     symbols: &BTreeMap<u64, String>,
     calculation_window: DateRange,
 ) -> Result<Option<super::super::research_stage_cache::Unit>, LabError> {
@@ -229,7 +232,7 @@ pub(crate) fn calculate_library_feature(
     reservation: &alfars_expr::FactorReservation,
     release: &alfars_expr::FactorRelease,
     env: &alfars_data::AssembledDataEnv,
-    inputs: &alfars_data::factor_inputs::DailyFactorInputs,
+    inputs: &alfars_data::legacy::research::factor_inputs::DailyFactorInputs,
     operators: &OperatorRegistry,
     calculation_window: DateRange,
     retained_bytes: u64,
@@ -258,7 +261,7 @@ pub(crate) fn calculate_library_feature_bound(
     release: &alfars_expr::FactorRelease,
     registry: &alfars_data::DatasetRegistry,
     symbols: &BTreeMap<u64, String>,
-    inputs: &alfars_data::factor_inputs::DailyFactorInputs,
+    inputs: &alfars_data::legacy::research::factor_inputs::DailyFactorInputs,
     operators: &OperatorRegistry,
     calculation_window: DateRange,
     retained_bytes: u64,
@@ -435,7 +438,7 @@ pub(crate) fn calculate_library_feature_bound(
 
 pub(crate) fn library_labels(
     env: &mut super::super::scheduler::LabDataEnv,
-    inputs: &Arc<alfars_data::factor_inputs::DailyFactorInputs>,
+    inputs: &Arc<alfars_data::legacy::research::factor_inputs::DailyFactorInputs>,
     factor: &FactorValueRecord,
     calculation_window: DateRange,
     remaining: u64,
@@ -457,7 +460,7 @@ fn dump_catalog_oracle(
     selection: &super::ResearchSelection,
     feature: usize,
     factor: &FactorValueRecord,
-    inputs: &alfars_data::factor_inputs::DailyFactorInputs,
+    inputs: &alfars_data::legacy::research::factor_inputs::DailyFactorInputs,
     env: &alfars_data::AssembledDataEnv,
     calculation_window: DateRange,
     inference_window: DateRange,
@@ -654,7 +657,7 @@ fn dump_catalog_oracle(
 // that selection. Both fitting and the private admission probe use this boundary.
 struct PreparedLibraryResearch {
     selection: super::ResearchSelection,
-    termination_notices: Option<Arc<alfars_data::TerminationNoticeSnapshot>>,
+    termination_notices: Option<Arc<alfars_data::legacy::research::TerminationNoticeSnapshot>>,
     termination_bytes: usize,
     max_task_allocation_bytes: usize,
     workers: Workers,
@@ -670,7 +673,7 @@ struct PreparedLibraryResearch {
     context: alfars_core::time::ResearchCtx,
     as_of: alfars_core::time::Timestamp,
     visibility: alfars_core::time::VisibilityCtx,
-    coverage: alfars_data::factor_coverage::DailyFactorCoverage,
+    coverage: alfars_data::legacy::research::factor_coverage::DailyFactorCoverage,
     date_count: usize,
     assets: usize,
     cells: usize,

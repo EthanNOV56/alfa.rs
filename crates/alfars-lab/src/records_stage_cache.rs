@@ -4,7 +4,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use super::{DataError, DatasetRegistry, FactorValueRecord, record_error};
-use alfars_data::MissingReason;
+use alfars_contracts::market::missing::MissingReason;
 
 const METADATA_LIMIT: u64 = 32 * 1024 * 1024;
 const IO_BYTES: usize = 64 * 1024;

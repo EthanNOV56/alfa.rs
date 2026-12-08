@@ -9,8 +9,8 @@ use super::{
     StratFactorBenchmark, StratFactorBenchmarks, StratPreview, check_label_version, invalid,
     resource,
 };
+use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::DateRange;
-use alfars_data::MissingReason;
 use alfars_expr::OperatorRegistry;
 use alfars_strat::SignalValues;
 

@@ -17,8 +17,10 @@ use alfars_contracts::domain_ids::audit::DecisionEventId;
 use alfars_contracts::domain_ids::warehouse::{
     FactorValueContentId, FactorValueId, PerformanceSnapshotId,
 };
+use alfars_contracts::market::missing::MissingReason;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, TradingDate};
-use alfars_data::{InstrumentId, MissingReason, StablePanelVersion};
+use alfars_data::legacy::research::StablePanelVersion;
 use alfars_expr::{FactorEvaluationId, FactorReleaseId, FactorResearchScopeId};
 
 use super::StratError;
@@ -479,7 +481,7 @@ pub struct StratCommonLabel {
 impl StratCommonLabel {
     pub fn derive(
         ordered_binding_fingerprints: Vec<String>,
-        labels: &[alfars_data::FactorLabelEvidence],
+        labels: &[alfars_data::legacy::research::FactorLabelEvidence],
     ) -> Result<Self, StratError> {
         if labels.len() < 2 || labels.len() != ordered_binding_fingerprints.len() {
             return Err(StratError::OwnerMismatch {
@@ -1403,7 +1405,7 @@ mod tests {
     use super::*;
     use crate::{BuiltinMethod, synthesize_owner_builtin};
     use alfars_core::time::{Date, DateRange, TradingDate};
-    use alfars_data::{StableCalendarVersion, StablePriceBasis};
+    use alfars_data::legacy::research::{StableCalendarVersion, StablePriceBasis};
     use alfars_expr::{FactorId, FactorReleaseId};
 
     #[test]

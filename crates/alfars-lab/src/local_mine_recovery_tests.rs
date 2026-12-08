@@ -42,12 +42,12 @@ fn reopen_at(config: &Path, warehouse_root: Option<&Path>) -> AlfarsLab {
     let audit = alfars_audit::AuditEngine::new(
         &clock,
         alfars_audit::SignerHandle::new(),
-        alfars_data::StorageHandle::new(1),
+        alfars_core::ids::StorageHandle::new(1),
     );
     let mut lab = AlfarsLab::new(
         Box::new(clock),
         alfars_persistence::PersistenceStore::new(
-            alfars_data::StorageHandle::new(1),
+            alfars_core::ids::StorageHandle::new(1),
             "local-mine-recovery-acceptance".into(),
         ),
         audit,
@@ -572,7 +572,7 @@ fn local_mine_retained_data_panel_grant_covers_short_wide_axes() {
     let basis = alfars_data::PanelPriceBasis::BackwardAdjusted {
         anchor: alfars_data::AdjustmentAnchor::FirstValid,
     };
-    let required = alfars_data::factor_inputs::daily_factor_panel_allocation(
+    let required = alfars_data::legacy::research::factor_inputs::daily_factor_panel_allocation(
         dates,
         instruments,
         2,

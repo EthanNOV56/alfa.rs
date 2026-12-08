@@ -1,7 +1,8 @@
 //! CR-170: chronological orchestration of single-date position-only solves.
 use super::*;
-use alfars_data::{
-    DailyStyleProjection, InstrumentId, ResearchBenchmarkDependencies, ShareExchangeSnapshot,
+use alfars_core::ids::InstrumentId;
+use alfars_data::legacy::research::{
+    DailyStyleProjection, ResearchBenchmarkDependencies, ShareExchangeSnapshot,
 };
 use alfars_risk::DailyStyleReport;
 use alfars_warehouse::{
@@ -17,7 +18,7 @@ pub(in crate::strat_lgbm_research::execution) const EXECUTION_PRICE_SCHEMA: &str
 const EXECUTION_PRICE_KIND: &str = "controlled-opt-execution-prices";
 
 pub(in crate::strat_lgbm_research::execution) fn execution_price_reference(
-    prices: &alfars_data::factor_inputs::DataExecutionPrices,
+    prices: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
     artifact_id: &str,
 ) -> serde_json::Value {
     serde_json::json!({"artifact_id":artifact_id,"schema":EXECUTION_PRICE_SCHEMA,
@@ -28,7 +29,7 @@ pub(in crate::strat_lgbm_research::execution) fn execution_price_reference(
 
 #[cfg(test)]
 pub(in crate::strat_lgbm_research::execution) fn execution_capture_reference(
-    prices: &alfars_data::factor_inputs::DataExecutionPrices,
+    prices: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
     evidence_file: &str,
 ) -> serde_json::Value {
     let mut reference = execution_price_reference(prices, evidence_file);
@@ -43,7 +44,7 @@ pub(in crate::strat_lgbm_research::execution) fn execution_capture_reference(
 // The session copies only its existing admitted axes/event state. Every market
 // plane and the canonical source identity are borrowed from the same Data owner.
 pub(in crate::strat_lgbm_research::execution) fn execution_session(
-    prices: &alfars_data::factor_inputs::DataExecutionPrices,
+    prices: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
     axis: &[u64],
     exchange: &ShareExchangeSnapshot,
     cost: alfars_executor::MatrixCostDecl,
@@ -70,7 +71,7 @@ pub(in crate::strat_lgbm_research::execution) fn execution_session(
 }
 
 pub(in crate::strat_lgbm_research::execution) fn encode_execution_prices(
-    prices: &alfars_data::factor_inputs::DataExecutionPrices,
+    prices: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
     plan: &alfars_warehouse::WarehouseExecutionArtifactPlan<'_>,
 ) -> Result<Vec<u8>, LabError> {
     // Persistence admits the complete physical profile before E exists. Data
@@ -92,7 +93,7 @@ pub(in crate::strat_lgbm_research::execution) fn reopen_execution_prices(
     checkpoint: &alfars_warehouse::WarehouseCheckpoint,
     reference: &serde_json::Value,
     additional_bytes: usize,
-) -> Result<alfars_data::factor_inputs::DataExecutionPrices, LabError> {
+) -> Result<alfars_data::legacy::research::factor_inputs::DataExecutionPrices, LabError> {
     use std::io::Read;
     let id = reference["artifact_id"]
         .as_str()
@@ -147,8 +148,10 @@ pub(in crate::strat_lgbm_research::execution) fn reopen_execution_prices(
         }
     }
     let prices =
-        alfars_data::factor_inputs::DataExecutionPrices::reopen_evidence(&bytes, remaining)
-            .map_err(|e| crate::scheduler::data_resource_error("execution evidence reopen", e))?;
+        alfars_data::legacy::research::factor_inputs::DataExecutionPrices::reopen_evidence(
+            &bytes, remaining,
+        )
+        .map_err(|e| crate::scheduler::data_resource_error("execution evidence reopen", e))?;
     // Compare borrowed fields; do not allocate a second reference Value or id.
     if reference.as_object().map(|value| value.len()) != Some(7)
         || reference["fingerprint"].as_str() != Some(prices.fingerprint())
@@ -725,13 +728,13 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
     dates: &[TradingDate],
     instruments: &[InstrumentId],
     columns: &[Option<usize>],
-    prices: &alfars_data::factor_inputs::DataExecutionPrices,
+    prices: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
     price_allocation: &ExecutionPriceAllocation,
     tradable: &[TradableState],
     execution_state_source: &str,
     explained_gaps: &[bool],
     exchange: &ShareExchangeSnapshot,
-    benchmark: &alfars_data::ResearchIndexClose,
+    benchmark: &alfars_data::legacy::research::ResearchIndexClose,
     dependencies: &ResearchBenchmarkDependencies,
     cost: &alfars_executor::MatrixCostDecl,
     selection: &serde_json::Value,

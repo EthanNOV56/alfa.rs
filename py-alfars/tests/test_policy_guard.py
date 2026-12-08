@@ -124,6 +124,28 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-executor",
         "alfars-portfolio",
     ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_data::legacy::execution"] == [
+        "alfars-cli",
+        "alfars-executor",
+        "alfars-lab",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_data::legacy::research"] == [
+        "alfars-book",
+        "alfars-cli",
+        "alfars-diag",
+        "alfars-distributed",
+        "alfars-executor",
+        "alfars-expr",
+        "alfars-lab",
+        "alfars-mine",
+        "alfars-py",
+        "alfars-risk",
+        "alfars-strat",
+        "alfars-warehouse",
+    ]
+    assert "alfars_data::legacy::execution" not in cfg["architecture"].get(
+        "legacy_internal_seams", {}
+    )
 
 
 def test_independent_siblings_blocks_both_directions() -> None:
@@ -177,6 +199,73 @@ def test_legacy_quarantine_blocks_new_consumers(tmp_path: Path) -> None:
     assert "alfars-data/src/ok.rs" not in joined
     assert "comment_only.rs" not in joined
     assert "alfars-contracts/src/legacy/ok.rs" not in joined
+
+
+def test_legacy_quarantine_multisegment_blocks_external_and_core_backedges(
+    tmp_path: Path,
+) -> None:
+    rules = {
+        "alfars_data::legacy::execution": ["alfars-cli", "alfars-executor", "alfars-lab"],
+        "alfars_data::legacy::research": ["alfars-book", "alfars-lab"],
+    }
+    seams = {"alfars_data::legacy::research": ["crates/alfars-data/src/config.rs"]}
+
+    def write(rel: str, body: str) -> None:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+
+    # Allowed external consumers & intra-legacy cross-calls & documented seam
+    write("crates/alfars-lab/src/ok.rs", "use alfars_data::legacy::execution::lob_replay;\n")
+    write("crates/alfars-book/src/ok.rs", "use alfars_data::legacy::research::universe;\n")
+    write(
+        "crates/alfars-data/src/legacy/research/ok.rs",
+        "use crate::legacy::execution::account_market;\n",
+    )
+    write(
+        "crates/alfars-data/src/config.rs",
+        "use crate::legacy::research::security_code_history;\n",
+    )
+    write(
+        "crates/alfars-data/src/core_test_only.rs",
+        "pub fn ok() {}\n#[cfg(test)]\nmod tests {\n    use crate::legacy::research::universe;\n}\n",
+    )
+
+    # Disallowed external consumers & disallowed core back-edges
+    write(
+        "crates/alfars-book/src/bad_exec.rs",
+        "use alfars_data::legacy::execution::lob_replay;\n",
+    )
+    write(
+        "crates/alfars-risk/src/bad_glob.rs",
+        "use alfars_data::legacy::*;\n",
+    )
+    write(
+        "crates/alfars-audit/src/bad_braced.rs",
+        "use alfars_data::legacy::{research};\n",
+    )
+    write(
+        "crates/alfars-data/src/feed.rs",
+        "use crate::legacy::execution::account_market;\n",
+    )
+    write(
+        "crates/alfars-data/src/gateway.rs",
+        "use crate::legacy::research::universe;\n",
+    )
+
+    findings = cp.scan_legacy_quarantine(rules, tmp_path, seams)
+    joined = "\n".join(findings)
+    assert len(findings) == 6
+    assert "alfars-book/src/bad_exec.rs:1" in joined
+    assert "alfars-risk/src/bad_glob.rs:1" in joined
+    assert "alfars-audit/src/bad_braced.rs:1" in joined
+    assert "alfars-data/src/feed.rs:1" in joined
+    assert "alfars-data/src/gateway.rs:1" in joined
+    assert "alfars-lab/src/ok.rs" not in joined
+    assert "alfars-book/src/ok.rs" not in joined
+    assert "alfars-data/src/legacy/research/ok.rs" not in joined
+    assert "alfars-data/src/config.rs" not in joined
+    assert "alfars-data/src/core_test_only.rs" not in joined
 
 
 def test_alfars_core_is_pure_platform_agnostic() -> None:

@@ -23,7 +23,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use alfars_core::time::Frequency;
-use alfars_data::{FieldName, Panel, StablePanelVersion, catalog_frequency_label};
+use alfars_data::legacy::research::StablePanelVersion;
+use alfars_data::{FieldName, Panel, catalog_frequency_label};
 use alfars_expr::eval::{
     EvalEngine, ExprInput, Participation, PreparedEvalRequest, scalar_cache_slots,
 };
@@ -1466,7 +1467,7 @@ pub fn run_factor_matrix(
 /// `lag_sessions == 1` anti-lookahead guard on backtest / strat / warehouse.
 pub struct RawFactorMatrixOutput {
     pub dates: Vec<alfars_core::time::TradingDate>,
-    pub instruments: Vec<alfars_data::InstrumentId>,
+    pub instruments: Vec<alfars_core::ids::InstrumentId>,
     pub codes: Vec<String>,
     pub values: Vec<f64>,
     pub expression: String,
@@ -1657,7 +1658,7 @@ fn mask_factor_value_by_primary_presence(
         if !p {
             new_vals[i] = f64::NAN;
             if new_miss[i].is_none() {
-                new_miss[i] = Some(alfars_data::MissingReason::Missing);
+                new_miss[i] = Some(alfars_contracts::market::missing::MissingReason::Missing);
             }
         }
     }
@@ -2181,7 +2182,7 @@ pub(crate) fn resolve_effective_universe_and_mask_chain<'a>(
 /// Build a `Participation` from a flat `(n_dates * n_instr)` active byte mask in parallel.
 fn participation_from_dense_mask(
     dates: &[alfars_core::time::TradingDate],
-    instruments: &[alfars_data::InstrumentId],
+    instruments: &[alfars_core::ids::InstrumentId],
     active_bits: &[u8],
     label: &str,
     mask_expr: &str,
@@ -2192,7 +2193,7 @@ fn participation_from_dense_mask(
 
     let n_dates = dates.len();
     let n_instr = instruments.len();
-    let members: Vec<BTreeSet<alfars_data::InstrumentId>> =
+    let members: Vec<BTreeSet<alfars_core::ids::InstrumentId>> =
         if n_dates >= 16 && n_dates * n_instr >= 50_000 {
             (0..n_dates)
                 .into_par_iter()
@@ -2591,7 +2592,7 @@ pub fn eval_universe_mask_matrix(
         .values
         .pop()
         .ok_or_else(|| LabError::Internal("eval_universe_mask_matrix empty result".into()))?;
-    let instruments: Vec<alfars_data::InstrumentId> = batch
+    let instruments: Vec<alfars_core::ids::InstrumentId> = batch
         .codes
         .iter()
         .map(|c| alfars_data::sources::stable_instrument_id(c))
@@ -3347,13 +3348,12 @@ mod research_driver {
     use sha2::{Digest, Sha256};
 
     use alfars_audit::{AuditEngine, SignerHandle};
+    use alfars_contracts::market::missing::MissingReason;
+    use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion, StorageHandle};
     use alfars_core::time::{
         Clock, Date, DateRange, Frequency, SystemClock, Timestamp, TradingDate,
     };
-    use alfars_data::{
-        DataPool, DataVersion, DatasetHandle, MissingReason, SchemaVersion, StorageHandle,
-        catalog_frequency_label, from_config,
-    };
+    use alfars_data::{DataPool, catalog_frequency_label, from_config};
     use alfars_expr::OperatorRegistry;
     use alfars_expr::registry::GateEvidence;
     use alfars_persistence::PersistenceStore;
@@ -3482,7 +3482,7 @@ mod research_driver {
         values: Vec<Option<f64>>,
         missing: Vec<Option<MissingReason>>,
         dates: Vec<TradingDate>,
-        instruments: Vec<alfars_data::InstrumentId>,
+        instruments: Vec<alfars_core::ids::InstrumentId>,
         matrix_fingerprint: String,
     }
 
@@ -4186,11 +4186,11 @@ mod tests {
     use super::super::AlfarsLab;
     use super::*;
     use alfars_audit::{AuditEngine, SignerHandle};
+    use alfars_contracts::market::missing::MissingReason;
+    use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion, StorageHandle};
     use alfars_core::time::{Clock, DateRange, Frequency, SystemClock, Timestamp, TradingDate};
+    use alfars_data::DataPool;
     use alfars_data::testkit::tushare_daily_two_symbols_three_days;
-    use alfars_data::{
-        DataPool, DataVersion, DatasetHandle, MissingReason, SchemaVersion, StorageHandle,
-    };
     use alfars_persistence::PersistenceStore;
 
     #[derive(Debug, Clone, PartialEq)]
@@ -4198,7 +4198,7 @@ mod tests {
         values: Vec<Option<f64>>,
         missing: Vec<Option<MissingReason>>,
         dates: Vec<TradingDate>,
-        instruments: Vec<alfars_data::InstrumentId>,
+        instruments: Vec<alfars_core::ids::InstrumentId>,
         factor_fingerprint: String,
         matrix_fingerprint: String,
         input_version_fingerprint: String,

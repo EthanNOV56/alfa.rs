@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{ResearchCutoff, TradingDate};
-use alfars_data::InstrumentId;
 
 use super::AlfarsLab;
 use super::error::LabError;
@@ -171,7 +171,7 @@ struct AlignedFactorView<'a> {
     /// `col_map[a]` gives the source asset column index for common asset `a` (or `None`).
     col_map: Vec<Option<usize>>,
     values: &'a [Option<f64>],
-    missing: &'a [Option<alfars_data::MissingReason>],
+    missing: &'a [Option<alfars_contracts::market::missing::MissingReason>],
 }
 
 impl<'a> AlignedFactorView<'a> {

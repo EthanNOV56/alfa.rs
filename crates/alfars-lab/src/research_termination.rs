@@ -1,7 +1,7 @@
 //! Per-Lab replay source binding, separate from factor and fit identities.
 use super::{AlfarsLab, LabError};
 use alfars_core::time::{ResearchCutoff, Timestamp, VisibilityCtx};
-use alfars_data::TerminationNoticeSnapshot;
+use alfars_data::legacy::research::TerminationNoticeSnapshot;
 use std::sync::Arc;
 
 pub(super) fn invalid(detail: impl std::fmt::Display) -> LabError {

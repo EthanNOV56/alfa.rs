@@ -1,16 +1,15 @@
-//! Read-side Tushare Hive/PIT source adapter and lock/state coordination seam.
+//! Read-side Tushare Hive/PIT source adapter.
 //!
 //! Per ADR-008, write-side acquisition (`fetch`, `client`, `config`, `health`,
 //! `logging`, `table`) and lake layout migration (`migrate`) live in L4
-//! `alfars-cli` (`alfars_cli::ingest`). L1 `alfars-data::tushare` retains only:
-//! - Read-side `source`, `hive`, and `pit_contracts`;
-//! - The `state` (`FetchLock`/`FetchLocks`/`FetchState`) coordination seam
-//!   shared between `alfars-cli` writers and L1/L3 readers.
+//! `alfars-cli` (`alfars_cli::ingest`), and the `FetchLock`/`FetchState`
+//! coordination seam lives in `alfars_data::legacy::research::lake_lock`.
+//! L1 `alfars-data::tushare` retains only read-side `source`, `hive`, and
+//! `pit_contracts`.
 
 pub mod hive;
 pub mod pit_contracts;
 pub mod source;
-pub mod state;
 
 pub use hive::PitSnapshot;
 pub use pit_contracts::{
@@ -19,20 +18,10 @@ pub use pit_contracts::{
     validate_opt_contract_adj_columns,
 };
 pub use source::{TushareHiveSource, TushareProduct, derive_call_last_trading_date};
-pub use state::{FetchLock, FetchState};
 
 /// External anchor (`https://tushare.pro/document/2?doc_id=214`): earliest
 /// registered historical date supported by `suspend_d`.
 pub const SUSPEND_D_SUPPORT_START: i64 = 20000103;
-
-/// Minimal write-coordination seam for L4 `alfars-cli::ingest::tushare::fetch`.
-#[doc(hidden)]
-pub use crate::backup_listings::publish as publish_backup_listing;
-/// Minimal retired-taxonomy seam shared with L4 `alfars-cli::ingest::tushare::fetch`.
-#[doc(hidden)]
-pub use crate::legacy_industry::{
-    RETIRED_L2_CODES as LEGACY_RETIRED_L2_CODES, extend_codes as extend_legacy_industry_codes,
-};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;

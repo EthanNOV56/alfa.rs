@@ -7,12 +7,12 @@ const CAP: usize = 8 * 1024 * 1024 * 1024;
 
 #[test]
 fn risk_compact_ledoit_wolf_real_reference() {
-    let data = alfars_data::daily_styles::tests::real_input();
+    let data = alfars_data::legacy::research::daily_styles::tests::real_input();
     let full = data.daily_returns(2, 2, CAP).unwrap();
     let one = data
         .daily_returns_for_assets(&full.asset_keys()[..1], 2, 2, CAP)
         .unwrap();
-    let suspended = alfars_data::daily_styles::tests::suspension_input();
+    let suspended = alfars_data::legacy::research::daily_styles::tests::suspension_input();
     let support = RiskService::new()
         .pure_style_portfolios_with_pins(
             suspended,

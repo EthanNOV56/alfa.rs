@@ -176,7 +176,7 @@ pub fn validate_distributed_mine_result(
 impl MineEngine {
     pub fn execute_distributed_task(
         payload: &DistributedMineDiscoveryPayload,
-        data: &alfars_data::MiningTaskDataView,
+        data: &alfars_data::legacy::research::MiningTaskDataView,
     ) -> Result<MineRunRecord, MineError> {
         payload.validate()?;
         mine_task_allocation_plan(&payload.request, None).map_err(|_| MineError::BudgetExceeded)?;
@@ -187,7 +187,7 @@ impl MineEngine {
         }
         let train = data
             .portable_phase(
-                alfars_data::MiningDateImageRole::Train,
+                alfars_data::legacy::research::MiningDateImageRole::Train,
                 payload.request.train,
                 &payload.request.fields,
             )
@@ -197,7 +197,7 @@ impl MineEngine {
             })?;
         let validation = data
             .portable_phase(
-                alfars_data::MiningDateImageRole::Validation,
+                alfars_data::legacy::research::MiningDateImageRole::Validation,
                 payload.request.validation,
                 &payload.request.fields,
             )
@@ -324,7 +324,7 @@ impl MineEngine {
     pub fn resume_distributed_task(
         payload: &DistributedMineDiscoveryPayload,
         checkpoint: &DistributedMineCheckpoint,
-        data: &alfars_data::MiningTaskDataView,
+        data: &alfars_data::legacy::research::MiningTaskDataView,
     ) -> Result<MineRunRecord, MineError> {
         if !checkpoint.matches(payload)? {
             return Err(MineError::CheckpointInvalid);

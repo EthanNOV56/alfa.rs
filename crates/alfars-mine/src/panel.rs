@@ -8,7 +8,8 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use alfars_data::{ColumnSlice, DataVersion, Panel};
+use alfars_core::ids::DataVersion;
+use alfars_data::{ColumnSlice, Panel};
 use alfars_expr::eval::{EvalEngine, ExprInput, PreparedEvalRequest};
 use alfars_expr::registry::FactorId;
 use alfars_expr::{Expr, OperatorRegistry};
@@ -512,13 +513,13 @@ impl CheckedFitnessEvaluator for PanelFitnessEvaluator {
 #[cfg(test)]
 mod lane5_tests {
     use super::*;
+    use alfars_core::ids::{DatasetHandle, InstrumentId, SchemaVersion, SourceId, StorageHandle};
     use alfars_core::time::Frequency;
+    use alfars_core::time::{CalendarDay, CalendarFacts, CalendarKind, CalendarVersion};
     use alfars_core::time::{Date, DateRange, Timestamp, TradingDate};
     use alfars_data::{
-        AssetClass, BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion,
-        CaliberDecl, DatasetDescriptor, DatasetHandle, DatasetRegistry, DisclosureDecl, FieldName,
-        InstrumentId, PanelCore, PanelInputLineage, PanelPriceBasis, PanelVersion, PitRule,
-        SchemaVersion, SourceId, StorageHandle,
+        AssetClass, BoundCalendar, CaliberDecl, DatasetDescriptor, DatasetRegistry, DisclosureDecl,
+        FieldName, PanelCore, PanelInputLineage, PanelPriceBasis, PanelVersion, PitRule,
     };
 
     fn version() -> DataVersion {

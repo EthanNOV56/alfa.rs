@@ -1,8 +1,8 @@
 //! Genuine-source owner and downstream consumer anchors (no invented observations).
 use super::*;
 use alfars_audit::{AuditEngine, SignerHandle};
+use alfars_core::ids::StorageHandle;
 use alfars_core::time::{SystemClock, Timestamp};
-use alfars_data::StorageHandle;
 use alfars_persistence::PersistenceStore;
 
 fn lab() -> AlfarsLab {
@@ -156,7 +156,9 @@ fn research_stage_cache_real() {
 #[test]
 #[ignore = "requires the pinned genuine campaign catalog and complete training history"]
 fn research_coverage_fingerprint_versions_real() {
-    use alfars_data::factor_coverage::{DailyFactorCoverage, ExecutionFingerprintVersion};
+    use alfars_data::legacy::research::factor_coverage::{
+        DailyFactorCoverage, ExecutionFingerprintVersion,
+    };
 
     let config =
         std::path::PathBuf::from(std::env::var_os("ALFARS_TEST_RANKED_CATALOG_CONFIG").unwrap());
@@ -640,7 +642,7 @@ fn research_parallel_label_budget_real() {
         assert_eq!(Workers::for_test(1).admit(labels, labels).unwrap(), labels);
     }
     let members = coverage.days.iter().map(|d| d.members).sum();
-    let data_bytes = alfars_data::factor_inputs::daily_factor_input_allocation(
+    let data_bytes = alfars_data::legacy::research::factor_inputs::daily_factor_input_allocation(
         coverage.days.len(),
         coverage.symbols.len(),
         coverage.fields.len(),
@@ -1028,7 +1030,7 @@ fn catalog_expression_allocation_real() {
         .map(|d| d.members)
         .sum();
     let retained = (selection_rows * 40 + days * assets * 256 + 32 * 1024 * 1024) as u64;
-    let data_bytes = alfars_data::factor_inputs::daily_factor_input_allocation(
+    let data_bytes = alfars_data::legacy::research::factor_inputs::daily_factor_input_allocation(
         days,
         assets,
         coverage.fields.len(),

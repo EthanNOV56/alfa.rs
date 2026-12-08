@@ -14,13 +14,13 @@ use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{
     Date, DateRange, Frequency, ResearchCtx, ResearchCutoff, Timestamp, TradingDate,
 };
+use alfars_data::PanelPriceBasis;
+use alfars_data::legacy::research::{MarketTradableState, ParticipationState, StateBenchmark};
 use alfars_data::tushare::source::TushareProduct;
-use alfars_data::{
-    InstrumentId, MarketTradableState, PanelPriceBasis, ParticipationState, StateBenchmark,
-};
 use alfars_executor::research::{NavMode, T1CostDecl, t1_nav};
 use alfars_executor::{
     ExecutionBenchmark, FixedBooksizeAdditive, LotRoundingPolicy, MatrixCostDecl, NavAccountConfig,
@@ -1839,11 +1839,15 @@ fn build_market(
             .env
             .strict_tushare_root(&raw_open.version.calendar.source_name)
             .map_err(|e| LabError::Internal(format!("backtest source root: {e:?}")))?;
-        let compact = alfars_data::compact_cutoff(req.research_cutoff.micros())
+        let compact = alfars_data::legacy::execution::compact_cutoff(req.research_cutoff.micros())
             .map_err(|e| LabError::Internal(format!("backtest listing cutoff: {e:?}")))?;
-        let (listing_dates, _) =
-            alfars_data::daily_listing_dates(&root, &compact, state_budget, false)
-                .map_err(|e| LabError::Internal(format!("backtest listing dates: {e:?}")))?;
+        let (listing_dates, _) = alfars_data::legacy::research::daily_listing_dates(
+            &root,
+            &compact,
+            state_budget,
+            false,
+        )
+        .map_err(|e| LabError::Internal(format!("backtest listing dates: {e:?}")))?;
         let n_assets = req.instruments.len();
         let list_delist_ymds: Vec<Option<(i64, Option<i64>)>> = req
             .symbols

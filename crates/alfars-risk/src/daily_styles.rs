@@ -936,9 +936,10 @@ impl RiskService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_data::daily_styles::effective_channel;
-    use alfars_data::daily_styles::tests::{CAP, real_input, suspension_input};
-    use alfars_data::{DailyStyleInput, DailyStyleObservations, FieldName};
+    use alfars_data::FieldName;
+    use alfars_data::legacy::research::daily_styles::effective_channel;
+    use alfars_data::legacy::research::daily_styles::tests::{CAP, real_input, suspension_input};
+    use alfars_data::legacy::research::{DailyStyleInput, DailyStyleObservations};
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -1084,10 +1085,11 @@ mod tests {
         let directory = ".artifacts/verification/ranked-style-observations";
         std::fs::create_dir_all(directory).unwrap();
         for (y, m, d, verified) in [(2010, 1, 4, false), (2025, 12, 31, true)] {
-            let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
+            let _guard = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
                 .lock()
                 .unwrap();
-            let (mut env, universe) = alfars_data::daily_styles::tests::ranked_fixture();
+            let (mut env, universe) =
+                alfars_data::legacy::research::daily_styles::tests::ranked_fixture();
             let pool = env.pool(&Master::new(&env.archive, &env.registry));
             let declaration = DailyStyleDeclaration {
                 verified_suspensions: verified,
@@ -1115,7 +1117,7 @@ mod tests {
                     .unwrap()
             };
             assert_eq!(input.symbols().len(), if y == 2010 { 1601 } else { 4000 });
-            let source = alfars_data::daily_styles::tests::rank_source(
+            let source = alfars_data::legacy::research::daily_styles::tests::rank_source(
                 &env,
                 input.panel().dates().last().unwrap().date(),
             );
@@ -1145,10 +1147,11 @@ mod tests {
         let directory = ".artifacts/verification/style-suspension-warmup";
         std::fs::create_dir_all(directory).unwrap();
         for ((year, month, day), symbol, warmup, style, reason) in cases {
-            let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
+            let _guard = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
                 .lock()
                 .unwrap();
-            let (mut env, universe, _) = alfars_data::factor_coverage::tests::configured_fixture();
+            let (mut env, universe, _) =
+                alfars_data::legacy::research::factor_coverage::tests::configured_fixture();
             let master = Master::new(&env.archive, &env.registry);
             let pool = env.pool(&master);
             let declaration = DailyStyleDeclaration {
@@ -1193,7 +1196,7 @@ mod tests {
     fn risk_ipo_momentum_market_real_reference() {
         use alfars_core::time::{ResearchCtx, ResearchCutoff, VisibilityCtx};
         use alfars_data::Master;
-        let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
+        let _guard = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
             .lock()
             .unwrap();
         let directory = ".artifacts/verification/ipo-momentum-market";
@@ -1211,7 +1214,8 @@ mod tests {
         };
         assert!(unsupported.history_sessions().is_err());
         for (year, month, day, estimated) in [(2020, 1, 2, 8), (2025, 12, 31, 2)] {
-            let (mut env, universe, _) = alfars_data::factor_coverage::tests::configured_fixture();
+            let (mut env, universe, _) =
+                alfars_data::legacy::research::factor_coverage::tests::configured_fixture();
             let pool = env.pool(&Master::new(&env.archive, &env.registry));
             let at = Timestamp::from_civil_utc(year, month, day, 1, 0, 0, 0).unwrap();
             let visibility = VisibilityCtx::Research(ResearchCtx::new(

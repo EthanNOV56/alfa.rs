@@ -150,7 +150,7 @@ fn trend_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_jso
         ).collect::<Vec<_>>()),
         );
     }
-    let stable = alfars_data::StablePanelVersion::from_runtime(
+    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
         panel.version(),
         panel.dates(),
         panel.instruments(),
@@ -1043,7 +1043,8 @@ fn expr_mass_selection_descriptor_closure() {
             .collect::<Vec<_>>(),
         ["cs_neighbor_agg", "event_agg"]
     );
-    let carriers = alfars_data::oracle_export::cs_rank_reference_carriers().unwrap();
+    let carriers =
+        alfars_data::legacy::research::oracle_export::cs_rank_reference_carriers().unwrap();
     let evidence = GateEvidence {
         definition_doc: "docs/user-guide/expression-engine.md".into(),
         inspection_report: "docs/developer/architecture/verification-and-oracles.md".into(),
@@ -1376,7 +1377,8 @@ fn expr_fma_descriptor_closure() {
         &registry,
     )
     .unwrap();
-    let carriers = alfars_data::oracle_export::cs_rank_reference_carriers().unwrap();
+    let carriers =
+        alfars_data::legacy::research::oracle_export::cs_rank_reference_carriers().unwrap();
     let release = CheckedFactorReleaseInput::derive(
         checked_contract,
         UniverseSelectionDecl::from_test_named_pit("000300.SH", []).unwrap(),
@@ -2332,7 +2334,8 @@ fn expr_cs_paired_ols_public_matches_native() {
 fn expr_cs_paired_ols_participation_and_boundaries() {
     use crate::eval::Participation;
     let packet = cs_ols_packet();
-    let carriers = alfars_data::oracle_export::cs_rank_reference_carriers().unwrap();
+    let carriers =
+        alfars_data::legacy::research::oracle_export::cs_rank_reference_carriers().unwrap();
     let registry = platform();
     let engine = EvalEngine::new(&registry);
     let mut count = 0;
@@ -2493,7 +2496,8 @@ fn expr_cs_paired_ols_descriptor_closure() {
     use crate::qcut::FactorDirection;
     use crate::registry::CheckedFactorContract;
     let registry = platform();
-    let carriers = alfars_data::oracle_export::cs_rank_reference_carriers().unwrap();
+    let carriers =
+        alfars_data::legacy::research::oracle_export::cs_rank_reference_carriers().unwrap();
     let evidence = GateEvidence {
         definition_doc: "docs/user-guide/expression-engine.md".into(),
         inspection_report: "target/expr-cs-ols-implementation-review.md".into(),
@@ -3418,7 +3422,7 @@ fn wide_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_json
             serde_json::json!({"value_f64_bits": format!("{:016x}", v.to_bits()), "missing_reason": m})
         ).collect::<Vec<_>>()));
     }
-    let stable = alfars_data::StablePanelVersion::from_runtime(
+    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
         panel.version(),
         panel.dates(),
         panel.instruments(),
@@ -4154,7 +4158,7 @@ fn fundamental_trend_input(
             serde_json::json!({"value_f64_bits": format!("{:016x}", value.to_bits()), "missing_reason": reason})
         ).collect::<Vec<_>>()));
     }
-    let stable = alfars_data::StablePanelVersion::from_runtime(
+    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
         panel.version(),
         panel.dates(),
         panel.instruments(),
@@ -4185,10 +4189,10 @@ fn expr_reference_fundamental_trend30_support_preflight() {
     use std::io::Write;
     let dates = fundamental_trend_calendar();
     let lake = match std::env::var_os("ALFARS_TEST_TUSHARE_ROOT") {
-        Some(root) => {
-            alfars_data::universe::UniverseLake::from_root(std::path::PathBuf::from(root))
-        }
-        None => alfars_data::universe::UniverseLake::from_config_root()
+        Some(root) => alfars_data::legacy::research::universe::UniverseLake::from_root(
+            std::path::PathBuf::from(root),
+        ),
+        None => alfars_data::legacy::research::universe::UniverseLake::from_config_root()
             .unwrap_or_else(|_| panic!("fundamental trend30: configured lake unavailable")),
     };
     let symbols = lake

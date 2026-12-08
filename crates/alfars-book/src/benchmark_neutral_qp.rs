@@ -1456,7 +1456,7 @@ pub mod tests {
 
     use crate::diag::DiagEngine;
     use alfars_core::time::{FrozenClock, ResearchCtx, ResearchCutoff, TradingDate, VisibilityCtx};
-    use alfars_data::universe::{UniverseDefinition, UniverseLake};
+    use alfars_data::legacy::research::universe::{UniverseDefinition, UniverseLake};
     use alfars_data::{Archive, DatasetRegistry, Master, Pool, Store};
     use alfars_risk::{CovarianceMatrix, RiskModelId, RiskService, StyleExposureInput};
 
@@ -1467,8 +1467,8 @@ pub mod tests {
     ) -> (
         NeutralOptInput,
         CovarianceView,
-        alfars_data::IndustryMembershipSnapshot,
-        alfars_data::BenchmarkWeightSnapshot,
+        alfars_data::legacy::research::IndustryMembershipSnapshot,
+        alfars_data::legacy::research::BenchmarkWeightSnapshot,
         StyleExposureView,
     ) {
         let root = alfars_data::testkit::require_tushare_root("opt_neutrality_real_inputs");
@@ -1589,7 +1589,7 @@ pub mod tests {
 
     pub fn direct_resource_plan(
         input: &NeutralOptInput,
-        industries: &alfars_data::IndustryMembershipSnapshot,
+        industries: &alfars_data::legacy::research::IndustryMembershipSnapshot,
         styles: &StyleExposureView,
     ) -> Result<OptResourcePlan, FeasibilityError> {
         let groups = industries
@@ -1900,7 +1900,10 @@ json.dump({"status": str(solution.status), "weights": weights.tolist(), "objecti
         let mut foreign_axis = benchmark.asset_keys().to_vec();
         *foreign_axis.last_mut().unwrap() = foreign_axis.last().unwrap() + 1;
         let foreign_input = StyleExposureInput::from_owner_values(
-            alfars_data::universe::shanghai_trading_date(input.request.rebalance_at).unwrap(),
+            alfars_data::legacy::research::universe::shanghai_trading_date(
+                input.request.rebalance_at,
+            )
+            .unwrap(),
             foreign_axis,
             vec!["transparent_size_proxy".into()],
             benchmark.raw_percent_weights().to_vec(),

@@ -26,7 +26,7 @@ enum CampaignStage {
 }
 
 fn run_native_campaign(stage: CampaignStage) {
-    let _serial = alfars_data::factor_coverage::tests::REAL_LAKE
+    let _serial = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
         .lock()
         .unwrap();
     let root = PathBuf::from(std::env::var_os("ALFARS_TEST_NATIVE_CAMPAIGN_ROOT").unwrap());

@@ -5,8 +5,8 @@ use super::*;
 #[ignore = "requires genuine full-period replay source and export directory"]
 fn strat_research_full_period_real() {
     use alfars_audit::{AuditEngine, SignerHandle};
+    use alfars_core::ids::StorageHandle;
     use alfars_core::time::{Date, SystemClock, Timestamp};
-    use alfars_data::StorageHandle;
     use alfars_persistence::PersistenceStore;
 
     let root = std::path::PathBuf::from(std::env::var_os("ALFARS_TEST_FULL_REPLAY_DIR").unwrap());

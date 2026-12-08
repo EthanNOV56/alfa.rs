@@ -1356,7 +1356,7 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
             .chunks_exact(input.asset_keys().len())
             .map(|row| row[0])
             .collect();
-        let one = alfars_data::DailyReturnSnapshot::from_owner_values(
+        let one = alfars_data::legacy::research::DailyReturnSnapshot::from_owner_values(
             input.dates().to_vec(),
             vec![input.asset_keys()[0]],
             first_asset_values,
@@ -1374,7 +1374,7 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
         assert_eq!(covariance.covariance.dim, 1);
         assert!(covariance.covariance.at(0, 0).is_finite());
 
-        let zero = alfars_data::DailyReturnSnapshot::from_owner_values(
+        let zero = alfars_data::legacy::research::DailyReturnSnapshot::from_owner_values(
             input.dates().to_vec(),
             input.asset_keys().to_vec(),
             vec![0.0; input.dates().len() * input.asset_keys().len()],
@@ -1409,8 +1409,9 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
             winsorize_quantile: None,
             standardize: true,
         };
-        let at = alfars_data::universe::shanghai_trading_date(returns.rebalance_at())
-            .expect("Asia/Shanghai owner date");
+        let at =
+            alfars_data::legacy::research::universe::shanghai_trading_date(returns.rebalance_at())
+                .expect("Asia/Shanghai owner date");
         let owner = StyleExposureInput::from_owner_values(
             at,
             returns.asset_keys().to_vec(),

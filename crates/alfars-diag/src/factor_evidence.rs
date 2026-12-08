@@ -7,10 +7,10 @@ use std::io::Write;
 use sha2::{Digest, Sha256};
 use statrs::distribution::{ContinuousCDF, Normal};
 
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::TradingDate;
-use alfars_data::{
-    DailyTradableState, InstrumentId, PanelWire, StablePanelVersion, StablePriceBasis,
-};
+use alfars_data::PanelWire;
+use alfars_data::legacy::research::{DailyTradableState, StablePanelVersion, StablePriceBasis};
 use alfars_executor::{AdditiveBacktestReport, AdditiveMetric, SerialFactorResult};
 use alfars_expr::{FactorDirection, FactorId, QcutLabels};
 
@@ -64,7 +64,9 @@ fn validate_nonempty_owner_token(value: &str) -> Result<(), DiagError> {
     Ok(())
 }
 
-pub use alfars_data::{FactorLabelEvidence, LabelCaliber, LabelMissingReason, LabelPanel};
+pub use alfars_data::legacy::research::{
+    FactorLabelEvidence, LabelCaliber, LabelMissingReason, LabelPanel,
+};
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1370,8 +1372,11 @@ fn economic_summary(backtest: &dyn BacktestEvidence) -> EconomicSummary {
             let start = *t * result.instruments.len();
             let end = start + result.instruments.len();
             backtest.state().cells[start..end].iter().any(|cell| {
-                cell.participation != alfars_data::ParticipationState::InUniverse
-                    || !matches!(cell.market, Some(alfars_data::MarketTradableState::Normal))
+                cell.participation != alfars_data::legacy::research::ParticipationState::InUniverse
+                    || !matches!(
+                        cell.market,
+                        Some(alfars_data::legacy::research::MarketTradableState::Normal)
+                    )
             })
         })
         .count();

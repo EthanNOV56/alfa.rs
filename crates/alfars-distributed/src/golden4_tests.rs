@@ -33,9 +33,9 @@ use super::{
 #[cfg(target_os = "linux")]
 use alfars_audit::{AuditEngine, SignerHandle};
 #[cfg(target_os = "linux")]
-use alfars_core::time::{Clock, SystemClock, Timestamp};
+use alfars_core::ids::StorageHandle;
 #[cfg(target_os = "linux")]
-use alfars_data::StorageHandle;
+use alfars_core::time::{Clock, SystemClock, Timestamp};
 use alfars_lab::FactorResearchProfile;
 #[cfg(target_os = "linux")]
 use alfars_lab::{AlfarsLab, load_factor_warehouse_config};
@@ -95,9 +95,9 @@ struct Golden4WorkloadEvidence {
 #[serde(deny_unknown_fields)]
 struct Golden4WorkloadOwner {
     kind: ResearchTaskKind,
-    data_snapshot_id: alfars_data::MiningDataSnapshotId,
+    data_snapshot_id: alfars_data::legacy::research::MiningDataSnapshotId,
     data_manifest: ResearchTransferBlobDescriptor,
-    permitted_date_images: Vec<alfars_data::MiningDateImage>,
+    permitted_date_images: Vec<alfars_data::legacy::research::MiningDateImage>,
     input_owners: Vec<ResearchTaskInputOwner>,
     payload: ResearchTransferBlobDescriptor,
     required_capability: ResearchWorkerCapability,
@@ -1088,7 +1088,7 @@ fn make_node_plan(
 fn cold_transfer_evidence(
     transfers: &[super::research::BenchmarkBlobTransfer],
     batch: &Golden4PreparedBatch,
-    manifest: &alfars_data::MiningDataSnapshotManifest,
+    manifest: &alfars_data::legacy::research::MiningDataSnapshotManifest,
 ) -> Vec<Golden4ColdTransferEvidence> {
     let assigned_tasks = batch
         .envelopes
@@ -1737,7 +1737,7 @@ fn planned_descriptor_roster(
             .expect("Golden-4 manifest must already be in the verified cache");
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).unwrap();
-        let manifest = alfars_data::MiningDataSnapshotManifest::decode_canonical(
+        let manifest = alfars_data::legacy::research::MiningDataSnapshotManifest::decode_canonical(
             &bytes,
             lease.envelope.limits.max_manifest_bytes,
             lease.envelope.limits.max_task_allocation_bytes,
@@ -2918,13 +2918,13 @@ fn validate_golden(value: &Golden4PilotEvidence) {
         owner_sha256: value.snapshot_manifest_sha256.clone(),
     };
     let permitted_date_images = vec![
-        alfars_data::MiningDateImage {
-            role: alfars_data::MiningDateImageRole::Train,
+        alfars_data::legacy::research::MiningDateImage {
+            role: alfars_data::legacy::research::MiningDateImageRole::Train,
             fold_ordinal: Some(0),
             range: request.train,
         },
-        alfars_data::MiningDateImage {
-            role: alfars_data::MiningDateImageRole::Validation,
+        alfars_data::legacy::research::MiningDateImage {
+            role: alfars_data::legacy::research::MiningDateImageRole::Validation,
             fold_ordinal: Some(0),
             range: request.validation,
         },

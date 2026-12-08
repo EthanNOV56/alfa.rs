@@ -26,10 +26,10 @@ fn execution_demand_consumer_real() {
 }
 
 pub(super) fn check_execution_demand_session(
-    prices: &alfars_data::factor_inputs::DataExecutionPrices,
+    prices: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
     allocation: &ExecutionPriceAllocation,
     axis: &[u64],
-    exchange: &alfars_data::ShareExchangeSnapshot,
+    exchange: &alfars_data::legacy::research::ShareExchangeSnapshot,
     cost: alfars_executor::MatrixCostDecl,
     additional_bytes: usize,
 ) -> Option<usize> {
@@ -83,8 +83,8 @@ pub(super) fn check_execution_demand_session(
 }
 
 fn same_execution_prices(
-    actual: &alfars_data::factor_inputs::DataExecutionPrices,
-    expected: &alfars_data::factor_inputs::DataExecutionPrices,
+    actual: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
+    expected: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
 ) {
     assert_eq!(actual.fingerprint(), expected.fingerprint());
     assert_eq!(actual.parent_version(), expected.parent_version());
@@ -118,7 +118,7 @@ pub(super) fn check_execution_demand_checkpoint(
     store: &alfars_persistence::FactorWarehouseStore,
     checkpoint: &alfars_persistence::factor_warehouse::WarehouseCheckpoint,
     reference: &serde_json::Value,
-    prices: &alfars_data::factor_inputs::DataExecutionPrices,
+    prices: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
     additional_bytes: usize,
     method: &str,
 ) {
@@ -187,11 +187,11 @@ fn check_execution_capture_bytes(
     store: &alfars_persistence::FactorWarehouseStore,
     checkpoint: &alfars_persistence::factor_warehouse::WarehouseCheckpoint,
     reference: &serde_json::Value,
-    prices: &alfars_data::factor_inputs::DataExecutionPrices,
+    prices: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
     method: &str,
     additional_bytes: usize,
 ) {
-    use alfars_data::factor_inputs::DataExecutionPrices;
+    use alfars_data::legacy::research::factor_inputs::DataExecutionPrices;
     use sha2::{Digest, Sha256};
     use std::io::Read;
     use std::mem::size_of;
@@ -313,7 +313,7 @@ fn write_execution_capture_sidecar(
     store: &alfars_persistence::FactorWarehouseStore,
     checkpoint: &alfars_persistence::factor_warehouse::WarehouseCheckpoint,
     manifest: &alfars_persistence::factor_warehouse::WarehouseArtifactManifest,
-    prices: &alfars_data::factor_inputs::DataExecutionPrices,
+    prices: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
     method: &str,
     additional_bytes: usize,
 ) {
@@ -491,9 +491,9 @@ pub(super) fn check_score_history(
                     || !matches!(
                         missing[signal_column],
                         Some(
-                            alfars_data::MissingReason::Missing
-                                | alfars_data::MissingReason::NotInUniverse
-                                | alfars_data::MissingReason::NotTradable
+                            alfars_contracts::market::missing::MissingReason::Missing
+                                | alfars_contracts::market::missing::MissingReason::NotInUniverse
+                                | alfars_contracts::market::missing::MissingReason::NotTradable
                         )
                     )
                 {
@@ -618,8 +618,8 @@ fn controlled_opt_complete_input_replay_real() {
 
 fn replay_real(across_boundary: bool) {
     use alfars_audit::{AuditEngine, SignerHandle};
+    use alfars_core::ids::StorageHandle;
     use alfars_core::time::{Date, SystemClock, Timestamp};
-    use alfars_data::StorageHandle;
     use alfars_persistence::PersistenceStore;
 
     let source = std::path::PathBuf::from(std::env::var_os("ALFARS_TEST_FULL_REPLAY_DIR").unwrap());
@@ -1037,8 +1037,8 @@ pub(super) fn capture_market(method: &str, snapshot: &serde_json::Value) {
 }
 
 pub(super) fn capture_first_solve(
-    projection: &alfars_data::DailyStyleProjection,
-    termination_notices: Option<&alfars_data::TerminationNoticeSnapshot>,
+    projection: &alfars_data::legacy::research::DailyStyleProjection,
+    termination_notices: Option<&alfars_data::legacy::research::TerminationNoticeSnapshot>,
     input: &alfars_book::ProjectedLongOnlyControlInput<'_>,
     output: &alfars_book::LongOnlyControlOutput,
     scores: &[Option<f64>],

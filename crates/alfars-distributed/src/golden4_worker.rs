@@ -2389,7 +2389,7 @@ fn planned_descriptor_roster(
         reader.read_to_end(&mut bytes).map_err(|error| {
             protocol_error(format!("Golden-4 cached manifest read failed: {error}"))
         })?;
-        let manifest = alfars_data::MiningDataSnapshotManifest::decode_canonical(
+        let manifest = alfars_data::legacy::research::MiningDataSnapshotManifest::decode_canonical(
             &bytes,
             lease.envelope.limits.max_manifest_bytes,
             lease.envelope.limits.max_task_allocation_bytes,

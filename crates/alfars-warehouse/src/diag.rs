@@ -19,8 +19,8 @@ use crate::storage::{
     FactorValueContentId, FactorValueId, PerformanceSnapshotId, PreparedArtifact,
     WarehouseArtifactId,
 };
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, TradingDate};
-use alfars_data::InstrumentId;
 use alfars_expr::{
     FactorCandidate, FactorCandidateId, FactorDefinitionId, FactorEvaluationId, FactorReleaseId,
     FactorReleaseInput, FactorResearchScopeId,
@@ -9454,7 +9454,9 @@ mod tests {
 
     #[test]
     fn factor_warehouse_similarity_common_cell_different_outer_axes() {
-        use alfars_data::{StableCalendarVersion, StablePanelVersion, StablePriceBasis};
+        use alfars_data::legacy::research::{
+            StableCalendarVersion, StablePanelVersion, StablePriceBasis,
+        };
         use alfars_diag::LabelPanel;
 
         let scope = family().research_scope_id;

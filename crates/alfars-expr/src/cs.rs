@@ -1,8 +1,9 @@
 //! CS pipeline (L2-P2; cr-l2-007 A-14).
 #![allow(clippy::needless_range_loop)] // index-heavy matrix kernels
 
+use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::TradingDate;
-use alfars_data::{MissingReason, PanelCore};
+use alfars_data::PanelCore;
 use ndarray::Array2;
 
 use super::error::FactorError;
@@ -49,7 +50,7 @@ pub struct NeutralizeDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NeutralizeFactor {
     pub field: alfars_data::FieldName,
-    pub version: Option<alfars_data::DataVersion>,
+    pub version: Option<alfars_core::ids::DataVersion>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

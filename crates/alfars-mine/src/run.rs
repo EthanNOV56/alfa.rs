@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use alfars_core::time::DateRange;
-use alfars_data::{PanelWire, StablePanelVersion};
+use alfars_data::PanelWire;
+use alfars_data::legacy::research::StablePanelVersion;
 use alfars_diag::FactorLabelEvidence;
 use alfars_expr::{FactorDirection, OperatorRegistry};
 
@@ -248,7 +249,7 @@ pub fn mine_task_allocation_plan(
         .and_then(|bytes| bytes.checked_add(20))
         .ok_or_else(|| "Mine request allocation accounting overflow".to_string())?;
     let wire_cell_bytes = (std::mem::size_of::<f64>()
-        + std::mem::size_of::<Option<alfars_data::MissingReason>>())
+        + std::mem::size_of::<Option<alfars_contracts::market::missing::MissingReason>>())
         as u64;
 
     // Pool panels and their independent persisted wires coexist while Diag

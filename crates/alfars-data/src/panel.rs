@@ -766,7 +766,9 @@ impl PanelVersion {
         price_basis: PanelPriceBasis,
         dates: &[TradingDate],
         instruments: &[InstrumentId],
-        security_code_history: Option<super::SecurityCodeHistorySnapshot>,
+        security_code_history: Option<
+            crate::legacy::research::security_code_history::SecurityCodeHistorySnapshot,
+        >,
     ) -> Result<Self, DataError> {
         if let Some(context) = &security_code_history {
             context.validate()?;
@@ -1082,7 +1084,7 @@ impl PanelVersion {
                 hash_len_prefixed(&mut hasher, fingerprint.as_bytes());
             }
         }
-        super::security_code_history::hash_context(
+        crate::legacy::research::security_code_history::hash_context(
             &mut hasher,
             "panel-version-code-history.v1",
             security_code_history.as_ref(),
@@ -1168,7 +1170,9 @@ impl PanelVersion {
         &self.fingerprint
     }
 
-    pub fn security_code_history(&self) -> Option<&super::SecurityCodeHistorySnapshot> {
+    pub fn security_code_history(
+        &self,
+    ) -> Option<&crate::legacy::research::security_code_history::SecurityCodeHistorySnapshot> {
         self.security_code_history.as_ref()
     }
 

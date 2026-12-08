@@ -87,7 +87,8 @@ fn factor_library_alpha190_frozen_inputs_diagnostic() {
     let projected_bytes = u64::try_from(cells)
         .unwrap()
         .checked_mul(
-            (std::mem::size_of::<f64>() + std::mem::size_of::<Option<alfars_data::MissingReason>>())
+            (std::mem::size_of::<f64>()
+                + std::mem::size_of::<Option<alfars_contracts::market::missing::MissingReason>>())
                 as u64,
         )
         .unwrap()
@@ -270,7 +271,7 @@ fn factor_library_alpha190_frozen_inputs_diagnostic() {
             assert!(root.values()[offset].is_nan());
             assert_eq!(
                 root.missing()[offset],
-                Some(alfars_data::MissingReason::NotInUniverse)
+                Some(alfars_contracts::market::missing::MissingReason::NotInUniverse)
             );
         } else {
             assert_eq!(
@@ -435,8 +436,9 @@ fn factor_library_signed_frozen_inputs_diagnostic() {
             (cells as u64)
                 .checked_mul(
                     6 * (std::mem::size_of::<f64>()
-                        + std::mem::size_of::<Option<alfars_data::MissingReason>>())
-                        as u64,
+                        + std::mem::size_of::<
+                            Option<alfars_contracts::market::missing::MissingReason>,
+                        >()) as u64,
                 )
                 .unwrap(),
         )
@@ -510,7 +512,7 @@ fn factor_library_signed_frozen_inputs_diagnostic() {
         if !inputs.participation[row].contains(&panel.instruments()[column]) {
             assert_eq!(
                 reverse.missing()[offset],
-                Some(alfars_data::MissingReason::NotInUniverse)
+                Some(alfars_contracts::market::missing::MissingReason::NotInUniverse)
             );
         }
     }
@@ -575,7 +577,7 @@ fn factor_library_signed_frozen_inputs_diagnostic() {
 fn preflight_frozen_roster(
     frozen: &FrozenOnboarding,
     env: &alfars_data::AssembledDataEnv,
-    inputs: &alfars_data::factor_inputs::DailyFactorInputs,
+    inputs: &alfars_data::legacy::research::factor_inputs::DailyFactorInputs,
     path: &std::path::Path,
     cap: u64,
     signed: bool,
@@ -648,8 +650,9 @@ fn preflight_frozen_roster(
                 .unwrap()
                 .checked_mul(
                     (std::mem::size_of::<f64>()
-                        + std::mem::size_of::<Option<alfars_data::MissingReason>>())
-                        as u64,
+                        + std::mem::size_of::<
+                            Option<alfars_contracts::market::missing::MissingReason>,
+                        >()) as u64,
                 )
                 .unwrap()
                 .checked_mul(3)
@@ -835,8 +838,9 @@ fn factor_library_alpha190_extended_inputs_diagnostic() {
             (cells as u64)
                 .checked_mul(
                     6 * (std::mem::size_of::<f64>()
-                        + std::mem::size_of::<Option<alfars_data::MissingReason>>())
-                        as u64,
+                        + std::mem::size_of::<
+                            Option<alfars_contracts::market::missing::MissingReason>,
+                        >()) as u64,
                 )
                 .unwrap(),
         )
@@ -1091,10 +1095,13 @@ fn factor_library_alpha190_domain_missing() {
             (cells as u64)
                 .checked_mul(
                     (3 * (std::mem::size_of::<f64>()
-                        + std::mem::size_of::<Option<alfars_data::MissingReason>>())
+                        + std::mem::size_of::<
+                            Option<alfars_contracts::market::missing::MissingReason>,
+                        >())
                         + 2 * (std::mem::size_of::<Option<f64>>()
-                            + std::mem::size_of::<Option<alfars_data::MissingReason>>()))
-                        as u64,
+                            + std::mem::size_of::<
+                                Option<alfars_contracts::market::missing::MissingReason>,
+                            >())) as u64,
                 )
                 .unwrap(),
         )
@@ -1166,12 +1173,12 @@ fn factor_library_alpha190_domain_missing() {
     let audit = alfars_audit::AuditEngine::new(
         clock.as_ref(),
         alfars_audit::SignerHandle::new(),
-        alfars_data::StorageHandle(0),
+        alfars_core::ids::StorageHandle(0),
     );
     let lab = AlfarsLab::new(
         clock,
         alfars_persistence::PersistenceStore::new(
-            alfars_data::StorageHandle(0),
+            alfars_core::ids::StorageHandle(0),
             "alpha190-policy-check".into(),
         ),
         audit,
@@ -1217,7 +1224,7 @@ fn factor_library_alpha190_domain_missing() {
             assert!(actual.is_nan());
             assert_eq!(
                 policy.missing()[offset],
-                Some(alfars_data::MissingReason::NotInUniverse)
+                Some(alfars_contracts::market::missing::MissingReason::NotInUniverse)
             );
             *counts.get_mut("nonmembers").unwrap() += 1;
         } else if x.is_finite() && x > 0.0 {
@@ -1233,7 +1240,7 @@ fn factor_library_alpha190_domain_missing() {
             assert!(actual.is_nan());
             assert_eq!(
                 policy.missing()[offset],
-                Some(alfars_data::MissingReason::Missing)
+                Some(alfars_contracts::market::missing::MissingReason::Missing)
             );
             let key = if x == 0.0 {
                 "zero_members"
@@ -1270,7 +1277,7 @@ fn factor_library_alpha190_domain_missing() {
     assert_eq!(argument.values()[target], 0.0);
     assert_eq!(
         policy.missing()[target],
-        Some(alfars_data::MissingReason::Missing)
+        Some(alfars_contracts::market::missing::MissingReason::Missing)
     );
     assert_eq!(
         inputs.dates()[target_row + 1].date(),
@@ -1280,7 +1287,7 @@ fn factor_library_alpha190_domain_missing() {
     assert_eq!(lagged.values[target + width], None);
     assert_eq!(
         lagged.missing[target + width],
-        Some(alfars_data::MissingReason::Missing)
+        Some(alfars_contracts::market::missing::MissingReason::Missing)
     );
 
     let close = panel.field_values(&field).unwrap();
@@ -1352,8 +1359,9 @@ fn factor_library_alpha190_domain_missing() {
             witnesses.map(|offset| extract(value.values(), offset)),
         );
     }
-    let reason =
-        |value: &Option<alfars_data::MissingReason>| value.as_ref().map(|v| format!("{v:?}"));
+    let reason = |value: &Option<alfars_contracts::market::missing::MissingReason>| {
+        value.as_ref().map(|v| format!("{v:?}"))
+    };
     let compact = witnesses.iter().enumerate().map(|(which, &offset)| {
         let row = offset / width;
         let column = offset % width;

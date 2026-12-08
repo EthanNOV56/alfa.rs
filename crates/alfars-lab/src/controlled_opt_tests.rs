@@ -1,7 +1,7 @@
 //! Genuine-data witnesses; exported scores are validation probes, not model results.
 use super::*;
 use alfars_core::time::{Date, ResearchCutoff};
-use alfars_data::factor_coverage::tests::{REAL_LAKE, configured_fixture};
+use alfars_data::legacy::research::factor_coverage::tests::{REAL_LAKE, configured_fixture};
 use std::sync::OnceLock;
 
 #[path = "controlled_opt_continuation_tests.rs"]
@@ -27,7 +27,7 @@ fn write_witness(name: &str, value: &serde_json::Value) {
 
 #[test]
 fn controlled_opt_real_inputs() {
-    let strict = alfars_data::daily_styles::tests::real_input();
+    let strict = alfars_data::legacy::research::daily_styles::tests::real_input();
     // This strict June owner has authentic earlier suspension gaps. It must
     // reject L=60; its complete two-return suffix is a separate arithmetic anchor.
     assert!(strict.daily_returns(60, 60, CAP).is_err());
@@ -47,7 +47,7 @@ fn controlled_opt_real_inputs() {
     assert!(returns.suspension_derived().unwrap().iter().all(|v| !v));
     assert!(strict.daily_returns(60, 60, 1).is_err());
     assert!(strict.daily_returns(60, 59, CAP).is_err());
-    let suspended = alfars_data::daily_styles::tests::suspension_input();
+    let suspended = alfars_data::legacy::research::daily_styles::tests::suspension_input();
     let qualified = suspended.daily_returns(2, 2, CAP).unwrap();
     qualified.validate_owner().unwrap();
     assert!(qualified.suspension_derived().unwrap().iter().any(|v| *v));

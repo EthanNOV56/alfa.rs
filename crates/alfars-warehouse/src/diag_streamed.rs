@@ -301,7 +301,7 @@ pub fn compact_w2_candidate(
 pub trait W2FactorValueView: Serialize {
     fn stable_release_id(&self) -> Option<&str>;
     fn deterministic_fingerprint(&self) -> &str;
-    fn stable_input_version(&self) -> &alfars_data::StablePanelVersion;
+    fn stable_input_version(&self) -> &alfars_data::legacy::research::StablePanelVersion;
     fn lag_sessions(&self) -> u8;
     fn panel_wire(&self) -> &alfars_data::PanelWire;
     fn mask_fingerprint(&self) -> Option<String>;

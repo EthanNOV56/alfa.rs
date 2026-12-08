@@ -9,10 +9,11 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use alfars_contracts::market::missing::MissingReason;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, Frequency, TradingDate};
 use alfars_data::{
-    EventView, FieldName, InstrumentId, MissingReason, NeighborView, Panel, PanelCore,
-    PanelVersion, QualityMark, VectorSlice,
+    EventView, FieldName, NeighborView, Panel, PanelCore, PanelVersion, QualityMark, VectorSlice,
 };
 use chrono::Datelike;
 use ndarray::{Array2, ArrayView2};
@@ -4237,7 +4238,7 @@ pub struct FactorValue {
     /// Stable Data-owned projection required by the strict factor-test
     /// path. General Expr evaluation may leave it absent; Lab binds it
     /// immediately after real Pool evaluation, before strict qcut use.
-    pub input_version_wire: Option<alfars_data::StablePanelVersion>,
+    pub input_version_wire: Option<alfars_data::legacy::research::StablePanelVersion>,
     pub instance_fingerprint: String,
     pub marks: Vec<QualityMark>,
     /// cr-064 (I-46): the participation-mask fingerprint riding the value
@@ -4363,7 +4364,7 @@ impl FactorValue {
 
     pub fn bind_input_version_wire(
         &mut self,
-        wire: alfars_data::StablePanelVersion,
+        wire: alfars_data::legacy::research::StablePanelVersion,
     ) -> Result<(), FactorError> {
         wire.validate_code_history()
             .map_err(|error| FactorError::ContractViolation {
@@ -4385,7 +4386,7 @@ impl FactorValue {
         Ok(())
     }
 
-    pub fn input_version_wire(&self) -> Option<&alfars_data::StablePanelVersion> {
+    pub fn input_version_wire(&self) -> Option<&alfars_data::legacy::research::StablePanelVersion> {
         self.input_version_wire.as_ref()
     }
 
@@ -5435,7 +5436,8 @@ mod evaluator_repair_tests {
 
     #[test]
     fn research_partitioned_features_real() {
-        let carriers = alfars_data::oracle_export::cs_rank_reference_carriers().unwrap();
+        let carriers =
+            alfars_data::legacy::research::oracle_export::cs_rank_reference_carriers().unwrap();
         let registry = OperatorRegistry::platform();
         let engine = EvalEngine::new(&registry);
         let expressions = [
@@ -5564,7 +5566,8 @@ mod evaluator_repair_tests {
 
     #[test]
     fn research_partitioned_prefix_and_error_order_real() {
-        let carriers = alfars_data::oracle_export::cs_rank_reference_carriers().unwrap();
+        let carriers =
+            alfars_data::legacy::research::oracle_export::cs_rank_reference_carriers().unwrap();
         let registry = OperatorRegistry::platform();
         let engine = EvalEngine::new(&registry);
         let mut prefix_witness = false;
@@ -5669,7 +5672,8 @@ mod evaluator_repair_tests {
 
     #[test]
     fn expr_cs_paired_ols_postmasks_before_finalization() {
-        let carriers = alfars_data::oracle_export::cs_rank_reference_carriers().unwrap();
+        let carriers =
+            alfars_data::legacy::research::oracle_export::cs_rank_reference_carriers().unwrap();
         let product = carriers
             .products
             .iter()
@@ -5779,7 +5783,8 @@ mod evaluator_repair_tests {
             ),
             &["close"],
         );
-        let lake = alfars_data::universe::UniverseLake::from_config_root().unwrap();
+        let lake =
+            alfars_data::legacy::research::universe::UniverseLake::from_config_root().unwrap();
         let dates = panel
             .dates()
             .iter()
@@ -5803,11 +5808,12 @@ mod evaluator_repair_tests {
                 })
                 .collect(),
             min_count: 0,
-            fingerprint: alfars_data::universe::UniverseLake::participation_fingerprint(
-                "000300.SH",
-                &[],
-                &actual,
-            ),
+            fingerprint:
+                alfars_data::legacy::research::universe::UniverseLake::participation_fingerprint(
+                    "000300.SH",
+                    &[],
+                    &actual,
+                ),
         };
         let asset: serde_json::Value =
             serde_json::from_str(include_str!("../../../assets/factor_library/daily-v1.json"))
@@ -6434,7 +6440,7 @@ mod evaluator_repair_tests {
         );
         let carrier: serde_json::Value = serde_json::from_slice(&carrier_bytes).unwrap();
         let encoding: serde_json::Value = serde_json::from_slice(&encoding_bytes).unwrap();
-        let stable: alfars_data::StablePanelVersion =
+        let stable: alfars_data::legacy::research::StablePanelVersion =
             serde_json::from_value(carrier["stable_panel_version"].clone()).unwrap();
         let wire: alfars_data::PanelWire =
             serde_json::from_value(carrier["panel_wire"].clone()).unwrap();

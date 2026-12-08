@@ -12,11 +12,13 @@ use super::{
     AlfarsLab, LabError, LibraryExecutionOrigin, StratFactorBenchmark, StratLgbmResearch, invalid,
     resource,
 };
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, TradingDate};
-use alfars_data::{
-    AdjustmentAnchor, FieldName, InstrumentId, MarketTradableState, PanelPriceBasis,
-    ParticipationState, StablePanelVersion, StateBenchmark, VersionedPanelInput,
+use alfars_data::legacy::research::{
+    MarketTradableState, ParticipationState, StablePanelVersion, StateBenchmark,
+    VersionedPanelInput,
 };
+use alfars_data::{AdjustmentAnchor, FieldName, PanelPriceBasis};
 use alfars_executor::{
     FactorCostProfile, FixedBooksizeAdditive, NoExecutionReason, ShareExchangeKernelInputs,
     TradableState, WeightRowState, serial_matrix_signed_factor_share_exchange,
@@ -66,14 +68,14 @@ struct ExecutionPriceAllocation {
 }
 
 fn prepare_execution_prices(
-    inputs: alfars_data::factor_inputs::DailyFactorInputs,
+    inputs: alfars_data::legacy::research::factor_inputs::DailyFactorInputs,
     env: &alfars_data::AssembledDataEnv,
     window: DateRange,
     instruments: &[InstrumentId],
     budget: &mut ReplayAllocation,
 ) -> Result<
     (
-        alfars_data::factor_inputs::DataExecutionPrices,
+        alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
         ExecutionPriceAllocation,
     ),
     LabError,
@@ -261,7 +263,7 @@ fn explained_score_gaps(
     first: usize,
     end: usize,
 ) -> Result<Vec<bool>, LabError> {
-    use alfars_data::MissingReason;
+    use alfars_contracts::market::missing::MissingReason;
     let m = instruments.len();
     let mut allowed = filled((end - first + 1) * m, false)?;
     let mut chain = filled(m, false)?;
@@ -316,7 +318,7 @@ struct ResearchScoreView<'a> {
     origin: &'a LibraryExecutionOrigin,
     signal: &'a alfars_strat::SignalValues,
     values: &'a [f64],
-    missing: &'a [Option<alfars_data::MissingReason>],
+    missing: &'a [Option<alfars_contracts::market::missing::MissingReason>],
     model_bytes: usize,
     fitted_bytes: usize,
     retained_score_bytes: usize,
@@ -379,7 +381,13 @@ impl<'a> FittedScoreSpan<'a> {
 }
 
 impl ResearchScoreView<'_> {
-    fn score_row(&self, row: usize) -> (&[f64], &[Option<alfars_data::MissingReason>]) {
+    fn score_row(
+        &self,
+        row: usize,
+    ) -> (
+        &[f64],
+        &[Option<alfars_contracts::market::missing::MissingReason>],
+    ) {
         let assets = self.signal.instruments.len();
         if let Some(fitted) = &self.fitted
             && (fitted.first..fitted.end).contains(&row)
@@ -839,13 +847,14 @@ impl AlfarsLab {
             .ok_or_else(|| resource("execution coverage owners exceed cap"))?;
         let membership_start = Date::try_from(signal.rows[first])
             .map_err(|_| invalid("invalid replay membership start"))?;
-        let membership_bytes = alfars_data::factor_inputs::research_membership_allocation(
-            &coverage,
-            DateRange::new(membership_start, window.end())
-                .ok_or_else(|| invalid("invalid replay membership interval"))?,
-            membership_grant,
-        )
-        .map_err(|e| crate::scheduler::data_resource_error("execution membership", e))?;
+        let membership_bytes =
+            alfars_data::legacy::research::factor_inputs::research_membership_allocation(
+                &coverage,
+                DateRange::new(membership_start, window.end())
+                    .ok_or_else(|| invalid("invalid replay membership interval"))?,
+                membership_grant,
+            )
+            .map_err(|e| crate::scheduler::data_resource_error("execution membership", e))?;
         let listing_grant = membership_grant - membership_bytes;
         let membership_lake = env
             .env
@@ -973,7 +982,7 @@ impl AlfarsLab {
             .collect::<BTreeMap<_, _>>();
         if let Some(dependencies) = &benchmark_dependencies {
             for symbol in dependencies.symbols() {
-                ids.insert(alfars_data::InstrumentId::new(
+                ids.insert(alfars_core::ids::InstrumentId::new(
                     *symbol_to_id.get(symbol.as_str()).ok_or_else(|| {
                         invalid(format!("unregistered benchmark dependency {symbol}"))
                     })?,
@@ -990,12 +999,12 @@ impl AlfarsLab {
                 }
                 let predecessor = symbol_to_id
                     .get(term.predecessor.as_str())
-                    .map(|id| alfars_data::InstrumentId::new(*id));
+                    .map(|id| alfars_core::ids::InstrumentId::new(*id));
                 if predecessor.is_some_and(|id| ids.contains(&id)) {
                     let next = symbol_to_id.get(term.successor.as_str()).ok_or_else(|| {
                         invalid(format!("unavailable merger successor {}", term.successor))
                     })?;
-                    ids.insert(alfars_data::InstrumentId::new(*next));
+                    ids.insert(alfars_core::ids::InstrumentId::new(*next));
                 }
             }
             if ids.len() == count {
@@ -1106,7 +1115,7 @@ impl AlfarsLab {
                 // coexist during conversion. Data charges the former; reserve
                 // the latter before creating either output owner.
                 let custody_conversion = if inputs.security_code_history().is_some() {
-                    alfars_data::SNAPSHOT_OWNER_MAX_BYTES
+                    alfars_data::legacy::research::SNAPSHOT_OWNER_MAX_BYTES
                 } else {
                     0
                 };
@@ -1668,7 +1677,7 @@ mod tests {
         dates: &[TradingDate],
         symbols: &[String],
         scales: &[f64],
-        exchange: &alfars_data::ShareExchangeSnapshot,
+        exchange: &alfars_data::legacy::research::ShareExchangeSnapshot,
     ) {
         assert_eq!(output.source_fingerprint, exchange.fingerprint());
         let assets = columns.len();
@@ -2111,8 +2120,8 @@ mod tests {
         plan_env: &str,
     ) -> (AlfarsLab, crate::factor_onboarding::OnboardingPlan) {
         use alfars_audit::{AuditEngine, SignerHandle};
+        use alfars_core::ids::StorageHandle;
         use alfars_core::time::{SystemClock, Timestamp};
-        use alfars_data::StorageHandle;
         use alfars_persistence::PersistenceStore;
         let config = std::path::PathBuf::from(std::env::var_os(config_env).unwrap());
         let plan: crate::factor_onboarding::OnboardingPlan =

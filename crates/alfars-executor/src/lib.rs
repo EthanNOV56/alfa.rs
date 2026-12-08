@@ -101,8 +101,8 @@ pub use serial_matrix::{
 };
 
 use crate::cost::BuiltinCostModel;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Clock, FrozenClock, Timestamp};
-use alfars_data::InstrumentId;
 use alfars_portfolio::TargetPosition;
 use std::collections::HashMap;
 
@@ -359,8 +359,9 @@ mod lane4_tests {
     use crate::cost::{CostConfig, CostModelId};
     use crate::matching::MatchingDecl;
     use crate::research::{BarComputeForm, MarketInput, ResearchConfig, ResearchMode};
+    use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion};
     use alfars_core::time::{Date, DateRange, FrozenClock, Timestamp, TradingDate};
-    use alfars_data::{ColumnSlice, DataVersion, DatasetHandle, FieldName, SchemaVersion};
+    use alfars_data::{ColumnSlice, FieldName};
     use alfars_portfolio::RebalancePlan;
     use alfars_portfolio::TargetPosition;
     use parquet::file::reader::FileReader;
@@ -380,7 +381,7 @@ mod lane4_tests {
 
     fn target(instrument: u64, qty: f64) -> TargetPosition {
         TargetPosition::new(
-            alfars_data::InstrumentId::new(instrument),
+            alfars_core::ids::InstrumentId::new(instrument),
             qty,
             alfars_portfolio::PositionSemantics {
                 kind: alfars_portfolio::SemanticsKind::Weight,
@@ -408,14 +409,14 @@ mod lane4_tests {
         let mut s = session();
         s.inject_bars(HashMap::from([
             (
-                alfars_data::InstrumentId::new(1),
+                alfars_core::ids::InstrumentId::new(1),
                 MarketBar {
                     price: 10.0,
                     volume: 1e9,
                 },
             ),
             (
-                alfars_data::InstrumentId::new(2),
+                alfars_core::ids::InstrumentId::new(2),
                 MarketBar {
                     price: 20.0,
                     volume: 1e9,
@@ -448,14 +449,14 @@ mod lane4_tests {
             .positions
             .net_positions
             .iter()
-            .find(|(i, _)| *i == alfars_data::InstrumentId::new(1))
+            .find(|(i, _)| *i == alfars_core::ids::InstrumentId::new(1))
             .unwrap()
             .1;
         let q2 = after
             .positions
             .net_positions
             .iter()
-            .find(|(i, _)| *i == alfars_data::InstrumentId::new(2))
+            .find(|(i, _)| *i == alfars_core::ids::InstrumentId::new(2))
             .unwrap()
             .1;
         assert_eq!(q1, 100.0);
@@ -477,7 +478,7 @@ mod lane4_tests {
         // new fills; replaying onto a fresh account reproduces the same state.
         let mut s = session();
         s.inject_bars(HashMap::from([(
-            alfars_data::InstrumentId::new(1),
+            alfars_core::ids::InstrumentId::new(1),
             MarketBar {
                 price: 10.0,
                 volume: 1e9,
@@ -500,7 +501,7 @@ mod lane4_tests {
         assert_eq!(r2.fills.len(), 1);
         let mut s2 = session();
         s2.inject_bars(HashMap::from([(
-            alfars_data::InstrumentId::new(1),
+            alfars_core::ids::InstrumentId::new(1),
             MarketBar {
                 price: 10.0,
                 volume: 1e9,
@@ -599,7 +600,7 @@ mod lane4_tests {
         config.range = DateRange::new(Date::from_days(1), Date::from_days(n as u32)).unwrap();
         let day1 = Timestamp::from_micros(86_400_000_000);
         let plan_target = TargetPosition::new(
-            alfars_data::InstrumentId::new(1),
+            alfars_core::ids::InstrumentId::new(1),
             1000.0,
             alfars_portfolio::PositionSemantics {
                 kind: alfars_portfolio::SemanticsKind::Weight,
@@ -620,7 +621,7 @@ mod lane4_tests {
         let mut live = session();
         live.set_cost_config(config.cost.clone());
         live.inject_bars(HashMap::from([(
-            alfars_data::InstrumentId::new(1),
+            alfars_core::ids::InstrumentId::new(1),
             MarketBar {
                 price: closes[0],
                 volume: 1e9,

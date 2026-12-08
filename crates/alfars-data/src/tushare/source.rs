@@ -7,7 +7,7 @@
 //! canonical pipeline owns all transforms.
 
 use super::hive::{checked_partition_file, full_product, read_parquet, validate_date_component};
-use super::state::{FetchState, get_str};
+use crate::legacy::research::lake_lock::{FetchState, get_str};
 use crate::panel::cn_equity_sessions;
 use crate::{
     BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion, Capability,
@@ -210,7 +210,7 @@ pub struct TushareHiveSource {
     factor_history: bool,
     code_change_catalog: Option<std::sync::Arc<crate::CodeChangeCatalog>>,
     security_code_history:
-        Option<std::sync::Arc<crate::security_code_history::SecurityCodeHistory>>,
+        Option<std::sync::Arc<crate::legacy::research::security_code_history::SecurityCodeHistory>>,
     security_code_history_as_of: Option<Timestamp>,
 }
 
@@ -288,7 +288,9 @@ impl TushareHiveSource {
 
     pub fn with_security_code_history(
         mut self,
-        context: Option<std::sync::Arc<crate::security_code_history::SecurityCodeHistory>>,
+        context: Option<
+            std::sync::Arc<crate::legacy::research::security_code_history::SecurityCodeHistory>,
+        >,
         inclusive_as_of: Option<Timestamp>,
     ) -> Result<Self, DataError> {
         if let (Some(owner), Some(as_of)) = (&context, inclusive_as_of) {
@@ -602,7 +604,15 @@ impl TushareHiveSource {
             .ok_or_else(|| self.source_error("Tushare prerequisites have no observation time"))
     }
 
-    fn observation_snapshot(
+    pub(crate) fn root_path(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    pub(crate) fn source_error_msg(&self, detail: impl Into<String>) -> DataError {
+        self.source_error(detail)
+    }
+
+    pub(crate) fn observation_snapshot(
         &self,
         state: &FetchState,
     ) -> Result<Vec<(&'static str, String)>, DataError> {
@@ -612,26 +622,6 @@ impl TushareHiveSource {
                     .map(|(observed_at, _)| (table, observed_at))
             })
             .collect()
-    }
-
-    /// The same pending-run/observation guard as bounded bar reads, without
-    /// materializing stock_basic or the calendar for an auxiliary factor scan.
-    pub fn bounded_observation_snapshot(
-        &self,
-        budget: usize,
-    ) -> Result<Vec<(String, String)>, DataError> {
-        let bytes = crate::account_market::read_regular_nofollow(
-            &self.root,
-            "_fetch_state.json",
-            budget / 16,
-        )?;
-        let state = FetchState::from_bytes(&bytes)
-            .map_err(|error| self.source_error(format!("fetch state: {error}")))?;
-        self.observation_snapshot(&state).map(|rows| {
-            rows.into_iter()
-                .map(|(table, observed)| (table.to_string(), observed))
-                .collect()
-        })
     }
 
     fn verify_observation_snapshot(
@@ -1919,8 +1909,10 @@ mod tests {
     #[test]
     fn factor_library_binding_partial_history_keeps_raw_and_rejects_adjustment() {
         use crate::{AdjustmentAnchor, CleanRows, MissingReason, PanelPriceBasis};
-        let _guard = crate::factor_coverage::tests::REAL_LAKE.lock().unwrap();
-        let (env, _, root) = crate::factor_coverage::tests::configured_fixture();
+        let _guard = crate::legacy::research::factor_coverage::tests::REAL_LAKE
+            .lock()
+            .unwrap();
+        let (env, _, root) = crate::legacy::research::factor_coverage::tests::configured_fixture();
         let dataset = env.registry.resolve("daily").unwrap();
         let id = env.registry.descriptor(&dataset).source;
         let capabilities = env.feed.inspect_source_capabilities(id).unwrap();

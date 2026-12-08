@@ -11,7 +11,7 @@ use crate::lob_experiment::{
 use crate::order::OrderSide;
 use crate::portfolio_t4::PortfolioLevelBook;
 use alfars_core::time::Timestamp;
-use alfars_data::lob_experiment::{CorpusCase, QuoteRow};
+use alfars_data::legacy::execution::lob_experiment::{CorpusCase, QuoteRow};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, EngineError>;

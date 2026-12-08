@@ -7,7 +7,7 @@ use crate::lob_experiment::{
     ExperimentError, PROFILE_ID, SourceEndpoint, TargetCommand, error, validate_case,
 };
 use alfars_core::time::Timestamp;
-use alfars_data::lob_experiment::{
+use alfars_data::legacy::execution::lob_experiment::{
     CaseSelection, CorpusCase, LobVenue, MemberEvidence, MemberKind, RowMeta,
 };
 use serde::Serialize;

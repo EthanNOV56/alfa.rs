@@ -4,10 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use alfars_contracts::market::missing::MissingReason;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, Frequency, ResearchCtx, TradingDate};
+use alfars_data::legacy::research::StablePanelVersion;
 use alfars_data::{
-    FieldName, InstrumentId, MissingReason, Panel, PanelCore, PanelInput, PanelInputLineage,
-    PanelPriceBasis, PanelSpec, PanelVersion, Pool, StablePanelVersion, Usage,
+    FieldName, Panel, PanelCore, PanelInput, PanelInputLineage, PanelPriceBasis, PanelSpec,
+    PanelVersion, Pool, Usage,
 };
 use alfars_diag::{
     FactorLabelEvidence, LabelCaliber, LabelMissingReason, LabelPanel, build_factor_label_evidence,

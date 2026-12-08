@@ -2,8 +2,9 @@
 //! invented. Sampled history/Risk admission is distinct from a completed book.
 use super::*;
 use alfars_core::time::{Date, Timestamp, VisibilityCtx};
-use alfars_data::universe::UniverseDefinition;
-use alfars_data::{AssembledDataEnv, Master, ShareExchangeSnapshot};
+use alfars_data::legacy::research::ShareExchangeSnapshot;
+use alfars_data::legacy::research::universe::UniverseDefinition;
+use alfars_data::{AssembledDataEnv, Master};
 use alfars_executor::serial_matrix::ControlledMatrixSession;
 use alfars_risk::{DailyStyleDeclaration, LedoitWolfDeclaration, RiskService};
 use std::sync::Arc;
@@ -24,7 +25,7 @@ fn save(report: &serde_json::Value) {
 // This is the direct N3 session entry, also exercised on the genuine production
 // owner by execution_demand_consumer_real. It does not invent scores or holdings.
 pub(super) fn execution_session(
-    prices: &alfars_data::factor_inputs::DataExecutionPrices,
+    prices: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
     axis: &[u64],
     exchange: &ShareExchangeSnapshot,
     cost: alfars_executor::MatrixCostDecl,
@@ -38,7 +39,7 @@ pub(super) fn verify(
     env: &mut AssembledDataEnv,
     visibility: &VisibilityCtx,
     universe: &UniverseDefinition,
-    prices: &alfars_data::factor_inputs::DataExecutionPrices,
+    prices: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
     exchange: &ShareExchangeSnapshot,
     cap: usize,
     retained: usize,
@@ -215,7 +216,8 @@ pub(super) fn verify(
                 .logical_owner_bytes()
                 .unwrap();
             let h = projection.observations().panel().dates().len();
-            let option_bytes = std::mem::size_of::<Option<alfars_data::MissingReason>>();
+            let option_bytes =
+                std::mem::size_of::<Option<alfars_contracts::market::missing::MissingReason>>();
             let metadata = sum(&[
                 industry_bytes,
                 benchmark_bytes,

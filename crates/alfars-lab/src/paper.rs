@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use crate::error::LabError;
 use crate::records::StoredPlanJson;
 use alfars_audit::{ArchiveId, AuditEventKind, AuditPayload, AuditSink, AuditSinkHandle};
+use alfars_core::ids::{DataVersion, InstrumentId};
 use alfars_core::time::{DateRange, FrozenClock, Timestamp};
-use alfars_data::{DataVersion, InstrumentId};
 use alfars_executor::account::AccountId;
 use alfars_executor::cost::CostModelId;
 use alfars_executor::matching::MatchingDecl;
@@ -327,9 +327,10 @@ mod lane5_tests {
         AlfarsLab, ErrorClass, GateKind, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
     };
     use alfars_audit::{AuditQuery, SignerHandle};
+    use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion, StorageHandle};
     use alfars_core::time::TradingDate;
     use alfars_core::time::{Date, DateRange, FrozenClock};
-    use alfars_data::{DataPool, DataVersion, DatasetHandle, SchemaVersion, StorageHandle};
+    use alfars_data::DataPool;
     use alfars_persistence::{Checkpoint, CheckpointStore, PersistenceStore};
 
     fn new_lab() -> AlfarsLab {

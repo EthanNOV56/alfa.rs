@@ -21,6 +21,7 @@ use arrow::record_batch::RecordBatch;
 use chrono::NaiveDate;
 use parquet::arrow::ArrowWriter;
 
+use alfars_core::ids::SourceId;
 use alfars_data::dataspec::{
     ClickHouseDateFormat, ClickHouseTableSpec, DataSpec, DataTable, DslEvalContext,
     FuturesRollJoin, InMemoryEnvOptions, InMemoryTableSource, JoinSpec, SourceRef, TableSource,
@@ -29,7 +30,7 @@ use alfars_data::dataspec::{
     load_clickhouse_table_with_env, parse_contract_expiry_date, redact_sensitive,
     validate_ch_ident, validate_ch_table_ident, validate_ch_where_clause,
 };
-use alfars_data::{DataError, SourceId, SourceSchemaMap};
+use alfars_data::{DataError, SourceSchemaMap};
 
 fn d(y: i32, m: u32, day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, day).expect("valid date")

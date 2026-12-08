@@ -30,7 +30,7 @@ use super::{
     ResearchWorkerPlatform, ResearchWorkerSession,
 };
 use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
-use alfars_data::{MiningDataSnapshotManifest, MiningDateImage};
+use alfars_data::legacy::research::{MiningDataSnapshotManifest, MiningDateImage};
 use alfars_persistence::{
     ResearchTransferBlobDescriptor, ResearchTransferMediaType, ResearchTransferStore,
     ResearchTransferStoreConfig,

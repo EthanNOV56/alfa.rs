@@ -461,7 +461,7 @@ pub(crate) fn factor_from_matrix_raw(
                 .map_err(|e| PyValueError::new_err(format!("invalid date {d:?}: {e:?}")))
         })
         .collect::<PyResult<_>>()?;
-    let raw_instruments: Vec<alfars_data::InstrumentId> = codes
+    let raw_instruments: Vec<alfars_core::ids::InstrumentId> = codes
         .iter()
         .map(|c| alfars_data::sources::stable_instrument_id(c))
         .collect();
@@ -488,7 +488,7 @@ pub(crate) fn factor_from_matrix_raw(
         .iter()
         .filter_map(|&r| raw_dates.get(r).copied())
         .collect();
-    let instruments: Vec<alfars_data::InstrumentId> = col_order
+    let instruments: Vec<alfars_core::ids::InstrumentId> = col_order
         .iter()
         .filter_map(|&c| raw_instruments.get(c).copied())
         .collect();
@@ -531,8 +531,8 @@ pub(crate) fn factor_from_matrix_raw(
             .unwrap_or_else(|| alfars_data::PanelCalendarLineage {
                 source: "custom".to_string(),
                 market: market.to_string(),
-                kind: alfars_data::CalendarKind::Trading,
-                version: alfars_data::CalendarVersion::Official,
+                kind: alfars_core::time::CalendarKind::Trading,
+                version: alfars_core::time::CalendarVersion::Official,
                 published_at: as_of,
                 rule_schema: "custom-matrix-v1".to_string(),
                 content_fingerprint: "custom".to_string(),

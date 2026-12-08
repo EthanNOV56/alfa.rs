@@ -4,7 +4,7 @@ use super::{
     ShareExchangeResolution, TradableState, TradingDate,
 };
 use alfars_core::time::{Date, Timestamp};
-use alfars_data::ShareExchangeSnapshot;
+use alfars_data::legacy::research::ShareExchangeSnapshot;
 
 fn invalid(s: impl Into<String>) -> ExecError {
     ExecError::OwnerMismatch(format!("controlled exchange: {}", s.into()))

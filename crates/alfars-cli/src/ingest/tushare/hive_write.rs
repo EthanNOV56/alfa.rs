@@ -6,6 +6,9 @@
 
 use crate::ingest::tushare::config::TushareConfig;
 use crate::ingest::tushare::table::{TableKind, TableSpec, lookup, partition_key};
+use alfars_data::legacy::research::lake_lock::{
+    self as state, FetchState, get_u64, set_bool, set_str, set_str_list, set_u64,
+};
 use alfars_data::tushare::hive::{
     EMPTY_PART, archive_pit_version, batches_equal, bucket_indices, canonical_partition_value,
     checked_full_product, checked_join_component, checked_partition_file, checkpoint_logical_path,
@@ -13,9 +16,6 @@ use alfars_data::tushare::hive::{
     pit_version_file, pit_versions, publish_file_versioned, read_parquet,
     seed_current_batch_version, select_rows, validate_logical_path, validate_path_component,
     write_parquet,
-};
-use alfars_data::tushare::state::{
-    self, FetchState, get_u64, set_bool, set_str, set_str_list, set_u64,
 };
 use anyhow::{Context, Result, bail};
 use arrow::array::{

@@ -921,8 +921,9 @@ mod compact_tests;
 mod tests {
     use super::*;
     use alfars_core::time::{Date, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
-    use alfars_data::universe::{UniverseDefinition, UniverseLake};
-    use alfars_data::{BenchmarkUniverseSnapshot, Master, SyncMode};
+    use alfars_data::legacy::research::BenchmarkUniverseSnapshot;
+    use alfars_data::legacy::research::universe::{UniverseDefinition, UniverseLake};
+    use alfars_data::{Master, SyncMode};
     use alfars_risk::{
         ExposurePreprocessDeclaration, LedoitWolfDeclaration, RiskService, StyleExposureInput,
         StyleExposureView,
@@ -933,7 +934,9 @@ mod tests {
 
     #[test]
     fn opt_benchmark_pinning_real_reference() {
-        use alfars_data::daily_styles::tests::{CAP, real_input, suspension_input};
+        use alfars_data::legacy::research::daily_styles::tests::{
+            CAP, real_input, suspension_input,
+        };
         use alfars_risk::DailyStyleDeclaration;
         let data = suspension_input();
         let risk = RiskService::new();
@@ -1198,7 +1201,7 @@ mod tests {
             let styles = RiskService::new()
                 .style_exposures(
                     StyleExposureInput::from_owner_values(
-                        alfars_data::universe::shanghai_trading_date(at).unwrap(),
+                        alfars_data::legacy::research::universe::shanghai_trading_date(at).unwrap(),
                         returns.asset_keys().to_vec(),
                         vec!["real_last_return_plumbing_probe".into()],
                         scores.clone(),

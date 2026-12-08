@@ -141,7 +141,7 @@ impl AlfarsLab {
         rebalance_at: Timestamp,
         declaration: &DailyStyleDeclaration,
         max_task_allocation_bytes: usize,
-        compute: impl FnOnce(&alfars_data::DailyStyleInput) -> Result<T, RiskError>,
+        compute: impl FnOnce(&alfars_data::legacy::research::DailyStyleInput) -> Result<T, RiskError>,
     ) -> Result<T, LabError> {
         if let Some(error) = &self.epoch_load_error {
             return Err(LabError::Lookahead {

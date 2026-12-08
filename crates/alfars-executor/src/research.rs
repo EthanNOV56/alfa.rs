@@ -8,10 +8,11 @@ use crate::serial_matrix::{
 };
 use crate::{ExecError, Fill, IdempotencyKey, MarketBar, execute_targets_against_bars};
 use alfars_contracts::domain_ids::strat_risk::SamplingSemantics;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::{
-    AdjustmentAnchor, ColumnSlice, FeedStream, FieldName, InstrumentId, Panel, PanelCore,
-    PanelPriceBasis, PanelVersion,
+    AdjustmentAnchor, ColumnSlice, FeedStream, FieldName, Panel, PanelCore, PanelPriceBasis,
+    PanelVersion,
 };
 use alfars_expr::{FactorWeightMatrix, FactorWeightSubject};
 use alfars_portfolio::{RebalancePlan, TargetPosition};
@@ -2046,12 +2047,13 @@ pub fn warmup_filter(dates: &[TradingDate], warmup: Option<&DateRange>) -> Vec<T
 mod lane4_tests {
     use super::*;
     use crate::error::ExecError;
+    use alfars_contracts::market::missing::MissingReason;
+    use alfars_core::ids::{DataVersion, SchemaVersion, SourceId, StorageHandle};
+    use alfars_core::time::{CalendarDay, CalendarFacts, CalendarKind, CalendarVersion};
     use alfars_core::time::{Date, Frequency, Timestamp};
     use alfars_data::{
-        AssetClass, BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion,
-        CaliberDecl, DataVersion, DatasetDescriptor, DatasetRegistry, DisclosureDecl,
-        MissingReason, PanelInput, PanelInputLineage, PanelSpec, PitRule, SchemaVersion, SourceId,
-        StorageHandle, SyncMode,
+        AssetClass, BoundCalendar, CaliberDecl, DatasetDescriptor, DatasetRegistry, DisclosureDecl,
+        PanelInput, PanelInputLineage, PanelSpec, PitRule, SyncMode,
     };
 
     const REGRESSION_FACTOR_INSTANCE: &str = "research-regression-factor-instance-v1";

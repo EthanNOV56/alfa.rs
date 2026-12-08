@@ -579,8 +579,8 @@ mod tests {
         AlfarsLab, ErrorClass, Report, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
     };
     use alfars_audit::{AuditEngine, SignerHandle};
+    use alfars_core::ids::StorageHandle;
     use alfars_core::time::{Date, DateRange, Duration, FrozenClock, Timestamp};
-    use alfars_data::StorageHandle;
     use alfars_persistence::PersistenceStore;
     use alfars_warehouse::FactorWarehouseConfig;
 
@@ -683,7 +683,7 @@ mod tests {
     }
 
     fn genuine_formation_journey(mixed: bool, case: &str) {
-        let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
+        let _guard = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
             .lock()
             .unwrap();
         let root = alfars_data::testkit::require_tushare_root("formation-incomplete RSV");
@@ -1251,7 +1251,7 @@ mod tests {
                 definition_doc: "docs/user-guide/expression-engine.md".into(),
                 inspection_report: "docs/developer/architecture/verification-and-oracles.md".into(),
                 code_id: "src/expr/rank.rs".into(),
-                dependency_data: vec![alfars_data::DatasetHandle::new(1)],
+                dependency_data: vec![alfars_core::ids::DatasetHandle::new(1)],
                 version: "genuine-mixed-cohort".into(),
                 author: "alfars-test".into(),
             },

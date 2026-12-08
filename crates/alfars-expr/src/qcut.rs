@@ -5,8 +5,11 @@
 
 use sha2::{Digest, Sha256};
 
+use alfars_contracts::market::missing::MissingReason;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::TradingDate;
-use alfars_data::{InstrumentId, MissingReason, PanelCore, StablePanelVersion};
+use alfars_data::PanelCore;
+use alfars_data::legacy::research::StablePanelVersion;
 
 use super::error::FactorError;
 use super::eval::FactorValue;
@@ -1030,8 +1033,8 @@ fn weight_core(panel: &PanelCore, values: Vec<f64>) -> Result<PanelCore, FactorE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alfars_core::ids::InstrumentId;
     use alfars_core::time::TradingDate;
-    use alfars_data::InstrumentId;
 
     /// Mechanical CR-060 migration of the existing unit fixture. This is an
     /// internal lower-bound anchor; the correctness anchor uses real data.

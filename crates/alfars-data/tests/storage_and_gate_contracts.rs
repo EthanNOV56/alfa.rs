@@ -3,19 +3,20 @@
 //! - `Gateway::check` `DEBT-038` truth table (NaN + MissingReason::Missing, never 0.0)
 //! - `Archive::event_stream` & `Pool::event_view` `DEBT-062` unclosed bar filtering
 
+use alfars_contracts::market::missing::MissingReason;
+use alfars_core::ids::{DatasetHandle, InstrumentId, SourceId};
+use alfars_core::time::{CalendarFacts, CalendarKind, CalendarVersion};
 use alfars_core::time::{
     Date, DateRange, Duration, ProdCtx, PseudoProdCtx, ResearchCtx, ResearchCutoff, Timestamp,
     TradingDate, VisibilityCtx,
 };
 use alfars_data::sources::ParquetFileSource;
 use alfars_data::{
-    Archive, Bar, BarCompositionRule, BarEndpoint, CalendarFacts, CalendarKind, CalendarVersion,
-    CleanRows, CoverageDecl, DataContract, DataError, DatasetHandle, DatasetRegistry, DayPriceKind,
-    Disposition, FeedEvent, FieldDType, FieldName, FieldSpec, FrequencySource, Gateway,
-    InstrumentId, LimitBenchmark, Master, MissingDecl, MissingReason, Pool, Precision,
-    PriceBasisDecl, RawBatch, RawRow, RawRows, ReferenceKind, RoundMethod, RoundingRule, SourceId,
-    Store, SupplyStatus, TimestampSemantics, TradePhase, TypedRawRow, TypedValue, ValueRange,
-    ZoneBasis,
+    Archive, Bar, BarCompositionRule, BarEndpoint, CleanRows, CoverageDecl, DataContract,
+    DataError, DatasetRegistry, DayPriceKind, Disposition, FeedEvent, FieldDType, FieldName,
+    FieldSpec, FrequencySource, Gateway, LimitBenchmark, Master, MissingDecl, Pool, Precision,
+    PriceBasisDecl, RawBatch, RawRow, RawRows, ReferenceKind, RoundMethod, RoundingRule, Store,
+    SupplyStatus, TimestampSemantics, TradePhase, TypedRawRow, TypedValue, ValueRange, ZoneBasis,
 };
 use arrow::array::{Float64Array, LargeStringArray, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};

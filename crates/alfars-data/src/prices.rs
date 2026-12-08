@@ -10,7 +10,7 @@ use alfars_core::time::{DateRange, TradingDate, VisibilityCtx};
 
 use super::DataError;
 
-pub use alfars_contracts::market::prices::PriceView;
+use alfars_contracts::market::prices::PriceView;
 
 /// Price query handle (cr-042): lab-assembled per scope (research/production
 /// each own one instance); `prices` is the single price supply verb.

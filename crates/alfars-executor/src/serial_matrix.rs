@@ -10,9 +10,10 @@ use sha2::{Digest, Sha256};
 
 use crate::error::ExecError;
 use crate::research::T1CostDecl;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, TradingDate};
-use alfars_data::{
-    CalendarAnnualization, DailyShareScale, DailyTradableState, InstrumentId, MarketTradableState,
+use alfars_data::legacy::research::{
+    CalendarAnnualization, DailyShareScale, DailyTradableState, MarketTradableState,
     ParticipationState, ShareExchangeSnapshot, StablePanelVersion, StablePriceBasis,
     VersionedPanelInput,
 };
@@ -559,7 +560,7 @@ pub enum DelistingResolutionKind {
         raw_recovery_value_per_share: f64,
         research_recovery_value_per_share: f64,
         adjustment_lineage_fingerprint: String,
-        currency: alfars_data::CurrencyCode,
+        currency: alfars_data::legacy::research::CurrencyCode,
     },
 }
 

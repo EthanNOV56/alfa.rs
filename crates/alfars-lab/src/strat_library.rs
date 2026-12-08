@@ -6,8 +6,8 @@ use serde::Serialize;
 
 use super::factor_onboarding::{FrozenOnboarding, OnboardingCandidate, load_plan};
 use super::{AlfarsLab, LabError};
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, TradingDate};
-use alfars_data::InstrumentId;
 use alfars_expr::{
     FactorDirection, FactorFreshness, FactorLifecycle, FactorReleaseId, OperatorRegistry,
 };

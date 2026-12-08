@@ -1,10 +1,9 @@
 //! Real-data binding and whole-run result anchors for CR-127.
 use super::*;
+use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::Date;
-use alfars_data::{
-    MissingReason, PanelCore,
-    share_scale_testkit::{BUDGET, Fixture, fixture},
-};
+use alfars_data::PanelCore;
+use alfars_data::legacy::research::share_scale_testkit::{BUDGET, Fixture, fixture};
 use alfars_expr::{factor_qcut_labels_from_panel, signed_top_bottom_weights};
 
 fn weights(f: &Fixture, reverse: bool) -> (FactorWeightMatrix, FactorWeightExecution, QcutLabels) {
@@ -178,7 +177,7 @@ fn t2_staged_share_exchange_real() {
         ("oriental-2015", 20.0 / 61.0),
         ("cnr-2015", 1.1),
     ] {
-        let f = alfars_data::share_scale_testkit::staged_fixture(event);
+        let f = alfars_data::legacy::research::share_scale_testkit::staged_fixture(event);
         for reverse in [false, true] {
             let result = run(&f, reverse, true, BUDGET as u64).unwrap();
             result.validate_integrity().unwrap();
@@ -270,7 +269,7 @@ fn t2_staged_share_exchange_real() {
 
 #[test]
 fn t2_staged_share_exchange_reopen_reject() {
-    let f = alfars_data::share_scale_testkit::staged_fixture("bailian-2011");
+    let f = alfars_data::legacy::research::share_scale_testkit::staged_fixture("bailian-2011");
     let result = run(&f, false, true, BUDGET as u64).unwrap();
     for mutation in 0..5 {
         let mut bad = result.clone();

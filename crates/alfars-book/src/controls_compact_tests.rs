@@ -7,9 +7,9 @@ const CAP: usize = 8 * 1024 * 1024 * 1024;
 
 fn compare(complete: bool) {
     let data = if complete {
-        alfars_data::daily_styles::tests::real_input()
+        alfars_data::legacy::research::daily_styles::tests::real_input()
     } else {
-        alfars_data::daily_styles::tests::suspension_input()
+        alfars_data::legacy::research::daily_styles::tests::suspension_input()
     };
     let risk = RiskService::new();
     let support = risk
@@ -249,7 +249,7 @@ fn opt_compact_controls_real_reference() {
 
 #[test]
 fn opt_compact_controls_reject_foreign_real() {
-    let data = alfars_data::daily_styles::tests::real_input();
+    let data = alfars_data::legacy::research::daily_styles::tests::real_input();
     let risk = RiskService::new();
     let support = risk
         .pure_style_portfolios_with_pins(data, &DailyStyleDeclaration::default(), CAP)
@@ -295,7 +295,7 @@ fn opt_compact_controls_reject_foreign_real() {
     request.asset_keys = &[];
     assert!(solve_compact_long_only_controls(&request, None).is_err());
     request.asset_keys = styles.asset_keys();
-    let foreign = alfars_data::daily_styles::tests::suspension_input();
+    let foreign = alfars_data::legacy::research::daily_styles::tests::suspension_input();
     request.neutrality.industries = foreign.benchmark_universe().industries();
     assert!(solve_compact_long_only_controls(&request, Some(&support)).is_err());
     request.neutrality.industries = universe.industries();
@@ -309,10 +309,10 @@ fn opt_compact_controls_reject_foreign_real() {
 #[test]
 fn opt_compact_controls_resource_real() {
     use alfars_core::time::{Date, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
-    use alfars_data::universe::{UniverseDefinition, UniverseLake};
+    use alfars_data::legacy::research::universe::{UniverseDefinition, UniverseLake};
     use alfars_data::{Master, SyncMode};
     use alfars_risk::{ExposurePreprocessDeclaration, StyleExposureInput};
-    let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
+    let _guard = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
         .lock()
         .unwrap();
     let lake = UniverseLake::from_root(alfars_data::testkit::require_tushare_root(
@@ -373,7 +373,7 @@ fn opt_compact_controls_resource_real() {
     let styles = RiskService::new()
         .style_exposures(
             StyleExposureInput::from_owner_values(
-                alfars_data::universe::shanghai_trading_date(at).unwrap(),
+                alfars_data::legacy::research::universe::shanghai_trading_date(at).unwrap(),
                 returns.asset_keys().to_vec(),
                 vec!["real_last_return_resource_probe".into()],
                 raw.to_vec(),

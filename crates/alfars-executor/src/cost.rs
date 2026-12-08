@@ -93,7 +93,7 @@ impl CostModel for BuiltinCostModel {
 mod lane4_tests {
     use super::*;
     use crate::algo::Urgency;
-    use alfars_data::InstrumentId;
+    use alfars_core::ids::InstrumentId;
 
     fn intent(qty: f64) -> OrderIntent {
         OrderIntent {

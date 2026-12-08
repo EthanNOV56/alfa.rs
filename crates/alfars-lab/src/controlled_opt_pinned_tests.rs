@@ -4,7 +4,7 @@ use super::*;
 pub(super) fn prepare_days(
     env: &mut crate::scheduler::LabDataEnv,
     context: ResearchCtx,
-    universe: &alfars_data::universe::UniverseDefinition,
+    universe: &alfars_data::legacy::research::universe::UniverseDefinition,
     dates: &[TradingDate],
     axis: &[u64],
 ) -> Vec<RiskDay> {
@@ -258,7 +258,7 @@ fn controlled_opt_pinned_replay_real() {
 }
 
 fn rejection_boundaries() {
-    let strict = alfars_data::daily_styles::tests::real_input();
+    let strict = alfars_data::legacy::research::daily_styles::tests::real_input();
     let error = stream::prepare_with_pins(
         strict,
         strict.benchmark_universe().benchmark().asset_keys(),
@@ -274,7 +274,9 @@ fn rejection_boundaries() {
     let visibility = VisibilityCtx::Research(ResearchCtx::new(
         // Legacy industry units were first observed on October 4. Preserve the
         // real historical decision date while using their recorded acquisition cutoff.
-        ResearchCutoff::at(alfars_data::daily_styles::projection_tests::projection_cutoff()),
+        ResearchCutoff::at(
+            alfars_data::legacy::research::daily_styles::projection_tests::projection_cutoff(),
+        ),
         0,
     ));
     let declaration = DailyStyleDeclaration {

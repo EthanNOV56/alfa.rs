@@ -57,6 +57,30 @@ time = ["alfars-cli"]
 
 [architecture.legacy_quarantine]
 "alfars_contracts::legacy" = ["alfars-data", "alfars-executor", "alfars-portfolio"]
+"alfars_data::legacy::execution" = ["alfars-cli", "alfars-executor", "alfars-lab"]
+"alfars_data::legacy::research" = [
+    "alfars-book",
+    "alfars-cli",
+    "alfars-diag",
+    "alfars-distributed",
+    "alfars-executor",
+    "alfars-expr",
+    "alfars-lab",
+    "alfars-mine",
+    "alfars-py",
+    "alfars-risk",
+    "alfars-strat",
+    "alfars-warehouse",
+]
+
+# Pre-Stage-3 core-to-legacy internal seams inside `alfars-data` (shrink-only; 0 seams for `legacy::execution`).
+[architecture.legacy_internal_seams]
+"alfars_data::legacy::research" = [
+    "crates/alfars-data/src/config.rs",
+    "crates/alfars-data/src/panel.rs",
+    "crates/alfars-data/src/tushare/source.rs",
+    "crates/alfars-data/src/types.rs",
+]
 
 [unsafe_audit]
 forbid_crates = [

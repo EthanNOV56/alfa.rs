@@ -3416,8 +3416,8 @@ mod tests;
 mod unsupported_platform_tests {
     use super::*;
     use alfars_audit::{AuditEngine, SignerHandle};
+    use alfars_core::ids::StorageHandle;
     use alfars_core::time::{FrozenClock, Timestamp};
-    use alfars_data::StorageHandle;
     use alfars_persistence::PersistenceStore;
 
     fn memory_lab() -> AlfarsLab {

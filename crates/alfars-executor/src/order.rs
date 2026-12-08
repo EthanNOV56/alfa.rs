@@ -3,8 +3,8 @@
 use crate::Fill;
 use crate::account::AccountId;
 use crate::error::ExecError;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Duration, Timestamp};
-use alfars_data::InstrumentId;
 use std::collections::HashMap;
 
 pub use alfars_contracts::trading::exec::{OrderId, OrderSide};

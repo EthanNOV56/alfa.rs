@@ -512,7 +512,7 @@ impl AlfarsLab {
                 .instruments
                 .iter()
                 .copied()
-                .map(alfars_data::InstrumentId::as_u64)
+                .map(alfars_core::ids::InstrumentId::as_u64)
                 .collect(),
             generation: owner.input.generation,
             cutoff_micros: owner.input.cutoff_micros,
@@ -671,7 +671,7 @@ impl AlfarsLab {
             .iter()
             .chain(&validation.input.candidate_panel.instruments)
             .copied()
-            .map(alfars_data::InstrumentId::as_u64)
+            .map(alfars_core::ids::InstrumentId::as_u64)
             .collect::<BTreeSet<_>>();
         if union
             .iter()
@@ -1063,7 +1063,7 @@ impl AlfarsLab {
         }
         .seal()
     }
-    fn named_mine_dataset(&self) -> Result<alfars_data::DatasetHandle, LabError> {
+    fn named_mine_dataset(&self) -> Result<alfars_core::ids::DatasetHandle, LabError> {
         let env = &self
             .data_env
             .as_ref()

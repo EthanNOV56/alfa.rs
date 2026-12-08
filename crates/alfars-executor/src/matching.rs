@@ -12,8 +12,9 @@ use crate::order::{
 use crate::{
     ExecCtx, ExecEventId, ExecReport, ExecSession, Fill, FillStatus, PartialReason, RejectReason,
 };
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::Timestamp;
-use alfars_data::{FeedStream, InstrumentId, Usage};
+use alfars_data::{FeedStream, Usage};
 use alfars_portfolio::TargetPosition;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -1424,7 +1425,7 @@ mod lane4_tests {
                 prev_close: Some(prev_close),
                 at,
             },
-            source: alfars_data::SourceId(1),
+            source: alfars_core::ids::SourceId(1),
             mark: None,
         }
     }
@@ -1439,7 +1440,7 @@ mod lane4_tests {
                 direction: alfars_data::DirectionCaliber(0),
                 bust: false,
             },
-            source: alfars_data::SourceId(1),
+            source: alfars_core::ids::SourceId(1),
             mark: None,
         }
     }
@@ -1786,15 +1787,15 @@ mod lane4_tests {
                 pit_rule: alfars_data::PitRule::EarliestKnowable,
             },
             frequency: alfars_core::time::Frequency::D1,
-            source: alfars_data::SourceId(1),
-            storage: alfars_data::StorageHandle(1),
+            source: alfars_core::ids::SourceId(1),
+            storage: alfars_core::ids::StorageHandle(1),
         };
         let ds = reg.register(desc).unwrap();
         let gateway = alfars_data::Gateway::new();
         let mut feed = alfars_data::Feed::new(&reg, &gateway).with_archive(archive);
         let src_id = feed
             .register_source(Box::new(
-                alfars_data::sources::ParquetFileSource::new(alfars_data::SourceId(1), root)
+                alfars_data::sources::ParquetFileSource::new(alfars_core::ids::SourceId(1), root)
                     .with_symbol("000001.SZ"),
             ))
             .unwrap();

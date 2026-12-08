@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use super::factor_research::FactorCandidateSpec;
 use super::{AlfarsLab, LabError};
-use alfars_data::DatasetHandle;
+use alfars_core::ids::DatasetHandle;
 use alfars_expr::{CheckedExpr, Expr, FactorDirection, Literal, OperatorRegistry};
 
 const ASSET: &str = include_str!("../../../assets/factor_library/daily-v1.json");
@@ -811,14 +811,15 @@ mod tests {
     #[test]
     fn factor_library_candidate_real_config() {
         use alfars_audit::{AuditEngine, SignerHandle};
+        use alfars_core::ids::StorageHandle;
         use alfars_core::time::{FrozenClock, Timestamp};
-        use alfars_data::StorageHandle;
         use alfars_persistence::PersistenceStore;
 
-        let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
+        let _guard = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
             .lock()
             .unwrap();
-        let (mut env, universe, _) = alfars_data::factor_coverage::tests::configured_fixture();
+        let (mut env, universe, _) =
+            alfars_data::legacy::research::factor_coverage::tests::configured_fixture();
         let market_handle = env.registry.resolve("daily").unwrap();
         let mut descriptor = env.registry.descriptor(&market_handle).clone();
         descriptor.name = "factor_daily".into();
@@ -1052,8 +1053,9 @@ mod tests {
                 * ((expression.structural().unique_nodes() as u64 + 8) * 8
                     + expression.referenced_fields().len() as u64
                         * (std::mem::size_of::<f64>()
-                            + std::mem::size_of::<Option<alfars_data::MissingReason>>())
-                            as u64
+                            + std::mem::size_of::<
+                                Option<alfars_contracts::market::missing::MissingReason>,
+                            >()) as u64
                     + 64)
                 + retained;
             old_over_cap += usize::from(old_bytes > cap);
@@ -1092,10 +1094,11 @@ mod tests {
         use alfars_core::time::{Date, DateRange, ProdCtx, VisibilityCtx};
         use alfars_data::{FieldName, PanelPriceBasis};
         use alfars_expr::{EvalEngine, ExprInput, FactorId, PreparedEvalRequest};
-        let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
+        let _guard = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
             .lock()
             .unwrap();
-        let (mut env, universe, _) = alfars_data::factor_coverage::tests::configured_fixture();
+        let (mut env, universe, _) =
+            alfars_data::legacy::research::factor_coverage::tests::configured_fixture();
         let required = [("close", "CNY"), ("vwap", "CNY"), ("volume", "shares")]
             .into_iter()
             .map(|(name, unit)| (name.to_string(), unit.to_string()))
@@ -1220,10 +1223,11 @@ mod tests {
         use alfars_core::time::{Date, DateRange, ProdCtx, VisibilityCtx};
         use alfars_data::{FieldName, PanelPriceBasis};
         use alfars_expr::{EvalEngine, ExprInput, FactorId, PreparedEvalRequest};
-        let _guard = alfars_data::factor_coverage::tests::REAL_LAKE
+        let _guard = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
             .lock()
             .unwrap();
-        let (mut env, universe, _) = alfars_data::factor_coverage::tests::configured_fixture();
+        let (mut env, universe, _) =
+            alfars_data::legacy::research::factor_coverage::tests::configured_fixture();
         let library = load_library().unwrap();
         let ready_ids = library
             .catalog

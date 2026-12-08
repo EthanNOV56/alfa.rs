@@ -44,8 +44,9 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use alfars_contracts::domain_ids::audit::{ApprovalId, DecisionEventId};
+use alfars_core::ids::DataVersion;
 use alfars_core::time::{Duration, Frequency, Timestamp};
-use alfars_data::{DataVersion, QualityMark};
+use alfars_data::QualityMark;
 use alfars_expr::registry::{
     CoverageDecl, FactorContract, GateEvidence, MarketParamsDecl, PremiseDecl,
 };

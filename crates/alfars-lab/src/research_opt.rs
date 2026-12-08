@@ -20,8 +20,9 @@ use alfars_book::{
     KktSolveParams, ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, solve_kkt_section,
     solve_research_qp, solve_risk_budget,
 };
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, TradingDate};
-use alfars_data::{InstrumentId, PanelPriceBasis};
+use alfars_data::PanelPriceBasis;
 use alfars_executor::{NavAccountConfig, RebalanceSchedule, run_nav_account_closed_loop};
 use alfars_risk::{
     diagonal_variance_masked, ewma_covariance_pairwise_psd, ledoit_wolf_pairwise_psd,

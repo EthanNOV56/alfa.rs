@@ -1,8 +1,8 @@
 //! Shared real-lake Linux Opt fixture exposed under `#[cfg(any(test, feature = "test-support"))]`.
 
 use alfars_audit::{AuditEngine, SignerHandle};
+use alfars_core::ids::StorageHandle;
 use alfars_core::time::FrozenClock;
-use alfars_data::StorageHandle;
 use alfars_persistence::PersistenceStore;
 
 use crate::{AlfarsLab, OptRunRecord};
@@ -141,9 +141,9 @@ max_task_allocation_bytes = 2147483648
     );
     let audit = AuditEngine::new(&clock, SignerHandle::new(), StorageHandle::new(8300));
     let mut lab = AlfarsLab::new(Box::new(clock), persistence, audit);
-    lab.bind_data_pool(alfars_data::DataPool::new(alfars_data::DataVersion {
+    lab.bind_data_pool(alfars_data::DataPool::new(alfars_core::ids::DataVersion {
         dataset,
-        schema: alfars_data::SchemaVersion { major: 1, minor: 0 },
+        schema: alfars_core::ids::SchemaVersion { major: 1, minor: 0 },
         fingerprint: format!("config:{scope}:{route}"),
         created_at: alfars_core::time::Timestamp::from_micros(0),
         supersedes: None,

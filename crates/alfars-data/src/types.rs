@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 // §1.2 identifiers and master-data types
 // ---------------------------------------------------------------------------
 
-pub use alfars_core::ids::{InstrumentId, SourceId};
+pub(crate) use alfars_core::ids::{InstrumentId, SourceId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IssuerId(pub u64);
@@ -732,7 +732,7 @@ pub struct DataContract {
     pub price_basis: PriceBasisDecl,
 }
 
-pub use alfars_contracts::market::missing::MissingReason;
+pub(crate) use alfars_contracts::market::missing::MissingReason;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Disposition {
@@ -853,7 +853,8 @@ pub enum AlertLevel {
 // §1.5 calendar data types (re-exported from alfars-core::temporal)
 // ---------------------------------------------------------------------------
 
-pub use alfars_core::time::{
+#[allow(unused_imports)]
+pub(crate) use alfars_core::time::{
     CalendarChange, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion, DayTag,
 };
 
@@ -885,7 +886,8 @@ pub enum PanelPriceBasis {
 // §1.8 archive/version/dataset types
 // ---------------------------------------------------------------------------
 
-pub use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion, StorageHandle};
+#[allow(unused_imports)]
+pub(crate) use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion, StorageHandle};
 
 /// The serde form is the lowercase vocabulary (cr-057alpha §C:
 /// `[[instrument.symbols]].asset_class` = "AssetClass lowercase serde form" —
@@ -1255,7 +1257,8 @@ pub struct PanelVersion {
     pub price_basis: PanelPriceBasis,
     pub frequency: Frequency,
     pub q1: Option<Q1PanelAudit>,
-    pub security_code_history: Option<super::SecurityCodeHistorySnapshot>,
+    pub security_code_history:
+        Option<crate::legacy::research::security_code_history::SecurityCodeHistorySnapshot>,
     pub fingerprint: String,
 }
 

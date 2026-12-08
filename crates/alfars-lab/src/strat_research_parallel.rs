@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use super::super::LabError;
 use super::library::{calculate_library_feature_bound, resource};
 use alfars_core::time::DateRange;
-use alfars_data::factor_inputs::DailyFactorInputs;
+use alfars_data::legacy::research::factor_inputs::DailyFactorInputs;
 use alfars_expr::{FactorRelease, FactorReservation, OperatorRegistry, parse_checked_program};
 
 const STACK_BYTES: usize = 2 * 1024 * 1024;

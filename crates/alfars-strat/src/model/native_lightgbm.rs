@@ -162,7 +162,7 @@ impl ModelContract for NativeLightgbmModel {
                 .map(|value| {
                     value
                         .is_none()
-                        .then_some(alfars_data::MissingReason::Missing)
+                        .then_some(alfars_contracts::market::missing::MissingReason::Missing)
                 })
                 .collect(),
         )?)
@@ -189,8 +189,9 @@ mod tests {
         NATIVE_LGBM_PACKAGE_VERSION, StratOwnerSynthesisRecord, native_lightgbm_model_id,
     };
     use alfars_contracts::domain_ids::audit::DecisionEventId;
+    use alfars_contracts::market::missing::MissingReason;
+    use alfars_core::ids::{InstrumentId, StorageHandle};
     use alfars_core::time::TradingDate;
-    use alfars_data::{InstrumentId, MissingReason, StorageHandle};
     use alfars_persistence::CheckpointStore;
 
     fn series() -> LgbmArtifactSeries {

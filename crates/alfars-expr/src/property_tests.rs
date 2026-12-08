@@ -240,7 +240,7 @@ fn expr_construction_proptest_alias_call_infix_parentheses_1024() {
 
 #[test]
 fn expr_construction_proptest_ast_builder_evaluation_equivalence_1024() {
-    let carriers = alfars_data::oracle_export::expr_oracle_test_carriers()
+    let carriers = alfars_data::legacy::research::oracle_export::expr_oracle_test_carriers()
         .expect("approved authentic Tushare carrier");
     let registry = OperatorRegistry::platform();
     let engine = EvalEngine::new(&registry);

@@ -14,13 +14,15 @@ use alfars_portfolio::{
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
-use alfars_data::execution_rules::PortfolioRuleSnapshot;
-use alfars_data::lob_replay::{
+use alfars_core::ids::InstrumentId;
+use alfars_data::StatusKind;
+use alfars_data::legacy::execution::PortfolioMarketBoundaryCell;
+use alfars_data::legacy::execution::execution_rules::PortfolioRuleSnapshot;
+use alfars_data::legacy::execution::lob_replay::{
     CapturedPortfolioMarketReplay, PortfolioMarketChunkRef, PortfolioMarketEvent,
     PortfolioMarketEventChunk, PortfolioMarketEventPayload,
 };
-use alfars_data::portfolio_pricing::PortfolioPriceSnapshot;
-use alfars_data::{InstrumentId, PortfolioMarketBoundaryCell, StatusKind};
+use alfars_data::legacy::execution::portfolio_pricing::PortfolioPriceSnapshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortfolioReplayBoundary {
@@ -2732,18 +2734,17 @@ mod tests {
     };
     use crate::{LocalTimeOfDay as BenchmarkTimeOfDay, OrderExecutionModel};
     use alfars_contracts::domain_ids::opt::OptRunId;
+    use alfars_core::ids::{DataVersion, DatasetHandle};
     use alfars_core::time::{
         Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx,
     };
-    use alfars_data::lob_replay::{
+    use alfars_data::legacy::execution::lob_replay::{
         PortfolioDepth10, PortfolioIncrementalOrderingKind, PortfolioMarketEvent,
         PortfolioMarketEventChunk, PortfolioMarketEventPayload, PortfolioMarketReplaySnapshot,
         PortfolioResolvedReconstructionSegment, PortfolioTradeEvent,
         test_observed_open_auction_event, test_source_sha256,
     };
-    use alfars_data::{
-        DataVersion, DatasetHandle, SaleProceedsBuyingPower, SecurityResaleAvailability,
-    };
+    use alfars_data::legacy::execution::{SaleProceedsBuyingPower, SecurityResaleAvailability};
     use alfars_portfolio::{
         PortfolioAllocationDecl, PortfolioBookBinding, PortfolioBookReconstructionDecl,
         PortfolioMarkPolicy, PortfolioMarketDataDecl, PortfolioReconstructionSegmentDecl,
@@ -3937,7 +3938,7 @@ mod tests {
 
     #[test]
     fn portfolio_t4_fill_only_account_t1_cost_exact() {
-        let (_, official_rules) = alfars_data::real_account_test_owners(
+        let (_, official_rules) = alfars_data::legacy::execution::real_account_test_owners(
             "portfolio_t4_fill_only_account_t1_cost_exact",
             3,
         );

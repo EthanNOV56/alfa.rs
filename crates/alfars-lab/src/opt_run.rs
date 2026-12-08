@@ -12,7 +12,7 @@ use alfars_book::{
 use alfars_core::codec::canonical_json::canonical_json_exact_len;
 use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
 use alfars_core::time::{ResearchCutoff, VisibilityCtx};
-use alfars_data::universe::UniverseLake;
+use alfars_data::legacy::research::universe::UniverseLake;
 use alfars_diag::{DiagEngine, OptCmpReport};
 use alfars_persistence::{Checkpoint, CheckpointInsert};
 use alfars_risk::{RiskService, StyleExposureInput};
@@ -114,7 +114,7 @@ fn replayed_style_owner_bytes(
         panel
             .instruments
             .len()
-            .checked_mul(std::mem::size_of::<alfars_data::InstrumentId>())
+            .checked_mul(std::mem::size_of::<alfars_core::ids::InstrumentId>())
             .ok_or_else(|| LabError::ResourceLimit {
                 detail: "Opt style axis owner size overflow".into(),
             })?,
@@ -128,7 +128,9 @@ fn replayed_style_owner_bytes(
         panel
             .missing
             .len()
-            .checked_mul(std::mem::size_of::<Option<alfars_data::MissingReason>>())
+            .checked_mul(std::mem::size_of::<
+                Option<alfars_contracts::market::missing::MissingReason>,
+            >())
             .ok_or_else(|| LabError::ResourceLimit {
                 detail: "Opt style missing owner size overflow".into(),
             })?,
@@ -1384,8 +1386,8 @@ impl OptRunRecord {
 
 struct ResolvedOptInputs {
     neutral: NeutralOptInput,
-    universe: alfars_data::BenchmarkUniverseSnapshot,
-    returns: alfars_data::DailyReturnSnapshot,
+    universe: alfars_data::legacy::research::BenchmarkUniverseSnapshot,
+    returns: alfars_data::legacy::research::DailyReturnSnapshot,
     covariance: alfars_risk::CovarianceView,
     styles: alfars_risk::StyleExposureView,
     style_owners: Vec<OptStyleOwnerEndpoint>,
@@ -1393,7 +1395,7 @@ struct ResolvedOptInputs {
     research_cutoff_micros: u64,
     research_scope_id: String,
     calendar_fingerprint: String,
-    daily_source: alfars_data::AccountDailySourceIdentity,
+    daily_source: alfars_data::legacy::execution::AccountDailySourceIdentity,
 }
 
 struct RecomputedOptSolve {
@@ -1573,8 +1575,9 @@ impl AlfarsLab {
         let n = universe.benchmark().asset_keys().len();
         let k = request.style_set.dimensions.len();
         let expected_axis = universe.benchmark().asset_keys();
-        let style_date = alfars_data::universe::shanghai_trading_date(request.rebalance_at)
-            .map_err(AlfarsLab::universe_err)?;
+        let style_date =
+            alfars_data::legacy::research::universe::shanghai_trading_date(request.rebalance_at)
+                .map_err(AlfarsLab::universe_err)?;
         let mut replayed_factors = Vec::with_capacity(k);
         for declaration in &request.style_set.dimensions {
             let replayed = super::factor_warehouse::replay_strat_factor(
@@ -1596,7 +1599,7 @@ impl AlfarsLab {
                     .instruments
                     .iter()
                     .copied()
-                    .map(alfars_data::InstrumentId::as_u64)
+                    .map(alfars_core::ids::InstrumentId::as_u64)
                     .eq(expected_axis.iter().copied())
             {
                 return Err(LabError::Internal(format!(
@@ -1869,7 +1872,7 @@ impl AlfarsLab {
                 .asset_keys
                 .iter()
                 .copied()
-                .map(alfars_data::InstrumentId::new)
+                .map(alfars_core::ids::InstrumentId::new)
                 .collect(),
             NumericalQualityMarkers {
                 condition_number: None,
@@ -2473,8 +2476,8 @@ pub mod tests {
     use alfars_book::{
         Book, NeutralityInputs, NumericalQualityMarkers, Optimizer, SolveStatus, WeightArtifactId,
     };
+    use alfars_core::ids::StorageHandle;
     use alfars_core::time::{FrozenClock, ResearchCutoff};
-    use alfars_data::StorageHandle;
     use alfars_diag::DiagEngine;
     use alfars_persistence::PersistenceStore;
 
@@ -2642,7 +2645,7 @@ pub mod tests {
                 .asset_keys()
                 .iter()
                 .copied()
-                .map(alfars_data::InstrumentId::new)
+                .map(alfars_core::ids::InstrumentId::new)
                 .collect(),
             NumericalQualityMarkers {
                 condition_number: None,

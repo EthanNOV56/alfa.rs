@@ -22,7 +22,7 @@ use alfars_cli::ingest::tushare::fetch::{
     RunOptions, refresh_backup_listing_date, refresh_index_weight_code, resolve_names, run_target,
 };
 use alfars_cli::ingest::tushare::health::run_health;
-use alfars_data::tushare::state::{FetchLocks, FetchState};
+use alfars_data::legacy::research::lake_lock::{FetchLocks, FetchState};
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 use std::process;

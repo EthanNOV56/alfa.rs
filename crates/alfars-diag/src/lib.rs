@@ -13,8 +13,10 @@ pub use factor_evidence::*;
 pub use strat::*;
 
 use alfars_contracts::domain_ids::audit::ArchiveId;
+use alfars_contracts::market::missing::MissingReason;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Clock, DateRange, ResearchCutoff, Timestamp, TradingDate};
-use alfars_data::{ColumnSlice, InstrumentId, MissingReason};
+use alfars_data::ColumnSlice;
 use alfars_executor::research::{BacktestReport, FreezeEvent};
 use alfars_executor::{ExecSessionId, Fill, FillStatus};
 use std::collections::HashMap;
@@ -3302,7 +3304,7 @@ mod lane4_tests {
         let fills = vec![
             alfars_executor::Fill {
                 order_id: alfars_executor::order::OrderId(0),
-                instrument: alfars_data::InstrumentId::new(1),
+                instrument: alfars_core::ids::InstrumentId::new(1),
                 filled_qty: 60.0,
                 price: 10.0,
                 fees: 0.0,
@@ -3312,7 +3314,7 @@ mod lane4_tests {
             },
             alfars_executor::Fill {
                 order_id: alfars_executor::order::OrderId(0),
-                instrument: alfars_data::InstrumentId::new(1),
+                instrument: alfars_core::ids::InstrumentId::new(1),
                 filled_qty: 40.0,
                 price: 10.0,
                 fees: 0.0,
@@ -3323,7 +3325,7 @@ mod lane4_tests {
         ];
         engine.register_exec_session(
             session,
-            vec![(alfars_data::InstrumentId::new(1), 100.0)],
+            vec![(alfars_core::ids::InstrumentId::new(1), 100.0)],
             fills,
         );
         let r = engine.exec_cmp(&session, Timestamp(1));

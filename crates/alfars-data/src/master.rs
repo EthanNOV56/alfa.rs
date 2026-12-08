@@ -1,7 +1,7 @@
 use super::archive::Archive;
 use super::registry::DatasetRegistry;
 use super::types::*;
-use alfars_core::time::{Timestamp, TradingDate};
+use alfars_core::time::Timestamp;
 use std::collections::HashMap;
 use std::sync::{PoisonError, RwLock, RwLockWriteGuard};
 
@@ -72,28 +72,6 @@ impl Master {
                     .max_by_key(|p| p.effective_at.micros())
                     .map(|p| p.value.clone())
             })
-    }
-
-    pub fn account_execution_rule_at<'a>(
-        id: &InstrumentId,
-        at: Timestamp,
-        rules: &'a super::AccountRuleSnapshot,
-    ) -> Result<&'a super::AccountExecutionRule, DataError> {
-        const DAY_MICROS: u64 = 86_400_000_000;
-        let date = TradingDate::from_days(at.micros() / DAY_MICROS);
-        let date_index = rules
-            .dates
-            .binary_search(&date)
-            .map_err(|_| DataError::Internal {
-                reason: "account rule query date is absent from the frozen owner".into(),
-            })?;
-        let asset_index = rules
-            .instruments
-            .binary_search(id)
-            .map_err(|_| DataError::Internal {
-                reason: "account rule query instrument is absent from the frozen owner".into(),
-            })?;
-        rules.rule_at(date_index, asset_index)
     }
 
     pub fn tradability(&self, id: &InstrumentId, _at: Timestamp) -> TradabilityView {

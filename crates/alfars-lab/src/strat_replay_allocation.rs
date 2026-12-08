@@ -1,7 +1,8 @@
 //! Private replay owner accounting; helpers and the execution kernel retain
 //! their own admission guards. Public score projection allowances are upstream.
 use super::{LabError, resource};
-use alfars_data::{MissingReason, VersionedPanelInput};
+use alfars_contracts::market::missing::MissingReason;
+use alfars_data::legacy::research::VersionedPanelInput;
 
 pub(super) fn add(a: usize, b: usize) -> Result<usize, LabError> {
     a.checked_add(b)
@@ -34,7 +35,7 @@ pub(super) fn panel_bytes(panel: &VersionedPanelInput) -> Result<usize, LabError
         )?,
         mul(
             core.instruments.capacity(),
-            std::mem::size_of::<alfars_data::InstrumentId>(),
+            std::mem::size_of::<alfars_core::ids::InstrumentId>(),
         )?,
         mul(
             alfars_core::codec::canonical_json::canonical_json_exact_len(&panel.version)

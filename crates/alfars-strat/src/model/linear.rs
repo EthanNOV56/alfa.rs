@@ -198,7 +198,7 @@ impl ModelContract for LinearModel {
                 if ok {
                     values[i] = s;
                 } else {
-                    missing[i] = Some(alfars_data::MissingReason::Missing);
+                    missing[i] = Some(alfars_contracts::market::missing::MissingReason::Missing);
                 }
             }
         }

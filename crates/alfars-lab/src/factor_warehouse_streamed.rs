@@ -2065,7 +2065,8 @@ pub fn factor_library_onboarding_real_checkpoint_restart(
         * std::mem::size_of::<Option<f64>>()
         + old_duplicate.participation.capacity() * std::mem::size_of::<bool>()
         + old_duplicate.dates.capacity() * std::mem::size_of::<alfars_core::time::TradingDate>()
-        + old_duplicate.instruments.capacity() * std::mem::size_of::<alfars_data::InstrumentId>();
+        + old_duplicate.instruments.capacity()
+            * std::mem::size_of::<alfars_core::ids::InstrumentId>();
     assert!(duplicate_vector_bytes > 0);
     let values_pointer = reopened.owner.similarity_value.values.as_ptr();
     let product = crate::factor_research::PhaseOneProduct::from_owner(

@@ -11,8 +11,8 @@ use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyModule, PyString};
 
+use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::{MarketTz, TradingDate};
-use alfars_data::MissingReason;
 use alfars_data::dataspec::redact_sensitive;
 use alfars_lab::{
     BundleTransform, DesensitizedExportRequest, LabError, export_desensitized_bundle,

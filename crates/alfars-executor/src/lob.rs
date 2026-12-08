@@ -8,8 +8,9 @@
 //! and `apply_snapshot` keeps the previous state (cr-l4-016 conservative
 //! default, P7 F-1).
 
+use alfars_core::ids::{InstrumentId, SourceId};
 use alfars_core::time::Timestamp;
-use alfars_data::{Disposition, InstrumentId, QualityMark, SourceId};
+use alfars_data::{Disposition, QualityMark};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderBookView {

@@ -22,7 +22,7 @@ use super::records::{ChronologicalFold, FactorBacktestSpec};
 #[serde(deny_unknown_fields)]
 pub struct FactorBatchTestRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub share_exchange: Option<alfars_data::ShareExchangeSnapshot>,
+    pub share_exchange: Option<alfars_data::legacy::research::ShareExchangeSnapshot>,
     pub candidates: Vec<FactorCandidateSpec>,
     pub family: String,
     pub fdr_method: FalseDiscoveryRateMethod,

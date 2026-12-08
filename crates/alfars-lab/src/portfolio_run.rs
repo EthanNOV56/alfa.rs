@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AlfarsLab, GateKind, GateRequest, GateVerdict, LabError, PlanId};
 use alfars_core::time::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
-use alfars_data::portfolio_pricing::PortfolioSizingPriceProjection;
+use alfars_data::legacy::execution::portfolio_pricing::PortfolioSizingPriceProjection;
 use alfars_executor::ExecutionBenchmark;
 use alfars_persistence::{Checkpoint, CheckpointInsert, PersistenceError};
 use alfars_portfolio::{
@@ -392,8 +392,8 @@ fn portfolio_error_from_lab(error: LabError) -> PortfolioError {
 fn publish_portfolio_market_chunk(
     lab: &AlfarsLab,
     request: &PortfolioRunRequest,
-    chunk: &alfars_data::lob_replay::PortfolioMarketEventChunk,
-) -> Result<alfars_data::lob_replay::PortfolioChunkPublication, PortfolioError> {
+    chunk: &alfars_data::legacy::execution::lob_replay::PortfolioMarketEventChunk,
+) -> Result<alfars_data::legacy::execution::lob_replay::PortfolioChunkPublication, PortfolioError> {
     let chunk_live = chunk.allocation_live_bytes()?;
     let encoded_bytes =
         portfolio_owner_encoded_len(MARKET_CHUNK_CODEC, chunk).map_err(portfolio_error_from_lab)?;
@@ -420,28 +420,31 @@ fn publish_portfolio_market_chunk(
             reason: "Portfolio chunk publication length changed after preflight".into(),
         });
     }
-    Ok(alfars_data::lob_replay::PortfolioChunkPublication {
-        encoded_bytes,
-        publication_peak_bytes,
-    })
+    Ok(
+        alfars_data::legacy::execution::lob_replay::PortfolioChunkPublication {
+            encoded_bytes,
+            publication_peak_bytes,
+        },
+    )
 }
 
 fn load_portfolio_market_chunk(
     lab: &AlfarsLab,
-    expected: &alfars_data::lob_replay::PortfolioMarketChunkRef,
+    expected: &alfars_data::legacy::execution::lob_replay::PortfolioMarketChunkRef,
     maximum_encoded_bytes: usize,
     maximum_task_bytes: usize,
     retained_bytes: usize,
-) -> Result<alfars_data::lob_replay::PortfolioMarketEventChunk, PortfolioError> {
-    let chunk: alfars_data::lob_replay::PortfolioMarketEventChunk = load_portfolio_owner(
-        lab,
-        format!("lab.portfolio.market-chunk.{}", expected.id.as_str()),
-        MARKET_CHUNK_CODEC,
-        maximum_encoded_bytes,
-        maximum_task_bytes,
-        retained_bytes,
-    )
-    .map_err(portfolio_error_from_lab)?;
+) -> Result<alfars_data::legacy::execution::lob_replay::PortfolioMarketEventChunk, PortfolioError> {
+    let chunk: alfars_data::legacy::execution::lob_replay::PortfolioMarketEventChunk =
+        load_portfolio_owner(
+            lab,
+            format!("lab.portfolio.market-chunk.{}", expected.id.as_str()),
+            MARKET_CHUNK_CODEC,
+            maximum_encoded_bytes,
+            maximum_task_bytes,
+            retained_bytes,
+        )
+        .map_err(portfolio_error_from_lab)?;
     if chunk.as_ref() != *expected {
         return Err(PortfolioError::OwnerConflict {
             detail: "committed Portfolio market chunk differs from the manifest".into(),
@@ -452,9 +455,9 @@ fn load_portfolio_market_chunk(
 
 pub struct ResolvedPortfolioPreparationInputs {
     pub target: PortfolioTargetSnapshot,
-    pub market: alfars_data::lob_replay::CapturedPortfolioMarketReplay,
-    pub price: alfars_data::portfolio_pricing::PortfolioPriceSnapshot,
-    pub rules: alfars_data::execution_rules::PortfolioRuleSnapshot,
+    pub market: alfars_data::legacy::execution::lob_replay::CapturedPortfolioMarketReplay,
+    pub price: alfars_data::legacy::execution::portfolio_pricing::PortfolioPriceSnapshot,
+    pub rules: alfars_data::legacy::execution::execution_rules::PortfolioRuleSnapshot,
 }
 
 pub struct ReopenedPortfolioPreparation {
@@ -689,7 +692,7 @@ fn portfolio_preparation_record(
             + portfolio_checked_product(
                 "Portfolio daily position capacity",
                 resolved.target.instruments().len(),
-                2 * std::mem::size_of::<(alfars_data::InstrumentId, u64)>(),
+                2 * std::mem::size_of::<(alfars_core::ids::InstrumentId, u64)>(),
             )?,
     )?;
     let retained_result_bytes = portfolio_checked_add(
@@ -1321,14 +1324,15 @@ impl AlfarsLab {
             }));
         }
 
-        let replay: alfars_data::lob_replay::PortfolioMarketReplaySnapshot = load_portfolio_owner(
-            self,
-            format!("lab.portfolio.market.{}", root.market_replay_id().as_str()),
-            MARKET_CODEC,
-            root.request().max_artifact_bytes(),
-            root.request().max_task_allocation_bytes(),
-            0,
-        )?;
+        let replay: alfars_data::legacy::execution::lob_replay::PortfolioMarketReplaySnapshot =
+            load_portfolio_owner(
+                self,
+                format!("lab.portfolio.market.{}", root.market_replay_id().as_str()),
+                MARKET_CODEC,
+                root.request().max_artifact_bytes(),
+                root.request().max_task_allocation_bytes(),
+                0,
+            )?;
         replay.validate_owner().map_err(LabError::Portfolio)?;
         if replay.id() != root.market_replay_id()
             || replay.deterministic_fingerprint() != root.market_replay_fingerprint()
@@ -1543,17 +1547,18 @@ impl AlfarsLab {
             }
         }
 
-        let replay: alfars_data::lob_replay::PortfolioMarketReplaySnapshot = load_portfolio_owner(
-            self,
-            format!(
-                "lab.portfolio.market.{}",
-                preparation.market_replay_id().as_str()
-            ),
-            MARKET_CODEC,
-            request.max_artifact_bytes(),
-            task_cap,
-            retained_bytes,
-        )?;
+        let replay: alfars_data::legacy::execution::lob_replay::PortfolioMarketReplaySnapshot =
+            load_portfolio_owner(
+                self,
+                format!(
+                    "lab.portfolio.market.{}",
+                    preparation.market_replay_id().as_str()
+                ),
+                MARKET_CODEC,
+                request.max_artifact_bytes(),
+                task_cap,
+                retained_bytes,
+            )?;
         replay.validate_owner().map_err(LabError::Portfolio)?;
         if replay.id() != preparation.market_replay_id()
             || replay.deterministic_fingerprint() != preparation.market_replay_fingerprint()
@@ -1623,17 +1628,18 @@ impl AlfarsLab {
             }));
         }
 
-        let price: alfars_data::portfolio_pricing::PortfolioPriceSnapshot = load_portfolio_owner(
-            self,
-            format!(
-                "lab.portfolio.price.{}",
-                preparation.price_snapshot_id().as_str()
-            ),
-            PRICE_CODEC,
-            request.max_artifact_bytes(),
-            task_cap,
-            retained_bytes,
-        )?;
+        let price: alfars_data::legacy::execution::portfolio_pricing::PortfolioPriceSnapshot =
+            load_portfolio_owner(
+                self,
+                format!(
+                    "lab.portfolio.price.{}",
+                    preparation.price_snapshot_id().as_str()
+                ),
+                PRICE_CODEC,
+                request.max_artifact_bytes(),
+                task_cap,
+                retained_bytes,
+            )?;
         price.validate_owner().map_err(LabError::Portfolio)?;
         if price.id() != preparation.price_snapshot_id()
             || price.deterministic_fingerprint() != preparation.price_snapshot_fingerprint()
@@ -1652,17 +1658,18 @@ impl AlfarsLab {
             &price,
         )?;
 
-        let rules: alfars_data::execution_rules::PortfolioRuleSnapshot = load_portfolio_owner(
-            self,
-            format!(
-                "lab.portfolio.rules.{}",
-                preparation.rule_snapshot_id().as_str()
-            ),
-            RULE_CODEC,
-            request.max_artifact_bytes(),
-            task_cap,
-            retained_bytes,
-        )?;
+        let rules: alfars_data::legacy::execution::execution_rules::PortfolioRuleSnapshot =
+            load_portfolio_owner(
+                self,
+                format!(
+                    "lab.portfolio.rules.{}",
+                    preparation.rule_snapshot_id().as_str()
+                ),
+                RULE_CODEC,
+                request.max_artifact_bytes(),
+                task_cap,
+                retained_bytes,
+            )?;
         rules.validate_owner().map_err(LabError::Portfolio)?;
         if rules.id() != preparation.rule_snapshot_id()
             || rules.deterministic_fingerprint() != preparation.rule_snapshot_fingerprint()
@@ -1696,10 +1703,10 @@ impl AlfarsLab {
             ],
             task_cap,
         )?;
-        let market = alfars_data::lob_replay::CapturedPortfolioMarketReplay {
+        let market = alfars_data::legacy::execution::lob_replay::CapturedPortfolioMarketReplay {
             snapshot: replay,
             mark_sessions,
-            resources: alfars_data::lob_replay::PortfolioReplayCaptureResources::reopened(
+            resources: alfars_data::legacy::execution::lob_replay::PortfolioReplayCaptureResources::reopened(
                 preparation.resource_plan().data_capture_peak_bytes(),
                 largest_chunk_live_bytes,
                 largest_chunk_encoded_bytes,
@@ -1774,9 +1781,10 @@ impl AlfarsLab {
                 request.max_task_allocation_bytes(),
             )
             .map_err(portfolio_data_error)?;
-        let mut chunk_sink = |chunk: &alfars_data::lob_replay::PortfolioMarketEventChunk| {
-            publish_portfolio_market_chunk(self, request, chunk)
-        };
+        let mut chunk_sink =
+            |chunk: &alfars_data::legacy::execution::lob_replay::PortfolioMarketEventChunk| {
+                publish_portfolio_market_chunk(self, request, chunk)
+            };
         let price_projection = portfolio_price_projection(request)?;
         let capture = data
             .env
@@ -1851,15 +1859,16 @@ impl AlfarsLab {
             .iter()
             .map(portfolio_rule_maxima)
             .collect::<Result<Vec<_>, _>>()?;
-        let rules = alfars_data::execution_rules::PortfolioRuleSnapshot::from_account(
-            request
-                .deterministic_fingerprint()
-                .map_err(LabError::Portfolio)?,
-            &account_rules,
-            &maxima,
-            request.max_artifact_bytes(),
-        )
-        .map_err(LabError::Portfolio)?;
+        let rules =
+            alfars_data::legacy::execution::execution_rules::PortfolioRuleSnapshot::from_account(
+                request
+                    .deterministic_fingerprint()
+                    .map_err(LabError::Portfolio)?,
+                &account_rules,
+                &maxima,
+                request.max_artifact_bytes(),
+            )
+            .map_err(LabError::Portfolio)?;
         let rule_build_live_bytes = portfolio_live_bytes(
             "Portfolio rule construction carriers",
             &(
@@ -1961,7 +1970,7 @@ impl AlfarsLab {
                     .book()
                     .assets()
                     .len()
-                    .checked_mul(std::mem::size_of::<alfars_data::InstrumentId>())
+                    .checked_mul(std::mem::size_of::<alfars_core::ids::InstrumentId>())
                     .and_then(|bytes| {
                         bytes.checked_add(effective.len().checked_mul(std::mem::size_of::<f64>())?)
                     })
@@ -2004,7 +2013,9 @@ fn portfolio_data_error(error: alfars_data::DataError) -> LabError {
     }
 }
 
-fn portfolio_rule_maxima(rule: &alfars_data::AccountExecutionRule) -> Result<(u32, u32), LabError> {
+fn portfolio_rule_maxima(
+    rule: &alfars_data::legacy::execution::AccountExecutionRule,
+) -> Result<(u32, u32), LabError> {
     match (rule.venue.as_str(), rule.board.as_str()) {
         ("SSE", "Main") | ("SZSE", "Main") => Ok((1_000_000, 1_000_000)),
         ("SSE", "STAR") => Ok((50_000, 100_000)),

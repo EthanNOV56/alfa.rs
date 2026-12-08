@@ -9,7 +9,7 @@ use crate::lob_experiment::{
     Variant, continuous, error,
 };
 use alfars_core::time::Timestamp;
-use alfars_data::lob_experiment::CorpusCase;
+use alfars_data::legacy::execution::lob_experiment::CorpusCase;
 
 /// Incremental native replay of one immutable, admitted finite corpus selection.
 pub struct OrderBookReplay<'a> {

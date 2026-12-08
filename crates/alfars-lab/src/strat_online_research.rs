@@ -8,8 +8,9 @@
 
 use std::collections::BTreeMap;
 
+use alfars_contracts::market::missing::MissingReason;
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, TradingDate};
-use alfars_data::{InstrumentId, MissingReason};
 use alfars_diag::FactorLabelEvidence;
 use alfars_strat::{
     FeatureTransformKind, MissingPolicy, OnlineExpertConfig, OnlineExpertMethod, OnlineLossKind,

@@ -10,7 +10,7 @@ use crate::{
     TaskId, TaskKind, TaskSpec, scheduler,
 };
 use alfars_core::time::{DateRange, Duration};
-use alfars_data::factor_inputs::DailyFactorInputs;
+use alfars_data::legacy::research::factor_inputs::DailyFactorInputs;
 use alfars_diag::{
     FactorEvidenceInput, FactorPanelEvidence, LabelCaliber, SensitivityDeclaration,
     build_factor_label_evidence, strict_factor_test,

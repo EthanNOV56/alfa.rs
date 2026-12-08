@@ -14,8 +14,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDateTime, PyDict, PyString, PyType};
 
 use alfars_audit::{AuditEngine, SignerHandle};
+use alfars_core::ids::StorageHandle;
 use alfars_core::time::{Clock, DateRange, SystemClock, Timestamp};
-use alfars_data::StorageHandle;
 use alfars_data::dataspec::UniverseSpec;
 use alfars_lab::{AlfarsLab, LabError, TaskId, TaskKind};
 use alfars_persistence::PersistenceStore;
@@ -404,9 +404,9 @@ impl PyLab {
     fn from_env(_cls: &Bound<'_, PyType>, data_env: Option<PyDataEnv>) -> PyResult<Self> {
         let mut lab = from_env_inner();
         if let Some(env) = data_env {
-            let version = alfars_data::DataVersion {
-                dataset: alfars_data::DatasetHandle::new(1),
-                schema: alfars_data::SchemaVersion { major: 1, minor: 0 },
+            let version = alfars_core::ids::DataVersion {
+                dataset: alfars_core::ids::DatasetHandle::new(1),
+                schema: alfars_core::ids::SchemaVersion { major: 1, minor: 0 },
                 fingerprint: format!(
                     "env:{}:{}",
                     env.scope,
@@ -561,9 +561,9 @@ impl PyLab {
             .or(env.master_source.as_ref())
             .cloned()
             .unwrap_or_else(|| "none".to_string());
-        let version = alfars_data::DataVersion {
-            dataset: alfars_data::DatasetHandle::new(1),
-            schema: alfars_data::SchemaVersion { major: 1, minor: 0 },
+        let version = alfars_core::ids::DataVersion {
+            dataset: alfars_core::ids::DatasetHandle::new(1),
+            schema: alfars_core::ids::SchemaVersion { major: 1, minor: 0 },
             fingerprint: format!("config:{}:{}", env.scope, route_1d),
             created_at: Timestamp::from_micros(0),
             supersedes: None,
@@ -937,9 +937,9 @@ impl PyLab {
     /// Resolve Rust `InstrumentId`s returned by `Factor.instruments` to canonical `ts_code` strings.
     fn resolve_symbols(&self, instruments: Vec<u64>) -> PyResult<Vec<String>> {
         let lab = checked_lab(&self.inner)?;
-        let ids: Vec<alfars_data::InstrumentId> = instruments
+        let ids: Vec<alfars_core::ids::InstrumentId> = instruments
             .into_iter()
-            .map(alfars_data::InstrumentId::new)
+            .map(alfars_core::ids::InstrumentId::new)
             .collect();
         alfars_lab::t2_weights::resolve_symbols(&lab, &ids).map_err(lab_err)
     }

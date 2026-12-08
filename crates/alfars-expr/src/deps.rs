@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use alfars_core::ids::DatasetHandle;
 use alfars_core::time::Timestamp;
-use alfars_data::DatasetHandle;
 
 use super::registry::FactorContract;
 use super::registry::FactorId;

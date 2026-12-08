@@ -1290,7 +1290,7 @@ pub(super) fn extract_signal_matrix(
     fn_name: &str,
 ) -> PyResult<(
     Vec<alfars_core::time::TradingDate>,
-    Vec<alfars_data::InstrumentId>,
+    Vec<alfars_core::ids::InstrumentId>,
     Vec<f64>,
     Vec<bool>,
     Option<Vec<bool>>,
@@ -1302,7 +1302,12 @@ pub(super) fn extract_signal_matrix(
         let outside: Vec<bool> = s
             .missing
             .iter()
-            .map(|m| matches!(m, Some(alfars_data::MissingReason::NotInUniverse)))
+            .map(|m| {
+                matches!(
+                    m,
+                    Some(alfars_contracts::market::missing::MissingReason::NotInUniverse)
+                )
+            })
             .collect();
         Ok((
             s.rows.clone(),
@@ -1323,7 +1328,12 @@ pub(super) fn extract_signal_matrix(
             .collect();
         let outside: Vec<bool> = miss
             .iter()
-            .map(|m| matches!(m, Some(alfars_data::MissingReason::NotInUniverse)))
+            .map(|m| {
+                matches!(
+                    m,
+                    Some(alfars_contracts::market::missing::MissingReason::NotInUniverse)
+                )
+            })
             .collect();
         Ok((
             s.rows.clone(),
@@ -1344,7 +1354,12 @@ pub(super) fn extract_signal_matrix(
             .collect();
         let outside: Vec<bool> = miss
             .iter()
-            .map(|m| matches!(m, Some(alfars_data::MissingReason::NotInUniverse)))
+            .map(|m| {
+                matches!(
+                    m,
+                    Some(alfars_contracts::market::missing::MissingReason::NotInUniverse)
+                )
+            })
             .collect();
         Ok((
             s.rows.clone(),
@@ -1360,7 +1375,10 @@ pub(super) fn extract_signal_matrix(
         let mut mask = Vec::with_capacity(panel.values.len());
         let mut outside = Vec::with_capacity(panel.values.len());
         for (v, m) in panel.values.iter().zip(&panel.missing) {
-            outside.push(matches!(m, Some(alfars_data::MissingReason::NotInUniverse)));
+            outside.push(matches!(
+                m,
+                Some(alfars_contracts::market::missing::MissingReason::NotInUniverse)
+            ));
             match (v, m) {
                 (Some(x), None) if x.is_finite() => {
                     vals.push(*x);

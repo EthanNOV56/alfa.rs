@@ -22,7 +22,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use alfars_data::{MissingReason, rebind_expr_corpus_carrier_for_diagnostics};
+use alfars_contracts::market::missing::MissingReason;
+use alfars_data::legacy::research::rebind_expr_corpus_carrier_for_diagnostics;
 
 use super::error::FactorError;
 use super::eval::{EvalEngine, ExprInput, Participation, PreparedEvalRequest};
@@ -1251,7 +1252,7 @@ fn compare_case(
     })
 }
 
-fn participation(carrier: &alfars_data::ExprCorpusCarrier) -> Participation {
+fn participation(carrier: &alfars_data::legacy::research::ExprCorpusCarrier) -> Participation {
     Participation {
         members: carrier.participation_members().to_vec(),
         min_count: carrier.participation_min_count(),
@@ -1261,7 +1262,7 @@ fn participation(carrier: &alfars_data::ExprCorpusCarrier) -> Participation {
 
 fn evaluate_case(
     case: &BulkCase,
-    carrier: &alfars_data::ExprCorpusCarrier,
+    carrier: &alfars_data::legacy::research::ExprCorpusCarrier,
     operators: &OperatorRegistry,
 ) -> Result<super::eval::FactorValue, FactorError> {
     let checked = parse_checked_program(case.formula.trim(), operators)?;

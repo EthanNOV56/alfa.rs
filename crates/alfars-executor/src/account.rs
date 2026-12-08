@@ -4,8 +4,8 @@ use crate::error::ExecError;
 use crate::facts::PositionReceipt;
 use crate::order::{Order, OrderSide};
 use crate::{ExecReport, Fill, FillStatus};
+use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, Timestamp};
-use alfars_data::InstrumentId;
 use std::sync::{Arc, Mutex};
 
 pub use alfars_contracts::governance::risk_exec_facts::{

@@ -148,7 +148,7 @@ fn strat_disk_features_real() {
 fn strat_block_training_real() {
     let root = evidence();
     let anchor = "strat_block_training_real";
-    let lake = alfars_data::universe::UniverseLake::from_root(
+    let lake = alfars_data::legacy::research::universe::UniverseLake::from_root(
         alfars_data::testkit::require_tushare_root(anchor),
     );
     // This constructor witness uses genuine declared source symbols, not a
