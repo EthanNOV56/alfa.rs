@@ -71,7 +71,7 @@ fn request(
         universe: coverage
             .iter()
             .flat_map(|coverage| &coverage.symbols)
-            .map(|symbol| alfars_data::sources::stable_instrument_id(symbol).as_u64())
+            .map(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol).as_u64())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect(),
@@ -159,7 +159,7 @@ fn capture(
             *members,
             symbols
                 .iter()
-                .map(|symbol| alfars_data::sources::stable_instrument_id(symbol))
+                .map(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol))
                 .collect::<BTreeSet<_>>()
         );
     }
@@ -238,7 +238,7 @@ fn named_mine_daily_participation_real() {
     let request = request(train_window, validation_window, &coverage);
     let (train, _) = capture(&mut env, &request, MinePhase::Train, &coverage[0]);
     let (validation, _) = capture(&mut env, &request, MinePhase::Validation, &coverage[1]);
-    let entrant = alfars_data::sources::stable_instrument_id("300114.SZ");
+    let entrant = alfars_data::storage::sources::stable_instrument_id("300114.SZ");
     // Genuine bak_basic listing date 2010-08-27: the civil two-year anniversary
     // is 2012-08-27. The source Data anchor is ranked_listing_consumers_real.
     assert!(!phase_axis(&train).contains(&entrant));
@@ -321,7 +321,7 @@ fn named_mine_masked_evaluator_cache_real() {
     // training phase; no validation/OOS data is acquired by this test.
     let request = request(window(23, 28), window(29, 30), &coverage);
     let (phase, panel) = capture(&mut env, &request, MinePhase::Train, &coverage[0]);
-    let entrant = alfars_data::sources::stable_instrument_id("300114.SZ");
+    let entrant = alfars_data::storage::sources::stable_instrument_id("300114.SZ");
     let column = panel.instruments().binary_search(&entrant).unwrap();
     let width = panel.instruments().len();
     let close = panel.field_values(&FieldName::new("close")).unwrap();

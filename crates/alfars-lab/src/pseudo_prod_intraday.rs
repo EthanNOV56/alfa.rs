@@ -11,12 +11,12 @@ use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use alfars_core::time::Date;
-use alfars_data::dataspec::io::load_table_raw;
-use alfars_data::dataspec::spec::{SessionClock, TableSource};
-use alfars_data::dataspec::table::{
+use alfars_data::panel::dataspec::spec::{SessionClock, TableSource};
+use alfars_data::panel::dataspec::table::{
     ColumnData, ColumnKind, DataTable, epoch_days_to_naive_date, naive_date_to_epoch_days,
     parse_date_str,
 };
+use alfars_data::storage::io::load_table_raw;
 use alfars_executor::{LotRoundingPolicy, compute_fill_cost};
 
 use crate::error::LabError;

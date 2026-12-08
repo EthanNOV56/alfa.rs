@@ -4,6 +4,8 @@
 //! tests so the fixture exists in exactly one place.
 
 use super::*;
+use crate::storage::sources;
+use crate::storage::sources::tushare::source as tushare_source;
 use alfars_core::time::{
     Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, TradingDate, VisibilityCtx,
 };
@@ -223,7 +225,8 @@ pub fn tushare_root() -> std::path::PathBuf {
     match std::env::var("ALFARS_TEST_TUSHARE_ROOT") {
         Ok(path) => std::path::PathBuf::from(path),
         Err(_) => {
-            crate::tushare::default_save_dir().expect("real Tushare config is required") // policy: allow-expect
+            crate::storage::sources::tushare::default_save_dir()
+                .expect("real Tushare config is required") // policy: allow-expect
         }
     }
 }
@@ -453,7 +456,7 @@ sha256 = "9c55c2d77406fa0e06dbee05412c7a25626fdb981634b76bad457dc31944031c"
 relative_path = "documents/szse_rules_2026_citation.txt"
 "#
     );
-    let parsed = crate::config::parse_config(&config)
+    let parsed = crate::storage::config::parse_config(&config)
         .unwrap_or_else(|error| panic!("{anchor}: real Tushare config failed: {error:?}"));
     let mut env = assemble(&parsed)
         .unwrap_or_else(|error| panic!("{anchor}: real Tushare assembly failed: {error:?}"));
@@ -482,7 +485,7 @@ relative_path = "documents/szse_rules_2026_citation.txt"
             .iter()
             .map(|symbol| {
                 (
-                    super::sources::stable_instrument_id(symbol).as_u64(),
+                    sources::stable_instrument_id(symbol).as_u64(),
                     symbol.to_string(),
                 )
             })
@@ -502,7 +505,7 @@ relative_path = "documents/szse_rules_2026_citation.txt"
         symbols.iter().map(|symbol| symbol.to_string()).collect()
     };
     let window = DateRange::new(start, end).expect("ordered real fixture window");
-    let (dates, _, as_of) = crate::tushare::source::real_calendar_snapshot(&root, window)
+    let (dates, _, as_of) = tushare_source::real_calendar_snapshot(&root, window)
         .unwrap_or_else(|error| panic!("{anchor}: real trade_cal read failed: {error:?}"));
     if let Some(expected) = expected_sessions {
         assert_eq!(
@@ -569,7 +572,7 @@ pub fn tushare_daily_two_symbols_returns_with_expected(
     let mut axis: Vec<u64> = fixture
         .symbols
         .iter()
-        .map(|symbol| crate::sources::stable_instrument_id(symbol).as_u64())
+        .map(|symbol| crate::storage::sources::stable_instrument_id(symbol).as_u64())
         .collect();
     axis.sort_unstable();
     let at =
@@ -636,7 +639,9 @@ pub fn tushare_daily_two_symbols_returns_with_expected(
 #[cfg(test)]
 mod seam_tests {
     use super::*;
-    use crate::sources::{CsvFileSource, ParquetFileSource};
+    use crate::storage::sources;
+    use crate::storage::sources::tushare::source as tushare_source;
+    use crate::storage::sources::{CsvFileSource, ParquetFileSource};
     use crate::{DataSource, DatasetHandle, SourceId};
     use alfars_core::time::{Date, DateRange};
 

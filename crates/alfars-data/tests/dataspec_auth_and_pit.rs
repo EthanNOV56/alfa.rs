@@ -22,7 +22,7 @@ use chrono::NaiveDate;
 use parquet::arrow::ArrowWriter;
 
 use alfars_core::ids::SourceId;
-use alfars_data::dataspec::{
+use alfars_data::panel::dataspec::{
     ClickHouseDateFormat, ClickHouseTableSpec, DataSpec, DataTable, DslEvalContext,
     FuturesRollJoin, InMemoryEnvOptions, InMemoryTableSource, JoinSpec, SourceRef, TableSource,
     assemble_in_memory_env, assemble_no_foreign, build_clickhouse_select_sql,

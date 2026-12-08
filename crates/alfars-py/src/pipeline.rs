@@ -25,8 +25,10 @@ use pyo3::types::{
 use serde_json::{Map, Value};
 
 use alfars_data::DataError;
-use alfars_data::dataspec::UniverseSpec;
-use alfars_data::parquet_filter::{filter_calendar_parquet_physically, filter_parquet_physically};
+use alfars_data::panel::dataspec::UniverseSpec;
+use alfars_data::storage::parquet_filter::{
+    filter_calendar_parquet_physically, filter_parquet_physically,
+};
 use alfars_lab::pipeline::{
     BlendSpec, BlendWeights, LgbmSpec, LinearSpec, ModelSpec, OnlineExpertPipelineSpec,
     PipelineSpec, TruncationAuditReport, TruncationAuditRow, UniverseSpecDto,
@@ -5505,7 +5507,7 @@ fn extract_single_intraday_table_source<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     ctx: &str,
-) -> PyResult<alfars_data::dataspec::TableSource> {
+) -> PyResult<alfars_data::panel::dataspec::TableSource> {
     if obj.is_none() {
         return Err(PyValueError::new_err(format!(
             "{ctx}: matching_source cannot be None"
@@ -5524,7 +5526,7 @@ fn extract_single_intraday_table_source<'py>(
             err
         }
     })?;
-    Ok(alfars_data::dataspec::TableSource::new(src_ref))
+    Ok(alfars_data::panel::dataspec::TableSource::new(src_ref))
 }
 
 fn extract_intraday_matching_sources<'py>(
@@ -5532,8 +5534,8 @@ fn extract_intraday_matching_sources<'py>(
     mode: alfars_lab::pseudo_prod_intraday::IntradayMatchMode,
     matching_source: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(
-    alfars_data::dataspec::TableSource,
-    Option<alfars_data::dataspec::TableSource>,
+    alfars_data::panel::dataspec::TableSource,
+    Option<alfars_data::panel::dataspec::TableSource>,
 )> {
     let Some(ms) = matching_source.filter(|m| !m.is_none()) else {
         return Err(PyValueError::new_err(

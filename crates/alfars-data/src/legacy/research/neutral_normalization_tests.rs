@@ -6,8 +6,8 @@ use serde::Deserialize;
 
 use super::{BenchmarkWeightSnapshot, PitSourceIdentity};
 use crate::legacy::research::universe::{cell_f64, cell_str};
-use crate::sources::stable_instrument_id;
-use crate::tushare::{hive, source::required_date_text};
+use crate::storage::sources::stable_instrument_id;
+use crate::storage::sources::tushare::{hive, source::required_date_text};
 use alfars_core::time::{Date, TradingDate};
 
 #[derive(Deserialize)]

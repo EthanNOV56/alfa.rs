@@ -10,7 +10,7 @@ use alfars_core::time::{
     Date, DateRange, Duration, ProdCtx, PseudoProdCtx, ResearchCtx, ResearchCutoff, Timestamp,
     TradingDate, VisibilityCtx,
 };
-use alfars_data::sources::ParquetFileSource;
+use alfars_data::storage::sources::ParquetFileSource;
 use alfars_data::{
     Archive, Bar, BarCompositionRule, BarEndpoint, CleanRows, CoverageDecl, DataContract,
     DataError, DatasetRegistry, DayPriceKind, Disposition, FeedEvent, FieldDType, FieldName,

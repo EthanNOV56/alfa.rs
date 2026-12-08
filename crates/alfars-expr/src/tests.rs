@@ -1303,7 +1303,7 @@ fn real_field_panel(
         .map(|symbol| {
             alfars_data::PanelInput::new(
                 factor_table.1,
-                alfars_data::sources::stable_instrument_id(symbol),
+                alfars_data::storage::sources::stable_instrument_id(symbol),
                 fields.clone(),
             )
         })
@@ -1376,7 +1376,7 @@ fn rolling_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_j
     assert!(dates.windows(2).all(|pair| pair[0] < pair[1]));
     let instruments = panel.instruments().iter().map(|instrument| {
         let symbol = ["000001.SZ", "000002.SZ"].into_iter().find(|symbol| {
-            alfars_data::sources::stable_instrument_id(symbol) == *instrument
+            alfars_data::storage::sources::stable_instrument_id(symbol) == *instrument
         }).expect("authentic requested instrument");
         serde_json::json!({"symbol": symbol, "instrument_id_u64": instrument.as_u64().to_string()})
     }).collect::<Vec<_>>();
@@ -1469,7 +1469,7 @@ fn joint_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_jso
         .collect::<Vec<_>>();
     let instruments = panel.instruments().iter().map(|instrument| {
         let symbol = ["000001.SZ", "000002.SZ"].into_iter().find(|symbol|
-            alfars_data::sources::stable_instrument_id(symbol) == *instrument
+            alfars_data::storage::sources::stable_instrument_id(symbol) == *instrument
         ).expect("authentic joint instrument");
         serde_json::json!({"symbol": symbol, "instrument_id_u64": instrument.as_u64().to_string()})
     }).collect::<Vec<_>>();
@@ -1588,7 +1588,7 @@ fn extrema_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_j
     assert!(dates.windows(2).all(|pair| pair[0] < pair[1]));
     let instruments = panel.instruments().iter().map(|instrument| {
         let symbol = ["000001.SZ", "000002.SZ"].into_iter().find(|symbol| {
-            alfars_data::sources::stable_instrument_id(symbol) == *instrument
+            alfars_data::storage::sources::stable_instrument_id(symbol) == *instrument
         }).expect("authentic extrema instrument");
         serde_json::json!({"symbol": symbol, "instrument_id_u64": instrument.as_u64().to_string()})
     }).collect::<Vec<_>>();
@@ -2567,7 +2567,7 @@ fn volume_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_js
     assert!(dates.windows(2).all(|pair| pair[0] < pair[1]));
     let instruments = panel.instruments().iter().map(|instrument| {
         let symbol = ["000001.SZ", "000002.SZ"].into_iter().find(|symbol| {
-            alfars_data::sources::stable_instrument_id(symbol) == *instrument
+            alfars_data::storage::sources::stable_instrument_id(symbol) == *instrument
         }).expect("authentic volume instrument");
         serde_json::json!({"symbol": symbol, "instrument_id_u64": instrument.as_u64().to_string()})
     }).collect::<Vec<_>>();
@@ -2846,7 +2846,7 @@ fn price_volume_reference_input(panel: &Panel, registry: &DatasetRegistry) -> se
     assert!(dates.windows(2).all(|pair| pair[0] < pair[1]));
     let instruments = panel.instruments().iter().map(|instrument| {
         let symbol = ["000001.SZ", "000002.SZ"].into_iter().find(|symbol| {
-            alfars_data::sources::stable_instrument_id(symbol) == *instrument
+            alfars_data::storage::sources::stable_instrument_id(symbol) == *instrument
         }).expect("authentic volume instrument");
         serde_json::json!({"symbol": symbol, "instrument_id_u64": instrument.as_u64().to_string()})
     }).collect::<Vec<_>>();
@@ -7417,7 +7417,7 @@ fn real_participation(
     let extra_id = if extra.is_empty() {
         None
     } else {
-        Some(alfars_data::sources::stable_instrument_id(extra))
+        Some(alfars_data::storage::sources::stable_instrument_id(extra))
     };
     let members: Vec<std::collections::BTreeSet<InstrumentId>> = mask
         .iter()
@@ -7479,7 +7479,7 @@ fn cs_rank_universe_mask_per_day_real_data() {
         extra_close.iter().all(Option::is_some),
         "{ANCHOR}: extra symbol must have real rows on all fixture days"
     );
-    let extra_id0 = alfars_data::sources::stable_instrument_id(extra);
+    let extra_id0 = alfars_data::storage::sources::stable_instrument_id(extra);
     let _ = extra_id0;
     instruments.push(extra_id0);
     symbols.push(extra.to_string());

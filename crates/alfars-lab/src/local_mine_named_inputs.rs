@@ -95,7 +95,7 @@ pub(super) fn inspect_named_phases(
         .symbols
         .iter()
         .chain(&validation.symbols)
-        .map(|symbol| alfars_data::sources::stable_instrument_id(symbol).as_u64())
+        .map(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol).as_u64())
         .collect::<BTreeSet<_>>();
     let symbols = train
         .symbols
@@ -258,7 +258,7 @@ pub(super) fn validate_named_phase_mask(phase: &NamedMinePhaseV1) -> Result<(), 
         .iter()
         .map(|symbol| {
             (
-                alfars_data::sources::stable_instrument_id(symbol),
+                alfars_data::storage::sources::stable_instrument_id(symbol),
                 symbol.as_str(),
             )
         })

@@ -13,7 +13,7 @@ use chrono::{Datelike, Duration as ChronoDuration, NaiveDate};
 use serde_json::Value;
 use tempfile::TempDir;
 
-use alfars_data::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
+use alfars_data::panel::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
 use alfars_lab::AlfarsLab;
 use alfars_lab::dataspec::DirectLabOptions;
 use alfars_lab::declarative_warehouse::{

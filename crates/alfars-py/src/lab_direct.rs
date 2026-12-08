@@ -15,7 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyModule, PyString};
 
 use alfars_data::DataError;
-use alfars_data::dataspec::{
+use alfars_data::panel::dataspec::{
     DataTable, InMemoryEnvOptions, TableSource, left_join_sidecar_table, load_calendar_dates,
     load_table_raw, naive_date_to_epoch_days, normalize_path,
 };
@@ -362,8 +362,8 @@ fn compute_effective_data_range(
                 max_d = Some(max_d.map_or(d, |cur| cur.max(d)));
             }
             (
-                min_d.and_then(alfars_data::dataspec::epoch_days_to_naive_date),
-                max_d.and_then(alfars_data::dataspec::epoch_days_to_naive_date),
+                min_d.and_then(alfars_data::panel::dataspec::epoch_days_to_naive_date),
+                max_d.and_then(alfars_data::panel::dataspec::epoch_days_to_naive_date),
             )
         } else {
             (None, None)

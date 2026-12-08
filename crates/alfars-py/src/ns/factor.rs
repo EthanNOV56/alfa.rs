@@ -16,7 +16,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule, PyString, PyTuple};
 
 use alfars_core::time::{Timestamp, TradingDate};
-use alfars_data::dataspec::DataTable;
+use alfars_data::panel::dataspec::DataTable;
 use alfars_lab::factor_corr::{FactorCorrMatrixReport, FactorCorrMethod, FactorCorrRequest};
 use alfars_lab::factor_postprocess::{
     IndustrySpec, MissingIndustryPolicy, PostprocessConfig, PostprocessCovariate, PostprocessMask,

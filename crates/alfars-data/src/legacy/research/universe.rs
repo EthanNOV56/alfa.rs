@@ -54,7 +54,7 @@ use chrono::{Datelike, TimeZone, Utc};
 use sha2::{Digest, Sha256};
 
 use crate::InstrumentId;
-use crate::tushare::hive::{
+use crate::storage::sources::tushare::hive::{
     count_rows, full_product, partition_file, read_parquet, validate_path_component,
 };
 use alfars_core::time::{Date, TradingDate};
@@ -299,7 +299,10 @@ impl std::error::Error for UniverseError {}
 /// `<cwd>/.data/tushare`).
 type ProjectionPitCache = std::sync::Arc<
     std::sync::RwLock<
-        BTreeMap<(String, Option<String>, String), crate::tushare::hive::PitSnapshot>,
+        BTreeMap<
+            (String, Option<String>, String),
+            crate::storage::sources::tushare::hive::PitSnapshot,
+        >,
     >,
 >;
 
@@ -651,8 +654,10 @@ impl UniverseLake {
     /// Resolve the lake root through the Tushare config chain
     /// (explicit path > `~/.alfars/config.toml` > `<cwd>/.data/tushare`).
     pub fn from_config_root() -> Result<Self, UniverseError> {
-        let save_dir = crate::tushare::default_save_dir().map_err(|e| UniverseError::Coverage {
-            detail: format!("tushare config load failed: {e:#}"),
+        let save_dir = crate::storage::sources::tushare::default_save_dir().map_err(|e| {
+            UniverseError::Coverage {
+                detail: format!("tushare config load failed: {e:#}"),
+            }
         })?;
         Ok(Self::from_root(save_dir))
     }
@@ -781,7 +786,7 @@ impl UniverseLake {
         unit: Option<&str>,
         cutoff: &str,
         root: &Path,
-    ) -> anyhow::Result<Option<crate::tushare::hive::PitSnapshot>> {
+    ) -> anyhow::Result<Option<crate::storage::sources::tushare::hive::PitSnapshot>> {
         let key = (table.to_owned(), unit.map(str::to_owned), cutoff.to_owned());
         if let Some(cache) = &self.projection_pit_cache
             && let Some(snapshot) = cache.read().expect("projection_pit_cache read").get(&key)
@@ -789,9 +794,9 @@ impl UniverseLake {
             return Ok(Some(snapshot.clone()));
         }
         let query = if let Some(unit) = unit {
-            crate::tushare::PitQuery::checkpoint(table, unit, cutoff)?
+            crate::storage::sources::tushare::PitQuery::checkpoint(table, unit, cutoff)?
         } else {
-            crate::tushare::PitQuery::full(table, cutoff)?
+            crate::storage::sources::tushare::PitQuery::full(table, cutoff)?
         };
         let result = query.run(root)?;
         if let (Some(cache), Some(snapshot)) = (&self.projection_pit_cache, &result) {
@@ -870,7 +875,7 @@ impl UniverseLake {
                 }
             })?;
             let code = self.canonical_code(&code).to_owned();
-            let asset = crate::sources::stable_instrument_id(&code).as_u64();
+            let asset = crate::storage::sources::stable_instrument_id(&code).as_u64();
             if weights_by_asset.insert(asset, weight).is_some()
                 || source_code_by_asset.insert(asset, code).is_some()
             {
@@ -1307,7 +1312,7 @@ impl UniverseLake {
             detail: format!("PIT Shenwan code-history hash failed: {e:?}"),
         })?;
         let mut feed_pit_source = |logical_path: String,
-                                   snapshot: &crate::tushare::PitSnapshot|
+                                   snapshot: &crate::storage::sources::tushare::PitSnapshot|
          -> Result<(), UniverseError> {
             let ident =
                 crate::legacy::research::pit_neutral_snapshots::PitSourceIdentity::from_snapshot(
@@ -1653,7 +1658,7 @@ impl UniverseLake {
             detail: format!("PIT Shenwan code-history hash failed: {e:?}"),
         })?;
         let mut feed_pit_source = |logical_path: String,
-                                   snapshot: &crate::tushare::PitSnapshot|
+                                   snapshot: &crate::storage::sources::tushare::PitSnapshot|
          -> Result<(), UniverseError> {
             let ident =
                 crate::legacy::research::pit_neutral_snapshots::PitSourceIdentity::from_snapshot(

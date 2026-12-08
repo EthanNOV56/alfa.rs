@@ -1,7 +1,7 @@
 //! Authentic TuShare histories, including a separate raw-response join.
 
 use super::*;
-use crate::tushare::PitQuery;
+use crate::storage::sources::tushare::PitQuery;
 use crate::{Archive, DatasetRegistry, Master, Pool, Store};
 use alfars_core::time::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
 use std::io::Read as _;
@@ -20,7 +20,7 @@ fn data_earlier_official_industry_gap_real() {
     // Same exclusive Research cutoff as the failed finite campaign.
     let cutoff = Timestamp::from_micros(1_791_285_288_204_957);
     let ctx = VisibilityCtx::Research(ResearchCtx::new(ResearchCutoff::at(cutoff), 0));
-    let asset = crate::sources::stable_instrument_id("601258.SH");
+    let asset = crate::storage::sources::stable_instrument_id("601258.SH");
     assert_eq!(asset.as_u64(), 13_734_135_563_654_338_150);
     let symbols = [(asset.as_u64(), "601258.SH".to_owned())].into();
     let times =
@@ -244,7 +244,7 @@ fn data_official_industry_gaps_real() {
             .historical_benchmark_universe(&pool, &ctx, &selection, at)
             .unwrap();
         assert_eq!(owner.industries().asset_keys().len(), 300);
-        let asset = crate::sources::stable_instrument_id(symbol).as_u64();
+        let asset = crate::storage::sources::stable_instrument_id(symbol).as_u64();
         let column = owner
             .industries()
             .asset_keys()
@@ -381,7 +381,7 @@ fn data_historical_retired_industry_real() {
             .map(|row| {
                 let symbol = cell_str(&weights.batch, "con_code", row).unwrap();
                 (
-                    crate::sources::stable_instrument_id(&symbol).as_u64(),
+                    crate::storage::sources::stable_instrument_id(&symbol).as_u64(),
                     (symbol, cell_f64(&weights.batch, "weight", row).unwrap()),
                 )
             })
@@ -541,7 +541,7 @@ fn raw_memberships(
                     if start <= day && end.is_none_or(|end| end.is_empty() || day <= end) {
                         let symbol = row[column("con_code")].as_str().unwrap();
                         memberships
-                            .entry(crate::sources::stable_instrument_id(symbol).as_u64())
+                            .entry(crate::storage::sources::stable_instrument_id(symbol).as_u64())
                             .or_default()
                             .insert(code.clone());
                     }
@@ -613,7 +613,7 @@ fn data_historical_industry_membership_real() {
             "asset {asset}"
         );
     }
-    let golden = crate::sources::stable_instrument_id("601212.SH").as_u64();
+    let golden = crate::storage::sources::stable_instrument_id("601212.SH").as_u64();
     let index = owner
         .industries()
         .asset_keys()
@@ -699,7 +699,8 @@ fn data_historical_industry_membership_real() {
         Err(UniverseError::IngredientMissing { .. })
     ));
 
-    let state = crate::tushare::FetchState::load(&cfg.join("_fetch_state.json")).unwrap();
+    let state =
+        crate::storage::sources::tushare::FetchState::load(&cfg.join("_fetch_state.json")).unwrap();
     let bootstrap_at = state.tables["index_member"]["pit_baseline_at"]
         .as_str()
         .unwrap();
@@ -749,7 +750,7 @@ fn data_historical_industry_membership_real() {
     let current = temporary.path().join("index_member/l2_801055.SI_N.parquet");
     let logical = Path::new("checkpoint/l2_801055.SI_N.parquet");
     let publish = |batch: &RecordBatch, step| {
-        crate::tushare::hive::publish_file_versioned(
+        crate::storage::sources::tushare::hive::publish_file_versioned(
             &current,
             &temporary.path().join("pit"),
             "index_member",
@@ -787,7 +788,7 @@ fn data_historical_industry_membership_real() {
             .contains("wrong index_code")
     );
     publish(&golden_snapshot.batch, 2);
-    crate::tushare::hive::delete_file_versioned(
+    crate::storage::sources::tushare::hive::delete_file_versioned(
         &current,
         &temporary.path().join("pit"),
         "index_member",

@@ -2,14 +2,14 @@
 //! calculation, atomic table swaps, and bootstrap migration helpers.
 //!
 //! Read-only Hive/PIT path validation, `read_parquet`, `count_rows`, and
-//! `read_pit_as_of` remain in L1 `alfars_data::tushare::hive`.
+//! `read_pit_as_of` remain in L1 `alfars_data::storage::sources::tushare::hive`.
 
 use crate::ingest::tushare::config::TushareConfig;
 use crate::ingest::tushare::table::{TableKind, TableSpec, lookup, partition_key};
 use alfars_data::legacy::research::lake_lock::{
     self as state, FetchState, get_u64, set_bool, set_str, set_str_list, set_u64,
 };
-use alfars_data::tushare::hive::{
+use alfars_data::storage::sources::tushare::hive::{
     EMPTY_PART, archive_pit_version, batches_equal, bucket_indices, canonical_partition_value,
     checked_full_product, checked_join_component, checked_partition_file, checkpoint_logical_path,
     concat_batches, count_rows, full_logical_path, partition_logical_path, pit_observed_at,
@@ -1349,7 +1349,7 @@ pub fn verify_table(cfg: &TushareConfig, name: &str, state: &FetchState) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_data::tushare::hive::{
+    use alfars_data::storage::sources::tushare::hive::{
         delete_file_versioned, partition_file, read_pit_as_of, validate_date_component,
     };
 

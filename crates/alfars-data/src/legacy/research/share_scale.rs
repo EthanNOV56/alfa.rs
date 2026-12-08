@@ -192,7 +192,7 @@ impl DailyShareScale {
                     || context.run_cutoff_micros() != self.versions[0].as_of_micros
                     || context.profiles().iter().any(|profile| {
                         self.instruments
-                            .contains(&crate::sources::stable_instrument_id(
+                            .contains(&crate::storage::sources::stable_instrument_id(
                                 profile.previous_symbol(),
                             ))
                     })
@@ -515,11 +515,14 @@ impl AssembledDataEnv {
         if security_code_history != expected_context {
             return Err(invalid("share-scale dataset/calendar context differs"));
         }
-        let source = crate::tushare::source::TushareHiveSource::new(descriptor.source, root)
-            .with_security_code_history(
-                self.security_code_history(source_name).cloned(),
-                Some(as_of),
-            )?;
+        let source = crate::storage::sources::tushare::source::TushareHiveSource::new(
+            descriptor.source,
+            root,
+        )
+        .with_security_code_history(
+            self.security_code_history(source_name).cloned(),
+            Some(as_of),
+        )?;
         let observation = source.bounded_observation_snapshot(partition_budget)?;
         let symbols = instruments
             .iter()

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use super::{factor_coverage, universe};
 use crate::DataError;
-use crate::tushare::hive;
+use crate::storage::sources::tushare::hive;
 
 const TABLE: &str = "bak_basic";
 const MAX_DATES: usize = 64;
@@ -181,8 +181,9 @@ pub fn validate_batch(batch: &RecordBatch, day: &str) -> Result<BTreeMap<String,
         {
             return Err(invalid("invalid listing symbol"));
         }
-        let observed = crate::tushare::source::required_date_text(batch, "trade_date", row)
-            .map_err(invalid)?;
+        let observed =
+            crate::storage::sources::tushare::source::required_date_text(batch, "trade_date", row)
+                .map_err(invalid)?;
         if observed != day || !seen.insert(symbol.to_owned()) {
             return Err(invalid(
                 "inconsistent snapshot date or duplicate listing symbol",
@@ -194,7 +195,8 @@ pub fn validate_batch(batch: &RecordBatch, day: &str) -> Result<BTreeMap<String,
             continue;
         }
         let listed =
-            crate::tushare::source::required_date_text(batch, "list_date", row).map_err(invalid)?;
+            crate::storage::sources::tushare::source::required_date_text(batch, "list_date", row)
+                .map_err(invalid)?;
         if listed.as_str() > day {
             return Err(invalid("listing or snapshot date is inconsistent"));
         }

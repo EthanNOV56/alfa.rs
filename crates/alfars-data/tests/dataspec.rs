@@ -17,7 +17,7 @@ use chrono::NaiveDate;
 use parquet::arrow::ArrowWriter;
 use tempfile::tempdir;
 
-use alfars_data::dataspec::{
+use alfars_data::panel::dataspec::{
     AsofJoin, ColumnData, DataSpec, DataTable, DateAsofJoin, DslEvalContext, EventCountJoin,
     EventTriggerJoin, ForeignAsset, IntervalJoin, SanitizeAdjFactor, SourceRef, StaticJoin,
     TableJoin, TableSource, UniverseSpec, apply_post_derived_and_finalize, assemble_no_foreign,
@@ -1057,12 +1057,12 @@ fn test_partition_derived_fingerprints_and_atomic_cache() {
     let ast_ns = parse_dsl("underlying.stk_close").unwrap();
     assert_eq!(
         ast_ns,
-        alfars_data::dataspec::DslAst::Col("__fa__underlying__stk_close".into())
+        alfars_data::panel::dataspec::DslAst::Col("__fa__underlying__stk_close".into())
     );
     let ast_u = parse_dsl("underlying.in_universe('u_top')").unwrap();
     assert_eq!(
         ast_u,
-        alfars_data::dataspec::DslAst::Col("__fa_univ__underlying__u_top".into())
+        alfars_data::panel::dataspec::DslAst::Col("__fa_univ__underlying__u_top".into())
     );
 
     // ForeignAsset lookback inference & full-market detection & column slimming

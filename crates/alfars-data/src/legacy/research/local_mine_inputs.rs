@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 use super::factor_coverage::inspect_file;
 use super::factor_inputs::daily_factor_input_allocation;
 use crate::legacy::research::lake_lock::FetchLock;
-use crate::tushare::hive::{checked_partition_file, full_product};
-use crate::tushare::source::TushareHiveSource;
+use crate::storage::sources::tushare::hive::{checked_partition_file, full_product};
+use crate::storage::sources::tushare::source::TushareHiveSource;
 use crate::*;
 use alfars_core::time::{DateRange, Frequency, Timestamp, VisibilityCtx};
 
@@ -91,7 +91,7 @@ impl AssembledDataEnv {
                 .iter()
                 .map(|symbol| {
                     (
-                        crate::sources::stable_instrument_id(symbol).as_u64(),
+                        crate::storage::sources::stable_instrument_id(symbol).as_u64(),
                         symbol.clone(),
                     )
                 })
@@ -310,7 +310,7 @@ impl AssembledDataEnv {
             mask_fingerprint: None,
         };
         let universe = Some(PoolSnapshotVersion::ExplicitContract {
-            fingerprint: crate::pool::pool_contract_fingerprint(&universe)?,
+            fingerprint: crate::feed::pool::pool_contract_fingerprint(&universe)?,
         });
         let make_panel = |fields: Vec<FieldName>, values, missing| {
             let core = PanelCore::try_new(

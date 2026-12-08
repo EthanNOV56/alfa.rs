@@ -2850,7 +2850,7 @@ pub mod tests {
             alfars_core::time::Date::from_civil(2024, 6, 14).expect("corporate-action date");
         let corporate_window = alfars_core::time::DateRange::new(corporate_date, corporate_date)
             .expect("single authentic corporate-action session");
-        let corporate_instrument = alfars_data::sources::stable_instrument_id("600406.SH");
+        let corporate_instrument = alfars_data::storage::sources::stable_instrument_id("600406.SH");
         let corporate_visibility =
             alfars_core::time::VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
                 alfars_core::time::ResearchCutoff::at(

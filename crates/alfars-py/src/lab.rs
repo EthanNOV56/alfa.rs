@@ -16,7 +16,7 @@ use pyo3::types::{PyDateTime, PyDict, PyString, PyType};
 use alfars_audit::{AuditEngine, SignerHandle};
 use alfars_core::ids::StorageHandle;
 use alfars_core::time::{Clock, DateRange, SystemClock, Timestamp};
-use alfars_data::dataspec::UniverseSpec;
+use alfars_data::panel::dataspec::UniverseSpec;
 use alfars_lab::{AlfarsLab, LabError, TaskId, TaskKind};
 use alfars_persistence::PersistenceStore;
 

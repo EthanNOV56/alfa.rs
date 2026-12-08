@@ -31,14 +31,15 @@ use chrono::NaiveDate;
 use parquet::arrow::ArrowWriter;
 use tempfile::tempdir;
 
-use alfars_data::dataspec::{
+use alfars_data::panel::dataspec::{
     DataSpec, DataTable, FuturesRollJoin, IntradayRollupJoin, JoinSpec, OptionSurfaceJoin,
     SessionClock, TableSource, assemble_no_foreign, resolve_table_source_files,
 };
+use alfars_data::storage::sources::tushare::TushareProduct;
 use alfars_data::{
     FUND_NAV_T1_REQUIRED_COLS, OPT_CONTRACT_ADJ_REQUIRED_COLS, catalog_frequency_label,
     frequency_from_catalog_label, from_config, fund_nav_t1_asof_join, opt_contract_adj_asof_join,
-    tushare::TushareProduct, validate_fund_nav_t1_columns, validate_opt_contract_adj_columns,
+    validate_fund_nav_t1_columns, validate_opt_contract_adj_columns,
 };
 
 fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -1348,7 +1349,7 @@ fn test_v010_review_major5_lag_g_huge_k_returns_clean_error_no_oom() {
 
 #[test]
 fn test_v010_review_minor6_epoch_day_float_cal_trading_days_between() {
-    use alfars_data::dataspec::naive_date_to_epoch_days;
+    use alfars_data::panel::dataspec::naive_date_to_epoch_days;
 
     let cur_dates = [
         d(2022, 1, 4),

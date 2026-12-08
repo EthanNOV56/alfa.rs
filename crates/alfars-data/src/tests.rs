@@ -712,8 +712,8 @@ fn expr_reference_trend_complete_case_support_preflight() {
         assert!(union > 0, "trend12 support insufficient; profile held");
     }
 }
-fn sy() -> crate::types::InstrumentId {
-    crate::sources::stable_instrument_id("600731.SH")
+fn sy() -> crate::schema::types::InstrumentId {
+    crate::storage::sources::stable_instrument_id("600731.SH")
 }
 
 /// cr-055: pre-existing mechanism tests query with no research boundary
@@ -2227,7 +2227,7 @@ fn tmp_dir(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn lane_layout_accepts_layout_variants() {
-    use crate::sources::validate_file_layout;
+    use crate::storage::sources::validate_file_layout;
     // Per-symbol: YYYYMMDD/{symbol}/trades.parquet (real shape).
     let d1 = tmp_dir("l1_flat");
     let sym = d1.join("20251231/600731.SH");
@@ -2261,7 +2261,7 @@ fn lane_layout_accepts_layout_variants() {
 
 #[test]
 fn lane_layout_rejects_unsupported() {
-    use crate::sources::validate_file_layout;
+    use crate::storage::sources::validate_file_layout;
     // No date leaf.
     let d1 = tmp_dir("bad_noleaf");
     std::fs::create_dir_all(d1.join("random")).unwrap();
@@ -2294,7 +2294,7 @@ fn lane_archive_tick_roundtrip() {
         .unwrap()
         .micros();
     let mk = |code: &str, price: f64, volume: f64, micros: f64| TypedCleanRow {
-        instrument: Some(crate::sources::stable_instrument_id(code)),
+        instrument: Some(crate::storage::sources::stable_instrument_id(code)),
         values: vec![
             (FieldName::new("price"), TypedValue::Number(price)),
             (FieldName::new("volume"), TypedValue::Number(volume)),
@@ -2408,7 +2408,9 @@ fn lane_event_stream_window_filtered_and_out_of_order() {
 
 #[test]
 fn lane_cr050_real_tick_archive_e2e() {
-    use crate::sources::{ParquetFileSource, raw_batch_to_quote_events, raw_batch_to_trade_events};
+    use crate::storage::sources::{
+        ParquetFileSource, raw_batch_to_quote_events, raw_batch_to_trade_events,
+    };
     // cr-057beta batch 6: hard-fail gate (cr-057alpha T-6 discipline) —
     // a missing real root panics naming the anchor + the data source.
     let root = crate::testkit::require_tick_root("lane_cr050_real_tick_archive_e2e");
@@ -2466,7 +2468,7 @@ fn lane_cr050_real_tick_archive_e2e() {
     );
     // DEBT-038 G3: every instrument resolves from the partition symbol
     // (path), never from `trade_code` (a cancel marker).
-    let want_instrument = crate::sources::stable_instrument_id("600731.SH");
+    let want_instrument = crate::storage::sources::stable_instrument_id("600731.SH");
     assert!(
         golden.iter().all(|e| match e {
             FeedEvent::Trade { tick, .. } => tick.instrument == want_instrument,

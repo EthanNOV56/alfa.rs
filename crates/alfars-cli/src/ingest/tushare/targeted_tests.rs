@@ -2,7 +2,7 @@
 //! copied; duplicate/deleted rows exercise rejection and absence semantics.
 use super::*;
 use crate::ingest::tushare::hive_write::seed_observed_empty_version;
-use alfars_data::tushare::PitQuery;
+use alfars_data::storage::sources::tushare::PitQuery;
 
 const CODE: &str = "000300.SH";
 const T1: &str = "20260920T010000000000000Z";
@@ -311,7 +311,7 @@ fn tushare_targeted_real_universe_and_benchmark_owner() -> Result<()> {
     for row in 0..real.num_rows() {
         if dates.value(row) == last {
             expected.insert(
-                alfars_data::sources::stable_instrument_id(codes.value(row)).as_u64(),
+                alfars_data::storage::sources::stable_instrument_id(codes.value(row)).as_u64(),
                 weights.value(row).to_bits(),
             );
             expected_codes.insert(codes.value(row).to_string());

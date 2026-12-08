@@ -340,7 +340,7 @@ pub fn now_iso() -> String {
     Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string()
 }
 
-impl crate::tushare::source::TushareHiveSource {
+impl crate::storage::sources::tushare::source::TushareHiveSource {
     /// The same pending-run/observation guard as bounded bar reads, without
     /// materializing stock_basic or the calendar for an auxiliary factor scan.
     pub fn bounded_observation_snapshot(

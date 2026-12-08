@@ -9,9 +9,10 @@ use sha2::{Digest, Sha256};
 use alfars_core::time::{DateRange, Frequency, Timestamp, TradingDate, VisibilityCtx};
 
 use super::universe::UniverseError;
+use crate::schema::PoolSnapshot;
 use crate::{
     AdjustmentAnchor, DataError, DatasetHandle, FieldName, InstrumentId, PanelInput,
-    PanelPriceBasis, PanelSpec, Permission, Pool, PoolBase, PoolContract, PoolSnapshot, Usage,
+    PanelPriceBasis, PanelSpec, Permission, Pool, PoolBase, PoolContract, Usage,
 };
 
 const MEMBERSHIP_DOMAIN: &[u8] = b"alfars.opt-sw-l2-membership\0";
@@ -60,7 +61,7 @@ impl PitSourceIdentity {
     }
     pub fn from_snapshot(
         logical_path: String,
-        snapshot: &crate::tushare::PitSnapshot,
+        snapshot: &crate::storage::sources::tushare::PitSnapshot,
     ) -> Result<Self, UniverseError> {
         if logical_path.is_empty() || snapshot.observed_at.is_empty() {
             return Err(UniverseError::Coverage {
@@ -668,11 +669,11 @@ impl BenchmarkUniverseSnapshot {
         hash.update(pool_snapshot.taken_at.micros().to_be_bytes());
         push_str(
             &mut hash,
-            &crate::pool::pool_contract_fingerprint(&pool_snapshot.contract).map_err(|error| {
-                UniverseError::Coverage {
+            &crate::feed::pool::pool_contract_fingerprint(&pool_snapshot.contract).map_err(
+                |error| UniverseError::Coverage {
                     detail: format!("benchmark PoolContract identity failed: {error}"),
-                }
-            })?,
+                },
+            )?,
         );
         for member in &pool_snapshot.members {
             hash.update(member.as_u64().to_be_bytes());
@@ -725,10 +726,10 @@ impl BenchmarkUniverseSnapshot {
             .ok_or_else(|| UniverseError::Coverage {
                 detail: "benchmark universe logical size overflow".into(),
             })?;
-        let contract = crate::pool::pool_contract_fingerprint(&self.pool_snapshot.contract)
+        let contract = crate::feed::pool::pool_contract_fingerprint(&self.pool_snapshot.contract)
             .map_err(|error| UniverseError::Coverage {
-                detail: format!("benchmark PoolContract identity failed: {error}"),
-            })?;
+            detail: format!("benchmark PoolContract identity failed: {error}"),
+        })?;
         let version = match &self.pool_snapshot.version {
             crate::PoolSnapshotVersion::Published(version) => version.fingerprint.len(),
             crate::PoolSnapshotVersion::ExplicitContract { fingerprint } => fingerprint.len(),
@@ -1581,7 +1582,7 @@ impl Pool {
             permission_floor: Permission::Full,
             mask_fingerprint: Some(universe_fingerprint.to_string()),
         };
-        let contract_fingerprint = crate::pool::pool_contract_fingerprint(&contract)?;
+        let contract_fingerprint = crate::feed::pool::pool_contract_fingerprint(&contract)?;
         let first_price_day =
             alfars_core::time::Date::try_from(selected_prices[0]).map_err(|error| {
                 DataError::Internal {

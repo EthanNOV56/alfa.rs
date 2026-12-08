@@ -1,7 +1,7 @@
 //! Tushare Pro write-side acquisition, archival, Hive migration, health check,
 //! and CLI logging (L4 `alfars-cli`).
 //!
-//! Coordinates with L1 `alfars_data::tushare` read-side Hive/PIT helpers and
+//! Coordinates with L1 `alfars_data::storage::sources::tushare` read-side Hive/PIT helpers and
 //! `FetchLock`/`FetchState` seams.
 
 pub mod client;

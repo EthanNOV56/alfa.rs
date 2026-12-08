@@ -1,10 +1,12 @@
-//! Integration tests for `alfars_data::parquet_filter`.
+//! Integration tests for `alfars_data::storage::parquet_filter`.
 
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use alfars_data::parquet_filter::{filter_calendar_parquet_physically, filter_parquet_physically};
+use alfars_data::storage::parquet_filter::{
+    filter_calendar_parquet_physically, filter_parquet_physically,
+};
 use arrow::array::{
     Array, Date32Array, Date64Array, Float64Array, Int64Array, StringArray,
     TimestampMicrosecondArray,

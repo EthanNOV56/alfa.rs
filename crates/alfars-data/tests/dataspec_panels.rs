@@ -26,15 +26,15 @@ use parquet::arrow::ArrowWriter;
 use tempfile::tempdir;
 
 use alfars_core::ids::SourceId;
-use alfars_data::dataspec::{
+use alfars_data::panel::dataspec::{
     AsofJoin, ColumnData, DataSpec, DataTable, DateAsofJoin, DslEvalContext, EventAggJoin,
     EventStateJoinSpec, EventStateTransition, EventTriggerJoin, FundamentalAsofJoinSpec,
     FundamentalDedupMode, IntervalJoin, assemble_no_foreign, eval_dsl, naive_date_to_epoch_days,
 };
+use alfars_data::storage::sources::tushare::{TushareHiveSource, TushareProduct};
 use alfars_data::{
     DataSource, FieldDType, FieldName, Master, Pool, SchemaMapEntry, SourceSchemaMap, SyncMode,
     derive_call_last_trading_date, from_config,
-    tushare::{TushareHiveSource, TushareProduct},
 };
 
 fn d(y: i32, m: u32, day: u32) -> NaiveDate {

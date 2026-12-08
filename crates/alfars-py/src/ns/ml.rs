@@ -13,7 +13,7 @@ use pyo3::types::{PyBytes, PyDict, PyModule, PyString};
 
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::{MarketTz, TradingDate};
-use alfars_data::dataspec::redact_sensitive;
+use alfars_data::panel::dataspec::redact_sensitive;
 use alfars_lab::{
     BundleTransform, DesensitizedExportRequest, LabError, export_desensitized_bundle,
     import_desensitized_predictions, import_desensitized_predictions_npy,

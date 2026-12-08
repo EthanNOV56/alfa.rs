@@ -20,7 +20,7 @@ use alfars_core::time::{
 };
 use alfars_data::PanelPriceBasis;
 use alfars_data::legacy::research::{MarketTradableState, ParticipationState, StateBenchmark};
-use alfars_data::tushare::source::TushareProduct;
+use alfars_data::storage::sources::tushare::source::TushareProduct;
 use alfars_executor::research::{NavMode, T1CostDecl, t1_nav};
 use alfars_executor::{
     ExecutionBenchmark, FixedBooksizeAdditive, LotRoundingPolicy, MatrixCostDecl, NavAccountConfig,
@@ -6386,7 +6386,7 @@ pub fn load_market_panel(
 
     let mut code_ids = Vec::with_capacity(caller_codes.len());
     for code in &caller_codes {
-        code_ids.push(alfars_data::sources::stable_instrument_id(code));
+        code_ids.push(alfars_data::storage::sources::stable_instrument_id(code));
     }
     let mut order: Vec<usize> = (0..caller_codes.len()).collect();
     order.sort_by_key(|index| code_ids[*index]);

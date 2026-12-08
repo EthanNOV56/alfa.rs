@@ -14,7 +14,9 @@ use tempfile::TempDir;
 
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::TradingDate;
-use alfars_data::dataspec::{ColumnData, DataTable, InMemoryEnvOptions, naive_date_to_epoch_days};
+use alfars_data::panel::dataspec::{
+    ColumnData, DataTable, InMemoryEnvOptions, naive_date_to_epoch_days,
+};
 use alfars_lab::dataspec::DirectLabOptions;
 use alfars_lab::factor_corr::{FactorCorrMethod, FactorCorrRequest, compute_factor_corr_matrix};
 use alfars_lab::factor_matrix::{

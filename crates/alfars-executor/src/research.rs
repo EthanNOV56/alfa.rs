@@ -2095,7 +2095,12 @@ mod lane4_tests {
         // through its own rows (stable ids).
         let instruments_and_datasets = symbols
             .iter()
-            .map(|symbol| (alfars_data::sources::stable_instrument_id(symbol), table.1))
+            .map(|symbol| {
+                (
+                    alfars_data::storage::sources::stable_instrument_id(symbol),
+                    table.1,
+                )
+            })
             .collect::<Vec<_>>();
         let make_inputs = |fields: &[&str]| {
             instruments_and_datasets

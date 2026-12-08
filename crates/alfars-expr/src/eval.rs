@@ -1295,8 +1295,10 @@ impl EvalEngine {
                 {
                     let mut row_vals = Vec::with_capacity(n_instr);
                     for &inst in &ctx.instruments {
-                        let v = alfars_data::sources::lookup_instrument_symbol(inst)
-                            .map(|s| alfars_data::sources::stable_category_hash_i64(&s) as f64)
+                        let v = alfars_data::storage::sources::lookup_instrument_symbol(inst)
+                            .map(|s| {
+                                alfars_data::storage::sources::stable_category_hash_i64(&s) as f64
+                            })
                             .unwrap_or(f64::NAN);
                         row_vals.push(v);
                     }
@@ -1974,14 +1976,16 @@ impl EvalEngine {
             {
                 let pat_val = arg_panels[1].view()[[0, 0]];
                 let pat_hash = pat_val.round() as i64;
-                if let Some(pat) = alfars_data::sources::lookup_category_label(pat_hash) {
+                if let Some(pat) = alfars_data::storage::sources::lookup_category_label(pat_hash) {
                     let x = arg_panels[0].view();
                     let mut row0 = vec![0.0_f64; n_instr];
                     for i in 0..n_instr {
                         let v = x[[0, i]];
                         if v.is_finite() {
                             let h = v.round() as i64;
-                            if let Some(label) = alfars_data::sources::lookup_category_label(h) {
+                            if let Some(label) =
+                                alfars_data::storage::sources::lookup_category_label(h)
+                            {
                                 let ok = match name {
                                     "startswith" => label.starts_with(pat.as_ref()),
                                     "endswith" => label.ends_with(pat.as_ref()),
@@ -3887,13 +3891,9 @@ impl EvalEngine {
             }
             "startswith" | "endswith" | "contains_str" => {
                 let pat_hash = integer_parameter(args, 1, name)?;
-                let pat =
-                    alfars_data::sources::lookup_category_label(pat_hash).ok_or_else(|| {
-                        FactorError::ContractViolation {
-                            detail: format!(
-                                "operator '{name}' string literal pattern is not interned"
-                            ),
-                        }
+                let pat = alfars_data::storage::sources::lookup_category_label(pat_hash)
+                    .ok_or_else(|| FactorError::ContractViolation {
+                        detail: format!("operator '{name}' string literal pattern is not interned"),
                     })?;
                 let x = arg_view(arg_panels, 0, name)?;
                 let is_symbol_col = matches!(
@@ -3906,7 +3906,9 @@ impl EvalEngine {
                     for (slot, &v) in row0.iter_mut().zip(x.row(0).iter()) {
                         if v.is_finite() {
                             let h = v.round() as i64;
-                            if let Some(label) = alfars_data::sources::lookup_category_label(h) {
+                            if let Some(label) =
+                                alfars_data::storage::sources::lookup_category_label(h)
+                            {
                                 let ok = match name {
                                     "startswith" => label.starts_with(pat.as_ref()),
                                     "endswith" => label.ends_with(pat.as_ref()),
@@ -3936,7 +3938,7 @@ impl EvalEngine {
                         }
                         let h = v.round() as i64;
                         let matched = *memo.entry(h).or_insert_with(|| {
-                            match alfars_data::sources::lookup_category_label(h) {
+                            match alfars_data::storage::sources::lookup_category_label(h) {
                                 Some(label) => {
                                     let ok = match name {
                                         "startswith" => label.starts_with(pat.as_ref()),
@@ -3964,10 +3966,11 @@ impl EvalEngine {
                     }
                     let h = v.round() as i64;
                     let out_v = *memo.entry(h).or_insert_with(|| {
-                        match alfars_data::sources::lookup_category_label(h) {
+                        match alfars_data::storage::sources::lookup_category_label(h) {
                             Some(label) => {
                                 let sliced: String = label.chars().skip(start).take(len).collect();
-                                alfars_data::sources::stable_category_hash_i64(&sliced) as f64
+                                alfars_data::storage::sources::stable_category_hash_i64(&sliced)
+                                    as f64
                             }
                             None => f64::NAN,
                         }
@@ -5793,7 +5796,12 @@ mod evaluator_repair_tests {
         let actual = lake.participation("000300.SH", &[], &dates).unwrap();
         let symbols = ["000001.SZ", "000008.SZ"]
             .into_iter()
-            .map(|symbol| (alfars_data::sources::stable_instrument_id(symbol), symbol))
+            .map(|symbol| {
+                (
+                    alfars_data::storage::sources::stable_instrument_id(symbol),
+                    symbol,
+                )
+            })
             .collect::<std::collections::BTreeMap<_, _>>();
         let participation = Participation {
             members: actual
@@ -6068,7 +6076,7 @@ mod evaluator_repair_tests {
             .map(|symbol| {
                 alfars_data::PanelInput::new(
                     factor_table.1,
-                    alfars_data::sources::stable_instrument_id(symbol),
+                    alfars_data::storage::sources::stable_instrument_id(symbol),
                     fields.clone(),
                 )
             })

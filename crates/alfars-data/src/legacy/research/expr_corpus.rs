@@ -6,12 +6,13 @@
 
 use super::factor_state::SourceVersion;
 use super::*;
-use crate::canonical::{catalog_frequency_label, frequency_from_catalog_label};
-use crate::config::{
+use crate::legacy::research::lake_lock::{FetchState, get_str};
+use crate::schema::canonical::{catalog_frequency_label, frequency_from_catalog_label};
+use crate::schema::types::{CrossRule, CursorPosition, IngestReceipt, Monotonicity};
+use crate::storage::config::{
     CompositeDecl, DatasetDecl, DatasetFamily, MarketInputBinding, RuleCatalogBinding,
     RuleDocumentBinding, SourceDecl, SourceKind, StartupConfig, assemble,
 };
-use crate::legacy::research::lake_lock::{FetchState, get_str};
 use crate::*;
 use alfars_core::time::{
     Date, Frequency, ResearchCtx, ResearchCutoff, Timestamp, TradingDate, VisibilityCtx,
@@ -987,7 +988,7 @@ fn verify_symbol_authority(
             return Err(corpus_error(format!("authority repeats symbol {symbol:?}")));
         }
         let independent = stable_instrument_id_fvn1a(symbol);
-        let owner = crate::sources::stable_instrument_id(symbol).as_u64();
+        let owner = crate::storage::sources::stable_instrument_id(symbol).as_u64();
         if independent != *stored || owner != *stored {
             return Err(corpus_error(format!(
                 "authority id mismatch for {symbol:?}: stored {stored}, FNV {independent}, Data {owner}"
@@ -2550,7 +2551,7 @@ fn snapshot_ledger(
             .map_err(|error| corpus_error(format!("source-state encode failed: {error}")))?;
         let mut paths = Vec::new();
         if matches!(name, "stock_basic" | "trade_cal") {
-            let path = crate::tushare::hive::full_product(&hive, name);
+            let path = crate::storage::sources::tushare::hive::full_product(&hive, name);
             require_owned_regular_file(&path, "TuShare product file")?;
             paths.push(path);
         } else {
@@ -4243,7 +4244,7 @@ fn rebind_expr_corpus_carrier_inner(
         permission_floor: Permission::Full,
         mask_fingerprint: Some(expected_mask),
     };
-    let pool_fingerprint = crate::pool::pool_contract_fingerprint(&pool_contract)?;
+    let pool_fingerprint = crate::feed::pool::pool_contract_fingerprint(&pool_contract)?;
     if pool_fingerprint != manifest_value.pool_contract.contract_fingerprint
         || pool_fingerprint != manifest_value.stable_panel.explicit_universe_fingerprint
     {
@@ -4515,7 +4516,7 @@ mod expr_corpus_export_tests {
         for symbol in ["000001.SZ", "000002.SZ", "600000.SH", "430047.BJ"] {
             assert_eq!(
                 stable_instrument_id_fvn1a(symbol),
-                crate::sources::stable_instrument_id(symbol).as_u64()
+                crate::storage::sources::stable_instrument_id(symbol).as_u64()
             );
         }
         assert!(stable_instrument_id_fvn1a("000002.SZ") < stable_instrument_id_fvn1a("000001.SZ"));

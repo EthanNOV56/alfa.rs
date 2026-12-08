@@ -7,7 +7,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::lake_lock::FetchState;
-use crate::tushare::hive;
+use crate::storage::sources::tushare::hive;
 use crate::{AssembledDataEnv, DataError};
 use alfars_core::time::{Timestamp, TradingDate};
 
@@ -142,8 +142,12 @@ pub(super) fn read_index_close(
         if codes.is_null(row) || codes.value(row) != "000300.SH" {
             return Err(invalid("foreign index code or unavailable trading date"));
         }
-        let day = crate::tushare::source::required_date_text(&current, "trade_date", row)
-            .map_err(invalid)?;
+        let day = crate::storage::sources::tushare::source::required_date_text(
+            &current,
+            "trade_date",
+            row,
+        )
+        .map_err(invalid)?;
         if positions.insert(day, row).is_some() {
             return Err(invalid("duplicate index date"));
         }

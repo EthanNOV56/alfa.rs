@@ -1795,8 +1795,11 @@ mod lane4_tests {
         let mut feed = alfars_data::Feed::new(&reg, &gateway).with_archive(archive);
         let src_id = feed
             .register_source(Box::new(
-                alfars_data::sources::ParquetFileSource::new(alfars_core::ids::SourceId(1), root)
-                    .with_symbol("000001.SZ"),
+                alfars_data::storage::sources::ParquetFileSource::new(
+                    alfars_core::ids::SourceId(1),
+                    root,
+                )
+                .with_symbol("000001.SZ"),
             ))
             .unwrap();
         // cr-057beta: sync carries the Pool (row face); the tick face does
@@ -1826,7 +1829,7 @@ mod lane4_tests {
         // Engine: buy 1000 shares of the streamed instrument over the full
         // day with CN continuous sessions declared (auction anchors stay
         // dark, DEBT-058; ctx.at past the last event).
-        let instrument = alfars_data::sources::stable_instrument_id("000001.SZ");
+        let instrument = alfars_data::storage::sources::stable_instrument_id("000001.SZ");
         let mut d = tick_decl();
         d.sessions = SessionDecl {
             market: "CN".to_string(),

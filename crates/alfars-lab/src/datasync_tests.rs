@@ -338,7 +338,7 @@ fn fixture_env() -> (LabDataEnv, Handles) {
     let mut env = AssembledDataEnv::legacy_test_parts(reg, feed, archive);
     // cr-064: stable instrument ids are the single authority.
     env.symbol_ids = BTreeMap::from([(
-        alfars_data::sources::stable_instrument_id("600731.SH").as_u64(),
+        alfars_data::storage::sources::stable_instrument_id("600731.SH").as_u64(),
         "600731.SH".to_string(),
     )]);
     env.scope = "test".to_string();
@@ -583,7 +583,7 @@ fn datasync_dispatch_wired() {
         .slice(
             &VisibilityCtx::Prod(ProdCtx),
             &handle,
-            alfars_data::sources::stable_instrument_id("600731.SH"),
+            alfars_data::storage::sources::stable_instrument_id("600731.SH"),
             real_window(),
             &fields,
         )

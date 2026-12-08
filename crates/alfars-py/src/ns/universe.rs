@@ -6,7 +6,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
 
-use alfars_data::dataspec::UniverseSpec;
+use alfars_data::panel::dataspec::UniverseSpec;
 
 use crate::conversions::{
     lab_err, naive_date_to_temporal, normalize_naive_date, parse_window_pair,

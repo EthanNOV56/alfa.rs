@@ -1352,7 +1352,7 @@ impl MiningTaskDataView {
                     ));
                 }
                 let symbol = batch_text(&adjustment, "ts_code", row)?;
-                let instrument = crate::sources::stable_instrument_id(&symbol);
+                let instrument = crate::storage::sources::stable_instrument_id(&symbol);
                 if !admitted.contains(&instrument.as_u64()) {
                     continue;
                 }
@@ -1375,7 +1375,7 @@ impl MiningTaskDataView {
                     ));
                 }
                 let symbol = batch_text(&daily, "ts_code", row)?;
-                let instrument = crate::sources::stable_instrument_id(&symbol);
+                let instrument = crate::storage::sources::stable_instrument_id(&symbol);
                 if !admitted.contains(&instrument.as_u64()) {
                     continue;
                 }
@@ -1470,7 +1470,7 @@ impl MiningTaskDataView {
             name: "tushare_hive_daily_v1".into(),
             market: "CN".into(),
             asset_class: AssetClass::Equity,
-            contract: crate::config::default_contract(contract_fields),
+            contract: crate::storage::config::default_contract(contract_fields),
             caliber: CaliberDecl {
                 entries: Vec::new(),
             },

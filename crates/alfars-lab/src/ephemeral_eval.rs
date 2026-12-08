@@ -1,7 +1,7 @@
 //! Direct in-memory ephemeral panel evaluation & parent projection (L3).
 //!
 //! Evaluates cascading `UniverseSpec` chains and factor expressions over an
-//! in-memory `Panel` built via `alfars_data::dense_panel::build_ephemeral_panel`
+//! in-memory `Panel` built via `alfars_data::panel::dense::build_ephemeral_panel`
 //! and projects the outputs straight onto parent rows — eliminating temporary
 //! Parquet files, TOML configs, `Pool` staging, and full-market matrix transfers
 //! across PyO3.
@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use alfars_data::dense_panel::{EphemeralChannel, build_ephemeral_panel};
+use alfars_data::panel::dense::{EphemeralChannel, build_ephemeral_panel};
 use alfars_data::raw_escape_hatch_physical_field;
 use alfars_expr::eval::{EvalEngine, ExprInput, PreparedEvalRequest};
 use alfars_expr::registry::FactorId;

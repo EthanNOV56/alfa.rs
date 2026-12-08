@@ -722,7 +722,7 @@ mod tests {
 
         // Genuine daily observations independently distinguish conversion from
         // trading. Reading stays inside Data; no price enters the terms owner.
-        use crate::tushare::hive::{partition_file, read_parquet};
+        use crate::storage::sources::tushare::hive::{partition_file, read_parquet};
         use arrow::array::{Array, Float64Array, StringArray};
         let root = std::env::var_os("ALFARS_TEST_TUSHARE_ROOT")
             .map(std::path::PathBuf::from)

@@ -1422,7 +1422,7 @@ mod tests {
                 .map(|symbol| {
                     PanelInput::new(
                         fixture.factor_table.1,
-                        alfars_data::sources::stable_instrument_id(symbol),
+                        alfars_data::storage::sources::stable_instrument_id(symbol),
                         fields.clone(),
                     )
                 })

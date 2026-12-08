@@ -76,10 +76,10 @@ time = ["alfars-cli"]
 # Pre-Stage-3 core-to-legacy internal seams inside `alfars-data` (shrink-only; 0 seams for `legacy::execution`).
 [architecture.legacy_internal_seams]
 "alfars_data::legacy::research" = [
-    "crates/alfars-data/src/config.rs",
-    "crates/alfars-data/src/panel.rs",
-    "crates/alfars-data/src/tushare/source.rs",
-    "crates/alfars-data/src/types.rs",
+    "crates/alfars-data/src/panel/core.rs",
+    "crates/alfars-data/src/schema/types.rs",
+    "crates/alfars-data/src/storage/config.rs",
+    "crates/alfars-data/src/storage/sources/tushare/source.rs",
 ]
 
 [unsafe_audit]

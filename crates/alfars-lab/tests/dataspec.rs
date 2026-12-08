@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use arrow::array::StringArray;
 use chrono::{Datelike, Duration, NaiveDate};
 
-use alfars_data::dataspec::{
+use alfars_data::panel::dataspec::{
     ColumnData, DataSpec, DataTable, ForeignAsset, InMemoryEnvOptions, StaticJoin, TableSource,
     UniverseSpec, left_join_sidecar_table, write_table_parquet,
 };

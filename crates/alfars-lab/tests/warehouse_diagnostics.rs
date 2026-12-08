@@ -9,7 +9,7 @@ use arrow::array::StringArray;
 use chrono::{Datelike, Duration, NaiveDate};
 use tempfile::TempDir;
 
-use alfars_data::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
+use alfars_data::panel::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
 use alfars_lab::AlfarsLab;
 use alfars_lab::dataspec::DirectLabOptions;
 use alfars_lab::declarative_warehouse::{

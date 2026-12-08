@@ -13,7 +13,7 @@ use regex::Regex;
 use alfars_audit::{AuditEngine, SignerHandle};
 use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion, StorageHandle};
 use alfars_core::time::{Clock, Date, DateRange, SystemClock, Timestamp};
-use alfars_data::dataspec::{
+use alfars_data::panel::dataspec::{
     AssembledDataSpec, ColumnData, DataSpec, DataTable, ForeignAsset, InMemoryEnvMeta,
     InMemoryEnvOptions, Stage1Output, TableSource, apply_post_derived_and_finalize,
     assemble_in_memory_env, assemble_stage1_primary, collect_universe_chain_exprs,
@@ -22,7 +22,7 @@ use alfars_data::dataspec::{
     naive_date_to_epoch_days, normalize_path, parse_date_str, read_cached_view,
     slim_source_columns, write_cached_view_atomic,
 };
-use alfars_data::dense_panel::EphemeralChannel;
+use alfars_data::panel::dense::EphemeralChannel;
 use alfars_data::{DataError, DataPool};
 use alfars_persistence::PersistenceStore;
 
@@ -95,7 +95,8 @@ fn run_ephemeral_tier(
 ) -> Result<Vec<(String, ColumnData)>, LabError> {
     let h_parent = parent_fk_arr.len();
     if src_table.is_empty() || symbols.is_empty() {
-        let null_col = ColumnData::full_null(alfars_data::dataspec::ColumnKind::F64, h_parent);
+        let null_col =
+            ColumnData::full_null(alfars_data::panel::dataspec::ColumnKind::F64, h_parent);
         let mut out = Vec::with_capacity(req_univs.len() + fields.len() * 2);
         for u_name in req_univs {
             out.push((format!("__fa_univ__{ns}__{u_name}"), null_col.clone()));
@@ -366,7 +367,7 @@ pub fn evaluate_and_project_foreign_assets(
         .zip(stage1.parsed_dates.1.iter())
         .filter_map(|(&d, &m)| (m != 0).then_some(d))
         .min()
-        .and_then(alfars_data::dataspec::epoch_days_to_naive_date);
+        .and_then(alfars_data::panel::dataspec::epoch_days_to_naive_date);
 
     let cs_re = cs_op_regex()?;
 
@@ -764,7 +765,8 @@ pub fn materialize_data_spec(
                 && cp.is_file()
             {
                 let cal_src = TableSource::new(cp);
-                alfars_data::dataspec::load_calendar_dates(&cal_src, cutoff).map_err(data_err)?
+                alfars_data::panel::dataspec::load_calendar_dates(&cal_src, cutoff)
+                    .map_err(data_err)?
             } else {
                 meta.dates
                     .iter()
@@ -772,7 +774,8 @@ pub fn materialize_data_spec(
                     .collect()
             };
             let full_calendar_dates = if let Some(ref cal_src) = spec.calendar {
-                alfars_data::dataspec::load_calendar_dates(cal_src, None).map_err(data_err)?
+                alfars_data::panel::dataspec::load_calendar_dates(cal_src, None)
+                    .map_err(data_err)?
             } else {
                 calendar_dates.clone()
             };
@@ -863,12 +866,12 @@ fn new_bare_lab() -> AlfarsLab {
 
 fn register_universes_topological(
     lab: &mut AlfarsLab,
-    universes: &[alfars_data::dataspec::UniverseSpec],
+    universes: &[alfars_data::panel::dataspec::UniverseSpec],
 ) -> Result<(), LabError> {
     if universes.is_empty() {
         return Ok(());
     }
-    let mut pending: Vec<&alfars_data::dataspec::UniverseSpec> = universes.iter().collect();
+    let mut pending: Vec<&alfars_data::panel::dataspec::UniverseSpec> = universes.iter().collect();
     let mut registered: HashSet<String> = HashSet::new();
     while !pending.is_empty() {
         let mut progressed = false;
@@ -959,8 +962,8 @@ impl AlfarsLab {
                     max_d = Some(max_d.map_or(d, |cur| cur.max(d)));
                 }
                 (
-                    min_d.and_then(alfars_data::dataspec::epoch_days_to_naive_date),
-                    max_d.and_then(alfars_data::dataspec::epoch_days_to_naive_date),
+                    min_d.and_then(alfars_data::panel::dataspec::epoch_days_to_naive_date),
+                    max_d.and_then(alfars_data::panel::dataspec::epoch_days_to_naive_date),
                 )
             } else {
                 (None, None)

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use arrow::array::StringArray;
 use chrono::{Datelike, Duration, NaiveDate};
 
-use alfars_data::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
+use alfars_data::panel::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
 use alfars_lab::AlfarsLab;
 use alfars_lab::dataspec::{DirectLabOptions, cutoff_date_to_timestamp};
 use alfars_lab::live_predict::{LiveRefitMode, UnknownInitialPolicy};

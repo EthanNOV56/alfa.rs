@@ -128,7 +128,9 @@ fn trend_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_jso
         .map(|instrument| {
             let symbol = TREND_REFERENCE_SYMBOLS
                 .iter()
-                .find(|symbol| alfars_data::sources::stable_instrument_id(symbol) == *instrument)
+                .find(|symbol| {
+                    alfars_data::storage::sources::stable_instrument_id(symbol) == *instrument
+                })
                 .unwrap();
             serde_json::json!({"symbol":symbol,"instrument_id_u64":instrument.as_u64().to_string()})
         })
@@ -3350,7 +3352,9 @@ fn expr_reference_longer_data_availability() {
     for (column, instrument) in panel.instruments().iter().enumerate() {
         let symbol = WIDE_REFERENCE_SYMBOLS
             .iter()
-            .find(|symbol| alfars_data::sources::stable_instrument_id(symbol) == *instrument)
+            .find(|symbol| {
+                alfars_data::storage::sources::stable_instrument_id(symbol) == *instrument
+            })
             .unwrap();
         for field in 0..=WIDE_REFERENCE_FIELDS.len() {
             let mut present = 0;
@@ -3394,7 +3398,7 @@ fn wide_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_json
         .map(|instrument| {
             let symbol = WIDE_REFERENCE_SYMBOLS
                 .iter()
-                .find(|symbol| alfars_data::sources::stable_instrument_id(symbol) == *instrument)
+                .find(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol) == *instrument)
                 .expect("declared genuine symbol");
             serde_json::json!({"symbol": symbol, "instrument_id_u64": instrument.as_u64().to_string()})
         })
@@ -4015,7 +4019,7 @@ fn fundamental_trend_panel(symbols: &[String], dates: &[String]) -> (Panel, Data
         .collect::<std::collections::BTreeSet<_>>();
     let declared = symbols
         .iter()
-        .map(|symbol| alfars_data::sources::stable_instrument_id(symbol))
+        .map(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol))
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(actual, declared, "fixed roster must survive the Data query");
     result
@@ -4146,7 +4150,7 @@ fn fundamental_trend_input(
         .collect::<Vec<_>>();
     let instruments = panel.instruments().iter().map(|instrument| {
         let symbol = symbols.iter()
-            .find(|symbol| alfars_data::sources::stable_instrument_id(symbol) == *instrument)
+            .find(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol) == *instrument)
             .unwrap();
         serde_json::json!({"symbol": symbol, "instrument_id_u64": instrument.as_u64().to_string()})
     }).collect::<Vec<_>>();

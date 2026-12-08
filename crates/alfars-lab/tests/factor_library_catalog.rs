@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use alfars_data::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
+use alfars_data::panel::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
 use alfars_lab::AlfarsLab;
 use alfars_lab::dataspec::DirectLabOptions;
 use alfars_lab::factor_library::DefinitionReadiness;

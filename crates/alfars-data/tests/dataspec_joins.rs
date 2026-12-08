@@ -24,7 +24,7 @@ use chrono::NaiveDate;
 use parquet::arrow::ArrowWriter;
 use tempfile::tempdir;
 
-use alfars_data::dataspec::{
+use alfars_data::panel::dataspec::{
     AsofJoin, ColumnData, DataSpec, DataTable, DateAsofJoin, DslEvalContext, EventAggJoin,
     EventCountJoin, EventTriggerJoin, IntervalJoin, SourceRef, TableJoin, TableSource,
     assemble_no_foreign, eval_dsl, fingerprint_source, load_table_raw, naive_date_to_epoch_days,

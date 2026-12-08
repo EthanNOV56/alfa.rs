@@ -750,7 +750,8 @@ pub fn validate_context_axis(
     if let Some(snapshot) = snapshot {
         snapshot.validate()?;
         for profile in snapshot.profiles() {
-            let previous = crate::sources::stable_instrument_id(profile.previous_symbol()).as_u64();
+            let previous =
+                crate::storage::sources::stable_instrument_id(profile.previous_symbol()).as_u64();
             if assets.contains(&previous) {
                 return Err(invalid(
                     "previous code appears on a canonical economic axis",
@@ -1651,7 +1652,7 @@ fn security_code_history_two_issuer_wire_real() -> Result<(), DataError> {
             .is_err()
     );
     for previous in [PREVIOUS, SECOND_PREVIOUS] {
-        let id = crate::sources::stable_instrument_id(previous).as_u64();
+        let id = crate::storage::sources::stable_instrument_id(previous).as_u64();
         assert!(validate_context_axis(Some(&snapshot), &[id]).is_err());
         assert!(validate_context_symbols(Some(&snapshot), &[previous.to_string()]).is_err());
     }

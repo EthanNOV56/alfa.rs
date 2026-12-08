@@ -3086,7 +3086,9 @@ mod q1_record_tests {
             Date::from_civil(2024, 6, 30).expect("2024-06-30"),
         ]
         .map(|date| TradingDate::from_days(u64::from(date.days())));
-        let instruments = [alfars_data::sources::stable_instrument_id("600000.SH")];
+        let instruments = [alfars_data::storage::sources::stable_instrument_id(
+            "600000.SH",
+        )];
         let input_version = DataVersion {
             dataset,
             schema: SchemaVersion { major: 1, minor: 0 },

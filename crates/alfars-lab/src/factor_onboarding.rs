@@ -1046,7 +1046,9 @@ fn factor_library_onboarding_suspended_start_real() {
             let i = actual
                 .instruments
                 .iter()
-                .position(|id| *id == alfars_data::sources::stable_instrument_id("600739.SH"))
+                .position(|id| {
+                    *id == alfars_data::storage::sources::stable_instrument_id("600739.SH")
+                })
                 .unwrap();
             let cell = actual.instruments.len() + i;
             assert_eq!(actual.dates[1], TradingDate::from(civil(2010, 1, 5)));
@@ -1194,7 +1196,7 @@ fn onboarding_folds(
 #[test]
 fn factor_library_onboarding_pre2020_calendar() {
     let (holdout, end_year) = OnboardingEvaluation::Pre2020Lgbm.chronology().unwrap();
-    let (dates, _, _) = alfars_data::tushare::source::real_calendar_snapshot(
+    let (dates, _, _) = alfars_data::storage::sources::tushare::source::real_calendar_snapshot(
         alfars_data::testkit::require_tushare_root("pre2020 calendar"),
         range(civil(2010, 1, 1), holdout.end()).expect("valid pre2020 test range"), // policy: allow-expect
     )

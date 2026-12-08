@@ -1680,7 +1680,7 @@ impl AlfarsLab {
                     let axis = cached.axis.clone();
                     let env_mut = self.data_env.as_mut().expect("env checked out above");
                     for symbol in &axis {
-                        let id = alfars_data::sources::stable_instrument_id(symbol);
+                        let id = alfars_data::storage::sources::stable_instrument_id(symbol);
                         env_mut
                             .env
                             .symbol_ids
@@ -1720,7 +1720,7 @@ impl AlfarsLab {
                     // universe=None enumeration path is unchanged.
                     let env_mut = self.data_env.as_mut().expect("env checked out above");
                     for symbol in &union {
-                        let id = alfars_data::sources::stable_instrument_id(symbol);
+                        let id = alfars_data::storage::sources::stable_instrument_id(symbol);
                         env_mut
                             .env
                             .symbol_ids

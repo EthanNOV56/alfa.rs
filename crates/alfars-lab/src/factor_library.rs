@@ -1197,7 +1197,7 @@ mod tests {
                     mature_count += 1;
                     first.get_or_insert_with(|| serde_json::json!({"date": inputs.dates()[row],
                         "instrument": coverage.symbols.iter().find(|symbol|
-                            alfars_data::sources::stable_instrument_id(symbol) == inputs.instruments()[column]).unwrap(),
+                            alfars_data::storage::sources::stable_instrument_id(symbol) == inputs.instruments()[column]).unwrap(),
                         "base": base, "exponent": power}));
                 }
             }

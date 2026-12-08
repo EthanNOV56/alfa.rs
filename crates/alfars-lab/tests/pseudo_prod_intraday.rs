@@ -11,7 +11,7 @@ use std::path::Path;
 use arrow::array::StringArray;
 
 use alfars_core::time::Date;
-use alfars_data::dataspec::{ColumnData, DataTable, SessionClock, TableSource};
+use alfars_data::panel::dataspec::{ColumnData, DataTable, SessionClock, TableSource};
 use alfars_executor::LotRoundingPolicy;
 use alfars_lab::LabError;
 use alfars_lab::pseudo_prod_intraday::{

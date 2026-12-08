@@ -72,7 +72,7 @@ mod tests {
             fixture
                 .symbols
                 .iter()
-                .map(|symbol| alfars_data::sources::stable_instrument_id(symbol).as_u64())
+                .map(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol).as_u64())
                 .collect(),
         )
         .unwrap();

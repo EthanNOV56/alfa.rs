@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 
 use super::universe::UniverseDefinition;
 use crate::legacy::research::lake_lock::{FetchState, get_str};
-use crate::tushare::hive::{full_product, partition_file};
-use crate::tushare::source::TushareHiveSource;
+use crate::storage::sources::tushare::hive::{full_product, partition_file};
+use crate::storage::sources::tushare::source::TushareHiveSource;
 use crate::{AssembledDataEnv, CleanRows, DataError, TypedValue};
 use alfars_core::time::{Date, DateRange, Frequency};
 
@@ -464,7 +464,8 @@ pub(super) fn ranked_members_budget(
             .to_string();
         let path = partition_file(&root.join("hive"), "daily_basic", "trade_date", &ymd);
         inspect_file(&path, "rank daily_basic", &mut digest, available)?;
-        let batch = crate::tushare::hive::read_parquet(&path).map_err(|e| error(e.to_string()))?;
+        let batch = crate::storage::sources::tushare::hive::read_parquet(&path)
+            .map_err(|e| error(e.to_string()))?;
         validate_rank_partition(&batch, &ymd)?;
     }
     Ok(())
@@ -534,8 +535,12 @@ fn validate_rank_partition(
             return Err(error("rank daily_basic has an invalid or duplicate symbol"));
         }
         if batch.column_by_name("trade_date").is_some()
-            && crate::tushare::source::required_date_text(batch, "trade_date", row)
-                .map_err(error)?
+            && crate::storage::sources::tushare::source::required_date_text(
+                batch,
+                "trade_date",
+                row,
+            )
+            .map_err(error)?
                 != ymd
         {
             return Err(error("rank daily_basic date differs from its partition"));
@@ -575,13 +580,16 @@ fn snapshot(root: &Path, tables: &[&str]) -> Result<BTreeMap<String, String>, Da
 }
 
 fn selected_index_path(root: &Path) -> Result<(String, std::path::PathBuf), DataError> {
-    let logical = crate::tushare::hive::checkpoint_logical_path("000300.SH")
+    let logical = crate::storage::sources::tushare::hive::checkpoint_logical_path("000300.SH")
         .map_err(|e| error(e.to_string()))?;
-    let observed =
-        crate::tushare::hive::latest_pit_observed_at(&root.join("pit"), "index_weight", &logical)
-            .map_err(|e| error(e.to_string()))?
-            .ok_or_else(|| error("CSI 300 has no per-code PIT observation"))?;
-    let version = crate::tushare::hive::pit_version_file(
+    let observed = crate::storage::sources::tushare::hive::latest_pit_observed_at(
+        &root.join("pit"),
+        "index_weight",
+        &logical,
+    )
+    .map_err(|e| error(e.to_string()))?
+    .ok_or_else(|| error("CSI 300 has no per-code PIT observation"))?;
+    let version = crate::storage::sources::tushare::hive::pit_version_file(
         &root.join("pit"),
         "index_weight",
         &logical,
@@ -621,10 +629,12 @@ fn selected_index_snapshot_mode(
             cap,
         )?;
     }
-    let retained =
-        crate::tushare::hive::read_parquet(&version).map_err(|e| error(e.to_string()))?;
-    let current = crate::tushare::hive::read_parquet(&root.join("index_weight/000300.SH.parquet"))
+    let retained = crate::storage::sources::tushare::hive::read_parquet(&version)
         .map_err(|e| error(e.to_string()))?;
+    let current = crate::storage::sources::tushare::hive::read_parquet(
+        &root.join("index_weight/000300.SH.parquet"),
+    )
+    .map_err(|e| error(e.to_string()))?;
     if retained != current {
         return Err(error(
             "CSI 300 current shard differs from its latest PIT publication; finish targeted refresh",
@@ -652,12 +662,14 @@ fn data_replay_selected_pit_budget_real() -> Result<(), Box<dyn std::error::Erro
         std::env::var_os("ALFARS_TEST_TUSHARE_ROOT").ok_or("missing ALFARS_TEST_TUSHARE_ROOT")?,
     );
     let _lease = crate::legacy::research::lake_lock::FetchLock::acquire(&root)?;
-    let logical = crate::tushare::hive::checkpoint_logical_path("000300.SH")?;
-    let observed =
-        crate::tushare::hive::latest_pit_observed_at(&root.join("pit"), "index_weight", &logical)
-            .unwrap()
-            .unwrap();
-    let version = crate::tushare::hive::pit_version_file(
+    let logical = crate::storage::sources::tushare::hive::checkpoint_logical_path("000300.SH")?;
+    let observed = crate::storage::sources::tushare::hive::latest_pit_observed_at(
+        &root.join("pit"),
+        "index_weight",
+        &logical,
+    )?
+    .ok_or("missing latest index_weight PIT observation")?;
+    let version = crate::storage::sources::tushare::hive::pit_version_file(
         &root.join("pit"),
         "index_weight",
         &logical,
@@ -699,7 +711,9 @@ fn binding_bytes(
 ) -> Result<Vec<u8>, DataError> {
     // StartupConfig constructs this exact contract. A different owner must not
     // silently omit its semantics from the portable dependency identity.
-    if descriptor.contract != crate::config::default_contract(descriptor.contract.fields.clone()) {
+    if descriptor.contract
+        != crate::storage::config::default_contract(descriptor.contract.fields.clone())
+    {
         return Err(error(
             "daily onboarding needs the configured default daily contract",
         ));
@@ -1340,7 +1354,12 @@ impl AssembledDataEnv {
         source = source.with_symbols(symbols.iter().cloned().collect());
         let symbol_by_id = symbols
             .iter()
-            .map(|symbol| (crate::sources::stable_instrument_id(symbol), symbol))
+            .map(|symbol| {
+                (
+                    crate::storage::sources::stable_instrument_id(symbol),
+                    symbol,
+                )
+            })
             .collect::<BTreeMap<_, _>>();
         // An authenticated old owner selects its original primary-only recipe.
         // Keep the bounded resolver and all primary/current predecode guards;
@@ -1819,7 +1838,7 @@ pub mod tests {
             )
             .unwrap();
         assert_eq!(inputs.mask_fingerprint, expected_mask);
-        let id = crate::sources::stable_instrument_id("300114.SZ");
+        let id = crate::storage::sources::stable_instrument_id("300114.SZ");
         assert!(!inputs.participation[0].contains(&id));
         assert!(inputs.participation[2].contains(&id));
         assert!(inputs.participation[3].contains(&id));
@@ -1830,7 +1849,7 @@ pub mod tests {
         let column = raw.instruments().binary_search(&id).unwrap();
         // Authentic pre-entry observations remain for rolling warm-up.
         let before = raw.field_values(&close).unwrap()[column];
-        let daily = crate::tushare::hive::read_parquet(&partition_file(
+        let daily = crate::storage::sources::tushare::hive::read_parquet(&partition_file(
             &root.join("hive"),
             "daily",
             "trade_date",
@@ -1875,7 +1894,7 @@ pub mod tests {
         let _guard = REAL_LAKE.lock().unwrap();
         let (_, _, root) = configured_fixture();
         let path = partition_file(&root.join("hive"), "daily_basic", "trade_date", "20251230");
-        let batch = crate::tushare::hive::read_parquet(&path).unwrap();
+        let batch = crate::storage::sources::tushare::hive::read_parquet(&path).unwrap();
         validate_rank_partition(&batch, "20251230").unwrap();
         if batch.column_by_name("trade_date").is_some() {
             assert!(validate_rank_partition(&batch, "20251229").is_err());
@@ -2012,7 +2031,7 @@ pub mod tests {
         root: std::path::PathBuf,
     ) -> (AssembledDataEnv, UniverseDefinition, std::path::PathBuf) {
         let root_text = serde_json::to_string(root.to_str().unwrap()).unwrap();
-        let config = crate::config::parse_config(&format!(r#"
+        let config = crate::storage::config::parse_config(&format!(r#"
 version = 1
 [env]
 scope = "research"
@@ -2088,7 +2107,7 @@ dataset = "daily"
                 cap,
             )
             .unwrap();
-        let member = crate::sources::stable_instrument_id("990018.SH");
+        let member = crate::storage::sources::stable_instrument_id("990018.SH");
         assert!(inputs.participation[0].contains(&member));
         let fields = ["close", "adj_factor"].map(FieldName::new);
         let panel = inputs
@@ -2109,7 +2128,7 @@ dataset = "daily"
             );
         }
         // Genuine TuShare daily PIT observation: 000001.SZ, 2005-04-29, CNY.
-        let peer = crate::sources::stable_instrument_id("000001.SZ");
+        let peer = crate::storage::sources::stable_instrument_id("000001.SZ");
         let peer_cell = panel.instruments().binary_search(&peer).unwrap();
         assert_eq!(
             panel.field_values(&fields[0]).unwrap()[peer_cell].to_bits(),
@@ -2142,7 +2161,7 @@ dataset = "daily"
             .collect::<BTreeSet<_>>();
         assert!(symbols.contains("990018.SH"));
         assert!(!members.contains("990018.SH"));
-        let daily = crate::tushare::hive::read_parquet(&partition_file(
+        let daily = crate::storage::sources::tushare::hive::read_parquet(&partition_file(
             &root.join("hive"),
             "daily",
             "trade_date",
@@ -2188,7 +2207,7 @@ dataset = "daily"
 
     #[test]
     fn factor_library_binding_partial_history_materializes_field_masks() {
-        use crate::tushare::hive;
+        use crate::storage::sources::tushare::hive;
         use crate::{AdjustmentAnchor, FieldName, MissingReason, PanelPriceBasis};
         use alfars_core::time::{ProdCtx, Timestamp, VisibilityCtx};
         use arrow::array::{Float64Array, StringArray};
@@ -2332,7 +2351,7 @@ dataset = "daily"
         let raw = inputs
             .panel(&env, &fields, PanelPriceBasis::Raw, false, cap)
             .unwrap();
-        let id = crate::sources::stable_instrument_id("000001.SZ");
+        let id = crate::storage::sources::stable_instrument_id("000001.SZ");
         let cell = raw.instruments().binary_search(&id).unwrap();
         let value = |f: &FieldName| raw.field_values(f).unwrap()[cell];
         let mask = |f: &FieldName| raw.field_missing(f).unwrap()[cell].clone();
@@ -2342,7 +2361,7 @@ dataset = "daily"
         assert_eq!(mask(&fields[0]), Some(MissingReason::Missing));
         // Feed/Data's actual dense masks, rather than a test-authored mask,
         // reach the same adjustment owner used by bounded and Pool panels.
-        let error = crate::pool::apply_panel_price_basis(
+        let error = crate::feed::pool::apply_panel_price_basis(
             &fields,
             &[FieldName::new("close")],
             raw.dates(),
@@ -2479,7 +2498,7 @@ dataset = "daily"
             .unwrap()
             .members("000300.SH", &[], date)
             .unwrap();
-        let batch = crate::tushare::hive::read_parquet(&partition_file(
+        let batch = crate::storage::sources::tushare::hive::read_parquet(&partition_file(
             &root.join("hive"),
             "suspend_d",
             "trade_date",
@@ -2602,7 +2621,7 @@ dataset = "daily"
                 .unwrap();
             let asset = raw
                 .instruments()
-                .binary_search(&crate::sources::stable_instrument_id("000061.SZ"))
+                .binary_search(&crate::storage::sources::stable_instrument_id("000061.SZ"))
                 .unwrap();
             let n = raw.instruments().len();
             assert_eq!(
@@ -2748,7 +2767,7 @@ dataset = "daily"
                 .unwrap();
             let asset = raw
                 .instruments()
-                .binary_search(&crate::sources::stable_instrument_id(symbol))
+                .binary_search(&crate::storage::sources::stable_instrument_id(symbol))
                 .unwrap();
             for t in 0..3 {
                 let cell = t * raw.instruments().len() + asset;

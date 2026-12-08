@@ -25,7 +25,7 @@ use alfars_core::ids::InstrumentId;
 use alfars_core::time::{CalendarKind, CalendarVersion};
 use alfars_core::time::{Date, DateRange, Frequency, Timestamp, TradingDate};
 use alfars_data::PanelCalendarLineage;
-use alfars_data::dataspec::{
+use alfars_data::panel::dataspec::{
     ColumnData, DataTable, InMemoryEnvOptions, TableSource, load_calendar_dates,
     naive_date_to_epoch_days,
 };
@@ -931,7 +931,7 @@ pub fn factor_record_from_matrix(
     }
     let raw_instruments: Vec<InstrumentId> = codes
         .iter()
-        .map(|c| alfars_data::sources::stable_instrument_id(c))
+        .map(|c| alfars_data::storage::sources::stable_instrument_id(c))
         .collect();
 
     let mut row_order: Vec<usize> = (0..n_dates).collect();
@@ -2118,7 +2118,7 @@ pub fn build_hoisted_live_context_pure(
     let date_strs: Vec<String> = dates.iter().map(|d| format_trading_ymd(*d)).collect();
     let instruments: Vec<InstrumentId> = codes
         .iter()
-        .map(|c| alfars_data::sources::stable_instrument_id(c))
+        .map(|c| alfars_data::storage::sources::stable_instrument_id(c))
         .collect();
 
     // Determine whether any model requires lagged `FactorValueRecord` training history and

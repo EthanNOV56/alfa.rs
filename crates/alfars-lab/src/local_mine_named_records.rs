@@ -546,7 +546,7 @@ impl NamedMinePhaseV1 {
             .coverage
             .symbols
             .iter()
-            .map(|s| alfars_data::sources::stable_instrument_id(s))
+            .map(|s| alfars_data::storage::sources::stable_instrument_id(s))
             .collect::<BTreeSet<_>>();
         if members
             .iter()

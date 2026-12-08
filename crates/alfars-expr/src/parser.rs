@@ -977,7 +977,7 @@ impl<'a> Parser<'a> {
                 values.push(self.allocate(expression, 0)?);
             }
             Tok::Str(text) => {
-                let hash = alfars_data::sources::stable_category_hash_i64(&text);
+                let hash = alfars_data::storage::sources::stable_category_hash_i64(&text);
                 values.push(self.allocate(Expr::Literal(Literal::Integer(hash)), 0)?);
             }
             Tok::FreqWord(word) => {

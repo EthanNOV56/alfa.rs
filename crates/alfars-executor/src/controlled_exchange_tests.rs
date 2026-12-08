@@ -7,7 +7,7 @@ const OWNER: &str = "controlled-exchange-real-fixture.v1";
 fn keys(f: &Fixture) -> Vec<u64> {
     f.symbols
         .iter()
-        .map(|s| alfars_data::sources::stable_instrument_id(s).as_u64())
+        .map(|s| alfars_data::storage::sources::stable_instrument_id(s).as_u64())
         .collect()
 }
 fn target(f: &Fixture, row: usize) -> Vec<f64> {

@@ -599,7 +599,9 @@ fn run_explicit_weights_dict(
 
     let mut code_ids = Vec::with_capacity(codes.len());
     for code in &codes {
-        code_ids.push(alfars_data::sources::stable_instrument_id(code.trim()));
+        code_ids.push(alfars_data::storage::sources::stable_instrument_id(
+            code.trim(),
+        ));
     }
     let mut order: Vec<usize> = (0..codes.len()).collect();
     order.sort_by_key(|index| code_ids.get(*index).copied());

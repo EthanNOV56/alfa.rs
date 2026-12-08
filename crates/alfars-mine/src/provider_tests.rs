@@ -29,7 +29,7 @@ thinking = "disabled"
 fn retained_declaration() -> MineRunRequest {
     let mut universe = ["000001.SZ", "000002.SZ"]
         .iter()
-        .map(|symbol| alfars_data::sources::stable_instrument_id(symbol).as_u64())
+        .map(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol).as_u64())
         .collect::<Vec<_>>();
     universe.sort_unstable();
     MineRunRequest {

@@ -7,7 +7,7 @@ use std::path::Path;
 use super::factor_coverage::DailyFactorCoverage;
 use super::*;
 use crate::legacy::research::lake_lock::FetchLock;
-use crate::tushare::source::TushareHiveSource;
+use crate::storage::sources::tushare::source::TushareHiveSource;
 use crate::*;
 use alfars_core::time::{Date, DateRange, Frequency, Timestamp, TradingDate, VisibilityCtx};
 
@@ -792,7 +792,7 @@ impl DailyFactorInputs {
     ) -> Result<PanelVersion, DataError> {
         let universe = if with_universe {
             Some(PoolSnapshotVersion::ExplicitContract {
-                fingerprint: crate::pool::pool_contract_fingerprint(&PoolContract {
+                fingerprint: crate::feed::pool::pool_contract_fingerprint(&PoolContract {
                     base: PoolBase::Explicit(scope.instruments.clone()),
                     include_delisted: false,
                     permission_floor: Permission::Full,
@@ -886,8 +886,8 @@ impl DailyFactorInputs {
                 permission_floor: Permission::Full,
                 mask_fingerprint: Some(scope.mask_fingerprint.clone()),
             };
-            if crate::pool::pool_contract_fingerprint(universe)?
-                != crate::pool::pool_contract_fingerprint(&expected)?
+            if crate::feed::pool::pool_contract_fingerprint(universe)?
+                != crate::feed::pool::pool_contract_fingerprint(&expected)?
             {
                 return Err(invalid(
                     "requested universe differs from the prepared Data scope",
@@ -1018,7 +1018,7 @@ impl DailyFactorInputs {
             values.extend(field_values);
             missing.extend(field_missing);
         }
-        let (values, missing) = crate::pool::apply_panel_price_basis(
+        let (values, missing) = crate::feed::pool::apply_panel_price_basis(
             &input_fields,
             &fields,
             dates,
@@ -1369,13 +1369,18 @@ impl AssembledDataEnv {
         )?;
         let instruments = symbols
             .iter()
-            .map(|s| crate::sources::stable_instrument_id(s))
+            .map(|s| crate::storage::sources::stable_instrument_id(s))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
         let symbol_ids = symbols
             .iter()
-            .map(|s| (crate::sources::stable_instrument_id(s).as_u64(), s.clone()))
+            .map(|s| {
+                (
+                    crate::storage::sources::stable_instrument_id(s).as_u64(),
+                    s.clone(),
+                )
+            })
             .collect::<BTreeMap<_, _>>();
         if symbol_ids.len() != symbols.len()
             || symbol_ids
@@ -1543,7 +1548,7 @@ impl AssembledDataEnv {
             .map(|(_, members)| {
                 members
                     .iter()
-                    .map(|s| crate::sources::stable_instrument_id(s))
+                    .map(|s| crate::storage::sources::stable_instrument_id(s))
                     .collect()
             })
             .collect();
@@ -2709,7 +2714,7 @@ mod execution_demand {
             }
             validate_version(v, &m.dataset)?;
             for (id, symbol) in v.instruments.iter().zip(&m.symbols) {
-                if *id != crate::sources::stable_instrument_id(symbol) {
+                if *id != crate::storage::sources::stable_instrument_id(symbol) {
                     return Err(invalid("execution resolved symbol differs from instrument"));
                 }
             }
@@ -4340,14 +4345,17 @@ mod execution_demand {
                 ["stock_basic", "trade_cal"]
             } {
                 let path = match date {
-                    Some(day) => crate::tushare::hive::checked_partition_file(
+                    Some(day) => crate::storage::sources::tushare::hive::checked_partition_file(
                         &hive,
                         table,
                         "trade_date",
                         day,
                     )
                     .unwrap(),
-                    None => crate::tushare::hive::checked_full_product(&hive, table).unwrap(),
+                    None => {
+                        crate::storage::sources::tushare::hive::checked_full_product(&hive, table)
+                            .unwrap()
+                    }
                 };
                 assert!(path.is_file(), "required genuine fixture product is absent");
                 let (_, bound) = super::super::super::factor_coverage::file_allocation(
@@ -4426,7 +4434,7 @@ mod execution_demand {
             let mut instruments = data
                 .symbols
                 .iter()
-                .map(|s| crate::sources::stable_instrument_id(s))
+                .map(|s| crate::storage::sources::stable_instrument_id(s))
                 .collect::<Vec<_>>();
             instruments.sort();
             assert_eq!(instruments.len(), 2);
@@ -4661,7 +4669,7 @@ mod execution_demand {
             let mut symbols = reserve(&mut remaining, 316).unwrap();
             for (id, symbol) in seed.instruments().iter().zip(seed.symbols()) {
                 assert!(!symbol.is_empty() && symbol.len() <= 64);
-                assert_eq!(crate::sources::stable_instrument_id(symbol), *id);
+                assert_eq!(crate::storage::sources::stable_instrument_id(symbol), *id);
                 assert!(!symbols.iter().any(|prior: &String| prior == symbol));
                 instruments.push(*id);
                 symbols.push(symbol.to_owned());

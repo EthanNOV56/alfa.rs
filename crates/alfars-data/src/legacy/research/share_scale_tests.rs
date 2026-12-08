@@ -1,6 +1,7 @@
 //! Genuine Data fixture shared by the binding and strict Executor tests.
 use super::*;
 use crate::legacy::research::*;
+use crate::storage::sources;
 use crate::*;
 use alfars_core::time::{Date, Frequency, ProdCtx, ResearchCtx, ResearchCutoff, VisibilityCtx};
 

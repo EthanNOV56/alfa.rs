@@ -5,7 +5,7 @@ use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::{DataVersion, InstrumentId, SchemaVersion, SourceId, StorageHandle};
 use alfars_core::time::{CalendarDay, CalendarFacts, CalendarKind, CalendarVersion};
 use alfars_core::time::{Date, Frequency, Timestamp, TradingDate};
-use alfars_data::sources::stable_category_hash_i64;
+use alfars_data::storage::sources::stable_category_hash_i64;
 use alfars_data::{
     AssetClass, BoundCalendar, CaliberDecl, DatasetDescriptor, DatasetRegistry, DisclosureDecl,
     FieldName, Panel, PanelCore, PanelInputLineage, PanelPriceBasis, PanelVersion, PitRule,

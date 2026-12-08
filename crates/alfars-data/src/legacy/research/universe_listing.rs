@@ -3,7 +3,7 @@ use super::*;
 use crate::legacy::execution::account_market;
 use crate::legacy::research::lake_lock::FetchLock;
 use crate::legacy::research::{backup_listings, factor_coverage, factor_state};
-use crate::tushare::hive;
+use crate::storage::sources::tushare::hive;
 use alfars_core::time::Timestamp;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

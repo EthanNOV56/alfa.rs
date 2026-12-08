@@ -20,7 +20,7 @@ use alfars_core::time::{
     Date, DateRange, FieldArrival, PseudoProdCtx, ResearchCtx, ResearchCutoff, Timestamp,
     TradingDate, VisibilityCtx,
 };
-use alfars_data::dataspec::SessionClock;
+use alfars_data::panel::dataspec::SessionClock;
 use alfars_data::{
     Auction, Bar, DatasetRegistry, DirectionCaliber, Feed, FeedEvent, FeedEventKind, FeedStream,
     Gateway, MarketFeed, TradePhase, TradeTick, assemble, load_config,

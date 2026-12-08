@@ -4195,7 +4195,7 @@ mod tests {
             Some(1),
             &["000001.SZ"],
         );
-        let instrument = alfars_data::sources::stable_instrument_id("000001.SZ");
+        let instrument = alfars_data::storage::sources::stable_instrument_id("000001.SZ");
         let visibility = VisibilityCtx::Research(ResearchCtx::new(ResearchCutoff::at(cutoff), 0));
         let market = fixture
             .env

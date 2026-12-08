@@ -463,7 +463,7 @@ pub(crate) fn factor_from_matrix_raw(
         .collect::<PyResult<_>>()?;
     let raw_instruments: Vec<alfars_core::ids::InstrumentId> = codes
         .iter()
-        .map(|c| alfars_data::sources::stable_instrument_id(c))
+        .map(|c| alfars_data::storage::sources::stable_instrument_id(c))
         .collect();
 
     let mut row_order: Vec<usize> = (0..n_dates).collect();

@@ -2595,7 +2595,7 @@ pub fn eval_universe_mask_matrix(
     let instruments: Vec<alfars_core::ids::InstrumentId> = batch
         .codes
         .iter()
-        .map(|c| alfars_data::sources::stable_instrument_id(c))
+        .map(|c| alfars_data::storage::sources::stable_instrument_id(c))
         .collect();
     Ok(RawFactorMatrixOutput {
         dates: batch.dates,

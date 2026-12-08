@@ -2373,7 +2373,7 @@ pub fn retained_mine_performance_fixture()
         fixture
             .symbols
             .iter()
-            .map(|symbol| alfars_data::sources::stable_instrument_id(symbol).as_u64())
+            .map(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol).as_u64())
             .collect(),
     )
     .unwrap();
@@ -3369,7 +3369,7 @@ fn resolve_factor_panel_inputs_with_options(
         {
             continue;
         }
-        let instrument = alfars_data::sources::stable_instrument_id(&symbol);
+        let instrument = alfars_data::storage::sources::stable_instrument_id(&symbol);
         let fields: Vec<FieldName> = pool_ref
             .columns
             .iter()
@@ -3457,7 +3457,7 @@ pub fn assemble_factor_panel(
         let members: Vec<InstrumentId> = mask
             .axis
             .iter()
-            .map(|s| alfars_data::sources::stable_instrument_id(s))
+            .map(|s| alfars_data::storage::sources::stable_instrument_id(s))
             .collect();
         Some(PoolContract {
             base: PoolBase::Explicit(members),
@@ -3634,7 +3634,7 @@ pub fn assemble_factor_panel(
                         "FactorRun base D1 panel assembly failed: {error:?}"
                     ))
                 })?;
-            alfars_data::quarterly::merge_q1_asof_d1_panel(
+            alfars_data::panel::align::quarterly::merge_q1_asof_d1_panel(
                 &env.env.registry,
                 base_panel,
                 derived_panel,
@@ -3665,7 +3665,7 @@ pub fn assemble_factor_panel(
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| bits.as_bytes().get(*i) == Some(&b'1'))
-                    .map(|(_, s)| alfars_data::sources::stable_instrument_id(s))
+                    .map(|(_, s)| alfars_data::storage::sources::stable_instrument_id(s))
                     .collect();
                 by_day.insert(date, members);
             }
@@ -4091,7 +4091,7 @@ fn pool_ref_slice(
         .ok_or_else(|| LabError::Internal("PoolRef window start > end".into()))?;
     // cr-064: table datasets carry many instruments — the ref names the
     // instrument it reads (per-symbol dataset identity is retired).
-    let instrument = alfars_data::sources::stable_instrument_id(&pool_ref.instrument);
+    let instrument = alfars_data::storage::sources::stable_instrument_id(&pool_ref.instrument);
     let handle = env.env.registry.resolve(&pool_ref.dataset).map_err(|e| {
         LabError::Internal(format!(
             "PoolRef dataset {:?} not registered: {e:?}",
@@ -5088,7 +5088,7 @@ impl LabDataEnv {
                         .to_string(),
                 });
             }
-            return alfars_data::quarterly::assemble_q1_panel(
+            return alfars_data::panel::align::quarterly::assemble_q1_panel(
                 &self.env, spec, visibility, calendar,
             );
         }
@@ -5117,7 +5117,7 @@ impl LabDataEnv {
                             .to_string(),
                     });
                 }
-                return alfars_data::quarterly::assemble_q1_asof_d1_panel(
+                return alfars_data::panel::align::quarterly::assemble_q1_asof_d1_panel(
                     &self.env, spec, visibility, calendar,
                 );
             }
@@ -7112,7 +7112,7 @@ pub fn error_class(e: &LabError) -> ErrorClass {
 #[cfg(test)]
 mod tests {
     fn sy() -> InstrumentId {
-        alfars_data::sources::stable_instrument_id("600731.SH")
+        alfars_data::storage::sources::stable_instrument_id("600731.SH")
     }
 
     use super::*;
@@ -7398,7 +7398,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("{anchor}: real market sync failed: {error:?}"));
         let universe = symbols
             .iter()
-            .map(|symbol| alfars_data::sources::stable_instrument_id(symbol).as_u64())
+            .map(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol).as_u64())
             .collect::<Vec<_>>();
         let request =
             retained_real_gp_mine_request(universe).expect("retained authentic Mine request owner");
@@ -7587,7 +7587,7 @@ mod tests {
             .unwrap();
         let mut universe = symbols
             .iter()
-            .map(|symbol| alfars_data::sources::stable_instrument_id(symbol).as_u64())
+            .map(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol).as_u64())
             .collect::<Vec<_>>();
         universe.sort_unstable();
         let credential = tempfile::NamedTempFile::new().expect("secure temporary credential");
@@ -7929,7 +7929,7 @@ mod tests {
             .expect("real Mine recovery fixture sync");
         let mut universe = symbols
             .iter()
-            .map(|symbol| alfars_data::sources::stable_instrument_id(symbol).as_u64())
+            .map(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol).as_u64())
             .collect::<Vec<_>>();
         universe.sort_unstable();
         let request = MineRunRequest {
@@ -8140,7 +8140,7 @@ mod tests {
             .map(|symbol| {
                 PanelInput::new(
                     factor_table,
-                    alfars_data::sources::stable_instrument_id(symbol),
+                    alfars_data::storage::sources::stable_instrument_id(symbol),
                     factor_fields.to_vec(),
                 )
             })
@@ -9135,7 +9135,7 @@ mod tests {
             record
                 .instruments()
                 .iter()
-                .position(|id| *id == alfars_data::sources::stable_instrument_id(symbol))
+                .position(|id| *id == alfars_data::storage::sources::stable_instrument_id(symbol))
                 .unwrap_or_else(|| panic!("{anchor}: {symbol} not on the axis"))
         };
         let (ca, cb) = (col(&a), col(&b));
@@ -9526,7 +9526,7 @@ mod tests {
                 .slice(
                     &VisibilityCtx::Prod(alfars_core::time::ProdCtx),
                     &dataset,
-                    alfars_data::sources::stable_instrument_id(symbol),
+                    alfars_data::storage::sources::stable_instrument_id(symbol),
                     window,
                     &[
                         FieldName::new("amount"),
@@ -9795,7 +9795,7 @@ mod tests {
         let inputs = symbols
             .iter()
             .map(|symbol| {
-                let instrument = alfars_data::sources::stable_instrument_id(symbol);
+                let instrument = alfars_data::storage::sources::stable_instrument_id(symbol);
                 instruments.push(instrument);
                 PanelInput::new(factor_table.1, instrument, vec![FieldName::new("close")])
             })
@@ -10305,7 +10305,7 @@ mod tests {
             // merger successor a historical member before it has data.
             let mut axis = symbols
                 .iter()
-                .map(|s| alfars_data::sources::stable_instrument_id(s))
+                .map(|s| alfars_data::storage::sources::stable_instrument_id(s))
                 .collect::<Vec<_>>();
             axis.sort();
             let visibility = alfars_core::time::ResearchCtx::new(
@@ -10332,7 +10332,9 @@ mod tests {
                         .iter()
                         .map(|s| {
                             let i = axis
-                                .binary_search(&alfars_data::sources::stable_instrument_id(s))
+                                .binary_search(
+                                    &alfars_data::storage::sources::stable_instrument_id(s),
+                                )
                                 .unwrap();
                             if raw[t * axis.len() + i].is_finite() {
                                 '1'
@@ -10407,7 +10409,7 @@ mod tests {
             base: PoolBase::Explicit(
                 symbols
                     .iter()
-                    .map(|symbol| alfars_data::sources::stable_instrument_id(symbol))
+                    .map(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol))
                     .collect(),
             ),
             include_delisted: false,
@@ -14821,7 +14823,7 @@ mod tests {
                 if *row_cutoff != cutoff {
                     continue;
                 }
-                let instrument = alfars_data::sources::stable_instrument_id(symbol);
+                let instrument = alfars_data::storage::sources::stable_instrument_id(symbol);
                 let column = instruments
                     .iter()
                     .position(|candidate| *candidate == instrument)
@@ -15076,7 +15078,7 @@ frequency = "1d"
         );
         assert_eq!(
             derived.instruments(),
-            &[alfars_data::sources::stable_instrument_id(SYMBOL)]
+            &[alfars_data::storage::sources::stable_instrument_id(SYMBOL)]
         );
         // Real Python PIT values (book_leverage = total_assets / parent
         // equity) at the as-of days themselves. This is the raw Data-owned
@@ -15104,7 +15106,7 @@ frequency = "1d"
             "CN".to_string(),
             vec![PanelInput::new(
                 raw_dataset,
-                alfars_data::sources::stable_instrument_id(SYMBOL),
+                alfars_data::storage::sources::stable_instrument_id(SYMBOL),
                 raw_fields.clone(),
             )],
             raw_fields,
@@ -15116,7 +15118,7 @@ frequency = "1d"
             alfars_data::PanelPriceBasis::Raw,
         )
         .expect("raw q1_asof PanelSpec");
-        let raw_panel = alfars_data::quarterly::assemble_q1_asof_d1_panel(
+        let raw_panel = alfars_data::panel::align::quarterly::assemble_q1_asof_d1_panel(
             &env.env, &raw_spec, &raw_ctx, &calendar,
         )
         .expect("raw q1_asof Data projection");

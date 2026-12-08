@@ -1291,7 +1291,7 @@ fn instrument_metadata(
     for row in 0..stock_basic.num_rows() {
         let code = crate::legacy::research::universe::cell_str(stock_basic, "ts_code", row)
             .ok_or_else(|| owner_error(format!("stock_basic row {row} lacks ts_code")))?;
-        let instrument = crate::sources::stable_instrument_id(&code);
+        let instrument = crate::storage::sources::stable_instrument_id(&code);
         if required.binary_search(&instrument).is_err() {
             continue;
         }
@@ -1614,7 +1614,7 @@ pub fn pit_config(root: &str) -> std::path::PathBuf {
 
 fn pit_content_fingerprint(
     logical_path: &str,
-    snapshot: &crate::tushare::PitSnapshot,
+    snapshot: &crate::storage::sources::tushare::PitSnapshot,
 ) -> Result<String, DataError> {
     fn update_bytes(hash: &mut Sha256, bytes: &[u8]) -> Result<(), DataError> {
         hash.update(
@@ -1650,7 +1650,7 @@ fn pit_content_fingerprint(
 }
 
 pub(crate) fn required_pit_snapshot(
-    query: crate::tushare::PitQuery,
+    query: crate::storage::sources::tushare::PitQuery,
     root: &Path,
     logical_path: &str,
     allow_observed_empty: bool,
@@ -1683,7 +1683,7 @@ pub fn full_pit_snapshot(
     root: &Path,
 ) -> Result<(arrow::record_batch::RecordBatch, (String, String), u64), DataError> {
     let logical = format!("{table}/{table}.parquet");
-    let query = crate::tushare::PitQuery::full(table, cutoff)
+    let query = crate::storage::sources::tushare::PitQuery::full(table, cutoff)
         .map_err(|error| owner_error(format!("PIT full query {table} rejected: {error:#}")))?;
     required_pit_snapshot(query, root, &logical, false)
 }
@@ -1696,8 +1696,9 @@ fn partition_pit_snapshot(
     allow_observed_empty: bool,
 ) -> Result<(arrow::record_batch::RecordBatch, (String, String), u64), DataError> {
     let logical = format!("{table}/trade_date={ymd}/{ymd}.parquet");
-    let query = crate::tushare::PitQuery::partition(table, "trade_date", ymd, cutoff)
-        .map_err(|error| owner_error(format!("PIT partition query rejected: {error:#}")))?;
+    let query =
+        crate::storage::sources::tushare::PitQuery::partition(table, "trade_date", ymd, cutoff)
+            .map_err(|error| owner_error(format!("PIT partition query rejected: {error:#}")))?;
     required_pit_snapshot(query, root, &logical, allow_observed_empty)
 }
 
@@ -1946,7 +1947,7 @@ impl AssembledDataEnv {
         }
         for row in 0..stock_basic.num_rows() {
             let code = stock_basic_text_cell(&stock_basic, "ts_code", row)?;
-            let instrument = crate::sources::stable_instrument_id(code);
+            let instrument = crate::storage::sources::stable_instrument_id(code);
             let Ok(index) = lookup.binary_search_by_key(&instrument, |(candidate, _)| *candidate)
             else {
                 continue;
@@ -1989,7 +1990,7 @@ impl AssembledDataEnv {
             .enumerate()
             .any(|(ordinal, (instrument, symbol))| {
                 *instrument != instruments[ordinal]
-                    || crate::sources::stable_instrument_id(symbol) != *instrument
+                    || crate::storage::sources::stable_instrument_id(symbol) != *instrument
             })
         {
             return Err(owner_error(
@@ -2767,7 +2768,7 @@ pub fn real_account_test_owners(
         let mut instruments = fixture
             .symbols
             .iter()
-            .map(|symbol| crate::sources::stable_instrument_id(symbol))
+            .map(|symbol| crate::storage::sources::stable_instrument_id(symbol))
             .collect::<Vec<_>>();
         instruments.sort_unstable();
         let cutoff = fixture.as_of;
@@ -2823,7 +2824,7 @@ pub fn real_corporate_action_account_test_owners(
         let mut instruments = fixture
             .symbols
             .iter()
-            .map(|symbol| crate::sources::stable_instrument_id(symbol))
+            .map(|symbol| crate::storage::sources::stable_instrument_id(symbol))
             .collect::<Vec<_>>();
         instruments.sort_unstable();
         let cutoff = fixture.as_of;
@@ -3127,7 +3128,7 @@ mod tests {
             .iter()
             .map(|symbol| {
                 (
-                    crate::sources::stable_instrument_id(symbol),
+                    crate::storage::sources::stable_instrument_id(symbol),
                     (*symbol).to_string(),
                 )
             })
@@ -3138,7 +3139,7 @@ mod tests {
             .map(|(instrument, _)| *instrument)
             .collect::<Vec<_>>();
         assert!(instruments.windows(2).all(|pair| pair[0] > pair[1]));
-        let unconfigured = crate::sources::stable_instrument_id("600000.SH");
+        let unconfigured = crate::storage::sources::stable_instrument_id("600000.SH");
         assert!(
             !fixture.env.symbol_ids.contains_key(&unconfigured.as_u64()),
             "600000.SH must be resolved from stock_basic, not config declarations"
@@ -3179,7 +3180,7 @@ mod tests {
         assert_eq!(bindings, expected);
         assert!(bindings.iter().all(|(instrument, symbol)| {
             valid_cn_equity_symbol(symbol)
-                && crate::sources::stable_instrument_id(symbol) == *instrument
+                && crate::storage::sources::stable_instrument_id(symbol) == *instrument
         }));
 
         let duplicate_axis = [instruments[0], instruments[0]];
@@ -3271,7 +3272,7 @@ mod tests {
         corporate_rules
             .validate_owner()
             .expect("authentic corporate-action rule owner validates");
-        let corporate_id = crate::sources::stable_instrument_id("600406.SH");
+        let corporate_id = crate::storage::sources::stable_instrument_id("600406.SH");
         let asset = corporate_market
             .instruments
             .iter()
@@ -3314,7 +3315,7 @@ mod tests {
         let mut instruments = fixture
             .symbols
             .iter()
-            .map(|symbol| crate::sources::stable_instrument_id(symbol))
+            .map(|symbol| crate::storage::sources::stable_instrument_id(symbol))
             .collect::<Vec<_>>();
         instruments.sort_unstable();
         let before = TradingDate::from_days(u64::from(
@@ -3387,13 +3388,13 @@ mod tests {
         let boundaries = market
             .portfolio_market_boundary_cells()
             .expect("authentic corporate-action boundary projection");
-        let corporate_id = crate::sources::stable_instrument_id("600406.SH");
+        let corporate_id = crate::storage::sources::stable_instrument_id("600406.SH");
         let corporate_asset = market
             .instruments
             .iter()
             .position(|instrument| *instrument == corporate_id)
             .expect("600406.SH is retained on the authentic owner axis");
-        let unaffected_id = crate::sources::stable_instrument_id("000002.SZ");
+        let unaffected_id = crate::storage::sources::stable_instrument_id("000002.SZ");
         let unaffected_asset = market
             .instruments
             .iter()
@@ -3563,7 +3564,7 @@ mod tests {
             &pit_config(root.to_str().expect("UTF-8 Tushare root")),
         )
         .expect("PIT stock_basic");
-        let former_hs300 = crate::sources::stable_instrument_id("601989.SH");
+        let former_hs300 = crate::storage::sources::stable_instrument_id("601989.SH");
         let metadata = instrument_metadata(&stock_basic, std::slice::from_ref(&former_hs300))
             .expect("stock metadata");
         let row = metadata_for(&metadata, former_hs300)
@@ -3676,7 +3677,7 @@ mod tests {
         let mut instruments = fixture
             .symbols
             .iter()
-            .map(|symbol| crate::sources::stable_instrument_id(symbol))
+            .map(|symbol| crate::storage::sources::stable_instrument_id(symbol))
             .collect::<Vec<_>>();
         instruments.sort_unstable();
         let research_visibility =

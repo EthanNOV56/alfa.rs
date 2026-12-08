@@ -112,7 +112,7 @@ fn fixture_with_source(
             .map(|symbol| {
                 PanelInput::new(
                     data.table.1,
-                    alfars_data::sources::stable_instrument_id(symbol),
+                    alfars_data::storage::sources::stable_instrument_id(symbol),
                     input.clone(),
                 )
             })
@@ -232,14 +232,15 @@ fn fixture_with_source(
     let mut scales = vec![f64::NAN; close.len()];
     for (t, date) in dates.iter().enumerate() {
         let ymd = date.date().as_naive().format("%Y%m%d").to_string();
-        let batch =
-            alfars_data::tushare::hive::read_parquet(&alfars_data::tushare::hive::partition_file(
+        let batch = alfars_data::storage::sources::tushare::hive::read_parquet(
+            &alfars_data::storage::sources::tushare::hive::partition_file(
                 &root.join("hive"),
                 "adj_factor",
                 "trade_date",
                 &ymd,
-            ))
-            .unwrap();
+            ),
+        )
+        .unwrap();
         let codes = batch
             .column_by_name("ts_code")
             .unwrap()

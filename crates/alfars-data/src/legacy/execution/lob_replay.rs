@@ -1,6 +1,7 @@
 //! Immutable market replay, reconstruction, and capture for portfolio execution.
 
-use crate::{DataVersion, DirectionCaliber, InstrumentId, TradingStatusEvent};
+use crate::schema::types::TradingStatusEvent;
+use crate::{DataVersion, DirectionCaliber, InstrumentId};
 use alfars_contracts::legacy::exec_decls::{AuctionDecl, AuctionPhase};
 use alfars_contracts::legacy::portfolio_t4_dto::{
     PortfolioBookAction, PortfolioBookReconstructionDecl, PortfolioError, PortfolioMarketChunkId,
@@ -1103,7 +1104,7 @@ impl crate::AssembledDataEnv {
         }
         for (ordinal, (instrument, symbol)) in symbols.iter().enumerate() {
             if *instrument != target.instruments()[ordinal]
-                || crate::sources::stable_instrument_id(symbol) != *instrument
+                || crate::storage::sources::stable_instrument_id(symbol) != *instrument
                 || !valid_cn_equity_source_symbol(symbol)
             {
                 return Err(PortfolioError::SourceMismatch {

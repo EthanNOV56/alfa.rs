@@ -15,12 +15,13 @@ use chrono::Datelike;
 
 use alfars_core::time::{Date, Frequency, TradingDate};
 
-use crate::tushare::hive::{partition_file, read_parquet};
+use crate::storage::config::AssembledDataEnv;
+use crate::storage::sources::tushare::hive::{partition_file, read_parquet};
 use crate::{
     AdjustmentAnchor, BoundCalendar, CalendarKind, CalendarVersion, DataError, DataVersion,
     DatasetRegistry, FieldName, InstrumentId, Panel, PanelCalendarLineage, PanelCore,
     PanelInputLineage, PanelPriceBasis, PanelVersion, PanelWire, PoolSnapshotVersion,
-    SchemaVersion, config::AssembledDataEnv,
+    SchemaVersion,
 };
 use alfars_core::time::Timestamp;
 
@@ -339,7 +340,7 @@ impl StablePanelVersion {
                     || context.run_cutoff_micros() != self.as_of_micros
                     || context.profiles().iter().any(|profile| {
                         self.instruments
-                            .contains(&crate::sources::stable_instrument_id(
+                            .contains(&crate::storage::sources::stable_instrument_id(
                                 profile.previous_symbol(),
                             ))
                     })
@@ -369,7 +370,8 @@ impl StablePanelVersion {
         // CR-201: the wire frequency is the runtime panel's own frequency
         // label. D1 keeps its pre-CR-201 "1d" identity; Q1 is admitted only
         // through a Q1 panel version (never as a relabel of D1).
-        if frequency_code != crate::canonical::catalog_frequency_label(version.frequency()) {
+        if frequency_code != crate::schema::canonical::catalog_frequency_label(version.frequency())
+        {
             return Err(state_error(
                 "strict panel wire frequency_code does not match the panel frequency",
             ));
@@ -556,7 +558,9 @@ impl StablePanelVersion {
         // the replayed input datasets; the stored label must be exactly that
         // frequency (the Q1 hash suffix then reproduces the fingerprint, and a
         // D1/Q1 relabel fails here before the fingerprint comparison).
-        if self.frequency_code != crate::canonical::catalog_frequency_label(version.frequency()) {
+        if self.frequency_code
+            != crate::schema::canonical::catalog_frequency_label(version.frequency())
+        {
             return Err(state_error(
                 "stable panel replay frequency does not match the panel",
             ));
@@ -1002,7 +1006,7 @@ impl DailyTradableState {
                     || context.run_cutoff_micros() != self.limit_source.run_cutoff_micros
                     || context.profiles().iter().any(|profile| {
                         self.instruments
-                            .contains(&crate::sources::stable_instrument_id(
+                            .contains(&crate::storage::sources::stable_instrument_id(
                                 profile.previous_symbol(),
                             ))
                     })
@@ -1140,7 +1144,8 @@ impl DailyTradableState {
                         || ![".SH", ".SZ", ".BJ"]
                             .iter()
                             .any(|suffix| record.symbol.ends_with(suffix))
-                        || crate::sources::stable_instrument_id(&record.symbol) != record.instrument
+                        || crate::storage::sources::stable_instrument_id(&record.symbol)
+                            != record.instrument
                         || !symbols.insert(&record.symbol)
                     {
                         return Err(state_error(
@@ -1716,9 +1721,9 @@ pub(super) fn execution_listing_workspace(
     let footer_grant = cap
         .checked_sub(workspace)
         .ok_or_else(|| state_resource("execution listing planner workspace exceeds grant"))?;
-    let logical = crate::tushare::hive::full_logical_path("stock_basic")
+    let logical = crate::storage::sources::tushare::hive::full_logical_path("stock_basic")
         .map_err(|e| state_error(e.to_string()))?;
-    let (_, selected) = crate::tushare::hive::pit_file_as_of(
+    let (_, selected) = crate::storage::sources::tushare::hive::pit_file_as_of(
         &root.join("pit"),
         "stock_basic",
         &logical,
@@ -1732,7 +1737,7 @@ pub(super) fn execution_listing_workspace(
         footer_grant,
     )?;
     let (_, current) = super::factor_coverage::file_allocation(
-        &crate::tushare::hive::full_product(&root.join("hive"), "stock_basic"),
+        &crate::storage::sources::tushare::hive::full_product(&root.join("hive"), "stock_basic"),
         "execution listing current primary",
         footer_grant,
     )?;
@@ -1798,9 +1803,9 @@ pub(super) fn execution_listing_dates(
     let grant = cap
         .checked_sub(workspace)
         .ok_or_else(|| state_resource("execution listing workspace exceeds grant"))?;
-    let logical = crate::tushare::hive::full_logical_path("stock_basic")
+    let logical = crate::storage::sources::tushare::hive::full_logical_path("stock_basic")
         .map_err(|e| state_error(e.to_string()))?;
-    let (_, selected) = crate::tushare::hive::pit_file_as_of(
+    let (_, selected) = crate::storage::sources::tushare::hive::pit_file_as_of(
         &root.join("pit"),
         "stock_basic",
         &logical,
@@ -1823,7 +1828,10 @@ pub(super) fn execution_listing_dates(
     if require_current_match {
         primary_peak = primary_peak
             .checked_add(super::factor_coverage::inspect_file(
-                &crate::tushare::hive::full_product(&root.join("hive"), "stock_basic"),
+                &crate::storage::sources::tushare::hive::full_product(
+                    &root.join("hive"),
+                    "stock_basic",
+                ),
                 "execution listing current primary",
                 &mut staging_hash,
                 grant,
@@ -1900,7 +1908,7 @@ pub(super) fn execution_listing_dates(
                 ))
             })?;
             records.push(HistoricalListingDate {
-                instrument: crate::sources::stable_instrument_id(&symbol),
+                instrument: crate::storage::sources::stable_instrument_id(&symbol),
                 symbol: symbol.clone(),
                 listing_date: listing_civil_date(listed)?,
             });
@@ -1936,7 +1944,8 @@ pub fn daily_listing_dates(
     allocation_budget_bytes: u64,
     require_current_match: bool,
 ) -> Result<(ListingDates, (String, String)), DataError> {
-    let current_path = crate::tushare::hive::full_product(&root.join("hive"), "stock_basic");
+    let current_path =
+        crate::storage::sources::tushare::hive::full_product(&root.join("hive"), "stock_basic");
     let root = root
         .to_str()
         .ok_or_else(|| state_error("source root is not UTF-8"))?;
@@ -2691,7 +2700,7 @@ mod tests {
                 .map(|symbol| {
                     PanelInput::new(
                         table.1,
-                        crate::sources::stable_instrument_id(symbol),
+                        crate::storage::sources::stable_instrument_id(symbol),
                         output_fields.clone(),
                     )
                 })
@@ -2908,7 +2917,7 @@ mod tests {
         assert_eq!(state.state_rule_version, "cn-listed-stock-state.v5");
         let requested: BTreeSet<_> = ["000001.SZ", "000022.SZ", "000043.SZ", "300114.SZ"]
             .into_iter()
-            .map(crate::sources::stable_instrument_id)
+            .map(crate::storage::sources::stable_instrument_id)
             .collect();
         assert_eq!(
             state.instruments.iter().copied().collect::<BTreeSet<_>>(),
@@ -3299,7 +3308,8 @@ mod tests {
                 2 => evidence.latest_observation_micros = evidence.run_cutoff_micros + 1,
                 3 => evidence.source_name.push_str("_different"),
                 4 => {
-                    evidence.dates[0].instrument = crate::sources::stable_instrument_id("000001.SZ")
+                    evidence.dates[0].instrument =
+                        crate::storage::sources::stable_instrument_id("000001.SZ")
                 }
                 5 => evidence.dates[0].listing_date = Date::from_civil(2027, 1, 1).unwrap(),
                 6 => evidence.dates.clear(),
@@ -3982,7 +3992,7 @@ mod tests {
 
     #[test]
     fn daily_state_listing_pit_correction_real_data() {
-        use crate::tushare::hive;
+        use crate::storage::sources::tushare::hive;
         let root =
             crate::testkit::require_tushare_root("daily_state_listing_pit_correction_real_data");
         let old_cutoff = "20260820T000000000000000Z";
@@ -4501,7 +4511,7 @@ frequency = "1d"
                 Some(window),
             )
             .expect("sync real tushare");
-        let id = crate::sources::stable_instrument_id(symbol);
+        let id = crate::storage::sources::stable_instrument_id(symbol);
         let output_fields = vec![FieldName::new("open")];
         let spec = PanelSpec::try_new(
             &env.registry,

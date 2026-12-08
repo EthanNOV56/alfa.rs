@@ -2799,7 +2799,7 @@ mod tests {
             authentic_market.source_configuration_fingerprint.clone();
         authentic_books[0].date = authentic_date;
         authentic_books[0].instruments = authentic_market.instruments.clone();
-        let corporate_id = alfars_data::sources::stable_instrument_id("600406.SH");
+        let corporate_id = alfars_data::storage::sources::stable_instrument_id("600406.SH");
         let corporate_asset = authentic_market
             .instruments
             .iter()

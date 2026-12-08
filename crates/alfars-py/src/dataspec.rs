@@ -14,7 +14,7 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyModule, PyString, Py
 use serde_json::Value;
 
 use alfars_data::DataError;
-use alfars_data::dataspec::{
+use alfars_data::panel::dataspec::{
     AsofJoin, ClickHouseTableSpec, DataSpec, DateAsofJoin, EventAggJoin, EventCountJoin,
     EventStateJoinSpec, EventStateTransition, EventTriggerJoin, ForeignAsset,
     FundamentalAsofJoinSpec, FundamentalDedupMode, FuturesRollJoinSpec, IntervalJoin,

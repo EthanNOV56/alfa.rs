@@ -2451,7 +2451,7 @@ impl DistributedResearchCoordinator {
             .iter()
             .map(|symbol| {
                 (
-                    alfars_data::sources::stable_instrument_id(symbol).as_u64(),
+                    alfars_data::storage::sources::stable_instrument_id(symbol).as_u64(),
                     symbol.clone(),
                 )
             })
@@ -5810,7 +5810,7 @@ mod tests {
                 let mut instrument_ids = fixture
                     .symbols
                     .iter()
-                    .map(|symbol| alfars_data::sources::stable_instrument_id(symbol).as_u64())
+                    .map(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol).as_u64())
                     .collect::<Vec<_>>();
                 instrument_ids.sort_unstable();
                 instrument_ids.dedup();

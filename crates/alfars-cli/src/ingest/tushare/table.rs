@@ -1514,6 +1514,9 @@ mod tests {
         assert!(lookup("bak_basic").is_none());
         // Keep `SUSPEND_D_SUPPORT_START` in L1 `alfars-data` synchronized with the manifest.
         assert_eq!(lookup("suspend_d").and_then(|s| s.start), Some("20000103"));
-        assert_eq!(alfars_data::tushare::SUSPEND_D_SUPPORT_START, 20000103);
+        assert_eq!(
+            alfars_data::storage::sources::tushare::SUSPEND_D_SUPPORT_START,
+            20000103
+        );
     }
 }

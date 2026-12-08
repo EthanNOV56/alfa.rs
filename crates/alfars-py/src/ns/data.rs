@@ -246,9 +246,11 @@ impl PyDataNS {
         let Some(st) = lab_ref.clone_in_memory_state() else {
             return Ok(Vec::new());
         };
-        let (env, _) =
-            alfars_data::dataspec::assemble_in_memory_env(Arc::clone(&st.table), &st.env_opts)
-                .map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
+        let (env, _) = alfars_data::panel::dataspec::assemble_in_memory_env(
+            Arc::clone(&st.table),
+            &st.env_opts,
+        )
+        .map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
         Ok(env.string_column_names())
     }
 
@@ -329,9 +331,11 @@ impl PyDataNS {
                 "string_panel requires a Lab constructed via AlfarsLab.from_dataframe, from_parquet, or from_data_spec",
             ));
         };
-        let (env, _) =
-            alfars_data::dataspec::assemble_in_memory_env(Arc::clone(&st.table), &st.env_opts)
-                .map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
+        let (env, _) = alfars_data::panel::dataspec::assemble_in_memory_env(
+            Arc::clone(&st.table),
+            &st.env_opts,
+        )
+        .map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
 
         if !env.has_string_column(field) {
             let detail = match env.string_column_panel(field, &[], &[]) {

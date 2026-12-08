@@ -62,7 +62,7 @@ pub(super) fn benchmark_budget(
     dates: &[TradingDate],
     cap: usize,
 ) -> Result<usize, DataError> {
-    use crate::tushare::{PitQuery, hive};
+    use crate::storage::sources::tushare::{PitQuery, hive};
     let root = env.strict_tushare_root(source)?;
     let cutoff = crate::legacy::execution::account_market::compact_cutoff(as_of.micros())?;
     let cfg = crate::legacy::execution::account_market::pit_config(

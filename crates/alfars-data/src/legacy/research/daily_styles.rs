@@ -146,7 +146,7 @@ impl AssembledDataEnv {
             security_code_history.as_ref(),
         )?;
         hash.update(as_of.micros().to_le_bytes());
-        let support_start = crate::tushare::SUSPEND_D_SUPPORT_START;
+        let support_start = crate::storage::sources::tushare::SUSPEND_D_SUPPORT_START;
         if partial {
             hash.update(b"qualified-before-table-start.v1\0");
             hash.update(support_start.to_le_bytes());
@@ -155,27 +155,32 @@ impl AssembledDataEnv {
                          logical: &std::path::Path,
                          digest: &mut Sha256|
          -> Result<usize, DataError> {
-            let (_, path) =
-                crate::tushare::hive::pit_file_as_of(&cfg.join("pit"), table, logical, &cutoff)
-                    .map_err(|e| invalid(e.to_string()))?
-                    .ok_or_else(|| {
-                        let logical = logical.to_str().expect("canonical ASCII logical path");
-                        let mut detail = String::with_capacity(diagnostic_text_bytes);
-                        detail.push_str("daily styles: ");
-                        detail.push_str(table);
-                        detail.push_str(" source not observed by cutoff; logical=");
-                        detail.push_str(logical);
-                        detail.push_str("; cutoff=");
-                        detail.push_str(&cutoff);
-                        detail.push_str("; resolver=None");
-                        DataError::Contract { detail }
-                    })?;
+            let (_, path) = crate::storage::sources::tushare::hive::pit_file_as_of(
+                &cfg.join("pit"),
+                table,
+                logical,
+                &cutoff,
+            )
+            .map_err(|e| invalid(e.to_string()))?
+            .ok_or_else(|| {
+                let logical = logical.to_string_lossy();
+                let mut detail = String::with_capacity(diagnostic_text_bytes);
+                detail.push_str("daily styles: ");
+                detail.push_str(table);
+                detail.push_str(" source not observed by cutoff; logical=");
+                detail.push_str(&logical);
+                detail.push_str("; cutoff=");
+                detail.push_str(&cutoff);
+                detail.push_str("; resolver=None");
+                DataError::Contract { detail }
+            })?;
             let bound =
                 super::factor_coverage::inspect_file(&path, table, digest, (cap - bytes) as u64)?;
             usize::try_from(bound).map_err(|e| invalid(e.to_string()))
         };
-        let listing_logical = crate::tushare::hive::full_logical_path("stock_basic")
-            .map_err(|e| invalid(e.to_string()))?;
+        let listing_logical =
+            crate::storage::sources::tushare::hive::full_logical_path("stock_basic")
+                .map_err(|e| invalid(e.to_string()))?;
         let mut peak = preflight("stock_basic", &listing_logical, &mut hash)?;
         let (listing, identity) =
             super::factor_state::daily_listing_dates(&root, &cutoff, (cap - bytes) as u64, false)?;
@@ -241,12 +246,17 @@ impl AssembledDataEnv {
                 hash.update(b"unknown-before-registered-support\0");
                 continue;
             }
-            let logical = crate::tushare::hive::partition_logical_path("trade_date", &ymd)
-                .map_err(|e| invalid(e.to_string()))?;
-            peak = peak.max(preflight("suspend_d", &logical, &mut hash)?);
-            let query =
-                crate::tushare::PitQuery::partition("suspend_d", "trade_date", &ymd, &cutoff)
+            let logical =
+                crate::storage::sources::tushare::hive::partition_logical_path("trade_date", &ymd)
                     .map_err(|e| invalid(e.to_string()))?;
+            peak = peak.max(preflight("suspend_d", &logical, &mut hash)?);
+            let query = crate::storage::sources::tushare::PitQuery::partition(
+                "suspend_d",
+                "trade_date",
+                &ymd,
+                &cutoff,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
             let (batch, identity, _) =
                 crate::legacy::execution::account_market::required_pit_snapshot(
                     query,

@@ -22,8 +22,8 @@ use alfars_data::legacy::research::lake_lock::{
     set_str, set_str_list, set_u64,
 };
 #[cfg(test)]
-use alfars_data::tushare::hive::partition_file;
-use alfars_data::tushare::hive::{
+use alfars_data::storage::sources::tushare::hive::partition_file;
+use alfars_data::storage::sources::tushare::hive::{
     bucket_indices, canonical_partition_value, checked_join_component, checked_partition_dir,
     checked_partition_exists, checked_partition_file, checkpoint_logical_path, concat_batches,
     count_rows, delete_file_versioned, full_logical_path, full_product, latest_pit_observed_at,
@@ -3454,7 +3454,10 @@ mod tests {
         let cutoff = "20260820T000000000000000Z";
         for invalid in ["CON", "bad:name", "trailing."] {
             assert!(checked_join_component(root, "table", invalid).is_err());
-            assert!(alfars_data::tushare::hive::checked_full_product(root, invalid).is_err());
+            assert!(
+                alfars_data::storage::sources::tushare::hive::checked_full_product(root, invalid)
+                    .is_err()
+            );
             assert!(checked_partition_file(root, "daily", "trade_date", invalid).is_err());
             assert!(checkpoint_path(root, invalid, "parquet").is_err());
             assert!(refresh_marker_root(&test_config(root, "http://unused"), invalid).is_err());
@@ -3476,12 +3479,24 @@ mod tests {
                 )
                 .is_err()
             );
-            assert!(alfars_data::tushare::PitQuery::full(invalid, cutoff).is_err());
             assert!(
-                alfars_data::tushare::PitQuery::partition("daily", "trade_date", invalid, cutoff,)
-                    .is_err()
+                alfars_data::storage::sources::tushare::PitQuery::full(invalid, cutoff).is_err()
             );
-            assert!(alfars_data::tushare::PitQuery::checkpoint("income", invalid, cutoff).is_err());
+            assert!(
+                alfars_data::storage::sources::tushare::PitQuery::partition(
+                    "daily",
+                    "trade_date",
+                    invalid,
+                    cutoff,
+                )
+                .is_err()
+            );
+            assert!(
+                alfars_data::storage::sources::tushare::PitQuery::checkpoint(
+                    "income", invalid, cutoff
+                )
+                .is_err()
+            );
         }
     }
 
@@ -3881,7 +3896,7 @@ mod tests {
         assert!(complete.exists());
         assert!(cfg.hive_dir().join("income").exists());
         assert!(!state.tables["income"].contains_key("pending_run"));
-        let snapshot = alfars_data::tushare::PitQuery::checkpoint(
+        let snapshot = alfars_data::storage::sources::tushare::PitQuery::checkpoint(
             "income",
             "000001.SZ",
             "20990101T000000000000000Z",
@@ -3957,7 +3972,7 @@ mod tests {
             .downcast_ref::<StringArray>()
             .unwrap();
         assert_eq!(source.value(0), "income");
-        let snapshot = alfars_data::tushare::PitQuery::checkpoint(
+        let snapshot = alfars_data::storage::sources::tushare::PitQuery::checkpoint(
             "income",
             "000001.SZ",
             "20990101T000000000000000Z",
@@ -4120,7 +4135,7 @@ mod tests {
         assert!(checkpoint_root.join("l1_801010.SI_Y.empty").exists());
         assert!(complete.exists());
         assert!(!state.tables["index_member_all"].contains_key("pending_run"));
-        let snapshot = alfars_data::tushare::PitQuery::checkpoint(
+        let snapshot = alfars_data::storage::sources::tushare::PitQuery::checkpoint(
             "index_member_all",
             "l1_801010.SI_Y",
             "20990101T000000000000000Z",
@@ -4154,7 +4169,7 @@ mod tests {
 
         ensure_checkpoint_pit_baseline(&cfg, lookup("income").unwrap(), &mut state).unwrap();
 
-        let snapshot = alfars_data::tushare::PitQuery::checkpoint(
+        let snapshot = alfars_data::storage::sources::tushare::PitQuery::checkpoint(
             "income",
             "000001.SZ",
             "20990101T000000000000000Z",
@@ -4237,11 +4252,12 @@ mod tests {
         publish_file_versioned(&shard, &cfg.pit_dir(), "income", logical, t2, &second).unwrap();
         publish_file_versioned(&shard, &cfg.pit_dir(), "income", logical, t3, &third).unwrap();
 
-        let snapshot = alfars_data::tushare::PitQuery::checkpoint("income", "000001.SZ", t2)
-            .unwrap()
-            .run(&cfg.save_dir)
-            .unwrap()
-            .unwrap();
+        let snapshot =
+            alfars_data::storage::sources::tushare::PitQuery::checkpoint("income", "000001.SZ", t2)
+                .unwrap()
+                .run(&cfg.save_dir)
+                .unwrap()
+                .unwrap();
         let values = snapshot
             .batch
             .column_by_name("value")
@@ -4652,7 +4668,7 @@ mod tests {
 
         assert!(!stale.exists());
         assert!(!stale_empty.exists());
-        let snapshot = alfars_data::tushare::PitQuery::checkpoint(
+        let snapshot = alfars_data::storage::sources::tushare::PitQuery::checkpoint(
             "index_member_all",
             "l3_801010_SI_Y",
             removed_at,
@@ -4722,7 +4738,7 @@ mod tests {
         assert!(restored.exists());
         assert!(!checkpoint_root.join("000001.SZ.stale-pending").exists());
         assert_eq!(universe_codes_static(&cfg).unwrap(), vec!["000001.SZ"]);
-        let snapshot = alfars_data::tushare::PitQuery::checkpoint(
+        let snapshot = alfars_data::storage::sources::tushare::PitQuery::checkpoint(
             "income",
             "000001.SZ",
             "20990101T000000000000000Z",
@@ -5461,7 +5477,7 @@ mod tests {
     fn tushare_compact_shards_is_idempotent() {
         use crate::ingest::tushare::hive_write::{count_rows_tree, rows_to_batch};
         use alfars_data::legacy::research::lake_lock::FetchState;
-        use alfars_data::tushare::hive::write_parquet;
+        use alfars_data::storage::sources::tushare::hive::write_parquet;
         let dir = tempfile::tempdir().unwrap();
         let save = dir.path().join("data");
         let cfg = TushareConfig {
@@ -5760,10 +5776,17 @@ mod tests {
         }
 
         let cutoff = get_str(entry, "last_observed_at").expect("compaction observation time");
-        let timestamp_query =
-            alfars_data::tushare::PitQuery::partition(TABLE, KEY, TRIGGER, &cutoff).unwrap();
-        let canonical_query =
-            alfars_data::tushare::PitQuery::partition(TABLE, KEY, TRIGGER_DAY, &cutoff).unwrap();
+        let timestamp_query = alfars_data::storage::sources::tushare::PitQuery::partition(
+            TABLE, KEY, TRIGGER, &cutoff,
+        )
+        .unwrap();
+        let canonical_query = alfars_data::storage::sources::tushare::PitQuery::partition(
+            TABLE,
+            KEY,
+            TRIGGER_DAY,
+            &cutoff,
+        )
+        .unwrap();
         let expected_logical = PathBuf::from("ann_date=20250512/20250512.parquet");
         assert_eq!(timestamp_query.logical_path(), expected_logical);
         assert_eq!(canonical_query.logical_path(), expected_logical);

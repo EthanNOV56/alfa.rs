@@ -24,7 +24,7 @@ fn lock_infallible<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 use std::time::{Duration, Instant};
 
-use alfars_data::tushare::hive::validate_path_component;
+use alfars_data::storage::sources::tushare::hive::validate_path_component;
 
 pub const RETRIES: usize = 3;
 pub const DEFAULT_SLEEP: f64 = 0.13;

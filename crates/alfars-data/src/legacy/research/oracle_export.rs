@@ -1,5 +1,5 @@
 use super::universe::{UniverseLake, cell_f64, cell_str};
-use crate::tushare::hive::{partition_file, read_parquet};
+use crate::storage::sources::tushare::hive::{partition_file, read_parquet};
 use crate::*;
 use alfars_core::time::{Date, DateRange, Frequency, ProdCtx, Timestamp, VisibilityCtx};
 use serde_json::{Map, Value, json};
@@ -261,7 +261,7 @@ struct RealOracleEnv {
 
 impl RealOracleEnv {
     fn new(start: Date, end: Date) -> anyhow::Result<Self> {
-        let root = crate::tushare::default_save_dir()?;
+        let root = crate::storage::sources::tushare::default_save_dir()?;
         let root_text = serde_json::to_string(&root.to_string_lossy())?;
         let declarations = SYMBOLS
             .iter()
@@ -301,8 +301,8 @@ frequency = "1d"
 dataset = "stock_1d"
 "#
         );
-        let parsed = crate::config::parse_config(&config)?;
-        let mut env = crate::config::assemble(&parsed)?;
+        let parsed = crate::storage::config::parse_config(&config)?;
+        let mut env = crate::storage::config::assemble(&parsed)?;
         let source = *env
             .sources
             .iter()
@@ -353,8 +353,9 @@ dataset = "stock_1d"
     #[cfg(test)]
     fn live(start: Date, end: Date) -> anyhow::Result<Self> {
         let mut env = Self::new(start, end)?;
-        let (dates, _, as_of) =
-            crate::tushare::source::real_calendar_snapshot(&env.root, env.window)?;
+        let (dates, _, as_of) = crate::storage::sources::tushare::source::real_calendar_snapshot(
+            &env.root, env.window,
+        )?;
         anyhow::ensure!(
             env.calendar.semantics().trading_days_in(env.window)
                 == dates
@@ -367,7 +368,8 @@ dataset = "stock_1d"
             as_of >= env.calendar.lineage().published_at(),
             "live oracle as-of predates its calendar"
         );
-        let observations = crate::tushare::source::real_oracle_observation_times(&env.root)?;
+        let observations =
+            crate::storage::sources::tushare::source::real_oracle_observation_times(&env.root)?;
         env.daily_basic_observed_at = observations["daily_basic"];
         env.as_of = as_of.max(
             *observations
@@ -731,7 +733,7 @@ pub fn cs_rank_reference_carriers() -> anyhow::Result<CsRankReferenceCarriers> {
         .map(|symbol| {
             PanelInput::new(
                 factor_table.1,
-                crate::sources::stable_instrument_id(symbol),
+                crate::storage::sources::stable_instrument_id(symbol),
                 fields.clone(),
             )
         })
@@ -761,7 +763,7 @@ pub fn cs_rank_reference_carriers() -> anyhow::Result<CsRankReferenceCarriers> {
     let base = pool.panel(&context, &calendar, &spec)?;
     let declared_ids = CANDIDATES
         .into_iter()
-        .map(crate::sources::stable_instrument_id)
+        .map(crate::storage::sources::stable_instrument_id)
         .collect::<BTreeSet<_>>();
     anyhow::ensure!(
         base.instruments().len() == 6
@@ -957,9 +959,10 @@ pub fn expr_oracle_test_carriers() -> anyhow::Result<ExprOracleTestCarriers> {
         include_bytes!("../../tests/golden/math_dossier/expr_carrier_daily_ohlc_vector_v1.json"),
         "fbea0dc245dd1ea0be14b3fb9806bfa72de824542526122bf46bccdbf1217d55",
     )?;
-    let root = crate::tushare::default_save_dir()?;
+    let root = crate::storage::sources::tushare::default_save_dir()?;
     let state_before = sha256_file(&root.join("_fetch_state.json"))?;
-    let observation_times = crate::tushare::source::real_oracle_observation_times(&root)?;
+    let observation_times =
+        crate::storage::sources::tushare::source::real_oracle_observation_times(&root)?;
     let ohlc_products = source_hashes(&root, source_locators_ohlc())?;
     let cs_products = source_hashes(&root, source_locators_cs())?;
     let ohlc_env = RealOracleEnv::live(date(2024, 6, 12), date(2024, 6, 14))?;
@@ -1155,7 +1158,8 @@ pub fn expr_oracle_test_carriers() -> anyhow::Result<ExprOracleTestCarriers> {
         "live CS products changed during binding"
     );
     anyhow::ensure!(
-        crate::tushare::source::real_oracle_observation_times(&root)? == observation_times,
+        crate::storage::sources::tushare::source::real_oracle_observation_times(&root)?
+            == observation_times,
         "live oracle source observation times changed during binding"
     );
     println!(
