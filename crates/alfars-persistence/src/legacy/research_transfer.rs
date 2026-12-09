@@ -1,25 +1,19 @@
 //! Content-addressed transfer storage for distributed research tasks.
 //!
-//! This store owns opaque bytes only. Data/Mine/Lab semantics never enter the
-//! persistence layer.
+//! Policy-quarantined compatibility facade delegating all physical CAS storage,
+//! `staging/` streaming SHA-256 verification, `NOREPLACE` publication, reopen
+//! integrity checks, and quota accounting to [`crate::blob::BlobStore`].
 
 use std::fmt;
 use std::fs::File;
-#[cfg(not(windows))]
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-#[cfg(windows)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::PersistenceError;
-
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+use crate::blob::{BlobDescriptor, BlobPublishOutcome, BlobStore, BlobStoreConfig, StagedBlob};
 
 fn integrity(detail: impl Into<String>) -> PersistenceError {
     PersistenceError::TransferIntegrity(detail.into())
@@ -33,76 +27,28 @@ fn limit(stage: impl Into<String>, requested: u64, maximum: u64) -> PersistenceE
     }
 }
 
-fn io_error(stage: &str, error: std::io::Error) -> PersistenceError {
-    integrity(format!("{stage}: {error}"))
-}
-
 fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    alfars_core::ids::is_valid_sha256_hex(value)
 }
 
-fn hash_reader<R: Read>(
-    reader: &mut R,
-    buffer: &mut [u8],
-    declared_len: u64,
-    writer: &mut File,
-) -> Result<(u64, String), PersistenceError> {
-    let mut digest = Sha256::new();
-    let mut observed = 0u64;
-    loop {
-        let count = reader
-            .read(buffer)
-            .map_err(|error| io_error("transfer read failed", error))?;
-        if count == 0 {
-            break;
+fn map_blob_error(stage: &str, error: PersistenceError) -> PersistenceError {
+    match error {
+        PersistenceError::NotFound => PersistenceError::NotFound,
+        PersistenceError::InvalidConfig(detail) => PersistenceError::InvalidResearchConfig(detail),
+        PersistenceError::UnsupportedFilesystem(detail) => {
+            PersistenceError::ResearchUnsupportedFilesystem(detail)
         }
-        observed = observed
-            .checked_add(
-                u64::try_from(count)
-                    .map_err(|_| limit("transfer observed bytes", u64::MAX, declared_len))?,
-            )
-            .ok_or_else(|| limit("transfer observed bytes", u64::MAX, declared_len))?;
-        if observed > declared_len {
-            return Err(integrity("transfer reader exceeds declared length"));
-        }
-        writer
-            .write_all(&buffer[..count])
-            .map_err(|error| io_error("transfer temp write failed", error))?;
-        digest.update(&buffer[..count]);
+        PersistenceError::LimitExceeded(detail) => PersistenceError::TransferLimit {
+            stage: format!("{stage}: {detail}"),
+            requested: 0,
+            limit: 0,
+        },
+        PersistenceError::Integrity(detail)
+        | PersistenceError::Io(detail)
+        | PersistenceError::WriteIndeterminate(detail)
+        | PersistenceError::Internal(detail) => PersistenceError::TransferIntegrity(detail),
+        other => PersistenceError::TransferIntegrity(format!("{stage}: {other}")),
     }
-    Ok((observed, format!("{:x}", digest.finalize())))
-}
-
-fn hash_file(file: &mut File, buffer_bytes: usize) -> Result<(u64, String), PersistenceError> {
-    file.seek(SeekFrom::Start(0))
-        .map_err(|error| io_error("transfer seek failed", error))?;
-    let mut buffer = Vec::new();
-    buffer.try_reserve_exact(buffer_bytes).map_err(|_| {
-        limit(
-            "transfer hash buffer",
-            buffer_bytes as u64,
-            buffer_bytes as u64,
-        )
-    })?;
-    buffer.resize(buffer_bytes, 0);
-    let mut digest = Sha256::new();
-    let mut observed = 0u64;
-    loop {
-        let count = file
-            .read(&mut buffer)
-            .map_err(|error| io_error("transfer hash read failed", error))?;
-        if count == 0 {
-            break;
-        }
-        observed = observed
-            .checked_add(count as u64)
-            .ok_or_else(|| integrity("transfer hash byte count overflow"))?;
-        digest.update(&buffer[..count]);
-    }
-    Ok((observed, format!("{:x}", digest.finalize())))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -160,15 +106,7 @@ fn path_identity_bytes(path: &Path) -> Vec<u8> {
         use std::os::unix::ffi::OsStrExt;
         path.as_os_str().as_bytes().to_vec()
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        path.as_os_str()
-            .encode_wide()
-            .flat_map(u16::to_le_bytes)
-            .collect()
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     {
         path.to_string_lossy().as_bytes().to_vec()
     }
@@ -223,6 +161,17 @@ impl ResearchTransferStoreConfig {
             ));
         }
         Ok(())
+    }
+
+    fn to_blob_store_config(&self) -> BlobStoreConfig {
+        BlobStoreConfig {
+            root: self.root.clone(),
+            max_blob_bytes: self.max_blob_bytes,
+            max_total_bytes: self.max_total_bytes,
+            max_blob_count: self.max_blob_count,
+            buffer_bytes: self.buffer_bytes,
+            max_task_allocation_bytes: self.max_task_allocation_bytes,
+        }
     }
 }
 
@@ -362,358 +311,10 @@ impl ResearchCoordinatorAuthorityBinding {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TransferState {
-    blob_count: usize,
-    total_bytes: u64,
-}
-
-struct TransferInner {
-    config: ResearchTransferStoreConfig,
-    blob_dir: PathBuf,
-    state: Mutex<TransferState>,
-    #[cfg(windows)]
-    windows_cache: crate::fs::windows::WindowsCacheContext,
-    #[cfg(windows)]
-    windows_poisoned: AtomicBool,
-}
-
-#[derive(Clone)]
-pub struct ResearchTransferStore {
-    inner: Arc<TransferInner>,
-}
-
-pub struct ResearchTransferStagedBlob {
-    store: ResearchTransferStore,
-    descriptor: ResearchTransferBlobDescriptor,
-    temp_name: Option<String>,
-    temp_path: Option<PathBuf>,
-}
-
-impl Drop for ResearchTransferStagedBlob {
-    fn drop(&mut self) {
-        if let Some(path) = self.temp_path.take() {
-            #[cfg(not(windows))]
-            let _ = std::fs::remove_file(path);
-            #[cfg(windows)]
-            if self.store.inner.windows_cache.remove_file(&path).is_err() {
-                self.store
-                    .inner
-                    .windows_poisoned
-                    .store(true, Ordering::Release);
-            }
-        }
-    }
-}
-
-impl ResearchTransferStagedBlob {
-    #[cfg(any(windows, test, not(unix)))]
-    fn remove_raced_temp(&self, temp_path: &Path) -> Result<(), PersistenceError> {
-        #[cfg(not(windows))]
-        std::fs::remove_file(temp_path)
-            .map_err(|error| io_error("transfer temp cleanup failed", error))?;
-        #[cfg(windows)]
-        self.store.windows_remove_temp(temp_path)?;
-        Ok(())
-    }
-
-    #[cfg(any(windows, test, not(unix)))]
-    fn validate_raced_existing(
-        &self,
-        mut existing: File,
-    ) -> Result<ResearchTransferBlobDescriptor, PersistenceError> {
-        let (length, hash) = hash_file(&mut existing, self.store.inner.config.buffer_bytes)?;
-        if length != self.descriptor.byte_len || hash != self.descriptor.sha256 {
-            return Err(integrity("raced transfer blob differs"));
-        }
-        Ok(self.descriptor.clone())
-    }
-
-    #[cfg(any(windows, test, not(unix)))]
-    fn finish_raced_publication(
-        &mut self,
-        temp_path: &Path,
-        existing: File,
-    ) -> Result<ResearchTransferBlobDescriptor, PersistenceError> {
-        self.remove_raced_temp(temp_path)?;
-        if self.temp_path.as_deref() == Some(temp_path) {
-            self.temp_path = None;
-            self.temp_name = None;
-        }
-        self.validate_raced_existing(existing)
-    }
-
-    #[cfg(not(unix))]
-    fn finish_raced_publication_after_take(
-        &self,
-        temp_path: &Path,
-        existing: File,
-    ) -> Result<ResearchTransferBlobDescriptor, PersistenceError> {
-        self.remove_raced_temp(temp_path)?;
-        self.validate_raced_existing(existing)
-    }
-
-    #[cfg(any(all(not(unix), not(windows)), test))]
-    fn attempt_non_unix_publication<R>(
-        &mut self,
-        temp_path: &Path,
-        final_path: &Path,
-        rename: R,
-    ) -> Result<Option<ResearchTransferBlobDescriptor>, PersistenceError>
-    where
-        R: FnOnce(&Path, &Path) -> std::io::Result<()>,
-    {
-        if let Err(publication_error) = rename(temp_path, final_path) {
-            return match File::open(final_path) {
-                Ok(existing) => self.finish_raced_publication(temp_path, existing).map(Some),
-                Err(validation_error) => {
-                    std::fs::remove_file(temp_path)
-                        .map_err(|error| io_error("transfer temp cleanup failed", error))?;
-                    Err(integrity(format!(
-                        "transfer publication failed: {publication_error}; destination validation open failed: {validation_error}"
-                    )))
-                }
-            };
-        }
-        Ok(None)
-    }
-
-    pub fn publish(mut self) -> Result<ResearchTransferBlobDescriptor, PersistenceError> {
-        #[cfg(windows)]
-        self.store.ensure_windows_not_poisoned()?;
-        let final_path = self.store.inner.blob_dir.join(&self.descriptor.sha256);
-        if self.temp_path.is_none() {
-            #[cfg(not(windows))]
-            let mut existing = File::open(&final_path)
-                .map_err(|error| io_error("existing transfer blob open failed", error))?;
-            #[cfg(windows)]
-            let mut existing = self
-                .store
-                .open_required_member(&final_path, "existing transfer blob open failed")?;
-            let (length, sha256) = hash_file(&mut existing, self.store.inner.config.buffer_bytes)?;
-            if length == self.descriptor.byte_len && sha256 == self.descriptor.sha256 {
-                return Ok(self.descriptor.clone());
-            }
-            return Err(integrity("existing transfer digest has different bytes"));
-        }
-        #[cfg(windows)]
-        let staged_temp_path = self
-            .temp_path
-            .clone()
-            .ok_or_else(|| integrity("staged transfer temp path is missing"))?;
-        let mut state = self
-            .store
-            .inner
-            .state
-            .lock()
-            .map_err(|_| integrity("transfer state mutex poisoned"))?;
-        #[cfg(windows)]
-        match self
-            .store
-            .try_open_member(&final_path, "raced transfer blob open failed")?
-        {
-            Some(existing) => {
-                drop(state);
-                return self.finish_raced_publication(&staged_temp_path, existing);
-            }
-            None => {}
-        }
-        let prospective_count = state.blob_count.checked_add(1).ok_or_else(|| {
-            limit(
-                "transfer blob count",
-                u64::MAX,
-                self.store.inner.config.max_blob_count as u64,
-            )
-        })?;
-        let prospective_bytes = state
-            .total_bytes
-            .checked_add(self.descriptor.byte_len)
-            .ok_or_else(|| {
-                limit(
-                    "transfer total bytes",
-                    u64::MAX,
-                    self.store.inner.config.max_total_bytes,
-                )
-            })?;
-        if prospective_count > self.store.inner.config.max_blob_count {
-            return Err(limit(
-                "transfer blob count",
-                prospective_count as u64,
-                self.store.inner.config.max_blob_count as u64,
-            ));
-        }
-        if prospective_bytes > self.store.inner.config.max_total_bytes {
-            return Err(limit(
-                "transfer total bytes",
-                prospective_bytes,
-                self.store.inner.config.max_total_bytes,
-            ));
-        }
-        let temp_name = self
-            .temp_name
-            .take()
-            .ok_or_else(|| integrity("staged transfer temp name is missing"))?;
-        let temp_path = self
-            .temp_path
-            .take()
-            .ok_or_else(|| integrity("staged transfer temp path is missing"))?;
-        #[cfg(unix)]
-        {
-            let parent = File::open(&self.store.inner.blob_dir)
-                .map_err(|error| io_error("transfer parent open failed", error))?;
-            match rustix::fs::renameat_with(
-                &parent,
-                Path::new(&temp_name),
-                &parent,
-                Path::new(&self.descriptor.sha256),
-                rustix::fs::RenameFlags::NOREPLACE,
-            ) {
-                Ok(()) => rustix::fs::fsync(&parent)
-                    .map_err(|error| integrity(format!("transfer parent fsync failed: {error}")))?,
-                Err(error) if error == rustix::io::Errno::EXIST => {
-                    std::fs::remove_file(&temp_path)
-                        .map_err(|error| io_error("transfer temp cleanup failed", error))?;
-                    let mut existing = File::open(&final_path)
-                        .map_err(|error| io_error("raced transfer blob open failed", error))?;
-                    let (length, hash) =
-                        hash_file(&mut existing, self.store.inner.config.buffer_bytes)?;
-                    if length != self.descriptor.byte_len || hash != self.descriptor.sha256 {
-                        return Err(integrity("raced transfer blob differs"));
-                    }
-                    return Ok(self.descriptor.clone());
-                }
-                Err(error) => {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(integrity(format!("transfer publication failed: {error}")));
-                }
-            }
-        }
-        #[cfg(windows)]
-        {
-            drop(temp_name);
-            match self
-                .store
-                .try_open_member(&final_path, "raced transfer blob open failed")
-            {
-                Ok(Some(existing)) => {
-                    return self.finish_raced_publication_after_take(&temp_path, existing);
-                }
-                Ok(None) => {}
-                Err(validation_error) => {
-                    return Err(self
-                        .store
-                        .windows_fail_after_temp_cleanup(&temp_path, validation_error));
-                }
-            }
-            if let Err(publication_error) = self
-                .store
-                .inner
-                .windows_cache
-                .publish_no_replace(&temp_path, &final_path)
-            {
-                let primary = integrity(format!(
-                    "Windows transfer publication failed: {publication_error}"
-                ));
-                if publication_error.final_may_be_visible() {
-                    return Err(self
-                        .store
-                        .windows_reject_published_final(&final_path, primary));
-                }
-                match self
-                    .store
-                    .try_open_member(&final_path, "raced transfer blob open failed")
-                {
-                    Ok(Some(existing)) => {
-                        return self.finish_raced_publication_after_take(&temp_path, existing);
-                    }
-                    Ok(None) => {}
-                    Err(validation_error) => {
-                        return Err(self.store.windows_fail_after_temp_cleanup(
-                            &temp_path,
-                            integrity(format!("{primary}; {validation_error}")),
-                        ));
-                    }
-                }
-                return Err(self
-                    .store
-                    .windows_fail_after_temp_cleanup(&temp_path, primary));
-            }
-        }
-        #[cfg(all(not(unix), not(windows)))]
-        {
-            drop(temp_name);
-            match File::open(&final_path) {
-                Ok(existing) => {
-                    return self.finish_raced_publication_after_take(&temp_path, existing);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    std::fs::remove_file(&temp_path)
-                        .map_err(|error| io_error("transfer temp cleanup failed", error))?;
-                    return Err(io_error("raced transfer blob open failed", error));
-                }
-            }
-            if let Some(descriptor) =
-                self.attempt_non_unix_publication(&temp_path, &final_path, std::fs::rename)?
-            {
-                return Ok(descriptor);
-            }
-        }
-        #[cfg(windows)]
-        let published_guard = {
-            let mut reopened = match self
-                .store
-                .open_required_member(&final_path, "published transfer reopen failed")
-            {
-                Ok(reopened) => reopened,
-                Err(error) => {
-                    return Err(self
-                        .store
-                        .windows_reject_published_final(&final_path, error));
-                }
-            };
-            match hash_file(&mut reopened, self.store.inner.config.buffer_bytes) {
-                Ok((length, hash))
-                    if length == self.descriptor.byte_len && hash == self.descriptor.sha256 =>
-                {
-                    reopened
-                }
-                Ok(_) => {
-                    drop(reopened);
-                    return Err(self.store.windows_reject_published_final(
-                        &final_path,
-                        integrity("published transfer blob failed revalidation"),
-                    ));
-                }
-                Err(error) => {
-                    drop(reopened);
-                    return Err(self
-                        .store
-                        .windows_reject_published_final(&final_path, error));
-                }
-            }
-        };
-        #[cfg(not(windows))]
-        {
-            let mut reopened = File::open(&final_path)
-                .map_err(|error| io_error("published transfer reopen failed", error))?;
-            let (length, hash) = hash_file(&mut reopened, self.store.inner.config.buffer_bytes)?;
-            if length != self.descriptor.byte_len || hash != self.descriptor.sha256 {
-                return Err(integrity("published transfer blob failed revalidation"));
-            }
-        }
-        state.blob_count = prospective_count;
-        state.total_bytes = prospective_bytes;
-        #[cfg(windows)]
-        drop(published_guard);
-        Ok(self.descriptor.clone())
-    }
-}
-
 #[cfg(not(windows))]
 fn ensure_root(root: &Path) -> Result<(), PersistenceError> {
     let metadata = std::fs::symlink_metadata(root)
-        .map_err(|error| io_error("transfer root metadata failed", error))?;
+        .map_err(|error| integrity(format!("transfer root metadata failed: {error}")))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err(PersistenceError::ResearchUnsupportedFilesystem(
             "transfer root must be a real directory".into(),
@@ -721,7 +322,7 @@ fn ensure_root(root: &Path) -> Result<(), PersistenceError> {
     }
     let canonical = root
         .canonicalize()
-        .map_err(|error| io_error("transfer root canonicalization failed", error))?;
+        .map_err(|error| integrity(format!("transfer root canonicalization failed: {error}")))?;
     if canonical != root {
         return Err(PersistenceError::ResearchUnsupportedFilesystem(
             "transfer root must already be normalized".into(),
@@ -739,208 +340,55 @@ fn ensure_root(root: &Path) -> Result<(), PersistenceError> {
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn create_store_dir(path: &Path) -> Result<(), PersistenceError> {
-    if !path.exists() {
-        std::fs::create_dir(path)
-            .map_err(|error| io_error("transfer directory creation failed", error))?;
-        #[cfg(unix)]
+#[derive(Clone)]
+pub struct ResearchTransferStore {
+    store: BlobStore,
+    max_blob_bytes: u64,
+}
+
+pub struct ResearchTransferStagedBlob {
+    staged: StagedBlob,
+    descriptor: ResearchTransferBlobDescriptor,
+}
+
+impl ResearchTransferStagedBlob {
+    pub fn publish(self) -> Result<ResearchTransferBlobDescriptor, PersistenceError> {
+        let outcome = self
+            .staged
+            .publish()
+            .map_err(|error| map_blob_error("transfer publish", error))?;
+        let verified = match outcome {
+            BlobPublishOutcome::Published(desc) | BlobPublishOutcome::AlreadyExists(desc) => desc,
+        };
+        if verified.byte_len != self.descriptor.byte_len
+            || verified.sha256 != self.descriptor.sha256
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-                .map_err(|error| io_error("transfer directory chmod failed", error))?;
+            return Err(integrity("published transfer blob failed revalidation"));
         }
+        Ok(self.descriptor)
     }
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| io_error("transfer directory metadata failed", error))?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(PersistenceError::ResearchUnsupportedFilesystem(
-            "transfer layout member is not a real directory".into(),
-        ));
-    }
-    Ok(())
 }
 
 impl ResearchTransferStore {
-    #[cfg(windows)]
-    fn ensure_windows_not_poisoned(&self) -> Result<(), PersistenceError> {
-        if self.inner.windows_poisoned.load(Ordering::Acquire)
-            || self.inner.windows_cache.cleanup_poisoned()
-        {
-            return Err(integrity(
-                "Windows transfer cache is poisoned after an unconfirmed cleanup",
-            ));
-        }
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    fn windows_remove_temp(&self, path: &Path) -> Result<(), PersistenceError> {
-        self.inner.windows_cache.remove_file(path).map_err(|error| {
-            self.inner.windows_poisoned.store(true, Ordering::Release);
-            integrity(format!(
-                "Windows transfer temp cleanup failed and poisoned the cache: {error}"
-            ))
-        })
-    }
-
-    #[cfg(windows)]
-    fn windows_fail_after_temp_cleanup(
-        &self,
-        path: &Path,
-        primary: PersistenceError,
-    ) -> PersistenceError {
-        match self.windows_remove_temp(path) {
-            Ok(()) => primary,
-            Err(cleanup) => integrity(format!("{primary}; {cleanup}")),
-        }
-    }
-
-    #[cfg(windows)]
-    fn windows_reject_published_final(
-        &self,
-        path: &Path,
-        primary: PersistenceError,
-    ) -> PersistenceError {
-        match self.inner.windows_cache.remove_file(path) {
-            Ok(()) => primary,
-            Err(cleanup) => {
-                self.inner.windows_poisoned.store(true, Ordering::Release);
-                integrity(format!(
-                    "{primary}; invalid published member cleanup failed and poisoned the cache: {cleanup}"
-                ))
-            }
-        }
-    }
-
     pub fn open(config: &ResearchTransferStoreConfig) -> Result<Self, PersistenceError> {
         config.validate()?;
         #[cfg(not(windows))]
         ensure_root(&config.root)?;
         #[cfg(windows)]
-        let mut windows_cache = crate::fs::windows::WindowsCacheContext::open(&config.root)
-            .map_err(|error| PersistenceError::ResearchUnsupportedFilesystem(error))?;
-        let blobs = config.root.join("blobs");
-        let blob_dir = blobs.join("sha256");
-        #[cfg(not(windows))]
         {
-            create_store_dir(&blobs)?;
-            create_store_dir(&blob_dir)?;
-        }
-        #[cfg(windows)]
-        {
-            windows_cache
-                .create_or_open_directory(&blobs)
-                .map_err(PersistenceError::ResearchUnsupportedFilesystem)?;
-            windows_cache
-                .create_or_open_directory(&blob_dir)
+            let _windows_guard = crate::fs::windows::WindowsCacheContext::open(&config.root)
                 .map_err(PersistenceError::ResearchUnsupportedFilesystem)?;
         }
-        let mut blob_count = 0usize;
-        let mut total_bytes = 0u64;
-        #[cfg(not(windows))]
-        let entries = std::fs::read_dir(&blob_dir)
-            .map_err(|error| io_error("transfer directory scan failed", error))?;
-        #[cfg(windows)]
-        let entries = windows_cache
-            .read_directory(&blob_dir)
-            .map_err(PersistenceError::ResearchUnsupportedFilesystem)?;
-        for entry in entries {
-            let entry = entry.map_err(|error| io_error("transfer entry read failed", error))?;
-            let name = entry.file_name();
-            let name = name
-                .to_str()
-                .ok_or_else(|| integrity("non-UTF8 transfer entry"))?;
-            if name.starts_with(".blob.") && name.ends_with(".tmp") {
-                #[cfg(windows)]
-                {
-                    let stale = windows_cache
-                        .open_stale_temp(&entry.path())
-                        .map_err(PersistenceError::ResearchUnsupportedFilesystem)?;
-                    drop(stale);
-                    windows_cache
-                        .remove_file(&entry.path())
-                        .map_err(PersistenceError::ResearchUnsupportedFilesystem)?;
-                }
-                #[cfg(not(windows))]
-                std::fs::remove_file(entry.path())
-                    .map_err(|error| io_error("stale transfer temp removal failed", error))?;
-                continue;
-            }
-            if !valid_sha256(name) {
-                return Err(integrity("foreign transfer-store entry"));
-            }
-            #[cfg(not(windows))]
-            let metadata = entry
-                .metadata()
-                .map_err(|error| io_error("transfer entry metadata failed", error))?;
-            #[cfg(windows)]
-            let metadata = windows_cache
-                .open_file(&entry.path())
-                .map_err(PersistenceError::ResearchUnsupportedFilesystem)?
-                .metadata()
-                .map_err(|error| io_error("transfer entry metadata failed", error))?;
-            if !metadata.is_file() || metadata.len() == 0 {
-                return Err(integrity("transfer blob is not a nonempty regular file"));
-            }
-            blob_count = blob_count.checked_add(1).ok_or_else(|| {
-                limit(
-                    "transfer blob count",
-                    u64::MAX,
-                    config.max_blob_count as u64,
-                )
-            })?;
-            total_bytes = total_bytes
-                .checked_add(metadata.len())
-                .ok_or_else(|| limit("transfer total bytes", u64::MAX, config.max_total_bytes))?;
-        }
-        if blob_count > config.max_blob_count {
-            return Err(limit(
-                "transfer blob count",
-                blob_count as u64,
-                config.max_blob_count as u64,
-            ));
-        }
-        if total_bytes > config.max_total_bytes {
-            return Err(limit(
-                "transfer total bytes",
-                total_bytes,
-                config.max_total_bytes,
-            ));
-        }
+        let store = BlobStore::open(&config.to_blob_store_config())
+            .map_err(|error| map_blob_error("transfer open", error))?;
         Ok(Self {
-            inner: Arc::new(TransferInner {
-                config: config.clone(),
-                blob_dir,
-                state: Mutex::new(TransferState {
-                    blob_count,
-                    total_bytes,
-                }),
-                #[cfg(windows)]
-                windows_cache,
-                #[cfg(windows)]
-                windows_poisoned: AtomicBool::new(false),
-            }),
+            store,
+            max_blob_bytes: config.max_blob_bytes,
         })
     }
 
-    #[cfg(windows)]
-    fn try_open_member(&self, path: &Path, _stage: &str) -> Result<Option<File>, PersistenceError> {
-        self.inner
-            .windows_cache
-            .try_open_file(path)
-            .map_err(PersistenceError::ResearchUnsupportedFilesystem)
-    }
-
-    #[cfg(windows)]
-    fn open_required_member(&self, path: &Path, stage: &str) -> Result<File, PersistenceError> {
-        self.try_open_member(path, stage)?
-            .ok_or_else(|| io_error(stage, std::io::Error::from(std::io::ErrorKind::NotFound)))
-    }
-
-    #[cfg(target_os = "linux")]
     pub fn root(&self) -> &Path {
-        &self.inner.config.root
+        self.store.root()
     }
 
     pub fn admit<R: Read>(
@@ -956,144 +404,16 @@ impl ResearchTransferStore {
         descriptor: &ResearchTransferBlobDescriptor,
         reader: &mut R,
     ) -> Result<ResearchTransferStagedBlob, PersistenceError> {
-        #[cfg(windows)]
-        self.ensure_windows_not_poisoned()?;
-        descriptor.validate(self.inner.config.max_blob_bytes)?;
-        let final_path = self.inner.blob_dir.join(&descriptor.sha256);
-        #[cfg(not(windows))]
-        let existing = if final_path.exists() {
-            Some(
-                File::open(&final_path)
-                    .map_err(|error| io_error("existing transfer blob open failed", error))?,
-            )
-        } else {
-            None
-        };
-        #[cfg(windows)]
-        let existing = self.try_open_member(&final_path, "existing transfer blob open failed")?;
-        if let Some(mut existing) = existing {
-            let (length, sha256) = hash_file(&mut existing, self.inner.config.buffer_bytes)?;
-            if length == descriptor.byte_len && sha256 == descriptor.sha256 {
-                return Ok(ResearchTransferStagedBlob {
-                    store: self.clone(),
-                    descriptor: descriptor.clone(),
-                    temp_name: None,
-                    temp_path: None,
-                });
-            }
-            return Err(integrity("existing transfer digest has different bytes"));
-        }
-        let state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| integrity("transfer state mutex poisoned"))?;
-        let prospective_count = state.blob_count.checked_add(1).ok_or_else(|| {
-            limit(
-                "transfer blob count",
-                u64::MAX,
-                self.inner.config.max_blob_count as u64,
-            )
-        })?;
-        let prospective_bytes = state
-            .total_bytes
-            .checked_add(descriptor.byte_len)
-            .ok_or_else(|| {
-                limit(
-                    "transfer total bytes",
-                    u64::MAX,
-                    self.inner.config.max_total_bytes,
-                )
-            })?;
-        if prospective_count > self.inner.config.max_blob_count {
-            return Err(limit(
-                "transfer blob count",
-                prospective_count as u64,
-                self.inner.config.max_blob_count as u64,
-            ));
-        }
-        if prospective_bytes > self.inner.config.max_total_bytes {
-            return Err(limit(
-                "transfer total bytes",
-                prospective_bytes,
-                self.inner.config.max_total_bytes,
-            ));
-        }
-        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temp_name = format!(".blob.{}.{}.tmp", std::process::id(), sequence);
-        let temp_path = self.inner.blob_dir.join(&temp_name);
-        #[cfg(not(windows))]
-        let mut temp = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&temp_path)
-            .map_err(|error| io_error("transfer temp creation failed", error))?;
-        #[cfg(windows)]
-        let mut temp = self
-            .inner
-            .windows_cache
-            .create_temp(&temp_path)
-            .map_err(PersistenceError::ResearchUnsupportedFilesystem)?;
-        let mut buffer = Vec::new();
-        if buffer
-            .try_reserve_exact(self.inner.config.buffer_bytes)
-            .is_err()
-        {
-            let error = limit(
-                "transfer buffer bytes",
-                self.inner.config.buffer_bytes as u64,
-                self.inner.config.max_task_allocation_bytes as u64,
-            );
-            #[cfg(windows)]
-            {
-                drop(temp);
-                return Err(self.windows_fail_after_temp_cleanup(&temp_path, error));
-            }
-            #[cfg(not(windows))]
-            return Err(error);
-        }
-        buffer.resize(self.inner.config.buffer_bytes, 0);
-        let write_result = hash_reader(reader, &mut buffer, descriptor.byte_len, &mut temp);
-        let (observed, sha256) = match write_result {
-            Ok(value) => value,
-            Err(error) => {
-                drop(temp);
-                #[cfg(windows)]
-                return Err(self.windows_fail_after_temp_cleanup(&temp_path, error));
-                #[cfg(not(windows))]
-                let _ = std::fs::remove_file(&temp_path);
-                #[cfg(not(windows))]
-                return Err(error);
-            }
-        };
-        if observed != descriptor.byte_len || sha256 != descriptor.sha256 {
-            drop(temp);
-            let error = integrity("transfer length or SHA-256 mismatch");
-            #[cfg(windows)]
-            return Err(self.windows_fail_after_temp_cleanup(&temp_path, error));
-            #[cfg(not(windows))]
-            {
-                let _ = std::fs::remove_file(&temp_path);
-                return Err(error);
-            }
-        }
-        #[cfg(not(windows))]
-        temp.sync_all()
-            .map_err(|error| io_error("transfer temp fsync failed", error))?;
-        #[cfg(windows)]
-        if let Err(error) = temp.sync_all() {
-            drop(temp);
-            let error = io_error("transfer temp FlushFileBuffers failed", error);
-            return Err(self.windows_fail_after_temp_cleanup(&temp_path, error));
-        }
-        drop(temp);
-        drop(state);
+        descriptor.validate(self.max_blob_bytes)?;
+        let expected = BlobDescriptor::new(descriptor.sha256.clone(), descriptor.byte_len)
+            .map_err(|error| map_blob_error("transfer descriptor", error))?;
+        let staged = self
+            .store
+            .stage(Some(&expected), reader)
+            .map_err(|error| map_blob_error("transfer stage", error))?;
         Ok(ResearchTransferStagedBlob {
-            store: self.clone(),
+            staged,
             descriptor: descriptor.clone(),
-            temp_name: Some(temp_name),
-            temp_path: Some(temp_path),
         })
     }
 
@@ -1101,28 +421,14 @@ impl ResearchTransferStore {
         &self,
         descriptor: &ResearchTransferBlobDescriptor,
     ) -> Result<File, PersistenceError> {
-        #[cfg(windows)]
-        self.ensure_windows_not_poisoned()?;
-        descriptor.validate(self.inner.config.max_blob_bytes)?;
-        let path = self.inner.blob_dir.join(&descriptor.sha256);
-        #[cfg(not(windows))]
-        let mut file = File::open(path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                PersistenceError::NotFound
-            } else {
-                io_error("transfer blob open failed", error)
-            }
-        })?;
-        #[cfg(windows)]
-        let mut file = self
-            .try_open_member(&path, "transfer blob open failed")?
-            .ok_or(PersistenceError::NotFound)?;
-        let (length, hash) = hash_file(&mut file, self.inner.config.buffer_bytes)?;
-        if length != descriptor.byte_len || hash != descriptor.sha256 {
+        descriptor.validate(self.max_blob_bytes)?;
+        let (verified, file) = self
+            .store
+            .open_verified(&descriptor.sha256, self.max_blob_bytes)
+            .map_err(|error| map_blob_error("transfer open_blob", error))?;
+        if verified.byte_len != descriptor.byte_len || verified.sha256 != descriptor.sha256 {
             return Err(integrity("transfer blob failed descriptor validation"));
         }
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| io_error("transfer blob rewind failed", error))?;
         Ok(file)
     }
 }
@@ -1130,6 +436,8 @@ impl ResearchTransferStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::sync::Arc;
 
     fn root() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
@@ -1185,7 +493,6 @@ mod tests {
         assert_eq!(reopened, bytes);
     }
 
-    #[cfg(windows)]
     #[test]
     fn distributed_mining_transfer_blob_staged_race_deduplicated() {
         let root = root();
@@ -1224,12 +531,18 @@ mod tests {
         assert_eq!(first.join().unwrap().unwrap(), descriptor);
         assert_eq!(second.join().unwrap().unwrap(), descriptor);
 
-        let entries = std::fs::read_dir(&store.inner.blob_dir)
+        let entries = std::fs::read_dir(store.root().join("blobs/sha256"))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].file_name(), descriptor.sha256.as_str());
+        assert_eq!(
+            std::fs::read_dir(store.root().join("staging"))
+                .unwrap()
+                .count(),
+            0
+        );
         let mut reopened = Vec::new();
         store
             .open_blob(&descriptor)
@@ -1240,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn distributed_mining_transfer_non_unix_rename_race_exact_deduplicated() {
+    fn distributed_mining_transfer_raced_destination_exact_deduplicated() {
         let root = root();
         let canonical_root = admitted_root(&root);
         let config = ResearchTransferStoreConfig {
@@ -1259,77 +572,23 @@ mod tests {
             byte_len: bytes.len() as u64,
             media_type: ResearchTransferMediaType::MineDiscoveryResult,
         };
-        let mut staged = store.stage(&descriptor, &mut bytes.as_slice()).unwrap();
-        let temp_path = staged.temp_path.clone().unwrap();
-        let final_path = store.inner.blob_dir.join(&descriptor.sha256);
+        let staged = store.stage(&descriptor, &mut bytes.as_slice()).unwrap();
+        let final_path = store.root().join("blobs/sha256").join(&descriptor.sha256);
+        std::fs::write(&final_path, bytes).unwrap();
 
-        let result = staged
-            .attempt_non_unix_publication(&temp_path, &final_path, |source, destination| {
-                std::fs::copy(source, destination)?;
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "injected raced destination",
-                ))
-            })
-            .unwrap();
-
-        assert_eq!(result, Some(descriptor));
-        assert!(!temp_path.exists());
+        let published = staged.publish().unwrap();
+        assert_eq!(published, descriptor);
+        assert_eq!(
+            std::fs::read_dir(store.root().join("staging"))
+                .unwrap()
+                .count(),
+            0
+        );
         assert_eq!(std::fs::read(final_path).unwrap(), bytes);
     }
 
     #[test]
-    fn distributed_mining_transfer_non_unix_rename_race_different_rejected() {
-        let root = root();
-        let canonical_root = admitted_root(&root);
-        let config = ResearchTransferStoreConfig {
-            root: canonical_root,
-            max_blob_bytes: 1024,
-            max_total_bytes: 2048,
-            max_blob_count: 2,
-            buffer_bytes: 4096,
-            max_task_allocation_bytes: 8192,
-        };
-        let store = ResearchTransferStore::open(&config).unwrap();
-        let bytes = b"authentic-owner-bytes";
-        let descriptor = ResearchTransferBlobDescriptor {
-            format_version: 1,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
-            byte_len: bytes.len() as u64,
-            media_type: ResearchTransferMediaType::MineDiscoveryResult,
-        };
-        let mut staged = store.stage(&descriptor, &mut bytes.as_slice()).unwrap();
-        let temp_path = staged.temp_path.clone().unwrap();
-        let final_path = store.inner.blob_dir.join(&descriptor.sha256);
-        let different = b"different-owner-bytes";
-
-        let error = staged
-            .attempt_non_unix_publication(&temp_path, &final_path, |source, destination| {
-                assert_eq!(std::fs::read(source)?, bytes);
-                let mut raced = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(destination)?;
-                raced.write_all(different)?;
-                raced.sync_all()?;
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "injected raced destination",
-                ))
-            })
-            .unwrap_err();
-
-        assert_eq!(
-            error,
-            PersistenceError::TransferIntegrity("raced transfer blob differs".into())
-        );
-        assert!(!temp_path.exists());
-        assert_eq!(std::fs::read(final_path).unwrap(), different);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn distributed_mining_transfer_windows_collision_mismatch_rejects_and_cleans_temp() {
+    fn distributed_mining_transfer_collision_mismatch_rejects_and_cleans_temp() {
         let root = root();
         let bytes = b"authentic-owner-bytes";
         let config = ResearchTransferStoreConfig {
@@ -1348,25 +607,32 @@ mod tests {
             media_type: ResearchTransferMediaType::MineDiscoveryResult,
         };
         let staged = store.stage(&descriptor, &mut bytes.as_slice()).unwrap();
-        let temp_path = staged.temp_path.clone().unwrap();
-        let final_path = store.inner.blob_dir.join(&descriptor.sha256);
+        let final_path = store.root().join("blobs/sha256").join(&descriptor.sha256);
         let different = b"different-owner-bytes";
-        let mut collision = store.inner.windows_cache.create_temp(&final_path).unwrap();
+        let mut collision = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&final_path)
+            .unwrap();
         collision.write_all(different).unwrap();
         collision.sync_all().unwrap();
         drop(collision);
 
+        assert!(matches!(
+            staged.publish(),
+            Err(PersistenceError::TransferIntegrity(_))
+        ));
         assert_eq!(
-            staged.publish().unwrap_err(),
-            PersistenceError::TransferIntegrity("raced transfer blob differs".into())
+            std::fs::read_dir(store.root().join("staging"))
+                .unwrap()
+                .count(),
+            0
         );
-        assert!(!temp_path.exists());
         assert_eq!(std::fs::read(final_path).unwrap(), different);
     }
 
-    #[cfg(windows)]
     #[test]
-    fn distributed_mining_transfer_windows_restart_cleans_exclusive_stale_temp() {
+    fn distributed_mining_transfer_restart_cleans_stale_temp() {
         let root = root();
         let config = ResearchTransferStoreConfig {
             root: admitted_root(&root),
@@ -1377,8 +643,12 @@ mod tests {
             max_task_allocation_bytes: 8192,
         };
         let store = ResearchTransferStore::open(&config).unwrap();
-        let stale_path = store.inner.blob_dir.join(".blob.restart.tmp");
-        let mut stale = store.inner.windows_cache.create_temp(&stale_path).unwrap();
+        let stale_path = store.root().join("staging").join(".blob.restart.tmp");
+        let mut stale = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stale_path)
+            .unwrap();
         stale
             .write_all(b"interrupted-authentic-owner-bytes")
             .unwrap();
@@ -1388,6 +658,6 @@ mod tests {
 
         let reopened = ResearchTransferStore::open(&config).unwrap();
         assert!(!stale_path.exists());
-        assert_eq!(reopened.inner.state.lock().unwrap().blob_count, 0);
+        assert_eq!(reopened.store.stats().unwrap().0, 0);
     }
 }

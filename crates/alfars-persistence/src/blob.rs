@@ -20,11 +20,10 @@ use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::atomic::{StaleCleanupConfig, StaleEntryPattern, cleanup_stale_entries_nofollow};
+use crate::atomic::cleanup_closed_temp_files_nofollow;
 use crate::error::PersistenceError;
 
 const MIN_BUFFER_BYTES: usize = 4_096;
@@ -167,9 +166,10 @@ impl StagedBlob {
     pub fn publish(mut self) -> Result<BlobPublishOutcome, PersistenceError> {
         let Some(temp_name) = self.temp_name.take() else {
             // Fast-path hit during `stage()`: re-verify on-disk bytes before returning.
-            let (verified, _file) = self
-                .store
-                .open_verified(&self.descriptor.sha256, self.descriptor.byte_len)?;
+            let (verified, _file) = self.store.open_verified(
+                &self.descriptor.sha256,
+                self.store.inner.config.max_blob_bytes,
+            )?;
             if verified != self.descriptor {
                 return Err(PersistenceError::Integrity(format!(
                     "existing blob {} descriptor mismatch during publish",
@@ -183,9 +183,10 @@ impl StagedBlob {
         // Check whether blob already exists before attempting rename.
         if self.store.blob_exists_on_disk(&self.descriptor.sha256)? {
             let _ = self.store.unlink_staging_temp(&temp_name);
-            let (verified, _file) = self
-                .store
-                .open_verified(&self.descriptor.sha256, self.descriptor.byte_len)?;
+            let (verified, _file) = self.store.open_verified(
+                &self.descriptor.sha256,
+                self.store.inner.config.max_blob_bytes,
+            )?;
             if verified != self.descriptor {
                 return Err(PersistenceError::Integrity(format!(
                     "existing blob {} mismatch on publish",
@@ -224,9 +225,10 @@ impl StagedBlob {
         {
             Ok(()) => {
                 self.store.sync_blobs_dir()?;
-                let (verified, _file) = self
-                    .store
-                    .open_verified(&self.descriptor.sha256, self.descriptor.byte_len)?;
+                let (verified, _file) = self.store.open_verified(
+                    &self.descriptor.sha256,
+                    self.store.inner.config.max_blob_bytes,
+                )?;
                 if verified != self.descriptor {
                     return Err(PersistenceError::Integrity(format!(
                         "post-publish verification failed for blob {}",
@@ -239,9 +241,10 @@ impl StagedBlob {
             }
             Err(PersistenceError::AlreadyExists(_)) => {
                 let _ = self.store.unlink_staging_temp(&temp_name);
-                let (verified, _file) = self
-                    .store
-                    .open_verified(&self.descriptor.sha256, self.descriptor.byte_len)?;
+                let (verified, _file) = self.store.open_verified(
+                    &self.descriptor.sha256,
+                    self.store.inner.config.max_blob_bytes,
+                )?;
                 if verified != self.descriptor {
                     return Err(PersistenceError::Integrity(format!(
                         "concurrently published blob {} failed content verification",
@@ -369,18 +372,12 @@ impl BlobStore {
         }
 
         // Clean crash-residual temp files exclusively inside `<root>/staging/`.
-        let cleanup_cfg = StaleCleanupConfig {
-            patterns: vec![StaleEntryPattern::PrefixSuffix {
-                prefix: STAGE_TEMP_PREFIX.to_owned(),
-                suffix: STAGE_TEMP_SUFFIX.to_owned(),
-            }],
-            max_entries: MAX_STALE_STAGE_CLEANUP,
-            reject_foreign_entries: true,
-            max_file_bytes: None,
-            min_age: Duration::ZERO,
-            allow_remove_symlink_entry: false,
-        };
-        let _ = cleanup_stale_entries_nofollow(&staging_dir, &cleanup_cfg)?;
+        cleanup_closed_temp_files_nofollow(
+            &staging_dir,
+            STAGE_TEMP_PREFIX,
+            STAGE_TEMP_SUFFIX,
+            MAX_STALE_STAGE_CLEANUP,
+        )?;
 
         // Audit closed-shape `<root>/blobs/sha256/` and compute initial quota accounting.
         let initial_quota = scan_existing_blobs(&blobs_dir, config)?;
@@ -437,7 +434,8 @@ impl BlobStore {
                 )));
             }
             if self.blob_exists_on_disk(&exp.sha256)? {
-                let (verified, _file) = self.open_verified(&exp.sha256, exp.byte_len)?;
+                let (verified, _file) =
+                    self.open_verified(&exp.sha256, self.inner.config.max_blob_bytes)?;
                 if &verified != exp {
                     return Err(PersistenceError::Integrity(format!(
                         "existing blob {} does not match expected descriptor",
@@ -480,9 +478,7 @@ impl BlobStore {
 
         let temp_name = next_stage_temp_name();
         let mut temp_file = self.create_staging_temp(&temp_name)?;
-        let max_allowed = expected
-            .map(|e| e.byte_len.min(self.inner.config.max_blob_bytes))
-            .unwrap_or(self.inner.config.max_blob_bytes);
+        let max_blob_bytes = self.inner.config.max_blob_bytes;
 
         let stream_result = (|| -> Result<BlobDescriptor, PersistenceError> {
             let mut buf = allocate_io_buffer(self.inner.config.buffer_bytes)?;
@@ -500,9 +496,17 @@ impl BlobStore {
                     .ok_or_else(|| {
                         PersistenceError::LimitExceeded("blob staged length overflow".into())
                     })?;
-                if observed > max_allowed {
+                if observed > max_blob_bytes {
                     return Err(PersistenceError::LimitExceeded(format!(
-                        "blob stream length {observed} exceeds limit {max_allowed}"
+                        "blob stream length {observed} exceeds max_blob_bytes {max_blob_bytes}"
+                    )));
+                }
+                if let Some(exp) = expected
+                    && observed > exp.byte_len
+                {
+                    return Err(PersistenceError::Integrity(format!(
+                        "blob stream length {observed} exceeds expected byte_len {}",
+                        exp.byte_len
                     )));
                 }
                 temp_file.write_all(&buf[..n]).map_err(|error| {
@@ -660,7 +664,7 @@ impl BlobStore {
                 if reachable.contains(name) {
                     kept += 1;
                 } else {
-                    to_delete.push((name.clone(), meta.size));
+                    to_delete.push((name.clone(), meta.size_u64()));
                 }
             }
 
@@ -1002,21 +1006,22 @@ fn scan_existing_blobs(
                 )));
             }
             let meta = dir.stat_nofollow(&name)?;
-            if meta.is_symlink || !meta.is_file || meta.nlink != 1 || meta.size == 0 {
+            let size = meta.size_u64();
+            if meta.is_symlink || !meta.is_file || meta.nlink != 1 || size == 0 {
                 return Err(PersistenceError::Integrity(format!(
                     "invalid blob entry {name:?} in blobs/sha256"
                 )));
             }
-            if meta.size > config.max_blob_bytes {
+            if size > config.max_blob_bytes {
                 return Err(PersistenceError::LimitExceeded(format!(
-                    "existing blob {name} length {} exceeds max_blob_bytes {}",
-                    meta.size, config.max_blob_bytes
+                    "existing blob {name} length {size} exceeds max_blob_bytes {}",
+                    config.max_blob_bytes
                 )));
             }
             state.blob_count = state.blob_count.checked_add(1).ok_or_else(|| {
                 PersistenceError::LimitExceeded("existing blob count overflow".into())
             })?;
-            state.total_bytes = state.total_bytes.checked_add(meta.size).ok_or_else(|| {
+            state.total_bytes = state.total_bytes.checked_add(size).ok_or_else(|| {
                 PersistenceError::LimitExceeded("existing blob total bytes overflow".into())
             })?;
         }

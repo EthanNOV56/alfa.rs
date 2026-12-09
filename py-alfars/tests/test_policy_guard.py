@@ -170,8 +170,23 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars_persistence::legacy::lab_compat",
     ):
         assert prefix not in cfg["architecture"].get("legacy_internal_seams", {})
-    for core_type in ("WindowsCacheContext", "UnixDirFd", "UnixStat", "UnixFsStat"):
+    for core_type in (
+        "WindowsCacheContext",
+        "UnixDirectoryChain",
+        "UnixStat",
+        "UnixFsStat",
+        "ExclusiveFileLock",
+    ):
         assert core_type in cfg["architecture"]["legacy_forbid_inherent_impls"][
+            "crates/alfars-persistence/src/legacy"
+        ]
+    for pruned_type in (
+        "FileLockSet",
+        "SharedFileLock",
+        "UnixDirFd",
+        "Lz4StreamDecoder",
+    ):
+        assert pruned_type not in cfg["architecture"]["legacy_forbid_inherent_impls"][
             "crates/alfars-persistence/src/legacy"
         ]
 

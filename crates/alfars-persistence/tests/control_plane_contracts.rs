@@ -10,10 +10,8 @@ use std::path::Path;
 use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic, write_with_atomic};
 use alfars_persistence::blob::{BlobPublishOutcome, BlobStore, BlobStoreConfig, BlobSweepReport};
 use alfars_persistence::compress::{
-    CompressionLevel, Lz4StreamEncoder, compress_block, decompress_block_bounded,
-    decompress_block_exact, read_stream_bounded,
+    CompressionLevel, Lz4StreamEncoder, compress_block, decompress_block_exact, read_stream_bounded,
 };
-use alfars_persistence::fs::read_regular_nofollow;
 use alfars_persistence::wal::{WalConfig, WalOpenMode, WalSeq, WalStore, WalSyncPolicy};
 use alfars_persistence::{Checkpoint, CheckpointStore, PersistenceError};
 
@@ -30,15 +28,10 @@ fn compress_and_atomic_write_roundtrip_with_decompression_bomb_interception() {
 
     let block_path = tmp.path().join("slice.lz4blk");
     write_bytes_atomic(&block_path, &compressed_block, &opts).expect("atomic write block");
-    let on_disk_block =
-        read_regular_nofollow(tmp.path(), "slice.lz4blk", 1024 * 1024).expect("read block");
+    let on_disk_block = std::fs::read(&block_path).expect("read block");
     assert_eq!(on_disk_block, compressed_block);
     assert_eq!(
         decompress_block_exact(&on_disk_block, payload.len(), payload.len()).expect("exact decode"),
-        payload
-    );
-    assert_eq!(
-        decompress_block_bounded(&on_disk_block, payload.len() * 2).expect("bounded decode"),
         payload
     );
 
@@ -57,8 +50,7 @@ fn compress_and_atomic_write_roundtrip_with_decompression_bomb_interception() {
     })
     .expect("atomically publish compressed 2 MiB zero bomb");
 
-    let on_disk_bomb =
-        read_regular_nofollow(tmp.path(), "bomb.lz4", 1024 * 1024).expect("read bomb file");
+    let on_disk_bomb = std::fs::read(&bomb_path).expect("read bomb file");
     assert!(
         on_disk_bomb.len() < 32 * 1024,
         "2 MiB zero stream should compress tightly on disk"
@@ -82,8 +74,7 @@ fn compress_and_atomic_write_roundtrip_with_decompression_bomb_interception() {
         compress_block(&block_bomb_plain, CompressionLevel::Fast).expect("compress 1 MiB bomb");
     let block_bomb_path = tmp.path().join("block_bomb.lz4blk");
     write_bytes_atomic(&block_bomb_path, &block_bomb, &opts).expect("atomic write block bomb");
-    let read_bomb =
-        read_regular_nofollow(tmp.path(), "block_bomb.lz4blk", 1024 * 1024).expect("read bomb");
+    let read_bomb = std::fs::read(&block_bomb_path).expect("read bomb");
     assert!(matches!(
         decompress_block_exact(&read_bomb, block_bomb_plain.len(), 16 * 1024),
         Err(PersistenceError::DecompressionLimitExceeded {

@@ -95,11 +95,9 @@ pub fn distributed_persistence_error(error: PersistenceError) -> LabError {
         | PersistenceError::RecoveryRequired(_)
         | PersistenceError::ResearchWriteIndeterminate(_)
         | PersistenceError::WriteIndeterminate(_) => DistributedResearchErrorCode::Integrity,
-        PersistenceError::StorageUnavailable
-        | PersistenceError::WarehouseNotConfigured
-        | PersistenceError::AtomicWriteFailed
-        | PersistenceError::ResearchIo(_)
-        | PersistenceError::Io(_) => DistributedResearchErrorCode::CoordinatorUnavailable,
+        PersistenceError::ResearchIo(_) | PersistenceError::Io(_) => {
+            DistributedResearchErrorCode::CoordinatorUnavailable
+        }
         PersistenceError::Internal(_) => DistributedResearchErrorCode::Internal,
     };
     distributed_error(code, detail)

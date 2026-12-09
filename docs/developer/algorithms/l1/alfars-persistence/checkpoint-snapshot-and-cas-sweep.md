@@ -100,7 +100,7 @@ Removing the 14 dead `StoreState` fields collapses both the wire format and reta
 1. Validate caller `expected` descriptor (if provided) and fast-path check whether `<root>/blobs/sha256/<digest>` already exists:
    - If present, stream-hash existing file in `buffer_bytes` chunks (`4 KiB..1 MiB`). If identical → return `StagedBlob { temp_path: None }` (zero write I/O). If different → fail closed `Err(Integrity)`.
 2. Check prospective quota `(blob_count + 1, total_bytes + expected_len)` under state mutex; reject early if over limit.
-3. Open exclusive sibling temp `.blob.<pid>.<seq>.tmp` (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` / `WindowsCacheContext::create_temp`).
+3. Open exclusive temp `.blob.<pid>.<seq>.<nonce>.tmp` inside `<root>/staging/` (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` on Unix; `OpenOptions::create_new(true)` + `FILE_FLAG_OPEN_REPARSE_POINT` under revalidated `WindowsStableDirectory` on Windows).
 4. Allocate fixed chunk buffer `buffer_bytes` via `try_reserve_exact` (constant memory independent of blob size).
 5. **Single-Pass Loop**: Read chunk → check cumulative `observed <= max_blob_bytes` (and `<= expected.byte_len`) → `temp.write_all(chunk)` → `sha256.update(chunk)`.
 6. Finalize digest; verify `observed >= 1` and matches `expected` (if provided). Call `temp.sync_all()` and close handle.

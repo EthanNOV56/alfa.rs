@@ -21,6 +21,12 @@ use sha2::{Digest, Sha256};
 
 use crate::StoreState;
 use crate::error::PersistenceError;
+use crate::fs::unix::{
+    UnixLockMode, UnixOpenFlags, UnixStat, current_euid, current_pid, flock_fd,
+    for_each_dir_entry_fd, fstat_fd, fsync_fd, is_lock_contended, mkdirat_fd, open_dir_nofollow,
+    openat_fd, renameat_fd, renameat_noreplace_fd, statat_nofollow_fd, unlinkat_fd,
+    validate_local_filesystem as validate_unix_local_filesystem,
+};
 
 const FORMAT_BYTES: &[u8] = b"alfars-checkpoint-local-v2";
 const STATE_FILE_NAME: &str = "state-v2.bin";
@@ -94,21 +100,16 @@ impl ResearchLocalPersistenceStore {
         validate_config(config, &schema)?;
         let root_fd = open_normalized_root(&config.root)?;
         let root_stat = validate_directory(&root_fd, 0o700, None, "root")?;
-        validate_local_filesystem(&root_fd)?;
-        rustix::fs::fsync(&root_fd)
-            .map_err(|error| unsupported_fs(format!("root directory fsync failed: {error}")))?;
+        validate_unix_local_filesystem(&root_fd)
+            .map_err(|error| unsupported_fs(error.to_string()))?;
 
         precheck_root_names(&root_fd, &config.limits)?;
-        ensure_directory(&root_fd, "locks", root_stat.st_dev)?;
+        ensure_directory(&root_fd, "locks", root_stat.dev)?;
         let locks_fd = open_child_directory(&root_fd, "locks")?;
-        validate_directory(&locks_fd, 0o700, Some(root_stat.st_dev), "locks")?;
-        let lock_fd = open_or_create_lock(&locks_fd, root_stat.st_dev)?;
-        rustix::fs::flock(
-            &lock_fd,
-            rustix::fs::FlockOperation::NonBlockingLockExclusive,
-        )
-        .map_err(|error| {
-            if error == rustix::io::Errno::WOULDBLOCK || error == rustix::io::Errno::AGAIN {
+        validate_directory(&locks_fd, 0o700, Some(root_stat.dev), "locks")?;
+        let lock_fd = open_or_create_lock(&locks_fd, root_stat.dev)?;
+        flock_fd(&lock_fd, UnixLockMode::ExclusiveNonBlocking).map_err(|error| {
+            if is_lock_contended(&error) {
                 PersistenceError::ResearchStoreBusy
             } else {
                 research_io(format!("writer lock acquisition failed: {error}"))
@@ -117,17 +118,17 @@ impl ResearchLocalPersistenceStore {
 
         // All cleanup and bootstrap completion occur only after the lifetime
         // lock is held.
-        ensure_closed_lock_directory(&locks_fd, &config.limits, root_stat.st_dev)?;
-        ensure_directory(&root_fd, "state", root_stat.st_dev)?;
+        ensure_closed_lock_directory(&locks_fd, &config.limits, root_stat.dev)?;
+        ensure_directory(&root_fd, "state", root_stat.dev)?;
         let state_fd = open_child_directory(&root_fd, "state")?;
-        validate_directory(&state_fd, 0o700, Some(root_stat.st_dev), "state")?;
-        cleanup_stale_temps(&root_fd, &state_fd, &config.limits, root_stat.st_dev)?;
+        validate_directory(&state_fd, 0o700, Some(root_stat.dev), "state")?;
+        cleanup_stale_temps(&root_fd, &state_fd, &config.limits, root_stat.dev)?;
         validate_closed_tree(
             &root_fd,
             &locks_fd,
             &state_fd,
             &config.limits,
-            root_stat.st_dev,
+            root_stat.dev,
         )?;
 
         let format_exists = entry_exists(&root_fd, "FORMAT")?;
@@ -158,7 +159,7 @@ impl ResearchLocalPersistenceStore {
             publish_format(&root_fd)?;
         }
 
-        validate_format(&root_fd, root_stat.st_dev)?;
+        validate_format(&root_fd, root_stat.dev)?;
         let state = load_state(&state_fd, &config.limits)?;
         if state.schema != schema {
             return Err(PersistenceError::ResearchConflict(
@@ -170,7 +171,7 @@ impl ResearchLocalPersistenceStore {
             &locks_fd,
             &state_fd,
             &config.limits,
-            root_stat.st_dev,
+            root_stat.dev,
         )?;
 
         let state_live_bytes = state_retained_task_bytes(&state, &config.limits)?;
@@ -184,7 +185,7 @@ impl ResearchLocalPersistenceStore {
                 state: Mutex::new(state),
                 state_live_bytes: AtomicUsize::new(state_live_bytes),
                 limits: config.limits.clone(),
-                opening_pid: rustix::process::getpid().as_raw_nonzero().get(),
+                opening_pid: current_pid(),
                 health: AtomicU8::new(HEALTHY),
                 temp_counter: AtomicU64::new(0),
             }),
@@ -380,11 +381,7 @@ impl ResearchLocalPersistenceStore {
         let mut file = File::from(file_fd);
         if let Err(error) = file.write_all(envelope).and_then(|()| file.sync_all()) {
             drop(file);
-            let _ = rustix::fs::unlinkat(
-                &self.inner.state_fd,
-                name.as_str(),
-                rustix::fs::AtFlags::empty(),
-            );
+            let _ = unlinkat_fd(&self.inner.state_fd, name.as_str(), false);
             return Err(research_io(format!(
                 "state temp write/fsync failed: {error}"
             )));
@@ -392,24 +389,16 @@ impl ResearchLocalPersistenceStore {
         drop(file);
         #[cfg(test)]
         if research_local_durability_failpoint() == ResearchLocalDurabilityFailpoint::BeforeRename {
-            let _ = rustix::fs::unlinkat(
-                &self.inner.state_fd,
-                name.as_str(),
-                rustix::fs::AtFlags::empty(),
-            );
+            let _ = unlinkat_fd(&self.inner.state_fd, name.as_str(), false);
             return Err(research_io("injected state failure before atomic rename"));
         }
-        if let Err(error) = rustix::fs::renameat(
+        if let Err(error) = renameat_fd(
             &self.inner.state_fd,
             name.as_str(),
             &self.inner.state_fd,
             STATE_FILE_NAME,
         ) {
-            let _ = rustix::fs::unlinkat(
-                &self.inner.state_fd,
-                name.as_str(),
-                rustix::fs::AtFlags::empty(),
-            );
+            let _ = unlinkat_fd(&self.inner.state_fd, name.as_str(), false);
             return Err(research_io(format!("state rename failed: {error}")));
         }
         #[cfg(test)]
@@ -423,7 +412,7 @@ impl ResearchLocalPersistenceStore {
                 "injected state failure after rename and before directory fsync".into(),
             ));
         }
-        if let Err(error) = rustix::fs::fsync(&self.inner.state_fd) {
+        if let Err(error) = fsync_fd(&self.inner.state_fd) {
             self.inner
                 .health
                 .store(RECOVERY_REQUIRED, Ordering::Release);
@@ -446,7 +435,7 @@ impl ResearchLocalPersistenceStore {
     }
 
     fn check_health(&self) -> Result<(), PersistenceError> {
-        let current_pid = rustix::process::getpid().as_raw_nonzero().get();
+        let current_pid = current_pid();
         if current_pid != self.inner.opening_pid {
             return Err(recovery("research-local handle was inherited across fork"));
         }
@@ -572,24 +561,14 @@ fn validate_config(
 }
 
 fn open_normalized_root(path: &Path) -> Result<OwnedFd, PersistenceError> {
-    let mut current = rustix::fs::openat(
-        rustix::fs::CWD,
-        "/",
-        directory_flags(),
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(|error| research_io(format!("root anchor open failed: {error}")))?;
+    let mut current = open_dir_nofollow("/")
+        .map_err(|error| research_io(format!("root anchor open failed: {error}")))?;
     for component in path.components() {
         match component {
             Component::RootDir => {}
             Component::Normal(name) => {
-                current = rustix::fs::openat(
-                    &current,
-                    name,
-                    directory_flags(),
-                    rustix::fs::Mode::empty(),
-                )
-                .map_err(|error| research_io(format!("root component open failed: {error}")))?;
+                current = openat_fd(&current, name, UnixOpenFlags::DIR_NOFOLLOW, 0)
+                    .map_err(|error| research_io(format!("root component open failed: {error}")))?;
             }
             _ => return Err(invalid_config("root is not lexically normalized")),
         }
@@ -597,54 +576,15 @@ fn open_normalized_root(path: &Path) -> Result<OwnedFd, PersistenceError> {
     Ok(current)
 }
 
-fn directory_flags() -> rustix::fs::OFlags {
-    rustix::fs::OFlags::RDONLY
-        | rustix::fs::OFlags::DIRECTORY
-        | rustix::fs::OFlags::NOFOLLOW
-        | rustix::fs::OFlags::CLOEXEC
-}
-
-fn validate_local_filesystem(fd: &OwnedFd) -> Result<(), PersistenceError> {
-    let stats = rustix::fs::fstatfs(fd)
-        .map_err(|error| unsupported_fs(format!("fstatfs failed: {error}")))?;
-    let kind = stats.f_type as i64 as u64;
-    // Linux magic values for known remote, userspace, overlay, and pseudo
-    // filesystems. Unknown local filesystems remain admissible only if the
-    // required file/directory fsync probes succeed.
-    let rejected = [
-        0x0000_6969, // NFS
-        0x517b,      // SMB
-        0xff53_4d42, // CIFS
-        0x6573_5546, // FUSE
-        0x794c_7630, // overlayfs
-        0x0000_9fa0, // proc
-        0x6265_6572, // sysfs
-        0x1cd1,      // devpts
-        0x7363_6673, // securityfs
-        0x6462_6720, // debugfs
-        0x6367_7270, // cgroup / cgroup2
-    ];
-    if rejected.contains(&kind) {
-        return Err(unsupported_fs(format!(
-            "filesystem magic 0x{kind:x} is not a supported local durable filesystem"
-        )));
-    }
-    Ok(())
-}
-
 fn ensure_directory(
     parent: &OwnedFd,
     name: &str,
     expected_device: u64,
 ) -> Result<(), PersistenceError> {
-    match rustix::fs::mkdirat(
-        parent,
-        name,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR | rustix::fs::Mode::XUSR,
-    ) {
-        Ok(()) => rustix::fs::fsync(parent)
+    match mkdirat_fd(parent, name, 0o700) {
+        Ok(()) => fsync_fd(parent)
             .map_err(|error| research_io(format!("directory bootstrap fsync failed: {error}")))?,
-        Err(error) if error == rustix::io::Errno::EXIST => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => {
             return Err(research_io(format!(
                 "could not create bootstrap directory {name}: {error}"
@@ -657,7 +597,7 @@ fn ensure_directory(
 }
 
 fn open_child_directory(parent: &OwnedFd, name: &str) -> Result<OwnedFd, PersistenceError> {
-    rustix::fs::openat(parent, name, directory_flags(), rustix::fs::Mode::empty())
+    openat_fd(parent, name, UnixOpenFlags::DIR_NOFOLLOW, 0)
         .map_err(|error| research_io(format!("directory {name} open failed: {error}")))
 }
 
@@ -665,27 +605,22 @@ fn open_or_create_lock(
     locks_fd: &OwnedFd,
     expected_device: u64,
 ) -> Result<OwnedFd, PersistenceError> {
-    let create_flags = rustix::fs::OFlags::RDWR
-        | rustix::fs::OFlags::CREATE
-        | rustix::fs::OFlags::EXCL
-        | rustix::fs::OFlags::NOFOLLOW
-        | rustix::fs::OFlags::CLOEXEC;
-    let fd = match rustix::fs::openat(
-        locks_fd,
-        "writer.lock",
-        create_flags,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-    ) {
+    let create_flags = UnixOpenFlags::RDWR
+        | UnixOpenFlags::CREATE
+        | UnixOpenFlags::EXCL
+        | UnixOpenFlags::NOFOLLOW
+        | UnixOpenFlags::CLOEXEC;
+    let fd = match openat_fd(locks_fd, "writer.lock", create_flags, 0o600) {
         Ok(fd) => {
-            rustix::fs::fsync(locks_fd)
+            fsync_fd(locks_fd)
                 .map_err(|error| research_io(format!("lock directory fsync failed: {error}")))?;
             fd
         }
-        Err(error) if error == rustix::io::Errno::EXIST => rustix::fs::openat(
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => openat_fd(
             locks_fd,
             "writer.lock",
-            rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
+            UnixOpenFlags::RDWR | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+            0,
         )
         .map_err(|error| research_io(format!("writer lock open failed: {error}")))?,
         Err(error) => return Err(research_io(format!("writer lock creation failed: {error}"))),
@@ -724,11 +659,11 @@ fn ensure_closed_lock_directory(
     if names.as_slice() != ["writer.lock"] {
         return Err(integrity("locks directory must contain only writer.lock"));
     }
-    let fd = rustix::fs::openat(
+    let fd = openat_fd(
         locks_fd,
         "writer.lock",
-        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
+        UnixOpenFlags::RDWR | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+        0,
     )
     .map_err(|error| research_io(format!("writer lock revalidation failed: {error}")))?;
     validate_regular(&fd, 0o600, Some(device), Some(0), "writer.lock")?;
@@ -789,12 +724,8 @@ fn cleanup_stale_temps(
 
     // Validate the complete cleanup roster before the first unlink.
     for (directory, name) in &stale {
-        let stat = rustix::fs::statat(
-            directory,
-            name.as_str(),
-            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .map_err(|error| research_io(format!("stale temp stat failed: {error}")))?;
+        let stat = statat_nofollow_fd(directory, name.as_str())
+            .map_err(|error| research_io(format!("stale temp stat failed: {error}")))?;
         validate_regular_stat(
             &stat,
             0o600,
@@ -806,17 +737,17 @@ fn cleanup_stale_temps(
     let mut root_changed = false;
     let mut state_changed = false;
     for (directory, name) in stale {
-        rustix::fs::unlinkat(directory, name.as_str(), rustix::fs::AtFlags::empty())
+        unlinkat_fd(directory, name.as_str(), false)
             .map_err(|error| research_io(format!("stale temp unlink failed: {error}")))?;
         root_changed |= std::ptr::eq(directory, root_fd);
         state_changed |= std::ptr::eq(directory, state_fd);
     }
     if root_changed {
-        rustix::fs::fsync(root_fd)
+        fsync_fd(root_fd)
             .map_err(|error| research_io(format!("root cleanup fsync failed: {error}")))?;
     }
     if state_changed {
-        rustix::fs::fsync(state_fd)
+        fsync_fd(state_fd)
             .map_err(|error| research_io(format!("state cleanup fsync failed: {error}")))?;
     }
     Ok(())
@@ -878,7 +809,7 @@ fn validate_entry_shape(
     device: u64,
     maximum_size: Option<u64>,
 ) -> Result<(), PersistenceError> {
-    let stat = rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+    let stat = statat_nofollow_fd(directory, name)
         .map_err(|error| research_io(format!("entry {name} stat failed: {error}")))?;
     if is_directory {
         validate_directory_stat(&stat, mode, Some(device), name)
@@ -892,20 +823,20 @@ fn validate_directory(
     mode: u32,
     device: Option<u64>,
     label: &str,
-) -> Result<rustix::fs::Stat, PersistenceError> {
-    let stat = rustix::fs::fstat(fd)
-        .map_err(|error| research_io(format!("{label} stat failed: {error}")))?;
+) -> Result<UnixStat, PersistenceError> {
+    let stat =
+        fstat_fd(fd).map_err(|error| research_io(format!("{label} stat failed: {error}")))?;
     validate_directory_stat(&stat, mode, device, label)?;
     Ok(stat)
 }
 
 fn validate_directory_stat(
-    stat: &rustix::fs::Stat,
+    stat: &UnixStat,
     mode: u32,
     device: Option<u64>,
     label: &str,
 ) -> Result<(), PersistenceError> {
-    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory {
+    if !stat.is_dir {
         return Err(integrity(format!("{label} is not a directory")));
     }
     validate_owner_mode_device(stat, mode, device, label)
@@ -918,28 +849,26 @@ fn validate_regular(
     exact_size: Option<u64>,
     label: &str,
 ) -> Result<(), PersistenceError> {
-    let stat = rustix::fs::fstat(fd)
-        .map_err(|error| research_io(format!("{label} stat failed: {error}")))?;
+    let stat =
+        fstat_fd(fd).map_err(|error| research_io(format!("{label} stat failed: {error}")))?;
     validate_regular_stat(&stat, mode, device, exact_size, label)
 }
 
 fn validate_regular_stat(
-    stat: &rustix::fs::Stat,
+    stat: &UnixStat,
     mode: u32,
     device: Option<u64>,
     maximum_or_exact_size: Option<u64>,
     label: &str,
 ) -> Result<(), PersistenceError> {
-    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
-        || stat.st_nlink != 1
-    {
+    if !stat.is_file || stat.nlink != 1 {
         return Err(integrity(format!(
             "{label} is not a single-link regular file"
         )));
     }
     validate_owner_mode_device(stat, mode, device, label)?;
-    let size = u64::try_from(stat.st_size)
-        .map_err(|_| integrity(format!("{label} has a negative size")))?;
+    let size =
+        u64::try_from(stat.size).map_err(|_| integrity(format!("{label} has a negative size")))?;
     if let Some(bound) = maximum_or_exact_size
         && size > bound
     {
@@ -949,21 +878,21 @@ fn validate_regular_stat(
 }
 
 fn validate_owner_mode_device(
-    stat: &rustix::fs::Stat,
+    stat: &UnixStat,
     expected_mode: u32,
     expected_device: Option<u64>,
     label: &str,
 ) -> Result<(), PersistenceError> {
-    let actual_mode = stat.st_mode & 0o7777;
+    let actual_mode = stat.mode & 0o7777;
     if actual_mode != expected_mode {
         return Err(integrity(format!(
             "{label} mode is {actual_mode:o}, expected {expected_mode:o}"
         )));
     }
-    if stat.st_uid != rustix::process::geteuid().as_raw() {
+    if stat.uid != current_euid() {
         return Err(integrity(format!("{label} is owned by another uid")));
     }
-    if expected_device.is_some_and(|device| stat.st_dev != device) {
+    if expected_device.is_some_and(|device| stat.dev != device) {
         return Err(unsupported_fs(format!(
             "{label} crosses the admitted root device"
         )));
@@ -981,32 +910,29 @@ fn read_names(
     names
         .try_reserve_exact(maximum.min(limits.max_stale_tmp_entries.saturating_add(4)))
         .map_err(|_| limit(stage, u64::MAX, task_limit(limits)))?;
-    let mut entries = rustix::fs::Dir::read_from(directory)
-        .map_err(|error| research_io(format!("directory enumeration failed: {error}")))?;
-    for entry in &mut entries {
-        let entry =
-            entry.map_err(|error| research_io(format!("directory entry read failed: {error}")))?;
-        let name = entry
-            .file_name()
-            .to_str()
-            .map_err(|_| integrity("directory entry name is not UTF-8"))?;
-        if name == "." || name == ".." {
-            continue;
-        }
-        if names.len() == maximum {
-            return Err(limit(
-                stage,
-                usize_u64(maximum.saturating_add(1)),
-                usize_u64(maximum),
-            ));
-        }
-        let mut owned = String::new();
-        owned
-            .try_reserve_exact(name.len())
-            .map_err(|_| limit(stage, usize_u64(name.len()), task_limit(limits)))?;
-        owned.push_str(name);
-        names.push(owned);
-    }
+    for_each_dir_entry_fd(
+        directory,
+        |error| research_io(format!("directory entry read failed: {error}")),
+        |raw| {
+            let name = raw
+                .to_str()
+                .map_err(|_| integrity("directory entry name is not UTF-8"))?;
+            if names.len() == maximum {
+                return Err(limit(
+                    stage,
+                    usize_u64(maximum.saturating_add(1)),
+                    usize_u64(maximum),
+                ));
+            }
+            let mut owned = String::new();
+            owned
+                .try_reserve_exact(name.len())
+                .map_err(|_| limit(stage, usize_u64(name.len()), task_limit(limits)))?;
+            owned.push_str(name);
+            names.push(owned);
+            Ok(())
+        },
+    )?;
     names.sort();
     Ok(names)
 }
@@ -1042,9 +968,9 @@ fn canonical_decimal(value: &str) -> bool {
 }
 
 fn entry_exists(directory: &OwnedFd, name: &str) -> Result<bool, PersistenceError> {
-    match rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+    match statat_nofollow_fd(directory, name) {
         Ok(_) => Ok(true),
-        Err(error) if error == rustix::io::Errno::NOENT => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(research_io(format!(
             "entry existence check failed: {error}"
         ))),
@@ -1052,15 +978,15 @@ fn entry_exists(directory: &OwnedFd, name: &str) -> Result<bool, PersistenceErro
 }
 
 fn create_private_file(directory: &OwnedFd, name: &str) -> Result<OwnedFd, PersistenceError> {
-    rustix::fs::openat(
+    openat_fd(
         directory,
         name,
-        rustix::fs::OFlags::WRONLY
-            | rustix::fs::OFlags::CREATE
-            | rustix::fs::OFlags::EXCL
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        UnixOpenFlags::WRONLY
+            | UnixOpenFlags::CREATE
+            | UnixOpenFlags::EXCL
+            | UnixOpenFlags::NOFOLLOW
+            | UnixOpenFlags::CLOEXEC,
+        0o600,
     )
     .map_err(|error| research_io(format!("exclusive temp creation failed: {error}")))
 }
@@ -1070,69 +996,54 @@ fn publish_state_bootstrap(
     envelope: &[u8],
     limits: &PersistenceLimits,
 ) -> Result<(), PersistenceError> {
-    let name = temp_name(
-        STATE_TEMP_PREFIX,
-        rustix::process::getpid().as_raw_nonzero().get(),
-        0,
-    );
+    let name = temp_name(STATE_TEMP_PREFIX, current_pid(), 0);
     let file_fd = create_private_file(state_fd, &name)?;
     let mut file = File::from(file_fd);
     if let Err(error) = file.write_all(envelope).and_then(|()| file.sync_all()) {
         drop(file);
-        let _ = rustix::fs::unlinkat(state_fd, name.as_str(), rustix::fs::AtFlags::empty());
+        let _ = unlinkat_fd(state_fd, name.as_str(), false);
         return Err(research_io(format!(
             "bootstrap state write failed: {error}"
         )));
     }
     drop(file);
-    rustix::fs::renameat(state_fd, name.as_str(), state_fd, STATE_FILE_NAME)
+    renameat_fd(state_fd, name.as_str(), state_fd, STATE_FILE_NAME)
         .map_err(|error| research_io(format!("bootstrap state rename failed: {error}")))?;
-    rustix::fs::fsync(state_fd)
+    fsync_fd(state_fd)
         .map_err(|error| recovery(format!("bootstrap state fsync failed: {error}")))?;
     validate_entry_shape(
         state_fd,
         STATE_FILE_NAME,
         false,
         0o600,
-        rustix::fs::fstat(state_fd)
+        fstat_fd(state_fd)
             .map_err(|error| research_io(format!("state device stat failed: {error}")))?
-            .st_dev,
+            .dev,
         Some(limits.max_state_bytes),
     )
 }
 
 fn publish_format(root_fd: &OwnedFd) -> Result<(), PersistenceError> {
-    let name = temp_name(
-        ".FORMAT",
-        rustix::process::getpid().as_raw_nonzero().get(),
-        0,
-    );
+    let name = temp_name(".FORMAT", current_pid(), 0);
     let file_fd = create_private_file(root_fd, &name)?;
     let mut file = File::from(file_fd);
     if let Err(error) = file.write_all(FORMAT_BYTES).and_then(|()| file.sync_all()) {
         drop(file);
-        let _ = rustix::fs::unlinkat(root_fd, name.as_str(), rustix::fs::AtFlags::empty());
+        let _ = unlinkat_fd(root_fd, name.as_str(), false);
         return Err(research_io(format!("FORMAT temp write failed: {error}")));
     }
     drop(file);
-    rustix::fs::renameat_with(
-        root_fd,
-        name.as_str(),
-        root_fd,
-        "FORMAT",
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .map_err(|error| research_io(format!("FORMAT no-clobber install failed: {error}")))?;
-    rustix::fs::fsync(root_fd)
-        .map_err(|error| recovery(format!("FORMAT install fsync failed: {error}")))
+    renameat_noreplace_fd(root_fd, name.as_str(), root_fd, "FORMAT")
+        .map_err(|error| research_io(format!("FORMAT no-clobber install failed: {error}")))?;
+    fsync_fd(root_fd).map_err(|error| recovery(format!("FORMAT install fsync failed: {error}")))
 }
 
 fn validate_format(root_fd: &OwnedFd, device: u64) -> Result<(), PersistenceError> {
-    let fd = rustix::fs::openat(
+    let fd = openat_fd(
         root_fd,
         "FORMAT",
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
+        UnixOpenFlags::RDONLY | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+        0,
     )
     .map_err(|error| research_io(format!("FORMAT open failed: {error}")))?;
     validate_regular(
@@ -1711,27 +1622,27 @@ fn load_state(
     state_fd: &OwnedFd,
     limits: &PersistenceLimits,
 ) -> Result<StoreState, PersistenceError> {
-    let fd = rustix::fs::openat(
+    let fd = openat_fd(
         state_fd,
         STATE_FILE_NAME,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
+        UnixOpenFlags::RDONLY | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+        0,
     )
     .map_err(|error| research_io(format!("state file open failed: {error}")))?;
-    let stat = rustix::fs::fstat(&fd)
-        .map_err(|error| research_io(format!("state file stat failed: {error}")))?;
+    let stat =
+        fstat_fd(&fd).map_err(|error| research_io(format!("state file stat failed: {error}")))?;
     validate_regular_stat(
         &stat,
         0o600,
         Some(
-            rustix::fs::fstat(state_fd)
+            fstat_fd(state_fd)
                 .map_err(|error| research_io(format!("state directory stat failed: {error}")))?
-                .st_dev,
+                .dev,
         ),
         Some(limits.max_state_bytes),
         STATE_FILE_NAME,
     )?;
-    let length = usize::try_from(stat.st_size)
+    let length = usize::try_from(stat.size)
         .map_err(|_| limit("state_file_bytes", u64::MAX, limits.max_state_bytes))?;
     if length < STATE_HEADER_BYTES {
         return Err(integrity("state envelope is shorter than its fixed header"));

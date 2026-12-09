@@ -772,12 +772,9 @@ impl FactorWarehouseStore {
                 .file_name()
                 .into_string()
                 .map_err(|_| integrity("non-Unicode head name"))?;
-            let namespace_head = name.strip_suffix(".head").is_some_and(|id| {
-                id.len() == 64
-                    && id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            });
+            let namespace_head = name
+                .strip_suffix(".head")
+                .is_some_and(alfars_core::ids::is_valid_sha256_hex);
             if !matches!(
                 name.as_str(),
                 "publication-generation.meta"

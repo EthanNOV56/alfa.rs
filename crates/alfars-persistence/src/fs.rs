@@ -3,8 +3,7 @@
 //! Organizes platform-specific implementations (`fs::unix`, `fs::windows`),
 //! private credential reading (`fs::credential`), anonymous sandbox scratch
 //! directories (`fs::scratch`), and unified cross-platform operations
-//! (`CorpusDirectory`, `sync_directory`, `rename_no_replace`, `free_bytes`,
-//! `read_regular_nofollow`).
+//! (`CorpusDirectory`, `sync_directory`, `rename_no_replace`).
 
 pub mod credential;
 pub mod scratch;
@@ -20,8 +19,6 @@ use std::io;
 use std::path::Path;
 #[cfg(windows)]
 use std::path::{Component, PathBuf, Prefix};
-
-use crate::error::PersistenceError;
 
 /// Unix publication uses descriptors. Windows retains a strong no-delete-share
 /// guard on every ancestor, so an absolute name cannot be redirected by moving
@@ -169,14 +166,12 @@ pub fn rename_no_replace(
 ) -> io::Result<()> {
     #[cfg(unix)]
     {
-        rustix::fs::renameat_with(
+        unix::renameat_noreplace_fd(
             &source_parent.file,
             source,
             &destination_parent.file,
             destination,
-            rustix::fs::RenameFlags::NOREPLACE,
         )
-        .map_err(io::Error::from)
     }
     #[cfg(windows)]
     {
@@ -237,136 +232,15 @@ pub fn rename_no_replace(
     }
 }
 
-/// Queries available bytes for the calling user at `path`.
-pub fn free_bytes(path: &Path) -> Result<u64, PersistenceError> {
-    #[cfg(unix)]
-    {
-        unix::UnixStableDirectory::open(path)?.free_bytes()
-    }
-    #[cfg(windows)]
-    {
-        windows_free_bytes(path).map_err(|error| PersistenceError::Io(error.to_string()))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        Err(PersistenceError::UnsupportedFilesystem(
-            "free_bytes is unavailable on this platform".into(),
-        ))
-    }
-}
-
-/// Anchors at `root`, traverses `relative` component-by-component without
-/// following symlinks, verifies single-link regular file and `size <= max_bytes`,
-/// and performs a bounded exact read with trailing-growth detection.
-pub fn read_regular_nofollow(
-    root: &Path,
-    relative: &str,
-    max_bytes: usize,
-) -> Result<Vec<u8>, PersistenceError> {
-    #[cfg(unix)]
-    {
-        let mut components = Path::new(relative).components().peekable();
-        if components.peek().is_none() {
-            return Err(PersistenceError::InvalidConfig(
-                "relative path must not be empty".into(),
-            ));
-        }
-        let mut dir = unix::UnixStableDirectory::open(root)?;
-        while let Some(component) = components.next() {
-            let std::path::Component::Normal(os_name) = component else {
-                return Err(PersistenceError::InvalidConfig(format!(
-                    "unsafe relative path component in {relative:?}"
-                )));
-            };
-            let name = os_name.to_str().ok_or_else(|| {
-                PersistenceError::InvalidConfig("non-UTF-8 relative path component".into())
-            })?;
-            if components.peek().is_none() {
-                return dir.read_regular_nofollow(name, max_bytes);
-            }
-            dir = dir.open_child_dir(name)?;
-        }
-        Err(PersistenceError::InvalidConfig(
-            "relative path contained no target file".into(),
-        ))
-    }
-    #[cfg(windows)]
-    {
-        let mut target = windows_lexical_absolute(root)
-            .map_err(|reason| PersistenceError::InvalidConfig(reason))?;
-        let mut saw_component = false;
-        for component in Path::new(relative).components() {
-            let std::path::Component::Normal(name) = component else {
-                return Err(PersistenceError::InvalidConfig(format!(
-                    "unsafe relative path component in {relative:?}"
-                )));
-            };
-            saw_component = true;
-            target.push(name);
-        }
-        if !saw_component {
-            return Err(PersistenceError::InvalidConfig(
-                "relative path must not be empty".into(),
-            ));
-        }
-        let mut input = windows::open_stable_source_input(
-            &target,
-            u64::try_from(max_bytes).unwrap_or(u64::MAX),
-        )
-        .map_err(PersistenceError::Integrity)?;
-        input.read_bytes().map_err(PersistenceError::Io)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (root, relative, max_bytes);
-        Err(PersistenceError::UnsupportedFilesystem(
-            "read_regular_nofollow is unavailable on this platform".into(),
-        ))
-    }
-}
-
 #[cfg(test)]
 #[cfg(unix)]
 mod unix_fs_tests {
-    use std::io::Write;
-    use std::os::unix::fs::symlink;
-
     use super::*;
 
     #[test]
-    fn cross_platform_free_bytes_sync_and_read_regular_nofollow() {
+    fn cross_platform_sync_directory_succeeds() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(free_bytes(tmp.path()).unwrap() > 0);
         sync_directory(tmp.path()).unwrap();
-
-        let nested = tmp.path().join("a").join("b");
-        std::fs::create_dir_all(&nested).unwrap();
-        let mut f = File::create(nested.join("data.txt")).unwrap();
-        f.write_all(b"nested-payload").unwrap();
-        f.sync_all().unwrap();
-
-        let bytes = read_regular_nofollow(tmp.path(), "a/b/data.txt", 64).unwrap();
-        assert_eq!(bytes, b"nested-payload");
-
-        assert!(matches!(
-            read_regular_nofollow(tmp.path(), "a/b/data.txt", 4),
-            Err(PersistenceError::LimitExceeded(_))
-        ));
-        assert!(matches!(
-            read_regular_nofollow(tmp.path(), "../escape", 64),
-            Err(PersistenceError::InvalidConfig(_))
-        ));
-        assert!(matches!(
-            read_regular_nofollow(tmp.path(), "", 64),
-            Err(PersistenceError::InvalidConfig(_))
-        ));
-
-        symlink(nested.join("data.txt"), tmp.path().join("link.txt")).unwrap();
-        assert!(matches!(
-            read_regular_nofollow(tmp.path(), "link.txt", 64),
-            Err(PersistenceError::Integrity(_))
-        ));
     }
 }
 

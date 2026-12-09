@@ -9,12 +9,10 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::PersistenceError;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-const DEFAULT_MAX_CLEANUP_ENTRIES: usize = 65_536;
 
 /// Durability and creation options for atomic file publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,18 +237,6 @@ where
     }
 }
 
-/// Alias matching the specification name for [`write_with_atomic`].
-pub fn write_stream_atomic<F>(
-    path: &Path,
-    options: &AtomicWriteOptions,
-    write_fn: F,
-) -> Result<(), PersistenceError>
-where
-    F: FnOnce(&mut File) -> Result<(), PersistenceError>,
-{
-    write_with_atomic(path, options, write_fn)
-}
-
 /// Atomically publishes `bytes` to `path` without replacing an existing target
 /// (exclusive sibling temp + `sync_all()` + non-replacing rename + parent `fsync`).
 ///
@@ -440,43 +426,23 @@ impl AtomicStageDir {
         &self.stage_path
     }
 
-    /// Returns the final destination directory path (`<parent>/<final_name>`).
-    pub fn final_path(&self) -> PathBuf {
-        self.parent.join(&self.final_name)
-    }
-
-    /// Writes the 64-byte lowercase SHA-256 completion marker (defaults to `"unit"`
-    /// when called via [`Self::commit_unit`]), fsyncs the marker and staging directory,
-    /// atomically publishes `stage_path -> <parent>/<final_name>` without replacement,
-    /// and fsyncs `parent`.
-    pub fn commit_with_marker(
-        mut self,
-        marker_name: &str,
-        sha256_hex: &str,
-    ) -> Result<(), PersistenceError> {
+    /// Writes the 64-byte lowercase SHA-256 `"unit"` completion marker, fsyncs
+    /// the marker and staging directory, atomically publishes
+    /// `stage_path -> <parent>/<final_name>` without replacement, and fsyncs `parent`.
+    pub fn commit_unit(mut self, sha256_hex: &str) -> Result<(), PersistenceError> {
+        const MARKER_NAME: &str = "unit";
         if !alfars_core::ids::is_valid_sha256_hex(sha256_hex) {
             return Err(PersistenceError::Integrity(
                 "stage completion marker must be a 64-character lowercase SHA-256 hex string"
                     .into(),
             ));
         }
-        if marker_name.is_empty()
-            || marker_name == "."
-            || marker_name == ".."
-            || marker_name.contains('/')
-            || marker_name.contains('\\')
-            || marker_name.contains('\0')
-        {
-            return Err(PersistenceError::InvalidConfig(format!(
-                "stage marker name {marker_name:?} must be a single literal component"
-            )));
-        }
 
         #[cfg(unix)]
         {
             let parent_dir = crate::fs::unix::UnixStableDirectory::open(&self.parent)?;
             let stage_dir = parent_dir.open_child_dir(&self.stage_name)?;
-            let mut marker = stage_dir.create_exclusive_temp(marker_name, 0o600)?;
+            let mut marker = stage_dir.create_exclusive_temp(MARKER_NAME, 0o600)?;
             marker
                 .write_all(sha256_hex.as_bytes())
                 .and_then(|()| marker.sync_all())
@@ -506,7 +472,7 @@ impl AtomicStageDir {
 
             let parent_dir = crate::fs::CorpusDirectory::open(&self.parent)
                 .map_err(|error| PersistenceError::Io(error.to_string()))?;
-            let marker_path = self.stage_path.join(marker_name);
+            let marker_path = self.stage_path.join(MARKER_NAME);
             let mut marker = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -556,11 +522,6 @@ impl AtomicStageDir {
             ))
         }
     }
-
-    /// Commits using the standard `"unit"` 64-byte SHA-256 completion marker.
-    pub fn commit_unit(self, sha256_hex: &str) -> Result<(), PersistenceError> {
-        self.commit_with_marker("unit", sha256_hex)
-    }
 }
 
 impl Drop for AtomicStageDir {
@@ -588,9 +549,8 @@ fn remove_flat_stage_dir_unix(
     parent_dir: &crate::fs::unix::UnixStableDirectory,
     stage_dir: &crate::fs::unix::UnixStableDirectory,
     stage_name: &str,
-) -> Result<u64, PersistenceError> {
+) -> Result<(), PersistenceError> {
     let children = stage_dir.read_dir_entries()?;
-    let mut reclaimed = 0u64;
     for child in &children {
         let meta = stage_dir.stat_nofollow(child)?;
         if !meta.is_file || meta.nlink != 1 {
@@ -598,18 +558,16 @@ fn remove_flat_stage_dir_unix(
                 "staging directory {stage_name:?} contains non-regular or hard-linked child {child:?}"
             )));
         }
-        reclaimed = reclaimed.saturating_add(meta.size);
     }
     for child in &children {
         stage_dir.unlink_at(child, false)?;
     }
     parent_dir.unlink_at(stage_name, true)?;
-    Ok(reclaimed)
+    Ok(())
 }
 
 #[cfg(windows)]
-fn remove_flat_stage_dir_windows(stage_path: &Path) -> Result<u64, PersistenceError> {
-    let mut reclaimed = 0u64;
+fn remove_flat_stage_dir_windows(stage_path: &Path) -> Result<(), PersistenceError> {
     let entries = std::fs::read_dir(stage_path)
         .map_err(|error| PersistenceError::Io(format!("read staging dir failed: {error}")))?;
     let mut names = Vec::new();
@@ -623,7 +581,6 @@ fn remove_flat_stage_dir_windows(stage_path: &Path) -> Result<u64, PersistenceEr
                 "staging directory contains symlink or non-regular child".into(),
             ));
         }
-        reclaimed = reclaimed.saturating_add(meta.len());
         names.push(entry.path());
     }
     for child in names {
@@ -633,269 +590,55 @@ fn remove_flat_stage_dir_windows(stage_path: &Path) -> Result<u64, PersistenceEr
     }
     std::fs::remove_dir(stage_path)
         .map_err(|error| PersistenceError::Io(format!("remove staging dir failed: {error}")))?;
-    Ok(reclaimed)
+    Ok(())
 }
 
-/// Caller-declared physical filename pattern matching crash-residual entries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StaleEntryPattern {
-    /// Exact reserved temp filenames (e.g., `[".head.tmp", ".namespace-head.tmp"]`).
-    ExactNames(Vec<String>),
-    /// Prefix + suffix match (e.g., prefix `".state-v2."`, suffix `".tmp"`).
-    PrefixSuffix { prefix: String, suffix: String },
-    /// Prefix match for files or staging directories (e.g., `".tmp"`, `".partial-"`).
-    Prefix(String),
-    /// Staging directories containing `.partial-` or starting with a given prefix.
-    StagingDirPrefix(String),
-}
-
-impl StaleEntryPattern {
-    fn matches(&self, name: &str) -> bool {
-        match self {
-            Self::ExactNames(names) => names.iter().any(|candidate| candidate == name),
-            Self::PrefixSuffix { prefix, suffix } => {
-                name.len() >= prefix.len().saturating_add(suffix.len())
-                    && name.starts_with(prefix.as_str())
-                    && name.ends_with(suffix.as_str())
-            }
-            Self::Prefix(prefix) => name.starts_with(prefix.as_str()),
-            Self::StagingDirPrefix(prefix) => {
-                name.starts_with(prefix.as_str()) || name.contains(".partial-")
-            }
-        }
-    }
-}
-
-/// Configuration for two-phase no-follow crash-residual cleanup.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StaleCleanupConfig {
-    pub patterns: Vec<StaleEntryPattern>,
-    pub max_entries: usize,
-    pub reject_foreign_entries: bool,
-    pub max_file_bytes: Option<u64>,
-    pub min_age: Duration,
-    pub allow_remove_symlink_entry: bool,
-}
-
-/// Summary returned by stale crash-residual cleanup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct StaleCleanupReport {
-    pub entries_scanned: usize,
-    pub files_removed: usize,
-    pub dirs_removed: usize,
-    pub bytes_reclaimed: u64,
-}
-
-/// Safely cleans up crash-residual `.tmp` / `.partial-*` entries inside `dir`
-/// whose names start with any prefix in `prefixes` (or contain `".partial-"` if
-/// `".partial-"` is listed in `prefixes`) and whose modification time is at least
-/// `min_age` old.
-///
-/// Validates all candidates before the first unlink, never follows symlinks,
-/// rejects hard-linked files (`nlink > 1`), and calls `sync_directory(dir)` when
-/// any entry is removed.
-pub fn cleanup_stale_entries(
-    dir: &Path,
-    prefixes: &[&str],
-    min_age: Duration,
-) -> Result<StaleCleanupReport, PersistenceError> {
-    if prefixes.is_empty() {
-        return Err(PersistenceError::InvalidConfig(
-            "cleanup_stale_entries requires at least one prefix".into(),
-        ));
-    }
-    let mut patterns = Vec::with_capacity(prefixes.len());
-    for &prefix in prefixes {
-        if prefix.is_empty() {
-            return Err(PersistenceError::InvalidConfig(
-                "cleanup prefix must not be empty".into(),
-            ));
-        }
-        if prefix == ".partial-" {
-            patterns.push(StaleEntryPattern::StagingDirPrefix(prefix.to_owned()));
-        } else {
-            patterns.push(StaleEntryPattern::Prefix(prefix.to_owned()));
-        }
-    }
-    let config = StaleCleanupConfig {
-        patterns,
-        max_entries: DEFAULT_MAX_CLEANUP_ENTRIES,
-        reject_foreign_entries: false,
-        max_file_bytes: None,
-        min_age,
-        allow_remove_symlink_entry: false,
-    };
-    cleanup_stale_entries_nofollow(dir, &config)
-}
-
-/// Generalized two-phase descriptor-anchored crash-residual cleanup.
-///
-/// Phase 1 scans and validates the **entire** deletion roster before the first
-/// unlink (aborts with zero mutations if any candidate fails safety/limit checks).
-/// Phase 2 removes validated files and flat staging directories relative to the
-/// anchored directory descriptor and calls `sync_all()` if any entry was removed.
-pub fn cleanup_stale_entries_nofollow(
+/// Internal two-phase no-follow cleanup for a closed staging directory holding
+/// exclusively regular temp files matching `prefix`..`suffix` (used by `crate::blob`).
+pub(crate) fn cleanup_closed_temp_files_nofollow(
     root: &Path,
-    config: &StaleCleanupConfig,
-) -> Result<StaleCleanupReport, PersistenceError> {
-    if config.max_entries == 0 {
-        return Err(PersistenceError::InvalidConfig(
-            "StaleCleanupConfig::max_entries must be strictly positive".into(),
-        ));
-    }
-
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| PersistenceError::Internal(format!("system clock before epoch: {error}")))?
-        .as_secs();
-    let min_age_secs = config.min_age.as_secs();
+    prefix: &str,
+    suffix: &str,
+    max_entries: usize,
+) -> Result<(), PersistenceError> {
+    let matches_pattern = |name: &str| {
+        name.len() >= prefix.len().saturating_add(suffix.len())
+            && name.starts_with(prefix)
+            && name.ends_with(suffix)
+    };
 
     #[cfg(unix)]
     {
-        enum Candidate {
-            File {
-                name: String,
-                bytes: u64,
-            },
-            FlatDir {
-                name: String,
-                children: Vec<String>,
-                bytes: u64,
-            },
-        }
-
         let dir = crate::fs::unix::UnixStableDirectory::open(root)?;
         let entries = dir.read_dir_entries()?;
-        if entries.len() > config.max_entries {
+        if entries.len() > max_entries {
             return Err(PersistenceError::LimitExceeded(format!(
-                "stale cleanup directory entry count {} exceeds limit {}",
-                entries.len(),
-                config.max_entries
+                "stale cleanup directory entry count {} exceeds limit {max_entries}",
+                entries.len()
             )));
         }
-
-        // Phase 1: Complete pre-validation roster with zero mutations.
-        let mut candidates = Vec::new();
+        // Phase 1: Validate every entry before first unlink.
         for name in &entries {
-            let matched = config.patterns.iter().any(|p| p.matches(name));
-            if !matched {
-                if config.reject_foreign_entries {
-                    return Err(PersistenceError::Integrity(format!(
-                        "unexpected foreign entry {name:?} in closed cleanup directory"
-                    )));
-                }
-                continue;
+            if !matches_pattern(name) {
+                return Err(PersistenceError::Integrity(format!(
+                    "unexpected foreign entry {name:?} in closed staging directory"
+                )));
             }
             let meta = dir.stat_nofollow(name)?;
-            if min_age_secs > 0 {
-                let mtime_u64 = u64::try_from(meta.mtime_secs).unwrap_or(0);
-                if now_secs.saturating_sub(mtime_u64) < min_age_secs {
-                    continue;
-                }
-            }
-            if meta.is_symlink {
-                if config.allow_remove_symlink_entry {
-                    candidates.push(Candidate::File {
-                        name: name.clone(),
-                        bytes: 0,
-                    });
-                    continue;
-                }
+            if meta.is_symlink || !meta.is_file || meta.nlink != 1 {
                 return Err(PersistenceError::Integrity(format!(
-                    "stale cleanup refused symlink entry {name:?}"
-                )));
-            }
-            if meta.is_file {
-                if meta.nlink != 1 {
-                    return Err(PersistenceError::Integrity(format!(
-                        "stale cleanup refused hard-linked file {name:?} (nlink={})",
-                        meta.nlink
-                    )));
-                }
-                if let Some(max_bytes) = config.max_file_bytes
-                    && meta.size > max_bytes
-                {
-                    return Err(PersistenceError::LimitExceeded(format!(
-                        "stale file {name:?} size {} exceeds limit {max_bytes}",
-                        meta.size
-                    )));
-                }
-                candidates.push(Candidate::File {
-                    name: name.clone(),
-                    bytes: meta.size,
-                });
-            } else if meta.is_dir {
-                let child_dir = dir.open_child_dir(name)?;
-                let children = child_dir.read_dir_entries()?;
-                if children.len() > config.max_entries {
-                    return Err(PersistenceError::LimitExceeded(format!(
-                        "staging directory {name:?} child count {} exceeds limit {}",
-                        children.len(),
-                        config.max_entries
-                    )));
-                }
-                let mut dir_bytes = 0u64;
-                for child in &children {
-                    let cmeta = child_dir.stat_nofollow(child)?;
-                    if cmeta.is_symlink || !cmeta.is_file || cmeta.nlink != 1 {
-                        return Err(PersistenceError::Integrity(format!(
-                            "staging directory {name:?} contains unsafe child {child:?}"
-                        )));
-                    }
-                    dir_bytes = dir_bytes.saturating_add(cmeta.size);
-                }
-                candidates.push(Candidate::FlatDir {
-                    name: name.clone(),
-                    children,
-                    bytes: dir_bytes,
-                });
-            } else {
-                return Err(PersistenceError::Integrity(format!(
-                    "stale cleanup refused special filesystem entry {name:?}"
+                    "stale cleanup refused non-regular, symlink, or hard-linked entry {name:?}"
                 )));
             }
         }
-
-        // Phase 2: Revalidated descriptor-relative deletion.
-        let mut report = StaleCleanupReport {
-            entries_scanned: entries.len(),
-            files_removed: 0,
-            dirs_removed: 0,
-            bytes_reclaimed: 0,
-        };
-        for candidate in candidates {
-            match candidate {
-                Candidate::File { name, bytes } => {
-                    dir.unlink_at(&name, false)?;
-                    report.files_removed += 1;
-                    report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(bytes);
-                }
-                Candidate::FlatDir {
-                    name,
-                    children,
-                    bytes,
-                } => {
-                    let child_dir = dir.open_child_dir(&name)?;
-                    let current_children = child_dir.read_dir_entries()?;
-                    if current_children != children {
-                        return Err(PersistenceError::Integrity(format!(
-                            "staging directory {name:?} mutated during cleanup"
-                        )));
-                    }
-                    for child in &children {
-                        child_dir.unlink_at(child, false)?;
-                    }
-                    drop(child_dir);
-                    dir.unlink_at(&name, true)?;
-                    report.dirs_removed += 1;
-                    report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(bytes);
-                }
-            }
+        // Phase 2: Descriptor-relative unlinks + parent fsync.
+        for name in &entries {
+            dir.unlink_at(name, false)?;
         }
-        if report.files_removed > 0 || report.dirs_removed > 0 {
+        if !entries.is_empty() {
             dir.sync_all()?;
         }
-        Ok(report)
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -920,99 +663,47 @@ pub fn cleanup_stale_entries_nofollow(
             names.push(name);
         }
         names.sort_unstable();
-        if names.len() > config.max_entries {
+        if names.len() > max_entries {
             return Err(PersistenceError::LimitExceeded(format!(
-                "stale cleanup entry count {} exceeds limit {}",
-                names.len(),
-                config.max_entries
+                "stale cleanup entry count {} exceeds limit {max_entries}",
+                names.len()
             )));
         }
-
-        let mut files = Vec::new();
-        let mut dirs = Vec::new();
+        let mut paths = Vec::with_capacity(names.len());
         for name in &names {
-            let matched = config.patterns.iter().any(|p| p.matches(name));
-            if !matched {
-                if config.reject_foreign_entries {
-                    return Err(PersistenceError::Integrity(format!(
-                        "unexpected foreign entry {name:?}"
-                    )));
-                }
-                continue;
+            if !matches_pattern(name) {
+                return Err(PersistenceError::Integrity(format!(
+                    "unexpected foreign entry {name:?} in closed staging directory"
+                )));
             }
             let full = abs_root.join(name);
             let meta = std::fs::symlink_metadata(&full).map_err(|error| {
                 PersistenceError::Io(format!("symlink_metadata failed: {error}"))
             })?;
-            if min_age_secs > 0 {
-                let mtime_secs = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                if now_secs.saturating_sub(mtime_secs) < min_age_secs {
-                    continue;
-                }
-            }
-            if meta.file_type().is_symlink() {
-                if config.allow_remove_symlink_entry {
-                    files.push((full, 0u64));
-                    continue;
-                }
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(PersistenceError::Integrity(format!(
-                    "stale cleanup refused symlink/reparse entry {name:?}"
+                    "stale cleanup refused symlink/reparse or non-file entry {name:?}"
                 )));
             }
-            if meta.is_file() {
-                if let Some(max_bytes) = config.max_file_bytes
-                    && meta.len() > max_bytes
-                {
-                    return Err(PersistenceError::LimitExceeded(format!(
-                        "stale file {name:?} size {} exceeds limit {max_bytes}",
-                        meta.len()
-                    )));
-                }
-                files.push((full, meta.len()));
-            } else if meta.is_dir() {
-                dirs.push(full);
-            } else {
-                return Err(PersistenceError::Integrity(format!(
-                    "stale cleanup refused special entry {name:?}"
-                )));
-            }
+            paths.push(full);
         }
-
-        let mut report = StaleCleanupReport {
-            entries_scanned: names.len(),
-            files_removed: 0,
-            dirs_removed: 0,
-            bytes_reclaimed: 0,
-        };
-        for (file_path, len) in files {
-            std::fs::remove_file(&file_path).map_err(|error| {
+        for path in &paths {
+            std::fs::remove_file(path).map_err(|error| {
                 PersistenceError::Io(format!("remove stale file failed: {error}"))
             })?;
-            report.files_removed += 1;
-            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(len);
-        }
-        for dir_path in dirs {
-            let reclaimed = remove_flat_stage_dir_windows(&dir_path)?;
-            report.dirs_removed += 1;
-            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(reclaimed);
         }
         dir_guard
             .revalidate()
             .map_err(PersistenceError::Integrity)?;
-        if report.files_removed > 0 || report.dirs_removed > 0 {
+        if !paths.is_empty() {
             dir_guard.sync_all().map_err(PersistenceError::Io)?;
         }
-        Ok(report)
+        Ok(())
     }
 
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (root, config, now_secs, min_age_secs);
+        let _ = (root, matches_pattern, max_entries);
         Err(PersistenceError::UnsupportedFilesystem(
             "stale cleanup is unsupported on this platform".into(),
         ))
@@ -1042,7 +733,7 @@ fn inspect_closed_staging_dir_unix<FFile>(
     root_dir: &crate::fs::unix::UnixStableDirectory,
     dir_name: &str,
     validate_file_name: &FFile,
-) -> Result<Vec<(String, u64)>, PersistenceError>
+) -> Result<Vec<String>, PersistenceError>
 where
     FFile: Fn(&str) -> Result<(), PersistenceError>,
 {
@@ -1063,7 +754,7 @@ where
                 "staging file {file_name:?} is not a single-link regular file"
             )));
         }
-        files.push((file_name, fmeta.size));
+        files.push(file_name);
     }
     Ok(files)
 }
@@ -1081,7 +772,7 @@ pub fn cleanup_closed_staging_dirs_nofollow<FDir, FFile>(
     only_dir: Option<&str>,
     validate_dir_name: FDir,
     validate_file_name: FFile,
-) -> Result<StaleCleanupReport, PersistenceError>
+) -> Result<(), PersistenceError>
 where
     FDir: Fn(&str) -> Result<(), PersistenceError>,
     FFile: Fn(&str) -> Result<(), PersistenceError>,
@@ -1098,46 +789,34 @@ where
             })?
         };
         let root_dir = crate::fs::unix::UnixStableDirectory::open(&abs_root)?;
-        let (entries_scanned, targets) = if let Some(dir_name) = only_dir {
+        let targets = if let Some(dir_name) = only_dir {
             validate_dir_name(dir_name)?;
             match inspect_closed_staging_dir_unix(&root_dir, dir_name, &validate_file_name) {
-                Ok(files) => (1usize, vec![(dir_name.to_owned(), files)]),
-                Err(PersistenceError::NotFound) => return Ok(StaleCleanupReport::default()),
+                Ok(files) => vec![(dir_name.to_owned(), files)],
+                Err(PersistenceError::NotFound) => return Ok(()),
                 Err(error) => return Err(error),
             }
         } else {
             let names = root_dir.read_dir_entries()?;
-            let scanned = names.len();
-            let mut targets = Vec::with_capacity(scanned);
+            let mut targets = Vec::with_capacity(names.len());
             for name in names {
                 validate_dir_name(&name)?;
                 let files = inspect_closed_staging_dir_unix(&root_dir, &name, &validate_file_name)?;
                 targets.push((name, files));
             }
-            (scanned, targets)
+            targets
         };
 
-        let mut report = StaleCleanupReport {
-            entries_scanned,
-            files_removed: 0,
-            dirs_removed: 0,
-            bytes_reclaimed: 0,
-        };
         for (dir_name, expected_files) in targets {
             let actual_files =
                 inspect_closed_staging_dir_unix(&root_dir, &dir_name, &validate_file_name)?;
-            let names_match = actual_files.len() == expected_files.len()
-                && actual_files
-                    .iter()
-                    .zip(&expected_files)
-                    .all(|((left, _), (right, _))| left == right);
-            if !names_match {
+            if actual_files != expected_files {
                 return Err(PersistenceError::Integrity(format!(
                     "staging directory {dir_name:?} changed after closed-shape validation"
                 )));
             }
             let child_dir = root_dir.open_child_dir(&dir_name)?;
-            for (file_name, bytes) in expected_files {
+            for file_name in expected_files {
                 let fmeta = child_dir.stat_nofollow(&file_name)?;
                 if !fmeta.is_file || fmeta.nlink != 1 {
                     return Err(PersistenceError::Integrity(format!(
@@ -1145,16 +824,13 @@ where
                     )));
                 }
                 child_dir.unlink_at(&file_name, false)?;
-                report.files_removed += 1;
-                report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(bytes);
             }
             child_dir.sync_all()?;
             drop(child_dir);
             root_dir.unlink_at(&dir_name, true)?;
-            report.dirs_removed += 1;
         }
         root_dir.sync_all()?;
-        Ok(report)
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -1166,7 +842,6 @@ where
         if let Some(dir_name) = only_dir {
             validate_dir_name(dir_name)?;
         }
-        let mut entries_scanned = 0usize;
         let mut attempts = Vec::new();
         for entry in std::fs::read_dir(&abs_root)
             .map_err(|error| PersistenceError::Io(format!("read staging root failed: {error}")))?
@@ -1174,7 +849,6 @@ where
             let entry = entry.map_err(|error| {
                 PersistenceError::Io(format!("read staging root entry failed: {error}"))
             })?;
-            entries_scanned += 1;
             let name = entry.file_name().into_string().map_err(|_| {
                 PersistenceError::Integrity("non-UTF-8 staging directory name".into())
             })?;
@@ -1200,36 +874,26 @@ where
                 let file_path = file.path();
                 let held = crate::fs::windows::WindowsStableFile::open_deletable_reader(&file_path)
                     .map_err(|error| PersistenceError::Io(error.to_string()))?;
-                let file_bytes = held.metadata().map(|meta| meta.len()).unwrap_or(0);
-                files.push((file_path, held, file_bytes));
+                files.push((file_path, held));
             }
             attempts.push((dir_path, guard, files));
         }
 
-        let mut report = StaleCleanupReport {
-            entries_scanned,
-            files_removed: 0,
-            dirs_removed: 0,
-            bytes_reclaimed: 0,
-        };
         for (dir_path, guard, files) in attempts {
-            for (file_path, held, file_bytes) in files {
+            for (file_path, held) in files {
                 std::fs::remove_file(&file_path).map_err(|error| {
                     PersistenceError::Io(format!("remove staging file failed: {error}"))
                 })?;
                 drop(held);
-                report.files_removed += 1;
-                report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(file_bytes);
             }
             guard.sync_all().map_err(PersistenceError::Io)?;
             drop(guard);
             std::fs::remove_dir(&dir_path).map_err(|error| {
                 PersistenceError::Io(format!("remove staging directory failed: {error}"))
             })?;
-            report.dirs_removed += 1;
         }
         root_guard.sync_all().map_err(PersistenceError::Io)?;
-        Ok(report)
+        Ok(())
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -1336,52 +1000,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn cleanup_stale_entries_reclaims_tmp_and_partial_and_refuses_symlinks_and_hardlinks() {
+    fn closed_temp_files_cleanup_refuses_foreign_symlinks_and_hardlinks() {
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().unwrap();
-        let keep = tmp.path().join("live.bin");
-        std::fs::write(&keep, b"keep-me").unwrap();
-        std::fs::write(tmp.path().join(".tmp-1"), b"12345").unwrap();
-        let partial = tmp.path().join("unit.partial-1234");
-        std::fs::create_dir(&partial).unwrap();
-        std::fs::write(partial.join("chunk.bin"), b"abcdef").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("live.bin");
+        std::fs::write(&target, b"keep-me").unwrap();
 
-        let report =
-            cleanup_stale_entries(tmp.path(), &[".tmp", ".partial-"], Duration::ZERO).unwrap();
-        assert_eq!(report.files_removed, 1);
-        assert_eq!(report.dirs_removed, 1);
-        assert_eq!(report.bytes_reclaimed, 11);
-        assert!(keep.exists());
-        assert!(!partial.exists());
+        let staging = tmp.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join(".blob.1.tmp"), b"12345").unwrap();
+
+        cleanup_closed_temp_files_nofollow(&staging, ".blob.", ".tmp", 64).unwrap();
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
 
         // Hard-linked stale file aborts in Phase 1 with ZERO unlinks.
-        let stale_a = tmp.path().join(".tmp-good");
-        let stale_hl = tmp.path().join(".tmp-hardlink");
+        let stale_a = staging.join(".blob.good.tmp");
+        let stale_hl = staging.join(".blob.hl.tmp");
         std::fs::write(&stale_a, b"ok").unwrap();
-        std::fs::hard_link(&keep, &stale_hl).unwrap();
+        std::fs::hard_link(&target, &stale_hl).unwrap();
         assert!(matches!(
-            cleanup_stale_entries(tmp.path(), &[".tmp"], Duration::ZERO),
+            cleanup_closed_temp_files_nofollow(&staging, ".blob.", ".tmp", 64),
             Err(PersistenceError::Integrity(_))
         ));
         assert!(stale_a.exists());
         std::fs::remove_file(&stale_hl).unwrap();
 
         // Symlink stale entry aborts in Phase 1 with ZERO unlinks.
-        let stale_sym = tmp.path().join(".tmp-sym");
-        symlink(&keep, &stale_sym).unwrap();
+        let stale_sym = staging.join(".blob.sym.tmp");
+        symlink(&target, &stale_sym).unwrap();
         assert!(matches!(
-            cleanup_stale_entries(tmp.path(), &[".tmp"], Duration::ZERO),
+            cleanup_closed_temp_files_nofollow(&staging, ".blob.", ".tmp", 64),
             Err(PersistenceError::Integrity(_))
         ));
         assert!(stale_a.exists());
         std::fs::remove_file(&stale_sym).unwrap();
-
-        // Fresh file skipped when min_age is large.
-        let report_age =
-            cleanup_stale_entries(tmp.path(), &[".tmp"], Duration::from_secs(3600)).unwrap();
-        assert_eq!(report_age.files_removed, 0);
-        assert!(stale_a.exists());
     }
 
     #[cfg(unix)]
@@ -1448,27 +1102,23 @@ mod tests {
         assert!(good.join("part.run").exists());
 
         // Single-target cleanup succeeds for attempt-1 and leaves attempt-2 alone.
-        let report_one = cleanup_closed_staging_dirs_nofollow(
+        cleanup_closed_staging_dirs_nofollow(
             &staging_root,
             Some("attempt-1"),
             validate_dir,
             validate_file,
         )
         .unwrap();
-        assert_eq!(report_one.dirs_removed, 1);
-        assert_eq!(report_one.files_removed, 1);
-        assert_eq!(report_one.bytes_reclaimed, 4);
         assert!(!good.exists());
         assert!(bad.exists());
 
         // Absent single target is a no-op.
-        let report_absent = cleanup_closed_staging_dirs_nofollow(
+        cleanup_closed_staging_dirs_nofollow(
             &staging_root,
             Some("attempt-999"),
             validate_dir,
             validate_file,
         )
         .unwrap();
-        assert_eq!(report_absent.dirs_removed, 0);
     }
 }

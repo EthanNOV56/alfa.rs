@@ -127,71 +127,6 @@ pub fn decompress_block_exact(
     Ok(out)
 }
 
-/// Memory-bounded raw LZ4 block decompression when only an upper safety ceiling
-/// `max_uncompressed_bytes` is known.
-///
-/// Allocates strictly at most `max_uncompressed_bytes` bytes (growing
-/// geometrically from an initial estimate up to the ceiling) and fails closed
-/// if the block is malformed or would expand past `max_uncompressed_bytes`.
-pub fn decompress_block_bounded(
-    compressed: &[u8],
-    max_uncompressed_bytes: usize,
-) -> Result<Vec<u8>, PersistenceError> {
-    if i32::try_from(compressed.len()).is_err() {
-        return Err(PersistenceError::LimitExceeded(format!(
-            "LZ4 compressed block length {} exceeds i32::MAX",
-            compressed.len()
-        )));
-    }
-    if i32::try_from(max_uncompressed_bytes).is_err() {
-        return Err(PersistenceError::LimitExceeded(format!(
-            "LZ4 max_uncompressed_bytes {max_uncompressed_bytes} exceeds i32::MAX"
-        )));
-    }
-    if compressed.is_empty() {
-        return Ok(Vec::new());
-    }
-    if max_uncompressed_bytes == 0 {
-        return Err(PersistenceError::DecompressionLimitExceeded {
-            requested: 1,
-            limit: 0,
-        });
-    }
-
-    let mut capacity = compressed
-        .len()
-        .saturating_mul(4)
-        .clamp(64, max_uncompressed_bytes);
-    loop {
-        let cap_i32 = i32::try_from(capacity).map_err(|_| {
-            PersistenceError::LimitExceeded(format!(
-                "LZ4 decode buffer size {capacity} exceeds i32::MAX"
-            ))
-        })?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(capacity).map_err(|_| {
-            PersistenceError::LimitExceeded(format!(
-                "failed to allocate {capacity} bytes for bounded LZ4 block decompression"
-            ))
-        })?;
-        out.resize(capacity, 0);
-        match lz4::block::decompress_to_buffer(compressed, Some(cap_i32), &mut out) {
-            Ok(decoded) => {
-                out.truncate(decoded);
-                return Ok(out);
-            }
-            Err(_) if capacity < max_uncompressed_bytes => {
-                capacity = capacity.saturating_mul(2).min(max_uncompressed_bytes);
-            }
-            Err(error) => {
-                return Err(PersistenceError::DecompressionFailed(format!(
-                    "bounded LZ4 block decompression failed (corrupt or exceeded {max_uncompressed_bytes}-byte ceiling): {error}"
-                )));
-            }
-        }
-    }
-}
-
 /// Streaming LZ4 frame encoder wrapping any `W: std::io::Write`.
 pub struct Lz4StreamEncoder<W: Write> {
     inner: lz4::Encoder<W>,
@@ -235,157 +170,67 @@ impl<W: Write> Write for Lz4StreamEncoder<W> {
     }
 }
 
-/// Memory-bounded streaming LZ4 frame decoder wrapping any `R: std::io::Read`.
-///
-/// Tracks cumulative emitted uncompressed bytes and immediately aborts if the
-/// stream attempts to emit beyond `max_uncompressed_bytes`.
-pub struct Lz4StreamDecoder<R: Read> {
-    inner: lz4::Decoder<R>,
-    max_uncompressed_bytes: u64,
-    emitted: u64,
-    limit_exceeded_requested: Option<u64>,
-}
-
-/// Specification alias for [`Lz4StreamDecoder`].
-pub type BoundedLz4StreamDecoder<R> = Lz4StreamDecoder<R>;
-
-impl<R: Read> Lz4StreamDecoder<R> {
-    /// Creates a bounded LZ4 frame decoder permitting at most
-    /// `max_uncompressed_bytes` uncompressed bytes to be emitted.
-    pub fn new(reader: R, max_uncompressed_bytes: u64) -> Result<Self, PersistenceError> {
-        let inner = lz4::Decoder::new(reader).map_err(|error| {
-            PersistenceError::DecompressionFailed(format!(
-                "LZ4 stream decoder init failed: {error}"
-            ))
-        })?;
-        Ok(Self {
-            inner,
-            max_uncompressed_bytes,
-            emitted: 0,
-            limit_exceeded_requested: None,
-        })
-    }
-
-    /// Returns the total uncompressed bytes emitted so far.
-    pub fn bytes_read(&self) -> u64 {
-        self.emitted
-    }
-
-    /// Consumes the decoder, verifying that the LZ4 frame end-mark and stream
-    /// checksum were cleanly reached, and returns the underlying reader.
-    pub fn finish(self) -> Result<R, PersistenceError> {
-        if let Some(requested) = self.limit_exceeded_requested {
-            return Err(PersistenceError::DecompressionLimitExceeded {
-                requested,
-                limit: self.max_uncompressed_bytes,
-            });
-        }
-        let (reader, result) = self.inner.finish();
-        result.map_err(|error| {
-            PersistenceError::DecompressionFailed(format!(
-                "LZ4 stream incomplete or checksum mismatch: {error}"
-            ))
-        })?;
-        Ok(reader)
-    }
-
-    /// Drains the LZ4 frame stream into a `Vec<u8>`, enforcing
-    /// `max_uncompressed_bytes`, fallible memory reservation, and strict
-    /// LZ4 frame end-mark/checksum verification via [`Self::finish`].
-    pub fn read_all_bounded(mut self) -> Result<Vec<u8>, PersistenceError> {
-        let mut out = Vec::new();
-        let mut chunk = [0u8; STREAM_CHUNK_BYTES];
-        loop {
-            match self.read(&mut chunk) {
-                Ok(0) => {
-                    let _ = self.finish()?;
-                    return Ok(out);
-                }
-                Ok(n) => {
-                    out.try_reserve(n).map_err(|_| {
-                        PersistenceError::LimitExceeded(format!(
-                            "failed to grow bounded LZ4 stream buffer by {n} bytes"
-                        ))
-                    })?;
-                    out.extend_from_slice(&chunk[..n]);
-                }
-                Err(error) => {
-                    if let Some(requested) = self.limit_exceeded_requested {
-                        return Err(PersistenceError::DecompressionLimitExceeded {
-                            requested,
-                            limit: self.max_uncompressed_bytes,
-                        });
-                    }
-                    return Err(PersistenceError::DecompressionFailed(format!(
-                        "LZ4 stream decode failed: {error}"
-                    )));
-                }
-            }
-        }
-    }
-}
-
-impl<R: Read> Read for Lz4StreamDecoder<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(requested) = self.limit_exceeded_requested {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "LZ4 stream decompression limit exceeded: requested {requested}, limit {}",
-                    self.max_uncompressed_bytes
-                ),
-            ));
-        }
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let remaining = self.max_uncompressed_bytes.saturating_sub(self.emitted);
-        if remaining == 0 {
-            let mut probe = [0u8; 1];
-            let n = self.inner.read(&mut probe)?;
-            if n == 0 {
-                return Ok(0);
-            }
-            let requested = self.emitted.saturating_add(n as u64);
-            self.limit_exceeded_requested = Some(requested);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "LZ4 stream decompression limit exceeded: requested {requested}, limit {}",
-                    self.max_uncompressed_bytes
-                ),
-            ));
-        }
-        let allowed = usize::try_from(remaining)
-            .unwrap_or(usize::MAX)
-            .min(buf.len());
-        let n = self.inner.read(&mut buf[..allowed])?;
-        if n == 0 {
-            return Ok(0);
-        }
-        let next = self.emitted.saturating_add(n as u64);
-        if next > self.max_uncompressed_bytes {
-            self.limit_exceeded_requested = Some(next);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "LZ4 stream decompression limit exceeded: requested {next}, limit {}",
-                    self.max_uncompressed_bytes
-                ),
-            ));
-        }
-        self.emitted = next;
-        Ok(n)
-    }
-}
-
-/// Convenience helper that decodes an entire LZ4 frame stream from `reader`
-/// while strictly bounding total uncompressed output to `max_uncompressed_bytes`.
+/// Decodes an entire LZ4 frame stream from `reader` while strictly bounding
+/// total emitted uncompressed output to `max_uncompressed_bytes` and verifying
+/// the LZ4 frame end-mark and stream checksum.
 pub fn read_stream_bounded<R: Read>(
     reader: R,
     max_uncompressed_bytes: u64,
 ) -> Result<Vec<u8>, PersistenceError> {
-    Lz4StreamDecoder::new(reader, max_uncompressed_bytes)?.read_all_bounded()
+    let mut decoder = lz4::Decoder::new(reader).map_err(|error| {
+        PersistenceError::DecompressionFailed(format!("LZ4 stream decoder init failed: {error}"))
+    })?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; STREAM_CHUNK_BYTES];
+    let mut emitted = 0u64;
+
+    loop {
+        let remaining = max_uncompressed_bytes.saturating_sub(emitted);
+        if remaining == 0 {
+            let mut probe = [0u8; 1];
+            let n = decoder.read(&mut probe).map_err(|error| {
+                PersistenceError::DecompressionFailed(format!("LZ4 stream decode failed: {error}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            return Err(PersistenceError::DecompressionLimitExceeded {
+                requested: emitted.saturating_add(n as u64),
+                limit: max_uncompressed_bytes,
+            });
+        }
+        let allowed = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(chunk.len());
+        let n = decoder.read(&mut chunk[..allowed]).map_err(|error| {
+            PersistenceError::DecompressionFailed(format!("LZ4 stream decode failed: {error}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        let next = emitted.saturating_add(n as u64);
+        if next > max_uncompressed_bytes {
+            return Err(PersistenceError::DecompressionLimitExceeded {
+                requested: next,
+                limit: max_uncompressed_bytes,
+            });
+        }
+        out.try_reserve(n).map_err(|_| {
+            PersistenceError::LimitExceeded(format!(
+                "failed to grow bounded LZ4 stream buffer by {n} bytes"
+            ))
+        })?;
+        out.extend_from_slice(&chunk[..n]);
+        emitted = next;
+    }
+
+    let (_reader, result) = decoder.finish();
+    result.map_err(|error| {
+        PersistenceError::DecompressionFailed(format!(
+            "LZ4 stream incomplete or checksum mismatch: {error}"
+        ))
+    })?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -406,15 +251,12 @@ mod tests {
             assert!(compressed.len() < payload.len());
             let exact = decompress_block_exact(&compressed, payload.len(), payload.len()).unwrap();
             assert_eq!(exact, payload);
-            let bounded = decompress_block_bounded(&compressed, payload.len() * 2).unwrap();
-            assert_eq!(bounded, payload);
         }
 
         // Empty roundtrip.
         let empty = compress_block(&[], CompressionLevel::Fast).unwrap();
         assert!(empty.is_empty());
         assert!(decompress_block_exact(&empty, 0, 16).unwrap().is_empty());
-        assert!(decompress_block_bounded(&empty, 16).unwrap().is_empty());
     }
 
     #[test]
@@ -440,12 +282,6 @@ mod tests {
                 requested: 1_048_576,
                 limit: 65_536
             })
-        ));
-
-        // Bounded API refuses to expand past 64 KiB.
-        assert!(matches!(
-            decompress_block_bounded(&bomb, 64 * 1024),
-            Err(PersistenceError::DecompressionFailed(_))
         ));
 
         // Corrupted/truncated block fails closed.

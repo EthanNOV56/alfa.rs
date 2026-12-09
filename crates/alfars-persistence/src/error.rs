@@ -6,9 +6,6 @@ use std::fmt;
 pub enum PersistenceError {
     KeyInvalid,
     InvalidWarehouseConfig(String),
-    StorageUnavailable,
-    WarehouseNotConfigured,
-    AtomicWriteFailed,
     FingerprintMismatch,
     Integrity(String),
     Collision(String),
@@ -80,11 +77,6 @@ impl fmt::Display for PersistenceError {
             PersistenceError::InvalidWarehouseConfig(reason) => {
                 write!(f, "invalid storage configuration: {reason}")
             }
-            PersistenceError::StorageUnavailable => write!(f, "storage unavailable"),
-            PersistenceError::WarehouseNotConfigured => {
-                write!(f, "storage backend is not configured")
-            }
-            PersistenceError::AtomicWriteFailed => write!(f, "atomic write failed"),
             PersistenceError::FingerprintMismatch => write!(f, "fingerprint mismatch"),
             PersistenceError::Integrity(reason) => {
                 write!(f, "persistence storage integrity error: {reason}")

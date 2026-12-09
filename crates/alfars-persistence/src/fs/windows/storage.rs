@@ -23,13 +23,11 @@ use super::{
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const READ_ATTRIBUTES: u32 = 0x80;
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const WINDOWS_SHARE_WRITE: u32 = 2;
+const WINDOWS_SHARE_DELETE: u32 = 4;
 
 /// Win32 `FILE_SHARE_READ` flag.
 pub const WINDOWS_SHARE_READ: u32 = 1;
-/// Win32 `FILE_SHARE_WRITE` flag.
-pub const WINDOWS_SHARE_WRITE: u32 = 2;
-/// Win32 `FILE_SHARE_DELETE` flag.
-pub const WINDOWS_SHARE_DELETE: u32 = 4;
 
 fn win_error(error: String) -> io::Error {
     io::Error::other(error)
@@ -162,9 +160,7 @@ impl fmt::Debug for WindowsStableFile {
 }
 
 impl WindowsStableFile {
-    /// Opens or exclusively creates a single-link non-reparse regular file on a
-    /// fixed NTFS volume while retaining the full ancestor directory chain.
-    pub fn open(path: &Path, write: bool, create_new: bool, share_mode: u32) -> io::Result<Self> {
+    fn open(path: &Path, write: bool, create_new: bool, share_mode: u32) -> io::Result<Self> {
         let path = normalize_absolute_fixed_path(path).map_err(io::Error::other)?;
         let parent = Arc::new(
             WindowsStableDirectory::open(
@@ -223,8 +219,7 @@ impl WindowsStableFile {
         Self::open(path, true, false, WINDOWS_SHARE_READ | WINDOWS_SHARE_WRITE)
     }
 
-    /// CR-183a bounded-allocation open of a parent-anchored NTFS file.
-    pub fn open_execution(
+    fn open_execution(
         path: &Path,
         write: bool,
         create_new: bool,
@@ -278,48 +273,16 @@ impl WindowsStableFile {
 
     /// CR-183a bounded-allocation lock file open (with optional create-if-absent).
     pub fn open_execution_lock(path: &Path, create: bool) -> Result<Self, WindowsExecutionError> {
-        if !create {
-            return Self::open_execution(
-                path,
-                true,
-                false,
-                WINDOWS_SHARE_READ | WINDOWS_SHARE_WRITE,
-            );
+        let share = WINDOWS_SHARE_READ | WINDOWS_SHARE_WRITE;
+        if create {
+            match Self::open_execution(path, true, true, share) {
+                Ok(file) => return Ok(file),
+                Err(WindowsExecutionError::Io(error))
+                    if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
         }
-        let _shape = WindowsExecutionPathShape::derive(path, &[])?;
-        let parent_path = path.parent().ok_or_else(|| {
-            WindowsExecutionError::Filesystem("execution lock has no parent".into())
-        })?;
-        let parent = Arc::new(WindowsStableDirectory::open_execution(parent_path)?);
-        let opened = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .share_mode(WINDOWS_SHARE_READ | WINDOWS_SHARE_WRITE)
-            .custom_flags(OPEN_REPARSE_POINT)
-            .open(path);
-        let file = match opened {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => OpenOptions::new()
-                .read(true)
-                .write(true)
-                .share_mode(WINDOWS_SHARE_READ | WINDOWS_SHARE_WRITE)
-                .custom_flags(OPEN_REPARSE_POINT)
-                .open(path)
-                .map_err(WindowsExecutionError::Io)?,
-            Err(error) => return Err(WindowsExecutionError::Io(error)),
-        };
-        let identity = execution_inspect_physical_object(
-            &file,
-            WindowsNodeKind::File,
-            Some(parent.volume_serial()),
-        )?;
-        parent.revalidate_execution()?;
-        Ok(Self {
-            file,
-            parent,
-            identity,
-        })
+        Self::open_execution(path, true, false, share)
     }
 
     /// Verified NTFS `(volume_serial, file_index)` identity captured on open.
@@ -453,67 +416,101 @@ pub fn execution_remove_verified_file_optional(path: &Path) -> Result<(), Window
     file.parent().sync_all_execution()
 }
 
-/// Same-volume verified NTFS file move (replacing or `MOVEFILE_WRITE_THROUGH` non-replacing)
-/// enforcing source identity before and after rename, rejecting read-only replacement targets,
-/// invoking `before_parent_sync` after final identity check, and flushing both parent directories.
-pub fn move_verified_file_with_hook<F>(
+/// Unified same-volume verified NTFS file move (ordinary or CR-183a bounded execution).
+fn move_verified_file_inner<F>(
     source: &Path,
     target: &Path,
     replace: bool,
     expected: WindowsFileIdentity,
+    execution: bool,
     before_parent_sync: F,
 ) -> Result<(), PersistenceError>
 where
     F: FnOnce() -> Result<(), PersistenceError>,
 {
-    let source_parent = WindowsStableDirectory::open(
-        source
-            .parent()
-            .ok_or_else(|| PersistenceError::Integrity("source has no parent".into()))?,
-    )
-    .map_err(PersistenceError::Io)?;
-    let target_parent = WindowsStableDirectory::open(
-        target
-            .parent()
-            .ok_or_else(|| PersistenceError::Integrity("target has no parent".into()))?,
-    )
-    .map_err(PersistenceError::Io)?;
+    let open_parent =
+        |path: &Path, label: &str| -> Result<WindowsStableDirectory, PersistenceError> {
+            let parent = path
+                .parent()
+                .ok_or_else(|| PersistenceError::Integrity(format!("{label} has no parent")))?;
+            if execution {
+                WindowsStableDirectory::open_execution(parent).map_err(map_execution_error)
+            } else {
+                WindowsStableDirectory::open(parent).map_err(PersistenceError::Io)
+            }
+        };
+    let open_deletable = |path: &Path| -> Result<Option<WindowsStableFile>, PersistenceError> {
+        if execution {
+            match WindowsStableFile::open_execution_deletable_reader(path) {
+                Ok(file) => Ok(Some(file)),
+                Err(WindowsExecutionError::Io(error))
+                    if error.kind() == io::ErrorKind::NotFound =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(map_execution_error(error)),
+            }
+        } else {
+            match WindowsStableFile::open_deletable_reader(path) {
+                Ok(file) => Ok(Some(file)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(PersistenceError::Io(error.to_string())),
+            }
+        }
+    };
+    let revalidate_dir = |dir: &WindowsStableDirectory| -> Result<(), PersistenceError> {
+        if execution {
+            dir.revalidate_execution().map_err(map_execution_error)
+        } else {
+            dir.revalidate().map_err(PersistenceError::Io)
+        }
+    };
+    let sync_dir = |dir: &WindowsStableDirectory| -> Result<(), PersistenceError> {
+        if execution {
+            dir.sync_all_execution().map_err(map_execution_error)
+        } else {
+            dir.sync_all().map_err(PersistenceError::Io)
+        }
+    };
+
+    let source_parent = open_parent(source, "source")?;
+    let target_parent = open_parent(target, "target")?;
     if source_parent.volume_serial() != target_parent.volume_serial() {
         return Err(PersistenceError::Integrity(
             "Windows file move crosses volumes".into(),
         ));
     }
-    let source_guard = WindowsStableFile::open_deletable_reader(source)
-        .map_err(|error| PersistenceError::Io(error.to_string()))?;
+    let source_guard = if execution {
+        WindowsStableFile::open_execution_deletable_reader(source).map_err(map_execution_error)?
+    } else {
+        WindowsStableFile::open_deletable_reader(source)
+            .map_err(|error| PersistenceError::Io(error.to_string()))?
+    };
     if source_guard.identity() != expected {
         return Err(PersistenceError::FingerprintMismatch);
     }
-    let result = if replace {
-        match WindowsStableFile::open_deletable_reader(target) {
-            Ok(target_guard) => {
-                if target_guard
-                    .metadata()
-                    .map_err(|error| PersistenceError::Io(error.to_string()))?
-                    .permissions()
-                    .readonly()
-                {
-                    return Err(PersistenceError::Io(
-                        io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "replacement target is read-only",
-                        )
-                        .to_string(),
-                    ));
-                }
-                std::fs::rename(source, target)
-                    .map_err(|error| PersistenceError::Io(error.to_string()))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                std::fs::rename(source, target)
-                    .map_err(|error| PersistenceError::Io(error.to_string()))
-            }
-            Err(error) => Err(PersistenceError::Io(error.to_string())),
-        }
+    let target_guard = if replace {
+        open_deletable(target)?
+    } else {
+        None
+    };
+    if let Some(file) = &target_guard
+        && file
+            .metadata()
+            .map_err(|error| PersistenceError::Io(error.to_string()))?
+            .permissions()
+            .readonly()
+    {
+        return Err(PersistenceError::Io(
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "replacement target is read-only",
+            )
+            .to_string(),
+        ));
+    }
+    let moved = if replace {
+        std::fs::rename(source, target).map_err(|error| PersistenceError::Io(error.to_string()))
     } else {
         winsafe::MoveFileEx(
             path_text(source)?,
@@ -528,17 +525,21 @@ where
             ))
         })
     };
-    source_parent.revalidate().map_err(PersistenceError::Io)?;
-    target_parent.revalidate().map_err(PersistenceError::Io)?;
-    result?;
-    let final_guard = WindowsStableFile::open_immutable(target)
-        .map_err(|error| PersistenceError::Io(error.to_string()))?;
+    revalidate_dir(&source_parent)?;
+    revalidate_dir(&target_parent)?;
+    moved?;
+    let final_guard = if execution {
+        WindowsStableFile::open_execution_immutable(target).map_err(map_execution_error)?
+    } else {
+        WindowsStableFile::open_immutable(target)
+            .map_err(|error| PersistenceError::Io(error.to_string()))?
+    };
     if final_guard.identity() != expected {
         return Err(PersistenceError::FingerprintMismatch);
     }
     before_parent_sync()?;
-    source_parent.sync_all().map_err(PersistenceError::Io)?;
-    target_parent.sync_all().map_err(PersistenceError::Io)
+    sync_dir(&source_parent)?;
+    sync_dir(&target_parent)
 }
 
 /// Same-volume verified NTFS file move without a post-replace hook.
@@ -548,93 +549,7 @@ pub fn move_verified_file(
     replace: bool,
     expected: WindowsFileIdentity,
 ) -> Result<(), PersistenceError> {
-    move_verified_file_with_hook(source, target, replace, expected, || Ok(()))
-}
-
-/// CR-183a bounded-allocation verified NTFS file move with an optional post-replace hook.
-pub fn execution_move_verified_file_with_hook<F>(
-    source: &Path,
-    target: &Path,
-    replace: bool,
-    expected: WindowsFileIdentity,
-    before_parent_sync: F,
-) -> Result<(), PersistenceError>
-where
-    F: FnOnce() -> Result<(), PersistenceError>,
-{
-    let source_parent = WindowsStableDirectory::open_execution(
-        source
-            .parent()
-            .ok_or_else(|| PersistenceError::Integrity("source has no parent".into()))?,
-    )
-    .map_err(map_execution_error)?;
-    let target_parent = WindowsStableDirectory::open_execution(
-        target
-            .parent()
-            .ok_or_else(|| PersistenceError::Integrity("target has no parent".into()))?,
-    )
-    .map_err(map_execution_error)?;
-    if source_parent.volume_serial() != target_parent.volume_serial() {
-        return Err(PersistenceError::Integrity(
-            "Windows file move crosses volumes".into(),
-        ));
-    }
-    let source_guard =
-        WindowsStableFile::open_execution_deletable_reader(source).map_err(map_execution_error)?;
-    if source_guard.identity() != expected {
-        return Err(PersistenceError::FingerprintMismatch);
-    }
-    let target_guard = if replace {
-        match WindowsStableFile::open_execution_deletable_reader(target) {
-            Ok(file) => Some(file),
-            Err(WindowsExecutionError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                None
-            }
-            Err(error) => return Err(map_execution_error(error)),
-        }
-    } else {
-        None
-    };
-    if let Some(file) = &target_guard
-        && file
-            .metadata()
-            .map_err(|error| PersistenceError::Io(error.to_string()))?
-            .permissions()
-            .readonly()
-    {
-        return Err(PersistenceError::Io(
-            io::Error::from(io::ErrorKind::PermissionDenied).to_string(),
-        ));
-    }
-    let moved = if replace {
-        std::fs::rename(source, target).map_err(|error| PersistenceError::Io(error.to_string()))
-    } else {
-        winsafe::MoveFileEx(
-            path_text(source)?,
-            Some(path_text(target)?),
-            winsafe::co::MOVEFILE::WRITE_THROUGH,
-        )
-        .map_err(|error| PersistenceError::Io(error.to_string()))
-    };
-    source_parent
-        .revalidate_execution()
-        .map_err(map_execution_error)?;
-    target_parent
-        .revalidate_execution()
-        .map_err(map_execution_error)?;
-    moved?;
-    let final_guard =
-        WindowsStableFile::open_execution_immutable(target).map_err(map_execution_error)?;
-    if final_guard.identity() != expected {
-        return Err(PersistenceError::FingerprintMismatch);
-    }
-    before_parent_sync()?;
-    source_parent
-        .sync_all_execution()
-        .map_err(map_execution_error)?;
-    target_parent
-        .sync_all_execution()
-        .map_err(map_execution_error)
+    move_verified_file_inner(source, target, replace, expected, false, || Ok(()))
 }
 
 /// CR-183a bounded-allocation verified NTFS file move without a post-replace hook.
@@ -644,7 +559,7 @@ pub fn execution_move_verified_file(
     replace: bool,
     expected: WindowsFileIdentity,
 ) -> Result<(), PersistenceError> {
-    execution_move_verified_file_with_hook(source, target, replace, expected, || Ok(()))
+    move_verified_file_inner(source, target, replace, expected, true, || Ok(()))
 }
 
 /// Writes `bytes` to a reserved sibling `temp_name` inside `directory`, flushes data,
@@ -676,7 +591,14 @@ where
         .map_err(|error| PersistenceError::Io(error.to_string()))?;
     let identity = file.identity();
     drop(file);
-    move_verified_file_with_hook(&temporary, &target, true, identity, before_parent_sync)?;
+    move_verified_file_inner(
+        &temporary,
+        &target,
+        true,
+        identity,
+        false,
+        before_parent_sync,
+    )?;
     parent.sync_all().map_err(PersistenceError::Io)
 }
 
@@ -704,6 +626,6 @@ where
     file.sync_all_execution().map_err(map_execution_error)?;
     let identity = file.identity();
     drop(file);
-    execution_move_verified_file_with_hook(&temporary, target, true, identity, before_parent_sync)?;
+    move_verified_file_inner(&temporary, target, true, identity, true, before_parent_sync)?;
     parent.sync_all_execution().map_err(map_execution_error)
 }

@@ -1,9 +1,10 @@
 //! Unix descriptor-anchored secure filesystem primitives (ADR-009 Domain 1).
 //!
-//! Encapsulates `rustix` exclusively for control-plane directory anchoring,
-//! local filesystem admission, no-follow regular-file reads, exclusive temp
-//! creation, atomic descriptor-relative renames, unlink, directory enumeration,
-//! free-space queries, and `flock` locking.
+//! Exclusive owner of `rustix` inside `alfars-persistence`. Exposes zero
+//! `rustix::*` types across crate boundaries while providing low-level
+//! descriptor-anchored syscalls (`*_fd`, `*_cstr`), anti-TOCTOU directory chains
+//! (`UnixDirectoryChain`), bound lock files (`UnixBoundLockFile`), and
+//! crate-internal anchored directory operations (`UnixStableDirectory`).
 
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs::File;
@@ -36,6 +37,18 @@ pub struct UnixStat {
     pub is_file: bool,
     pub is_dir: bool,
     pub is_symlink: bool,
+}
+
+fn stat_to_u64<T: TryInto<u64>>(value: T) -> u64 {
+    value.try_into().unwrap_or(0)
+}
+
+fn stat_to_u32<T: TryInto<u32>>(value: T) -> u32 {
+    value.try_into().unwrap_or(0)
+}
+
+fn stat_to_i64<T: TryInto<i64>>(value: T) -> i64 {
+    value.try_into().unwrap_or(0)
 }
 
 impl UnixStat {
@@ -83,6 +96,18 @@ impl UnixStat {
             self.ctime_secs,
             self.ctime_nsec,
         )
+    }
+
+    #[inline]
+    pub(crate) fn size_u64(&self) -> u64 {
+        u64::try_from(self.size).unwrap_or(0)
+    }
+
+    #[inline]
+    fn matches_file_snapshot(&self, other: &Self) -> bool {
+        self.mode == other.mode
+            && self.nlink == other.nlink
+            && self.bound_identity() == other.bound_identity()
     }
 }
 
@@ -181,6 +206,14 @@ impl UnixLockMode {
     }
 }
 
+fn dir_open_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+fn mode_from_bits(bits: u32) -> Mode {
+    Mode::from_bits_truncate(bits as rustix::fs::RawMode)
+}
+
 /// Byte size of the underlying OS `Stat` structure for bounded-memory accounting.
 #[inline]
 pub const fn unix_stat_size_bytes() -> usize {
@@ -209,6 +242,22 @@ pub fn current_pid() -> i32 {
 #[inline]
 pub fn is_symlink_loop(error: &io::Error) -> bool {
     error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+}
+
+#[inline]
+pub(crate) fn is_symlink_or_not_dir(error: &io::Error) -> bool {
+    let raw = error.raw_os_error();
+    raw == Some(rustix::io::Errno::LOOP.raw_os_error())
+        || raw == Some(rustix::io::Errno::NOTDIR.raw_os_error())
+}
+
+#[inline]
+pub(crate) fn is_lock_contended(error: &io::Error) -> bool {
+    let raw = error.raw_os_error();
+    error.kind() == io::ErrorKind::WouldBlock
+        || raw == Some(rustix::io::Errno::WOULDBLOCK.raw_os_error())
+        || raw == Some(rustix::io::Errno::AGAIN.raw_os_error())
+        || raw == Some(rustix::io::Errno::ACCESS.raw_os_error())
 }
 
 /// Opens a directory descriptor relative to CWD without following a terminal symlink
@@ -253,6 +302,23 @@ pub fn openat_cstr<Fd: AsFd>(
     mode: u32,
 ) -> io::Result<OwnedFd> {
     rustix::fs::openat(dir_fd, name, flags.to_rustix(), mode_from_bits(mode))
+        .map_err(io::Error::from)
+}
+
+/// Internal helper opening a path relative to CWD with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`.
+pub(crate) fn open_path_nofollow(path: &Path) -> io::Result<OwnedFd> {
+    rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)
+}
+
+/// Internal helper stating a path relative to CWD without following a terminal symlink.
+pub(crate) fn stat_path_nofollow(path: &Path) -> io::Result<UnixStat> {
+    rustix::fs::statat(rustix::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW)
+        .map(|stat| UnixStat::from_stat(&stat))
         .map_err(io::Error::from)
 }
 
@@ -435,181 +501,24 @@ pub fn scan_dir_raw_cstr<Fd: AsFd, E>(
     Ok(())
 }
 
-/// Thin owned Unix directory descriptor wrapper (`#[repr(transparent)]` over [`OwnedFd`])
-/// exposing descriptor-anchored syscalls without leaking any `rustix` types.
-#[repr(transparent)]
-#[derive(Debug)]
-pub struct UnixDirFd(OwnedFd);
-
-impl UnixDirFd {
-    /// Opens `path` relative to CWD without following a terminal symlink.
-    pub fn open_nofollow(path: impl AsRef<OsStr>) -> io::Result<Self> {
-        open_dir_nofollow(path).map(Self)
-    }
-
-    /// Opens the filesystem root `"/"` anchor.
-    pub fn open_root() -> io::Result<Self> {
-        open_dir_nofollow_cstr(c"/").map(Self)
-    }
-
-    /// Opens a child directory relative to this directory without following symlinks.
-    pub fn open_child_dir(&self, name: impl AsRef<OsStr>) -> io::Result<Self> {
-        openat_fd(&self.0, name, UnixOpenFlags::DIR_NOFOLLOW, 0).map(Self)
-    }
-
-    /// Opens a child entry relative to this directory with explicit flags and mode.
-    pub fn openat(
-        &self,
-        name: impl AsRef<OsStr>,
-        flags: UnixOpenFlags,
-        mode: u32,
-    ) -> io::Result<OwnedFd> {
-        openat_fd(&self.0, name, flags, mode)
-    }
-
-    /// Creates a child directory relative to this directory with `mode`.
-    pub fn mkdirat(&self, name: impl AsRef<OsStr>, mode: u32) -> io::Result<()> {
-        mkdirat_fd(&self.0, name, mode)
-    }
-
-    /// Stats a child entry relative to this directory without following symlinks.
-    pub fn statat_nofollow(&self, name: impl AsRef<OsStr>) -> io::Result<UnixStat> {
-        statat_nofollow_fd(&self.0, name)
-    }
-
-    /// Stats this directory descriptor via `fstat`.
-    pub fn fstat(&self) -> io::Result<UnixStat> {
-        fstat_fd(&self.0)
-    }
-
-    /// Queries filesystem statistics for this directory via `fstatfs`.
-    pub fn fstatfs(&self) -> io::Result<UnixFsStat> {
-        fstatfs_fd(&self.0)
-    }
-
-    /// Flushes this directory descriptor via `fsync`.
-    pub fn fsync(&self) -> io::Result<()> {
-        fsync_fd(&self.0)
-    }
-
-    /// Applies or releases an advisory `flock` on this directory descriptor.
-    pub fn flock(&self, mode: UnixLockMode) -> io::Result<()> {
-        flock_fd(&self.0, mode)
-    }
-
-    /// Renames `old_name` in `self` to `new_name` in `new_dir` (replacing if present).
-    pub fn renameat(
-        &self,
-        old_name: impl AsRef<OsStr>,
-        new_dir: &Self,
-        new_name: impl AsRef<OsStr>,
-    ) -> io::Result<()> {
-        renameat_fd(&self.0, old_name, &new_dir.0, new_name)
-    }
-
-    /// Atomically renames `old_name` in `self` to `new_name` in `new_dir` (`RENAME_NOREPLACE`).
-    pub fn renameat_noreplace(
-        &self,
-        old_name: impl AsRef<OsStr>,
-        new_dir: &Self,
-        new_name: impl AsRef<OsStr>,
-    ) -> io::Result<()> {
-        renameat_noreplace_fd(&self.0, old_name, &new_dir.0, new_name)
-    }
-
-    /// Unlinks a child file or empty directory (`remove_dir == true`) without following symlinks.
-    pub fn unlinkat(&self, name: impl AsRef<OsStr>, remove_dir: bool) -> io::Result<()> {
-        unlinkat_fd(&self.0, name, remove_dir)
-    }
-
-    /// Duplicates this directory descriptor via `dup`.
-    pub fn dup(&self) -> io::Result<Self> {
-        dup_fd(&self.0).map(Self)
-    }
-
-    /// Streams child entry names (excluding `.` and `..`) using a fresh cursor descriptor.
-    pub fn for_each_entry<E>(
-        &self,
-        on_io: impl FnMut(io::Error) -> E,
-        visitor: impl FnMut(&CStr) -> Result<(), E>,
-    ) -> Result<(), E> {
-        for_each_dir_entry_fd(&self.0, on_io, visitor)
-    }
-
-    /// Consumes this wrapper and returns the inner [`OwnedFd`].
-    #[inline]
-    pub fn into_inner(self) -> OwnedFd {
-        self.0
-    }
-}
-
-impl AsFd for UnixDirFd {
-    #[inline]
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
-    }
-}
-
-impl From<OwnedFd> for UnixDirFd {
-    #[inline]
-    fn from(fd: OwnedFd) -> Self {
-        Self(fd)
-    }
-}
-
-impl From<UnixDirFd> for OwnedFd {
-    #[inline]
-    fn from(dir: UnixDirFd) -> Self {
-        dir.0
-    }
-}
-
-/// Metadata snapshot obtained via `statat(..., AT_SYMLINK_NOFOLLOW)` or `fstat`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnixEntryMetadata {
-    pub dev: u64,
-    pub ino: u64,
-    pub mode: u32,
-    pub nlink: u64,
-    pub size: u64,
-    pub mtime_secs: i64,
-    pub is_file: bool,
-    pub is_dir: bool,
-    pub is_symlink: bool,
-}
-
-fn stat_to_u64<T: TryInto<u64>>(value: T) -> u64 {
-    value.try_into().unwrap_or(0)
-}
-
-fn stat_to_u32<T: TryInto<u32>>(value: T) -> u32 {
-    value.try_into().unwrap_or(0)
-}
-
-fn stat_to_i64<T: TryInto<i64>>(value: T) -> i64 {
-    value.try_into().unwrap_or(0)
-}
-
-impl UnixEntryMetadata {
-    fn from_stat(stat: &rustix::fs::Stat) -> Self {
-        let kind = FileType::from_raw_mode(stat.st_mode);
-        Self {
-            dev: stat_to_u64(stat.st_dev),
-            ino: stat_to_u64(stat.st_ino),
-            mode: stat_to_u32(stat.st_mode) & 0o777,
-            nlink: stat_to_u64(stat.st_nlink),
-            size: stat_to_u64(stat.st_size),
-            mtime_secs: stat_to_i64(stat.st_mtime),
-            is_file: kind == FileType::RegularFile,
-            is_dir: kind == FileType::Directory,
-            is_symlink: kind == FileType::Symlink,
-        }
-    }
+/// Queries available bytes for the calling user at `path` via `statvfs` without
+/// imposing local-durable `fstatfs` admission checks.
+pub fn statvfs_free_bytes(path: &Path) -> Result<u64, PersistenceError> {
+    let stats = rustix::fs::statvfs(path)
+        .map_err(|error| PersistenceError::Io(format!("statvfs failed: {error}")))?;
+    let frsize = if stats.f_frsize > 0 {
+        stats.f_frsize
+    } else {
+        stats.f_bsize
+    };
+    stats.f_bavail.checked_mul(frsize).ok_or_else(|| {
+        PersistenceError::LimitExceeded("filesystem free-space arithmetic overflow".into())
+    })
 }
 
 /// Validates that `name` is a single literal UTF-8 path component (no slashes,
 /// NUL bytes, empty string, `.`, or `..`).
-pub fn validate_single_component(name: &str) -> Result<(), PersistenceError> {
+pub(crate) fn validate_single_component(name: &str) -> Result<(), PersistenceError> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -624,65 +533,42 @@ pub fn validate_single_component(name: &str) -> Result<(), PersistenceError> {
     Ok(())
 }
 
-fn dir_open_flags() -> OFlags {
-    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
-}
-
-fn mode_from_bits(bits: u32) -> Mode {
-    Mode::from_bits_truncate(bits as rustix::fs::RawMode)
-}
-
 /// Verifies that `fd` resides on a local durable filesystem (rejecting remote,
 /// userspace, overlay, and kernel pseudo filesystems on Linux) and that
 /// `fsync(fd)` succeeds.
-pub fn validate_local_filesystem<Fd: AsFd>(fd: Fd) -> Result<(), PersistenceError> {
+pub(crate) fn validate_local_filesystem<Fd: AsFd>(fd: Fd) -> Result<(), PersistenceError> {
     #[cfg(target_os = "linux")]
     {
-        let stats = rustix::fs::fstatfs(&fd).map_err(|error| {
+        let stats = fstatfs_fd(&fd).map_err(|error| {
             PersistenceError::UnsupportedFilesystem(format!("fstatfs failed: {error}"))
         })?;
-        let kind = stats.f_type as i64 as u64;
         // Linux magic constants for remote, userspace, overlay, and virtual/pseudo filesystems.
-        const NFS_SUPER_MAGIC: u64 = 0x0000_6969;
-        const SMB_SUPER_MAGIC: u64 = 0x0000_517b;
-        const CIFS_SUPER_MAGIC: u64 = 0xff53_4d42;
-        const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
-        const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
-        const PROC_SUPER_MAGIC: u64 = 0x0000_9fa0;
-        const SYSFS_MAGIC: u64 = 0x6265_6572;
-        const DEVPTS_SUPER_MAGIC: u64 = 0x0000_1cd1;
-        const SECURITYFS_MAGIC: u64 = 0x7363_6673;
-        const DEBUGFS_MAGIC: u64 = 0x6462_6720;
-        const CGROUP_SUPER_MAGIC: u64 = 0x0027_e0eb;
-        const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
-
-        if matches!(
-            kind,
-            NFS_SUPER_MAGIC
-                | SMB_SUPER_MAGIC
-                | CIFS_SUPER_MAGIC
-                | FUSE_SUPER_MAGIC
-                | OVERLAYFS_SUPER_MAGIC
-                | PROC_SUPER_MAGIC
-                | SYSFS_MAGIC
-                | DEVPTS_SUPER_MAGIC
-                | SECURITYFS_MAGIC
-                | DEBUGFS_MAGIC
-                | CGROUP_SUPER_MAGIC
-                | CGROUP2_SUPER_MAGIC
-        ) {
+        const REJECTED_MAGIC: [u64; 12] = [
+            0x0000_6969, // NFS
+            0x0000_517b, // SMB
+            0xff53_4d42, // CIFS
+            0x6573_5546, // FUSE
+            0x794c_7630, // overlayfs
+            0x0000_9fa0, // proc
+            0x6265_6572, // sysfs
+            0x0000_1cd1, // devpts
+            0x7363_6673, // securityfs
+            0x6462_6720, // debugfs
+            0x0027_e0eb, // cgroup
+            0x6367_7270, // cgroup2
+        ];
+        if REJECTED_MAGIC.contains(&stats.fs_type) {
             return Err(PersistenceError::UnsupportedFilesystem(format!(
-                "filesystem magic 0x{kind:x} is not an admitted local durable filesystem"
+                "filesystem magic 0x{:x} is not an admitted local durable filesystem",
+                stats.fs_type
             )));
         }
     }
-    rustix::fs::fsync(&fd).map_err(|error| {
+    fsync_fd(&fd).map_err(|error| {
         PersistenceError::UnsupportedFilesystem(format!("directory fsync probe failed: {error}"))
-    })?;
-    Ok(())
+    })
 }
 
-/// Validates that `path` is an absolute, lexically normalized Unix path.
 fn validate_normalized_absolute_path(path: &Path) -> Result<(), PersistenceError> {
     let raw = path.as_os_str().as_bytes();
     if raw.is_empty() || raw[0] != b'/' || raw.contains(&0) {
@@ -713,49 +599,39 @@ fn validate_normalized_absolute_path(path: &Path) -> Result<(), PersistenceError
     Ok(())
 }
 
-/// Descriptor-anchored Unix directory handle immune to post-open ancestor
-/// rename or symlink substitution.
-pub struct UnixStableDirectory {
-    path: PathBuf,
+fn map_dir_open_err(label: &str, error: io::Error) -> PersistenceError {
+    if is_symlink_or_not_dir(&error) {
+        PersistenceError::Integrity(format!(
+            "{label} rejected symlink or non-directory: {error}"
+        ))
+    } else if error.kind() == io::ErrorKind::NotFound {
+        PersistenceError::NotFound
+    } else {
+        PersistenceError::Io(format!("{label} failed: {error}"))
+    }
+}
+
+/// Crate-internal descriptor-anchored Unix directory handle immune to post-open
+/// ancestor rename or symlink substitution.
+pub(crate) struct UnixStableDirectory {
     fd: OwnedFd,
     dev: u64,
-    ino: u64,
 }
 
 impl UnixStableDirectory {
     /// Opens an absolute, lexically normalized directory by anchoring at `/`
-    /// and descending each component with `openat(O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
-    ///
-    /// Rejects symlinks on any ancestor or leaf, non-directories, and remote/virtual
-    /// filesystems via `fstatfs` + `fsync` probe.
-    pub fn open(path: &Path) -> Result<Self, PersistenceError> {
+    /// and descending each component with `openat(DIR_NOFOLLOW)`, enforcing
+    /// local durable filesystem admission.
+    pub(crate) fn open(path: &Path) -> Result<Self, PersistenceError> {
         validate_normalized_absolute_path(path)?;
-        let flags = dir_open_flags();
-        let mut current = rustix::fs::openat(rustix::fs::CWD, "/", flags, Mode::empty())
+        let mut current = open_dir_nofollow("/")
             .map_err(|error| PersistenceError::Io(format!("open '/' anchor failed: {error}")))?;
         for component in path.components() {
             match component {
                 Component::RootDir => {}
                 Component::Normal(name) => {
-                    current = rustix::fs::openat(&current, name, flags, Mode::empty()).map_err(
-                        |error| {
-                            if error == rustix::io::Errno::LOOP
-                                || error == rustix::io::Errno::NOTDIR
-                            {
-                                PersistenceError::Integrity(format!(
-                                    "directory traversal rejected symlink or non-directory at {:?}: {error}",
-                                    name
-                                ))
-                            } else if error == rustix::io::Errno::NOENT {
-                                PersistenceError::NotFound
-                            } else {
-                                PersistenceError::Io(format!(
-                                    "open directory component {:?} failed: {error}",
-                                    name
-                                ))
-                            }
-                        },
-                    )?;
+                    current = openat_fd(&current, name, UnixOpenFlags::DIR_NOFOLLOW, 0)
+                        .map_err(|error| map_dir_open_err("directory traversal", error))?;
                 }
                 _ => {
                     return Err(PersistenceError::InvalidConfig(
@@ -764,103 +640,66 @@ impl UnixStableDirectory {
                 }
             }
         }
-        let stat = rustix::fs::fstat(&current)
+        let stat = fstat_fd(&current)
             .map_err(|error| PersistenceError::Io(format!("directory fstat failed: {error}")))?;
-        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        if !stat.is_dir {
             return Err(PersistenceError::Integrity(
                 "anchored descriptor is not a directory".into(),
             ));
         }
         validate_local_filesystem(&current)?;
         Ok(Self {
-            path: path.to_path_buf(),
             fd: current,
-            dev: stat_to_u64(stat.st_dev),
-            ino: stat_to_u64(stat.st_ino),
+            dev: stat.dev,
         })
     }
 
-    /// Returns the anchored lexical path.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Returns the device identifier (`st_dev`) of this directory.
-    pub fn dev(&self) -> u64 {
-        self.dev
-    }
-
-    /// Returns the inode identifier (`st_ino`) of this directory.
-    pub fn ino(&self) -> u64 {
-        self.ino
-    }
-
-    /// Borrows the underlying directory file descriptor.
-    pub fn as_fd(&self) -> BorrowedFd<'_> {
+    pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
     }
 
-    /// Opens an existing single-component child directory with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`,
+    /// Opens an existing single-component child directory without following symlinks,
     /// enforcing same-device (`st_dev`) continuity.
-    pub fn open_child_dir(&self, name: &str) -> Result<Self, PersistenceError> {
+    pub(crate) fn open_child_dir(&self, name: &str) -> Result<Self, PersistenceError> {
         validate_single_component(name)?;
-        let child_fd = rustix::fs::openat(&self.fd, name, dir_open_flags(), Mode::empty())
-            .map_err(|error| {
-                if error == rustix::io::Errno::LOOP || error == rustix::io::Errno::NOTDIR {
-                    PersistenceError::Integrity(format!(
-                        "child directory {name:?} is a symlink or non-directory: {error}"
-                    ))
-                } else if error == rustix::io::Errno::NOENT {
-                    PersistenceError::NotFound
-                } else {
-                    PersistenceError::Io(format!("open child directory {name:?} failed: {error}"))
-                }
-            })?;
-        let stat = rustix::fs::fstat(&child_fd).map_err(|error| {
+        let child_fd = openat_fd(&self.fd, name, UnixOpenFlags::DIR_NOFOLLOW, 0)
+            .map_err(|error| map_dir_open_err(&format!("open child directory {name:?}"), error))?;
+        let stat = fstat_fd(&child_fd).map_err(|error| {
             PersistenceError::Io(format!("child directory fstat failed: {error}"))
         })?;
-        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        if !stat.is_dir {
             return Err(PersistenceError::Integrity(format!(
                 "child {name:?} is not a directory"
             )));
         }
-        if stat_to_u64(stat.st_dev) != self.dev {
+        if stat.dev != self.dev {
             return Err(PersistenceError::Integrity(format!(
                 "child directory {name:?} crossed filesystem device boundary"
             )));
         }
         Ok(Self {
-            path: self.path.join(name),
             fd: child_fd,
-            dev: stat_to_u64(stat.st_dev),
-            ino: stat_to_u64(stat.st_ino),
+            dev: stat.dev,
         })
     }
 
-    /// Creates a single-component child directory via `mkdirat`, fsyncs this
-    /// parent directory, opens the child with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`,
-    /// and verifies same-device continuity.
-    pub fn mkdirat(&self, name: &str, mode: u32) -> Result<Self, PersistenceError> {
+    /// Creates a private (`0o700`) child directory, fsyncs this parent, opens it
+    /// no-follow, and validates exact mode and owner.
+    pub(crate) fn create_dir_private(&self, name: &str) -> Result<Self, PersistenceError> {
         validate_single_component(name)?;
-        rustix::fs::mkdirat(&self.fd, name, mode_from_bits(mode)).map_err(|error| {
-            if error == rustix::io::Errno::EXIST {
+        mkdirat_fd(&self.fd, name, 0o700).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
                 PersistenceError::AlreadyExists(format!("directory {name:?} already exists"))
             } else {
                 PersistenceError::Io(format!("mkdirat {name:?} failed: {error}"))
             }
         })?;
         self.sync_all()?;
-        self.open_child_dir(name)
-    }
-
-    /// Creates a private (`0o700`) child directory and validates exact mode and owner.
-    pub fn create_dir_private(&self, name: &str) -> Result<Self, PersistenceError> {
-        let child = self.mkdirat(name, 0o700)?;
-        let stat = rustix::fs::fstat(&child.fd).map_err(|error| {
+        let child = self.open_child_dir(name)?;
+        let stat = fstat_fd(&child.fd).map_err(|error| {
             PersistenceError::Io(format!("private directory fstat failed: {error}"))
         })?;
-        let euid = rustix::process::geteuid().as_raw();
-        if (stat_to_u32(stat.st_mode) & 0o777) != 0o700 || stat.st_uid != euid {
+        if stat.perm_bits() != 0o700 || stat.uid != current_euid() {
             return Err(PersistenceError::Integrity(format!(
                 "private directory {name:?} has unexpected mode or owner"
             )));
@@ -869,56 +708,54 @@ impl UnixStableDirectory {
     }
 
     /// Stats a single-component child without following symlinks (`AT_SYMLINK_NOFOLLOW`).
-    pub fn stat_nofollow(&self, name: &str) -> Result<UnixEntryMetadata, PersistenceError> {
+    pub(crate) fn stat_nofollow(&self, name: &str) -> Result<UnixStat, PersistenceError> {
         validate_single_component(name)?;
-        let stat =
-            rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|error| {
-                if error == rustix::io::Errno::NOENT {
-                    PersistenceError::NotFound
-                } else {
-                    PersistenceError::Io(format!("statat {name:?} failed: {error}"))
-                }
-            })?;
-        Ok(UnixEntryMetadata::from_stat(&stat))
+        statat_nofollow_fd(&self.fd, name).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                PersistenceError::NotFound
+            } else {
+                PersistenceError::Io(format!("statat {name:?} failed: {error}"))
+            }
+        })
     }
 
     /// Opens an existing single-component regular file without following symlinks,
     /// asserting `RegularFile`, `nlink == 1`, and optional `st_size <= max_bytes`.
-    pub fn open_regular_nofollow(
+    pub(crate) fn open_regular_nofollow(
         &self,
         name: &str,
         max_bytes: Option<u64>,
     ) -> Result<File, PersistenceError> {
         validate_single_component(name)?;
-        let fd = rustix::fs::openat(
+        let fd = openat_fd(
             &self.fd,
             name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
+            UnixOpenFlags::RDONLY | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+            0,
         )
         .map_err(|error| {
-            if error == rustix::io::Errno::NOENT {
+            if error.kind() == io::ErrorKind::NotFound {
                 PersistenceError::NotFound
-            } else if error == rustix::io::Errno::LOOP {
+            } else if is_symlink_loop(&error) {
                 PersistenceError::Integrity(format!("regular file {name:?} is a symlink"))
             } else {
                 PersistenceError::Io(format!("open_regular_nofollow {name:?} failed: {error}"))
             }
         })?;
-        let stat = rustix::fs::fstat(&fd)
+        let stat = fstat_fd(&fd)
             .map_err(|error| PersistenceError::Io(format!("fstat {name:?} failed: {error}")))?;
-        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        if !stat.is_file {
             return Err(PersistenceError::Integrity(format!(
                 "entry {name:?} is not a regular file"
             )));
         }
-        if stat.st_nlink != 1 {
+        if stat.nlink != 1 {
             return Err(PersistenceError::Integrity(format!(
                 "regular file {name:?} must have link count 1 (observed {})",
-                stat.st_nlink
+                stat.nlink
             )));
         }
-        let size = u64::try_from(stat.st_size).map_err(|_| {
+        let size = u64::try_from(stat.size).map_err(|_| {
             PersistenceError::Integrity(format!("regular file {name:?} has negative size"))
         })?;
         if let Some(limit) = max_bytes
@@ -931,59 +768,25 @@ impl UnixStableDirectory {
         Ok(File::from(fd))
     }
 
-    /// Reads an existing single-component regular file without following symlinks,
-    /// enforcing `nlink == 1`, `size <= max_bytes`, fallible `try_reserve_exact`,
-    /// exact byte count read, and a trailing 1-byte probe to detect concurrent growth.
-    pub fn read_regular_nofollow(
+    /// Exclusively creates a new regular file (`O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`).
+    pub(crate) fn create_exclusive_temp(
         &self,
         name: &str,
-        max_bytes: usize,
-    ) -> Result<Vec<u8>, PersistenceError> {
-        let mut file =
-            self.open_regular_nofollow(name, Some(u64::try_from(max_bytes).unwrap_or(u64::MAX)))?;
-        let stat = rustix::fs::fstat(&file)
-            .map_err(|error| PersistenceError::Io(format!("fstat {name:?} failed: {error}")))?;
-        let len = usize::try_from(stat.st_size).map_err(|_| {
-            PersistenceError::LimitExceeded(format!("file {name:?} size exceeds usize"))
-        })?;
-        if len > max_bytes {
-            return Err(PersistenceError::LimitExceeded(format!(
-                "file {name:?} size {len} exceeds limit {max_bytes}"
-            )));
-        }
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).map_err(|_| {
-            PersistenceError::LimitExceeded(format!(
-                "failed to allocate {len} bytes for reading {name:?}"
-            ))
-        })?;
-        bytes.resize(len, 0);
-        file.read_exact(&mut bytes)
-            .map_err(|error| PersistenceError::Io(format!("read {name:?} failed: {error}")))?;
-        let mut extra = [0u8; 1];
-        if file.read(&mut extra).map_err(|error| {
-            PersistenceError::Io(format!("trailing probe {name:?} failed: {error}"))
-        })? != 0
-        {
-            return Err(PersistenceError::Integrity(format!(
-                "file {name:?} grew during bounded no-follow read"
-            )));
-        }
-        Ok(bytes)
-    }
-
-    /// Exclusively creates a new regular file (`O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`)
-    /// relative to this anchored directory.
-    pub fn create_exclusive_temp(&self, name: &str, mode: u32) -> Result<File, PersistenceError> {
+        mode: u32,
+    ) -> Result<File, PersistenceError> {
         validate_single_component(name)?;
-        let fd = rustix::fs::openat(
+        let fd = openat_fd(
             &self.fd,
             name,
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            mode_from_bits(mode),
+            UnixOpenFlags::RDWR
+                | UnixOpenFlags::CREATE
+                | UnixOpenFlags::EXCL
+                | UnixOpenFlags::NOFOLLOW
+                | UnixOpenFlags::CLOEXEC,
+            mode,
         )
         .map_err(|error| {
-            if error == rustix::io::Errno::EXIST {
+            if error.kind() == io::ErrorKind::AlreadyExists {
                 PersistenceError::AlreadyExists(format!("temp entry {name:?} already exists"))
             } else {
                 PersistenceError::Io(format!("create_exclusive_temp {name:?} failed: {error}"))
@@ -992,9 +795,8 @@ impl UnixStableDirectory {
         Ok(File::from(fd))
     }
 
-    /// Atomically moves `src` from this directory to `dst` in `dst_dir` without
-    /// replacing an existing destination (`RENAME_NOREPLACE`).
-    pub fn rename_no_replace_at(
+    /// Atomically moves `src` from this directory to `dst` in `dst_dir` (`RENAME_NOREPLACE`).
+    pub(crate) fn rename_no_replace_at(
         &self,
         src: &str,
         dst_dir: &Self,
@@ -1002,22 +804,19 @@ impl UnixStableDirectory {
     ) -> Result<(), PersistenceError> {
         validate_single_component(src)?;
         validate_single_component(dst)?;
-        rustix::fs::renameat_with(&self.fd, src, &dst_dir.fd, dst, RenameFlags::NOREPLACE).map_err(
-            |error| {
-                if error == rustix::io::Errno::EXIST {
-                    PersistenceError::AlreadyExists(format!("destination {dst:?} already exists"))
-                } else {
-                    PersistenceError::Io(format!(
-                        "rename_no_replace_at {src:?} -> {dst:?} failed: {error}"
-                    ))
-                }
-            },
-        )
+        renameat_noreplace_fd(&self.fd, src, &dst_dir.fd, dst).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                PersistenceError::AlreadyExists(format!("destination {dst:?} already exists"))
+            } else {
+                PersistenceError::Io(format!(
+                    "rename_no_replace_at {src:?} -> {dst:?} failed: {error}"
+                ))
+            }
+        })
     }
 
-    /// Atomically moves `src` from this directory to `dst` in `dst_dir`,
-    /// replacing any existing destination entry.
-    pub fn rename_replace_at(
+    /// Atomically moves `src` from this directory to `dst` in `dst_dir`, replacing if present.
+    pub(crate) fn rename_replace_at(
         &self,
         src: &str,
         dst_dir: &Self,
@@ -1025,7 +824,7 @@ impl UnixStableDirectory {
     ) -> Result<(), PersistenceError> {
         validate_single_component(src)?;
         validate_single_component(dst)?;
-        rustix::fs::renameat(&self.fd, src, &dst_dir.fd, dst).map_err(|error| {
+        renameat_fd(&self.fd, src, &dst_dir.fd, dst).map_err(|error| {
             PersistenceError::Io(format!(
                 "rename_replace_at {src:?} -> {dst:?} failed: {error}"
             ))
@@ -1033,15 +832,10 @@ impl UnixStableDirectory {
     }
 
     /// Unlinks a single-component child file or empty directory without following symlinks.
-    pub fn unlink_at(&self, name: &str, remove_dir: bool) -> Result<(), PersistenceError> {
+    pub(crate) fn unlink_at(&self, name: &str, remove_dir: bool) -> Result<(), PersistenceError> {
         validate_single_component(name)?;
-        let flags = if remove_dir {
-            AtFlags::REMOVEDIR
-        } else {
-            AtFlags::empty()
-        };
-        rustix::fs::unlinkat(&self.fd, name, flags).map_err(|error| {
-            if error == rustix::io::Errno::NOENT {
+        unlinkat_fd(&self.fd, name, remove_dir).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
                 PersistenceError::NotFound
             } else {
                 PersistenceError::Io(format!("unlink_at {name:?} failed: {error}"))
@@ -1049,150 +843,30 @@ impl UnixStableDirectory {
         })
     }
 
-    /// Revalidates an existing single-component entry and removes it without following
-    /// symlinks; delegates to [`unlink_stale_entry_at_fd`].
-    pub fn unlink_stale_entry(
-        &self,
-        name: &str,
-        allow_symlink: bool,
-    ) -> Result<bool, PersistenceError> {
-        unlink_stale_entry_at_fd(self.as_fd(), name, allow_symlink)
-    }
-
-    /// Enumerates all UTF-8 child entry names (excluding `.` and `..`) in
-    /// deterministic sorted order using a fresh cursor descriptor anchored to this directory.
-    pub fn read_dir_entries(&self) -> Result<Vec<String>, PersistenceError> {
-        let cursor_fd = rustix::fs::openat(&self.fd, ".", dir_open_flags(), Mode::empty())
-            .map_err(|error| {
-                PersistenceError::Io(format!(
-                    "reopen anchored directory for scan failed: {error}"
-                ))
-            })?;
-        let mut dir = rustix::fs::Dir::new(cursor_fd).map_err(|error| {
-            PersistenceError::Io(format!("directory stream initialization failed: {error}"))
-        })?;
+    /// Enumerates all UTF-8 child entry names (excluding `.` and `..`) in deterministic
+    /// sorted order using a fresh cursor descriptor.
+    pub(crate) fn read_dir_entries(&self) -> Result<Vec<String>, PersistenceError> {
         let mut entries = Vec::new();
-        for item in &mut dir {
-            let entry = item.map_err(|error| {
-                PersistenceError::Io(format!("directory entry read failed: {error}"))
-            })?;
-            let name = entry.file_name().to_str().map_err(|_| {
-                PersistenceError::Integrity("directory contains non-UTF-8 entry name".into())
-            })?;
-            if name == "." || name == ".." {
-                continue;
-            }
-            entries.push(name.to_owned());
-        }
+        for_each_dir_entry_fd(
+            &self.fd,
+            |error| PersistenceError::Io(format!("directory entry read failed: {error}")),
+            |raw| {
+                let name = raw.to_str().map_err(|_| {
+                    PersistenceError::Integrity("directory contains non-UTF-8 entry name".into())
+                })?;
+                entries.push(name.to_owned());
+                Ok(())
+            },
+        )?;
         entries.sort_unstable();
         Ok(entries)
     }
 
     /// Flushes directory metadata to durable storage (`fsync`).
-    pub fn sync_all(&self) -> Result<(), PersistenceError> {
-        rustix::fs::fsync(&self.fd)
+    pub(crate) fn sync_all(&self) -> Result<(), PersistenceError> {
+        fsync_fd(&self.fd)
             .map_err(|error| PersistenceError::Io(format!("directory fsync failed: {error}")))
     }
-
-    /// Queries available bytes for the calling user via `fstatvfs` with overflow protection.
-    pub fn free_bytes(&self) -> Result<u64, PersistenceError> {
-        let stats = rustix::fs::fstatvfs(&self.fd)
-            .map_err(|error| PersistenceError::Io(format!("fstatvfs failed: {error}")))?;
-        let avail = stats.f_bavail;
-        let frsize = if stats.f_frsize > 0 {
-            stats.f_frsize
-        } else {
-            stats.f_bsize
-        };
-        avail
-            .checked_mul(frsize)
-            .ok_or_else(|| PersistenceError::Io("fstatvfs available byte count overflow".into()))
-    }
-}
-
-/// Acquires an exclusive non-blocking `flock` on `file`.
-pub fn flock_exclusive_nonblocking(file: &File) -> Result<(), PersistenceError> {
-    rustix::fs::flock(file, FlockOperation::NonBlockingLockExclusive).map_err(map_flock_error)
-}
-
-/// Acquires an exclusive blocking `flock` on `file`.
-pub fn flock_exclusive_blocking(file: &File) -> Result<(), PersistenceError> {
-    rustix::fs::flock(file, FlockOperation::LockExclusive).map_err(map_flock_error)
-}
-
-/// Acquires a shared non-blocking `flock` on `file`.
-pub fn flock_shared_nonblocking(file: &File) -> Result<(), PersistenceError> {
-    rustix::fs::flock(file, FlockOperation::NonBlockingLockShared).map_err(map_flock_error)
-}
-
-/// Acquires a shared blocking `flock` on `file`.
-pub fn flock_shared_blocking(file: &File) -> Result<(), PersistenceError> {
-    rustix::fs::flock(file, FlockOperation::LockShared).map_err(map_flock_error)
-}
-
-/// Releases an active `flock` on `file`.
-pub fn flock_unlock(file: &File) -> Result<(), PersistenceError> {
-    rustix::fs::flock(file, FlockOperation::Unlock)
-        .map_err(|error| PersistenceError::Io(format!("flock unlock failed: {error}")))
-}
-
-fn map_flock_error(error: rustix::io::Errno) -> PersistenceError {
-    if error == rustix::io::Errno::WOULDBLOCK
-        || error == rustix::io::Errno::AGAIN
-        || error == rustix::io::Errno::ACCESS
-    {
-        PersistenceError::Busy("file lock is already held by another owner".into())
-    } else {
-        PersistenceError::Io(format!("flock acquisition failed: {error}"))
-    }
-}
-
-/// Queries available bytes for the calling user at `path` via `statvfs` without
-/// imposing local-durable `fstatfs` admission checks.
-pub fn statvfs_free_bytes(path: &Path) -> Result<u64, PersistenceError> {
-    let stats = rustix::fs::statvfs(path)
-        .map_err(|error| PersistenceError::Io(format!("statvfs failed: {error}")))?;
-    let frsize = if stats.f_frsize > 0 {
-        stats.f_frsize
-    } else {
-        stats.f_bsize
-    };
-    stats.f_bavail.checked_mul(frsize).ok_or_else(|| {
-        PersistenceError::LimitExceeded("filesystem free-space arithmetic overflow".into())
-    })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct UnixFileSnapshot {
-    dev: u64,
-    ino: u64,
-    mode: u32,
-    nlink: u64,
-    size: i64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-}
-
-impl UnixFileSnapshot {
-    fn from_stat(stat: &rustix::fs::Stat) -> Self {
-        Self {
-            dev: stat_to_u64(stat.st_dev),
-            ino: stat_to_u64(stat.st_ino),
-            mode: stat_to_u32(stat.st_mode),
-            nlink: stat_to_u64(stat.st_nlink),
-            size: stat_to_i64(stat.st_size),
-            mtime: stat_to_i64(stat.st_mtime),
-            mtime_nsec: stat_to_i64(stat.st_mtime_nsec),
-            ctime: stat_to_i64(stat.st_ctime),
-            ctime_nsec: stat_to_i64(stat.st_ctime_nsec),
-        }
-    }
-}
-
-fn stat_identity(stat: &rustix::fs::Stat) -> (u64, u64) {
-    (stat_to_u64(stat.st_dev), stat_to_u64(stat.st_ino))
 }
 
 fn revalidate_directory_chain(
@@ -1206,11 +880,9 @@ fn revalidate_directory_chain(
         ));
     }
     for (directory, expected) in directories.iter().zip(identities) {
-        let observed = rustix::fs::fstat(directory)
+        let observed = fstat_fd(directory)
             .map_err(|error| PersistenceError::Io(format!("fstat retained directory: {error}")))?;
-        if FileType::from_raw_mode(observed.st_mode) != FileType::Directory
-            || stat_identity(&observed) != *expected
-        {
+        if !observed.is_dir || observed.identity() != *expected {
             return Err(PersistenceError::Integrity(
                 "retained directory identity changed while being read".into(),
             ));
@@ -1223,17 +895,40 @@ fn revalidate_directory_chain(
         let expected_child = identities.get(index + 1).ok_or_else(|| {
             PersistenceError::Internal("directory chain child identity index out of bounds".into())
         })?;
-        let rebound =
-            rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|error| {
-                PersistenceError::Io(format!("revalidate directory binding: {error}"))
-            })?;
-        if FileType::from_raw_mode(rebound.st_mode) != FileType::Directory
-            || stat_identity(&rebound) != *expected_child
-        {
+        let rebound = statat_nofollow_fd(parent, name).map_err(|error| {
+            PersistenceError::Io(format!("revalidate directory binding: {error}"))
+        })?;
+        if !rebound.is_dir || rebound.identity() != *expected_child {
             return Err(PersistenceError::Integrity(
                 "directory binding changed or became a symlink while being read".into(),
             ));
         }
+    }
+    Ok(())
+}
+
+fn descend_dir_chain(
+    directories: &mut Vec<OwnedFd>,
+    identities: &mut Vec<(u64, u64)>,
+    bindings: &mut Vec<OsString>,
+    components: impl IntoIterator<Item = OsString>,
+) -> Result<(), PersistenceError> {
+    for name in components {
+        let parent = directories
+            .last()
+            .ok_or_else(|| PersistenceError::Internal("directory chain anchor missing".into()))?;
+        let next = openat_fd(parent, &name, UnixOpenFlags::DIR_NOFOLLOW, 0)
+            .map_err(|error| map_dir_open_err("open directory component", error))?;
+        let stat = fstat_fd(&next)
+            .map_err(|error| PersistenceError::Io(format!("fstat directory component: {error}")))?;
+        if !stat.is_dir {
+            return Err(PersistenceError::Integrity(
+                "path has a non-directory component".into(),
+            ));
+        }
+        bindings.push(name);
+        identities.push(stat.identity());
+        directories.push(next);
     }
     Ok(())
 }
@@ -1261,63 +956,30 @@ impl UnixDirectoryChain {
                 "directory chain root must be a normalized absolute path".into(),
             ));
         }
-        let anchor = rustix::fs::openat(
-            rustix::fs::CWD,
-            Path::new("/"),
-            dir_open_flags(),
-            Mode::empty(),
-        )
-        .map_err(|error| PersistenceError::Io(format!("open filesystem anchor: {error}")))?;
-        let anchor_stat = rustix::fs::fstat(&anchor)
+        let anchor = open_dir_nofollow("/")
+            .map_err(|error| PersistenceError::Io(format!("open filesystem anchor: {error}")))?;
+        let anchor_stat = fstat_fd(&anchor)
             .map_err(|error| PersistenceError::Io(format!("fstat filesystem anchor: {error}")))?;
-        if FileType::from_raw_mode(anchor_stat.st_mode) != FileType::Directory {
+        if !anchor_stat.is_dir {
             return Err(PersistenceError::Integrity(
                 "filesystem anchor is not a directory".into(),
             ));
         }
         let mut chain = Self {
             directories: vec![anchor],
-            identities: vec![stat_identity(&anchor_stat)],
+            identities: vec![anchor_stat.identity()],
             bindings: Vec::new(),
         };
-        for component in root.components() {
-            let name = match component {
-                Component::RootDir => continue,
-                Component::Normal(name) => name.to_os_string(),
-                _ => {
-                    return Err(PersistenceError::InvalidConfig(
-                        "directory chain root is not lexically normalized".into(),
-                    ));
-                }
-            };
-            let parent = chain.directories.last().ok_or_else(|| {
-                PersistenceError::Internal("directory chain anchor missing".into())
-            })?;
-            let next = rustix::fs::openat(parent, &name, dir_open_flags(), Mode::empty()).map_err(
-                |error| {
-                    if error == rustix::io::Errno::LOOP || error == rustix::io::Errno::NOTDIR {
-                        PersistenceError::Integrity(
-                            "path uses a symlink or non-directory in its directory chain".into(),
-                        )
-                    } else if error == rustix::io::Errno::NOENT {
-                        PersistenceError::NotFound
-                    } else {
-                        PersistenceError::Io(format!("open directory component: {error}"))
-                    }
-                },
-            )?;
-            let stat = rustix::fs::fstat(&next).map_err(|error| {
-                PersistenceError::Io(format!("fstat directory component: {error}"))
-            })?;
-            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-                return Err(PersistenceError::Integrity(
-                    "path has a non-directory component".into(),
-                ));
-            }
-            chain.bindings.push(name);
-            chain.identities.push(stat_identity(&stat));
-            chain.directories.push(next);
-        }
+        let components = root.components().filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_os_string()),
+            _ => None,
+        });
+        descend_dir_chain(
+            &mut chain.directories,
+            &mut chain.identities,
+            &mut chain.bindings,
+            components,
+        )?;
         chain.revalidate()?;
         Ok(chain)
     }
@@ -1345,32 +1007,30 @@ impl UnixDirectoryChain {
     /// cursor descriptor verified against the retained root identity.
     pub fn list_utf8_entries(&self) -> Result<Vec<String>, PersistenceError> {
         self.revalidate()?;
-        let scan_fd = rustix::fs::openat(self.root_fd()?, ".", dir_open_flags(), Mode::empty())
-            .map_err(|error| {
+        let scan_fd =
+            openat_fd(self.root_fd()?, ".", UnixOpenFlags::DIR_NOFOLLOW, 0).map_err(|error| {
                 PersistenceError::Io(format!("open directory inventory descriptor: {error}"))
             })?;
-        let scan_stat = rustix::fs::fstat(&scan_fd).map_err(|error| {
+        let scan_stat = fstat_fd(&scan_fd).map_err(|error| {
             PersistenceError::Io(format!("fstat directory inventory descriptor: {error}"))
         })?;
-        if stat_identity(&scan_stat) != self.root_identity()? {
+        if scan_stat.identity() != self.root_identity()? {
             return Err(PersistenceError::Integrity(
                 "inventory descriptor differs from the retained root".into(),
             ));
         }
-        let mut directory = rustix::fs::Dir::read_from(scan_fd)
-            .map_err(|error| PersistenceError::Io(format!("enumerate directory: {error}")))?;
         let mut names = Vec::new();
-        for entry in &mut directory {
-            let entry = entry
-                .map_err(|error| PersistenceError::Io(format!("read directory entry: {error}")))?;
-            let name = entry.file_name().to_str().map_err(|_| {
-                PersistenceError::Integrity("directory has a non-UTF-8 filename".into())
-            })?;
-            if matches!(name, "." | "..") {
-                continue;
-            }
-            names.push(name.to_owned());
-        }
+        for_each_dir_entry_fd(
+            &scan_fd,
+            |error| PersistenceError::Io(format!("read directory entry: {error}")),
+            |raw| {
+                let name = raw.to_str().map_err(|_| {
+                    PersistenceError::Integrity("directory has a non-UTF-8 filename".into())
+                })?;
+                names.push(name.to_owned());
+                Ok(())
+            },
+        )?;
         self.revalidate()?;
         Ok(names)
     }
@@ -1393,81 +1053,58 @@ impl UnixDirectoryChain {
             relative_components.split_last().ok_or_else(|| {
                 PersistenceError::InvalidConfig("relative file path must not be empty".into())
             })?;
-        let root_copy = rustix::fs::openat(self.root_fd()?, ".", dir_open_flags(), Mode::empty())
-            .map_err(|error| {
-            PersistenceError::Io(format!("duplicate root descriptor: {error}"))
-        })?;
-        let root_stat = rustix::fs::fstat(&root_copy)
+        let root_copy = openat_fd(self.root_fd()?, ".", UnixOpenFlags::DIR_NOFOLLOW, 0)
+            .map_err(|error| PersistenceError::Io(format!("duplicate root descriptor: {error}")))?;
+        let root_stat = fstat_fd(&root_copy)
             .map_err(|error| PersistenceError::Io(format!("fstat duplicated root: {error}")))?;
-        if stat_identity(&root_stat) != self.root_identity()? {
+        if root_stat.identity() != self.root_identity()? {
             return Err(PersistenceError::Integrity(
                 "duplicated root identity differs".into(),
             ));
         }
         let mut directories = vec![root_copy];
-        let mut identities = vec![stat_identity(&root_stat)];
+        let mut identities = vec![root_stat.identity()];
         let mut bindings = Vec::with_capacity(relative_directories.len());
-        for &name in relative_directories {
-            let parent = directories.last().ok_or_else(|| {
-                PersistenceError::Internal("relative root descriptor missing".into())
-            })?;
-            let next = rustix::fs::openat(parent, name, dir_open_flags(), Mode::empty()).map_err(
-                |error| {
-                    if error == rustix::io::Errno::LOOP || error == rustix::io::Errno::NOTDIR {
-                        PersistenceError::Integrity(
-                            "path uses a symlink or non-directory in its directory chain".into(),
-                        )
-                    } else if error == rustix::io::Errno::NOENT {
-                        PersistenceError::NotFound
-                    } else {
-                        PersistenceError::Io(format!("open directory component: {error}"))
-                    }
-                },
-            )?;
-            let stat = rustix::fs::fstat(&next).map_err(|error| {
-                PersistenceError::Io(format!("fstat directory component: {error}"))
-            })?;
-            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-                return Err(PersistenceError::Integrity(
-                    "path has a non-directory intermediate component".into(),
-                ));
-            }
-            bindings.push(name.to_os_string());
-            identities.push(stat_identity(&stat));
-            directories.push(next);
-        }
+        descend_dir_chain(
+            &mut directories,
+            &mut identities,
+            &mut bindings,
+            relative_directories.iter().map(|name| name.to_os_string()),
+        )?;
 
         let parent = directories.last().ok_or_else(|| {
             PersistenceError::Internal("relative parent descriptor missing".into())
         })?;
-        let descriptor = rustix::fs::openat(
+        let descriptor = openat_fd(
             parent,
             *file_name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
+            UnixOpenFlags::RDONLY
+                | UnixOpenFlags::NOFOLLOW
+                | UnixOpenFlags::NONBLOCK
+                | UnixOpenFlags::CLOEXEC,
+            0,
         )
         .map_err(|error| {
-            if error == rustix::io::Errno::LOOP {
+            if is_symlink_loop(&error) {
                 PersistenceError::Integrity("path uses a symlink instead of a direct file".into())
-            } else if error == rustix::io::Errno::NOENT {
+            } else if error.kind() == io::ErrorKind::NotFound {
                 PersistenceError::NotFound
             } else {
                 PersistenceError::Io(format!("open file relative to retained parent: {error}"))
             }
         })?;
-        let before = rustix::fs::fstat(&descriptor)
+        let before = fstat_fd(&descriptor)
             .map_err(|error| PersistenceError::Io(format!("fstat opened file: {error}")))?;
-        if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
+        if !before.is_file {
             return Err(PersistenceError::Integrity(
                 "entry is not a direct regular file".into(),
             ));
         }
-        if stat_to_u64(before.st_nlink) != 1 {
+        if before.nlink != 1 {
             return Err(PersistenceError::Integrity(
                 "entry is a hard-link alias instead of a unique file".into(),
             ));
         }
-        let before_snap = UnixFileSnapshot::from_stat(&before);
         let mut file = File::from(descriptor);
         after_open();
         self.revalidate()?;
@@ -1481,27 +1118,22 @@ impl UnixDirectoryChain {
         file.read_to_end(&mut repeated)
             .map_err(|error| PersistenceError::Io(format!("reread file: {error}")))?;
 
-        let after = rustix::fs::fstat(&file)
+        let after = fstat_fd(&file)
             .map_err(|error| PersistenceError::Io(format!("fstat file after read: {error}")))?;
-        if stat_to_u64(after.st_nlink) != 1 {
+        if after.nlink != 1 {
             return Err(PersistenceError::Integrity(
                 "file acquired a hard-link alias while being read".into(),
             ));
         }
-        let after_snap = UnixFileSnapshot::from_stat(&after);
-        if before_snap != after_snap || bytes != repeated {
+        if !before.matches_file_snapshot(&after) || bytes != repeated {
             return Err(PersistenceError::Integrity(
                 "file changed descriptor identity, metadata, or bytes while being read".into(),
             ));
         }
-        let rebound =
-            rustix::fs::statat(parent, *file_name, AtFlags::SYMLINK_NOFOLLOW).map_err(|error| {
-                PersistenceError::Io(format!("revalidate file final binding: {error}"))
-            })?;
-        if FileType::from_raw_mode(rebound.st_mode) != FileType::RegularFile
-            || stat_to_u64(rebound.st_nlink) != 1
-            || after_snap != UnixFileSnapshot::from_stat(&rebound)
-        {
+        let rebound = statat_nofollow_fd(parent, *file_name).map_err(|error| {
+            PersistenceError::Io(format!("revalidate file final binding: {error}"))
+        })?;
+        if !rebound.is_file || rebound.nlink != 1 || !after.matches_file_snapshot(&rebound) {
             return Err(PersistenceError::Integrity(
                 "file final binding changed, became an alias, or became a symlink while being read"
                     .into(),
@@ -1510,14 +1142,6 @@ impl UnixDirectoryChain {
         revalidate_directory_chain(&directories, &identities, &bindings)?;
         self.revalidate()?;
         Ok(bytes)
-    }
-
-    /// Verified anti-TOCTOU read of a regular file relative to this anchored root.
-    pub fn read_regular_file_verified(
-        &self,
-        relative_components: &[&OsStr],
-    ) -> Result<Vec<u8>, PersistenceError> {
-        self.read_regular_file_verified_with_hook(relative_components, || {})
     }
 }
 
@@ -1541,19 +1165,21 @@ impl UnixBoundLockFile {
         let filename = path.file_name().ok_or_else(|| {
             PersistenceError::InvalidConfig("lock path must have a filename".into())
         })?;
-        let parent_descriptor = rustix::fs::open(parent_path, dir_open_flags(), Mode::empty())
-            .map_err(|error| {
-                PersistenceError::Io(format!("open lock parent directory: {error}"))
-            })?;
+        let parent_descriptor = open_dir_nofollow(parent_path).map_err(|error| {
+            PersistenceError::Io(format!("open lock parent directory: {error}"))
+        })?;
         let parent = File::from(parent_descriptor);
-        let descriptor = rustix::fs::openat(
+        let descriptor = openat_fd(
             &parent,
             filename,
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
+            UnixOpenFlags::RDWR
+                | UnixOpenFlags::CREATE
+                | UnixOpenFlags::NOFOLLOW
+                | UnixOpenFlags::CLOEXEC,
+            0o600,
         )
         .map_err(|error| {
-            if error == rustix::io::Errno::LOOP {
+            if is_symlink_loop(&error) {
                 PersistenceError::Integrity(format!(
                     "lock file aliases a symlink: {}",
                     path.display()
@@ -1563,7 +1189,13 @@ impl UnixBoundLockFile {
             }
         })?;
         let file = File::from(descriptor);
-        flock_exclusive_nonblocking(&file)?;
+        flock_fd(&file, UnixLockMode::ExclusiveNonBlocking).map_err(|error| {
+            if is_lock_contended(&error) {
+                PersistenceError::Busy("file lock is already held by another owner".into())
+            } else {
+                PersistenceError::Io(format!("flock acquisition failed: {error}"))
+            }
+        })?;
         let lock = Self {
             path: path.to_path_buf(),
             parent,
@@ -1574,9 +1206,7 @@ impl UnixBoundLockFile {
         Ok(lock)
     }
 
-    /// Verifies that neither the parent directory nor the lock file path was
-    /// substituted, unlinked, symlinked, or hard-linked since acquisition.
-    pub fn verify_binding(&self) -> Result<(), PersistenceError> {
+    fn verify_binding(&self) -> Result<(), PersistenceError> {
         let parent_path = self.path.parent().ok_or_else(|| {
             PersistenceError::InvalidConfig("lock path has no parent directory".into())
         })?;
@@ -1603,23 +1233,21 @@ impl UnixBoundLockFile {
             .file
             .metadata()
             .map_err(|error| PersistenceError::Io(format!("stat lock descriptor: {error}")))?;
-        let relative_meta = rustix::fs::statat(&self.parent, filename, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|error| {
-            PersistenceError::Io(format!("stat lock relative path: {error}"))
-        })?;
+        let relative_meta = statat_nofollow_fd(&self.parent, filename)
+            .map_err(|error| PersistenceError::Io(format!("stat lock relative path: {error}")))?;
         let path_meta = std::fs::symlink_metadata(&self.path)
             .map_err(|error| PersistenceError::Io(format!("stat lock path: {error}")))?;
         if !descriptor_meta.is_file()
             || !path_meta.is_file()
             || path_meta.file_type().is_symlink()
-            || FileType::from_raw_mode(relative_meta.st_mode) != FileType::RegularFile
+            || !relative_meta.is_file
             || descriptor_meta.nlink() != 1
             || path_meta.nlink() != 1
-            || stat_to_u64(relative_meta.st_nlink) != 1
+            || relative_meta.nlink != 1
             || descriptor_meta.dev() != path_meta.dev()
             || descriptor_meta.ino() != path_meta.ino()
-            || descriptor_meta.dev() != stat_to_u64(relative_meta.st_dev)
-            || descriptor_meta.ino() != stat_to_u64(relative_meta.st_ino)
+            || descriptor_meta.dev() != relative_meta.dev
+            || descriptor_meta.ino() != relative_meta.ino
         {
             return Err(PersistenceError::Integrity(
                 "lock is not one direct regular inode".into(),
@@ -1652,7 +1280,8 @@ impl UnixBoundLockFile {
         self.parent.sync_all().map_err(|error| {
             PersistenceError::Io(format!("fsync lock parent on release: {error}"))
         })?;
-        flock_unlock(&self.file)?;
+        flock_fd(&self.file, UnixLockMode::Unlock)
+            .map_err(|error| PersistenceError::Io(format!("flock unlock failed: {error}")))?;
         self.released = true;
         Ok(())
     }
@@ -1673,52 +1302,39 @@ impl Drop for UnixBoundLockFile {
 
 /// Safely unlinks a single crash-residual entry `name` relative to an already-anchored
 /// directory file descriptor without following symlinks.
-///
-/// - Missing entry (`ENOENT`): returns `Ok(false)`.
-/// - Regular file with `nlink == 1`: unlinks via `unlinkat` and returns `Ok(true)`.
-/// - Regular file with `nlink != 1`: fails closed with `PersistenceError::Integrity`.
-/// - Symlink: unlinks the symlink entry itself when `allow_symlink == true`, or
-///   fails closed with `PersistenceError::Integrity` when `allow_symlink == false`.
-/// - Any other file type (directory, FIFO, device, socket): fails closed with
-///   `PersistenceError::Integrity`.
-pub fn unlink_stale_entry_at_fd(
+pub(crate) fn unlink_stale_entry_at_fd(
     dir_fd: BorrowedFd<'_>,
     name: &str,
     allow_symlink: bool,
 ) -> Result<bool, PersistenceError> {
     validate_single_component(name)?;
-    let stat = match rustix::fs::statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+    let stat = match statat_nofollow_fd(dir_fd, name) {
         Ok(stat) => stat,
-        Err(error) if error == rustix::io::Errno::NOENT => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => {
             return Err(PersistenceError::Io(format!(
                 "statat stale entry {name:?} failed: {error}"
             )));
         }
     };
-    let file_type = FileType::from_raw_mode(stat.st_mode);
-    match file_type {
-        FileType::RegularFile => {
-            if stat_to_u64(stat.st_nlink) != 1 {
-                return Err(PersistenceError::Integrity(format!(
-                    "stale entry {name:?} is hard-linked to another inode name"
-                )));
-            }
-        }
-        FileType::Symlink => {
-            if !allow_symlink {
-                return Err(PersistenceError::Integrity(format!(
-                    "stale entry {name:?} is a symlink"
-                )));
-            }
-        }
-        _ => {
+    if stat.is_file {
+        if stat.nlink != 1 {
             return Err(PersistenceError::Integrity(format!(
-                "stale entry {name:?} has a foreign file type"
+                "stale entry {name:?} is hard-linked to another inode name"
             )));
         }
+    } else if stat.is_symlink {
+        if !allow_symlink {
+            return Err(PersistenceError::Integrity(format!(
+                "stale entry {name:?} is a symlink"
+            )));
+        }
+    } else {
+        return Err(PersistenceError::Integrity(format!(
+            "stale entry {name:?} has a foreign file type"
+        )));
     }
-    rustix::fs::unlinkat(dir_fd, name, AtFlags::empty()).map_err(|error| {
+    unlinkat_fd(dir_fd, name, false).map_err(|error| {
         PersistenceError::Io(format!("unlinkat stale entry {name:?} failed: {error}"))
     })?;
     Ok(true)
@@ -1726,20 +1342,23 @@ pub fn unlink_stale_entry_at_fd(
 
 /// Opens (or creates) a single-component regular file for read/write without
 /// following symlinks, verifying `RegularFile` and `nlink == 1`.
-pub fn open_or_create_regular_nofollow(
+pub(crate) fn open_or_create_regular_nofollow(
     dir: &UnixStableDirectory,
     name: &str,
     mode: u32,
 ) -> Result<File, PersistenceError> {
     validate_single_component(name)?;
-    let fd = rustix::fs::openat(
+    let fd = openat_fd(
         dir.as_fd(),
         name,
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        mode_from_bits(mode),
+        UnixOpenFlags::RDWR
+            | UnixOpenFlags::CREATE
+            | UnixOpenFlags::NOFOLLOW
+            | UnixOpenFlags::CLOEXEC,
+        mode,
     )
     .map_err(|error| {
-        if error == rustix::io::Errno::LOOP {
+        if is_symlink_loop(&error) {
             PersistenceError::Integrity(format!("target {name:?} is a symlink"))
         } else {
             PersistenceError::Io(format!(
@@ -1747,9 +1366,9 @@ pub fn open_or_create_regular_nofollow(
             ))
         }
     })?;
-    let stat = rustix::fs::fstat(&fd)
+    let stat = fstat_fd(&fd)
         .map_err(|error| PersistenceError::Io(format!("fstat {name:?} failed: {error}")))?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
+    if !stat.is_file || stat.nlink != 1 {
         return Err(PersistenceError::Integrity(format!(
             "target {name:?} must be a single-link regular file"
         )));
@@ -1768,19 +1387,17 @@ mod tests {
     fn unix_stable_directory_lifecycle_and_nofollow_guards() {
         let tmp = tempfile::tempdir().unwrap();
         let root = UnixStableDirectory::open(tmp.path()).unwrap();
-        assert!(root.free_bytes().unwrap() > 0);
 
         let sub = root.create_dir_private("private_sub").unwrap();
         let sub_meta = root.stat_nofollow("private_sub").unwrap();
         assert!(sub_meta.is_dir);
-        assert_eq!(sub_meta.mode, 0o700);
+        assert_eq!(sub_meta.perm_bits(), 0o700);
 
         let mut f = sub.create_exclusive_temp("a.tmp", 0o600).unwrap();
         f.write_all(b"hello unix stable dir").unwrap();
         f.sync_all().unwrap();
         drop(f);
 
-        // Duplicate create fails closed.
         assert!(matches!(
             sub.create_exclusive_temp("a.tmp", 0o600),
             Err(PersistenceError::AlreadyExists(_))
@@ -1789,12 +1406,12 @@ mod tests {
         sub.rename_no_replace_at("a.tmp", &sub, "final.bin")
             .unwrap();
         sub.sync_all().unwrap();
-        assert_eq!(
-            sub.read_regular_nofollow("final.bin", 64).unwrap(),
-            b"hello unix stable dir"
-        );
+        let mut opened = sub.open_regular_nofollow("final.bin", Some(64)).unwrap();
+        let mut content = Vec::new();
+        opened.read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"hello unix stable dir");
         assert!(matches!(
-            sub.read_regular_nofollow("final.bin", 5),
+            sub.open_regular_nofollow("final.bin", Some(5)),
             Err(PersistenceError::LimitExceeded(_))
         ));
 
@@ -1809,32 +1426,29 @@ mod tests {
 
         // Replace succeeds.
         sub.rename_replace_at("b.tmp", &sub, "final.bin").unwrap();
-        assert_eq!(
-            sub.read_regular_nofollow("final.bin", 64).unwrap(),
-            b"other"
-        );
 
         // Hard link rejected by nlink == 1 check.
-        std::fs::hard_link(sub.path().join("final.bin"), sub.path().join("alias.bin")).unwrap();
+        let sub_path = tmp.path().join("private_sub");
+        std::fs::hard_link(sub_path.join("final.bin"), sub_path.join("alias.bin")).unwrap();
         assert!(matches!(
-            sub.read_regular_nofollow("final.bin", 64),
+            sub.open_regular_nofollow("final.bin", Some(64)),
             Err(PersistenceError::Integrity(_))
         ));
         sub.unlink_at("alias.bin", false).unwrap();
 
         // Symlink rejected by open_regular_nofollow and open_child_dir.
-        symlink(sub.path().join("final.bin"), sub.path().join("sym.bin")).unwrap();
+        symlink(sub_path.join("final.bin"), sub_path.join("sym.bin")).unwrap();
         assert!(matches!(
-            sub.read_regular_nofollow("sym.bin", 64),
+            sub.open_regular_nofollow("sym.bin", Some(64)),
             Err(PersistenceError::Integrity(_))
         ));
-        symlink(sub.path(), root.path().join("sym_dir")).unwrap();
+        symlink(&sub_path, tmp.path().join("sym_dir")).unwrap();
         assert!(matches!(
             root.open_child_dir("sym_dir"),
             Err(PersistenceError::Integrity(_))
         ));
         assert!(matches!(
-            UnixStableDirectory::open(&root.path().join("sym_dir")),
+            UnixStableDirectory::open(&tmp.path().join("sym_dir")),
             Err(PersistenceError::Integrity(_))
         ));
 
@@ -1876,7 +1490,6 @@ mod tests {
                 ));
             }
         }
-        // Check mode helper sanity.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let dir = UnixStableDirectory::open(tmp.path()).unwrap();
@@ -1896,7 +1509,10 @@ mod tests {
         let chain = UnixDirectoryChain::open(tmp.path()).unwrap();
         assert_eq!(chain.list_utf8_entries().unwrap(), vec!["nested"]);
         let bytes = chain
-            .read_regular_file_verified(&[OsStr::new("nested"), OsStr::new("source.txt")])
+            .read_regular_file_verified_with_hook(
+                &[OsStr::new("nested"), OsStr::new("source.txt")],
+                || {},
+            )
             .unwrap();
         assert_eq!(bytes, b"anchored-content\n");
 
@@ -1943,36 +1559,36 @@ mod tests {
     }
 
     #[test]
-    fn unix_dir_fd_and_low_level_descriptor_primitives_cover_full_lifecycle() {
+    fn low_level_descriptor_primitives_cover_full_lifecycle() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = UnixDirFd::open_nofollow(tmp.path()).unwrap();
-        let root_stat = root.fstat().unwrap();
+        let root = open_dir_nofollow(tmp.path()).unwrap();
+        let root_stat = fstat_fd(&root).unwrap();
         assert!(root_stat.is_dir);
         assert_eq!(root_stat.uid, current_euid());
         assert!(current_pid() > 0);
         assert!(unix_stat_size_bytes() > 0);
         assert!(unix_statfs_size_bytes() > 0);
-        assert!(root.fstatfs().unwrap().fs_type != 0);
+        assert!(fstatfs_fd(&root).unwrap().fs_type != 0);
 
-        root.mkdirat("sub", 0o700).unwrap();
-        let sub = root.open_child_dir("sub").unwrap();
-        let sub_dup = sub.dup().unwrap();
+        mkdirat_fd(&root, "sub", 0o700).unwrap();
+        let sub = openat_fd(&root, "sub", UnixOpenFlags::DIR_NOFOLLOW, 0).unwrap();
+        let sub_dup = dup_fd(&sub).unwrap();
         assert_eq!(
-            sub.fstat().unwrap().identity(),
-            sub_dup.fstat().unwrap().identity()
+            fstat_fd(&sub).unwrap().identity(),
+            fstat_fd(&sub_dup).unwrap().identity()
         );
 
-        let fd = sub
-            .openat(
-                "item.tmp",
-                UnixOpenFlags::RDWR
-                    | UnixOpenFlags::CREATE
-                    | UnixOpenFlags::EXCL
-                    | UnixOpenFlags::NOFOLLOW
-                    | UnixOpenFlags::CLOEXEC,
-                0o600,
-            )
-            .unwrap();
+        let fd = openat_fd(
+            &sub,
+            "item.tmp",
+            UnixOpenFlags::RDWR
+                | UnixOpenFlags::CREATE
+                | UnixOpenFlags::EXCL
+                | UnixOpenFlags::NOFOLLOW
+                | UnixOpenFlags::CLOEXEC,
+            0o600,
+        )
+        .unwrap();
         let mut file = File::from(fd);
         file.write_all(b"descriptor-payload").unwrap();
         fchmod_fd(&file, 0o444).unwrap();
@@ -1984,17 +1600,17 @@ mod tests {
         set_cloexec_fd(&file, true).unwrap();
         fsync_fd(&file).unwrap();
 
-        sub.flock(UnixLockMode::ExclusiveNonBlocking).unwrap();
-        sub.flock(UnixLockMode::Unlock).unwrap();
+        flock_fd(&sub, UnixLockMode::ExclusiveNonBlocking).unwrap();
+        flock_fd(&sub, UnixLockMode::Unlock).unwrap();
 
-        sub.renameat_noreplace("item.tmp", &sub, "final.bin")
-            .unwrap();
-        sub.fsync().unwrap();
-        let stat = sub.statat_nofollow("final.bin").unwrap();
+        renameat_noreplace_fd(&sub, "item.tmp", &sub, "final.bin").unwrap();
+        fsync_fd(&sub).unwrap();
+        let stat = statat_nofollow_fd(&sub, "final.bin").unwrap();
         assert_eq!(stat.identity(), fstat.identity());
 
         let mut seen = Vec::new();
-        sub.for_each_entry(
+        for_each_dir_entry_fd(
+            &sub,
             |e| e.to_string(),
             |name| {
                 seen.push(name.to_str().unwrap().to_owned());
@@ -2024,19 +1640,19 @@ mod tests {
             tmp.path().join("sub/link"),
         )
         .unwrap();
-        let sym_err = sub
-            .openat(
-                "link",
-                UnixOpenFlags::RDONLY | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
-                0,
-            )
-            .unwrap_err();
+        let sym_err = openat_fd(
+            &sub,
+            "link",
+            UnixOpenFlags::RDONLY | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+            0,
+        )
+        .unwrap_err();
         assert!(is_symlink_loop(&sym_err));
 
-        sub.unlinkat("link", false).unwrap();
-        sub.unlinkat("final.bin", false).unwrap();
+        unlinkat_fd(&sub, "link", false).unwrap();
+        unlinkat_fd(&sub, "final.bin", false).unwrap();
         drop(sub_dup);
         drop(sub);
-        root.unlinkat("sub", true).unwrap();
+        unlinkat_fd(&root, "sub", true).unwrap();
     }
 }

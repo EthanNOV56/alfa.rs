@@ -1577,11 +1577,6 @@ mod platform {
                 .ok_or_else(|| "Windows cache file is absent".to_string())
         }
 
-        pub fn open_stale_temp(&self, path: &Path) -> Result<File, String> {
-            self.try_open_with(path, true)?
-                .ok_or_else(|| "Windows stale cache temp is absent".to_string())
-        }
-
         pub fn create_temp(&self, path: &Path) -> Result<File, String> {
             self.require_member(path)?;
             self.ensure_temp_registration_available(path)?;
@@ -2627,8 +2622,9 @@ mod platform {
 pub(crate) use platform::{
     DirectoryChain, ExactSecurityObservation, combine_errors, create_credential,
     credential_deletion_facts, credential_error_after_rebind, current_process_sid_string,
-    error_after_parent_rebind, fixed_drive_lexical, inspect_owner_sid, inspect_protected_object,
-    observe_exact_security, open_credential_with_identity, open_delete_on_close, open_directory,
+    error_after_parent_rebind, execution_inspect_physical_object, fixed_drive_lexical,
+    inspect_owner_sid, inspect_physical_object, inspect_protected_object, observe_exact_security,
+    open_credential, open_credential_with_identity, open_delete_on_close, open_directory,
     open_directory_chain_parts, open_exclusive_regular, open_sealing_directory,
     open_stable_input_with_validator, os_error, rebind_credential_parent, set_exact_dacl,
     stable_identity,
@@ -2639,20 +2635,17 @@ mod storage;
 #[cfg(windows)]
 pub use platform::{
     WindowsCacheContext, WindowsExecutionError, WindowsExecutionPathShape, WindowsStableDirectory,
-    WindowsStableInput, execution_identity_scratch_bytes, execution_inspect_physical_object,
-    execution_metadata_scratch_bytes, inspect_physical_object, open_credential, open_stable_input,
-    open_stable_source_input,
+    WindowsStableInput, execution_identity_scratch_bytes, execution_metadata_scratch_bytes,
+    open_stable_input, open_stable_source_input,
 };
 #[cfg(windows)]
 pub use storage::{
-    WINDOWS_SHARE_DELETE, WINDOWS_SHARE_READ, WINDOWS_SHARE_WRITE, WindowsStableFile,
-    create_ntfs_directories, execution_create_directories, execution_join_path,
-    execution_move_verified_file, execution_move_verified_file_with_hook,
-    execution_path_exists_nofollow, execution_remove_verified_file_optional,
-    execution_sync_directory, execution_write_verified_atomic_file_with_hook, move_verified_file,
-    move_verified_file_with_hook, normalize_absolute_fixed_path, remove_verified_file,
-    validate_fixed_ntfs_volume, windows_wide_string_size_bytes,
-    write_verified_atomic_file_with_hook,
+    WINDOWS_SHARE_READ, WindowsStableFile, create_ntfs_directories, execution_create_directories,
+    execution_join_path, execution_move_verified_file, execution_path_exists_nofollow,
+    execution_remove_verified_file_optional, execution_sync_directory,
+    execution_write_verified_atomic_file_with_hook, move_verified_file,
+    normalize_absolute_fixed_path, remove_verified_file, validate_fixed_ntfs_volume,
+    windows_wide_string_size_bytes, write_verified_atomic_file_with_hook,
 };
 
 #[cfg(test)]

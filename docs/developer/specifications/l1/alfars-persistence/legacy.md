@@ -12,7 +12,7 @@ This specification defines the isolated quarantine boundary for misplaced L3/dom
    - Modules under `crates/alfars-persistence/src/legacy/` may import from core domains `{error, fs, compress, atomic, blob, checkpoint, wal}`.
    - **Zero** modules in core `{error, fs, compress, atomic, blob, checkpoint, wal}` may import `crate::legacy::*` (0 internal seams permitted, unlike temporary `alfars-data` Stage-3 seams).
 2. **Zero Inherent Core `impl` Blocks**:
-   - `legacy/` modules MUST NEVER define inherent `impl <CoreType>` blocks for any core persistence type (`CheckpointStore`, `BlobStore`, `WalStore`, `UnixStableDirectory`, `WindowsStableDirectory`, `WindowsStableFile`, `WindowsCacheContext`, `ScratchDirectory`, `ExclusiveFileLock`, `FileLockSet`).
+   - `legacy/` modules MUST NEVER define inherent `impl <CoreType>` blocks for any core persistence type (`CheckpointStore`, `BlobStore`, `WalStore`, `UnixStableDirectory`, `UnixDirectoryChain`, `WindowsStableDirectory`, `WindowsStableFile`, `WindowsCacheContext`, `ScratchDirectory`, `ExclusiveFileLock`, etc. — 24 protected core types in `tools/policy.toml`).
    - All quarantined functionality MUST be exposed as standalone functions, explicit wrapper structs, or extension traits strictly inside `legacy/`.
 3. **Crate-Level Policy Allowlists**:
    - `tools/policy.toml` enforces exact per-submodule caller allowlists via `tools/check_policy.py`. Any import from a non-allowlisted crate fails `make check`.
@@ -47,17 +47,13 @@ Enforced rules in `tools/policy.toml` (verified by `tools/check_policy.py` on ev
     "CheckpointStore",
     "CorpusDirectory",
     "ExclusiveFileLock",
-    "FileLockSet",
-    "Lz4StreamDecoder",
     "Lz4StreamEncoder",
     "PersistenceStore",
     "ResearchLocalPersistenceStore",
     "ScratchDirectory",
     "SecretBytes",
-    "SharedFileLock",
     "StagedBlob",
     "UnixBoundLockFile",
-    "UnixDirFd",
     "UnixDirectoryChain",
     "UnixFsStat",
     "UnixLockMode",
@@ -92,8 +88,8 @@ Enforced rules in `tools/policy.toml` (verified by `tools/check_policy.py` on ev
   - `ResearchCoordinatorJournalId`
   - `ResearchCoordinatorAuthorityBinding`
   - `ResearchCoordinatorAuthorityBindingInput` (`#[cfg(target_os = "linux")]`)
-  - `ResearchTransferStoreConfig`, `ResearchTransferBlobDescriptor`, `ResearchTransferStagedBlob`, `ResearchTransferStore` (quarantined protocol wrapper pending downstream retirement onto core `blob::BlobStore`)
-- **Physical Core Extracted Out**: Pure SHA-256 streaming staging, `rename_no_replace` publication, bounded reopen verification, and quota enforcement live in core `blob` (zero media types or authority bindings).
+  - `ResearchTransferStoreConfig`, `ResearchTransferBlobDescriptor`, `ResearchTransferStagedBlob`, `ResearchTransferStore` (thin quarantined protocol wrapper delegating 100% of physical CAS operations directly to core `blob::BlobStore`, with zero duplicate CAS engine and zero direct `rustix::` calls)
+- **Physical Core Extracted Out**: Pure SHA-256 streaming staging, `rename_no_replace` publication, bounded reopen verification, and quota enforcement live exclusively in core `blob` (zero media types or authority bindings).
 
 ### 3.2 `legacy::worker_protocol`
 

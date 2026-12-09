@@ -27,7 +27,7 @@ This specification defines the contract for Domain 3 (`alfars_persistence::blob`
 1. **Root Admission**: `<root>` MUST be an absolute, normalized, non-symlink existing directory (local durable filesystem via `UnixStableDirectory` on Unix; fixed local NTFS via `WindowsStableDirectory` on Windows).
 2. **Closed Shape**:
    - Every entry under `<root>/blobs/sha256/` MUST be a valid 64-character lowercase hexadecimal SHA-256 digest naming a non-empty single-link regular file (`byte_len >= 1`, `nlink == 1`). Any foreign filename, subdirectory, symlink, hard link (`nlink > 1`), or zero-byte file fails closed on `open` and `sweep_unreferenced` with `PersistenceError::Integrity`.
-   - In-flight staging files live physically isolated under `<root>/staging/.blob.<pid>.<seq>.<nonce>.tmp` (stale crash temps are cleaned on `BlobStore::open` via `atomic::cleanup_stale_entries_nofollow`, and unpublished handles unlink on `StagedBlob::drop`).
+   - In-flight staging files live physically isolated under `<root>/staging/.blob.<pid>.<seq>.<nonce>.tmp` (stale crash temps are cleaned on `BlobStore::open` via crate-internal `atomic::cleanup_closed_temp_files_nofollow`, and unpublished handles unlink on `StagedBlob::drop`).
 3. **Immutability**: Once published at `<root>/blobs/sha256/<digest>`, a blob's bytes are strictly write-once and never overwritten in place.
 
 ---
@@ -188,4 +188,4 @@ impl StagedBlob {
 ## 5. Extraction Boundary from Legacy Transfer & Warehouse
 
 - **Absorbed into `blob`**: Pure physical SHA-256 disk storage, single-pass streaming `stage`/`publish`/`open_verified`, Windows poison-state protection, and immutable promotion parity with `alfars-warehouse/src/storage.rs::promote_immutable`.
-- **Stripped to `legacy::research_transfer`**: `ResearchTransferMediaType`, `ResearchTransferBlobDescriptor` (with `format_version` + `media_type`), `ResearchCoordinatorAuthorityId`, `ResearchCoordinatorJournalId`, `ResearchCoordinatorAuthorityBinding`, `ResearchCoordinatorAuthorityBindingInput`, and `ResearchTransferStore` compatibility wrapper delegating physical I/O to `blob::BlobStore`.
+- **Stripped to `legacy::research_transfer`**: `ResearchTransferMediaType`, `ResearchTransferBlobDescriptor` (with `format_version` + `media_type`), `ResearchCoordinatorAuthorityId`, `ResearchCoordinatorJournalId`, `ResearchCoordinatorAuthorityBinding`, `ResearchCoordinatorAuthorityBindingInput`, and `ResearchTransferStore` thin protocol wrapper delegating 100% of physical CAS storage, staging, publication, reopen verification, and quotas directly to `blob::BlobStore` (zero duplicate CAS engine, zero direct `rustix::` calls).

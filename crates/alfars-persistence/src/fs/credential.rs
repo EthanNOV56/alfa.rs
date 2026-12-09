@@ -22,21 +22,6 @@ impl SecretBytes {
     pub fn as_slice(&self) -> &[u8] {
         self.inner.as_slice()
     }
-
-    /// Length of the secret payload in bytes.
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    /// Returns `true` if the secret payload is empty.
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    /// Consumes the wrapper and returns the underlying `Zeroizing<Vec<u8>>`.
-    pub fn into_zeroizing(self) -> Zeroizing<Vec<u8>> {
-        self.inner
-    }
 }
 
 impl AsRef<[u8]> for SecretBytes {
@@ -60,33 +45,13 @@ pub struct CredentialReadPolicy {
     pub reject_nul_bytes: bool,
 }
 
-impl CredentialReadPolicy {
-    /// Strict private credential policy allowing Unix modes `0o400` and `0o600`
-    /// owned by the current effective user.
-    pub const fn private(max_bytes: usize) -> Self {
-        Self {
-            max_bytes,
-            allowed_unix_modes: &[0o400, 0o600],
-            require_same_owner: true,
-            reject_nul_bytes: false,
-        }
-    }
-}
-
-/// Reads a private credential file with strict OS-level ownership, permission,
-/// no-symlink, single-link (`nlink == 1`), anti-TOCTOU, and size-bound checks.
+/// Reads a secret credential file according to `policy`, returning a zeroized buffer.
 ///
-/// - **Unix**: requires `is_file && nlink == 1 && uid == geteuid() && (mode & 0o177 == 0)`.
+/// - **Unix**: enforces `is_file && nlink == 1`, optional `uid == geteuid()`,
+///   `(mode & 0o177 == 0)` + `allowed_unix_modes`, `O_NOFOLLOW | O_CLOEXEC`,
+///   and pre/post-open `(dev, ino)` anti-TOCTOU verification.
 /// - **Windows**: delegates to `fs::windows::open_credential` (NTFS fixed volume,
 ///   non-reparse, owner SID + protected owner-only DACL).
-pub fn read_private_credential(
-    path: &Path,
-    max_bytes: usize,
-) -> Result<SecretBytes, PersistenceError> {
-    read_secret_bytes(path, &CredentialReadPolicy::private(max_bytes))
-}
-
-/// Reads a secret credential file according to `policy`, returning a zeroized buffer.
 pub fn read_secret_bytes(
     path: &Path,
     policy: &CredentialReadPolicy,
@@ -143,15 +108,10 @@ fn open_credential_unix(
     }
     validate_unix_credential_metadata(&path_meta, policy)?;
 
-    let fd = rustix::fs::open(
-        path,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(|error| {
-        if error == rustix::io::Errno::LOOP {
+    let fd = crate::fs::unix::open_path_nofollow(path).map_err(|error| {
+        if crate::fs::unix::is_symlink_loop(&error) {
             PersistenceError::Integrity("credential open rejected symlink".into())
-        } else if error == rustix::io::Errno::NOENT {
+        } else if error.kind() == std::io::ErrorKind::NotFound {
             PersistenceError::NotFound
         } else {
             PersistenceError::Io(format!("credential no-follow open failed: {error}"))
@@ -190,7 +150,7 @@ fn validate_unix_credential_metadata(
         )));
     }
     if policy.require_same_owner {
-        let euid = rustix::process::geteuid().as_raw();
+        let euid = crate::fs::unix::current_euid();
         if meta.uid() != euid {
             return Err(PersistenceError::Integrity(format!(
                 "credential owner uid {} does not match process euid {euid}",
@@ -255,6 +215,15 @@ mod tests {
 
     use super::*;
 
+    fn private_policy(max_bytes: usize) -> CredentialReadPolicy {
+        CredentialReadPolicy {
+            max_bytes,
+            allowed_unix_modes: &[0o400, 0o600],
+            require_same_owner: true,
+            reject_nul_bytes: false,
+        }
+    }
+
     fn write_mode(path: &Path, bytes: &[u8], mode: u32) {
         let mut f = File::create(path).unwrap();
         f.write_all(bytes).unwrap();
@@ -267,13 +236,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let p600 = tmp.path().join("tok600");
         write_mode(&p600, b"super-secret-key", 0o600);
-        let secret = read_private_credential(&p600, 128).unwrap();
+        let secret = read_secret_bytes(&p600, &private_policy(128)).unwrap();
         assert_eq!(secret.as_slice(), b"super-secret-key");
         assert_eq!(format!("{secret:?}"), "SecretBytes([REDACTED])");
 
         let p400 = tmp.path().join("tok400");
         write_mode(&p400, b"readonly-secret", 0o400);
-        let secret2 = read_private_credential(&p400, 128).unwrap();
+        let secret2 = read_secret_bytes(&p400, &private_policy(128)).unwrap();
         assert_eq!(secret2.as_slice(), b"readonly-secret");
         // Restore write permission so tempdir cleanup succeeds cleanly.
         std::fs::set_permissions(&p400, Permissions::from_mode(0o600)).unwrap();
@@ -286,7 +255,7 @@ mod tests {
         let bad_mode = tmp.path().join("world");
         write_mode(&bad_mode, b"leak", 0o644);
         assert!(matches!(
-            read_private_credential(&bad_mode, 64),
+            read_secret_bytes(&bad_mode, &private_policy(64)),
             Err(PersistenceError::Integrity(_))
         ));
 
@@ -297,14 +266,14 @@ mod tests {
         let sym = tmp.path().join("sym");
         symlink(&good, &sym).unwrap();
         assert!(matches!(
-            read_private_credential(&sym, 64),
+            read_secret_bytes(&sym, &private_policy(64)),
             Err(PersistenceError::Integrity(_))
         ));
 
         // Hardlink rejected with explicit "exactly one link" wording.
         let alias = tmp.path().join("alias");
         std::fs::hard_link(&good, &alias).unwrap();
-        let hardlink_err = read_private_credential(&good, 64).unwrap_err();
+        let hardlink_err = read_secret_bytes(&good, &private_policy(64)).unwrap_err();
         assert!(matches!(hardlink_err, PersistenceError::Integrity(_)));
         assert!(hardlink_err.to_string().contains("exactly one link"));
         std::fs::remove_file(&alias).unwrap();
@@ -326,14 +295,14 @@ mod tests {
 
         // Oversize rejected.
         assert!(matches!(
-            read_private_credential(&good, 4),
+            read_secret_bytes(&good, &private_policy(4)),
             Err(PersistenceError::LimitExceeded(_))
         ));
 
         // NUL rejection when enabled.
         let with_nul = tmp.path().join("nul_key");
         write_mode(&with_nul, b"abc\0def", 0o600);
-        let mut policy = CredentialReadPolicy::private(64);
+        let mut policy = private_policy(64);
         policy.reject_nul_bytes = true;
         assert!(matches!(
             read_secret_bytes(&with_nul, &policy),

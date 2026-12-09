@@ -2,7 +2,7 @@
 
 > Layer: **L1 Control-Plane (`alfars-persistence`)** · Architecture: [alfars-persistence.md](../../../architecture/modules/l1/alfars-persistence.md) · Specifications: [fs-and-compress.md](../../../specifications/l1/alfars-persistence/fs-and-compress.md) · [atomic.md](../../../specifications/l1/alfars-persistence/atomic.md)
 
-This document details the core data structures, anti-TOCTOU traversal algorithms, CR-183a Windows memory-estimation bounds, crash-consistency state machines, deadlock-freedom proofs, and anti-decompression-bomb algorithms underlying `fs`, `compress`, and `atomic`.
+This document details the core data structures, anti-TOCTOU traversal algorithms, CR-183a Windows memory-estimation bounds, crash-consistency state machines, non-blocking exclusive process locking, two-phase stale cleanup, and anti-decompression-bomb algorithms underlying `fs`, `compress`, and `atomic`.
 
 ---
 
@@ -89,41 +89,38 @@ stateDiagram-v2
 ```
 
 ### Crash-Point Safety Analysis
-- **Crash in `TempCreated` (before `sync_all`)**: Original `dst` is untouched. Sibling `.tmp` is left orphaned and safely reclaimed by `cleanup_stale_entries_nofollow`.
+- **Crash in `TempCreated` (before `sync_all`)**: Original `dst` is untouched. Sibling `.tmp` is left orphaned and safely reclaimed by stale-temp cleanup (`cleanup_closed_temp_files_nofollow` / `remove_stale_file_at_fd`).
 - **Crash in `TempSynced` (before rename)**: Original `dst` is untouched; `.tmp` contains full synced bytes but is invisible under `dst`.
 - **Crash after Unix `renameat`, before `fsync(parent)`**: On journaling local filesystems (`ext4`/`xfs`/`btrfs`), post-recovery `dst` points atomically either to the old inode or the fully-synced new inode — **never** to a zero-length or half-written file.
 - **Windows Fallback Rollback**: If `rename(tmp -> dst)` fails after `rename(dst -> .bak)`, the rollback immediately restores `rename(.bak -> dst)` before removing `.tmp`, preserving the prior durable state. (For write-once targets, `publish_bytes_no_replace` avoids the `.bak` path altogether via `MoveFileEx(..., MOVEFILE_WRITE_THROUGH)` without `REPLACE_EXISTING`.)
 
 ---
 
-## 4. Deadlock-Free Multi-File Locking (`atomic::lock::FileLockSet`)
+## 4. Non-Blocking Exclusive Process Locking (`atomic::lock::ExclusiveFileLock`)
 
 ### Algorithm
-Given an arbitrary iterator of lock file paths $P = [p_1, p_2, \dots, p_k]$:
-1. Canonicalize each lock parent directory (creating it if permitted) and form normalized target paths $Q = [\hat{p}_1, \dots, \hat{p}_k]$.
-2. Sort $Q$ strictly ascending by OS byte order (`sort_unstable`) and deduplicate (`dedup`) → strictly increasing sequence $\hat{q}_1 < \hat{q}_2 < \dots < \hat{q}_m$ ($m \le k$).
-3. Acquire each `ExclusiveFileLock::acquire(\hat{q}_i, mode)` in order $i = 1 \dots m$.
-4. If acquisition $j$ returns `Err`, drop the vector holding locks $1 \dots j-1$ (releasing them in reverse order) and return `Err`.
+Given a lock file path $p$:
+1. Open $p$ without following symlinks/reparse points (`O_NOFOLLOW | O_CLOEXEC` via `fs::unix::open_or_create_regular_nofollow` on Unix; `OPEN_REPARSE_POINT` via `fs::windows` on Windows) and assert single-link regular file (`nlink == 1`).
+2. Issue non-blocking exclusive OS lock (`fs::unix::flock_fd(..., UnixLockMode::ExclusiveNonBlocking)` on Unix; `File::try_lock` on Windows).
+3. Map lock contention (`EWOULDBLOCK` / `EAGAIN` / `TryLockError::WouldBlock`) immediately to `Err(PersistenceError::Busy(_))` — never blocking or panicking.
+4. On `unlock()` or `Drop`, release the OS lock cleanly (`UnixLockMode::Unlock` / `File::unlock`) before closing the descriptor.
 
-### Deadlock-Freedom Proof (Resource Ordering)
-Define a strict total order $\prec$ on all lock files by canonical path bytes. Every process invoking `FileLockSet::acquire_exclusive` acquires locks strictly in ascending order of $\prec$: if a process holds lock $a$ and waits for lock $b$, then $a \prec b$. Suppose for contradiction a wait-for cycle $T_1 \to T_2 \to \dots \to T_r \to T_1$ existed where $T_i$ holds $L_i$ and waits for $L_{i+1}$. Then $L_1 \prec L_2 \prec \dots \prec L_r \prec L_1$, violating irreflexivity of a strict total order. Therefore, no circular wait can occur.
-
-- **Complexity**: $O(k \log k)$ path sort + $O(m)$ `open`/`flock` syscalls; $O(m)$ memory.
+- **Complexity**: $O(1)$ syscalls and $O(1)$ memory.
 
 ---
 
 ## 5. Two-Phase Safe Stale-Temp & Staging Cleanup Algorithm
 
-Absorbing `alfars-warehouse::cleanup_maintenance_attempts_nofollow` and `research_local::cleanup_stale_temps`:
+Absorbing `alfars-warehouse::cleanup_maintenance_attempts_nofollow` (`cleanup_closed_staging_dirs_nofollow`), `reconcile_reserved_temp_at` (`remove_stale_file_at_fd`), and `blob`'s isolated `<root>/staging/` temp reclamation (`pub(crate) cleanup_closed_temp_files_nofollow`):
 
 1. **Anchor & Bound**: Open `root` via `UnixStableDirectory` / `WindowsStableDirectory`.
 2. **Phase 1 — Complete Pre-Validation Roster (Zero Mutations)**:
-   - Read directory entries capped at `config.max_entries + safe_known_slack` (failing closed with `LimitExceeded` if exceeded — immune to directory-flooding OOM).
-   - Partition names into matched stale entries vs. non-matching entries (if `reject_foreign_entries`, any unknown non-stale name fails with `Integrity`).
+   - Read directory entries capped at `max_entries` (failing closed with `LimitExceeded` if exceeded — immune to directory-flooding OOM).
+   - Filter entries matching the target staging directory prefix (`cleanup_closed_staging_dirs_nofollow`) or temp prefix/suffix (`cleanup_closed_temp_files_nofollow`).
    - Sort matched names deterministically for OS-independent behavior.
    - For every matched entry, call `statat(root_fd, name, AT_SYMLINK_NOFOLLOW)` (or Windows reparse-aware inspect):
-     - For files: assert `RegularFile` with `st_nlink == 1` (never unlink a hard link!) and optional `st_size <= max_file_bytes` (or symlink itself only when `allow_remove_symlink_entry == true`).
-     - For staging directories (`.partial-*`): open child directory by descriptor (`O_DIRECTORY | O_NOFOLLOW`), inspect its closed child roster (asserting all children are single-link regular files, zero subdirectories/symlinks).
+     - For files: assert `RegularFile` with `st_nlink == 1` (never unlink a hard link!).
+     - For staging directories (e.g., `.maintenance-*`): open child directory by descriptor (`O_DIRECTORY | O_NOFOLLOW`), inspect its closed child roster (asserting every child name belongs to `allowed_children` and is a single-link regular file, zero subdirectories/symlinks).
    - If **any** entry fails validation, abort immediately — **zero entries unlinked**.
 3. **Phase 2 — Revalidated Descriptor-Relative Deletion**:
    - For each staging directory, re-inspect its closed child list under the anchored descriptor (failing with `Integrity` if mutated mid-cleanup), unlink each child via `unlinkat(stage_fd, child, 0)`, then remove the empty staging directory via `unlinkat(root_fd, stage_name, AT_REMOVEDIR)`.
@@ -139,23 +136,20 @@ Absorbing `alfars-warehouse::cleanup_maintenance_attempts_nofollow` and `researc
 ### Threat Model: Decompression Bombs
 A tiny valid LZ4 payload (e.g., 10 KiB of zero-run matches) can expand to multiple GiB of zeros, causing OOM crashes if decoded unboundedly.
 
-### Block Decompression Algorithm (`decompress_block_exact` & `decompress_block_bounded`)
-1. **Pre-Allocation Guard (`decompress_block_exact`)**:
+### Block Decompression Algorithm (`decompress_block_exact`)
+1. **Pre-Allocation Guard**:
    - Check `expected_len <= max_uncompressed_bytes`; else return `Err(DecompressionLimitExceeded { requested, limit })` before touching the allocator.
    - Check `i32::try_from(expected_len)` and `i32::try_from(compressed.len())` (LZ4 C-API uses signed 32-bit sizes); overflow fails closed with `Err(LimitExceeded)` before FFI.
 2. **Exact Bounded Decode**:
    - Allocate output buffer fallibly via `try_reserve_exact(expected_len)`.
    - Call `lz4::block::decompress_to_buffer(compressed, Some(expected_i32), &mut out)`.
    - Verify returned byte count `== expected_len`; mismatch returns `Err(DecompressionFailed)`.
-   - When only an upper ceiling is known (`decompress_block_bounded`), grow geometrically from an initial estimate strictly up to `max_uncompressed_bytes` and fail closed on overflow or corruption.
 - **Complexity**: $O(N_{\text{out}})$ time, strictly $\le \min(\text{expected}, \text{max\_uncompressed\_bytes})$ peak memory.
 
-### Streaming Decompression Algorithm (`Lz4StreamDecoder<R>` / `BoundedLz4StreamDecoder<R>`)
-1. Wrap `R` inside `lz4::Decoder<R>` with a `u64` counter `emitted = 0` and fixed-size 64 KiB chunk buffer.
-2. On every `Read::read(&mut self, buf)` call:
-   - Compute `remaining = max_uncompressed_bytes.saturating_sub(self.emitted)`.
-   - Read at most `min(buf.len(), remaining)` bytes (or probe 1 byte when `remaining == 0`).
-   - If `emitted.checked_add(n) > Some(max_uncompressed_bytes)` or the 1-byte probe returns non-zero, latch `limit_exceeded_requested` and immediately fail without buffering further bytes.
-   - Otherwise increment `emitted += n` and return `Ok(n)`.
-3. For `read_all_bounded(self)` / `read_stream_bounded`: grow output vector incrementally using `try_reserve` strictly bounded by `max_uncompressed_bytes`, reading until EOF (`Ok(0)`), and **mandatorily invoke `self.finish()?`** to verify the LZ4 frame end-mark and stream checksum (preventing silent acceptance of truncated streams).
-- **Complexity**: $O(N_{\text{in}} + N_{\text{out}})$ time; $O(1)$ streaming memory (64 KiB LZ4 ring buffer) or $O(\min(N_{\text{out}}, M_{\max}))$ for `read_all_bounded`.
+### Streaming Decompression Algorithm (`read_stream_bounded`)
+1. Wrap `reader: R` inside `lz4::Decoder::new(reader)` with a `u64` counter `emitted = 0` and a fixed 64 KiB scratch buffer.
+2. Loop reading up to `min(chunk.len(), remaining_plus_one)` bytes per iteration:
+   - If `emitted.checked_add(n)` exceeds `max_uncompressed_bytes`, immediately abort and return `Err(DecompressionLimitExceeded { requested, limit })` without buffering further bytes.
+   - Otherwise grow the output vector fallibly via `try_reserve(n)`, append the slice, and advance `emitted += n`.
+3. On EOF (`Ok(0)`), **mandatorily invoke `decoder.finish()`** to verify the LZ4 frame end-mark and stream checksum (preventing silent acceptance of truncated streams — `lz4::Decoder::read` alone returns `Ok(0)` on truncation).
+- **Complexity**: $O(N_{\text{in}} + N_{\text{out}})$ time; $O(\min(N_{\text{out}}, M_{\max}))$ peak memory.

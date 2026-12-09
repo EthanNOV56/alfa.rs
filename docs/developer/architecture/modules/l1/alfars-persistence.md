@@ -1,15 +1,15 @@
 # `alfars-persistence` Architecture
 
-> Layer: **L1 Control-Plane (`alfars-persistence`)** · Governing ADR: [ADR-009](../../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md) (Stages 1–3 Complete)
+> Layer: **L1 Control-Plane (`alfars-persistence`)** · Governing ADR: [ADR-009](../../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md) (Stages 1–4 Complete)
 > Scope: **Living architecture & boundaries** — see detailed contracts under [`specifications/l1/alfars-persistence/`](../../../specifications/l1/alfars-persistence/fs-and-compress.md) and algorithms under [`algorithms/l1/alfars-persistence/`](../../../algorithms/l1/alfars-persistence/secure-fs-and-atomic-durability.md).
 
 ## Purpose & Responsibility Boundaries
 
 - **Owns**:
   - Pure physical storage, OS filesystem, and byte-compression error taxonomy (`error`), decoupled from financial domain contracts and L3 crate vocabulary.
-  - Cross-platform OS-level secure filesystem primitives (`fs`): Unix descriptor-anchored `openat`/`fstatfs`/`unlinkat`/`fsync`/`statvfs`/`flock` operations (`fs::unix`), Windows NTFS volume checks, stable handles, CR-183a bounded execution path checks, and protected DACLs (`fs::windows`), plus unified directory sync, non-replacing rename, free-space queries, no-follow regular-file reads, read-only secret credential opens (`fs::credential`), and path-hijack-resistant anonymous sandbox temp directories (`fs::scratch`).
-  - Pure byte-level compression primitives (`compress`): block compression, memory-bounded decompression (protecting against decompression bombs), and streaming compression/decompression, **exclusively encapsulating `lz4`** (`lz4-sys` C-FFI) with zero OS dependencies and zero business DTOs so upper layers never depend directly on concrete compression crates.
-  - Cross-platform atomic file/directory publication, process file locking, and crash-residual temp/staging cleanup (`atomic`): durable temp-file + `sync_all` + atomic replace (with Windows rollback) + parent directory `fsync`, exclusive non-replacing publication, `.partial-{uuid}` atomic staging directories with digest completion markers, deadlock-free sorted multi-file locking, and safe no-follow cleanup of stale `.tmp` / `.partial-*` artifacts.
+  - Cross-platform OS-level secure filesystem primitives (`fs`): Unix descriptor-anchored `openat`/`fstatfs`/`unlinkat`/`fsync`/`statvfs`/`flock` operations (`fs::unix`, sole `rustix` file in the crate), Windows NTFS volume checks, stable handles, CR-183a bounded execution path checks, and protected DACLs (`fs::windows`), plus unified `CorpusDirectory`, directory sync, non-replacing rename, read-only secret credential opens (`fs::credential`), and path-hijack-resistant anonymous sandbox temp directories (`fs::scratch`).
+  - Pure byte-level compression primitives (`compress`): block compression (`compress_block`), exact memory-bounded block decompression (`decompress_block_exact`), and streaming encode/bounded-decode (`Lz4StreamEncoder`, `read_stream_bounded`), **exclusively encapsulating `lz4`** (`lz4-sys` C-FFI) with zero OS dependencies and zero business DTOs so upper layers never depend directly on concrete compression crates.
+  - Cross-platform atomic file/directory publication, process file locking, and crash-residual temp/staging cleanup (`atomic`): durable temp-file + `sync_all` + atomic replace (with Windows rollback) + parent directory `fsync` (`write_bytes_atomic`, `write_with_atomic`), exclusive non-replacing publication (`publish_bytes_no_replace`), `.partial-{uuid}` atomic staging directories with `"unit"` digest completion markers (`AtomicStageDir`), non-blocking exclusive process locks (`atomic::lock::ExclusiveFileLock`), and safe no-follow cleanup of stale `.tmp` / `.partial-*` artifacts (`cleanup_closed_staging_dirs_nofollow`, `remove_stale_file_at_fd`).
   - Content-addressed immutable SHA-256 on-disk object storage and physical Mark-and-Sweep **Sweep** execution (`blob`): persists and verifies immutable blobs and safely unlinks unreachable objects given a caller-provided reachable digest set, with zero business media types or retention policies.
   - Memory-budgeted atomic key-value / snapshot checkpoint storage (`checkpoint`) across `Memory` and `LocalFile` backends for active checkpoints only.
   - Pure physical append-only hash-chained byte-frame logging (`wal`): SHA-256 hash-chain tamper verification, `fsync` durability, crash tail-truncation recovery, and sequential/offset replay with zero business event DTO coupling.
@@ -47,7 +47,7 @@ flowchart TB
         err["error (Pure Physical Storage, FS & Compression Errors · Zero Domain Strings)"]
         fs["fs (fs::unix · fs::windows · fs::credential · fs::scratch · cross-platform OS primitives)"]
         comp["compress (Exclusive lz4 · Block Compress · Bounded Decompress · Streaming Compress/Decompress · Zero OS Deps)"]
-        atomic["atomic (write_bytes_atomic · publish_bytes_no_replace · AtomicStageDir · lock / FileLockSet · stale .tmp/.partial cleanup)"]
+        atomic["atomic (write_bytes_atomic · write_with_atomic · publish_bytes_no_replace · AtomicStageDir · ExclusiveFileLock · stale cleanup)"]
         blob["blob (Immutable SHA-256 CAS Object Store · Physical CAS Sweep Executor)"]
         ckpt["checkpoint (Memory-Budgeted Atomic KV / Snapshot Store: Memory + LocalFile)"]
         wal["wal (Append-Only Hash-Chained Byte-Frame Log · fsync · Crash Tail Recovery · Replay)"]
@@ -81,31 +81,31 @@ flowchart TB
 ```
 
 ```text
-crates/alfars-persistence/src/       # 20 files / 19,103 LOC (16 core / 15,632 LOC · 4 legacy / 3,471 LOC)
+crates/alfars-persistence/src/       # 20 files / 16,823 LOC (16 core / 14,082 LOC · 4 legacy / 2,741 LOC)
 ├── lib.rs                           # `#![forbid(unsafe_code)]`, explicit exports (zero `pub use *`), zero `mod.rs`
 ├── error.rs                         # [Leaf] Pure physical storage, OS FS & compression error taxonomy (zero `alfars-contracts`)
 ├── fs.rs                            # [Base Support] Cross-platform OS secure filesystem primitives:
-├── fs/                              #   `CorpusDirectory`, `sync_directory`, `rename_no_replace`, `free_bytes`, `read_regular_nofollow`
-│   ├── unix.rs                      #   `#[cfg(unix)]` (`rustix`): `UnixStableDirectory`, `UnixDirectoryChain`, `UnixBoundLockFile`, `UnixDirFd` & zero-leak `*_fd`/`*_cstr` primitives
+├── fs/                              #   `CorpusDirectory`, `sync_directory`, `rename_no_replace`
+│   ├── unix.rs                      #   `#[cfg(unix)]` (sole `rustix` file in crate): 6 pub types (`UnixDirectoryChain`, `UnixBoundLockFile`, `UnixStat`, `UnixFsStat`, `UnixOpenFlags`, `UnixLockMode`), 38 zero-leak `pub fn` (`*_fd`/`*_cstr`), crate-internal `UnixStableDirectory`
 │   ├── windows.rs                   #   `#[cfg(any(windows, test))]` (`cap-std`/`cap-fs-ext`/`winsafe`/`windows-permissions`/`zeroize`):
 │   │                                #   NTFS volume checks, `WindowsStableDirectory`, `WindowsCacheContext`, CR-183a bounded exec paths, protected DACLs
 │   ├── windows/
-│   │   └── storage.rs               #   `WindowsStableFile`, atomic replace with hooks, NTFS volume & `windows_wide_string_size_bytes`
-│   ├── credential.rs                #   Unified read-only secret credential open (`SecretBytes`, `read_secret_bytes`, `read_private_credential`)
-│   └── scratch.rs                   #   Path-hijack-resistant anonymous sandbox temp dirs (`ScratchDirectory`)
-├── compress.rs                      # [Base Support] Exclusive `lz4` byte-level block/bounded-decompress & streaming primitives (zero OS deps)
+│   │   └── storage.rs               #   `WindowsStableFile`, verified atomic replace (`move_verified_file` / `execution_move_verified_file`), NTFS volume & `windows_wide_string_size_bytes`
+│   ├── credential.rs                #   Unified read-only secret credential open (`SecretBytes`, `CredentialReadPolicy`, `read_secret_bytes`)
+│   └── scratch.rs                   #   Path-hijack-resistant anonymous sandbox temp dirs (`ScratchDirectory`, zero direct `rustix::`)
+├── compress.rs                      # [Base Support] Exclusive `lz4` byte-level primitives (`compress_block`, `decompress_block_exact`, `Lz4StreamEncoder`, `read_stream_bounded`; zero OS deps)
 ├── atomic.rs                        # [Composition] Atomic publication, locking & crash-residual temp cleanup:
-├── atomic/                          #   `write_bytes_atomic`, `write_with_atomic`, `publish_bytes_no_replace`, `AtomicStageDir`, stale `.tmp`/`.partial-*` cleanup
-│   └── lock.rs                      #   Cross-platform shared/exclusive file locks & sorted deadlock-free `FileLockSet`
+├── atomic/                          #   `write_bytes_atomic`, `write_with_atomic`, `publish_bytes_no_replace`, `AtomicStageDir`, `cleanup_closed_staging_dirs_nofollow`, `remove_stale_file_at_fd`
+│   └── lock.rs                      #   Cross-platform non-blocking exclusive file lock (`ExclusiveFileLock`)
 ├── blob.rs                          # [Engine] Immutable SHA-256 CAS object store + physical Mark-and-Sweep Sweep executor (`BlobStore::sweep_unreferenced`)
 ├── checkpoint.rs                    # [Engine] Memory-budgeted atomic KV / snapshot transaction store (`Memory` + `LocalFile`)
 ├── checkpoint/
-│   ├── local.rs                     #   Linux durable `ALFARS-CKPT-V2` local checkpoint store (`ResearchLocalPersistenceStore`)
+│   ├── local.rs                     #   Linux durable `ALFARS-CKPT-V2` local checkpoint store (`ResearchLocalPersistenceStore`; routes 100% of syscalls through `fs::unix`, zero direct `rustix::`)
 │   └── local_unsupported.rs         #   Non-Linux fail-closed typed boundary
 ├── wal.rs                           # [Engine] Append-only hash-chained byte-frame WAL (`WalStore`, `fsync`, crash tail recovery, replay)
-├── legacy.rs                        # [Quarantine] Policy-guarded sink; zero core back-edges; zero inherent core impls (28 protected types)
+├── legacy.rs                        # [Quarantine] Policy-guarded sink; zero core back-edges; zero inherent core impls (24 protected types)
 └── legacy/
-    ├── research_transfer.rs         # Allowlist: `alfars-distributed`, `alfars-warehouse`, `alfars-audit`
+    ├── research_transfer.rs         # Allowlist: `alfars-distributed`, `alfars-warehouse`, `alfars-audit` (thin wrapper delegating 100% of CAS to `crate::blob::BlobStore`)
     ├── worker_protocol.rs           # Allowlist: `alfars-distributed`
     └── lab_compat.rs                # Allowlist: `alfars-lab`, `alfars-audit`
 ```
@@ -131,9 +131,9 @@ crates/alfars-persistence/src/       # 20 files / 19,103 LOC (16 core / 15,632 L
 | Module | Owns | Strictly Forbidden |
 |---|---|---|
 | **`error`** | Physical I/O, filesystem, lock, compression/decompression-bound, corruption, hash-chain, and capacity error variants | `alfars-contracts` dependencies; hardcoded upper-layer crate names (`"factor warehouse ..."`); domain business error codes |
-| **`fs`** | Safe descriptor/handle-anchored OS FS ops (`unix`, `windows`), `sync_directory`, `rename_no_replace`, `free_bytes`, `read_regular_nofollow`, `credential`, `scratch` | Worker credential formatting (43B base64url, `"credential"` filename), PE executable inspection, hardware telemetry, Parquet `ChunkReader` adapters, compression codecs |
-| **`compress`** | Exclusive `lz4` byte-level block compression, bounded-memory decompression (anti-decompression-bomb), and streaming compress/decompress | OS filesystem I/O, container/archive formats (`zip`/`crc32fast`/`flate2`/`parquet`), `.afac` or Tushare schema headers, business DTOs |
-| **`atomic`** | `write_bytes_atomic`, `publish_bytes_no_replace`, `AtomicStageDir`, cross-platform `lock` / `FileLockSet`, safe stale `.tmp`/`.partial-*` cleanup | Business manifest schemas, container/archive formats (`zip`/`parquet`), Tushare fetch-state semantics, retention calendars |
+| **`fs`** | Safe descriptor/handle-anchored OS FS ops (`unix`, `windows`), `CorpusDirectory`, `sync_directory`, `rename_no_replace`, `credential`, `scratch` | Worker credential formatting (43B base64url, `"credential"` filename), PE executable inspection, hardware telemetry, Parquet `ChunkReader` adapters, compression codecs |
+| **`compress`** | Exclusive `lz4` byte-level block compression (`compress_block`), exact bounded-memory decompression (`decompress_block_exact`), and streaming encode/bounded-decode (`Lz4StreamEncoder`, `read_stream_bounded`) | OS filesystem I/O, container/archive formats (`zip`/`crc32fast`/`flate2`/`parquet`), `.afac` or Tushare schema headers, business DTOs |
+| **`atomic`** | `write_bytes_atomic`, `write_with_atomic`, `publish_bytes_no_replace`, `AtomicStageDir`, cross-platform `ExclusiveFileLock`, safe stale cleanup (`cleanup_closed_staging_dirs_nofollow`, `remove_stale_file_at_fd`) | Business manifest schemas, container/archive formats (`zip`/`parquet`), Tushare fetch-state semantics, retention calendars |
 | **`blob`** | Immutable SHA-256 content-addressed on-disk object persistence, verification, and physical unreachable-object Sweep (`unlinkat`) | Distributed media-type enums, coordinator authority/journal bindings, signed closure promotion policies, L3 reachability/retention rules |
 | **`checkpoint`** | Bounded-memory atomic KV / snapshot transactions (`Memory` + `LocalFile`) storing active `checkpoints` | Dead 14-field zombie `StoreState` tables, backwards wire shims for unused sections, Cache/Experiment state machines |
 | **`wal`** | Append-only opaque byte-frame logging, SHA-256 hash-chain tamper verification, `fsync` durability, crash tail-truncation recovery, sequential/offset replay | Business audit/trial event DTOs, domain serialization schemas, container formats, cross-dependencies on `blob` or `checkpoint` |
@@ -183,8 +183,8 @@ Physical OS filesystem, byte-compression, atomic publication, and reclamation pr
   - 5+1 hand-rolled atomic writes / staging dirs (`alfars-lab/{declarative_warehouse, trial_ledger, factor_cache, research_stage_cache}.rs`, `alfars-cli/src/ingest/tushare/client.rs`, `alfars-warehouse/src/storage.rs`) → `atomic::{write_bytes_atomic, write_with_atomic, AtomicStageDir}`.
   - All 426 direct `rustix` calls in `alfars-warehouse/{storage, factor_warehouse_checkpoint}.rs`, `alfars-distributed/{golden4_operator, golden4_worker, golden4_tests}.rs`, and `alfars-lab/research_bundle_transport.rs` → `fs::unix` + `atomic` (removed `rustix` from `warehouse`, `distributed`, and `lab`, and pruned dead `flate2` + production `tempfile` from `alfars-lab`).
   - L3 durability & sweep integration: wired `alfars-audit::wal_log::AuditWalLog` onto `wal::WalStore` and `alfars-warehouse::retention::BlobRetentionPolicy` onto `blob::BlobStore::sweep_unreferenced`, backed by end-to-end integration contract suites (`wal_audit_durability`, `blob_retention_sweep`, `control_plane_contracts`).
-- **Reserved L1 Sibling Landing Surfaces (No Wall Breach)**:
-  - `alfars-data/src/legacy/execution/account_market.rs` (`read_regular_nofollow`) and `alfars-data/src/legacy/research/lake_lock.rs` (`FetchLock`/`FetchLocks`) are **not** rewired to `alfars-persistence` while they reside inside `alfars-data`. Standard landing surfaces (`fs::read_regular_nofollow`, `atomic::lock`) are provided in `alfars-persistence` so those callers can switch cleanly once `alfars-data::legacy` exits L1, clearing `cap-std`, `cap-fs-ext`, and `rustix` from `alfars-data`.
+- **Deferred L1 Sibling Exit (No Speculative Uncalled Surfaces)**:
+  - `alfars-data/src/legacy/execution/account_market.rs` and `alfars-data/src/legacy/research/lake_lock.rs` (`FetchLock`/`FetchLocks`) are **not** rewired to `alfars-persistence` while they reside inside `alfars-data`, preserving `alfars-data ⊥ alfars-persistence`. Stage 4 pruned zero-caller speculative surfaces rather than carrying dead code ahead of their exit; when `alfars-data::legacy` exits L1, callers will either reuse `fs`/`atomic::lock` directly or add only the exact primitives consumed at that time.
 
 ## Dependency Isolation & Module Disposition Summary
 

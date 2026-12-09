@@ -27,8 +27,8 @@ Core persistence domains emit structured `PersistenceError` variants grouped int
 
 | Physical Error Class | Target Core Variant(s) | Physical Semantics | Transitional / Legacy Mapping |
 |---|---|---|---|
-| **Configuration** | `InvalidConfig(String)`, `NotConfigured` | Caller supplied an invalid root path, non-positive limit, empty schema, or unconfigured store handle | Absorbs `InvalidWarehouseConfig`, `InvalidResearchConfig`, `WarehouseNotConfigured`, `KeyInvalid` |
-| **Filesystem / OS** | `UnsupportedFilesystem(String)`, `Io(String)`, `StorageUnavailable` | Rejected network/virtual FS magic, non-NTFS/non-fixed volume, symlink/reparse violation, or OS I/O syscall failure | Absorbs `ResearchUnsupportedFilesystem`, `ResearchIo`, `AtomicWriteFailed` |
+| **Configuration** | `InvalidConfig(String)`, `NotConfigured` | Caller supplied an invalid root path, non-positive limit, empty schema, or unconfigured store handle | Absorbs `InvalidWarehouseConfig`, `InvalidResearchConfig`, `KeyInvalid` |
+| **Filesystem / OS** | `UnsupportedFilesystem(String)`, `Io(String)` | Rejected network/virtual FS magic, non-NTFS/non-fixed volume, symlink/reparse violation, or OS I/O syscall failure | Absorbs `ResearchUnsupportedFilesystem`, `ResearchIo` |
 | **Concurrency / Lock** | `Busy(String)`, `Conflict(String)`, `ReadOnlyViolation(String)` | Non-blocking lock contention (`EWOULDBLOCK`/`EAGAIN`), CAS mismatch, duplicate/non-ascending key batch, or mutation on read-only handle | Absorbs `WriterBusy`, `ResearchStoreBusy`, `AuthorityBusy`, `ResearchConflict`, `ConcurrentNamespaceUpdate`, `Collision` |
 | **Not Found** | `NotFound` | Requested key, blob digest, file, or WAL offset does not exist | Preserved 1:1 (`NotFound`) |
 | **Integrity / Corruption** | `Integrity(String)`, `UnsupportedFormat(String)`, `WalCorruption { offset: u64, seq: Option<u64>, detail: String }` | Checksum/SHA-256 mismatch, foreign tree entry, invalid magic/version, or non-tail WAL frame/hash-chain corruption | Absorbs `FingerprintMismatch`, `ResearchIntegrity`, `ResearchUnsupportedFormat`, `TransferIntegrity`, `AuthorityBindingMismatch` |
@@ -44,20 +44,17 @@ Core persistence domains emit structured `PersistenceError` variants grouped int
 
 ### 2.1 Unix Descriptor-Anchored Primitives (`fs::unix`, `#[cfg(unix)]`)
 
-`fs::unix` encapsulates `rustix` exclusively for control-plane filesystem operations, replacing direct `rustix` calls across `alfars-expr`, `alfars-strat`, `alfars-mine`, `alfars-warehouse`, `alfars-distributed`, and `alfars-lab`.
+`fs::unix` is the **sole** `rustix` consumer inside `alfars-persistence` (zero direct `rustix::` calls remain in `checkpoint/local.rs`, `fs/scratch.rs`, `fs/credential.rs`, `fs.rs`, or `legacy/research_transfer.rs`) and replaces direct `rustix` calls across `alfars-expr`, `alfars-strat`, `alfars-mine`, `alfars-warehouse`, `alfars-distributed`, and `alfars-lab`. Zero `rustix::*` types leak in any public signature.
 
-#### Core Handle & Operations
-- **`UnixStableDirectory`**:
-  - `open(path: &Path) -> Result<Self, PersistenceError>`: Opens an absolute, lexically normalized path (rejecting `.`, `..`, `//`, trailing `/`, and bare `/` where forbidden) by anchoring at `/` and traversing each `Component::Normal` via `openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)`.
-  - Retains the opened directory `OwnedFd` (and optional ancestor descriptor chain for ownership revalidation) plus verified `(st_dev, st_ino)`.
-  - `open_child_dir(&self, name: &str) -> Result<Self, PersistenceError>`: Single literal component only; enforces `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` and same-device (`st_dev`) continuity.
-  - `create_dir_private(&self, name: &str) -> Result<Self, PersistenceError>`: `mkdirat(..., 0o700)` followed by `fsync(self)` and `fstat` validation (`FileType::Directory`, mode `0o700`, owner `geteuid()`, same `st_dev`).
-  - `create_file_exclusive(&self, name: &str, mode: u32) -> Result<File, PersistenceError>`: `openat(O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)` (rejects symlinks and pre-existing names).
-  - `open_regular_nofollow(&self, name: &str, mode_expect: Option<u32>, max_bytes: Option<u64>) -> Result<File, PersistenceError>`: `openat(O_RDONLY | O_NOFOLLOW | O_CLOEXEC)` + `fstat` asserting `RegularFile`, `st_nlink == 1`, optional exact mode/owner/device match, and bounded `st_size`.
-  - `unlink_child(&self, name: &str, remove_dir: bool) -> Result<(), PersistenceError>`: Descriptor-relative `unlinkat` (`AtFlags::empty()` or `AtFlags::REMOVEDIR`), never following symlinks.
-  - `sync_all(&self) -> Result<(), PersistenceError>`: `rustix::fs::fsync(&self.fd)`.
-  - `free_bytes(&self) -> Result<u64, PersistenceError>`: `rustix::fs::fstatvfs(&self.fd)` returning `f_bavail * f_frsize` (checked multiplication, fail-closed on overflow).
-  - `flock_exclusive_nonblocking(file: &File)` / `flock_shared_nonblocking(file: &File)`: Wraps `rustix::fs::flock` mapping `EWOULDBLOCK`/`EAGAIN` → `PersistenceError::Busy` (or legacy `ResearchStoreBusy`).
+#### Public & Crate-Internal Handles & Operations
+- **Public Types (`6`) & Zero-Leak Low-Level Syscall Primitives (`38 pub fn`)**:
+  - Value & flag types: `UnixStat` (`perm_bits`, `identity`, `bound_identity`), `UnixFsStat`, `UnixOpenFlags` (`EMPTY`, `RDONLY`, `WRONLY`, `RDWR`, `CREATE`, `EXCL`, `DIRECTORY`, `NOFOLLOW`, `NONBLOCK`, `CLOEXEC`, `DIR_NOFOLLOW`), and `UnixLockMode` (`Shared`, `Exclusive`, `SharedNonBlocking`, `ExclusiveNonBlocking`, `Unlock`).
+  - Descriptor-anchored syscall primitives (both `OsStr` `*_fd` and allocation-free `&CStr` `*_cstr` forms for CR-183a zero-allocation paths): `open_dir_nofollow{,_cstr}`, `openat_{fd,cstr}`, `mkdirat_{fd,cstr}`, `fstat_fd`, `statat_nofollow_{fd,cstr}`, `fstatfs_fd`, `fchmod_fd`, `fsync_fd`, `dup_fd`, `set_cloexec_fd`, `flock_fd`, `renameat_{fd,cstr}`, `renameat_noreplace_fd`, `unlinkat_{fd,cstr}`, `for_each_dir_entry_fd`, `scan_dir_raw_cstr`, `statvfs_free_bytes`, `current_euid`, `current_pid`, `is_symlink_loop`, and layout helpers `unix_stat_size_bytes` / `unix_statfs_size_bytes`.
+- **Higher-Level Public Anchored Handles**:
+  - **`UnixDirectoryChain`**: Full ancestor descriptor chain (`open`, `revalidate`, `list_utf8_entries`, `read_regular_file_verified_with_hook`) preventing ancestor rename/symlink substitution while verifying single-link regular files.
+  - **`UnixBoundLockFile`**: Exclusive non-blocking flock handle bound to verified `(dev, ino)` (`acquire_exclusive_nonblocking`, `write_payload_durable`, `release`).
+- **Crate-Internal Unified Directory Anchor (`pub(crate) UnixStableDirectory`)**:
+  - Used internally by `atomic`, `blob`, `fs`, and `fs::scratch` to open an absolute lexically normalized path via root-anchored `openat(O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` descent (`descend_dir_chain`), validate local durable filesystems (`validate_local_filesystem`), open/create child directories (`open_child_dir`, `create_dir_private`), open/create no-follow single-link regular files (`open_regular_nofollow`, `open_or_create_regular_nofollow`), inspect/unlink children (`stat_nofollow`, `unlink_stale_entry_at_fd`), and flush directory metadata (`sync_all`).
 
 #### Local Durable Filesystem Admission Truth Table (`fstatfs` on Linux)
 
@@ -88,11 +85,11 @@ Core persistence domains emit structured `PersistenceError` variants grouped int
   - `WindowsNodeKind::{File, Directory}`
   - `WindowsFileIdentity { volume_serial: u64, file_index: u64 }`
   - `WindowsStableDirectory`: Holds an ordered ancestor directory handle chain (`FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`, no delete-share) preventing ancestor rename/rebind while open. Methods: `open`, `create_all`, `revalidate`, `sync_all`, `identity`, `volume_serial`, `retained_allocation_bytes`, plus CR-183a bounded execution variants (`open_execution`, `create_all_execution`, `revalidate_execution`, `sync_all_execution`).
-  - `WindowsStableFile` (absorbed from `factor_warehouse_windows::WarehouseFile` physical layer): Holds `(file: File, parent: Arc<WindowsStableDirectory>, identity: WindowsFileIdentity)` with `open`, `metadata`, `sync_all`, `sync_parent`, `try_lock`, `try_lock_shared`, `clone_reader`, `read_exact_at` (`seek_read`), and `Read`/`Write` impls. Immutable opens disable write-share and delete-share.
-  - `WindowsCacheContext` & `WindowsStableInput`: Physical cache directory context (`open`, `create_or_open_directory`, `admit_existing_directory`, `try_open_file`, `open_file`, `open_stale_temp`, `create_temp`, `read_directory`, `remove_file`, `publish_no_replace`, `cleanup_poisoned`, `same_physical_root`, `roots_overlap`) and stable verified input reader (`open_stable_input`, `open_stable_source_input`).
+  - `WindowsStableFile` (absorbed from `factor_warehouse_windows::WarehouseFile` physical layer): Holds `(file: File, parent: Arc<WindowsStableDirectory>, identity: WindowsFileIdentity)` with `open_read_only`, `open_write`, `open_lock`, `open_execution_read_only`, `open_execution_write`, `open_execution_lock`, `metadata`, `sync_all`, `sync_parent`, `try_lock`, `try_lock_shared`, `clone_reader`, `read_exact_at` (`seek_read`), and `Read`/`Write` impls. Immutable opens disable write-share and delete-share. Verified atomic replacement uses `move_verified_file` and `execution_move_verified_file`.
+  - `WindowsCacheContext` & `WindowsStableInput`: Physical cache directory context (`open`, `create_or_open_directory`, `admit_existing_directory`, `try_open_file`, `open_file`, `create_temp`, `read_directory`, `remove_file`, `publish_no_replace`, `cleanup_poisoned`, `same_physical_root`, `roots_overlap`) and stable verified input reader (`open_stable_input`, `open_stable_source_input`).
 - **CR-183a Bounded Execution Path Accounting**:
   - `WindowsExecutionError::{Capacity(&'static str), Io(io::Error), Filesystem(String)}`
-  - `WindowsExecutionPathShape { path_bytes, member_count, member_bytes }` with `derive(root, suffix)`, `native_bytes`, `directory_owned_bytes`, `rebound_bytes`, `execution_metadata_scratch_bytes`, `execution_identity_scratch_bytes`, and `execution_inspect_physical_object`.
+  - `WindowsExecutionPathShape { path_bytes, member_count, member_bytes }` with `derive(root, suffix)`, `native_bytes`, `directory_owned_bytes`, `rebound_bytes`, `execution_metadata_scratch_bytes`, `execution_identity_scratch_bytes`, and `windows_wide_string_size_bytes` (`inspect_physical_object`, `execution_inspect_physical_object`, and `open_credential` are kept `pub(crate)`).
 - **Protected DACL Primitives**:
   - SDDL protected DACL builders (`D:P` — protected from inheritance) granting strictly current owner SID either `FileAllAccess` (`FA`) or `FileReadSynchronize` (`FR`), verified via `windows-permissions` on both creation and reopen.
 - **Explicit Exclusion**: Worker provisioning protocol helpers (`provision_worker_credential` enforcing 43-byte base64url + `"credential"` filename, `seal_worker_root`, `inspect_pe_shape`) are **excluded** from `fs::windows` and quarantined in `legacy::worker_protocol`.
@@ -101,13 +98,12 @@ Core persistence domains emit structured `PersistenceError` variants grouped int
 
 ### 2.3 Unified Cross-Platform Primitives (`fs`, `fs::credential`, `fs::scratch`)
 
-#### Top-Level Cross-Platform Functions (`fs.rs`)
-| Function | Signature | Contract & Platform Behavior |
+#### Top-Level Cross-Platform Primitives (`fs.rs`)
+| Symbol | Signature | Contract & Platform Behavior |
 |---|---|---|
+| `CorpusDirectory` | `pub struct CorpusDirectory` (`open`, `open_or_create_dir`, `list_files`, `read_file_bounded`, `open_file_read`, `publish_bytes_no_replace`, `remove_file_if_exists`, `sync_all`) | Cross-platform anchored directory handle for corpus/object trees (`UnixStableDirectory` on Unix; `WindowsCacheContext` on Windows). |
 | `sync_directory` | `pub fn sync_directory(path: &Path) -> Result<(), PersistenceError>` | Opens directory safely and flushes metadata (`fsync` on Unix; `WindowsStableDirectory::sync_all` on Windows). Never silently skips sync errors on supported platforms. |
-| `rename_no_replace` | `pub fn rename_no_replace(src_parent: &StableDir, src: &OsStr, dst_parent: &StableDir, dst: &OsStr) -> Result<(), PersistenceError>` | Atomically moves a single literal component without overwriting an existing destination. Unix: `renameat_with(..., RenameFlags::NOREPLACE)` mapping `EEXIST` → `Conflict`. Windows: `MoveFileEx(..., MOVEFILE_WRITE_THROUGH)` (without `REPLACE_EXISTING`) under revalidated same-volume `WindowsStableDirectory` guards. |
-| `free_bytes` | `pub fn free_bytes(path: &Path) -> Result<u64, PersistenceError>` | Returns available bytes for the calling user (`fstatvfs` on Unix; `GetDiskFreeSpaceEx` + revalidated `WindowsStableDirectory` on Windows). Advisory admission metric, not a reservation. |
-| `read_regular_nofollow` | `pub fn read_regular_nofollow(root: &Path, relative: &str, max_bytes: usize) -> Result<Vec<u8>, PersistenceError>` | Anchors at `root`, traverses `relative` component-by-component rejecting `.`, `..`, symlinks/reparse points, and reserved DOS names; validates `RegularFile`, `nlink == 1`, and size `<= max_bytes`; performs fallible `try_reserve_exact` read. Pre-provided landing surface for future `alfars-data::legacy::execution::account_market` exit without bridging `alfars-data ⊥ alfars-persistence`. |
+| `rename_no_replace` | `pub fn rename_no_replace(src: &Path, dst: &Path) -> Result<(), PersistenceError>` | Atomically moves a single literal component within anchored parent directories without overwriting an existing destination. Unix: `fs::unix::renameat_noreplace_fd` mapping `EEXIST` → `AlreadyExists`. Windows: `MoveFileEx(..., MOVEFILE_WRITE_THROUGH)` (without `REPLACE_EXISTING`) under revalidated same-volume `WindowsStableDirectory` guards. |
 
 #### Unified Secret Credential Reader (`fs::credential`)
 
@@ -124,11 +120,6 @@ pub struct CredentialReadPolicy {
 pub fn read_secret_bytes(
     path: &Path,
     policy: &CredentialReadPolicy,
-) -> Result<SecretBytes, PersistenceError>;
-
-pub fn read_private_credential(
-    path: &Path,
-    max_bytes: usize,
 ) -> Result<SecretBytes, PersistenceError>;
 ```
 
@@ -197,13 +188,6 @@ pub fn decompress_block_exact(
     max_uncompressed_bytes: usize,
 ) -> Result<Vec<u8>, PersistenceError>;
 
-/// Memory-bounded LZ4 raw block decompression when only an upper safety ceiling is known.
-/// Grows geometrically strictly up to `max_uncompressed_bytes` and fails closed on overflow or corruption.
-pub fn decompress_block_bounded(
-    compressed: &[u8],
-    max_uncompressed_bytes: usize,
-) -> Result<Vec<u8>, PersistenceError>;
-
 /// Streaming LZ4 frame encoder wrapping any `W: std::io::Write` (zero OS FS coupling).
 pub struct Lz4StreamEncoder<W: std::io::Write> { /* encapsulates lz4::Encoder<W> */ }
 
@@ -213,22 +197,9 @@ impl<W: std::io::Write> Lz4StreamEncoder<W> {
 }
 impl<W: std::io::Write> std::io::Write for Lz4StreamEncoder<W> { /* ... */ }
 
-/// Memory-bounded streaming LZ4 frame decoder wrapping any `R: std::io::Read`
-/// (aliased as `BoundedLz4StreamDecoder<R>`). Tracks cumulative emitted bytes,
-/// aborts immediately upon exceeding `max_uncompressed_bytes`, and verifies the
-/// LZ4 frame end-mark and checksum on `finish()` / `read_all_bounded()`.
-pub struct Lz4StreamDecoder<R: std::io::Read> { /* encapsulates lz4::Decoder<R> + byte budget */ }
-pub type BoundedLz4StreamDecoder<R> = Lz4StreamDecoder<R>;
-
-impl<R: std::io::Read> Lz4StreamDecoder<R> {
-    pub fn new(reader: R, max_uncompressed_bytes: u64) -> Result<Self, PersistenceError>;
-    pub fn bytes_read(&self) -> u64;
-    pub fn finish(self) -> Result<R, PersistenceError>;
-    pub fn read_all_bounded(self) -> Result<Vec<u8>, PersistenceError>;
-}
-impl<R: std::io::Read> std::io::Read for Lz4StreamDecoder<R> { /* ... */ }
-
-/// Convenience helper decoding an entire bounded LZ4 frame stream with end-mark verification.
+/// Memory-bounded streaming LZ4 frame decoder that reads chunks incrementally up to
+/// `max_uncompressed_bytes`, aborts immediately on overflow (anti-decompression-bomb),
+/// and mandatorily invokes `decoder.finish()` to verify the LZ4 frame end-mark and checksum.
 pub fn read_stream_bounded<R: std::io::Read>(
     reader: R,
     max_uncompressed_bytes: u64,
@@ -237,13 +208,13 @@ pub fn read_stream_bounded<R: std::io::Read>(
 
 ### 3.2 Decompression-Bomb & Error Truth Table
 
-| Scenario | Block API (`decompress_block_exact` / `decompress_block_bounded`) | Streaming API (`Lz4StreamDecoder` / `read_stream_bounded`) | Expected Error |
+| Scenario | Block API (`decompress_block_exact`) | Streaming API (`read_stream_bounded`) | Expected Error |
 |---|---|---|---|
-| Valid compressed input within bound | Allocates exact `expected_uncompressed_bytes` via `try_reserve_exact`, decodes, verifies exact length | Streams chunks while `total_emitted <= max_uncompressed_bytes` | `Ok(...)` |
-| `expected_uncompressed_bytes > max_uncompressed_bytes` | Fails **before** allocating output buffer | N/A (streaming tracks running counter) | `Err(DecompressionLimitExceeded { requested, limit })` |
-| Malicious frame expands past `max_uncompressed_bytes` mid-stream | Fails at `lz4` output buffer ceiling | Stops reading immediately when `emitted + n > max_uncompressed_bytes` | `Err(DecompressionLimitExceeded { requested, limit })` |
-| Input exceeds LZ4 `i32::MAX` block limit (`compress_block` / `decompress_block_bounded`) | Fails **before** FFI call (zero integer truncation) | Supported (frame stream handles `> 2 GiB` up to `u64` budget) | `Err(LimitExceeded)` (block only) |
-| Truncated / bit-flipped LZ4 payload | Fails with LZ4 decode error or length mismatch | Fails on EOF before LZ4 end-mark or frame checksum mismatch | `Err(DecompressionFailed)` |
+| Valid compressed input within bound | Allocates exact `expected_len` via `try_reserve_exact`, decodes, verifies exact length | Streams 64 KiB chunks while `total_emitted <= max_uncompressed_bytes`, then verifies `finish()` | `Ok(...)` |
+| `expected_len > max_uncompressed_bytes` | Fails **before** allocating output buffer | N/A (streaming tracks running counter) | `Err(DecompressionLimitExceeded { requested, limit })` |
+| Malicious frame expands past `max_uncompressed_bytes` mid-stream | Fails at `lz4` output buffer ceiling / length mismatch | Stops reading immediately when `emitted + n > max_uncompressed_bytes` | `Err(DecompressionLimitExceeded { requested, limit })` |
+| Input exceeds LZ4 `i32::MAX` block limit (`compress_block` / `decompress_block_exact`) | Fails **before** FFI call (zero integer truncation) | Supported (frame stream handles `> 2 GiB` up to `u64` budget) | `Err(LimitExceeded)` (block only) |
+| Truncated / bit-flipped LZ4 payload | Fails with LZ4 decode error or length mismatch | Fails on EOF before LZ4 end-mark (`finish()`) or frame checksum mismatch | `Err(DecompressionFailed)` |
 | `CompressionLevel::Level(0)` or `Level(> 12)` | Rejected fail-closed at entry | Rejected fail-closed at entry | `Err(InvalidConfig)` |
 
 ### 3.3 Negative Boundary (Container-Format Agnostic)

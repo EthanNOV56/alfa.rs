@@ -11026,7 +11026,6 @@ fn cleanup_maintenance_attempts_nofollow(
         validate_maintenance_attempt_name,
         validate_maintenance_file_name,
     )
-    .map(|_| ())
     .map_err(|error| match error {
         PersistenceError::Io(detail) => fs_error(io::Error::other(detail)),
         other => other,

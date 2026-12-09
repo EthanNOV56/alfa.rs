@@ -81,9 +81,10 @@ impl ScratchDirectory {
 
         #[cfg(unix)]
         {
-            use rustix::fs::{CWD, Mode, OFlags, openat};
-            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let root_anchor = openat(CWD, "/", flags, Mode::empty())
+            use crate::fs::unix::{
+                UnixOpenFlags, is_symlink_or_not_dir, mkdirat_fd, open_dir_nofollow, openat_fd,
+            };
+            let root_anchor = open_dir_nofollow("/")
                 .map_err(|error| PersistenceError::Io(format!("open '/' failed: {error}")))?;
             let mut chain = vec![File::from(root_anchor)];
             for component in root.components() {
@@ -93,17 +94,18 @@ impl ScratchDirectory {
                         let parent = chain.last().ok_or_else(|| {
                             PersistenceError::Internal("empty scratch directory chain".into())
                         })?;
-                        let next = openat(parent, name, flags, Mode::empty()).map_err(|error| {
-                            if error == rustix::io::Errno::LOOP
-                                || error == rustix::io::Errno::NOTDIR
-                            {
-                                PersistenceError::Integrity(format!(
-                                    "scratch root traversal rejected symlink/non-dir: {error}"
-                                ))
-                            } else {
-                                PersistenceError::Io(format!("scratch root openat failed: {error}"))
-                            }
-                        })?;
+                        let next = openat_fd(parent, name, UnixOpenFlags::DIR_NOFOLLOW, 0)
+                            .map_err(|error| {
+                                if is_symlink_or_not_dir(&error) {
+                                    PersistenceError::Integrity(format!(
+                                        "scratch root traversal rejected symlink/non-dir: {error}"
+                                    ))
+                                } else {
+                                    PersistenceError::Io(format!(
+                                        "scratch root openat failed: {error}"
+                                    ))
+                                }
+                            })?;
                         chain.push(File::from(next));
                     }
                     _ => {
@@ -117,12 +119,12 @@ impl ScratchDirectory {
             let parent = chain.last().ok_or_else(|| {
                 PersistenceError::Internal("empty scratch directory chain".into())
             })?;
-            rustix::fs::mkdirat(parent, name.as_str(), Mode::RWXU).map_err(|error| {
+            mkdirat_fd(parent, name.as_str(), 0o700).map_err(|error| {
                 PersistenceError::Io(format!("scratch mkdirat failed: {error}"))
             })?;
-            let child = openat(parent, name.as_str(), flags, Mode::empty()).map_err(|error| {
-                PersistenceError::Io(format!("open scratch child failed: {error}"))
-            })?;
+            let child = openat_fd(parent, name.as_str(), UnixOpenFlags::DIR_NOFOLLOW, 0).map_err(
+                |error| PersistenceError::Io(format!("open scratch child failed: {error}")),
+            )?;
             chain.push(File::from(child));
             let result = Self {
                 path: root.join(name),
@@ -160,6 +162,7 @@ impl ScratchDirectory {
 
         #[cfg(unix)]
         {
+            use crate::fs::unix::{fstat_fd, stat_path_nofollow};
             let mut path = PathBuf::from("/");
             let names = self.path.components().filter_map(|component| {
                 if let std::path::Component::Normal(name) = component {
@@ -170,25 +173,16 @@ impl ScratchDirectory {
             });
             for (index, name) in names.enumerate() {
                 path.push(name);
-                let current = rustix::fs::statat(
-                    rustix::fs::CWD,
-                    &path,
-                    rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-                )
-                .map_err(|error| {
+                let current = stat_path_nofollow(&path).map_err(|error| {
                     PersistenceError::Integrity(format!("scratch path stat failed: {error}"))
                 })?;
                 let held_fd = self.chain.get(index + 1).ok_or_else(|| {
                     PersistenceError::Internal("scratch ancestor chain length mismatch".into())
                 })?;
-                let held = rustix::fs::fstat(held_fd).map_err(|error| {
+                let held = fstat_fd(held_fd).map_err(|error| {
                     PersistenceError::Io(format!("scratch held fstat failed: {error}"))
                 })?;
-                if current.st_dev != held.st_dev
-                    || current.st_ino != held.st_ino
-                    || rustix::fs::FileType::from_raw_mode(current.st_mode)
-                        != rustix::fs::FileType::Directory
-                {
+                if current.identity() != held.identity() || !current.is_dir {
                     return Err(PersistenceError::Integrity(
                         "scratch directory ownership or identity changed".into(),
                     ));
@@ -215,21 +209,25 @@ impl ScratchDirectory {
         }
         #[cfg(unix)]
         {
-            use rustix::fs::{AtFlags, Mode, OFlags};
+            use crate::fs::unix::{UnixOpenFlags, openat_fd, unlinkat_fd};
             let directory = self.chain.last().ok_or_else(|| {
                 PersistenceError::Internal("empty scratch directory chain".into())
             })?;
             let name = uuid::Uuid::new_v4().to_string();
-            let file = rustix::fs::openat(
+            let file = openat_fd(
                 directory,
                 name.as_str(),
-                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
+                UnixOpenFlags::RDWR
+                    | UnixOpenFlags::CREATE
+                    | UnixOpenFlags::EXCL
+                    | UnixOpenFlags::NOFOLLOW
+                    | UnixOpenFlags::CLOEXEC,
+                0o600,
             )
             .map_err(|error| {
                 PersistenceError::Io(format!("create scratch anonymous file failed: {error}"))
             })?;
-            rustix::fs::unlinkat(directory, name.as_str(), AtFlags::empty()).map_err(|error| {
+            unlinkat_fd(directory, name.as_str(), false).map_err(|error| {
                 PersistenceError::Io(format!("unlink scratch anonymous file failed: {error}"))
             })?;
             self.validate()?;
@@ -262,7 +260,7 @@ impl Drop for ScratchDirectory {
                     .and_then(|idx| self.chain.get(idx)),
                 self.path.file_name(),
             ) {
-                let _ = rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::REMOVEDIR);
+                let _ = crate::fs::unix::unlinkat_fd(parent, name, true);
             }
         }
     }

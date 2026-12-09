@@ -150,6 +150,7 @@ Because the workspace is pre-release and carries zero external wire-compatibilit
 4. **No trailing bytes**: Decoder MUST verify `cursor == body.len()` after reading `entry_count` entries; trailing bytes fail closed with `Integrity`.
 
 ### Durability & Health State Invariants (`LocalFile`)
+- **Unified `fs::unix` Primitives**: `checkpoint/local.rs` routes all Linux descriptor-anchored syscalls (`openat`, `mkdirat`, `fstat`, `statat`, `fsync`, `flock`, `renameat`, `renameat_noreplace`, `unlinkat`, directory iteration, `getpid`, `geteuid`, `validate_local_filesystem`) through `crate::fs::unix` with **0** direct `rustix::` references.
 - **Fork Detection**: Every `observe`/`transaction` compares current `getpid()` against `opening_pid`; mismatch fails closed with `RecoveryRequired`.
 - **Indeterminate Write Latch**: If `renameat` succeeds (or may have succeeded) and parent directory `fsync` fails, the handle latches `health = RECOVERY_REQUIRED` (`Ordering::Release`) and returns `Err(WriteIndeterminate)`. All subsequent calls on any clone fail closed with `Err(RecoveryRequired)` until all clones are dropped and the store is cleanly reopened.
 
