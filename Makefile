@@ -25,6 +25,8 @@ lint:
 	$(UV) ruff check --config py-alfars/pyproject.toml py-alfars/alfars/ py-alfars/tests/ py-alfars/benches/ examples/
 
 deny:
+	cargo update --dry-run -q
+	cargo deny fetch db index
 	cargo deny check advisories bans sources licenses
 
 policy:
