@@ -104,14 +104,26 @@ time = ["alfars-cli"]
     "BoundCalendar",
 ]
 "crates/alfars-persistence/src/legacy" = [
-    "PersistenceStore",
+    "AtomicStageDir",
+    "BlobStore",
     "CheckpointStore",
-    "ResearchLocalPersistenceStore",
     "CorpusDirectory",
-    "WindowsStableDirectory",
+    "ExclusiveFileLock",
+    "FileLockSet",
+    "Lz4StreamDecoder",
+    "Lz4StreamEncoder",
+    "PersistenceStore",
+    "ResearchLocalPersistenceStore",
+    "ScratchDirectory",
+    "SecretBytes",
+    "SharedFileLock",
+    "StagedBlob",
+    "UnixStableDirectory",
+    "WalStore",
     "WindowsCacheContext",
-    "WindowsStableInput",
     "WindowsCredentialFile",
+    "WindowsStableDirectory",
+    "WindowsStableInput",
 ]
 
 [unsafe_audit]

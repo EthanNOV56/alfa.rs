@@ -1,12 +1,16 @@
 //! Memory-budgeted atomic checkpoint key-value store
 //! (persistence-surface §1.3; ADR-009).
 
+#[cfg_attr(not(target_os = "linux"), path = "local_unsupported.rs")]
+pub mod local;
+
+pub use local::{PersistenceLimits, ResearchLocalPersistenceConfig, ResearchLocalPersistenceStore};
+
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 
 use super::error::PersistenceError;
-use super::research_local::{PersistenceLimits, ResearchLocalPersistenceStore};
 use super::{PersistenceStore, StoreState};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1043,7 +1047,7 @@ mod lane4_tests {
     fn checkpoint_batch_research_local_restarts_and_conflicts_atomically() {
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let config = super::super::research_local::ResearchLocalPersistenceConfig {
+        let config = super::local::ResearchLocalPersistenceConfig {
             root: root.path().to_path_buf(),
             limits: PersistenceLimits {
                 max_key_bytes: 1024,

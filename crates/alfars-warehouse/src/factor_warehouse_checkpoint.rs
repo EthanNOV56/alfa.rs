@@ -456,7 +456,7 @@ struct CheckpointDirectory {
     #[cfg(target_os = "linux")]
     guards: Vec<std::os::fd::OwnedFd>,
     #[cfg(windows)]
-    guard: alfars_persistence::windows_worker_fs::WindowsStableDirectory,
+    guard: alfars_persistence::fs::windows::WindowsStableDirectory,
 }
 
 impl CheckpointDirectory {
@@ -514,7 +514,7 @@ impl CheckpointDirectory {
             if !create && !path.try_exists().map_err(fs_error)? {
                 return Ok(None);
             }
-            use alfars_persistence::windows_worker_fs::WindowsStableDirectory;
+            use alfars_persistence::fs::windows::WindowsStableDirectory;
             let guard = if create {
                 WindowsStableDirectory::create_all(&path)
             } else {
@@ -999,7 +999,7 @@ pub(super) fn collect_reachable_checkpoints(
         return Ok(());
     }
     #[cfg(windows)]
-    let _root_guard = alfars_persistence::windows_worker_fs::WindowsStableDirectory::open(&root)
+    let _root_guard = alfars_persistence::fs::windows::WindowsStableDirectory::open(&root)
         .map_err(|e| fs_error(io::Error::other(e)))?;
     let mut ordered_heads = ExternalLineSorter::new(
         &reachable.directory,
@@ -1017,7 +1017,7 @@ pub(super) fn collect_reachable_checkpoints(
         validate_owned_directory(&store.inner.canonical_root, &namespace.path())?;
         #[cfg(windows)]
         let _namespace_guard =
-            alfars_persistence::windows_worker_fs::WindowsStableDirectory::open(&namespace.path())
+            alfars_persistence::fs::windows::WindowsStableDirectory::open(&namespace.path())
                 .map_err(|e| fs_error(io::Error::other(e)))?;
         for key in fs::read_dir(namespace.path()).map_err(fs_error)? {
             let key = key.map_err(fs_error)?;
@@ -1030,7 +1030,7 @@ pub(super) fn collect_reachable_checkpoints(
             validate_owned_directory(&store.inner.canonical_root, &key.path())?;
             #[cfg(windows)]
             let _key_guard =
-                alfars_persistence::windows_worker_fs::WindowsStableDirectory::open(&key.path())
+                alfars_persistence::fs::windows::WindowsStableDirectory::open(&key.path())
                     .map_err(|e| fs_error(io::Error::other(e)))?;
             // Decode only the bounded head to find its own namespace; the exact
             // owner open below checks the directory identity and canonical bytes.
@@ -1392,7 +1392,7 @@ impl CheckpointDirectory {
         key: &WarehouseForeignId,
         create: bool,
     ) -> Result<Option<Self>, PersistenceError> {
-        use alfars_persistence::windows_worker_fs::WindowsStableDirectory;
+        use alfars_persistence::fs::windows::WindowsStableDirectory;
         let namespace_name = {
             let mut canonical = Canonical::domain(b"alfars.namespace-head-key\0");
             canonical.string(namespace)?;

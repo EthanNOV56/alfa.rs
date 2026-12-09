@@ -1,29 +1,26 @@
 //! L1 Control-Plane Persistence (`alfars-persistence`, ADR-009).
 //!
-//! Provides memory-budgeted atomic checkpoint persistence (`Memory` and Linux
-//! `LocalFile` using `ALFARS-CKPT-V2`), cross-platform OS filesystem
-//! primitives, and policy-quarantined legacy compatibility adapters under
-//! [`legacy`].
+//! Organized as a strict acyclic Rust 2024 DAG:
+//! `error` ← `{fs, compress}` ← `atomic` ← `{blob, checkpoint, wal}`,
+//! paired with policy-quarantined compatibility adapters under [`legacy`].
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod atomic;
+pub mod blob;
 pub mod checkpoint;
-pub mod corpus_fs;
+pub mod compress;
 pub mod error;
+pub mod fs;
 pub mod legacy;
-#[cfg_attr(not(target_os = "linux"), path = "research_local_unsupported.rs")]
-pub mod research_local;
-#[cfg(any(windows, test))]
-pub mod windows_worker_fs;
+pub mod wal;
 
 pub use checkpoint::{
     Checkpoint, CheckpointBatchEntry, CheckpointBatchReceipt, CheckpointInsert, CheckpointStore,
-};
-pub use error::PersistenceError;
-pub use research_local::{
     PersistenceLimits, ResearchLocalPersistenceConfig, ResearchLocalPersistenceStore,
 };
+pub use error::PersistenceError;
 
 use alfars_core::ids::StorageHandle;
 use std::collections::HashMap;

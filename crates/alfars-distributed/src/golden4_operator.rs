@@ -1191,7 +1191,7 @@ impl UnixRoot {
 #[cfg(windows)]
 struct WindowsRoot {
     path: PathBuf,
-    context: alfars_persistence::windows_worker_fs::WindowsCacheContext,
+    context: alfars_persistence::fs::windows::WindowsCacheContext,
 }
 
 #[cfg(unix)]
@@ -1205,7 +1205,7 @@ impl WindowsRoot {
     fn open(path: &Path) -> Result<Self, String> {
         Ok(Self {
             path: path.to_owned(),
-            context: alfars_persistence::windows_worker_fs::WindowsCacheContext::open(path)?,
+            context: alfars_persistence::fs::windows::WindowsCacheContext::open(path)?,
         })
     }
 
@@ -2784,12 +2784,12 @@ fn run_worker_unix(
 struct WindowsBoundPlan {
     bytes: Vec<u8>,
     sha256: String,
-    input: alfars_persistence::windows_worker_fs::WindowsStableInput,
+    input: alfars_persistence::fs::windows::WindowsStableInput,
 }
 
 #[cfg(windows)]
 fn windows_stable_input_check(
-    input: &mut alfars_persistence::windows_worker_fs::WindowsStableInput,
+    input: &mut alfars_persistence::fs::windows::WindowsStableInput,
     expected_sha256: &str,
     label: &str,
 ) -> Result<(), String> {
@@ -2833,8 +2833,7 @@ fn run_worker_windows(
             1_073_741_824,
         )?;
     let binary_sha256 = binary_input.sha256()?;
-    let mut config_input =
-        alfars_persistence::windows_worker_fs::open_stable_input(config, 1_048_576)?;
+    let mut config_input = alfars_persistence::fs::windows::open_stable_input(config, 1_048_576)?;
     let config_sha256 = config_input.sha256()?;
     let mut control = WindowsRoot::open(control_root)?;
     let mut exit = WindowsRoot::open(exit_root)?;
@@ -2874,7 +2873,7 @@ fn run_worker_windows(
                 Some(status) => break status,
                 None if retained_plan.is_none() && control.file_exists(&plan_relative)? => {
                     let plan_path = control.path.join(&plan_relative.text);
-                    let mut input = alfars_persistence::windows_worker_fs::open_stable_input(
+                    let mut input = alfars_persistence::fs::windows::open_stable_input(
                         &plan_path,
                         MAX_CONTROL_BYTES,
                     )?;

@@ -2600,7 +2600,7 @@ impl StableSourceRoot {
 #[cfg(windows)]
 struct StableSourceRoot {
     root: PathBuf,
-    binding: alfars_persistence::windows_worker_fs::WindowsStableDirectory,
+    binding: alfars_persistence::fs::windows::WindowsStableDirectory,
 }
 
 #[cfg(windows)]
@@ -2612,7 +2612,7 @@ impl StableSourceRoot {
             )));
         }
         let root = lexical_absolute(root, label)?;
-        let binding = alfars_persistence::windows_worker_fs::WindowsStableDirectory::open(&root)
+        let binding = alfars_persistence::fs::windows::WindowsStableDirectory::open(&root)
             .map_err(|error| contract_error(format!("bind {label}: {error}")))?;
         let result = Self { root, binding };
         result.revalidate(label)?;
@@ -2679,9 +2679,8 @@ impl StableSourceRoot {
                 .map_err(|error| io_error(&format!("size {label}"), error))?
                 .len(),
         };
-        let mut input =
-            alfars_persistence::windows_worker_fs::open_stable_source_input(&path, max_bytes)
-                .map_err(|error| contract_error(format!("bind {label}: {error}")))?;
+        let mut input = alfars_persistence::fs::windows::open_stable_source_input(&path, max_bytes)
+            .map_err(|error| contract_error(format!("bind {label}: {error}")))?;
         if canonical_path(&path)
             .map_err(|error| io_error(&format!("canonicalize {label}"), error))?
             != path
@@ -4583,7 +4582,7 @@ fn sync_parent(path: &Path) -> Result<(), FactorError> {
     let parent = path
         .parent()
         .ok_or_else(|| contract_error("artifact has no parent directory"))?;
-    alfars_persistence::corpus_fs::sync_directory(parent)
+    alfars_persistence::fs::sync_directory(parent)
         .map_err(|error| io_error("fsync artifact parent", error))
 }
 
@@ -4717,7 +4716,7 @@ fn abort_temporary_publication(
     reservation: ArtifactTransitionReservation,
     error: FactorError,
 ) -> Result<(), FactorError> {
-    let directory = alfars_persistence::corpus_fs::CorpusDirectory::open(parent)
+    let directory = alfars_persistence::fs::CorpusDirectory::open(parent)
         .map_err(|error| io_error("bind temporary cleanup parent", error))?;
     match fs::remove_file(temporary) {
         Ok(()) => {}
@@ -4776,7 +4775,7 @@ fn write_parquet_atomic(
         contract,
     )?;
     fs::create_dir_all(parent).map_err(|error| io_error("create Parquet parent", error))?;
-    let parent_file = alfars_persistence::corpus_fs::CorpusDirectory::open(parent)
+    let parent_file = alfars_persistence::fs::CorpusDirectory::open(parent)
         .map_err(|error| io_error("bind Parquet publication parent", error))?;
     let temporary = parent.join(format!(
         ".{}.tmp",
@@ -4862,7 +4861,7 @@ fn write_parquet_atomic(
             error,
         );
     }
-    if let Err(error) = alfars_persistence::corpus_fs::rename_no_replace(
+    if let Err(error) = alfars_persistence::fs::rename_no_replace(
         &parent_file,
         temporary
             .file_name()
@@ -5237,7 +5236,7 @@ fn publish_bytes_no_replace(
     )?;
     fs::create_dir_all(parent)
         .map_err(|error| io_error(&format!("create {label} parent"), error))?;
-    let parent_file = alfars_persistence::corpus_fs::CorpusDirectory::open(parent)
+    let parent_file = alfars_persistence::fs::CorpusDirectory::open(parent)
         .map_err(|error| io_error("bind publication parent", error))?;
     let filename = path
         .file_name()
@@ -5283,7 +5282,7 @@ fn publish_bytes_no_replace(
             error,
         );
     }
-    if let Err(error) = alfars_persistence::corpus_fs::rename_no_replace(
+    if let Err(error) = alfars_persistence::fs::rename_no_replace(
         &parent_file,
         temporary
             .file_name()
@@ -6071,7 +6070,7 @@ fn filesystem_free_bytes(path: &Path) -> Result<u64, FactorError> {
     }
     #[cfg(windows)]
     {
-        alfars_persistence::corpus_fs::windows_free_bytes(path)
+        alfars_persistence::fs::windows_free_bytes(path)
             .map_err(|error| io_error("query Rust artifact filesystem", error))
     }
     #[cfg(not(any(unix, windows)))]
@@ -6435,7 +6434,7 @@ fn check_artifact_transition(
 fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
     #[cfg(windows)]
     {
-        alfars_persistence::corpus_fs::windows_canonical_path(path)
+        alfars_persistence::fs::windows_canonical_path(path)
     }
     #[cfg(not(windows))]
     {
@@ -6445,7 +6444,7 @@ fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
 
 #[cfg(windows)]
 fn lexical_absolute(path: &Path, label: &str) -> Result<PathBuf, FactorError> {
-    alfars_persistence::corpus_fs::windows_lexical_absolute(path)
+    alfars_persistence::fs::windows_lexical_absolute(path)
         .map_err(|error| contract_error(format!("{label}: {error}")))
 }
 
@@ -6771,7 +6770,7 @@ fn publish_generation(
             "generation output parent must already exist",
         ));
     }
-    let parent_file = alfars_persistence::corpus_fs::CorpusDirectory::open(parent)
+    let parent_file = alfars_persistence::fs::CorpusDirectory::open(parent)
         .map_err(|error| io_error("open generation parent", error))?;
     let generation_logical_bytes = checked_mul(
         carrier_shape.total_cells,
@@ -6966,7 +6965,7 @@ fn publish_generation(
             ArtifactTransitionReservation::NONE
         },
     )?;
-    alfars_persistence::corpus_fs::sync_directory(&staging)
+    alfars_persistence::fs::sync_directory(&staging)
         .map_err(|error| io_error("fsync generation staging root", error))?;
     let actual = artifact_tree_bytes(&staging)?;
     if actual > projected {
@@ -6975,7 +6974,7 @@ fn publish_generation(
         });
     }
     check_artifact_transition(parent, 0, residual_result_bytes, 0, contract)?;
-    alfars_persistence::corpus_fs::rename_no_replace(
+    alfars_persistence::fs::rename_no_replace(
         &parent_file,
         staging
             .file_name()
@@ -7309,7 +7308,7 @@ fn delete_authorized_artifact(
     let parent = path
         .parent()
         .ok_or_else(|| contract_error("recovery artifact has no parent"))?;
-    let directory = alfars_persistence::corpus_fs::CorpusDirectory::open(parent)
+    let directory = alfars_persistence::fs::CorpusDirectory::open(parent)
         .map_err(|error| io_error("bind recovery artifact parent", error))?;
     check_artifact_transition(
         accounting_root,

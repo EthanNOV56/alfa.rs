@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 pub(super) struct ScratchDirectory {
     path: PathBuf,
     #[cfg(windows)]
-    child: Option<alfars_persistence::windows_worker_fs::WindowsStableDirectory>,
+    child: Option<alfars_persistence::fs::windows::WindowsStableDirectory>,
     #[cfg(windows)]
-    root: alfars_persistence::windows_worker_fs::WindowsStableDirectory,
+    root: alfars_persistence::fs::windows::WindowsStableDirectory,
     #[cfg(unix)]
     chain: Vec<File>,
 }
@@ -16,8 +16,8 @@ pub(super) struct ScratchDirectory {
 impl ScratchDirectory {
     pub(super) fn new(root: &Path) -> io::Result<Self> {
         #[cfg(windows)]
-        let root = alfars_persistence::corpus_fs::windows_lexical_absolute(root)
-            .map_err(io::Error::other)?;
+        let root =
+            alfars_persistence::fs::windows_lexical_absolute(root).map_err(io::Error::other)?;
         #[cfg(not(windows))]
         let root = std::path::absolute(root)?;
         if root.components().any(|part| {
@@ -29,7 +29,7 @@ impl ScratchDirectory {
         }
         #[cfg(windows)]
         {
-            use alfars_persistence::windows_worker_fs::WindowsStableDirectory;
+            use alfars_persistence::fs::windows::WindowsStableDirectory;
             let root_guard = WindowsStableDirectory::open(&root).map_err(io::Error::other)?;
             let temporary = tempfile::Builder::new()
                 .prefix("research-columns-")

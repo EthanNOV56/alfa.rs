@@ -1,6 +1,6 @@
 //! Native NTFS boundary for the existing warehouse protocol (CR-116).
 use super::*;
-use alfars_persistence::windows_worker_fs::{
+use alfars_persistence::fs::windows::{
     WindowsExecutionError, WindowsExecutionPathShape, WindowsFileIdentity, WindowsNodeKind,
     WindowsStableDirectory, execution_inspect_physical_object, inspect_physical_object,
 };
@@ -25,7 +25,7 @@ pub(super) fn normalize(path: &Path) -> Result<PathBuf, PersistenceError> {
             "warehouse requires an absolute drive path".into(),
         ));
     }
-    alfars_persistence::corpus_fs::windows_lexical_absolute(path)
+    alfars_persistence::fs::windows_lexical_absolute(path)
         .map_err(PersistenceError::UnsupportedFilesystem)
 }
 
@@ -1352,12 +1352,12 @@ fn execution_io_error(error: io::Error) -> PersistenceError {
 }
 
 pub(super) fn execution_identity_scratch_bytes() -> Result<usize, PersistenceError> {
-    alfars_persistence::windows_worker_fs::execution_identity_scratch_bytes()
+    alfars_persistence::fs::windows::execution_identity_scratch_bytes()
         .map_err(execution_directory_error)
 }
 
 pub(super) fn execution_metadata_scratch_bytes() -> Result<usize, PersistenceError> {
-    alfars_persistence::windows_worker_fs::execution_metadata_scratch_bytes()
+    alfars_persistence::fs::windows::execution_metadata_scratch_bytes()
         .map_err(execution_directory_error)
 }
 

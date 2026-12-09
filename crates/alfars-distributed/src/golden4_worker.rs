@@ -2778,8 +2778,8 @@ fn prepare_control_root(root: &Path) -> Result<(), LabError> {
 #[cfg(windows)]
 fn prepare_windows_control_root(
     root: &Path,
-) -> Result<alfars_persistence::windows_worker_fs::WindowsCacheContext, LabError> {
-    use alfars_persistence::windows_worker_fs::WindowsCacheContext;
+) -> Result<alfars_persistence::fs::windows::WindowsCacheContext, LabError> {
+    use alfars_persistence::fs::windows::WindowsCacheContext;
 
     if !root.is_absolute() {
         return Err(invalid_control(
@@ -2870,7 +2870,7 @@ pub struct Golden4WorkerControl {
     next_ordinal: u32,
     predecessor_request_sha256: Option<String>,
     #[cfg(windows)]
-    windows_control: alfars_persistence::windows_worker_fs::WindowsCacheContext,
+    windows_control: alfars_persistence::fs::windows::WindowsCacheContext,
 }
 
 impl Golden4WorkerControl {

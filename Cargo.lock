@@ -387,6 +387,7 @@ dependencies = [
  "alfars-core",
  "cap-fs-ext",
  "cap-std",
+ "lz4",
  "rand 0.8.7",
  "rustix",
  "serde",

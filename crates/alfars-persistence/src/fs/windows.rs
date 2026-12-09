@@ -2500,7 +2500,7 @@ mod platform {
             assert!(std::fs::remove_dir(&directory).is_err());
             binding.revalidate().unwrap();
 
-            let text = include_bytes!("corpus_fs.rs");
+            let text = include_bytes!("../fs.rs");
             let source = directory.join("operator.rs");
             write_new(&source, text);
             let mut input = open_stable_source_input(&source, text.len() as u64).unwrap();
@@ -2577,7 +2577,7 @@ mod platform {
             let actual = root.path().join("actual");
             std::fs::create_dir(&actual).unwrap();
             let source = actual.join("operator.rs");
-            let text = include_bytes!("corpus_fs.rs");
+            let text = include_bytes!("../fs.rs");
             write_new(&source, text);
             let link = root.path().join("linked");
             junction(&link, &actual);

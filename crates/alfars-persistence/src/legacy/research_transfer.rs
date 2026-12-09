@@ -373,7 +373,7 @@ struct TransferInner {
     blob_dir: PathBuf,
     state: Mutex<TransferState>,
     #[cfg(windows)]
-    windows_cache: crate::windows_worker_fs::WindowsCacheContext,
+    windows_cache: crate::fs::windows::WindowsCacheContext,
     #[cfg(windows)]
     windows_poisoned: AtomicBool,
 }
@@ -818,9 +818,8 @@ impl ResearchTransferStore {
         #[cfg(not(windows))]
         ensure_root(&config.root)?;
         #[cfg(windows)]
-        let mut windows_cache =
-            crate::windows_worker_fs::WindowsCacheContext::open(&config.root)
-                .map_err(|error| PersistenceError::ResearchUnsupportedFilesystem(error))?;
+        let mut windows_cache = crate::fs::windows::WindowsCacheContext::open(&config.root)
+            .map_err(|error| PersistenceError::ResearchUnsupportedFilesystem(error))?;
         let blobs = config.root.join("blobs");
         let blob_dir = blobs.join("sha256");
         #[cfg(not(windows))]

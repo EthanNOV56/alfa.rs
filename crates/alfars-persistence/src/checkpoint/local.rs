@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
-use super::StoreState;
-use super::error::PersistenceError;
+use crate::StoreState;
+use crate::error::PersistenceError;
 
 const FORMAT_BYTES: &[u8] = b"alfars-checkpoint-local-v2";
 const STATE_FILE_NAME: &str = "state-v2.bin";
@@ -2009,7 +2009,7 @@ mod tests {
     }
 
     fn spawn_fresh_child(anchor: &str, root: &Path, action: &str, generation: u64) {
-        let exact_name = format!("research_local::tests::{anchor}");
+        let exact_name = format!("checkpoint::local::tests::{anchor}");
         let output = Command::new(std::env::current_exe().expect("locate current test binary"))
             .arg("--exact")
             .arg(&exact_name)

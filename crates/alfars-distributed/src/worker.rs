@@ -596,13 +596,12 @@ fn read_credential(path: &Path) -> Result<Arc<WorkerCredential>, LabError> {
         })?
     };
     #[cfg(windows)]
-    let mut file =
-        alfars_persistence::windows_worker_fs::open_credential(path).map_err(|error| {
-            worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                format!("worker credential protection failed: {error}"),
-            )
-        })?;
+    let mut file = alfars_persistence::fs::windows::open_credential(path).map_err(|error| {
+        worker_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            format!("worker credential protection failed: {error}"),
+        )
+    })?;
     let mut bytes = Zeroizing::new([0u8; 44]);
     let mut observed = 0usize;
     while observed < bytes.len() {

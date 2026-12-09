@@ -1,11 +1,11 @@
 //! Quarantined Windows worker provisioning & executable-shape protocols (ADR-009 Stage 1).
 //!
 //! Policy-allowlisted exclusively for `alfars-distributed`. Depends strictly one-way
-//! on physical primitives in `crate::windows_worker_fs` with zero inherent `impl`
+//! on physical primitives in `crate::fs::windows` with zero inherent `impl`
 //! blocks on core types.
 
 #[cfg(any(windows, test))]
-use crate::windows_worker_fs::{
+use crate::fs::windows::{
     WindowsAccessContract, WindowsFileIdentity, WindowsNodeKind, WindowsObjectFacts,
     require_same_windows_identity, validate_windows_physical_facts,
 };
@@ -106,7 +106,7 @@ mod platform {
     use sha2::{Digest, Sha256};
     use zeroize::Zeroizing;
 
-    use crate::windows_worker_fs::{
+    use crate::fs::windows::{
         DirectoryChain, ExactSecurityObservation, WindowsAccessContract, WindowsCacheContext,
         WindowsFileIdentity, WindowsLexicalPath, WindowsNodeKind, WindowsStableInput,
         combine_errors, create_credential, credential_deletion_facts,
@@ -1392,7 +1392,7 @@ mod platform {
         use std::fs::OpenOptions;
         use std::io::{Read, Write};
 
-        use crate::windows_worker_fs::open_credential;
+        use crate::fs::windows::open_credential;
 
         use super::*;
 
@@ -1773,7 +1773,7 @@ pub use platform::{
 
 #[cfg(test)]
 mod tests {
-    use crate::windows_worker_fs::WindowsPathKind;
+    use crate::fs::windows::WindowsPathKind;
 
     use super::*;
 

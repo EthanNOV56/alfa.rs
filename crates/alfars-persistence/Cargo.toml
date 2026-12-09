@@ -9,9 +9,11 @@ repository.workspace = true
 
 [dependencies]
 alfars-core.workspace = true
+lz4.workspace = true
 serde.workspace = true
 sha2.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
@@ -20,9 +22,9 @@ rustix.workspace = true
 cap-fs-ext.workspace = true
 cap-std.workspace = true
 rand.workspace = true
+tempfile.workspace = true
 windows-permissions.workspace = true
 winsafe.workspace = true
-zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use super::{StoreState, error::PersistenceError};
+use crate::{StoreState, error::PersistenceError};
 
 /// Mandatory limits for one checked research-local store.
 #[derive(Clone, Debug, PartialEq, Eq)]

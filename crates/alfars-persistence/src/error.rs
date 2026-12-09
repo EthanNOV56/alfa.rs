@@ -42,6 +42,35 @@ pub enum PersistenceError {
         requested: u64,
         limit: u64,
     },
+    /// Invalid physical persistence configuration (root path, limits, or codec settings).
+    InvalidConfig(String),
+    /// Physical OS filesystem or I/O syscall failure.
+    Io(String),
+    /// Non-blocking lock contention (`EWOULDBLOCK`/`EAGAIN`) or timeout.
+    Busy(String),
+    /// Target path already exists during non-replacing publication.
+    AlreadyExists(String),
+    /// Unsupported binary header magic, wire version, or reserved flags.
+    UnsupportedFormat(String),
+    /// Byte-level compression failure.
+    CompressionFailed(String),
+    /// Byte-level decompression failure (corrupted or truncated stream/block).
+    DecompressionFailed(String),
+    /// Declared or emitted uncompressed byte count exceeded the caller's safety ceiling.
+    DecompressionLimitExceeded {
+        requested: u64,
+        limit: u64,
+    },
+    /// Physical WAL framing, hash-chain, or sequence integrity violation.
+    WalCorruption {
+        offset: u64,
+        seq: Option<u64>,
+        detail: String,
+    },
+    /// Durable handle requires recovery/reopen before further operations.
+    RecoveryRequired(String),
+    /// Durability barrier failed after rename, leaving outcome indeterminate until reopen.
+    WriteIndeterminate(String),
 }
 
 impl fmt::Display for PersistenceError {
@@ -134,6 +163,45 @@ impl fmt::Display for PersistenceError {
                 f,
                 "research transfer limit exceeded at {stage}: requested {requested}, limit {limit}"
             ),
+            PersistenceError::InvalidConfig(reason) => {
+                write!(f, "invalid persistence configuration: {reason}")
+            }
+            PersistenceError::Io(reason) => {
+                write!(f, "persistence I/O error: {reason}")
+            }
+            PersistenceError::Busy(reason) => {
+                write!(f, "persistence resource is busy: {reason}")
+            }
+            PersistenceError::AlreadyExists(reason) => {
+                write!(f, "persistence target already exists: {reason}")
+            }
+            PersistenceError::UnsupportedFormat(reason) => {
+                write!(f, "unsupported persistence format: {reason}")
+            }
+            PersistenceError::CompressionFailed(reason) => {
+                write!(f, "persistence compression failed: {reason}")
+            }
+            PersistenceError::DecompressionFailed(reason) => {
+                write!(f, "persistence decompression failed: {reason}")
+            }
+            PersistenceError::DecompressionLimitExceeded { requested, limit } => write!(
+                f,
+                "persistence decompression limit exceeded: requested {requested} bytes, limit {limit}"
+            ),
+            PersistenceError::WalCorruption {
+                offset,
+                seq,
+                detail,
+            } => match seq {
+                Some(seq) => write!(f, "WAL corruption at offset {offset} (seq {seq}): {detail}"),
+                None => write!(f, "WAL corruption at offset {offset}: {detail}"),
+            },
+            PersistenceError::RecoveryRequired(reason) => {
+                write!(f, "persistence recovery required: {reason}")
+            }
+            PersistenceError::WriteIndeterminate(reason) => {
+                write!(f, "persistence write outcome indeterminate: {reason}")
+            }
         }
     }
 }
