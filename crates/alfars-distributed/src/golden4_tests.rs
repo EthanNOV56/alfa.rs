@@ -2009,15 +2009,13 @@ fn publish_immutable_json<T: Serialize>(path: &std::path::Path, value: &T) -> st
         let final_name = path.file_name().ok_or_else(|| {
             std::io::Error::new(ErrorKind::InvalidInput, "immutable output has no name")
         })?;
-        rustix::fs::renameat_with(
+        alfars_persistence::fs::unix::renameat_noreplace_fd(
             &parent_handle,
             std::path::Path::new(temp_name),
             &parent_handle,
             std::path::Path::new(final_name),
-            rustix::fs::RenameFlags::NOREPLACE,
-        )
-        .map_err(std::io::Error::from)?;
-        rustix::fs::fsync(&parent_handle).map_err(std::io::Error::from)?;
+        )?;
+        alfars_persistence::fs::unix::fsync_fd(&parent_handle)?;
     }
     #[cfg(not(unix))]
     {

@@ -16,19 +16,18 @@
 //! - Read-only Train-only Markdown / HTML catalog export.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use alfars_core::time::{Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate};
 use alfars_expr::OperatorRegistry;
 use alfars_finmath::{norm_cdf, norm_inv_scalar};
+use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
 
 use super::AlfarsLab;
 use super::error::LabError;
@@ -1129,67 +1128,20 @@ impl DeclarativeFactorWarehouse {
             state.is_val_max_date = self.config.is_val_max_date.clone();
         }
         let path = self.state_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                LabError::Internal(format!(
-                    "declarative FactorWarehouse mkdir failed ({}): {e}",
-                    parent.display()
-                ))
-            })?;
-        }
         let encoded = serde_json::to_vec_pretty(state).map_err(|e| {
             LabError::Internal(format!("declarative FactorWarehouse encode failed: {e}"))
         })?;
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let tmp_name = format!(".{WAREHOUSE_FILE_NAME}.tmp.{}", Uuid::new_v4());
-        let tmp_path = parent.join(tmp_name);
-        {
-            let mut file = File::create(&tmp_path).map_err(|e| {
-                LabError::Internal(format!(
-                    "declarative FactorWarehouse temp create failed ({}): {e}",
-                    tmp_path.display()
-                ))
-            })?;
-            file.write_all(&encoded).map_err(|e| {
-                LabError::Internal(format!(
-                    "declarative FactorWarehouse temp write failed ({}): {e}",
-                    tmp_path.display()
-                ))
-            })?;
-            file.sync_all().map_err(|e| {
-                LabError::Internal(format!(
-                    "declarative FactorWarehouse temp sync failed ({}): {e}",
-                    tmp_path.display()
-                ))
-            })?;
-        }
-        if path.exists() && cfg!(windows) {
-            // On Windows, `fs::rename` fails if destination already exists unless replaced.
-            let backup = parent.join(format!(".{WAREHOUSE_FILE_NAME}.bak.{}", Uuid::new_v4()));
-            if let Err(e) = fs::rename(&path, &backup) {
-                let _cleanup = fs::remove_file(&tmp_path);
-                return Err(LabError::Internal(format!(
-                    "declarative FactorWarehouse atomic swap backup failed: {e}"
-                )));
-            }
-            if let Err(e) = fs::rename(&tmp_path, &path) {
-                let _restore = fs::rename(&backup, &path);
-                let _cleanup = fs::remove_file(&tmp_path);
-                return Err(LabError::Internal(format!(
-                    "declarative FactorWarehouse atomic swap rename failed: {e}"
-                )));
-            }
-            let _cleanup = fs::remove_file(&backup);
-        } else {
-            fs::rename(&tmp_path, &path).map_err(|e| {
-                let _cleanup = fs::remove_file(&tmp_path);
-                LabError::Internal(format!(
-                    "declarative FactorWarehouse atomic rename failed ({} -> {}): {e}",
-                    tmp_path.display(),
-                    path.display()
-                ))
-            })?;
-        }
+        let options = AtomicWriteOptions {
+            create_parents: true,
+            unix_mode: Some(0o600),
+            sync_parent: true,
+        };
+        write_bytes_atomic(&path, &encoded, &options).map_err(|e| {
+            LabError::Internal(format!(
+                "declarative FactorWarehouse atomic save failed ({}): {e}",
+                path.display()
+            ))
+        })?;
         *cache_slot = read_file_stamp(&path)
             .ok()
             .map(|stamp| CachedWarehouseState {

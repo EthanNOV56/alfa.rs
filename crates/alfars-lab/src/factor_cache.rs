@@ -17,7 +17,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +28,8 @@ use alfars_data::FieldName;
 use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::storage::sources::tushare::hive::checked_partition_file;
 use alfars_data::storage::sources::tushare::source::TushareProduct;
+use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
+use alfars_persistence::compress::{CompressionLevel, compress_block, decompress_block_exact};
 
 use super::AlfarsLab;
 use super::error::LabError;
@@ -64,8 +65,6 @@ const TUSHARE_DAILY_BASIC_COLUMNS: [&str; 15] = [
     "total_mv",
     "circ_mv",
 ];
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Session-scoped memo of `(stat_signature, content_sha256)` for source trees
 /// and PIT Shenwan snapshot digests. Always cleared on `close()` and
@@ -239,29 +238,13 @@ fn decode_cell_payload(
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), LabError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| LabError::Internal(format!("factor cache mkdir failed: {e}")))?;
-    }
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("factor.afac");
-    let tmp = path.with_file_name(format!(".tmp.{file_name}.{}.{seq}", std::process::id()));
-    if let Err(e) = fs::write(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(LabError::Internal(format!(
-            "factor cache write failed: {e}"
-        )));
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(LabError::Internal(format!(
-            "factor cache rename failed: {e}"
-        )));
-    }
-    Ok(())
+    let options = AtomicWriteOptions {
+        create_parents: true,
+        unix_mode: Some(0o600),
+        sync_parent: true,
+    };
+    write_bytes_atomic(path, bytes, &options)
+        .map_err(|e| LabError::Internal(format!("factor cache atomic write failed: {e}")))
 }
 
 pub fn cache_file_path(cache_dir: &Path, prefix: &str, cache_key: &str) -> PathBuf {
@@ -278,7 +261,7 @@ pub fn write_cached_factor(
     let panel = record.panel();
     let cells = panel.values.len();
     let (present_count, raw_payload) = encode_cell_payload(&panel.values, &panel.missing)?;
-    let compressed = lz4::block::compress(&raw_payload, None, false)
+    let compressed = compress_block(&raw_payload, CompressionLevel::Fast)
         .map_err(|e| LabError::Internal(format!("factor cache LZ4 compress failed: {e}")))?;
     let envelope = FactorCacheEnvelope {
         cache_schema: CACHE_SCHEMA.to_string(),
@@ -294,7 +277,7 @@ pub fn write_cached_factor(
             header_json.len()
         )));
     }
-    let header_compressed = lz4::block::compress(&header_json, None, false)
+    let header_compressed = compress_block(&header_json, CompressionLevel::Fast)
         .map_err(|e| LabError::Internal(format!("factor cache header LZ4 compress failed: {e}")))?;
 
     let mut hasher = Sha256::new();
@@ -383,11 +366,11 @@ pub fn read_cached_factor(
             "factor cache corrupt counts: present_count {present_count} > cells {cells}"
         )));
     }
-    let header_uncompressed_i32 = i32::try_from(header_uncompressed_len).map_err(|_| {
-        LabError::Internal(format!(
+    if i32::try_from(header_uncompressed_len).is_err() {
+        return Err(LabError::Internal(format!(
             "factor cache uncompressed header {header_uncompressed_len} exceeds LZ4 block limit"
-        ))
-    })?;
+        )));
+    }
     let raw_len = cells
         .checked_add(
             present_count
@@ -399,11 +382,11 @@ pub fn read_cached_factor(
         .ok_or_else(|| LabError::ResourceLimit {
             detail: "factor cache uncompressed length overflow".into(),
         })?;
-    let raw_len_i32 = i32::try_from(raw_len).map_err(|_| {
-        LabError::Internal(format!(
+    if i32::try_from(raw_len).is_err() {
+        return Err(LabError::Internal(format!(
             "factor cache uncompressed payload {raw_len} exceeds LZ4 block limit"
-        ))
-    })?;
+        )));
+    }
     let output_panel_bytes = cells
         .checked_mul(
             (std::mem::size_of::<Option<f64>>() + std::mem::size_of::<Option<MissingReason>>())
@@ -455,10 +438,20 @@ pub fn read_cached_factor(
         )));
     }
 
-    let header_json = lz4::block::decompress(&header_compressed, Some(header_uncompressed_i32))
-        .map_err(|e| {
-            LabError::Internal(format!("factor cache header LZ4 decompress failed: {e}"))
-        })?;
+    let header_uncompressed_usize = usize::try_from(header_uncompressed_len).map_err(|_| {
+        LabError::Internal("factor cache header_uncompressed_len exceeds usize".into())
+    })?;
+    let raw_len_usize = usize::try_from(raw_len)
+        .map_err(|_| LabError::Internal("factor cache raw_len exceeds usize".into()))?;
+    let max_decompress_bytes =
+        usize::try_from(max_bytes.saturating_sub(live_bytes)).unwrap_or(usize::MAX);
+
+    let header_json = decompress_block_exact(
+        &header_compressed,
+        header_uncompressed_usize,
+        max_decompress_bytes,
+    )
+    .map_err(|e| LabError::Internal(format!("factor cache header LZ4 decompress failed: {e}")))?;
     drop(header_compressed);
     let envelope: FactorCacheEnvelope = serde_json::from_slice(&header_json)
         .map_err(|e| LabError::Internal(format!("factor cache envelope decode failed: {e}")))?;
@@ -476,7 +469,7 @@ pub fn read_cached_factor(
         )));
     }
 
-    let raw_payload = lz4::block::decompress(&compressed, Some(raw_len_i32))
+    let raw_payload = decompress_block_exact(&compressed, raw_len_usize, max_decompress_bytes)
         .map_err(|e| LabError::Internal(format!("factor cache LZ4 decompress failed: {e}")))?;
     drop(compressed);
     let (values, missing) = decode_cell_payload(&raw_payload, cells_usize, present_usize)?;
@@ -1501,9 +1494,9 @@ mod tests {
         ];
         let (present, raw) = encode_cell_payload(&values, &missing).expect("encode");
         assert_eq!(present, 5);
-        let compressed = lz4::block::compress(&raw, None, false).expect("lz4 compress");
+        let compressed = compress_block(&raw, CompressionLevel::Fast).expect("lz4 compress");
         let decompressed =
-            lz4::block::decompress(&compressed, Some(raw.len() as i32)).expect("lz4 decompress");
+            decompress_block_exact(&compressed, raw.len(), raw.len()).expect("lz4 decompress");
         let (dec_values, dec_missing) =
             decode_cell_payload(&decompressed, values.len(), present).expect("decode");
         assert_eq!(dec_missing, missing);

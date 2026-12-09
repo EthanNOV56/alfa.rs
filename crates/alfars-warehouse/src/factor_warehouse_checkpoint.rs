@@ -160,7 +160,7 @@ impl FactorWarehouseStore {
                 checkpoint_regular_file(parent_guard, file_name)?
                     .ok_or(PersistenceError::NotFound)?;
                 for guard in guards.iter().rev() {
-                    rustix::fs::fsync(guard).map_err(rustix_error)?;
+                    fsync_fd(guard).map_err(fs_error)?;
                 }
             }
             #[cfg(not(target_os = "linux"))]
@@ -363,7 +363,7 @@ impl FactorWarehouseStore {
                 .iter()
                 .rev()
             {
-                rustix::fs::fsync(guard).map_err(rustix_error)?;
+                fsync_fd(guard).map_err(fs_error)?;
             }
             Ok(())
         }
@@ -391,18 +391,10 @@ fn checkpoint_child(
     parent: &std::os::fd::OwnedFd,
     name: &std::ffi::OsStr,
 ) -> Result<Option<std::os::fd::OwnedFd>, PersistenceError> {
-    match rustix::fs::openat(
-        parent,
-        name,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    ) {
+    match openat_fd(parent, name, UnixOpenFlags::DIR_NOFOLLOW, 0) {
         Ok(fd) => Ok(Some(fd)),
-        Err(e) if e == rustix::io::Errno::NOENT => Ok(None),
-        Err(e) => Err(rustix_error(e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(fs_error(e)),
     }
 }
 
@@ -432,20 +424,18 @@ fn checkpoint_regular_file(
     parent: &std::os::fd::OwnedFd,
     name: &std::ffi::OsStr,
 ) -> Result<Option<File>, PersistenceError> {
-    let fd = match rustix::fs::openat(
+    let fd = match openat_fd(
         parent,
         name,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
+        UnixOpenFlags::RDONLY | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+        0,
     ) {
         Ok(fd) => fd,
-        Err(e) if e == rustix::io::Errno::NOENT => return Ok(None),
-        Err(e) => return Err(rustix_error(e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(fs_error(e)),
     };
-    let stat = rustix::fs::fstat(&fd).map_err(rustix_error)?;
-    if stat.st_nlink != 1
-        || rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
-    {
+    let stat = fstat_fd(&fd).map_err(fs_error)?;
+    if stat.nlink != 1 || !stat.is_file {
         return Err(integrity("checkpoint object is not a unique regular file"));
     }
     Ok(Some(File::from(fd)))
@@ -480,29 +470,17 @@ impl CheckpointDirectory {
                     .last()
                     .ok_or_else(|| integrity("checkpoint directory ancestry is empty"))?;
                 if create {
-                    match rustix::fs::mkdirat(
-                        parent,
-                        name.as_str(),
-                        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR | rustix::fs::Mode::XUSR,
-                    ) {
+                    match mkdirat_fd(parent, name.as_str(), 0o700) {
                         Ok(()) => {}
-                        Err(e) if e == rustix::io::Errno::EXIST => {}
-                        Err(e) => return Err(rustix_error(e)),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(fs_error(e)),
                     }
                 }
-                let next = rustix::fs::openat(
-                    parent,
-                    name.as_str(),
-                    rustix::fs::OFlags::RDONLY
-                        | rustix::fs::OFlags::DIRECTORY
-                        | rustix::fs::OFlags::NOFOLLOW
-                        | rustix::fs::OFlags::CLOEXEC,
-                    rustix::fs::Mode::empty(),
-                );
+                let next = openat_fd(parent, name.as_str(), UnixOpenFlags::DIR_NOFOLLOW, 0);
                 match next {
                     Ok(next) => guards.push(next),
-                    Err(e) if e == rustix::io::Errno::NOENT && !create => return Ok(None),
-                    Err(e) => return Err(rustix_error(e)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
+                    Err(e) => return Err(fs_error(e)),
                 }
                 path.push(name);
             }
@@ -541,23 +519,18 @@ impl CheckpointDirectory {
         #[cfg(target_os = "linux")]
         let file = {
             let directory = self.leaf_guard()?;
-            let fd = match rustix::fs::openat(
+            let fd = match openat_fd(
                 directory,
                 "head",
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
+                UnixOpenFlags::RDONLY | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+                0,
             ) {
                 Ok(fd) => fd,
-                Err(e) if e == rustix::io::Errno::NOENT => return Ok(None),
-                Err(e) => return Err(rustix_error(e)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(fs_error(e)),
             };
-            let stat = rustix::fs::fstat(&fd).map_err(rustix_error)?;
-            if stat.st_nlink != 1
-                || rustix::fs::FileType::from_raw_mode(stat.st_mode)
-                    != rustix::fs::FileType::RegularFile
-            {
+            let stat = fstat_fd(&fd).map_err(fs_error)?;
+            if stat.nlink != 1 || !stat.is_file {
                 return Err(integrity("checkpoint head is not a unique regular file"));
             }
             File::from(fd)
@@ -591,21 +564,18 @@ impl CheckpointDirectory {
         #[cfg(target_os = "linux")]
         {
             let directory = self.leaf_guard()?;
-            let fd = rustix::fs::openat(
+            let fd = openat_fd(
                 directory,
                 "lease",
-                rustix::fs::OFlags::RDWR
-                    | rustix::fs::OFlags::CREATE
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                UnixOpenFlags::RDWR
+                    | UnixOpenFlags::CREATE
+                    | UnixOpenFlags::NOFOLLOW
+                    | UnixOpenFlags::CLOEXEC,
+                0o600,
             )
-            .map_err(rustix_error)?;
-            let stat = rustix::fs::fstat(&fd).map_err(rustix_error)?;
-            if stat.st_nlink != 1
-                || rustix::fs::FileType::from_raw_mode(stat.st_mode)
-                    != rustix::fs::FileType::RegularFile
-            {
+            .map_err(fs_error)?;
+            let stat = fstat_fd(&fd).map_err(fs_error)?;
+            if stat.nlink != 1 || !stat.is_file {
                 return Err(integrity("invalid checkpoint lease"));
             }
             Ok(File::from(fd))
@@ -621,23 +591,22 @@ impl CheckpointDirectory {
         {
             let directory = self.leaf_guard()?;
             reconcile_reserved_temp_at(directory, ".head.tmp")?;
-            let fd = rustix::fs::openat(
+            let fd = openat_fd(
                 directory,
                 ".head.tmp",
-                rustix::fs::OFlags::WRONLY
-                    | rustix::fs::OFlags::CREATE
-                    | rustix::fs::OFlags::EXCL
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                UnixOpenFlags::WRONLY
+                    | UnixOpenFlags::CREATE
+                    | UnixOpenFlags::EXCL
+                    | UnixOpenFlags::NOFOLLOW
+                    | UnixOpenFlags::CLOEXEC,
+                0o600,
             )
-            .map_err(rustix_error)?;
+            .map_err(fs_error)?;
             let mut file = File::from(fd);
             file.write_all(bytes).map_err(fs_error)?;
             file.sync_all().map_err(fs_error)?;
             drop(file);
-            rustix::fs::renameat(directory, ".head.tmp", directory, "head")
-                .map_err(rustix_error)?;
+            renameat_fd(directory, ".head.tmp", directory, "head").map_err(fs_error)?;
             self.sync()
         }
         #[cfg(windows)]
@@ -660,7 +629,7 @@ impl CheckpointDirectory {
         }
         #[cfg(target_os = "linux")]
         for guard in self.guards.iter().rev() {
-            rustix::fs::fsync(guard).map_err(rustix_error)?;
+            fsync_fd(guard).map_err(fs_error)?;
         }
         #[cfg(windows)]
         {
@@ -1088,29 +1057,17 @@ pub(super) fn collect_reachable_checkpoints(
         "checkpoint-heads",
         store.inner.config.max_query_rows,
     );
-    let mut namespaces = rustix::fs::Dir::read_from(&checkpoints).map_err(rustix_error)?;
-    for namespace in &mut namespaces {
-        let namespace = namespace.map_err(rustix_error)?;
+    for_each_dir_entry_fd(&checkpoints, fs_error, |namespace| {
         let namespace_name = namespace
-            .file_name()
             .to_str()
             .map_err(|_| integrity("invalid checkpoint namespace"))?;
-        if namespace_name == "." || namespace_name == ".." {
-            continue;
-        }
         validate_sha256_hex(namespace_name, "checkpoint namespace")?;
         let namespace_fd = checkpoint_child(&checkpoints, std::ffi::OsStr::new(namespace_name))?
             .ok_or(PersistenceError::NotFound)?;
-        let mut keys = rustix::fs::Dir::read_from(&namespace_fd).map_err(rustix_error)?;
-        for key in &mut keys {
-            let key = key.map_err(rustix_error)?;
+        for_each_dir_entry_fd(&namespace_fd, fs_error, |key| {
             let key_name = key
-                .file_name()
                 .to_str()
                 .map_err(|_| integrity("invalid checkpoint key"))?;
-            if key_name == "." || key_name == ".." {
-                continue;
-            }
             let key_id = WarehouseForeignId::parse(key_name.to_string())
                 .map_err(super::warehouse_id_error)?;
             let key_fd = checkpoint_child(&namespace_fd, std::ffi::OsStr::new(key_name))?
@@ -1121,15 +1078,15 @@ pub(super) fn collect_reachable_checkpoints(
                     .join(namespace_name)
                     .join(key_name),
                 guards: vec![
-                    rustix::io::dup(&root).map_err(rustix_error)?,
-                    rustix::io::dup(&checkpoints).map_err(rustix_error)?,
-                    rustix::io::dup(&namespace_fd).map_err(rustix_error)?,
+                    dup_fd(&root).map_err(fs_error)?,
+                    dup_fd(&checkpoints).map_err(fs_error)?,
+                    dup_fd(&namespace_fd).map_err(fs_error)?,
                     key_fd,
                 ],
             };
             let Some(bytes) = directory.read_head(store.inner.config.max_batch_metadata_bytes)?
             else {
-                continue;
+                return Ok(());
             };
             let checkpoint: WarehouseCheckpoint =
                 serde_json::from_slice(&bytes).map_err(|e| integrity(e.to_string()))?;
@@ -1148,8 +1105,9 @@ pub(super) fn collect_reachable_checkpoints(
             for manifest in std::iter::once(&checkpoint.state).chain(&checkpoint.artifacts) {
                 reachable.push(manifest.id.as_str().to_string())?;
             }
-        }
-    }
+            Ok(())
+        })
+    })?;
     let ordered_path = ordered_heads.finish()?;
     let mut reader = BufReader::new(open_file(ordered_path).map_err(fs_error)?);
     while let Some(line) = read_sort_line(&mut reader)? {
@@ -1721,15 +1679,15 @@ impl CheckpointDirectory {
     }
 
     fn read_head_execution(&self, limit: usize) -> Result<Option<Vec<u8>>, PersistenceError> {
-        let fd = match rustix::fs::openat(
+        let fd = match openat_cstr(
             self.guards.last().ok_or_else(execution_limit)?,
             c"head",
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
+            UnixOpenFlags::RDONLY | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+            0,
         ) {
             Ok(fd) => fd,
-            Err(error) if error == rustix::io::Errno::NOENT => return Ok(None),
-            Err(error) => return Err(rustix_error(error)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(fs_error(error)),
         };
         let length =
             usize::try_from(execution_linux_regular_length(&fd)?).map_err(|_| execution_limit())?;
@@ -1758,7 +1716,7 @@ impl CheckpointDirectory {
             )));
         }
         for guard in self.guards.iter().rev() {
-            rustix::fs::fsync(guard).map_err(rustix_error)?;
+            fsync_fd(guard).map_err(fs_error)?;
         }
         Ok(())
     }

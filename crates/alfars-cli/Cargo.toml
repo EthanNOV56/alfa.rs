@@ -20,7 +20,6 @@ anyhow.workspace = true
 arrow.workspace = true
 chrono.workspace = true
 dotenv.workspace = true
-lz4.workspace = true
 parquet.workspace = true
 reqwest.workspace = true
 serde.workspace = true

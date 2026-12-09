@@ -117,6 +117,15 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert ["alfars-data", "alfars-persistence"] in cfg["architecture"]["independent_siblings"]
     assert cfg["architecture"]["zero_workspace_deps"] == ["alfars-core", "alfars-finmath"]
     assert cfg["architecture"]["heavy_deps"]["windows-permissions"] == ["alfars-persistence"]
+    assert cfg["architecture"]["heavy_deps"]["winsafe"] == [
+        "alfars-persistence",
+        "alfars-distributed",
+    ]
+    assert cfg["architecture"]["heavy_deps"]["lz4"] == ["alfars-persistence"]
+    assert cfg["architecture"]["heavy_deps"]["rustix"] == [
+        "alfars-persistence",
+        "alfars-data",
+    ]
     assert cfg["architecture"]["heavy_deps"]["tracing-appender"] == ["alfars-cli"]
     assert cfg["architecture"]["heavy_deps"]["time"] == ["alfars-cli"]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_contracts::legacy"] == [
@@ -161,9 +170,10 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars_persistence::legacy::lab_compat",
     ):
         assert prefix not in cfg["architecture"].get("legacy_internal_seams", {})
-    assert "WindowsCacheContext" in cfg["architecture"]["legacy_forbid_inherent_impls"][
-        "crates/alfars-persistence/src/legacy"
-    ]
+    for core_type in ("WindowsCacheContext", "UnixDirFd", "UnixStat", "UnixFsStat"):
+        assert core_type in cfg["architecture"]["legacy_forbid_inherent_impls"][
+            "crates/alfars-persistence/src/legacy"
+        ]
 
 
 def test_independent_siblings_blocks_both_directions() -> None:

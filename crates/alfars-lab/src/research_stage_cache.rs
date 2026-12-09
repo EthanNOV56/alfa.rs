@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::LabError;
+use alfars_persistence::atomic::AtomicStageDir;
 use alfars_strat::NativeLgbmFit;
 
 const IO_BYTES: usize = 64 * 1024;
@@ -170,19 +171,19 @@ impl Unit {
         if self.producer != alfars_core::provenance::source_build_id() {
             return Err(invalid("historical units are read-only"));
         }
-        let temporary = self
+        let parent = self
             .path
-            .with_extension(format!("partial-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&temporary).map_err(invalid)?;
-        let payload_digest = write(&temporary)?;
-        let mut marker = File::create(temporary.join("unit")).map_err(invalid)?;
-        marker
-            .write_all(key(&(&self.identity, &payload_digest))?.as_bytes())
-            .map_err(invalid)?;
-        marker.sync_all().map_err(invalid)?;
-        drop(marker);
-        // Failed units stay unpublished and available for diagnosis.
-        fs::rename(&temporary, &self.path).map_err(invalid)
+            .parent()
+            .ok_or_else(|| invalid("cache unit has no parent directory"))?;
+        let final_name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid("cache unit has no UTF-8 name"))?;
+        let stage = AtomicStageDir::create(parent, final_name).map_err(invalid)?;
+        let payload_digest = write(stage.stage_path())?;
+        let marker = key(&(&self.identity, &payload_digest))?;
+        stage.commit_unit(&marker).map_err(invalid)
     }
 }
 

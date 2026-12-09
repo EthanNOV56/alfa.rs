@@ -7,6 +7,30 @@ use alfars_persistence::PersistenceStore;
 
 use crate::{AlfarsLab, OptRunRecord};
 
+struct FixtureTempDir(std::path::PathBuf);
+
+impl FixtureTempDir {
+    fn new() -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!(
+            "alfars-real-opt-fixture-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for FixtureTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub struct RealOptFixture {
     pub lab: AlfarsLab,
     pub run: OptRunRecord,
@@ -14,7 +38,7 @@ pub struct RealOptFixture {
     pub(crate) recursive_run: Option<OptRunRecord>,
     #[cfg(test)]
     pub(crate) account_run: Option<(alfars_executor::AccountBacktestRecord, usize)>,
-    _directory: tempfile::TempDir,
+    _directory: FixtureTempDir,
 }
 
 static REAL_OPT_FIXTURE: std::sync::OnceLock<std::sync::Mutex<RealOptFixture>> =
@@ -23,7 +47,7 @@ static REAL_OPT_FIXTURE: std::sync::OnceLock<std::sync::Mutex<RealOptFixture>> =
 fn build_real_opt_fixture() -> RealOptFixture {
     let lake =
         alfars_data::testkit::require_tushare_root("lab_strat_to_neutral_book_real_data_restart");
-    let directory = tempfile::tempdir().expect("real Opt Lab directory");
+    let directory = FixtureTempDir::new().expect("real Opt Lab directory");
     let warehouse = directory.path().join("warehouse");
     let rule_root =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/rules/cn_cash_equity_v1");

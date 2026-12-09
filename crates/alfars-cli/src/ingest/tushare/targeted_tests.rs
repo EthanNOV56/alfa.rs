@@ -11,7 +11,6 @@ const T3: &str = "20260920T030000000000000Z";
 
 #[test]
 fn tushare_historical_suspension_range_real() -> Result<()> {
-    use std::io::Read;
     let spec = lookup("suspend_d").unwrap();
     // External anchor: https://tushare.pro/document/2?doc_id=214.
     assert_eq!(spec.start, Some("20000103"));
@@ -30,8 +29,11 @@ fn tushare_historical_suspension_range_real() -> Result<()> {
     let mut seen = BTreeSet::new();
     for entry in std::fs::read_dir(archive)? {
         let path = entry?.path();
-        let mut text = String::new();
-        lz4::Decoder::new(std::fs::File::open(path)?)?.read_to_string(&mut text)?;
+        let bytes = alfars_persistence::compress::read_stream_bounded(
+            std::fs::File::open(path)?,
+            64 * 1024 * 1024,
+        )?;
+        let text = String::from_utf8(bytes)?;
         let envelope: Value = serde_json::from_str(&text)?;
         let day = envelope["params"]["trade_date"].as_str().unwrap();
         let response: Value = serde_json::from_str(envelope["response_body"].as_str().unwrap())?;

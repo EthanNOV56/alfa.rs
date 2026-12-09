@@ -47,6 +47,8 @@ lightgbm3-sys = ["alfars-strat"]
 clarabel = ["alfars-book"]
 amd = ["alfars-book"]
 cudarc = ["alfars-executor", "alfars-mine"]
+lz4 = ["alfars-persistence"]
+rustix = ["alfars-persistence", "alfars-data"]
 cap-std = ["alfars-persistence", "alfars-data"]
 cap-fs-ext = ["alfars-persistence", "alfars-data"]
 windows-permissions = ["alfars-persistence"]
@@ -119,8 +121,13 @@ time = ["alfars-cli"]
     "SharedFileLock",
     "StagedBlob",
     "UnixBoundLockFile",
+    "UnixDirFd",
     "UnixDirectoryChain",
+    "UnixFsStat",
+    "UnixLockMode",
+    "UnixOpenFlags",
     "UnixStableDirectory",
+    "UnixStat",
     "WalStore",
     "WindowsCacheContext",
     "WindowsCredentialFile",

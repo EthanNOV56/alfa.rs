@@ -7,13 +7,10 @@
 
 use anyhow::Result;
 use chrono::Utc;
-use lz4::EncoderBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::File;
-use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +22,9 @@ fn lock_infallible<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 use std::time::{Duration, Instant};
 
 use alfars_data::storage::sources::tushare::hive::validate_path_component;
+use alfars_persistence::PersistenceError;
+use alfars_persistence::atomic::{AtomicWriteOptions, write_with_atomic};
+use alfars_persistence::compress::{CompressionLevel, Lz4StreamEncoder};
 
 pub const RETRIES: usize = 3;
 pub const DEFAULT_SLEEP: f64 = 0.13;
@@ -329,11 +329,8 @@ impl TushareClient {
         let observed_at = now.format("%Y%m%dT%H%M%S%fZ").to_string();
         let date = now.format("%Y%m%d").to_string();
         let dir = root.join(api).join(format!("observed_date={date}"));
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| TushareError::Raw(format!("cannot create {}: {e}", dir.display())))?;
         let file_name = format!("{observed_at}-{call_id:08}.json.lz4");
         let destination = dir.join(&file_name);
-        let temporary = dir.join(format!(".{file_name}.tmp-{}", std::process::id()));
         let envelope = RawEnvelope {
             schema_version: 1,
             observed_at: &observed_at,
@@ -342,11 +339,7 @@ impl TushareClient {
             fields,
             response_body,
         };
-        let result = write_raw_envelope(&temporary, &destination, &envelope);
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result.map_err(TushareError::Raw)
+        write_raw_envelope(&destination, &envelope).map_err(TushareError::Raw)
     }
 
     fn reject_token_echo(&self, response_body: &str) -> Result<(), TushareError> {
@@ -467,54 +460,22 @@ fn contains_sensitive_key(map: &Map<String, Value>) -> bool {
 }
 
 fn write_raw_envelope(
-    temporary: &Path,
     destination: &Path,
     envelope: &RawEnvelope<'_>,
 ) -> std::result::Result<(), String> {
-    let file = File::create(temporary)
-        .map_err(|e| format!("cannot create {}: {e}", temporary.display()))?;
-    let mut encoder = EncoderBuilder::new()
-        .level(4)
-        .build(file)
-        .map_err(|e| format!("cannot initialize LZ4 encoder: {e}"))?;
-    serde_json::to_writer(&mut encoder, envelope)
-        .map_err(|e| format!("cannot encode raw response: {e}"))?;
-    encoder
-        .flush()
-        .map_err(|e| format!("cannot flush raw response: {e}"))?;
-    let (file, finish) = encoder.finish();
-    finish.map_err(|e| format!("cannot finish raw response: {e}"))?;
-    file.sync_all()
-        .map_err(|e| format!("cannot sync {}: {e}", temporary.display()))?;
-    std::fs::rename(temporary, destination).map_err(|e| {
-        format!(
-            "cannot publish {} -> {}: {e}",
-            temporary.display(),
-            destination.display()
-        )
-    })?;
-    sync_parent_directory(destination)
-}
-
-/// fsync the directory holding `destination` so the published rename stays
-/// durable across a crash. Unix-only: Windows cannot open a directory with
-/// `File::open` (`ERROR_ACCESS_DENIED`, os error 5) and has no portable
-/// directory-fsync, so this is a no-op there — the archived file itself is
-/// still synced before the rename on every platform.
-#[cfg(unix)]
-fn sync_parent_directory(destination: &Path) -> std::result::Result<(), String> {
-    if let Some(parent) = destination.parent() {
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|e| format!("cannot sync {}: {e}", parent.display()))?;
-    }
-    Ok(())
-}
-
-/// No directory fsync off Unix; see the Unix variant.
-#[cfg(not(unix))]
-fn sync_parent_directory(_destination: &Path) -> std::result::Result<(), String> {
-    Ok(())
+    let options = AtomicWriteOptions {
+        create_parents: true,
+        unix_mode: Some(0o600),
+        sync_parent: true,
+    };
+    write_with_atomic(destination, &options, |file| {
+        let mut encoder = Lz4StreamEncoder::new(file, CompressionLevel::Level(4))?;
+        serde_json::to_writer(&mut encoder, envelope)
+            .map_err(|e| PersistenceError::Io(format!("cannot encode raw response: {e}")))?;
+        let _file = encoder.finish()?;
+        Ok(())
+    })
+    .map_err(|e| format!("cannot publish {}: {e}", destination.display()))
 }
 
 fn message_preview(message: &str, max_chars: usize) -> String {
@@ -534,8 +495,8 @@ pub fn retry_wait(msg: &str, attempt: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lz4::Decoder;
-    use std::io::Read;
+    use alfars_persistence::compress::read_stream_bounded;
+    use std::fs::File;
 
     #[test]
     fn tushare_raw_archive_api_component_is_portable() {
@@ -626,9 +587,8 @@ mod tests {
             .unwrap()
             .unwrap()
             .path();
-        let mut decoder = Decoder::new(File::open(raw).unwrap()).unwrap();
-        let mut text = String::new();
-        decoder.read_to_string(&mut text).unwrap();
+        let raw_bytes = read_stream_bounded(File::open(raw).unwrap(), 16 * 1024 * 1024).unwrap();
+        let text = String::from_utf8(raw_bytes).unwrap();
         let envelope: Value = serde_json::from_str(&text).unwrap();
 
         assert_eq!(envelope["schema_version"], 1);

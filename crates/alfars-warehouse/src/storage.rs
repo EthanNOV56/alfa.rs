@@ -17,6 +17,13 @@ pub use alfars_contracts::domain_ids::warehouse::{
 pub use alfars_contracts::governance::artifact_closure::WarehouseMode;
 use alfars_persistence::PersistenceError;
 #[cfg(target_os = "linux")]
+use alfars_persistence::fs::unix::{
+    UnixLockMode, UnixOpenFlags, dup_fd, flock_fd, for_each_dir_entry_fd, fstat_fd, fstatfs_fd,
+    fsync_fd, mkdirat_cstr, mkdirat_fd, open_dir_nofollow, open_dir_nofollow_cstr, openat_cstr,
+    openat_fd, renameat_cstr, renameat_fd, scan_dir_raw_cstr, statat_nofollow_cstr,
+    statat_nofollow_fd, unix_stat_size_bytes, unix_statfs_size_bytes, unlinkat_cstr,
+};
+#[cfg(target_os = "linux")]
 use alfars_persistence::legacy::research_transfer::ResearchCoordinatorAuthorityBindingInput;
 #[cfg(test)]
 use alfars_persistence::legacy::research_transfer::ResearchTransferStoreConfig;
@@ -6585,15 +6592,11 @@ impl FactorWarehouseStore {
                 .write(true)
                 .open(lock_path)
                 .map_err(fs_error)?;
-            rustix::fs::flock(
-                &lock_file,
-                rustix::fs::FlockOperation::NonBlockingLockExclusive,
-            )
-            .map_err(|error| {
-                if error == rustix::io::Errno::WOULDBLOCK {
+            flock_fd(&lock_file, UnixLockMode::ExclusiveNonBlocking).map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
                     PersistenceError::AuthorityBusy
                 } else {
-                    rustix_error(error)
+                    fs_error(error)
                 }
             })?;
 
@@ -7700,16 +7703,14 @@ impl FactorWarehouseStore {
             return self.read_publication_generation().map(|_| ());
         }
         let heads_fd = self.open_heads_directory()?;
-        let mut heads = rustix::fs::Dir::read_from(&heads_fd).map_err(rustix_error)?;
         let mut has_namespace_head = false;
-        for entry in &mut heads {
-            let entry = entry.map_err(rustix_error)?;
+        for_each_dir_entry_fd(&heads_fd, fs_error, |entry| {
             let name = entry
-                .file_name()
                 .to_str()
                 .map_err(|_| integrity("heads entry name is not UTF-8"))?;
             has_namespace_head |= name.ends_with(".head");
-        }
+            Ok(())
+        })?;
         let has_official_content = ["objects/artifacts", "objects/index", "batches", "manifests"]
             .iter()
             .try_fold(false, |found, relative| {
@@ -7725,27 +7726,27 @@ impl FactorWarehouseStore {
         let generation = WarehousePublicationGeneration::new(0)?;
         let bytes = serde_json::to_vec(&generation)
             .map_err(|error| integrity(format!("generation encode failed: {error}")))?;
-        match rustix::fs::openat(
+        match openat_fd(
             &heads_fd,
             "publication-generation.meta",
-            rustix::fs::OFlags::WRONLY
-                | rustix::fs::OFlags::CREATE
-                | rustix::fs::OFlags::EXCL
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            UnixOpenFlags::WRONLY
+                | UnixOpenFlags::CREATE
+                | UnixOpenFlags::EXCL
+                | UnixOpenFlags::NOFOLLOW
+                | UnixOpenFlags::CLOEXEC,
+            0o600,
         ) {
             Ok(file_fd) => {
                 let mut file = File::from(file_fd);
                 file.write_all(&bytes).map_err(fs_error)?;
                 file.sync_all().map_err(fs_error)?;
                 drop(file);
-                rustix::fs::fsync(&heads_fd).map_err(rustix_error)
+                fsync_fd(&heads_fd).map_err(fs_error)
             }
-            Err(error) if error == rustix::io::Errno::EXIST => {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 self.read_publication_generation().map(|_| ())
             }
-            Err(error) => Err(rustix_error(error)),
+            Err(error) => Err(fs_error(error)),
         }
     }
 
@@ -7845,24 +7846,23 @@ impl FactorWarehouseStore {
         {
             return Err(integrity("head target escapes the owner directory"));
         }
-        let file_fd = rustix::fs::openat(
+        let file_fd = openat_fd(
             &heads_fd,
             temporary_name,
-            rustix::fs::OFlags::WRONLY
-                | rustix::fs::OFlags::CREATE
-                | rustix::fs::OFlags::EXCL
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            UnixOpenFlags::WRONLY
+                | UnixOpenFlags::CREATE
+                | UnixOpenFlags::EXCL
+                | UnixOpenFlags::NOFOLLOW
+                | UnixOpenFlags::CLOEXEC,
+            0o600,
         )
-        .map_err(rustix_error)?;
+        .map_err(fs_error)?;
         let mut file = File::from(file_fd);
         file.write_all(bytes).map_err(fs_error)?;
         file.sync_all().map_err(fs_error)?;
         drop(file);
-        rustix::fs::renameat(&heads_fd, temporary_name, &heads_fd, target_name)
-            .map_err(rustix_error)?;
-        rustix::fs::fsync(&heads_fd).map_err(rustix_error)
+        renameat_fd(&heads_fd, temporary_name, &heads_fd, target_name).map_err(fs_error)?;
+        fsync_fd(&heads_fd).map_err(fs_error)
     }
 
     #[cfg(target_os = "linux")]
@@ -7871,7 +7871,7 @@ impl FactorWarehouseStore {
         for name in [".publication-generation.tmp", ".namespace-head.tmp"] {
             reconcile_reserved_temp_at(&heads_fd, name)?;
         }
-        rustix::fs::fsync(&heads_fd).map_err(rustix_error)
+        fsync_fd(&heads_fd).map_err(fs_error)
     }
 
     #[cfg(target_os = "linux")]
@@ -7906,15 +7906,13 @@ impl FactorWarehouseStore {
                 .write(true)
                 .open(path)
                 .map_err(fs_error)?;
-            rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockShared).map_err(
-                |error| {
-                    if error == rustix::io::Errno::WOULDBLOCK {
-                        PersistenceError::AuthorityBusy
-                    } else {
-                        rustix_error(error)
-                    }
-                },
-            )?;
+            flock_fd(&file, UnixLockMode::SharedNonBlocking).map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    PersistenceError::AuthorityBusy
+                } else {
+                    fs_error(error)
+                }
+            })?;
             Some(file)
         };
         let lock_path = self.root_join("locks/writer.lock");
@@ -7951,37 +7949,29 @@ impl FactorWarehouseStore {
     #[cfg(target_os = "linux")]
     fn validate_heads_directory_shape(&self) -> Result<(), PersistenceError> {
         let heads_fd = self.open_heads_directory()?;
-        let mut directory = rustix::fs::Dir::read_from(&heads_fd).map_err(rustix_error)?;
-        for entry in &mut directory {
-            let entry = entry.map_err(rustix_error)?;
+        for_each_dir_entry_fd(&heads_fd, fs_error, |entry| {
             let name = entry
-                .file_name()
                 .to_str()
                 .map_err(|_| integrity("heads entry name is not UTF-8"))?;
-            if name == "." || name == ".." {
-                continue;
-            }
-            let stat = rustix::fs::statat(&heads_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(rustix_error)?;
-            let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+            let stat = statat_nofollow_fd(&heads_fd, name).map_err(fs_error)?;
             if matches!(name, ".publication-generation.tmp" | ".namespace-head.tmp") {
-                if file_type == rustix::fs::FileType::Symlink {
-                    continue;
+                if stat.is_symlink {
+                    return Ok(());
                 }
-                if file_type != rustix::fs::FileType::RegularFile || stat.st_nlink != 1 {
+                if !stat.is_file || stat.nlink != 1 {
                     return Err(integrity("reserved head temp has a foreign shape"));
                 }
-                continue;
+                return Ok(());
             }
             let official = name == "publication-generation.meta"
                 || name
                     .strip_suffix(".head")
                     .is_some_and(|key| validate_sha256_hex(key, "namespace head key").is_ok());
-            if !official || file_type != rustix::fs::FileType::RegularFile || stat.st_nlink != 1 {
+            if !official || !stat.is_file || stat.nlink != 1 {
                 return Err(integrity("heads directory contains a foreign entry"));
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -7992,27 +7982,27 @@ impl FactorWarehouseStore {
     #[cfg(target_os = "linux")]
     fn read_heads_file_nofollow(&self, name: &str) -> Result<Option<Vec<u8>>, PersistenceError> {
         let heads_fd = self.open_heads_directory()?;
-        let file_fd = match rustix::fs::openat(
+        let file_fd = match openat_fd(
             &heads_fd,
             name,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
+            UnixOpenFlags::RDONLY | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+            0,
         ) {
             Ok(file) => file,
-            Err(error) if error == rustix::io::Errno::NOENT => return Ok(None),
-            Err(error) => return Err(rustix_error(error)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(fs_error(error)),
         };
-        let stat = rustix::fs::fstat(&file_fd).map_err(rustix_error)?;
-        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
-            || stat.st_nlink != 1
-            || stat.st_size < 0
-            || u64::try_from(stat.st_size).ok().is_none_or(|size| {
+        let stat = fstat_fd(&file_fd).map_err(fs_error)?;
+        if !stat.is_file
+            || stat.nlink != 1
+            || stat.size < 0
+            || u64::try_from(stat.size).ok().is_none_or(|size| {
                 size > u64::try_from(self.inner.config.max_batch_metadata_bytes).unwrap_or(u64::MAX)
             })
         {
             return Err(integrity("head file has an invalid owner shape"));
         }
-        let capacity = usize::try_from(stat.st_size)
+        let capacity = usize::try_from(stat.size)
             .map_err(|_| PersistenceError::LimitExceeded("head file size overflow".into()))?;
         let mut bytes = Vec::with_capacity(capacity);
         File::from(file_fd)
@@ -8024,10 +8014,10 @@ impl FactorWarehouseStore {
     #[cfg(target_os = "linux")]
     fn head_entry_exists_nofollow(&self, name: &str) -> Result<bool, PersistenceError> {
         let heads_fd = self.open_heads_directory()?;
-        match rustix::fs::statat(&heads_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        match statat_nofollow_fd(&heads_fd, name) {
             Ok(_) => Ok(true),
-            Err(error) if error == rustix::io::Errno::NOENT => Ok(false),
-            Err(error) => Err(rustix_error(error)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(fs_error(error)),
         }
     }
 
@@ -10978,22 +10968,19 @@ fn promote_prevalidated_immutable(object: &PreparedObject) -> Result<(), Persist
 
 #[cfg(target_os = "linux")]
 fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), PersistenceError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| integrity("atomic file has no parent"))?;
-    create_dirs(parent).map_err(fs_error)?;
-    let temporary = parent.join(format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| integrity("atomic filename is not UTF-8"))?,
-        uuid::Uuid::new_v4()
-    ));
-    let mut file = create_file(&temporary).map_err(fs_error)?;
-    file.write_all(bytes).map_err(fs_error)?;
-    file.sync_all().map_err(fs_error)?;
-    drop(file);
-    fs::rename(&temporary, path).map_err(fs_error)
+    let options = alfars_persistence::atomic::AtomicWriteOptions {
+        create_parents: true,
+        unix_mode: Some(0o600),
+        sync_parent: true,
+    };
+    alfars_persistence::atomic::write_bytes_atomic(path, bytes, &options).map_err(|error| {
+        match error {
+            PersistenceError::Io(detail) | PersistenceError::WriteIndeterminate(detail) => {
+                fs_error(io::Error::other(detail))
+            }
+            other => other,
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -11061,16 +11048,7 @@ fn cleanup_maintenance_attempts_nofollow(
 
 #[cfg(target_os = "linux")]
 fn open_directory_nofollow(path: &Path) -> Result<std::os::fd::OwnedFd, PersistenceError> {
-    rustix::fs::openat(
-        rustix::fs::CWD,
-        path,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(rustix_error)
+    open_dir_nofollow(path).map_err(fs_error)
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -11183,11 +11161,6 @@ fn fs_error(error: io::Error) -> PersistenceError {
 #[cfg(not(any(target_os = "linux", windows)))]
 fn unsupported_factor_warehouse_filesystem() -> PersistenceError {
     PersistenceError::UnsupportedFilesystem("CR-075 supports one Linux host only".to_string())
-}
-
-#[cfg(target_os = "linux")]
-fn rustix_error(error: rustix::io::Errno) -> PersistenceError {
-    fs_error(io::Error::from_raw_os_error(error.raw_os_error()))
 }
 
 #[cfg(target_os = "linux")]
@@ -14974,18 +14947,7 @@ fn execution_linux_directory(
     guards
         .try_reserve_exact(count)
         .map_err(|_| execution_limit())?;
-    guards.push(
-        rustix::fs::openat(
-            rustix::fs::CWD,
-            c"/",
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(rustix_error)?,
-    );
+    guards.push(open_dir_nofollow_cstr(c"/").map_err(fs_error)?);
     for component in path.components().skip(1) {
         let Component::Normal(name) = component else {
             return Err(integrity("noncanonical execution Linux ancestor"));
@@ -14994,29 +14956,22 @@ fn execution_linux_directory(
         let cname = std::ffi::CStr::from_bytes_with_nul(&native)
             .map_err(|_| integrity("invalid native execution name"))?;
         if create {
-            match rustix::fs::mkdirat(
-                guards.last().ok_or_else(execution_limit)?,
-                cname,
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR | rustix::fs::Mode::XUSR,
-            ) {
+            match mkdirat_cstr(guards.last().ok_or_else(execution_limit)?, cname, 0o700) {
                 Ok(()) => (),
-                Err(error) if error == rustix::io::Errno::EXIST => (),
-                Err(error) => return Err(rustix_error(error)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(fs_error(error)),
             }
         }
-        let next = rustix::fs::openat(
+        let next = openat_cstr(
             guards.last().ok_or_else(execution_limit)?,
             cname,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
+            UnixOpenFlags::DIR_NOFOLLOW,
+            0,
         );
         match next {
             Ok(next) => guards.push(next),
-            Err(error) if error == rustix::io::Errno::NOENT && !create => return Ok(None),
-            Err(error) => return Err(rustix_error(error)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
+            Err(error) => return Err(fs_error(error)),
         }
     }
     Ok(Some(guards))
@@ -15025,7 +14980,7 @@ fn execution_linux_directory(
 #[cfg(target_os = "linux")]
 fn execution_linux_open_file(
     path: &Path,
-    flags: rustix::fs::OFlags,
+    flags: UnixOpenFlags,
 ) -> Result<Option<WarehouseFile>, PersistenceError> {
     let parent = path
         .parent()
@@ -15039,16 +14994,16 @@ fn execution_linux_open_file(
     )?;
     let name = std::ffi::CStr::from_bytes_with_nul(&native)
         .map_err(|_| integrity("invalid execution leaf"))?;
-    let opened = rustix::fs::openat(
+    let opened = openat_cstr(
         guards.last().ok_or_else(execution_limit)?,
         name,
-        flags | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        flags | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+        0o600,
     );
     let file = match opened {
         Ok(file) => file,
-        Err(error) if error == rustix::io::Errno::NOENT => return Ok(None),
-        Err(error) => return Err(rustix_error(error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(fs_error(error)),
     };
     execution_linux_regular_length(&file)?;
     Ok(Some(File::from(file)))
@@ -15058,7 +15013,7 @@ fn execution_linux_open_file(
 fn execution_native_open_file_optional(
     path: &Path,
 ) -> Result<Option<WarehouseFile>, PersistenceError> {
-    execution_linux_open_file(path, rustix::fs::OFlags::RDONLY)
+    execution_linux_open_file(path, UnixOpenFlags::RDONLY)
 }
 #[cfg(target_os = "linux")]
 fn execution_native_open_file(path: &Path) -> Result<WarehouseFile, PersistenceError> {
@@ -15068,7 +15023,7 @@ fn execution_native_open_file(path: &Path) -> Result<WarehouseFile, PersistenceE
 fn execution_native_create_file(path: &Path) -> Result<WarehouseFile, PersistenceError> {
     execution_linux_open_file(
         path,
-        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CREATE | rustix::fs::OFlags::EXCL,
+        UnixOpenFlags::RDWR | UnixOpenFlags::CREATE | UnixOpenFlags::EXCL,
     )?
     .ok_or(PersistenceError::NotFound)
 }
@@ -15077,11 +15032,11 @@ fn execution_native_open_lock(
     path: &Path,
     create: bool,
 ) -> Result<WarehouseFile, PersistenceError> {
-    let flags = rustix::fs::OFlags::RDWR
+    let flags = UnixOpenFlags::RDWR
         | if create {
-            rustix::fs::OFlags::CREATE
+            UnixOpenFlags::CREATE
         } else {
-            rustix::fs::OFlags::empty()
+            UnixOpenFlags::EMPTY
         };
     execution_linux_open_file(path, flags)?.ok_or(PersistenceError::NotFound)
 }
@@ -15097,7 +15052,7 @@ fn execution_native_create_dirs(path: &Path) -> Result<(), PersistenceError> {
 #[cfg(target_os = "linux")]
 fn execution_native_sync_dir(path: &Path) -> Result<(), PersistenceError> {
     let guards = execution_linux_directory(path, false)?.ok_or(PersistenceError::NotFound)?;
-    rustix::fs::fsync(guards.last().ok_or_else(execution_limit)?).map_err(rustix_error)?;
+    fsync_fd(guards.last().ok_or_else(execution_limit)?).map_err(fs_error)?;
     Ok(())
 }
 
@@ -15194,18 +15149,15 @@ fn execution_linux_reconcile_temp(
     ) {
         return Err(integrity("unknown reserved head temp name"));
     }
-    let stat = match rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+    let stat = match statat_nofollow_cstr(directory, name) {
         Ok(stat) => stat,
-        Err(error) if error == rustix::io::Errno::NOENT => return Ok(()),
-        Err(error) => return Err(rustix_error(error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(fs_error(error)),
     };
-    let kind = rustix::fs::FileType::from_raw_mode(stat.st_mode);
-    if (kind != rustix::fs::FileType::RegularFile && kind != rustix::fs::FileType::Symlink)
-        || (kind == rustix::fs::FileType::RegularFile && stat.st_nlink != 1)
-    {
+    if (!stat.is_file && !stat.is_symlink) || (stat.is_file && stat.nlink != 1) {
         return Err(integrity("reserved head temp has a foreign shape"));
     }
-    rustix::fs::unlinkat(directory, name, rustix::fs::AtFlags::empty()).map_err(rustix_error)
+    unlinkat_cstr(directory, name, false).map_err(fs_error)
 }
 
 #[cfg(target_os = "linux")]
@@ -15218,23 +15170,23 @@ fn execution_linux_write_head(
     let guards = execution_linux_directory(directory, false)?.ok_or(PersistenceError::NotFound)?;
     let parent = guards.last().ok_or_else(execution_limit)?;
     execution_linux_reconcile_temp(parent, temporary)?;
-    let fd = rustix::fs::openat(
+    let fd = openat_cstr(
         parent,
         temporary,
-        rustix::fs::OFlags::WRONLY
-            | rustix::fs::OFlags::CREATE
-            | rustix::fs::OFlags::EXCL
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        UnixOpenFlags::WRONLY
+            | UnixOpenFlags::CREATE
+            | UnixOpenFlags::EXCL
+            | UnixOpenFlags::NOFOLLOW
+            | UnixOpenFlags::CLOEXEC,
+        0o600,
     )
-    .map_err(rustix_error)?;
+    .map_err(fs_error)?;
     let mut file = File::from(fd);
     file.write_all(bytes).map_err(fs_error)?;
     file.sync_all().map_err(fs_error)?;
     drop(file);
-    rustix::fs::renameat(parent, temporary, parent, target).map_err(rustix_error)?;
-    rustix::fs::fsync(parent).map_err(rustix_error)
+    renameat_cstr(parent, temporary, parent, target).map_err(fs_error)?;
+    fsync_fd(parent).map_err(fs_error)
 }
 
 #[cfg(target_os = "linux")]
@@ -15300,13 +15252,13 @@ fn execution_native_promote_immutable(object: &PreparedObject) -> Result<(), Per
         .map_err(|_| integrity("invalid staged object name"))?;
     let target = std::ffi::CStr::from_bytes_with_nul(&target_name)
         .map_err(|_| integrity("invalid final object name"))?;
-    rustix::fs::renameat(
+    renameat_cstr(
         source_guards.last().ok_or_else(execution_limit)?,
         source,
         final_guards.last().ok_or_else(execution_limit)?,
         target,
     )
-    .map_err(rustix_error)?;
+    .map_err(fs_error)?;
     let mut published = execution_native_open_file(&object.final_path)?;
     if !execution_linux_matches_object(&mut published, object)? {
         return Err(PersistenceError::FingerprintMismatch);
@@ -15421,8 +15373,8 @@ impl FactorWarehouseStore {
 #[cfg(target_os = "linux")]
 fn execution_linux_query_bound() -> Result<usize, PersistenceError> {
     execution_sum(&[
-        execution_mul(2, std::mem::size_of::<rustix::fs::Stat>())?,
-        execution_mul(2, std::mem::size_of::<rustix::fs::StatFs>())?,
+        execution_mul(2, unix_stat_size_bytes())?,
+        execution_mul(2, unix_statfs_size_bytes())?,
         std::mem::size_of::<File>(),
         128,
     ])
@@ -15430,55 +15382,41 @@ fn execution_linux_query_bound() -> Result<usize, PersistenceError> {
 
 #[cfg(target_os = "linux")]
 fn execution_linux_regular_length(file: impl std::os::fd::AsFd) -> Result<u64, PersistenceError> {
-    rustix::fs::fstat(file)
-        .map_err(rustix_error)
-        .and_then(|stat| {
-            if stat.st_nlink != 1
-                || rustix::fs::FileType::from_raw_mode(stat.st_mode)
-                    != rustix::fs::FileType::RegularFile
-            {
-                return Err(integrity("execution object is not a unique regular file"));
-            }
-            u64::try_from(stat.st_size).map_err(|_| execution_limit())
-        })
+    fstat_fd(file).map_err(fs_error).and_then(|stat| {
+        if stat.nlink != 1 || !stat.is_file {
+            return Err(integrity("execution object is not a unique regular file"));
+        }
+        u64::try_from(stat.size).map_err(|_| execution_limit())
+    })
 }
 
 #[cfg(target_os = "linux")]
 fn execution_linux_validate_heads(
     directory: &std::os::fd::OwnedFd,
 ) -> Result<(), PersistenceError> {
-    let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 65_543];
-    let mut entries = rustix::fs::RawDir::new(directory, &mut buffer);
-    while let Some(entry) = entries.next() {
-        let entry = entry.map_err(rustix_error)?;
-        let native = entry.file_name();
+    scan_dir_raw_cstr(directory, fs_error, |native| {
         let name = native
             .to_str()
             .map_err(|_| integrity("heads entry name is not UTF-8"))?;
-        if matches!(name, "." | "..") {
-            continue;
-        }
-        let stat = rustix::fs::statat(directory, native, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(rustix_error)?;
-        let kind = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+        let stat = statat_nofollow_cstr(directory, native).map_err(fs_error)?;
         if matches!(name, ".publication-generation.tmp" | ".namespace-head.tmp") {
-            if kind == rustix::fs::FileType::Symlink {
-                continue;
+            if stat.is_symlink {
+                return Ok(());
             }
-            if kind != rustix::fs::FileType::RegularFile || stat.st_nlink != 1 {
+            if !stat.is_file || stat.nlink != 1 {
                 return Err(integrity("reserved head temp has a foreign shape"));
             }
-            continue;
+            return Ok(());
         }
         let official = name == "publication-generation.meta"
             || name
                 .strip_suffix(".head")
                 .is_some_and(|key| validate_sha256_hex(key, "namespace head key").is_ok());
-        if !official || kind != rustix::fs::FileType::RegularFile || stat.st_nlink != 1 {
+        if !official || !stat.is_file || stat.nlink != 1 {
             return Err(integrity("heads directory contains a foreign entry"));
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -15486,10 +15424,9 @@ impl FactorWarehouseStore {
     fn execution_verify_initialized(&self) -> Result<(), PersistenceError> {
         let root = execution_linux_directory(&self.inner.canonical_root, false)?
             .ok_or(PersistenceError::NotFound)?;
-        let stat =
-            rustix::fs::fstatfs(root.last().ok_or_else(execution_limit)?).map_err(rustix_error)?;
+        let stat = fstatfs_fd(root.last().ok_or_else(execution_limit)?).map_err(fs_error)?;
         if matches!(
-            stat.f_type as u64,
+            stat.fs_type,
             0x00C36400
                 | 0xFF534D42
                 | 0x47504653
@@ -15553,15 +15490,13 @@ impl FactorWarehouseStore {
                 &["locks", "distributed-authority.lock"],
             )?;
             let file = execution_native_open_lock(&path, false)?;
-            rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockShared).map_err(
-                |error| {
-                    if error == rustix::io::Errno::WOULDBLOCK {
-                        PersistenceError::AuthorityBusy
-                    } else {
-                        rustix_error(error)
-                    }
-                },
-            )?;
+            flock_fd(&file, UnixLockMode::SharedNonBlocking).map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    PersistenceError::AuthorityBusy
+                } else {
+                    fs_error(error)
+                }
+            })?;
             Some((path, file))
         };
         let writer_path =
@@ -15580,7 +15515,7 @@ impl FactorWarehouseStore {
             for name in [c".publication-generation.tmp", c".namespace-head.tmp"] {
                 execution_linux_reconcile_temp(directory, name)?;
             }
-            rustix::fs::fsync(directory).map_err(rustix_error)?;
+            fsync_fd(directory).map_err(fs_error)?;
         }
         let held = (root, authority, writer_path, writer);
         let result = operation();

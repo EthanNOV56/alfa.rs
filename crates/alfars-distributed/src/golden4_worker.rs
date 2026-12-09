@@ -2098,17 +2098,16 @@ fn publish_immutable_json<T: Serialize>(path: &Path, value: &T) -> Result<(), La
             let final_name = path
                 .file_name()
                 .ok_or_else(|| protocol_error("Golden-4 final has no file name"))?;
-            rustix::fs::renameat_with(
+            alfars_persistence::fs::unix::renameat_noreplace_fd(
                 &parent_handle,
                 Path::new(temp_name),
                 &parent_handle,
                 Path::new(final_name),
-                rustix::fs::RenameFlags::NOREPLACE,
             )
             .map_err(|error| {
                 protocol_error(format!("Golden-4 atomic no-replace failed: {error}"))
             })?;
-            rustix::fs::fsync(&parent_handle)
+            alfars_persistence::fs::unix::fsync_fd(&parent_handle)
                 .map_err(|error| protocol_error(format!("Golden-4 parent sync failed: {error}")))?;
         }
         #[cfg(not(unix))]
@@ -2684,7 +2683,8 @@ fn validate_control_directory(path: &Path) -> Result<(), LabError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o777 != 0o700
+        if metadata.uid() != alfars_persistence::fs::unix::current_euid()
+            || metadata.mode() & 0o777 != 0o700
         {
             return Err(invalid_control(
                 "Golden-4 control directories must be current-user-owned mode 0700",

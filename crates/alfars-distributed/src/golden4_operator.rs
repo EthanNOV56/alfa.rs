@@ -14,6 +14,16 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+#[cfg(unix)]
+use std::io;
+
+#[cfg(unix)]
+use alfars_persistence::fs::unix::{
+    UnixLockMode, UnixOpenFlags, current_euid, flock_fd, for_each_dir_entry_fd, fstat_fd,
+    fstatfs_fd, fsync_fd, mkdirat_fd, open_dir_nofollow, openat_fd, renameat_noreplace_fd,
+    set_cloexec_fd, statat_nofollow_fd, unlinkat_fd,
+};
+
 const FORMAT_VERSION: u16 = 1;
 const MAX_CONTROL_BYTES: u64 = 67_108_864;
 const MAX_ENVELOPE_BYTES: u64 = MAX_CONTROL_BYTES + 16_384;
@@ -504,18 +514,9 @@ fn require_absolute(path: &OsStr, label: &str) -> Result<PathBuf, String> {
 }
 
 #[cfg(unix)]
-fn directory_flags() -> rustix::fs::OFlags {
-    rustix::fs::OFlags::RDONLY
-        | rustix::fs::OFlags::DIRECTORY
-        | rustix::fs::OFlags::NOFOLLOW
-        | rustix::fs::OFlags::CLOEXEC
-}
-
-#[cfg(unix)]
 fn reject_nonlocal_filesystem(fd: &impl std::os::fd::AsFd) -> Result<(), String> {
-    let stats = rustix::fs::fstatfs(fd)
-        .map_err(|error| format!("Golden-4 root fstatfs failed: {error}"))?;
-    let kind = stats.f_type as i64 as u64;
+    let stats = fstatfs_fd(fd).map_err(|error| format!("Golden-4 root fstatfs failed: {error}"))?;
+    let kind = stats.fs_type;
     // A denylist cannot establish locality. Admit only persistent Linux
     // filesystems with native inode, hard-link, and fsync semantics.
     if ![
@@ -585,42 +586,6 @@ fn random_credential_temp_name() -> String {
 }
 
 #[cfg(unix)]
-#[allow(clippy::unnecessary_cast)]
-#[inline]
-fn stat_dev(stat: &rustix::fs::Stat) -> u64 {
-    stat.st_dev as u64
-}
-
-#[cfg(unix)]
-#[allow(clippy::unnecessary_cast)]
-#[inline]
-fn stat_identity(stat: &rustix::fs::Stat) -> (u64, u64) {
-    (stat.st_dev as u64, stat.st_ino as u64)
-}
-
-#[cfg(unix)]
-#[allow(clippy::unnecessary_cast)]
-#[inline]
-fn stat_mode_u32(stat: &rustix::fs::Stat) -> u32 {
-    stat.st_mode as u32
-}
-
-#[cfg(unix)]
-#[allow(clippy::unnecessary_cast)]
-#[inline]
-fn stat_bound_identity(stat: &rustix::fs::Stat) -> (u64, u64, i64, i64, i64, i64, i64) {
-    (
-        stat.st_dev as u64,
-        stat.st_ino as u64,
-        stat.st_size as i64,
-        stat.st_mtime as i64,
-        stat.st_mtime_nsec as i64,
-        stat.st_ctime as i64,
-        stat.st_ctime_nsec as i64,
-    )
-}
-
-#[cfg(unix)]
 fn cleanup_created_leaf(
     parent: &impl std::os::fd::AsFd,
     leaf_name: &OsStr,
@@ -628,26 +593,24 @@ fn cleanup_created_leaf(
     created_identity: (u64, u64),
     label: &str,
 ) -> Result<(), String> {
-    let observed = rustix::fs::statat(parent, leaf_name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+    let observed = statat_nofollow_fd(parent, leaf_name)
         .map_err(|error| format!("{label} cleanup stat failed: {error}"))?;
-    if rustix::fs::FileType::from_raw_mode(observed.st_mode) != rustix::fs::FileType::RegularFile
-        || stat_identity(&observed) != created_identity
-    {
+    if !observed.is_file || observed.identity() != created_identity {
         return Err(format!(
             "{label} cleanup found a substituted leaf; residue is preserved and the root is poisoned"
         ));
     }
-    rustix::fs::unlinkat(parent, leaf_name, rustix::fs::AtFlags::empty())
+    unlinkat_fd(parent, leaf_name, false)
         .map_err(|error| format!("{label} exact cleanup unlink failed: {error}"))?;
-    let after = rustix::fs::fstat(retained)
+    let after = fstat_fd(retained)
         .map_err(|error| format!("{label} cleanup retained fstat failed: {error}"))?;
-    if stat_identity(&after) != created_identity || after.st_nlink != 0 {
+    if after.identity() != created_identity || after.nlink != 0 {
         return Err(format!(
             "{label} cleanup identity proof failed; root is poisoned"
         ));
     }
-    match rustix::fs::statat(parent, leaf_name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
-        Err(error) if error == rustix::io::Errno::NOENT => {}
+    match statat_nofollow_fd(parent, leaf_name) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(format!("{label} cleanup absence proof failed: {error}"));
         }
@@ -657,8 +620,7 @@ fn cleanup_created_leaf(
             ));
         }
     }
-    rustix::fs::fsync(parent)
-        .map_err(|error| format!("{label} cleanup parent sync failed: {error}"))
+    fsync_fd(parent).map_err(|error| format!("{label} cleanup parent sync failed: {error}"))
 }
 
 #[cfg(unix)]
@@ -688,44 +650,36 @@ impl UnixRoot {
         }
         let mut guards = Vec::new();
         let mut identities = Vec::new();
-        let anchor = rustix::fs::openat(
-            rustix::fs::CWD,
-            "/",
-            directory_flags(),
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|error| format!("Golden-4 root anchor open failed: {error}"))?;
-        let stat = rustix::fs::fstat(&anchor)
+        let anchor = open_dir_nofollow("/")
+            .map_err(|error| format!("Golden-4 root anchor open failed: {error}"))?;
+        let stat = fstat_fd(&anchor)
             .map_err(|error| format!("Golden-4 root anchor fstat failed: {error}"))?;
-        identities.push(stat_identity(&stat));
+        identities.push(stat.identity());
         guards.push(anchor);
         for component in path.components() {
             match component {
                 Component::RootDir => {}
                 Component::Normal(name) => {
-                    let next = rustix::fs::openat(
-                        guards.last().expect("root anchor exists"),
-                        name,
-                        directory_flags(),
-                        rustix::fs::Mode::empty(),
-                    )
-                    .map_err(|error| format!("Golden-4 root component open failed: {error}"))?;
-                    let stat = rustix::fs::fstat(&next).map_err(|error| {
+                    let parent = guards
+                        .last()
+                        .ok_or_else(|| "Golden-4 root anchor missing".to_string())?;
+                    let next = openat_fd(parent, name, UnixOpenFlags::DIR_NOFOLLOW, 0)
+                        .map_err(|error| format!("Golden-4 root component open failed: {error}"))?;
+                    let stat = fstat_fd(&next).map_err(|error| {
                         format!("Golden-4 root component fstat failed: {error}")
                     })?;
-                    identities.push(stat_identity(&stat));
+                    identities.push(stat.identity());
                     guards.push(next);
                 }
                 _ => return Err("Golden-4 root is not lexically normalized".into()),
             }
         }
-        let root = guards.last().expect("root anchor exists");
-        let stat = rustix::fs::fstat(root)
-            .map_err(|error| format!("Golden-4 root fstat failed: {error}"))?;
-        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
-            || stat.st_uid != rustix::process::geteuid().as_raw()
-            || stat.st_mode & 0o777 != 0o700
-        {
+        let root = guards
+            .last()
+            .ok_or_else(|| "Golden-4 root anchor missing".to_string())?;
+        let stat =
+            fstat_fd(root).map_err(|error| format!("Golden-4 root fstat failed: {error}"))?;
+        if !stat.is_dir || stat.uid != current_euid() || stat.perm_bits() != 0o700 {
             return Err("Golden-4 root must be a current-user mode-0700 real directory".into());
         }
         reject_nonlocal_filesystem(root)?;
@@ -733,7 +687,7 @@ impl UnixRoot {
             path: path.to_owned(),
             guards,
             identities,
-            device: stat_dev(&stat),
+            device: stat.dev,
         };
         context.revalidate()?;
         Ok(context)
@@ -753,9 +707,9 @@ impl UnixRoot {
 
     fn revalidate(&self) -> Result<(), String> {
         for (guard, expected) in self.guards.iter().zip(&self.identities) {
-            let stat = rustix::fs::fstat(guard)
+            let stat = fstat_fd(guard)
                 .map_err(|error| format!("Golden-4 retained root fstat failed: {error}"))?;
-            if stat_identity(&stat) != *expected {
+            if stat.identity() != *expected {
                 return Err("Golden-4 retained root identity changed".into());
             }
         }
@@ -767,29 +721,19 @@ impl UnixRoot {
     }
 
     fn open_chain(path: &Path) -> Result<Vec<(u64, u64)>, String> {
-        let mut current = rustix::fs::openat(
-            rustix::fs::CWD,
-            "/",
-            directory_flags(),
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|error| format!("Golden-4 root rebind anchor failed: {error}"))?;
+        let mut current = open_dir_nofollow("/")
+            .map_err(|error| format!("Golden-4 root rebind anchor failed: {error}"))?;
         let mut identities = Vec::new();
-        let stat = rustix::fs::fstat(&current)
+        let stat = fstat_fd(&current)
             .map_err(|error| format!("Golden-4 root rebind fstat failed: {error}"))?;
-        identities.push(stat_identity(&stat));
+        identities.push(stat.identity());
         for component in path.components() {
             if let Component::Normal(name) = component {
-                current = rustix::fs::openat(
-                    &current,
-                    name,
-                    directory_flags(),
-                    rustix::fs::Mode::empty(),
-                )
-                .map_err(|error| format!("Golden-4 root rebind component failed: {error}"))?;
-                let stat = rustix::fs::fstat(&current)
+                current = openat_fd(&current, name, UnixOpenFlags::DIR_NOFOLLOW, 0)
+                    .map_err(|error| format!("Golden-4 root rebind component failed: {error}"))?;
+                let stat = fstat_fd(&current)
                     .map_err(|error| format!("Golden-4 root rebind fstat failed: {error}"))?;
-                identities.push(stat_identity(&stat));
+                identities.push(stat.identity());
             }
         }
         Ok(identities)
@@ -797,33 +741,24 @@ impl UnixRoot {
 
     fn child_directory(&self, name: &str, create: bool) -> Result<std::os::fd::OwnedFd, String> {
         if create {
-            match rustix::fs::mkdirat(
-                self.root_fd(),
-                name,
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR | rustix::fs::Mode::XUSR,
-            ) {
-                Ok(()) => rustix::fs::fsync(self.root_fd()).map_err(|error| {
+            match mkdirat_fd(self.root_fd(), name, 0o700) {
+                Ok(()) => fsync_fd(self.root_fd()).map_err(|error| {
                     format!("Golden-4 relay directory parent sync failed: {error}")
                 })?,
-                Err(error) if error == rustix::io::Errno::EXIST => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
                     return Err(format!("Golden-4 relay directory creation failed: {error}"));
                 }
             }
         }
-        let directory = rustix::fs::openat(
-            self.root_fd(),
-            name,
-            directory_flags(),
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|error| format!("Golden-4 control directory open failed: {error}"))?;
-        let stat = rustix::fs::fstat(&directory)
+        let directory = openat_fd(self.root_fd(), name, UnixOpenFlags::DIR_NOFOLLOW, 0)
+            .map_err(|error| format!("Golden-4 control directory open failed: {error}"))?;
+        let stat = fstat_fd(&directory)
             .map_err(|error| format!("Golden-4 control directory fstat failed: {error}"))?;
-        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
-            || stat_dev(&stat) != self.device
-            || stat.st_uid != rustix::process::geteuid().as_raw()
-            || stat.st_mode & 0o777 != 0o700
+        if !stat.is_dir
+            || stat.dev != self.device
+            || stat.uid != current_euid()
+            || stat.perm_bits() != 0o700
         {
             return Err("Golden-4 control directory violates root ownership/mode/device".into());
         }
@@ -836,13 +771,8 @@ impl UnixRoot {
         create_relay: bool,
     ) -> Result<std::os::fd::OwnedFd, String> {
         match relative.directory.as_deref() {
-            None => rustix::fs::openat(
-                self.root_fd(),
-                ".",
-                directory_flags(),
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(|error| format!("Golden-4 root duplicate open failed: {error}")),
+            None => openat_fd(self.root_fd(), ".", UnixOpenFlags::DIR_NOFOLLOW, 0)
+                .map_err(|error| format!("Golden-4 root duplicate open failed: {error}")),
             Some(name) => self.child_directory(name, create_relay && name == "relay"),
         }
     }
@@ -854,31 +784,31 @@ impl UnixRoot {
     ) -> Result<Option<UnixBoundFile>, String> {
         self.revalidate()?;
         let parent = self.parent(relative, false)?;
-        let fd = match rustix::fs::openat(
+        let fd = match openat_fd(
             &parent,
             relative.file_name.as_str(),
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::NONBLOCK
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
+            UnixOpenFlags::RDONLY
+                | UnixOpenFlags::NOFOLLOW
+                | UnixOpenFlags::NONBLOCK
+                | UnixOpenFlags::CLOEXEC,
+            0,
         ) {
             Ok(fd) => fd,
-            Err(error) if error == rustix::io::Errno::NOENT => {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.revalidate()?;
                 return Ok(None);
             }
             Err(error) => return Err(format!("Golden-4 stable file open failed: {error}")),
         };
-        let before = rustix::fs::fstat(&fd)
-            .map_err(|error| format!("Golden-4 stable file fstat failed: {error}"))?;
-        let length = u64::try_from(before.st_size)
+        let before =
+            fstat_fd(&fd).map_err(|error| format!("Golden-4 stable file fstat failed: {error}"))?;
+        let length = u64::try_from(before.size)
             .map_err(|_| "Golden-4 stable file reports a negative size".to_string())?;
-        if rustix::fs::FileType::from_raw_mode(before.st_mode) != rustix::fs::FileType::RegularFile
-            || before.st_nlink != 1
-            || stat_dev(&before) != self.device
-            || before.st_uid != rustix::process::geteuid().as_raw()
-            || before.st_mode & 0o777 != 0o600
+        if !before.is_file
+            || before.nlink != 1
+            || before.dev != self.device
+            || before.uid != current_euid()
+            || before.perm_bits() != 0o600
             || length == 0
             || length > cap
         {
@@ -903,34 +833,18 @@ impl UnixRoot {
             .take(length + 1)
             .read_to_end(&mut second)
             .map_err(|error| format!("Golden-4 stable reread failed: {error}"))?;
-        let after = rustix::fs::fstat(&file)
+        let after = fstat_fd(&file)
             .map_err(|error| format!("Golden-4 stable post-read fstat failed: {error}"))?;
         if first != second
             || first.len() as u64 != length
-            || (
-                before.st_dev,
-                before.st_ino,
-                before.st_size,
-                before.st_mtime,
-                before.st_mtime_nsec,
-                before.st_ctime,
-                before.st_ctime_nsec,
-            ) != (
-                after.st_dev,
-                after.st_ino,
-                after.st_size,
-                after.st_mtime,
-                after.st_mtime_nsec,
-                after.st_ctime,
-                after.st_ctime_nsec,
-            )
+            || before.bound_identity() != after.bound_identity()
         {
             return Err("Golden-4 source changed during stable read".into());
         }
         self.revalidate()?;
         Ok(Some(UnixBoundFile {
             bytes: first,
-            identity: stat_bound_identity(&after),
+            identity: after.bound_identity(),
             file,
         }))
     }
@@ -941,9 +855,9 @@ impl UnixRoot {
         cap: u64,
         bound: &UnixBoundFile,
     ) -> Result<(), String> {
-        let held = rustix::fs::fstat(&bound.file)
+        let held = fstat_fd(&bound.file)
             .map_err(|error| format!("Golden-4 retained file fstat failed: {error}"))?;
-        let held_identity = stat_bound_identity(&held);
+        let held_identity = held.bound_identity();
         let observed = self
             .try_read_bound(relative, cap)?
             .ok_or_else(|| "Golden-4 retained control file became absent".to_string())?;
@@ -981,60 +895,53 @@ impl UnixRoot {
         label: &str,
     ) -> Result<(), String> {
         const MAX_DIRECTORY_ENTRIES: usize = 512;
-        let scan_fd = rustix::fs::openat(parent, ".", directory_flags(), rustix::fs::Mode::empty())
-            .map_err(|error| format!("Golden-4 stale-temp scan open failed: {error}"))?;
-        let mut directory = rustix::fs::Dir::read_from(scan_fd)
-            .map_err(|error| format!("Golden-4 stale-temp scan failed: {error}"))?;
         let mut reserved = Vec::new();
         let mut entries = 0_usize;
-        for entry in &mut directory {
-            let entry =
-                entry.map_err(|error| format!("Golden-4 stale-temp scan entry failed: {error}"))?;
-            let name = entry
-                .file_name()
-                .to_str()
-                .map_err(|_| "Golden-4 control directory contains a non-UTF-8 entry".to_string())?;
-            if matches!(name, "." | "..") {
-                continue;
-            }
-            entries = entries
-                .checked_add(1)
-                .ok_or_else(|| "Golden-4 control directory entry count overflow".to_string())?;
-            if entries > MAX_DIRECTORY_ENTRIES {
-                return Err("Golden-4 control directory exceeds its bounded entry cap".into());
-            }
-            if is_reserved(name) {
-                reserved.push(name.to_owned());
-            }
-        }
+        for_each_dir_entry_fd(
+            parent,
+            |error| format!("Golden-4 stale-temp scan failed: {error}"),
+            |entry_name| {
+                let name = entry_name.to_str().map_err(|_| {
+                    "Golden-4 control directory contains a non-UTF-8 entry".to_string()
+                })?;
+                entries = entries
+                    .checked_add(1)
+                    .ok_or_else(|| "Golden-4 control directory entry count overflow".to_string())?;
+                if entries > MAX_DIRECTORY_ENTRIES {
+                    return Err("Golden-4 control directory exceeds its bounded entry cap".into());
+                }
+                if is_reserved(name) {
+                    reserved.push(name.to_owned());
+                }
+                Ok(())
+            },
+        )?;
         for name in reserved {
-            let fd = rustix::fs::openat(
+            let fd = openat_fd(
                 parent,
                 name.as_str(),
-                rustix::fs::OFlags::RDWR
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::NONBLOCK
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
+                UnixOpenFlags::RDWR
+                    | UnixOpenFlags::NOFOLLOW
+                    | UnixOpenFlags::NONBLOCK
+                    | UnixOpenFlags::CLOEXEC,
+                0,
             )
             .map_err(|error| format!("{label} stale temp nofollow open failed: {error}"))?;
             let file = File::from(fd);
-            rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-                .map_err(|error| {
-                    if error == rustix::io::Errno::WOULDBLOCK {
-                        format!("{label} reserved temp is owned by an active publisher")
-                    } else {
-                        format!("{label} stale temp lock failed: {error}")
-                    }
-                })?;
-            let stat = rustix::fs::fstat(&file)
+            flock_fd(&file, UnixLockMode::ExclusiveNonBlocking).map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    format!("{label} reserved temp is owned by an active publisher")
+                } else {
+                    format!("{label} stale temp lock failed: {error}")
+                }
+            })?;
+            let stat = fstat_fd(&file)
                 .map_err(|error| format!("{label} stale temp fstat failed: {error}"))?;
-            if rustix::fs::FileType::from_raw_mode(stat.st_mode)
-                != rustix::fs::FileType::RegularFile
-                || stat.st_nlink != 1
-                || stat_dev(&stat) != self.device
-                || stat.st_uid != rustix::process::geteuid().as_raw()
-                || stat.st_mode & 0o777 != 0o600
+            if !stat.is_file
+                || stat.nlink != 1
+                || stat.dev != self.device
+                || stat.uid != current_euid()
+                || stat.perm_bits() != 0o600
             {
                 return Err(format!(
                     "{label} reserved temp violates its closed physical contract"
@@ -1044,7 +951,7 @@ impl UnixRoot {
                 parent,
                 OsStr::new(&name),
                 &file,
-                stat_identity(&stat),
+                stat.identity(),
                 &format!("{label} stale temp"),
             )?;
         }
@@ -1057,23 +964,23 @@ impl UnixRoot {
         }
         self.revalidate()?;
         let parent = self.parent(relative, false)?;
-        rustix::fs::flock(&parent, rustix::fs::FlockOperation::LockExclusive)
+        flock_fd(&parent, UnixLockMode::ExclusiveBlocking)
             .map_err(|error| format!("Golden-4 publication directory lock failed: {error}"))?;
         self.recover_stale_temps(&parent, is_reserved_temp_name, "Golden-4 publication")?;
         let temp_name = random_temp_name();
-        let fd = rustix::fs::openat(
+        let fd = openat_fd(
             &parent,
             temp_name.as_str(),
-            rustix::fs::OFlags::RDWR
-                | rustix::fs::OFlags::CREATE
-                | rustix::fs::OFlags::EXCL
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            UnixOpenFlags::RDWR
+                | UnixOpenFlags::CREATE
+                | UnixOpenFlags::EXCL
+                | UnixOpenFlags::NOFOLLOW
+                | UnixOpenFlags::CLOEXEC,
+            0o600,
         )
         .map_err(|error| format!("Golden-4 create-new temp failed: {error}"))?;
         let mut file = File::from(fd);
-        let created = match rustix::fs::fstat(&file) {
+        let created = match fstat_fd(&file) {
             Ok(created) => created,
             Err(error) => {
                 return Err(format!(
@@ -1081,13 +988,13 @@ impl UnixRoot {
                 ));
             }
         };
-        let created_identity = stat_identity(&created);
-        if rustix::fs::FileType::from_raw_mode(created.st_mode) != rustix::fs::FileType::RegularFile
-            || created.st_nlink != 1
-            || stat_dev(&created) != self.device
-            || created.st_uid != rustix::process::geteuid().as_raw()
-            || created.st_mode & 0o777 != 0o600
-            || created.st_size != 0
+        let created_identity = created.identity();
+        if !created.is_file
+            || created.nlink != 1
+            || created.dev != self.device
+            || created.uid != current_euid()
+            || created.perm_bits() != 0o600
+            || created.size != 0
         {
             let cleanup = self.cleanup_created(
                 &parent,
@@ -1118,12 +1025,11 @@ impl UnixRoot {
                 }
             });
         }
-        let publication = rustix::fs::renameat_with(
+        let publication = renameat_noreplace_fd(
             &parent,
             temp_name.as_str(),
             &parent,
             relative.file_name.as_str(),
-            rustix::fs::RenameFlags::NOREPLACE,
         );
         if let Err(error) = publication {
             let cleanup = self.cleanup_created(
@@ -1133,7 +1039,7 @@ impl UnixRoot {
                 created_identity,
                 "Golden-4 temp",
             );
-            let primary = if error == rustix::io::Errno::EXIST {
+            let primary = if error.kind() == io::ErrorKind::AlreadyExists {
                 "Golden-4 immutable target already exists".to_string()
             } else {
                 format!("Golden-4 atomic no-replace rename failed: {error}")
@@ -1143,13 +1049,13 @@ impl UnixRoot {
                 Err(cleanup) => format!("{primary}; {cleanup}"),
             });
         }
-        let sync = rustix::fs::fsync(&parent).map_err(|error| {
+        let sync = fsync_fd(&parent).map_err(|error| {
             format!("Golden-4 final may be visible but publication parent sync failed: {error}")
         });
         let observed = self.try_read_bound(relative, cap).map_err(|error| {
             format!("Golden-4 final is visible but reopened verification failed: {error}")
         });
-        let retained = rustix::fs::fstat(&file).map_err(|error| {
+        let retained = fstat_fd(&file).map_err(|error| {
             format!("Golden-4 final is visible but retained creation fd fstat failed: {error}")
         });
         let observed_check = match &observed {
@@ -1160,8 +1066,8 @@ impl UnixRoot {
         let retained_check = retained.as_ref().map(|_| ()).map_err(Clone::clone);
         let identity_check = match (observed.as_ref(), retained.as_ref()) {
             (Ok(Some(observed)), Ok(retained))
-                if stat_identity(retained) == created_identity
-                    && retained.st_nlink == 1
+                if retained.identity() == created_identity
+                    && retained.nlink == 1
                     && (observed.identity.0, observed.identity.1) == created_identity
                     && observed.bytes == bytes =>
             {
@@ -1367,22 +1273,19 @@ fn relay_prepare(root: &Path) -> Result<String, String> {
     {
         let context = UnixRoot::open(root)?;
         let relay = context.child_directory("relay", true)?;
-        rustix::fs::flock(&relay, rustix::fs::FlockOperation::LockExclusive)
+        flock_fd(&relay, UnixLockMode::ExclusiveBlocking)
             .map_err(|error| format!("relay directory lock failed: {error}"))?;
         context.recover_stale_temps(&relay, is_reserved_temp_name, "Golden-4 relay")?;
-        let mut directory = rustix::fs::Dir::read_from(&relay)
-            .map_err(|error| format!("relay directory enumeration failed: {error}"))?;
-        for entry in &mut directory {
-            let entry =
-                entry.map_err(|error| format!("relay directory entry read failed: {error}"))?;
-            let name = entry
-                .file_name()
-                .to_str()
-                .map_err(|_| "relay directory entry name is not UTF-8".to_string())?;
-            if !matches!(name, "." | "..") {
-                return Err("relay directory must be empty when prepared".into());
-            }
-        }
+        for_each_dir_entry_fd(
+            &relay,
+            |error| format!("relay directory enumeration failed: {error}"),
+            |entry_name| {
+                entry_name
+                    .to_str()
+                    .map_err(|_| "relay directory entry name is not UTF-8".to_string())?;
+                Err("relay directory must be empty when prepared".into())
+            },
+        )?;
         context.revalidate()?;
     }
     #[cfg(windows)]
@@ -1495,17 +1398,17 @@ enum ExistingCredentialState {
 
 #[cfg(unix)]
 fn read_existing_credential(parent: &UnixRoot, file_name: &OsStr) -> ExistingCredentialState {
-    let fd = match rustix::fs::openat(
+    let fd = match openat_fd(
         parent.root_fd(),
         file_name,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
+        UnixOpenFlags::RDONLY
+            | UnixOpenFlags::NOFOLLOW
+            | UnixOpenFlags::NONBLOCK
+            | UnixOpenFlags::CLOEXEC,
+        0,
     ) {
         Ok(fd) => fd,
-        Err(error) if error == rustix::io::Errno::NOENT => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return match parent.revalidate() {
                 Ok(()) => ExistingCredentialState::Absent,
                 Err(error) => ExistingCredentialState::Uncertain(format!(
@@ -1519,7 +1422,7 @@ fn read_existing_credential(parent: &UnixRoot, file_name: &OsStr) -> ExistingCre
             ));
         }
     };
-    let before = match rustix::fs::fstat(&fd) {
+    let before = match fstat_fd(&fd) {
         Ok(before) => before,
         Err(error) => {
             return ExistingCredentialState::Uncertain(format!(
@@ -1527,11 +1430,11 @@ fn read_existing_credential(parent: &UnixRoot, file_name: &OsStr) -> ExistingCre
             ));
         }
     };
-    if rustix::fs::FileType::from_raw_mode(before.st_mode) != rustix::fs::FileType::RegularFile
-        || before.st_nlink != 1
-        || stat_dev(&before) != parent.device
-        || before.st_uid != rustix::process::geteuid().as_raw()
-        || before.st_mode & 0o777 != 0o600
+    if !before.is_file
+        || before.nlink != 1
+        || before.dev != parent.device
+        || before.uid != current_euid()
+        || before.perm_bits() != 0o600
     {
         return ExistingCredentialState::Uncertain(
             "existing credential violates the safely recoverable physical contract".into(),
@@ -1555,7 +1458,7 @@ fn read_existing_credential(parent: &UnixRoot, file_name: &OsStr) -> ExistingCre
             "existing credential reread failed: {error}"
         ));
     }
-    let after = match rustix::fs::fstat(&file) {
+    let after = match fstat_fd(&file) {
         Ok(after) => after,
         Err(error) => {
             return ExistingCredentialState::Uncertain(format!(
@@ -1563,11 +1466,7 @@ fn read_existing_credential(parent: &UnixRoot, file_name: &OsStr) -> ExistingCre
             ));
         }
     };
-    let rebound = match rustix::fs::statat(
-        parent.root_fd(),
-        file_name,
-        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-    ) {
+    let rebound = match statat_nofollow_fd(parent.root_fd(), file_name) {
         Ok(rebound) => rebound,
         Err(error) => {
             return ExistingCredentialState::Uncertain(format!(
@@ -1581,48 +1480,16 @@ fn read_existing_credential(parent: &UnixRoot, file_name: &OsStr) -> ExistingCre
         ));
     }
     if first.as_slice() != second.as_slice()
-        || (
-            before.st_dev,
-            before.st_ino,
-            before.st_size,
-            before.st_mtime,
-            before.st_mtime_nsec,
-            before.st_ctime,
-            before.st_ctime_nsec,
-        ) != (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime,
-            after.st_mtime_nsec,
-            after.st_ctime,
-            after.st_ctime_nsec,
-        )
-        || rustix::fs::FileType::from_raw_mode(rebound.st_mode) != rustix::fs::FileType::RegularFile
-        || (
-            rebound.st_dev,
-            rebound.st_ino,
-            rebound.st_size,
-            rebound.st_mtime,
-            rebound.st_mtime_nsec,
-            rebound.st_ctime,
-            rebound.st_ctime_nsec,
-        ) != (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime,
-            after.st_mtime_nsec,
-            after.st_ctime,
-            after.st_ctime_nsec,
-        )
+        || before.bound_identity() != after.bound_identity()
+        || !rebound.is_file
+        || rebound.bound_identity() != after.bound_identity()
     {
         return ExistingCredentialState::Uncertain(
             "existing credential changed or was rebound during verification".into(),
         );
     }
-    let identity = stat_identity(&after);
-    if is_canonical_credential(&first) && after.st_size == 43 {
+    let identity = after.identity();
+    if is_canonical_credential(&first) && after.size == 43 {
         ExistingCredentialState::Valid {
             sha256: format!("{:x}", Sha256::digest(&first)),
             identity,
@@ -1636,19 +1503,16 @@ fn read_existing_credential(parent: &UnixRoot, file_name: &OsStr) -> ExistingCre
 fn validate_unix_root(path: &Path, require_empty: bool) -> Result<(), String> {
     let root = UnixRoot::open(path)?;
     if require_empty {
-        let mut directory = rustix::fs::Dir::read_from(root.root_fd())
-            .map_err(|error| format!("control root enumeration failed: {error}"))?;
-        for entry in &mut directory {
-            let entry =
-                entry.map_err(|error| format!("control root entry read failed: {error}"))?;
-            let name = entry
-                .file_name()
-                .to_str()
-                .map_err(|_| "control root entry name is not UTF-8".to_string())?;
-            if !matches!(name, "." | "..") {
-                return Err("control root must be empty".into());
-            }
-        }
+        for_each_dir_entry_fd(
+            root.root_fd(),
+            |error| format!("control root enumeration failed: {error}"),
+            |entry_name| {
+                entry_name
+                    .to_str()
+                    .map_err(|_| "control root entry name is not UTF-8".to_string())?;
+                Err("control root must be empty".into())
+            },
+        )?;
     }
     root.revalidate()?;
     Ok(())
@@ -1684,7 +1548,7 @@ fn credential_generate(root: &Path) -> Result<String, String> {
     let provisioning = (|| -> Result<String, String> {
         let file_name = OsStr::new("credential");
         let parent = UnixRoot::open(root)?;
-        rustix::fs::flock(parent.root_fd(), rustix::fs::FlockOperation::LockExclusive)
+        flock_fd(parent.root_fd(), UnixLockMode::ExclusiveBlocking)
             .map_err(|error| format!("credential root lock failed: {error}"))?;
         parent.recover_stale_temps(
             parent.root_fd(),
@@ -1700,14 +1564,14 @@ fn credential_generate(root: &Path) -> Result<String, String> {
                 ));
             }
             ExistingCredentialState::ProvenInvalid { identity } => {
-                let fd = rustix::fs::openat(
+                let fd = openat_fd(
                     parent.root_fd(),
                     file_name,
-                    rustix::fs::OFlags::RDWR
-                        | rustix::fs::OFlags::NOFOLLOW
-                        | rustix::fs::OFlags::NONBLOCK
-                        | rustix::fs::OFlags::CLOEXEC,
-                    rustix::fs::Mode::empty(),
+                    UnixOpenFlags::RDWR
+                        | UnixOpenFlags::NOFOLLOW
+                        | UnixOpenFlags::NONBLOCK
+                        | UnixOpenFlags::CLOEXEC,
+                    0,
                 )
                 .map_err(|error| {
                     format!(
@@ -1715,18 +1579,17 @@ fn credential_generate(root: &Path) -> Result<String, String> {
                     )
                 })?;
                 let file = File::from(fd);
-                let stat = rustix::fs::fstat(&file).map_err(|error| {
+                let stat = fstat_fd(&file).map_err(|error| {
                     format!(
                         "proven-invalid existing credential recovery fstat failed and was preserved: {error}"
                     )
                 })?;
-                if rustix::fs::FileType::from_raw_mode(stat.st_mode)
-                    != rustix::fs::FileType::RegularFile
-                    || stat.st_nlink != 1
-                    || stat_dev(&stat) != parent.device
-                    || stat.st_uid != rustix::process::geteuid().as_raw()
-                    || stat.st_mode & 0o777 != 0o600
-                    || stat_identity(&stat) != identity
+                if !stat.is_file
+                    || stat.nlink != 1
+                    || stat.dev != parent.device
+                    || stat.uid != current_euid()
+                    || stat.perm_bits() != 0o600
+                    || stat.identity() != identity
                 {
                     return Err(
                         "proven-invalid existing credential changed before recovery and was preserved"
@@ -1747,26 +1610,26 @@ fn credential_generate(root: &Path) -> Result<String, String> {
             }
         }
         let temp_name = random_credential_temp_name();
-        let fd = match rustix::fs::openat(
+        let fd = match openat_fd(
             parent.root_fd(),
             temp_name.as_str(),
-            rustix::fs::OFlags::RDWR
-                | rustix::fs::OFlags::CREATE
-                | rustix::fs::OFlags::EXCL
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            UnixOpenFlags::RDWR
+                | UnixOpenFlags::CREATE
+                | UnixOpenFlags::EXCL
+                | UnixOpenFlags::NOFOLLOW
+                | UnixOpenFlags::CLOEXEC,
+            0o600,
         ) {
             Ok(fd) => fd,
             Err(error) => return Err(format!("credential temp create-new failed: {error}")),
         };
         let mut file = File::from(fd);
-        let created = match rustix::fs::fstat(&file) {
+        let created = match fstat_fd(&file) {
             Ok(created) => created,
             Err(error) => {
                 let primary = format!("credential created-handle fstat failed: {error}");
                 let checks = [
-                    rustix::fs::fsync(parent.root_fd())
+                    fsync_fd(parent.root_fd())
                         .map_err(|sync| format!("credential parent sync failed: {sync}")),
                     parent.revalidate(),
                 ];
@@ -1780,7 +1643,7 @@ fn credential_generate(root: &Path) -> Result<String, String> {
                 );
             }
         };
-        let created_identity = stat_identity(&created);
+        let created_identity = created.identity();
         let cleanup = |primary: String, retained: &File| -> String {
             match parent.cleanup_created(
                 parent.root_fd(),
@@ -1793,12 +1656,12 @@ fn credential_generate(root: &Path) -> Result<String, String> {
                 Err(cleanup) => format!("{primary}; {cleanup}"),
             }
         };
-        if rustix::fs::FileType::from_raw_mode(created.st_mode) != rustix::fs::FileType::RegularFile
-            || created.st_nlink != 1
-            || stat_dev(&created) != parent.device
-            || created.st_uid != rustix::process::geteuid().as_raw()
-            || created.st_mode & 0o777 != 0o600
-            || created.st_size != 0
+        if !created.is_file
+            || created.nlink != 1
+            || created.dev != parent.device
+            || created.uid != current_euid()
+            || created.perm_bits() != 0o600
+            || created.size != 0
         {
             return Err(cleanup(
                 "credential created handle violates the mode-0600 contract".into(),
@@ -1811,7 +1674,7 @@ fn credential_generate(root: &Path) -> Result<String, String> {
                 &file,
             ));
         }
-        if let Err(error) = rustix::fs::fsync(parent.root_fd()) {
+        if let Err(error) = fsync_fd(parent.root_fd()) {
             return Err(cleanup(
                 format!("credential parent sync failed: {error}"),
                 &file,
@@ -1830,7 +1693,7 @@ fn credential_generate(root: &Path) -> Result<String, String> {
                 &file,
             ));
         }
-        let after = match rustix::fs::fstat(&file) {
+        let after = match fstat_fd(&file) {
             Ok(after) => after,
             Err(error) => {
                 return Err(cleanup(
@@ -1840,14 +1703,14 @@ fn credential_generate(root: &Path) -> Result<String, String> {
             }
         };
         if verified.as_slice() != encoded.as_slice()
-            || after.st_size != 43
+            || after.size != 43
             || (
-                after.st_dev,
-                after.st_ino,
-                after.st_nlink,
-                after.st_uid,
-                after.st_mode & 0o777,
-            ) != (created.st_dev, created.st_ino, 1, created.st_uid, 0o600)
+                after.dev,
+                after.ino,
+                after.nlink,
+                after.uid,
+                after.perm_bits(),
+            ) != (created.dev, created.ino, 1, created.uid, 0o600)
         {
             return Err(cleanup(
                 "credential same-handle verification failed".into(),
@@ -1855,15 +1718,15 @@ fn credential_generate(root: &Path) -> Result<String, String> {
             ));
         }
         let digest = format!("{:x}", Sha256::digest(&verified));
-        let publication = rustix::fs::renameat_with(
+        let publication = renameat_noreplace_fd(
             parent.root_fd(),
             temp_name.as_str(),
             parent.root_fd(),
             file_name,
-            rustix::fs::RenameFlags::NOREPLACE,
         );
         if let Err(error) = publication {
-            let primary = if error == rustix::io::Errno::EXIST {
+            let already_exists = error.kind() == io::ErrorKind::AlreadyExists;
+            let primary = if already_exists {
                 "credential final already exists".to_string()
             } else {
                 format!("credential atomic no-replace publication failed: {error}")
@@ -1878,7 +1741,7 @@ fn credential_generate(root: &Path) -> Result<String, String> {
             if let Err(cleanup) = cleanup_result {
                 return Err(format!("{primary}; {cleanup}"));
             }
-            if error == rustix::io::Errno::EXIST {
+            if already_exists {
                 return match read_existing_credential(&parent, file_name) {
                     ExistingCredentialState::Valid { sha256, .. } => Ok(sha256),
                     ExistingCredentialState::Absent => {
@@ -1894,10 +1757,10 @@ fn credential_generate(root: &Path) -> Result<String, String> {
             }
             return Err(primary);
         }
-        let sync = rustix::fs::fsync(parent.root_fd()).map_err(|error| {
+        let sync = fsync_fd(parent.root_fd()).map_err(|error| {
             format!("credential final may be visible but root sync failed: {error}")
         });
-        let retained = rustix::fs::fstat(&file).map_err(|error| {
+        let retained = fstat_fd(&file).map_err(|error| {
             format!("credential final is visible but retained fstat failed: {error}")
         });
         let observed = read_existing_credential(&parent, file_name);
@@ -1908,8 +1771,8 @@ fn credential_generate(root: &Path) -> Result<String, String> {
                     sha256: observed_sha256,
                     identity: observed_identity,
                 },
-            ) if stat_identity(retained) == created_identity
-                && retained.st_nlink == 1
+            ) if retained.identity() == created_identity
+                && retained.nlink == 1
                 && *observed_identity == created_identity
                 && observed_sha256 == &digest =>
             {
@@ -2288,7 +2151,7 @@ fn unix_input_evidence(
         .map_err(|error| format!("operator input metadata failed: {error}"))?;
     if !metadata.is_file()
         || metadata.nlink() != 1
-        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.uid() != current_euid()
         || metadata.mode() & 0o022 != 0
         || metadata.len() == 0
         || metadata.len() > cap
@@ -2364,59 +2227,43 @@ fn open_unix_stable_input(
     let (file_name, directories) = components
         .split_last()
         .ok_or_else(|| "operator input path has no file member".to_string())?;
-    let mut current = rustix::fs::openat(
-        rustix::fs::CWD,
-        "/",
-        directory_flags(),
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(|error| format!("operator input root anchor open failed: {error}"))?;
+    let mut current = open_dir_nofollow("/")
+        .map_err(|error| format!("operator input root anchor open failed: {error}"))?;
     let mut ancestor_guards = Vec::with_capacity(directories.len() + 1);
     let mut ancestor_identities = Vec::with_capacity(directories.len() + 1);
     for directory in std::iter::once(None).chain(directories.iter().copied().map(Some)) {
         if let Some(directory) = directory {
-            current = rustix::fs::openat(
-                &current,
-                directory,
-                directory_flags(),
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(|error| format!("operator input ancestor open failed: {error}"))?;
+            current = openat_fd(&current, directory, UnixOpenFlags::DIR_NOFOLLOW, 0)
+                .map_err(|error| format!("operator input ancestor open failed: {error}"))?;
         }
-        let stat = rustix::fs::fstat(&current)
+        let stat = fstat_fd(&current)
             .map_err(|error| format!("operator input ancestor fstat failed: {error}"))?;
-        let current_uid = rustix::process::geteuid().as_raw();
-        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
-            || !unix_ancestor_permissions_admitted(stat.st_uid, stat_mode_u32(&stat), current_uid)
-        {
+        let current_uid = current_euid();
+        if !stat.is_dir || !unix_ancestor_permissions_admitted(stat.uid, stat.mode, current_uid) {
             return Err(
                 "operator input ancestor must be root/current-user owned and non-writable, except for a root-owned sticky directory"
                     .into(),
             );
         }
-        ancestor_identities.push(stat_identity(&stat));
+        ancestor_identities.push(stat.identity());
         ancestor_guards.push(current);
-        current = rustix::fs::openat(
-            ancestor_guards
-                .last()
-                .expect("the current ancestor guard was retained"),
-            ".",
-            directory_flags(),
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|error| format!("operator input ancestor duplicate failed: {error}"))?;
+        let retained = ancestor_guards
+            .last()
+            .ok_or_else(|| "operator input ancestor guard missing".to_string())?;
+        current = openat_fd(retained, ".", UnixOpenFlags::DIR_NOFOLLOW, 0)
+            .map_err(|error| format!("operator input ancestor duplicate failed: {error}"))?;
     }
     let parent = ancestor_guards
         .last()
         .ok_or_else(|| "operator input lacks a retained parent".to_string())?;
-    let fd = rustix::fs::openat(
+    let fd = openat_fd(
         parent,
         *file_name,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
+        UnixOpenFlags::RDONLY
+            | UnixOpenFlags::NOFOLLOW
+            | UnixOpenFlags::NONBLOCK
+            | UnixOpenFlags::CLOEXEC,
+        0,
     )
     .map_err(|error| format!("operator input nofollow open failed: {error}"))?;
     let mut file = File::from(fd);
@@ -2462,12 +2309,12 @@ fn revalidate_unix_stable_input(
     label: &str,
 ) -> Result<(), String> {
     for (guard, expected) in input.ancestor_guards.iter().zip(&input.ancestor_identities) {
-        let stat = rustix::fs::fstat(guard)
+        let stat = fstat_fd(guard)
             .map_err(|error| format!("{label} retained ancestor fstat failed: {error}"))?;
-        let current_uid = rustix::process::geteuid().as_raw();
-        if stat_identity(&stat) != *expected
-            || rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
-            || !unix_ancestor_permissions_admitted(stat.st_uid, stat_mode_u32(&stat), current_uid)
+        let current_uid = current_euid();
+        if stat.identity() != *expected
+            || !stat.is_dir
+            || !unix_ancestor_permissions_admitted(stat.uid, stat.mode, current_uid)
         {
             return Err(format!(
                 "{label} retained ancestor changed its identity or permission contract"
@@ -2642,17 +2489,15 @@ fn run_worker_unix(
         .file
         .seek(SeekFrom::Start(0))
         .map_err(|error| format!("worker config retained-handle rewind failed: {error}"))?;
-    rustix::io::fcntl_setfd(&config_input.file, rustix::io::FdFlags::empty())
+    set_cloexec_fd(&config_input.file, false)
         .map_err(|error| format!("worker config descriptor inheritance failed: {error}"))?;
     let binary_exec_path = inherited_fd_path(&binary.file);
     let config_read_path = inherited_fd_path(&config_input.file);
     let child = worker_command(&binary_exec_path, &config_read_path, control_root)
         .spawn()
         .map_err(|error| format!("alfars-worker spawn/wait failed: {error}"));
-    let inheritance_restore =
-        rustix::io::fcntl_setfd(&config_input.file, rustix::io::FdFlags::CLOEXEC).map_err(
-            |error| format!("supervisor descriptor inheritance restoration failed: {error}"),
-        );
+    let inheritance_restore = set_cloexec_fd(&config_input.file, true)
+        .map_err(|error| format!("supervisor descriptor inheritance restoration failed: {error}"));
     let mut child = match (child, inheritance_restore) {
         (Ok(child), Ok(())) => child,
         (Err(spawn), Ok(())) => return Err(spawn),
@@ -3711,7 +3556,7 @@ mod tests {
         assert_eq!(evidence.capture_commit, "2".repeat(40));
         assert!(validate_worker_plan_metadata(&plan, &"6".repeat(64)).is_err());
 
-        let current_uid = rustix::process::geteuid().as_raw();
+        let current_uid = current_euid();
         assert!(unix_ancestor_permissions_admitted(0, 0o1777, current_uid));
         assert!(!unix_ancestor_permissions_admitted(0, 0o0777, current_uid));
         assert!(!unix_ancestor_permissions_admitted(

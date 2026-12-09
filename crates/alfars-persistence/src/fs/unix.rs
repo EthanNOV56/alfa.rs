@@ -5,17 +5,564 @@
 //! creation, atomic descriptor-relative renames, unlink, directory enumeration,
 //! free-space queries, and `flock` locking.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CStr, OsStr, OsString};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::{BitOr, BitOrAssign};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags};
+use rustix::io::FdFlags;
 
 use crate::error::PersistenceError;
+
+/// Full Unix metadata snapshot obtained via `fstat` or `statat(..., AT_SYMLINK_NOFOLLOW)`,
+/// exposing zero `rustix` types across the L1 boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnixStat {
+    pub dev: u64,
+    pub ino: u64,
+    pub uid: u32,
+    pub mode: u32,
+    pub nlink: u64,
+    pub size: i64,
+    pub mtime_secs: i64,
+    pub mtime_nsec: i64,
+    pub ctime_secs: i64,
+    pub ctime_nsec: i64,
+    pub is_file: bool,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+}
+
+impl UnixStat {
+    fn from_stat(stat: &rustix::fs::Stat) -> Self {
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        Self {
+            dev: stat_to_u64(stat.st_dev),
+            ino: stat_to_u64(stat.st_ino),
+            uid: stat_to_u32(stat.st_uid),
+            mode: stat_to_u32(stat.st_mode),
+            nlink: stat_to_u64(stat.st_nlink),
+            size: stat_to_i64(stat.st_size),
+            mtime_secs: stat_to_i64(stat.st_mtime),
+            mtime_nsec: stat_to_i64(stat.st_mtime_nsec),
+            ctime_secs: stat_to_i64(stat.st_ctime),
+            ctime_nsec: stat_to_i64(stat.st_ctime_nsec),
+            is_file: kind == FileType::RegularFile,
+            is_dir: kind == FileType::Directory,
+            is_symlink: kind == FileType::Symlink,
+        }
+    }
+
+    /// Returns the lower 9 permission bits (`mode & 0o777`).
+    #[inline]
+    pub const fn perm_bits(&self) -> u32 {
+        self.mode & 0o777
+    }
+
+    /// Returns the `(dev, ino)` inode identity pair.
+    #[inline]
+    pub const fn identity(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+
+    /// Returns the full anti-TOCTOU bound identity tuple
+    /// `(dev, ino, size, mtime_secs, mtime_nsec, ctime_secs, ctime_nsec)`.
+    #[inline]
+    pub const fn bound_identity(&self) -> (u64, u64, i64, i64, i64, i64, i64) {
+        (
+            self.dev,
+            self.ino,
+            self.size,
+            self.mtime_secs,
+            self.mtime_nsec,
+            self.ctime_secs,
+            self.ctime_nsec,
+        )
+    }
+}
+
+/// Filesystem statistics snapshot obtained via `fstatfs`, exposing zero `rustix` types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnixFsStat {
+    /// Platform filesystem magic (`f_type`, normalized to `u64`).
+    pub fs_type: u64,
+}
+
+/// Portable bitset of Unix `openat` flags exposing zero `rustix` types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UnixOpenFlags(u32);
+
+impl UnixOpenFlags {
+    pub const EMPTY: Self = Self(0);
+    pub const RDONLY: Self = Self(1 << 0);
+    pub const WRONLY: Self = Self(1 << 1);
+    pub const RDWR: Self = Self(1 << 2);
+    pub const CREATE: Self = Self(1 << 3);
+    pub const EXCL: Self = Self(1 << 4);
+    pub const DIRECTORY: Self = Self(1 << 5);
+    pub const NOFOLLOW: Self = Self(1 << 6);
+    pub const NONBLOCK: Self = Self(1 << 7);
+    pub const CLOEXEC: Self = Self(1 << 8);
+    /// Standard safe directory descriptor flags (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
+    pub const DIR_NOFOLLOW: Self =
+        Self(Self::RDONLY.0 | Self::DIRECTORY.0 | Self::NOFOLLOW.0 | Self::CLOEXEC.0);
+
+    fn to_rustix(self) -> OFlags {
+        let mut out = OFlags::empty();
+        if self.0 & Self::RDWR.0 != 0 {
+            out |= OFlags::RDWR;
+        } else if self.0 & Self::WRONLY.0 != 0 {
+            out |= OFlags::WRONLY;
+        } else if self.0 & Self::RDONLY.0 != 0 {
+            out |= OFlags::RDONLY;
+        }
+        if self.0 & Self::CREATE.0 != 0 {
+            out |= OFlags::CREATE;
+        }
+        if self.0 & Self::EXCL.0 != 0 {
+            out |= OFlags::EXCL;
+        }
+        if self.0 & Self::DIRECTORY.0 != 0 {
+            out |= OFlags::DIRECTORY;
+        }
+        if self.0 & Self::NOFOLLOW.0 != 0 {
+            out |= OFlags::NOFOLLOW;
+        }
+        if self.0 & Self::NONBLOCK.0 != 0 {
+            out |= OFlags::NONBLOCK;
+        }
+        if self.0 & Self::CLOEXEC.0 != 0 {
+            out |= OFlags::CLOEXEC;
+        }
+        out
+    }
+}
+
+impl BitOr for UnixOpenFlags {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for UnixOpenFlags {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Advisory `flock` operation mode exposing zero `rustix` types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnixLockMode {
+    SharedBlocking,
+    SharedNonBlocking,
+    ExclusiveBlocking,
+    ExclusiveNonBlocking,
+    Unlock,
+}
+
+impl UnixLockMode {
+    fn to_rustix(self) -> FlockOperation {
+        match self {
+            Self::SharedBlocking => FlockOperation::LockShared,
+            Self::SharedNonBlocking => FlockOperation::NonBlockingLockShared,
+            Self::ExclusiveBlocking => FlockOperation::LockExclusive,
+            Self::ExclusiveNonBlocking => FlockOperation::NonBlockingLockExclusive,
+            Self::Unlock => FlockOperation::Unlock,
+        }
+    }
+}
+
+/// Byte size of the underlying OS `Stat` structure for bounded-memory accounting.
+#[inline]
+pub const fn unix_stat_size_bytes() -> usize {
+    std::mem::size_of::<rustix::fs::Stat>()
+}
+
+/// Byte size of the underlying OS `StatFs` structure for bounded-memory accounting.
+#[inline]
+pub const fn unix_statfs_size_bytes() -> usize {
+    std::mem::size_of::<rustix::fs::StatFs>()
+}
+
+/// Returns the calling process's effective Unix user ID (`geteuid`).
+#[inline]
+pub fn current_euid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+/// Returns the calling process's Unix process ID (`getpid`).
+#[inline]
+pub fn current_pid() -> i32 {
+    rustix::process::getpid().as_raw_nonzero().get()
+}
+
+/// Returns `true` when `error` represents OS `ELOOP` (e.g. `O_NOFOLLOW` on a symlink).
+#[inline]
+pub fn is_symlink_loop(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+}
+
+/// Opens a directory descriptor relative to CWD without following a terminal symlink
+/// (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
+pub fn open_dir_nofollow(path: impl AsRef<OsStr>) -> io::Result<OwnedFd> {
+    rustix::fs::openat(
+        rustix::fs::CWD,
+        path.as_ref(),
+        dir_open_flags(),
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)
+}
+
+/// Zero-allocation CStr variant of [`open_dir_nofollow`].
+pub fn open_dir_nofollow_cstr(path: &CStr) -> io::Result<OwnedFd> {
+    rustix::fs::openat(rustix::fs::CWD, path, dir_open_flags(), Mode::empty())
+        .map_err(io::Error::from)
+}
+
+/// Opens an entry relative to `dir_fd` with explicit [`UnixOpenFlags`] and creation `mode`.
+pub fn openat_fd<Fd: AsFd>(
+    dir_fd: Fd,
+    name: impl AsRef<OsStr>,
+    flags: UnixOpenFlags,
+    mode: u32,
+) -> io::Result<OwnedFd> {
+    rustix::fs::openat(
+        dir_fd,
+        name.as_ref(),
+        flags.to_rustix(),
+        mode_from_bits(mode),
+    )
+    .map_err(io::Error::from)
+}
+
+/// Zero-allocation CStr variant of [`openat_fd`].
+pub fn openat_cstr<Fd: AsFd>(
+    dir_fd: Fd,
+    name: &CStr,
+    flags: UnixOpenFlags,
+    mode: u32,
+) -> io::Result<OwnedFd> {
+    rustix::fs::openat(dir_fd, name, flags.to_rustix(), mode_from_bits(mode))
+        .map_err(io::Error::from)
+}
+
+/// Creates a directory relative to `dir_fd` with `mode`.
+pub fn mkdirat_fd<Fd: AsFd>(dir_fd: Fd, name: impl AsRef<OsStr>, mode: u32) -> io::Result<()> {
+    rustix::fs::mkdirat(dir_fd, name.as_ref(), mode_from_bits(mode)).map_err(io::Error::from)
+}
+
+/// Zero-allocation CStr variant of [`mkdirat_fd`].
+pub fn mkdirat_cstr<Fd: AsFd>(dir_fd: Fd, name: &CStr, mode: u32) -> io::Result<()> {
+    rustix::fs::mkdirat(dir_fd, name, mode_from_bits(mode)).map_err(io::Error::from)
+}
+
+/// Queries metadata of an open file or directory descriptor via `fstat`.
+pub fn fstat_fd<Fd: AsFd>(fd: Fd) -> io::Result<UnixStat> {
+    rustix::fs::fstat(fd)
+        .map(|stat| UnixStat::from_stat(&stat))
+        .map_err(io::Error::from)
+}
+
+/// Queries metadata of a child entry relative to `dir_fd` without following symlinks
+/// (`statat(..., AT_SYMLINK_NOFOLLOW)`).
+pub fn statat_nofollow_fd<Fd: AsFd>(dir_fd: Fd, name: impl AsRef<OsStr>) -> io::Result<UnixStat> {
+    rustix::fs::statat(dir_fd, name.as_ref(), AtFlags::SYMLINK_NOFOLLOW)
+        .map(|stat| UnixStat::from_stat(&stat))
+        .map_err(io::Error::from)
+}
+
+/// Zero-allocation CStr variant of [`statat_nofollow_fd`].
+pub fn statat_nofollow_cstr<Fd: AsFd>(dir_fd: Fd, name: &CStr) -> io::Result<UnixStat> {
+    rustix::fs::statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map(|stat| UnixStat::from_stat(&stat))
+        .map_err(io::Error::from)
+}
+
+/// Queries filesystem statistics of an open descriptor via `fstatfs`.
+pub fn fstatfs_fd<Fd: AsFd>(fd: Fd) -> io::Result<UnixFsStat> {
+    let stats = rustix::fs::fstatfs(fd).map_err(io::Error::from)?;
+    Ok(UnixFsStat {
+        fs_type: stat_to_i64(stats.f_type) as u64,
+    })
+}
+
+/// Sets permission bits on an open descriptor via `fchmod`.
+pub fn fchmod_fd<Fd: AsFd>(fd: Fd, mode: u32) -> io::Result<()> {
+    rustix::fs::fchmod(fd, mode_from_bits(mode)).map_err(io::Error::from)
+}
+
+/// Flushes an open file or directory descriptor to durable storage via `fsync`.
+pub fn fsync_fd<Fd: AsFd>(fd: Fd) -> io::Result<()> {
+    rustix::fs::fsync(fd).map_err(io::Error::from)
+}
+
+/// Duplicates an open file descriptor via `dup`.
+pub fn dup_fd<Fd: AsFd>(fd: Fd) -> io::Result<OwnedFd> {
+    rustix::io::dup(fd).map_err(io::Error::from)
+}
+
+/// Sets or clears the `FD_CLOEXEC` flag on an open descriptor via `fcntl(F_SETFD)`.
+pub fn set_cloexec_fd<Fd: AsFd>(fd: Fd, cloexec: bool) -> io::Result<()> {
+    let flags = if cloexec {
+        FdFlags::CLOEXEC
+    } else {
+        FdFlags::empty()
+    };
+    rustix::io::fcntl_setfd(fd, flags).map_err(io::Error::from)
+}
+
+/// Applies or releases an advisory `flock` on an open file or directory descriptor.
+pub fn flock_fd<Fd: AsFd>(fd: Fd, mode: UnixLockMode) -> io::Result<()> {
+    rustix::fs::flock(fd, mode.to_rustix()).map_err(io::Error::from)
+}
+
+/// Atomically renames `old_name` in `old_dir` to `new_name` in `new_dir`, replacing
+/// an existing destination if present (`renameat`).
+pub fn renameat_fd<F1: AsFd, F2: AsFd>(
+    old_dir: F1,
+    old_name: impl AsRef<OsStr>,
+    new_dir: F2,
+    new_name: impl AsRef<OsStr>,
+) -> io::Result<()> {
+    rustix::fs::renameat(old_dir, old_name.as_ref(), new_dir, new_name.as_ref())
+        .map_err(io::Error::from)
+}
+
+/// Zero-allocation CStr variant of [`renameat_fd`].
+pub fn renameat_cstr<F1: AsFd, F2: AsFd>(
+    old_dir: F1,
+    old_name: &CStr,
+    new_dir: F2,
+    new_name: &CStr,
+) -> io::Result<()> {
+    rustix::fs::renameat(old_dir, old_name, new_dir, new_name).map_err(io::Error::from)
+}
+
+/// Atomically renames `old_name` in `old_dir` to `new_name` in `new_dir` without
+/// replacing an existing destination (`renameat_with(..., RENAME_NOREPLACE)`).
+pub fn renameat_noreplace_fd<F1: AsFd, F2: AsFd>(
+    old_dir: F1,
+    old_name: impl AsRef<OsStr>,
+    new_dir: F2,
+    new_name: impl AsRef<OsStr>,
+) -> io::Result<()> {
+    rustix::fs::renameat_with(
+        old_dir,
+        old_name.as_ref(),
+        new_dir,
+        new_name.as_ref(),
+        RenameFlags::NOREPLACE,
+    )
+    .map_err(io::Error::from)
+}
+
+/// Unlinks a child file or empty directory (`remove_dir == true`) relative to `dir_fd`
+/// without following symlinks (`unlinkat`).
+pub fn unlinkat_fd<Fd: AsFd>(
+    dir_fd: Fd,
+    name: impl AsRef<OsStr>,
+    remove_dir: bool,
+) -> io::Result<()> {
+    let flags = if remove_dir {
+        AtFlags::REMOVEDIR
+    } else {
+        AtFlags::empty()
+    };
+    rustix::fs::unlinkat(dir_fd, name.as_ref(), flags).map_err(io::Error::from)
+}
+
+/// Zero-allocation CStr variant of [`unlinkat_fd`].
+pub fn unlinkat_cstr<Fd: AsFd>(dir_fd: Fd, name: &CStr, remove_dir: bool) -> io::Result<()> {
+    let flags = if remove_dir {
+        AtFlags::REMOVEDIR
+    } else {
+        AtFlags::empty()
+    };
+    rustix::fs::unlinkat(dir_fd, name, flags).map_err(io::Error::from)
+}
+
+/// Streams child entry names (`&CStr`, excluding `.` and `..`) of `dir_fd` using a
+/// fresh reopened cursor descriptor so `dir_fd`'s own cursor offset is never mutated.
+pub fn for_each_dir_entry_fd<Fd: AsFd, E>(
+    dir_fd: Fd,
+    mut on_io: impl FnMut(io::Error) -> E,
+    mut visitor: impl FnMut(&CStr) -> Result<(), E>,
+) -> Result<(), E> {
+    let cursor_fd = rustix::fs::openat(dir_fd, ".", dir_open_flags(), Mode::empty())
+        .map_err(|err| on_io(io::Error::from(err)))?;
+    let mut dir = rustix::fs::Dir::new(cursor_fd).map_err(|err| on_io(io::Error::from(err)))?;
+    for item in &mut dir {
+        let entry = item.map_err(|err| on_io(io::Error::from(err)))?;
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        visitor(name)?;
+    }
+    Ok(())
+}
+
+/// Zero-heap-allocation Linux `getdents` scan over an open directory descriptor using
+/// a stack-allocated buffer (CR-183a bounded execution path).
+///
+/// Streams every child `&CStr` (excluding `.` and `..`) to `visitor`.
+#[cfg(target_os = "linux")]
+pub fn scan_dir_raw_cstr<Fd: AsFd, E>(
+    dir_fd: Fd,
+    mut on_io: impl FnMut(io::Error) -> E,
+    mut visitor: impl FnMut(&CStr) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 65_543];
+    let mut entries = rustix::fs::RawDir::new(dir_fd, &mut buffer);
+    while let Some(entry) = entries.next() {
+        let entry = entry.map_err(|err| on_io(io::Error::from(err)))?;
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        visitor(name)?;
+    }
+    Ok(())
+}
+
+/// Thin owned Unix directory descriptor wrapper (`#[repr(transparent)]` over [`OwnedFd`])
+/// exposing descriptor-anchored syscalls without leaking any `rustix` types.
+#[repr(transparent)]
+#[derive(Debug)]
+pub struct UnixDirFd(OwnedFd);
+
+impl UnixDirFd {
+    /// Opens `path` relative to CWD without following a terminal symlink.
+    pub fn open_nofollow(path: impl AsRef<OsStr>) -> io::Result<Self> {
+        open_dir_nofollow(path).map(Self)
+    }
+
+    /// Opens the filesystem root `"/"` anchor.
+    pub fn open_root() -> io::Result<Self> {
+        open_dir_nofollow_cstr(c"/").map(Self)
+    }
+
+    /// Opens a child directory relative to this directory without following symlinks.
+    pub fn open_child_dir(&self, name: impl AsRef<OsStr>) -> io::Result<Self> {
+        openat_fd(&self.0, name, UnixOpenFlags::DIR_NOFOLLOW, 0).map(Self)
+    }
+
+    /// Opens a child entry relative to this directory with explicit flags and mode.
+    pub fn openat(
+        &self,
+        name: impl AsRef<OsStr>,
+        flags: UnixOpenFlags,
+        mode: u32,
+    ) -> io::Result<OwnedFd> {
+        openat_fd(&self.0, name, flags, mode)
+    }
+
+    /// Creates a child directory relative to this directory with `mode`.
+    pub fn mkdirat(&self, name: impl AsRef<OsStr>, mode: u32) -> io::Result<()> {
+        mkdirat_fd(&self.0, name, mode)
+    }
+
+    /// Stats a child entry relative to this directory without following symlinks.
+    pub fn statat_nofollow(&self, name: impl AsRef<OsStr>) -> io::Result<UnixStat> {
+        statat_nofollow_fd(&self.0, name)
+    }
+
+    /// Stats this directory descriptor via `fstat`.
+    pub fn fstat(&self) -> io::Result<UnixStat> {
+        fstat_fd(&self.0)
+    }
+
+    /// Queries filesystem statistics for this directory via `fstatfs`.
+    pub fn fstatfs(&self) -> io::Result<UnixFsStat> {
+        fstatfs_fd(&self.0)
+    }
+
+    /// Flushes this directory descriptor via `fsync`.
+    pub fn fsync(&self) -> io::Result<()> {
+        fsync_fd(&self.0)
+    }
+
+    /// Applies or releases an advisory `flock` on this directory descriptor.
+    pub fn flock(&self, mode: UnixLockMode) -> io::Result<()> {
+        flock_fd(&self.0, mode)
+    }
+
+    /// Renames `old_name` in `self` to `new_name` in `new_dir` (replacing if present).
+    pub fn renameat(
+        &self,
+        old_name: impl AsRef<OsStr>,
+        new_dir: &Self,
+        new_name: impl AsRef<OsStr>,
+    ) -> io::Result<()> {
+        renameat_fd(&self.0, old_name, &new_dir.0, new_name)
+    }
+
+    /// Atomically renames `old_name` in `self` to `new_name` in `new_dir` (`RENAME_NOREPLACE`).
+    pub fn renameat_noreplace(
+        &self,
+        old_name: impl AsRef<OsStr>,
+        new_dir: &Self,
+        new_name: impl AsRef<OsStr>,
+    ) -> io::Result<()> {
+        renameat_noreplace_fd(&self.0, old_name, &new_dir.0, new_name)
+    }
+
+    /// Unlinks a child file or empty directory (`remove_dir == true`) without following symlinks.
+    pub fn unlinkat(&self, name: impl AsRef<OsStr>, remove_dir: bool) -> io::Result<()> {
+        unlinkat_fd(&self.0, name, remove_dir)
+    }
+
+    /// Duplicates this directory descriptor via `dup`.
+    pub fn dup(&self) -> io::Result<Self> {
+        dup_fd(&self.0).map(Self)
+    }
+
+    /// Streams child entry names (excluding `.` and `..`) using a fresh cursor descriptor.
+    pub fn for_each_entry<E>(
+        &self,
+        on_io: impl FnMut(io::Error) -> E,
+        visitor: impl FnMut(&CStr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for_each_dir_entry_fd(&self.0, on_io, visitor)
+    }
+
+    /// Consumes this wrapper and returns the inner [`OwnedFd`].
+    #[inline]
+    pub fn into_inner(self) -> OwnedFd {
+        self.0
+    }
+}
+
+impl AsFd for UnixDirFd {
+    #[inline]
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl From<OwnedFd> for UnixDirFd {
+    #[inline]
+    fn from(fd: OwnedFd) -> Self {
+        Self(fd)
+    }
+}
+
+impl From<UnixDirFd> for OwnedFd {
+    #[inline]
+    fn from(dir: UnixDirFd) -> Self {
+        dir.0
+    }
+}
 
 /// Metadata snapshot obtained via `statat(..., AT_SYMLINK_NOFOLLOW)` or `fstat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1393,5 +1940,103 @@ mod tests {
         std::fs::write(&lock_path, b"decoy\n").unwrap();
         let release_err = lock.release().unwrap_err();
         assert!(release_err.to_string().contains("inode changed"));
+    }
+
+    #[test]
+    fn unix_dir_fd_and_low_level_descriptor_primitives_cover_full_lifecycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = UnixDirFd::open_nofollow(tmp.path()).unwrap();
+        let root_stat = root.fstat().unwrap();
+        assert!(root_stat.is_dir);
+        assert_eq!(root_stat.uid, current_euid());
+        assert!(current_pid() > 0);
+        assert!(unix_stat_size_bytes() > 0);
+        assert!(unix_statfs_size_bytes() > 0);
+        assert!(root.fstatfs().unwrap().fs_type != 0);
+
+        root.mkdirat("sub", 0o700).unwrap();
+        let sub = root.open_child_dir("sub").unwrap();
+        let sub_dup = sub.dup().unwrap();
+        assert_eq!(
+            sub.fstat().unwrap().identity(),
+            sub_dup.fstat().unwrap().identity()
+        );
+
+        let fd = sub
+            .openat(
+                "item.tmp",
+                UnixOpenFlags::RDWR
+                    | UnixOpenFlags::CREATE
+                    | UnixOpenFlags::EXCL
+                    | UnixOpenFlags::NOFOLLOW
+                    | UnixOpenFlags::CLOEXEC,
+                0o600,
+            )
+            .unwrap();
+        let mut file = File::from(fd);
+        file.write_all(b"descriptor-payload").unwrap();
+        fchmod_fd(&file, 0o444).unwrap();
+        let fstat = fstat_fd(&file).unwrap();
+        assert!(fstat.is_file);
+        assert_eq!(fstat.perm_bits(), 0o444);
+        assert_eq!(fstat.size, 18);
+        set_cloexec_fd(&file, false).unwrap();
+        set_cloexec_fd(&file, true).unwrap();
+        fsync_fd(&file).unwrap();
+
+        sub.flock(UnixLockMode::ExclusiveNonBlocking).unwrap();
+        sub.flock(UnixLockMode::Unlock).unwrap();
+
+        sub.renameat_noreplace("item.tmp", &sub, "final.bin")
+            .unwrap();
+        sub.fsync().unwrap();
+        let stat = sub.statat_nofollow("final.bin").unwrap();
+        assert_eq!(stat.identity(), fstat.identity());
+
+        let mut seen = Vec::new();
+        sub.for_each_entry(
+            |e| e.to_string(),
+            |name| {
+                seen.push(name.to_str().unwrap().to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, vec!["final.bin"]);
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut raw_seen = Vec::new();
+            scan_dir_raw_cstr(
+                &sub,
+                |e| e.to_string(),
+                |name| {
+                    raw_seen.push(name.to_str().unwrap().to_owned());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(raw_seen, vec!["final.bin"]);
+        }
+
+        symlink(
+            tmp.path().join("sub/final.bin"),
+            tmp.path().join("sub/link"),
+        )
+        .unwrap();
+        let sym_err = sub
+            .openat(
+                "link",
+                UnixOpenFlags::RDONLY | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+                0,
+            )
+            .unwrap_err();
+        assert!(is_symlink_loop(&sym_err));
+
+        sub.unlinkat("link", false).unwrap();
+        sub.unlinkat("final.bin", false).unwrap();
+        drop(sub_dup);
+        drop(sub);
+        root.unlinkat("sub", true).unwrap();
     }
 }

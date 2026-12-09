@@ -19,7 +19,6 @@ arrow.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true
 parquet.workspace = true
-rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

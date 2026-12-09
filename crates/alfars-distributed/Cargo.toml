@@ -22,7 +22,6 @@ alfars-persistence.workspace = true
 alfars-warehouse.workspace = true
 rand.workspace = true
 reqwest.workspace = true
-rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

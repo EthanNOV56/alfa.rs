@@ -17,16 +17,15 @@
 //!    curves or Test scores, and is never read by Train/Val ledger queries.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use nalgebra::{DMatrix, SymmetricEigen};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use uuid::Uuid;
 
 use alfars_finmath::{norm_cdf, norm_inv_scalar};
+use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
 
 use super::error::LabError;
 
@@ -403,52 +402,19 @@ fn read_json_if_exists<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Opti
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), LabError> {
-    let parent = path.parent().ok_or_else(|| {
-        LabError::Internal(format!(
-            "trial ledger path has no parent directory: {}",
-            path.display()
-        ))
-    })?;
-    fs::create_dir_all(parent).map_err(|e| {
-        LabError::Internal(format!(
-            "trial ledger create_dir_all failed ({}): {e}",
-            parent.display()
-        ))
-    })?;
     let payload = serde_json::to_vec_pretty(value)
         .map_err(|e| LabError::Internal(format!("trial ledger serialize failed: {e}")))?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("ledger.json");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        Uuid::new_v4()
-    ));
-
-    let write_result = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(&payload)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_result {
-        drop(fs::remove_file(&tmp_path));
-        return Err(LabError::Internal(format!(
-            "trial ledger temp write failed ({}): {e}",
-            tmp_path.display()
-        )));
-    }
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        drop(fs::remove_file(&tmp_path));
-        return Err(LabError::Internal(format!(
-            "trial ledger atomic rename failed ({} -> {}): {e}",
-            tmp_path.display(),
+    let options = AtomicWriteOptions {
+        create_parents: true,
+        unix_mode: Some(0o600),
+        sync_parent: true,
+    };
+    write_bytes_atomic(path, &payload, &options).map_err(|e| {
+        LabError::Internal(format!(
+            "trial ledger atomic write failed ({}): {e}",
             path.display()
-        )));
-    }
-    Ok(())
+        ))
+    })
 }
 
 fn matches_window(record_window: &(String, String), scope: &TrialScopeKey) -> bool {

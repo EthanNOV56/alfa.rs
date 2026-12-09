@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 
 use alfars_core::codec::canonical_json::Sha256Sink;
+use alfars_persistence::fs::unix::{
+    UnixOpenFlags, UnixStat, current_pid, fchmod_fd, fstat_fd, fstatfs_fd, fsync_fd,
+    is_symlink_loop, open_dir_nofollow, openat_fd, renameat_noreplace_fd, statat_nofollow_fd,
+    unlinkat_fd,
+};
 
 use super::{ResearchBundleError, ResearchBundleLimits};
 
@@ -79,26 +84,24 @@ struct FileIdentity {
 
 impl FileIdentity {
     fn read(file: &File, limit: u64) -> Result<Self, ResearchBundleError> {
-        let stat = rustix::fs::fstat(file)
-            .map_err(|error| io_error(format!("archive fstat failed: {error}")))?;
-        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
-            || stat.st_nlink != 1
-        {
+        let stat =
+            fstat_fd(file).map_err(|error| io_error(format!("archive fstat failed: {error}")))?;
+        if !stat.is_file || stat.nlink != 1 {
             return Err(integrity("archive is not a single-link regular file"));
         }
-        let size = u64::try_from(stat.st_size)
+        let size = u64::try_from(stat.size)
             .map_err(|_| integrity("archive reports a negative byte length"))?;
         if size > limit {
             return Err(resource_limit("bundle_archive_bytes", size, limit));
         }
         Ok(Self {
-            device: stat.st_dev,
-            inode: stat.st_ino,
+            device: stat.dev,
+            inode: stat.ino,
             size,
-            modified_seconds: i128::from(stat.st_mtime),
-            modified_nanoseconds: i128::from(stat.st_mtime_nsec),
-            changed_seconds: i128::from(stat.st_ctime),
-            changed_nanoseconds: i128::from(stat.st_ctime_nsec),
+            modified_seconds: i128::from(stat.mtime_secs),
+            modified_nanoseconds: i128::from(stat.mtime_nsec),
+            changed_seconds: i128::from(stat.ctime_secs),
+            changed_nanoseconds: i128::from(stat.ctime_nsec),
         })
     }
 }
@@ -139,14 +142,14 @@ fn write_bundle_with_plan(
     let parent = open_parent_directory(destination)?;
     validate_local_filesystem(&parent)?;
     let parent_stat = validate_parent_directory(&parent)?;
-    rustix::fs::fsync(&parent)
+    fsync_fd(&parent)
         .map_err(|error| io_error(format!("bundle parent fsync probe failed: {error}")))?;
     let destination_name = destination
         .file_name()
         .ok_or_else(|| invalid_request("bundle destination has no file name"))?;
     let expected_archive_sha256 = planned_archive_sha256(plan)?;
 
-    let (temp_name, temp_fd) = create_unique_temp(&parent, parent_stat.st_dev)?;
+    let (temp_name, temp_fd) = create_unique_temp(&parent, parent_stat.dev)?;
     let write_result = write_temp_archive(temp_fd, plan);
     if let Err(error) = write_result {
         let cleanup = cleanup_temp_durable(&parent, &temp_name);
@@ -154,9 +157,9 @@ fn write_bundle_with_plan(
     }
 
     let validate_result = (|| {
-        let temp = open_archive_at(&parent, Path::new(&temp_name), parent_stat.st_dev, limits)?;
+        let temp = open_archive_at(&parent, Path::new(&temp_name), parent_stat.dev, limits)?;
         validate_open_archive(temp, limits, false, |_| Ok(((), Vec::<String>::new())))?;
-        let mut temp = open_archive_at(&parent, Path::new(&temp_name), parent_stat.st_dev, limits)?;
+        let mut temp = open_archive_at(&parent, Path::new(&temp_name), parent_stat.dev, limits)?;
         let size = FileIdentity::read(&temp, limits.max_archive_bytes)?.size;
         if hash_file(&mut temp, size)? != expected_archive_sha256 {
             return Err(integrity(
@@ -172,7 +175,7 @@ fn write_bundle_with_plan(
     if let Err(error) = preflight_archive_entry(
         &parent,
         Path::new(&temp_name),
-        parent_stat.st_dev,
+        parent_stat.dev,
         limits,
         false,
     ) {
@@ -180,25 +183,20 @@ fn write_bundle_with_plan(
         return cleanup.and(Err(error));
     }
 
-    let publication = rustix::fs::renameat_with(
-        &parent,
-        Path::new(&temp_name),
-        &parent,
-        destination_name,
-        rustix::fs::RenameFlags::NOREPLACE,
-    );
+    let publication =
+        renameat_noreplace_fd(&parent, Path::new(&temp_name), &parent, destination_name);
     match publication {
-        Ok(()) => rustix::fs::fsync(&parent).map_err(|error| {
+        Ok(()) => fsync_fd(&parent).map_err(|error| {
             recovery_required(format!(
                 "bundle was installed but parent-directory fsync failed: {error}"
             ))
         }),
-        Err(error) if error == rustix::io::Errno::EXIST => {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let result = existing_destination_is_exact(
                 &parent,
                 destination_name,
                 Path::new(&temp_name),
-                parent_stat.st_dev,
+                parent_stat.dev,
                 limits,
             );
             let cleanup = cleanup_temp_durable(&parent, &temp_name);
@@ -240,29 +238,29 @@ pub(super) fn read_validate_bundle<T>(
     preflight_archive_entry(
         &parent,
         Path::new(source_name),
-        parent_stat.st_dev,
+        parent_stat.dev,
         limits,
         true,
     )?;
-    let file = match rustix::fs::openat(
+    let file = match openat_fd(
         &parent,
         source_name,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
+        UnixOpenFlags::RDONLY
+            | UnixOpenFlags::NOFOLLOW
+            | UnixOpenFlags::NONBLOCK
+            | UnixOpenFlags::CLOEXEC,
+        0,
     ) {
         Ok(fd) => File::from(fd),
-        Err(error) if error == rustix::io::Errno::NOENT => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Err(ResearchBundleError::SourceNotFound);
         }
-        Err(error) if error == rustix::io::Errno::LOOP => {
+        Err(error) if is_symlink_loop(&error) => {
             return Err(integrity("bundle source is a symbolic link"));
         }
         Err(error) => return Err(io_error(format!("bundle source open failed: {error}"))),
     };
-    validate_open_file_shape(&file, parent_stat.st_dev, limits)?;
+    validate_open_file_shape(&file, parent_stat.dev, limits)?;
     let (archive, manifest_preflight) =
         validate_open_archive(file, limits, true, manifest_preflight)?;
     match (archive, manifest_preflight) {
@@ -964,11 +962,7 @@ fn write_temp_archive(fd: OwnedFd, plan: &WritePlan<'_>) -> Result<(), ResearchB
             "bundle writer produced a non-canonical byte length",
         ));
     }
-    rustix::fs::fchmod(
-        &file,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::RGRP | rustix::fs::Mode::ROTH,
-    )
-    .map_err(|error| {
+    fchmod_fd(&file, 0o444).map_err(|error| {
         io_error(format!(
             "bundle temp permission finalization failed: {error}"
         ))
@@ -1050,26 +1044,16 @@ fn open_parent_directory(path: &Path) -> Result<OwnedFd, ResearchBundleError> {
     } else {
         Path::new(".")
     };
-    let mut current = rustix::fs::openat(
-        rustix::fs::CWD,
-        anchor,
-        directory_flags(),
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(|error| io_error(format!("bundle parent anchor open failed: {error}")))?;
+    let mut current = open_dir_nofollow(anchor)
+        .map_err(|error| io_error(format!("bundle parent anchor open failed: {error}")))?;
     for component in parent_path.components() {
         match component {
             Component::RootDir => {}
             Component::Normal(name) => {
-                current = rustix::fs::openat(
-                    &current,
-                    name,
-                    directory_flags(),
-                    rustix::fs::Mode::empty(),
-                )
-                .map_err(|error| {
-                    io_error(format!("bundle parent component open failed: {error}"))
-                })?;
+                current =
+                    openat_fd(&current, name, UnixOpenFlags::DIR_NOFOLLOW, 0).map_err(|error| {
+                        io_error(format!("bundle parent component open failed: {error}"))
+                    })?;
             }
             _ => {
                 return Err(invalid_request(
@@ -1081,26 +1065,19 @@ fn open_parent_directory(path: &Path) -> Result<OwnedFd, ResearchBundleError> {
     Ok(current)
 }
 
-fn directory_flags() -> rustix::fs::OFlags {
-    rustix::fs::OFlags::RDONLY
-        | rustix::fs::OFlags::DIRECTORY
-        | rustix::fs::OFlags::NOFOLLOW
-        | rustix::fs::OFlags::CLOEXEC
-}
-
-fn validate_parent_directory(parent: &OwnedFd) -> Result<rustix::fs::Stat, ResearchBundleError> {
-    let stat = rustix::fs::fstat(parent)
+fn validate_parent_directory(parent: &OwnedFd) -> Result<UnixStat, ResearchBundleError> {
+    let stat = fstat_fd(parent)
         .map_err(|error| io_error(format!("bundle parent fstat failed: {error}")))?;
-    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory {
+    if !stat.is_dir {
         return Err(integrity("bundle parent is not a directory"));
     }
     Ok(stat)
 }
 
 fn validate_local_filesystem(fd: &OwnedFd) -> Result<(), ResearchBundleError> {
-    let stats = rustix::fs::fstatfs(fd)
+    let stats = fstatfs_fd(fd)
         .map_err(|error| io_error(format!("bundle parent fstatfs failed: {error}")))?;
-    let kind = stats.f_type as i64 as u64;
+    let kind = stats.fs_type;
     let rejected = [
         0x0000_6969,
         0x517b,
@@ -1143,24 +1120,24 @@ fn create_unique_temp(
 ) -> Result<(String, OwnedFd), ResearchBundleError> {
     for _ in 0..TEMP_ATTEMPTS {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = rustix::process::getpid().as_raw_nonzero().get();
+        let pid = current_pid();
         let required = 32 + decimal_digits_i32(pid) + decimal_digits_u64(counter);
         let mut name = String::with_capacity(required);
         write!(&mut name, ".alfars-bundle.{pid}.{counter}.tmp")
             .map_err(|_| integrity("bundle temp-name formatting failed"))?;
-        let opened = rustix::fs::openat(
+        let opened = openat_fd(
             parent,
             Path::new(&name),
-            rustix::fs::OFlags::WRONLY
-                | rustix::fs::OFlags::CREATE
-                | rustix::fs::OFlags::EXCL
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            UnixOpenFlags::WRONLY
+                | UnixOpenFlags::CREATE
+                | UnixOpenFlags::EXCL
+                | UnixOpenFlags::NOFOLLOW
+                | UnixOpenFlags::CLOEXEC,
+            0o600,
         );
         match opened {
             Ok(fd) => {
-                let stat = match rustix::fs::fstat(&fd) {
+                let stat = match fstat_fd(&fd) {
                     Ok(stat) => stat,
                     Err(error) => {
                         drop(fd);
@@ -1168,11 +1145,7 @@ fn create_unique_temp(
                         return Err(io_error(format!("bundle temp fstat failed: {error}")));
                     }
                 };
-                if rustix::fs::FileType::from_raw_mode(stat.st_mode)
-                    != rustix::fs::FileType::RegularFile
-                    || stat.st_nlink != 1
-                    || stat.st_dev != expected_device
-                {
+                if !stat.is_file || stat.nlink != 1 || stat.dev != expected_device {
                     drop(fd);
                     cleanup_temp_best_effort(parent, &name);
                     return Err(integrity(
@@ -1181,7 +1154,7 @@ fn create_unique_temp(
                 }
                 return Ok((name, fd));
             }
-            Err(error) if error == rustix::io::Errno::EXIST => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => {
                 return Err(io_error(format!("bundle temp creation failed: {error}")));
             }
@@ -1197,17 +1170,17 @@ fn open_archive_at(
     limits: &ResearchBundleLimits,
 ) -> Result<File, ResearchBundleError> {
     preflight_archive_entry(parent, name, expected_device, limits, false)?;
-    let fd = match rustix::fs::openat(
+    let fd = match openat_fd(
         parent,
         name,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
+        UnixOpenFlags::RDONLY
+            | UnixOpenFlags::NOFOLLOW
+            | UnixOpenFlags::NONBLOCK
+            | UnixOpenFlags::CLOEXEC,
+        0,
     ) {
         Ok(fd) => fd,
-        Err(error) if error == rustix::io::Errno::LOOP => {
+        Err(error) if is_symlink_loop(&error) => {
             return Err(integrity("bundle destination is a symbolic link"));
         }
         Err(error) => return Err(io_error(format!("bundle reopen failed: {error}"))),
@@ -1224,23 +1197,20 @@ fn preflight_archive_entry(
     limits: &ResearchBundleLimits,
     missing_is_source_not_found: bool,
 ) -> Result<(), ResearchBundleError> {
-    let stat = match rustix::fs::statat(parent, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+    let stat = match statat_nofollow_fd(parent, name) {
         Ok(stat) => stat,
-        Err(error) if error == rustix::io::Errno::NOENT && missing_is_source_not_found => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && missing_is_source_not_found => {
             return Err(ResearchBundleError::SourceNotFound);
         }
         Err(error) => return Err(io_error(format!("bundle entry stat failed: {error}"))),
     };
-    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
-        || stat.st_nlink != 1
-        || stat.st_dev != expected_device
-    {
+    if !stat.is_file || stat.nlink != 1 || stat.dev != expected_device {
         return Err(integrity(
             "bundle entry is not a same-filesystem single-link regular file",
         ));
     }
-    let size = u64::try_from(stat.st_size)
-        .map_err(|_| integrity("bundle entry reports a negative size"))?;
+    let size =
+        u64::try_from(stat.size).map_err(|_| integrity("bundle entry reports a negative size"))?;
     if size > limits.max_archive_bytes {
         return Err(resource_limit(
             "bundle_archive_bytes",
@@ -1256,18 +1226,15 @@ fn validate_open_file_shape(
     expected_device: u64,
     limits: &ResearchBundleLimits,
 ) -> Result<(), ResearchBundleError> {
-    let stat = rustix::fs::fstat(file)
-        .map_err(|error| io_error(format!("bundle file fstat failed: {error}")))?;
-    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
-        || stat.st_nlink != 1
-        || stat.st_dev != expected_device
-    {
+    let stat =
+        fstat_fd(file).map_err(|error| io_error(format!("bundle file fstat failed: {error}")))?;
+    if !stat.is_file || stat.nlink != 1 || stat.dev != expected_device {
         return Err(integrity(
             "bundle file is not a same-filesystem single-link regular file",
         ));
     }
-    let size = u64::try_from(stat.st_size)
-        .map_err(|_| integrity("bundle file reports a negative size"))?;
+    let size =
+        u64::try_from(stat.size).map_err(|_| integrity("bundle file reports a negative size"))?;
     if size > limits.max_archive_bytes {
         return Err(resource_limit(
             "bundle_archive_bytes",
@@ -1313,15 +1280,14 @@ fn existing_destination_is_exact(
 }
 
 fn cleanup_temp_durable(parent: &OwnedFd, name: &str) -> Result<(), ResearchBundleError> {
-    rustix::fs::unlinkat(parent, Path::new(name), rustix::fs::AtFlags::empty())
+    unlinkat_fd(parent, Path::new(name), false)
         .map_err(|error| io_error(format!("bundle temp cleanup failed: {error}")))?;
-    rustix::fs::fsync(parent)
-        .map_err(|error| io_error(format!("bundle temp cleanup fsync failed: {error}")))
+    fsync_fd(parent).map_err(|error| io_error(format!("bundle temp cleanup fsync failed: {error}")))
 }
 
 fn cleanup_temp_best_effort(parent: &OwnedFd, name: &str) {
-    let _ = rustix::fs::unlinkat(parent, Path::new(name), rustix::fs::AtFlags::empty());
-    let _ = rustix::fs::fsync(parent);
+    let _ = unlinkat_fd(parent, Path::new(name), false);
+    let _ = fsync_fd(parent);
 }
 
 fn hash_file(file: &mut File, size: u64) -> Result<[u8; 32], ResearchBundleError> {
