@@ -287,7 +287,6 @@ dependencies = [
  "rand 0.8.7",
  "rand_distr",
  "rayon",
- "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -370,7 +369,6 @@ dependencies = [
  "rand 0.8.7",
  "rayon",
  "reqwest",
- "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -496,12 +494,10 @@ dependencies = [
  "ndarray",
  "proptest",
  "rayon",
- "rustix",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
- "uuid",
 ]
 
 [[package]]
@@ -527,7 +523,6 @@ dependencies = [
  "tempfile",
  "toml",
  "uuid",
- "winsafe",
 ]
 
 [[package]]

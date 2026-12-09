@@ -11,7 +11,6 @@ pub mod linear_wf;
 pub mod model_ref;
 mod native_lightgbm;
 pub mod online_expert;
-mod scratch;
 pub use columns::{FEATURE_BLOCK_ROWS, FeatureColumns};
 pub use gbdt::{
     FittedLgbmPredictor, NativeLgbmFit, ResearchLgbmFit, ResearchLgbmParams, fit_predict_research,

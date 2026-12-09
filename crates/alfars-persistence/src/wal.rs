@@ -235,6 +235,7 @@ fn open_wal_readonly(path: &Path) -> Result<File, PersistenceError> {
         use std::fs::OpenOptions;
         use std::os::windows::fs::OpenOptionsExt;
 
+        let _ = name;
         let _guard = crate::fs::windows::WindowsStableDirectory::open(parent)
             .map_err(PersistenceError::Io)?;
         let meta = std::fs::symlink_metadata(path).map_err(|error| {

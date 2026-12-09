@@ -1284,54 +1284,22 @@ fn publish_json_file<T: Serialize>(path: &Path, value: &T, label: &str) -> Resul
     if path.exists() {
         return Err(contract_error(format!("{label} already exists")));
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| contract_error(format!("{label} has no parent")))?;
-    fs::create_dir_all(parent)
-        .map_err(|error| io_error(&format!("create {label} parent"), error))?;
-    let directory = alfars_persistence::fs::CorpusDirectory::open(parent)
-        .map_err(|error| io_error(&format!("bind {label} parent"), error))?;
-    let temporary = parent.join(format!(
-        ".{}.staging",
-        path.file_name()
-            .and_then(|value| value.to_str())
-            .ok_or_else(|| contract_error(format!("{label} filename is not UTF-8")))?
-    ));
-    let result = (|| {
-        let mut output = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)
-            .map_err(|error| io_error(&format!("create {label} staging file"), error))?;
-        serde_json::to_writer_pretty(&mut output, value)
-            .map_err(|error| contract_error(format!("serialize {label}: {error}")))?;
-        output
-            .write_all(b"\n")
-            .map_err(|error| io_error(&format!("finish {label}"), error))?;
-        output
-            .sync_all()
-            .map_err(|error| io_error(&format!("fsync {label}"), error))?;
-        drop(output);
-
-        // A hard-link publication has create-new semantics: unlike rename, it
-        // cannot overwrite a report created by a concurrent process.
-        fs::hard_link(&temporary, path)
-            .map_err(|error| io_error(&format!("publish {label}"), error))?;
-        directory
-            .sync_all()
-            .map_err(|error| io_error(&format!("fsync {label} parent"), error))?;
-        fs::remove_file(&temporary)
-            .map_err(|error| io_error(&format!("remove {label} staging file"), error))?;
-        directory
-            .sync_all()
-            .map_err(|error| io_error(&format!("fsync {label} parent"), error))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-        let _ = directory.sync_all();
-    }
-    result
+    let mut bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| contract_error(format!("serialize {label}: {error}")))?;
+    bytes.push(b'\n');
+    let options = alfars_persistence::atomic::AtomicWriteOptions {
+        create_parents: true,
+        unix_mode: Some(0o600),
+        sync_parent: true,
+    };
+    alfars_persistence::atomic::publish_bytes_no_replace(path, &bytes, &options).map_err(|error| {
+        match error {
+            alfars_persistence::PersistenceError::AlreadyExists(_) => {
+                contract_error(format!("{label} already exists"))
+            }
+            other => io_error(&format!("publish {label}"), std::io::Error::other(other)),
+        }
+    })
 }
 
 fn run(cli: Cli) -> Result<(), FactorError> {

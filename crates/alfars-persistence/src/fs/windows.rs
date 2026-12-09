@@ -230,7 +230,7 @@ pub(crate) fn validate_windows_physical_facts(
 mod platform {
     use std::collections::BTreeMap;
     use std::fs::{File, OpenOptions, ReadDir};
-    use std::io::{self, Read, Seek, SeekFrom, Write};
+    use std::io::{self, Read, Seek, SeekFrom};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -2634,11 +2634,25 @@ pub(crate) use platform::{
     stable_identity,
 };
 #[cfg(windows)]
+mod storage;
+
+#[cfg(windows)]
 pub use platform::{
     WindowsCacheContext, WindowsExecutionError, WindowsExecutionPathShape, WindowsStableDirectory,
     WindowsStableInput, execution_identity_scratch_bytes, execution_inspect_physical_object,
     execution_metadata_scratch_bytes, inspect_physical_object, open_credential, open_stable_input,
     open_stable_source_input,
+};
+#[cfg(windows)]
+pub use storage::{
+    WINDOWS_SHARE_DELETE, WINDOWS_SHARE_READ, WINDOWS_SHARE_WRITE, WindowsStableFile,
+    create_ntfs_directories, execution_create_directories, execution_join_path,
+    execution_move_verified_file, execution_move_verified_file_with_hook,
+    execution_path_exists_nofollow, execution_remove_verified_file_optional,
+    execution_sync_directory, execution_write_verified_atomic_file_with_hook, move_verified_file,
+    move_verified_file_with_hook, normalize_absolute_fixed_path, remove_verified_file,
+    validate_fixed_ntfs_volume, windows_wide_string_size_bytes,
+    write_verified_atomic_file_with_hook,
 };
 
 #[cfg(test)]

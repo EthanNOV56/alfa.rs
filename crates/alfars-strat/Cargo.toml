@@ -19,17 +19,15 @@ lightgbm3-sys.workspace = true
 nalgebra.workspace = true
 ndarray.workspace = true
 rayon.workspace = true
-rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
 alfars-data = { workspace = true, features = ["test-support"] }
 approx.workspace = true
 proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

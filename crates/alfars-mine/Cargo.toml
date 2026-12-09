@@ -25,7 +25,6 @@ ndarray.workspace = true
 rand.workspace = true
 rayon.workspace = true
 reqwest.workspace = true
-rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

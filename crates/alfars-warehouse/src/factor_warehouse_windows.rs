@@ -1,227 +1,189 @@
-//! Native NTFS boundary for the existing warehouse protocol (CR-116).
+//! Thin Windows Parquet & warehouse protocol adapter over L1 `alfars_persistence::fs::windows`
+//! (CR-116 / ADR-009 Stage 2b).
+//!
+//! All pure physical NTFS primitives (volume admission, parent-anchored handles,
+//! share-mode/reparse-point opens, verified same-volume moves, and CR-183a bounded
+//! execution FS calls) live in `alfars_persistence::fs::windows`. This module retains
+//! strictly `parquet::file::reader::{ChunkReader, Length}` and warehouse-specific
+//! layout, locking, and manifest/generation logic (zero `winsafe` calls).
+
 use super::*;
 use alfars_persistence::fs::windows::{
-    WindowsExecutionError, WindowsExecutionPathShape, WindowsFileIdentity, WindowsNodeKind,
-    WindowsStableDirectory, execution_inspect_physical_object, inspect_physical_object,
+    WindowsExecutionError, WindowsExecutionPathShape, WindowsStableDirectory, WindowsStableFile,
+    create_ntfs_directories, execution_create_directories, execution_join_path,
+    execution_move_verified_file, execution_path_exists_nofollow,
+    execution_remove_verified_file_optional, execution_sync_directory,
+    execution_write_verified_atomic_file_with_hook, move_verified_file,
+    normalize_absolute_fixed_path, remove_verified_file, validate_fixed_ntfs_volume,
+    write_verified_atomic_file_with_hook,
 };
 use parquet::file::reader::{ChunkReader, Length};
 use std::io::{Seek, SeekFrom};
-use std::os::windows::fs::OpenOptionsExt;
-
-const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-const SHARE_READ: u32 = 1;
-const SHARE_WRITE: u32 = 2;
-const SHARE_DELETE: u32 = 4;
-const READ_ATTRIBUTES: u32 = 0x80;
-const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
 fn win_error(error: String) -> io::Error {
     io::Error::other(error)
 }
 
-pub(super) fn normalize(path: &Path) -> Result<PathBuf, PersistenceError> {
-    if !path.is_absolute() {
-        return Err(PersistenceError::UnsupportedFilesystem(
-            "warehouse requires an absolute drive path".into(),
-        ));
+fn map_persistence_fs_error(error: PersistenceError) -> PersistenceError {
+    match error {
+        PersistenceError::Io(detail) => fs_error(io::Error::other(detail)),
+        other => other,
     }
-    alfars_persistence::fs::windows_lexical_absolute(path)
-        .map_err(PersistenceError::UnsupportedFilesystem)
 }
 
-fn ntfs(path: &Path) -> io::Result<()> {
-    let text = path
-        .to_str()
-        .ok_or_else(|| io::Error::other("non-Unicode warehouse path"))?;
-    let drive = &text[..3];
-    if winsafe::GetDriveType(Some(drive)) != winsafe::co::DRIVE::FIXED {
-        return Err(io::Error::other(
-            "warehouse requires a fixed local NTFS volume",
-        ));
+fn post_head_replace_hook(target: &Path, include_bare_head: bool) -> Result<(), PersistenceError> {
+    #[cfg(test)]
+    if (target
+        .extension()
+        .is_some_and(|extension| extension == "head")
+        || (include_bare_head && target.file_name().is_some_and(|name| name == "head")))
+        && tests::FAIL_AFTER_REPLACEMENT.with(|armed| armed.replace(false))
+    {
+        return Err(fs_error(io::Error::other(
+            "injected post-replacement flush failure",
+        )));
     }
-    let mut name = String::new();
-    winsafe::GetVolumeInformation(Some(drive), None, None, None, None, Some(&mut name))
-        .map_err(io::Error::other)?;
-    if name != "NTFS" {
-        return Err(io::Error::other("warehouse requires NTFS"));
-    }
+    #[cfg(not(test))]
+    let _ = (target, include_bare_head);
     Ok(())
 }
 
-pub(super) fn create_dirs(path: &Path) -> io::Result<()> {
-    let path = normalize(path).map_err(io::Error::other)?;
-    ntfs(&path)?;
-    WindowsStableDirectory::create_all(&path)
-        .map_err(win_error)?
-        .revalidate()
-        .map_err(win_error)
+pub(super) fn normalize(path: &Path) -> Result<PathBuf, PersistenceError> {
+    normalize_absolute_fixed_path(path)
 }
 
+pub(super) fn create_dirs(path: &Path) -> io::Result<()> {
+    create_ntfs_directories(path)
+}
+
+/// Thin Parquet `Length` + `ChunkReader` wrapper around L1 [`WindowsStableFile`].
+///
 /// The parent chain and leaf handle stay alive through Parquet decoding, not
 /// merely through its preflight. Immutable opens prohibit writes and deletion.
-pub(super) struct WarehouseFile {
-    file: File,
-    parent: Arc<WindowsStableDirectory>,
-    identity: WindowsFileIdentity,
-}
-
-impl std::fmt::Debug for WarehouseFile {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WarehouseFile")
-            .field("identity", &self.identity)
-            .finish()
-    }
-}
+#[derive(Debug)]
+pub(super) struct WarehouseFile(WindowsStableFile);
 
 impl WarehouseFile {
-    fn open(path: &Path, write: bool, create: bool, share: u32) -> io::Result<Self> {
-        let path = normalize(path).map_err(io::Error::other)?;
-        let parent = Arc::new(
-            WindowsStableDirectory::open(
-                path.parent()
-                    .ok_or_else(|| io::Error::other("file has no parent"))?,
-            )
-            .map_err(win_error)?,
-        );
-        let file = OpenOptions::new()
-            .read(true)
-            .write(write)
-            .create_new(create)
-            .share_mode(share)
-            .custom_flags(OPEN_REPARSE_POINT)
-            .open(&path)?;
-        let identity =
-            inspect_physical_object(&file, WindowsNodeKind::File, Some(parent.volume_serial()))
-                .map_err(win_error)?;
-        parent.revalidate().map_err(win_error)?;
-        Ok(Self {
-            file,
-            parent,
-            identity,
-        })
-    }
-
     pub(super) fn metadata(&self) -> io::Result<fs::Metadata> {
-        self.file.metadata()
-    }
-    pub(super) fn sync_parent(&self) -> Result<(), PersistenceError> {
-        self.parent.revalidate().map_err(|e| fs_error(win_error(e)))
-    }
-    pub(super) fn sync_all(&self) -> io::Result<()> {
-        self.file.sync_all()?;
-        self.parent.revalidate().map_err(win_error)
-    }
-    pub(super) fn try_lock(&self) -> Result<(), std::fs::TryLockError> {
-        self.file.try_lock()
-    }
-    fn try_lock_shared(&self) -> Result<(), std::fs::TryLockError> {
-        self.file.try_lock_shared()
-    }
-    pub(super) fn clone_reader(&self) -> io::Result<Self> {
-        Ok(Self {
-            file: self.file.try_clone()?,
-            parent: self.parent.clone(),
-            identity: self.identity,
-        })
+        self.0.metadata()
     }
 
-    pub(super) fn execution_read_exact_at(
-        &self,
-        mut bytes: &mut [u8],
-        mut offset: u64,
-    ) -> io::Result<()> {
-        use std::os::windows::fs::FileExt;
-        while !bytes.is_empty() {
-            match self.file.seek_read(bytes, offset) {
-                Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-                Ok(count) => {
-                    offset = offset
-                        .checked_add(
-                            u64::try_from(count)
-                                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
-                        )
-                        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-                    bytes = &mut bytes[count..];
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
+    pub(super) fn sync_parent(&self) -> Result<(), PersistenceError> {
+        self.0
+            .revalidate_parent()
+            .map_err(|e| fs_error(win_error(e)))
+    }
+
+    pub(super) fn sync_all(&self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+
+    pub(super) fn try_lock(&self) -> Result<(), std::fs::TryLockError> {
+        self.0.try_lock()
+    }
+
+    fn try_lock_shared(&self) -> Result<(), std::fs::TryLockError> {
+        self.0.try_lock_shared()
+    }
+
+    pub(super) fn clone_reader(&self) -> io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
+
+    pub(super) fn execution_read_exact_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+        self.0.read_exact_at(bytes, offset)
+    }
+
+    pub(super) fn sync_all_execution(&self) -> Result<(), PersistenceError> {
+        self.0
+            .sync_all_execution()
+            .map_err(execution_directory_error)
+    }
+
+    pub(super) fn sync_parent_execution(&self) -> Result<(), PersistenceError> {
+        self.0
+            .revalidate_parent_execution()
+            .map_err(execution_directory_error)
+    }
+
+    pub(super) fn retained_heap_bytes(&self) -> Result<usize, PersistenceError> {
+        execution_add(
+            execution_arc_overhead::<WindowsStableDirectory>()?,
+            self.0
+                .retained_parent_allocation_bytes()
+                .map_err(|error| fs_error(win_error(error)))?,
+        )
     }
 }
+
 impl Read for WarehouseFile {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.file.read(bytes)
+        self.0.read(bytes)
     }
 }
+
 impl Write for WarehouseFile {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.file.write(bytes)
+        self.0.write(bytes)
     }
+
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        self.0.flush()
     }
 }
+
 impl Seek for WarehouseFile {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.file.seek(position)
+        self.0.seek(position)
     }
 }
+
 impl Length for WarehouseFile {
     fn len(&self) -> u64 {
-        Length::len(&self.file)
+        Length::len(self.0.file())
     }
 }
+
 impl ChunkReader for WarehouseFile {
     type T = BufReader<Self>;
+
     fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
         let mut reader = self.clone_reader()?;
         reader.seek(SeekFrom::Start(start))?;
         Ok(BufReader::new(reader))
     }
+
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<bytes::Bytes> {
-        self.file.get_bytes(start, length)
+        self.0.file().get_bytes(start, length)
     }
 }
+
 pub(super) fn open_file(path: impl AsRef<Path>) -> io::Result<WarehouseFile> {
-    WarehouseFile::open(path.as_ref(), false, false, SHARE_READ)
+    WindowsStableFile::open_immutable(path.as_ref()).map(WarehouseFile)
 }
+
 pub(super) fn open_checkpoint_head(path: &Path) -> io::Result<WarehouseFile> {
-    WarehouseFile::open(path, false, false, SHARE_READ | SHARE_DELETE)
+    WindowsStableFile::open_deletable_reader(path).map(WarehouseFile)
 }
 
 pub(super) fn write_checkpoint_head(
     directory: &Path,
     bytes: &[u8],
 ) -> Result<(), PersistenceError> {
-    let parent = WindowsStableDirectory::open(directory).map_err(|e| fs_error(win_error(e)))?;
-    let temporary = directory.join(".head.tmp");
-    match fs::symlink_metadata(&temporary) {
-        Ok(_) => remove_file(&temporary).map_err(fs_error)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(fs_error(e)),
-    }
-    let mut file = create_file(&temporary).map_err(fs_error)?;
-    file.write_all(bytes).map_err(fs_error)?;
-    file.sync_all().map_err(fs_error)?;
-    let identity = file.identity;
-    drop(file);
-    move_file(&temporary, &directory.join("head"), true, identity)?;
-    parent.sync_all().map_err(|e| fs_error(win_error(e)))
+    write_verified_atomic_file_with_hook(directory, ".head.tmp", "head", bytes, || Ok(()))
+        .map_err(map_persistence_fs_error)
 }
+
 pub(super) fn create_file(path: impl AsRef<Path>) -> io::Result<WarehouseFile> {
-    WarehouseFile::open(path.as_ref(), true, true, SHARE_READ)
+    WindowsStableFile::create_exclusive(path.as_ref()).map(WarehouseFile)
 }
+
 pub(super) fn open_lock(path: &Path, create: bool) -> io::Result<WarehouseFile> {
-    if create {
-        match WarehouseFile::open(path, true, true, SHARE_READ | SHARE_WRITE) {
-            Ok(file) => return Ok(file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    }
-    WarehouseFile::open(path, true, false, SHARE_READ | SHARE_WRITE)
+    WindowsStableFile::open_lock(path, create).map(WarehouseFile)
+}
+
+pub(super) fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
+    remove_verified_file(path.as_ref())
 }
 
 #[derive(Debug, Clone)]
@@ -229,29 +191,68 @@ pub(super) struct PreparedBinding {
     source: Arc<WarehouseFile>,
     collision: Arc<parking_lot::Mutex<Option<Arc<WarehouseFile>>>>,
 }
+
 impl PreparedBinding {
     pub(super) fn open(path: &Path) -> Result<Self, PersistenceError> {
         Ok(Self {
-            source: Arc::new(
-                WarehouseFile::open(path, false, false, SHARE_READ | SHARE_DELETE)
-                    .map_err(fs_error)?,
-            ),
+            source: Arc::new(open_checkpoint_head(path).map_err(fs_error)?),
             collision: Arc::new(parking_lot::Mutex::new(None)),
         })
     }
+
     fn check_source(&self, path: &Path) -> Result<(), PersistenceError> {
         let file = open_file(path).map_err(fs_error)?;
-        if file.identity != self.source.identity {
+        if file.0.identity() != self.source.0.identity() {
             return Err(PersistenceError::FingerprintMismatch);
         }
         Ok(())
     }
-}
-impl PartialEq for PreparedBinding {
-    fn eq(&self, other: &Self) -> bool {
-        self.source.identity == other.source.identity
+
+    pub(super) fn open_execution(
+        path: &Path,
+        strong: &WarehouseFile,
+    ) -> Result<Self, PersistenceError> {
+        let file = execution_open_checkpoint_head(path)?;
+        if file.0.identity() != strong.0.identity() {
+            return Err(PersistenceError::FingerprintMismatch);
+        }
+        Ok(Self {
+            source: Arc::new(file),
+            collision: Arc::new(parking_lot::Mutex::new(None)),
+        })
+    }
+
+    pub(super) fn retained_heap_bytes(&self) -> Result<usize, PersistenceError> {
+        let mut bytes = execution_sum(&[
+            execution_arc_overhead::<WarehouseFile>()?,
+            std::mem::size_of::<WarehouseFile>(),
+            self.source.retained_heap_bytes()?,
+            execution_arc_overhead::<parking_lot::Mutex<Option<Arc<WarehouseFile>>>>()?,
+            std::mem::size_of::<parking_lot::Mutex<Option<Arc<WarehouseFile>>>>(),
+        ])?;
+        let collision = self.collision.lock();
+        if let Some(file) = collision.as_ref()
+            && !Arc::ptr_eq(file, &self.source)
+        {
+            bytes = execution_sum(&[
+                bytes,
+                execution_arc_overhead::<WarehouseFile>()?,
+                std::mem::size_of::<WarehouseFile>(),
+            ])?;
+            if !Arc::ptr_eq(file.0.parent(), self.source.0.parent()) {
+                bytes = execution_add(bytes, file.retained_heap_bytes()?)?;
+            }
+        }
+        Ok(bytes)
     }
 }
+
+impl PartialEq for PreparedBinding {
+    fn eq(&self, other: &Self) -> bool {
+        self.source.0.identity() == other.source.0.identity()
+    }
+}
+
 impl Eq for PreparedBinding {}
 
 pub(super) fn validate_binding(
@@ -260,8 +261,7 @@ pub(super) fn validate_binding(
 ) -> Result<(), PersistenceError> {
     object.binding.check_source(path)?;
     if object.final_path.exists() {
-        let file = WarehouseFile::open(&object.final_path, false, false, SHARE_READ | SHARE_DELETE)
-            .map_err(fs_error)?;
+        let file = open_checkpoint_head(&object.final_path).map_err(fs_error)?;
         if file.metadata().map_err(fs_error)?.len() != object.byte_len
             || sha256_file(&object.final_path)? != object.file_sha256
         {
@@ -272,98 +272,6 @@ pub(super) fn validate_binding(
         *object.binding.collision.lock() = Some(Arc::new(file));
     }
     Ok(())
-}
-
-fn move_file(
-    source: &Path,
-    target: &Path,
-    replace: bool,
-    expected: WindowsFileIdentity,
-) -> Result<(), PersistenceError> {
-    let source_parent = WindowsStableDirectory::open(
-        source
-            .parent()
-            .ok_or_else(|| integrity("source has no parent"))?,
-    )
-    .map_err(|e| fs_error(win_error(e)))?;
-    let target_parent = WindowsStableDirectory::open(
-        target
-            .parent()
-            .ok_or_else(|| integrity("target has no parent"))?,
-    )
-    .map_err(|e| fs_error(win_error(e)))?;
-    if source_parent.volume_serial() != target_parent.volume_serial() {
-        return Err(integrity("warehouse move crosses volumes"));
-    }
-    let source_guard =
-        WarehouseFile::open(source, false, false, SHARE_READ | SHARE_DELETE).map_err(fs_error)?;
-    if source_guard.identity != expected {
-        return Err(PersistenceError::FingerprintMismatch);
-    }
-    // Rust's safe Windows rename includes the FileRenameInfoEx POSIX fallback,
-    // allowing existing head readers to finish reading the predecessor inode.
-    // Both branches remain same-volume moves, followed by explicit flushes.
-    let result = if replace {
-        match WarehouseFile::open(target, false, false, SHARE_READ | SHARE_DELETE) {
-            Ok(target_guard) => {
-                if target_guard
-                    .metadata()
-                    .map_err(fs_error)?
-                    .permissions()
-                    .readonly()
-                {
-                    return Err(fs_error(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "head target is read-only",
-                    )));
-                }
-                fs::rename(source, target).map_err(fs_error)
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::rename(source, target).map_err(fs_error)
-            }
-            Err(e) => Err(fs_error(e)),
-        }
-    } else {
-        winsafe::MoveFileEx(
-            path_text(source)?,
-            Some(path_text(target)?),
-            winsafe::co::MOVEFILE::WRITE_THROUGH,
-        )
-        .map_err(|e| {
-            fs_error(io::Error::other(format!(
-                "immutable move {} -> {}: {e}",
-                source.display(),
-                target.display()
-            )))
-        })
-    };
-    source_parent
-        .revalidate()
-        .map_err(|e| fs_error(win_error(e)))?;
-    target_parent
-        .revalidate()
-        .map_err(|e| fs_error(win_error(e)))?;
-    result?;
-    let final_guard = open_file(target).map_err(fs_error)?;
-    if final_guard.identity != expected {
-        return Err(PersistenceError::FingerprintMismatch);
-    }
-    #[cfg(test)]
-    if replace
-        && target
-            .extension()
-            .is_some_and(|extension| extension == "head")
-        && tests::FAIL_AFTER_REPLACEMENT.with(|armed| armed.replace(false))
-    {
-        return Err(fs_error(io::Error::other(
-            "injected post-replacement flush failure",
-        )));
-    }
-    source_parent
-        .sync_all()
-        .map_err(|e| fs_error(win_error(e)))?;
-    target_parent.sync_all().map_err(|e| fs_error(win_error(e)))
 }
 
 pub(super) fn promote_prevalidated_immutable(
@@ -379,10 +287,10 @@ pub(super) fn promote_prevalidated_immutable(
     if object.final_path.exists() {
         let file = open_file(&object.final_path).map_err(fs_error)?;
         let collision = object.binding.collision.lock();
-        if file.identity != object.binding.source.identity
+        if file.0.identity() != object.binding.source.0.identity()
             && collision
                 .as_ref()
-                .is_none_or(|held| held.identity != file.identity)
+                .is_none_or(|held| held.0.identity() != file.0.identity())
         {
             return Err(PersistenceError::Conflict(
                 "immutable destination appeared after prevalidation; revalidate before retry"
@@ -395,24 +303,19 @@ pub(super) fn promote_prevalidated_immutable(
         return Ok(());
     }
     object.binding.check_source(&object.staged_path)?;
-    move_file(
+    move_verified_file(
         &object.staged_path,
         &object.final_path,
         false,
-        object.binding.source.identity,
-    )?;
+        object.binding.source.0.identity(),
+    )
+    .map_err(map_persistence_fs_error)?;
     object.binding.check_source(&object.final_path)
 }
+
 pub(super) fn promote_immutable(object: &PreparedObject) -> Result<(), PersistenceError> {
     validate_prepared_object(object)?;
     promote_prevalidated_immutable(object)
-}
-
-pub(super) fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
-    // Hold the parent, reject reparse/hard links, and remove only this leaf.
-    let file = WarehouseFile::open(path.as_ref(), false, false, SHARE_READ | SHARE_DELETE)?;
-    fs::remove_file(path.as_ref())?;
-    file.parent.sync_all().map_err(win_error)
 }
 
 impl FactorWarehouseStore {
@@ -423,7 +326,8 @@ impl FactorWarehouseStore {
         config.validate()?;
         let mut config = config.clone();
         config.root = normalize(&config.root)?;
-        ntfs(&config.root).map_err(|e| PersistenceError::UnsupportedFilesystem(e.to_string()))?;
+        validate_fixed_ntfs_volume(&config.root)
+            .map_err(|e| PersistenceError::UnsupportedFilesystem(e.to_string()))?;
         Ok(Self {
             inner: Arc::new(LocalWarehouseInner {
                 canonical_root: config.root.clone(),
@@ -441,7 +345,7 @@ impl FactorWarehouseStore {
             root.revalidate().map_err(|e| fs_error(win_error(e)))?;
             return Ok(root.clone());
         }
-        ntfs(&self.inner.canonical_root).map_err(fs_error)?;
+        validate_fixed_ntfs_volume(&self.inner.canonical_root).map_err(fs_error)?;
         let opened = if self.inner.mode.is_read_only() {
             WindowsStableDirectory::open(&self.inner.canonical_root)
         } else {
@@ -520,9 +424,10 @@ impl FactorWarehouseStore {
                     file.write_all(LOCAL_STORE_FORMAT.as_bytes())
                         .map_err(fs_error)?;
                     file.sync_all().map_err(fs_error)?;
-                    let identity = file.identity;
+                    let identity = file.0.identity();
                     drop(file);
-                    move_file(&temporary, &format_path, false, identity)?;
+                    move_verified_file(&temporary, &format_path, false, identity)
+                        .map_err(map_persistence_fs_error)?;
                 }
                 self.initialize_publication_generation()
             })?;
@@ -647,8 +552,7 @@ impl FactorWarehouseStore {
             {
                 return Err(integrity("heads directory contains a foreign entry"));
             }
-            WarehouseFile::open(&entry.path(), false, false, SHARE_READ | SHARE_DELETE)
-                .map_err(fs_error)?;
+            open_checkpoint_head(&entry.path()).map_err(fs_error)?;
         }
         parent.revalidate().map_err(|e| fs_error(win_error(e)))
     }
@@ -660,7 +564,7 @@ impl FactorWarehouseStore {
         let root = self.bound_root()?;
         root.revalidate().map_err(|e| fs_error(win_error(e)))?;
         let path = self.root_join(&format!("heads/{name}"));
-        let file = match WarehouseFile::open(&path, false, false, SHARE_READ | SHARE_DELETE) {
+        let file = match open_checkpoint_head(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(fs_error(e)),
@@ -678,6 +582,7 @@ impl FactorWarehouseStore {
         }
         Ok(Some(bytes))
     }
+
     fn head_entry_exists_nofollow(&self, name: &str) -> Result<bool, PersistenceError> {
         match fs::symlink_metadata(self.root_join(&format!("heads/{name}"))) {
             Ok(_) => Ok(true),
@@ -685,6 +590,7 @@ impl FactorWarehouseStore {
             Err(e) => Err(fs_error(e)),
         }
     }
+
     pub(super) fn write_fixed_head_file(
         &self,
         target: &Path,
@@ -694,6 +600,9 @@ impl FactorWarehouseStore {
         let Some(target_parent) = target.parent() else {
             return Err(integrity("head publication escapes owner names"));
         };
+        let Some(target_name) = target.file_name().and_then(|name| name.to_str()) else {
+            return Err(integrity("head target name is not UTF-8"));
+        };
         if target_parent != self.root_join("heads").as_path()
             || !matches!(
                 temporary_name,
@@ -702,21 +611,237 @@ impl FactorWarehouseStore {
         {
             return Err(integrity("head publication escapes owner names"));
         }
-        let parent =
-            WindowsStableDirectory::open(target_parent).map_err(|e| fs_error(win_error(e)))?;
-        let temporary = target.with_file_name(temporary_name);
-        if temporary.exists() {
-            remove_file(&temporary).map_err(fs_error)?;
+        write_verified_atomic_file_with_hook(
+            target_parent,
+            temporary_name,
+            target_name,
+            bytes,
+            || post_head_replace_hook(target, false),
+        )
+        .map_err(map_persistence_fs_error)
+    }
+
+    pub(super) fn execution_verify_initialized(&self) -> Result<(), PersistenceError> {
+        let root = WindowsStableDirectory::open_execution(&self.inner.canonical_root)
+            .map_err(execution_directory_error)?;
+        {
+            let slot = self.inner.windows_root.lock();
+            if let Some(expected) = slot.as_ref() {
+                if expected.identity() != root.identity() {
+                    return Err(PersistenceError::FingerprintMismatch);
+                }
+                expected
+                    .revalidate_execution()
+                    .map_err(execution_directory_error)?;
+            }
         }
-        let mut file = create_file(&temporary).map_err(fs_error)?;
-        file.write_all(bytes).map_err(fs_error)?;
-        file.sync_all().map_err(fs_error)?;
-        let identity = file.identity;
-        drop(file);
-        move_file(&temporary, target, true, identity)?;
-        parent.revalidate().map_err(|e| fs_error(win_error(e)))
+        self.execution_reject_authority_marker()?;
+        {
+            let path = execution_path(&self.inner.canonical_root, &["format"])?;
+            let file = execution_open_file(&path)?;
+            let length =
+                usize::try_from(execution_file_length(&file)?).map_err(|_| execution_limit())?;
+            if length != LOCAL_STORE_FORMAT.len() || length > 128 {
+                return Err(integrity("unknown local factor-warehouse format"));
+            }
+            let mut bytes = [0u8; 128];
+            file.execution_read_exact_at(&mut bytes[..length], 0)
+                .map_err(fs_error)?;
+            if &bytes[..length] != LOCAL_STORE_FORMAT.as_bytes() {
+                return Err(integrity("unknown local factor-warehouse format"));
+            }
+        }
+        for name in [
+            "writer.lock",
+            "maintenance.lock",
+            "distributed-authority.lock",
+        ] {
+            let path = execution_path(&self.inner.canonical_root, &["locks", name])?;
+            let file = execution_open_lock(&path, false)?;
+            file.sync_parent_execution()?;
+        }
+        self.execution_read_publication_generation()?;
+        root.revalidate_execution()
+            .map_err(execution_directory_error)?;
+        Ok(())
+    }
+
+    fn execution_reject_authority_marker(&self) -> Result<(), PersistenceError> {
+        let path = execution_path(
+            &self.inner.canonical_root,
+            &["distributed-authority-binding-v1"],
+        )?;
+        if execution_path_exists_nofollow(&path).map_err(fs_error)? {
+            return Err(PersistenceError::UnsupportedFilesystem(
+                "Windows local warehouse cannot open a distributed authority root".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn execution_read_publication_generation(&self) -> Result<u64, PersistenceError> {
+        let path = execution_path(
+            &self.inner.canonical_root,
+            &["heads", "publication-generation.meta"],
+        )?;
+        let file = execution_open_checkpoint_head(&path)?;
+        let length =
+            usize::try_from(execution_file_length(&file)?).map_err(|_| execution_limit())?;
+        if length > EXECUTION_GENERATION_MAX || length > self.inner.config.max_batch_metadata_bytes
+        {
+            return Err(integrity("publication generation exceeds canonical bound"));
+        }
+        let mut bytes = [0u8; EXECUTION_GENERATION_MAX];
+        file.execution_read_exact_at(&mut bytes[..length], 0)
+            .map_err(fs_error)?;
+        let body = bytes[..length]
+            .strip_prefix(EXECUTION_GENERATION_PREFIX)
+            .ok_or_else(|| integrity("noncanonical publication generation"))?;
+        let count = body.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        if count == 0 || count > 20 || (count > 1 && body[0] == b'0') {
+            return Err(integrity("invalid publication generation number"));
+        }
+        let generation = body[..count].iter().try_fold(0u64, |value, digit| {
+            value
+                .checked_mul(10)
+                .and_then(|value| value.checked_add(u64::from(*digit - b'0')))
+                .ok_or_else(|| integrity("publication generation overflow"))
+        })?;
+        let digest = body[count..]
+            .strip_prefix(EXECUTION_GENERATION_HASH)
+            .and_then(|value| value.strip_suffix(b"\"}"))
+            .ok_or_else(|| integrity("noncanonical publication generation fingerprint"))?;
+        if !execution_hex_matches(&execution_generation_digest(generation), digest) {
+            return Err(PersistenceError::FingerprintMismatch);
+        }
+        file.sync_parent_execution()?;
+        Ok(generation)
+    }
+
+    pub(super) fn advance_execution_publication_generation(&self) -> Result<(), PersistenceError> {
+        let next = self
+            .execution_read_publication_generation()?
+            .checked_add(1)
+            .ok_or_else(|| integrity("publication generation overflow"))?;
+        let mut output = [0u8; EXECUTION_GENERATION_MAX];
+        let mut digits = [0u8; 20];
+        let mut value = next;
+        let mut begin = digits.len();
+        loop {
+            begin -= 1;
+            digits[begin] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        let mut position = 0;
+        for slice in [
+            EXECUTION_GENERATION_PREFIX,
+            &digits[begin..],
+            EXECUTION_GENERATION_HASH,
+        ] {
+            output[position..position + slice.len()].copy_from_slice(slice);
+            position += slice.len();
+        }
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for byte in execution_generation_digest(next) {
+            output[position] = HEX[usize::from(byte >> 4)];
+            output[position + 1] = HEX[usize::from(byte & 15)];
+            position += 2;
+        }
+        output[position..position + 2].copy_from_slice(b"\"}");
+        position += 2;
+        if position > self.inner.config.max_batch_metadata_bytes {
+            return Err(execution_limit());
+        }
+        let target = execution_path(
+            &self.inner.canonical_root,
+            &["heads", "publication-generation.meta"],
+        )?;
+        execution_write_head(&target, ".publication-generation.tmp", &output[..position])
+    }
+
+    fn execution_validate_heads_directory_shape(&self) -> Result<(), PersistenceError> {
+        let path = execution_path(&self.inner.canonical_root, &["heads"])?;
+        let parent =
+            WindowsStableDirectory::open_execution(&path).map_err(execution_directory_error)?;
+        for entry in fs::read_dir(&path).map_err(fs_error)? {
+            let entry = entry.map_err(fs_error)?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| integrity("non-Unicode head name"))?;
+            let namespace_head = name.strip_suffix(".head").is_some_and(|id| {
+                id.len() == 64
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            });
+            if !matches!(
+                name.as_str(),
+                "publication-generation.meta"
+                    | ".publication-generation.tmp"
+                    | ".namespace-head.tmp"
+            ) && !namespace_head
+            {
+                return Err(integrity("heads directory contains a foreign entry"));
+            }
+            let member = execution_path(&path, &[&name])?;
+            let _file = execution_open_checkpoint_head(&member)?;
+        }
+        parent
+            .revalidate_execution()
+            .map_err(execution_directory_error)
+    }
+
+    pub(super) fn with_execution_writer_lock<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, PersistenceError>,
+    ) -> Result<T, PersistenceError> {
+        let root = WindowsStableDirectory::open_execution(&self.inner.canonical_root)
+            .map_err(execution_directory_error)?;
+        {
+            let cached = self.inner.windows_root.lock();
+            if let Some(expected) = cached.as_ref() {
+                if expected.identity() != root.identity() {
+                    return Err(PersistenceError::FingerprintMismatch);
+                }
+                expected
+                    .revalidate_execution()
+                    .map_err(execution_directory_error)?;
+            }
+        }
+        let authority_path = execution_path(
+            &self.inner.canonical_root,
+            &["locks", "distributed-authority.lock"],
+        )?;
+        let authority = execution_open_lock(&authority_path, false)?;
+        authority
+            .try_lock_shared()
+            .map_err(|error| lock_error(error, true))?;
+        self.execution_reject_authority_marker()?;
+        let writer_path = execution_path(&self.inner.canonical_root, &["locks", "writer.lock"])?;
+        let writer = execution_open_lock(&writer_path, false)?;
+        writer
+            .try_lock()
+            .map_err(|error| lock_error(error, false))?;
+        self.execution_validate_heads_directory_shape()?;
+        for name in [".publication-generation.tmp", ".namespace-head.tmp"] {
+            let temporary = execution_path(&self.inner.canonical_root, &["heads", name])?;
+            execution_remove_verified_file_optional(&temporary)
+                .map_err(execution_directory_error)?;
+        }
+        let result = operation();
+        root.revalidate_execution()
+            .map_err(execution_directory_error)?;
+        drop(writer);
+        drop(authority);
+        drop(root);
+        result
     }
 }
+
 fn lock_error(error: std::fs::TryLockError, authority: bool) -> PersistenceError {
     match error {
         std::fs::TryLockError::WouldBlock if authority => PersistenceError::AuthorityBusy,
@@ -725,70 +850,295 @@ fn lock_error(error: std::fs::TryLockError, authority: bool) -> PersistenceError
     }
 }
 
-pub(super) fn cleanup_maintenance_attempts_nofollow(
-    root: &Path,
-    only: Option<&str>,
-) -> Result<(), PersistenceError> {
-    let root_guard = WindowsStableDirectory::open(root).map_err(|e| fs_error(win_error(e)))?;
-    let mut attempts = Vec::new();
-    for entry in fs::read_dir(root).map_err(fs_error)? {
-        let entry = entry.map_err(fs_error)?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| integrity("non-Unicode maintenance name"))?;
-        if only.is_some_and(|only| only != name) {
-            continue;
-        }
-        validate_maintenance_attempt_name(&name)?;
-        let guard =
-            WindowsStableDirectory::open(&entry.path()).map_err(|e| fs_error(win_error(e)))?;
-        let mut files = Vec::new();
-        for file in fs::read_dir(entry.path()).map_err(fs_error)? {
-            let file = file.map_err(fs_error)?;
-            validate_maintenance_file_name(
-                file.file_name()
-                    .to_str()
-                    .ok_or_else(|| integrity("non-Unicode maintenance file"))?,
-            )?;
-            let held = WarehouseFile::open(&file.path(), false, false, SHARE_READ | SHARE_DELETE)
-                .map_err(fs_error)?;
-            files.push((file.path(), held));
-        }
-        attempts.push((entry.path(), guard, files));
+// CR-183a retained owners; acquisition admission is a separate precondition.
+pub(super) fn execution_directory_error(error: WindowsExecutionError) -> PersistenceError {
+    match error {
+        WindowsExecutionError::Capacity(reason) => PersistenceError::LimitExceeded(reason.into()),
+        WindowsExecutionError::Io(error) => execution_io_error(error),
+        WindowsExecutionError::Filesystem(reason) => fs_error(win_error(reason)),
     }
-    // Every closed name and physical leaf is validated before the first unlink.
-    for (path, guard, files) in attempts {
-        for (file, held) in files {
-            fs::remove_file(file).map_err(fs_error)?;
-            drop(held);
-        }
-        guard.sync_all().map_err(|e| fs_error(win_error(e)))?;
-        drop(guard);
-        fs::remove_dir(path).map_err(fs_error)?;
-    }
-    root_guard.sync_all().map_err(|e| fs_error(win_error(e)))
 }
-pub(super) fn remove_maintenance_attempt_nofollow(path: &Path) -> Result<(), PersistenceError> {
-    cleanup_maintenance_attempts_nofollow(
-        path.parent()
-            .ok_or_else(|| integrity("maintenance path has no parent"))?,
-        Some(
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| integrity("invalid maintenance name"))?,
-        ),
+
+fn execution_io_error(error: io::Error) -> PersistenceError {
+    if error.kind() == io::ErrorKind::NotFound {
+        PersistenceError::NotFound
+    } else {
+        fs_error(error)
+    }
+}
+
+pub(super) fn execution_identity_scratch_bytes() -> Result<usize, PersistenceError> {
+    alfars_persistence::fs::windows::execution_identity_scratch_bytes()
+        .map_err(execution_directory_error)
+}
+
+pub(super) fn execution_metadata_scratch_bytes() -> Result<usize, PersistenceError> {
+    alfars_persistence::fs::windows::execution_metadata_scratch_bytes()
+        .map_err(execution_directory_error)
+}
+
+pub(super) fn execution_file_length(file: &WarehouseFile) -> Result<u64, PersistenceError> {
+    file.metadata()
+        .map(|metadata| metadata.len())
+        .map_err(fs_error)
+}
+
+pub(super) fn execution_path_shape(
+    root: &Path,
+    suffix: &[&str],
+) -> Result<WindowsExecutionPathShape, PersistenceError> {
+    WindowsExecutionPathShape::derive(root, suffix).map_err(execution_directory_error)
+}
+
+pub(super) fn execution_path(root: &Path, suffix: &[&str]) -> Result<PathBuf, PersistenceError> {
+    execution_join_path(root, suffix).map_err(|error| match error {
+        WindowsExecutionError::Capacity(_) => execution_limit(),
+        other => execution_directory_error(other),
+    })
+}
+
+pub(super) fn execution_file_owned(file: &WarehouseFile) -> Result<usize, PersistenceError> {
+    execution_add(
+        std::mem::size_of::<WarehouseFile>(),
+        file.retained_heap_bytes()?,
     )
+}
+
+pub(super) fn execution_file_owned_bound(
+    shape: WindowsExecutionPathShape,
+) -> Result<usize, PersistenceError> {
+    execution_sum(&[
+        std::mem::size_of::<WarehouseFile>(),
+        execution_arc_overhead::<WindowsStableDirectory>()?,
+        shape
+            .directory_owned_bytes()
+            .map_err(execution_directory_error)?,
+    ])
+}
+
+pub(super) fn execution_binding_owned_bound(
+    parent: WindowsExecutionPathShape,
+) -> Result<usize, PersistenceError> {
+    execution_sum(&[
+        std::mem::size_of::<PreparedBinding>(),
+        execution_arc_overhead::<WarehouseFile>()?,
+        execution_file_owned_bound(parent)?,
+        execution_arc_overhead::<parking_lot::Mutex<Option<Arc<WarehouseFile>>>>()?,
+        std::mem::size_of::<parking_lot::Mutex<Option<Arc<WarehouseFile>>>>(),
+    ])
+}
+
+pub(super) fn execution_open_file(path: &Path) -> Result<WarehouseFile, PersistenceError> {
+    WindowsStableFile::open_execution_immutable(path)
+        .map(WarehouseFile)
+        .map_err(execution_directory_error)
+}
+
+pub(super) fn execution_create_file(path: &Path) -> Result<WarehouseFile, PersistenceError> {
+    WindowsStableFile::create_execution_exclusive(path)
+        .map(WarehouseFile)
+        .map_err(execution_directory_error)
+}
+
+pub(super) fn execution_open_checkpoint_head(
+    path: &Path,
+) -> Result<WarehouseFile, PersistenceError> {
+    WindowsStableFile::open_execution_deletable_reader(path)
+        .map(WarehouseFile)
+        .map_err(execution_directory_error)
+}
+
+pub(super) fn execution_open_checkpoint_head_optional(
+    path: &Path,
+) -> Result<Option<WarehouseFile>, PersistenceError> {
+    match execution_open_checkpoint_head(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(PersistenceError::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn execution_open_file_optional(
+    path: &Path,
+) -> Result<Option<WarehouseFile>, PersistenceError> {
+    match execution_open_file(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(PersistenceError::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn execution_open_lock(
+    path: &Path,
+    create: bool,
+) -> Result<WarehouseFile, PersistenceError> {
+    WindowsStableFile::open_execution_lock(path, create)
+        .map(WarehouseFile)
+        .map_err(execution_directory_error)
+}
+
+pub(super) fn execution_create_dirs(path: &Path) -> Result<(), PersistenceError> {
+    execution_create_directories(path).map_err(execution_directory_error)
+}
+
+pub(super) fn execution_sync_dir(path: &Path) -> Result<(), PersistenceError> {
+    execution_sync_directory(path).map_err(execution_directory_error)
+}
+
+// Fixed canonical generation records are parsed and written without serde
+// visitors or a second serialized owner. These bytes match the existing record.
+const EXECUTION_GENERATION_PREFIX: &[u8] = b"{\"format_version\":1,\"generation\":";
+const EXECUTION_GENERATION_HASH: &[u8] = b",\"deterministic_fingerprint\":\"";
+const EXECUTION_GENERATION_MAX: usize =
+    EXECUTION_GENERATION_PREFIX.len() + 20 + EXECUTION_GENERATION_HASH.len() + 64 + 2;
+
+fn execution_hex_matches(digest: &[u8; 32], text: &[u8]) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    text.len() == 64
+        && digest.iter().enumerate().all(|(index, byte)| {
+            text[2 * index] == HEX[usize::from(byte >> 4)]
+                && text[2 * index + 1] == HEX[usize::from(byte & 15)]
+        })
+}
+
+fn execution_generation_digest(generation: u64) -> [u8; 32] {
+    let mut canonical = Canonical::domain(b"alfars.warehouse-publication-generation\0");
+    canonical.u16(WAREHOUSE_FORMAT_VERSION);
+    canonical.u64(generation);
+    canonical.finish()
+}
+
+fn execution_hash_matches(
+    file: &WarehouseFile,
+    expected_length: u64,
+    expected: &str,
+) -> Result<bool, PersistenceError> {
+    if execution_file_length(file)? != expected_length {
+        return Ok(false);
+    }
+    let mut buffer = [0u8; 4096];
+    let mut hasher = Sha256::new();
+    let mut offset = 0u64;
+    while offset < expected_length {
+        let count = usize::try_from((expected_length - offset).min(buffer.len() as u64))
+            .map_err(|_| execution_limit())?;
+        file.execution_read_exact_at(&mut buffer[..count], offset)
+            .map_err(fs_error)?;
+        hasher.update(&buffer[..count]);
+        offset = offset
+            .checked_add(count as u64)
+            .ok_or_else(execution_limit)?;
+    }
+    Ok(execution_hex_matches(
+        &hasher.finalize().into(),
+        expected.as_bytes(),
+    ))
+}
+
+pub(super) fn execution_validate_binding(
+    object: &PreparedObject,
+    path: &Path,
+) -> Result<(), PersistenceError> {
+    let source = execution_open_file(path)?;
+    if source.0.identity() != object.binding.source.0.identity() {
+        return Err(PersistenceError::FingerprintMismatch);
+    }
+    drop(source);
+    let Some(file) = execution_open_checkpoint_head_optional(&object.final_path)? else {
+        return Ok(());
+    };
+    if !execution_hash_matches(&file, object.byte_len, &object.file_sha256)? {
+        return Err(PersistenceError::Collision(
+            "existing immutable object differs".into(),
+        ));
+    }
+    if object
+        .binding
+        .collision
+        .lock()
+        .as_ref()
+        .is_some_and(|held| held.0.identity() == file.0.identity())
+    {
+        return Ok(());
+    }
+    let next = Arc::new(file);
+    let previous = object.binding.collision.lock().replace(next);
+    drop(previous);
+    Ok(())
+}
+
+pub(super) fn execution_promote_immutable(object: &PreparedObject) -> Result<(), PersistenceError> {
+    execution_create_dirs(
+        object
+            .final_path
+            .parent()
+            .ok_or_else(|| integrity("object has no parent"))?,
+    )?;
+    if let Some(file) = execution_open_file_optional(&object.final_path)? {
+        let collision = object.binding.collision.lock();
+        if file.0.identity() != object.binding.source.0.identity()
+            && collision
+                .as_ref()
+                .is_none_or(|held| held.0.identity() != file.0.identity())
+        {
+            return Err(PersistenceError::Conflict(
+                "immutable destination appeared after prevalidation; revalidate before retry"
+                    .into(),
+            ));
+        }
+        if execution_file_length(&file)? != object.byte_len {
+            return Err(PersistenceError::FingerprintMismatch);
+        }
+        return Ok(());
+    }
+    let source = execution_open_file(&object.staged_path)?;
+    if source.0.identity() != object.binding.source.0.identity() {
+        return Err(PersistenceError::FingerprintMismatch);
+    }
+    drop(source);
+    execution_move_verified_file(
+        &object.staged_path,
+        &object.final_path,
+        false,
+        object.binding.source.0.identity(),
+    )
+    .map_err(map_persistence_fs_error)?;
+    let final_file = execution_open_file(&object.final_path)?;
+    if final_file.0.identity() != object.binding.source.0.identity() {
+        return Err(PersistenceError::FingerprintMismatch);
+    }
+    Ok(())
+}
+
+fn execution_write_head(
+    target: &Path,
+    temporary_name: &str,
+    bytes: &[u8],
+) -> Result<(), PersistenceError> {
+    execution_write_verified_atomic_file_with_hook(target, temporary_name, bytes, || {
+        post_head_replace_hook(target, true)
+    })
+    .map_err(map_persistence_fs_error)
+}
+
+pub(super) fn execution_write_checkpoint_head(
+    directory: &Path,
+    bytes: &[u8],
+) -> Result<(), PersistenceError> {
+    let target = execution_path(directory, &["head"])?;
+    execution_write_head(&target, ".head.tmp", bytes)
 }
 
 #[cfg(test)]
 pub(super) fn execution_fail_after_next_head_replacement() {
     tests::FAIL_AFTER_REPLACEMENT.with(|armed| armed.set(true));
 }
+
 #[cfg(test)]
 mod tests {
     use super::super::local_parquet_tests::{config, context, policy_batch, prepare_w1_batch};
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -954,8 +1304,6 @@ mod tests {
             store.execution_verify_initialized().unwrap();
             store
                 .with_execution_writer_lock(|| -> Result<(), PersistenceError> {
-                    // The harness readiness signal is a copy of actual generated
-                    // metadata, outside the admitted operation's owner assertion.
                     fs::copy(
                         store.publication_generation_path(),
                         root.join("child-ready"),
@@ -976,9 +1324,6 @@ mod tests {
         impl Drop for ChildGuard {
             fn drop(&mut self) {
                 if let Some(child) = self.0.as_mut() {
-                    // Cleanup must also run during assertion/IO unwinding. A
-                    // child already exited or reaped can reject either call;
-                    // Drop consumes those errors without a second panic.
                     drop(child.kill());
                     drop(child.wait());
                 }
@@ -1021,6 +1366,7 @@ mod tests {
         fresh.with_execution_writer_lock(|| Ok(())).unwrap();
         fresh.with_writer_lock(|| Ok(())).unwrap();
     }
+
     fn family() -> WarehouseForeignId {
         WarehouseForeignId::parse("f".repeat(64)).unwrap()
     }
@@ -1034,8 +1380,8 @@ mod tests {
     fn block_directory_flush(path: &Path) -> File {
         OpenOptions::new()
             .read(true)
-            .share_mode(SHARE_READ)
-            .custom_flags(0x0200_0000 | OPEN_REPARSE_POINT)
+            .share_mode(alfars_persistence::fs::windows::WINDOWS_SHARE_READ)
+            .custom_flags(0x0200_0000 | 0x0020_0000)
             .open(path)
             .unwrap()
     }
@@ -1146,13 +1492,7 @@ mod tests {
         );
         drop(reader);
 
-        let old_head = WarehouseFile::open(
-            &store.head_path().unwrap(),
-            false,
-            false,
-            SHARE_READ | SHARE_DELETE,
-        )
-        .unwrap();
+        let old_head = open_checkpoint_head(&store.head_path().unwrap()).unwrap();
         let current = store.read_head().unwrap().unwrap();
         let next = prepare_w1_batch(
             &store,
@@ -1179,8 +1519,6 @@ mod tests {
         store.initialize().unwrap();
         assert_eq!(store.read_head().unwrap().unwrap().sequence, 2);
 
-        // Failure after replacement can expose the successor despite an error.
-        // Reopen exact metadata instead of inferring rollback from the result.
         let third = prepare_w1_batch(
             &store,
             policy_batch(&store, &next.successor, &family(), 'd', 4),
@@ -1241,7 +1579,6 @@ mod tests {
             fs::read(actual.join("sentinel")).unwrap(),
             b"storage boundary sentinel"
         );
-        // Remove only the junction entry; never recursively follow its target.
         fs::remove_dir(link).unwrap();
     }
 
@@ -1331,780 +1668,5 @@ mod tests {
             while !audit.next_page(64).unwrap().done {}
             audit.close().unwrap();
         }
-    }
-}
-
-// CR-183a retained owners; acquisition admission is a separate precondition.
-pub(super) fn execution_directory_error(error: WindowsExecutionError) -> PersistenceError {
-    match error {
-        WindowsExecutionError::Capacity(reason) => PersistenceError::LimitExceeded(reason.into()),
-        WindowsExecutionError::Io(error) => execution_io_error(error),
-        WindowsExecutionError::Filesystem(reason) => fs_error(win_error(reason)),
-    }
-}
-
-fn execution_io_error(error: io::Error) -> PersistenceError {
-    if error.kind() == io::ErrorKind::NotFound {
-        PersistenceError::NotFound
-    } else {
-        fs_error(error)
-    }
-}
-
-pub(super) fn execution_identity_scratch_bytes() -> Result<usize, PersistenceError> {
-    alfars_persistence::fs::windows::execution_identity_scratch_bytes()
-        .map_err(execution_directory_error)
-}
-
-pub(super) fn execution_metadata_scratch_bytes() -> Result<usize, PersistenceError> {
-    alfars_persistence::fs::windows::execution_metadata_scratch_bytes()
-        .map_err(execution_directory_error)
-}
-
-pub(super) fn execution_file_length(file: &WarehouseFile) -> Result<u64, PersistenceError> {
-    file.metadata()
-        .map(|metadata| metadata.len())
-        .map_err(fs_error)
-}
-
-fn execution_file_readonly(file: &WarehouseFile) -> Result<bool, PersistenceError> {
-    file.metadata()
-        .map(|metadata| metadata.permissions().readonly())
-        .map_err(fs_error)
-}
-pub(super) fn execution_path_shape(
-    root: &Path,
-    suffix: &[&str],
-) -> Result<WindowsExecutionPathShape, PersistenceError> {
-    WindowsExecutionPathShape::derive(root, suffix).map_err(execution_directory_error)
-}
-
-pub(super) fn execution_path(root: &Path, suffix: &[&str]) -> Result<PathBuf, PersistenceError> {
-    let shape = execution_path_shape(root, suffix)?;
-    let mut path = PathBuf::new();
-    path.try_reserve_exact(shape.path_bytes)
-        .map_err(|_| execution_limit())?;
-    path.push(root);
-    for component in suffix {
-        path.push(component);
-    }
-    Ok(path)
-}
-
-pub(super) fn execution_file_owned(file: &WarehouseFile) -> Result<usize, PersistenceError> {
-    execution_add(
-        std::mem::size_of::<WarehouseFile>(),
-        file.retained_heap_bytes()?,
-    )
-}
-
-pub(super) fn execution_file_owned_bound(
-    shape: WindowsExecutionPathShape,
-) -> Result<usize, PersistenceError> {
-    execution_sum(&[
-        std::mem::size_of::<WarehouseFile>(),
-        execution_arc_overhead::<WindowsStableDirectory>()?,
-        shape
-            .directory_owned_bytes()
-            .map_err(execution_directory_error)?,
-    ])
-}
-
-pub(super) fn execution_binding_owned_bound(
-    parent: WindowsExecutionPathShape,
-) -> Result<usize, PersistenceError> {
-    execution_sum(&[
-        std::mem::size_of::<PreparedBinding>(),
-        execution_arc_overhead::<WarehouseFile>()?,
-        execution_file_owned_bound(parent)?,
-        execution_arc_overhead::<parking_lot::Mutex<Option<Arc<WarehouseFile>>>>()?,
-        std::mem::size_of::<parking_lot::Mutex<Option<Arc<WarehouseFile>>>>(),
-    ])
-}
-
-impl WarehouseFile {
-    fn open_execution(
-        path: &Path,
-        write: bool,
-        create: bool,
-        share: u32,
-    ) -> Result<Self, PersistenceError> {
-        let _shape = execution_path_shape(path, &[])?;
-        let parent_path = path
-            .parent()
-            .ok_or_else(|| integrity("execution file has no parent"))?;
-        let parent = Arc::new(
-            WindowsStableDirectory::open_execution(parent_path)
-                .map_err(execution_directory_error)?,
-        );
-        let file = OpenOptions::new()
-            .read(true)
-            .write(write)
-            .create_new(create)
-            .share_mode(share)
-            .custom_flags(OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(execution_io_error)?;
-        let identity = execution_inspect_physical_object(
-            &file,
-            WindowsNodeKind::File,
-            Some(parent.volume_serial()),
-        )
-        .map_err(execution_directory_error)?;
-        parent
-            .revalidate_execution()
-            .map_err(execution_directory_error)?;
-        Ok(Self {
-            file,
-            parent,
-            identity,
-        })
-    }
-
-    pub(super) fn sync_all_execution(&self) -> Result<(), PersistenceError> {
-        self.file.sync_all().map_err(fs_error)?;
-        self.parent
-            .revalidate_execution()
-            .map_err(execution_directory_error)
-    }
-
-    pub(super) fn sync_parent_execution(&self) -> Result<(), PersistenceError> {
-        self.parent
-            .revalidate_execution()
-            .map_err(execution_directory_error)
-    }
-}
-
-pub(super) fn execution_open_file(path: &Path) -> Result<WarehouseFile, PersistenceError> {
-    WarehouseFile::open_execution(path, false, false, SHARE_READ)
-}
-
-pub(super) fn execution_create_file(path: &Path) -> Result<WarehouseFile, PersistenceError> {
-    WarehouseFile::open_execution(path, true, true, SHARE_READ)
-}
-
-pub(super) fn execution_open_checkpoint_head(
-    path: &Path,
-) -> Result<WarehouseFile, PersistenceError> {
-    WarehouseFile::open_execution(path, false, false, SHARE_READ | SHARE_DELETE)
-}
-
-pub(super) fn execution_open_checkpoint_head_optional(
-    path: &Path,
-) -> Result<Option<WarehouseFile>, PersistenceError> {
-    match execution_open_checkpoint_head(path) {
-        Ok(file) => Ok(Some(file)),
-        Err(PersistenceError::NotFound) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-pub(super) fn execution_open_file_optional(
-    path: &Path,
-) -> Result<Option<WarehouseFile>, PersistenceError> {
-    match execution_open_file(path) {
-        Ok(file) => Ok(Some(file)),
-        Err(PersistenceError::NotFound) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-pub(super) fn execution_open_lock(
-    path: &Path,
-    create: bool,
-) -> Result<WarehouseFile, PersistenceError> {
-    if create {
-        return execution_open_lock_create(path);
-    }
-    WarehouseFile::open_execution(path, true, false, SHARE_READ | SHARE_WRITE)
-}
-
-fn execution_open_lock_create(path: &Path) -> Result<WarehouseFile, PersistenceError> {
-    let _shape = execution_path_shape(path, &[])?;
-    let parent = Arc::new(
-        WindowsStableDirectory::open_execution(
-            path.parent()
-                .ok_or_else(|| integrity("execution lock has no parent"))?,
-        )
-        .map_err(execution_directory_error)?,
-    );
-    let opened = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .share_mode(SHARE_READ | SHARE_WRITE)
-        .custom_flags(OPEN_REPARSE_POINT)
-        .open(path);
-    let file = match opened {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(SHARE_READ | SHARE_WRITE)
-            .custom_flags(OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(fs_error)?,
-        Err(error) => return Err(fs_error(error)),
-    };
-    let identity = execution_inspect_physical_object(
-        &file,
-        WindowsNodeKind::File,
-        Some(parent.volume_serial()),
-    )
-    .map_err(execution_directory_error)?;
-    parent
-        .revalidate_execution()
-        .map_err(execution_directory_error)?;
-    Ok(WarehouseFile {
-        file,
-        parent,
-        identity,
-    })
-}
-
-pub(super) fn execution_create_dirs(path: &Path) -> Result<(), PersistenceError> {
-    let _directory =
-        WindowsStableDirectory::create_all_execution(path).map_err(execution_directory_error)?;
-    Ok(())
-}
-
-pub(super) fn execution_sync_dir(path: &Path) -> Result<(), PersistenceError> {
-    let directory =
-        WindowsStableDirectory::open_execution(path).map_err(execution_directory_error)?;
-    directory
-        .sync_all_execution()
-        .map_err(execution_directory_error)?;
-    Ok(())
-}
-
-impl PreparedBinding {
-    pub(super) fn open_execution(
-        path: &Path,
-        strong: &WarehouseFile,
-    ) -> Result<Self, PersistenceError> {
-        let file = WarehouseFile::open_execution(path, false, false, SHARE_READ | SHARE_DELETE)?;
-        if file.identity != strong.identity {
-            return Err(PersistenceError::FingerprintMismatch);
-        }
-        Ok(Self {
-            source: Arc::new(file),
-            collision: Arc::new(parking_lot::Mutex::new(None)),
-        })
-    }
-}
-
-// Fixed canonical generation records are parsed and written without serde
-// visitors or a second serialized owner. These bytes match the existing record.
-const EXECUTION_GENERATION_PREFIX: &[u8] = b"{\"format_version\":1,\"generation\":";
-const EXECUTION_GENERATION_HASH: &[u8] = b",\"deterministic_fingerprint\":\"";
-const EXECUTION_GENERATION_MAX: usize =
-    EXECUTION_GENERATION_PREFIX.len() + 20 + EXECUTION_GENERATION_HASH.len() + 64 + 2;
-
-fn execution_hex_matches(digest: &[u8; 32], text: &[u8]) -> bool {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    text.len() == 64
-        && digest.iter().enumerate().all(|(index, byte)| {
-            text[2 * index] == HEX[usize::from(byte >> 4)]
-                && text[2 * index + 1] == HEX[usize::from(byte & 15)]
-        })
-}
-
-fn execution_generation_digest(generation: u64) -> [u8; 32] {
-    let mut canonical = Canonical::domain(b"alfars.warehouse-publication-generation\0");
-    canonical.u16(WAREHOUSE_FORMAT_VERSION);
-    canonical.u64(generation);
-    canonical.finish()
-}
-
-fn execution_path_owned(path: &PathBuf) -> Result<usize, PersistenceError> {
-    execution_add(std::mem::size_of::<PathBuf>(), path.capacity())
-}
-
-impl FactorWarehouseStore {
-    pub(super) fn execution_verify_initialized(&self) -> Result<(), PersistenceError> {
-        let root = WindowsStableDirectory::open_execution(&self.inner.canonical_root)
-            .map_err(execution_directory_error)?;
-        {
-            let slot = self.inner.windows_root.lock();
-            if let Some(expected) = slot.as_ref() {
-                if expected.identity() != root.identity() {
-                    return Err(PersistenceError::FingerprintMismatch);
-                }
-                expected
-                    .revalidate_execution()
-                    .map_err(execution_directory_error)?;
-            }
-        }
-        self.execution_reject_authority_marker()?;
-        {
-            let path = execution_path(&self.inner.canonical_root, &["format"])?;
-            let file = execution_open_file(&path)?;
-            let length =
-                usize::try_from(execution_file_length(&file)?).map_err(|_| execution_limit())?;
-            if length != LOCAL_STORE_FORMAT.len() || length > 128 {
-                return Err(integrity("unknown local factor-warehouse format"));
-            }
-            let mut bytes = [0u8; 128];
-            file.execution_read_exact_at(&mut bytes[..length], 0)
-                .map_err(fs_error)?;
-            if &bytes[..length] != LOCAL_STORE_FORMAT.as_bytes() {
-                return Err(integrity("unknown local factor-warehouse format"));
-            }
-        }
-        for name in [
-            "writer.lock",
-            "maintenance.lock",
-            "distributed-authority.lock",
-        ] {
-            let path = execution_path(&self.inner.canonical_root, &["locks", name])?;
-            let file = execution_open_lock(&path, false)?;
-            file.sync_parent_execution()?;
-        }
-        self.execution_read_publication_generation()?;
-        root.revalidate_execution()
-            .map_err(execution_directory_error)?;
-        Ok(())
-    }
-
-    fn execution_reject_authority_marker(&self) -> Result<(), PersistenceError> {
-        let path = execution_path(
-            &self.inner.canonical_root,
-            &["distributed-authority-binding-v1"],
-        )?;
-        match OpenOptions::new()
-            .read(true)
-            .access_mode(READ_ATTRIBUTES)
-            .share_mode(SHARE_READ | SHARE_WRITE | SHARE_DELETE)
-            .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
-            .open(&path)
-        {
-            Ok(file) => {
-                drop(file);
-                Err(PersistenceError::UnsupportedFilesystem(
-                    "Windows local warehouse cannot open a distributed authority root".into(),
-                ))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(fs_error(error)),
-        }
-    }
-
-    fn execution_read_publication_generation(&self) -> Result<u64, PersistenceError> {
-        let path = execution_path(
-            &self.inner.canonical_root,
-            &["heads", "publication-generation.meta"],
-        )?;
-        let file = execution_open_checkpoint_head(&path)?;
-        let length =
-            usize::try_from(execution_file_length(&file)?).map_err(|_| execution_limit())?;
-        if length > EXECUTION_GENERATION_MAX || length > self.inner.config.max_batch_metadata_bytes
-        {
-            return Err(integrity("publication generation exceeds canonical bound"));
-        }
-        let mut bytes = [0u8; EXECUTION_GENERATION_MAX];
-        file.execution_read_exact_at(&mut bytes[..length], 0)
-            .map_err(fs_error)?;
-        let body = bytes[..length]
-            .strip_prefix(EXECUTION_GENERATION_PREFIX)
-            .ok_or_else(|| integrity("noncanonical publication generation"))?;
-        let count = body.iter().take_while(|byte| byte.is_ascii_digit()).count();
-        if count == 0 || count > 20 || (count > 1 && body[0] == b'0') {
-            return Err(integrity("invalid publication generation number"));
-        }
-        let generation = body[..count].iter().try_fold(0u64, |value, digit| {
-            value
-                .checked_mul(10)
-                .and_then(|value| value.checked_add(u64::from(*digit - b'0')))
-                .ok_or_else(|| integrity("publication generation overflow"))
-        })?;
-        let digest = body[count..]
-            .strip_prefix(EXECUTION_GENERATION_HASH)
-            .and_then(|value| value.strip_suffix(b"\"}"))
-            .ok_or_else(|| integrity("noncanonical publication generation fingerprint"))?;
-        if !execution_hex_matches(&execution_generation_digest(generation), digest) {
-            return Err(PersistenceError::FingerprintMismatch);
-        }
-        file.sync_parent_execution()?;
-        Ok(generation)
-    }
-}
-
-fn execution_hash_matches(
-    file: &WarehouseFile,
-    expected_length: u64,
-    expected: &str,
-) -> Result<bool, PersistenceError> {
-    if execution_file_length(file)? != expected_length {
-        return Ok(false);
-    }
-    let mut buffer = [0u8; 4096];
-    let mut hasher = Sha256::new();
-    let mut offset = 0u64;
-    while offset < expected_length {
-        let count = usize::try_from((expected_length - offset).min(buffer.len() as u64))
-            .map_err(|_| execution_limit())?;
-        file.execution_read_exact_at(&mut buffer[..count], offset)
-            .map_err(fs_error)?;
-        hasher.update(&buffer[..count]);
-        offset = offset
-            .checked_add(count as u64)
-            .ok_or_else(execution_limit)?;
-    }
-    Ok(execution_hex_matches(
-        &hasher.finalize().into(),
-        expected.as_bytes(),
-    ))
-}
-
-pub(super) fn execution_validate_binding(
-    object: &PreparedObject,
-    path: &Path,
-) -> Result<(), PersistenceError> {
-    let source = execution_open_file(path)?;
-    if source.identity != object.binding.source.identity {
-        return Err(PersistenceError::FingerprintMismatch);
-    }
-    drop(source);
-    let Some(file) = execution_open_checkpoint_head_optional(&object.final_path)? else {
-        return Ok(());
-    };
-    if !execution_hash_matches(&file, object.byte_len, &object.file_sha256)? {
-        return Err(PersistenceError::Collision(
-            "existing immutable object differs".into(),
-        ));
-    }
-    if object
-        .binding
-        .collision
-        .lock()
-        .as_ref()
-        .is_some_and(|held| held.identity == file.identity)
-    {
-        return Ok(());
-    }
-    let next = Arc::new(file);
-    let previous = object.binding.collision.lock().replace(next);
-    drop(previous);
-    Ok(())
-}
-
-fn execution_move_file(
-    source: &Path,
-    target: &Path,
-    replace: bool,
-    expected: WindowsFileIdentity,
-) -> Result<(), PersistenceError> {
-    let source_parent = WindowsStableDirectory::open_execution(
-        source
-            .parent()
-            .ok_or_else(|| integrity("source has no parent"))?,
-    )
-    .map_err(execution_directory_error)?;
-    let target_parent = WindowsStableDirectory::open_execution(
-        target
-            .parent()
-            .ok_or_else(|| integrity("target has no parent"))?,
-    )
-    .map_err(execution_directory_error)?;
-    if source_parent.volume_serial() != target_parent.volume_serial() {
-        return Err(integrity("warehouse move crosses volumes"));
-    }
-    let source_guard = execution_open_checkpoint_head(source)?;
-    if source_guard.identity != expected {
-        return Err(PersistenceError::FingerprintMismatch);
-    }
-    let target_guard = if replace {
-        execution_open_checkpoint_head_optional(target)?
-    } else {
-        None
-    };
-    if let Some(file) = &target_guard
-        && execution_file_readonly(file)?
-    {
-        return Err(fs_error(io::Error::from(io::ErrorKind::PermissionDenied)));
-    }
-    let moved = if replace {
-        fs::rename(source, target).map_err(fs_error)
-    } else {
-        winsafe::MoveFileEx(
-            path_text(source)?,
-            Some(path_text(target)?),
-            winsafe::co::MOVEFILE::WRITE_THROUGH,
-        )
-        .map_err(|error| fs_error(io::Error::other(error)))
-    };
-    source_parent
-        .revalidate_execution()
-        .map_err(execution_directory_error)?;
-    target_parent
-        .revalidate_execution()
-        .map_err(execution_directory_error)?;
-    moved?;
-    let final_guard = execution_open_file(target)?;
-    if final_guard.identity != expected {
-        return Err(PersistenceError::FingerprintMismatch);
-    }
-    #[cfg(test)]
-    if replace
-        && (target
-            .extension()
-            .is_some_and(|extension| extension == "head")
-            || target.file_name().is_some_and(|name| name == "head"))
-        && tests::FAIL_AFTER_REPLACEMENT.with(|armed| armed.replace(false))
-    {
-        return Err(fs_error(io::Error::other(
-            "injected post-replacement flush failure",
-        )));
-    }
-    source_parent
-        .sync_all_execution()
-        .map_err(execution_directory_error)?;
-    target_parent
-        .sync_all_execution()
-        .map_err(execution_directory_error)
-}
-
-pub(super) fn execution_promote_immutable(object: &PreparedObject) -> Result<(), PersistenceError> {
-    execution_create_dirs(
-        object
-            .final_path
-            .parent()
-            .ok_or_else(|| integrity("object has no parent"))?,
-    )?;
-    if let Some(file) = execution_open_file_optional(&object.final_path)? {
-        let collision = object.binding.collision.lock();
-        if file.identity != object.binding.source.identity
-            && collision
-                .as_ref()
-                .is_none_or(|held| held.identity != file.identity)
-        {
-            return Err(PersistenceError::Conflict(
-                "immutable destination appeared after prevalidation; revalidate before retry"
-                    .into(),
-            ));
-        }
-        if execution_file_length(&file)? != object.byte_len {
-            return Err(PersistenceError::FingerprintMismatch);
-        }
-        return Ok(());
-    }
-    let source = execution_open_file(&object.staged_path)?;
-    if source.identity != object.binding.source.identity {
-        return Err(PersistenceError::FingerprintMismatch);
-    }
-    drop(source);
-    execution_move_file(
-        &object.staged_path,
-        &object.final_path,
-        false,
-        object.binding.source.identity,
-    )?;
-    let final_file = execution_open_file(&object.final_path)?;
-    if final_file.identity != object.binding.source.identity {
-        return Err(PersistenceError::FingerprintMismatch);
-    }
-    Ok(())
-}
-
-fn execution_remove_file_optional(path: &Path) -> Result<(), PersistenceError> {
-    let Some(file) = execution_open_checkpoint_head_optional(path)? else {
-        return Ok(());
-    };
-    fs::remove_file(path).map_err(fs_error)?;
-    file.parent
-        .sync_all_execution()
-        .map_err(execution_directory_error)
-}
-
-fn execution_write_head(
-    target: &Path,
-    temporary_name: &str,
-    bytes: &[u8],
-) -> Result<(), PersistenceError> {
-    let parent_path = target
-        .parent()
-        .ok_or_else(|| integrity("head has no parent"))?;
-    let parent =
-        WindowsStableDirectory::open_execution(parent_path).map_err(execution_directory_error)?;
-    let temporary = execution_path(parent_path, &[temporary_name])?;
-    execution_remove_file_optional(&temporary)?;
-    let mut file = execution_create_file(&temporary)?;
-    file.write_all(bytes).map_err(fs_error)?;
-    file.sync_all_execution()?;
-    let identity = file.identity;
-    drop(file);
-    execution_move_file(&temporary, target, true, identity)?;
-    parent
-        .sync_all_execution()
-        .map_err(execution_directory_error)
-}
-
-pub(super) fn execution_write_checkpoint_head(
-    directory: &Path,
-    bytes: &[u8],
-) -> Result<(), PersistenceError> {
-    let target = execution_path(directory, &["head"])?;
-    execution_write_head(&target, ".head.tmp", bytes)
-}
-
-impl FactorWarehouseStore {
-    pub(super) fn advance_execution_publication_generation(&self) -> Result<(), PersistenceError> {
-        let next = self
-            .execution_read_publication_generation()?
-            .checked_add(1)
-            .ok_or_else(|| integrity("publication generation overflow"))?;
-        let mut output = [0u8; EXECUTION_GENERATION_MAX];
-        let mut digits = [0u8; 20];
-        let mut value = next;
-        let mut begin = digits.len();
-        loop {
-            begin -= 1;
-            digits[begin] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
-        }
-        let mut position = 0;
-        for slice in [
-            EXECUTION_GENERATION_PREFIX,
-            &digits[begin..],
-            EXECUTION_GENERATION_HASH,
-        ] {
-            output[position..position + slice.len()].copy_from_slice(slice);
-            position += slice.len();
-        }
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        for byte in execution_generation_digest(next) {
-            output[position] = HEX[usize::from(byte >> 4)];
-            output[position + 1] = HEX[usize::from(byte & 15)];
-            position += 2;
-        }
-        output[position..position + 2].copy_from_slice(b"\"}");
-        position += 2;
-        if position > self.inner.config.max_batch_metadata_bytes {
-            return Err(execution_limit());
-        }
-        let target = execution_path(
-            &self.inner.canonical_root,
-            &["heads", "publication-generation.meta"],
-        )?;
-        execution_write_head(&target, ".publication-generation.tmp", &output[..position])
-    }
-}
-
-impl FactorWarehouseStore {
-    fn execution_validate_heads_directory_shape(&self) -> Result<(), PersistenceError> {
-        let path = execution_path(&self.inner.canonical_root, &["heads"])?;
-        let parent =
-            WindowsStableDirectory::open_execution(&path).map_err(execution_directory_error)?;
-        for entry in fs::read_dir(&path).map_err(fs_error)? {
-            let entry = entry.map_err(fs_error)?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| integrity("non-Unicode head name"))?;
-            let namespace_head = name.strip_suffix(".head").is_some_and(|id| {
-                id.len() == 64
-                    && id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            });
-            if !matches!(
-                name.as_str(),
-                "publication-generation.meta"
-                    | ".publication-generation.tmp"
-                    | ".namespace-head.tmp"
-            ) && !namespace_head
-            {
-                return Err(integrity("heads directory contains a foreign entry"));
-            }
-            let member = execution_path(&path, &[&name])?;
-            let _file = execution_open_checkpoint_head(&member)?;
-        }
-        parent
-            .revalidate_execution()
-            .map_err(execution_directory_error)
-    }
-
-    pub(super) fn with_execution_writer_lock<T>(
-        &self,
-        operation: impl FnOnce() -> Result<T, PersistenceError>,
-    ) -> Result<T, PersistenceError> {
-        let root = WindowsStableDirectory::open_execution(&self.inner.canonical_root)
-            .map_err(execution_directory_error)?;
-        {
-            let cached = self.inner.windows_root.lock();
-            if let Some(expected) = cached.as_ref() {
-                if expected.identity() != root.identity() {
-                    return Err(PersistenceError::FingerprintMismatch);
-                }
-                expected
-                    .revalidate_execution()
-                    .map_err(execution_directory_error)?;
-            }
-        }
-        let authority_path = execution_path(
-            &self.inner.canonical_root,
-            &["locks", "distributed-authority.lock"],
-        )?;
-        let authority = execution_open_lock(&authority_path, false)?;
-        authority
-            .try_lock_shared()
-            .map_err(|error| lock_error(error, true))?;
-        self.execution_reject_authority_marker()?;
-        let writer_path = execution_path(&self.inner.canonical_root, &["locks", "writer.lock"])?;
-        let writer = execution_open_lock(&writer_path, false)?;
-        writer
-            .try_lock()
-            .map_err(|error| lock_error(error, false))?;
-        self.execution_validate_heads_directory_shape()?;
-        for name in [".publication-generation.tmp", ".namespace-head.tmp"] {
-            let temporary = execution_path(&self.inner.canonical_root, &["heads", name])?;
-            execution_remove_file_optional(&temporary)?;
-        }
-        let result = operation();
-        root.revalidate_execution()
-            .map_err(execution_directory_error)?;
-        drop(writer);
-        drop(authority);
-        drop(root);
-        result
-    }
-}
-impl WarehouseFile {
-    pub(super) fn retained_heap_bytes(&self) -> Result<usize, PersistenceError> {
-        execution_add(
-            execution_arc_overhead::<WindowsStableDirectory>()?,
-            self.parent
-                .retained_allocation_bytes()
-                .map_err(|error| fs_error(win_error(error)))?,
-        )
-    }
-}
-
-impl PreparedBinding {
-    pub(super) fn retained_heap_bytes(&self) -> Result<usize, PersistenceError> {
-        let mut bytes = execution_sum(&[
-            execution_arc_overhead::<WarehouseFile>()?,
-            std::mem::size_of::<WarehouseFile>(),
-            self.source.retained_heap_bytes()?,
-            execution_arc_overhead::<parking_lot::Mutex<Option<Arc<WarehouseFile>>>>()?,
-            std::mem::size_of::<parking_lot::Mutex<Option<Arc<WarehouseFile>>>>(),
-        ])?;
-        let collision = self.collision.lock();
-        if let Some(file) = collision.as_ref() {
-            if !Arc::ptr_eq(file, &self.source) {
-                bytes = execution_sum(&[
-                    bytes,
-                    execution_arc_overhead::<WarehouseFile>()?,
-                    std::mem::size_of::<WarehouseFile>(),
-                ])?;
-                if !Arc::ptr_eq(&file.parent, &self.source.parent) {
-                    bytes = execution_add(bytes, file.retained_heap_bytes()?)?;
-                }
-            }
-        }
-        Ok(bytes)
     }
 }

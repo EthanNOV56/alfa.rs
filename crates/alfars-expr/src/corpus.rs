@@ -11,8 +11,6 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 #[cfg(unix)]
-use std::io::{Seek, SeekFrom};
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -2194,222 +2192,53 @@ fn validate_direct_source_root(path: &Path, label: &str) -> Result<PathBuf, Fact
 }
 
 #[cfg(unix)]
-fn source_directory_flags() -> rustix::fs::OFlags {
-    rustix::fs::OFlags::RDONLY
-        | rustix::fs::OFlags::DIRECTORY
-        | rustix::fs::OFlags::NOFOLLOW
-        | rustix::fs::OFlags::CLOEXEC
-}
-
-#[cfg(unix)]
-fn same_source_file_snapshot(left: &rustix::fs::Stat, right: &rustix::fs::Stat) -> bool {
-    (
-        left.st_dev,
-        left.st_ino,
-        left.st_mode,
-        left.st_nlink,
-        left.st_size,
-        left.st_mtime,
-        left.st_mtime_nsec,
-        left.st_ctime,
-        left.st_ctime_nsec,
-    ) == (
-        right.st_dev,
-        right.st_ino,
-        right.st_mode,
-        right.st_nlink,
-        right.st_size,
-        right.st_mtime,
-        right.st_mtime_nsec,
-        right.st_ctime,
-        right.st_ctime_nsec,
-    )
-}
-
-#[cfg(unix)]
-#[allow(clippy::unnecessary_cast)]
-#[inline]
-fn stat_identity(stat: &rustix::fs::Stat) -> (u64, u64) {
-    (stat.st_dev as u64, stat.st_ino as u64)
-}
-
-#[cfg(unix)]
-fn revalidate_source_directory_chain(
-    directories: &[std::os::fd::OwnedFd],
-    identities: &[(u64, u64)],
-    bindings: &[OsString],
-    label: &str,
-) -> Result<(), FactorError> {
-    if directories.len() != identities.len() || bindings.len() + 1 != directories.len() {
-        return Err(contract_error(format!(
-            "{label} retained directory chain is inconsistent"
-        )));
-    }
-    for (directory, expected) in directories.iter().zip(identities) {
-        let observed = rustix::fs::fstat(directory)
-            .map_err(|error| io_error(&format!("fstat retained {label} directory"), error))?;
-        if rustix::fs::FileType::from_raw_mode(observed.st_mode) != rustix::fs::FileType::Directory
-            || stat_identity(&observed) != *expected
-        {
-            return Err(contract_error(format!(
-                "{label} retained directory identity changed while being read"
-            )));
+fn map_unix_source_error(label: &str, error: alfars_persistence::PersistenceError) -> FactorError {
+    match error {
+        alfars_persistence::PersistenceError::InvalidConfig(detail)
+        | alfars_persistence::PersistenceError::Integrity(detail) => {
+            contract_error(format!("{label}: {detail}"))
         }
+        alfars_persistence::PersistenceError::NotFound => io_error(
+            &format!("open {label}"),
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        ),
+        other => io_error(&format!("access {label}"), std::io::Error::other(other)),
     }
-    for (index, name) in bindings.iter().enumerate() {
-        let rebound = rustix::fs::statat(
-            &directories[index],
-            name,
-            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .map_err(|error| io_error(&format!("revalidate {label} directory binding"), error))?;
-        if rustix::fs::FileType::from_raw_mode(rebound.st_mode) != rustix::fs::FileType::Directory
-            || stat_identity(&rebound) != identities[index + 1]
-        {
-            return Err(contract_error(format!(
-                "{label} directory binding changed or became a symlink while being read"
-            )));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
 struct StableSourceRoot {
-    directories: Vec<std::os::fd::OwnedFd>,
-    identities: Vec<(u64, u64)>,
-    bindings: Vec<OsString>,
+    chain: alfars_persistence::fs::unix::UnixDirectoryChain,
 }
 
 #[cfg(unix)]
 impl StableSourceRoot {
     fn open(root: &Path, label: &str) -> Result<Self, FactorError> {
-        if !root.is_absolute()
-            || root
-                .components()
-                .any(|component| !matches!(component, Component::RootDir | Component::Normal(_)))
-        {
-            return Err(contract_error(format!(
-                "{label} must be a normalized absolute path"
-            )));
-        }
-        let anchor = rustix::fs::openat(
-            rustix::fs::CWD,
-            Path::new("/"),
-            source_directory_flags(),
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|error| io_error(&format!("open {label} filesystem anchor"), error))?;
-        let anchor_stat = rustix::fs::fstat(&anchor)
-            .map_err(|error| io_error(&format!("fstat {label} filesystem anchor"), error))?;
-        if rustix::fs::FileType::from_raw_mode(anchor_stat.st_mode)
-            != rustix::fs::FileType::Directory
-        {
-            return Err(contract_error(format!(
-                "{label} filesystem anchor is not a directory"
-            )));
-        }
-        let mut context = Self {
-            directories: vec![anchor],
-            identities: vec![stat_identity(&anchor_stat)],
-            bindings: Vec::new(),
-        };
-        for component in root.components() {
-            let name = match component {
-                Component::RootDir => continue,
-                Component::Normal(name) => name.to_os_string(),
-                _ => unreachable!("the source root was lexically validated"),
-            };
-            let next = rustix::fs::openat(
-                context
-                    .directories
-                    .last()
-                    .expect("source root anchor is retained"),
-                &name,
-                source_directory_flags(),
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(|error| {
-                if error == rustix::io::Errno::LOOP || error == rustix::io::Errno::NOTDIR {
-                    contract_error(format!(
-                        "{label} uses a symlink or non-directory in its directory chain"
-                    ))
-                } else {
-                    io_error(&format!("open {label} directory component"), error)
-                }
-            })?;
-            let stat = rustix::fs::fstat(&next)
-                .map_err(|error| io_error(&format!("fstat {label} directory component"), error))?;
-            if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
-            {
-                return Err(contract_error(format!(
-                    "{label} has a non-directory component"
-                )));
-            }
-            context.bindings.push(name);
-            context.identities.push(stat_identity(&stat));
-            context.directories.push(next);
-        }
-        context.revalidate(label)?;
-        Ok(context)
-    }
-
-    fn root_fd(&self) -> &std::os::fd::OwnedFd {
-        self.directories
-            .last()
-            .expect("source root anchor is retained")
+        let chain = alfars_persistence::fs::unix::UnixDirectoryChain::open(root)
+            .map_err(|error| map_unix_source_error(label, error))?;
+        Ok(Self { chain })
     }
 
     fn revalidate(&self, label: &str) -> Result<(), FactorError> {
-        revalidate_source_directory_chain(
-            &self.directories,
-            &self.identities,
-            &self.bindings,
-            label,
-        )
+        self.chain
+            .revalidate()
+            .map_err(|error| map_unix_source_error(label, error))
     }
 
     fn inventory(&self, label: &str) -> Result<HashSet<String>, FactorError> {
-        self.revalidate(label)?;
-        let scan_fd = rustix::fs::openat(
-            self.root_fd(),
-            ".",
-            source_directory_flags(),
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|error| io_error(&format!("open {label} inventory descriptor"), error))?;
-        let scan_stat = rustix::fs::fstat(&scan_fd)
-            .map_err(|error| io_error(&format!("fstat {label} inventory descriptor"), error))?;
-        if stat_identity(&scan_stat)
-            != *self
-                .identities
-                .last()
-                .expect("source root identity is retained")
-        {
-            return Err(contract_error(format!(
-                "{label} inventory descriptor differs from the retained root"
-            )));
-        }
-        let mut directory = rustix::fs::Dir::read_from(scan_fd)
-            .map_err(|error| io_error(&format!("enumerate {label}"), error))?;
+        let entries = self
+            .chain
+            .list_utf8_entries()
+            .map_err(|error| map_unix_source_error(label, error))?;
         let mut names = HashSet::new();
-        for entry in &mut directory {
-            let entry = entry.map_err(|error| io_error(&format!("read {label} entry"), error))?;
-            let name = entry
-                .file_name()
-                .to_str()
-                .map_err(|_| contract_error(format!("{label} has a non-UTF-8 filename")))?;
-            if matches!(name, "." | "..") {
-                continue;
-            }
-            normalize_source_relative(name, &format!("{label} entry"))?;
-            if !names.insert(name.to_string()) {
+        for name in entries {
+            normalize_source_relative(&name, &format!("{label} entry"))?;
+            if !names.insert(name) {
                 return Err(contract_error(format!(
                     "{label} contains duplicate path spellings"
                 )));
             }
         }
-        self.revalidate(label)?;
         Ok(names)
     }
 
@@ -2422,141 +2251,19 @@ impl StableSourceRoot {
     where
         F: FnOnce(),
     {
-        self.revalidate(label)?;
         let relative = normalize_source_relative(relative_path, &format!("{label}.path"))?;
         let components = relative
             .components()
             .map(|component| match component {
-                Component::Normal(name) => name.to_os_string(),
-                _ => unreachable!("normalize_source_relative returned only normal components"),
+                Component::Normal(name) => Ok(name),
+                _ => Err(contract_error(format!(
+                    "{label}.path contains a non-normal component"
+                ))),
             })
-            .collect::<Vec<_>>();
-        let (file_name, relative_directories) = components
-            .split_last()
-            .ok_or_else(|| contract_error(format!("{label} path is empty")))?;
-        let root_copy = rustix::fs::openat(
-            self.root_fd(),
-            ".",
-            source_directory_flags(),
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|error| io_error(&format!("duplicate {label} root descriptor"), error))?;
-        let root_stat = rustix::fs::fstat(&root_copy)
-            .map_err(|error| io_error(&format!("fstat duplicated {label} root"), error))?;
-        if stat_identity(&root_stat)
-            != *self
-                .identities
-                .last()
-                .expect("source root identity is retained")
-        {
-            return Err(contract_error(format!(
-                "{label} duplicated root identity differs"
-            )));
-        }
-        let mut directories = vec![root_copy];
-        let mut identities = vec![stat_identity(&root_stat)];
-        let mut bindings = Vec::with_capacity(relative_directories.len());
-        for name in relative_directories {
-            let next = rustix::fs::openat(
-                directories
-                    .last()
-                    .expect("relative source root is retained"),
-                name,
-                source_directory_flags(),
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(|error| {
-                if error == rustix::io::Errno::LOOP || error == rustix::io::Errno::NOTDIR {
-                    contract_error(format!(
-                        "{label} uses a symlink or non-directory in its directory chain"
-                    ))
-                } else {
-                    io_error(&format!("open {label} directory component"), error)
-                }
-            })?;
-            let stat = rustix::fs::fstat(&next)
-                .map_err(|error| io_error(&format!("fstat {label} directory component"), error))?;
-            if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
-            {
-                return Err(contract_error(format!(
-                    "{label} has a non-directory intermediate component"
-                )));
-            }
-            bindings.push(name.clone());
-            identities.push(stat_identity(&stat));
-            directories.push(next);
-        }
-
-        let parent = directories
-            .last()
-            .expect("relative source root is retained");
-        let descriptor = rustix::fs::openat(
-            parent,
-            file_name,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::NONBLOCK
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|error| {
-            if error == rustix::io::Errno::LOOP {
-                contract_error(format!("{label} uses a symlink instead of a direct file"))
-            } else {
-                io_error(&format!("open {label} relative to retained parent"), error)
-            }
-        })?;
-        let before = rustix::fs::fstat(&descriptor)
-            .map_err(|error| io_error(&format!("fstat opened {label}"), error))?;
-        if rustix::fs::FileType::from_raw_mode(before.st_mode) != rustix::fs::FileType::RegularFile
-        {
-            return Err(contract_error(format!(
-                "{label} is not a direct regular file"
-            )));
-        }
-        if before.st_nlink != 1 {
-            return Err(contract_error(format!(
-                "{label} is a hard-link alias instead of a unique file"
-            )));
-        }
-        let mut file = File::from(descriptor);
-        after_open();
-        self.revalidate(label)?;
-        revalidate_source_directory_chain(&directories, &identities, &bindings, label)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|error| io_error(&format!("read {label}"), error))?;
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| io_error(&format!("rewind {label}"), error))?;
-        let mut repeated = Vec::new();
-        file.read_to_end(&mut repeated)
-            .map_err(|error| io_error(&format!("reread {label}"), error))?;
-
-        let after = rustix::fs::fstat(&file)
-            .map_err(|error| io_error(&format!("fstat {label} after read"), error))?;
-        if after.st_nlink != 1 {
-            return Err(contract_error(format!(
-                "{label} acquired a hard-link alias while being read"
-            )));
-        }
-        if !same_source_file_snapshot(&before, &after) || bytes != repeated {
-            return Err(contract_error(format!(
-                "{label} changed descriptor identity, metadata, or bytes while being read"
-            )));
-        }
-        let rebound = rustix::fs::statat(parent, file_name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|error| io_error(&format!("revalidate {label} final binding"), error))?;
-        if rustix::fs::FileType::from_raw_mode(rebound.st_mode) != rustix::fs::FileType::RegularFile
-            || rebound.st_nlink != 1
-            || !same_source_file_snapshot(&after, &rebound)
-        {
-            return Err(contract_error(format!(
-                "{label} final binding changed, became an alias, or became a symlink while being read"
-            )));
-        }
-        revalidate_source_directory_chain(&directories, &identities, &bindings, label)?;
-        self.revalidate(label)?;
-        Ok(bytes)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.chain
+            .read_regular_file_verified_with_hook(&components, after_open)
+            .map_err(|error| map_unix_source_error(label, error))
     }
 
     fn read(&self, relative_path: &str, label: &str) -> Result<Vec<u8>, FactorError> {
@@ -5009,6 +4716,7 @@ fn canonical_toml<T: serde::Serialize>(value: &T, label: &str) -> Result<Vec<u8>
     Ok(text.into_bytes())
 }
 
+#[cfg(unix)]
 #[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct SharedRunLockWire {
@@ -5020,61 +4728,8 @@ struct SharedRunLockWire {
 }
 
 struct SharedRunLock {
-    path: PathBuf,
-    parent: File,
-    file: File,
-    released: bool,
-}
-
-#[cfg(unix)]
-fn verify_shared_lock_inode(path: &Path, parent: &File, file: &File) -> Result<(), FactorError> {
-    let parent_path = path
-        .parent()
-        .ok_or_else(|| contract_error("shared run lock has no parent"))?;
-    let filename = path
-        .file_name()
-        .ok_or_else(|| contract_error("shared run lock has no filename"))?;
-    let parent_descriptor_metadata = parent
-        .metadata()
-        .map_err(|error| io_error("stat shared run lock parent descriptor", error))?;
-    let parent_path_metadata = fs::symlink_metadata(parent_path)
-        .map_err(|error| io_error("stat shared run lock parent path", error))?;
-    if !parent_descriptor_metadata.is_dir()
-        || !parent_path_metadata.is_dir()
-        || parent_path_metadata.file_type().is_symlink()
-        || parent_descriptor_metadata.dev() != parent_path_metadata.dev()
-        || parent_descriptor_metadata.ino() != parent_path_metadata.ino()
-    {
-        return Err(contract_error(
-            "shared corpus run lock parent inode changed or aliases a symlink",
-        ));
-    }
-    let descriptor_metadata = file
-        .metadata()
-        .map_err(|error| io_error("stat shared run lock descriptor", error))?;
-    let relative_metadata =
-        rustix::fs::statat(parent, filename, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|error| io_error("stat shared run lock relative path", error))?;
-    let path_metadata =
-        fs::symlink_metadata(path).map_err(|error| io_error("stat shared run lock path", error))?;
-    if !descriptor_metadata.is_file()
-        || !path_metadata.is_file()
-        || path_metadata.file_type().is_symlink()
-        || rustix::fs::FileType::from_raw_mode(relative_metadata.st_mode)
-            != rustix::fs::FileType::RegularFile
-        || descriptor_metadata.nlink() != 1
-        || path_metadata.nlink() != 1
-        || relative_metadata.st_nlink as u64 != 1
-        || descriptor_metadata.dev() != path_metadata.dev()
-        || descriptor_metadata.ino() != path_metadata.ino()
-        || descriptor_metadata.dev() != relative_metadata.st_dev as u64
-        || descriptor_metadata.ino() != relative_metadata.st_ino as u64
-    {
-        return Err(contract_error(
-            "shared corpus run lock is not one direct regular inode",
-        ));
-    }
-    Ok(())
+    #[cfg(unix)]
+    inner: alfars_persistence::fs::unix::UnixBoundLockFile,
 }
 
 impl SharedRunLock {
@@ -5086,58 +4741,22 @@ impl SharedRunLock {
     ) -> Result<Self, FactorError> {
         require_sha256(contract_sha256, "shared run lock contract_sha256")?;
         let path = canonical_future_cli_path(path, "--run-lock")?;
-        let parent = path
-            .parent()
-            .ok_or_else(|| contract_error("shared run lock has no parent"))?;
-        let filename = path
-            .file_name()
-            .ok_or_else(|| contract_error("shared run lock has no filename"))?;
-        let parent_descriptor = rustix::fs::open(
-            parent,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|error| io_error("open shared run lock parent", error))?;
-        let parent_file = File::from(parent_descriptor);
-        let descriptor = rustix::fs::openat(
-            &parent_file,
-            filename,
-            rustix::fs::OFlags::RDWR
-                | rustix::fs::OFlags::CREATE
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )
-        .map_err(|error| {
-            if error == rustix::io::Errno::LOOP {
-                contract_error(format!(
-                    "shared corpus run lock aliases a symlink: {}",
+        let mut inner =
+            alfars_persistence::fs::unix::UnixBoundLockFile::acquire_exclusive_nonblocking(&path)
+                .map_err(|error| match error {
+                alfars_persistence::PersistenceError::Busy(_) => contract_error(format!(
+                    "shared corpus run lock is already held: {}",
                     path.display()
-                ))
-            } else {
-                io_error("open shared corpus run lock", error)
-            }
-        })?;
-        let mut file = File::from(descriptor);
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
-            |error| {
-                if error == rustix::io::Errno::WOULDBLOCK
-                    || error == rustix::io::Errno::AGAIN
-                    || error == rustix::io::Errno::ACCESS
-                {
-                    contract_error(format!(
-                        "shared corpus run lock is already held: {}",
-                        path.display()
-                    ))
-                } else {
-                    io_error("acquire shared corpus run lock", error)
+                )),
+                alfars_persistence::PersistenceError::Integrity(detail)
+                | alfars_persistence::PersistenceError::InvalidConfig(detail) => {
+                    contract_error(format!("shared corpus run lock: {detail}"))
                 }
-            },
-        )?;
-        verify_shared_lock_inode(&path, &parent_file, &file)?;
+                other => io_error(
+                    "acquire shared corpus run lock",
+                    std::io::Error::other(other),
+                ),
+            })?;
         let wire = SharedRunLockWire {
             schema_version: 1,
             tool_identity: tool_identity.to_string(),
@@ -5146,21 +4765,19 @@ impl SharedRunLock {
             owner_pid: u64::from(std::process::id()),
         };
         let bytes = canonical_toml(&wire, "shared corpus run lock")?;
-        file.set_len(0)
-            .and_then(|_| file.seek(SeekFrom::Start(0)))
-            .and_then(|_| file.write_all(&bytes))
-            .and_then(|_| file.sync_all())
-            .map_err(|error| io_error("rewrite shared corpus run lock", error))?;
-        parent_file
-            .sync_all()
-            .map_err(|error| io_error("fsync shared run lock parent", error))?;
-        verify_shared_lock_inode(&path, &parent_file, &file)?;
-        Ok(Self {
-            path,
-            parent: parent_file,
-            file,
-            released: false,
-        })
+        inner
+            .write_payload_durable(&bytes)
+            .map_err(|error| match error {
+                alfars_persistence::PersistenceError::Integrity(detail)
+                | alfars_persistence::PersistenceError::InvalidConfig(detail) => {
+                    contract_error(format!("shared corpus run lock: {detail}"))
+                }
+                other => io_error(
+                    "rewrite shared corpus run lock",
+                    std::io::Error::other(other),
+                ),
+            })?;
+        Ok(Self { inner })
     }
 
     #[cfg(not(unix))]
@@ -5174,38 +4791,24 @@ impl SharedRunLock {
         ))
     }
 
-    #[cfg(unix)]
-    fn release_inner(&mut self) -> Result<(), FactorError> {
-        if self.released {
-            return Ok(());
+    fn release(self) -> Result<(), FactorError> {
+        #[cfg(unix)]
+        {
+            self.inner.release().map_err(|error| match error {
+                alfars_persistence::PersistenceError::Integrity(detail) => {
+                    contract_error(format!("shared corpus run lock: {detail}"))
+                }
+                other => io_error(
+                    "release shared corpus run lock",
+                    std::io::Error::other(other),
+                ),
+            })
         }
-        verify_shared_lock_inode(&self.path, &self.parent, &self.file)
-            .map_err(|_| contract_error("shared corpus run lock inode changed before release"))?;
-        self.parent
-            .sync_all()
-            .map_err(|error| io_error("fsync shared run lock release", error))?;
-        rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock)
-            .map_err(|error| io_error("release shared corpus run lock", error))?;
-        self.released = true;
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    fn release_inner(&mut self) -> Result<(), FactorError> {
-        Err(contract_error(
-            "shared corpus run locking is unavailable on this platform",
-        ))
-    }
-
-    fn release(mut self) -> Result<(), FactorError> {
-        self.release_inner()
-    }
-}
-
-impl Drop for SharedRunLock {
-    fn drop(&mut self) {
-        if !self.released {
-            let _ = self.release_inner();
+        #[cfg(not(unix))]
+        {
+            Err(contract_error(
+                "shared corpus run locking is unavailable on this platform",
+            ))
         }
     }
 }
@@ -6059,14 +5662,15 @@ fn artifact_tree_bytes(path: &Path) -> Result<u64, FactorError> {
 fn filesystem_free_bytes(path: &Path) -> Result<u64, FactorError> {
     #[cfg(unix)]
     {
-        let stats = rustix::fs::statvfs(path)
-            .map_err(|error| io_error("query Rust artifact filesystem", error))?;
-        stats
-            .f_bavail
-            .checked_mul(stats.f_frsize)
-            .ok_or_else(|| FactorError::ResourceLimit {
-                detail: "filesystem free-space arithmetic overflow".to_string(),
-            })
+        alfars_persistence::fs::unix::statvfs_free_bytes(path).map_err(|error| match error {
+            alfars_persistence::PersistenceError::LimitExceeded(detail) => {
+                FactorError::ResourceLimit { detail }
+            }
+            other => io_error(
+                "query Rust artifact filesystem",
+                std::io::Error::other(other),
+            ),
+        })
     }
     #[cfg(windows)]
     {

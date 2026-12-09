@@ -5,10 +5,8 @@
 //! `execution`; secrets and graph-private request ids never enter MineRun.
 
 use std::fmt;
-#[cfg(target_os = "linux")]
-use std::fs::File;
 use std::io::Read;
-#[cfg(target_os = "linux")]
+#[cfg(any(unix, windows))]
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -32,7 +30,7 @@ pub const SYSTEM_PROMPT: &str = "You generate quantitative factor expressions fo
 #[cfg(test)]
 #[path = "provider_v1_witness.rs"]
 mod v1_compatibility_witness;
-#[cfg(target_os = "linux")]
+#[cfg(any(unix, windows))]
 const MAX_SECRET_BYTES: usize = 16_384;
 const MAX_EXPR_DEPTH: usize = 6;
 
@@ -274,41 +272,32 @@ impl Secret {
 }
 
 pub fn load_secret(locator: &str) -> Result<Secret, ExternalRuntimeError> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = locator;
         Err(ExternalRuntimeError::Invalid(
             "external credential loader is unsupported on this platform",
         ))
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(unix, windows))]
     {
-        use std::os::unix::fs::MetadataExt;
+        use alfars_persistence::fs::credential::{CredentialReadPolicy, read_secret_bytes};
+
+        const POLICY: CredentialReadPolicy = CredentialReadPolicy {
+            max_bytes: MAX_SECRET_BYTES,
+            allowed_unix_modes: &[0o400, 0o600],
+            require_same_owner: true,
+            reject_nul_bytes: true,
+        };
+
         let path = expand_home(locator)?;
-        let fd = rustix::fs::open(
-            &path,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NOFOLLOW,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|_| ExternalRuntimeError::Invalid("credential open failed"))?;
-        let mut file = File::from(fd);
-        let metadata = file
-            .metadata()
-            .map_err(|_| ExternalRuntimeError::Invalid("credential metadata failed"))?;
-        let mode = metadata.mode() & 0o777;
-        if !metadata.is_file()
-            || metadata.nlink() != 1
-            || metadata.uid() != rustix::process::geteuid().as_raw()
-            || (mode != 0o400 && mode != 0o600)
-        {
-            return Err(ExternalRuntimeError::Invalid(
-                "credential ownership or mode rejected",
-            ));
-        }
-        let bytes = read_bounded(&mut file, MAX_SECRET_BYTES)?;
-        if bytes.contains(&0) {
-            return Err(ExternalRuntimeError::Invalid("credential contains NUL"));
-        }
+        let raw = read_secret_bytes(&path, &POLICY).map_err(|error| match error {
+            PersistenceError::LimitExceeded(_) => {
+                ExternalRuntimeError::Resource("bounded input exceeds cap")
+            }
+            _ => ExternalRuntimeError::Invalid("credential open, ownership, or mode rejected"),
+        })?;
+        let bytes = raw.as_slice();
         let start = bytes.iter().position(|byte| !byte.is_ascii_whitespace());
         let end = bytes.iter().rposition(|byte| !byte.is_ascii_whitespace());
         let (Some(start), Some(end)) = (start, end) else {
@@ -705,17 +694,35 @@ fn read_bounded(reader: impl Read, cap: usize) -> Result<Vec<u8>, ExternalRuntim
     Ok(bytes)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(unix, windows))]
 fn expand_home(locator: &str) -> Result<PathBuf, ExternalRuntimeError> {
-    if locator == "~" || locator.starts_with("~/") {
-        let root = std::env::var_os("HOME")
+    let home_subpath = if locator == "~" {
+        Some("")
+    } else {
+        #[cfg(windows)]
+        {
+            locator
+                .strip_prefix("~/")
+                .or_else(|| locator.strip_prefix("~\\"))
+        }
+        #[cfg(not(windows))]
+        {
+            locator.strip_prefix("~/")
+        }
+    };
+    if let Some(subpath) = home_subpath {
+        #[cfg(windows)]
+        let root = std::env::var_os("USERPROFILE")
             .filter(|value| !value.is_empty())
-            .ok_or(ExternalRuntimeError::Invalid(
-                "credential home is unavailable",
-            ))?;
+            .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()));
+        #[cfg(not(windows))]
+        let root = std::env::var_os("HOME").filter(|value| !value.is_empty());
+        let root = root.ok_or(ExternalRuntimeError::Invalid(
+            "credential home is unavailable",
+        ))?;
         let mut path = PathBuf::from(root);
-        if locator.len() > 2 {
-            path.push(&locator[2..]);
+        if !subpath.is_empty() {
+            path.push(subpath);
         }
         Ok(path)
     } else {

@@ -1,7 +1,7 @@
 //! Memory-budgeted atomic checkpoint key-value store
 //! (persistence-surface §1.3; ADR-009).
 
-#[cfg_attr(not(target_os = "linux"), path = "local_unsupported.rs")]
+#[cfg_attr(not(target_os = "linux"), path = "checkpoint/local_unsupported.rs")]
 pub mod local;
 
 pub use local::{PersistenceLimits, ResearchLocalPersistenceConfig, ResearchLocalPersistenceStore};

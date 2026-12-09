@@ -5802,9 +5802,8 @@ use std::sync::{Mutex as StdMutex, OnceLock};
 mod windows;
 #[cfg(windows)]
 use windows::{
-    WarehouseFile, cleanup_maintenance_attempts_nofollow, create_dirs, create_file, open_file,
-    open_lock, promote_immutable, promote_prevalidated_immutable, remove_file,
-    remove_maintenance_attempt_nofollow,
+    WarehouseFile, create_dirs, create_file, open_file, open_lock, promote_immutable,
+    promote_prevalidated_immutable, remove_file,
 };
 #[cfg(not(windows))]
 type WarehouseFile = File;
@@ -11002,34 +11001,22 @@ fn reconcile_reserved_temp_at(
     heads_fd: &std::os::fd::OwnedFd,
     name: &str,
 ) -> Result<(), PersistenceError> {
+    use std::os::fd::AsFd;
     if !matches!(
         name,
         ".publication-generation.tmp" | ".namespace-head.tmp" | ".head.tmp"
     ) {
         return Err(integrity("unknown reserved head temp name"));
     }
-    let stat = match rustix::fs::statat(heads_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) => stat,
-        Err(error) if error == rustix::io::Errno::NOENT => return Ok(()),
-        Err(error) => return Err(rustix_error(error)),
-    };
-    let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
-    if file_type != rustix::fs::FileType::RegularFile && file_type != rustix::fs::FileType::Symlink
-    {
-        return Err(integrity("reserved head temp has a foreign file type"));
-    }
-    if file_type == rustix::fs::FileType::RegularFile && stat.st_nlink != 1 {
-        return Err(integrity(
-            "reserved head temp is hard-linked to another inode name",
-        ));
-    }
-    // unlinkat removes the directory entry itself and never follows a symlink.
-    // A concurrent type swap can therefore make this call fail, but cannot
-    // redirect cleanup outside the held heads-directory descriptor.
-    rustix::fs::unlinkat(heads_fd, name, rustix::fs::AtFlags::empty()).map_err(rustix_error)
+    alfars_persistence::atomic::remove_stale_file_at_fd(heads_fd.as_fd(), name, true)
+        .map(|_| ())
+        .map_err(|error| match error {
+            PersistenceError::Io(detail) => fs_error(io::Error::other(detail)),
+            other => other,
+        })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn remove_maintenance_attempt_nofollow(path: &Path) -> Result<(), PersistenceError> {
     let root = path
         .parent()
@@ -11041,72 +11028,22 @@ fn remove_maintenance_attempt_nofollow(path: &Path) -> Result<(), PersistenceErr
     cleanup_maintenance_attempts_nofollow(root, Some(attempt))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn cleanup_maintenance_attempts_nofollow(
     root: &Path,
     only_attempt: Option<&str>,
 ) -> Result<(), PersistenceError> {
-    let root_fd = open_directory_nofollow(root)?;
-    let attempts = if let Some(attempt) = only_attempt {
-        validate_maintenance_attempt_name(attempt)?;
-        match inspect_maintenance_attempt(&root_fd, attempt) {
-            Ok(files) => vec![(attempt.to_string(), files)],
-            Err(PersistenceError::NotFound) => return Ok(()),
-            Err(error) => return Err(error),
-        }
-    } else {
-        let mut attempts = Vec::new();
-        let mut directory = rustix::fs::Dir::read_from(&root_fd).map_err(rustix_error)?;
-        for entry in &mut directory {
-            let entry = entry.map_err(rustix_error)?;
-            let name = entry
-                .file_name()
-                .to_str()
-                .map_err(|_| integrity("maintenance entry name is not UTF-8"))?;
-            if name == "." || name == ".." {
-                continue;
-            }
-            validate_maintenance_attempt_name(name)?;
-            attempts.push((
-                name.to_string(),
-                inspect_maintenance_attempt(&root_fd, name)?,
-            ));
-        }
-        attempts.sort_by(|left, right| left.0.cmp(&right.0));
-        attempts
-    };
-
-    // Validation above is deliberately complete before the first unlink.
-    // Re-open each directory by descriptor and revalidate its closed contents
-    // immediately before deleting names relative to that descriptor.
-    for (attempt, expected_files) in attempts {
-        let actual_files = inspect_maintenance_attempt(&root_fd, &attempt)?;
-        if actual_files != expected_files {
-            return Err(integrity(
-                "maintenance attempt changed after closed-shape validation",
-            ));
-        }
-        let attempt_fd = rustix::fs::openat(
-            &root_fd,
-            attempt.as_str(),
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(rustix_error)?;
-        for file in &expected_files {
-            validate_maintenance_regular_file(&attempt_fd, file)?;
-            rustix::fs::unlinkat(&attempt_fd, file.as_str(), rustix::fs::AtFlags::empty())
-                .map_err(rustix_error)?;
-        }
-        rustix::fs::fsync(&attempt_fd).map_err(rustix_error)?;
-        drop(attempt_fd);
-        rustix::fs::unlinkat(&root_fd, attempt.as_str(), rustix::fs::AtFlags::REMOVEDIR)
-            .map_err(rustix_error)?;
-    }
-    rustix::fs::fsync(&root_fd).map_err(rustix_error)
+    alfars_persistence::atomic::cleanup_closed_staging_dirs_nofollow(
+        root,
+        only_attempt,
+        validate_maintenance_attempt_name,
+        validate_maintenance_file_name,
+    )
+    .map(|_| ())
+    .map_err(|error| match error {
+        PersistenceError::Io(detail) => fs_error(io::Error::other(detail)),
+        other => other,
+    })
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -11134,67 +11071,6 @@ fn open_directory_nofollow(path: &Path) -> Result<std::os::fd::OwnedFd, Persiste
         rustix::fs::Mode::empty(),
     )
     .map_err(rustix_error)
-}
-
-#[cfg(target_os = "linux")]
-fn inspect_maintenance_attempt(
-    root_fd: &std::os::fd::OwnedFd,
-    attempt: &str,
-) -> Result<Vec<String>, PersistenceError> {
-    let stat = match rustix::fs::statat(root_fd, attempt, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) => stat,
-        Err(error) if error == rustix::io::Errno::NOENT => {
-            return Err(PersistenceError::NotFound);
-        }
-        Err(error) => return Err(rustix_error(error)),
-    };
-    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory {
-        return Err(integrity("maintenance attempt is not an owner directory"));
-    }
-    let attempt_fd = rustix::fs::openat(
-        root_fd,
-        attempt,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(rustix_error)?;
-    let mut files = Vec::new();
-    let mut directory = rustix::fs::Dir::read_from(&attempt_fd).map_err(rustix_error)?;
-    for entry in &mut directory {
-        let entry = entry.map_err(rustix_error)?;
-        let name = entry
-            .file_name()
-            .to_str()
-            .map_err(|_| integrity("maintenance file name is not UTF-8"))?;
-        if name == "." || name == ".." {
-            continue;
-        }
-        validate_maintenance_file_name(name)?;
-        validate_maintenance_regular_file(&attempt_fd, name)?;
-        files.push(name.to_string());
-    }
-    files.sort();
-    Ok(files)
-}
-
-#[cfg(target_os = "linux")]
-fn validate_maintenance_regular_file(
-    attempt_fd: &std::os::fd::OwnedFd,
-    name: &str,
-) -> Result<(), PersistenceError> {
-    let stat = rustix::fs::statat(attempt_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(rustix_error)?;
-    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
-        || stat.st_nlink != 1
-    {
-        return Err(integrity(
-            "maintenance file is not a single-link owner regular file",
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -14647,7 +14523,10 @@ impl FactorWarehouseStore {
                 .map_err(windows::execution_directory_error)?,
             rename_prefix,
             execution_mul(2, execution_add(final_path.path_bytes, 1)?)?,
-            execution_mul(2, std::mem::size_of::<winsafe::WString>())?,
+            execution_mul(
+                2,
+                alfars_persistence::fs::windows::windows_wide_string_size_bytes(),
+            )?,
             execution_mul(2, execution_add(staged.path_bytes, 1)?)?,
             execution_mul(2, execution_add(final_path.path_bytes, 1)?)?,
         ])?;

@@ -103,7 +103,8 @@ fn strat_disk_features_real() {
     let sandbox = tempfile::tempdir_in(&root).unwrap();
     let owner_root = sandbox.path().join("owner");
     std::fs::create_dir(&owner_root).unwrap();
-    let guarded = super::ScratchDirectory::new(&owner_root).unwrap();
+    let guarded = super::ScratchDirectory::new(&owner_root, super::SCRATCH_PREFIX)
+        .expect("create guarded scratch dir"); // policy: allow-expect
     let child = guarded.path().to_owned();
     let displaced = sandbox.path().join("displaced");
     #[cfg(windows)]
@@ -120,11 +121,12 @@ fn strat_disk_features_real() {
         std::fs::create_dir(&child).unwrap();
         std::fs::write(child.join("foreign-marker"), b"filesystem ownership marker").unwrap();
         assert!(guarded.validate().is_err());
-        assert!(guarded.file().is_err());
+        assert!(guarded.anonymous_file().is_err());
         drop(guarded);
         assert!(child.join("foreign-marker").is_file());
         assert!(displaced.is_dir());
-        let guarded = super::ScratchDirectory::new(&owner_root).unwrap();
+        let guarded = super::ScratchDirectory::new(&owner_root, super::SCRATCH_PREFIX)
+            .expect("create guarded scratch dir"); // policy: allow-expect
         let moved_root = sandbox.path().join("moved-owner");
         std::fs::rename(&owner_root, &moved_root).unwrap();
         std::fs::create_dir(&owner_root).unwrap();

@@ -185,7 +185,7 @@ fn validate_unix_credential_metadata(
     }
     if meta.nlink() != 1 {
         return Err(PersistenceError::Integrity(format!(
-            "credential file must have link count 1 (observed {})",
+            "credential file must have exactly one link (observed {})",
             meta.nlink()
         )));
     }
@@ -214,9 +214,15 @@ fn read_bounded_secret<R: Read>(
     let mut out = Zeroizing::new(Vec::new());
     let mut chunk = Zeroizing::new([0u8; 4096]);
     loop {
-        let n = reader
-            .read(&mut chunk[..])
-            .map_err(|error| PersistenceError::Io(format!("credential read failed: {error}")))?;
+        let n = match reader.read(&mut chunk[..]) {
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(PersistenceError::Io(format!(
+                    "credential read failed: {error}"
+                )));
+            }
+        };
         if n == 0 {
             break;
         }
@@ -295,14 +301,28 @@ mod tests {
             Err(PersistenceError::Integrity(_))
         ));
 
-        // Hardlink rejected.
+        // Hardlink rejected with explicit "exactly one link" wording.
         let alias = tmp.path().join("alias");
         std::fs::hard_link(&good, &alias).unwrap();
+        let hardlink_err = read_private_credential(&good, 64).unwrap_err();
+        assert!(matches!(hardlink_err, PersistenceError::Integrity(_)));
+        assert!(hardlink_err.to_string().contains("exactly one link"));
+        std::fs::remove_file(&alias).unwrap();
+
+        // Mode-0600-only policy rejects 0o400 files.
+        let p400 = tmp.path().join("only400");
+        write_mode(&p400, b"readonly-only", 0o400);
+        let strict_600 = CredentialReadPolicy {
+            max_bytes: 64,
+            allowed_unix_modes: &[0o600],
+            require_same_owner: true,
+            reject_nul_bytes: false,
+        };
         assert!(matches!(
-            read_private_credential(&good, 64),
+            read_secret_bytes(&p400, &strict_600),
             Err(PersistenceError::Integrity(_))
         ));
-        std::fs::remove_file(&alias).unwrap();
+        std::fs::set_permissions(&p400, Permissions::from_mode(0o600)).unwrap();
 
         // Oversize rejected.
         assert!(matches!(

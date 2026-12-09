@@ -48,12 +48,17 @@ fn split_parent_and_name(
     path: &Path,
     create_parents: bool,
 ) -> Result<(PathBuf, String), PersistenceError> {
-    let parent = path.parent().ok_or_else(|| {
+    let raw_parent = path.parent().ok_or_else(|| {
         PersistenceError::InvalidConfig(format!(
             "target path {} has no parent directory",
             path.display()
         ))
     })?;
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
     let name = path
         .file_name()
         .and_then(|value| value.to_str())
@@ -74,7 +79,7 @@ fn split_parent_and_name(
             "target filename {name:?} must be a single literal component"
         )));
     }
-    if create_parents {
+    if create_parents && !raw_parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent).map_err(|error| {
             PersistenceError::Io(format!(
                 "create parent directory {} failed: {error}",
@@ -1014,6 +1019,228 @@ pub fn cleanup_stale_entries_nofollow(
     }
 }
 
+/// Safely removes a single crash-residual entry `name` relative to an
+/// already-anchored Unix directory file descriptor without following symlinks.
+///
+/// - Missing entry: returns `Ok(false)`.
+/// - Single-link regular file: unlinks via `unlinkat` and returns `Ok(true)`.
+/// - Symlink: unlinks the link entry itself when `allow_symlink == true`, or
+///   fails closed with `PersistenceError::Integrity` otherwise.
+/// - Hard-linked regular file (`nlink != 1`) or non-regular/non-symlink type:
+///   fails closed with `PersistenceError::Integrity`.
+#[cfg(unix)]
+pub fn remove_stale_file_at_fd(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    name: &str,
+    allow_symlink: bool,
+) -> Result<bool, PersistenceError> {
+    crate::fs::unix::unlink_stale_entry_at_fd(dir_fd, name, allow_symlink)
+}
+
+#[cfg(unix)]
+fn inspect_closed_staging_dir_unix<FFile>(
+    root_dir: &crate::fs::unix::UnixStableDirectory,
+    dir_name: &str,
+    validate_file_name: &FFile,
+) -> Result<Vec<(String, u64)>, PersistenceError>
+where
+    FFile: Fn(&str) -> Result<(), PersistenceError>,
+{
+    let meta = root_dir.stat_nofollow(dir_name)?;
+    if !meta.is_dir {
+        return Err(PersistenceError::Integrity(format!(
+            "staging entry {dir_name:?} is not a direct directory"
+        )));
+    }
+    let child_dir = root_dir.open_child_dir(dir_name)?;
+    let entries = child_dir.read_dir_entries()?;
+    let mut files = Vec::with_capacity(entries.len());
+    for file_name in entries {
+        validate_file_name(&file_name)?;
+        let fmeta = child_dir.stat_nofollow(&file_name)?;
+        if !fmeta.is_file || fmeta.nlink != 1 {
+            return Err(PersistenceError::Integrity(format!(
+                "staging file {file_name:?} is not a single-link regular file"
+            )));
+        }
+        files.push((file_name, fmeta.size));
+    }
+    Ok(files)
+}
+
+/// Two-phase, no-follow reclamation of closed-shape flat staging directories
+/// under `root` (or a single named child when `only_dir` is `Some`).
+///
+/// Callers supply domain-neutral or caller-owned naming predicates
+/// (`validate_dir_name`, `validate_file_name`). Phase 1 validates every targeted
+/// directory and child file (rejecting symlinks, non-regular entries, hard links,
+/// and foreign names) **before** the first unlink. Phase 2 revalidates and removes
+/// each child file and empty directory, then `fsync`s `root`.
+pub fn cleanup_closed_staging_dirs_nofollow<FDir, FFile>(
+    root: &Path,
+    only_dir: Option<&str>,
+    validate_dir_name: FDir,
+    validate_file_name: FFile,
+) -> Result<StaleCleanupReport, PersistenceError>
+where
+    FDir: Fn(&str) -> Result<(), PersistenceError>,
+    FFile: Fn(&str) -> Result<(), PersistenceError>,
+{
+    #[cfg(unix)]
+    {
+        let abs_root = if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            std::path::absolute(root).map_err(|error| {
+                PersistenceError::InvalidConfig(format!(
+                    "normalize staging cleanup root failed: {error}"
+                ))
+            })?
+        };
+        let root_dir = crate::fs::unix::UnixStableDirectory::open(&abs_root)?;
+        let (entries_scanned, targets) = if let Some(dir_name) = only_dir {
+            validate_dir_name(dir_name)?;
+            match inspect_closed_staging_dir_unix(&root_dir, dir_name, &validate_file_name) {
+                Ok(files) => (1usize, vec![(dir_name.to_owned(), files)]),
+                Err(PersistenceError::NotFound) => return Ok(StaleCleanupReport::default()),
+                Err(error) => return Err(error),
+            }
+        } else {
+            let names = root_dir.read_dir_entries()?;
+            let scanned = names.len();
+            let mut targets = Vec::with_capacity(scanned);
+            for name in names {
+                validate_dir_name(&name)?;
+                let files = inspect_closed_staging_dir_unix(&root_dir, &name, &validate_file_name)?;
+                targets.push((name, files));
+            }
+            (scanned, targets)
+        };
+
+        let mut report = StaleCleanupReport {
+            entries_scanned,
+            files_removed: 0,
+            dirs_removed: 0,
+            bytes_reclaimed: 0,
+        };
+        for (dir_name, expected_files) in targets {
+            let actual_files =
+                inspect_closed_staging_dir_unix(&root_dir, &dir_name, &validate_file_name)?;
+            let names_match = actual_files.len() == expected_files.len()
+                && actual_files
+                    .iter()
+                    .zip(&expected_files)
+                    .all(|((left, _), (right, _))| left == right);
+            if !names_match {
+                return Err(PersistenceError::Integrity(format!(
+                    "staging directory {dir_name:?} changed after closed-shape validation"
+                )));
+            }
+            let child_dir = root_dir.open_child_dir(&dir_name)?;
+            for (file_name, bytes) in expected_files {
+                let fmeta = child_dir.stat_nofollow(&file_name)?;
+                if !fmeta.is_file || fmeta.nlink != 1 {
+                    return Err(PersistenceError::Integrity(format!(
+                        "staging file {file_name:?} is not a single-link regular file"
+                    )));
+                }
+                child_dir.unlink_at(&file_name, false)?;
+                report.files_removed += 1;
+                report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(bytes);
+            }
+            child_dir.sync_all()?;
+            drop(child_dir);
+            root_dir.unlink_at(&dir_name, true)?;
+            report.dirs_removed += 1;
+        }
+        root_dir.sync_all()?;
+        Ok(report)
+    }
+
+    #[cfg(windows)]
+    {
+        let abs_root =
+            crate::fs::windows_lexical_absolute(root).map_err(PersistenceError::InvalidConfig)?;
+        let root_guard = crate::fs::windows::WindowsStableDirectory::open(&abs_root)
+            .map_err(PersistenceError::Io)?;
+        if let Some(dir_name) = only_dir {
+            validate_dir_name(dir_name)?;
+        }
+        let mut entries_scanned = 0usize;
+        let mut attempts = Vec::new();
+        for entry in std::fs::read_dir(&abs_root)
+            .map_err(|error| PersistenceError::Io(format!("read staging root failed: {error}")))?
+        {
+            let entry = entry.map_err(|error| {
+                PersistenceError::Io(format!("read staging root entry failed: {error}"))
+            })?;
+            entries_scanned += 1;
+            let name = entry.file_name().into_string().map_err(|_| {
+                PersistenceError::Integrity("non-UTF-8 staging directory name".into())
+            })?;
+            if only_dir.is_some_and(|only| only != name.as_str()) {
+                continue;
+            }
+            validate_dir_name(&name)?;
+            let dir_path = entry.path();
+            let guard = crate::fs::windows::WindowsStableDirectory::open(&dir_path)
+                .map_err(PersistenceError::Io)?;
+            let mut files = Vec::new();
+            for file in std::fs::read_dir(&dir_path).map_err(|error| {
+                PersistenceError::Io(format!("read staging directory failed: {error}"))
+            })? {
+                let file = file.map_err(|error| {
+                    PersistenceError::Io(format!("read staging child entry failed: {error}"))
+                })?;
+                let file_name = file.file_name();
+                let file_name_str = file_name.to_str().ok_or_else(|| {
+                    PersistenceError::Integrity("non-UTF-8 staging file name".into())
+                })?;
+                validate_file_name(file_name_str)?;
+                let file_path = file.path();
+                let held = crate::fs::windows::WindowsStableFile::open_deletable_reader(&file_path)
+                    .map_err(|error| PersistenceError::Io(error.to_string()))?;
+                let file_bytes = held.metadata().map(|meta| meta.len()).unwrap_or(0);
+                files.push((file_path, held, file_bytes));
+            }
+            attempts.push((dir_path, guard, files));
+        }
+
+        let mut report = StaleCleanupReport {
+            entries_scanned,
+            files_removed: 0,
+            dirs_removed: 0,
+            bytes_reclaimed: 0,
+        };
+        for (dir_path, guard, files) in attempts {
+            for (file_path, held, file_bytes) in files {
+                std::fs::remove_file(&file_path).map_err(|error| {
+                    PersistenceError::Io(format!("remove staging file failed: {error}"))
+                })?;
+                drop(held);
+                report.files_removed += 1;
+                report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(file_bytes);
+            }
+            guard.sync_all().map_err(PersistenceError::Io)?;
+            drop(guard);
+            std::fs::remove_dir(&dir_path).map_err(|error| {
+                PersistenceError::Io(format!("remove staging directory failed: {error}"))
+            })?;
+            report.dirs_removed += 1;
+        }
+        root_guard.sync_all().map_err(PersistenceError::Io)?;
+        Ok(report)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (root, only_dir, validate_dir_name, validate_file_name);
+        Err(PersistenceError::UnsupportedFilesystem(
+            "closed staging cleanup is unsupported on this platform".into(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use sha2::{Digest, Sha256};
@@ -1155,5 +1382,93 @@ mod tests {
             cleanup_stale_entries(tmp.path(), &[".tmp"], Duration::from_secs(3600)).unwrap();
         assert_eq!(report_age.files_removed, 0);
         assert!(stale_a.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closed_staging_dirs_and_fd_stale_file_cleanup_enforce_two_phase_nofollow() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = crate::fs::unix::UnixStableDirectory::open(tmp.path()).unwrap();
+
+        // remove_stale_file_at_fd: absent -> false, regular -> true, symlink allowed -> true, hardlink -> Integrity.
+        assert!(!remove_stale_file_at_fd(dir.as_fd(), ".head.tmp", true).unwrap());
+        std::fs::write(tmp.path().join(".head.tmp"), b"draft").unwrap();
+        assert!(remove_stale_file_at_fd(dir.as_fd(), ".head.tmp", true).unwrap());
+        assert!(!tmp.path().join(".head.tmp").exists());
+
+        let live = tmp.path().join("live.meta");
+        std::fs::write(&live, b"live").unwrap();
+        symlink(&live, tmp.path().join(".head.tmp")).unwrap();
+        assert!(matches!(
+            remove_stale_file_at_fd(dir.as_fd(), ".head.tmp", false),
+            Err(PersistenceError::Integrity(_))
+        ));
+        assert!(remove_stale_file_at_fd(dir.as_fd(), ".head.tmp", true).unwrap());
+        assert!(live.exists());
+
+        std::fs::hard_link(&live, tmp.path().join(".head.tmp")).unwrap();
+        assert!(matches!(
+            remove_stale_file_at_fd(dir.as_fd(), ".head.tmp", true),
+            Err(PersistenceError::Integrity(_))
+        ));
+        std::fs::remove_file(tmp.path().join(".head.tmp")).unwrap();
+
+        // cleanup_closed_staging_dirs_nofollow: validates all before first unlink.
+        let staging_root = tmp.path().join("staging");
+        std::fs::create_dir(&staging_root).unwrap();
+        let good = staging_root.join("attempt-1");
+        let bad = staging_root.join("attempt-2");
+        std::fs::create_dir(&good).unwrap();
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::write(good.join("part.run"), b"1234").unwrap();
+        std::fs::write(bad.join("foreign.bin"), b"5678").unwrap();
+
+        let validate_dir = |name: &str| {
+            if name.starts_with("attempt-") {
+                Ok(())
+            } else {
+                Err(PersistenceError::Integrity("foreign dir".into()))
+            }
+        };
+        let validate_file = |name: &str| {
+            if name.ends_with(".run") {
+                Ok(())
+            } else {
+                Err(PersistenceError::Integrity("foreign file".into()))
+            }
+        };
+
+        // Foreign file in attempt-2 aborts Phase 1 leaving attempt-1 completely untouched.
+        assert!(matches!(
+            cleanup_closed_staging_dirs_nofollow(&staging_root, None, validate_dir, validate_file),
+            Err(PersistenceError::Integrity(_))
+        ));
+        assert!(good.join("part.run").exists());
+
+        // Single-target cleanup succeeds for attempt-1 and leaves attempt-2 alone.
+        let report_one = cleanup_closed_staging_dirs_nofollow(
+            &staging_root,
+            Some("attempt-1"),
+            validate_dir,
+            validate_file,
+        )
+        .unwrap();
+        assert_eq!(report_one.dirs_removed, 1);
+        assert_eq!(report_one.files_removed, 1);
+        assert_eq!(report_one.bytes_reclaimed, 4);
+        assert!(!good.exists());
+        assert!(bad.exists());
+
+        // Absent single target is a no-op.
+        let report_absent = cleanup_closed_staging_dirs_nofollow(
+            &staging_root,
+            Some("attempt-999"),
+            validate_dir,
+            validate_file,
+        )
+        .unwrap();
+        assert_eq!(report_absent.dirs_removed, 0);
     }
 }

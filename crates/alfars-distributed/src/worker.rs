@@ -522,102 +522,29 @@ fn base64url_index(byte: u8) -> Option<u8> {
 }
 
 fn read_credential(path: &Path) -> Result<Arc<WorkerCredential>, LabError> {
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::MetadataExt;
+    use alfars_persistence::PersistenceError;
+    use alfars_persistence::fs::credential::{CredentialReadPolicy, read_secret_bytes};
 
-        let path_metadata = std::fs::symlink_metadata(path).map_err(|error| {
-            worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                format!("worker credential metadata failed: {error}"),
-            )
-        })?;
-        if !path_metadata.is_file()
-            || path_metadata.file_type().is_symlink()
-            || path_metadata.mode() & 0o777 != 0o600
-            || path_metadata.nlink() != 1
-        {
-            return Err(worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "worker credential must be a regular non-symlink mode-0600 file with one link",
-            ));
-        }
+    const WORKER_CREDENTIAL_POLICY: CredentialReadPolicy = CredentialReadPolicy {
+        max_bytes: 43,
+        allowed_unix_modes: &[0o600],
+        require_same_owner: true,
+        reject_nul_bytes: false,
+    };
 
-        let fd = rustix::fs::open(
-            path,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|error| {
-            worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                format!("worker credential no-follow open failed: {error}"),
-            )
-        })?;
-        let file = File::from(fd);
-        let opened_metadata = file.metadata().map_err(|error| {
-            worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                format!("worker credential opened-handle metadata failed: {error}"),
-            )
-        })?;
-        if !opened_metadata.is_file()
-            || opened_metadata.mode() & 0o777 != 0o600
-            || opened_metadata.nlink() != 1
-            || opened_metadata.dev() != path_metadata.dev()
-            || opened_metadata.ino() != path_metadata.ino()
-        {
-            return Err(worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "worker credential changed between path admission and opened-handle binding",
-            ));
-        }
-        file
-    };
-    #[cfg(all(not(unix), not(windows)))]
-    let mut file = {
-        let metadata = std::fs::symlink_metadata(path).map_err(|error| {
-            worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                format!("worker credential metadata failed: {error}"),
-            )
-        })?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return Err(worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "worker credential must be a regular non-symlink file",
-            ));
-        }
-        File::open(path).map_err(|error| {
-            worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                format!("worker credential open failed: {error}"),
-            )
-        })?
-    };
-    #[cfg(windows)]
-    let mut file = alfars_persistence::fs::windows::open_credential(path).map_err(|error| {
-        worker_error(
+    let raw = read_secret_bytes(path, &WORKER_CREDENTIAL_POLICY).map_err(|error| match error {
+        PersistenceError::LimitExceeded(_) => worker_error(
             DistributedResearchErrorCode::InvalidRequest,
-            format!("worker credential protection failed: {error}"),
-        )
+            "worker credential must be the canonical unpadded base64url encoding of 32 bytes",
+        ),
+        other => worker_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            format!("worker credential protection failed: {other}"),
+        ),
     })?;
-    let mut bytes = Zeroizing::new([0u8; 44]);
-    let mut observed = 0usize;
-    while observed < bytes.len() {
-        let read = file.read(&mut bytes[observed..]).map_err(|error| {
-            worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                format!("worker credential read failed: {error}"),
-            )
-        })?;
-        if read == 0 {
-            break;
-        }
-        observed += read;
-    }
-    if observed != 43
-        || !bytes[..43]
+    let bytes = raw.as_slice();
+    if bytes.len() != 43
+        || !bytes
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         || base64url_index(bytes[42]).is_none_or(|value| value & 0b11 != 0)
@@ -628,7 +555,7 @@ fn read_credential(path: &Path) -> Result<Arc<WorkerCredential>, LabError> {
         ));
     }
     let mut credential = Zeroizing::new([0u8; 43]);
-    credential.copy_from_slice(&bytes[..43]);
+    credential.copy_from_slice(bytes);
     Ok(Arc::new(WorkerCredential(credential)))
 }
 

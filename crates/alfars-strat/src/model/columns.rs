@@ -3,12 +3,13 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use super::scratch::ScratchDirectory;
+use alfars_persistence::fs::scratch::ScratchDirectory;
 
 use crate::StratError;
 
 pub const FEATURE_BLOCK_ROWS: usize = 4096;
 const IO_BYTES: usize = 64 * 1024;
+const SCRATCH_PREFIX: &str = "research-columns-";
 
 fn invalid(detail: impl std::fmt::Display) -> StratError {
     StratError::InvalidRequest {
@@ -35,7 +36,7 @@ impl FeatureColumns {
         if rows == 0 || features == 0 || rows.checked_mul(8).is_none() {
             return Err(invalid("empty or overflowing dimensions"));
         }
-        let directory = ScratchDirectory::new(root).map_err(invalid)?;
+        let directory = ScratchDirectory::new(root, SCRATCH_PREFIX).map_err(invalid)?;
         Ok(Self {
             columns: (0..features).map(|_| None).collect(),
             orders: (0..features).map(|_| None).collect(),
@@ -56,7 +57,7 @@ impl FeatureColumns {
     /// Process-owned auxiliary staging shares the same guarded directory and
     /// lifetime as these columns; it never confers restart/import authority.
     pub fn scratch_file(&self) -> Result<File, StratError> {
-        self.directory.file().map_err(invalid)
+        self.directory.anonymous_file().map_err(invalid)
     }
 
     pub fn write_column(
@@ -71,7 +72,7 @@ impl FeatureColumns {
         {
             return Err(invalid("column shape or write ownership differs"));
         }
-        let mut file = self.directory.file().map_err(invalid)?;
+        let mut file = self.directory.anonymous_file().map_err(invalid)?;
         {
             let mut output = BufWriter::with_capacity(IO_BYTES, &mut file);
             for value in values {
@@ -180,7 +181,7 @@ impl FeatureColumns {
         {
             return Err(invalid("sorted order shape or ownership differs"));
         }
-        let mut file = self.directory.file().map_err(invalid)?;
+        let mut file = self.directory.anonymous_file().map_err(invalid)?;
         {
             let mut writer = BufWriter::with_capacity(IO_BYTES, &mut file);
             for row in order {

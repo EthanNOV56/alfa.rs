@@ -50,7 +50,7 @@ cudarc = ["alfars-executor", "alfars-mine"]
 cap-std = ["alfars-persistence", "alfars-data"]
 cap-fs-ext = ["alfars-persistence", "alfars-data"]
 windows-permissions = ["alfars-persistence"]
-winsafe = ["alfars-persistence", "alfars-warehouse", "alfars-distributed"]
+winsafe = ["alfars-persistence", "alfars-distributed"]
 zeroize = ["alfars-persistence", "alfars-distributed", "alfars-mine"]
 tracing-appender = ["alfars-cli"]
 time = ["alfars-cli"]
@@ -118,11 +118,14 @@ time = ["alfars-cli"]
     "SecretBytes",
     "SharedFileLock",
     "StagedBlob",
+    "UnixBoundLockFile",
+    "UnixDirectoryChain",
     "UnixStableDirectory",
     "WalStore",
     "WindowsCacheContext",
     "WindowsCredentialFile",
     "WindowsStableDirectory",
+    "WindowsStableFile",
     "WindowsStableInput",
 ]
 
