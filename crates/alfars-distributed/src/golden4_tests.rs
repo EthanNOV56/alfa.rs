@@ -39,7 +39,7 @@ use alfars_core::time::{Clock, SystemClock, Timestamp};
 use alfars_lab::FactorResearchProfile;
 #[cfg(target_os = "linux")]
 use alfars_lab::{AlfarsLab, load_factor_warehouse_config};
-use alfars_persistence::{
+use alfars_persistence::legacy::research_transfer::{
     ResearchTransferBlobDescriptor, ResearchTransferMediaType, ResearchTransferStore,
 };
 

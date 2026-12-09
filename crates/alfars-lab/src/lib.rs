@@ -3127,7 +3127,7 @@ impl AlfarsLab {
         versions.push(pkg.version.clone());
         let json = serde_json::to_vec(&pkg)
             .map_err(|e| LabError::Internal(format!("package serialize: {e}")))?;
-        alfars_persistence::exchange::publish_staging(
+        alfars_persistence::legacy::lab_compat::exchange::publish_staging(
             &persistence,
             &pkg.package_id,
             &pkg.version,
@@ -3200,7 +3200,12 @@ impl AlfarsLab {
         let persistence = self.memory_persistence("production deployment")?.clone();
         // I-32 idempotency: already deployed (release_id, version) -> return
         // the existing record, zero repeated actions.
-        if alfars_persistence::exchange::load_production(&persistence, package_id, version).is_ok()
+        if alfars_persistence::legacy::lab_compat::exchange::load_production(
+            &persistence,
+            package_id,
+            version,
+        )
+        .is_ok()
         {
             return self.load_release(package_id).or_else(|_| {
                 Ok(DeploymentRecord {
@@ -3223,13 +3228,17 @@ impl AlfarsLab {
         // local copy (lab.package.imported.<id>), then deploys: fall back to
         // the imported copy when staging is unreadable (cr-047 e2e transfer
         // chain).
-        let payload = alfars_persistence::exchange::load_staging(&persistence, package_id, version)
-            .or_else(|_| {
-                self.checkpoint_store().load(&Checkpoint::new(format!(
-                    "lab.package.imported.{package_id}"
-                )))
-            })
-            .map_err(|_| LabError::TaskNotFound)?;
+        let payload = alfars_persistence::legacy::lab_compat::exchange::load_staging(
+            &persistence,
+            package_id,
+            version,
+        )
+        .or_else(|_| {
+            self.checkpoint_store().load(&Checkpoint::new(format!(
+                "lab.package.imported.{package_id}"
+            )))
+        })
+        .map_err(|_| LabError::TaskNotFound)?;
         let pkg: ResearchPackage = serde_json::from_slice(&payload)
             .map_err(|e| LabError::Internal(format!("staging package invalid: {e}")))?;
         package::validate_package(&pkg)?;
@@ -3242,7 +3251,7 @@ impl AlfarsLab {
                 pkg.reference_data_version
             )));
         }
-        alfars_persistence::exchange::deploy_to_production(
+        alfars_persistence::legacy::lab_compat::exchange::deploy_to_production(
             &persistence,
             package_id,
             version,
@@ -3331,8 +3340,11 @@ impl AlfarsLab {
         let persistence_ok = self
             .memory_persistence("watchdog event-log probe")
             .is_ok_and(|persistence| {
-                alfars_persistence::event_log::EventLogStore::new(persistence)
-                    .read(&alfars_persistence::event_log::Offset::new(0), 1)
+                alfars_persistence::legacy::lab_compat::event_log::EventLogStore::new(persistence)
+                    .read(
+                        &alfars_persistence::legacy::lab_compat::event_log::Offset::new(0),
+                        1,
+                    )
                     .is_ok()
             });
         let clock_ok = at.0 > 0;
@@ -4301,7 +4313,7 @@ impl AlfarsLab {
             cutoff_micros: cutoff.micros(),
             generation: self.generation,
             data_version: data_version.to_string(),
-            git_hash: alfars_persistence::experiment::code_git_hash().to_string(),
+            git_hash: alfars_core::provenance::git_hash().to_string(),
             eval_start_days: eval_window.start().days(),
             eval_end_days: eval_window.end().days(),
         };

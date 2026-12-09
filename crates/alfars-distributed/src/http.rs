@@ -21,7 +21,9 @@ use crate::{
     ResearchTaskLease, ResearchWorkerDeclaration, ResearchWorkerLeaseRequest,
 };
 use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
-use alfars_persistence::{ResearchTransferBlobDescriptor, ResearchTransferMediaType};
+use alfars_persistence::legacy::research_transfer::{
+    ResearchTransferBlobDescriptor, ResearchTransferMediaType,
+};
 
 const HEADER_BUFFER_BYTES: usize = 4_608;
 const START_LINE_BYTES: usize = 512;

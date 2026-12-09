@@ -22,7 +22,7 @@ use super::{
     ResearchWorkerCapability, ResearchWorkerCompute, ResearchWorkerDeclaration,
     ResearchWorkerOperatingSystem, ResearchWorkerSession, ResearchWorkerState,
 };
-use alfars_persistence::{
+use alfars_persistence::legacy::research_transfer::{
     ResearchTransferBlobDescriptor, ResearchTransferMediaType, ResearchTransferStore,
 };
 

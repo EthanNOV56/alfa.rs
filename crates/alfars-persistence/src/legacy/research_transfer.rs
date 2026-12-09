@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::PersistenceError;
+use crate::PersistenceError;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -373,7 +373,7 @@ struct TransferInner {
     blob_dir: PathBuf,
     state: Mutex<TransferState>,
     #[cfg(windows)]
-    windows_cache: super::windows_worker_fs::WindowsCacheContext,
+    windows_cache: crate::windows_worker_fs::WindowsCacheContext,
     #[cfg(windows)]
     windows_poisoned: AtomicBool,
 }
@@ -497,7 +497,10 @@ impl ResearchTransferStagedBlob {
             return Err(integrity("existing transfer digest has different bytes"));
         }
         #[cfg(windows)]
-        let staged_temp_path = self.temp_path.clone().expect("staged temp path");
+        let staged_temp_path = self
+            .temp_path
+            .clone()
+            .ok_or_else(|| integrity("staged transfer temp path is missing"))?;
         let mut state = self
             .store
             .inner
@@ -546,8 +549,14 @@ impl ResearchTransferStagedBlob {
                 self.store.inner.config.max_total_bytes,
             ));
         }
-        let temp_name = self.temp_name.take().expect("staged temp name");
-        let temp_path = self.temp_path.take().expect("staged temp path");
+        let temp_name = self
+            .temp_name
+            .take()
+            .ok_or_else(|| integrity("staged transfer temp name is missing"))?;
+        let temp_path = self
+            .temp_path
+            .take()
+            .ok_or_else(|| integrity("staged transfer temp path is missing"))?;
         #[cfg(unix)]
         {
             let parent = File::open(&self.store.inner.blob_dir)
@@ -810,7 +819,7 @@ impl ResearchTransferStore {
         ensure_root(&config.root)?;
         #[cfg(windows)]
         let mut windows_cache =
-            super::windows_worker_fs::WindowsCacheContext::open(&config.root)
+            crate::windows_worker_fs::WindowsCacheContext::open(&config.root)
                 .map_err(|error| PersistenceError::ResearchUnsupportedFilesystem(error))?;
         let blobs = config.root.join("blobs");
         let blob_dir = blobs.join("sha256");
@@ -1131,7 +1140,7 @@ mod tests {
             std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         #[cfg(windows)]
-        super::super::windows_worker_fs::secure_test_cache_root(root.path()).unwrap();
+        crate::legacy::worker_protocol::secure_test_cache_root(root.path()).unwrap();
         root
     }
 

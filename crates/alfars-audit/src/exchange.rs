@@ -56,7 +56,7 @@ impl ExchangeAuditEntry {
             .map_err(|e| PersistenceError::Internal(format!("exchange entry serialize: {e}")))?;
         let key = format!(
             "{}{}",
-            alfars_persistence::exchange::AUDIT_PREFIX,
+            alfars_persistence::legacy::lab_compat::exchange::AUDIT_PREFIX,
             package_id
         );
         CheckpointStore::new(store).save(&Checkpoint::new(key), &json)

@@ -146,6 +146,24 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert "alfars_data::legacy::execution" not in cfg["architecture"].get(
         "legacy_internal_seams", {}
     )
+    assert cfg["architecture"]["legacy_quarantine"][
+        "alfars_persistence::legacy::research_transfer"
+    ] == ["alfars-distributed", "alfars-warehouse", "alfars-audit"]
+    assert cfg["architecture"]["legacy_quarantine"][
+        "alfars_persistence::legacy::worker_protocol"
+    ] == ["alfars-distributed"]
+    assert cfg["architecture"]["legacy_quarantine"][
+        "alfars_persistence::legacy::lab_compat"
+    ] == ["alfars-lab", "alfars-audit"]
+    for prefix in (
+        "alfars_persistence::legacy::research_transfer",
+        "alfars_persistence::legacy::worker_protocol",
+        "alfars_persistence::legacy::lab_compat",
+    ):
+        assert prefix not in cfg["architecture"].get("legacy_internal_seams", {})
+    assert "WindowsCacheContext" in cfg["architecture"]["legacy_forbid_inherent_impls"][
+        "crates/alfars-persistence/src/legacy"
+    ]
 
 
 def test_independent_siblings_blocks_both_directions() -> None:
@@ -309,3 +327,101 @@ def test_legacy_forbid_inherent_impls_blocks_core_types_but_allows_ext_traits(
     assert "bad.rs:1" in joined and "AssembledDataEnv" in joined
     assert "bad.rs:4" in joined and "Master" in joined
     assert "ok.rs" not in joined
+
+
+def test_alfars_persistence_legacy_quarantine_zero_seams_and_no_root_reexport(
+    tmp_path: Path,
+) -> None:
+    rules = {
+        "alfars_persistence::legacy::research_transfer": [
+            "alfars-distributed",
+            "alfars-warehouse",
+            "alfars-audit",
+        ],
+        "alfars_persistence::legacy::worker_protocol": ["alfars-distributed"],
+        "alfars_persistence::legacy::lab_compat": ["alfars-lab", "alfars-audit"],
+    }
+
+    def write(rel: str, body: str) -> None:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+
+    # Positive (allowed): allowlisted external callers, intra-legacy calls, bare `pub mod legacy;` in lib.rs
+    write(
+        "crates/alfars-distributed/src/ok.rs",
+        "use alfars_persistence::legacy::worker_protocol::seal_worker_root;\n"
+        "use alfars_persistence::legacy::research_transfer::ResearchTransferStore;\n",
+    )
+    write(
+        "crates/alfars-lab/src/ok.rs",
+        "use alfars_persistence::legacy::lab_compat::exchange::publish_staging;\n",
+    )
+    write(
+        "crates/alfars-persistence/src/legacy/research_transfer.rs",
+        "use crate::legacy::worker_protocol::secure_test_cache_root;\n",
+    )
+    write("crates/alfars-persistence/src/lib.rs", "pub mod legacy;\n")
+
+    # Negative (disallowed): non-allowlisted external callers, core->legacy back-edges, bare `use crate::legacy;`
+    write(
+        "crates/alfars-lab/src/bad_worker.rs",
+        "use alfars_persistence::legacy::worker_protocol::seal_worker_root;\n",
+    )
+    write(
+        "crates/alfars-expr/src/bad_transfer.rs",
+        "use alfars_persistence::legacy::research_transfer::ResearchTransferStore;\n",
+    )
+    write(
+        "crates/alfars-persistence/src/checkpoint.rs",
+        "use crate::legacy::lab_compat::exchange;\n",
+    )
+    write(
+        "crates/alfars-persistence/src/windows_worker_fs.rs",
+        "use crate::legacy;\n",
+    )
+
+    findings = cp.scan_legacy_quarantine(rules, tmp_path)
+    joined = "\n".join(findings)
+    assert "alfars-lab/src/bad_worker.rs:1" in joined
+    assert "alfars-expr/src/bad_transfer.rs:1" in joined
+    assert "alfars-persistence/src/checkpoint.rs:1" in joined
+    assert "alfars-persistence/src/windows_worker_fs.rs:1" in joined
+    assert "alfars-distributed/src/ok.rs" not in joined
+    assert "alfars-lab/src/ok.rs" not in joined
+    assert "alfars-persistence/src/legacy/research_transfer.rs" not in joined
+    assert "alfars-persistence/src/lib.rs" not in joined
+
+    # Negative (disallowed): root `lib.rs` re-exporting a quarantined legacy symbol
+    write(
+        "crates/alfars-persistence/src/lib.rs",
+        "pub mod legacy;\npub use legacy::research_transfer::ResearchTransferStore;\n",
+    )
+    reexport_findings = cp.scan_legacy_quarantine(rules, tmp_path)
+    assert any(
+        "alfars-persistence/src/lib.rs:2" in f and "crate root must not re-export" in f
+        for f in reexport_findings
+    )
+
+
+def test_alfars_persistence_forbid_inherent_impls_in_legacy(tmp_path: Path) -> None:
+    rules = {
+        "crates/alfars-persistence/src/legacy": [
+            "PersistenceStore",
+            "CheckpointStore",
+            "WindowsCacheContext",
+        ]
+    }
+    leg = tmp_path / "crates" / "alfars-persistence" / "src" / "legacy"
+    leg.mkdir(parents=True)
+    (leg / "ok.rs").write_text(
+        "pub fn helper(_ctx: &crate::windows_worker_fs::WindowsCacheContext) {}\n",
+        encoding="utf-8",
+    )
+    (leg / "bad.rs").write_text(
+        "impl WindowsCacheContext {\n    pub fn leak(&self) {}\n}\n",
+        encoding="utf-8",
+    )
+    findings = cp.scan_legacy_inherent_impls(rules, tmp_path)
+    assert len(findings) == 1
+    assert "bad.rs:1" in findings[0] and "WindowsCacheContext" in findings[0]

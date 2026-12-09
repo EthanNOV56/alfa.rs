@@ -337,8 +337,9 @@ fn execution_publication_context(
             add(size_of::<WarehouseForeignId>(), digest.capacity())?,
         )?,
     )?;
-    let key = WarehouseForeignId::parse(digest)
-        .map_err(|e| AlfarsLab::research_persistence_error(e.into()))?;
+    let key = WarehouseForeignId::parse(digest).map_err(|e| {
+        AlfarsLab::research_persistence_error(alfars_warehouse::warehouse_id_error(e))
+    })?;
     Ok((
         ArtifactWriteContext {
             attempted_at_micros: attempted_at,

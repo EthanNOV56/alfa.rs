@@ -1662,7 +1662,7 @@ fn validate_unix_root(_path: &Path, _require_empty: bool) -> Result<(), String> 
 fn seal_root(path: &Path) -> Result<String, String> {
     #[cfg(windows)]
     {
-        let _context = alfars_persistence::windows_worker_fs::seal_worker_root(path)?;
+        let _context = alfars_persistence::legacy::worker_protocol::seal_worker_root(path)?;
     }
     #[cfg(not(windows))]
     validate_unix_root(path, true)?;
@@ -1679,7 +1679,7 @@ fn credential_generate(root: &Path) -> Result<String, String> {
     let encoded = Zeroizing::new(encode_base64url_32(&random));
     #[cfg(windows)]
     let provisioning =
-        alfars_persistence::windows_worker_fs::provision_worker_credential(root, &encoded);
+        alfars_persistence::legacy::worker_protocol::provision_worker_credential(root, &encoded);
     #[cfg(not(windows))]
     let provisioning = (|| -> Result<String, String> {
         let file_name = OsStr::new("credential");
@@ -2827,14 +2827,14 @@ fn run_worker_windows(
     if worker_binary.file_name().and_then(OsStr::to_str) != Some("alfars-worker.exe") {
         return Err("worker binary file name must be exactly alfars-worker.exe".into());
     }
-    let mut binary_input = alfars_persistence::windows_worker_fs::open_stable_input(
-        worker_binary,
-        1_073_741_824,
-        true,
-    )?;
+    let mut binary_input =
+        alfars_persistence::legacy::worker_protocol::open_stable_executable_input(
+            worker_binary,
+            1_073_741_824,
+        )?;
     let binary_sha256 = binary_input.sha256()?;
     let mut config_input =
-        alfars_persistence::windows_worker_fs::open_stable_input(config, 1_048_576, false)?;
+        alfars_persistence::windows_worker_fs::open_stable_input(config, 1_048_576)?;
     let config_sha256 = config_input.sha256()?;
     let mut control = WindowsRoot::open(control_root)?;
     let mut exit = WindowsRoot::open(exit_root)?;
@@ -2877,7 +2877,6 @@ fn run_worker_windows(
                     let mut input = alfars_persistence::windows_worker_fs::open_stable_input(
                         &plan_path,
                         MAX_CONTROL_BYTES,
-                        false,
                     )?;
                     let sha256 = input.sha256()?;
                     let bytes = control.read(&plan_relative, MAX_CONTROL_BYTES)?;

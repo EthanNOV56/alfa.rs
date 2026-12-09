@@ -16,9 +16,14 @@ use alfars_core::time::{Duration, Timestamp};
 use alfars_data::legacy::research::{LegacyResearchEnvExt, MiningDataSnapshotId, MiningDateImage};
 use alfars_expr::FactorResearchScopeId;
 use alfars_mine::MineRunRequest;
+#[cfg(target_os = "linux")]
+use alfars_persistence::legacy::research_transfer::ResearchCoordinatorAuthorityBindingInput;
+use alfars_persistence::legacy::research_transfer::{
+    ResearchCoordinatorAuthorityBinding, ResearchTransferBlobDescriptor, ResearchTransferMediaType,
+    ResearchTransferStore, ResearchTransferStoreConfig,
+};
 use alfars_persistence::{
     Checkpoint, CheckpointStore, PersistenceError, ResearchLocalPersistenceStore,
-    ResearchTransferBlobDescriptor, ResearchTransferStore, ResearchTransferStoreConfig,
 };
 #[cfg(target_os = "linux")]
 use alfars_persistence::{PersistenceLimits, ResearchLocalPersistenceConfig};
@@ -1282,7 +1287,7 @@ pub fn execute_cached_research_task(
                     format_version: FORMAT_VERSION,
                     sha256: member.sha256.clone(),
                     byte_len: member.byte_len,
-                    media_type: alfars_persistence::ResearchTransferMediaType::DataSnapshotMember,
+                    media_type: ResearchTransferMediaType::DataSnapshotMember,
                 })
                 .map(|file| Box::new(file) as Box<dyn Read + Send>)
                 .map_err(|error| alfars_data::DataError::Contract {
@@ -1392,13 +1397,13 @@ pub fn execute_cached_research_task(
                 "Mine checkpoint length exceeds u64",
             )
         })?,
-        media_type: alfars_persistence::ResearchTransferMediaType::MineDiscoveryCheckpoint,
+        media_type: ResearchTransferMediaType::MineDiscoveryCheckpoint,
     };
     let result_descriptor = ResearchTransferBlobDescriptor {
         format_version: FORMAT_VERSION,
         sha256: format!("{:x}", Sha256::digest(&result_bytes)),
         byte_len: result_len,
-        media_type: alfars_persistence::ResearchTransferMediaType::MineDiscoveryResult,
+        media_type: ResearchTransferMediaType::MineDiscoveryResult,
     };
     Ok(ExecutedResearchTask {
         checkpoint: ResearchTaskCheckpoint {
@@ -1525,8 +1530,8 @@ impl DistributedResearchCoordinator {
                 .map(|entry| (entry.node_name.as_str(), entry.credential_sha256.as_str()))
                 .collect::<Vec<_>>(),
         )?;
-        let binding = alfars_persistence::ResearchCoordinatorAuthorityBinding::new(
-            alfars_persistence::ResearchCoordinatorAuthorityBindingInput {
+        let binding =
+            ResearchCoordinatorAuthorityBinding::new(ResearchCoordinatorAuthorityBindingInput {
                 journal_root: journal_store.root(),
                 journal_schema: journal_store.schema(),
                 warehouse_format_version: warehouse.config().format_version,
@@ -1535,9 +1540,8 @@ impl DistributedResearchCoordinator {
                 transfer_root: transfer_store.root(),
                 credential_set_fingerprint,
                 worker_policy_fingerprint: worker_policy.deterministic_fingerprint.clone(),
-            },
-        )
-        .map_err(distributed_persistence_error)?;
+            })
+            .map_err(distributed_persistence_error)?;
         let authority = warehouse
             .open_coordinator_authority(&binding, &journal_store, &transfer_store)
             .map_err(distributed_persistence_error)?;
@@ -2064,7 +2068,7 @@ impl DistributedResearchCoordinator {
                 format_version: FORMAT_VERSION,
                 sha256: member.sha256.clone(),
                 byte_len: member.byte_len,
-                media_type: alfars_persistence::ResearchTransferMediaType::DataSnapshotMember,
+                media_type: ResearchTransferMediaType::DataSnapshotMember,
             }
         };
         let file = coordinator
@@ -2165,15 +2169,13 @@ impl DistributedResearchCoordinator {
         if descriptor.format_version != FORMAT_VERSION
             || !matches!(
                 descriptor.media_type,
-                alfars_persistence::ResearchTransferMediaType::MineDiscoveryCheckpoint
-                    | alfars_persistence::ResearchTransferMediaType::MineDiscoveryResult
+                ResearchTransferMediaType::MineDiscoveryCheckpoint
+                    | ResearchTransferMediaType::MineDiscoveryResult
             )
             || descriptor.byte_len > envelope.limits.max_transfer_blob_bytes
-            || (descriptor.media_type
-                == alfars_persistence::ResearchTransferMediaType::MineDiscoveryCheckpoint
+            || (descriptor.media_type == ResearchTransferMediaType::MineDiscoveryCheckpoint
                 && descriptor.byte_len > envelope.limits.max_checkpoint_bytes)
-            || (descriptor.media_type
-                == alfars_persistence::ResearchTransferMediaType::MineDiscoveryResult
+            || (descriptor.media_type == ResearchTransferMediaType::MineDiscoveryResult
                 && descriptor.byte_len > envelope.limits.max_result_bytes)
         {
             return Err(distributed_error(
@@ -2656,7 +2658,7 @@ impl DistributedResearchCoordinator {
                     "mining manifest length exceeds u64",
                 )
             })?,
-            media_type: alfars_persistence::ResearchTransferMediaType::DataSnapshotManifest,
+            media_type: ResearchTransferMediaType::DataSnapshotManifest,
         };
         let coordinator = self;
         for member in &manifest.members {
@@ -2681,8 +2683,7 @@ impl DistributedResearchCoordinator {
                         format_version: FORMAT_VERSION,
                         sha256: member.sha256.clone(),
                         byte_len: member.byte_len,
-                        media_type:
-                            alfars_persistence::ResearchTransferMediaType::DataSnapshotMember,
+                        media_type: ResearchTransferMediaType::DataSnapshotMember,
                     },
                     &mut reader,
                 )
@@ -3237,7 +3238,7 @@ impl DistributedResearchCoordinator {
                 format_version: FORMAT_VERSION,
                 sha256: format!("{:x}", Sha256::digest(&payload_bytes)),
                 byte_len: payload_len,
-                media_type: alfars_persistence::ResearchTransferMediaType::MineDiscoveryPayload,
+                media_type: ResearchTransferMediaType::MineDiscoveryPayload,
             };
             let permitted_date_images = manifest
                 .date_images
@@ -4726,8 +4727,7 @@ impl DistributedResearchCoordinator {
         if checkpoint.format_version != FORMAT_VERSION
             || checkpoint.task_id != lease.envelope.task_id
             || checkpoint.task_fingerprint != lease.envelope.fingerprint
-            || checkpoint.payload.media_type
-                != alfars_persistence::ResearchTransferMediaType::MineDiscoveryCheckpoint
+            || checkpoint.payload.media_type != ResearchTransferMediaType::MineDiscoveryCheckpoint
             || checkpoint.payload.byte_len > lease.envelope.limits.max_checkpoint_bytes
             || checkpoint.payload.byte_len > lease.envelope.limits.max_transfer_blob_bytes
         {
@@ -5008,8 +5008,7 @@ impl DistributedResearchCoordinator {
             && result.semantic_owner_kind == ResearchSemanticOwnerKind::MineRun
             && valid_sha256(&result.semantic_owner_id)
             && valid_sha256(&result.semantic_owner_sha256)
-            && result.payload.media_type
-                == alfars_persistence::ResearchTransferMediaType::MineDiscoveryResult
+            && result.payload.media_type == ResearchTransferMediaType::MineDiscoveryResult
             && result.payload.sha256 == result.semantic_owner_sha256
             && result.payload.byte_len <= lease.envelope.limits.max_result_bytes
             && result.payload.byte_len <= lease.envelope.limits.max_transfer_blob_bytes;
@@ -5810,7 +5809,9 @@ mod tests {
                 let mut instrument_ids = fixture
                     .symbols
                     .iter()
-                    .map(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol).as_u64())
+                    .map(|symbol| {
+                        alfars_data::storage::sources::stable_instrument_id(symbol).as_u64()
+                    })
                     .collect::<Vec<_>>();
                 instrument_ids.sort_unstable();
                 instrument_ids.dedup();
@@ -5898,8 +5899,7 @@ mod tests {
                     format_version: FORMAT_VERSION,
                     sha256: format!("{:x}", Sha256::digest(&manifest_bytes)),
                     byte_len: manifest_bytes.len() as u64,
-                    media_type:
-                        alfars_persistence::ResearchTransferMediaType::DataSnapshotManifest,
+                    media_type: ResearchTransferMediaType::DataSnapshotManifest,
                 };
                 cache
                     .admit(&manifest_descriptor, &mut Cursor::new(&manifest_bytes))
@@ -5920,7 +5920,7 @@ mod tests {
                                 format_version: FORMAT_VERSION,
                                 sha256: member.sha256.clone(),
                                 byte_len: member.byte_len,
-                                media_type: alfars_persistence::ResearchTransferMediaType::DataSnapshotMember,
+                                media_type: ResearchTransferMediaType::DataSnapshotMember,
                             },
                             &mut reader,
                         )
@@ -5968,7 +5968,7 @@ mod tests {
                     format_version: FORMAT_VERSION,
                     sha256: format!("{:x}", Sha256::digest(&payload_bytes)),
                     byte_len: payload_bytes.len() as u64,
-                    media_type: alfars_persistence::ResearchTransferMediaType::MineDiscoveryPayload,
+                    media_type: ResearchTransferMediaType::MineDiscoveryPayload,
                 };
                 cache
                     .admit(&payload_descriptor, &mut Cursor::new(&payload_bytes))
@@ -6030,12 +6030,9 @@ mod tests {
                     renew_after: Duration::from_micros(RENEW_AFTER_MICROS),
                 };
                 let first = execute_cached_research_task(&lease, &cache, None).unwrap();
-                let second = execute_cached_research_task(
-                    &lease,
-                    &cache,
-                    Some(&first.checkpoint_bytes),
-                )
-                .unwrap();
+                let second =
+                    execute_cached_research_task(&lease, &cache, Some(&first.checkpoint_bytes))
+                        .unwrap();
                 assert_eq!(first.result, second.result);
                 assert_eq!(first.result_bytes, second.result_bytes);
                 AuthenticExecutionEvidence {
@@ -6228,7 +6225,7 @@ mod tests {
 
     fn descriptor(
         marker: u8,
-        media_type: alfars_persistence::ResearchTransferMediaType,
+        media_type: alfars_persistence::legacy::research_transfer::ResearchTransferMediaType,
     ) -> ResearchTransferBlobDescriptor {
         ResearchTransferBlobDescriptor {
             format_version: FORMAT_VERSION,
@@ -6257,16 +6254,10 @@ mod tests {
             kind: ResearchTaskKind::DiscoveryFold,
             ordinal: 0,
             data_snapshot_id: MiningDataSnapshotId::parse("5".repeat(64)).unwrap(),
-            data_manifest: descriptor(
-                0x66,
-                alfars_persistence::ResearchTransferMediaType::DataSnapshotManifest,
-            ),
+            data_manifest: descriptor(0x66, ResearchTransferMediaType::DataSnapshotManifest),
             permitted_date_images: Vec::new(),
             input_owners: Vec::new(),
-            payload: descriptor(
-                0x77,
-                alfars_persistence::ResearchTransferMediaType::MineDiscoveryPayload,
-            ),
+            payload: descriptor(0x77, ResearchTransferMediaType::MineDiscoveryPayload),
             required_capability: ResearchWorkerCapability::CpuMineDataCacheV1,
             deterministic_seed: 1,
             limits: test_limits(),
@@ -6440,7 +6431,7 @@ mod tests {
             format_version: FORMAT_VERSION,
             sha256: format!("{:x}", Sha256::digest(&checkpoint_bytes)),
             byte_len: checkpoint_bytes.len() as u64,
-            media_type: alfars_persistence::ResearchTransferMediaType::MineDiscoveryCheckpoint,
+            media_type: ResearchTransferMediaType::MineDiscoveryCheckpoint,
         };
         coordinator
             .transfer_store
@@ -6593,7 +6584,7 @@ mod tests {
             format_version: FORMAT_VERSION,
             sha256: format!("{:x}", Sha256::digest(&bytes)),
             byte_len: bytes.len() as u64,
-            media_type: alfars_persistence::ResearchTransferMediaType::MineDiscoveryCheckpoint,
+            media_type: ResearchTransferMediaType::MineDiscoveryCheckpoint,
         };
         let clock = FrozenClock::new(Timestamp::from_micros(10));
         let audit = AuditEngine::new(&clock, SignerHandle::new(), StorageHandle::new(9));
@@ -7662,7 +7653,7 @@ mod tests {
             let result_owner = format!("{:064x}", ordinal + 301);
             let payload = descriptor(
                 u8::try_from(ordinal + 1).unwrap(),
-                alfars_persistence::ResearchTransferMediaType::MineDiscoveryResult,
+                ResearchTransferMediaType::MineDiscoveryResult,
             );
             let envelope = ResearchTaskEnvelope {
                 format_version: FORMAT_VERSION,
@@ -7671,16 +7662,10 @@ mod tests {
                 kind: ResearchTaskKind::DiscoveryFold,
                 ordinal: 0,
                 data_snapshot_id: spec.data_snapshot_id.clone(),
-                data_manifest: descriptor(
-                    0x66,
-                    alfars_persistence::ResearchTransferMediaType::DataSnapshotManifest,
-                ),
+                data_manifest: descriptor(0x66, ResearchTransferMediaType::DataSnapshotManifest),
                 permitted_date_images: Vec::new(),
                 input_owners: Vec::new(),
-                payload: descriptor(
-                    0x77,
-                    alfars_persistence::ResearchTransferMediaType::MineDiscoveryPayload,
-                ),
+                payload: descriptor(0x77, ResearchTransferMediaType::MineDiscoveryPayload),
                 required_capability: ResearchWorkerCapability::CpuMineDataCacheV1,
                 deterministic_seed: 17,
                 limits: spec.limits.clone(),

@@ -8,7 +8,7 @@ use alfars_contracts::domain_ids::distributed::{
 };
 use alfars_core::ids::DatasetHandle;
 use alfars_core::time::Timestamp;
-use alfars_persistence::ResearchCoordinatorAuthorityId;
+use alfars_persistence::legacy::research_transfer::ResearchCoordinatorAuthorityId;
 
 use super::error::AuditError;
 

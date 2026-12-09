@@ -31,7 +31,7 @@ use super::{
 };
 use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
 use alfars_data::legacy::research::{MiningDataSnapshotManifest, MiningDateImage};
-use alfars_persistence::{
+use alfars_persistence::legacy::research_transfer::{
     ResearchTransferBlobDescriptor, ResearchTransferMediaType, ResearchTransferStore,
     ResearchTransferStoreConfig,
 };
@@ -1063,8 +1063,8 @@ capabilities = ["cpu_mine_data_cache_v1"]
         ));
 
         std::fs::remove_file(root.path().join("credential.link")).unwrap();
-        alfars_persistence::windows_worker_fs::secure_test_credential(&credential).unwrap();
-        alfars_persistence::windows_worker_fs::secure_test_cache_root_read_only(root.path())
+        alfars_persistence::legacy::worker_protocol::secure_test_credential(&credential).unwrap();
+        alfars_persistence::legacy::worker_protocol::secure_test_cache_root_read_only(root.path())
             .unwrap();
         assert!(matches!(
             run_research_worker(&config_path),
@@ -1073,6 +1073,6 @@ capabilities = ["cpu_mine_data_cache_v1"]
                 detail,
             }) if detail.contains("DACL is not the exact protected current-user grant")
         ));
-        alfars_persistence::windows_worker_fs::secure_test_cache_root(root.path()).unwrap();
+        alfars_persistence::legacy::worker_protocol::secure_test_cache_root(root.path()).unwrap();
     }
 }

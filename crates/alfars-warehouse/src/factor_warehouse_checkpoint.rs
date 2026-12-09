@@ -91,7 +91,10 @@ impl Drop for WarehouseCheckpointLease {
 }
 
 fn namespace_key(namespace: &str) -> Result<String, PersistenceError> {
-    Ok(NamespaceHeadKey::derive(namespace)?.as_str().to_string())
+    Ok(NamespaceHeadKey::derive(namespace)
+        .map_err(super::warehouse_id_error)?
+        .as_str()
+        .to_string())
 }
 
 #[cfg(test)]
@@ -1108,7 +1111,8 @@ pub(super) fn collect_reachable_checkpoints(
             if key_name == "." || key_name == ".." {
                 continue;
             }
-            let key_id = WarehouseForeignId::parse(key_name.to_string())?;
+            let key_id = WarehouseForeignId::parse(key_name.to_string())
+                .map_err(super::warehouse_id_error)?;
             let key_fd = checkpoint_child(&namespace_fd, std::ffi::OsStr::new(key_name))?
                 .ok_or(PersistenceError::NotFound)?;
             let directory = CheckpointDirectory {

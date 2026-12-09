@@ -162,6 +162,7 @@ def scan_legacy_quarantine(
                     rf"\b(?:crate|super)::{re.escape(subpath_rs)}\b"
                     rf"|\b(?:crate|super)::{re.escape(int_root)}::\{{[^}}]*\b{re.escape(leaf)}\b"
                     rf"|\b(?:crate|super)::{re.escape(int_root)}::\*"
+                    rf"|\b(?:crate|super)::{re.escape(int_root)}\s*(?:;|as\b)"
                 )
             rules.append((prefix, allowed_set, owner_crate, top_mod, ext_rx, int_rx))
         else:
@@ -181,12 +182,27 @@ def scan_legacy_quarantine(
             if crate_name in allowed_set:
                 continue
             is_owner = crate_name == owner_crate
+            is_owner_lib = is_owner and top_mod is not None and rel == f"crates/{owner_crate}/src/lib.rs"
+            if is_owner_lib:
+                lib_reexport_rx = re.compile(
+                    rf"\buse\s+(?:(?:crate|self)::)?{re.escape(top_mod)}\b"
+                )
+                for lineno, line in enumerate(
+                    src.splitlines()[: production_prefix_end_line(src) - 1], start=1
+                ):
+                    code = line.split("//", 1)[0]
+                    if lib_reexport_rx.search(code):
+                        findings.append(
+                            f"{rel}:{lineno}: crate root must not re-export or import quarantined "
+                            f"`{prefix}` (only `pub mod {top_mod};` is allowed)"
+                        )
+                        break
+                continue
             is_quarantine_mod = (
                 is_owner
                 and top_mod is not None
                 and (
-                    rel == f"crates/{owner_crate}/src/lib.rs"
-                    or rel == f"crates/{owner_crate}/src/{top_mod}.rs"
+                    rel == f"crates/{owner_crate}/src/{top_mod}.rs"
                     or rel.startswith(f"crates/{owner_crate}/src/{top_mod}/")
                     or rel == f"crates/{owner_crate}/src/testkit.rs"
                     or is_test_rs(rel)

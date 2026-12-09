@@ -72,6 +72,18 @@ time = ["alfars-cli"]
     "alfars-strat",
     "alfars-warehouse",
 ]
+"alfars_persistence::legacy::research_transfer" = [
+    "alfars-distributed",
+    "alfars-warehouse",
+    "alfars-audit",
+]
+"alfars_persistence::legacy::worker_protocol" = [
+    "alfars-distributed",
+]
+"alfars_persistence::legacy::lab_compat" = [
+    "alfars-lab",
+    "alfars-audit",
+]
 
 # Pre-Stage-3 core-to-legacy internal seams inside `alfars-data` (shrink-only; 0 seams for `legacy::execution`).
 [architecture.legacy_internal_seams]
@@ -82,7 +94,7 @@ time = ["alfars-cli"]
     "crates/alfars-data/src/storage/sources/tushare/source.rs",
 ]
 
-# Forbid inherent `impl <CoreType>` blocks inside quarantined legacy trees (ADR-008 Stage 3).
+# Forbid inherent `impl <CoreType>` blocks inside quarantined legacy trees (ADR-008 Stage 3, ADR-009 Stage 1).
 [architecture.legacy_forbid_inherent_impls]
 "crates/alfars-data/src/legacy" = [
     "AssembledDataEnv",
@@ -90,6 +102,16 @@ time = ["alfars-cli"]
     "Master",
     "TushareHiveSource",
     "BoundCalendar",
+]
+"crates/alfars-persistence/src/legacy" = [
+    "PersistenceStore",
+    "CheckpointStore",
+    "ResearchLocalPersistenceStore",
+    "CorpusDirectory",
+    "WindowsStableDirectory",
+    "WindowsCacheContext",
+    "WindowsStableInput",
+    "WindowsCredentialFile",
 ]
 
 [unsafe_audit]

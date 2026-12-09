@@ -1,14 +1,11 @@
-//! Checkpoints, consumer offsets and atomic batch publication
-//! (persistence-surface §1.3/§1.5; algo A-01/A-02).
+//! Memory-budgeted atomic checkpoint key-value store
+//! (persistence-surface §1.3; ADR-009).
 
-use alfars_core::ids::DataVersion;
-use alfars_core::time::Timestamp;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 
 use super::error::PersistenceError;
-use super::keys::ContentKey;
 use super::research_local::{PersistenceLimits, ResearchLocalPersistenceStore};
 use super::{PersistenceStore, StoreState};
 
@@ -16,17 +13,13 @@ use super::{PersistenceStore, StoreState};
 pub struct Checkpoint(pub String);
 
 impl Checkpoint {
-    #[allow(dead_code)] // DEBT-040: persistence contract surface pending wiring (B5)
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
     }
-}
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConsumerOffset {
-    pub consumer: String,
-    pub position: String,
-    pub updated_at: Timestamp,
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 enum CheckpointBackend {
@@ -615,92 +608,6 @@ impl CheckpointStore {
         })
     }
 
-    pub fn offset(&self, consumer: &str) -> Result<Option<ConsumerOffset>, PersistenceError> {
-        self.observe(|st, limits| {
-            if let Some(limits) = limits {
-                check_usize_limit(
-                    consumer.len(),
-                    limits.max_key_bytes,
-                    true,
-                    "checkpoint_key_bytes",
-                )?;
-            }
-            let Some(offset) = st.offsets.get(consumer) else {
-                return Ok(None);
-            };
-            let mut budget = AllocationBudget::new(
-                limits
-                    .map(|limits| limits.max_task_allocation_bytes)
-                    .unwrap_or(usize::MAX),
-                limits.is_some(),
-            );
-            Ok(Some(ConsumerOffset {
-                consumer: copy_string(
-                    &offset.consumer,
-                    &mut budget,
-                    "checkpoint_task_allocation_bytes",
-                )?,
-                position: copy_string(
-                    &offset.position,
-                    &mut budget,
-                    "checkpoint_task_allocation_bytes",
-                )?,
-                updated_at: offset.updated_at,
-            }))
-        })
-    }
-
-    pub fn save_offset(&self, offset: &ConsumerOffset) -> Result<(), PersistenceError> {
-        self.transaction(|st, limits| {
-            if let Some(limits) = limits {
-                check_usize_limit(
-                    offset.consumer.len(),
-                    limits.max_key_bytes,
-                    true,
-                    "checkpoint_key_bytes",
-                )?;
-            }
-            let mut budget = AllocationBudget::new(
-                limits
-                    .map(|limits| limits.max_task_allocation_bytes)
-                    .unwrap_or(usize::MAX),
-                limits.is_some(),
-            );
-            let consumer_key = copy_string(
-                &offset.consumer,
-                &mut budget,
-                "checkpoint_task_allocation_bytes",
-            )?;
-            let consumer = copy_string(
-                &offset.consumer,
-                &mut budget,
-                "checkpoint_task_allocation_bytes",
-            )?;
-            let position = copy_string(
-                &offset.position,
-                &mut budget,
-                "checkpoint_task_allocation_bytes",
-            )?;
-            if !st.offsets.contains_key(&offset.consumer) {
-                reserve_map_exact(
-                    &mut st.offsets,
-                    1,
-                    &mut budget,
-                    "checkpoint_task_allocation_bytes",
-                )?;
-            }
-            st.offsets.insert(
-                consumer_key,
-                ConsumerOffset {
-                    consumer,
-                    position,
-                    updated_at: offset.updated_at,
-                },
-            );
-            Ok(())
-        })
-    }
-
     /// Snapshot one strictly ordered checkpoint set under one backend lock.
     pub fn snapshot_exact_batch(
         &self,
@@ -957,161 +864,16 @@ impl CheckpointStore {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct BatchSnapshot {
-    pub batch_id: String,
-    pub data_version: DataVersion,
-    pub published: bool,
-    pub at: Timestamp,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CacheInvalidation {
-    pub keys: Vec<ContentKey>,
-    pub batch_id: String,
-    pub at: Timestamp,
-}
-
-pub struct BatchPublisher {
-    state: Arc<Mutex<StoreState>>,
-}
-
-impl BatchPublisher {
-    pub fn new(store: &PersistenceStore) -> Self {
-        Self {
-            state: Arc::clone(&store.state),
-        }
-    }
-
-    pub fn begin(&mut self, snapshot: &BatchSnapshot) -> Result<(), PersistenceError> {
-        let mut st = super::lock_store_state(&self.state)?;
-        if st.drafts.contains_key(&snapshot.batch_id)
-            || st.published.contains_key(&snapshot.batch_id)
-        {
-            return Err(PersistenceError::Internal("batch already started".into()));
-        }
-        st.drafts
-            .insert(snapshot.batch_id.clone(), snapshot.clone());
-        Ok(())
-    }
-
-    pub fn commit(&mut self, batch_id: &str) -> Result<(), PersistenceError> {
-        let mut st = super::lock_store_state(&self.state)?;
-        let draft = st
-            .drafts
-            .remove(batch_id)
-            .ok_or(PersistenceError::NotFound)?;
-        if let Some(keys) = st.pending_invalidations.remove(batch_id) {
-            for k in keys {
-                st.cache.remove(k.as_str());
-            }
-        }
-        let mut published = draft;
-        published.published = true;
-        st.published.insert(batch_id.to_string(), published);
-        Ok(())
-    }
-
-    pub fn abort(&mut self, batch_id: &str) -> Result<(), PersistenceError> {
-        let mut st = super::lock_store_state(&self.state)?;
-        st.drafts
-            .remove(batch_id)
-            .ok_or(PersistenceError::NotFound)?;
-        st.pending_invalidations.remove(batch_id);
-        Ok(())
-    }
-
-    pub fn invalidate_cache(
-        &mut self,
-        invalidation: &CacheInvalidation,
-    ) -> Result<(), PersistenceError> {
-        let mut st = super::lock_store_state(&self.state)?;
-        st.pending_invalidations
-            .entry(invalidation.batch_id.clone())
-            .or_default()
-            .extend(invalidation.keys.iter().cloned());
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod lane4_tests {
     use super::*;
     #[cfg(target_os = "linux")]
     use std::os::unix::fs::PermissionsExt;
 
-    use crate::cache::{CacheMode, CachePolicy, CacheStore};
-    use alfars_core::ids::DataVersion;
-    use alfars_core::ids::{DatasetHandle, SchemaVersion, StorageHandle};
-    use alfars_core::time::Timestamp;
+    use alfars_core::ids::StorageHandle;
 
     fn store() -> PersistenceStore {
         PersistenceStore::new(StorageHandle(1), "v1".into())
-    }
-
-    fn dv(v: u64) -> DataVersion {
-        DataVersion {
-            dataset: DatasetHandle(0),
-            schema: SchemaVersion { major: 1, minor: 0 },
-            fingerprint: format!("dv-{v}"),
-            created_at: Timestamp(v),
-            supersedes: None,
-        }
-    }
-
-    #[test]
-    fn batch_snapshot_atomic_publish() {
-        let s = store();
-        let mut pub_ = BatchPublisher::new(&s);
-        let snap = BatchSnapshot {
-            batch_id: "b1".into(),
-            data_version: dv(1),
-            published: false,
-            at: Timestamp(1),
-        };
-        pub_.begin(&snap).unwrap();
-        assert!(pub_.state.lock().unwrap().published.is_empty());
-        pub_.commit("b1").unwrap();
-        assert!(pub_.state.lock().unwrap().published.contains_key("b1"));
-        assert!(pub_.state.lock().unwrap().published["b1"].published);
-        // Abort after commit is a not-found, not silent.
-        assert_eq!(pub_.abort("b1"), Err(PersistenceError::NotFound));
-    }
-
-    #[test]
-    fn batch_cache_invalidation_atomic() {
-        let s = store();
-        let cache = CacheStore::new(&s);
-        let mut pub_ = BatchPublisher::new(&s);
-        let k = super::super::keys::ContentKey::derive(&super::super::keys::KeySpec::new(
-            "cache",
-            vec!["x".into()],
-            "v1",
-        ))
-        .unwrap();
-        let policy = CachePolicy {
-            research: CacheMode::Reuse,
-            production: CacheMode::Reuse,
-        };
-        cache.put(&k, b"v", &policy).unwrap();
-        let snap = BatchSnapshot {
-            batch_id: "b2".into(),
-            data_version: dv(2),
-            published: false,
-            at: Timestamp(1),
-        };
-        pub_.begin(&snap).unwrap();
-        pub_.invalidate_cache(&CacheInvalidation {
-            keys: vec![k.clone()],
-            batch_id: "b2".into(),
-            at: Timestamp(1),
-        })
-        .unwrap();
-        // Before commit the cache entry is still visible.
-        assert!(cache.get(&k).is_some());
-        pub_.commit("b2").unwrap();
-        // After commit the invalidation landed atomically with the publish.
-        assert!(cache.get(&k).is_none());
     }
 
     #[test]
@@ -1359,23 +1121,16 @@ mod lane4_tests {
     }
 
     #[test]
-    fn checkpoint_roundtrip_and_offset() {
+    fn checkpoint_roundtrip_bitwise() {
         let s = store();
         let ck = CheckpointStore::new(&s);
         let cp = Checkpoint::new("cp-1");
         ck.save(&cp, b"state").unwrap();
-        ck.save_offset(&ConsumerOffset {
-            consumer: "audit".into(),
-            position: "42".into(),
-            updated_at: Timestamp(1),
-        })
-        .unwrap();
-        let off = ck.offset("audit").unwrap().expect("offset");
-        assert_eq!(off.position, "42");
-        // Resume = same bytes as saved.
         let resumed = ck.load(&cp).unwrap();
         assert_eq!(resumed, b"state");
-        // Missing consumer → None (not error).
-        assert!(ck.offset("nobody").unwrap().is_none());
+        assert_eq!(
+            ck.load(&Checkpoint::new("missing")),
+            Err(PersistenceError::NotFound)
+        );
     }
 }

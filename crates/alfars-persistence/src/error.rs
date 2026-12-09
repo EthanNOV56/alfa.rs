@@ -49,32 +49,32 @@ impl fmt::Display for PersistenceError {
         match self {
             PersistenceError::KeyInvalid => write!(f, "invalid content key"),
             PersistenceError::InvalidWarehouseConfig(reason) => {
-                write!(f, "invalid factor warehouse configuration: {reason}")
+                write!(f, "invalid storage configuration: {reason}")
             }
             PersistenceError::StorageUnavailable => write!(f, "storage unavailable"),
             PersistenceError::WarehouseNotConfigured => {
-                write!(f, "factor warehouse is not configured")
+                write!(f, "storage backend is not configured")
             }
             PersistenceError::AtomicWriteFailed => write!(f, "atomic write failed"),
             PersistenceError::FingerprintMismatch => write!(f, "fingerprint mismatch"),
             PersistenceError::Integrity(reason) => {
-                write!(f, "factor warehouse integrity error: {reason}")
+                write!(f, "persistence storage integrity error: {reason}")
             }
             PersistenceError::Collision(reason) => {
-                write!(f, "factor warehouse identity collision: {reason}")
+                write!(f, "persistence identity collision: {reason}")
             }
             PersistenceError::LimitExceeded(reason) => {
-                write!(f, "factor warehouse limit exceeded: {reason}")
+                write!(f, "persistence storage limit exceeded: {reason}")
             }
-            PersistenceError::WriterBusy => write!(f, "factor warehouse writer is busy"),
+            PersistenceError::WriterBusy => write!(f, "persistence writer lock is busy"),
             PersistenceError::Conflict(reason) => {
-                write!(f, "factor warehouse publication conflict: {reason}")
+                write!(f, "persistence publication conflict: {reason}")
             }
             PersistenceError::UnsupportedFilesystem(reason) => {
-                write!(f, "unsupported factor warehouse filesystem: {reason}")
+                write!(f, "unsupported persistence filesystem: {reason}")
             }
             PersistenceError::ConcurrentNamespaceUpdate => {
-                write!(f, "factor warehouse namespace head changed concurrently")
+                write!(f, "persistence namespace head changed concurrently")
             }
             PersistenceError::NotFound => write!(f, "entry not found"),
             PersistenceError::Internal(msg) => write!(f, "internal persistence error: {msg}"),
@@ -121,7 +121,7 @@ impl fmt::Display for PersistenceError {
                 )
             }
             PersistenceError::ReadOnlyViolation(reason) => {
-                write!(f, "factor warehouse read-only violation: {reason}")
+                write!(f, "persistence read-only violation: {reason}")
             }
             PersistenceError::TransferIntegrity(reason) => {
                 write!(f, "research transfer integrity error: {reason}")
@@ -139,16 +139,3 @@ impl fmt::Display for PersistenceError {
 }
 
 impl std::error::Error for PersistenceError {}
-
-impl From<alfars_contracts::domain_ids::warehouse::WarehouseIdError> for PersistenceError {
-    fn from(error: alfars_contracts::domain_ids::warehouse::WarehouseIdError) -> Self {
-        match error {
-            alfars_contracts::domain_ids::warehouse::WarehouseIdError::Integrity(reason) => {
-                Self::Integrity(reason)
-            }
-            alfars_contracts::domain_ids::warehouse::WarehouseIdError::LimitExceeded(reason) => {
-                Self::LimitExceeded(reason)
-            }
-        }
-    }
-}

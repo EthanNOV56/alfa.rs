@@ -16,6 +16,20 @@ pub use alfars_contracts::domain_ids::warehouse::{
 };
 pub use alfars_contracts::governance::artifact_closure::WarehouseMode;
 use alfars_persistence::PersistenceError;
+#[cfg(target_os = "linux")]
+use alfars_persistence::legacy::research_transfer::ResearchCoordinatorAuthorityBindingInput;
+#[cfg(test)]
+use alfars_persistence::legacy::research_transfer::ResearchTransferStoreConfig;
+use alfars_persistence::legacy::research_transfer::{
+    ResearchCoordinatorAuthorityBinding, ResearchTransferStore,
+};
+
+pub fn warehouse_id_error(error: WarehouseIdError) -> PersistenceError {
+    match error {
+        WarehouseIdError::Integrity(reason) => PersistenceError::Integrity(reason),
+        WarehouseIdError::LimitExceeded(reason) => PersistenceError::LimitExceeded(reason),
+    }
+}
 
 pub const WAREHOUSE_FORMAT_VERSION: u16 = 1;
 #[path = "factor_warehouse_checkpoint.rs"]
@@ -1489,8 +1503,8 @@ mod local_parquet_tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn transfer_config(root: &Path) -> alfars_persistence::ResearchTransferStoreConfig {
-        alfars_persistence::ResearchTransferStoreConfig {
+    fn transfer_config(root: &Path) -> ResearchTransferStoreConfig {
+        ResearchTransferStoreConfig {
             root: root.to_path_buf(),
             max_blob_bytes: 1024 * 1024,
             max_total_bytes: 8 * 1024 * 1024,
@@ -1504,20 +1518,18 @@ mod local_parquet_tests {
     fn authority_binding(
         journal: &alfars_persistence::ResearchLocalPersistenceStore,
         warehouse: &FactorWarehouseStore,
-        transfer: &alfars_persistence::ResearchTransferStore,
-    ) -> alfars_persistence::ResearchCoordinatorAuthorityBinding {
-        alfars_persistence::ResearchCoordinatorAuthorityBinding::new(
-            alfars_persistence::ResearchCoordinatorAuthorityBindingInput {
-                journal_root: journal.root(),
-                journal_schema: journal.schema(),
-                warehouse_format_version: warehouse.config().format_version,
-                warehouse_research_namespace: &warehouse.config().research_namespace,
-                warehouse_root: &warehouse.config().root,
-                transfer_root: transfer.root(),
-                credential_set_fingerprint: hex('c'),
-                worker_policy_fingerprint: hex('d'),
-            },
-        )
+        transfer: &ResearchTransferStore,
+    ) -> ResearchCoordinatorAuthorityBinding {
+        ResearchCoordinatorAuthorityBinding::new(ResearchCoordinatorAuthorityBindingInput {
+            journal_root: journal.root(),
+            journal_schema: journal.schema(),
+            warehouse_format_version: warehouse.config().format_version,
+            warehouse_research_namespace: &warehouse.config().research_namespace,
+            warehouse_root: &warehouse.config().root,
+            transfer_root: transfer.root(),
+            credential_set_fingerprint: hex('c'),
+            worker_policy_fingerprint: hex('d'),
+        })
         .unwrap()
     }
 
@@ -1541,10 +1553,8 @@ mod local_parquet_tests {
                 "distributed-research-v1".into(),
             )
             .unwrap();
-            let transfer = alfars_persistence::ResearchTransferStore::open(&transfer_config(
-                Path::new(&transfer_root),
-            ))
-            .unwrap();
+            let transfer = ResearchTransferStore::open(&transfer_config(Path::new(&transfer_root)))
+                .expect("open test transfer store"); // policy: allow-expect
             let binding = authority_binding(&journal, &warehouse, &transfer);
             assert!(matches!(
                 warehouse.open_coordinator_authority(&binding, &journal, &transfer),
@@ -1565,9 +1575,8 @@ mod local_parquet_tests {
             "distributed-research-v1".into(),
         )
         .unwrap();
-        let transfer =
-            alfars_persistence::ResearchTransferStore::open(&transfer_config(transfer_root.path()))
-                .unwrap();
+        let transfer = ResearchTransferStore::open(&transfer_config(transfer_root.path()))
+            .expect("open test transfer store"); // policy: allow-expect
         let binding = authority_binding(&journal, &warehouse, &transfer);
         let authority = warehouse
             .open_coordinator_authority(&binding, &journal, &transfer)
@@ -5563,7 +5572,7 @@ impl NamespaceHeadRecord {
     ) -> Result<Self, PersistenceError> {
         let namespace = namespace.into();
         empty_roots.validate()?;
-        let key = NamespaceHeadKey::derive(&namespace)?;
+        let key = NamespaceHeadKey::derive(&namespace).map_err(warehouse_id_error)?;
         Self::assemble(key, namespace, family_id, None, 0, empty_roots)
     }
 
@@ -5625,7 +5634,7 @@ impl NamespaceHeadRecord {
 
     pub fn validate(&self) -> Result<(), PersistenceError> {
         if self.format_version != WAREHOUSE_FORMAT_VERSION
-            || self.key != NamespaceHeadKey::derive(&self.namespace)?
+            || self.key != NamespaceHeadKey::derive(&self.namespace).map_err(warehouse_id_error)?
         {
             return Err(PersistenceError::FingerprintMismatch);
         }
@@ -5899,7 +5908,7 @@ pub struct FactorWarehouseStore {
 pub struct FactorWarehouseCoordinatorAuthority {
     store: FactorWarehouseStore,
     lock_file: Option<File>,
-    binding: alfars_persistence::ResearchCoordinatorAuthorityBinding,
+    binding: ResearchCoordinatorAuthorityBinding,
 }
 
 impl Drop for FactorWarehouseCoordinatorAuthority {
@@ -5913,7 +5922,7 @@ impl Drop for FactorWarehouseCoordinatorAuthority {
 }
 
 impl FactorWarehouseCoordinatorAuthority {
-    pub fn binding(&self) -> &alfars_persistence::ResearchCoordinatorAuthorityBinding {
+    pub fn binding(&self) -> &ResearchCoordinatorAuthorityBinding {
         &self.binding
     }
 }
@@ -6539,9 +6548,9 @@ impl FactorWarehouseStore {
     #[cfg(target_os = "linux")]
     pub fn open_coordinator_authority(
         &self,
-        binding: &alfars_persistence::ResearchCoordinatorAuthorityBinding,
+        binding: &ResearchCoordinatorAuthorityBinding,
         journal: &alfars_persistence::ResearchLocalPersistenceStore,
-        transfer: &alfars_persistence::ResearchTransferStore,
+        transfer: &ResearchTransferStore,
     ) -> Result<FactorWarehouseCoordinatorAuthority, PersistenceError> {
         self.require_writable("open_coordinator_authority")?;
         self.initialize()?;
@@ -6552,8 +6561,8 @@ impl FactorWarehouseStore {
 
         let opened = (|| {
             binding.validate()?;
-            let expected = alfars_persistence::ResearchCoordinatorAuthorityBinding::new(
-                alfars_persistence::ResearchCoordinatorAuthorityBindingInput {
+            let expected = ResearchCoordinatorAuthorityBinding::new(
+                ResearchCoordinatorAuthorityBindingInput {
                     journal_root: journal.root(),
                     journal_schema: journal.schema(),
                     warehouse_format_version: self.inner.config.format_version,
@@ -7675,7 +7684,8 @@ impl FactorWarehouseStore {
     }
 
     fn head_path(&self) -> Result<PathBuf, PersistenceError> {
-        let key = NamespaceHeadKey::derive(&self.inner.config.research_namespace)?;
+        let key = NamespaceHeadKey::derive(&self.inner.config.research_namespace)
+            .map_err(warehouse_id_error)?;
         Ok(self.root_join(&format!("heads/{}.head", key.as_str())))
     }
 
@@ -8566,7 +8576,7 @@ fn collect_physical_object_domain(
     sorter: &mut ExternalLineSorter,
 ) -> Result<(), PersistenceError> {
     collect_content_files(root, |id, modified| {
-        WarehouseArtifactId::parse(id.to_string())?;
+        WarehouseArtifactId::parse(id.to_string()).map_err(warehouse_id_error)?;
         let eligible = modified.is_some_and(|value| value <= now_micros && value <= cutoff_micros);
         sorter.push(format!("{id}\t{}", u8::from(eligible)))
     })?;
@@ -8582,7 +8592,7 @@ fn collect_physical_batch_domain(
     sorter: &mut ExternalLineSorter,
 ) -> Result<(), PersistenceError> {
     collect_content_files(root, |id, modified| {
-        WarehouseBatchId::parse(id.to_string())?;
+        WarehouseBatchId::parse(id.to_string()).map_err(warehouse_id_error)?;
         let eligible = modified.is_some_and(|value| value <= now_micros && value <= cutoff_micros);
         sorter.push(format!("{id}\t{half}\t{}", u8::from(eligible)))
     })
@@ -8805,7 +8815,8 @@ fn merge_object_reachability(
             counts.orphans += 1;
             writer.push(WarehouseOrphanSnapshotEntry::Object(
                 WarehouseOrphanObjectEntry {
-                    artifact_id: WarehouseArtifactId::parse(id.to_string())?,
+                    artifact_id: WarehouseArtifactId::parse(id.to_string())
+                        .map_err(warehouse_id_error)?,
                     kind,
                 },
             ))?;
@@ -8886,7 +8897,7 @@ fn merge_batch_reachability(
             counts.orphans += 1;
             writer.push(WarehouseOrphanSnapshotEntry::Batch(
                 WarehouseOrphanBatchEntry {
-                    batch_id: WarehouseBatchId::parse(id)?,
+                    batch_id: WarehouseBatchId::parse(id).map_err(warehouse_id_error)?,
                     state,
                 },
             ))?;
@@ -9960,9 +9971,10 @@ fn decode_query_index_storage(
             if row > 1 {
                 keys.push(binary(16)?.value(row).to_vec());
             }
-            children.push(WarehouseArtifactId::parse(
-                strings(18)?.value(row).to_string(),
-            )?);
+            children.push(
+                WarehouseArtifactId::parse(strings(18)?.value(row).to_string())
+                    .map_err(warehouse_id_error)?,
+            );
         }
     }
     let node = if level == 0 {
@@ -10200,7 +10212,7 @@ fn open_artifact_reader(
     }
     let manifest = WarehouseArtifactManifest {
         format_version: WAREHOUSE_FORMAT_VERSION,
-        id: WarehouseArtifactId::parse(row.artifact_id.clone())?,
+        id: WarehouseArtifactId::parse(row.artifact_id.clone()).map_err(warehouse_id_error)?,
         artifact_kind: row.artifact_kind,
         semantic_version: row.semantic_version,
         storage_format: row.storage_format,
@@ -10624,8 +10636,12 @@ fn read_batch_parquet(
         Ok((!values.is_null(row)).then(|| values.value(row).to_string()))
     };
     let trigger = WarehouseBatchTrigger::from_tag(u16s(2)?.value(0))?;
-    let family_id = WarehouseForeignId::parse(strings(3)?.value(0).to_string())?;
-    let expected_prior_namespace_head = optional(4, 0)?.map(WarehouseBatchId::parse).transpose()?;
+    let family_id =
+        WarehouseForeignId::parse(strings(3)?.value(0).to_string()).map_err(warehouse_id_error)?;
+    let expected_prior_namespace_head = optional(4, 0)?
+        .map(WarehouseBatchId::parse)
+        .transpose()
+        .map_err(warehouse_id_error)?;
     let prior_fingerprint = strings(5)?.value(0).to_string();
     let semantic_batch_digest = strings(6)?.value(0).to_string();
     let mut rows = Vec::with_capacity(record.num_rows());
@@ -10725,19 +10741,29 @@ fn read_batch_commit_parquet(
     let prior = if prior_column.is_null(0) {
         None
     } else {
-        Some(WarehouseBatchId::parse(prior_column.value(0).to_string())?)
+        Some(
+            WarehouseBatchId::parse(prior_column.value(0).to_string())
+                .map_err(warehouse_id_error)?,
+        )
     };
     if u16_value(0)? != WAREHOUSE_FORMAT_VERSION || string(1)? != expected_id.as_str() {
         return Err(PersistenceError::FingerprintMismatch);
     }
     let query_roots = WarehouseQueryRoots {
-        current_releases: WarehouseArtifactId::parse(string(5)?.to_string())?,
-        decision_history: WarehouseArtifactId::parse(string(6)?.to_string())?,
-        candidate_aliases: WarehouseArtifactId::parse(string(7)?.to_string())?,
-        publication_order: WarehouseArtifactId::parse(string(8)?.to_string())?,
-        entity_lookup: WarehouseArtifactId::parse(string(9)?.to_string())?,
-        dependency_reverse: WarehouseArtifactId::parse(string(10)?.to_string())?,
-        reachable_artifacts: WarehouseArtifactId::parse(string(11)?.to_string())?,
+        current_releases: WarehouseArtifactId::parse(string(5)?.to_string())
+            .map_err(warehouse_id_error)?,
+        decision_history: WarehouseArtifactId::parse(string(6)?.to_string())
+            .map_err(warehouse_id_error)?,
+        candidate_aliases: WarehouseArtifactId::parse(string(7)?.to_string())
+            .map_err(warehouse_id_error)?,
+        publication_order: WarehouseArtifactId::parse(string(8)?.to_string())
+            .map_err(warehouse_id_error)?,
+        entity_lookup: WarehouseArtifactId::parse(string(9)?.to_string())
+            .map_err(warehouse_id_error)?,
+        dependency_reverse: WarehouseArtifactId::parse(string(10)?.to_string())
+            .map_err(warehouse_id_error)?,
+        reachable_artifacts: WarehouseArtifactId::parse(string(11)?.to_string())
+            .map_err(warehouse_id_error)?,
         deterministic_fingerprint: string(12)?.to_string(),
     };
     query_roots.validate()?;
@@ -14187,7 +14213,8 @@ fn execution_plan_manifest(
     canonical.string(encoder.source_fingerprint())?;
     canonical.u64(u64::try_from(encoded.len()).map_err(|_| execution_limit())?);
     canonical.string(&complete_payload_sha256)?;
-    let id = WarehouseArtifactId::parse(execution_hex_string(canonical.finish())?)?;
+    let id = WarehouseArtifactId::parse(execution_hex_string(canonical.finish())?)
+        .map_err(warehouse_id_error)?;
     let mut ordered_chunk_hashes = Vec::new();
     ordered_chunk_hashes
         .try_reserve_exact(groups - 1)
