@@ -7,4 +7,4 @@ Per-module target architecture documents organized by workspace layer and crate.
 | Layer | Module Family | Governing ADR | Entry Point |
 |---|---|---|---|
 | **L0** | `alfars-core` (`L0a`) · `alfars-contracts` (`L0b`) · `alfars-finmath` | [ADR-007](../../decisions/ADR-007-l0-core-contracts-decomposition.md) | [L0 Module Index](l0/README.md) |
-| **L1** | `alfars-data` (4-Domain Data-Plane) · `alfars-persistence` (5-Domain Control-Plane) | [ADR-008](../../decisions/ADR-008-l1-data-plane-decomposition.md), [ADR-009](../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md) | [L1 Module Index](l1/README.md) ([`alfars-data.md`](l1/alfars-data.md) · [`alfars-persistence.md`](l1/alfars-persistence.md)) |
+| **L1** | `alfars-data` (Data-Plane) · `alfars-persistence` (Control-Plane: OS FS, `lz4` Compress, Atomic, CAS Sweep, Checkpoint, WAL) | [ADR-008](../../decisions/ADR-008-l1-data-plane-decomposition.md), [ADR-009](../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md) | [L1 Module Index](l1/README.md) ([`alfars-data.md`](l1/alfars-data.md) · [`alfars-persistence.md`](l1/alfars-persistence.md)) |

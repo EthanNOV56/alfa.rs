@@ -10,13 +10,13 @@ L1 partitions all physical I/O into two orthogonal planes with distinct dependen
 | Crate | Plane | Architectural Role | Physical Dependencies |
 |---|---|---|---|
 | `alfars-data` | **Data-Plane** | Stateless, read-only market fact ingestion, uniform source parsers, PIT multi-table/cross-frequency panel alignment, and unified batch/streaming market feeds. | `arrow`, `parquet`, `rayon`, `csv`, read-only `clickhouse`/`reqwest` (zero `datafusion`, zero write-side vendor scrapers, no new disk caches/locks) |
-| `alfars-persistence` | **Control-Plane** | Domain-neutral, compression-agnostic 5-domain state durability & OS atomic FS primitives (`error` ← `fs` ← `atomic` ← `{blob, checkpoint, wal}` + policy-quarantined `legacy/`): hardened OS secure FS & credential/scratch sandboxes, cross-platform atomic writes/locks & stale-temp cleanup, SHA-256 CAS blobs + physical sweep, memory-budgeted atomic checkpoints, and append-only hash-chained WAL. | OS FS primitives (`rustix`, Windows `cap-std`/`cap-fs-ext`/`winsafe`/`windows-permissions`/`zeroize`); strictly L0a `alfars-core` only — zero `alfars-contracts`, `arrow`, `parquet`, `datafusion`, `tokio`, `lz4`, `flate2`, `zip`, `zstd`, or `alfars-data` |
+| `alfars-persistence` | **Control-Plane** | Domain-neutral, container-format-agnostic Control-Plane state durability, OS atomic FS & byte-compression primitives (`error` ← `{fs, compress}` ← `atomic` ← `{blob, checkpoint, wal}` + policy-quarantined `legacy/`): hardened OS secure FS & credential/scratch sandboxes, exclusive `lz4` byte-level block/bounded-decompress & streaming compression, cross-platform atomic writes/locks & stale-temp cleanup, SHA-256 CAS blobs + physical sweep, memory-budgeted atomic checkpoints, and append-only hash-chained WAL. | `lz4` (exclusive), OS FS primitives (`rustix`, Windows `cap-std`/`cap-fs-ext`/`winsafe`/`windows-permissions`/`zeroize`); strictly L0a `alfars-core` only — zero `alfars-contracts`, `arrow`, `parquet`, `datafusion`, `tokio`, `zip`, `crc32fast`, `flate2`, or `alfars-data` |
 
 ## Architectural Principles
 
 1. **Single Authoritative Owner per Capability**:
    - Calendars & date arithmetic belong exclusively to L0a `alfars-core::time`.
-   - OS secure filesystem primitives, atomic file/directory publication, process file locks, crash-residual stale-temp cleanup, content-addressed SHA-256 blobs + physical sweep, atomic checkpoints, and append-only hash-chained WAL belong exclusively to L1 `alfars-persistence` (compression-agnostic; GC retention policies stay in L3).
+   - OS secure filesystem primitives, byte-level `lz4` compression (`compress`), atomic file/directory publication, process file locks, crash-residual stale-temp cleanup, content-addressed SHA-256 blobs + physical sweep, atomic checkpoints, and append-only hash-chained WAL belong exclusively to L1 `alfars-persistence` (container-format agnostic; GC retention policies stay in L3).
    - Expression evaluation, financial pricing (`alfars-finmath` consumers), and single-panel `1D→1W/1M/1Q` calendar resampling belong exclusively to L2 `alfars-expr`.
    - Named research universe policies belong exclusively to L3 `alfars-lab`.
    - Write-side vendor HTTP scrapers and lake migration belong exclusively to L4 `alfars-cli`.
@@ -30,4 +30,4 @@ L1 partitions all physical I/O into two orthogonal planes with distinct dependen
 | Crate | Plane | Architecture Doc |
 |---|---|---|
 | `alfars-data` | Data-Plane (Schemas, Read-Only Sources, PIT Panel Alignment, Feeds) | [alfars-data.md](alfars-data.md) |
-| `alfars-persistence` | Control-Plane (Hardened OS FS, Atomic Writes/Locks & Stale-Temp Cleanup, SHA-256 CAS Blobs + Sweep, Atomic Checkpoints, Hash-Chained WAL) | [alfars-persistence.md](alfars-persistence.md) |
+| `alfars-persistence` | Control-Plane (Hardened OS FS, Exclusive `lz4` Byte Compression, Atomic Writes/Locks & Stale-Temp Cleanup, SHA-256 CAS Blobs + Sweep, Atomic Checkpoints, Hash-Chained WAL) | [alfars-persistence.md](alfars-persistence.md) |

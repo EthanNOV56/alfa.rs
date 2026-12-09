@@ -14,7 +14,7 @@ Append-only timeline of durable records explaining **why** non-trivial trade-off
 | [ADR-006](ADR-006-orthogonal-primitives-and-vertical-workflows.md) | Orthogonal Quant Primitives, Vertical L3 Workflows & Pure Value-Returning L2 Engines | Implemented (Phase 2 Complete — v0.5.0) |
 | [ADR-007](ADR-007-l0-core-contracts-decomposition.md) | First-Principles L0 Decomposition (`alfars-core`, `alfars-contracts`, `alfars-finmath`) & Legacy Quarantine | Accepted / Implemented (Stages 1–3 Complete) |
 | [ADR-008](ADR-008-l1-data-plane-decomposition.md) | First-Principles L1 Data-Plane Decomposition (`alfars-data`), Source/Ingest Split & Legacy Quarantine | Accepted / Implemented (Stages 1–3 Complete) |
-| [ADR-009](ADR-009-l1-control-plane-persistence-decomposition.md) | First-Principles L1 Control-Plane Persistence Decomposition (`alfars-persistence`, 5-Domain Core w/ Physical Sweep & WAL), Cross-Workspace OS FS Convergence & Legacy Quarantine | Accepted (Architecture Ratified; Implementation Stages 1–3 Pending) |
+| [ADR-009](ADR-009-l1-control-plane-persistence-decomposition.md) | First-Principles L1 Control-Plane Persistence Decomposition (`alfars-persistence`, Physical Sweep, WAL & Exclusive `lz4`), Cross-Workspace OS FS Convergence & Legacy Quarantine | Accepted (Architecture Ratified; Implementation Stages 1–3 Pending) |
 
 ## Format
 
