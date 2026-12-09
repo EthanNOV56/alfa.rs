@@ -1425,7 +1425,7 @@ fn source_configuration_fingerprint(
     )
 }
 
-struct AccountDatasetAuthority {
+pub(super) struct AccountDatasetAuthority {
     source_name: String,
     root: String,
     contract_fingerprint: String,
@@ -1438,8 +1438,20 @@ pub struct AccountDailySourceIdentity {
     pub configuration_fingerprint: String,
 }
 
-impl AssembledDataEnv {
-    pub fn account_daily_source_identity(
+pub(super) trait AccountMarketEnvImpl {
+    fn account_daily_source_identity_impl(
+        &self,
+        market_dataset: &str,
+    ) -> Result<AccountDailySourceIdentity, DataError>;
+
+    fn account_dataset_authority(
+        &self,
+        market_dataset: &str,
+    ) -> Result<AccountDatasetAuthority, DataError>;
+}
+
+impl AccountMarketEnvImpl for AssembledDataEnv {
+    fn account_daily_source_identity_impl(
         &self,
         market_dataset: &str,
     ) -> Result<AccountDailySourceIdentity, DataError> {
@@ -1865,12 +1877,57 @@ fn select_account_axes(
     })
 }
 
-impl AssembledDataEnv {
+pub(super) trait AccountMarketQueryEnvImpl {
+    fn resolve_account_instrument_symbols_impl(
+        &self,
+        market_dataset: &str,
+        visibility: &VisibilityCtx,
+        instruments: &[InstrumentId],
+        allocation_budget_bytes: usize,
+    ) -> Result<Vec<(InstrumentId, String)>, DataError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn account_market_axes_impl(
+        &self,
+        market_dataset: &str,
+        window: alfars_core::time::DateRange,
+        visibility: &VisibilityCtx,
+        instruments: &[InstrumentId],
+        warmup_span: usize,
+        maximum_dates: usize,
+        maximum_cells: usize,
+    ) -> Result<AccountMarketAxes, DataError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn account_market_snapshot_impl(
+        &self,
+        market_dataset: &str,
+        window: alfars_core::time::DateRange,
+        visibility: &VisibilityCtx,
+        instruments: &[InstrumentId],
+        warmup_span: usize,
+        maximum_dates: usize,
+        maximum_cells: usize,
+        allocation_budget_bytes: usize,
+    ) -> Result<AccountMarketSnapshot, DataError>;
+
+    fn account_rule_snapshot_impl(
+        &self,
+        rule_catalog: &str,
+        visibility: &VisibilityCtx,
+        dates: &[TradingDate],
+        instruments: &[InstrumentId],
+        market_dataset: &str,
+        allocation_budget_bytes: usize,
+    ) -> Result<AccountRuleSnapshot, DataError>;
+}
+
+impl AccountMarketQueryEnvImpl for AssembledDataEnv {
     /// Resolve the requested opaque ids through the exact Daily dataset's
     /// authoritative PIT `stock_basic` observation.  The returned roster
     /// preserves the caller's order; configuration-side `[instrument]`
     /// declarations are deliberately not an identity fallback.
-    pub fn resolve_account_instrument_symbols(
+    fn resolve_account_instrument_symbols_impl(
         &self,
         market_dataset: &str,
         visibility: &VisibilityCtx,
@@ -2009,7 +2066,7 @@ impl AssembledDataEnv {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn account_market_axes(
+    fn account_market_axes_impl(
         &self,
         market_dataset: &str,
         window: alfars_core::time::DateRange,
@@ -2058,7 +2115,7 @@ impl AssembledDataEnv {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn account_market_snapshot(
+    fn account_market_snapshot_impl(
         &self,
         market_dataset: &str,
         window: alfars_core::time::DateRange,
@@ -2462,7 +2519,7 @@ impl AssembledDataEnv {
         Ok(output)
     }
 
-    pub fn account_rule_snapshot(
+    fn account_rule_snapshot_impl(
         &self,
         rule_catalog: &str,
         visibility: &VisibilityCtx,
@@ -2755,6 +2812,7 @@ pub fn real_account_test_owners(
     anchor: &str,
     warmup_span: usize,
 ) -> (AccountMarketSnapshot, AccountRuleSnapshot) {
+    use super::LegacyExecutionEnvExt;
     use std::sync::OnceLock;
 
     static OWNERS: OnceLock<(AccountMarketSnapshot, AccountRuleSnapshot)> = OnceLock::new();
@@ -2808,6 +2866,7 @@ pub fn real_account_test_owners(
 pub fn real_corporate_action_account_test_owners(
     anchor: &str,
 ) -> (AccountMarketSnapshot, AccountRuleSnapshot) {
+    use super::LegacyExecutionEnvExt;
     use std::sync::OnceLock;
 
     static OWNERS: OnceLock<(AccountMarketSnapshot, AccountRuleSnapshot)> = OnceLock::new();
@@ -2860,8 +2919,17 @@ pub fn real_corporate_action_account_test_owners(
     owners.clone()
 }
 
-impl crate::Master {
-    pub fn account_execution_rule_at<'a>(
+/// Quarantined execution extension trait on [`crate::Master`] (ADR-008 Stage 3).
+pub trait LegacyExecutionMasterExt {
+    fn account_execution_rule_at<'a>(
+        id: &InstrumentId,
+        at: alfars_core::time::Timestamp,
+        rules: &'a AccountRuleSnapshot,
+    ) -> Result<&'a AccountExecutionRule, DataError>;
+}
+
+impl LegacyExecutionMasterExt for crate::Master {
+    fn account_execution_rule_at<'a>(
         id: &InstrumentId,
         at: alfars_core::time::Timestamp,
         rules: &'a AccountRuleSnapshot,
@@ -3663,8 +3731,9 @@ mod tests {
         bad_rules.source_documents[0].1 = "f".repeat(64);
         assert!(bad_rules.validate_owner().is_err());
 
-        let master_source = include_str!("master.rs");
-        assert!(master_source.contains("fn account_execution_rule_at"));
+        let master_source = include_str!("../../schema/master.rs");
+        let account_source = include_str!("account_market.rs");
+        assert!(account_source.contains("fn account_execution_rule_at"));
         assert!(!master_source.contains("fn rule_set("));
         assert!(!master_source.contains("default_rule"));
 

@@ -14,6 +14,7 @@ use super::factor_warehouse::{self, OwnerBytesEncoder};
 use super::records::{ChronologicalFold, FactorDateRange};
 use super::{AlfarsLab, LabError};
 use alfars_core::time::{Date, DateRange, TradingDate};
+use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
 use alfars_expr::{FactorCandidateId, FactorDirection, FactorReleaseId, OperatorRegistry};
 use alfars_warehouse::{

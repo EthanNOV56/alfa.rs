@@ -931,7 +931,7 @@ fn lane1_incremental_full_reconciliation_zero_diff() {
     let v2 = archive.append(clean_batch(dataset, vec![row])).unwrap();
     assert_eq!(v1.fingerprint, v2.fingerprint); // same correction content -> stable fingerprint
     assert!(v2.supersedes.is_some());
-    let lineage = archive.lineage(&v2);
+    let lineage = archive.lineage(&v2).unwrap();
     assert_eq!(lineage.steps.len(), 1);
 }
 
@@ -969,7 +969,7 @@ fn lane1_archive_retains_compact_marker_not_debug_blob() {
     );
     // Fail-closed rollback used by cap rejection: everything this append
     // added disappears, leaving the dataset unmaterialized again.
-    archive.discard_dataset_versions(&dataset);
+    archive.discard_dataset_versions(&dataset).unwrap();
     assert!(archive.try_current_version(&dataset).is_none());
     assert!(store.keys_with_prefix(&prefix).is_empty());
 }
@@ -1305,19 +1305,21 @@ fn lane1_identity_chain_merges_history() {
     let reg = DatasetRegistry::new();
     let master = Master::new(&archive, &reg);
     let id = InstrumentId(42);
-    master.insert_identity(IdentityChain {
-        current: id,
-        aliases: vec![AliasEntry {
-            code: SourceCode {
-                source: SourceId(1),
-                code: "000001".to_string(),
-            },
-            name: "old".to_string(),
-            valid_from: Timestamp::from_micros(0),
-            valid_to: Some(Timestamp::from_micros(1000)),
-        }],
-        issuer: IssuerId(1),
-    });
+    master
+        .insert_identity(IdentityChain {
+            current: id,
+            aliases: vec![AliasEntry {
+                code: SourceCode {
+                    source: SourceId(1),
+                    code: "000001".to_string(),
+                },
+                name: "old".to_string(),
+                valid_from: Timestamp::from_micros(0),
+                valid_to: Some(Timestamp::from_micros(1000)),
+            }],
+            issuer: IssuerId(1),
+        })
+        .unwrap();
     let at = Timestamp::from_micros(500);
     assert_eq!(
         master.resolve(
@@ -1337,24 +1339,28 @@ fn lane1_param_value_as_of_effective_time() {
     let reg = DatasetRegistry::new();
     let master = Master::new(&archive, &reg);
     let key = ParamKey(1);
-    master.insert_param(
-        InstrumentId(1),
-        TimeVaryingParam {
-            key,
-            value: ParamValue::Number(1.0),
-            effective_at: Timestamp::from_micros(100),
-            version: test_version(DatasetHandle(0)),
-        },
-    );
-    master.insert_param(
-        InstrumentId(1),
-        TimeVaryingParam {
-            key,
-            value: ParamValue::Number(2.0),
-            effective_at: Timestamp::from_micros(200),
-            version: test_version(DatasetHandle(0)),
-        },
-    );
+    master
+        .insert_param(
+            InstrumentId(1),
+            TimeVaryingParam {
+                key,
+                value: ParamValue::Number(1.0),
+                effective_at: Timestamp::from_micros(100),
+                version: test_version(DatasetHandle(0)),
+            },
+        )
+        .unwrap();
+    master
+        .insert_param(
+            InstrumentId(1),
+            TimeVaryingParam {
+                key,
+                value: ParamValue::Number(2.0),
+                effective_at: Timestamp::from_micros(200),
+                version: test_version(DatasetHandle(0)),
+            },
+        )
+        .unwrap();
     assert_eq!(
         master.param(&InstrumentId(1), &key, Timestamp::from_micros(150)),
         Some(ParamValue::Number(1.0))

@@ -28,15 +28,11 @@ mod tests;
 
 // Crate-internal aliases for L0 primitives (ADR-008: zero redundant public L0 re-exports).
 pub(crate) use alfars_contracts::market::missing::MissingReason;
-#[allow(unused_imports)]
-pub(crate) use alfars_contracts::market::prices::PriceView;
-#[allow(unused_imports)]
 pub(crate) use alfars_core::ids::{
     DataVersion, DatasetHandle, InstrumentId, SchemaVersion, SourceId, StorageHandle,
 };
-#[allow(unused_imports)]
 pub(crate) use alfars_core::time::{
-    CalendarChange, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion, DayTag, FieldArrival,
+    CalendarDay, CalendarFacts, CalendarKind, CalendarVersion, DayTag,
 };
 
 // Explicit named top-level re-exports (zero `pub use ...::*` globs).

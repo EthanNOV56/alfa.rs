@@ -340,10 +340,20 @@ pub fn now_iso() -> String {
     Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string()
 }
 
-impl crate::storage::sources::tushare::source::TushareHiveSource {
+/// Quarantined research extension trait on [`TushareHiveSource`] (ADR-008 Stage 3).
+pub trait LegacyResearchTushareSourceExt {
     /// The same pending-run/observation guard as bounded bar reads, without
     /// materializing stock_basic or the calendar for an auxiliary factor scan.
-    pub fn bounded_observation_snapshot(
+    fn bounded_observation_snapshot(
+        &self,
+        budget: usize,
+    ) -> std::result::Result<Vec<(String, String)>, crate::DataError>;
+}
+
+impl LegacyResearchTushareSourceExt
+    for crate::storage::sources::tushare::source::TushareHiveSource
+{
+    fn bounded_observation_snapshot(
         &self,
         budget: usize,
     ) -> std::result::Result<Vec<(String, String)>, crate::DataError> {

@@ -62,7 +62,7 @@ pub use spec::{
     parse_event_agg_expr, parse_hms_strict, path_to_posix, sha256_hex_prefix,
 };
 pub use table::{
-    ColumnData, ColumnKind, DataTable, EPOCH_CE_DAYS, epoch_days_to_iso, epoch_days_to_naive_date,
+    ColumnData, ColumnKind, DataTable, epoch_days_to_iso, epoch_days_to_naive_date,
     naive_date_to_epoch_days, naive_date_to_ymd_i64, naive_date_to_ymd_str, parse_date_i64,
     parse_date_literal_str, parse_date_str, unify_column_kinds,
 };

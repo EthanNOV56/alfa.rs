@@ -531,10 +531,19 @@ fn parse_events(bytes: &[u8]) -> Result<Vec<ShareExchangeTerms>, DataError> {
     Ok(terms)
 }
 
-impl AssembledDataEnv {
+pub(super) trait ShareExchangeEnvImpl {
+    fn share_exchange_snapshot_impl(
+        &self,
+        catalog: &str,
+        visibility: &VisibilityCtx,
+        allocation_budget_bytes: usize,
+    ) -> Result<ShareExchangeSnapshot, DataError>;
+}
+
+impl ShareExchangeEnvImpl for AssembledDataEnv {
     /// Read a registered official-reference catalog. Does not enable settlement
     /// in any executor or publish any market-data/warehouse artifact.
-    pub fn share_exchange_snapshot(
+    fn share_exchange_snapshot_impl(
         &self,
         catalog: &str,
         visibility: &VisibilityCtx,

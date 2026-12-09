@@ -285,3 +285,27 @@ def test_cargo_to_pep440_prerelease_mapping() -> None:
     assert cp._cargo_to_pep440("0.5.0-alpha.1") == "0.5.0a1"
     assert cp._cargo_to_pep440("0.5.0-beta.2") == "0.5.0b2"
     assert cp._cargo_to_pep440("1.0.0-rc.3") == "1.0.0rc3"
+
+
+def test_legacy_forbid_inherent_impls_blocks_core_types_but_allows_ext_traits(
+    tmp_path: Path,
+) -> None:
+    rules = {"crates/alfars-data/src/legacy": ["AssembledDataEnv", "Pool", "Master"]}
+    leg = tmp_path / "crates" / "alfars-data" / "src" / "legacy"
+    leg.mkdir(parents=True)
+    (leg / "ok.rs").write_text(
+        "impl LegacyResearchEnvExt for AssembledDataEnv {}\n"
+        "impl LocalHelper {\n    fn x() {}\n}\n",
+        encoding="utf-8",
+    )
+    (leg / "bad.rs").write_text(
+        "impl AssembledDataEnv {\n    pub fn leak(&self) {}\n}\n"
+        "impl crate::Master {\n    pub fn leak() {}\n}\n",
+        encoding="utf-8",
+    )
+    findings = cp.scan_legacy_inherent_impls(rules, tmp_path)
+    joined = "\n".join(findings)
+    assert len(findings) == 2
+    assert "bad.rs:1" in joined and "AssembledDataEnv" in joined
+    assert "bad.rs:4" in joined and "Master" in joined
+    assert "ok.rs" not in joined

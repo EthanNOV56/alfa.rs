@@ -18,52 +18,12 @@ use arrow::datatypes::{
     DataType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
     UInt64Type,
 };
-use chrono::NaiveDate;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rayon::prelude::*;
 
 use crate::DataError;
-
-const EPOCH_CE_DAYS: i32 = 719_163; // 1970-01-01 in chrono::Datelike::num_days_from_ce()
-
-#[inline]
-fn epoch_day_to_ymd_i64(day: i32) -> i64 {
-    if let Some(nd) = NaiveDate::from_num_days_from_ce_opt(day + EPOCH_CE_DAYS) {
-        use chrono::Datelike;
-        i64::from(nd.year()) * 10_000 + i64::from(nd.month()) * 100 + i64::from(nd.day())
-    } else {
-        -1
-    }
-}
-
-#[inline]
-fn parse_date_str_to_ymd(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    if b.len() >= 8 && b[0..8].iter().all(u8::is_ascii_digit) {
-        let mut v: i64 = 0;
-        for &ch in &b[0..8] {
-            v = v * 10 + i64::from(ch - b'0');
-        }
-        return Some(v);
-    }
-    if b.len() >= 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[8..10].iter().all(u8::is_ascii_digit)
-    {
-        let y = (i64::from(b[0] - b'0') * 1000)
-            + (i64::from(b[1] - b'0') * 100)
-            + (i64::from(b[2] - b'0') * 10)
-            + i64::from(b[3] - b'0');
-        let m = i64::from(b[5] - b'0') * 10 + i64::from(b[6] - b'0');
-        let d = i64::from(b[8] - b'0') * 10 + i64::from(b[9] - b'0');
-        return Some(y * 10_000 + m * 100 + d);
-    }
-    None
-}
+use crate::schema::time_util::{epoch_day_to_ymd_i64, parse_date_str_to_ymd};
 
 fn extract_hive_partition_ymd(path: &Path, date_col: &str) -> Option<i64> {
     let prefix = format!("{date_col}=");

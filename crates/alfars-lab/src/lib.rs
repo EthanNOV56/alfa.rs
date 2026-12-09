@@ -139,6 +139,7 @@ use alfars_core::time::{
     TradingDate,
 };
 use alfars_data::DataPool;
+use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::universe::{UniverseDefinition, UniverseError, UniverseLake};
 use alfars_executor::ExecSessionId;
 use alfars_expr::OperatorRegistry;
@@ -2842,7 +2843,8 @@ impl AlfarsLab {
                 tick.instrument,
                 day,
                 tick.price / alfars_executor::matching::TICK_SCALE as f64,
-            );
+            )
+            .map_err(|e| LabError::Internal(format!("data pool insert failed: {e:?}")))?;
             any = true;
         }
         if !any {

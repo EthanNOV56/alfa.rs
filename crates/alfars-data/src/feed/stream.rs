@@ -1949,7 +1949,7 @@ mod tests {
         // member, and the stitched rows are in the Pool.
         let r1 = feed.stitch_composite(&pool, &composite, None).unwrap();
         assert_eq!(r1.version.dataset, composite);
-        let lineage = archive.lineage(&r1.version);
+        let lineage = archive.lineage(&r1.version).unwrap();
         assert_eq!(lineage.steps.len(), 2);
         assert!(lineage.steps.iter().all(|s| s.stage == "stitch"));
         let rows = pool.column_rows(&composite);
@@ -1994,6 +1994,7 @@ mod tests {
         );
         let inputs: Vec<DataVersion> = archive
             .lineage(&r3.version)
+            .unwrap()
             .steps
             .iter()
             .filter_map(|s| s.input.clone())

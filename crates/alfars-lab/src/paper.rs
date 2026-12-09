@@ -366,8 +366,10 @@ mod lane5_tests {
             created_at: Timestamp::from_micros(0),
             supersedes: None,
         });
-        pool.insert(InstrumentId::new(1), TradingDate::from_days(1), 10.0);
-        pool.insert(InstrumentId::new(1), TradingDate::from_days(2), 10.5);
+        pool.insert(InstrumentId::new(1), TradingDate::from_days(1), 10.0)
+            .unwrap();
+        pool.insert(InstrumentId::new(1), TradingDate::from_days(2), 10.5)
+            .unwrap();
         lab.bind_data_pool(pool);
     }
 

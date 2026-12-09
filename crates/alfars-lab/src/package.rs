@@ -895,12 +895,14 @@ mod lane6_tests {
             alfars_core::ids::InstrumentId::new(1),
             alfars_core::time::TradingDate::from_days(1),
             close,
-        );
+        )
+        .unwrap();
         pool.insert(
             alfars_core::ids::InstrumentId::new(1),
             alfars_core::time::TradingDate::from_days(2),
             prices[1],
-        );
+        )
+        .unwrap();
         research.bind_data_pool(pool);
         let objective = r#"{"form":"mean_variance","params":[{"key":"risk_aversion","semantics":"risk aversion","value":1.0,"range":[0.0,10.0],"calibration_basis":null,"class":"strategy"}]}"#;
         let ladder = r#"{"steps":[{"category":"position_cap","upper_limit":1.0,"requires_approval":false}],"max_levels":1}"#;
@@ -1037,16 +1039,20 @@ mod lane6_tests {
             created_at: Timestamp::from_micros(0),
             supersedes: None,
         });
-        prod_pool.insert(
-            alfars_core::ids::InstrumentId::new(1),
-            alfars_core::time::TradingDate::from_days(1),
-            close,
-        );
-        prod_pool.insert(
-            alfars_core::ids::InstrumentId::new(1),
-            alfars_core::time::TradingDate::from_days(2),
-            prices[1],
-        );
+        prod_pool
+            .insert(
+                alfars_core::ids::InstrumentId::new(1),
+                alfars_core::time::TradingDate::from_days(1),
+                close,
+            )
+            .unwrap();
+        prod_pool
+            .insert(
+                alfars_core::ids::InstrumentId::new(1),
+                alfars_core::time::TradingDate::from_days(2),
+                prices[1],
+            )
+            .unwrap();
         prod.bind_data_pool(prod_pool);
         prod.import_package(pkg.clone()).unwrap();
         // Book weight payload travels with the exchange channel (cr-047 refinement: out-of-package

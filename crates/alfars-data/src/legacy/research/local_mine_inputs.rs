@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 use super::factor_coverage::inspect_file;
 use super::factor_inputs::daily_factor_input_allocation;
+use super::{LegacyResearchEnvExt, LegacyResearchTushareSourceExt};
 use crate::legacy::research::lake_lock::FetchLock;
 use crate::storage::sources::tushare::hive::{checked_partition_file, full_product};
 use crate::storage::sources::tushare::source::TushareHiveSource;
@@ -77,10 +78,31 @@ fn snapshot(
     Ok((format!("{:x}", digest.finalize()), largest))
 }
 
-impl AssembledDataEnv {
+pub(super) trait LocalMineInputsEnvImpl {
+    fn local_mine_symbols_impl(
+        &self,
+        instruments: &[InstrumentId],
+        coverage: Option<&super::factor_coverage::DailyFactorCoverage>,
+    ) -> Result<Vec<String>, DataError>;
+
+    fn local_mine_raw_panels_impl(
+        &self,
+        fields: &[String],
+        universe: (
+            &[InstrumentId],
+            Option<&super::factor_coverage::DailyFactorCoverage>,
+        ),
+        window: DateRange,
+        as_of: Timestamp,
+        visibility: &VisibilityCtx,
+        cap: u64,
+    ) -> Result<(Panel, Panel), DataError>;
+}
+
+impl LocalMineInputsEnvImpl for AssembledDataEnv {
     /// Resolve explicit Mine IDs from the Data-owned historical universe.
     /// Fresh processes need not populate the legacy Pool symbol table first.
-    pub fn local_mine_symbols(
+    fn local_mine_symbols_impl(
         &self,
         instruments: &[InstrumentId],
         coverage: Option<&super::factor_coverage::DailyFactorCoverage>,
@@ -112,7 +134,7 @@ impl AssembledDataEnv {
     /// Exact explicit-universe raw candidate and close/prev_close panels.
     /// Full calendar axes and Feed's ordinary strict join semantics match
     /// legacy Mine. An incomplete physical date fails instead of disappearing.
-    pub fn local_mine_raw_panels(
+    fn local_mine_raw_panels_impl(
         &self,
         fields: &[String],
         universe: (

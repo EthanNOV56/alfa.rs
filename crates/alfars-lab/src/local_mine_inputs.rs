@@ -2,6 +2,7 @@
 //! the established Mine participation/label assembly in the scheduler.
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::ResearchCtx;
+use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_mine::{MinePhase, MinePhaseInputRecord, MineRunRequest};
 
 use super::LabError;

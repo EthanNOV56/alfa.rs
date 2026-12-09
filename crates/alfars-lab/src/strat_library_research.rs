@@ -9,7 +9,7 @@ use super::parallel::{FeatureJob, ResearchPool, Workers, feature_batch, feature_
 use super::{FittedScores, PREDICTION_ROWS};
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::DateRange;
-use alfars_data::legacy::research::StablePanelVersion;
+use alfars_data::legacy::research::{LegacyResearchEnvExt, StablePanelVersion};
 use alfars_data::{FieldName, PanelPriceBasis};
 use alfars_diag::{LabelCaliber, build_factor_label_evidence};
 use alfars_expr::eval::{EvalEngine, ExprInput, PreparedEvalRequest, ScalarPartition};

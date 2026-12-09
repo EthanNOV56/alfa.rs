@@ -981,12 +981,25 @@ impl PendingMarketEvent {
     }
 }
 
-impl crate::AssembledDataEnv {
+pub(super) trait LobReplayEnvImpl {
+    fn capture_portfolio_market_replay_impl(
+        &self,
+        request: &alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
+        target: &PortfolioTargetSnapshot,
+        symbols: Vec<(InstrumentId, String)>,
+        price_projection: crate::legacy::execution::portfolio_pricing::PortfolioSizingPriceProjection,
+        chunk_sink: &mut dyn FnMut(
+            &PortfolioMarketEventChunk,
+        ) -> Result<PortfolioChunkPublication, PortfolioError>,
+    ) -> Result<PortfolioMarketReplayCapture, PortfolioError>;
+}
+
+impl LobReplayEnvImpl for crate::AssembledDataEnv {
     /// Resolve and capture a registered owner-valid T4 replay path.
     /// Raw order-flow is never promoted to IncrementalL2: that path requires
     /// its own complete-file authority manifest, normalized deltas, and
     /// ordinal-bound independent reconciliation snapshots.
-    pub fn capture_portfolio_market_replay(
+    fn capture_portfolio_market_replay_impl(
         &self,
         request: &alfars_contracts::legacy::portfolio_t4_dto::PortfolioRunRequest,
         target: &PortfolioTargetSnapshot,

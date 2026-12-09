@@ -389,3 +389,99 @@ fn archive_and_pool_debt062_filter_unclosed_bars_under_research_and_pseudoprod()
         FeedEvent::Bar { bar, .. } if bar.closed && (bar.close - 10.5).abs() < 1e-12
     ));
 }
+
+#[test]
+fn stage3_schema_time_util_and_zero_alloc_date_comparison_contracts()
+-> Result<(), Box<dyn std::error::Error>> {
+    use alfars_data::schema::time_util::{
+        epoch_day_to_ymd_i64, epoch_days_to_iso, epoch_days_to_naive_date,
+        naive_date_to_epoch_days, naive_date_to_ymd_i64, naive_date_to_ymd_str, parse_date_i64,
+        parse_date_literal_str, parse_date_str, parse_date_str_to_ymd, str_date_le_ymd,
+    };
+    use chrono::NaiveDate;
+
+    // Pre-1970, Unix epoch, leap day, and post-2050 round-trip parity.
+    for (y, m, d, expected_epoch) in [
+        (1969, 12, 31, -1_i32),
+        (1970, 1, 1, 0_i32),
+        (2024, 2, 29, 19_782_i32),
+        (2099, 12, 31, 47_481_i32),
+    ] {
+        let nd = NaiveDate::from_ymd_opt(y, m, d).ok_or("valid civil date")?;
+        assert_eq!(naive_date_to_epoch_days(nd), expected_epoch);
+        assert_eq!(epoch_days_to_naive_date(expected_epoch), Some(nd));
+        let ymd = i64::from(y) * 10_000 + i64::from(m) * 100 + i64::from(d);
+        assert_eq!(naive_date_to_ymd_i64(nd), ymd);
+        assert_eq!(epoch_day_to_ymd_i64(expected_epoch), ymd);
+        assert_eq!(parse_date_i64(ymd), Some(nd));
+        let compact = naive_date_to_ymd_str(nd);
+        let iso = epoch_days_to_iso(expected_epoch).ok_or("iso")?;
+        assert_eq!(parse_date_str(&compact), Some(nd));
+        assert_eq!(parse_date_str(&iso), Some(nd));
+        assert_eq!(parse_date_str_to_ymd(&compact), Some(ymd));
+        assert_eq!(parse_date_str_to_ymd(&iso), Some(ymd));
+        assert_eq!(parse_date_literal_str(&iso), Some(nd));
+    }
+
+    // Zero-allocation `str_date_le_ymd` matches `s.replace('-', "") <= ymd` across edge cases.
+    let bound = "20240229";
+    for sample in [
+        "20240228",
+        "20240229",
+        "20240301",
+        "2024-02-28",
+        "2024-02-29",
+        "2024-03-01",
+        "2024-02-29T09:30:00",
+        "2023-12-31",
+        "",
+    ] {
+        let oracle = sample.replace('-', "").as_str() <= bound;
+        assert_eq!(
+            str_date_le_ymd(sample, bound),
+            oracle,
+            "mismatch for sample={sample:?}"
+        );
+    }
+    assert_eq!(parse_date_literal_str("2024-02-29T00:00:00"), None);
+    Ok(())
+}
+
+#[test]
+fn stage3_data_pool_trading_date_fidelity_and_visibility_contracts()
+-> Result<(), Box<dyn std::error::Error>> {
+    use alfars_core::ids::{DataVersion, SchemaVersion};
+    use alfars_data::DataPool;
+
+    let version = DataVersion {
+        dataset: DatasetHandle(7),
+        schema: SchemaVersion::new(1, 0),
+        fingerprint: "stage3-price-ver".to_string(),
+        created_at: Timestamp::from_micros(0),
+        supersedes: None,
+    };
+    let pool = DataPool::new(version.clone());
+    let inst = InstrumentId(42);
+    let d1 = Date::from_civil(2024, 1, 2).ok_or("d1")?;
+    let d2 = Date::from_civil(2024, 1, 3).ok_or("d2")?;
+    let td1 = TradingDate::from_days(u64::from(d1.days()));
+    let td2 = TradingDate::from_days(u64::from(d2.days()));
+
+    // Insert succeeds and preserves full TradingDate key (including >u32::MAX values without truncation).
+    pool.insert(inst, td1, 12.34)?;
+    pool.insert(inst, TradingDate::from_days(u64::from(u32::MAX) + 1), 99.0)?;
+
+    // Research cutoff on d1 admits d1 only, even when window spans [d1, d2].
+    let ctx = VisibilityCtx::Research(ResearchCtx::new(ResearchCutoff::on(td1), 0));
+    let window = DateRange::new(d1, d2).ok_or("window")?;
+    let view = pool.prices(&ctx, &[inst], window)?;
+    assert_eq!(view.dates, vec![td1]);
+    assert_eq!(view.prices, vec![12.34]);
+    assert_eq!(view.data_version, version);
+
+    // Expanding cutoff to d2 without a price for d2 fails closed with PriceUnavailable.
+    let ctx_d2 = VisibilityCtx::Research(ResearchCtx::new(ResearchCutoff::on(td2), 0));
+    let err = pool.prices(&ctx_d2, &[inst], window);
+    assert!(matches!(err, Err(DataError::PriceUnavailable { .. })));
+    Ok(())
+}

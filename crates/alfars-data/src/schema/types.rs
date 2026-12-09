@@ -853,10 +853,7 @@ pub enum AlertLevel {
 // §1.5 calendar data types (re-exported from alfars-core::temporal)
 // ---------------------------------------------------------------------------
 
-#[allow(unused_imports)]
-pub(crate) use alfars_core::time::{
-    CalendarChange, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion, DayTag,
-};
+pub(crate) use alfars_core::time::{CalendarDay, CalendarFacts, CalendarKind, CalendarVersion};
 
 // ---------------------------------------------------------------------------
 // §1.6 adjustment types
@@ -886,7 +883,6 @@ pub enum PanelPriceBasis {
 // §1.8 archive/version/dataset types
 // ---------------------------------------------------------------------------
 
-#[allow(unused_imports)]
 pub(crate) use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion, StorageHandle};
 
 /// The serde form is the lowercase vocabulary (cr-057alpha §C:

@@ -19,7 +19,9 @@ use alfars_core::time::{
     Date, DateRange, Frequency, ResearchCtx, ResearchCutoff, Timestamp, TradingDate,
 };
 use alfars_data::PanelPriceBasis;
-use alfars_data::legacy::research::{MarketTradableState, ParticipationState, StateBenchmark};
+use alfars_data::legacy::research::{
+    LegacyResearchEnvExt, MarketTradableState, ParticipationState, StateBenchmark,
+};
 use alfars_data::storage::sources::tushare::source::TushareProduct;
 use alfars_executor::research::{NavMode, T1CostDecl, t1_nav};
 use alfars_executor::{

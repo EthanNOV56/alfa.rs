@@ -3,7 +3,7 @@ use super::types::*;
 use alfars_core::time::{Date, Timestamp};
 use chrono::Datelike;
 use std::collections::HashMap;
-use std::sync::{PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::RwLock;
 
 pub const PANEL_CALENDAR_RULE_SCHEMA: &str = "cn_equity_sessions.v1";
 
@@ -34,10 +34,6 @@ pub fn cn_equity_sessions(date: Date) -> Result<Vec<(Timestamp, Timestamp)>, Dat
     ])
 }
 
-fn write_infallible<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(PoisonError::into_inner) // prod-check: allow-poison-recover
-}
-
 pub struct Master {
     identities: RwLock<HashMap<InstrumentId, IdentityChain>>,
     params: RwLock<HashMap<(InstrumentId, ParamKey), Vec<TimeVaryingParam>>>,
@@ -45,7 +41,6 @@ pub struct Master {
 }
 
 impl Master {
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
     pub fn new<A: ?Sized>(_archive: &A, _registry: &DatasetRegistry) -> Self {
         Self {
             identities: RwLock::new(HashMap::new()),
@@ -54,22 +49,32 @@ impl Master {
         }
     }
 
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
-    pub fn insert_identity(&self, chain: IdentityChain) {
-        write_infallible(&self.identities).insert(chain.current, chain);
+    pub fn insert_identity(&self, chain: IdentityChain) -> Result<(), DataError> {
+        let mut guard = self.identities.write().map_err(|_| DataError::Internal {
+            reason: "master identities lock poisoned".to_string(),
+        })?;
+        guard.insert(chain.current, chain);
+        Ok(())
     }
 
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
-    pub fn insert_param(&self, id: InstrumentId, param: TimeVaryingParam) {
-        write_infallible(&self.params)
-            .entry((id, param.key))
-            .or_default()
-            .push(param);
+    pub fn insert_param(&self, id: InstrumentId, param: TimeVaryingParam) -> Result<(), DataError> {
+        let mut guard = self.params.write().map_err(|_| DataError::Internal {
+            reason: "master params lock poisoned".to_string(),
+        })?;
+        guard.entry((id, param.key)).or_default().push(param);
+        Ok(())
     }
 
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
-    pub fn insert_tradability(&self, id: InstrumentId, view: TradabilityView) {
-        write_infallible(&self.tradability).insert(id, view);
+    pub fn insert_tradability(
+        &self,
+        id: InstrumentId,
+        view: TradabilityView,
+    ) -> Result<(), DataError> {
+        let mut guard = self.tradability.write().map_err(|_| DataError::Internal {
+            reason: "master tradability lock poisoned".to_string(),
+        })?;
+        guard.insert(id, view);
+        Ok(())
     }
 
     pub fn resolve(&self, code: &SourceCode, at: Timestamp) -> Option<InstrumentId> {

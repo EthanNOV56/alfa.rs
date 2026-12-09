@@ -2385,7 +2385,7 @@ frequency = "1d"
             assert_eq!(first.receipt.version.schema.major, 1);
             assert_eq!(first.receipt.version.fingerprint.len(), 64);
             assert!(first.receipt.version.created_at.micros() > 0);
-            let lineage = env.archive.lineage(&first.receipt.version);
+            let lineage = env.archive.lineage(&first.receipt.version).unwrap();
             assert_eq!(lineage.steps.len(), 1);
             assert_eq!(lineage.steps[0].stage, "gateway-append");
             assert_eq!(lineage.steps[0].output, first.receipt.version);

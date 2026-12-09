@@ -2961,14 +2961,23 @@ fn shanghai_date(at: alfars_core::time::Timestamp) -> Result<Date, UniverseError
         })
 }
 
-impl crate::AssembledDataEnv {
+pub(super) trait UniverseEnvImpl {
+    fn universe_lake_impl(&self) -> Result<UniverseLake, crate::DataError>;
+
+    fn universe_lake_as_of_impl(
+        &self,
+        inclusive_as_of: Option<alfars_core::time::Timestamp>,
+    ) -> Result<UniverseLake, crate::DataError>;
+}
+
+impl UniverseEnvImpl for crate::AssembledDataEnv {
     /// Universe ingredients must come from the same configured source as the
     /// daily calendar. A process-wide fetch default can point at another lake.
-    pub fn universe_lake(&self) -> Result<UniverseLake, crate::DataError> {
-        self.universe_lake_as_of(None)
+    fn universe_lake_impl(&self) -> Result<UniverseLake, crate::DataError> {
+        self.universe_lake_as_of_impl(None)
     }
 
-    pub fn universe_lake_as_of(
+    fn universe_lake_as_of_impl(
         &self,
         inclusive_as_of: Option<alfars_core::time::Timestamp>,
     ) -> Result<UniverseLake, crate::DataError> {

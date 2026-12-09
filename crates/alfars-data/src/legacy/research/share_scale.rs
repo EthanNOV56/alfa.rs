@@ -8,7 +8,9 @@ use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use sha2::{Digest, Sha256};
 
-use super::{StablePanelVersion, StablePriceBasis, VersionedPanelInput};
+use super::{
+    LegacyResearchTushareSourceExt, StablePanelVersion, StablePriceBasis, VersionedPanelInput,
+};
 use crate::{AssembledDataEnv, DataError, InstrumentId, PanelCore, PanelWire};
 use alfars_core::time::TradingDate;
 
@@ -408,8 +410,19 @@ pub(crate) fn read_factors(
     Ok((logical, fingerprint))
 }
 
-impl AssembledDataEnv {
-    pub fn daily_share_scale(
+pub(super) trait ShareScaleEnvImpl {
+    fn daily_share_scale_impl(
+        &self,
+        raw_close: &VersionedPanelInput,
+        raw_execution: &VersionedPanelInput,
+        close: &VersionedPanelInput,
+        execution: &VersionedPanelInput,
+        allocation_budget_bytes: usize,
+    ) -> Result<DailyShareScale, DataError>;
+}
+
+impl ShareScaleEnvImpl for AssembledDataEnv {
+    fn daily_share_scale_impl(
         &self,
         raw_close: &VersionedPanelInput,
         raw_execution: &VersionedPanelInput,

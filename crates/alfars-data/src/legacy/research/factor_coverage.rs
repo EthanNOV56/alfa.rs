@@ -9,6 +9,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::LegacyResearchEnvExt;
 use super::universe::UniverseDefinition;
 use crate::legacy::research::lake_lock::{FetchState, get_str};
 use crate::storage::sources::tushare::hive::{full_product, partition_file};
@@ -228,8 +229,18 @@ fn coverage_needs_basic(capabilities: &crate::SourceCapabilities, ranked: bool) 
         })
 }
 
-impl AssembledDataEnv {
-    pub(super) fn coverage_recheck_plan(
+pub(super) trait FactorCoveragePlanEnvExt {
+    fn coverage_recheck_plan(
+        &self,
+        expected: &DailyFactorCoverage,
+        required: &BTreeMap<String, String>,
+        cap: u64,
+        lease: &crate::legacy::research::lake_lock::FetchLock,
+    ) -> Result<CoverageRecheckPlan, DataError>;
+}
+
+impl FactorCoveragePlanEnvExt for AssembledDataEnv {
+    fn coverage_recheck_plan(
         &self,
         expected: &DailyFactorCoverage,
         required: &BTreeMap<String, String>,
@@ -854,8 +865,106 @@ pub(super) fn inspect_file(
     Ok(bound)
 }
 
-impl AssembledDataEnv {
-    pub fn daily_factor_coverage(
+pub(super) trait FactorCoverageEnvImpl {
+    fn daily_factor_coverage_impl(
+        &self,
+        universe: &UniverseDefinition,
+        required: &BTreeMap<String, String>,
+        window: DateRange,
+        max_allocation_bytes: u64,
+    ) -> Result<DailyFactorCoverage, DataError>;
+
+    fn daily_factor_coverage_as_of_impl(
+        &self,
+        universe: &UniverseDefinition,
+        required: &BTreeMap<String, String>,
+        window: DateRange,
+        cap: u64,
+        as_of: alfars_core::time::Timestamp,
+    ) -> Result<DailyFactorCoverage, DataError>;
+
+    fn daily_factor_coverage_with_lease_impl(
+        &self,
+        universe: &UniverseDefinition,
+        required: &BTreeMap<String, String>,
+        window: DateRange,
+        cap: u64,
+        as_of: alfars_core::time::Timestamp,
+    ) -> Result<
+        (
+            DailyFactorCoverage,
+            crate::legacy::research::lake_lock::FetchLock,
+        ),
+        DataError,
+    >;
+
+    fn verify_daily_factor_coverage_impl(
+        &self,
+        expected: &DailyFactorCoverage,
+        required: &BTreeMap<String, String>,
+        window: DateRange,
+        max_allocation_bytes: u64,
+    ) -> Result<(), DataError>;
+
+    fn verify_daily_factor_coverage_under_lease(
+        &self,
+        expected: &DailyFactorCoverage,
+        required: &BTreeMap<String, String>,
+        window: DateRange,
+        cap: u64,
+        lease: &crate::legacy::research::lake_lock::FetchLock,
+    ) -> Result<(), DataError>;
+
+    fn verify_daily_factor_coverage_planned(
+        &self,
+        expected: &DailyFactorCoverage,
+        required: &BTreeMap<String, String>,
+        window: DateRange,
+        cap: u64,
+        lease: &crate::legacy::research::lake_lock::FetchLock,
+        phase: &str,
+    ) -> Result<(), DataError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_daily_factor_coverage_with_plan(
+        &self,
+        expected: &DailyFactorCoverage,
+        required: &BTreeMap<String, String>,
+        window: DateRange,
+        cap: u64,
+        lease: &crate::legacy::research::lake_lock::FetchLock,
+        phase: &str,
+        plan: &CoverageRecheckPlan,
+    ) -> Result<(), DataError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_factor_coverage(
+        &self,
+        universe: &UniverseDefinition,
+        required: &BTreeMap<String, String>,
+        window: DateRange,
+        max_allocation_bytes: u64,
+        expected: Option<&DailyFactorCoverage>,
+        lease: Option<&crate::legacy::research::lake_lock::FetchLock>,
+        as_of: Option<alfars_core::time::Timestamp>,
+    ) -> Result<DailyFactorCoverage, DataError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_factor_coverage_planned(
+        &self,
+        universe: &UniverseDefinition,
+        required: &BTreeMap<String, String>,
+        window: DateRange,
+        max_allocation_bytes: u64,
+        expected: Option<&DailyFactorCoverage>,
+        lease: Option<&crate::legacy::research::lake_lock::FetchLock>,
+        as_of: Option<alfars_core::time::Timestamp>,
+        plan: Option<&CoverageRecheckPlan>,
+    ) -> Result<DailyFactorCoverage, DataError>;
+}
+
+impl FactorCoverageEnvImpl for AssembledDataEnv {
+    fn daily_factor_coverage_impl(
         &self,
         universe: &UniverseDefinition,
         required: &BTreeMap<String, String>,
@@ -873,7 +982,7 @@ impl AssembledDataEnv {
         )
     }
 
-    pub fn daily_factor_coverage_as_of(
+    fn daily_factor_coverage_as_of_impl(
         &self,
         universe: &UniverseDefinition,
         required: &BTreeMap<String, String>,
@@ -887,7 +996,7 @@ impl AssembledDataEnv {
     /// Keep coverage counts authoritative through a subsequent membership pass.
     /// The caller lends this exact lease to listing reads, then drops it before
     /// dense acquisition obtains and validates its own lease.
-    pub fn daily_factor_coverage_with_lease(
+    fn daily_factor_coverage_with_lease_impl(
         &self,
         universe: &UniverseDefinition,
         required: &BTreeMap<String, String>,
@@ -923,7 +1032,7 @@ impl AssembledDataEnv {
 
     /// Revalidate physical observations and binding identities without decoding
     /// the same market partitions again for every candidate chunk.
-    pub fn verify_daily_factor_coverage(
+    fn verify_daily_factor_coverage_impl(
         &self,
         expected: &DailyFactorCoverage,
         required: &BTreeMap<String, String>,
@@ -970,7 +1079,7 @@ impl AssembledDataEnv {
         Ok(())
     }
 
-    pub(super) fn verify_daily_factor_coverage_under_lease(
+    fn verify_daily_factor_coverage_under_lease(
         &self,
         expected: &DailyFactorCoverage,
         required: &BTreeMap<String, String>,
@@ -1018,7 +1127,7 @@ impl AssembledDataEnv {
         Ok(())
     }
 
-    pub(super) fn verify_daily_factor_coverage_planned(
+    fn verify_daily_factor_coverage_planned(
         &self,
         expected: &DailyFactorCoverage,
         required: &BTreeMap<String, String>,
@@ -1034,7 +1143,7 @@ impl AssembledDataEnv {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn verify_daily_factor_coverage_with_plan(
+    fn verify_daily_factor_coverage_with_plan(
         &self,
         expected: &DailyFactorCoverage,
         required: &BTreeMap<String, String>,

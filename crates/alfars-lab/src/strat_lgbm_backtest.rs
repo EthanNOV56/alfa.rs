@@ -15,8 +15,8 @@ use super::{
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, TradingDate};
 use alfars_data::legacy::research::{
-    MarketTradableState, ParticipationState, StablePanelVersion, StateBenchmark,
-    VersionedPanelInput,
+    LegacyResearchEnvExt, MarketTradableState, ParticipationState, StablePanelVersion,
+    StateBenchmark, VersionedPanelInput,
 };
 use alfars_data::{AdjustmentAnchor, FieldName, PanelPriceBasis};
 use alfars_executor::{

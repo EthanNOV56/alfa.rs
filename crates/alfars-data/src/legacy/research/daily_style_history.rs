@@ -157,8 +157,54 @@ pub(super) fn benchmark_budget(
     Ok(budget)
 }
 
-impl AssembledDataEnv {
-    pub fn research_benchmark_dependencies(
+pub(in crate::legacy::research) trait DailyStyleHistoryEnvImpl {
+    fn research_benchmark_dependencies_impl(
+        &self,
+        visibility: &VisibilityCtx,
+        dates: &[TradingDate],
+        max_task_allocation_bytes: usize,
+    ) -> Result<ResearchBenchmarkDependencies, DataError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn daily_style_history_impl<'a>(
+        &'a mut self,
+        pool: &'a Pool,
+        visibility: &VisibilityCtx,
+        universe: &UniverseDefinition,
+        times: &[Timestamp],
+        history_sessions: usize,
+        verified_suspensions: bool,
+        cap: usize,
+    ) -> Result<DailyStyleHistory<'a>, DataError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn daily_style_projection_history_impl<'a>(
+        &'a mut self,
+        pool: &'a Pool,
+        visibility: &VisibilityCtx,
+        universe: &UniverseDefinition,
+        times: &[Timestamp],
+        history_sessions: usize,
+        dependencies: &[InstrumentId],
+        max_task_allocation_bytes: usize,
+    ) -> Result<DailyStyleHistory<'a>, DataError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn style_history_impl<'a>(
+        &'a mut self,
+        pool: &'a Pool,
+        visibility: &VisibilityCtx,
+        universe: &UniverseDefinition,
+        times: &[Timestamp],
+        history_sessions: usize,
+        verified_suspensions: bool,
+        cap: usize,
+        dependencies: Option<&[InstrumentId]>,
+    ) -> Result<DailyStyleHistory<'a>, DataError>;
+}
+
+impl DailyStyleHistoryEnvImpl for AssembledDataEnv {
+    fn research_benchmark_dependencies_impl(
         &self,
         visibility: &VisibilityCtx,
         dates: &[TradingDate],
@@ -246,7 +292,7 @@ impl AssembledDataEnv {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn daily_style_history<'a>(
+    fn daily_style_history_impl<'a>(
         &'a mut self,
         pool: &'a Pool,
         visibility: &VisibilityCtx,
@@ -269,7 +315,7 @@ impl AssembledDataEnv {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn daily_style_projection_history<'a>(
+    fn daily_style_projection_history_impl<'a>(
         &'a mut self,
         pool: &'a Pool,
         visibility: &VisibilityCtx,

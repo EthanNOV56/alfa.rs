@@ -11,6 +11,7 @@ use super::{
 };
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::DateRange;
+use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_expr::OperatorRegistry;
 use alfars_strat::SignalValues;
 

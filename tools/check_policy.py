@@ -209,6 +209,32 @@ def scan_legacy_quarantine(
     return findings
 
 
+def scan_legacy_inherent_impls(
+    forbid_inherent: dict[str, list[str]], repo_root: Path = REPO_ROOT
+) -> list[str]:
+    """Forbid inherent `impl <CoreType>` blocks inside quarantined legacy subtrees (ADR-008 Stage 3)."""
+    findings: list[str] = []
+    for rel_dir, forbidden_types in sorted(forbid_inherent.items()):
+        base = repo_root / rel_dir
+        if not base.is_dir() or not forbidden_types:
+            continue
+        type_alt = "|".join(re.escape(t) for t in sorted(forbidden_types))
+        rx = re.compile(
+            rf"^\s*impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_]+::)*({type_alt})(?:<[^>]*>)?\s*(?:\{{|where\b)"
+        )
+        for rs in sorted(base.rglob("*.rs")):
+            rel = rs.relative_to(repo_root).as_posix()
+            for lineno, line in enumerate(rs.read_text(encoding="utf-8").splitlines(), start=1):
+                code = line.split("//", 1)[0]
+                m = rx.match(code)
+                if m:
+                    findings.append(
+                        f"{rel}:{lineno}: inherent `impl {m.group(1)}` disallowed inside `{rel_dir}` "
+                        f"(use an explicit Legacy*Ext extension trait)"
+                    )
+    return findings
+
+
 def check_independent_siblings(
     adj: dict[str, set[str]], independent_siblings: list[list[str]]
 ) -> list[str]:
@@ -242,6 +268,7 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
     zero_ws_deps: set[str] = set(arch.get("zero_workspace_deps", []))
     legacy_quarantine: dict[str, list[str]] = arch.get("legacy_quarantine", {})
     legacy_internal_seams: dict[str, list[str]] = arch.get("legacy_internal_seams", {})
+    legacy_forbid_inherent: dict[str, list[str]] = arch.get("legacy_forbid_inherent_impls", {})
 
     ws_pkgs = {p["name"]: p for p in meta["packages"]}
     findings: list[str] = []
@@ -281,6 +308,7 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
 
     findings.extend(check_independent_siblings(adj, independent_siblings))
     findings.extend(scan_legacy_quarantine(legacy_quarantine, repo_root, legacy_internal_seams))
+    findings.extend(scan_legacy_inherent_impls(legacy_forbid_inherent, repo_root))
 
     return CheckResult(
         "arch",

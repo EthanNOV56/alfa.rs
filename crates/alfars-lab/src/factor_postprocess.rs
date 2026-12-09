@@ -26,6 +26,7 @@ use alfars_core::time::{
     DateRange, Frequency, ResearchCtx, ResearchCutoff, Timestamp, TradingDate, VisibilityCtx,
 };
 use alfars_data::PanelPriceBasis;
+use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::universe::ShenwanLevel;
 
 use super::AlfarsLab;

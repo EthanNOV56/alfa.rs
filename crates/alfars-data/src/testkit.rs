@@ -577,6 +577,7 @@ pub fn tushare_daily_two_symbols_returns_with_expected(
     axis.sort_unstable();
     let at =
         Timestamp::from_civil_utc(2024, 6, 17, 7, 0, 0, 0).expect("2024-06-17 15:00 Asia/Shanghai");
+    use crate::legacy::research::LegacyResearchPoolExt;
     let owner = pool
         .daily_simple_returns_for_axis(
             &VisibilityCtx::Research(ResearchCtx::new(

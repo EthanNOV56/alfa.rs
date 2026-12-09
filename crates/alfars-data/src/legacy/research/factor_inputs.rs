@@ -4,7 +4,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::factor_coverage::DailyFactorCoverage;
+use super::factor_coverage::{
+    DailyFactorCoverage, FactorCoverageEnvImpl, FactorCoveragePlanEnvExt,
+};
 use super::*;
 use crate::legacy::research::lake_lock::FetchLock;
 use crate::storage::sources::tushare::source::TushareHiveSource;
@@ -1039,8 +1041,59 @@ impl DailyFactorInputs {
     }
 }
 
-impl AssembledDataEnv {
-    pub fn materialize_daily_factor_inputs(
+pub(super) trait FactorInputsEnvImpl {
+    fn materialize_daily_factor_inputs_impl(
+        &mut self,
+        coverage: &DailyFactorCoverage,
+        required: &BTreeMap<String, String>,
+        window: DateRange,
+        as_of: Timestamp,
+        visibility: &VisibilityCtx,
+        max_allocation_bytes: u64,
+    ) -> Result<DailyFactorInputs, DataError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_research_execution_inputs_impl(
+        &mut self,
+        coverage: &DailyFactorCoverage,
+        required: &BTreeMap<String, String>,
+        window: DateRange,
+        as_of: Timestamp,
+        visibility: &VisibilityCtx,
+        max_allocation_bytes: u64,
+        successors: &BTreeSet<String>,
+    ) -> Result<DailyFactorInputs, DataError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_research_execution_inputs_with_histories_impl(
+        &mut self,
+        coverage: &DailyFactorCoverage,
+        required: &BTreeMap<String, String>,
+        window: DateRange,
+        as_of: Timestamp,
+        visibility: &VisibilityCtx,
+        max_allocation_bytes: u64,
+        successors: &BTreeSet<String>,
+        histories: &[&DailyFactorCoverage],
+    ) -> Result<DailyFactorInputs, DataError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_research_execution_inputs_mode(
+        &mut self,
+        coverage: &DailyFactorCoverage,
+        required: &BTreeMap<String, String>,
+        window: DateRange,
+        as_of: Timestamp,
+        visibility: &VisibilityCtx,
+        max_allocation_bytes: u64,
+        successors: &BTreeSet<String>,
+        histories: &[&DailyFactorCoverage],
+        planned: bool,
+    ) -> Result<DailyFactorInputs, DataError>;
+}
+
+impl FactorInputsEnvImpl for AssembledDataEnv {
+    fn materialize_daily_factor_inputs_impl(
         &mut self,
         coverage: &DailyFactorCoverage,
         required: &BTreeMap<String, String>,
@@ -1063,7 +1116,7 @@ impl AssembledDataEnv {
     /// Registered merger dependencies extend the genuine market axis without
     /// joining the historical universe or receiving model predictions.
     #[allow(clippy::too_many_arguments)]
-    pub fn materialize_research_execution_inputs(
+    fn materialize_research_execution_inputs_impl(
         &mut self,
         coverage: &DailyFactorCoverage,
         required: &BTreeMap<String, String>,
@@ -1086,7 +1139,7 @@ impl AssembledDataEnv {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn materialize_research_execution_inputs_with_histories(
+    fn materialize_research_execution_inputs_with_histories_impl(
         &mut self,
         coverage: &DailyFactorCoverage,
         required: &BTreeMap<String, String>,

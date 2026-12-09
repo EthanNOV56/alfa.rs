@@ -29,58 +29,9 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::DataError;
-
-const EPOCH_CE_DAYS: i32 = 719_163; // 1970-01-01 in chrono::Datelike::num_days_from_ce()
-
-#[inline]
-fn naive_date_to_ymd_i64(d: NaiveDate) -> i64 {
-    i64::from(d.year()) * 10_000 + i64::from(d.month()) * 100 + i64::from(d.day())
-}
-
-#[inline]
-fn naive_date_to_epoch_days(d: NaiveDate) -> i32 {
-    d.num_days_from_ce() - EPOCH_CE_DAYS
-}
-
-/// Normalize a date string (`"YYYY-MM-DD"` or `"YYYYMMDD"` or general hyphenated)
-/// by stripping `'-'` and comparing lexicographically against `ymd_str` (`"YYYYMMDD"`),
-/// matching `pl.col(date_col).cast(pl.Utf8).str.replace_all("-", "") <= ymd_str`.
-#[inline]
-fn str_date_le_ymd(s: &str, ymd_str: &str) -> bool {
-    if !s.contains('-') {
-        return s <= ymd_str;
-    }
-    let normalized: String = s.chars().filter(|&c| c != '-').collect();
-    normalized.as_str() <= ymd_str
-}
-
-/// Parse a `YYYYMMDD` or `YYYY-MM-DD` string into an integer `YYYYMMDD`.
-fn parse_date_str_to_ymd(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    if b.len() >= 8 && b[0..8].iter().all(u8::is_ascii_digit) {
-        let mut v: i64 = 0;
-        for &ch in &b[0..8] {
-            v = v * 10 + i64::from(ch - b'0');
-        }
-        return Some(v);
-    }
-    if b.len() >= 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[8..10].iter().all(u8::is_ascii_digit)
-    {
-        let y = i64::from(b[0] - b'0') * 1000
-            + i64::from(b[1] - b'0') * 100
-            + i64::from(b[2] - b'0') * 10
-            + i64::from(b[3] - b'0');
-        let m = i64::from(b[5] - b'0') * 10 + i64::from(b[6] - b'0');
-        let d = i64::from(b[8] - b'0') * 10 + i64::from(b[9] - b'0');
-        return Some(y * 10_000 + m * 100 + d);
-    }
-    None
-}
+use crate::schema::time_util::{
+    naive_date_to_epoch_days, naive_date_to_ymd_i64, parse_date_str_to_ymd, str_date_le_ymd,
+};
 
 /// Recursively collect all `*.parquet` files under `dir`, sorted deterministically.
 fn collect_parquet_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), DataError> {

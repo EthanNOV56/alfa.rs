@@ -11,57 +11,14 @@ use ahash::AHashMap;
 use arrow::array::{Array, StringArray, StringBuilder};
 use arrow::datatypes::{Field, Schema};
 use arrow::record_batch::RecordBatch;
-use chrono::{Datelike, NaiveDate};
 
 use crate::DataError;
+pub use crate::schema::time_util::{
+    epoch_days_to_iso, epoch_days_to_naive_date, naive_date_to_epoch_days, naive_date_to_ymd_i64,
+    naive_date_to_ymd_str, parse_date_i64, parse_date_literal_str, parse_date_str,
+};
 
 use super::table_arrow::concat_column_chunks;
-
-/// Days from 0001-01-01 CE to Unix epoch 1970-01-01 (`chrono::Datelike::num_days_from_ce`).
-pub const EPOCH_CE_DAYS: i32 = 719_163;
-
-/// Convert a `chrono::NaiveDate` to Arrow `Date32` epoch days (1970-01-01 = 0).
-#[inline]
-pub fn naive_date_to_epoch_days(d: NaiveDate) -> i32 {
-    d.num_days_from_ce() - EPOCH_CE_DAYS
-}
-
-/// Convert Arrow `Date32` epoch days back to `chrono::NaiveDate`.
-#[inline]
-pub fn epoch_days_to_naive_date(days: i32) -> Option<NaiveDate> {
-    days.checked_add(EPOCH_CE_DAYS)
-        .and_then(NaiveDate::from_num_days_from_ce_opt)
-}
-
-/// Format Arrow `Date32` epoch days as ISO `"YYYY-MM-DD"`.
-#[inline]
-pub fn epoch_days_to_iso(days: i32) -> Option<String> {
-    epoch_days_to_naive_date(days).map(|d| d.format("%Y-%m-%d").to_string())
-}
-
-/// Format `NaiveDate` as compact `"YYYYMMDD"`.
-#[inline]
-pub fn naive_date_to_ymd_str(d: NaiveDate) -> String {
-    format!("{:04}{:02}{:02}", d.year(), d.month(), d.day())
-}
-
-/// Convert `NaiveDate` to integer `YYYYMMDD`.
-#[inline]
-pub fn naive_date_to_ymd_i64(d: NaiveDate) -> i64 {
-    i64::from(d.year()) * 10_000 + i64::from(d.month()) * 100 + i64::from(d.day())
-}
-
-/// Parse an integer `YYYYMMDD` into `NaiveDate`.
-#[inline]
-pub fn parse_date_i64(v: i64) -> Option<NaiveDate> {
-    if !(10_000_101..=99_991_231).contains(&v) {
-        return None;
-    }
-    let y = (v / 10_000) as i32;
-    let m = ((v / 100) % 100) as u32;
-    let d = (v % 100) as u32;
-    NaiveDate::from_ymd_opt(y, m, d)
-}
 
 /// Decode an integer date encoded either as Gregorian `YYYYMMDD` (`19_000_101..=29_991_231`)
 /// or as Arrow `Date32` epoch days since `1970-01-01` (`-719_162..=2_932_896`).
@@ -88,83 +45,6 @@ pub(super) fn decode_numeric_date_f64(v: f64) -> Option<i32> {
         return None;
     }
     decode_numeric_date_i64(rounded as i64)
-}
-
-/// Flexible date string parser matching `_parse_any_date_to_pl_date`:
-/// supports canonical `"YYYYMMDD"`, `"YYYY-MM-DD"`, whitespace-trimmed strings,
-/// and strings with trailing time components (first 8 digits after stripping `'-'`).
-#[inline]
-pub fn parse_date_str(s: &str) -> Option<NaiveDate> {
-    let b = s.as_bytes();
-    // Fast path: exact 8-byte ASCII YYYYMMDD
-    if b.len() == 8 && b.iter().all(u8::is_ascii_digit) {
-        let y = i32::from(b[0] - b'0') * 1000
-            + i32::from(b[1] - b'0') * 100
-            + i32::from(b[2] - b'0') * 10
-            + i32::from(b[3] - b'0');
-        let m = u32::from(b[4] - b'0') * 10 + u32::from(b[5] - b'0');
-        let d = u32::from(b[6] - b'0') * 10 + u32::from(b[7] - b'0');
-        return NaiveDate::from_ymd_opt(y, m, d);
-    }
-    // Fast path: exact 10-byte YYYY-MM-DD
-    if b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[8..10].iter().all(u8::is_ascii_digit)
-    {
-        let y = i32::from(b[0] - b'0') * 1000
-            + i32::from(b[1] - b'0') * 100
-            + i32::from(b[2] - b'0') * 10
-            + i32::from(b[3] - b'0');
-        let m = u32::from(b[5] - b'0') * 10 + u32::from(b[6] - b'0');
-        let d = u32::from(b[8] - b'0') * 10 + u32::from(b[9] - b'0');
-        return NaiveDate::from_ymd_opt(y, m, d);
-    }
-    // General fallback: trim whitespace, strip '-', take first 8 chars
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut digits = [0u8; 8];
-    let mut n = 0usize;
-    for &ch in trimmed.as_bytes() {
-        if ch == b'-' {
-            continue;
-        }
-        if !ch.is_ascii_digit() {
-            return None;
-        }
-        digits[n] = ch - b'0';
-        n += 1;
-        if n == 8 {
-            break;
-        }
-    }
-    if n < 8 {
-        return None;
-    }
-    let y = i32::from(digits[0]) * 1000
-        + i32::from(digits[1]) * 100
-        + i32::from(digits[2]) * 10
-        + i32::from(digits[3]);
-    let m = u32::from(digits[4]) * 10 + u32::from(digits[5]);
-    let d = u32::from(digits[6]) * 10 + u32::from(digits[7]);
-    NaiveDate::from_ymd_opt(y, m, d)
-}
-
-/// Strict date literal parser for Stage-1 DSL date comparisons (AF-036):
-/// accepts `"YYYYMMDD"` or `"YYYY-MM-DD"` (trimmed) without allowing trailing garbage.
-pub fn parse_date_literal_str(s: &str) -> Option<NaiveDate> {
-    let t = s.trim();
-    if t.len() == 8 && t.bytes().all(|b| b.is_ascii_digit()) {
-        return parse_date_str(t);
-    }
-    if t.len() == 10 && t.as_bytes()[4] == b'-' && t.as_bytes()[7] == b'-' {
-        return parse_date_str(t);
-    }
-    None
 }
 
 /// Logical scalar kind of a `ColumnData`.

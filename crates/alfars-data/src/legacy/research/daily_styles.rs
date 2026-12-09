@@ -11,8 +11,8 @@ use crate::*;
 use alfars_core::time::{Date, DateRange, ResearchCutoff, Timestamp, VisibilityCtx};
 
 #[path = "daily_style_history.rs"]
-mod history;
-pub use history::ResearchBenchmarkDependencies;
+pub(super) mod history;
+pub use history::{DailyStyleHistory, ResearchBenchmarkDependencies};
 #[path = "daily_style_projection.rs"]
 mod projection;
 pub use projection::DailyStyleProjection;
@@ -62,8 +62,29 @@ impl DailyStyleSuspensions {
     }
 }
 
-impl AssembledDataEnv {
-    pub fn daily_style_suspensions(
+pub(super) trait DailyStylesSuspensionEnvImpl {
+    fn daily_style_suspensions_impl(
+        &self,
+        source: &str,
+        dates: &[alfars_core::time::TradingDate],
+        symbols: &[String],
+        as_of: Timestamp,
+        cap: usize,
+    ) -> Result<DailyStyleSuspensions, DataError>;
+
+    fn style_suspension_support(
+        &self,
+        source: &str,
+        dates: &[alfars_core::time::TradingDate],
+        symbols: &[String],
+        as_of: Timestamp,
+        cap: usize,
+        partial: bool,
+    ) -> Result<DailyStyleSuspensions, DataError>;
+}
+
+impl DailyStylesSuspensionEnvImpl for AssembledDataEnv {
+    fn daily_style_suspensions_impl(
         &self,
         source: &str,
         dates: &[alfars_core::time::TradingDate],
@@ -384,10 +405,24 @@ fn invalid(detail: impl Into<String>) -> DataError {
     }
 }
 
-impl AssembledDataEnv {
+pub(super) trait DailyStylesInputEnvImpl {
+    #[allow(clippy::too_many_arguments)]
+    fn daily_style_input_impl(
+        &mut self,
+        pool: &Pool,
+        visibility: &VisibilityCtx,
+        universe: &UniverseDefinition,
+        at: Timestamp,
+        history_sessions: usize,
+        verified_suspensions: bool,
+        max_task_allocation_bytes: usize,
+    ) -> Result<DailyStyleInput, DataError>;
+}
+
+impl DailyStylesInputEnvImpl for AssembledDataEnv {
     // The acquisition boundary carries the independent window and policy knobs.
     #[allow(clippy::too_many_arguments)]
-    pub fn daily_style_input(
+    fn daily_style_input_impl(
         &mut self,
         pool: &Pool,
         visibility: &VisibilityCtx,

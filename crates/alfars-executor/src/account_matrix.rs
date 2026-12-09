@@ -13,7 +13,8 @@ use alfars_contracts::domain_ids::opt::OptRunId;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, Timestamp, TradingDate};
 use alfars_data::legacy::execution::{
-    AccountExecutionRule, AccountMarketSnapshot, AccountRuleSnapshot, TradableState,
+    AccountExecutionRule, AccountMarketSnapshot, AccountRuleSnapshot, LegacyExecutionMasterExt,
+    TradableState,
 };
 
 use super::{BacktestReport, ExecError};

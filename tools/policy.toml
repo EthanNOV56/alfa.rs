@@ -82,6 +82,16 @@ time = ["alfars-cli"]
     "crates/alfars-data/src/storage/sources/tushare/source.rs",
 ]
 
+# Forbid inherent `impl <CoreType>` blocks inside quarantined legacy trees (ADR-008 Stage 3).
+[architecture.legacy_forbid_inherent_impls]
+"crates/alfars-data/src/legacy" = [
+    "AssembledDataEnv",
+    "Pool",
+    "Master",
+    "TushareHiveSource",
+    "BoundCalendar",
+]
+
 [unsafe_audit]
 forbid_crates = [
     "crates/alfars/src/lib.rs",

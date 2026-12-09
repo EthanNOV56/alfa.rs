@@ -13,6 +13,7 @@ use super::factor_research::FactorBatchTestRequest;
 use super::factor_warehouse::OwnerBytesEncoder;
 use super::{AlfarsLab, FactorResearchProfile, LabError};
 use alfars_core::time::{Frequency, Timestamp, TradingDate};
+use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
 use alfars_mine::provider::{MineProviderProfileV2, ProviderCheckpointStore};
 use alfars_mine::{MinePhase, MinePhaseInputRecord, MineRunRequest, MineRunSourceDecl};

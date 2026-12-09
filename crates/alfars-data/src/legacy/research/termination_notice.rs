@@ -369,8 +369,17 @@ impl alfars_contracts::market::data_views::TerminationNoticeView for Termination
     }
 }
 
-impl AssembledDataEnv {
-    pub fn termination_notice_snapshot(
+pub(super) trait TerminationNoticeEnvImpl {
+    fn termination_notice_snapshot_impl(
+        &self,
+        catalog: &str,
+        visibility: &VisibilityCtx,
+        budget: usize,
+    ) -> Result<TerminationNoticeSnapshot, DataError>;
+}
+
+impl TerminationNoticeEnvImpl for AssembledDataEnv {
+    fn termination_notice_snapshot_impl(
         &self,
         catalog: &str,
         visibility: &VisibilityCtx,

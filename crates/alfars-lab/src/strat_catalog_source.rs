@@ -13,6 +13,7 @@ use alfars_core::codec::canonical_json::{
 };
 use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
 use alfars_core::time::{Date, DateRange, TradingDate};
+use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
 use alfars_data::legacy::research::universe::UniverseDefinition;
 use alfars_expr::{FactorCandidateId, FactorDirection, FactorReleaseId};

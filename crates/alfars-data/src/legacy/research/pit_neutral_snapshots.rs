@@ -1436,8 +1436,33 @@ fn style_returns_for_assets(
     Ok(owner)
 }
 
-impl Pool {
-    pub fn daily_simple_returns(
+/// Quarantined research extension trait on [`Pool`] (ADR-008 Stage 3).
+pub trait LegacyResearchPoolExt {
+    fn daily_simple_returns(
+        &self,
+        ctx: &VisibilityCtx,
+        dataset: &DatasetHandle,
+        universe: &BenchmarkUniverseSnapshot,
+        rebalance_at: Timestamp,
+        lookback_sessions: usize,
+        minimum_observations: usize,
+    ) -> Result<DailyReturnSnapshot, DataError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn daily_simple_returns_for_axis(
+        &self,
+        ctx: &VisibilityCtx,
+        dataset: &DatasetHandle,
+        axis: &[u64],
+        universe_fingerprint: &str,
+        rebalance_at: Timestamp,
+        lookback_sessions: usize,
+        minimum_observations: usize,
+    ) -> Result<DailyReturnSnapshot, DataError>;
+}
+
+impl LegacyResearchPoolExt for Pool {
+    fn daily_simple_returns(
         &self,
         ctx: &VisibilityCtx,
         dataset: &DatasetHandle,
@@ -1460,7 +1485,7 @@ impl Pool {
     // Private Data-owner seam: the explicit axis/fingerprint pair is used by
     // real-data parity anchors as well as the combined benchmark owner path.
     #[allow(clippy::too_many_arguments)]
-    pub fn daily_simple_returns_for_axis(
+    fn daily_simple_returns_for_axis(
         &self,
         ctx: &VisibilityCtx,
         dataset: &DatasetHandle,

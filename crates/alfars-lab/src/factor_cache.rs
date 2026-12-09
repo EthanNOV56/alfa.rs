@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::{Date, DateRange, Frequency, TradingDate};
 use alfars_data::FieldName;
+use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::storage::sources::tushare::hive::checked_partition_file;
 use alfars_data::storage::sources::tushare::source::TushareProduct;
 

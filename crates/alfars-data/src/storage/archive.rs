@@ -4,15 +4,7 @@ use crate::schema::types::*;
 use alfars_core::time::{DateRange, Timestamp, VisibilityCtx};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-
-fn read_infallible<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(PoisonError::into_inner) // prod-check: allow-poison-recover
-}
-
-fn write_infallible<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(PoisonError::into_inner) // prod-check: allow-poison-recover
-}
+use std::sync::{RwLock, RwLockWriteGuard};
 
 /// cr-057alpha §B: derived-materialization declaration. `inputs` carries
 /// the multi-member version combination (CleanBatch.raw_version's single
@@ -508,11 +500,8 @@ impl Archive {
             .unwrap_or(Lineage { steps: vec![] }))
     }
 
-    pub fn lineage(&self, version: &DataVersion) -> Lineage {
-        read_infallible(&self.lineages)
-            .get(&format!("{:?}:{}", version.dataset, version.fingerprint))
-            .cloned()
-            .unwrap_or(Lineage { steps: vec![] })
+    pub fn lineage(&self, version: &DataVersion) -> Result<Lineage, DataError> {
+        self.try_lineage(version)
     }
 
     /// Conservative retained-bytes accounting for the archive's physical
@@ -527,17 +516,22 @@ impl Archive {
     /// use this only when the dataset had NO current version before the
     /// attempt, so a cap-rejected materialization leaves the dataset exactly
     /// unmaterialized instead of half-materialized across chunk versions.
-    pub fn discard_dataset_versions(&self, dataset: &DatasetHandle) {
-        let mut versions = write_infallible(&self.versions);
+    pub fn discard_dataset_versions(&self, dataset: &DatasetHandle) -> Result<(), DataError> {
+        let mut versions = self.versions.write().map_err(|_| DataError::Internal {
+            reason: "archive versions lock poisoned".to_string(),
+        })?;
         let Some(chain) = versions.remove(dataset) else {
-            return;
+            return Ok(());
         };
-        let mut lineages = write_infallible(&self.lineages);
+        let mut lineages = self.lineages.write().map_err(|_| DataError::Internal {
+            reason: "archive lineages lock poisoned".to_string(),
+        })?;
         for version in chain {
             self.store
                 .remove(&format!("archive:{dataset:?}:{}", version.fingerprint));
             lineages.remove(&format!("{dataset:?}:{}", version.fingerprint));
         }
+        Ok(())
     }
 }
 

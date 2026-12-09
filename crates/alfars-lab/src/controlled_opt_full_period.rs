@@ -2,7 +2,8 @@
 use super::*;
 use alfars_core::ids::InstrumentId;
 use alfars_data::legacy::research::{
-    DailyStyleProjection, ResearchBenchmarkDependencies, ShareExchangeSnapshot,
+    DailyStyleProjection, LegacyResearchEnvExt, ResearchBenchmarkDependencies,
+    ShareExchangeSnapshot,
 };
 use alfars_risk::DailyStyleReport;
 use alfars_warehouse::{

@@ -8,6 +8,10 @@ use alfars_core::time::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+// Note (ADR-008 Stage 3): Every fallible `Result<_, DataError>` query/mutation
+// path in `Pool` fails closed on lock poison (`map_err(|_| DataError::Internal)`).
+// `read_infallible`/`write_infallible` are retained strictly for infallible
+// ingestion/accounting signatures (`insert_*`, `retained_data_bytes`, etc.).
 fn read_infallible<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(PoisonError::into_inner) // prod-check: allow-poison-recover
 }
@@ -1491,7 +1495,10 @@ impl Pool {
             rows,
             columns,
             marks: vec![],
-            version: self.default_version.clone(),
+            version: self
+                .archive
+                .try_current_version(dataset)
+                .unwrap_or_else(|| self.default_version.clone()),
         })
     }
 
@@ -1514,7 +1521,10 @@ impl Pool {
                 .get(&spec.dataset)
                 .cloned()
                 .unwrap_or_default(),
-            version: self.default_version.clone(),
+            version: self
+                .archive
+                .try_current_version(&spec.dataset)
+                .unwrap_or_else(|| self.default_version.clone()),
         })
     }
 
@@ -1743,7 +1753,11 @@ impl Pool {
             for (&dataset, indices) in &by_dataset {
                 let version = self
                     .resolve_dataset_version(&dataset)?
-                    .unwrap_or_else(|| self.default_version.clone());
+                    .ok_or_else(|| DataError::Internal {
+                        reason: format!(
+                            "dataset {dataset:?} slice has no archived DataVersion (placeholder disallowed)"
+                        ),
+                    })?;
                 if version.dataset != dataset || version.fingerprint.is_empty() {
                     return Err(DataError::Internal {
                         reason: format!(
@@ -2204,7 +2218,10 @@ impl Pool {
             window,
             filter,
             events,
-            version: self.default_version.clone(),
+            version: self
+                .archive
+                .try_current_version(dataset)
+                .unwrap_or_else(|| self.default_version.clone()),
         })
     }
 }

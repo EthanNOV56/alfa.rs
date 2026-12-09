@@ -923,10 +923,17 @@ impl ExprCorpusCarrier {
     }
 }
 
-impl AssembledDataEnv {
+pub(super) trait ExprCorpusEnvImpl {
+    fn bind_expr_corpus_symbol_authority_impl(
+        &mut self,
+        authority: &[(String, u64)],
+    ) -> Result<(), DataError>;
+}
+
+impl ExprCorpusEnvImpl for AssembledDataEnv {
     /// Bind the retrospective corpus symbol authority after assembly captured
     /// an empty physical supply scope and before any Pool observes the env.
-    pub fn bind_expr_corpus_symbol_authority(
+    fn bind_expr_corpus_symbol_authority_impl(
         &mut self,
         authority: &[(String, u64)],
     ) -> Result<(), DataError> {

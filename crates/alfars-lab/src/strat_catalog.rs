@@ -13,6 +13,7 @@ use super::strat_lgbm_research::parallel::{
 };
 use super::{AlfarsLab, LabError};
 use alfars_core::time::{DateRange, TradingDate};
+use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_expr::{FactorDirection, OperatorRegistry};
 
 const ORIGIN: &str = "experimental_unadmitted_catalog";

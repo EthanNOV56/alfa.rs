@@ -15,6 +15,7 @@ use chrono::Datelike;
 
 use alfars_core::time::{Date, Frequency, TradingDate};
 
+use super::LegacyResearchEnvExt;
 use crate::storage::config::AssembledDataEnv;
 use crate::storage::sources::tushare::hive::{partition_file, read_parquet};
 use crate::{
@@ -617,8 +618,14 @@ impl CalendarAnnualization {
     }
 }
 
-impl BoundCalendar {
-    pub fn annualization_wire(
+/// Quarantined research extension trait on [`BoundCalendar`] (ADR-008 Stage 3).
+pub trait LegacyResearchBoundCalendarExt {
+    fn annualization_wire(&self, frequency: &Frequency)
+    -> Result<CalendarAnnualization, DataError>;
+}
+
+impl LegacyResearchBoundCalendarExt for BoundCalendar {
+    fn annualization_wire(
         &self,
         frequency: &Frequency,
     ) -> Result<CalendarAnnualization, DataError> {
@@ -2242,7 +2249,39 @@ pub fn inspect_daily_execution_coverage(
     Ok(())
 }
 
-impl AssembledDataEnv {
+pub(super) trait FactorStateEnvImpl {
+    fn validate_state_panel_custody(
+        &self,
+        raw: &VersionedPanelInput,
+        cap: u64,
+    ) -> Result<(), DataError>;
+
+    fn strict_tushare_root_impl(&self, source_name: &str) -> Result<PathBuf, DataError>;
+
+    fn daily_state_listing_allocation_impl(
+        &self,
+        version: &StablePanelVersion,
+    ) -> Result<u64, DataError>;
+
+    fn daily_tradable_state_impl(
+        &self,
+        raw_benchmark: &VersionedPanelInput,
+        participation: &[ParticipationState],
+        state_benchmark: StateBenchmark,
+        allocation_budget_bytes: u64,
+    ) -> Result<DailyTradableState, DataError>;
+
+    fn daily_tradable_state_under_lease_impl(
+        &self,
+        raw_benchmark: &VersionedPanelInput,
+        participation: &[ParticipationState],
+        state_benchmark: StateBenchmark,
+        allocation_budget_bytes: u64,
+        lease: &crate::legacy::research::lake_lock::FetchLock,
+    ) -> Result<DailyTradableState, DataError>;
+}
+
+impl FactorStateEnvImpl for AssembledDataEnv {
     fn validate_state_panel_custody(
         &self,
         raw: &VersionedPanelInput,
@@ -2279,7 +2318,7 @@ impl AssembledDataEnv {
         Ok(())
     }
 
-    pub fn strict_tushare_root(&self, source_name: &str) -> Result<PathBuf, DataError> {
+    fn strict_tushare_root_impl(&self, source_name: &str) -> Result<PathBuf, DataError> {
         self.tushare_roots
             .get(source_name)
             .map(PathBuf::from)
@@ -2296,7 +2335,7 @@ impl AssembledDataEnv {
     /// workspace the runtime uses) and independent of the trading window, so
     /// a D×N-only plan can never underfund it at wide universes. Returns 0 for
     /// non-daily panels (the state stage is daily-only).
-    pub fn daily_state_listing_allocation(
+    fn daily_state_listing_allocation_impl(
         &self,
         version: &StablePanelVersion,
     ) -> Result<u64, DataError> {
@@ -2339,7 +2378,7 @@ impl AssembledDataEnv {
     /// Materialize the CN daily tradability state from the real Tushare
     /// lake. Timed suspensions cover the declared Open/Close benchmark
     /// inclusively; timed resumptions remain ambiguous and reject.
-    pub fn daily_tradable_state(
+    fn daily_tradable_state_impl(
         &self,
         raw_benchmark: &VersionedPanelInput,
         participation: &[ParticipationState],
@@ -2364,7 +2403,7 @@ impl AssembledDataEnv {
         )
     }
 
-    pub fn daily_tradable_state_under_lease(
+    fn daily_tradable_state_under_lease_impl(
         &self,
         raw_benchmark: &VersionedPanelInput,
         participation: &[ParticipationState],

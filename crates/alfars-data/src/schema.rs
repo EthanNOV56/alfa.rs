@@ -8,6 +8,7 @@ pub mod canonical;
 pub mod gateway;
 pub mod master;
 pub mod registry;
+pub mod time_util;
 pub mod types;
 
 pub use canonical::{

@@ -3,7 +3,7 @@
 //! `PriceView` is a dates×instruments matrix with the bound data version.
 
 use std::collections::HashMap;
-use std::sync::{PoisonError, RwLock};
+use std::sync::RwLock;
 
 use crate::{DataVersion, InstrumentId};
 use alfars_core::time::{DateRange, TradingDate, VisibilityCtx};
@@ -15,7 +15,7 @@ use alfars_contracts::market::prices::PriceView;
 /// Price query handle (cr-042): lab-assembled per scope (research/production
 /// each own one instance); `prices` is the single price supply verb.
 pub struct DataPool {
-    prices: RwLock<HashMap<(u64, u32), f64>>, // (instrument.0, date.0) -> price
+    prices: RwLock<HashMap<(InstrumentId, TradingDate), f64>>,
     version: DataVersion,
 }
 
@@ -28,11 +28,19 @@ impl DataPool {
     }
 
     /// Real-data ingestion seam (lab/data source feeds prices; no synthetic
-    /// production path). Consumed by lab data-source wiring (cr-042); transitional note.
-    #[allow(dead_code)]
-    pub fn insert(&self, instrument: InstrumentId, date: TradingDate, price: f64) {
-        let mut guard = self.prices.write().unwrap_or_else(PoisonError::into_inner); // prod-check: allow-poison-recover
-        guard.insert((instrument.0, date.0 as u32), price);
+    /// production path). Fails closed on lock poison and preserves full 64-bit
+    /// `TradingDate` precision without truncation.
+    pub fn insert(
+        &self,
+        instrument: InstrumentId,
+        date: TradingDate,
+        price: f64,
+    ) -> Result<(), DataError> {
+        let mut guard = self.prices.write().map_err(|_| DataError::Internal {
+            reason: "price pool lock poisoned".to_string(),
+        })?;
+        guard.insert((instrument, date), price);
+        Ok(())
     }
 
     /// cr-046 I-38: consumed by the data-version pinning validation.
@@ -64,11 +72,12 @@ impl DataPool {
         let mut values = Vec::with_capacity(dates.len() * instruments.len());
         for d in &dates {
             for ins in instruments {
-                let v = map.get(&(ins.0, d.0 as u32)).copied().ok_or_else(|| {
-                    DataError::PriceUnavailable {
-                        reason: format!("no price for instrument {} at {}", ins.0, d.0),
-                    }
-                })?;
+                let v =
+                    map.get(&(*ins, *d))
+                        .copied()
+                        .ok_or_else(|| DataError::PriceUnavailable {
+                            reason: format!("no price for instrument {} at {}", ins.0, d.0),
+                        })?;
                 values.push(v);
             }
         }
@@ -84,7 +93,7 @@ impl DataPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DataVersion, DatasetHandle, SchemaVersion, SourceId};
+    use crate::{DataVersion, DatasetHandle, SchemaVersion};
     use alfars_core::time::{Date, DateRange, ProdCtx, Timestamp, VisibilityCtx};
 
     fn version() -> DataVersion {
@@ -101,8 +110,8 @@ mod tests {
     fn lane4_data_pool_prices_roundtrip() {
         let pool = DataPool::new(version());
         let ins = InstrumentId::new(1);
-        pool.insert(ins, TradingDate::from_days(10), 100.0);
-        pool.insert(ins, TradingDate::from_days(11), 101.0);
+        pool.insert(ins, TradingDate::from_days(10), 100.0).unwrap();
+        pool.insert(ins, TradingDate::from_days(11), 101.0).unwrap();
         let window = DateRange::new(Date::from_days(10), Date::from_days(11)).unwrap();
         // cr-055: price mechanism tests carry no research boundary (ProdCtx,
         // pointwise equivalent); the lane dispatch has a dedicated test below.
@@ -118,7 +127,7 @@ mod tests {
     fn lane4_data_pool_price_unavailable_explicit() {
         let pool = DataPool::new(version());
         let ins = InstrumentId::new(1);
-        pool.insert(ins, TradingDate::from_days(10), 100.0);
+        pool.insert(ins, TradingDate::from_days(10), 100.0).unwrap();
         let window = DateRange::new(Date::from_days(10), Date::from_days(12)).unwrap();
         assert!(matches!(
             pool.prices(&VisibilityCtx::Prod(ProdCtx), &[ins], window),
@@ -152,7 +161,7 @@ mod tests_extra {
         v2.fingerprint = "price-v2".into();
         let pool = DataPool::new(v1.clone());
         let ins = InstrumentId::new(1);
-        pool.insert(ins, TradingDate::from_days(10), 100.0);
+        pool.insert(ins, TradingDate::from_days(10), 100.0).unwrap();
         let view = pool
             .prices(
                 &VisibilityCtx::Prod(ProdCtx),
@@ -172,7 +181,7 @@ mod tests_extra {
         let a = DataPool::new(version());
         let b = DataPool::new(version());
         let ins = InstrumentId::new(1);
-        a.insert(ins, TradingDate::from_days(10), 100.0);
+        a.insert(ins, TradingDate::from_days(10), 100.0).unwrap();
         let window = DateRange::new(Date::from_days(10), Date::from_days(10)).unwrap();
         assert!(
             a.prices(&VisibilityCtx::Prod(ProdCtx), &[ins], window)
@@ -190,8 +199,8 @@ mod tests_extra {
         // bound are not queried at all; admitted days still fail closed.
         let pool = DataPool::new(version());
         let ins = InstrumentId::new(1);
-        pool.insert(ins, TradingDate::from_days(10), 100.0);
-        pool.insert(ins, TradingDate::from_days(11), 101.0);
+        pool.insert(ins, TradingDate::from_days(10), 100.0).unwrap();
+        pool.insert(ins, TradingDate::from_days(11), 101.0).unwrap();
         let window = DateRange::new(Date::from_days(10), Date::from_days(11)).unwrap();
         // PseudoProd water mid-day10 (day 10 = 1970-01-11, cr-057): the
         // water's own day row is not visible — no day admitted at all.

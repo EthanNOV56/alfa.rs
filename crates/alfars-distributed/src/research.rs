@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use alfars_core::time::{Duration, Timestamp};
-use alfars_data::legacy::research::{MiningDataSnapshotId, MiningDateImage};
+use alfars_data::legacy::research::{LegacyResearchEnvExt, MiningDataSnapshotId, MiningDateImage};
 use alfars_expr::FactorResearchScopeId;
 use alfars_mine::MineRunRequest;
 use alfars_persistence::{

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AlfarsLab, GateKind, GateRequest, GateVerdict, LabError, PlanId};
 use alfars_core::time::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
+use alfars_data::legacy::execution::LegacyExecutionEnvExt;
 use alfars_data::legacy::execution::portfolio_pricing::PortfolioSizingPriceProjection;
 use alfars_executor::ExecutionBenchmark;
 use alfars_persistence::{Checkpoint, CheckpointInsert, PersistenceError};

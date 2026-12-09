@@ -11,8 +11,8 @@ use alfars_core::ids::{DataVersion, DatasetHandle, InstrumentId, SchemaVersion};
 use alfars_core::time::{Clock, Frequency, ResearchCtx, TradingDate, VisibilityCtx};
 use alfars_core::time::{Date, DateRange, Duration, ResearchCutoff, Timestamp};
 use alfars_data::legacy::research::{
-    ParticipationState, StablePanelVersion as DataStablePanelVersion, StateBenchmark,
-    VersionedPanelInput,
+    LegacyResearchBoundCalendarExt, LegacyResearchEnvExt, ParticipationState,
+    StablePanelVersion as DataStablePanelVersion, StateBenchmark, VersionedPanelInput,
 };
 use alfars_data::{
     AssembledDataEnv, ColumnSlice, DataError, FieldName, PanelInput, PanelPriceBasis, PanelSpec,
@@ -4396,7 +4396,7 @@ fn materialize_physical_on_demand(
         Err(error) => {
             if started_unmaterialized && env.env.archive.try_current_version(handle).is_some() {
                 env.pool.clear_rows(handle);
-                env.env.archive.discard_dataset_versions(handle);
+                let _ = env.env.archive.discard_dataset_versions(handle);
             }
             Err(error)
         }
@@ -4570,7 +4570,7 @@ pub fn materialize_dataset_columns_on_demand(
         Err(error) => {
             if started_unmaterialized && env.env.archive.try_current_version(&handle).is_some() {
                 env.pool.clear_rows(&handle);
-                env.env.archive.discard_dataset_versions(&handle);
+                let _ = env.env.archive.discard_dataset_versions(&handle);
             }
             Err(error)
         }

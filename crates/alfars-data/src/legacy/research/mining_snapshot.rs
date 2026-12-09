@@ -21,6 +21,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::LegacyResearchEnvExt;
 use crate::{
     AssembledDataEnv, AssetClass, CalendarKind, CalendarVersion, CaliberDecl, ColumnSlice,
     DataError, DataVersion, DatasetDescriptor, DatasetHandle, DatasetRegistry, DisclosureDecl,
@@ -641,8 +642,32 @@ fn member_roster_fingerprint(
     format!("{:x}", digest.finalize())
 }
 
-impl AssembledDataEnv {
-    pub fn mining_data_snapshot(
+pub(super) trait MiningSnapshotEnvImpl {
+    fn mining_data_snapshot_impl(
+        &self,
+        visibility: &VisibilityCtx,
+        request: &MiningDataSnapshotRequest,
+    ) -> Result<MiningDataSnapshotManifest, DataError>;
+
+    fn open_mining_data_member_impl(
+        &self,
+        visibility: &VisibilityCtx,
+        manifest: &MiningDataSnapshotManifest,
+        relative_name: &str,
+        max_task_allocation_bytes: usize,
+    ) -> Result<MiningDataMemberReader, DataError>;
+
+    fn mining_task_data_view_impl(
+        &self,
+        visibility: &VisibilityCtx,
+        manifest: &MiningDataSnapshotManifest,
+        permitted_date_images: &[MiningDateImage],
+        max_task_allocation_bytes: usize,
+    ) -> Result<MiningTaskDataView, DataError>;
+}
+
+impl MiningSnapshotEnvImpl for AssembledDataEnv {
+    fn mining_data_snapshot_impl(
         &self,
         visibility: &VisibilityCtx,
         request: &MiningDataSnapshotRequest,
@@ -774,7 +799,7 @@ impl AssembledDataEnv {
         Ok(manifest)
     }
 
-    pub fn open_mining_data_member(
+    fn open_mining_data_member_impl(
         &self,
         visibility: &VisibilityCtx,
         manifest: &MiningDataSnapshotManifest,
@@ -850,7 +875,7 @@ impl AssembledDataEnv {
         Ok(MiningDataMemberReader::new(Box::new(file)))
     }
 
-    pub fn mining_task_data_view(
+    fn mining_task_data_view_impl(
         &self,
         visibility: &VisibilityCtx,
         manifest: &MiningDataSnapshotManifest,
