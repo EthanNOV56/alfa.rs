@@ -32,6 +32,14 @@ Code is organized as a pure virtual 21-crate Cargo workspace (`crates/*`) paired
 - **No Silent Degradation**: Do not swallow errors, silence warnings without root-cause fixes, or introduce `unsafe` without measured justification and `// SAFETY:` documentation.
 - **Data, Secrets & OSS Hygiene**: Credentials live strictly in local gitignored `.env` files or environment variables. Never commit personal paths, private research assets, or third-party copyrighted documents.
 
+### Refactoring & Spec Discipline
+
+- **Caller-First Specs (No Speculative APIs)**: Every newly proposed `pub` type or function in a refactoring spec must cite at least one concrete production caller (`crate/file:line`) targeted in the current milestone. Future-reserved interfaces belong in a non-implemented `Future Extensions` note — never ship zero-caller APIs ahead of demand.
+- **Strict Disposition (Delete vs. Quarantine)**: Misplaced or dead code with **zero external callers** is deleted directly. Misplaced code with **active external callers** is isolated inside a `tools/policy.toml`-guarded `legacy/` module (zero `core -> legacy` back-edges, zero crate-root re-exports, zero inherent `impl` blocks for core types).
+- **Vertical Slicing & Replace-Don't-Append**: Never split a refactoring into "build all new primitives in isolation" followed by "migrate callers later." Slice vertically by capability so real caller constraints shape the API immediately, and mandate replacing/delegating old implementations in the same stage rather than leaving parallel stacks.
+- **Owning-Layer Encapsulation**: Upper-layer crates must not depend directly on low-level OS or native C-FFI crates (e.g., `rustix`, `winsafe`, `lz4`); encapsulate them in their single authoritative owning crate and lock allowlists in `tools/policy.toml`.
+- **Pre-Commit Quantitative Audit**: Before committing any refactoring stage, audit (1) external/internal production caller counts for every newly added `pub` symbol (reject 0-caller additions), (2) intra-crate duplication of low-level dependencies or parallel engines, and (3) net Rust LOC deltas separated into production vs. test code.
+
 ## Living Documentation
 
 - `docs/user-guide/`: Update affected user guides (`pit-and-causality.md`, `expression-engine.md`, `optimization-and-risk.md`, `execution-and-backtest.md`) whenever financial semantics or algorithms change.
