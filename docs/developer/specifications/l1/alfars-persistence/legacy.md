@@ -23,7 +23,7 @@ This specification defines the isolated quarantine boundary for misplaced L3/dom
 
 ## 2. Mechanical Policy Gates (`tools/policy.toml`)
 
-Target Stage 1–3 additions to `tools/policy.toml` (enforced by `tools/check_policy.py`):
+Enforced rules in `tools/policy.toml` (verified by `tools/check_policy.py` on every `make check`):
 
 ```toml
 [architecture.legacy_quarantine]
@@ -42,17 +42,34 @@ Target Stage 1–3 additions to `tools/policy.toml` (enforced by `tools/check_po
 
 [architecture.legacy_forbid_inherent_impls]
 "crates/alfars-persistence/src/legacy" = [
-    "CheckpointStore",
+    "AtomicStageDir",
     "BlobStore",
-    "WalStore",
+    "CheckpointStore",
+    "CorpusDirectory",
+    "ExclusiveFileLock",
+    "FileLockSet",
+    "Lz4StreamDecoder",
+    "Lz4StreamEncoder",
+    "PersistenceStore",
+    "ResearchLocalPersistenceStore",
+    "ScratchDirectory",
+    "SecretBytes",
+    "SharedFileLock",
+    "StagedBlob",
+    "UnixBoundLockFile",
+    "UnixDirFd",
+    "UnixDirectoryChain",
+    "UnixFsStat",
+    "UnixLockMode",
+    "UnixOpenFlags",
     "UnixStableDirectory",
+    "UnixStat",
+    "WalStore",
+    "WindowsCacheContext",
+    "WindowsCredentialFile",
     "WindowsStableDirectory",
     "WindowsStableFile",
-    "WindowsCacheContext",
-    "ScratchDirectory",
-    "ExclusiveFileLock",
-    "SharedFileLock",
-    "FileLockSet",
+    "WindowsStableInput",
 ]
 ```
 
@@ -75,7 +92,7 @@ Target Stage 1–3 additions to `tools/policy.toml` (enforced by `tools/check_po
   - `ResearchCoordinatorJournalId`
   - `ResearchCoordinatorAuthorityBinding`
   - `ResearchCoordinatorAuthorityBindingInput` (`#[cfg(target_os = "linux")]`)
-  - `ResearchTransferStoreConfig`, `ResearchTransferBlobDescriptor`, `ResearchTransferStagedBlob`, `ResearchTransferStore` (thin protocol wrapper delegating physical CAS storage to core `blob::BlobStore` once Stage 2 lands)
+  - `ResearchTransferStoreConfig`, `ResearchTransferBlobDescriptor`, `ResearchTransferStagedBlob`, `ResearchTransferStore` (quarantined protocol wrapper pending downstream retirement onto core `blob::BlobStore`)
 - **Physical Core Extracted Out**: Pure SHA-256 streaming staging, `rename_no_replace` publication, bounded reopen verification, and quota enforcement live in core `blob` (zero media types or authority bindings).
 
 ### 3.2 `legacy::worker_protocol`
@@ -99,7 +116,7 @@ Target Stage 1–3 additions to `tools/policy.toml` (enforced by `tools/check_po
 - **Minimal Retained Symbols**:
   - `exchange::STAGING_PREFIX`, `exchange::PRODUCTION_PREFIX`, `exchange::AUDIT_PREFIX`
   - `exchange::{publish_staging, deploy_to_production, load_staging, load_production}` (thin prefix-forwarding helpers over `CheckpointStore`)
-  - `event_log::Offset`, `event_log::EventLogStore::{new, read}` (read-only compatibility shim until `alfars-lab` / `alfars-audit` complete Stage 3 `wal` migration)
+  - `event_log::Offset`, `event_log::EventLogStore::{new, read}` (read-only compatibility shim for remaining `alfars-lab` caller; durable audit trails now use `alfars-audit::wal_log::AuditWalLog` backed by `alfars_persistence::wal::WalStore`)
 - **Directly Deleted in Stage 1 (0 External Callers — NEVER moved into `legacy/`)**:
   - `exchange::ExecutionSnapshot` (deletes sole `alfars-contracts` DTO dependency)
   - `exchange::latest_staging_version` (0 external callers; always returned `None`)

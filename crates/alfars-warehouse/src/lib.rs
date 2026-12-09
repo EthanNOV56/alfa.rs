@@ -13,6 +13,7 @@
 pub mod audit;
 pub mod diag;
 pub mod promotion;
+pub mod retention;
 pub mod storage;
 
 pub use alfars_contracts::governance::artifact_closure::{
@@ -29,4 +30,5 @@ pub use diag::*;
 pub use promotion::{
     PROMOTED_CLOSURE_KEY_PREFIX, admit_promoted_closure, closure_persistence_key, promote_closure,
 };
+pub use retention::{BlobRetentionPolicy, ResearchBlobPin, WarehouseBlobSweepOutcome};
 pub use storage::*;

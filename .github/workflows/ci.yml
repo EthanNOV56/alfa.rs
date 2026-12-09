@@ -43,8 +43,8 @@ jobs:
 
       - name: Workspace integration & core unit tests
         run: |
-          cargo test -p alfars-core -p alfars-contracts -p alfars-finmath -p alfars-audit -p alfars-portfolio --lib
-          cargo test -p alfars-data -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book -p alfars-executor -p alfars-diag -p alfars-warehouse -p alfars-lab --test '*'
+          cargo test -p alfars-core -p alfars-contracts -p alfars-finmath -p alfars-persistence -p alfars-audit -p alfars-portfolio --lib
+          cargo test -p alfars-data -p alfars-persistence -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book -p alfars-executor -p alfars-diag -p alfars-audit -p alfars-warehouse -p alfars-lab --test '*'
 
   python-surface-and-demo:
     name: Python bindings, pytest, ruff & offline demo

@@ -17,6 +17,7 @@ pub mod report;
 pub mod rituals;
 pub mod sched;
 pub mod security;
+pub mod wal_log;
 
 pub use alfars_contracts::domain_ids::audit::DecisionEventId;
 pub use archive::{ArchiveId, ArchiveResult, IntegrityReport, RetentionKind, RetentionPolicy};
@@ -38,6 +39,10 @@ pub use report::{AuditReport, AuditSummary, FactorAudit};
 pub use rituals::{IncidentEvent, IncidentReview, RitualKind, RitualStatus, RitualTicket};
 pub use sched::{AuditSchedule, ScheduledTask};
 pub use security::{SecurityEvent, SecurityEventKind};
+pub use wal_log::{
+    AUDIT_WAL_FORMAT_VERSION, AuditWalConfig, AuditWalError, AuditWalLog, AuditWalRecord,
+    DEFAULT_AUDIT_MAX_FILE_BYTES, DEFAULT_AUDIT_MAX_FRAME_BYTES, DEFAULT_AUDIT_MAX_JSON_DEPTH,
+};
 
 use alfars_core::ids::StorageHandle;
 use alfars_core::time::{DateRange, Timestamp};

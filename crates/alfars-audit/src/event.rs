@@ -12,10 +12,12 @@ use alfars_persistence::legacy::research_transfer::ResearchCoordinatorAuthorityI
 
 use super::error::AuditError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct EventId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SignatureId(pub u64);
 
 /// Signer handle: opaque signature source (signature structure finalized in
@@ -39,7 +41,7 @@ impl SignerHandle {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DataChangeDecl {
     pub dataset: DatasetHandle,
     pub old_version: String,
@@ -48,7 +50,7 @@ pub struct DataChangeDecl {
     pub actor: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AuditEventKind {
     OrderSubmitted,
     OrderUpdated,
@@ -68,7 +70,9 @@ pub enum AuditEventKind {
     ArtifactPromotion,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum ResearchCoordinationAuditKind {
     AuthorityOpened,
     AuthorityRejected,
@@ -88,7 +92,7 @@ pub enum ResearchCoordinationAuditKind {
     AdmissionCommitted,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResearchCoordinationAudit {
     pub format_version: u16,
     pub kind: ResearchCoordinationAuditKind,
@@ -104,7 +108,7 @@ pub struct ResearchCoordinationAudit {
 }
 
 // DEBT-081: audit<->domain cycle — ids/emit trait sink (facade); domain payloads float up to the composition root.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AuditPayload {
     Exec(alfars_contracts::governance::risk_exec_facts::ExecFact),
     Risk(alfars_contracts::governance::risk_exec_facts::InterventionRecord),
@@ -119,7 +123,7 @@ pub enum AuditPayload {
     Other(String),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SignedAuditEvent {
     pub event_id: EventId,
     pub kind: AuditEventKind,

@@ -62,15 +62,14 @@ pub struct PersistenceLimits {
 }
 
 /// Explicit caller-owned configuration for a durable `LocalFile` checkpoint store.
-/// (`ResearchLocalPersistenceConfig` is preserved as a transitional alias during Stages 1–2.)
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalCheckpointConfig {
+pub struct ResearchLocalPersistenceConfig {
     pub root: PathBuf,
     pub limits: PersistenceLimits,
 }
 ```
 
-### Configuration Preconditions (`LocalCheckpointConfig`)
+### Configuration Preconditions (`ResearchLocalPersistenceConfig`)
 1. `schema` MUST be non-empty.
 2. All six fields of `PersistenceLimits` MUST be strictly positive (`> 0`).
 3. `root` MUST be an existing, absolute, lexically normalized non-root directory (`0o700` on Unix; fixed local NTFS on Windows) on a local durable filesystem (passes `fs::unix::validate_local_filesystem` / `fs::windows::validate_fixed_ntfs_volume`).
@@ -81,8 +80,8 @@ pub struct LocalCheckpointConfig {
 ## 2. `CheckpointStore` Interface & Pre/Postconditions
 
 `CheckpointStore` supports two backends behind a unified API:
-- `CheckpointStore::memory(schema: String)` (and transitional `CheckpointStore::new(&PersistenceStore)` for `Memory` backend).
-- `CheckpointStore::open_local(config: &LocalCheckpointConfig, schema: String)` (and transitional `CheckpointStore::from_research_local(&ResearchLocalPersistenceStore)` for `LocalFile` backend).
+- `CheckpointStore::new(&PersistenceStore)` for the `Memory` backend.
+- `CheckpointStore::from_research_local(&ResearchLocalPersistenceStore)` for the Linux durable `LocalFile` (`ALFARS-CKPT-V2`) backend (`ResearchLocalPersistenceStore::open(&config, schema)`).
 
 ### Core Methods
 

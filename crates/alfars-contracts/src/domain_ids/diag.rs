@@ -8,7 +8,7 @@ use alfars_core::codec::wire::WireError;
 use alfars_core::ids::Sha256Hex;
 use alfars_core::time::Timestamp;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DiagReportId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

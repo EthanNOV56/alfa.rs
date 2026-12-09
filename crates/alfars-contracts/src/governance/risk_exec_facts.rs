@@ -22,13 +22,13 @@ pub enum InterventionMode {
     PostClose,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InterventionTrigger {
     pub name: String,
     pub threshold: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InterventionPlan {
     pub mode: InterventionMode,
     pub triggers: Vec<InterventionTrigger>,
@@ -36,7 +36,7 @@ pub struct InterventionPlan {
     pub approval: Option<ApprovalId>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InterventionRecord {
     pub plan: InterventionPlan,
     pub at: Timestamp,
@@ -47,20 +47,20 @@ pub struct InterventionRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AccountId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DecisionId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OrderVersion(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PositionEffect {
     Open,
     Close,
     Cover,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderType {
     Market,
     Limit,
@@ -70,7 +70,7 @@ pub enum OrderType {
     FAK,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimeInForce {
     Day,
     GTC,
@@ -79,7 +79,7 @@ pub enum TimeInForce {
     FOK,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderStatus {
     PendingSubmit,
     Submitted,
@@ -93,61 +93,61 @@ pub enum OrderStatus {
     Suspended,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PositionBasis {
     Today,
     Yesterday,
     Auto,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeliveryMonthRule {
     FrontMonth,
     NearestExpiry,
     Explicit { month: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExpiryRule {
     AutoRoll,
     ExpireAtClose,
     Manual,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OvernightDisposition {
     Carry,
     Cancel,
     MarkForReview,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TriggerCondition {
     Above,
     Below,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TriggerType {
     Market,
     Limit { price: f64 },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TriggerSpec {
     pub condition: TriggerCondition,
     pub trigger_price: f64,
     pub trigger_type: TriggerType,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LegGroup {
     pub group_id: OrderId,
     pub legs: Vec<OrderId>,
     pub atomic: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LockStatus {
     Unlocked,
     Locked {
@@ -156,7 +156,7 @@ pub enum LockStatus {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LotSource {
     Trade,
     CorporateAction,
@@ -165,7 +165,7 @@ pub enum LotSource {
     Manual,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderDisposition {
     Carry,
     Cancel,
@@ -173,7 +173,7 @@ pub enum OrderDisposition {
     Expire,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Order {
     pub id: OrderId,
     pub account: AccountId,
@@ -257,7 +257,7 @@ impl Order {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CashBook {
     pub account: AccountId,
     pub cash: f64,
@@ -267,7 +267,7 @@ pub struct CashBook {
     pub at: Timestamp,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PositionLot {
     pub lot_id: u64,
     pub instrument: InstrumentId,
@@ -279,7 +279,7 @@ pub struct PositionLot {
     pub source: LotSource,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PositionBook {
     pub account: AccountId,
     pub lots: Vec<PositionLot>,
@@ -287,7 +287,7 @@ pub struct PositionBook {
     pub at: Timestamp,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountState {
     pub account: AccountId,
     pub cash: CashBook,
@@ -298,7 +298,7 @@ pub struct AccountState {
     pub version: u64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountSnapshot {
     pub account: AccountId,
     pub at: Timestamp,
@@ -308,14 +308,14 @@ pub struct AccountSnapshot {
     pub version: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Severity {
     Info,
     Warning,
     Critical,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReconcileDiff {
     pub instrument: Option<InstrumentId>,
     pub field: String,
@@ -325,7 +325,7 @@ pub struct ReconcileDiff {
     pub severity: Severity,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExternalOperation {
     pub kind: String,
     pub instrument: Option<InstrumentId>,
@@ -334,7 +334,7 @@ pub struct ExternalOperation {
     pub source: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReconcileResult {
     pub diffs: Vec<ReconcileDiff>,
     pub external_ops: Vec<ExternalOperation>,
@@ -342,7 +342,7 @@ pub struct ReconcileResult {
     pub at: Timestamp,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ExecFactPayload {
     Order(Order),
     Fill(Fill),
@@ -351,7 +351,7 @@ pub enum ExecFactPayload {
     Reconcile(ReconcileResult),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecFactKind {
     OrderSubmitted,
     OrderUpdated,
@@ -361,7 +361,7 @@ pub enum ExecFactKind {
     Reconcile,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecFact {
     pub kind: ExecFactKind,
     pub at: Timestamp,

@@ -9,7 +9,7 @@ This specification defines the contract for Domain 5 (`alfars_persistence::wal`)
 - **DAG Placement**: `wal` depends strictly on `{atomic, fs, compress, error}`. It MUST NEVER import `blob`, `checkpoint`, or `legacy` (`blob ⊥ checkpoint ⊥ wal`).
 - **Opaque Bytes Only (Zero Business DTO Coupling)**: `wal` has zero knowledge of `SignedAuditEvent`, `FactorTrialRecord`, or any L0b/L3 schema. Upper-layer consumers serialize domain payloads via L0a `alfars-core::codec` (e.g., canonical JSON or length-delimited binary) and pass opaque `&[u8]` frames to `wal`.
 - **Fail-Closed Tamper Integrity**: Any corruption in a committed interior frame, hash-chain break, sequence discontinuity, or payload size violation MUST return `Err(PersistenceError::WalCorruption { .. })` — **silent truncation or skipping of corrupted interior frames is strictly forbidden**.
-- **Real L3 Consumers (No Unconsumed Shell)**: Built in Stage 2 and wired in Stage 3 to concrete L3 consumers (`alfars-audit` append-only audit trail persistence and/or `alfars-lab::trial_ledger` append-only trial & unseal ledgers).
+- **Real L3 Consumers (No Unconsumed Shell)**: Implemented in Stage 2 and wired in Stage 3 to concrete L3 consumer `alfars-audit::wal_log::AuditWalLog` (append-only audit trail durability, verified end-to-end in `crates/alfars-audit/tests/wal_audit_durability.rs`).
 
 ---
 
@@ -196,17 +196,16 @@ impl WalStore {
 
 ---
 
-## 5. Stage 3 Real L3 Consumer Integration Contract
+## 5. Implemented L3 Consumer Integration Contract (Stage 3 Complete)
 
-To prevent `wal` from ever becoming an unconsumed shell, Stage 3 wires concrete L3 durability consumers onto `WalStore`:
+`WalStore` is actively consumed by L3 durability workflows (zero unconsumed shell):
 
-1. **`alfars-audit` (Append-Only Audit Trail Durability)**:
-   - Serializes `SignedAuditEvent` (and/or `ExchangeAuditEntry`) via L0a `alfars_core::codec::canonical_json` into opaque UTF-8 JSON bytes and appends to a dedicated `WalStore` (`WalSyncPolicy::EveryWrite`, `WalOpenMode::ReadWriteRecoverTail`).
-   - On startup/verification, `AuditEngine` replays frames via `WalStore::replay_from(WalSeq(0), ...)` and validates both physical WAL hash-chain integrity (`verify_chain()`) and logical `SignedAuditEvent.prev` linkage.
-   - Replaces the legacy read-only `EventLogStore` compatibility path once downstream callers migrate.
-2. **`alfars-lab::trial_ledger` (Append-Only Trial & Test-Unseal Ledger Durability)**:
-   - The `Test` unseal counter (`test_unseal_ledger`) and trial append stream can persist immutable records through `WalStore` (serialized via L0a `alfars-core::codec`), giving crash-safe append durability and cryptographic tamper evidence for anti-snooping OOS unseal records without introducing any `alfars-lab` DTOs into `alfars-persistence`.
-3. **End-to-End Stage 3 Contract Tests**:
-   - Torn-write tail simulation (truncate last frame mid-payload and mid-trailer → reopen with `ReadWriteRecoverTail` → verify `truncated_tail_bytes > 0`, intact prefix replayed, subsequent append succeeds).
-   - Interior tamper simulation (flip 1 bit in frame 0 of a 3-frame WAL → reopen with `ReadWriteRecoverTail` → verify fail-closed `Err(WalCorruption)` and file length untouched).
-   - Cross-restart durability parity through the real L3 consumer API (`alfars-audit` / `alfars-lab`).
+1. **`alfars-audit::wal_log::AuditWalLog` (Append-Only Audit Trail Durability)**:
+   - Encodes versioned `SignedAuditEvent` envelopes (`AUDIT_WAL_FORMAT_VERSION = 1`) via L0a `alfars_core::codec::canonical_json::canonical_json_to_vec_bounded` into opaque UTF-8 JSON bytes and appends to `WalStore` (`WalSyncPolicy::EveryWrite`, configurable `WalOpenMode`), with bounded strict decoding via `alfars_core::codec::json::deserialize_json_bounded`.
+   - On `open`, `replay` / `replay_all`, and `verify_chain`, validates both physical L1 SHA-256 WAL hash-chain integrity and logical L3 `SignedAuditEvent` invariants (non-empty canonical actor, contiguous `EventId`, `prev` linkage, signed-event enforcement, and `ArtifactPromotion` binding validation) with zero direct `std::fs` writes or manual framing in `alfars-audit`.
+2. **End-to-End Integration Contract Tests (`crates/alfars-audit/tests/wal_audit_durability.rs` & `crates/alfars-persistence/tests/control_plane_contracts.rs`)**:
+   - Multi-event append + drop + reopen (`ReadOnlyStrict` / `ReadWriteStrict`) + `replay_all` / `replay` + `verify_chain`.
+   - Torn-write tail simulation (truncate last frame mid-trailer → `ReadOnlyStrict` & `ReadWriteStrict` fail closed with `WalCorruption` → `ReadWriteRecoverTail` trims with `truncated_tail_bytes > 0`, intact prefix replayed, subsequent append chains cleanly).
+   - Interior single-byte tamper simulation (flip 1 bit in frame 0 of a 3-event audit WAL → fail-closed `WalCorruption { seq: Some(0), .. }` in ALL modes including `ReadWriteRecoverTail`, with zero file truncation).
+   - Concurrent dual-writer lock contention returning `PersistenceError::Busy` while `ReadOnlyStrict` forensic inspection succeeds.
+   - Complementary Snapshot (`CheckpointStore`) + Incremental WAL Replay (`WalStore::replay_from`) with zero cross-coupling.

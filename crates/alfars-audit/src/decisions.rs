@@ -2,7 +2,7 @@
 
 use alfars_core::time::Timestamp;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DecisionType {
     DeployToProduction,
     OverrideDiagnosticFlag,
@@ -12,7 +12,7 @@ pub enum DecisionType {
     ManualArchive,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DecisionStatement {
     pub decision_id: String,
     pub subject: String,

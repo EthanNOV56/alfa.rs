@@ -2,7 +2,7 @@
 
 use alfars_core::time::Timestamp;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SecurityEventKind {
     KeyOperation,
     NetworkBoundaryChange,
@@ -10,7 +10,7 @@ pub enum SecurityEventKind {
     AccessDenied,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SecurityEvent {
     pub kind: SecurityEventKind,
     pub at: Timestamp,

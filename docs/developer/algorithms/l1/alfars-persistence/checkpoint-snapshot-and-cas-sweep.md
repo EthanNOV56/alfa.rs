@@ -137,19 +137,19 @@ sequenceDiagram
 ## 4. Physical Mark-and-Sweep Sweep Algorithm (`blob::sweep_unreferenced`)
 
 ### Separation of Concerns
-- **Mark Phase (L3 Policy)**: Caller constructs `reachable: HashSet<Sha256Hex>` from active manifests, checkpoints, and retention policies while preventing concurrent L3 publication of new unindexed roots.
-- **Sweep Phase (L1 Mechanism)**:
+- **Mark Phase (L3 Policy — `alfars-warehouse::retention::BlobRetentionPolicy`)**: Caller computes `reachable: HashSet<String>` from promoted production `ArtifactClosure`s, `PromotionReceipt`s, named `ResearchBlobPin`s, and explicit digests while enforcing `WarehouseMode::ResearchRw` and preventing concurrent L3 publication of new unindexed roots.
+- **Sweep Phase (L1 Mechanism — `BlobStore::sweep_unreferenced`)**:
   1. Acquire `BlobStore` internal `state: Mutex<BlobQuotaState>` (blocking concurrent in-process `publish()` calls so a newly published object cannot race with deletion or quota accounting).
-  2. Open `<root>/blobs/sha256/` via descriptor/stable-handle and iterate all directory entries:
-     - If name matches `.blob.<pid>.<seq>.tmp` → **skip** (`skipped_active_temps += 1`). In-flight `stage()` temp files are strictly isolated by naming convention and never deleted by `sweep_unreferenced` (stale crash temps are cleaned exclusively on `BlobStore::open`).
-     - If name is not a valid 64-char lowercase hex SHA-256 → abort Phase 1 with `Err(Integrity)`.
+  2. Open `<root>/blobs/sha256/` via descriptor/stable-handle (leaving `<root>/staging/` physically isolated and completely untouched so live in-flight `stage()` temp files remain safe and publish normally after sweep) and iterate all directory entries:
+     - If name is not a valid 64-char lowercase hex SHA-256 → abort Phase 1 with `Err(Integrity)` (zero deletions).
+     - Stat via `AT_SYMLINK_NOFOLLOW` / `symlink_metadata`, asserting `RegularFile && !is_symlink && nlink == 1` → abort Phase 1 with `Err(Integrity)` (zero deletions) on any symlink, directory, or hard link.
      - Probe `reachable.contains(&digest)` in $O(1)$ expected time:
-       - Present → `retained_objects += 1`.
-       - Absent → stat via `AT_SYMLINK_NOFOLLOW`, verify `RegularFile && nlink == 1`, append `(digest, len)` to `delete_roster`.
-  3. **Phase 2 Unlink**: For each `(digest, len)` in `delete_roster`:
-     - `unlinkat(blob_dir_fd, digest, 0)` (or `WindowsCacheContext::remove_file`).
-     - Decrement `state.blob_count` and `state.total_bytes` using saturating/checked accounting; increment `removed_objects` and `reclaimed_bytes`.
-  4. If `removed_objects > 0`, call `sync_directory` on `<root>/blobs/sha256/` before dropping the mutex.
+       - Present → `kept += 1`.
+       - Absent → append `(digest, len)` to `to_delete`.
+  3. **Phase 2 Unlink**: For each `(digest, len)` in `to_delete`:
+     - `unlink_at(blob_dir_fd, digest, false)` (Unix) or `remove_file` + `dir_guard.revalidate()` (Windows).
+     - Decrement `state.blob_count` and `state.total_bytes` via saturating accounting; increment `deleted` and `reclaimed_bytes`.
+  4. If `deleted > 0`, call `sync_all()` on `<root>/blobs/sha256/` before dropping the mutex.
 
 ### Complexity Summary
 - Let $M$ be the number of on-disk objects in `blobs/sha256/` and $R$ the size of `reachable_digests`.

@@ -1,7 +1,7 @@
 # L1 Physical IO & Data Primitives (`alfars-data`, `alfars-persistence`)
 
 > Governing decisions: [ADR-006](../../../decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md), [ADR-007](../../../decisions/ADR-007-l0-core-contracts-decomposition.md), [ADR-008](../../../decisions/ADR-008-l1-data-plane-decomposition.md), and [ADR-009](../../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md).
-> Scope: **Pure architectural boundaries & topology only** — concrete API specs, symbol inventories, and algorithm specifications are defined separately after architecture lock.
+> Scope: **Living architectural boundaries & topology** — concrete API contracts and algorithm notes live under [`specifications/l1/`](../../../specifications/README.md) and [`algorithms/l1/`](../../../algorithms/README.md).
 
 ## Layer Split: Data-Plane vs. Control-Plane
 

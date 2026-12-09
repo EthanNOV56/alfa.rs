@@ -1,7 +1,7 @@
 # `alfars-persistence` Architecture
 
-> Layer: **L1 Control-Plane (`alfars-persistence`)** · Governing ADR: [ADR-009](../../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md)
-> Scope: **Target architecture & boundaries only** — detailed API specs and algorithms are written separately after architecture lock.
+> Layer: **L1 Control-Plane (`alfars-persistence`)** · Governing ADR: [ADR-009](../../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md) (Stages 1–3 Complete)
+> Scope: **Living architecture & boundaries** — see detailed contracts under [`specifications/l1/alfars-persistence/`](../../../specifications/l1/alfars-persistence/fs-and-compress.md) and algorithms under [`algorithms/l1/alfars-persistence/`](../../../algorithms/l1/alfars-persistence/secure-fs-and-atomic-durability.md).
 
 ## Purpose & Responsibility Boundaries
 
@@ -81,24 +81,29 @@ flowchart TB
 ```
 
 ```text
-crates/alfars-persistence/src/
+crates/alfars-persistence/src/       # 20 files / 19,103 LOC (16 core / 15,632 LOC · 4 legacy / 3,471 LOC)
 ├── lib.rs                           # `#![forbid(unsafe_code)]`, explicit exports (zero `pub use *`), zero `mod.rs`
 ├── error.rs                         # [Leaf] Pure physical storage, OS FS & compression error taxonomy (zero `alfars-contracts`)
 ├── fs.rs                            # [Base Support] Cross-platform OS secure filesystem primitives:
-├── fs/                              #   `sync_directory`, `rename_no_replace`, `free_bytes`, `read_regular_nofollow`
-│   ├── unix.rs                      #   `#[cfg(unix)]` (`rustix`): descriptor-anchored openat/fstatfs/unlinkat/fsync/statvfs/flock
+├── fs/                              #   `CorpusDirectory`, `sync_directory`, `rename_no_replace`, `free_bytes`, `read_regular_nofollow`
+│   ├── unix.rs                      #   `#[cfg(unix)]` (`rustix`): `UnixStableDirectory`, `UnixDirectoryChain`, `UnixBoundLockFile`, `UnixDirFd` & zero-leak `*_fd`/`*_cstr` primitives
 │   ├── windows.rs                   #   `#[cfg(any(windows, test))]` (`cap-std`/`cap-fs-ext`/`winsafe`/`windows-permissions`/`zeroize`):
-│   │                                #   NTFS volume checks, stable handles, CR-183a bounded exec paths, protected DACLs
-│   ├── credential.rs                #   Unified read-only secret credential open (absorbs mine/distributed/windows_worker_fs)
-│   └── scratch.rs                   #   Path-hijack-resistant anonymous sandbox temp dirs (absorbs `alfars-strat/model/scratch.rs`)
+│   │                                #   NTFS volume checks, `WindowsStableDirectory`, `WindowsCacheContext`, CR-183a bounded exec paths, protected DACLs
+│   ├── windows/
+│   │   └── storage.rs               #   `WindowsStableFile`, atomic replace with hooks, NTFS volume & `windows_wide_string_size_bytes`
+│   ├── credential.rs                #   Unified read-only secret credential open (`SecretBytes`, `read_secret_bytes`, `read_private_credential`)
+│   └── scratch.rs                   #   Path-hijack-resistant anonymous sandbox temp dirs (`ScratchDirectory`)
 ├── compress.rs                      # [Base Support] Exclusive `lz4` byte-level block/bounded-decompress & streaming primitives (zero OS deps)
 ├── atomic.rs                        # [Composition] Atomic publication, locking & crash-residual temp cleanup:
-├── atomic/                          #   `write_bytes_atomic`, `publish_bytes_no_replace`, `AtomicStageDir`, stale `.tmp`/`.partial-*` cleanup
+├── atomic/                          #   `write_bytes_atomic`, `write_with_atomic`, `publish_bytes_no_replace`, `AtomicStageDir`, stale `.tmp`/`.partial-*` cleanup
 │   └── lock.rs                      #   Cross-platform shared/exclusive file locks & sorted deadlock-free `FileLockSet`
-├── blob.rs                          # [Engine] Immutable SHA-256 CAS object store + physical Mark-and-Sweep Sweep executor
+├── blob.rs                          # [Engine] Immutable SHA-256 CAS object store + physical Mark-and-Sweep Sweep executor (`BlobStore::sweep_unreferenced`)
 ├── checkpoint.rs                    # [Engine] Memory-budgeted atomic KV / snapshot transaction store (`Memory` + `LocalFile`)
-├── wal.rs                           # [Engine] Append-only hash-chained byte-frame WAL (`fsync`, crash tail recovery, replay)
-├── legacy.rs                        # [Quarantine] Policy-guarded sink; zero core back-edges; zero inherent core impls
+├── checkpoint/
+│   ├── local.rs                     #   Linux durable `ALFARS-CKPT-V2` local checkpoint store (`ResearchLocalPersistenceStore`)
+│   └── local_unsupported.rs         #   Non-Linux fail-closed typed boundary
+├── wal.rs                           # [Engine] Append-only hash-chained byte-frame WAL (`WalStore`, `fsync`, crash tail recovery, replay)
+├── legacy.rs                        # [Quarantine] Policy-guarded sink; zero core back-edges; zero inherent core impls (28 protected types)
 └── legacy/
     ├── research_transfer.rs         # Allowlist: `alfars-distributed`, `alfars-warehouse`, `alfars-audit`
     ├── worker_protocol.rs           # Allowlist: `alfars-distributed`
@@ -139,14 +144,14 @@ crates/alfars-persistence/src/
 
 | Concern | Authoritative Owner | Scope |
 |---|---|---|
-| **Retention & Reachability Policy** | **L3 (`alfars-warehouse`, `alfars-lab`)** | Computes reachable version/digest sets, pinned baselines, and retention windows. |
-| **Crash-Residual Temp/Staging Cleanup** | **L1 `alfars-persistence::atomic`** (via `fs`) | Safely reclaims stale `.tmp` and `.partial-*` artifacts without following symlinks (absorbs `alfars-warehouse`'s `cleanup_maintenance_attempts_nofollow` and `reconcile_reserved_temp_at`). |
-| **Unreferenced CAS Object Sweep** | **L1 `alfars-persistence::blob`** | Receives caller-provided reachable digest set, safely traverses the blob root, and `unlinkat`s unreachable objects with zero business retention rules. |
+| **Retention & Reachability Policy** | **L3 (`alfars-warehouse::retention`, `alfars-lab`)** | Computes reachable version/digest sets from promoted `ArtifactClosure`s, receipts, research pins, and explicit digests (`BlobRetentionPolicy`). |
+| **Crash-Residual Temp/Staging Cleanup** | **L1 `alfars-persistence::atomic`** (via `fs`) | Safely reclaims stale `.tmp` and `.partial-*` artifacts without following symlinks (absorbed `alfars-warehouse`'s `cleanup_maintenance_attempts_nofollow` and `reconcile_reserved_temp_at`). |
+| **Unreferenced CAS Object Sweep** | **L1 `alfars-persistence::blob`** | Receives caller-provided reachable digest set (`BlobStore::sweep_unreferenced`), safely traverses `<root>/blobs/sha256/`, spares `<root>/staging/`, and `unlinkat`s unreachable objects with zero business retention rules. |
 
 ### Physical WAL & Real Consumers
 
-- `wal` is built in Stage 2 as a pure byte-frame durability engine and wired in Stage 3 to real L3 consumers (such as `alfars-audit` audit-trail persistence and/or `alfars-lab::trial_ledger`), verified end-to-end for torn-write tail recovery and SHA-256 hash-chain tamper detection.
-- `wal` never encodes business audit or ledger DTOs; L3 callers serialize frames via L0a `alfars-core::codec` and pass opaque bytes to `wal`.
+- `wal` (`WalStore`) is wired to real L3 durability consumer **`alfars-audit::wal_log::AuditWalLog`**, verified end-to-end (`crates/alfars-audit/tests/wal_audit_durability.rs`) for durable append/reopen/replay, torn-write tail recovery vs. strict fail-closed rejection, interior 1-byte tamper fail-closed integrity across all modes, and concurrent writer lock contention (`Busy`).
+- `wal` never encodes business audit or ledger DTOs; L3 callers serialize frames via L0a `alfars-core::codec::canonical_json` and pass opaque bytes to `wal`.
 
 ### Byte-Level Compression vs. Container-Format Boundary
 
@@ -165,33 +170,33 @@ Misplaced upper-layer protocols that still have active external callers are isol
 
 ## Cross-Workspace Absorption Map & L1 Sibling Preservation
 
-Physical OS filesystem, byte-compression, atomic publication, and reclamation primitives scattered across upper layers converge onto `alfars-persistence` in two priority waves while respecting the `alfars-data ⊥ alfars-persistence` boundary:
+Physical OS filesystem, byte-compression, atomic publication, and reclamation primitives scattered across upper layers were converged onto `alfars-persistence` in two completed waves while preserving the `alfars-data ⊥ alfars-persistence` boundary:
 
-- **P0 Absorption (Stage 2)**:
-  - `alfars-strat/src/model/scratch.rs` (183 LOC) → `fs::scratch` (removes `rustix` and `tempfile` from `alfars-strat`).
-  - `alfars-mine/src/llm.rs` + `alfars-distributed/src/worker.rs` + `windows_worker_fs::open_credential` → `fs::credential` (removes `rustix` from `alfars-mine`).
-  - `alfars-expr/src/{corpus.rs, bulk.rs}` Linux `rustix` FS/`flock`/`statvfs`/noreplace → `fs::unix` + `atomic` (removes `rustix` from `alfars-expr`).
-  - `alfars-warehouse/src/factor_warehouse_windows.rs` (2,110 LOC; warehouse retains thin `parquet::ChunkReader` adapter only) → `fs::windows` (removes `winsafe` from `alfars-warehouse`).
-  - `alfars-warehouse` stale temp reclamation (`cleanup_maintenance_attempts_nofollow`, `reconcile_reserved_temp_at`) → `atomic` stale `.tmp`/`.partial-*` cleanup.
-- **P1 Absorption & L3/L4 Integration (Stage 3)**:
-  - `alfars-lab/src/factor_cache.rs` (`lz4::block`) and `alfars-cli/src/ingest/tushare/client.rs` (`lz4::EncoderBuilder`) → `compress` + `atomic` (removes production `lz4` from `alfars-lab` and `alfars-cli`; locks `lz4 = ["alfars-persistence"]` in `tools/policy.toml`).
-  - 5 hand-rolled atomic writes / staging dirs (`alfars-lab/{declarative_warehouse, trial_ledger, factor_cache, research_stage_cache}.rs` and `alfars-cli/src/ingest/tushare/client.rs`) → `atomic`.
-  - Direct `rustix` FS/lock/atomic-publish calls in `alfars-warehouse/{storage, factor_warehouse_checkpoint}.rs`, `alfars-distributed/{golden4_operator, golden4_worker}.rs`, and `alfars-lab/research_bundle_transport.rs` → `fs::unix` + `atomic` (removes `rustix` from `warehouse`, `distributed`, and `lab`, and prunes dead `flate2` + misplaced production `tempfile` from `alfars-lab`).
-  - L3 durability integration: wire real consumers (`alfars-audit` audit-trail persistence and/or `alfars-lab::trial_ledger`) onto `wal` and L3 retention callers onto `blob` physical sweep.
+- **P0 Absorption (Stage 2 — Complete)**:
+  - `alfars-strat/src/model/scratch.rs` (183 LOC deleted) → `fs::scratch` (removed `rustix`, production `tempfile`, and `uuid` from `alfars-strat`).
+  - `alfars-mine/src/llm.rs` + `alfars-distributed/src/worker.rs` + `windows_worker_fs::open_credential` → `fs::credential` (removed `rustix` from `alfars-mine`).
+  - `alfars-expr/src/{corpus.rs, bulk.rs}` Linux `rustix` FS/`flock`/`statvfs`/noreplace → `fs::unix` + `atomic` (removed `rustix` from `alfars-expr`).
+  - `alfars-warehouse/src/factor_warehouse_windows.rs` + `storage.rs` `WString` sizing → `fs::windows::storage` (removed `winsafe` from `alfars-warehouse`; warehouse retains thin `parquet::ChunkReader` adapter only).
+  - `alfars-warehouse` stale temp reclamation (`cleanup_maintenance_attempts_nofollow`, `reconcile_reserved_temp_at`) → `atomic` (`cleanup_closed_staging_dirs_nofollow`, `remove_stale_file_at_fd`).
+- **P1 Absorption & L3/L4 Integration (Stage 3 — Complete)**:
+  - `alfars-lab/src/factor_cache.rs` (`lz4::block`) and `alfars-cli/src/ingest/tushare/client.rs` (`lz4::EncoderBuilder`) → `compress` + `atomic` (removed production `lz4` from `alfars-lab` and `alfars-cli`; locked `lz4 = ["alfars-persistence"]` in `tools/policy.toml`).
+  - 5+1 hand-rolled atomic writes / staging dirs (`alfars-lab/{declarative_warehouse, trial_ledger, factor_cache, research_stage_cache}.rs`, `alfars-cli/src/ingest/tushare/client.rs`, `alfars-warehouse/src/storage.rs`) → `atomic::{write_bytes_atomic, write_with_atomic, AtomicStageDir}`.
+  - All 426 direct `rustix` calls in `alfars-warehouse/{storage, factor_warehouse_checkpoint}.rs`, `alfars-distributed/{golden4_operator, golden4_worker, golden4_tests}.rs`, and `alfars-lab/research_bundle_transport.rs` → `fs::unix` + `atomic` (removed `rustix` from `warehouse`, `distributed`, and `lab`, and pruned dead `flate2` + production `tempfile` from `alfars-lab`).
+  - L3 durability & sweep integration: wired `alfars-audit::wal_log::AuditWalLog` onto `wal::WalStore` and `alfars-warehouse::retention::BlobRetentionPolicy` onto `blob::BlobStore::sweep_unreferenced`, backed by end-to-end integration contract suites (`wal_audit_durability`, `blob_retention_sweep`, `control_plane_contracts`).
 - **Reserved L1 Sibling Landing Surfaces (No Wall Breach)**:
   - `alfars-data/src/legacy/execution/account_market.rs` (`read_regular_nofollow`) and `alfars-data/src/legacy/research/lake_lock.rs` (`FetchLock`/`FetchLocks`) are **not** rewired to `alfars-persistence` while they reside inside `alfars-data`. Standard landing surfaces (`fs::read_regular_nofollow`, `atomic::lock`) are provided in `alfars-persistence` so those callers can switch cleanly once `alfars-data::legacy` exits L1, clearing `cap-std`, `cap-fs-ext`, and `rustix` from `alfars-data`.
 
-## Dependency Isolation Targets & Module Disposition Summary
+## Dependency Isolation & Module Disposition Summary
 
-### Dependency Convergence
+### Dependency Convergence (Mechanically Locked in `tools/policy.toml`)
 
-| Dependency | Pre-ADR-009 Spread | Post-ADR-009 Target (`tools/policy.toml`) |
+| Dependency | Pre-ADR-009 Spread | Post-ADR-009 Enforced (`tools/policy.toml`) |
 |---|---|---|
 | `lz4` (`lz4-sys`) | 2 upper-layer crates (`alfars-lab`, `alfars-cli`) | Strictly `["alfars-persistence"]` (**exclusive**) |
-| `rustix` | 8 crates (`persistence`, `data`, `expr`, `strat`, `mine`, `distributed`, `lab`, `warehouse`) | Strictly `["alfars-persistence", "alfars-data"]` (converging to `["alfars-persistence"]` after `alfars-data::legacy` exits L1) |
-| `winsafe` | `persistence`, `warehouse`, `distributed` | Strictly `["alfars-persistence", "alfars-distributed"]` (`distributed` host hardware telemetry only) |
+| `rustix` | 8 crates (`persistence`, `data`, `expr`, `strat`, `mine`, `distributed`, `lab`, `warehouse`) | Strictly `["alfars-persistence", "alfars-data"]` (dropping to `["alfars-persistence"]` after `alfars-data::legacy` exits L1) |
+| `winsafe` | 3 crates (`persistence`, `warehouse`, `distributed`) | Strictly `["alfars-persistence", "alfars-distributed"]` (`distributed` host hardware telemetry only) |
 | `windows-permissions` | `alfars-persistence` (exclusive) | `alfars-persistence` (exclusive) |
-| `alfars-contracts` in `alfars-persistence` | Coupled via 0-caller `ExecutionSnapshot` & `From<WarehouseIdError>` | **Removed** (L0a `alfars-core` only) |
+| `alfars-contracts` in `alfars-persistence` | Coupled via 0-caller `ExecutionSnapshot` & `From<WarehouseIdError>` | **Removed** (L0a `alfars-core` sole workspace dep) |
 | Forbidden in `alfars-persistence` | Already absent | Permanently forbidden: `alfars-data`, `alfars-contracts`, `arrow`, `parquet`, `datafusion`, `tokio`, `zip`, `crc32fast`, `flate2` |
 
 ### Module Disposition Summary

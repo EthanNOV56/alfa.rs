@@ -139,22 +139,23 @@ Absorbing `alfars-warehouse::cleanup_maintenance_attempts_nofollow` and `researc
 ### Threat Model: Decompression Bombs
 A tiny valid LZ4 payload (e.g., 10 KiB of zero-run matches) can expand to multiple GiB of zeros, causing OOM crashes if decoded unboundedly.
 
-### Block Decompression Algorithm (`decompress_block_bounded`)
-1. **Pre-Allocation Guard**:
-   - Check `expected_uncompressed_bytes <= max_uncompressed_bytes`; else return `Err(DecompressionLimitExceeded { requested, limit })` before touching the allocator.
-   - Check `i32::try_from(expected_uncompressed_bytes)` and `i32::try_from(compressed.len())` (LZ4 C-API uses signed 32-bit sizes); overflow fails closed with `Err(LimitExceeded)` before FFI.
+### Block Decompression Algorithm (`decompress_block_exact` & `decompress_block_bounded`)
+1. **Pre-Allocation Guard (`decompress_block_exact`)**:
+   - Check `expected_len <= max_uncompressed_bytes`; else return `Err(DecompressionLimitExceeded { requested, limit })` before touching the allocator.
+   - Check `i32::try_from(expected_len)` and `i32::try_from(compressed.len())` (LZ4 C-API uses signed 32-bit sizes); overflow fails closed with `Err(LimitExceeded)` before FFI.
 2. **Exact Bounded Decode**:
-   - Allocate output buffer fallibly via `try_reserve_exact(expected_uncompressed_bytes)`.
+   - Allocate output buffer fallibly via `try_reserve_exact(expected_len)`.
    - Call `lz4::block::decompress_to_buffer(compressed, Some(expected_i32), &mut out)`.
-   - Verify returned byte count `== expected_uncompressed_bytes`; mismatch returns `Err(DecompressionFailed)`.
+   - Verify returned byte count `== expected_len`; mismatch returns `Err(DecompressionFailed)`.
+   - When only an upper ceiling is known (`decompress_block_bounded`), grow geometrically from an initial estimate strictly up to `max_uncompressed_bytes` and fail closed on overflow or corruption.
 - **Complexity**: $O(N_{\text{out}})$ time, strictly $\le \min(\text{expected}, \text{max\_uncompressed\_bytes})$ peak memory.
 
-### Streaming Decompression Algorithm (`BoundedLz4StreamDecoder<R>`)
-1. Wrap `R` inside `lz4::Decoder<R>` with a `u64` counter `emitted = 0` and fixed-size chunk buffer (e.g., 64 KiB).
+### Streaming Decompression Algorithm (`Lz4StreamDecoder<R>` / `BoundedLz4StreamDecoder<R>`)
+1. Wrap `R` inside `lz4::Decoder<R>` with a `u64` counter `emitted = 0` and fixed-size 64 KiB chunk buffer.
 2. On every `Read::read(&mut self, buf)` call:
    - Compute `remaining = max_uncompressed_bytes.saturating_sub(self.emitted)`.
-   - Read at most `min(buf.len(), remaining + 1)` bytes (using a capped slice or 1-byte probe when `remaining == 0`).
-   - If `emitted.checked_add(n) > Some(max_uncompressed_bytes)`, immediately return `Err(DecompressionLimitExceeded)` without buffering further bytes.
+   - Read at most `min(buf.len(), remaining)` bytes (or probe 1 byte when `remaining == 0`).
+   - If `emitted.checked_add(n) > Some(max_uncompressed_bytes)` or the 1-byte probe returns non-zero, latch `limit_exceeded_requested` and immediately fail without buffering further bytes.
    - Otherwise increment `emitted += n` and return `Ok(n)`.
-3. For `read_all_bounded(self)`: grow output vector incrementally using `try_reserve` strictly bounded by `max_uncompressed_bytes`, reading until EOF (`Ok(0)`).
+3. For `read_all_bounded(self)` / `read_stream_bounded`: grow output vector incrementally using `try_reserve` strictly bounded by `max_uncompressed_bytes`, reading until EOF (`Ok(0)`), and **mandatorily invoke `self.finish()?`** to verify the LZ4 frame end-mark and stream checksum (preventing silent acceptance of truncated streams).
 - **Complexity**: $O(N_{\text{in}} + N_{\text{out}})$ time; $O(1)$ streaming memory (64 KiB LZ4 ring buffer) or $O(\min(N_{\text{out}}, M_{\max}))$ for `read_all_bounded`.

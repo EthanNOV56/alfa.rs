@@ -3,14 +3,14 @@
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::Timestamp;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ReconSeverity {
     Info,
     Warning,
     Critical,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ReconStatus {
     Open,
     AutoSettled,
@@ -18,7 +18,7 @@ pub enum ReconStatus {
     Closed,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReconLedgerEntry {
     pub entry_id: String,
     pub source: String,

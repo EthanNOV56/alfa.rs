@@ -16,18 +16,18 @@ This specification defines the contract for Domain 3 (`alfars_persistence::blob`
 
 ```text
 <root>/
-└── blobs/
-    └── sha256/
-        ├── <64-char-lowercase-sha256-hex>          # immutable regular file, byte_len >= 1
-        └── .blob.<pid>.<seq>.tmp                   # transient staging file (reclaimed on open/drop)
+├── blobs/
+│   └── sha256/
+│       └── <64-char-lowercase-sha256-hex>          # immutable regular file, byte_len >= 1, nlink == 1
+└── staging/
+    └── .blob.<pid>.<seq>.<nonce>.tmp               # transient staging file (reclaimed on open/drop; never touched by sweep)
 ```
 
 ### Physical Layout Invariants
-1. **Root Admission**: `<root>` MUST be an absolute, normalized, non-symlink existing directory (`0o700` on Unix; fixed local NTFS with `WindowsCacheContext` on Windows).
-2. **Closed Shape**: Every entry under `<root>/blobs/sha256/` MUST be either:
-   - A valid 64-character lowercase hexadecimal SHA-256 digest naming a non-empty regular file (`byte_len >= 1`, `nlink == 1`), or
-   - A transient `.blob.<pid>.<seq>.tmp` file created during `stage` (cleaned up on `BlobStore::open` via `atomic::cleanup_stale_entries_nofollow` or on `StagedBlob::drop`).
-   - Any foreign filename, subdirectory, symlink, or zero-byte file fails closed on `open` with `PersistenceError::Integrity`.
+1. **Root Admission**: `<root>` MUST be an absolute, normalized, non-symlink existing directory (local durable filesystem via `UnixStableDirectory` on Unix; fixed local NTFS via `WindowsStableDirectory` on Windows).
+2. **Closed Shape**:
+   - Every entry under `<root>/blobs/sha256/` MUST be a valid 64-character lowercase hexadecimal SHA-256 digest naming a non-empty single-link regular file (`byte_len >= 1`, `nlink == 1`). Any foreign filename, subdirectory, symlink, hard link (`nlink > 1`), or zero-byte file fails closed on `open` and `sweep_unreferenced` with `PersistenceError::Integrity`.
+   - In-flight staging files live physically isolated under `<root>/staging/.blob.<pid>.<seq>.<nonce>.tmp` (stale crash temps are cleaned on `BlobStore::open` via `atomic::cleanup_stale_entries_nofollow`, and unpublished handles unlink on `StagedBlob::drop`).
 3. **Immutability**: Once published at `<root>/blobs/sha256/<digest>`, a blob's bytes are strictly write-once and never overwritten in place.
 
 ---
@@ -49,8 +49,8 @@ pub struct BlobStoreConfig {
 /// Domain-neutral content-addressed blob descriptor (zero media types).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BlobDescriptor {
-    pub sha256: alfars_core::ids::Sha256Hex, // 64-char lowercase hex
-    pub byte_len: u64,                       // strictly >= 1
+    pub sha256: String, // validated 64-char lowercase hex (`alfars_core::ids::is_valid_sha256_hex`)
+    pub byte_len: u64,  // strictly >= 1
 }
 
 /// Outcome of publishing a staged blob.
@@ -61,16 +61,15 @@ pub enum BlobPublishOutcome {
 }
 
 /// Handle to an unlinked-on-drop staged blob awaiting atomic publication.
-pub struct StagedBlob { /* store ref, descriptor, optional temp_name/temp_path */ }
+pub struct StagedBlob { /* store ref, descriptor, optional temp_name */ }
 
 /// Physical reclamation summary returned by `sweep_unreferenced`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BlobSweepReport {
-    pub scanned_objects: usize,
-    pub retained_objects: usize,
-    pub removed_objects: usize,
+    pub scanned: usize,
+    pub kept: usize,
+    pub deleted: usize,
     pub reclaimed_bytes: u64,
-    pub skipped_active_temps: usize,
 }
 ```
 
@@ -90,8 +89,9 @@ pub struct BlobSweepReport {
 impl BlobStore {
     pub fn open(config: &BlobStoreConfig) -> Result<Self, PersistenceError>;
     pub fn root(&self) -> &Path;
+    pub fn contains(&self, sha256: &str) -> Result<bool, PersistenceError>;
 
-    /// Streams `reader` into a temp file while computing SHA-256 in a single pass.
+    /// Streams `reader` into `<root>/staging/` while computing SHA-256 in a single pass.
     /// When `expected` is `Some(desc)`, verifies exact length and digest before returning.
     /// When `expected` is `None`, derives `BlobDescriptor` from the streamed bytes.
     pub fn stage<R: Read>(
@@ -107,18 +107,21 @@ impl BlobStore {
         reader: &mut R,
     ) -> Result<BlobPublishOutcome, PersistenceError>;
 
+    /// Convenience helper staging and publishing an in-memory byte slice.
+    pub fn put_bytes(&self, bytes: &[u8]) -> Result<BlobPublishOutcome, PersistenceError>;
+
     /// Opens an existing blob, re-verifying full SHA-256 and exact length bounded by
     /// `max_bytes.min(config.max_blob_bytes)` before rewinding the returned handle to offset 0.
     pub fn open_verified(
         &self,
-        digest: &Sha256Hex,
+        sha256: &str,
         max_bytes: u64,
     ) -> Result<(BlobDescriptor, File), PersistenceError>;
 
     /// Reads an existing verified blob into a bounded `Vec<u8>` (fallible `try_reserve_exact`).
-    pub fn read_verified_bytes(
+    pub fn read_verified(
         &self,
-        digest: &Sha256Hex,
+        sha256: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>, PersistenceError>;
 
@@ -128,7 +131,7 @@ impl BlobStore {
     /// Physical Mark-and-Sweep Sweep executor (Section 4).
     pub fn sweep_unreferenced(
         &self,
-        reachable_digests: &HashSet<Sha256Hex>,
+        reachable: &HashSet<String>,
     ) -> Result<BlobSweepReport, PersistenceError>;
 }
 
@@ -161,27 +164,24 @@ impl StagedBlob {
 `BlobStore::sweep_unreferenced` implements the L1 **Mechanism** half of the ADR-009 Policy/Mechanism GC split (replacing the deleted fake 185-LOC `gc.rs` mock).
 
 ### Contract & Preconditions
-- **Caller Responsibility (L3 Policy)**: L3 (`alfars-warehouse`, `alfars-lab`) computes the complete `reachable_digests: &HashSet<Sha256Hex>` (covering active manifests, pinned baselines, and retention windows) and ensures no concurrent L3 publication can introduce new references that are absent from `reachable_digests` (e.g., by holding the warehouse writer lock).
+- **Caller Responsibility (L3 Policy — Wired in `alfars-warehouse::retention::BlobRetentionPolicy`)**: L3 computes the complete `reachable: &HashSet<String>` (covering promoted production `ArtifactClosure`s, `PromotionReceipt`s, named `ResearchBlobPin`s, and explicit digests, enforcing `WarehouseMode::ResearchRw` via `sweep_for_warehouse`) and ensures no concurrent L3 publication can introduce new references absent from `reachable`. Verified end-to-end in `crates/alfars-warehouse/tests/blob_retention_sweep.rs`.
 - **L1 Execution Contract**:
   1. Acquires the internal `BlobStore` state mutex so no in-process `publish` races with quota accounting or unlinking.
-  2. Traverses `<root>/blobs/sha256/` via descriptor-anchored directory iteration (`fs::unix` / `WindowsCacheContext`) without following symlinks.
-  3. **In-Flight Temp Safety**: Entries matching `.blob.<pid>.<seq>.tmp` are **skipped** (counted in `skipped_active_temps`) and NEVER unlinked by `sweep_unreferenced` — live concurrent `stage()` calls remain safe.
-  4. **Foreign Entry Safety**: Any non-temp entry whose name is not a valid 64-char lowercase hex SHA-256 fails closed with `Err(Integrity)` **before** any unlink occurs.
-  5. **Two-Phase Validation & Unlink**:
-     - Phase 1: Build the complete candidate deletion roster of `(digest, byte_len)` where `digest ∉ reachable_digests`, verifying each entry via `statat(AT_SYMLINK_NOFOLLOW)` / `WindowsCacheContext` as a single-link regular file (`nlink == 1`).
-     - Phase 2: For each candidate, invoke `unlinkat(blob_dir_fd, digest, 0)` (or `WindowsCacheContext::remove_file`), decrementing `(blob_count, total_bytes)` atomically and accumulating `(removed_objects, reclaimed_bytes)`.
-  6. If `removed_objects > 0`, calls `sync_directory` on `<root>/blobs/sha256/` before releasing the mutex.
-  7. Returns `Ok(BlobSweepReport)`.
+  2. Traverses **strictly** `<root>/blobs/sha256/` via descriptor-anchored directory iteration (`UnixStableDirectory` / `WindowsStableDirectory`) without following symlinks — **never** touches `<root>/staging/`, so live in-flight `StagedBlob` files remain completely safe and publish cleanly after sweep.
+  3. **Phase 1 Full Pre-Validation (Zero Mutations)**: Validates **every** entry in `<root>/blobs/sha256/` before the first unlink — any non-64-hex foreign filename, symlink, subdirectory, or hard-linked file (`nlink > 1`) aborts immediately with `Err(PersistenceError::Integrity)` with zero objects deleted.
+  4. **Phase 2 Descriptor-Relative Unlinks**: For each validated entry whose digest is absent from `reachable`, unlinks via `unlink_at(dir, name, false)` (Unix) or `remove_file` (Windows), decrements `(blob_count, total_bytes)`, and accumulates `(deleted, reclaimed_bytes)`.
+  5. If `deleted > 0`, flushes `<root>/blobs/sha256/` (`sync_all`) before releasing the mutex.
+  6. Returns `Ok(BlobSweepReport { scanned, kept, deleted, reclaimed_bytes })`.
 
 ### Sweep Truth Table
 
-| Entry in `blobs/sha256/` | In `reachable_digests`? | Action | Report Counter |
+| Entry in `<root>/blobs/sha256/` | In `reachable`? | Action | Report Counter |
 |---|---|---|---|
-| Valid 64-hex regular file (`nlink == 1`) | Yes | Keep untouched | `scanned_objects += 1`, `retained_objects += 1` |
-| Valid 64-hex regular file (`nlink == 1`) | No | Unlink via no-follow `unlinkat` + decrement quota | `scanned_objects += 1`, `removed_objects += 1`, `reclaimed_bytes += len` |
-| `.blob.<pid>.<seq>.tmp` | N/A | Skip (do not unlink) | `skipped_active_temps += 1` |
-| Symlink, directory, hard-linked file (`nlink > 1`), or foreign name | Any | Abort in Phase 1 **before** any unlink | `Err(Integrity)` |
-| `reachable_digests` contains a digest not currently on disk | Yes (absent) | Ignored harmlessly (idempotent) | No error |
+| Valid 64-hex regular file (`nlink == 1`) | Yes | Keep untouched | `scanned += 1`, `kept += 1` |
+| Valid 64-hex regular file (`nlink == 1`) | No | Unlink via no-follow `unlink_at` + decrement quota | `scanned += 1`, `deleted += 1`, `reclaimed_bytes += len` |
+| In-flight `.blob.*.tmp` in `<root>/staging/` | N/A (isolated dir) | Completely untouched by `sweep_unreferenced` | Not in `blobs/sha256/` scan |
+| Symlink, directory, hard-linked file (`nlink > 1`), or foreign name | Any | Abort in Phase 1 **before** any unlink | `Err(Integrity)` (zero deletions) |
+| `reachable` contains a digest not currently on disk | Yes (absent) | Ignored harmlessly (idempotent) | No error |
 
 ---
 

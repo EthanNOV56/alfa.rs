@@ -32,8 +32,17 @@ pub fn write_bytes_atomic(
     options: &AtomicWriteOptions,
 ) -> Result<(), PersistenceError>;
 
-/// Streaming variant for callers (e.g., `alfars-cli` Tushare raw `.json.lz4` archive)
-/// that write through `compress::Lz4StreamEncoder` directly into the temporary file.
+/// Streaming variant (aliased as `write_stream_atomic`) for callers (e.g., `alfars-cli`
+/// Tushare raw `.json.lz4` archive) that write through `compress::Lz4StreamEncoder`
+/// directly into the temporary file.
+pub fn write_with_atomic<F>(
+    path: &Path,
+    options: &AtomicWriteOptions,
+    write_fn: F,
+) -> Result<(), PersistenceError>
+where
+    F: FnOnce(&mut File) -> Result<(), PersistenceError>;
+
 pub fn write_stream_atomic<F>(
     path: &Path,
     options: &AtomicWriteOptions,
@@ -57,21 +66,15 @@ where
 Replaces `alfars-expr/src/bulk.rs`, `alfars-lab/src/research_bundle_transport.rs`, and `alfars-distributed/src/golden4_*.rs` write-once publication patterns.
 
 ```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NoReplaceOutcome {
-    Published,
-    AlreadyExists,
-}
-
 pub fn publish_bytes_no_replace(
     path: &Path,
     bytes: &[u8],
     options: &AtomicWriteOptions,
-) -> Result<NoReplaceOutcome, PersistenceError>;
+) -> Result<(), PersistenceError>;
 ```
 
-- **Atomicity**: Uses `fs::rename_no_replace` (`renameat_with(..., RENAME_NOREPLACE)` on Unix; `MoveFileEx(..., MOVEFILE_WRITE_THROUGH)` without `REPLACE_EXISTING` under held `WindowsStableDirectory` on Windows).
-- **Race Semantics**: If two processes race to publish the same `path`, strictly one receives `Ok(NoReplaceOutcome::Published)` and the loser unlinks its temp file and receives `Ok(NoReplaceOutcome::AlreadyExists)` (never silently overwriting the winner). Callers requiring content-equality verification on `AlreadyExists` (such as `blob`) re-open and verify the winner.
+- **Atomicity**: Uses `rename_no_replace_at` (`renameat_with(..., RENAME_NOREPLACE)` on Unix; `MoveFileEx(..., MOVEFILE_WRITE_THROUGH)` without `REPLACE_EXISTING` under held `WindowsStableDirectory` on Windows).
+- **Race Semantics**: If two processes race to publish the same `path`, strictly one receives `Ok(())` and the loser unlinks its temp file and receives `Err(PersistenceError::AlreadyExists(_))` (never silently overwriting the winner). Callers requiring content-equality verification on `AlreadyExists` (such as `blob`) re-open and verify the winner.
 
 ---
 
@@ -102,7 +105,10 @@ impl AtomicStageDir {
         self,
         marker_name: &str,
         sha256_hex: &str,
-    ) -> Result<NoReplaceOutcome, PersistenceError>;
+    ) -> Result<(), PersistenceError>;
+
+    /// Commits using the standard `"unit"` 64-byte SHA-256 completion marker.
+    pub fn commit_unit(self, sha256_hex: &str) -> Result<(), PersistenceError>;
 }
 ```
 
@@ -211,7 +217,7 @@ pub fn cleanup_stale_entries_nofollow(
 |---|---|---|---|
 | Crash before temp `sync_all()` | `write_bytes_atomic` / `publish_bytes_no_replace` | Process exits mid-write | Old target untouched (or absent); stale `.tmp` left for `cleanup_stale_entries_nofollow` |
 | Crash after `renameat`, before parent `fsync` | `write_bytes_atomic` | Next open/caller sees either old or complete new file (never torn bytes) | Target is whole old or whole new payload |
-| Concurrent `publish_bytes_no_replace` on same target | `publish_bytes_no_replace` | Winner gets `Ok(Published)`; loser gets `Ok(AlreadyExists)` and cleans its temp | Winner's exact bytes persist untouched |
+| Concurrent `publish_bytes_no_replace` on same target | `publish_bytes_no_replace` | Winner gets `Ok(())`; loser gets `Err(PersistenceError::AlreadyExists(_))` and cleans its temp | Winner's exact bytes persist untouched |
 | Concurrent `write_bytes_atomic` on Windows when target exists | `write_bytes_atomic` | Uses `.bak` swap + rollback on failure; callers requiring mutual exclusion hold `ExclusiveFileLock` | On rename failure, `.bak` restored to `path` and `.tmp` removed |
 | Symlink planted at temp path or target directory | All `atomic` primitives | Rejected via `O_NOFOLLOW` / `OPEN_REPARSE_POINT` + `nlink == 1` | Zero writes or unlinks outside anchored directory |
 | `FileLockSet` called by Process A `[b, a]` and Process B `[a, b]` | `atomic::lock` | Both sort to `[a, b]` before locking | Deadlock mathematically impossible; loser gets `Busy` (non-blocking) or waits strictly in order (blocking) |

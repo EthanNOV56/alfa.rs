@@ -124,7 +124,12 @@ pub struct CredentialReadPolicy {
 pub fn read_secret_bytes(
     path: &Path,
     policy: &CredentialReadPolicy,
-) -> Result<zeroize::Zeroizing<Vec<u8>>, PersistenceError>;
+) -> Result<SecretBytes, PersistenceError>;
+
+pub fn read_private_credential(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<SecretBytes, PersistenceError>;
 ```
 
 **Security Truth Table for `fs::credential::read_secret_bytes`**:
@@ -183,12 +188,19 @@ pub enum CompressionLevel {
 /// Rejects inputs whose length exceeds `i32::MAX` (LZ4 C-API block limit).
 pub fn compress_block(input: &[u8], level: CompressionLevel) -> Result<Vec<u8>, PersistenceError>;
 
-/// Memory-bounded LZ4 raw block decompression.
-/// Fails closed if `expected_uncompressed_bytes > max_uncompressed_bytes` or if `expected_uncompressed_bytes > i32::MAX`,
-/// or if decoded byte count != `expected_uncompressed_bytes`.
+/// Memory-bounded LZ4 raw block decompression when the exact expected uncompressed length is known.
+/// Fails closed BEFORE allocation if `expected_len > max_uncompressed_bytes` (`DecompressionLimitExceeded`)
+/// or if lengths exceed `i32::MAX` (`LimitExceeded`), and verifies decoded length == `expected_len`.
+pub fn decompress_block_exact(
+    compressed: &[u8],
+    expected_len: usize,
+    max_uncompressed_bytes: usize,
+) -> Result<Vec<u8>, PersistenceError>;
+
+/// Memory-bounded LZ4 raw block decompression when only an upper safety ceiling is known.
+/// Grows geometrically strictly up to `max_uncompressed_bytes` and fails closed on overflow or corruption.
 pub fn decompress_block_bounded(
     compressed: &[u8],
-    expected_uncompressed_bytes: usize,
     max_uncompressed_bytes: usize,
 ) -> Result<Vec<u8>, PersistenceError>;
 
@@ -201,21 +213,31 @@ impl<W: std::io::Write> Lz4StreamEncoder<W> {
 }
 impl<W: std::io::Write> std::io::Write for Lz4StreamEncoder<W> { /* ... */ }
 
-/// Memory-bounded streaming LZ4 frame decoder wrapping any `R: std::io::Read`.
-/// Tracks cumulative emitted bytes and aborts immediately upon exceeding `max_uncompressed_bytes`.
-pub struct BoundedLz4StreamDecoder<R: std::io::Read> { /* encapsulates lz4::Decoder<R> + byte budget */ }
+/// Memory-bounded streaming LZ4 frame decoder wrapping any `R: std::io::Read`
+/// (aliased as `BoundedLz4StreamDecoder<R>`). Tracks cumulative emitted bytes,
+/// aborts immediately upon exceeding `max_uncompressed_bytes`, and verifies the
+/// LZ4 frame end-mark and checksum on `finish()` / `read_all_bounded()`.
+pub struct Lz4StreamDecoder<R: std::io::Read> { /* encapsulates lz4::Decoder<R> + byte budget */ }
+pub type BoundedLz4StreamDecoder<R> = Lz4StreamDecoder<R>;
 
-impl<R: std::io::Read> BoundedLz4StreamDecoder<R> {
+impl<R: std::io::Read> Lz4StreamDecoder<R> {
     pub fn new(reader: R, max_uncompressed_bytes: u64) -> Result<Self, PersistenceError>;
     pub fn bytes_read(&self) -> u64;
+    pub fn finish(self) -> Result<R, PersistenceError>;
     pub fn read_all_bounded(self) -> Result<Vec<u8>, PersistenceError>;
 }
-impl<R: std::io::Read> std::io::Read for BoundedLz4StreamDecoder<R> { /* ... */ }
+impl<R: std::io::Read> std::io::Read for Lz4StreamDecoder<R> { /* ... */ }
+
+/// Convenience helper decoding an entire bounded LZ4 frame stream with end-mark verification.
+pub fn read_stream_bounded<R: std::io::Read>(
+    reader: R,
+    max_uncompressed_bytes: u64,
+) -> Result<Vec<u8>, PersistenceError>;
 ```
 
 ### 3.2 Decompression-Bomb & Error Truth Table
 
-| Scenario | Block API (`decompress_block_bounded`) | Streaming API (`BoundedLz4StreamDecoder`) | Expected Error |
+| Scenario | Block API (`decompress_block_exact` / `decompress_block_bounded`) | Streaming API (`Lz4StreamDecoder` / `read_stream_bounded`) | Expected Error |
 |---|---|---|---|
 | Valid compressed input within bound | Allocates exact `expected_uncompressed_bytes` via `try_reserve_exact`, decodes, verifies exact length | Streams chunks while `total_emitted <= max_uncompressed_bytes` | `Ok(...)` |
 | `expected_uncompressed_bytes > max_uncompressed_bytes` | Fails **before** allocating output buffer | N/A (streaming tracks running counter) | `Err(DecompressionLimitExceeded { requested, limit })` |
