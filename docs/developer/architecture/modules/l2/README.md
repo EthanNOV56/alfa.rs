@@ -1,6 +1,6 @@
 # L2 Compute & Analytics Engines
 
-> Governing decisions: [ADR-006](../../../decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md), [ADR-007](../../../decisions/ADR-007-l0-core-contracts-decomposition.md), [ADR-008](../../../decisions/ADR-008-l1-data-plane-decomposition.md), [ADR-009](../../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md), and [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md) (Accepted, Pending Implementation).
+> Governing decisions: [ADR-006](../../../decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md), [ADR-007](../../../decisions/ADR-007-l0-core-contracts-decomposition.md), [ADR-008](../../../decisions/ADR-008-l1-data-plane-decomposition.md), [ADR-009](../../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md), and [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md) (Implemented, Stages 1–3 Complete).
 > Scope: **Living architectural boundaries & topology** — concrete API contracts and algorithm design notes live separately under [`specifications/`](../../../specifications/README.md) and [`algorithms/`](../../../algorithms/README.md).
 
 ## Layer Role & Intra-Layer Dependency Topology
@@ -12,7 +12,7 @@ L2 hosts the workspace's **seven pure, deterministic, value-returning quantitati
 ```mermaid
 flowchart TB
     subgraph D0["Depth 0 · Zero L2 Intra-Layer Dependencies"]
-        expr["alfars-expr (Pure-Compute Expression Plane · 65.0k LOC baseline · 10-crate fan-out)"]
+        expr["alfars-expr (Pure-Compute Expression Plane · 43.2k LOC · 10-crate fan-out)"]
         risk["alfars-risk (Ex-Ante Covariance, Style Neutralization & Risk Gates · 6.8k LOC · Zero L1 prod deps)"]
     end
 
@@ -48,7 +48,7 @@ flowchart TB
 
 | Depth | Crate | Intra-Layer L2 Dependencies | L1 Production Dependencies | Isolated Heavy Deps | Architectural Role |
 |---|---|---|---|---|---|
-| **0** | `alfars-expr` | None | `alfars-data` (target: `eval` read views only; dropping misplaced `alfars-persistence` under [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md)) | None (pure Rust target) | Expression AST/DAG compiler, checked warmup & label-syntax validation, exact/106-bit DD/QR numerics, rolling & cross-sectional kernels, single-panel calendar resampling. |
+| **0** | `alfars-expr` | None | `alfars-data` (`eval` public read views only; zero `alfars-persistence` under [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md)) | None (pure Rust, `#![forbid(unsafe_code)]`) | Expression AST/DAG compiler, checked warmup & label-syntax validation, exact/106-bit DD/QR numerics, rolling & stateless CS row kernels, single-panel calendar resampling. |
 | **0** | `alfars-risk` | None | None (decoupled via L0 `data_views`/`prices`) | `nalgebra`, `ndarray` | Ex-ante shrinkage covariance estimation, weighted least-squares style neutralization, and pre-trade risk bounds. |
 | **1** | `alfars-strat` | `alfars-expr` | `alfars-data`, `alfars-persistence` | `lightgbm3` (C++ build) | Alpha modeling and walk-forward learning (linear walk-forward, online experts, isolated LightGBM). |
 | **1** | `alfars-book` | `alfars-risk` | None (decoupled via L0 views) | `clarabel`, `amd` | Single-sleeve portfolio construction via conic QP/SOCP optimization, exact KKT projection, ERC, and constraint relaxation. |
@@ -88,7 +88,7 @@ alfars-expr  ──▶  alfars-strat  ──▶  alfars-risk  ──▶  alfars-
 
 | Crate | Depth | Status | Governing ADR | Architecture Doc |
 |---|---|---|---|---|
-| `alfars-expr` | 0 | Target Architecture Ratified (Pending Implementation) | [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md) | [alfars-expr.md](alfars-expr.md) |
+| `alfars-expr` | 0 | Implemented (Stages 1–3 Complete) | [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md) | [alfars-expr.md](alfars-expr.md) |
 | `alfars-strat` | 1 | Planned (Route B #2) | TBD | Planned |
 | `alfars-risk` | 0 | Planned (Route B #3) | TBD | Planned |
 | `alfars-book` | 1 | Planned (Route B #4) | TBD | Planned |

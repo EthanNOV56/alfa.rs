@@ -45,18 +45,6 @@ pub use operator::{
 pub use parser::{parse_checked_expression, parse_checked_program};
 
 #[cfg(test)]
-mod test_evidence {
-    pub(crate) fn load_evidence_bytes(rel: &str) -> Vec<u8> {
-        let root = std::env::var("ALFARS_EXPR_EVIDENCE_ROOT")
-            .expect("set ALFARS_EXPR_EVIDENCE_ROOT to run external evidence replay tests");
-        std::fs::read(std::path::Path::new(&root).join(rel))
-            .unwrap_or_else(|e| panic!("failed to read external evidence fixture {rel}: {e}"))
-    }
-}
-#[cfg(test)]
-pub(crate) use test_evidence::load_evidence_bytes;
-
-#[cfg(test)]
 mod property_tests;
 #[cfg(test)]
 mod tests;

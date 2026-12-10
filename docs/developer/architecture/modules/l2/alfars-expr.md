@@ -1,11 +1,11 @@
 # `alfars-expr` Architecture
 
-> Layer: **L2 Pure-Compute Expression Plane (`alfars-expr`)** · Governing ADR: [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md) (**Accepted — Pending Implementation**)
-> Scope: **Living architecture & boundaries only** — behavioral specifications (`docs/developer/specifications/`) and algorithm design notes (`docs/developer/algorithms/`) are authored separately in Phase 0B after architecture lock.
+> Layer: **L2 Pure-Compute Expression Plane (`alfars-expr`)** · Governing ADR: [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md) (**Implemented — Stages 1–3 Complete**)
+> Scope: **Living architecture & boundaries** — behavioral specifications live in [`specifications/l2/alfars-expr/`](../../../specifications/l2/alfars-expr/) and algorithm design notes live in [`algorithms/l2/alfars-expr/`](../../../algorithms/l2/alfars-expr/).
 
 ## Purpose & Responsibility Boundaries
 
-- **Owns (Target Architecture — ADR-010)**:
+- **Owns (Implemented — ADR-010)**:
   - Pure expression error taxonomy and leaf revision value types (`error`: `FactorError`, `ReferenceKind`, `FactorVersion`, `RevisionReason`) covering parsing, type checking, numerical boundaries, and evaluation failures (with zero storage or golden-diff error variants).
   - Three isolated numerical precision engines (`numerics`): exact `BigInt` dyadic arithmetic and 35-limb superaccumulator summation (`numerics::exact`), certified 106-bit Double-Double arithmetic with `BigInt` fallback (`numerics::dd`), and equilibrated Householder QR + Bareiss exact OLS (`numerics::{qr, regression}`).
   - Expression AST (`ast`) including canonical AST-to-source rendering (`Expr::render_source()`), operator contracts/metadata (`operator`), checked AST-to-DAG validation and registry-driven warmup inference (`checked::CheckedExpr::warmup_requirements`), and checked expression/program parsing plus an explicit non-causal label-mode AST syntax guard (`parser`).
@@ -29,19 +29,19 @@
     - `.afac` disk caches and research workflows (`alfars-lab` / `alfars-warehouse`).
     - Existing L0/L1 `legacy/` modules (apart from domino-deleting dead `expr_corpus.rs` and `oracle_export.rs`).
 
-## Current Baseline vs. Target Architecture (ADR-010)
+## Baseline vs. Implemented Architecture (ADR-010)
 
-> **Status Distinction**: `ADR-010` is **Accepted (Pending Implementation)**. The table below explicitly separates the verified **Current Baseline** in `crates/alfars-expr` from the **Target Architecture** to be built across Stages 1–3.
+> **Status**: `ADR-010` is **Implemented (Stages 1–3 Complete)**. The table below records verified pre-ADR-010 baseline metrics alongside final post-ADR-010 measurements.
 
-| Dimension | Current Baseline (Verified Pre-ADR-010) | Target Architecture (ADR-010 — Pending Implementation) |
+| Dimension | Pre-ADR-010 Baseline | Post-ADR-010 Implemented (Verified) |
 |---|---|---|
-| **Crate Footprint & Dead Code** | `32` `src/*.rs` files / **`65,013 LOC`** (`40,794` prod + `24,219` test), `6` `tests/*.rs` (`4,545 LOC`), `0` `benches/` (`crates/alfars/benches/expr_eval.rs`), `0` `mod.rs`, `0` `pub use *`; includes `12,503 LOC` of 0-caller CLI harnesses (`corpus.rs` 10,852 + `corpus_tests` 74 + `bulk.rs` 1,577) plus ~1.2k LOC of additional 0-caller modules/APIs. | Direct deletion of **~13,700+ LOC** inside `alfars-expr` and domino-deletion of **6,499 LOC** in `alfars-data/src/legacy/research/{expr_corpus.rs (4,850), oracle_export.rs (1,649)}`; zero dead harnesses or speculative stubs. |
-| **Internal Module Graph** | **6 mutual internal cycles** collapsing 11+ modules into one global SCC (`error <-> version <-> eval`, `ast <-> operator`, `kernels <-> fast_rolling`, `registry <-> deps`, `eval <-> registry -> cs -> eval`, `eval <-> eval_partition`). | **Strict acyclic Rust 2024 DAG**: `error` ← `{numerics, ast}` ← `operator` ← `checked` ← `parser`; `{error, numerics, ast}` ← `kernels`; `{error, ast, operator, checked, kernels, numerics}` ← `eval`; `core` ← `legacy`. |
-| **Kernel & Numerical Structure** | `23` duplicated row-major vs. column-slice pairs split across `kernels.rs` and `fast_rolling.rs`; duplicate approximate `f64` `cs_qbucket` (`kernels.rs:5406`); duplicate `kernels::norm_ppf`. | 3 precision engines unified under `numerics/{exact, dd, qr, regression}`; all 23 kernel pairs collapsed under `kernels/*` with 100% bit-exact accuracy and 106-bit DD performance; `cs_qbucket` → `cs_qcut + 1`; `norm_ppf` → `alfars_finmath::norm_inv_scalar`. |
-| **Public API Surface** | `210` of `302` top-level `pub` items have **0 external callers** (`27/27` in `fast_rolling`, `106/107` in `kernels`). | Internal kernels default to `pub(crate)`; public exports restricted to concrete caller-backed APIs (`kernels::cs` row transforms, `cs_qcut`, `lag_factor_panel_once`, core compiler/eval APIs). |
-| **Dependencies & L1 Seam** | `8` misplaced prod deps (`alfars-persistence`, `arrow`, `bytes`, `csv`, `parquet`, `parking_lot`, `tempfile`, `toml`), `8`-file inline `sha2`, `3` dead dev-deps (`flate2`, `rand`, `rand_distr`) + redundant `parquet`, dead `alfars-cli → alfars-expr`; raw `alfars_data::storage::sources::*` & `alfars_data::legacy::*` reaches. | Zero misplaced I/O or storage deps; hashing via L0a `alfars-core`; frontend decoupled from `alfars-data`; only `eval` consumes public `Panel` views; **0** `alfars_data::legacy::*` imports in core (`FactorValue.input_version_wire` moved to L3 `FactorValueRecord`). |
-| **Governance & `qcut` Ownership** | `factor_warehouse.rs` (`4,828 LOC`), `registry.rs` (`2,077 LOC`), and `qcut` portfolio-weight carriers live in core with crate-root re-exports alongside duplicate L0b Factor IDs/enums. | 6 Factor IDs & lifecycle/freshness/admission enums direct-cut to L0b `alfars_contracts::domain_ids::expr`; `FactorDirection` sunk into `alfars-contracts`; `legacy/{factor_warehouse, registry, qcut}` quarantined under `tools/policy.toml` (0 root re-exports, 0 core back-edges, 0 inherent core impls). |
-| **Safety & CI Coverage** | Omitted from `#![forbid(unsafe_code)]` (1 prod line `eval.rs:1195` + 9 test lines using `ndarray::s![]`); `23` prod `.expect()`, `20` prod `assert!`/`assert_eq!`, stale `#[allow(dead_code)]`; all `461` `--lib` tests & `expr_operator_expansion` omitted from `Makefile`/CI due to local TuShare lake deps; `2` silent-skip tests in `tests/expr_contracts.rs`. | **`#![forbid(unsafe_code)]`** locked in `tools/policy.toml [unsafe_audit.forbid_crates]`; **0** prod `.unwrap()`/`.expect()`/`assert!`/stale `#[allow(dead_code)]`; offline `--lib` unit tests & `expr_operator_expansion` enabled in `Makefile` & CI; 2 silent-skip tests deleted. |
+| **Crate Footprint & Dead Code** | `32` `src/*.rs` files / **`65,013 LOC`** (`40,794` prod + `24,219` test), `6` `tests/*.rs` (`4,545 LOC`), `0` `benches/` (`crates/alfars/benches/expr_eval.rs`), `0` `mod.rs`; included `12,503 LOC` of 0-caller CLI harnesses (`corpus.rs` 10,852 + `corpus_tests` 74 + `bulk.rs` 1,577) plus ~1.2k LOC of 0-caller APIs. | **`31` `src/*.rs` files / `43,234 LOC`** (**`30,819` prod** [`24,832` core + `5,987` quarantined `legacy/`] + **`12,415` unit-test** — net **`-21,779 LOC` / `-33.5%`**), **`7` `tests/*.rs` (`5,245 LOC`, `42` integration tests)**; domino-deleted **`6,499 LOC`** in `alfars-data/src/legacy/research/{expr_corpus.rs (4,850), oracle_export.rs (1,649)}`. |
+| **Internal Module Graph** | **6 mutual internal cycles** collapsing 11+ modules into one global SCC (`error <-> version <-> eval`, `ast <-> operator`, `kernels <-> fast_rolling`, `registry <-> deps`, `eval <-> registry -> cs -> eval`, `eval <-> eval_partition`). | **Strict acyclic Rust 2024 DAG (`0` cycles, `0` `mod.rs`)**: `error` ← `{numerics, ast}` ← `operator` ← `checked` ← `parser`; `{error, numerics, ast}` ← `kernels`; `{error, ast, operator, checked, kernels, numerics}` ← `eval`; `core` ← `legacy`. |
+| **Kernel & Numerical Structure** | `23` duplicated row-major vs. column-slice pairs split across `kernels.rs` and `fast_rolling.rs`; duplicate approximate `f64` `cs_qbucket`; duplicate `kernels::norm_ppf`. | 3 precision engines unified under `numerics/{exact, dd, qr, regression}`; all 23 kernel pairs collapsed under `kernels/*` with 100% bit-exact accuracy and 106-bit DD performance; `cs_qbucket` → `cs_qcut + 1`; `norm_ppf` → `alfars_finmath::norm_inv_scalar`. |
+| **Public API Surface** | `210` of `302` top-level `pub` items had **0 external callers** (`27/27` in `fast_rolling`, `106/107` in `kernels`). | Internal kernels are `pub(crate)` under `#![cfg_attr(not(test), deny(unreachable_pub, ...))]`; public exports are restricted strictly to caller-backed APIs (`kernels::cs` row transforms, `cs_qcut`, `lag_factor_panel_once`, core compiler/eval APIs). |
+| **Dependencies & L1 Seam** | `8` misplaced prod deps (`alfars-persistence`, `arrow`, `bytes`, `csv`, `parquet`, `parking_lot`, `tempfile`, `toml`), `8`-file inline `sha2`, `3` dead dev-deps (`flate2`, `rand`, `rand_distr`) + redundant `parquet`, dead `alfars-cli → alfars-expr`; raw `alfars_data::storage::sources::*` & `alfars_data::legacy::*` reaches. | **`13` prod deps & `3` dev deps** (`alfars-data [test-support]`, `approx`, `proptest`); **0** misplaced I/O deps, **0** `std::fs`/`std::env`/`std::process`/`std::os` in prod, **0** direct `sha2` (via L0a `alfars-core`); frontend decoupled from `alfars-data`; only `eval` consumes public `Panel` views (**0** `alfars_data::legacy::*` in core). |
+| **Governance & `qcut` Ownership** | `factor_warehouse.rs` (`4,828 LOC`), `registry.rs` (`2,077 LOC`), and `qcut` portfolio-weight carriers lived in core with crate-root re-exports alongside duplicate L0b Factor IDs/enums. | 6 Factor IDs & lifecycle/freshness/admission enums direct-cut to L0b `alfars_contracts::domain_ids::expr`; `FactorDirection` sunk into `alfars-contracts`; `legacy/{factor_warehouse, registry, qcut}` quarantined under `tools/policy.toml` (0 root re-exports, 0 core back-edges, 0 inherent core impls). |
+| **Safety & CI Coverage** | Omitted from `#![forbid(unsafe_code)]` (1 prod + 9 test `ndarray::s![]`); `23` prod `.expect()`, `20` prod `assert!`/`assert_eq!`, stale `#[allow(dead_code)]`; `--lib` tests & `expr_operator_expansion` omitted from `Makefile`/CI; `2` silent-skip tests in `tests/expr_contracts.rs`. | **`#![forbid(unsafe_code)]`** locked in `tools/policy.toml [unsafe_audit.forbid_crates]`; **7/7 strict lint ratchet** locked; **0** prod `.unwrap()`/`.expect()`/`assert!`/stale `#[allow(dead_code)]`; **`230` `--lib` unit tests** (`0` ignored, `0` warnings) + **`42` integration tests** + **`21` `expr_operator_expansion` tests** running green offline in `Makefile` & CI; **0** silent-skip tests. |
 
 ## Cross-Layer Seam: Frontend vs. Backend (`alfars-expr` ↔ L0/L1)
 
@@ -67,18 +67,18 @@ ADR-010 enforces a clean separation between `alfars-expr`'s pure compilation/num
 - **L3 provenance boundary**: `FactorValue.input_version_wire` moves out of L2 `FactorValue` into L3 `FactorValueRecord` so core `alfars-expr` holds zero `alfars_data::legacy::*` dependencies.
 - **Stage-1 Tabular DSL (`ADR-008 Frozen Debt #1`, `2,902 LOC`)**: Remains explicitly frozen in L1 `alfars-data` and deferred to a dedicated Stage-1/Stage-2 `DataSpec` unification ADR.
 
-## Target Core Topology (Rust 2024 Edition — Pending Implementation)
+## Implemented Core Topology (Rust 2024 Edition)
 
 ```mermaid
 flowchart TB
-    subgraph CORE["L2 Core · alfars-expr (Target Acyclic Rust 2024 DAG · #![forbid(unsafe_code)] · Pure Compute)"]
+    subgraph CORE["L2 Core · alfars-expr (Acyclic Rust 2024 DAG · #![forbid(unsafe_code)] · Pure Compute)"]
         err["error (Compile · Type · Numerical · Eval Errors · FactorVersion · RevisionReason · 0 Internal Deps)"]
         num["numerics (exact · dd · qr · regression)"]
         ast["ast (Expr · Literal · ValueType · FactorKey · render_source)"]
         op["operator (OperatorRegistry · Contracts · BoundarySemantics)"]
         chk["checked (CheckedExpr · DAG Validation · warmup_requirements)"]
         par["parser (parse_checked_expression · parse_checked_program · Label-Mode AST Guard)"]
-        kern["kernels (ts · cs · group · ewm · microstructure · peer_graph · tail_econ · calendar · pricing)"]
+        kern["kernels (ts · cs · group · ewm · microstructure · peer_graph · tail_econ · calendar · pricing · regression_cs)"]
         ev["eval (EvalEngine · CSE · Partition Eval · lag_factor_panel_once · L1 Panel Dispatch)"]
 
         num --> err
@@ -105,7 +105,7 @@ flowchart TB
 
     subgraph LEGACY["alfars-expr::legacy (Policy-Quarantined · Allowlisted · Zero Core Back-Edges)"]
         leg_fw["legacy::factor_warehouse (L3 Factor Warehouse Governance)"]
-        leg_reg["legacy::registry (L3 Registry · Admission · Thin deps/CsPipelineDecl Shims)"]
+        leg_reg["legacy::registry (L3 Registry · Admission · contract_decls Shims)"]
         leg_qcut["legacy::qcut (Portfolio Weight & Formation Carriers · Delegates to kernels::cs::cs_qcut)"]
     end
 
@@ -113,8 +113,8 @@ flowchart TB
 ```
 
 ```text
-crates/alfars-expr/src/              # Target Rust 2024 Layout (Pending Implementation · 0 mod.rs · 0 pub use *)
-├── lib.rs                           # `#![forbid(unsafe_code)]`, explicit caller-backed exports, zero legacy root re-exports
+crates/alfars-expr/src/              # Implemented Rust 2024 Layout (31 files · 43,234 LOC · 0 mod.rs)
+├── lib.rs                           # `#![forbid(unsafe_code)]`, 7/7 strict lint ratchet, explicit caller-backed exports, zero legacy root re-exports
 ├── error.rs                         # [Leaf · 0 internal deps] Pure compile/type/numerical/eval error taxonomy + `FactorVersion`/`RevisionReason`
 ├── numerics.rs                      # [Pure Leaf → error; numerics ⊥ ast] Unified precision engines:
 ├── numerics/
@@ -136,15 +136,19 @@ crates/alfars-expr/src/              # Target Rust 2024 Layout (Pending Implemen
 │   ├── peer_graph.rs                #   Graph / neighbor-view aggregation kernels
 │   ├── tail_econ.rs                 #   Tail risk & econometrics kernels
 │   ├── calendar.rs                  #   Single-panel causal `1D→1W/1M/1Q` calendar resampling
-│   └── pricing.rs                   #   L0 `alfars-finmath` pricing operator dispatch
+│   ├── pricing.rs                   #   L0 `alfars-finmath` pricing operator dispatch
+│   └── regression_cs.rs             #   Cross-sectional multivariate & weighted regression kernels
 ├── eval.rs                          # [→ {error, ast, operator, checked, kernels, numerics}] `EvalEngine`, CSE, `FactorValue`, `lag_factor_panel_once`, L1 `Panel` read dispatch
 ├── eval/
 │   └── partition.rs                 #   Internalized partition evaluator (breaks `eval <-> eval_partition`)
 ├── legacy.rs                        # [Quarantine] Policy-guarded sink; zero core back-edges; zero inherent impls on core types
-└── legacy/
-    ├── factor_warehouse.rs          #   Misplaced L3 factor-warehouse governance (4,828 LOC baseline)
-    ├── registry.rs                  #   Misplaced L3 registry/admission governance (2,077 LOC baseline) + thin `deps`/`CsPipelineDecl` shims
-    └── qcut.rs                      #   Misplaced portfolio-weight/formation carriers (delegates binning directly to `kernels::cs::cs_qcut`)
+├── legacy/
+│   ├── contract_decls.rs            #   Quarantined legacy contract & `CsPipelineDecl` declaration shims
+│   ├── factor_warehouse.rs          #   Misplaced L3 factor-warehouse governance
+│   ├── registry.rs                  #   Misplaced L3 registry/admission governance
+│   └── qcut.rs                      #   Misplaced portfolio-weight/formation carriers (delegates binning directly to `kernels::cs::cs_qcut`)
+├── property_tests.rs                # [#[cfg(test)]] Deterministic offline `proptest` construction & equivalence suites
+└── tests.rs                         # [#[cfg(test)]] Offline deterministic compiler, evaluator, hygiene & registry unit suites
 ```
 
 ### Internal Acyclic Dependency Rules
@@ -209,15 +213,15 @@ Protected core types under `[architecture.legacy_forbid_inherent_impls]` for `cr
 
 ## Dependency Isolation, Disposition & Safety/CI Lockdown
 
-### Dependency Profile (Current Baseline vs. Target ADR-010)
+### Dependency Profile (Pre-ADR-010 Baseline vs. Implemented ADR-010)
 
-| Dependency Group | Current Baseline | Target (ADR-010) |
+| Dependency Group | Pre-ADR-010 Baseline | Post-ADR-010 Implemented |
 |---|---|---|
-| **Misplaced I/O & Storage Prod Deps** | `alfars-persistence`, `arrow`, `bytes`, `csv`, `parquet`, `parking_lot` (dead), `tempfile`, `toml` | **All 8 removed** (zero `std::fs`/`std::env`/`std::process`/`std::os`) |
+| **Misplaced I/O & Storage Prod Deps** | `alfars-persistence`, `arrow`, `bytes`, `csv`, `parquet`, `parking_lot` (dead), `tempfile`, `toml` | **All 8 removed** (`0` `std::fs`/`std::env`/`std::process`/`std::os` in prod) |
 | **Direct Hashing (`sha2`)** | Invoked directly across 8 files | **Removed / delegated to L0a `alfars-core`** |
-| **Dead / Redundant Dev-Deps** | `flate2`, `rand`, `rand_distr`, redundant `parquet` | **All removed** |
+| **Dead / Redundant Dev-Deps** | `flate2`, `rand`, `rand_distr`, redundant `parquet` | **All 4 removed** (`3` dev deps remaining: `alfars-data [test-support]`, `approx`, `proptest`) |
 | **Dead Reverse Workspace Edge** | `alfars-cli → alfars-expr` | **Removed** |
-| **Permitted Workspace Deps** | `alfars-core`, `alfars-contracts`, `alfars-finmath`, `alfars-data`, `alfars-persistence` | `alfars-core`, `alfars-contracts`, `alfars-finmath`, `alfars-data` (public read views in `eval` only; zero `alfars_data::legacy::*`) |
+| **Permitted Workspace Deps** | `alfars-core`, `alfars-contracts`, `alfars-finmath`, `alfars-data`, `alfars-persistence` | `alfars-core`, `alfars-contracts`, `alfars-finmath`, `alfars-data` (public read views in `eval` only; **0** `alfars_data::legacy::*` in core) |
 
 ### Module & Item Disposition Summary
 
@@ -229,11 +233,11 @@ Protected core types under `[architecture.legacy_forbid_inherent_impls]` for `cr
 | **Quarantine (`legacy/`)** | `legacy::factor_warehouse`, `legacy::registry`, `legacy::qcut` | Policy-guarded allowlists + `legacy_forbid_inherent_impls` in `tools/policy.toml` |
 | **Core Acyclic DAG + 4 Absorptions** | `error`, `numerics/{exact, dd, qr, regression}`, `ast`, `operator`, `checked`, `parser`, `kernels/*`, `eval` | Restructure into Rust 2024 DAG, collapse 23 kernel duplicates, absorb 4 workspace primitives, conceal internal kernels as `pub(crate)` |
 
-### Safety & Offline CI Lockdown Target
+### Safety & Offline CI Lockdown (Implemented)
 
-1. Replace `ndarray::s![]` (1 production line `eval.rs:1195` + 9 test lines) → enable `#![forbid(unsafe_code)]` and register `"crates/alfars-expr/src/lib.rs"` in `tools/policy.toml [unsafe_audit.forbid_crates]`.
-2. Eliminate all **23 production `.expect()`**, **20 production `assert!`/`assert_eq!`**, stale `#[allow(dead_code)]`, and **8-file direct `sha2`**.
-3. Decouple all **461 `--lib` unit tests** from local TuShare lake dependencies (`oracle_export`, `UniverseLake`, missing `tests/golden/expr_corpus/`) and wire both `cargo test -p alfars-expr --lib` and `cargo test -p alfars --test expr_operator_expansion` into `Makefile` and `.github/workflows/ci.yml`.
+1. Replaced `ndarray::s![]` across production and tests → enabled `#![forbid(unsafe_code)]` and registered `"crates/alfars-expr/src/lib.rs"` in `tools/policy.toml [unsafe_audit.forbid_crates]`.
+2. Eliminated all **23 production `.expect()`**, **20 production `assert!`/`assert_eq!`**, stale `#[allow(dead_code)]`, and **8-file direct `sha2`**; locked **7/7 strict lint ratchet** (`unreachable_pub`, `unused_crate_dependencies`, `unwrap_used`, `expect_used`, `print_stdout`, `print_stderr`, `unused_self`, `allow_attributes_without_reason`).
+3. Decoupled `--lib` unit tests from local lake artifacts (`oracle_export`, `UniverseLake`, missing external corpora), domino-deleted `oracle_export.rs` (`1,649 LOC`), deleted both silent-skip tests in `tests/expr_contracts.rs`, and wired `cargo test -p alfars-expr --lib` (**230 tests**, 0 ignored) and `cargo test -p alfars --test expr_operator_expansion` (**21 tests**) into `Makefile` and `.github/workflows/ci.yml`.
 
 ## Architectural Invariants
 

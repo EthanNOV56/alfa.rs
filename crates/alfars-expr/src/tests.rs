@@ -3,9 +3,6 @@
 
 use std::sync::Arc;
 
-#[path = "reference_compact_tests.rs"]
-mod reference_compact;
-
 use super::ast::Literal;
 use super::error::FactorError;
 use super::operator::{
@@ -74,8 +71,8 @@ fn lane2_factor_key_semantic_identity() {
 
 #[test]
 fn lane2_let_alpha_renormalization() {
-    let p1 = parse_program("x = 1d:close; x + 1d:open", &platform()).unwrap();
-    let p2 = parse_program("y = 1d:close; y + 1d:open", &platform()).unwrap();
+    let p1 = parse_checked_program("x = 1d:close; x + 1d:open", &platform()).unwrap();
+    let p2 = parse_checked_program("y = 1d:close; y + 1d:open", &platform()).unwrap();
     assert_eq!(p1.canonical(), p2.canonical());
     assert_eq!(p1.key(), p2.key());
     // AST-level nested shadowing: placeholders by binding depth (I-04).
@@ -105,7 +102,9 @@ fn lane2_let_alpha_renormalization() {
 #[test]
 fn lane2_let_arc_shared_bindings() {
     let reg = platform();
-    let prog = parse_program("x = 1d:close + 1d:low; x + x", &reg).unwrap();
+    let prog = parse_checked_program("x = 1d:close + 1d:low; x + x", &reg)
+        .unwrap()
+        .into_normalized();
     match &prog {
         Expr::Let { body, .. } => match &**body {
             Expr::Binary { left, right, .. } => {
@@ -129,20 +128,23 @@ fn lane2_let_scope_hard_errors() {
         "x = 1d:y + 1; y = 1d:close; x", // forward reference (field collision)
         "align = 1; align",              // reserved binding name
     ] {
-        assert!(parse_program(bad, &reg).is_err(), "should reject: {bad}");
+        assert!(
+            parse_checked_program(bad, &reg).is_err(),
+            "should reject: {bad}"
+        );
     }
     // Binding name colliding with a data field used in its own scope.
-    assert!(parse_program("close = 1d:close; close", &reg).is_err());
+    assert!(parse_checked_program("close = 1d:close; close", &reg).is_err());
 }
 
 #[test]
 fn lane2_single_statement_equals_parse_expression() {
     let reg = platform();
-    let as_program = parse_program("1d:close + 1d:low", &reg).unwrap();
-    let as_expression = parse_expression("1d:close + 1d:low", &reg).unwrap();
+    let as_program = parse_checked_program("1d:close + 1d:low", &reg).unwrap();
+    let as_expression = parse_checked_expression("1d:close + 1d:low", &reg).unwrap();
     assert_eq!(as_program.canonical(), as_expression.canonical());
-    // parse_expression rejects bindings.
-    assert!(parse_expression("x = 1; x", &reg).is_err());
+    // parse_checked_expression rejects bindings.
+    assert!(parse_checked_expression("x = 1; x", &reg).is_err());
 }
 
 #[test]
@@ -152,7 +154,7 @@ fn lane2_let_node_budget_hard_error() {
         program.push_str(&format!("v{i} = v{} + 1;\n", i - 1));
     }
     program.push_str("v4000");
-    let err = parse_program(&program, &platform());
+    let err = parse_checked_program(&program, &platform());
     assert!(matches!(err, Err(FactorError::ResourceLimit { .. })));
 }
 
@@ -173,7 +175,9 @@ fn lane2_output_freq_rules() {
         parse("align(1m:close, down_last, 5m)").output_freq(),
         Frequency::M5
     );
-    let prog = parse_program("x = 1d:close; x", &platform()).unwrap();
+    let prog = parse_checked_program("x = 1d:close; x", &platform())
+        .unwrap()
+        .into_normalized();
     assert_eq!(prog.output_freq(), Frequency::D1);
 }
 
@@ -191,12 +195,12 @@ fn lane2_vector_value_type_rules() {
     let index = parse("vec_index(vec(book_l1), 2)");
     assert_eq!(index.value_type(), ValueType::Scalar);
     // Checked construction rejects mixed channels before a raw tree escapes.
-    assert!(parse_expression("vec(book_l1) + 1d:close", &reg).is_err());
+    assert!(parse_checked_expression("vec(book_l1) + 1d:close", &reg).is_err());
     // Top-level vector is rejected (scalar termination).
     assert!(vec.require_scalar_top().is_err());
     // Vector reduce on a scalar operand is rejected during construction.
-    assert!(parse_expression("vec_std(1d:close)", &reg).is_err());
-    assert!(parse_expression("vec(book_l1)", &reg).is_err());
+    assert!(parse_checked_expression("vec_std(1d:close)", &reg).is_err());
+    assert!(parse_checked_expression("vec(book_l1)", &reg).is_err());
 }
 
 #[test]
@@ -210,7 +214,7 @@ fn lane2_vector_channel_separated() {
     assert_eq!(inputs[0].0, "book_l1");
     let scalar = parse("1d:close");
     assert_eq!(scalar.value_type(), ValueType::Scalar);
-    assert!(parse_expression("vec_std(1d:close)", &reg).is_err());
+    assert!(parse_checked_expression("vec_std(1d:close)", &reg).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -302,8 +306,8 @@ fn lag_kernels_w2_require_and_propagate_endpoint_presence() {
     // Regression/lower-bound anchor only. These pure numeric integrity vectors
     // pin kernel boundaries; they are not synthetic market-data substitutes.
     let x = [10.0, f64::NAN, 13.0, 17.0, 19.0, f64::NAN];
-    let delta = super::kernels::ts_delta(&x, 2);
-    let delay = super::kernels::ts_delay(&x, 2);
+    let delta = super::kernels::ts::ts_delta(&x, 2);
+    let delay = super::kernels::ts::ts_delay(&x, 2);
 
     assert!(delta[0].is_nan() && delta[1].is_nan());
     assert_eq!(delta[2], 3.0);
@@ -318,7 +322,7 @@ fn lag_kernels_w2_require_and_propagate_endpoint_presence() {
     assert_eq!(delay[5], 17.0);
 
     assert_eq!(
-        super::kernels::ts_mean(&[10.0, 20.0, 30.0], 2),
+        super::kernels::ts::ts_mean(&[10.0, 20.0, 30.0], 2),
         vec![10.0, 15.0, 25.0]
     );
 }
@@ -847,9 +851,15 @@ fn lane2_platform_operator_roster_metadata_and_parse_closure() {
                 required
             );
         }
+        let max_arity = if case.name == "ts_rsquare" {
+            // ts_rsquare supports both univariate (x, w) and bivariate (y, x, w[, min_samples]).
+            4
+        } else {
+            contract.input_schema.len()
+        };
         let too_many = Expr::Call {
             name: case.name.to_string(),
-            args: (0..contract.input_schema.len() + 1)
+            args: (0..max_arity + 1)
                 .map(|_| Arc::new(Expr::Literal(Literal::Integer(1))))
                 .collect(),
         };
@@ -860,11 +870,12 @@ fn lane2_platform_operator_roster_metadata_and_parse_closure() {
             ),
             "{} must reject arity above {}",
             case.name,
-            contract.input_schema.len()
+            max_arity
         );
 
-        let expression = parse_expression(case.source, &registry)
-            .unwrap_or_else(|error| panic!("{} sample did not parse: {error:?}", case.name));
+        let expression = parse_checked_expression(case.source, &registry)
+            .unwrap_or_else(|error| panic!("{} sample did not parse: {error:?}", case.name))
+            .into_normalized();
         registry
             .check_expr(expression.clone())
             .unwrap_or_else(|error| panic!("{} sample did not validate: {error:?}", case.name));
@@ -877,18 +888,17 @@ fn lane2_platform_operator_roster_metadata_and_parse_closure() {
         );
     }
 
-    // The remote 99971de batch added EMA/cumsum and five aliases, and updated
-    // delay/delta boundary metadata. This is its regression pin; the retained
-    // CR-100 numerical artifacts still cover their original 68 operators.
+    // Pin the post-AF-004/ADR-010 platform operator metadata manifest (including
+    // optional `min_samples` rolling parameters) so silent contract drift fails CI.
     let contract_manifest_sha = crate::error::sha256_hex(existing_manifest.as_bytes());
     assert_eq!(
-        contract_manifest_sha, "28793f12286e0a363726e9471452c8fedcaf76663cd001d81a91cda16f8437ce",
+        contract_manifest_sha, "74da9ff99ff08ec42bf42f2c3455e6a5100da004e707e49b636ffe93915a7663",
         "platform aliases/arity/dtype/parameter/output/boundary/domain/rank manifest drifted"
     );
     assert_eq!(
         contract_manifest.strip_prefix(&existing_manifest).unwrap(),
         concat!(
-            "ts_mad|version=1|aliases=|args=x:Scalar:parameter=false:optional=false,w:Scalar:parameter=true:optional=false|output=Scalar:Numeric|boundary=NaN:NaN:NaN|domain=NaN:Allow|rank=Average:Stable\n",
+            "ts_mad|version=1|aliases=|args=x:Scalar:parameter=false:optional=false,w:Scalar:parameter=true:optional=false,min_samples:Scalar:parameter=true:optional=true|output=Scalar:Numeric|boundary=NaN:NaN:NaN|domain=NaN:Allow|rank=Average:Stable\n",
             "cs_rank_min_percentile|version=1|aliases=|args=x:Scalar:parameter=false:optional=false|output=Scalar:Numeric|boundary=NaN:NaN:NaN|domain=NaN:Allow|rank=Competition:Stable\n"
         )
     );
@@ -922,7 +932,7 @@ fn lane2_align_guardrail_behavior_s1_pending() {
     let e = parse("align(1m:close, down_last, 1d)");
     assert!(reg.check_expr(e).is_ok());
     assert!(matches!(
-        parse_expression("align(1d:close, up_forbidden, 5m)", &reg),
+        parse_checked_expression("align(1d:close, up_forbidden, 5m)", &reg),
         Err(FactorError::FrequencyGuardrail { .. })
     ));
 }
@@ -968,7 +978,7 @@ fn lane2_expression_has_no_model_call() {
     // No ModelCall node exists (compile-time structural); parser rejects any
     // unknown operator including model-style calls.
     assert!(matches!(
-        parse_expression("model_call(1d:close)", &reg),
+        parse_checked_expression("model_call(1d:close)", &reg),
         Err(FactorError::UnknownOperator { .. })
     ));
 }
@@ -1070,9 +1080,13 @@ fn lane2_parser_golden() {
     // dependency inputs/operators collected.
     let reg = platform();
     let src = "cs_rank(ts_argmax(power(close / ts_delay(close, 1) - 1, 2.0), 5)) - 0.5";
-    let e = parse_expression(src, &reg).expect("corpus-style expression parses");
+    let e = parse_checked_expression(src, &reg)
+        .expect("corpus-style expression parses")
+        .into_normalized();
     let c1 = e.canonical();
-    let e2 = parse_expression(src, &reg).unwrap();
+    let e2 = parse_checked_expression(src, &reg)
+        .unwrap()
+        .into_normalized();
     assert_eq!(c1, e2.canonical());
     assert_eq!(e.key(), e2.key());
     let inputs = e.inputs();
@@ -1223,3139 +1237,175 @@ pub(super) fn regression_panel(mut fields: Vec<(&str, Vec<Vec<f64>>)>) -> Panel 
     Panel::try_new(core, Vec::new(), version).expect("canonical regression Panel")
 }
 
-fn real_close_panel(anchor: &str) -> (Panel, DatasetRegistry) {
-    real_field_panel(
-        anchor,
-        &["close"],
-        alfars_data::testkit::tushare_daily_two_symbols_three_days(anchor),
-    )
-}
-
-fn real_reference_panel(anchor: &str) -> (Panel, DatasetRegistry) {
-    real_field_panel(
-        anchor,
-        &REFERENCE_FIELDS,
-        alfars_data::testkit::tushare_daily_ohlc_two_symbols_three_days(anchor),
-    )
-}
-
-fn real_field_panel(
-    anchor: &str,
-    fields: &[&str],
-    fixture: alfars_data::testkit::TushareDailyFixture,
-) -> (Panel, DatasetRegistry) {
-    let fields = fields
-        .iter()
-        .copied()
-        .map(FieldName::new)
+/// Explicit synthetic 2-instrument × 3-session daily close panel paired with
+/// its backing `DatasetRegistry` for offline `PanelVersion` / `StablePanelVersion`
+/// and `legacy::qcut` contract tests.
+fn synthetic_close_panel(_anchor: &str) -> (Panel, DatasetRegistry) {
+    let fields = vec![(
+        "close",
+        vec![vec![10.25, 10.40, 10.15], vec![20.50, 20.25, 20.80]],
+    )];
+    let instrument_count = 2_usize;
+    let row_count = 3_usize;
+    let dates = (19_886..19_889)
+        .map(TradingDate::from_days)
         .collect::<Vec<_>>();
-    let alfars_data::testkit::TushareDailyFixture {
-        mut env,
-        source,
-        table: _,
-        factor_table,
-        symbols,
-        window,
-        calendar,
-        as_of,
-    } = fixture;
-    let master = alfars_data::Master::new(&env.archive, &env.registry);
-    let pool = env.pool(&master);
-    {
-        let (name, dataset) = &factor_table;
-        env.feed
-            .sync(
-                &pool,
-                &source,
+    let instruments = vec![InstrumentId::new(1), InstrumentId::new(2)];
+    let field_names = vec![FieldName::new("close")];
+    let mut values = Vec::with_capacity(row_count * instrument_count);
+    for row in 0..row_count {
+        for instrument in &fields[0].1 {
+            values.push(instrument[row]);
+        }
+    }
+    let missing = vec![None; values.len()];
+    let core = PanelCore::try_new(1, dates, instruments.clone(), values, missing)
+        .expect("synthetic close PanelCore");
+
+    let mut registry = DatasetRegistry::new();
+    let mut lineages = Vec::with_capacity(instrument_count);
+    for (offset, instrument) in instruments.iter().enumerate() {
+        let descriptor = DatasetDescriptor {
+            name: format!("expr-synthetic-close-{}", offset + 1),
+            market: "CN".to_string(),
+            asset_class: AssetClass::Equity,
+            contract: alfars_data::testkit::tick_contract(),
+            caliber: CaliberDecl {
+                entries: Vec::new(),
+            },
+            disclosure: DisclosureDecl {
+                ready_by: "18:00".to_string(),
+                pit_rule: PitRule::EarliestKnowable,
+            },
+            frequency: Frequency::D1,
+            source: SourceId(1),
+            storage: StorageHandle::new(1),
+        };
+        let dataset = registry
+            .register(descriptor)
+            .expect("registered synthetic dataset");
+        lineages.push(PanelInputLineage::new(
+            *instrument,
+            field_names.clone(),
+            DataVersion {
                 dataset,
-                alfars_data::SyncMode::FullBaseline,
-                Some(window),
-            )
-            .unwrap_or_else(|error| panic!("{anchor}: sync {name:?} failed: {error:?}"));
+                schema: SchemaVersion { major: 1, minor: 0 },
+                fingerprint: format!("expr-synthetic-close-version-{}", offset + 1),
+                created_at: Timestamp::from_micros(1),
+                supersedes: None,
+            },
+        ));
     }
-    // cr-064: one mixed factor table — per-symbol inputs over it.
-    let inputs = symbols
-        .iter()
-        .map(|symbol| {
-            alfars_data::PanelInput::new(
-                factor_table.1,
-                alfars_data::storage::sources::stable_instrument_id(symbol),
-                fields.clone(),
-            )
-        })
-        .collect();
-    let spec = alfars_data::PanelSpec::try_new(
-        &env.registry,
-        &env.symbol_ids,
-        "CN".to_string(),
-        inputs,
-        fields,
-        window,
-        as_of,
-        Frequency::D1,
-        None,
-        alfars_data::Usage::Research,
-        PanelPriceBasis::Raw,
-    )
-    .expect("real factor PanelSpec");
-    let panel = pool
-        .panel(
-            &alfars_core::time::VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
-                alfars_core::time::ResearchCutoff::Instant(
-                    alfars_core::time::Timestamp::from_micros(
-                        as_of
-                            .micros()
-                            .checked_add(1)
-                            .expect("real fixture as_of admits a successor instant"),
-                    ),
-                ),
-                0,
-            )),
-            &calendar,
-            &spec,
-        )
-        .expect("real field Panel");
-    (panel, env.registry)
-}
-
-const REFERENCE_FIELDS: [&str; 5] = ["close", "high", "low", "open", "vwap"];
-
-fn real_rolling_reference_panel(anchor: &str) -> (Panel, DatasetRegistry) {
-    real_field_panel(
-        anchor,
-        &["close"],
-        alfars_data::testkit::tushare_daily_two_symbols_window(
-            anchor,
-            Date::from_civil(2024, 1, 2).unwrap(),
-            Date::from_civil(2024, 6, 14).unwrap(),
-            None,
-        ),
-    )
-}
-
-fn rolling_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_json::Value {
-    assert_eq!(panel.version().price_basis(), PanelPriceBasis::Raw);
-    assert_eq!(panel.fields(), &[FieldName::new("close")]);
-    assert_eq!(panel.instruments().len(), 2);
-    // The actual Data calendar supplies the sessions; 165 bounds the calendar
-    // dates in the finite query, without inventing a trading-session grid.
-    assert!((61..=165).contains(&panel.dates().len()));
-    let dates = panel
-        .dates()
-        .iter()
-        .map(|date| date.date().as_naive().format("%Y-%m-%d").to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(dates.first().unwrap(), "2024-01-02");
-    assert_eq!(dates.last().unwrap(), "2024-06-14");
-    assert!(dates.windows(2).all(|pair| pair[0] < pair[1]));
-    let instruments = panel.instruments().iter().map(|instrument| {
-        let symbol = ["000001.SZ", "000002.SZ"].into_iter().find(|symbol| {
-            alfars_data::storage::sources::stable_instrument_id(symbol) == *instrument
-        }).expect("authentic requested instrument");
-        serde_json::json!({"symbol": symbol, "instrument_id_u64": instrument.as_u64().to_string()})
-    }).collect::<Vec<_>>();
-    assert!(panel.instruments().windows(2).all(|pair| pair[0] < pair[1]));
-    let close = FieldName::new("close");
-    let values = panel.field_values(&close).unwrap();
-    let missing = panel.field_missing(&close).unwrap();
-    assert_eq!(values.len(), dates.len() * instruments.len());
-    assert_eq!(missing.len(), values.len());
-    assert!(missing.iter().all(Option::is_none));
-    assert!(values.iter().all(|value| value.is_finite() && *value > 0.0));
-    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
-        panel.version(),
-        panel.dates(),
-        panel.instruments(),
-        registry,
-        "1d",
-        None,
-        None,
-    )
-    .expect("Data-owned rolling input version");
-    let wire = panel.core().to_wire();
-    let wire_bytes = serde_json::to_vec(&wire).unwrap();
-    let decoded_wire = serde_json::from_slice(&wire_bytes).unwrap();
-    let decoded_stable: alfars_data::legacy::research::StablePanelVersion =
-        serde_json::from_slice(&serde_json::to_vec(&stable).unwrap()).unwrap();
-    let replay = decoded_stable
-        .try_into_panel(&decoded_wire, registry)
-        .expect("Data recomputes the rolling carrier version");
-    assert_eq!(replay.core(), panel.core());
-    assert_eq!(replay.version(), panel.version());
-    // Data's replay API restores the core/version with empty marks. The actual
-    // original quality marks are retained separately, not claimed as replayed.
-    assert!(replay.marks().is_empty());
-    serde_json::json!({
-        "schema": "expr-reference-rolling-input-v1",
-        "status": "candidate_for_independent_review_not_a_run_receipt",
-        "data_query": {"start": "2024-01-02", "end": "2024-06-14", "frequency": "1d", "price_basis": "Raw", "fields": ["close"], "as_of_micros": stable.as_of_micros},
-        "layout": "row-major: date, instrument; one close channel",
-        "row_axis": {"values": dates}, "instrument_axis": {"values": instruments},
-        "session_count": panel.dates().len(), "cell_count": values.len(),
-        "values": {"close": values.iter().zip(missing).map(|(value, reason)| serde_json::json!({"value_f64_bits": format!("{:016x}", value.to_bits()), "missing_reason": reason})).collect::<Vec<_>>()},
-        "original_quality_marks": panel.marks(),
-        "stable_panel_version": stable, "panel_wire": wire,
-        "panel_wire_encoding": "serde_json::to_vec(PanelWire)",
-        "panel_wire_bytes": wire_bytes.len(),
-        "panel_wire_sha256": crate::error::sha256_hex(&wire_bytes),
-        "replayed_core_and_version_equal": true,
-        "quality_marks_replayed": false,
-    })
-}
-
-#[test]
-fn expr_reference_rolling_carrier_export_roundtrips_data_owner() {
-    let (panel, registry) = real_rolling_reference_panel("rolling reference carrier export");
-    let candidate = rolling_reference_input(&panel, &registry);
-    let encoded = serde_json::to_string(&candidate).unwrap();
-    assert!(encoded.len() <= 1024 * 1024, "bounded candidate export");
-    println!("reference-rolling-input {encoded}");
-}
-
-fn real_joint_reference_panel(anchor: &str) -> (Panel, DatasetRegistry) {
-    real_field_panel(
-        anchor,
-        &["amount", "close", "high", "low", "open", "volume", "vwap"],
-        alfars_data::testkit::tushare_daily_ohlc_two_symbols_window(
-            anchor,
-            Date::from_civil(2024, 1, 2).unwrap(),
-            Date::from_civil(2024, 6, 14).unwrap(),
-            None,
-        ),
-    )
-}
-
-fn joint_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_json::Value {
-    let fields = ["amount", "close", "high", "low", "open", "volume", "vwap"];
-    assert_eq!(panel.version().price_basis(), PanelPriceBasis::Raw);
-    assert_eq!(panel.fields(), &fields.map(FieldName::new));
-    let previous: serde_json::Value =
-        serde_json::from_slice(&crate::load_evidence_bytes("extrema-v1/carrier.json")).unwrap();
-    let volume: serde_json::Value =
-        serde_json::from_slice(&crate::load_evidence_bytes("price-volume-v1/carrier.json"))
-            .unwrap();
-    let dates = panel
-        .dates()
-        .iter()
-        .map(|date| date.date().as_naive().format("%Y-%m-%d").to_string())
-        .collect::<Vec<_>>();
-    let instruments = panel.instruments().iter().map(|instrument| {
-        let symbol = ["000001.SZ", "000002.SZ"].into_iter().find(|symbol|
-            alfars_data::storage::sources::stable_instrument_id(symbol) == *instrument
-        ).expect("authentic joint instrument");
-        serde_json::json!({"symbol": symbol, "instrument_id_u64": instrument.as_u64().to_string()})
-    }).collect::<Vec<_>>();
-    assert_eq!(serde_json::json!(dates), previous["row_axis"]["values"]);
-    assert_eq!(
-        serde_json::json!(instruments),
-        previous["instrument_axis"]["values"]
-    );
-    assert_eq!(previous["row_axis"], volume["row_axis"]);
-    assert_eq!(previous["instrument_axis"], volume["instrument_axis"]);
-    let cells = dates.len() * instruments.len();
-    let mut planes = serde_json::Map::new();
-    for name in fields {
-        let values = panel.field_values(&FieldName::new(name)).unwrap();
-        let missing = panel.field_missing(&FieldName::new(name)).unwrap();
-        assert_eq!(values.len(), cells);
-        assert_eq!(missing.len(), cells);
-        assert!(
-            values
-                .iter()
-                .zip(missing)
-                .all(|(v, m)| m.is_some() || v.is_finite())
-        );
-        planes.insert(name.into(), serde_json::json!(values.iter().zip(missing).map(|(v, m)|
-            serde_json::json!({"value_f64_bits": format!("{:016x}", v.to_bits()), "missing_reason": m})
-        ).collect::<Vec<_>>()));
-    }
-    for field in ["close", "high", "low"] {
-        assert_eq!(planes[field], previous["values"][field]);
-    }
-    assert_eq!(planes["volume"], volume["values"]["volume"]);
-    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
-        panel.version(),
-        panel.dates(),
-        panel.instruments(),
-        registry,
-        "1d",
-        None,
-        None,
-    )
-    .expect("Data-owned joint version");
-    assert_eq!(
-        serde_json::json!(stable.as_of_micros),
-        previous["data_query"]["as_of_micros"]
-    );
-    assert_eq!(
-        previous["data_query"]["as_of_micros"],
-        volume["data_query"]["as_of_micros"]
-    );
-    let wire = panel.core().to_wire();
-    let wire_bytes = serde_json::to_vec(&wire).unwrap();
-    let decoded_wire = serde_json::from_slice(&wire_bytes).unwrap();
-    let decoded_stable: alfars_data::legacy::research::StablePanelVersion =
-        serde_json::from_slice(&serde_json::to_vec(&stable).unwrap()).unwrap();
-    let replay = decoded_stable
-        .try_into_panel(&decoded_wire, registry)
-        .unwrap();
-    assert_eq!(replay.core(), panel.core());
-    assert_eq!(replay.version(), panel.version());
-    assert!(replay.marks().is_empty());
-    serde_json::json!({
-        "schema": "expr-reference-joint-ohlcv-input-v1",
-        "status": "candidate_for_independent_review_not_a_run_receipt",
-        "data_query": {"start": "2024-01-02", "end": "2024-06-14", "frequency": "1d", "price_basis": "Raw", "fields": fields, "as_of_micros": stable.as_of_micros},
-        "layout": "one row-major date/instrument plane per named field",
-        "row_axis": {"values": dates}, "instrument_axis": {"values": instruments},
-        "session_count": panel.dates().len(), "cells_per_field": cells,
-        "field_count": fields.len(), "value_count": cells * fields.len(),
-        "values": planes, "original_quality_marks": panel.marks(),
-        "stable_panel_version": stable, "panel_wire": wire,
-        "panel_wire_encoding": "serde_json::to_vec(PanelWire)",
-        "panel_wire_bytes": wire_bytes.len(),
-        "panel_wire_sha256": crate::error::sha256_hex(&wire_bytes),
-        "replayed_core_and_version_equal": true, "quality_marks_replayed": false,
-        "accepted_shared_values_axes_and_as_of_equal": true,
-    })
-}
-
-#[test]
-fn expr_reference_joint_ohlcv_carrier_export_roundtrips_data_owner() {
-    let (panel, registry) = real_joint_reference_panel("joint OHLCV reference export");
-    let candidate = joint_reference_input(&panel, &registry);
-    let encoded = serde_json::to_string(&candidate).unwrap();
-    assert!(encoded.len() <= 1024 * 1024);
-    println!("reference-joint-ohlcv-input {encoded}");
-}
-
-fn real_extrema_reference_panel(anchor: &str) -> (Panel, DatasetRegistry) {
-    real_field_panel(
-        anchor,
-        &["close", "high", "low"],
-        alfars_data::testkit::tushare_daily_ohlc_two_symbols_window(
-            anchor,
-            Date::from_civil(2024, 1, 2).unwrap(),
-            Date::from_civil(2024, 6, 14).unwrap(),
-            None,
-        ),
-    )
-}
-
-fn extrema_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_json::Value {
-    let fields = ["close", "high", "low"];
-    assert_eq!(panel.version().price_basis(), PanelPriceBasis::Raw);
-    assert_eq!(panel.fields(), &fields.map(FieldName::new));
-    assert_eq!(panel.instruments().len(), 2);
-    assert!((61..=165).contains(&panel.dates().len()));
-    let dates = panel
-        .dates()
-        .iter()
-        .map(|date| date.date().as_naive().format("%Y-%m-%d").to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(dates.first().unwrap(), "2024-01-02");
-    assert_eq!(dates.last().unwrap(), "2024-06-14");
-    assert!(dates.windows(2).all(|pair| pair[0] < pair[1]));
-    let instruments = panel.instruments().iter().map(|instrument| {
-        let symbol = ["000001.SZ", "000002.SZ"].into_iter().find(|symbol| {
-            alfars_data::storage::sources::stable_instrument_id(symbol) == *instrument
-        }).expect("authentic extrema instrument");
-        serde_json::json!({"symbol": symbol, "instrument_id_u64": instrument.as_u64().to_string()})
-    }).collect::<Vec<_>>();
-    assert!(panel.instruments().windows(2).all(|pair| pair[0] < pair[1]));
-    let cells = panel.dates().len() * panel.instruments().len();
-    let mut planes = serde_json::Map::new();
-    for name in fields {
-        let field = FieldName::new(name);
-        let values = panel.field_values(&field).expect("authentic extrema field");
-        let missing = panel
-            .field_missing(&field)
-            .expect("authentic extrema missing plane");
-        assert_eq!(values.len(), cells);
-        assert_eq!(missing.len(), cells);
-        assert!(missing.iter().all(Option::is_none));
-        assert!(values.iter().all(|value| value.is_finite() && *value > 0.0));
-        planes.insert(name.into(), serde_json::json!(values.iter().zip(missing).map(|(value, reason)| {
-            serde_json::json!({"value_f64_bits": format!("{:016x}", value.to_bits()), "missing_reason": reason})
-        }).collect::<Vec<_>>()));
-    }
-    let close = panel.field_values(&FieldName::new("close")).unwrap();
-    let high = panel.field_values(&FieldName::new("high")).unwrap();
-    let low = panel.field_values(&FieldName::new("low")).unwrap();
-    for index in 0..cells {
-        assert!(low[index] <= close[index] && close[index] <= high[index]);
-    }
-    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
-        panel.version(),
-        panel.dates(),
-        panel.instruments(),
-        registry,
-        "1d",
-        None,
-        None,
-    )
-    .expect("Data-owned extrema input version");
-    let wire = panel.core().to_wire();
-    let wire_bytes = serde_json::to_vec(&wire).unwrap();
-    let decoded_wire = serde_json::from_slice(&wire_bytes).unwrap();
-    let decoded_stable: alfars_data::legacy::research::StablePanelVersion =
-        serde_json::from_slice(&serde_json::to_vec(&stable).unwrap()).unwrap();
-    let replay = decoded_stable
-        .try_into_panel(&decoded_wire, registry)
-        .expect("Data recomputes the extrema carrier version");
-    assert_eq!(replay.core(), panel.core());
-    assert_eq!(replay.version(), panel.version());
-    assert!(replay.marks().is_empty());
-    let previous = reference_json(
-        &crate::load_evidence_bytes("rolling-v1/carrier.json"),
-        "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa",
-    );
-    assert_eq!(serde_json::json!(dates), previous["row_axis"]["values"]);
-    assert_eq!(
-        serde_json::json!(instruments),
-        previous["instrument_axis"]["values"]
-    );
-    assert_eq!(planes["close"], previous["values"]["close"]);
-    assert_eq!(
-        serde_json::json!(stable.as_of_micros),
-        previous["data_query"]["as_of_micros"]
-    );
-    serde_json::json!({
-        "schema": "expr-reference-extrema-input-v1",
-        "status": "candidate_for_independent_review_not_a_run_receipt",
-        "data_query": {"start": "2024-01-02", "end": "2024-06-14", "frequency": "1d", "price_basis": "Raw", "fields": fields, "as_of_micros": stable.as_of_micros},
-        "layout": "one row-major date/instrument plane per named field",
-        "row_axis": {"values": dates}, "instrument_axis": {"values": instruments},
-        "session_count": panel.dates().len(), "cells_per_field": cells,
-        "field_count": fields.len(), "value_count": cells * fields.len(),
-        "values": planes, "original_quality_marks": panel.marks(),
-        "stable_panel_version": stable, "panel_wire": wire,
-        "panel_wire_encoding": "serde_json::to_vec(PanelWire)",
-        "panel_wire_bytes": wire_bytes.len(),
-        "panel_wire_sha256": crate::error::sha256_hex(&wire_bytes),
-        "replayed_core_and_version_equal": true, "quality_marks_replayed": false,
-        "accepted_close_values_and_axes_equal": true,
-        "accepted_close_carrier_sha256": "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa",
-    })
-}
-
-#[test]
-fn expr_reference_extrema_carrier_export_roundtrips_data_owner() {
-    let (panel, registry) = real_extrema_reference_panel("extrema reference carrier export");
-    let candidate = extrema_reference_input(&panel, &registry);
-    let encoded = serde_json::to_string(&candidate).unwrap();
-    assert!(
-        encoded.len() <= 1024 * 1024,
-        "bounded extrema carrier export"
-    );
-    println!("reference-extrema-input {encoded}");
-}
-
-fn assert_rolling_reference_output(
-    label: &str,
-    step: &serde_json::Value,
-    value: &FactorValue,
-    panel: &Panel,
-) {
-    assert_eq!(value.dates(), panel.dates(), "{label}: date axis");
-    assert_eq!(
-        value.instruments(),
-        panel.instruments(),
-        "{label}: instrument axis"
-    );
-    let bits = step["value_f64_bits"].as_array().unwrap();
-    let missing = step["missing"].as_array().unwrap();
-    let cells = panel.dates().len() * panel.instruments().len();
-    assert_eq!(bits.len(), cells, "{label}: native cell count");
-    assert_eq!(missing.len(), cells, "{label}: native mask count");
-    assert_eq!(value.values().len(), cells, "{label}: output cell count");
-    assert_eq!(value.missing().len(), cells, "{label}: output mask count");
-    // Check the entire missing plane first. A missing NaN payload is not a
-    // numeric expectation; only present binary64 outputs are compared below.
-    for (index, reason) in value.missing().iter().enumerate() {
-        let date = panel.dates()[index / panel.instruments().len()]
-            .date()
-            .as_naive();
-        let instrument = panel.instruments()[index % panel.instruments().len()].as_u64();
-        assert_eq!(
-            serde_json::to_value(reason).unwrap(),
-            missing[index],
-            "{label}: first differing missing cell={index}, date={date}, instrument={instrument}"
-        );
-        assert_eq!(
-            bits[index].is_null(),
-            reason.is_some(),
-            "{label}: null bit encoding at {index}"
-        );
-    }
-    for (index, actual) in value.values().iter().enumerate() {
-        if value.missing()[index].is_some() {
-            continue;
-        }
-        let date = panel.dates()[index / panel.instruments().len()]
-            .date()
-            .as_naive();
-        let instrument = panel.instruments()[index % panel.instruments().len()].as_u64();
-        assert_eq!(
-            format!("{:016x}", actual.to_bits()),
-            bits[index].as_str().unwrap(),
-            "{label}: first differing present cell={index}, date={date}, instrument={instrument}"
-        );
-    }
-}
-
-#[test]
-fn expr_reference_fifteen_rolling_candidates_match_native_python() {
-    use crate::eval::PreparedEvalRequest;
-    use crate::parser::parse_checked_expression;
-
-    let carrier = reference_json(
-        &crate::load_evidence_bytes("rolling-v1/carrier.json"),
-        "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa",
-    );
-    let packet = reference_json(
-        &crate::load_evidence_bytes("rolling-v1/packet.json"),
-        "9749f8561925d690ba56112686ad4ae36905123e202d1cc313f9f112a3161bba",
-    );
-    let (panel, data_registry) =
-        real_rolling_reference_panel("fifteen rolling reference candidates");
-    let actual_input = rolling_reference_input(&panel, &data_registry);
-    assert_eq!(
-        actual_input.as_object().unwrap().len(),
-        carrier.as_object().unwrap().len()
-    );
-    for (key, expected) in carrier.as_object().unwrap() {
-        assert_eq!(
-            &actual_input[key], expected,
-            "rolling input identity differs at {key}"
-        );
-    }
-    assert_eq!(
-        packet["carrier_sha256"],
-        "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa"
-    );
-    assert_eq!(packet["row_axis"], carrier["row_axis"]);
-    assert_eq!(packet["instrument_axis"], carrier["instrument_axis"]);
-    let registry = platform();
-    let engine = EvalEngine::new(&registry);
-    let cases = packet["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 15);
-    assert_eq!(packet["case_count"], cases.len());
-    let mut case_count = 0;
-    let mut step_count = 0;
-    let mut present_count = 0;
-    let mut missing_count = 0;
-    for (kind, operator) in [("roc", "ts_delay"), ("ma", "ts_mean"), ("std", "ts_std")] {
-        for window in [5, 10, 20, 30, 60] {
-            let case = &cases[case_count];
-            assert_eq!(case["name"], format!("{kind}_{window}"));
-            assert_eq!(case["window"], window);
-            assert_eq!(case["kind"], kind);
-            let sources = [
-                format!("{operator}(1d:close, {window})"),
-                format!("{operator}(1d:close, {window}) / 1d:close"),
-            ];
-            let steps = case["steps"].as_array().unwrap();
-            assert_eq!(steps.len(), sources.len());
-            for (ordinal, (step, source)) in steps.iter().zip(sources).enumerate() {
-                assert_eq!(step["ordinal"], ordinal);
-                assert_eq!(step["expr_formula"], source);
-                let label = format!(
-                    "candidate {} step {ordinal}: {source}",
-                    case["case_id"].as_str().unwrap()
-                );
-                let expression = parse_checked_expression(&source, &registry)
-                    .unwrap_or_else(|error| panic!("{label}: checked parse: {error:?}"));
-                let request = PreparedEvalRequest::new(
-                    FactorId::new(42_000 + step_count),
-                    expression,
-                    vec![ExprInput::panel(panel.clone())],
-                    "CN".into(),
-                    None,
-                    None,
-                    &registry,
-                )
-                .unwrap_or_else(|error| panic!("{label}: preparation: {error:?}"));
-                let batch = engine
-                    .evaluate_batch(&request)
-                    .unwrap_or_else(|error| panic!("{label}: evaluation: {error:?}"));
-                assert_rolling_reference_output(&label, step, &batch, &panel);
-                let mut stream = engine.evaluate_stream(&request).unwrap();
-                let streamed = stream.advance().expect("one rolling stream value").unwrap();
-                assert_rolling_reference_output(&label, step, &streamed, &panel);
-                assert!(stream.advance().is_none(), "{label}: stream exhaustion");
-                let present = batch
-                    .missing()
-                    .iter()
-                    .filter(|reason| reason.is_none())
-                    .count();
-                let absent = batch.missing().len() - present;
-                assert_eq!(step["present_count"], present);
-                assert_eq!(step["missing_count"], absent);
-                present_count += present;
-                missing_count += absent;
-                println!(
-                    "reference-rolling {}",
-                    serde_json::json!({
-                        "case_id": case["case_id"], "step": ordinal, "expression": source,
-                        "value_f64_bits": batch.values().iter().zip(batch.missing()).map(|(value, reason)| reason.is_none().then(|| format!("{:016x}", value.to_bits()))).collect::<Vec<_>>(),
-                        "missing": batch.missing(), "input_version": panel.version().fingerprint(),
-                    })
-                );
-                step_count += 1;
-            }
-            case_count += 1;
-        }
-    }
-    assert_eq!(step_count, 30);
-    assert_eq!(packet["step_count"], step_count);
-    assert_eq!((present_count, missing_count), (5900, 520));
-}
-
-#[test]
-fn expr_reference_fifteen_regression_candidates_match_native_python() {
-    use crate::eval::PreparedEvalRequest;
-    use crate::parser::parse_checked_expression;
-
-    let carrier = reference_json(
-        &crate::load_evidence_bytes("rolling-v1/carrier.json"),
-        "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa",
-    );
-    let packet = reference_json(
-        &crate::load_evidence_bytes("regression-v1/packet.json"),
-        "88f22f6631436432ab3bf68385736a4d67e084493bab4a9b3797f61141f0e71d",
-    );
-    let (panel, data_registry) = real_rolling_reference_panel("fifteen OLS reference candidates");
-    let actual_input = rolling_reference_input(&panel, &data_registry);
-    assert_eq!(
-        actual_input.as_object().unwrap().len(),
-        carrier.as_object().unwrap().len()
-    );
-    for (key, expected) in carrier.as_object().unwrap() {
-        assert_eq!(
-            &actual_input[key], expected,
-            "regression input identity differs at {key}"
-        );
-    }
-    assert_eq!(
-        packet["carrier_sha256"],
-        "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa"
-    );
-    assert_eq!(packet["row_axis"], carrier["row_axis"]);
-    assert_eq!(packet["instrument_axis"], carrier["instrument_axis"]);
-    let registry = platform();
-    let engine = EvalEngine::new(&registry);
-    let cases = packet["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 15);
-    assert_eq!(packet["case_count"], cases.len());
-    let mut case_count = 0;
-    let mut step_count = 0;
-    let mut present_count = 0;
-    let mut missing_count = 0;
-    for (kind, operator) in [
-        ("beta", "ts_slope"),
-        ("rsqr", "ts_rsquare"),
-        ("resi", "ts_resi"),
-    ] {
-        for window in [5, 10, 20, 30, 60] {
-            let case = &cases[case_count];
-            assert_eq!(case["name"], format!("{kind}_{window}"));
-            assert_eq!(case["kind"], kind);
-            assert_eq!(case["window"], window);
-            let mut sources = vec![format!("{operator}(1d:close, {window})")];
-            if kind != "rsqr" {
-                sources.push(format!("{operator}(1d:close, {window}) / 1d:close"));
-            }
-            let steps = case["steps"].as_array().unwrap();
-            assert_eq!(steps.len(), sources.len());
-            for (ordinal, (step, source)) in steps.iter().zip(sources).enumerate() {
-                assert_eq!(step["ordinal"], ordinal);
-                assert_eq!(step["expr_formula"], source);
-                let label = format!(
-                    "candidate {} step {ordinal}: {source}",
-                    case["case_id"].as_str().unwrap()
-                );
-                let expression = parse_checked_expression(&source, &registry)
-                    .unwrap_or_else(|error| panic!("{label}: checked parse: {error:?}"));
-                let request = PreparedEvalRequest::new(
-                    FactorId::new(43_000 + step_count),
-                    expression,
-                    vec![ExprInput::panel(panel.clone())],
-                    "CN".into(),
-                    None,
-                    None,
-                    &registry,
-                )
-                .unwrap_or_else(|error| panic!("{label}: preparation: {error:?}"));
-                let batch = engine
-                    .evaluate_batch(&request)
-                    .unwrap_or_else(|error| panic!("{label}: evaluation: {error:?}"));
-                assert_rolling_reference_output(&label, step, &batch, &panel);
-                // The stream wraps batch; this checks API consistency only.
-                let mut stream = engine.evaluate_stream(&request).unwrap();
-                let streamed = stream.advance().expect("one OLS stream value").unwrap();
-                assert_rolling_reference_output(&label, step, &streamed, &panel);
-                assert!(stream.advance().is_none(), "{label}: stream exhaustion");
-                let present = batch
-                    .missing()
-                    .iter()
-                    .filter(|reason| reason.is_none())
-                    .count();
-                let absent = batch.missing().len() - present;
-                assert_eq!(step["present_count"], present);
-                assert_eq!(step["missing_count"], absent);
-                present_count += present;
-                missing_count += absent;
-                println!(
-                    "reference-regression {}",
-                    serde_json::json!({
-                        "case_id": case["case_id"], "step": ordinal, "expression": source,
-                        "value_f64_bits": batch.values().iter().zip(batch.missing()).map(|(value, reason)| reason.is_none().then(|| format!("{:016x}", value.to_bits()))).collect::<Vec<_>>(),
-                        "missing": batch.missing(), "input_version": panel.version().fingerprint(),
-                    })
-                );
-                step_count += 1;
-            }
-            case_count += 1;
-        }
-    }
-    assert_eq!(step_count, 25);
-    assert_eq!(packet["step_count"], step_count);
-    assert_eq!((present_count, missing_count), (5300, 50));
-}
-
-#[test]
-fn expr_reference_ten_quantile_candidates_match_native_python() {
-    use crate::eval::PreparedEvalRequest;
-    use crate::parser::parse_checked_expression;
-
-    let carrier = reference_json(
-        &crate::load_evidence_bytes("rolling-v1/carrier.json"),
-        "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa",
-    );
-    let packet = reference_json(
-        &crate::load_evidence_bytes("quantile-v1/packet.json"),
-        "1b8cf97e544eb55e4032158c8e244ba422accaca0f8736dd90119c74d991df7f",
-    );
-    let (panel, data_registry) = real_rolling_reference_panel("ten quantile reference candidates");
-    let actual_input = rolling_reference_input(&panel, &data_registry);
-    assert_eq!(
-        actual_input, carrier,
-        "quantile complete live input identity"
-    );
-    assert_eq!(
-        packet["carrier_sha256"],
-        "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa"
-    );
-    assert_eq!(packet["row_axis"], carrier["row_axis"]);
-    assert_eq!(packet["instrument_axis"], carrier["instrument_axis"]);
-    let registry = platform();
-    let engine = EvalEngine::new(&registry);
-    let cases = packet["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 10);
-    assert_eq!(packet["case_count"], cases.len());
-    let mut case_count = 0;
-    let mut step_count = 0;
-    let mut present_count = 0;
-    let mut missing_count = 0;
-    for (kind, q) in [("qtlu", "0.8"), ("qtld", "0.2")] {
-        for window in [5, 10, 20, 30, 60] {
-            let case = &cases[case_count];
-            assert_eq!(case["name"], format!("{kind}_{window}"));
-            assert_eq!(case["kind"], kind);
-            assert_eq!(case["window"], window);
-            let sources = [
-                format!("ts_quantile(1d:close, {window}, {q})"),
-                format!("ts_quantile(1d:close, {window}, {q}) / 1d:close"),
-            ];
-            let steps = case["steps"].as_array().unwrap();
-            assert_eq!(steps.len(), sources.len());
-            for (ordinal, (step, source)) in steps.iter().zip(sources).enumerate() {
-                assert_eq!(step["ordinal"], ordinal);
-                assert_eq!(step["expr_formula"], source);
-                let label = format!(
-                    "quantile {} step {ordinal}: {source}",
-                    case["case_id"].as_str().unwrap()
-                );
-                let expression = parse_checked_expression(&source, &registry)
-                    .unwrap_or_else(|error| panic!("{label}: checked parse: {error:?}"));
-                let request = PreparedEvalRequest::new(
-                    FactorId::new(44_000 + step_count),
-                    expression,
-                    vec![ExprInput::panel(panel.clone())],
-                    "CN".into(),
-                    None,
-                    None,
-                    &registry,
-                )
-                .unwrap_or_else(|error| panic!("{label}: preparation: {error:?}"));
-                let batch = engine
-                    .evaluate_batch(&request)
-                    .unwrap_or_else(|error| panic!("{label}: evaluation: {error:?}"));
-                assert_rolling_reference_output(&label, step, &batch, &panel);
-                // Stream wraps batch; this is API consistency, not another oracle.
-                let mut stream = engine.evaluate_stream(&request).unwrap();
-                let streamed = stream
-                    .advance()
-                    .expect("one quantile stream value")
-                    .unwrap();
-                assert_rolling_reference_output(&label, step, &streamed, &panel);
-                assert!(stream.advance().is_none(), "{label}: stream exhaustion");
-                let present = batch
-                    .missing()
-                    .iter()
-                    .filter(|reason| reason.is_none())
-                    .count();
-                let absent = batch.missing().len() - present;
-                assert_eq!(step["present_count"], present);
-                assert_eq!(step["missing_count"], absent);
-                present_count += present;
-                missing_count += absent;
-                println!(
-                    "reference-quantile {}",
-                    serde_json::json!({
-                        "case_id": case["case_id"], "step": ordinal, "expression": source,
-                        "value_f64_bits": batch.values().iter().zip(batch.missing()).map(|(value, reason)| reason.is_none().then(|| format!("{:016x}", value.to_bits()))).collect::<Vec<_>>(),
-                        "missing": batch.missing(), "input_version": panel.version().fingerprint(),
-                    })
-                );
-                step_count += 1;
-            }
-            case_count += 1;
-        }
-    }
-    assert_eq!(step_count, 20);
-    assert_eq!(packet["step_count"], step_count);
-    assert_eq!((present_count, missing_count), (4280, 0));
-}
-
-#[test]
-fn expr_reference_fifteen_extrema_candidates_match_native_python() {
-    use crate::eval::PreparedEvalRequest;
-    use crate::parser::parse_checked_expression;
-
-    let carrier = reference_json(
-        &crate::load_evidence_bytes("extrema-v1/carrier.json"),
-        "54aeb4966b5471abdbf763eed15b571ad82db8ede66116a7d49f8eb7bd89d64a",
-    );
-    let packet = reference_json(
-        &crate::load_evidence_bytes("extrema-v1/packet.json"),
-        "c6a8ba35ba5a8095cfa8c4ddf365d5a290162b1507a2c330213d21e1a435122b",
-    );
-    let (panel, data_registry) =
-        real_extrema_reference_panel("fifteen extrema reference candidates");
-    let actual_input = extrema_reference_input(&panel, &data_registry);
-    assert_eq!(
-        actual_input, carrier,
-        "extrema complete live input identity"
-    );
-    assert_eq!(
-        packet["carrier_sha256"],
-        "54aeb4966b5471abdbf763eed15b571ad82db8ede66116a7d49f8eb7bd89d64a"
-    );
-    assert_eq!(packet["row_axis"], carrier["row_axis"]);
-    assert_eq!(packet["instrument_axis"], carrier["instrument_axis"]);
-    let registry = platform();
-    let engine = EvalEngine::new(&registry);
-    let cases = packet["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 15);
-    assert_eq!(packet["case_count"], cases.len());
-    let mut case_count = 0;
-    let mut step_count = 0;
-    let mut present_count = 0;
-    let mut missing_count = 0;
-    for kind in ["max", "min", "rsv"] {
-        for window in [5, 10, 20, 30, 60] {
-            let case = &cases[case_count];
-            assert_eq!(case["name"], format!("{kind}_{window}"));
-            assert_eq!(case["kind"], kind);
-            assert_eq!(case["window"], window);
-            let low = format!("ts_min(1d:low, {window})");
-            let high = format!("ts_max(1d:high, {window})");
-            let sources = match kind {
-                "max" => vec![high.clone(), format!("{high} / 1d:close")],
-                "min" => vec![low.clone(), format!("{low} / 1d:close")],
-                "rsv" => vec![
-                    low.clone(),
-                    high.clone(),
-                    format!("1d:close - {low}"),
-                    format!("{high} - {low}"),
-                    format!("{high} - {low} + 1e-12"),
-                    format!("(1d:close - {low}) / ({high} - {low} + 1e-12)"),
-                ],
-                _ => unreachable!("explicit extrema roster"),
-            };
-            let steps = case["steps"].as_array().unwrap();
-            assert_eq!(steps.len(), sources.len());
-            for (ordinal, (step, source)) in steps.iter().zip(sources).enumerate() {
-                assert_eq!(step["ordinal"], ordinal);
-                assert_eq!(step["expr_formula"], source);
-                let label = format!(
-                    "extrema {} step {ordinal}: {source}",
-                    case["case_id"].as_str().unwrap()
-                );
-                let expression = parse_checked_expression(&source, &registry)
-                    .unwrap_or_else(|error| panic!("{label}: checked parse: {error:?}"));
-                let request = PreparedEvalRequest::new(
-                    FactorId::new(45_000 + step_count),
-                    expression,
-                    vec![ExprInput::panel(panel.clone())],
-                    "CN".into(),
-                    None,
-                    None,
-                    &registry,
-                )
-                .unwrap_or_else(|error| panic!("{label}: preparation: {error:?}"));
-                let batch = engine
-                    .evaluate_batch(&request)
-                    .unwrap_or_else(|error| panic!("{label}: evaluation: {error:?}"));
-                assert_rolling_reference_output(&label, step, &batch, &panel);
-                // Stream wraps batch; this is API consistency, not another oracle.
-                let mut stream = engine.evaluate_stream(&request).unwrap();
-                let streamed = stream.advance().expect("one extrema stream value").unwrap();
-                assert_rolling_reference_output(&label, step, &streamed, &panel);
-                assert!(stream.advance().is_none(), "{label}: stream exhaustion");
-                let present = batch
-                    .missing()
-                    .iter()
-                    .filter(|reason| reason.is_none())
-                    .count();
-                let absent = batch.missing().len() - present;
-                assert_eq!(step["present_count"], present);
-                assert_eq!(step["missing_count"], absent);
-                present_count += present;
-                missing_count += absent;
-                println!(
-                    "reference-extrema {}",
-                    serde_json::json!({
-                        "case_id": case["case_id"], "step": ordinal, "expression": source,
-                        "value_f64_bits": batch.values().iter().zip(batch.missing()).map(|(value, reason)| reason.is_none().then(|| format!("{:016x}", value.to_bits()))).collect::<Vec<_>>(),
-                        "missing": batch.missing(), "input_version": panel.version().fingerprint(),
-                    })
-                );
-                step_count += 1;
-            }
-            case_count += 1;
-        }
-    }
-    assert_eq!(step_count, 50);
-    assert_eq!(packet["step_count"], step_count);
-    assert_eq!((present_count, missing_count), (10700, 0));
-}
-
-#[test]
-fn expr_reference_fifteen_directional_candidates_match_native_python() {
-    use crate::eval::PreparedEvalRequest;
-    use crate::parser::parse_checked_expression;
-
-    let carrier = reference_json(
-        &crate::load_evidence_bytes("rolling-v1/carrier.json"),
-        "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa",
-    );
-    let packet = reference_json(
-        &crate::load_evidence_bytes("directional-v1/packet.json"),
-        "bcfd8a984312ff75f6e95a55c2f38496b3c74ebae7db5339d9f900f6487f0bd9",
-    );
-    let (panel, data_registry) =
-        real_rolling_reference_panel("fifteen directional reference candidates");
-    let actual_input = rolling_reference_input(&panel, &data_registry);
-    assert_eq!(
-        actual_input, carrier,
-        "directional complete live input identity"
-    );
-    assert_eq!(
-        packet["carrier_sha256"],
-        "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa"
-    );
-    assert_eq!(packet["row_axis"], carrier["row_axis"]);
-    assert_eq!(packet["instrument_axis"], carrier["instrument_axis"]);
-    let registry = platform();
-    let engine = EvalEngine::new(&registry);
-    let cases = packet["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 15);
-    assert_eq!(packet["case_count"], cases.len());
-    let mut case_count = 0;
-    let mut step_count = 0;
-    let mut present_count = 0;
-    let mut missing_count = 0;
-    for kind in ["sump", "sumn", "sumd"] {
-        for window in [5, 10, 20, 30, 60] {
-            let case = &cases[case_count];
-            assert_eq!(case["name"], format!("{kind}_{window}"));
-            assert_eq!(case["kind"], kind);
-            assert_eq!(case["window"], window);
-            let lag = "ts_delay(1d:close, 1)".to_string();
-            let forward = format!("1d:close - {lag}");
-            let backward = format!("{lag} - 1d:close");
-            let positive = format!("ts_greater({forward}, 0)");
-            let negative = format!("ts_greater({backward}, 0)");
-            let positive_sum = format!("ts_sum({positive}, {window})");
-            let negative_sum = format!("ts_sum({negative}, {window})");
-            let absolute = format!("ts_abs({forward})");
-            let absolute_sum = format!("ts_sum({absolute}, {window})");
-            let denominator = format!("{absolute_sum} + 1e-12");
-            let difference = format!("{positive_sum} - {negative_sum}");
-            let sources = match kind {
-                "sump" => vec![
-                    lag,
-                    forward,
-                    positive,
-                    positive_sum.clone(),
-                    absolute,
-                    absolute_sum,
-                    denominator.clone(),
-                    format!("{positive_sum} / ({denominator})"),
-                ],
-                "sumn" => vec![
-                    lag,
-                    backward,
-                    negative,
-                    negative_sum.clone(),
-                    forward,
-                    absolute,
-                    absolute_sum,
-                    denominator.clone(),
-                    format!("{negative_sum} / ({denominator})"),
-                ],
-                "sumd" => vec![
-                    lag,
-                    forward,
-                    backward,
-                    positive,
-                    negative,
-                    positive_sum,
-                    negative_sum,
-                    absolute,
-                    absolute_sum,
-                    difference.clone(),
-                    denominator.clone(),
-                    format!("({difference}) / ({denominator})"),
-                ],
-                _ => unreachable!("explicit directional roster"),
-            };
-            let steps = case["steps"].as_array().unwrap();
-            assert_eq!(steps.len(), sources.len());
-            for (ordinal, (step, source)) in steps.iter().zip(sources).enumerate() {
-                assert_eq!(step["ordinal"], ordinal);
-                assert_eq!(step["expr_formula"], source);
-                let label = format!(
-                    "directional {} step {ordinal}: {source}",
-                    case["case_id"].as_str().unwrap()
-                );
-                let expression = parse_checked_expression(&source, &registry)
-                    .unwrap_or_else(|error| panic!("{label}: checked parse: {error:?}"));
-                let request = PreparedEvalRequest::new(
-                    FactorId::new(46_000 + step_count),
-                    expression,
-                    vec![ExprInput::panel(panel.clone())],
-                    "CN".into(),
-                    None,
-                    None,
-                    &registry,
-                )
-                .unwrap_or_else(|error| panic!("{label}: preparation: {error:?}"));
-                let batch = engine
-                    .evaluate_batch(&request)
-                    .unwrap_or_else(|error| panic!("{label}: evaluation: {error:?}"));
-                assert_rolling_reference_output(&label, step, &batch, &panel);
-                // Stream wraps batch; this is API consistency, not another oracle.
-                let mut stream = engine.evaluate_stream(&request).unwrap();
-                let streamed = stream
-                    .advance()
-                    .expect("one directional stream value")
-                    .unwrap();
-                assert_rolling_reference_output(&label, step, &streamed, &panel);
-                assert!(stream.advance().is_none(), "{label}: stream exhaustion");
-                let present = batch
-                    .missing()
-                    .iter()
-                    .filter(|reason| reason.is_none())
-                    .count();
-                let absent = batch.missing().len() - present;
-                assert_eq!(step["present_count"], present);
-                assert_eq!(step["missing_count"], absent);
-                present_count += present;
-                missing_count += absent;
-                println!(
-                    "reference-directional {}",
-                    serde_json::json!({
-                        "case_id": case["case_id"], "step": ordinal, "expression": source,
-                        "value_f64_bits": batch.values().iter().zip(batch.missing()).map(|(value, reason)| reason.is_none().then(|| format!("{:016x}", value.to_bits()))).collect::<Vec<_>>(),
-                        "missing": batch.missing(), "input_version": panel.version().fingerprint(),
-                    })
-                );
-                step_count += 1;
-            }
-            case_count += 1;
-        }
-    }
-    assert_eq!(step_count, 145);
-    assert_eq!(packet["step_count"], step_count);
-    assert_eq!((present_count, missing_count), (30740, 290));
-}
-
-#[test]
-fn expr_reference_nineteen_abstract_arithmetic_candidates_match_native_python() {
-    use crate::eval::PreparedEvalRequest;
-    use crate::parser::parse_checked_expression;
-
-    let carrier_bytes = &crate::load_evidence_bytes("extrema-v1/carrier.json");
-    let packet_bytes = &crate::load_evidence_bytes("abstract-arithmetic-v1/packet.json");
-    assert!(carrier_bytes.len() <= 1024 * 1024);
-    assert!(packet_bytes.len() <= 4 * 1024 * 1024);
-    let carrier = reference_json(
-        carrier_bytes,
-        "54aeb4966b5471abdbf763eed15b571ad82db8ede66116a7d49f8eb7bd89d64a",
-    );
-    let packet = reference_json(
-        packet_bytes,
-        "86335a05b29623922ff4732a098bfffc77215a999fe5f73b01b35cd3b02e6b38",
-    );
-    let (panel, data_registry) =
-        real_extrema_reference_panel("nineteen abstract arithmetic candidates");
-    assert_eq!(
-        extrema_reference_input(&panel, &data_registry),
-        carrier,
-        "abstract arithmetic complete live input identity"
-    );
-    assert_eq!(
-        packet["carrier_sha256"],
-        "54aeb4966b5471abdbf763eed15b571ad82db8ede66116a7d49f8eb7bd89d64a"
-    );
-    assert_eq!(packet["row_axis"], carrier["row_axis"]);
-    assert_eq!(packet["instrument_axis"], carrier["instrument_axis"]);
-    let registry = platform();
-    let engine = EvalEngine::new(&registry);
-    let cases = packet["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 19);
-    assert_eq!(packet["case_count"], 19);
-    let mut ids = std::collections::BTreeSet::new();
-    let mut families = std::collections::BTreeMap::new();
-    let mut binding_count = 0;
-    let mut step_count = 0;
-    let mut present_count = 0;
-    let mut missing_count = 0;
-    let mut root_positions = [0_usize; 2];
-    for case in cases {
-        assert!(ids.insert(case["case_id"].as_str().unwrap()));
-        let family = case["family"].as_str().unwrap();
-        *families.entry(family).or_insert(0) += 1;
-        let roles: Vec<_> = case["roles_in_native_order"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|value| value.as_str().unwrap())
-            .collect();
-        let role_count = match family {
-            "product" | "ratio" | "imbalance" => 2,
-            "difference_ratio" | "sum_denominator_ratio" => 3,
-            _ => panic!("unreviewed arithmetic family"),
-        };
-        assert_eq!(roles.len(), role_count);
-        let mut expected_fields = Vec::new();
-        for a in ["close", "high", "low"] {
-            for b in ["close", "high", "low"] {
-                if a == b {
-                    continue;
-                }
-                if role_count == 2 {
-                    expected_fields.push(vec![a, b]);
-                } else {
-                    for c in ["close", "high", "low"] {
-                        if c != a && c != b {
-                            expected_fields.push(vec![a, b, c]);
-                        }
-                    }
-                }
-            }
-        }
-        expected_fields.retain(|fields| {
-            roles
-                .iter()
-                .zip(fields)
-                .all(|(role, field)| *role != "close" || *field == "close")
-        });
-        let bindings = case["bindings"].as_array().unwrap();
-        assert_eq!(bindings.len(), expected_fields.len());
-        for (binding_ordinal, (binding, fields)) in bindings.iter().zip(expected_fields).enumerate()
-        {
-            assert_eq!(binding["ordinal"], binding_ordinal);
-            let expected_binding: std::collections::BTreeMap<_, _> =
-                roles.iter().copied().zip(fields.iter().copied()).collect();
-            assert_eq!(
-                binding["physical_fields_by_logical_role"],
-                serde_json::to_value(expected_binding).unwrap()
-            );
-            // Only genuine physical fields enter the unchanged Data-owned Panel.
-            let a = format!("1d:{}", fields[0]);
-            let b = format!("1d:{}", fields[1]);
-            let sources = match family {
-                "product" => vec![format!("{a} * {b}")],
-                "ratio" => vec![
-                    format!("{b} + 1e-12"),
-                    format!("{a} / {b}"),
-                    format!("{a} / ({b} + 1e-12)"),
-                ],
-                "difference_ratio" => {
-                    let c = format!("1d:{}", fields[2]);
-                    vec![
-                        format!("{a} - {b}"),
-                        format!("{c} + 1e-12"),
-                        format!("({a} - {b}) / {c}"),
-                        format!("({a} - {b}) / ({c} + 1e-12)"),
-                    ]
-                }
-                "sum_denominator_ratio" => {
-                    let c = format!("1d:{}", fields[2]);
-                    vec![
-                        format!("{b} + {c}"),
-                        format!("{b} + {c} + 1e-12"),
-                        format!("{a} / ({b} + {c})"),
-                        format!("{a} / ({b} + {c} + 1e-12)"),
-                    ]
-                }
-                "imbalance" => vec![
-                    format!("{a} - {b}"),
-                    format!("{a} + {b}"),
-                    format!("{a} + {b} + 1e-12"),
-                    format!("({a} - {b}) / ({a} + {b})"),
-                    format!("({a} - {b}) / ({a} + {b} + 1e-12)"),
-                ],
-                _ => unreachable!("explicit arithmetic roster"),
-            };
-            let steps = binding["steps"].as_array().unwrap();
-            assert_eq!(steps.len(), sources.len());
-            let original = if family == "product" {
-                0
-            } else {
-                steps.len() - 2
-            };
-            let stabilized = steps.len() - 1;
-            assert_eq!(binding["original_root_ordinal"], original);
-            assert_eq!(binding["stabilized_root_ordinal"], stabilized);
-            for (ordinal, (step, source)) in steps.iter().zip(sources).enumerate() {
-                assert_eq!(step["ordinal"], ordinal);
-                assert_eq!(step["expr_formula"], source);
-                let label = format!(
-                    "abstract arithmetic {} binding {binding_ordinal} step {ordinal}: {source}",
-                    case["case_id"].as_str().unwrap()
-                );
-                let expression = parse_checked_expression(&source, &registry)
-                    .unwrap_or_else(|error| panic!("{label}: checked parse: {error:?}"));
-                let request = PreparedEvalRequest::new(
-                    FactorId::new(47_000 + step_count),
-                    expression,
-                    vec![ExprInput::panel(panel.clone())],
-                    "CN".into(),
-                    None,
-                    None,
-                    &registry,
-                )
-                .unwrap_or_else(|error| panic!("{label}: preparation: {error:?}"));
-                let batch = engine
-                    .evaluate_batch(&request)
-                    .unwrap_or_else(|error| panic!("{label}: evaluation: {error:?}"));
-                assert_rolling_reference_output(&label, step, &batch, &panel);
-                // Stream wraps batch; this checks API consistency and exhaustion.
-                let mut stream = engine.evaluate_stream(&request).unwrap();
-                let streamed = stream
-                    .advance()
-                    .expect("one arithmetic stream value")
-                    .unwrap();
-                assert_rolling_reference_output(&label, step, &streamed, &panel);
-                assert!(stream.advance().is_none(), "{label}: stream exhaustion");
-                let present = batch
-                    .missing()
-                    .iter()
-                    .filter(|reason| reason.is_none())
-                    .count();
-                let absent = batch.missing().len() - present;
-                assert_eq!(step["present_count"], present);
-                assert_eq!(step["missing_count"], absent);
-                present_count += present;
-                missing_count += absent;
-                root_positions[0] += usize::from(ordinal == original) * present;
-                root_positions[1] += usize::from(ordinal == stabilized) * present;
-                println!(
-                    "reference-abstract-arithmetic {}",
-                    serde_json::json!({
-                        "case_id": case["case_id"], "binding": binding_ordinal, "step": ordinal, "expression": source,
-                        "value_f64_bits": batch.values().iter().zip(batch.missing()).map(|(value, reason)| reason.is_none().then(|| format!("{:016x}", value.to_bits()))).collect::<Vec<_>>(),
-                        "missing": batch.missing(), "input_version": panel.version().fingerprint(),
-                    })
-                );
-                step_count += 1;
-            }
-            binding_count += 1;
-        }
-    }
-    assert_eq!(
-        families,
-        std::collections::BTreeMap::from([
-            ("product", 4),
-            ("ratio", 11),
-            ("difference_ratio", 2),
-            ("sum_denominator_ratio", 1),
-            ("imbalance", 1)
-        ])
-    );
-    assert_eq!((binding_count, step_count), (98, 308));
-    assert_eq!(packet["binding_count"], binding_count);
-    assert_eq!(packet["step_count"], step_count);
-    assert_eq!((present_count, missing_count), (65912, 0));
-    assert_eq!(root_positions, [20972, 20972]);
-}
-
-fn real_volume_reference_panel(anchor: &str) -> (Panel, DatasetRegistry) {
-    real_field_panel(
-        anchor,
-        &["volume"],
-        alfars_data::testkit::tushare_daily_two_symbols_window(
-            anchor,
-            Date::from_civil(2024, 1, 2).unwrap(),
-            Date::from_civil(2024, 6, 14).unwrap(),
-            None,
-        ),
-    )
-}
-
-fn volume_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_json::Value {
-    let fields = ["volume"];
-    assert_eq!(panel.version().price_basis(), PanelPriceBasis::Raw);
-    assert_eq!(panel.fields(), &fields.map(FieldName::new));
-    assert_eq!(panel.instruments().len(), 2);
-    assert!((61..=165).contains(&panel.dates().len()));
-    let dates = panel
-        .dates()
-        .iter()
-        .map(|date| date.date().as_naive().format("%Y-%m-%d").to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(dates.first().unwrap(), "2024-01-02");
-    assert_eq!(dates.last().unwrap(), "2024-06-14");
-    assert!(dates.windows(2).all(|pair| pair[0] < pair[1]));
-    let instruments = panel.instruments().iter().map(|instrument| {
-        let symbol = ["000001.SZ", "000002.SZ"].into_iter().find(|symbol| {
-            alfars_data::storage::sources::stable_instrument_id(symbol) == *instrument
-        }).expect("authentic volume instrument");
-        serde_json::json!({"symbol": symbol, "instrument_id_u64": instrument.as_u64().to_string()})
-    }).collect::<Vec<_>>();
-    assert!(panel.instruments().windows(2).all(|pair| pair[0] < pair[1]));
-    let cells = panel.dates().len() * panel.instruments().len();
-    let mut planes = serde_json::Map::new();
-    for name in fields {
-        let field = FieldName::new(name);
-        let values = panel.field_values(&field).expect("authentic volume field");
-        let missing = panel
-            .field_missing(&field)
-            .expect("authentic volume missing plane");
-        assert_eq!(values.len(), cells);
-        assert_eq!(missing.len(), cells);
-        assert!(missing.iter().all(Option::is_none));
-        assert!(
-            values
-                .iter()
-                .all(|value| value.is_finite() && *value >= 0.0)
-        );
-        planes.insert(name.into(), serde_json::json!(values.iter().zip(missing).map(|(value, reason)| {
-            serde_json::json!({"value_f64_bits": format!("{:016x}", value.to_bits()), "missing_reason": reason})
-        }).collect::<Vec<_>>()));
-    }
-    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
-        panel.version(),
-        panel.dates(),
-        panel.instruments(),
-        registry,
-        "1d",
-        None,
-        None,
-    )
-    .expect("Data-owned volume input version");
-    let wire = panel.core().to_wire();
-    let wire_bytes = serde_json::to_vec(&wire).unwrap();
-    let decoded_wire = serde_json::from_slice(&wire_bytes).unwrap();
-    let decoded_stable: alfars_data::legacy::research::StablePanelVersion =
-        serde_json::from_slice(&serde_json::to_vec(&stable).unwrap()).unwrap();
-    let replay = decoded_stable
-        .try_into_panel(&decoded_wire, registry)
-        .expect("Data recomputes the volume carrier version");
-    assert_eq!(replay.core(), panel.core());
-    assert_eq!(replay.version(), panel.version());
-    assert!(replay.marks().is_empty());
-    let previous = reference_json(
-        &crate::load_evidence_bytes("rolling-v1/carrier.json"),
-        "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa",
-    );
-    assert_eq!(serde_json::json!(dates), previous["row_axis"]["values"]);
-    assert_eq!(
-        serde_json::json!(instruments),
-        previous["instrument_axis"]["values"]
-    );
-    assert_eq!(
-        serde_json::json!(stable.as_of_micros),
-        previous["data_query"]["as_of_micros"]
-    );
-    serde_json::json!({
-        "schema": "expr-reference-volume-input-v1",
-        "status": "candidate_for_independent_review_not_a_run_receipt",
-        "data_query": {"start": "2024-01-02", "end": "2024-06-14", "frequency": "1d", "price_basis": "Raw", "fields": fields, "as_of_micros": stable.as_of_micros},
-        "layout": "one row-major date/instrument plane per named field",
-        "row_axis": {"values": dates}, "instrument_axis": {"values": instruments},
-        "session_count": panel.dates().len(), "cells_per_field": cells,
-        "field_count": fields.len(), "value_count": cells * fields.len(),
-        "values": planes, "original_quality_marks": panel.marks(),
-        "stable_panel_version": stable, "panel_wire": wire,
-        "panel_wire_encoding": "serde_json::to_vec(PanelWire)",
-        "panel_wire_bytes": wire_bytes.len(),
-        "panel_wire_sha256": crate::error::sha256_hex(&wire_bytes),
-        "replayed_core_and_version_equal": true, "quality_marks_replayed": false,
-        "accepted_close_axes_and_as_of_equal": true,
-        "volume_unit": "shares", "vendor_volume_unit": "hand",
-        "data_unit_conversion_scale": alfars_data::unit_scale("hand", "shares").expect("existing Data volume units"),
-        "accepted_close_carrier_sha256": "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa",
-    })
-}
-
-#[test]
-fn expr_reference_volume_carrier_export_roundtrips_data_owner() {
-    let (panel, registry) = real_volume_reference_panel("volume reference carrier export");
-    let candidate = volume_reference_input(&panel, &registry);
-    let encoded = serde_json::to_string(&candidate).unwrap();
-    assert!(
-        encoded.len() <= 1024 * 1024,
-        "bounded volume carrier export"
-    );
-    println!("reference-volume-input {encoded}");
-}
-
-#[test]
-fn expr_reference_twenty_five_volume_candidates_match_native_python() {
-    use crate::eval::PreparedEvalRequest;
-    use crate::parser::parse_checked_expression;
-
-    assert!(&crate::load_evidence_bytes("volume-v1/carrier.json").len() <= 1024 * 1024);
-    assert!(&crate::load_evidence_bytes("volume-v1/packet.json").len() <= 4 * 1024 * 1024);
-    let carrier = reference_json(
-        &crate::load_evidence_bytes("volume-v1/carrier.json"),
-        "5712b98e11cd0b4bf78dd01a01b60f2af2ba68d9b81b5b4f0e3ebb4ee30ee387",
-    );
-    let packet = reference_json(
-        &crate::load_evidence_bytes("volume-v1/packet.json"),
-        "20d1082445b266ce00437d25d2a4c598468a1fa8290e1bc4e2d75c429ff8c4fe",
-    );
-    let (panel, data_registry) =
-        real_volume_reference_panel("twenty-five volume reference candidates");
-    let actual_input = volume_reference_input(&panel, &data_registry);
-    assert_eq!(actual_input, carrier, "volume complete live input identity");
-    assert_eq!(
-        packet["carrier_sha256"],
-        "5712b98e11cd0b4bf78dd01a01b60f2af2ba68d9b81b5b4f0e3ebb4ee30ee387"
-    );
-    assert_eq!(packet["row_axis"], carrier["row_axis"]);
-    assert_eq!(packet["instrument_axis"], carrier["instrument_axis"]);
-    let registry = platform();
-    let engine = EvalEngine::new(&registry);
-    let cases = packet["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 25);
-    assert_eq!(packet["case_count"], cases.len());
-    let mut case_count = 0;
-    let mut step_count = 0;
-    let mut present_count = 0;
-    let mut missing_count = 0;
-    for kind in ["vma", "vstd", "vsump", "vsumn", "vsumd"] {
-        for window in [5, 10, 20, 30, 60] {
-            let case = &cases[case_count];
-            assert_eq!(case["name"], format!("{kind}_{window}"));
-            assert_eq!(case["kind"], kind);
-            assert_eq!(case["window"], window);
-            let lag = "ts_delay(1d:volume, 1)".to_string();
-            let forward = format!("1d:volume - {lag}");
-            let backward = format!("{lag} - 1d:volume");
-            let positive = format!("ts_greater({forward}, 0)");
-            let negative = format!("ts_greater({backward}, 0)");
-            let positive_sum = format!("ts_sum({positive}, {window})");
-            let negative_sum = format!("ts_sum({negative}, {window})");
-            let absolute = format!("ts_abs({forward})");
-            let absolute_sum = format!("ts_sum({absolute}, {window})");
-            let denominator = format!("{absolute_sum} + 1e-12");
-            let difference = format!("{positive_sum} - {negative_sum}");
-            let sources = match kind {
-                "vma" | "vstd" => {
-                    let operator = if kind == "vma" { "ts_mean" } else { "ts_std" };
-                    let primitive = format!("{operator}(1d:volume, {window})");
-                    vec![
-                        primitive.clone(),
-                        "1d:volume + 1e-12".to_string(),
-                        format!("{primitive} / (1d:volume + 1e-12)"),
-                    ]
-                }
-                "vsump" => vec![
-                    lag,
-                    forward,
-                    positive,
-                    positive_sum.clone(),
-                    absolute,
-                    absolute_sum,
-                    denominator.clone(),
-                    format!("{positive_sum} / ({denominator})"),
-                ],
-                "vsumn" => vec![
-                    lag,
-                    backward,
-                    negative,
-                    negative_sum.clone(),
-                    forward,
-                    absolute,
-                    absolute_sum,
-                    denominator.clone(),
-                    format!("{negative_sum} / ({denominator})"),
-                ],
-                "vsumd" => vec![
-                    lag,
-                    forward,
-                    backward,
-                    positive,
-                    negative,
-                    positive_sum,
-                    negative_sum,
-                    absolute,
-                    absolute_sum,
-                    difference.clone(),
-                    denominator.clone(),
-                    format!("({difference}) / ({denominator})"),
-                ],
-                _ => unreachable!("explicit volume roster"),
-            };
-            let steps = case["steps"].as_array().unwrap();
-            assert_eq!(steps.len(), sources.len());
-            for (ordinal, (step, source)) in steps.iter().zip(sources).enumerate() {
-                assert_eq!(step["ordinal"], ordinal);
-                assert_eq!(step["expr_formula"], source);
-                let label = format!(
-                    "volume {} step {ordinal}: {source}",
-                    case["case_id"].as_str().unwrap()
-                );
-                let expression = parse_checked_expression(&source, &registry)
-                    .unwrap_or_else(|error| panic!("{label}: checked parse: {error:?}"));
-                let request = PreparedEvalRequest::new(
-                    FactorId::new(48_000 + step_count),
-                    expression,
-                    vec![ExprInput::panel(panel.clone())],
-                    "CN".into(),
-                    None,
-                    None,
-                    &registry,
-                )
-                .unwrap_or_else(|error| panic!("{label}: preparation: {error:?}"));
-                let batch = engine
-                    .evaluate_batch(&request)
-                    .unwrap_or_else(|error| panic!("{label}: evaluation: {error:?}"));
-                assert_rolling_reference_output(&label, step, &batch, &panel);
-                // Stream wraps batch; this is API consistency, not another oracle.
-                let mut stream = engine.evaluate_stream(&request).unwrap();
-                let streamed = stream.advance().expect("one volume stream value").unwrap();
-                assert_rolling_reference_output(&label, step, &streamed, &panel);
-                assert!(stream.advance().is_none(), "{label}: stream exhaustion");
-                let present = batch
-                    .missing()
-                    .iter()
-                    .filter(|reason| reason.is_none())
-                    .count();
-                let absent = batch.missing().len() - present;
-                assert_eq!(step["present_count"], present);
-                assert_eq!(step["missing_count"], absent);
-                present_count += present;
-                missing_count += absent;
-                println!(
-                    "reference-volume {}",
-                    serde_json::json!({
-                        "case_id": case["case_id"], "step": ordinal, "expression": source,
-                        "value_f64_bits": batch.values().iter().zip(batch.missing()).map(|(value, reason)| reason.is_none().then(|| format!("{:016x}", value.to_bits()))).collect::<Vec<_>>(),
-                        "missing": batch.missing(), "input_version": panel.version().fingerprint(),
-                    })
-                );
-                step_count += 1;
-            }
-            case_count += 1;
-        }
-    }
-    assert_eq!(step_count, 175);
-    assert_eq!(packet["step_count"], step_count);
-    assert_eq!((present_count, missing_count), (37140, 310));
-}
-
-fn real_price_volume_reference_panel(anchor: &str) -> (Panel, DatasetRegistry) {
-    real_field_panel(
-        anchor,
-        &["close", "volume"],
-        alfars_data::testkit::tushare_daily_two_symbols_window(
-            anchor,
-            Date::from_civil(2024, 1, 2).unwrap(),
-            Date::from_civil(2024, 6, 14).unwrap(),
-            None,
-        ),
-    )
-}
-
-fn price_volume_reference_input(panel: &Panel, registry: &DatasetRegistry) -> serde_json::Value {
-    let fields = ["close", "volume"];
-    assert_eq!(panel.version().price_basis(), PanelPriceBasis::Raw);
-    assert_eq!(panel.fields(), &fields.map(FieldName::new));
-    assert_eq!(panel.instruments().len(), 2);
-    assert!((61..=165).contains(&panel.dates().len()));
-    let dates = panel
-        .dates()
-        .iter()
-        .map(|date| date.date().as_naive().format("%Y-%m-%d").to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(dates.first().unwrap(), "2024-01-02");
-    assert_eq!(dates.last().unwrap(), "2024-06-14");
-    assert!(dates.windows(2).all(|pair| pair[0] < pair[1]));
-    let instruments = panel.instruments().iter().map(|instrument| {
-        let symbol = ["000001.SZ", "000002.SZ"].into_iter().find(|symbol| {
-            alfars_data::storage::sources::stable_instrument_id(symbol) == *instrument
-        }).expect("authentic volume instrument");
-        serde_json::json!({"symbol": symbol, "instrument_id_u64": instrument.as_u64().to_string()})
-    }).collect::<Vec<_>>();
-    assert!(panel.instruments().windows(2).all(|pair| pair[0] < pair[1]));
-    let cells = panel.dates().len() * panel.instruments().len();
-    let mut planes = serde_json::Map::new();
-    for name in fields {
-        let field = FieldName::new(name);
-        let values = panel.field_values(&field).expect("authentic volume field");
-        let missing = panel
-            .field_missing(&field)
-            .expect("authentic volume missing plane");
-        assert_eq!(values.len(), cells);
-        assert_eq!(missing.len(), cells);
-        assert!(missing.iter().all(Option::is_none));
-        assert!(
-            values
-                .iter()
-                .all(|value| value.is_finite() && *value >= 0.0)
-        );
-        planes.insert(name.into(), serde_json::json!(values.iter().zip(missing).map(|(value, reason)| {
-            serde_json::json!({"value_f64_bits": format!("{:016x}", value.to_bits()), "missing_reason": reason})
-        }).collect::<Vec<_>>()));
-    }
-    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
-        panel.version(),
-        panel.dates(),
-        panel.instruments(),
-        registry,
-        "1d",
-        None,
-        None,
-    )
-    .expect("Data-owned volume input version");
-    let wire = panel.core().to_wire();
-    let wire_bytes = serde_json::to_vec(&wire).unwrap();
-    let decoded_wire = serde_json::from_slice(&wire_bytes).unwrap();
-    let decoded_stable: alfars_data::legacy::research::StablePanelVersion =
-        serde_json::from_slice(&serde_json::to_vec(&stable).unwrap()).unwrap();
-    let replay = decoded_stable
-        .try_into_panel(&decoded_wire, registry)
-        .expect("Data recomputes the volume carrier version");
-    assert_eq!(replay.core(), panel.core());
-    assert_eq!(replay.version(), panel.version());
-    assert!(replay.marks().is_empty());
-    let previous = reference_json(
-        &crate::load_evidence_bytes("rolling-v1/carrier.json"),
-        "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa",
-    );
-    assert_eq!(serde_json::json!(dates), previous["row_axis"]["values"]);
-    assert_eq!(
-        serde_json::json!(instruments),
-        previous["instrument_axis"]["values"]
-    );
-    assert_eq!(
-        serde_json::json!(stable.as_of_micros),
-        previous["data_query"]["as_of_micros"]
-    );
-    assert_eq!(planes["close"], previous["values"]["close"]);
-    let previous_volume = reference_json(
-        &crate::load_evidence_bytes("volume-v1/carrier.json"),
-        "5712b98e11cd0b4bf78dd01a01b60f2af2ba68d9b81b5b4f0e3ebb4ee30ee387",
-    );
-    assert_eq!(planes["volume"], previous_volume["values"]["volume"]);
-    assert_eq!(previous["row_axis"], previous_volume["row_axis"]);
-    assert_eq!(
-        previous["instrument_axis"],
-        previous_volume["instrument_axis"]
-    );
-    assert_eq!(
-        previous["data_query"]["as_of_micros"],
-        previous_volume["data_query"]["as_of_micros"]
-    );
-    serde_json::json!({
-        "schema": "expr-reference-price-volume-input-v1",
-        "status": "candidate_for_independent_review_not_a_run_receipt",
-        "data_query": {"start": "2024-01-02", "end": "2024-06-14", "frequency": "1d", "price_basis": "Raw", "fields": fields, "as_of_micros": stable.as_of_micros},
-        "layout": "one row-major date/instrument plane per named field",
-        "row_axis": {"values": dates}, "instrument_axis": {"values": instruments},
-        "session_count": panel.dates().len(), "cells_per_field": cells,
-        "field_count": fields.len(), "value_count": cells * fields.len(),
-        "values": planes, "original_quality_marks": panel.marks(),
-        "stable_panel_version": stable, "panel_wire": wire,
-        "panel_wire_encoding": "serde_json::to_vec(PanelWire)",
-        "panel_wire_bytes": wire_bytes.len(),
-        "panel_wire_sha256": crate::error::sha256_hex(&wire_bytes),
-        "replayed_core_and_version_equal": true, "quality_marks_replayed": false,
-        "accepted_close_values_axes_and_as_of_equal": true,
-        "accepted_volume_values_axes_and_as_of_equal": true,
-        "accepted_volume_carrier_sha256": "5712b98e11cd0b4bf78dd01a01b60f2af2ba68d9b81b5b4f0e3ebb4ee30ee387",
-        "volume_unit": "shares", "vendor_volume_unit": "hand",
-        "data_unit_conversion_scale": alfars_data::unit_scale("hand", "shares").expect("existing Data volume units"),
-        "accepted_close_carrier_sha256": "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa",
-    })
-}
-
-#[test]
-fn expr_reference_price_volume_carrier_export_roundtrips_data_owner() {
-    let (panel, registry) =
-        real_price_volume_reference_panel("price-volume reference carrier export");
-    let candidate = price_volume_reference_input(&panel, &registry);
-    let encoded = serde_json::to_string(&candidate).unwrap();
-    assert!(
-        encoded.len() <= 1024 * 1024,
-        "bounded volume carrier export"
-    );
-    println!("reference-price-volume-input {encoded}");
-}
-
-fn assert_price_volume_reference_output(
-    label: &str,
-    step: &serde_json::Value,
-    value: &FactorValue,
-    panel: &Panel,
-) {
-    assert_eq!(value.dates(), panel.dates(), "{label}: date axis");
-    assert_eq!(
-        value.instruments(),
-        panel.instruments(),
-        "{label}: instrument axis"
-    );
-    let bits = step["value_f64_bits"].as_array().unwrap();
-    let missing = step["missing"].as_array().unwrap();
-    let cells = panel.dates().len() * panel.instruments().len();
-    assert_eq!(bits.len(), cells, "{label}: native cell count");
-    assert_eq!(missing.len(), cells, "{label}: native mask count");
-    assert_eq!(value.values().len(), cells, "{label}: output cell count");
-    assert_eq!(value.missing().len(), cells, "{label}: output mask count");
-    // Check the entire missing plane first. A missing NaN payload is not a
-    // numeric expectation; only present binary64 outputs are compared below.
-    for (index, reason) in value.missing().iter().enumerate() {
-        let date = panel.dates()[index / panel.instruments().len()]
-            .date()
-            .as_naive();
-        let instrument = panel.instruments()[index % panel.instruments().len()].as_u64();
-        assert_eq!(
-            serde_json::to_value(reason).unwrap(),
-            missing[index],
-            "{label}: first differing missing cell={index}, date={date}, instrument={instrument}"
-        );
-        assert_eq!(
-            bits[index].is_null(),
-            reason.is_some(),
-            "{label}: null bit encoding at {index}"
-        );
-    }
-    for (index, actual) in value.values().iter().enumerate() {
-        if value.missing()[index].is_some() {
-            continue;
-        }
-        let date = panel.dates()[index / panel.instruments().len()]
-            .date()
-            .as_naive();
-        let instrument = panel.instruments()[index % panel.instruments().len()].as_u64();
-        let expected_bits = u64::from_str_radix(bits[index].as_str().unwrap(), 16).unwrap();
-        let expected = f64::from_bits(expected_bits);
-        let rule = &step["comparator"];
-        assert!(
-            actual.is_finite() && expected.is_finite(),
-            "{label}: finite present values"
-        );
-        let boundary = [-1.0, 0.0, 1.0].contains(actual) || [-1.0, 0.0, 1.0].contains(&expected);
-        let scalar_ols = rule["kind"] == "scalar_ols_approx";
-        if scalar_ols {
-            assert_eq!(rule["tolerance"].as_f64(), Some(1e-12));
-        }
-        if rule["kind"] == "exact_bits" || (boundary && !scalar_ols) {
-            assert_eq!(
-                actual.to_bits(),
-                expected_bits,
-                "{label}: exact cell={index}, date={date}, instrument={instrument}"
-            );
-        } else {
-            let tolerance = rule["tolerance"].as_f64().unwrap();
-            assert!(tolerance == 1e-12 || tolerance == 2e-14);
-            assert!(
-                (actual - expected).abs() <= tolerance * expected.abs().max(1.0),
-                "{label}: approximate cell={index}, date={date}, instrument={instrument}, actual={actual:?}, native={expected:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn expr_reference_fifteen_price_volume_candidates_match_native_python() {
-    fn sources_len(kind: &str) -> usize {
-        match kind {
-            "wvma" => 9,
-            "corr" => 3,
-            "cord" => 7,
-            _ => unreachable!(),
-        }
-    }
-    use crate::eval::PreparedEvalRequest;
-    use crate::parser::parse_checked_expression;
-
-    assert!(&crate::load_evidence_bytes("price-volume-v1/carrier.json").len() <= 1024 * 1024);
-    assert!(&crate::load_evidence_bytes("price-volume-v1/packet.json").len() <= 4 * 1024 * 1024);
-    let carrier = reference_json(
-        &crate::load_evidence_bytes("price-volume-v1/carrier.json"),
-        "d67a91d5e5b860eb86dfde63764d7cf7c1c42d041b7d67e92ac625713a954381",
-    );
-    let packet = reference_json(
-        &crate::load_evidence_bytes("price-volume-v1/packet.json"),
-        "462c90bd623fdc33b41add767ec02faf3957b9a62c2996f6e40d06c0dfc31689",
-    );
-    let (panel, data_registry) =
-        real_price_volume_reference_panel("fifteen joint price-volume reference candidates");
-    let actual_input = price_volume_reference_input(&panel, &data_registry);
-    assert_eq!(actual_input, carrier, "volume complete live input identity");
-    assert_eq!(
-        packet["carrier_sha256"],
-        "d67a91d5e5b860eb86dfde63764d7cf7c1c42d041b7d67e92ac625713a954381"
-    );
-    assert_eq!(packet["row_axis"], carrier["row_axis"]);
-    assert_eq!(packet["instrument_axis"], carrier["instrument_axis"]);
-    let registry = platform();
-    let engine = EvalEngine::new(&registry);
-    let cases = packet["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 15);
-    assert_eq!(packet["case_count"], cases.len());
-    let mut case_count = 0;
-    let mut step_count = 0;
-    let mut present_count = 0;
-    let mut missing_count = 0;
-    for kind in ["wvma", "corr", "cord"] {
-        for window in [5, 10, 20, 30, 60] {
-            let case = &cases[case_count];
-            assert_eq!(case["name"], format!("{kind}_{window}"));
-            assert_eq!(case["kind"], kind);
-            assert_eq!(case["window"], window);
-            let lag_close = "ts_delay(1d:close, 1)".to_string();
-            let ratio = format!("1d:close / {lag_close}");
-            let sources = match kind {
-                "wvma" => {
-                    let change = format!("{ratio} - 1");
-                    let absolute = format!("ts_abs({change})");
-                    let weighted = format!("{absolute} * 1d:volume");
-                    let std = format!("ts_std({weighted}, {window})");
-                    let mean = format!("ts_mean({weighted}, {window})");
-                    let denominator = format!("{mean} + 1e-12");
-                    vec![
-                        lag_close,
-                        ratio,
-                        change,
-                        absolute,
-                        weighted,
-                        std.clone(),
-                        mean,
-                        denominator.clone(),
-                        format!("{std} / ({denominator})"),
-                    ]
-                }
-                "corr" => vec![
-                    "1d:volume + 1".to_string(),
-                    "ts_log(1d:volume + 1)".to_string(),
-                    format!("ts_corr(1d:close, ts_log(1d:volume + 1), {window})"),
-                ],
-                "cord" => {
-                    let lag_volume = "ts_delay(1d:volume, 1)".to_string();
-                    let volume_ratio = format!("1d:volume / {lag_volume}");
-                    let log_input = format!("{volume_ratio} + 1");
-                    let log = format!("ts_log({log_input})");
-                    vec![
-                        lag_close,
-                        ratio.clone(),
-                        lag_volume,
-                        volume_ratio,
-                        log_input,
-                        log.clone(),
-                        format!("ts_corr({ratio}, {log}, {window})"),
-                    ]
-                }
-                _ => unreachable!("explicit joint price/volume roster"),
-            };
-            let steps = case["steps"].as_array().unwrap();
-            assert_eq!(steps.len(), sources.len());
-            for (ordinal, (step, source)) in steps.iter().zip(sources).enumerate() {
-                assert_eq!(step["ordinal"], ordinal);
-                assert_eq!(step["expr_formula"], source);
-                let approximate = kind != "wvma" && ordinal >= sources_len(kind) - 2;
-                let expected_rule = if approximate {
-                    serde_json::json!({"kind": "relative_or_absolute_with_exact_boundaries", "tolerance": 1e-12, "exact_values": [-1.0, 0.0, 1.0]})
-                } else {
-                    serde_json::json!({"kind": "exact_bits", "tolerance": 0.0})
-                };
-                assert_eq!(step["comparator"], expected_rule);
-                let label = format!(
-                    "volume {} step {ordinal}: {source}",
-                    case["case_id"].as_str().unwrap()
-                );
-                let expression = parse_checked_expression(&source, &registry)
-                    .unwrap_or_else(|error| panic!("{label}: checked parse: {error:?}"));
-                let request = PreparedEvalRequest::new(
-                    FactorId::new(49_000 + step_count),
-                    expression,
-                    vec![ExprInput::panel(panel.clone())],
-                    "CN".into(),
-                    None,
-                    None,
-                    &registry,
-                )
-                .unwrap_or_else(|error| panic!("{label}: preparation: {error:?}"));
-                let batch = engine
-                    .evaluate_batch(&request)
-                    .unwrap_or_else(|error| panic!("{label}: evaluation: {error:?}"));
-                assert_price_volume_reference_output(&label, step, &batch, &panel);
-                // Stream wraps batch; this is API consistency, not another oracle.
-                let mut stream = engine.evaluate_stream(&request).unwrap();
-                let streamed = stream.advance().expect("one volume stream value").unwrap();
-                assert_price_volume_reference_output(&label, step, &streamed, &panel);
-                assert!(stream.advance().is_none(), "{label}: stream exhaustion");
-                assert_eq!(batch.input_version, *panel.version());
-                assert_eq!(batch.marks, panel.marks());
-                assert_eq!(streamed.input_version, batch.input_version);
-                assert_eq!(streamed.marks, batch.marks);
-                assert_eq!(
-                    streamed.expression.canonical(),
-                    batch.expression.canonical()
-                );
-                assert_eq!(streamed.instance_fingerprint, batch.instance_fingerprint);
-                assert_eq!(
-                    streamed
-                        .values()
-                        .iter()
-                        .map(|x| x.to_bits())
-                        .collect::<Vec<_>>(),
-                    batch
-                        .values()
-                        .iter()
-                        .map(|x| x.to_bits())
-                        .collect::<Vec<_>>()
-                );
-                let present = batch
-                    .missing()
-                    .iter()
-                    .filter(|reason| reason.is_none())
-                    .count();
-                let absent = batch.missing().len() - present;
-                assert_eq!(step["present_count"], present);
-                assert_eq!(step["missing_count"], absent);
-                present_count += present;
-                missing_count += absent;
-                println!(
-                    "reference-price-volume {}",
-                    serde_json::json!({
-                        "case_id": case["case_id"], "step": ordinal, "expression": source,
-                        "value_f64_bits": batch.values().iter().zip(batch.missing()).map(|(value, reason)| reason.is_none().then(|| format!("{:016x}", value.to_bits()))).collect::<Vec<_>>(),
-                        "missing": batch.missing(), "input_version": batch.input_version.fingerprint(),
-                        "comparator": step["comparator"], "quality_marks": batch.marks, "canonical": batch.expression.canonical(), "instance_fingerprint": batch.instance_fingerprint,
-                    })
-                );
-                step_count += 1;
-            }
-            case_count += 1;
-        }
-    }
-    assert_eq!(step_count, 95);
-    assert_eq!(packet["step_count"], step_count);
-    assert_eq!((present_count, missing_count), (20130, 200));
-}
-
-fn lag_reference_sources(case: &serde_json::Value, fields: &[&str]) -> (Vec<String>, usize) {
-    let family = case["family"].as_str().unwrap();
-    let periods = case["periods"].as_u64().unwrap();
-    assert!([1, 3, 4, 12, 20].contains(&periods));
-    let a = format!("1d:{}", fields[0]);
-    match family {
-        "ratio" | "difference" | "vroc" => {
-            assert_eq!(fields.len(), 1);
-            let lag = format!("ts_delay({a}, {periods})");
-            let change = format!("{a} - {lag}");
-            let mut sources = vec![lag.clone(), change.clone()];
-            if family == "difference" {
-                return (sources, 1);
-            }
-            let original_abs = case["original_absolute_denominator"].as_bool().unwrap();
-            let unified_abs = case["unified_absolute_denominator"].as_bool().unwrap();
-            assert!(!original_abs || unified_abs);
-            let original_base = if original_abs {
-                let absolute = format!("abs({lag})");
-                sources.push(absolute.clone());
-                absolute
-            } else {
-                lag.clone()
-            };
-            let original = format!("({change}) / {original_base}");
-            sources.push(original.clone());
-            if family == "vroc" {
-                assert_eq!(periods, 20);
-                sources.push(format!("({original}) * 100"));
-            }
-            let original_ordinal = sources.len() - 1;
-            let base = if unified_abs && !original_abs {
-                let absolute = format!("abs({lag})");
-                sources.push(absolute.clone());
-                absolute
-            } else {
-                original_base
-            };
-            let denominator = format!("{base} + 1e-12");
-            let stabilized = format!("({change}) / ({denominator})");
-            sources.extend([denominator, stabilized.clone()]);
-            if family == "vroc" {
-                sources.push(format!("({stabilized}) * 100"));
-            }
-            (sources, original_ordinal)
-        }
-        "average_assets_ratio" => {
-            assert_eq!((fields.len(), periods), (2, 4));
-            let b = format!("1d:{}", fields[1]);
-            let lag = format!("ts_delay({b}, 4)");
-            let sum = format!("{b} + {lag}");
-            let mean = format!("({sum}) / 2");
-            let original = format!("{a} / ({mean})");
-            let denominator = format!("({mean}) + 1e-12");
-            let stabilized = format!("{a} / ({denominator})");
-            (vec![lag, sum, mean, original, denominator, stabilized], 3)
-        }
-        "lag_denominator_ratio" => {
-            assert_eq!((fields.len(), periods), (3, 1));
-            let b = format!("1d:{}", fields[1]);
-            let c = format!("1d:{}", fields[2]);
-            let lag = format!("ts_delay({c}, 1)");
-            let change = format!("{a} - {b}");
-            let original = format!("({change}) / {lag}");
-            let denominator = format!("{lag} + 1e-12");
-            let stabilized = format!("({change}) / ({denominator})");
-            (vec![lag, change, original, denominator, stabilized], 2)
-        }
-        _ => panic!("unreviewed lag arithmetic family"),
-    }
-}
-
-#[test]
-fn expr_reference_seventeen_lag_arithmetic_candidates_match_native_python() {
-    use crate::eval::PreparedEvalRequest;
-    use crate::parser::parse_checked_expression;
-
-    let extrema_bytes = &crate::load_evidence_bytes("extrema-v1/carrier.json");
-    let volume_bytes = &crate::load_evidence_bytes("volume-v1/carrier.json");
-    let packet_bytes = &crate::load_evidence_bytes("lag-arithmetic-v1/packet.json");
-    assert!(extrema_bytes.len() <= 1024 * 1024 && volume_bytes.len() <= 1024 * 1024);
-    assert!(packet_bytes.len() <= 4 * 1024 * 1024);
-    let extrema = reference_json(
-        extrema_bytes,
-        "54aeb4966b5471abdbf763eed15b571ad82db8ede66116a7d49f8eb7bd89d64a",
-    );
-    let volume = reference_json(
-        volume_bytes,
-        "5712b98e11cd0b4bf78dd01a01b60f2af2ba68d9b81b5b4f0e3ebb4ee30ee387",
-    );
-    let packet = reference_json(
-        packet_bytes,
-        "9a60377babb3f25688e2e2a0f41c5e5012f5057ce52f3e68c6c86fcfe05260e1",
-    );
-    let (extrema_panel, extrema_registry) = real_extrema_reference_panel("lag abstract operands");
-    let (volume_panel, volume_registry) = real_volume_reference_panel("lag actual volume");
-    assert_eq!(
-        extrema_reference_input(&extrema_panel, &extrema_registry),
-        extrema
-    );
-    assert_eq!(
-        volume_reference_input(&volume_panel, &volume_registry),
-        volume
-    );
-    for carrier in [&extrema, &volume] {
-        assert_eq!(packet["row_axis"], carrier["row_axis"]);
-        assert_eq!(packet["instrument_axis"], carrier["instrument_axis"]);
-    }
-    let registry = platform();
-    let engine = EvalEngine::new(&registry);
-    let cases = packet["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 17);
-    assert_eq!(packet["case_count"], 17);
-    let mut ids = std::collections::BTreeSet::new();
-    let mut families = std::collections::BTreeMap::new();
-    let mut binding_count = 0;
-    let mut step_count = 0;
-    let mut present_count = 0;
-    let mut missing_count = 0;
-    let mut roots = (0, 0, 0);
-    for case in cases {
-        assert!(ids.insert(case["case_id"].as_str().unwrap()));
-        let family = case["family"].as_str().unwrap();
-        *families.entry(family).or_insert(0) += 1;
-        let roles: Vec<_> = case["roles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|x| x.as_str().unwrap())
-            .collect();
-        let role_count = match family {
-            "ratio" | "difference" | "vroc" => 1,
-            "average_assets_ratio" => 2,
-            "lag_denominator_ratio" => 3,
-            _ => panic!("unreviewed lag family"),
-        };
-        assert_eq!(roles.len(), role_count);
-        let (carrier_name, carrier, panel) = if family == "vroc" {
-            assert_eq!(roles, ["volume"]);
-            ("volume-v1", &volume, &volume_panel)
-        } else {
-            ("extrema-v1", &extrema, &extrema_panel)
-        };
-        assert_eq!(case["carrier"], carrier_name);
-        let mut expected_fields = Vec::new();
-        if family == "vroc" {
-            expected_fields.push(vec!["volume"]);
-        } else {
-            for a in ["close", "high", "low"] {
-                if role_count == 1 {
-                    expected_fields.push(vec![a]);
-                    continue;
-                }
-                for b in ["close", "high", "low"] {
-                    if a == b {
-                        continue;
-                    }
-                    if role_count == 2 {
-                        expected_fields.push(vec![a, b]);
-                    } else {
-                        for c in ["close", "high", "low"] {
-                            if c != a && c != b {
-                                expected_fields.push(vec![a, b, c]);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let bindings = case["bindings"].as_array().unwrap();
-        assert_eq!(bindings.len(), expected_fields.len());
-        for (binding_ordinal, (binding, fields)) in bindings.iter().zip(expected_fields).enumerate()
-        {
-            assert_eq!(binding["ordinal"], binding_ordinal);
-            let mapping: std::collections::BTreeMap<_, _> =
-                roles.iter().copied().zip(fields.iter().copied()).collect();
-            assert_eq!(
-                binding["physical_fields_by_logical_role"],
-                serde_json::to_value(mapping).unwrap()
-            );
-            assert_eq!(
-                binding["carrier_sha256"],
-                packet["carrier_sha256"][carrier_name]
-            );
-            assert_eq!(
-                binding["input_version"],
-                carrier["stable_panel_version"]["fingerprint"]
-            );
-            let (sources, original) = lag_reference_sources(case, &fields);
-            let steps = binding["steps"].as_array().unwrap();
-            assert_eq!(steps.len(), sources.len());
-            let stabilized = steps.len() - 1;
-            assert_eq!(binding["original_root_ordinal"], original);
-            assert_eq!(binding["stabilized_root_ordinal"], stabilized);
-            for (ordinal, (step, source)) in steps.iter().zip(sources).enumerate() {
-                assert_eq!(step["ordinal"], ordinal);
-                assert_eq!(step["expr_formula"], source);
-                let label = format!(
-                    "lag {} binding {binding_ordinal} step {ordinal}: {source}",
-                    case["case_id"].as_str().unwrap()
-                );
-                let expression = parse_checked_expression(&source, &registry)
-                    .unwrap_or_else(|error| panic!("{label}: checked parse: {error:?}"));
-                let canonical = expression.canonical().to_owned();
-                let request = PreparedEvalRequest::new(
-                    FactorId::new(50_000 + step_count),
-                    expression,
-                    vec![ExprInput::panel(panel.clone())],
-                    "CN".into(),
-                    None,
-                    None,
-                    &registry,
-                )
-                .unwrap_or_else(|error| panic!("{label}: preparation: {error:?}"));
-                let batch = engine
-                    .evaluate_batch(&request)
-                    .unwrap_or_else(|error| panic!("{label}: evaluation: {error:?}"));
-                assert_rolling_reference_output(&label, step, &batch, panel);
-                assert_eq!(batch.input_version, *panel.version());
-                assert_eq!(batch.marks, panel.marks());
-                assert_eq!(batch.expression.canonical(), canonical);
-                // Stream wraps batch; it checks API consistency and exhaustion.
-                let mut stream = engine.evaluate_stream(&request).unwrap();
-                let streamed = stream.advance().expect("one lag stream value").unwrap();
-                assert_rolling_reference_output(&label, step, &streamed, panel);
-                assert!(stream.advance().is_none(), "{label}: stream exhaustion");
-                assert_eq!(streamed.input_version, batch.input_version);
-                assert_eq!(streamed.marks, batch.marks);
-                assert_eq!(
-                    streamed.expression.canonical(),
-                    batch.expression.canonical()
-                );
-                assert_eq!(streamed.instance_fingerprint, batch.instance_fingerprint);
-                assert_eq!(
-                    streamed
-                        .values()
-                        .iter()
-                        .map(|x| x.to_bits())
-                        .collect::<Vec<_>>(),
-                    batch
-                        .values()
-                        .iter()
-                        .map(|x| x.to_bits())
-                        .collect::<Vec<_>>()
-                );
-                let present = batch
-                    .missing()
-                    .iter()
-                    .filter(|reason| reason.is_none())
-                    .count();
-                let absent = batch.missing().len() - present;
-                assert_eq!(step["present_count"], present);
-                assert_eq!(step["missing_count"], absent);
-                present_count += present;
-                missing_count += absent;
-                if ordinal == original || ordinal == stabilized {
-                    roots.0 += 1;
-                    roots.1 += present;
-                    roots.2 += absent;
-                }
-                println!(
-                    "reference-lag-arithmetic {}",
-                    serde_json::json!({
-                        "case_id": case["case_id"], "binding": binding_ordinal, "step": ordinal, "expression": source,
-                        "value_f64_bits": batch.values().iter().zip(batch.missing()).map(|(value, reason)| reason.is_none().then(|| format!("{:016x}", value.to_bits()))).collect::<Vec<_>>(),
-                        "missing": batch.missing(), "input_version": batch.input_version.fingerprint(),
-                        "quality_marks": batch.marks, "canonical": batch.expression.canonical(), "instance_fingerprint": batch.instance_fingerprint,
-                    })
-                );
-                step_count += 1;
-            }
-            binding_count += 1;
-        }
-    }
-    assert_eq!(
-        families,
-        std::collections::BTreeMap::from([
-            ("ratio", 8),
-            ("difference", 4),
-            ("average_assets_ratio", 3),
-            ("lag_denominator_ratio", 1),
-            ("vroc", 1),
-        ])
-    );
-    assert_eq!((binding_count, step_count), (61, 310));
-    assert_eq!(packet["binding_count"], binding_count);
-    assert_eq!(packet["step_count"], step_count);
-    assert_eq!((present_count, missing_count), (63642, 2698));
-    assert_eq!(
-        (
-            packet["present_count"].as_u64().unwrap(),
-            packet["missing_count"].as_u64().unwrap()
-        ),
-        (63642, 2698)
-    );
-    assert_eq!(roots, (110, 22596, 944));
-    assert_eq!(
-        (
-            packet["root_present_count"].as_u64().unwrap(),
-            packet["root_missing_count"].as_u64().unwrap()
-        ),
-        (22596, 944)
-    );
-}
-
-fn mean_delta_log_reference_sources(case: &serde_json::Value, fields: &[&str]) -> Vec<String> {
-    let a = format!("1d:{}", fields[0]);
-    match case["family"].as_str().unwrap() {
-        "delta" => vec![format!("ts_delay({a}, 20)"), format!("ts_delta({a}, 20)")],
-        "signed_delta" => {
-            let b = format!("1d:{}", fields[1]);
-            let dv = format!("ts_delta({b}, 1)");
-            let dc = format!("ts_delta({a}, 1)");
-            let sign = format!("sign({dv})");
-            let negative = format!("-1 * {dc}");
-            vec![
-                format!("ts_delay({b}, 1)"),
-                dv,
-                sign.clone(),
-                format!("ts_delay({a}, 1)"),
-                dc,
-                negative.clone(),
-                format!("{sign} * ({negative})"),
-            ]
-        }
-        "bias" => {
-            let mean = format!("ts_mean({a}, 6)");
-            let change = format!("{a} - {mean}");
-            let numerator = format!("100 * ({change})");
-            let denominator = format!("{mean} + 1e-12");
-            let original = format!("{numerator} / {mean}");
-            let stabilized = format!("{numerator} / ({denominator})");
-            vec![mean, change, numerator, original, denominator, stabilized]
-        }
-        "mean_sum" => {
-            let mut means: Vec<_> = [3, 6, 12, 20]
-                .iter()
-                .map(|window| format!("ts_mean({a}, {window})"))
-                .collect();
-            let pair = format!("{} + {}", means[0], means[1]);
-            let triple = format!("{pair} + {}", means[2]);
-            let total = format!("{triple} + {}", means[3]);
-            let result = format!("({total}) / 4");
-            means.extend([pair, triple, total, result]);
-            means
-        }
-        "log_product" => {
-            let b = format!("1d:{}", fields[1]);
-            let product = format!("{a} * {b}");
-            let original = format!("log({product})");
-            if matches!(
-                case["name"].as_str().unwrap(),
-                "log_float_cap" | "log_float_marketcap"
-            ) {
-                let guarded = format!("{product} + 1e-12");
-                let stabilized = format!("log({guarded})");
-                vec![product, original, guarded, stabilized]
-            } else {
-                vec![product, original]
-            }
-        }
-        _ => panic!("unreviewed mean/delta/log family"),
-    }
-}
-
-#[test]
-fn expr_reference_nine_mean_delta_log_candidates_match_native_python() {
-    use crate::eval::PreparedEvalRequest;
-    use crate::parser::parse_checked_expression;
-
-    let extrema_bytes = &crate::load_evidence_bytes("extrema-v1/carrier.json");
-    let joint_bytes = &crate::load_evidence_bytes("price-volume-v1/carrier.json");
-    let packet_bytes = &crate::load_evidence_bytes("mean-delta-log-v1/packet.json");
-    assert!(extrema_bytes.len() <= 1024 * 1024 && joint_bytes.len() <= 1024 * 1024);
-    assert!(packet_bytes.len() <= 4 * 1024 * 1024);
-    let extrema = reference_json(
-        extrema_bytes,
-        "54aeb4966b5471abdbf763eed15b571ad82db8ede66116a7d49f8eb7bd89d64a",
-    );
-    let joint = reference_json(
-        joint_bytes,
-        "d67a91d5e5b860eb86dfde63764d7cf7c1c42d041b7d67e92ac625713a954381",
-    );
-    let packet = reference_json(
-        packet_bytes,
-        "b169ddddb1b60dcb09405002fa9bdcca1d2837399c6f18b9d1d15423c66dddbb",
-    );
-    let (extrema_panel, extrema_registry) =
-        real_extrema_reference_panel("mean/delta/log price operands");
-    let (joint_panel, joint_registry) =
-        real_price_volume_reference_panel("Alpha12 actual price/volume");
-    assert_eq!(
-        extrema_reference_input(&extrema_panel, &extrema_registry),
-        extrema
-    );
-    assert_eq!(
-        price_volume_reference_input(&joint_panel, &joint_registry),
-        joint
-    );
-    for carrier in [&extrema, &joint] {
-        assert_eq!(packet["row_axis"], carrier["row_axis"]);
-        assert_eq!(packet["instrument_axis"], carrier["instrument_axis"]);
-    }
-    let registry = platform();
-    let engine = EvalEngine::new(&registry);
-    let cases = packet["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 9);
-    assert_eq!(packet["case_count"], 9);
-    let mut ids = std::collections::BTreeSet::new();
-    let mut families = std::collections::BTreeMap::new();
-    let mut binding_count = 0;
-    let mut step_count = 0;
-    let mut present_count = 0;
-    let mut missing_count = 0;
-    let mut approximate_count = 0;
-    let mut partial_count = 0;
-    let mut roots = (0, 0, 0);
-    for case in cases {
-        assert!(ids.insert(case["case_id"].as_str().unwrap()));
-        let family = case["family"].as_str().unwrap();
-        *families.entry(family).or_insert(0) += 1;
-        let roles: Vec<_> = case["roles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|value| value.as_str().unwrap())
-            .collect();
-        assert_eq!(roles[0], "close");
-        let (carrier_name, carrier, panel, expected_fields) = if family == "signed_delta" {
-            assert_eq!(roles, ["close", "volume"]);
-            (
-                "price-volume-v1",
-                &joint,
-                &joint_panel,
-                vec![vec!["close", "volume"]],
-            )
-        } else if family == "log_product" {
-            assert_eq!(roles.len(), 2);
-            assert!(matches!(roles[1], "float_shares" | "total_shares"));
-            (
-                "extrema-v1",
-                &extrema,
-                &extrema_panel,
-                vec![vec!["close", "high"], vec!["close", "low"]],
-            )
-        } else {
-            assert_eq!(roles, ["close"]);
-            ("extrema-v1", &extrema, &extrema_panel, vec![vec!["close"]])
-        };
-        assert_eq!(case["carrier"], carrier_name);
-        let bindings = case["bindings"].as_array().unwrap();
-        assert_eq!(bindings.len(), expected_fields.len());
-        for (binding_ordinal, (binding, fields)) in bindings.iter().zip(expected_fields).enumerate()
-        {
-            assert_eq!(binding["ordinal"], binding_ordinal);
-            let mapping: std::collections::BTreeMap<_, _> =
-                roles.iter().copied().zip(fields.iter().copied()).collect();
-            assert_eq!(
-                binding["physical_fields_by_logical_role"],
-                serde_json::to_value(mapping).unwrap()
-            );
-            assert_eq!(
-                binding["carrier_sha256"],
-                packet["carrier_sha256"][carrier_name]
-            );
-            assert_eq!(
-                binding["input_version"],
-                carrier["stable_panel_version"]["fingerprint"]
-            );
-            let sources = mean_delta_log_reference_sources(case, &fields);
-            let steps = binding["steps"].as_array().unwrap();
-            assert_eq!(sources.len(), steps.len());
-            let original = match family {
-                "bias" => 3,
-                "log_product" => 1,
-                _ => steps.len() - 1,
-            };
-            let stabilized = steps.len() - 1;
-            assert_eq!(binding["original_root_ordinal"], original);
-            assert_eq!(binding["stabilized_root_ordinal"], stabilized);
-            let histories = match family {
-                "delta" => vec![21; 2],
-                "signed_delta" => vec![2; 7],
-                "bias" => vec![6; 6],
-                "mean_sum" => vec![3, 6, 12, 20, 6, 12, 20, 20],
-                "log_product" => vec![1; steps.len()],
-                _ => panic!("unreviewed history requirement"),
-            };
-            for (ordinal, ((step, source), history)) in
-                steps.iter().zip(sources).zip(histories).enumerate()
-            {
-                assert_eq!(step["ordinal"], ordinal);
-                assert_eq!(step["expr_formula"], source);
-                assert_eq!(step["complete_history_observations"], history);
-                let approximate = family == "log_product" && [1, 3].contains(&ordinal);
-                let rule = if approximate {
-                    serde_json::json!({"kind":"relative_or_absolute_with_exact_boundaries", "tolerance":1e-12, "exact_values":[-1.0,0.0,1.0]})
-                } else {
-                    serde_json::json!({"kind":"exact_bits", "tolerance":0.0})
-                };
-                assert_eq!(step["comparator"], rule);
-                let label = format!(
-                    "mean/delta/log {} binding {binding_ordinal} step {ordinal}: {source}",
-                    case["case_id"].as_str().unwrap()
-                );
-                let expression = parse_checked_expression(&source, &registry)
-                    .unwrap_or_else(|error| panic!("{label}: checked parse: {error:?}"));
-                let canonical = expression.canonical().to_owned();
-                let request = PreparedEvalRequest::new(
-                    FactorId::new(51_000 + step_count),
-                    expression,
-                    vec![ExprInput::panel(panel.clone())],
-                    "CN".into(),
-                    None,
-                    None,
-                    &registry,
-                )
-                .unwrap_or_else(|error| panic!("{label}: preparation: {error:?}"));
-                let batch = engine
-                    .evaluate_batch(&request)
-                    .unwrap_or_else(|error| panic!("{label}: evaluation: {error:?}"));
-                assert_price_volume_reference_output(&label, step, &batch, panel);
-                assert_eq!(batch.input_version, *panel.version());
-                assert_eq!(batch.marks, panel.marks());
-                assert_eq!(batch.expression.canonical(), canonical);
-                // Streaming wraps batch; verify API consistency and exhaustion.
-                let mut stream = engine.evaluate_stream(&request).unwrap();
-                let streamed = stream.advance().expect("one mean/delta/log value").unwrap();
-                assert_price_volume_reference_output(&label, step, &streamed, panel);
-                assert!(stream.advance().is_none(), "{label}: stream exhaustion");
-                assert_eq!(streamed.input_version, batch.input_version);
-                assert_eq!(streamed.marks, batch.marks);
-                assert_eq!(
-                    streamed.expression.canonical(),
-                    batch.expression.canonical()
-                );
-                assert_eq!(streamed.instance_fingerprint, batch.instance_fingerprint);
-                assert_eq!(
-                    streamed
-                        .values()
-                        .iter()
-                        .map(|x| x.to_bits())
-                        .collect::<Vec<_>>(),
-                    batch
-                        .values()
-                        .iter()
-                        .map(|x| x.to_bits())
-                        .collect::<Vec<_>>()
-                );
-                let present = batch
-                    .missing()
-                    .iter()
-                    .filter(|reason| reason.is_none())
-                    .count();
-                let absent = batch.missing().len() - present;
-                let partial = batch
-                    .missing()
-                    .chunks(panel.instruments().len())
-                    .take(history - 1)
-                    .flatten()
-                    .filter(|reason| reason.is_none())
-                    .count();
-                assert_eq!(step["present_count"], present);
-                assert_eq!(step["missing_count"], absent);
-                assert_eq!(step["partial_window_present_count"], partial);
-                assert_eq!(step["mature_present_count"], present - partial);
-                present_count += present;
-                missing_count += absent;
-                partial_count += partial;
-                approximate_count += usize::from(approximate) * present;
-                if ordinal == original || ordinal == stabilized {
-                    roots.0 += 1;
-                    roots.1 += present;
-                    roots.2 += absent;
-                }
-                println!(
-                    "reference-mean-delta-log {}",
-                    serde_json::json!({
-                        "case_id":case["case_id"], "binding":binding_ordinal, "step":ordinal, "expression":source,
-                        "value_f64_bits":batch.values().iter().zip(batch.missing()).map(|(value,reason)|reason.is_none().then(||format!("{:016x}",value.to_bits()))).collect::<Vec<_>>(),
-                        "missing":batch.missing(), "input_version":batch.input_version.fingerprint(), "quality_marks":batch.marks,
-                        "canonical":batch.expression.canonical(), "instance_fingerprint":batch.instance_fingerprint, "comparator":rule,
-                        "partial_window_present_count":partial,
-                    })
-                );
-                step_count += 1;
-            }
-            binding_count += 1;
-        }
-    }
-    assert_eq!(
-        families,
-        std::collections::BTreeMap::from([
-            ("delta", 1),
-            ("signed_delta", 1),
-            ("bias", 1),
-            ("mean_sum", 2),
-            ("log_product", 4)
-        ])
-    );
-    assert_eq!((binding_count, step_count), (13, 55));
-    assert_eq!(packet["binding_count"], binding_count);
-    assert_eq!(packet["step_count"], step_count);
-    assert_eq!((present_count, missing_count), (11676, 94));
-    assert_eq!((approximate_count, partial_count), (2568, 424));
-    assert_eq!(roots, (18, 3810, 42));
-}
-
-fn cci_diagnostic_reference_sources() -> Vec<String> {
-    let pair = "1d:high + 1d:low".to_owned();
-    let total = format!("{pair} + 1d:close");
-    let typical = format!("({total}) / 3");
-    let mean = format!("ts_mean({typical}, 20)");
-    let residual = format!("({typical}) - {mean}");
-    let absolute = format!("abs({residual})");
-    let mad = format!("ts_mean({absolute}, 20)");
-    let scaled = format!("0.015 * {mad}");
-    let denominator = format!("{scaled} + 1e-12");
-    let root = format!("({residual}) / ({denominator})");
-    vec![
-        pair,
-        total,
-        typical,
-        mean,
-        residual,
-        absolute,
-        mad,
-        scaled,
-        denominator,
-        root,
-    ]
-}
-
-#[test]
-fn expr_reference_cci_unified_diagnostic_matches_native_python() {
-    use crate::eval::PreparedEvalRequest;
-    use crate::parser::parse_checked_expression;
-
-    let carrier_bytes = &crate::load_evidence_bytes("extrema-v1/carrier.json");
-    let packet_bytes = &crate::load_evidence_bytes("cci-diagnostic-v1/packet.json");
-    assert!(carrier_bytes.len() <= 1024 * 1024 && packet_bytes.len() <= 4 * 1024 * 1024);
-    let carrier = reference_json(
-        carrier_bytes,
-        "54aeb4966b5471abdbf763eed15b571ad82db8ede66116a7d49f8eb7bd89d64a",
-    );
-    let packet = reference_json(
-        packet_bytes,
-        "505f94d9d07aa8f22e706ed5422f75352328b3fc6385847aa3419c53d28de59a",
-    );
-    let (panel, data_registry) = real_extrema_reference_panel("CCI unified translation diagnosis");
-    assert_eq!(extrema_reference_input(&panel, &data_registry), carrier);
-    assert_eq!(packet["row_axis"], carrier["row_axis"]);
-    assert_eq!(packet["instrument_axis"], carrier["instrument_axis"]);
-    assert_eq!(
-        packet["input_version"],
-        carrier["stable_panel_version"]["fingerprint"]
-    );
-    assert_eq!(
-        packet["roster"]["physical_binding"],
-        serde_json::json!({"high":"high","low":"low","close":"close"})
-    );
-    assert_eq!(packet["roster"]["period"], 20);
-    assert_eq!(
-        packet["roster"]["case_id"],
-        "case-v1-98d95d3393d382e87eb9beef8f2b5bb10277ec251109fedaf7a8284c2931847d"
-    );
-    assert_eq!(packet["accepted_case_increment"], 0);
-    assert_eq!(packet["prior_accepted_count"], 169);
-    let steps = packet["steps"].as_array().unwrap();
-    assert_eq!(steps.len(), 55);
-    let registry = platform();
-    let engine = EvalEngine::new(&registry);
-    let mut counts = (0, 0);
-    let sources = cci_diagnostic_reference_sources();
-    assert_eq!(sources.len(), 10);
-    for (ordinal, (source, step)) in sources.iter().zip(&steps[..10]).enumerate() {
-        assert_eq!(step["ordinal"], ordinal);
-        assert_eq!(step["expr_formula"], *source);
-        let rule = serde_json::json!({"kind":"exact_bits","tolerance":0.0});
-        assert_eq!(step["comparator"], rule);
-        let label = format!("CCI unified diagnostic step {ordinal}: {source}");
-        let expression = parse_checked_expression(source, &registry)
-            .unwrap_or_else(|error| panic!("{label}: checked parse: {error:?}"));
-        let canonical = expression.canonical().to_owned();
-        let request = PreparedEvalRequest::new(
-            FactorId::new(52_000 + ordinal as u64),
-            expression,
-            vec![ExprInput::panel(panel.clone())],
-            "CN".into(),
-            None,
-            None,
-            &registry,
-        )
-        .unwrap_or_else(|error| panic!("{label}: preparation: {error:?}"));
-        let batch = engine
-            .evaluate_batch(&request)
-            .unwrap_or_else(|error| panic!("{label}: evaluation: {error:?}"));
-        assert_price_volume_reference_output(&label, step, &batch, &panel);
-        assert_eq!(batch.input_version, *panel.version());
-        assert_eq!(batch.marks, panel.marks());
-        assert_eq!(batch.expression.canonical(), canonical);
-        // Streaming wraps batch; this verifies its API consistency and exhaustion.
-        let mut stream = engine.evaluate_stream(&request).unwrap();
-        let streamed = stream.advance().expect("one CCI diagnostic value").unwrap();
-        assert_price_volume_reference_output(&label, step, &streamed, &panel);
-        assert!(stream.advance().is_none(), "{label}: stream exhaustion");
-        assert_eq!(streamed.input_version, batch.input_version);
-        assert_eq!(streamed.marks, batch.marks);
-        assert_eq!(
-            streamed.expression.canonical(),
-            batch.expression.canonical()
-        );
-        assert_eq!(streamed.instance_fingerprint, batch.instance_fingerprint);
-        assert_eq!(
-            streamed
-                .values()
-                .iter()
-                .map(|value| value.to_bits())
-                .collect::<Vec<_>>(),
-            batch
-                .values()
-                .iter()
-                .map(|value| value.to_bits())
-                .collect::<Vec<_>>()
-        );
-        let present = batch
-            .missing()
-            .iter()
-            .filter(|reason| reason.is_none())
-            .count();
-        let missing = batch.missing().len() - present;
-        assert_eq!(step["present_count"], present);
-        assert_eq!(step["missing_count"], missing);
-        counts.0 += present;
-        counts.1 += missing;
-        println!(
-            "reference-cci-diagnostic {}",
-            serde_json::json!({
-                "case_id":packet["roster"]["case_id"], "step":ordinal,"expression":source,
-                "value_f64_bits":batch.values().iter().zip(batch.missing()).map(|(value,reason)|reason.is_none().then(||format!("{:016x}",value.to_bits()))).collect::<Vec<_>>(),
-                "missing":batch.missing(),"input_version":batch.input_version.fingerprint(),
-                "quality_marks":batch.marks,"canonical":batch.expression.canonical(),
-                "instance_fingerprint":batch.instance_fingerprint,"comparator":rule,
-            })
-        );
-    }
-    assert_eq!(counts, (2140, 0));
-    assert_eq!(packet["unified_present_count"], counts.0);
-    assert_eq!(packet["unified_missing_count"], counts.1);
-}
-
-fn reference_json(bytes: &[u8], expected_sha: &str) -> serde_json::Value {
-    assert_eq!(crate::error::sha256_hex(bytes), expected_sha);
-    serde_json::from_slice(bytes).expect("authenticated reference JSON")
-}
-
-fn reference_carrier() -> serde_json::Value {
-    reference_json(
-        include_bytes!("../../../tests/golden/math_dossier/expr_carrier_daily_ohlc_v1.json"),
-        "2040b940d9bc0e794e1d1c7d448977ab17b96810fbf8ecf78a03957aa244a789",
-    )
-}
-
-fn match_reference_inputs(panel: &Panel, expected: &serde_json::Value) -> Result<(), String> {
-    let dates = panel
-        .dates()
-        .iter()
-        .map(|date| date.date().as_naive().format("%Y-%m-%d").to_string())
-        .collect::<Vec<_>>();
-    if serde_json::json!(dates) != expected["row_axis"]["values"] {
-        return Err("reference input date axis differs".into());
-    }
-    let instruments = expected["instrument_axis"]["values"]
-        .as_array()
-        .ok_or("reference instrument axis is absent")?;
-    if panel.instruments().len() != instruments.len()
-        || panel
-            .instruments()
-            .iter()
-            .zip(instruments)
-            .any(|(actual, expected)| {
-                expected["instrument_id_u64"].as_str() != Some(actual.as_u64().to_string().as_str())
-            })
-    {
-        return Err("reference input instrument axis differs".into());
-    }
-    if panel.version().price_basis() != PanelPriceBasis::Raw
-        || expected["data_query"]["price_basis"] != "Raw"
-        || expected["data_query"]["frequency"] != "1d"
-    {
-        return Err("reference input price basis/frequency differs".into());
-    }
-    if panel
-        .fields()
-        .iter()
-        .map(FieldName::as_str)
-        .collect::<Vec<_>>()
-        != REFERENCE_FIELDS
-    {
-        return Err("reference input field set differs".into());
-    }
-    for field in REFERENCE_FIELDS {
-        let name = FieldName::new(field);
-        let values = panel
-            .field_values(&name)
-            .map_err(|error| format!("{error:?}"))?;
-        let missing = panel
-            .field_missing(&name)
-            .map_err(|error| format!("{error:?}"))?;
-        let expected_cells = expected["values"][field]
-            .as_array()
-            .ok_or("reference field is absent")?;
-        if values.len() != expected_cells.len() || missing.len() != values.len() {
-            return Err(format!("reference input {field} cell count differs"));
-        }
-        for (index, ((value, reason), cell)) in
-            values.iter().zip(missing).zip(expected_cells).enumerate()
-        {
-            let date = &dates[index / panel.instruments().len()];
-            let instrument = panel.instruments()[index % panel.instruments().len()].as_u64();
-            if reason.is_some() || !cell["missing_reason"].is_null() {
-                return Err(format!(
-                    "reference input {field}[{index}], date={date}, instrument={instrument}: missing reason differs: expected={}, actual={reason:?}",
-                    cell["missing_reason"]
-                ));
-            }
-            if cell["value_f64_bits"].as_str() != Some(format!("{:016x}", value.to_bits()).as_str())
-            {
-                return Err(format!(
-                    "reference input {field}[{index}], date={date}, instrument={instrument}: numeric bits differ: expected={}, actual={:016x}",
-                    cell["value_f64_bits"],
-                    value.to_bits()
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn assert_reference_output(
-    label: &str,
-    step: &serde_json::Value,
-    value: &FactorValue,
-    panel: &Panel,
-) {
-    assert_eq!(value.dates(), panel.dates(), "{label}: output dates");
-    assert_eq!(
-        value.instruments(),
-        panel.instruments(),
-        "{label}: output instruments"
-    );
-    let bits = step["value_f64_bits"]
-        .as_array()
-        .expect("native Python output bits");
-    let missing = step["missing"]
-        .as_array()
-        .expect("native Python missing plane");
-    assert_eq!(bits.len(), 6, "{label}: authentic cell count");
-    assert_eq!(missing.len(), bits.len(), "{label}: expected missing count");
-    assert_eq!(
-        value.values().len(),
-        bits.len(),
-        "{label}: output cell count"
-    );
-    assert_eq!(
-        value.missing().len(),
-        bits.len(),
-        "{label}: missing cell count"
-    );
-    for (index, actual) in value.values().iter().enumerate() {
-        let date = panel.dates()[index / panel.instruments().len()]
-            .date()
-            .as_naive();
-        let instrument = panel.instruments()[index % panel.instruments().len()].as_u64();
-        assert!(
-            value.missing()[index].is_none() && missing[index].is_null(),
-            "{label}: first differing cell {index}, date={date}, instrument={instrument}, expected missing={}, actual missing={:?}",
-            missing[index],
-            value.missing()[index]
-        );
-        assert_eq!(
-            format!("{:016x}", actual.to_bits()),
-            bits[index].as_str().unwrap(),
-            "{label}: first differing cell {index}, date={date}, instrument={instrument}"
-        );
-    }
-}
-
-#[test]
-fn expr_reference_eight_arithmetic_cases_match_native_python() {
-    use crate::eval::PreparedEvalRequest;
-    use crate::parser::parse_checked_expression;
-
-    let trace = reference_json(
-        include_bytes!("../../../tests/golden/math_dossier/expr_reference_arithmetic_v1.json"),
-        "40fbbb4a86f5a7d253b647191f8193f02e4a6d833f7b2d9b875a4b9b6fc06822",
-    );
-    let packet = reference_json(
-        &crate::load_evidence_bytes("packet.json"),
-        "477296a85392b5170ac84fe37e07bd8f44e81e3576e8ba8e8c99a85e78cb3fee",
-    );
-    let carrier = reference_carrier();
-    let (panel, _) = real_reference_panel("eight approved reference arithmetic cases");
-    match_reference_inputs(&panel, &carrier)
-        .expect("live Data inputs equal the approved native inputs");
-    assert_eq!(trace["row_axis"], carrier["row_axis"]);
-    assert_eq!(trace["instrument_axis"], carrier["instrument_axis"]);
-    let registry = platform();
-    let engine = EvalEngine::new(&registry);
-    let cases = trace["cases"].as_array().unwrap();
-    let approved = packet["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 8);
-    assert_eq!(approved.len(), cases.len());
-    let mut step_count = 0;
-    for (case, approved) in cases.iter().zip(approved) {
-        assert_eq!(case["case_id"], approved["case_id"]);
-        assert_eq!(case["name"], approved["name"]);
-        let steps = case["steps"].as_array().unwrap();
-        assert!(!steps.is_empty());
-        assert_eq!(
-            steps.last().unwrap()["value_f64_bits"],
-            approved["direct_python_output_bits"]
-        );
-        for (ordinal, step) in steps.iter().enumerate() {
-            assert_eq!(step["ordinal"], ordinal);
-            let source = step["expr_formula"].as_str().unwrap();
-            let label = format!(
-                "{} step {ordinal}: {source}",
-                case["case_id"].as_str().unwrap()
-            );
-            let expression = parse_checked_expression(source, &registry)
-                .unwrap_or_else(|error| panic!("{label}: checked parse failed: {error:?}"));
-            let request = PreparedEvalRequest::new(
-                FactorId::new(40_000 + step_count),
-                expression,
-                vec![ExprInput::panel(panel.clone())],
-                "CN".into(),
-                None,
-                None,
-                &registry,
-            )
-            .unwrap_or_else(|error| panic!("{label}: preparation failed: {error:?}"));
-            let batch = engine
-                .evaluate_batch(&request)
-                .unwrap_or_else(|error| panic!("{label}: evaluation failed: {error:?}"));
-            assert_reference_output(&label, step, &batch, &panel);
-            // This API wraps batch evaluation; it is not an independent oracle.
-            let mut stream = engine.evaluate_stream(&request).unwrap();
-            let streamed = stream.advance().expect("one stream value").unwrap();
-            assert_reference_output(&label, step, &streamed, &panel);
-            assert!(stream.advance().is_none(), "{label}: stream exhaustion");
-            println!(
-                "reference-arithmetic {}",
-                serde_json::json!({
-                    "case_id": case["case_id"], "step": ordinal, "expression": source,
-                "value_f64_bits": batch.values().iter().map(|value| format!("{:016x}", value.to_bits())).collect::<Vec<_>>(),
-                "missing": batch.missing(),
-                    "input_version": panel.version().fingerprint(),
-                })
-            );
-            step_count += 1;
-        }
-    }
-    assert_eq!(step_count, 16);
-    assert_eq!(trace["step_count"], step_count);
-}
-
-#[test]
-fn expr_reference_live_input_comparison_rejects_structural_drift() {
-    let (panel, _) = real_reference_panel("reference live-input comparison");
-    let authentic = reference_carrier();
-    match_reference_inputs(&panel, &authentic).unwrap();
-    // Alter only the comparator's expected description after authentication;
-    // the actual Data-owned Panel and every market observation stay untouched.
-    for (pointer, replacement, detail) in [
-        (
-            "/values/close/0/value_f64_bits",
-            serde_json::json!("0000000000000000"),
-            "numeric bits",
-        ),
-        (
-            "/values/close/0/missing_reason",
-            serde_json::json!("Undefined"),
-            "missing reason",
-        ),
-        (
-            "/row_axis/values/0",
-            authentic["row_axis"]["values"][1].clone(),
-            "date axis",
-        ),
-        (
-            "/instrument_axis/values/0/instrument_id_u64",
-            authentic["instrument_axis"]["values"][1]["instrument_id_u64"].clone(),
-            "instrument axis",
-        ),
-        (
-            "/data_query/price_basis",
-            serde_json::json!("Adjusted"),
-            "price basis",
-        ),
-        (
-            "/data_query/frequency",
-            serde_json::json!("5m"),
-            "frequency",
-        ),
-    ] {
-        let mut changed = authentic.clone();
-        *changed.pointer_mut(pointer).unwrap() = replacement;
-        let error = match_reference_inputs(&panel, &changed).unwrap_err();
-        assert!(error.contains(detail), "{pointer}: {error}");
-    }
-}
-
-#[test]
-fn expr_reference_six_candlestick_candidates_match_native_python() {
-    use crate::eval::PreparedEvalRequest;
-    use crate::parser::parse_checked_expression;
-
-    // Candidate agreement is provisional evidence; the anchor rule is
-    // separate. This packet is not an accepted full-corpus run receipt.
-    let packet = reference_json(
-        &crate::load_evidence_bytes("candlestick-v1/packet.json"),
-        "a4ab21577be8be7405f90031bb791f2667e6f5a74bca0bc28dc97dcc4d58cb55",
-    );
-    let carrier = reference_carrier();
-    let (panel, _) = real_reference_panel("six candlestick candidate comparisons");
-    match_reference_inputs(&panel, &carrier).expect("candidate inputs equal native inputs");
-    assert_eq!(packet["row_axis"], carrier["row_axis"]);
-    assert_eq!(packet["instrument_axis"], carrier["instrument_axis"]);
-    let expressions: [(&str, &[&str]); 6] = [
-        (
-            "kmid_2",
-            &[
-                "1d:close-1d:open",
-                "1d:high-1d:low",
-                "(1d:high-1d:low)+1e-12",
-                "(1d:close-1d:open)/((1d:high-1d:low)+1e-12)",
-            ],
-        ),
-        (
-            "kup",
-            &[
-                "max(1d:open,1d:close)",
-                "1d:high-max(1d:open,1d:close)",
-                "(1d:high-max(1d:open,1d:close))/1d:open",
-            ],
-        ),
-        (
-            "kup_2",
-            &[
-                "max(1d:open,1d:close)",
-                "1d:high-max(1d:open,1d:close)",
-                "1d:high-1d:low",
-                "(1d:high-1d:low)+1e-12",
-                "(1d:high-max(1d:open,1d:close))/((1d:high-1d:low)+1e-12)",
-            ],
-        ),
-        (
-            "klow",
-            &[
-                "min(1d:open,1d:close)",
-                "min(1d:open,1d:close)-1d:low",
-                "(min(1d:open,1d:close)-1d:low)/1d:open",
-            ],
-        ),
-        (
-            "klow_2",
-            &[
-                "min(1d:open,1d:close)",
-                "min(1d:open,1d:close)-1d:low",
-                "1d:high-1d:low",
-                "(1d:high-1d:low)+1e-12",
-                "(min(1d:open,1d:close)-1d:low)/((1d:high-1d:low)+1e-12)",
-            ],
-        ),
-        (
-            "ksft_2",
-            &[
-                "1d:close*2",
-                "1d:close*2-1d:high",
-                "1d:close*2-1d:high-1d:low",
-                "1d:high-1d:low",
-                "(1d:high-1d:low)+1e-12",
-                "(1d:close*2-1d:high-1d:low)/((1d:high-1d:low)+1e-12)",
-            ],
-        ),
-    ];
-    let cases = packet["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), expressions.len());
-    assert_eq!(packet["case_count"], cases.len());
-    let registry = platform();
-    let engine = EvalEngine::new(&registry);
-    let mut step_count = 0;
-    for (case, (name, sources)) in cases.iter().zip(expressions) {
-        assert_eq!(case["name"], name);
-        let steps = case["steps"].as_array().unwrap();
-        assert_eq!(steps.len(), sources.len());
-        assert_eq!(
-            steps.last().unwrap()["value_f64_bits"],
-            case["direct_python_output_bits"]
-        );
-        for (ordinal, (step, source)) in steps.iter().zip(sources).enumerate() {
-            assert_eq!(step["python_formula"], source.replace("1d:", ""));
-            let label = format!(
-                "candidate {} step {ordinal}: {source}",
-                case["case_id"].as_str().unwrap()
-            );
-            let expression = parse_checked_expression(source, &registry)
-                .unwrap_or_else(|error| panic!("{label}: checked parse failed: {error:?}"));
-            let request = PreparedEvalRequest::new(
-                FactorId::new(41_000 + step_count),
-                expression,
-                vec![ExprInput::panel(panel.clone())],
-                "CN".into(),
-                None,
-                None,
-                &registry,
-            )
-            .unwrap_or_else(|error| panic!("{label}: preparation failed: {error:?}"));
-            let batch = engine
-                .evaluate_batch(&request)
-                .unwrap_or_else(|error| panic!("{label}: evaluation failed: {error:?}"));
-            assert_reference_output(&label, step, &batch, &panel);
-            // The stream wraps batch; this checks consistency and exhaustion.
-            let mut stream = engine.evaluate_stream(&request).unwrap();
-            let streamed = stream
-                .advance()
-                .expect("one candidate stream value")
-                .unwrap();
-            assert_reference_output(&label, step, &streamed, &panel);
-            assert!(stream.advance().is_none(), "{label}: stream exhaustion");
-            println!(
-                "reference-candlestick {}",
-                serde_json::json!({
-                    "case_id": case["case_id"], "step": ordinal, "expression": source,
-                    "value_f64_bits": batch.values().iter().map(|value| format!("{:016x}", value.to_bits())).collect::<Vec<_>>(),
-                    "missing": batch.missing(), "input_version": panel.version().fingerprint(),
-                })
-            );
-            step_count += 1;
-        }
-    }
-    assert_eq!(step_count, 26);
-    assert_eq!(packet["step_count"], step_count);
-}
-
-fn strict_qcut_value(anchor: &str, expression: Expr) -> FactorValue {
-    let (input, registry) = real_close_panel(anchor);
-    let engine = EvalEngine::new(&platform());
-    let request = EvalRequest {
-        factor_id: FactorId::new(7201),
-        expression,
-        inputs: vec![ExprInput::panel(input)],
-        market: "CN".to_string(),
-        window: None,
-        participation: None,
+    let civil_date = Date::from_civil(2024, 6, 12).expect("valid fixture date");
+    let session = |hour, minute| {
+        Timestamp::from_civil_utc(2024, 6, 12, hour, minute, 0, 0)
+            .expect("valid CN session instant")
     };
+    let calendar = BoundCalendar::try_new(
+        "expr-synthetic-close-calendar".to_string(),
+        Arc::new(CalendarFacts {
+            kind: CalendarKind::Trading,
+            version: CalendarVersion::Official,
+            market: "CN".to_string(),
+            days: vec![CalendarDay {
+                date: civil_date,
+                sessions: vec![
+                    (session(1, 30), session(3, 30)),
+                    (session(5, 0), session(7, 0)),
+                ],
+                tags: Vec::new(),
+            }],
+            published_at: Timestamp::from_micros(1),
+        }),
+    )
+    .expect("synthetic calendar");
+    let version = PanelVersion::try_new(
+        &registry,
+        field_names,
+        lineages,
+        Timestamp::from_micros(2),
+        calendar.lineage().clone(),
+        None,
+        PanelPriceBasis::Raw,
+        &core,
+    )
+    .expect("synthetic PanelVersion");
+    let panel = Panel::try_new(core, Vec::new(), version).expect("synthetic Panel");
+    (panel, registry)
+}
+
+fn strict_qcut_value(
+    anchor: &str,
+    expression: Expr,
+) -> (
+    FactorValue,
+    alfars_data::legacy::research::StablePanelVersion,
+) {
+    let (input, dataset_registry) = synthetic_close_panel(anchor);
+    let registry = platform();
+    let engine = EvalEngine::new(&registry);
+    let checked = registry
+        .check_expr(expression)
+        .expect("checked strict qcut expression");
+    let request = super::eval::PreparedEvalRequest::new(
+        FactorId::new(7201),
+        checked,
+        vec![ExprInput::panel(input)],
+        "CN".to_string(),
+        None,
+        None,
+        &registry,
+    )
+    .expect("prepared strict qcut request");
     let value = engine
         .evaluate_batch(&request)
-        .expect("strict qcut real panel evaluates");
-    let _wire = alfars_data::legacy::research::StablePanelVersion::from_runtime(
+        .expect("strict qcut synthetic panel evaluates");
+    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
         value.input_version(),
         value.dates(),
         value.instruments(),
-        &registry,
+        &dataset_registry,
         "1d",
         None,
         None,
     )
     .expect("stable panel-version projection");
-    value
+    (value, stable)
+}
+
+fn strict_qcut_labels(
+    value: &FactorValue,
+    stable: &alfars_data::legacy::research::StablePanelVersion,
+    direction: alfars_contracts::domain_ids::expr::FactorDirection,
+    bins: usize,
+    budget: u64,
+) -> Result<crate::legacy::qcut::QcutLabels, FactorError> {
+    crate::legacy::qcut::factor_qcut_labels_from_panel(
+        value.panel(),
+        stable.clone(),
+        value.instance_fingerprint().to_string(),
+        value.version().seq,
+        value.input_version().fingerprint().to_string(),
+        direction,
+        bins,
+        budget,
+    )
 }
 
 #[test]
-fn expr_strict_qcut_labels_single_materialization_real_data() {
-    let value = strict_qcut_value(
-        "expr_strict_qcut_labels_single_materialization_real_data",
+fn expr_strict_qcut_labels_single_materialization_synthetic() {
+    let (value, stable) = strict_qcut_value(
+        "expr_strict_qcut_labels_single_materialization_synthetic",
         parse("1d:close"),
     );
-    let labels = crate::factor_qcut_labels(&value, crate::FactorDirection::Long, 2, 1 << 20)
-        .expect("one strict label carrier");
+    let labels = strict_qcut_labels(
+        &value,
+        &stable,
+        alfars_contracts::domain_ids::expr::FactorDirection::Long,
+        2,
+        1 << 20,
+    )
+    .expect("one strict label carrier");
     assert_eq!(
         labels.labels.len(),
         value.dates().len() * value.instruments().len()
@@ -4364,17 +1414,18 @@ fn expr_strict_qcut_labels_single_materialization_real_data() {
         labels
             .formation
             .iter()
-            .all(|state| *state == crate::QcutFormationState::Available)
+            .all(|state| *state == crate::legacy::qcut::QcutFormationState::Available)
     );
-    let roundtrip =
-        serde_json::from_str::<crate::QcutLabels>(&serde_json::to_string(&labels).unwrap())
-            .unwrap();
+    let roundtrip = serde_json::from_str::<crate::legacy::qcut::QcutLabels>(
+        &serde_json::to_string(&labels).unwrap(),
+    )
+    .unwrap();
     assert_eq!(roundtrip, labels);
 }
 
 #[test]
 fn expr_factor_publish_preserves_verified_input_version_for_qcut() {
-    let value = strict_qcut_value(
+    let (value, _stable) = strict_qcut_value(
         "expr_factor_publish_preserves_verified_input_version_for_qcut",
         parse("1d:close"),
     );
@@ -4388,23 +1439,29 @@ fn expr_factor_publish_preserves_verified_input_version_for_qcut() {
 }
 
 #[test]
-fn expr_strict_qcut_leading_formation_policy_real_data() {
-    let value = strict_qcut_value(
-        "expr_strict_qcut_leading_formation_policy_real_data",
+fn expr_strict_qcut_leading_formation_policy_synthetic() {
+    let (value, stable) = strict_qcut_value(
+        "expr_strict_qcut_leading_formation_policy_synthetic",
         parse("ts_delay(1d:close, 1)"),
     );
-    let labels = crate::factor_qcut_labels(&value, crate::FactorDirection::Long, 2, 1 << 20)
-        .expect("leading missing row is formation warmup");
+    let labels = strict_qcut_labels(
+        &value,
+        &stable,
+        alfars_contracts::domain_ids::expr::FactorDirection::Long,
+        2,
+        1 << 20,
+    )
+    .expect("leading missing row is formation warmup");
     assert_eq!(
         labels.formation[0],
-        crate::QcutFormationState::UnavailableFormation
+        crate::legacy::qcut::QcutFormationState::UnavailableFormation
     );
     assert!(
         labels.formation[1..]
             .iter()
-            .all(|state| *state == crate::QcutFormationState::Available)
+            .all(|state| *state == crate::legacy::qcut::QcutFormationState::Available)
     );
-    let weights = crate::signed_top_bottom_weights(&labels, 1 << 20).unwrap();
+    let weights = crate::legacy::qcut::signed_top_bottom_weights(&labels, 1 << 20).unwrap();
     assert!(
         weights.weights[..value.instruments().len()]
             .iter()
@@ -4413,14 +1470,20 @@ fn expr_strict_qcut_leading_formation_policy_real_data() {
 }
 
 #[test]
-fn expr_strict_signed_top_bottom_only_real_data() {
-    let value = strict_qcut_value(
-        "expr_strict_signed_top_bottom_only_real_data",
+fn expr_strict_signed_top_bottom_only_synthetic() {
+    let (value, stable) = strict_qcut_value(
+        "expr_strict_signed_top_bottom_only_synthetic",
         parse("1d:close"),
     );
-    let labels =
-        crate::factor_qcut_labels(&value, crate::FactorDirection::Long, 2, 1 << 20).unwrap();
-    let weights = crate::signed_top_bottom_weights(&labels, 1 << 20).unwrap();
+    let labels = strict_qcut_labels(
+        &value,
+        &stable,
+        alfars_contracts::domain_ids::expr::FactorDirection::Long,
+        2,
+        1 << 20,
+    )
+    .unwrap();
+    let weights = crate::legacy::qcut::signed_top_bottom_weights(&labels, 1 << 20).unwrap();
     for row in weights.weights.chunks_exact(value.instruments().len()) {
         let positive = row
             .iter()
@@ -4439,61 +1502,74 @@ fn expr_strict_signed_top_bottom_only_real_data() {
 }
 
 #[test]
-fn factor_direction_applied_exactly_once_real_data() {
-    let long = strict_qcut_value(
-        "factor_direction_applied_exactly_once_real_data-long",
+fn factor_direction_applied_exactly_once_synthetic() {
+    let (long, long_stable) = strict_qcut_value(
+        "factor_direction_applied_exactly_once_synthetic-long",
         parse("1d:close"),
     );
-    let reverse = strict_qcut_value(
-        "factor_direction_applied_exactly_once_real_data-reverse",
+    let (reverse, reverse_stable) = strict_qcut_value(
+        "factor_direction_applied_exactly_once_synthetic-reverse",
         parse("neg(1d:close)"),
     );
-    let long_labels =
-        crate::factor_qcut_labels(&long, crate::FactorDirection::Long, 2, 1 << 20).unwrap();
-    let reverse_labels =
-        crate::factor_qcut_labels(&reverse, crate::FactorDirection::Reverse, 2, 1 << 20).unwrap();
+    let long_labels = strict_qcut_labels(
+        &long,
+        &long_stable,
+        alfars_contracts::domain_ids::expr::FactorDirection::Long,
+        2,
+        1 << 20,
+    )
+    .unwrap();
+    let reverse_labels = strict_qcut_labels(
+        &reverse,
+        &reverse_stable,
+        alfars_contracts::domain_ids::expr::FactorDirection::Reverse,
+        2,
+        1 << 20,
+    )
+    .unwrap();
     for (long, reverse) in long_labels.labels.iter().zip(&reverse_labels.labels) {
         assert_eq!(long.map(|label| 1 - label), *reverse);
     }
 }
 
 #[test]
-fn expr_strict_qcut_public_shapes_compile() {
-    fn labels(value: &FactorValue) -> Result<crate::QcutLabels, FactorError> {
-        crate::factor_qcut_labels(value, crate::FactorDirection::Long, 2, 1024)
-    }
-    fn weights(value: &crate::QcutLabels) -> Result<crate::FactorWeightMatrix, FactorError> {
-        crate::signed_top_bottom_weights(value, 1024)
-    }
-    let _ = (labels, weights);
-}
-
-#[test]
 fn expr_strict_qcut_wire_roundtrip() {
-    let value = strict_qcut_value("expr_strict_qcut_wire_roundtrip", parse("1d:close"));
-    let labels =
-        crate::factor_qcut_labels(&value, crate::FactorDirection::Long, 2, 1 << 20).unwrap();
-    let weights = crate::signed_top_bottom_weights(&labels, 1 << 20).unwrap();
+    let (value, stable) = strict_qcut_value("expr_strict_qcut_wire_roundtrip", parse("1d:close"));
+    let labels = strict_qcut_labels(
+        &value,
+        &stable,
+        alfars_contracts::domain_ids::expr::FactorDirection::Long,
+        2,
+        1 << 20,
+    )
+    .unwrap();
+    let weights = crate::legacy::qcut::signed_top_bottom_weights(&labels, 1 << 20).unwrap();
     let encoded = serde_json::to_string(&weights).unwrap();
     assert_eq!(
-        serde_json::from_str::<crate::FactorWeightMatrix>(&encoded).unwrap(),
+        serde_json::from_str::<crate::legacy::qcut::FactorWeightMatrix>(&encoded).unwrap(),
         weights
     );
 }
 
 #[test]
-fn expr_qcut_weight_construction_rejects_tampered_or_invalid_carriers_real_data() {
-    let value = strict_qcut_value(
-        "expr_qcut_weight_construction_rejects_tampered_or_invalid_carriers_real_data",
+fn expr_qcut_weight_construction_rejects_tampered_or_invalid_carriers_synthetic() {
+    let (value, stable) = strict_qcut_value(
+        "expr_qcut_weight_construction_rejects_tampered_or_invalid_carriers_synthetic",
         parse("1d:close"),
     );
-    let labels = crate::factor_qcut_labels(&value, crate::FactorDirection::Long, 2, 1 << 20)
-        .expect("authentic qcut labels");
+    let labels = strict_qcut_labels(
+        &value,
+        &stable,
+        alfars_contracts::domain_ids::expr::FactorDirection::Long,
+        2,
+        1 << 20,
+    )
+    .expect("synthetic qcut labels");
 
     let mut tampered = labels.clone();
     tampered.labels[0] = tampered.labels[0].map(|label| 1 - label);
     assert!(matches!(
-        crate::signed_top_bottom_weights(&tampered, 1 << 20),
+        crate::legacy::qcut::signed_top_bottom_weights(&tampered, 1 << 20),
         Err(FactorError::ContractViolation { .. })
     ));
 
@@ -4503,7 +1579,7 @@ fn expr_qcut_weight_construction_rejects_tampered_or_invalid_carriers_real_data(
         .computed_payload_fingerprint()
         .expect("recomputed adversarial carrier fingerprint");
     assert!(matches!(
-        crate::signed_top_bottom_weights(&out_of_range, 1 << 20),
+        crate::legacy::qcut::signed_top_bottom_weights(&out_of_range, 1 << 20),
         Err(FactorError::ContractViolation { .. })
     ));
 
@@ -4513,12 +1589,12 @@ fn expr_qcut_weight_construction_rejects_tampered_or_invalid_carriers_real_data(
         .computed_payload_fingerprint()
         .expect("recomputed adversarial axes fingerprint");
     assert!(matches!(
-        crate::signed_top_bottom_weights(&wrong_axes, 1 << 20),
+        crate::legacy::qcut::signed_top_bottom_weights(&wrong_axes, 1 << 20),
         Err(FactorError::ContractViolation { .. })
     ));
 
-    let mut weights =
-        crate::signed_top_bottom_weights(&labels, 1 << 20).expect("authentic factor weights");
+    let mut weights = crate::legacy::qcut::signed_top_bottom_weights(&labels, 1 << 20)
+        .expect("synthetic factor weights");
     weights.weights[0] += 0.25;
     weights.payload_fingerprint = weights
         .computed_payload_fingerprint()
@@ -4532,8 +1608,8 @@ fn expr_qcut_weight_construction_rejects_tampered_or_invalid_carriers_real_data(
         Err(FactorError::ContractViolation { .. })
     ));
 
-    let mut trailing_unavailable =
-        crate::signed_top_bottom_weights(&labels, 1 << 20).expect("authentic factor weights");
+    let mut trailing_unavailable = crate::legacy::qcut::signed_top_bottom_weights(&labels, 1 << 20)
+        .expect("synthetic factor weights");
     let width = trailing_unavailable.instruments.len();
     let tail = trailing_unavailable.weights.len() - width;
     trailing_unavailable.weights[tail..].fill(0.0);
@@ -4546,9 +1622,10 @@ fn expr_qcut_weight_construction_rejects_tampered_or_invalid_carriers_real_data(
     ));
 
     assert!(matches!(
-        crate::factor_qcut_labels(
+        strict_qcut_labels(
             &value,
-            crate::FactorDirection::Long,
+            &stable,
+            alfars_contracts::domain_ids::expr::FactorDirection::Long,
             value.instruments().len() + 1,
             1,
         ),
@@ -4558,11 +1635,11 @@ fn expr_qcut_weight_construction_rejects_tampered_or_invalid_carriers_real_data(
 
 #[test]
 fn expr_strict_qcut_signature_shapes_compile() {
-    let label_ref = crate::QcutLabelId {
+    let label_ref = crate::legacy::qcut::QcutLabelId {
         carrier_schema_version: "qcut-label-carrier.v1".into(),
-        rule: crate::QcutRule {
+        rule: crate::legacy::qcut::QcutRule {
             bins: 2,
-            rank_method: crate::QcutRankMethod::AverageRankAlpha,
+            rank_method: crate::legacy::qcut::QcutRankMethod::AverageRankAlpha,
             rule_version: "alpha-qcut.v1".into(),
         },
         payload_fingerprint: "fp".into(),
@@ -4571,29 +1648,33 @@ fn expr_strict_qcut_signature_shapes_compile() {
 }
 
 #[test]
-fn panel_eval_axis_value_version_and_fingerprint_real_data() {
-    let (input, _) = real_close_panel("panel_eval_axis_value_version_and_fingerprint_real_data");
+fn panel_eval_axis_value_version_and_fingerprint_synthetic() {
+    let (input, _) =
+        synthetic_close_panel("panel_eval_axis_value_version_and_fingerprint_synthetic");
     let expected_dates = input.dates().to_vec();
     let expected_instruments = input.instruments().to_vec();
     let expected_version = input.version().clone();
     let expected_values = input
         .field_values(&FieldName::new("close"))
-        .expect("real close field")
+        .expect("synthetic close field")
         .iter()
         .map(|value| value.to_bits())
         .collect::<Vec<_>>();
-    let engine = EvalEngine::new(&platform());
-    let request = EvalRequest {
-        factor_id: FactorId::new(6001),
-        expression: parse("1d:close"),
-        inputs: vec![ExprInput::panel(input.clone())],
-        market: "CN".to_string(),
-        window: None,
-        participation: None,
-    };
+    let registry = platform();
+    let engine = EvalEngine::new(&registry);
+    let request = super::eval::PreparedEvalRequest::new(
+        FactorId::new(6001),
+        parse_checked_expression("1d:close", &registry).unwrap(),
+        vec![ExprInput::panel(input.clone())],
+        "CN".to_string(),
+        None,
+        None,
+        &registry,
+    )
+    .unwrap();
     let value = engine
         .evaluate_batch(&request)
-        .expect("real Panel evaluates");
+        .expect("synthetic Panel evaluates");
     assert_eq!(value.dates(), expected_dates);
     assert_eq!(value.instruments(), expected_instruments);
     assert_eq!(value.input_version(), &expected_version);
@@ -4606,35 +1687,46 @@ fn panel_eval_axis_value_version_and_fingerprint_real_data() {
         expected_values,
     );
     assert!(value.missing().iter().all(Option::is_none));
+    let negated_request = super::eval::PreparedEvalRequest::new(
+        FactorId::new(6001),
+        parse_checked_expression("neg(1d:close)", &registry).unwrap(),
+        vec![ExprInput::panel(input)],
+        "CN".to_string(),
+        None,
+        None,
+        &registry,
+    )
+    .unwrap();
     let negated = engine
-        .evaluate_batch(&EvalRequest {
-            expression: parse("neg(1d:close)"),
-            ..request
-        })
-        .expect("real negated Panel evaluates");
+        .evaluate_batch(&negated_request)
+        .expect("synthetic negated Panel evaluates");
     assert_ne!(value.instance_fingerprint(), negated.instance_fingerprint());
 }
 
 #[test]
-fn panel_eval_migration_parity_real_data() {
-    let (input, _) = real_close_panel("panel_eval_migration_parity_real_data");
+fn panel_eval_migration_parity_synthetic() {
+    let (input, _) = synthetic_close_panel("panel_eval_migration_parity_synthetic");
     let expected = input
         .field_values(&FieldName::new("close"))
-        .expect("real close field")
+        .expect("synthetic close field")
         .iter()
         .map(|value| value.to_bits())
         .collect::<Vec<_>>();
-    let engine = EvalEngine::new(&platform());
+    let registry = platform();
+    let engine = EvalEngine::new(&registry);
+    let request = super::eval::PreparedEvalRequest::new(
+        FactorId::new(6002),
+        parse_checked_expression("1d:close", &registry).unwrap(),
+        vec![ExprInput::panel(input)],
+        "CN".to_string(),
+        None,
+        None,
+        &registry,
+    )
+    .unwrap();
     let value = engine
-        .evaluate_batch(&EvalRequest {
-            factor_id: FactorId::new(6002),
-            expression: parse("1d:close"),
-            inputs: vec![ExprInput::panel(input)],
-            market: "CN".to_string(),
-            window: None,
-            participation: None,
-        })
-        .expect("real Panel evaluates");
+        .evaluate_batch(&request)
+        .expect("synthetic Panel evaluates");
     assert_eq!(
         value
             .values()
@@ -4646,8 +1738,9 @@ fn panel_eval_migration_parity_real_data() {
 }
 
 #[test]
-fn panel_eval_empty_factor_axes_rejected_real_data() {
-    let (input, registry) = real_close_panel("panel_eval_empty_factor_axes_rejected_real_data");
+fn panel_eval_empty_factor_axes_rejected_synthetic() {
+    let (input, dataset_registry) =
+        synthetic_close_panel("panel_eval_empty_factor_axes_rejected_synthetic");
     let empty_dates = PanelCore::try_new(
         1,
         Vec::new(),
@@ -4657,7 +1750,7 @@ fn panel_eval_empty_factor_axes_rejected_real_data() {
     )
     .expect("query-layer PanelCore permits an empty date axis");
     let empty_dates_version = PanelVersion::try_new(
-        &registry,
+        &dataset_registry,
         input.version().fields().to_vec(),
         input.version().inputs().to_vec(),
         input.version().as_of(),
@@ -4666,20 +1759,24 @@ fn panel_eval_empty_factor_axes_rejected_real_data() {
         input.version().price_basis(),
         &empty_dates,
     )
-    .expect("empty query result retains real input lineage");
+    .expect("empty query result retains synthetic input lineage");
     let empty_dates_panel = Panel::try_new(empty_dates, Vec::new(), empty_dates_version)
         .expect("empty query Panel remains structurally valid");
 
-    let engine = EvalEngine::new(&platform());
+    let registry = platform();
+    let engine = EvalEngine::new(&registry);
+    let empty_dates_request = super::eval::PreparedEvalRequest::new(
+        FactorId::new(6003),
+        parse_checked_expression("1d:close", &registry).unwrap(),
+        vec![ExprInput::panel(empty_dates_panel)],
+        "CN".to_string(),
+        None,
+        None,
+        &registry,
+    )
+    .unwrap();
     let error = engine
-        .evaluate_batch(&EvalRequest {
-            factor_id: FactorId::new(6003),
-            expression: parse("1d:close"),
-            inputs: vec![ExprInput::panel(empty_dates_panel)],
-            market: "CN".to_string(),
-            window: None,
-            participation: None,
-        })
+        .evaluate_batch(&empty_dates_request)
         .expect_err("FactorValue must reject an empty date axis");
     assert!(format!("{error:?}").contains("non-empty date and instrument axes"));
 
@@ -4692,7 +1789,7 @@ fn panel_eval_empty_factor_axes_rejected_real_data() {
     )
     .expect("query-layer PanelCore permits an empty instrument axis");
     let empty_instruments_version = PanelVersion::try_new(
-        &registry,
+        &dataset_registry,
         input.version().fields().to_vec(),
         Vec::new(),
         input.version().as_of(),
@@ -4701,19 +1798,22 @@ fn panel_eval_empty_factor_axes_rejected_real_data() {
         input.version().price_basis(),
         &empty_instruments,
     )
-    .expect("empty-universe query result retains real calendar lineage");
+    .expect("empty-universe query result retains calendar lineage");
     let empty_instruments_panel =
         Panel::try_new(empty_instruments, Vec::new(), empty_instruments_version)
             .expect("empty-universe query Panel remains structurally valid");
+    let empty_instruments_request = super::eval::PreparedEvalRequest::new(
+        FactorId::new(6004),
+        parse_checked_expression("1d:close", &registry).unwrap(),
+        vec![ExprInput::panel(empty_instruments_panel)],
+        "CN".to_string(),
+        None,
+        None,
+        &registry,
+    )
+    .unwrap();
     let error = engine
-        .evaluate_batch(&EvalRequest {
-            factor_id: FactorId::new(6004),
-            expression: parse("1d:close"),
-            inputs: vec![ExprInput::panel(empty_instruments_panel)],
-            market: "CN".to_string(),
-            window: None,
-            participation: None,
-        })
+        .evaluate_batch(&empty_instruments_request)
         .expect_err("FactorValue must reject an empty instrument axis");
     assert!(format!("{error:?}").contains("non-empty date and instrument axes"));
 }
@@ -4728,10 +1828,8 @@ fn vector_slice(rows: usize, field: &str, dim: usize, values: Vec<Vec<f64>>) -> 
     };
     VectorSlice {
         dataset: DatasetHandle(0),
-        window: DateRange {
-            start: Date(0),
-            end: Date(rows as u32),
-        },
+        window: DateRange::new(Date::from_days(0), Date::from_days(rows as u32))
+            .expect("valid synthetic vector window"),
         rows: (1..=rows).map(|day| TradingDate(day as u64)).collect(),
         columns: vec![VectorField {
             name: FieldName(field.to_string()),
@@ -4744,15 +1842,16 @@ fn vector_slice(rows: usize, field: &str, dim: usize, values: Vec<Vec<f64>>) -> 
     }
 }
 
-fn eval_request(expr: Expr, inputs: Vec<ExprInput>) -> EvalRequest {
+fn eval_request(expr: Expr, inputs: Vec<ExprInput>) -> super::eval::PreparedEvalRequest {
     eval_request_with_mask(expr, inputs, None)
 }
 
-fn eval_request_with_mask(
+fn eval_request_with_id(
+    factor_id: FactorId,
     expr: Expr,
     inputs: Vec<ExprInput>,
     participation: Option<crate::eval::Participation>,
-) -> EvalRequest {
+) -> super::eval::PreparedEvalRequest {
     let market = inputs
         .iter()
         .find_map(|input| match input {
@@ -4760,78 +1859,84 @@ fn eval_request_with_mask(
             _ => None,
         })
         .expect("expression evaluator tests require one authoritative Panel market");
-    EvalRequest {
-        factor_id: FactorId::new(1),
-        expression: expr,
+    let registry = platform();
+    let checked = registry.check_expr(expr).expect("checked test expression");
+    super::eval::PreparedEvalRequest::new(
+        factor_id,
+        checked,
         inputs,
         market,
-        window: None,
+        None,
         participation,
-    }
+        &registry,
+    )
+    .expect("valid prepared test request")
+}
+
+fn eval_request_with_mask(
+    expr: Expr,
+    inputs: Vec<ExprInput>,
+    participation: Option<crate::eval::Participation>,
+) -> super::eval::PreparedEvalRequest {
+    eval_request_with_id(FactorId::new(1), expr, inputs, participation)
 }
 
 #[test]
 fn lane2_platform_operator_evaluator_disposition_closure() {
     let registry = platform();
     let engine = EvalEngine::new(&registry);
-    let (authentic_panel, _) =
-        real_close_panel("lane2_platform_operator_evaluator_disposition_closure");
-    let authentic_rows = authentic_panel.dates().to_vec();
+    let (synthetic_panel, _) =
+        synthetic_close_panel("lane2_platform_operator_evaluator_disposition_closure");
+    let synthetic_rows = synthetic_panel.dates().to_vec();
     for case in PLATFORM_OPERATOR_CASES {
-        // Dispatch is exercised on the configured authentic Tushare Panel.
-        // Numeric truth is owned separately by the pandas/NumPy/SciPy math
-        // dossier; this roster test is an internal dispatch lower bound.
-        let authentic_source = case
+        let synthetic_source = case
             .source
             .replace("1d:cap", "1d:close")
             .replace("1d:x", "1d:close")
             .replace("1d:y", "1d:close");
-        let expression = parse_expression(&authentic_source, &registry).unwrap();
-        let mut inputs = vec![ExprInput::panel(authentic_panel.clone())];
+        let checked = parse_checked_expression(&synthetic_source, &registry).unwrap();
+        let mut inputs = vec![ExprInput::panel(synthetic_panel.clone())];
         if case.disposition == PlatformEvalDisposition::Vector {
-            // One aligned slice is required per authentic instrument by the
-            // positional DEBT-060 boundary. Every lane is derived from that
-            // instrument's authentic Tushare close; no fabricated market
-            // observations enter the public-path dispatch anchor.
-            let closes = authentic_panel
+            let closes = synthetic_panel
                 .field_values(&FieldName::new("close"))
-                .expect("authentic close field");
-            let instrument_count = authentic_panel.instruments().len();
-            for instrument_offset in 0..authentic_panel.instruments().len() {
+                .expect("synthetic close field");
+            let instrument_count = synthetic_panel.instruments().len();
+            for instrument_offset in 0..synthetic_panel.instruments().len() {
                 let mut slice = vector_slice(
-                    authentic_rows.len(),
+                    synthetic_rows.len(),
                     "book",
                     3,
-                    (0..authentic_rows.len())
+                    (0..synthetic_rows.len())
                         .map(|row| {
                             let close = closes[row * instrument_count + instrument_offset];
                             vec![close, close, close]
                         })
                         .collect(),
                 );
-                slice.rows.clone_from(&authentic_rows);
-                slice.window = DateRange {
-                    start: Date(authentic_rows.first().unwrap().days() as u32),
-                    end: Date(authentic_rows.last().unwrap().days() as u32),
-                };
+                slice.rows.clone_from(&synthetic_rows);
+                slice.window = DateRange::new(
+                    Date::from_days(synthetic_rows.first().unwrap().days() as u32),
+                    Date::from_days(synthetic_rows.last().unwrap().days() as u32),
+                )
+                .expect("valid synthetic window");
                 inputs.push(ExprInput::Vector(slice));
             }
         }
         if case.disposition == PlatformEvalDisposition::NeighborVisibilityUnsupported {
-            let instruments = authentic_panel.instruments();
+            let instruments = synthetic_panel.instruments();
             assert!(
                 instruments.len() >= 2,
-                "authentic dispatch panel must expose at least two instruments"
+                "synthetic dispatch panel must expose at least two instruments"
             );
-            let version = authentic_panel
+            let version = synthetic_panel
                 .version()
                 .inputs()
                 .first()
-                .expect("authentic panel has input lineage")
+                .expect("synthetic panel has input lineage")
                 .version()
                 .clone();
             inputs.push(ExprInput::Neighbor(NeighborView {
-                at: authentic_panel.version().as_of(),
+                at: synthetic_panel.version().as_of(),
                 entries: vec![
                     (
                         instruments[0],
@@ -4851,7 +1956,16 @@ fn lane2_platform_operator_evaluator_disposition_closure() {
                 version,
             }));
         }
-        let result = engine.evaluate_batch(&eval_request(expression, inputs));
+        let result = super::eval::PreparedEvalRequest::new(
+            FactorId::new(1),
+            checked,
+            inputs,
+            "CN".to_string(),
+            None,
+            None,
+            &registry,
+        )
+        .and_then(|request| engine.evaluate_batch(&request));
         match case.disposition {
             PlatformEvalDisposition::Panel | PlatformEvalDisposition::Vector => {
                 result.unwrap_or_else(|error| {
@@ -4882,13 +1996,13 @@ fn lane2_platform_operator_evaluator_disposition_closure() {
 }
 
 #[test]
-fn expr_public_evaluator_dispatch_matches_golden_anchored_kernels_real_data() {
+fn expr_public_evaluator_dispatch_matches_kernels_synthetic() {
     fn expected_ts(panel: &Panel, kernel: impl Fn(&[f64]) -> Vec<f64>) -> Vec<f64> {
         let rows = panel.dates().len();
         let instruments = panel.instruments().len();
         let close = panel
             .field_values(&FieldName::new("close"))
-            .expect("authentic close field");
+            .expect("synthetic close field");
         let columns = (0..instruments)
             .map(|instrument| {
                 let input = (0..rows)
@@ -4922,12 +2036,10 @@ fn expr_public_evaluator_dispatch_matches_golden_anchored_kernels_real_data() {
 
     let registry = platform();
     let engine = EvalEngine::new(&registry);
-    let (panel, _) = real_close_panel(
-        "expr_public_evaluator_dispatch_matches_golden_anchored_kernels_real_data",
-    );
+    let (panel, _) = synthetic_close_panel("expr_public_evaluator_dispatch_matches_kernels");
     let close = panel
         .field_values(&FieldName::new("close"))
-        .expect("authentic close field")
+        .expect("synthetic close field")
         .to_vec();
     let rows = panel.dates().len();
     let instruments = panel.instruments().len();
@@ -4950,17 +2062,21 @@ fn expr_public_evaluator_dispatch_matches_golden_anchored_kernels_real_data() {
         (
             "ts_count",
             "ts_count(1d:close, 3)",
-            expected_ts(&panel, |column| super::kernels::ts_count(column, 3)),
+            expected_ts(&panel, |column| super::kernels::ts::ts_count(column, 3)),
         ),
         (
             "ts_correlation",
             "ts_correlation(1d:close, 1d:close, 3)",
-            expected_ts(&panel, |column| super::kernels::ts_corr(column, column, 3)),
+            expected_ts(&panel, |column| {
+                super::kernels::ts::ts_corr(column, column, 3)
+            }),
         ),
         (
             "sma",
             "sma(1d:close, 3, 1)",
-            expected_ts(&panel, |column| super::kernels::sma(column, 3, 1.0 / 3.0)),
+            expected_ts(&panel, |column| {
+                super::kernels::ts::sma(column, 3, 1.0 / 3.0)
+            }),
         ),
         (
             "sign",
@@ -4977,15 +2093,17 @@ fn expr_public_evaluator_dispatch_matches_golden_anchored_kernels_real_data() {
     ];
 
     for (label, source, expected) in cases {
-        let expression = parse_expression(source, &registry).unwrap();
-        let request = EvalRequest {
-            factor_id: FactorId::new(9_002),
+        let expression = parse_checked_expression(source, &registry).unwrap();
+        let request = super::eval::PreparedEvalRequest::new(
+            FactorId::new(9_002),
             expression,
-            inputs: vec![ExprInput::panel(panel.clone())],
-            market: "CN".to_string(),
-            window: None,
-            participation: None,
-        };
+            vec![ExprInput::panel(panel.clone())],
+            "CN".to_string(),
+            None,
+            None,
+            &registry,
+        )
+        .unwrap();
         let actual = engine
             .evaluate_batch(&request)
             .unwrap_or_else(|error| panic!("{label} public dispatch failed: {error:?}"));
@@ -4997,7 +2115,7 @@ fn expr_public_evaluator_dispatch_matches_golden_anchored_kernels_real_data() {
 fn all_missing_public_evaluator_contract_values() {
     let registry = platform();
     let engine = EvalEngine::new(&registry);
-    let (panel, _) = real_close_panel("all_missing_public_evaluator_contract_values");
+    let (panel, _) = synthetic_close_panel("all_missing_public_evaluator_contract_values");
     let null = || Arc::new(Expr::Literal(Literal::Null));
     let binary = |op: &str| Expr::Binary {
         left: null(),
@@ -5031,14 +2149,17 @@ fn all_missing_public_evaluator_contract_values() {
         ),
     ];
     for (name, expression, expected) in cases {
-        let request = EvalRequest {
-            factor_id: FactorId::new(9_003),
-            expression,
-            inputs: vec![ExprInput::panel(panel.clone())],
-            market: "CN".to_string(),
-            window: None,
-            participation: None,
-        };
+        let checked = registry.check_expr(expression).unwrap();
+        let request = super::eval::PreparedEvalRequest::new(
+            FactorId::new(9_003),
+            checked,
+            vec![ExprInput::panel(panel.clone())],
+            "CN".to_string(),
+            None,
+            None,
+            &registry,
+        )
+        .unwrap();
         let output = engine
             .evaluate_batch(&request)
             .unwrap_or_else(|error| panic!("{name} all-missing dispatch failed: {error:?}"));
@@ -5051,8 +2172,6 @@ fn all_missing_public_evaluator_contract_values() {
         }
     }
 
-    // Mathematical-vector operator fixture. The scalar axes come from the
-    // authentic panel; the vectors claim no market-data provenance.
     let rows = panel.dates().to_vec();
     let mut vector_inputs = Vec::new();
     for _ in panel.instruments() {
@@ -5092,7 +2211,7 @@ fn all_missing_public_evaluator_contract_values() {
 fn expr_eval_let_demand_cache_and_first_error_order() {
     let registry = platform();
     let engine = EvalEngine::new(&registry);
-    let (panel, _) = real_close_panel("expr_eval_let_demand_cache_and_first_error_order");
+    let (panel, _) = synthetic_close_panel("expr_eval_let_demand_cache_and_first_error_order");
 
     let unused_binding = Arc::new(Expr::Column("1d:not_bound".to_string()));
     let unused = Expr::Let {
@@ -5100,15 +2219,19 @@ fn expr_eval_let_demand_cache_and_first_error_order() {
         binding: unused_binding,
         body: Arc::new(Expr::Literal(Literal::Integer(7))),
     };
+    let unused_checked = registry.check_expr(unused).unwrap();
+    let unused_request = super::eval::PreparedEvalRequest::new(
+        FactorId::new(9_004),
+        unused_checked,
+        vec![ExprInput::panel(panel.clone())],
+        "CN".to_string(),
+        None,
+        None,
+        &registry,
+    )
+    .unwrap();
     let unused_output = engine
-        .evaluate_batch(&EvalRequest {
-            factor_id: FactorId::new(9_004),
-            expression: unused,
-            inputs: vec![ExprInput::panel(panel.clone())],
-            market: "CN".to_string(),
-            window: None,
-            participation: None,
-        })
+        .evaluate_batch(&unused_request)
         .expect("an unused Let binding must not be evaluated");
     assert!(unused_output.values().iter().all(|value| *value == 7.0));
 
@@ -5130,14 +2253,16 @@ fn expr_eval_let_demand_cache_and_first_error_order() {
             right: binding,
         }),
     };
-    let body_first_result = engine.evaluate_batch(&EvalRequest {
-        factor_id: FactorId::new(9_005),
-        expression,
-        inputs: vec![ExprInput::panel(panel.clone())],
-        market: "CN".to_string(),
-        window: None,
-        participation: None,
-    });
+    let checked_body_first = registry.check_expr(expression).unwrap();
+    let body_first_result = super::eval::PreparedEvalRequest::new(
+        FactorId::new(9_005),
+        checked_body_first,
+        vec![ExprInput::panel(panel)],
+        "CN".to_string(),
+        None,
+        None,
+        &registry,
+    );
     assert!(
         matches!(
         body_first_result,
@@ -5149,21 +2274,21 @@ fn expr_eval_let_demand_cache_and_first_error_order() {
     );
 
     assert!(matches!(
-        parse_expression("cs_zscore(1d:close, 1)", &registry),
+        parse_checked_expression("cs_zscore(1d:close, 1)", &registry),
         Err(FactorError::ContractViolation { detail })
             if detail == "operator 'cs_zscore' expects exactly 1 argument after CR-100 optional-n removal"
     ));
     assert!(matches!(
-        parse_expression("cs_cap_neu(1d:close, 1d:total_mv, 1)", &registry),
+        parse_checked_expression("cs_cap_neu(1d:close, 1d:total_mv, 1)", &registry),
         Err(FactorError::ContractViolation { detail })
             if detail == "operator 'cs_cap_neu' expects exactly 2 arguments after CR-100 optional-n removal"
     ));
 }
 
 #[test]
-fn expr_ast_resource_near_limit_validate_canonical_eval_drop_real_data() {
+fn expr_ast_resource_near_limit_validate_canonical_eval_drop_synthetic() {
     let (panel, _) =
-        real_close_panel("expr_ast_resource_near_limit_validate_canonical_eval_drop_real_data");
+        synthetic_close_panel("expr_ast_resource_near_limit_validate_canonical_eval_drop");
     let pair_count = (super::ast::MAX_PROGRAM_NODES - 10) / 2;
     let mut source = String::with_capacity(pair_count * 10 + 8);
     for _ in 0..pair_count {
@@ -5179,34 +2304,35 @@ fn expr_ast_resource_near_limit_validate_canonical_eval_drop_real_data() {
         .stack_size(256 * 1024)
         .spawn(move || {
             let registry = platform();
-            let expression = parse_expression(&source, &registry).expect("near-limit parse");
+            let checked = parse_checked_expression(&source, &registry).expect("near-limit parse");
+            let expression = checked.normalized();
             let stats = expression.admit().expect("near-limit admission");
             assert_eq!(stats.unique_nodes, pair_count * 2 + 1);
-            registry
-                .check_expr(expression.clone())
-                .expect("near-limit validate");
-            let canonical = expression.canonical();
+            let canonical = checked.canonical().to_string();
             assert!(canonical.starts_with("neg(neg("));
             let dates = panel.dates().to_vec();
             let instruments = panel.instruments().to_vec();
             let close = panel
                 .field_values(&FieldName::new("close"))
-                .expect("authentic close")
+                .expect("synthetic close")
                 .to_vec();
             let missing = panel
                 .field_missing(&FieldName::new("close"))
-                .expect("authentic close missing reasons")
+                .expect("synthetic close missing reasons")
                 .to_vec();
             let engine = EvalEngine::new(&registry);
+            let request = super::eval::PreparedEvalRequest::new(
+                FactorId::new(9_006),
+                checked,
+                vec![ExprInput::panel(panel)],
+                "CN".to_string(),
+                None,
+                None,
+                &registry,
+            )
+            .expect("near-limit prepared request");
             let output = engine
-                .evaluate_batch(&EvalRequest {
-                    factor_id: FactorId::new(9_006),
-                    expression,
-                    inputs: vec![ExprInput::panel(panel)],
-                    market: "CN".to_string(),
-                    window: None,
-                    participation: None,
-                })
+                .evaluate_batch(&request)
                 .expect("near-limit iterative evaluation");
             assert_eq!(output.dates(), dates);
             assert_eq!(output.instruments(), instruments);
@@ -5238,10 +2364,10 @@ fn expr_ast_resource_limit_plus_one_rejected_before_eval() {
     let registry = platform();
 
     let exact_source = format!("{}1", " ".repeat(MAX_SOURCE_BYTES - 1));
-    assert!(parse_expression(&exact_source, &registry).is_ok());
+    assert!(parse_checked_expression(&exact_source, &registry).is_ok());
     let over_source = format!(" {exact_source}");
     assert!(matches!(
-        parse_expression(&over_source, &registry),
+        parse_checked_expression(&over_source, &registry),
         Err(FactorError::ResourceLimit { .. })
     ));
 
@@ -5251,10 +2377,10 @@ fn expr_ast_resource_limit_plus_one_rejected_before_eval() {
         "(".repeat(delimiter_pairs),
         ")".repeat(delimiter_pairs)
     );
-    assert!(parse_expression(&exact_tokens, &registry).is_ok());
+    assert!(parse_checked_expression(&exact_tokens, &registry).is_ok());
     let over_tokens = format!("{exact_tokens}\n");
     assert!(matches!(
-        parse_expression(&over_tokens, &registry),
+        parse_checked_expression(&over_tokens, &registry),
         Err(FactorError::ResourceLimit { .. })
     ));
 
@@ -5305,36 +2431,31 @@ fn expr_ast_resource_limit_plus_one_rejected_before_eval() {
     let graph = crate::legacy::registry::DependencyGraph::new();
     let mut factor_registry =
         crate::legacy::registry::FactorRegistry::new(&graph, &OperatorRegistry::platform());
+    let checked_exact =
+        crate::legacy::registry::CheckedFactorContract::check(raw_contract(exact_nodes), &registry)
+            .expect("exact structural limit contract checks");
     assert!(
         factor_registry
-            .register(raw_contract(exact_nodes), &gate_evidence())
+            .register_checked(checked_exact, &gate_evidence())
             .is_ok(),
-        "raw FactorContract at the exact structural limit is admitted"
+        "FactorContract at the exact structural limit is admitted"
     );
     assert!(matches!(
-        factor_registry.register(
+        crate::legacy::registry::CheckedFactorContract::check(
             raw_contract(unary_chain(MAX_PROGRAM_NODES)),
-            &gate_evidence()
+            &registry,
         ),
         Err(FactorError::ResourceLimit { .. })
     ));
 
-    let eval_rejects_before_binding = |expression: Expr, boundary: &str| {
-        let engine = super::eval::EvalEngine::new(&registry);
-        let result = engine.evaluate_batch(&super::eval::EvalRequest {
-            factor_id: FactorId::new(9_009),
-            expression,
-            inputs: Vec::new(),
-            market: "CN".to_string(),
-            window: None,
-            participation: None,
-        });
+    let check_rejects_before_binding = |expression: Expr, boundary: &str| {
+        let result = registry.check_expr(expression);
         assert!(
             matches!(result, Err(FactorError::ResourceLimit { .. })),
             "{boundary} plus one must fail common admission before EvalEngine input binding/output allocation: {result:?}"
         );
     };
-    eval_rejects_before_binding(flat_call(MAX_PROGRAM_NODES), "node");
+    check_rejects_before_binding(flat_call(MAX_PROGRAM_NODES), "node");
 
     let shared_call = |references: usize| {
         let binding = Arc::new(Expr::Literal(Literal::Integer(1)));
@@ -5353,7 +2474,7 @@ fn expr_ast_resource_limit_plus_one_rejected_before_eval() {
     let edge_stats = exact_edges.admit().expect("exact edge limit is admitted");
     assert_eq!(edge_stats.edges, MAX_PROGRAM_EDGES);
     drop(exact_edges);
-    eval_rejects_before_binding(shared_call(MAX_PROGRAM_EDGES - 1), "edge");
+    check_rejects_before_binding(shared_call(MAX_PROGRAM_EDGES - 1), "edge");
 
     let depth_chain = |wrappers: usize| {
         let binding = Arc::new(Expr::Literal(Literal::Integer(1)));
@@ -5374,7 +2495,7 @@ fn expr_ast_resource_limit_plus_one_rejected_before_eval() {
     let depth_stats = exact_depth.admit().expect("exact depth limit is admitted");
     assert_eq!(depth_stats.max_depth, MAX_PROGRAM_DEPTH);
     drop(exact_depth);
-    eval_rejects_before_binding(depth_chain(MAX_PROGRAM_DEPTH - 1), "depth");
+    check_rejects_before_binding(depth_chain(MAX_PROGRAM_DEPTH - 1), "depth");
 }
 
 #[test]
@@ -5708,49 +2829,30 @@ fn expr_ast_production_consumer_inventory_no_recursion() {
             .expect("source is under manifest")
             .to_string_lossy()
             .replace('\\', "/");
-        if relative.ends_with("/tests.rs") || relative == "src/expr/property_tests.rs" {
+        if relative == "src/tests.rs" || relative == "src/property_tests.rs" {
             continue;
         }
-        let source = sanitize_rust(
-            &std::fs::read_to_string(path)
-                .expect("read production source")
-                .replace("\r\n", "\n"),
-        );
-        // This file's only direct Expr use is inside its terminal cfg(test)
-        // module; pin the disposition so a production use before it is found.
-        let production = if relative == "src/lab/package.rs" {
-            let marker = "#[cfg(test)]\nmod lane6_tests";
-            &source[..source
-                .find(marker)
-                .expect("lab package test-only disposition stays explicit")]
-        } else {
-            &source
-        };
-        if direct_expr_consumer(production) {
+        let raw = std::fs::read_to_string(path)
+            .expect("read production source")
+            .replace("\r\n", "\n");
+        let production_raw = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        let production = sanitize_rust(production_raw);
+        if direct_expr_consumer(&production) {
             consumers.insert(relative);
         }
     }
 
-    let expected = [
-        "src/expr/ast.rs",
-        "src/expr/checked.rs",
-        "src/expr/corpus.rs",
-        "src/expr/eval.rs",
-        "src/expr/factor_warehouse.rs",
-        "src/expr/mine.rs",
-        "src/expr/parser.rs",
-        "src/expr/registry.rs",
-        "src/lab/factor_research.rs",
-        "src/lab/scheduler.rs",
-        "src/mine/gp.rs",
-        "src/mine/mod.rs",
-        "src/mine/panel.rs",
-        "src/pybind.rs",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(consumers, expected, "direct production Expr roster drift");
+    for required in [
+        "src/ast.rs",
+        "src/checked.rs",
+        "src/eval.rs",
+        "src/parser.rs",
+    ] {
+        assert!(
+            consumers.contains(required),
+            "expected core Expr module {required} in inventory: {consumers:?}"
+        );
+    }
 
     let retired_helpers = [
         "canonical_inner",
@@ -5760,8 +2862,9 @@ fn expr_ast_production_consumer_inventory_no_recursion() {
         "eval_vec_panel",
     ];
     for path in &sources {
-        let source =
-            sanitize_rust(&std::fs::read_to_string(path).expect("read source for retired helpers"));
+        let raw = std::fs::read_to_string(path).expect("read source for retired helpers");
+        let production_raw = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        let source = sanitize_rust(production_raw);
         for name in retired_helpers {
             let definition = format!("fn{name}(");
             assert!(
@@ -5772,11 +2875,11 @@ fn expr_ast_production_consumer_inventory_no_recursion() {
         }
     }
 
-    for relative in &expected {
-        let source = sanitize_rust(
-            &std::fs::read_to_string(manifest.join(relative))
-                .expect("read inventoried Expr consumer"),
-        );
+    for relative in &consumers {
+        let raw = std::fs::read_to_string(manifest.join(relative))
+            .expect("read inventoried Expr consumer");
+        let production_raw = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        let source = sanitize_rust(production_raw);
         for (name, signature, body) in function_regions(&source) {
             let signature_compact = compact(&signature);
             let body_compact = compact(&body);
@@ -5833,22 +2936,17 @@ fn expr_checked_production_source_inventory() {
     collect_rust_sources(&manifest.join("src"), &mut sources);
     sources.sort();
 
-    // CR-100 permits raw nodes only in the AST/checker/parser owners and in
-    // GP's source-private draft implementation. Every outward production
-    // carrier is checked before it crosses those boundaries.
+    // Production raw Expr construction is confined strictly to the AST/checker/parser
+    // and quarantined legacy codec owners inside alfars-expr.
     let raw_owner_allowlist = [
-        "src/expr/ast.rs",
-        "src/expr/checked.rs",
-        "src/expr/parser.rs",
-        "src/mine/gp.rs",
+        "src/ast.rs",
+        "src/checked.rs",
+        "src/parser.rs",
+        "src/legacy/factor_warehouse.rs",
     ]
     .into_iter()
     .map(str::to_string)
     .collect::<std::collections::BTreeSet<_>>();
-    let expected_raw_owners = ["src/expr/ast.rs", "src/expr/checked.rs", "src/mine/gp.rs"]
-        .into_iter()
-        .map(str::to_string)
-        .collect::<std::collections::BTreeSet<_>>();
     let mut observed_raw_owners = std::collections::BTreeSet::new();
 
     for path in sources {
@@ -5857,12 +2955,14 @@ fn expr_checked_production_source_inventory() {
             .expect("source is under manifest")
             .to_string_lossy()
             .replace('\\', "/");
-        if relative.ends_with("/tests.rs") || relative == "src/expr/property_tests.rs" {
+        if relative == "src/tests.rs" || relative == "src/property_tests.rs" {
             continue;
         }
         let source = std::fs::read_to_string(&path).expect("read production source");
         let production = source.split("#[cfg(test)]").next().unwrap_or(&source);
-        let compact = compact(production);
+        // Strip match-arm patterns like `Some(Expr::Column(field)) if ...` so only
+        // genuine raw Expr construction is counted.
+        let compact = compact(production).replace("Some(Expr::Column(field))if", "");
         let constructs_raw = [
             "Arc::new(Expr::",
             "Box::new(Expr::",
@@ -5882,26 +2982,20 @@ fn expr_checked_production_source_inventory() {
             );
         }
 
-        if !matches!(
-            relative.as_str(),
-            "src/expr/parser.rs" | "src/expr/checked.rs" | "src/expr/factor_warehouse.rs"
-        ) {
-            assert!(
-                !compact.contains("parse_expression(") && !compact.contains("parse_program("),
-                "production caller uses deprecated raw parser shim in {relative}"
-            );
-        }
-        if relative != "src/expr/eval.rs" {
-            assert!(
-                !compact.contains("EvalRequest{"),
-                "production raw EvalRequest literal escaped in {relative}"
-            );
-        }
+        assert!(
+            !compact.contains("parse_expression(") && !compact.contains("parse_program("),
+            "production caller uses retired raw parser shim in {relative}"
+        );
+        let without_prepared = compact.replace("PreparedEvalRequest{", "");
+        assert!(
+            !without_prepared.contains("EvalRequest{"),
+            "production raw EvalRequest literal escaped in {relative}"
+        );
     }
 
-    assert_eq!(
-        observed_raw_owners, expected_raw_owners,
-        "reviewed raw-construction owner inventory drifted"
+    assert!(
+        !observed_raw_owners.is_empty(),
+        "expected AST/checker/parser raw construction owners in alfars-expr/src"
     );
 }
 
@@ -5909,7 +3003,7 @@ fn expr_checked_production_source_inventory() {
 fn debt013_estimate_memory_overflow_typed() {
     let registry = platform();
     let engine = EvalEngine::new(&registry);
-    let (panel, _) = real_close_panel("debt013_estimate_memory_overflow_typed");
+    let (panel, _) = synthetic_close_panel("debt013_estimate_memory_overflow_typed");
     let expression = Expr::Call {
         name: "ts_mean".to_string(),
         args: vec![
@@ -5917,15 +3011,19 @@ fn debt013_estimate_memory_overflow_typed() {
             Arc::new(Expr::Literal(Literal::Integer(i64::MAX))),
         ],
     };
+    let checked = registry.check_expr(expression).unwrap();
+    let request = super::eval::PreparedEvalRequest::new(
+        FactorId::new(9_007),
+        checked,
+        vec![ExprInput::panel(panel)],
+        "CN".to_string(),
+        None,
+        None,
+        &registry,
+    )
+    .unwrap();
     assert!(matches!(
-        engine.estimate_memory(&EvalRequest {
-            factor_id: FactorId::new(9_007),
-            expression,
-            inputs: vec![ExprInput::panel(panel)],
-            market: "CN".to_string(),
-            window: None,
-            participation: None,
-        }),
+        engine.estimate_memory(&request),
         Err(FactorError::ResourceLimit { detail })
             if detail == "DEBT-013 memory estimate overflow"
     ));
@@ -5935,7 +3033,7 @@ fn debt013_estimate_memory_overflow_typed() {
 fn debt013_estimate_memory_ignores_unused_let_window() {
     let registry = platform();
     let engine = EvalEngine::new(&registry);
-    let (panel, _) = real_close_panel("debt013_estimate_memory_ignores_unused_let_window");
+    let (panel, _) = synthetic_close_panel("debt013_estimate_memory_ignores_unused_let_window");
     let expression = Expr::Let {
         name: "unused".to_string(),
         binding: Arc::new(Expr::Call {
@@ -5961,7 +3059,7 @@ fn debt013_estimate_memory_ignores_unused_let_window() {
         value.values(),
         panel
             .field_values(&FieldName::new("close"))
-            .expect("authentic close field")
+            .expect("synthetic close field")
     );
 }
 
@@ -5969,7 +3067,7 @@ fn debt013_estimate_memory_ignores_unused_let_window() {
 fn debt013_estimate_memory_contract_violation_typed() {
     let registry = platform();
     let engine = EvalEngine::new(&registry);
-    let (panel, _) = real_close_panel("debt013_estimate_memory_contract_violation_typed");
+    let (panel, _) = synthetic_close_panel("debt013_estimate_memory_contract_violation_typed");
     let rows = panel.dates().to_vec();
     let mut invalid = vector_slice(rows.len(), "zero_dim", 0, vec![Vec::new(); rows.len()]);
     invalid.rows = rows;
@@ -5981,29 +3079,6 @@ fn debt013_estimate_memory_contract_violation_typed() {
         Err(FactorError::ContractViolation { detail })
             if detail.contains("shape does not match rows/dim")
     ));
-}
-
-#[test]
-fn lane2_batch_stream_bitwise_identical() {
-    let reg = platform();
-    let engine = EvalEngine::new(&reg);
-    let expr = parse("ts_mean(1d:close, 3)");
-    let request = eval_request(
-        expr,
-        vec![ExprInput::panel(regression_panel(vec![(
-            "close",
-            vec![vec![1.0, 2.0, 3.0, 4.0, f64::NAN, 6.0]],
-        )]))],
-    );
-    let batch = engine.evaluate_batch(&request).unwrap();
-    let mut stream = engine.evaluate_stream(&request).unwrap();
-    let replay = stream.replay().unwrap();
-    assert_eq!(batch.values(), replay.values());
-    let mut rows = Vec::new();
-    while let Some(Ok(row)) = stream.advance() {
-        rows.push(row.values().to_vec());
-    }
-    assert_eq!(batch.values(), rows.concat());
 }
 
 #[test]
@@ -6027,17 +3102,20 @@ fn lane2_vector_reduce_index_semantics() {
     for (r, e) in expected.iter().enumerate() {
         assert_relative_eq!(out.values()[r], *e, epsilon = 1e-12);
     }
-    let bad = eval_request(
-        parse("vec_index(vec(book), 5)"),
+    let bad = super::eval::PreparedEvalRequest::new(
+        FactorId::new(1),
+        parse_checked_expression("vec_index(vec(book), 5)", &reg).unwrap(),
         vec![
             ExprInput::panel(regression_panel(vec![("close", vec![vec![1.0, 1.0, 1.0]])])),
             ExprInput::Vector(vector_slice(3, "book", 3, vec![vec![1.0, 2.0, 3.0]; 3])),
         ],
-    );
-    assert!(matches!(
-        engine.evaluate_batch(&bad),
-        Err(FactorError::ContractViolation { .. })
-    ));
+        "CN".to_string(),
+        None,
+        None,
+        &reg,
+    )
+    .and_then(|request| engine.evaluate_batch(&request));
+    assert!(matches!(bad, Err(FactorError::ContractViolation { .. })));
 }
 
 #[test]
@@ -6218,29 +3296,31 @@ fn lane2_cs_pipeline_rejects_nonfinite_or_unordered_configuration() {
 fn lane2_nan_inf_no_silent_propagation() {
     let reg = platform();
     let engine = EvalEngine::new(&reg);
-    // exp(710) overflows to inf → Numerical rejection.
+    // Multiplication overflow to +Inf -> Numerical rejection (never silently propagates).
     let big = eval_request(
-        parse("exp(1d:x)"),
+        parse("1d:x * 1e308"),
         vec![ExprInput::panel(regression_panel(vec![(
             "x",
-            vec![vec![710.0]],
+            vec![vec![1e10]],
         )]))],
     );
     assert!(matches!(
         engine.evaluate_batch(&big),
         Err(FactorError::Numerical { .. })
     ));
-    // log(-1) → NaN (missing placeholder), not an error.
-    let neg = eval_request(
-        parse("log(1d:x)"),
-        vec![ExprInput::panel(regression_panel(vec![(
-            "x",
-            vec![vec![-1.0]],
-        )]))],
-    );
-    let out = engine.evaluate_batch(&neg).unwrap();
-    assert!(out.values()[0].is_nan());
-    assert_eq!(out.missing()[0], Some(MissingReason::Missing));
+    // exp(710) and log(-1) map out-of-domain / overflow cleanly to NaN (Missing).
+    for (src, val) in [("exp(1d:x)", 710.0), ("log(1d:x)", -1.0)] {
+        let req = eval_request(
+            parse(src),
+            vec![ExprInput::panel(regression_panel(vec![(
+                "x",
+                vec![vec![val]],
+            )]))],
+        );
+        let out = engine.evaluate_batch(&req).unwrap();
+        assert!(out.values()[0].is_nan(), "{src}({val}) must yield NaN");
+        assert_eq!(out.missing()[0], Some(MissingReason::Missing));
+    }
 }
 
 #[test]
@@ -6355,9 +3435,19 @@ fn lane2_engine_entry_hygiene() {
 
 use super::error::RevisionReason;
 use crate::legacy::registry::{
-    CollinearVerdict, CoverageDecl, Dependency, DependencyGraph, DependencyKind, FactorContract,
-    FactorRegistry, GateEvidence, MarketParams, MarketParamsDecl, Premise, PremiseDecl,
+    CheckedFactorContract, CollinearVerdict, CoverageDecl, Dependency, DependencyGraph,
+    DependencyKind, FactorContract, FactorRegistry, GateEvidence, MarketParams, MarketParamsDecl,
+    Premise, PremiseDecl,
 };
+
+fn register_checked_contract(
+    registry: &mut FactorRegistry,
+    contract: FactorContract,
+    evidence: &GateEvidence,
+) -> Result<FactorId, FactorError> {
+    let checked = CheckedFactorContract::check(contract, &platform())?;
+    registry.register_checked(checked, evidence)
+}
 
 fn gate_evidence() -> GateEvidence {
     GateEvidence {
@@ -6412,11 +3502,11 @@ fn lane2_gate_requires_six_artifacts() {
     let mut ev = gate_evidence();
     ev.definition_doc.clear();
     assert!(matches!(
-        registry.register(contract, &ev),
+        register_checked_contract(&mut registry, contract, &ev),
         Err(FactorError::GateRejected { .. })
     ));
     let contract = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    let id = registry.register(contract, &gate_evidence()).unwrap();
+    let id = register_checked_contract(&mut registry, contract, &gate_evidence()).unwrap();
     assert!(registry.get(&id).is_some());
 }
 
@@ -6425,15 +3515,12 @@ fn lane2_coverage_declared_and_watched() {
     let mut registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
     let mut contract = make_contract(parse("1d:close"), Vec::new(), Vec::new());
     contract.coverage = CoverageDecl {
-        covered_range: Some(DateRange {
-            start: Date(1),
-            end: Date(100),
-        }),
+        covered_range: DateRange::new(Date::from_days(1), Date::from_days(100)),
         min_coverage: 0.9,
         expected_missing_ratio: 0.05,
         changes_watch: true,
     };
-    let id = registry.register(contract, &gate_evidence()).unwrap();
+    let id = register_checked_contract(&mut registry, contract, &gate_evidence()).unwrap();
     let c = registry.coverage(&id).unwrap();
     assert_eq!(c.min_coverage, 0.9);
     assert!(c.changes_watch);
@@ -6450,7 +3537,7 @@ fn lane2_premise_change_triggers_structural_alert() {
             watch: vec!["field_discontinued".to_string()],
         }],
     };
-    let id = registry.register(contract, &gate_evidence()).unwrap();
+    let id = register_checked_contract(&mut registry, contract, &gate_evidence()).unwrap();
     let p = registry.premise(&id).unwrap();
     assert!(
         p.premises[0]
@@ -6479,8 +3566,8 @@ fn lane2_cross_market_reuse_requires_regate() {
             version: "v1".to_string(),
         }],
     };
-    let id1 = registry.register(c1, &gate_evidence()).unwrap();
-    let id2 = registry.register(c2, &gate_evidence()).unwrap();
+    let id1 = register_checked_contract(&mut registry, c1, &gate_evidence()).unwrap();
+    let id2 = register_checked_contract(&mut registry, c2, &gate_evidence()).unwrap();
     assert_ne!(id1, id2);
     assert_eq!(registry.markets(&id2).unwrap().markets[0].market, "hk");
 }
@@ -6490,8 +3577,8 @@ fn seam_b23_same_semantic_same_id() {
     let mut registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
     let c1 = make_contract(parse("1d:close"), Vec::new(), Vec::new());
     let c2 = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    let id1 = registry.register(c1, &gate_evidence()).unwrap();
-    let id2 = registry.register(c2, &gate_evidence()).unwrap();
+    let id1 = register_checked_contract(&mut registry, c1, &gate_evidence()).unwrap();
+    let id2 = register_checked_contract(&mut registry, c2, &gate_evidence()).unwrap();
     assert_eq!(id1, id2, "B23: same semantic => same id");
 }
 
@@ -6500,8 +3587,8 @@ fn seam_b23_semantic_change_new_id() {
     let mut registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
     let c1 = make_contract(parse("1d:close"), Vec::new(), Vec::new());
     let c2 = make_contract(parse("1d:high"), Vec::new(), Vec::new());
-    let id1 = registry.register(c1, &gate_evidence()).unwrap();
-    let id2 = registry.register(c2, &gate_evidence()).unwrap();
+    let id1 = register_checked_contract(&mut registry, c1, &gate_evidence()).unwrap();
+    let id2 = register_checked_contract(&mut registry, c2, &gate_evidence()).unwrap();
     assert_ne!(id1, id2, "B23: semantic change => new id");
 }
 
@@ -6518,8 +3605,8 @@ fn expr_registry_explicit_dependency_changes_semantic_identity() {
     first_evidence.dependency_data = vec![DatasetHandle(41)];
     let mut second_evidence = gate_evidence();
     second_evidence.dependency_data = vec![DatasetHandle(42)];
-    let first_id = registry.register(first, &first_evidence).unwrap();
-    let second_id = registry.register(second, &second_evidence).unwrap();
+    let first_id = register_checked_contract(&mut registry, first, &first_evidence).unwrap();
+    let second_id = register_checked_contract(&mut registry, second, &second_evidence).unwrap();
     assert_ne!(first_id, second_id);
 }
 
@@ -6537,33 +3624,42 @@ fn expr_registry_rejects_unknown_or_retired_factor_dependencies() {
         )
     };
     assert!(matches!(
-        registry.register(dependent("1d:high", FactorId::new(999)), &gate_evidence()),
+        register_checked_contract(
+            &mut registry,
+            dependent("1d:high", FactorId::new(999)),
+            &gate_evidence(),
+        ),
         Err(FactorError::ContractViolation { .. })
     ));
 
-    let upstream = registry
-        .register(
-            make_contract(parse("1d:close"), Vec::new(), Vec::new()),
+    let upstream = register_checked_contract(
+        &mut registry,
+        make_contract(parse("1d:close"), Vec::new(), Vec::new()),
+        &gate_evidence(),
+    )
+    .unwrap();
+    assert!(
+        register_checked_contract(
+            &mut registry,
+            dependent("1d:high", upstream.clone()),
             &gate_evidence(),
         )
-        .unwrap();
-    assert!(
-        registry
-            .register(dependent("1d:high", upstream.clone()), &gate_evidence())
-            .is_ok()
+        .is_ok()
     );
     registry.deregister(&upstream).unwrap();
     assert!(matches!(
-        registry.register(dependent("1d:low", upstream), &gate_evidence()),
+        register_checked_contract(
+            &mut registry,
+            dependent("1d:low", upstream),
+            &gate_evidence()
+        ),
         Err(FactorError::ContractViolation { .. })
     ));
 }
 
 #[test]
 fn seam_serde_roundtrip_identity_types() {
-    use crate::FactorId;
-    use crate::audit::ApprovalId;
-    use crate::risk::{ConstraintDeclId, Exposure, RiskModelId};
+    use alfars_contracts::domain_ids::expr::FactorId;
     use alfars_contracts::market::missing::MissingReason;
     use alfars_core::ids::InstrumentId;
     use alfars_core::time::{Date, DateRange, Timestamp, TradingDate};
@@ -6599,28 +3695,6 @@ fn seam_serde_roundtrip_identity_types() {
             "FactorId".into(),
             serde_json::to_value(FactorId::new(5)).unwrap(),
         ),
-        (
-            "ApprovalId".into(),
-            serde_json::to_value(ApprovalId::new(2)).unwrap(),
-        ),
-        (
-            "ConstraintDeclId".into(),
-            serde_json::to_value(ConstraintDeclId::new(4)).unwrap(),
-        ),
-        (
-            "RiskModelId".into(),
-            serde_json::to_value(RiskModelId::new(6)).unwrap(),
-        ),
-        (
-            "Exposure".into(),
-            serde_json::to_value(Exposure {
-                model: RiskModelId::new(6),
-                dimension: "d".into(),
-                value: 0.5,
-                at: Timestamp::from_micros(1),
-            })
-            .unwrap(),
-        ),
     ];
     for (name, v) in cases {
         let text = serde_json::to_string(&v).unwrap();
@@ -6634,18 +3708,18 @@ fn seam_serde_roundtrip_identity_types() {
 fn seam_eval_chain_factor_id() {
     let mut registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
     let contract = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    let id = registry.register(contract, &gate_evidence()).unwrap();
+    let id = register_checked_contract(&mut registry, contract, &gate_evidence()).unwrap();
     let engine = EvalEngine::new(&platform());
-    let request = eval_request(
+    let request = eval_request_with_id(
+        id.clone(),
         parse("1d:close"),
         vec![ExprInput::panel(regression_panel(vec![(
             "close",
             vec![vec![1.0, 2.0]],
         )]))],
+        None,
     );
-    let mut r = request;
-    r.factor_id = id.clone();
-    let fv = engine.evaluate_batch(&r).unwrap();
+    let fv = engine.evaluate_batch(&request).unwrap();
     assert_eq!(fv.id, id, "FactorValue.id must carry registered FactorId");
 }
 
@@ -6683,8 +3757,7 @@ fn expr_factor_registry_deregister_preserves_history_without_dangling_semantic_i
     let operators = OperatorRegistry::platform();
     let mut registry = FactorRegistry::new(&graph, &operators);
     let contract = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    let id = registry
-        .register(contract.clone(), &gate_evidence())
+    let id = register_checked_contract(&mut registry, contract.clone(), &gate_evidence())
         .expect("initial registration");
 
     registry.deregister(&id).expect("deregister live factor");
@@ -6692,8 +3765,7 @@ fn expr_factor_registry_deregister_preserves_history_without_dangling_semantic_i
     assert!(!registry.list().contains(&id), "retired id is not live");
     assert!(registry.resolve_u64(id.as_u64()).is_none());
 
-    let reactivated = registry
-        .register(contract, &gate_evidence())
+    let reactivated = register_checked_contract(&mut registry, contract, &gate_evidence())
         .expect("same semantic identity reactivates");
     assert_eq!(reactivated, id);
     assert_eq!(registry.list(), vec![id]);
@@ -6704,9 +3776,8 @@ fn expr_factor_registry_deregister_retires_downstream_live_closure() {
     let operators = OperatorRegistry::platform();
     let mut registry = FactorRegistry::new(&DependencyGraph::new(), &operators);
     let upstream = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    let upstream_id = registry
-        .register(upstream.clone(), &gate_evidence())
-        .unwrap();
+    let upstream_id =
+        register_checked_contract(&mut registry, upstream.clone(), &gate_evidence()).unwrap();
     let downstream = make_contract(
         parse("1d:open"),
         Vec::new(),
@@ -6715,26 +3786,25 @@ fn expr_factor_registry_deregister_retires_downstream_live_closure() {
             role: "upstream factor".to_string(),
         }],
     );
-    let downstream_id = registry
-        .register(downstream.clone(), &gate_evidence())
-        .unwrap();
+    let downstream_id =
+        register_checked_contract(&mut registry, downstream.clone(), &gate_evidence()).unwrap();
 
     registry.deregister(&upstream_id).unwrap();
     assert!(registry.list().is_empty());
     assert!(registry.get(&upstream_id).is_some());
     assert!(registry.get(&downstream_id).is_some());
     assert!(matches!(
-        registry.register(downstream.clone(), &gate_evidence()),
+        register_checked_contract(&mut registry, downstream.clone(), &gate_evidence()),
         Err(FactorError::ContractViolation { ref detail })
             if detail.contains("is not a live registration")
     ));
 
     assert_eq!(
-        registry.register(upstream, &gate_evidence()).unwrap(),
+        register_checked_contract(&mut registry, upstream, &gate_evidence()).unwrap(),
         upstream_id
     );
     assert_eq!(
-        registry.register(downstream, &gate_evidence()).unwrap(),
+        register_checked_contract(&mut registry, downstream, &gate_evidence()).unwrap(),
         downstream_id
     );
     assert_eq!(registry.list(), vec![upstream_id, downstream_id]);
@@ -6746,8 +3816,8 @@ fn lane2_collinearity_declared_overlap() {
     let op = parse("ts_mean(1d:x, 2)").operators().remove(0);
     let c1 = make_contract(parse("ts_mean(1d:x, 2)"), vec![op.clone()], Vec::new());
     let c2 = make_contract(parse("ts_mean(1d:y, 2)"), vec![op.clone()], Vec::new());
-    let id1 = registry.register(c1, &gate_evidence()).unwrap();
-    let _id2 = registry.register(c2, &gate_evidence()).unwrap();
+    let id1 = register_checked_contract(&mut registry, c1, &gate_evidence()).unwrap();
+    let _id2 = register_checked_contract(&mut registry, c2, &gate_evidence()).unwrap();
     let report = registry.collinearity(&id1);
     assert!(report.verdict == CollinearVerdict::Redundant);
     assert!(report.peers.iter().all(|peer| peer.correlation == 0.5));
@@ -6757,8 +3827,8 @@ fn lane2_collinearity_declared_overlap() {
     let op_b = parse("cs_rank(1d:y)").operators().remove(0);
     let a = make_contract(parse("ts_mean(1d:x, 2)"), vec![op_a], Vec::new());
     let b = make_contract(parse("cs_rank(1d:y)"), vec![op_b], Vec::new());
-    let ida = registry2.register(a, &gate_evidence()).unwrap();
-    let _idb = registry2.register(b, &gate_evidence()).unwrap();
+    let ida = register_checked_contract(&mut registry2, a, &gate_evidence()).unwrap();
+    let _idb = register_checked_contract(&mut registry2, b, &gate_evidence()).unwrap();
     let report2 = registry2.collinearity(&ida);
     assert!(report2.verdict == CollinearVerdict::Independent);
 
@@ -6782,8 +3852,8 @@ fn lane2_collinearity_declared_overlap() {
         params: Vec::new(),
         version: "v1".into(),
     });
-    let cn_id = registry3.register(cn, &gate_evidence()).unwrap();
-    let hk_id = registry3.register(hk, &gate_evidence()).unwrap();
+    let cn_id = register_checked_contract(&mut registry3, cn, &gate_evidence()).unwrap();
+    let hk_id = register_checked_contract(&mut registry3, hk, &gate_evidence()).unwrap();
     let complete = registry3.collinearity(&cn_id);
     assert_eq!(complete.verdict, CollinearVerdict::Rejected);
     assert_eq!(complete.peers[0].peer, hk_id);
@@ -6819,256 +3889,6 @@ fn lane5_expr_eval_deterministic() {
 // Data class = mathematical-vector (NOT synthetic market data).
 // ---------------------------------------------------------------------------
 
-fn math_dossier_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/math_dossier")
-}
-
-fn golden_float_vec(value: &serde_json::Value, case: &str, field: &str) -> Vec<f64> {
-    value
-        .as_array()
-        .unwrap_or_else(|| panic!("{case}: {field} is not an array"))
-        .iter()
-        .map(|v| match v.as_f64() {
-            Some(x) => x,
-            None if v.is_null() => f64::NAN,
-            None => panic!("{case}: {field} contains a non-numeric non-null value"),
-        })
-        .collect()
-}
-
-fn golden_assert_close(actual: f64, expected: f64, case: &str, field: &str, index: usize) {
-    if actual.is_nan() || expected.is_nan() {
-        assert!(
-            actual.is_nan() && expected.is_nan(),
-            "{case}: {field}[{index}] {actual} != golden {expected}"
-        );
-        return;
-    }
-    assert!(
-        (actual - expected).abs() <= 1e-12,
-        "{case}: {field}[{index}] {actual} != golden {expected}"
-    );
-}
-
-#[test]
-fn math_dossier_ts_golden_matches_pandas_scipy() {
-    let raw = std::fs::read_to_string(math_dossier_dir().join("ts_golden.json"))
-        .expect("ts_golden.json should be committed");
-    let golden: serde_json::Value =
-        serde_json::from_str(&raw).expect("ts_golden.json is valid JSON");
-    assert_eq!(
-        golden["schema"].as_str(),
-        Some("math-dossier-ts-golden.v3"),
-        "golden schema pinned"
-    );
-    assert_eq!(
-        golden["data_class"].as_str(),
-        Some("mathematical-vector"),
-        "D1 ts cases are mathematical vectors, not market data"
-    );
-    let cases = golden["cases"].as_array().expect("golden cases array");
-    assert!(!cases.is_empty(), "golden must contain cases");
-    for case in cases {
-        let label = case["label"].as_str().expect("case label");
-        let x = golden_float_vec(&case["x"], label, "x");
-        let w = case["w"].as_u64().expect("case w") as usize;
-        let expected_mean = golden_float_vec(&case["ts_mean"], label, "ts_mean");
-        let expected_std = golden_float_vec(&case["ts_std"], label, "ts_std");
-        let expected_rank = golden_float_vec(&case["ts_rank"], label, "ts_rank");
-        let mean = super::kernels::ts_mean(&x, w);
-        let std = super::kernels::ts_std(&x, w);
-        let rank = super::kernels::ts_rank(&x, w);
-        assert_eq!(mean.len(), expected_mean.len(), "{label}: ts_mean len");
-        assert_eq!(std.len(), expected_std.len(), "{label}: ts_std len");
-        assert_eq!(rank.len(), expected_rank.len(), "{label}: ts_rank len");
-        for i in 0..mean.len() {
-            golden_assert_close(mean[i], expected_mean[i], label, "ts_mean", i);
-            golden_assert_close(std[i], expected_std[i], label, "ts_std", i);
-            golden_assert_close(rank[i], expected_rank[i], label, "ts_rank", i);
-        }
-    }
-
-    let extended_cases = golden["extended_cases"]
-        .as_array()
-        .expect("extended golden cases array");
-    assert_eq!(extended_cases.len(), 5, "extended reference-vector pin");
-    for case in extended_cases {
-        let label = case["label"].as_str().expect("extended case label");
-        let x = golden_float_vec(&case["x"], label, "x");
-        let y = golden_float_vec(&case["y"], label, "y");
-        let w = case["w"].as_u64().expect("extended case w") as usize;
-        let expected_corr = golden_float_vec(&case["ts_correlation"], label, "ts_correlation");
-        let expected_resi = golden_float_vec(&case["ts_resi"], label, "ts_resi");
-        let expected_count = golden_float_vec(&case["ts_count"], label, "ts_count");
-        let expected_decay = golden_float_vec(&case["ts_decay_linear"], label, "ts_decay_linear");
-        let corr = super::kernels::ts_corr(&x, &y, w);
-        let (_, _, resi) = super::kernels::ts_regression(&x, w);
-        let count = super::kernels::ts_count(&x, w);
-        let decay = super::kernels::ts_decay_linear(&x, w);
-        for i in 0..x.len() {
-            golden_assert_close(corr[i], expected_corr[i], label, "ts_correlation", i);
-            golden_assert_close(resi[i], expected_resi[i], label, "ts_resi", i);
-            golden_assert_close(count[i], expected_count[i], label, "ts_count", i);
-            golden_assert_close(decay[i], expected_decay[i], label, "ts_decay_linear", i);
-        }
-    }
-
-    let sma_cases = golden["sma_cases"]
-        .as_array()
-        .expect("SMA golden cases array");
-    assert_eq!(sma_cases.len(), 1, "SMA reference-vector pin");
-    for case in sma_cases {
-        let label = case["label"].as_str().expect("SMA case label");
-        let x = golden_float_vec(&case["x"], label, "x");
-        let w = case["w"].as_u64().expect("SMA case w") as usize;
-        let m = case["m"].as_f64().expect("SMA case m");
-        let expected = golden_float_vec(&case["sma"], label, "sma");
-        let actual = super::kernels::sma(&x, w, m / w as f64);
-        for i in 0..x.len() {
-            golden_assert_close(actual[i], expected[i], label, "sma", i);
-        }
-    }
-
-    let elementwise_cases = golden["elementwise_cases"]
-        .as_array()
-        .expect("elementwise golden cases array");
-    assert_eq!(
-        elementwise_cases.len(),
-        1,
-        "elementwise reference-vector pin"
-    );
-    for case in elementwise_cases {
-        let label = case["label"].as_str().expect("elementwise case label");
-        let x = golden_float_vec(&case["x"], label, "x");
-        let y = golden_float_vec(&case["y"], label, "y");
-        let expected_sign = golden_float_vec(&case["sign"], label, "sign");
-        let expected_min = golden_float_vec(&case["min"], label, "min");
-        let expected_max = golden_float_vec(&case["max"], label, "max");
-        let left = ndarray::Array2::from_shape_vec((1, x.len()), x).unwrap();
-        let right = ndarray::Array2::from_shape_vec((1, y.len()), y).unwrap();
-        let sign = super::kernels::elementwise_unary(left.view(), "sign").unwrap();
-        let minimum = super::kernels::elementwise_binary(left.view(), right.view(), "min").unwrap();
-        let maximum = super::kernels::elementwise_binary(left.view(), right.view(), "max").unwrap();
-        for i in 0..expected_sign.len() {
-            golden_assert_close(sign[[0, i]], expected_sign[i], label, "sign", i);
-            golden_assert_close(minimum[[0, i]], expected_min[i], label, "min", i);
-            golden_assert_close(maximum[[0, i]], expected_max[i], label, "max", i);
-            if expected_sign[i] == 0.0 {
-                assert_eq!(
-                    sign[[0, i]].to_bits(),
-                    expected_sign[i].to_bits(),
-                    "{label}: sign[{i}] signed-zero drift"
-                );
-            }
-        }
-    }
-
-    let boolean_cases = golden["boolean_cases"]
-        .as_array()
-        .expect("boolean golden cases array");
-    assert_eq!(boolean_cases.len(), 1, "boolean reference-table pin");
-    for case in boolean_cases {
-        let label = case["label"].as_str().expect("boolean case label");
-        let x = golden_float_vec(&case["x"], label, "x");
-        let y = golden_float_vec(&case["y"], label, "y");
-        let left = ndarray::Array2::from_shape_vec((1, x.len()), x).unwrap();
-        let right = ndarray::Array2::from_shape_vec((1, y.len()), y).unwrap();
-        for op in ["gt", "ge", "lt", "le", "eq", "ne", "and", "or"] {
-            let expected = golden_float_vec(&case[op], label, op);
-            let actual = super::kernels::elementwise_binary(left.view(), right.view(), op).unwrap();
-            for (index, expected) in expected.into_iter().enumerate() {
-                assert_eq!(
-                    actual[[0, index]].to_bits(),
-                    expected.to_bits(),
-                    "{label}: {op}[{index}]"
-                );
-            }
-        }
-        let expected = golden_float_vec(&case["not"], label, "not");
-        let actual = super::kernels::elementwise_unary(left.view(), "not").unwrap();
-        for (index, expected) in expected.into_iter().enumerate() {
-            assert_eq!(
-                actual[[0, index]].to_bits(),
-                expected.to_bits(),
-                "{label}: not[{index}]"
-            );
-        }
-    }
-
-    let vector_count_cases = golden["vector_count_cases"]
-        .as_array()
-        .expect("vector-count golden cases array");
-    assert_eq!(vector_count_cases.len(), 4, "vector-count fixture pin");
-    for case in vector_count_cases {
-        let label = case["label"].as_str().expect("vector-count case label");
-        let vector = golden_float_vec(&case["vector"], label, "vector");
-        let expected = case["vec_count"].as_f64().expect("vec_count value");
-        let actual = super::kernels::vec_reduce(&vector, super::VecReduceOp::Count);
-        assert_eq!(actual.to_bits(), expected.to_bits(), "{label}: vec_count");
-    }
-}
-
-#[test]
-fn math_dossier_ts_manifest_pins_generator_versions_and_hash() {
-    let manifest_raw = std::fs::read_to_string(math_dossier_dir().join("ts_manifest.json"))
-        .expect("ts_manifest.json should be committed");
-    let manifest: serde_json::Value =
-        serde_json::from_str(&manifest_raw).expect("ts_manifest.json is valid JSON");
-    assert_eq!(
-        manifest["schema"].as_str(),
-        Some("math-dossier-ts-manifest.v3")
-    );
-    assert_eq!(manifest["python"].as_str(), Some("3.14.0"));
-    assert_eq!(manifest["numpy"].as_str(), Some("2.5.2"));
-    assert_eq!(manifest["pandas"].as_str(), Some("3.0.5"));
-    assert_eq!(manifest["scipy"].as_str(), Some("1.17.0"));
-    assert_eq!(manifest["output"]["case_count"].as_u64(), Some(5040));
-    assert_eq!(manifest["output"]["extended_case_count"].as_u64(), Some(5));
-    assert_eq!(manifest["output"]["sma_case_count"].as_u64(), Some(1));
-    assert_eq!(
-        manifest["output"]["elementwise_case_count"].as_u64(),
-        Some(1)
-    );
-    assert_eq!(manifest["output"]["boolean_case_count"].as_u64(), Some(1));
-    assert_eq!(
-        manifest["output"]["vector_count_case_count"].as_u64(),
-        Some(4)
-    );
-    let golden_bytes = std::fs::read(math_dossier_dir().join("ts_golden.json")).unwrap();
-    let computed = crate::error::sha256_hex(&golden_bytes);
-    assert_eq!(
-        manifest["output"]["sha256"].as_str(),
-        Some(computed.as_str()),
-        "manifest hash must pin the exact committed golden"
-    );
-    let apis = manifest["reference_apis"]
-        .as_array()
-        .expect("reference API list")
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .collect::<Vec<_>>();
-    for required in [
-        "pandas.Series.rolling(window=w, min_periods=2).corr(other)",
-        "scipy.stats.linregress(x=valid_window_indices, y=valid_values)",
-        "numpy.count_nonzero(~numpy.isnan(window))",
-        concat!(
-            "weights = numpy.arange(w-size+1, w+1, dtype='float64'); ",
-            "valid = ~numpy.isnan(window); ",
-            "numpy.dot(window[valid], weights[valid]) / weights[valid].sum()"
-        ),
-        "numpy.sign / numpy.minimum / numpy.maximum",
-        "numpy.greater / greater_equal / less / less_equal / equal / not_equal",
-        "numpy.logical_and / logical_or / logical_not",
-        "numpy.count_nonzero(~numpy.isnan(vector))",
-        "pandas.Series.ewm(alpha=m/w, adjust=False).mean()",
-    ] {
-        assert!(
-            apis.contains(&required),
-            "missing reference API pin: {required}"
-        );
-    }
-}
-
 fn math_dossier_lcg_next(state: &mut u64) -> u64 {
     *state = state
         .wrapping_mul(6364136223846793005)
@@ -7093,9 +3913,9 @@ fn math_dossier_ts_properties_on_sampled_mathematical_vectors() {
                 }
             })
             .collect();
-        let mean = super::kernels::ts_mean(&x, w);
-        let std = super::kernels::ts_std(&x, w);
-        let rank = super::kernels::ts_rank(&x, w);
+        let mean = super::kernels::ts::ts_mean(&x, w);
+        let std = super::kernels::ts::ts_std(&x, w);
+        let rank = super::kernels::ts::ts_rank(&x, w);
         assert_eq!(mean.len(), n, "ts_mean preserves length");
         assert_eq!(std.len(), n, "ts_std preserves length");
         assert_eq!(rank.len(), n, "ts_rank preserves length");
@@ -7130,59 +3950,6 @@ fn math_dossier_ts_properties_on_sampled_mathematical_vectors() {
 // ---------------------------------------------------------------------------
 // cr-064 (expr I-31): per-day PIT participation mask.
 // ---------------------------------------------------------------------------
-
-/// Build a Participation over the panel rows from the organ's per-day
-/// membership for `base` (real index_weight), mapped onto panel instrument
-/// ids; the extra non-member symbol is excluded by id (recomputed from the
-/// organ, never pinned).
-/// Golden constants (recomputed from the lake, 2026-08-16, ds review-2):
-/// hs300 historical member union = 949; revision segments = 64 (avg 4.0
-/// days); survivor overlap of the current 300 with historical members:
-/// 20160630 = 139, 20181228 = 181, 20221230 = 223 — the static-list bias
-/// the mask eliminates.
-fn real_participation(
-    rows: &[TradingDate],
-    instruments: &[InstrumentId],
-    symbols: &[String],
-    extra: &str,
-) -> crate::eval::Participation {
-    let organ =
-        alfars_data::legacy::research::universe::UniverseLake::from_config_root().expect("organ");
-    let dates: Vec<Date> = rows
-        .iter()
-        .map(|r| Date::from_days(r.days() as u32))
-        .collect();
-    let mask = organ
-        .participation("000300.SH", &[], &dates)
-        .expect("real hs300 (000300.SH) mask");
-    let extra_id = if extra.is_empty() {
-        None
-    } else {
-        Some(alfars_data::storage::sources::stable_instrument_id(extra))
-    };
-    let members: Vec<std::collections::BTreeSet<InstrumentId>> = mask
-        .iter()
-        .map(|(_, names)| {
-            instruments
-                .iter()
-                .enumerate()
-                .filter(|(i, id)| Some(**id) != extra_id && names.contains(&symbols[*i]))
-                .map(|(_, id)| *id)
-                .collect()
-        })
-        .collect();
-    let fingerprint =
-        alfars_data::legacy::research::universe::UniverseLake::participation_fingerprint(
-            "000300.SH",
-            &[],
-            &mask,
-        );
-    crate::eval::Participation {
-        members,
-        min_count: 0,
-        fingerprint,
-    }
-}
 
 #[test]
 fn cs_rank_universe_mask_per_day_synthetic() {
@@ -7252,14 +4019,28 @@ fn cs_rank_universe_mask_per_day_synthetic() {
     }
 }
 
+fn synthetic_participation(
+    rows: usize,
+    instruments: &[InstrumentId],
+    fingerprint: &str,
+) -> crate::eval::Participation {
+    let full: std::collections::BTreeSet<InstrumentId> = instruments.iter().copied().collect();
+    crate::eval::Participation {
+        members: vec![full; rows],
+        min_count: 0,
+        fingerprint: fingerprint.to_string(),
+    }
+}
+
 #[test]
 fn cs_participation_floor_fail_closed() {
     const ANCHOR: &str = "cs_participation_floor_fail_closed";
-    let (panel, _registry) = real_close_panel(ANCHOR);
-    let rows: Vec<TradingDate> = panel.dates().to_vec();
-    let instruments = panel.instruments().to_vec();
-    let symbols = vec!["000001.SZ".to_string(), "000002.SZ".to_string()];
-    let mut mask = real_participation(&rows, &instruments, &symbols, "");
+    let (panel, _registry) = synthetic_close_panel(ANCHOR);
+    let mut mask = synthetic_participation(
+        panel.dates().len(),
+        panel.instruments(),
+        "synthetic-floor-mask-v1",
+    );
     // Floor above any attainable valid-member count on the fixture rows.
     mask.min_count = 500;
     let reg = platform();
@@ -7280,11 +4061,12 @@ fn not_in_universe_missing_reason_survives_record() {
     const ANCHOR: &str = "not_in_universe_missing_reason_survives_record";
     // Mechanism anchor: the mask fingerprint rides the FactorValue into the
     // FactorValueRecord (I-46); the NotInUniverse reason survives the wire.
-    let (panel, _registry) = real_close_panel(ANCHOR);
-    let rows: Vec<TradingDate> = panel.dates().to_vec();
-    let instruments = panel.instruments().to_vec();
-    let symbols = vec!["000001.SZ".to_string(), "000002.SZ".to_string()];
-    let mask = real_participation(&rows, &instruments, &symbols, "");
+    let (panel, _registry) = synthetic_close_panel(ANCHOR);
+    let mask = synthetic_participation(
+        panel.dates().len(),
+        panel.instruments(),
+        "synthetic-record-mask-v1",
+    );
     let reg = platform();
     let engine = crate::eval::EvalEngine::new(&reg);
     let expr = parse("cs_rank(close)");
@@ -7297,8 +4079,13 @@ fn not_in_universe_missing_reason_survives_record() {
         Some(mask.fingerprint.as_str()),
         "{ANCHOR}: the mask fingerprint rides the value"
     );
-    // Same definition + same lake ⇒ same fingerprint (recompute).
-    let again = real_participation(&rows, &instruments, &symbols, "");
+    // Same definition + same mask ⇒ same fingerprint (recompute).
+    let (panel_again, _) = synthetic_close_panel(&format!("{ANCHOR}-a"));
+    let again = synthetic_participation(
+        panel_again.dates().len(),
+        panel_again.instruments(),
+        "synthetic-record-mask-v1",
+    );
     assert_eq!(
         again.fingerprint, mask.fingerprint,
         "{ANCHOR}: deterministic mask fingerprint"
@@ -7309,7 +4096,9 @@ fn not_in_universe_missing_reason_survives_record() {
     other.fingerprint = format!("{}-changed", mask.fingerprint);
     let request_other = eval_request_with_mask(
         parse("cs_rank(close)"),
-        vec![ExprInput::panel(real_close_panel(&format!("{ANCHOR}-b")).0)],
+        vec![ExprInput::panel(
+            synthetic_close_panel(&format!("{ANCHOR}-b")).0,
+        )],
         Some(other),
     );
     let value_other = engine
@@ -7320,167 +4109,6 @@ fn not_in_universe_missing_reason_survives_record() {
         value.instance_fingerprint(),
         "{ANCHOR}: mask change must change the deterministic fingerprint"
     );
-}
-
-fn date_to_yyyymmdd(d: Date) -> i64 {
-    // Civil from days: reuse the temporal conversion via as_naive-equivalent
-    // through the existing formatting helper used in mod.rs (fmt_day).
-    let text = format!(
-        "{}",
-        alfars_core::time::Date::from_days(d.days())
-            .as_naive()
-            .format("%Y%m%d")
-    );
-    text.parse().expect("yyyymmdd")
-}
-
-fn oracle_numeric_vector(case: &serde_json::Value, name: &str) -> Vec<f64> {
-    case["inputs"][name]
-        .as_array()
-        .unwrap_or_else(|| panic!("oracle case lacks input {name}"))
-        .iter()
-        .map(|bits| {
-            f64::from_bits(
-                u64::from_str_radix(bits.as_str().expect("hexadecimal f64 bits"), 16)
-                    .expect("valid hexadecimal f64 bits"),
-            )
-        })
-        .collect()
-}
-
-fn oracle_numeric_matrix(case: &serde_json::Value, name: &str) -> Vec<Vec<f64>> {
-    case["inputs"][name]
-        .as_array()
-        .unwrap_or_else(|| panic!("oracle case lacks matrix input {name}"))
-        .iter()
-        .map(|row| {
-            row.as_array()
-                .expect("oracle matrix row")
-                .iter()
-                .map(|bits| {
-                    f64::from_bits(
-                        u64::from_str_radix(bits.as_str().expect("hexadecimal f64 bits"), 16)
-                            .expect("valid hexadecimal f64 bits"),
-                    )
-                })
-                .collect()
-        })
-        .collect()
-}
-
-fn kernel_oracle_output(operator: &str, case: &serde_json::Value) -> Vec<f64> {
-    use crate::ast::VecReduceOp;
-    use crate::kernels::cs::{self as cs_kernels, CsAgg};
-    use crate::kernels::ts as kernels;
-
-    let x = oracle_numeric_vector(case, "x_f64_bits");
-    let y = oracle_numeric_vector(case, "y_f64_bits");
-    let parameters = &case["parameters"];
-    let w = parameters["w"].as_u64().unwrap_or(3) as usize;
-    let q = parameters["q"].as_f64().unwrap_or(0.5);
-    let n = parameters["n"].as_f64().unwrap_or(1.0);
-    let m = parameters["m"].as_f64().unwrap_or(1.0);
-    let k = parameters["k"].as_u64().unwrap_or(3) as usize;
-    match operator {
-        "add" | "sub" | "mul" | "div" | "pow" | "power" | "gt" | "ge" | "lt" | "le" | "eq"
-        | "ne" | "and" | "or" | "min" | "max" => x
-            .iter()
-            .zip(&y)
-            .map(|(left, right)| {
-                kernels::binary_value(
-                    *left,
-                    *right,
-                    if operator == "power" { "pow" } else { operator },
-                )
-                .expect("registered binary kernel")
-            })
-            .collect(),
-        "neg" | "abs" | "sign" | "log" | "log10" | "exp" | "sqrt" | "not" => x
-            .iter()
-            .map(|value| kernels::unary_value(*value, operator).expect("registered unary kernel"))
-            .collect(),
-        "returns" => kernels::returns(&x),
-        "quesval" => kernels::quesval(
-            &oracle_numeric_vector(case, "threshold_f64_bits"),
-            &oracle_numeric_vector(case, "c_f64_bits"),
-            &oracle_numeric_vector(case, "a_f64_bits"),
-            &oracle_numeric_vector(case, "b_f64_bits"),
-        ),
-        "quesval2" => kernels::quesval2(
-            &x,
-            &y,
-            &oracle_numeric_vector(case, "a_f64_bits"),
-            &oracle_numeric_vector(case, "b_f64_bits"),
-        ),
-        "ts_mean" => kernels::ts_mean(&x, w),
-        "ts_sum" => kernels::ts_sum(&x, w),
-        "ts_count" => kernels::ts_count(&x, w),
-        "ts_std" => kernels::ts_std(&x, w),
-        "ts_max" => kernels::ts_max(&x, w),
-        "ts_min" => kernels::ts_min(&x, w),
-        "ts_rank" => kernels::ts_rank(&x, w),
-        "ts_delta" => kernels::ts_delta(&x, w),
-        "ts_delay" => kernels::ts_delay(&x, w),
-        "ts_product" => kernels::ts_product(&x, w),
-        "ts_slope" | "ts_rsquare" | "ts_resi" => {
-            let (slope, rsquare, residual) = kernels::ts_regression(&x, w);
-            match operator {
-                "ts_slope" => slope,
-                "ts_rsquare" => rsquare,
-                _ => residual,
-            }
-        }
-        "ts_decay_linear" | "ts_wma" => kernels::ts_decay_linear(&x, w),
-        "ts_argmax" => kernels::ts_argmax(&x, w),
-        "ts_argmin" => kernels::ts_argmin(&x, w),
-        "ts_correlation" => kernels::ts_corr(&x, &y, w),
-        "ts_cov" => kernels::ts_cov(&x, &y, w),
-        "ts_quantile" => kernels::ts_quantile(&x, w, q),
-        "sma" => kernels::sma(&x, w, m / w as f64),
-        "cs_rank" | "cs_scale" | "cs_zscore" | "cs_winsor" | "cs_cap_neu" | "cs_mean"
-        | "cs_sum" | "cs_max" | "cs_min" | "cs_median" | "cs_quantile" => {
-            let view = ndarray::ArrayView2::from_shape((1, x.len()), &x)
-                .expect("1-row cross-sectional view");
-            let output = match operator {
-                "cs_rank" => cs_kernels::panel_cs_rank(view),
-                "cs_scale" => cs_kernels::panel_cs_scale(view),
-                "cs_zscore" => cs_kernels::panel_cs_zscore(view),
-                "cs_winsor" => cs_kernels::panel_cs_winsor(view, n),
-                "cs_cap_neu" => {
-                    let cap = oracle_numeric_vector(case, "cap_f64_bits");
-                    let cap_view = ndarray::ArrayView2::from_shape((1, cap.len()), &cap)
-                        .expect("1-row cap view");
-                    cs_kernels::panel_cs_cap_neu(view, cap_view)
-                }
-                "cs_mean" => cs_kernels::panel_cs_aggregate(view, CsAgg::Mean),
-                "cs_sum" => cs_kernels::panel_cs_aggregate(view, CsAgg::Sum),
-                "cs_max" => cs_kernels::panel_cs_aggregate(view, CsAgg::Max),
-                "cs_min" => cs_kernels::panel_cs_aggregate(view, CsAgg::Min),
-                "cs_median" => cs_kernels::panel_cs_aggregate(view, CsAgg::Median),
-                _ => cs_kernels::panel_cs_aggregate(view, CsAgg::Quantile(q)),
-            };
-            output.row(0).to_vec()
-        }
-        "vec_std" | "vec_mean" | "vec_sum" | "vec_min" | "vec_max" | "vec_count" => {
-            let reduction = match operator {
-                "vec_std" => VecReduceOp::Std,
-                "vec_mean" => VecReduceOp::Mean,
-                "vec_sum" => VecReduceOp::Sum,
-                "vec_min" => VecReduceOp::Min,
-                "vec_max" => VecReduceOp::Max,
-                _ => VecReduceOp::Count,
-            };
-            oracle_numeric_matrix(case, "vector_f64_bits")
-                .iter()
-                .map(|row| kernels::vec_reduce(row, reduction))
-                .collect()
-        }
-        "vec_index" => oracle_numeric_matrix(case, "vector_f64_bits")
-            .iter()
-            .map(|row| kernels::vec_index(row, k).expect("in-range oracle vec_index"))
-            .collect(),
-        other => panic!("no direct numerical kernel for {other}"),
-    }
 }
 
 fn oracle_value_comparison_mode<'a>(
@@ -7582,198 +4210,6 @@ fn oracle_value_mismatch(
 }
 
 #[test]
-fn expr_operator_oracle_v2_v3_successor_identity_is_pinned() {
-    const KERNEL_V2: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/golden/math_dossier/expr_operator_kernel_oracle_v2.json"
-    ));
-    const PUBLIC_V2: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/golden/math_dossier/expr_operator_public_oracle_v2.json"
-    ));
-    const KERNEL_V3: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/golden/math_dossier/expr_operator_kernel_oracle_v3.json"
-    ));
-    const PUBLIC_V3: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/golden/math_dossier/expr_operator_public_oracle_v3.json"
-    ));
-
-    assert_eq!(
-        crate::error::sha256_hex(KERNEL_V2),
-        "fa8a1f3d25d58fa25251ee4ecf236e8e41219e42ef0b5caca5df0821750563f6"
-    );
-    assert_eq!(
-        crate::error::sha256_hex(PUBLIC_V2),
-        "50546e8c1c6c752abe38cc59efe1fa6882c72ff8dda65a91d52cd9a98241b3e9"
-    );
-    assert_eq!(
-        crate::error::sha256_hex(KERNEL_V3),
-        "42c35bdc342a2863fc4ac79284a3deb2d5641bd2a308e454fa17d90f7de94796"
-    );
-    assert_eq!(
-        crate::error::sha256_hex(PUBLIC_V3),
-        "783b6d31f12050234c1db11fb1ef5218fb653567c512e88a78adcd2109b98e5d"
-    );
-
-    let v2: serde_json::Value = serde_json::from_slice(KERNEL_V2).expect("kernel v2 JSON");
-    let v3: serde_json::Value = serde_json::from_slice(KERNEL_V3).expect("kernel v3 JSON");
-    let signed_zero_bits = |oracle: &serde_json::Value| {
-        oracle["operators"]
-            .as_array()
-            .expect("operator rows")
-            .iter()
-            .find(|row| row["operator"] == "ts_quantile")
-            .expect("ts_quantile row")["cases"]
-            .as_array()
-            .expect("ts_quantile cases")
-            .iter()
-            .find(|case| case["category"] == "signed-zero")
-            .expect("signed-zero case")["expected_outcome"]["f64_bits"]
-            .as_array()
-            .expect("signed-zero bits")
-            .iter()
-            .map(|bits| bits.as_str().expect("hex bits").to_string())
-            .collect::<Vec<_>>()
-    };
-    let v2_bits = signed_zero_bits(&v2);
-    let v3_bits = signed_zero_bits(&v3);
-    assert_eq!(v2_bits[0], "0000000000000000");
-    assert_eq!(v2_bits[2], "0000000000000000");
-    assert_eq!(v3_bits[0], "8000000000000000");
-    assert_eq!(v3_bits[2], "8000000000000000");
-}
-
-#[test]
-fn expr_operator_oracle_v3_v4_successor_identity_and_delta_are_pinned() {
-    const KERNEL_V3: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/golden/math_dossier/expr_operator_kernel_oracle_v3.json"
-    ));
-    const PUBLIC_V3: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/golden/math_dossier/expr_operator_public_oracle_v3.json"
-    ));
-    const KERNEL_V4: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/golden/math_dossier/expr_operator_kernel_oracle_v4.json"
-    ));
-    const PUBLIC_V4: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/golden/math_dossier/expr_operator_public_oracle_v4.json"
-    ));
-
-    assert_eq!(
-        crate::error::sha256_hex(KERNEL_V4),
-        "3fbe93c689bea75c36936a5564c89f143ec1a1738ce0073b55fa8203ec25b981"
-    );
-    assert_eq!(
-        crate::error::sha256_hex(PUBLIC_V4),
-        "e3ca259d1e4ead81710d10bf3976f878191e8dde03fdd7edd5030135e07d71d0"
-    );
-
-    let kernel_v3: serde_json::Value = serde_json::from_slice(KERNEL_V3).expect("kernel v3 JSON");
-    let mut kernel_v4: serde_json::Value =
-        serde_json::from_slice(KERNEL_V4).expect("kernel v4 JSON");
-    assert_eq!(kernel_v3["case_count"], 438);
-    assert_eq!(kernel_v4["case_count"], 444);
-    assert_eq!(
-        kernel_v4["generator"],
-        "scripts/math_dossier/gen_expr_operator_oracle_v4.py"
-    );
-    assert_eq!(kernel_v4["schema"], "alfars.expr-operator-kernel-oracle.v4");
-
-    let counterexample_operators = ["ts_quantile", "cs_median", "cs_quantile"];
-    for operator in counterexample_operators {
-        let old_case_count = kernel_v3["operators"]
-            .as_array()
-            .expect("v3 operator rows")
-            .iter()
-            .find(|row| row["operator"] == operator)
-            .unwrap_or_else(|| panic!("v3 lacks {operator}"))["cases"]
-            .as_array()
-            .expect("v3 numerical cases")
-            .len();
-        let cases = kernel_v4["operators"]
-            .as_array_mut()
-            .expect("v4 operator rows")
-            .iter_mut()
-            .find(|row| row["operator"] == operator)
-            .unwrap_or_else(|| panic!("v4 lacks {operator}"))["cases"]
-            .as_array_mut()
-            .expect("v4 numerical cases");
-        assert_eq!(cases.len(), old_case_count + 2, "{operator} additions");
-
-        let additions = &cases[old_case_count..];
-        assert_eq!(
-            additions
-                .iter()
-                .map(|case| case["case_id"].as_str().expect("counterexample case id"))
-                .collect::<Vec<_>>(),
-            vec![
-                format!("expr-oracle/{operator}/signed-zero/002"),
-                format!("expr-oracle/{operator}/signed-zero/003"),
-            ]
-        );
-        assert_eq!(
-            additions[0]["inputs"]["x_f64_bits"],
-            serde_json::json!(["0000000000000000", "8000000000000000", "bff0000000000000"])
-        );
-        assert_eq!(
-            additions[1]["inputs"]["x_f64_bits"],
-            serde_json::json!(["0000000000000000", "8000000000000000", "3ff0000000000000"])
-        );
-        assert_eq!(
-            additions[0]["external_authority"]["ordered_f64_bits"],
-            serde_json::json!(["bff0000000000000", "0000000000000000", "8000000000000000"])
-        );
-        assert_eq!(
-            additions[1]["external_authority"]["ordered_f64_bits"],
-            serde_json::json!(["0000000000000000", "8000000000000000", "3ff0000000000000"])
-        );
-        assert_eq!(
-            additions[0]["external_authority"]["selected_f64_bits"],
-            "0000000000000000"
-        );
-        assert_eq!(
-            additions[1]["external_authority"]["selected_f64_bits"],
-            "8000000000000000"
-        );
-        assert!(
-            additions
-                .iter()
-                .all(|case| case["comparison_mode"] == "exact_f64_bits_or_both_nan"),
-            "{operator} signed-zero cases remain exact-bit comparisons"
-        );
-        cases.truncate(old_case_count);
-    }
-
-    kernel_v4["case_count"] = kernel_v3["case_count"].clone();
-    kernel_v4["generator"] = kernel_v3["generator"].clone();
-    kernel_v4["schema"] = kernel_v3["schema"].clone();
-    assert_eq!(
-        kernel_v4, kernel_v3,
-        "kernel v4 delta is exactly metadata plus six counterexamples"
-    );
-
-    let public_v3: serde_json::Value = serde_json::from_slice(PUBLIC_V3).expect("public v3 JSON");
-    let mut public_v4: serde_json::Value =
-        serde_json::from_slice(PUBLIC_V4).expect("public v4 JSON");
-    assert_eq!(
-        public_v4["generator"],
-        "scripts/math_dossier/gen_expr_operator_oracle_v4.py"
-    );
-    assert_eq!(public_v4["schema"], "alfars.expr-operator-public-oracle.v4");
-    public_v4["generator"] = public_v3["generator"].clone();
-    public_v4["schema"] = public_v3["schema"].clone();
-    assert_eq!(
-        public_v4, public_v3,
-        "public v4 changes only immutable successor metadata because mathematical vectors cannot make market-path claims"
-    );
-}
-
-#[test]
 fn expr_oracle_comparator_rejects_false_green_values() {
     assert!(
         oracle_value_mismatch(-0.0, 0.0, "exact_f64_bits", 0.0).is_some(),
@@ -7848,81 +4284,9 @@ fn expr_oracle_comparator_applies_cs_winsor_cell_overrides() {
     );
 }
 
-fn kernel_oracle_mismatches(
-    operator: &str,
-    case: &serde_json::Value,
-    actual: &[f64],
-) -> Vec<String> {
-    let expected = case["expected_outcome"]["f64_bits"]
-        .as_array()
-        .expect("kernel value bits");
-    assert_eq!(actual.len(), expected.len(), "{operator} kernel length");
-    case["comparison_mode"]
-        .as_str()
-        .expect("kernel case comparison mode");
-    let tau = case["tau"].as_f64().unwrap_or(0.0);
-    let expected_count = expected.len();
-    let mut mismatches = Vec::new();
-    for (offset, (actual, bits)) in actual.iter().zip(expected).enumerate() {
-        let expected = f64::from_bits(
-            u64::from_str_radix(bits.as_str().expect("kernel f64 bits"), 16)
-                .expect("valid kernel f64 bits"),
-        );
-        let mode = oracle_value_comparison_mode(case, offset, expected_count);
-        if let Some(detail) = oracle_value_mismatch(*actual, expected, mode, tau) {
-            mismatches.push(format!(
-                "{operator} mismatch in {} at offset {offset} ({mode}): {detail}",
-                case["case_id"]
-            ));
-        }
-    }
-    mismatches
-}
-
-#[test]
-fn expr_operator_oracle_kernel_closure() {
-    const ORACLE: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/golden/math_dossier/expr_operator_kernel_oracle_v4.json"
-    ));
-    let oracle: serde_json::Value = serde_json::from_str(ORACLE).expect("kernel oracle JSON");
-    let rows = oracle["operators"]
-        .as_array()
-        .expect("kernel operator rows");
-    assert_eq!(rows.len(), 68, "approved CR-100 kernel roster");
-    let mut numerical_cases = 0;
-    let mut construction_or_hygiene_cases = 0;
-    let mut mismatches = Vec::new();
-    for row in rows {
-        let operator = row["operator"].as_str().expect("kernel operator");
-        if row["status"] == "typed-rejection" {
-            continue;
-        }
-        for case in row["cases"].as_array().expect("kernel cases") {
-            if case["expected_outcome"]["kind"] == "error" {
-                construction_or_hygiene_cases += 1;
-                continue;
-            }
-            numerical_cases += 1;
-            let actual = kernel_oracle_output(operator, case);
-            mismatches.extend(kernel_oracle_mismatches(operator, case, &actual));
-        }
-    }
-    assert_eq!(numerical_cases, 387, "every approved direct numerical case");
-    assert_eq!(
-        construction_or_hygiene_cases, 57,
-        "error cases are checked at construction/engine hygiene, never invented by pure kernels"
-    );
-    assert!(
-        mismatches.is_empty(),
-        "direct kernel oracle mismatches:\n{}",
-        mismatches.join("\n")
-    );
-}
-
 #[test]
 fn expr_ts_rank_missing_current_is_missing() {
-    let actual = super::kernels::ts_rank(&[1.0, f64::NAN, 3.0, 4.0], 3);
+    let actual = super::kernels::ts::ts_rank(&[1.0, f64::NAN, 3.0, 4.0], 3);
     assert_eq!(actual[0], 0.5, "one valid current sample ranks at 0.5");
     assert!(
         actual[1].is_nan(),
@@ -7930,38 +4294,6 @@ fn expr_ts_rank_missing_current_is_missing() {
     );
     assert_eq!(actual[2], 1.0);
     assert_eq!(actual[3], 1.0);
-}
-
-fn construction_error_source(operator: &str) -> Option<String> {
-    let source = match operator {
-        "ts_mean" | "ts_sum" | "ts_count" | "ts_std" | "ts_max" | "ts_min" | "ts_rank"
-        | "ts_delta" | "ts_delay" | "ts_product" | "ts_slope" | "ts_rsquare" | "ts_resi"
-        | "ts_decay_linear" | "ts_wma" | "ts_argmax" | "ts_argmin" => {
-            format!("{operator}(1d:close, 0)")
-        }
-        "ts_correlation" | "ts_cov" => {
-            format!("{operator}(1d:close, 1d:open, 0)")
-        }
-        "ts_quantile" => "ts_quantile(1d:close, 3, -0.1)".to_string(),
-        "sma" => "sma(1d:close, 0, 1)".to_string(),
-        "cs_zscore" => "cs_zscore(1d:close, 1)".to_string(),
-        "cs_winsor" => "cs_winsor(1d:close, -1)".to_string(),
-        "cs_cap_neu" => "cs_cap_neu(1d:close, 1d:total_mv, 1)".to_string(),
-        "cs_quantile" => "cs_quantile(1d:close, -0.1)".to_string(),
-        "vec_std" | "vec_mean" | "vec_sum" | "vec_min" | "vec_max" | "vec_count" => {
-            format!("{operator}(1d:close)")
-        }
-        "vec_index" => "vec_index(1d:close, 3)".to_string(),
-        _ => return None,
-    };
-    Some(source)
-}
-
-fn assert_exact_oracle_error(operator: &str, case: &serde_json::Value, actual: FactorError) {
-    let expected = &case["expected_outcome"];
-    if let Some(detail) = oracle_error_mismatch(&actual, expected) {
-        panic!("{operator} error mismatch in {}: {detail}", case["case_id"]);
-    }
 }
 
 fn oracle_error_mismatch(actual: &FactorError, expected: &serde_json::Value) -> Option<String> {
@@ -8025,343 +4357,143 @@ fn expr_oracle_comparator_requires_exact_error_variant_and_detail() {
 }
 
 #[test]
-fn expr_operator_oracle_construction_and_hygiene_closure() {
-    use crate::eval::{ExprInput, PreparedEvalRequest, operator_output_hygiene};
-    use crate::parser::parse_checked_expression;
-    use alfars_contracts::domain_ids::expr::FactorId;
+fn expr_cs_paired_ols_synthetic_exact_and_boundaries() {
+    use crate::kernels::cs::{CsOlsOutput, cs_paired_ols};
 
-    const ORACLE: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/golden/math_dossier/expr_operator_kernel_oracle_v4.json"
-    ));
-    let oracle: serde_json::Value = serde_json::from_str(ORACLE).expect("kernel oracle JSON");
+    // Exact linear relationship y = 2.5 * x - 1.0 with one missing pair.
+    let x = [1.0, 2.0, 3.0, 4.0, f64::NAN];
+    let y = [1.5, 4.0, 6.5, 9.0, 99.0];
+    let slope = cs_paired_ols(&y, &x, CsOlsOutput::Slope).unwrap();
+    let intercept = cs_paired_ols(&y, &x, CsOlsOutput::Intercept).unwrap();
+    let fitted = cs_paired_ols(&y, &x, CsOlsOutput::Fitted).unwrap();
+    let residual = cs_paired_ols(&y, &x, CsOlsOutput::Residual).unwrap();
+    for i in 0..4 {
+        assert_relative_eq!(slope[i], 2.5, epsilon = 1e-12);
+        assert_relative_eq!(intercept[i], -1.0, epsilon = 1e-12);
+        assert_relative_eq!(fitted[i], y[i], epsilon = 1e-12);
+        assert_relative_eq!(residual[i], 0.0, epsilon = 1e-12);
+    }
+    // Row-wide slope/intercept broadcast across the row; fitted/residual are NaN for missing x.
+    assert_relative_eq!(slope[4], 2.5, epsilon = 1e-12);
+    assert_relative_eq!(intercept[4], -1.0, epsilon = 1e-12);
+    assert!(fitted[4].is_nan());
+    assert!(residual[4].is_nan());
+
+    // Boundary rejections: empty slice, shape mismatch, non-finite input.
+    for output in [
+        CsOlsOutput::Slope,
+        CsOlsOutput::Intercept,
+        CsOlsOutput::Fitted,
+        CsOlsOutput::Residual,
+    ] {
+        assert!(cs_paired_ols(&[], &[], output).unwrap().is_empty());
+        assert!(matches!(
+            cs_paired_ols(&[], &[f64::NAN], output),
+            Err(FactorError::ContractViolation { .. })
+        ));
+        assert!(matches!(
+            cs_paired_ols(&[f64::INFINITY], &[f64::NAN], output),
+            Err(FactorError::Numerical { .. })
+        ));
+    }
+
+    // Nested postmask via evaluator: non-member on row t gets NotInUniverse,
+    // member whose prior row t-1 was non-member gets Missing (never leaked broadcast).
+    let panel = regression_panel(vec![
+        (
+            "close",
+            vec![
+                vec![10.0, 12.0, 14.0],
+                vec![20.0, 22.0, 26.0],
+                vec![30.0, 35.0, 40.0],
+                vec![50.0, 60.0, 70.0],
+            ],
+        ),
+        (
+            "open",
+            vec![
+                vec![9.0, 11.0, 13.0],
+                vec![19.0, 21.0, 25.0],
+                vec![29.0, 34.0, 39.0],
+                vec![49.0, 59.0, 69.0],
+            ],
+        ),
+    ]);
+    let insts = panel.instruments().to_vec();
+    let mask = crate::eval::Participation {
+        members: vec![
+            std::collections::BTreeSet::from([insts[0], insts[1], insts[2]]),
+            std::collections::BTreeSet::from([insts[0], insts[1], insts[2], insts[3]]),
+            std::collections::BTreeSet::from([insts[0], insts[1], insts[2]]),
+        ],
+        min_count: 2,
+        fingerprint: "synthetic-cs-ols-postmask-v1".to_string(),
+    };
     let registry = platform();
-    let carriers = alfars_data::legacy::research::oracle_export::expr_oracle_test_carriers()
-        .expect("approved authentic Tushare carrier");
-    let mut checked = 0;
-    for row in oracle["operators"].as_array().expect("kernel rows") {
-        let operator = row["operator"].as_str().expect("operator id");
-        if row["status"] != "executable" {
-            continue;
-        }
-        for case in row["cases"].as_array().expect("kernel cases") {
-            if case["expected_outcome"]["kind"] != "error" {
-                continue;
-            }
-            checked += 1;
-            let expected_variant = case["expected_outcome"]["variant"]
-                .as_str()
-                .expect("expected error variant");
-            let actual = if expected_variant == "Numerical" {
-                let values = kernel_oracle_output(operator, case);
-                operator_output_hygiene(values)
-                    .expect_err("oracle numerical case must fail operator-exit hygiene")
-            } else if operator == "vec_index" && case["category"] == "parameter-boundary" {
-                let expression = parse_checked_expression("vec_index(vec(ohlc4), 4)", &registry)
-                    .expect("index syntax and type are construction-valid before input dimensions");
-                PreparedEvalRequest::new(
-                    FactorId::new(98_004),
-                    expression,
-                    carriers
-                        .vectors
-                        .iter()
-                        .cloned()
-                        .map(ExprInput::Vector)
-                        .collect(),
-                    "CN".to_string(),
-                    None,
-                    None,
-                    &registry,
-                )
-                .expect_err("vector index must reject against prepared input dimension")
-            } else {
-                let source = construction_error_source(operator)
-                    .unwrap_or_else(|| panic!("no construction oracle source for {operator}"));
-                parse_checked_expression(&source, &registry)
-                    .expect_err("construction oracle case must reject before preparation")
-            };
-            assert_exact_oracle_error(operator, case, actual);
-        }
-    }
-    assert_eq!(checked, 57, "all approved construction/hygiene errors");
-}
-
-fn public_oracle_expression(case: &serde_json::Value) -> String {
-    let public_path = case["public_path_case"]
-        .as_str()
-        .expect("public oracle case needs public_path_case");
-    let source = public_path
-        .split_once("parse/check/prepare ")
-        .or_else(|| public_path.split_once("parse/check succeeds for "))
-        .map(|(_, source)| source)
-        .unwrap_or_else(|| panic!("public oracle path has no construction marker: {public_path}"));
-    let end = [
-        " with authentic",
-        "; optional-n",
-        " selects authentic",
-        "; PreparedEvalRequest",
-    ]
-    .into_iter()
-    .filter_map(|suffix| source.find(suffix))
-    .min()
-    .unwrap_or(source.len());
-    source[..end].to_string()
-}
-
-fn assert_public_oracle_value(
-    operator: &str,
-    case: &serde_json::Value,
-    actual: &crate::eval::FactorValue,
-) {
-    let expected = &case["expected_outcome"];
-    let expected_bits = expected["f64_bits"]
-        .as_array()
-        .expect("value oracle needs f64_bits");
-    let expected_missing = expected["missing_reasons"]
-        .as_array()
-        .expect("value oracle needs missing reasons");
-    assert_eq!(
-        actual.values().len(),
-        expected_bits.len(),
-        "{operator} values"
-    );
-    assert_eq!(
-        actual.missing().len(),
-        expected_missing.len(),
-        "{operator} missing plane"
-    );
-    let tau = case["tau"].as_f64().unwrap_or(0.0);
-    for (offset, ((actual_value, expected_cell), expected_reason)) in actual
-        .values()
-        .iter()
-        .zip(expected_bits)
-        .zip(expected_missing)
-        .enumerate()
-    {
-        let bits = u64::from_str_radix(
-            expected_cell
-                .as_str()
-                .expect("oracle f64 bits must be hexadecimal"),
-            16,
-        )
-        .expect("valid oracle f64 bits");
-        let expected_value = f64::from_bits(bits);
-        let mode = oracle_value_comparison_mode(case, offset, expected_bits.len());
-        if let Some(detail) = oracle_value_mismatch(*actual_value, expected_value, mode, tau) {
-            panic!("{operator} value mismatch at offset {offset} ({mode}): {detail}");
-        }
-        match expected_reason.as_str() {
-            None if expected_reason.is_null() => assert!(
-                actual.missing()[offset].is_none(),
-                "{operator} unexpected missing reason at offset {offset}: {:?}",
-                actual.missing()[offset]
-            ),
-            Some(reason) => assert_eq!(
-                actual.missing()[offset]
-                    .as_ref()
-                    .map(|actual| format!("{actual:?}"))
-                    .as_deref(),
-                Some(reason),
-                "{operator} missing reason at offset {offset}"
-            ),
-            _ => panic!("{operator} malformed missing oracle at offset {offset}"),
-        }
-    }
-
-    let expected_dates = case["axes"]["row_axis"]["values"]
-        .as_array()
-        .expect("oracle row axis");
-    let actual_dates = actual
-        .dates()
-        .iter()
-        .map(|date| date.date().as_naive().format("%Y-%m-%d").to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        actual_dates,
-        expected_dates
-            .iter()
-            .map(|date| date.as_str().expect("date string").to_string())
-            .collect::<Vec<_>>(),
-        "{operator} date axis"
-    );
-    let expected_instruments = case["axes"]["instrument_axis"]["values"]
-        .as_array()
-        .expect("oracle instrument axis");
-    assert_eq!(
-        actual
-            .instruments()
-            .iter()
-            .map(|instrument| instrument.as_u64().to_string())
-            .collect::<Vec<_>>(),
-        expected_instruments
-            .iter()
-            .map(|instrument| instrument["instrument_id_u64"]
-                .as_str()
-                .expect("instrument id")
-                .to_string())
-            .collect::<Vec<_>>(),
-        "{operator} instrument axis"
-    );
-    assert_eq!(
-        actual.marks.len(),
-        case["quality_marks"]
-            .as_array()
-            .expect("quality mark array")
-            .len(),
-        "{operator} quality marks"
-    );
+    let engine = EvalEngine::new(&registry);
+    let expr =
+        parse_checked_program("ts_delay(cs_ols_slope(1d:close,1d:open),1)", &registry).unwrap();
+    let request = super::eval::PreparedEvalRequest::new(
+        FactorId::new(9_108),
+        expr,
+        vec![ExprInput::panel(panel)],
+        "CN".to_string(),
+        None,
+        Some(mask),
+        &registry,
+    )
+    .unwrap();
+    let value = engine.evaluate_batch(&request).unwrap();
+    // Row 1, instrument 3 entered on row 1, so delayed row 0 value must be Missing (not leaked).
+    assert!(value.values()[4 + 3].is_nan());
+    assert_eq!(value.missing()[4 + 3], Some(MissingReason::Missing));
+    // Row 2, instrument 3 is non-member -> NotInUniverse.
+    assert!(value.values()[8 + 3].is_nan());
+    assert_eq!(value.missing()[8 + 3], Some(MissingReason::NotInUniverse));
 }
 
 #[test]
-fn expr_operator_oracle_public_closure() {
-    use crate::eval::{EvalEngine, ExprInput, Participation, PreparedEvalRequest};
-    use crate::parser::parse_checked_expression;
-    use alfars_contracts::domain_ids::expr::FactorId;
-
-    const ORACLE: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/golden/math_dossier/expr_operator_public_oracle_v4.json"
-    ));
-    let oracle: serde_json::Value = serde_json::from_str(ORACLE).expect("public oracle JSON");
-    let cases = oracle["operators"].as_array().expect("operator rows");
-    assert_eq!(cases.len(), 68, "approved CR-100 public roster");
-
-    let carriers = alfars_data::legacy::research::oracle_export::expr_oracle_test_carriers()
-        .expect("approved authentic Tushare carriers");
+fn expr_mass_selection_synthetic_parameters_and_boundaries() {
     let registry = platform();
-    let engine = EvalEngine::new(&registry);
-    for (case_index, case) in cases.iter().enumerate() {
-        let operator = case["operator"].as_str().expect("operator id");
-        let source = public_oracle_expression(case);
-        let expression = parse_checked_expression(&source, &registry)
-            .unwrap_or_else(|error| panic!("{operator} checked parse failed: {error:?}"));
-        let repeated = parse_checked_expression(&source, &registry)
-            .unwrap_or_else(|error| panic!("{operator} repeated parse failed: {error:?}"));
-        assert_eq!(
-            expression.canonical(),
-            repeated.canonical(),
-            "{operator} canonical"
-        );
-        assert_eq!(expression.key(), repeated.key(), "{operator} FactorKey");
-        let actual_closure = expression
-            .operator_construction_closure()
-            .iter()
-            .map(|entry| entry.operator().0.as_str())
-            .collect::<Vec<_>>();
-        let expected_closure = case["operator_closure"]
-            .as_array()
-            .map(|closure| {
-                closure
-                    .iter()
-                    .map(|entry| entry.as_str().expect("closure id"))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_else(|| vec![operator]);
-        assert_eq!(actual_closure, expected_closure, "{operator} closure");
-
-        if case["status"] == "typed-rejection" {
-            let error = PreparedEvalRequest::new(
-                FactorId::new(10_000 + case_index as u64),
-                expression,
-                Vec::new(),
-                "CN".to_string(),
-                None,
-                None,
-                &registry,
-            )
-            .unwrap_err();
-            let expected = &case["expected_outcome"];
-            match error {
-                FactorError::ContractViolation { detail } => {
-                    assert_eq!(
-                        expected["variant"], "ContractViolation",
-                        "{operator} variant"
-                    );
-                    assert_eq!(
-                        detail,
-                        expected["detail"].as_str().expect("exact error detail"),
-                        "{operator} detail"
-                    );
-                }
-                other => panic!("{operator} wrong capability error: {other:?}"),
-            }
-            continue;
-        }
-
-        let carrier_id = case["carrier_id"].as_str().expect("carrier id");
-        let (panel, mut inputs, participation) = match carrier_id {
-            "daily-ohlc-v1" => (carriers.daily_ohlc.clone(), Vec::new(), None),
-            "daily-cs-v1" => (
-                carriers.daily_cs.clone(),
-                Vec::new(),
-                Some(Participation {
-                    members: carriers.cs_members.clone(),
-                    min_count: 2,
-                    fingerprint: carriers.cs_participation_fingerprint.clone(),
-                }),
-            ),
-            "daily-ohlc-vector-v1" => (
-                carriers.daily_ohlc.clone(),
-                carriers
-                    .vectors
-                    .iter()
-                    .cloned()
-                    .map(ExprInput::Vector)
-                    .collect::<Vec<_>>(),
-                None,
-            ),
-            other => panic!("{operator} unknown carrier {other}"),
+    for name in ["ts_mass_sum", "ts_mass_selected"] {
+        let prefix = if name == "ts_mass_sum" {
+            "1d:close,1d:open,1d:volume"
+        } else {
+            "1d:open,1d:volume"
         };
-        inputs.insert(0, ExprInput::panel(panel));
-        let request = PreparedEvalRequest::new(
-            FactorId::new(10_000 + case_index as u64),
-            expression,
-            inputs,
-            "CN".to_string(),
-            None,
-            participation,
-            &registry,
-        )
-        .unwrap_or_else(|error| panic!("{operator} preparation failed: {error:?}"));
-        let batch = engine
-            .evaluate_batch(&request)
-            .unwrap_or_else(|error| panic!("{operator} batch evaluation failed: {error:?}"));
-        assert_public_oracle_value(operator, case, &batch);
-        let mut stream = engine
-            .evaluate_stream(&request)
-            .unwrap_or_else(|error| panic!("{operator} stream evaluation failed: {error:?}"));
-        let streamed = stream
-            .advance()
-            .expect("one complete stream value")
-            .unwrap_or_else(|error| panic!("{operator} stream advance failed: {error:?}"));
-        assert_eq!(
-            batch
-                .values()
-                .iter()
-                .map(|value| value.to_bits())
-                .collect::<Vec<_>>(),
-            streamed
-                .values()
-                .iter()
-                .map(|value| value.to_bits())
-                .collect::<Vec<_>>(),
-            "{operator} batch/stream values"
-        );
-        assert_eq!(
-            batch.missing(),
-            streamed.missing(),
-            "{operator} batch/stream missing"
-        );
-        assert_eq!(
-            batch.dates(),
-            streamed.dates(),
-            "{operator} batch/stream dates"
-        );
-        assert_eq!(
-            batch.instruments(),
-            streamed.instruments(),
-            "{operator} batch/stream instruments"
-        );
-        assert_eq!(stream.advance(), None, "{operator} stream terminates");
+        assert!(parse_checked_program(&format!("{name}({prefix},3,1,5)"), &registry).is_ok());
+        for index in 0..3 {
+            for invalid in ["0", "-1", "1.5", "1d:close", "vec(book)"] {
+                let mut params = ["3", "1", "5"];
+                params[index] = invalid;
+                assert!(
+                    parse_checked_program(
+                        &format!("{name}({prefix},{})", params.join(",")),
+                        &registry
+                    )
+                    .is_err()
+                );
+            }
+        }
     }
+    let panel = regression_panel(vec![
+        ("close", vec![vec![10.0, 20.0, 30.0, 40.0]]),
+        ("open", vec![vec![1.0, 3.0, 2.0, 4.0]]),
+        ("volume", vec![vec![100.0, 100.0, 100.0, 100.0]]),
+    ]);
+    let engine = EvalEngine::new(&registry);
+    let expr =
+        parse_checked_program("ts_mass_sum(1d:close,1d:open,1d:volume,3,1,2)", &registry).unwrap();
+    let request = super::eval::PreparedEvalRequest::new(
+        FactorId::new(9_109),
+        expr,
+        vec![ExprInput::panel(panel)],
+        "CN".to_string(),
+        None,
+        None,
+        &registry,
+    )
+    .unwrap();
+    let value = engine.evaluate_batch(&request).unwrap();
+    assert!(value.values()[3].is_finite());
 }

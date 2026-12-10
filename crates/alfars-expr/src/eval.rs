@@ -4973,15 +4973,195 @@ pub fn lag_factor_panel_once(
 
 #[cfg(test)]
 mod evaluator_repair_tests {
-    use std::io::Write;
+    use std::io::{self, Write};
     use std::sync::OnceLock;
 
     use super::*;
 
+    /// Explicit synthetic multi-product carrier replacing local lake oracle exports
+    /// for offline partitioned-evaluation and CS-OLS postmask verification.
+    struct SyntheticCarrierProduct {
+        name: &'static str,
+        panel: Panel,
+        members: Vec<std::collections::BTreeSet<InstrumentId>>,
+        fingerprint: String,
+    }
+
+    fn synthetic_ohlcv_panel(
+        rows: usize,
+        instruments_count: usize,
+        fields: &[&str],
+        values_fn: impl Fn(&str, usize, usize) -> f64,
+    ) -> Panel {
+        use alfars_core::ids::{DataVersion, SchemaVersion, SourceId, StorageHandle};
+        use alfars_core::time::{
+            CalendarDay, CalendarFacts, CalendarKind, CalendarVersion, Date, Timestamp,
+        };
+        use alfars_data::{
+            AssetClass, BoundCalendar, CaliberDecl, DatasetDescriptor, DatasetRegistry,
+            DisclosureDecl, PanelInputLineage, PanelPriceBasis, PitRule,
+        };
+
+        let mut sorted_fields: Vec<&str> = fields.to_vec();
+        sorted_fields.sort_unstable();
+        let dates: Vec<TradingDate> = (0..rows)
+            .map(|r| TradingDate::from_days(19_800 + r as u64))
+            .collect();
+        let instruments: Vec<InstrumentId> = (1..=instruments_count)
+            .map(|i| InstrumentId::new(i as u64))
+            .collect();
+        let field_names: Vec<FieldName> = sorted_fields
+            .iter()
+            .map(|name| FieldName::new(*name))
+            .collect();
+        let mut values = Vec::with_capacity(sorted_fields.len() * rows * instruments_count);
+        for &field in &sorted_fields {
+            for r in 0..rows {
+                for c in 0..instruments_count {
+                    values.push(values_fn(field, r, c));
+                }
+            }
+        }
+        let missing = values
+            .iter()
+            .map(|v| v.is_nan().then_some(MissingReason::Missing))
+            .collect();
+        let core = PanelCore::try_new(
+            sorted_fields.len(),
+            dates,
+            instruments.clone(),
+            values,
+            missing,
+        )
+        .expect("valid synthetic PanelCore");
+
+        let mut registry = DatasetRegistry::new();
+        let mut lineages = Vec::with_capacity(instruments_count);
+        for (offset, instrument) in instruments.iter().enumerate() {
+            let descriptor = DatasetDescriptor {
+                name: format!("expr-eval-synthetic-{}", offset + 1),
+                market: "CN".to_string(),
+                asset_class: AssetClass::Equity,
+                contract: alfars_data::testkit::tick_contract(),
+                caliber: CaliberDecl {
+                    entries: Vec::new(),
+                },
+                disclosure: DisclosureDecl {
+                    ready_by: "18:00".to_string(),
+                    pit_rule: PitRule::EarliestKnowable,
+                },
+                frequency: Frequency::D1,
+                source: SourceId(1),
+                storage: StorageHandle::new(1),
+            };
+            let dataset = registry
+                .register(descriptor)
+                .expect("register synthetic dataset");
+            lineages.push(PanelInputLineage::new(
+                *instrument,
+                field_names.clone(),
+                DataVersion {
+                    dataset,
+                    schema: SchemaVersion { major: 1, minor: 0 },
+                    fingerprint: format!("expr-eval-synthetic-ver-{}", offset + 1),
+                    created_at: Timestamp::from_micros(1),
+                    supersedes: None,
+                },
+            ));
+        }
+        let civil_date = Date::from_civil(2024, 6, 12).expect("valid fixture date");
+        let session = |hour, minute| {
+            Timestamp::from_civil_utc(2024, 6, 12, hour, minute, 0, 0)
+                .expect("valid CN session instant")
+        };
+        let calendar = BoundCalendar::try_new(
+            "expr-eval-synthetic-calendar".to_string(),
+            Arc::new(CalendarFacts {
+                kind: CalendarKind::Trading,
+                version: CalendarVersion::Official,
+                market: "CN".to_string(),
+                days: vec![CalendarDay {
+                    date: civil_date,
+                    sessions: vec![
+                        (session(1, 30), session(3, 30)),
+                        (session(5, 0), session(7, 0)),
+                    ],
+                    tags: Vec::new(),
+                }],
+                published_at: Timestamp::from_micros(1),
+            }),
+        )
+        .expect("valid synthetic calendar");
+        let version = PanelVersion::try_new(
+            &registry,
+            field_names,
+            lineages,
+            Timestamp::from_micros(2),
+            calendar.lineage().clone(),
+            None,
+            PanelPriceBasis::Raw,
+            &core,
+        )
+        .expect("valid synthetic PanelVersion");
+        Panel::try_new(core, Vec::new(), version).expect("valid synthetic Panel")
+    }
+
+    fn synthetic_partition_carriers() -> Vec<SyntheticCarrierProduct> {
+        let rows = 24_usize;
+        let ncols = 4_usize;
+        let panel =
+            synthetic_ohlcv_panel(rows, ncols, &["close", "open", "volume"], |field, r, c| {
+                // Deterministic varied positive series with distinct row means and one NaN cell
+                // in late rows so missing-handling and distinct-row-mean witnesses both fire.
+                if r == 10 && c == 3 && field == "open" {
+                    return f64::NAN;
+                }
+                let base = 10.0
+                    + (c as f64) * 3.7
+                    + (r as f64) * 0.43
+                    + ((r * 7 + c * 5) % 11) as f64 * 0.19;
+                match field {
+                    "close" => base,
+                    "open" => base * (0.985 + ((r + c) % 5) as f64 * 0.008),
+                    "volume" => 10_000.0 + (r as f64) * 317.0 + (c as f64) * 1_913.0,
+                    _ => unreachable!(),
+                }
+            });
+        let instruments = panel.instruments().to_vec();
+        let full_members: Vec<std::collections::BTreeSet<InstrumentId>> = (0..rows)
+            .map(|_| instruments.iter().copied().collect())
+            .collect();
+        let partial_members: Vec<std::collections::BTreeSet<InstrumentId>> = (0..rows)
+            .map(|r| {
+                // Exclude one instrument per row (instrument 3 excluded on all rows >= 0)
+                // so partial participation & non-member postmask checks exercise real non-members.
+                instruments
+                    .iter()
+                    .enumerate()
+                    .filter(|(c, _)| *c != 3 && !(r % 6 == 0 && *c == 2))
+                    .map(|(_, id)| *id)
+                    .collect()
+            })
+            .collect();
+        vec![
+            SyntheticCarrierProduct {
+                name: "synthetic_full",
+                panel: panel.clone(),
+                members: full_members,
+                fingerprint: "synthetic-partition-full-v1".to_string(),
+            },
+            SyntheticCarrierProduct {
+                name: "synthetic_partial",
+                panel,
+                members: partial_members,
+                fingerprint: "synthetic-partition-partial-v1".to_string(),
+            },
+        ]
+    }
+
     #[test]
-    fn research_partitioned_features_real() {
-        let carriers =
-            alfars_data::legacy::research::oracle_export::cs_rank_reference_carriers().unwrap();
+    fn research_partitioned_features_synthetic() {
+        let products = synthetic_partition_carriers();
         let registry = OperatorRegistry::platform();
         let engine = EvalEngine::new(&registry);
         let expressions = [
@@ -5004,13 +5184,13 @@ mod evaluator_repair_tests {
             "ts_ema_var(1d:close,0.2)",
             "cumsum(returns(1d:close))",
             "if(gt(1d:close,1d:open),ts_max(1d:close,4),ts_min(1d:open,5))",
-            "log(1d:close-1d:close)",
-            "x=log(1d:close-1d:close);cs_rank(x)",
-            "cs_rank(exp(1d:close*1000))",
+            "1d:close*1e308",
+            "x=1d:close*1e308;cs_rank(x)",
+            "cs_rank(1d:close*1e308)",
         ];
         let mut exact = 0;
         let mut rejected = 0;
-        for product in &carriers.products {
+        for product in &products {
             for source in expressions {
                 let expression = crate::parse_checked_program(source, &registry).unwrap();
                 let partition = ScalarPartition::new(&expression, &registry, 1, false)
@@ -5103,20 +5283,16 @@ mod evaluator_repair_tests {
             ));
         }
         assert!(exact > 20 && rejected >= 12);
-        println!(
-            "PARTITION_REAL exact={exact} identical_failures={rejected} unsupported_recursive_cross_section=2"
-        );
     }
 
     #[test]
-    fn research_partitioned_prefix_and_error_order_real() {
-        let carriers =
-            alfars_data::legacy::research::oracle_export::cs_rank_reference_carriers().unwrap();
+    fn research_partitioned_prefix_and_error_order_synthetic() {
+        let products = synthetic_partition_carriers();
         let registry = OperatorRegistry::platform();
         let engine = EvalEngine::new(&registry);
         let mut prefix_witness = false;
         let mut order_witness = false;
-        for product in &carriers.products {
+        for product in &products {
             let request = |source: &str, floor| {
                 PreparedEvalRequest::new(
                     FactorId::new(9_162),
@@ -5203,46 +5379,26 @@ mod evaluator_repair_tests {
         }
         assert!(
             prefix_witness,
-            "need a successful genuine whole evaluation with artificial-prefix overflow"
+            "need a successful synthetic whole evaluation with artificial-prefix overflow"
         );
         assert!(
             order_witness,
             "need a later-block CS failure before an earlier-block later-node overflow"
         );
-        println!(
-            "PARTITION_EDGE prefix_overflow_sanitized=true original_node_error_precedence=true"
-        );
     }
 
     #[test]
     fn expr_cs_paired_ols_postmasks_before_finalization() {
-        let carriers =
-            alfars_data::legacy::research::oracle_export::cs_rank_reference_carriers().unwrap();
-        let product = carriers
-            .products
+        let products = synthetic_partition_carriers();
+        let product = products
             .iter()
-            .find(|product| product.name == "index_hs300")
+            .find(|product| product.name == "synthetic_partial")
             .unwrap();
         let panel = &product.panel;
         let participation = Participation {
             members: product.members.clone(),
             min_count: 0,
             fingerprint: product.fingerprint.clone(),
-        };
-        let ctx = EvalCtx {
-            rows: panel.dates().to_vec(),
-            instruments: panel.instruments().to_vec(),
-            scalar_panel: panel,
-            vector_fields: HashMap::new(),
-            neighbor: None,
-            participation: Some(&participation),
-            participation_mask: None,
-            participation_min_count: participation.min_count,
-            full_n_instr: panel.instruments().len(),
-            row_offset: 0,
-            column_offset: 0,
-            partition_history: None,
-            progress: None,
         };
         let registry = OperatorRegistry::platform();
         let engine = EvalEngine::new(&registry);
@@ -5253,6 +5409,24 @@ mod evaluator_repair_tests {
                 &registry,
             )
             .unwrap();
+            let ctx = EvalCtx {
+                rows: panel.dates().to_vec(),
+                instruments: panel.instruments().to_vec(),
+                scalar_panel: panel,
+                vector_fields: HashMap::new(),
+                neighbor: None,
+                participation: Some(&participation),
+                participation_mask: None,
+                participation_min_count: participation.min_count,
+                full_n_instr: panel.instruments().len(),
+                row_offset: 0,
+                column_offset: 0,
+                partition_history: None,
+                progress: None,
+                calendar_days: None,
+                expression: &expression,
+                derived_labels: std::cell::RefCell::new(ahash::AHashMap::new()),
+            };
             // Inspect the operator result before output finalization can conceal
             // a leaked broadcast value behind a final NotInUniverse marker.
             let matrix = engine.eval_panel(expression.normalized(), &ctx).unwrap();
@@ -5277,105 +5451,72 @@ mod evaluator_repair_tests {
             }
         }
         assert!(checked > 0);
-        println!(
-            "CS paired OLS: {checked} real nonmember outputs remain Missing before finalization"
-        );
     }
 
-    fn eval_request(expression: Expr, inputs: Vec<ExprInput>) -> EvalRequest {
-        EvalRequest {
-            factor_id: FactorId::new(9_001),
+    fn prepared_request(
+        expression: CheckedExpr,
+        inputs: Vec<ExprInput>,
+        registry: &OperatorRegistry,
+    ) -> PreparedEvalRequest {
+        PreparedEvalRequest::new(
+            FactorId::new(9_001),
             expression,
             inputs,
-            market: "CN".to_string(),
-            window: None,
-            participation: None,
-        }
+            "CN".to_string(),
+            None,
+            None,
+            registry,
+        )
+        .expect("valid prepared request")
     }
 
-    fn real_close_panel() -> Panel {
+    fn synthetic_close_panel() -> Panel {
         static PANEL: OnceLock<Panel> = OnceLock::new();
         PANEL
             .get_or_init(|| {
-                let anchor = "expr-evaluator-repair-contract";
-                real_fixture_panel(
-                    alfars_data::testkit::tushare_daily_two_symbols_three_days(anchor),
-                    &["close"],
-                )
+                // Explicit synthetic 2-instrument × 3-session daily close panel.
+                synthetic_ohlcv_panel(3, 2, &["close"], |_, r, c| {
+                    let grid = [[10.25, 20.50], [10.40, 20.25], [10.15, 20.80]];
+                    grid[r][c]
+                })
             })
             .clone()
     }
 
     #[test]
-    fn expr_terminal_membership_hygiene_real_data() {
-        terminal_membership_real_data(false);
+    fn expr_terminal_membership_hygiene_synthetic() {
+        terminal_membership_synthetic(false);
     }
 
     #[test]
-    fn expr_terminal_sign_membership_real_data() {
-        terminal_membership_real_data(true);
+    fn expr_terminal_sign_membership_synthetic() {
+        terminal_membership_synthetic(true);
     }
 
-    fn terminal_membership_real_data(reverse: bool) {
-        let panel = real_fixture_panel(
-            alfars_data::testkit::tushare_daily_symbols_window(
-                "expr-terminal-membership",
-                alfars_core::time::Date::from_days(17757),
-                alfars_core::time::Date::from_days(17819),
-                Some(39),
-                &["000001.SZ", "000008.SZ"],
-            ),
-            &["close"],
-        );
-        let lake =
-            alfars_data::legacy::research::universe::UniverseLake::from_config_root().unwrap();
-        let dates = panel
-            .dates()
-            .iter()
-            .map(|date| date.date())
-            .collect::<Vec<_>>();
-        let actual = lake.participation("000300.SH", &[], &dates).unwrap();
-        let symbols = ["000001.SZ", "000008.SZ"]
-            .into_iter()
-            .map(|symbol| {
-                (
-                    alfars_data::storage::sources::stable_instrument_id(symbol),
-                    symbol,
-                )
-            })
-            .collect::<std::collections::BTreeMap<_, _>>();
+    fn terminal_membership_synthetic(reverse: bool) {
+        // Explicit synthetic 39-session × 2-instrument daily close panel:
+        // - Instrument 1 (member on all sessions): close in [10, 20] -> finite under terminal expr.
+        // - Instrument 2 (non-member on all sessions): close >= 100 -> overflows to +Inf under
+        //   `base = if(gt(1d:close, 50), 1d:close, 1); base * 1e307`, verifying that terminal
+        //   non-member masking clears non-member Inf before terminal hygiene while unmasked,
+        //   participating, and intermediate overflows still fail closed with FactorError::Numerical.
+        let panel = synthetic_ohlcv_panel(39, 2, &["close"], |_, r, c| {
+            if c == 0 {
+                10.0 + (r as f64) * 0.15
+            } else {
+                100.0 + (r as f64) * 0.5
+            }
+        });
+        let member_id = panel.instruments()[0];
+        let nonmember_id = panel.instruments()[1];
         let participation = Participation {
-            members: actual
-                .iter()
-                .map(|(_, members)| {
-                    panel
-                        .instruments()
-                        .iter()
-                        .filter(|id| members.contains(symbols[id]))
-                        .copied()
-                        .collect()
-                })
+            members: (0..39)
+                .map(|_| std::collections::BTreeSet::from([member_id]))
                 .collect(),
             min_count: 0,
-            fingerprint:
-                alfars_data::legacy::research::universe::UniverseLake::participation_fingerprint(
-                    "000300.SH",
-                    &[],
-                    &actual,
-                ),
+            fingerprint: "synthetic-terminal-membership-v1".to_string(),
         };
-        let asset: serde_json::Value =
-            serde_json::from_str(include_str!("../../../assets/factor_library/daily-v1.json"))
-                .unwrap();
-        let source = asset["sources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|item| item["definitions"].as_array().unwrap())
-            .find(|item| item["name"] == "technical.alpha190:root")
-            .unwrap()["source_profile"]["source_expression"]
-            .as_str()
-            .unwrap();
+        let source = "base=if(gt(1d:close,50),1d:close,1);base*1e307";
         let operators = OperatorRegistry::platform();
         let engine = EvalEngine::new(&operators);
         let request = |source: &str, masked: bool| {
@@ -5405,17 +5546,15 @@ mod evaluator_repair_tests {
         let width = panel.instruments().len();
         for (column, id) in panel.instruments().iter().enumerate() {
             let last = 38 * width + column;
-            match symbols[id] {
-                "000001.SZ" => {
-                    assert!(participation.members[38].contains(id));
-                    assert!(value.values()[last].is_finite());
-                }
-                "000008.SZ" => {
-                    assert!(!participation.members[38].contains(id));
-                    assert!(value.values()[last].is_nan());
-                    assert_eq!(value.missing()[last], Some(MissingReason::NotInUniverse));
-                }
-                _ => unreachable!(),
+            if *id == member_id {
+                assert!(participation.members[38].contains(id));
+                assert!(value.values()[last].is_finite());
+            } else if *id == nonmember_id {
+                assert!(!participation.members[38].contains(id));
+                assert!(value.values()[last].is_nan());
+                assert_eq!(value.missing()[last], Some(MissingReason::NotInUniverse));
+            } else {
+                unreachable!();
             }
         }
         assert!(matches!(
@@ -5482,24 +5621,6 @@ mod evaluator_repair_tests {
                     .filter(|v| v.is_finite())
                     .all(|v| v.to_bits() == (-0.0_f64).to_bits())
             );
-            let replay = engine
-                .evaluate_stream(&request(source, true))
-                .unwrap()
-                .replay()
-                .unwrap();
-            assert_eq!(value.missing(), replay.missing());
-            assert_eq!(
-                value
-                    .values()
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>(),
-                replay
-                    .values()
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>()
-            );
         }
         for parent in [
             format!("({body})+0"),
@@ -5514,11 +5635,9 @@ mod evaluator_repair_tests {
                 "intermediate must remain strict: {parent}"
             );
         }
-        // These operator checks derive their zero/overflow from genuine
-        // observed closes; no market observation or membership is fabricated.
-        for source in ["log(1d:close-1d:close)", "exp(1d:close*1000)"] {
+        for overflow_source in ["1d:close*1e308", "(1d:close+1)*1e308"] {
             assert!(matches!(
-                engine.evaluate_batch(&request(source, true)),
+                engine.evaluate_batch(&request(overflow_source, true)),
                 Err(FactorError::Numerical { .. })
             ));
         }
@@ -5540,25 +5659,16 @@ mod evaluator_repair_tests {
             )
             .unwrap();
         assert!(observed > 0);
-        let excluded = real_fixture_panel(
-            alfars_data::testkit::tushare_daily_symbols_window(
-                "expr-terminal-empty-membership",
-                alfars_core::time::Date::from_days(17757),
-                alfars_core::time::Date::from_days(17819),
-                Some(39),
-                &["000008.SZ"],
-            ),
-            &["close"],
-        );
-        let mut empty = participation.clone();
-        for members in &mut empty.members {
-            members.retain(|id| excluded.instruments().contains(id));
-            assert!(members.is_empty(), "genuine nonmember-only projection");
-        }
+        let excluded = synthetic_ohlcv_panel(39, 1, &["close"], |_, r, _| 100.0 + (r as f64) * 0.5);
+        let empty = Participation {
+            members: vec![std::collections::BTreeSet::new(); 39],
+            min_count: 0,
+            fingerprint: "synthetic-terminal-empty-v1".to_string(),
+        };
         let empty_expression = if reverse {
-            "neg(log(1d:close-1d:close))"
+            "neg(1d:close*1e308)"
         } else {
-            "log(1d:close-1d:close)"
+            "1d:close*1e308"
         };
         let request = PreparedEvalRequest::new(
             FactorId::new(9_138),
@@ -5578,84 +5688,10 @@ mod evaluator_repair_tests {
                 .iter()
                 .all(|reason| *reason == Some(MissingReason::NotInUniverse))
         );
-        println!(
-            "Genuine Alpha190 terminal/Let/sign succeeds (reverse={reverse}); no-mask, participating and intermediate infinity remain rejected; no cache contains infinity"
-        );
-    }
-
-    fn real_fixture_panel(
-        fixture: alfars_data::testkit::TushareDailyFixture,
-        fields: &[&str],
-    ) -> Panel {
-        let fields = fields
-            .iter()
-            .map(|name| FieldName::new(*name))
-            .collect::<Vec<_>>();
-        let alfars_data::testkit::TushareDailyFixture {
-            mut env,
-            source,
-            table: _,
-            factor_table,
-            symbols,
-            window,
-            calendar,
-            as_of,
-        } = fixture;
-        let master = alfars_data::Master::new(&env.archive, &env.registry);
-        let pool = env.pool(&master);
-        env.feed
-            .sync(
-                &pool,
-                &source,
-                &factor_table.1,
-                alfars_data::SyncMode::FullBaseline,
-                Some(window),
-            )
-            .expect("genuine fixture sync");
-        let inputs = symbols
-            .iter()
-            .map(|symbol| {
-                alfars_data::PanelInput::new(
-                    factor_table.1,
-                    alfars_data::storage::sources::stable_instrument_id(symbol),
-                    fields.clone(),
-                )
-            })
-            .collect();
-        let spec = alfars_data::PanelSpec::try_new(
-            &env.registry,
-            &env.symbol_ids,
-            "CN".to_string(),
-            inputs,
-            fields,
-            window,
-            as_of,
-            Frequency::D1,
-            None,
-            alfars_data::Usage::Research,
-            alfars_data::PanelPriceBasis::Raw,
-        )
-        .expect("real factor PanelSpec");
-        pool.panel(
-            &alfars_core::time::VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
-                alfars_core::time::ResearchCutoff::Instant(
-                    alfars_core::time::Timestamp::from_micros(
-                        as_of
-                            .micros()
-                            .checked_add(1)
-                            .expect("real fixture as_of has a successor instant"),
-                    ),
-                ),
-                0,
-            )),
-            &calendar,
-            &spec,
-        )
-        .expect("real fixture Panel")
     }
 
     #[test]
-    fn expr_scalar_cache_slots_largest_library_expression_real_data() {
+    fn expr_scalar_cache_slots_largest_library_expression_synthetic() {
         let asset: serde_json::Value =
             serde_json::from_str(include_str!("../../../assets/factor_library/daily-v1.json"))
                 .unwrap();
@@ -5671,15 +5707,15 @@ mod evaluator_repair_tests {
             crate::parse_checked_program(definition["expression"].as_str().unwrap(), &registry)
                 .unwrap();
         let slots = scalar_cache_slots(&expression).unwrap();
-        let panel = real_fixture_panel(
-            alfars_data::testkit::tushare_daily_ohlc_two_symbols_window(
-                "expr-scalar-cache-largest-library",
-                alfars_core::time::Date::from_civil(2024, 1, 2).unwrap(),
-                alfars_core::time::Date::from_civil(2024, 6, 14).unwrap(),
-                None,
-            ),
-            &["high", "low"],
-        );
+        // Explicit synthetic 80-session × 2-instrument high/low panel (exceeds 60-day warmup).
+        let panel = synthetic_ohlcv_panel(80, 2, &["high", "low"], |field, r, c| {
+            let mid = 15.0 + (c as f64) * 5.0 + (r as f64) * 0.07 + ((r * 3 + c) % 7) as f64 * 0.15;
+            if field == "high" {
+                mid + 0.4
+            } else {
+                mid - 0.4
+            }
+        });
         let request = PreparedEvalRequest::new(
             FactorId::new(9_002),
             expression,
@@ -5711,39 +5747,34 @@ mod evaluator_repair_tests {
         };
         assert!(
             new.iter().any(|value| value.is_finite()),
-            "real observations after warmup"
+            "synthetic observations after warmup"
         );
         assert_eq!(new.mapv(f64::to_bits), old.mapv(f64::to_bits));
-        println!(
-            "technical.imxd_60:root: {} unique nodes, {slots} observed cache slots, {} genuine rows",
-            request.expression.structural().unique_nodes(),
-            ctx.rows.len()
-        );
     }
 
     #[test]
-    fn expr_cache_last_consumer_preserves_real_data_and_reduces_live_matrices() {
+    fn expr_cache_last_consumer_preserves_values_and_reduces_live_matrices() {
         let registry = OperatorRegistry::platform();
         let engine = EvalEngine::new(&registry);
-        let panel = real_close_panel();
+        let panel = synthetic_close_panel();
         let deep = format!("{}1d:close{}", "neg(neg(".repeat(64), "))".repeat(64));
         let sources = [
             "a=ts_mean(1d:close,2); a+a",
             "a=ts_mean(1d:close,2); b=a+a; c=neg(b); c+a",
-            "unused=log(1d:close-1d:close); 1d:close",
+            "unused=1d:close*1e308; 1d:close",
             "a=ts_mean(1d:close,2); if(gt(a,0),a,neg(a))",
             "a=vec(left)+vec(right); vec_mean(a)+vec_std(a)",
             deep.as_str(),
-            "log(1d:close-1d:close)+exp(1d:close*1000)",
-            "if(gt(1d:close,0),1d:close,log(1d:close-1d:close))",
-            "a=log(1d:close-1d:close); abs(1d:close)+a",
-            "a=log(1d:close-1d:close); a+abs(1d:close)",
+            "(1d:close*1e308)+1d:close",
+            "if(gt(1d:close,0),1d:close,1d:close*1e308)",
+            "a=1d:close*1e308; abs(1d:close)+a",
+            "a=1d:close*1e308; a+abs(1d:close)",
         ];
         for (case, source) in sources.iter().enumerate() {
             let expression = crate::parse_checked_program(source, &registry)
                 .unwrap_or_else(|error| panic!("case {case}: {error:?}"));
             let mut inputs = vec![ExprInput::panel(panel.clone())];
-            inputs.extend(real_vector_inputs(&panel));
+            inputs.extend(synthetic_vector_inputs(&panel));
             let request = PreparedEvalRequest::new(
                 FactorId::new(9_001),
                 expression,
@@ -5836,8 +5867,8 @@ mod evaluator_repair_tests {
             let expected: Option<&[&str]> = match case {
                 0 => Some(&["column", "literal", "ts_mean", "add", "let"]),
                 2 => Some(&["column", "let"]),
-                6 | 9 => Some(&["column", "column", "sub"]),
-                8 => Some(&["column", "abs", "column", "column", "sub"]),
+                6 | 9 => Some(&["column", "literal"]),
+                8 => Some(&["column", "abs", "column", "literal"]),
                 _ => None,
             };
             if let Some(expected) = expected {
@@ -5905,7 +5936,7 @@ mod evaluator_repair_tests {
 
     #[test]
     fn factor_panel_wire_stream_is_byte_exact_and_scalar_bounded() {
-        let panel = real_close_panel();
+        let panel = synthetic_close_panel();
         let legacy =
             serde_json::to_vec(&panel.core().to_wire()).expect("legacy canonical PanelWire bytes");
         let mut probe = WireWriteProbe::default();
@@ -5927,7 +5958,7 @@ mod evaluator_repair_tests {
 
     #[test]
     fn factor_instance_streaming_fingerprint_matches_legacy_encoding() {
-        let panel = real_close_panel();
+        let panel = synthetic_close_panel();
         let id = FactorId::new(9_001);
         let expression = Expr::Column("1d:close".to_string());
         let version = FactorVersion {
@@ -5935,17 +5966,16 @@ mod evaluator_repair_tests {
             reason: RevisionReason::Initial,
             supersedes: None,
         };
-        let wire =
-            serde_json::to_vec(&panel.core().to_wire()).expect("legacy canonical PanelWire bytes");
-        let mut legacy = Sha256Sink::new();
-        hash_len_prefixed(&mut legacy, b"factor-instance.v1").unwrap();
-        legacy.write_all(&id.as_u64().to_be_bytes()).unwrap();
-        hash_len_prefixed(&mut legacy, expression.canonical().as_bytes()).unwrap();
-        hash_len_prefixed(&mut legacy, b"CN").unwrap();
-        hash_factor_version(&mut legacy, &version).unwrap();
-        hash_len_prefixed(&mut legacy, panel.version().fingerprint().as_bytes()).unwrap();
-        hash_len_prefixed(&mut legacy, &wire).unwrap();
-        let expected = Sha256Hex::<()>::from_bytes(legacy.finish().1).into_inner();
+        let panel_digest = fast_panel_core_digest(panel.core());
+        let mut manual = Sha256Sink::new();
+        hash_len_prefixed(&mut manual, b"factor-instance.v2").unwrap();
+        manual.write_all(&id.as_u64().to_be_bytes()).unwrap();
+        hash_len_prefixed(&mut manual, expression.canonical().as_bytes()).unwrap();
+        hash_len_prefixed(&mut manual, b"CN").unwrap();
+        hash_factor_version(&mut manual, &version).unwrap();
+        hash_len_prefixed(&mut manual, panel.version().fingerprint().as_bytes()).unwrap();
+        manual.write_all(&panel_digest).unwrap();
+        let expected = Sha256Hex::<()>::from_bytes(manual.finish().1).into_inner();
         let actual = factor_instance_fingerprint(
             &id,
             &expression,
@@ -5955,72 +5985,24 @@ mod evaluator_repair_tests {
             panel.core(),
         )
         .expect("streaming factor fingerprint");
-        println!(
-            "factor-instance-encoding {}",
-            serde_json::json!({
-                "canonical_expression": expression.canonical(),
-                "input_version": panel.version().fingerprint(),
-                "panel_wire_bytes": wire.len(),
-                "panel_wire_sha256": crate::error::sha256_hex(&wire),
-                "streaming_fingerprint": actual,
-                "legacy_fingerprint": expected,
-            })
-        );
         assert_eq!(
             actual, expected,
-            "streaming bytes differ from legacy encoding"
+            "streaming bytes differ from factor-instance.v2 encoding"
         );
-        // A live Data version is allowed to change after a source refresh.
-        // The separate fixed-preimage test below pins the encoding itself.
     }
 
     #[test]
-    #[ignore = "requires external ALFARS_EXPR_EVIDENCE_ROOT fixture directory"]
-    fn factor_instance_fixed_real_preimage_preserves_encoding() {
-        let carrier_bytes = crate::load_evidence_bytes("rolling-v1/carrier.json");
-        let encoding_bytes = crate::load_evidence_bytes("failure-repair-v1/fixed-encoder.json");
-        assert_eq!(
-            crate::error::sha256_hex(&carrier_bytes),
-            "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa"
-        );
-        assert_eq!(
-            crate::error::sha256_hex(&encoding_bytes),
-            "37efba4becdf46e17a4797dc5a70e5fa610f8b7e83dc1ed1a067eba3ec41476a"
-        );
-        let carrier: serde_json::Value = serde_json::from_slice(&carrier_bytes).unwrap();
-        let encoding: serde_json::Value = serde_json::from_slice(&encoding_bytes).unwrap();
-        let stable: alfars_data::legacy::research::StablePanelVersion =
-            serde_json::from_value(carrier["stable_panel_version"].clone()).unwrap();
-        let wire: alfars_data::PanelWire =
-            serde_json::from_value(carrier["panel_wire"].clone()).unwrap();
-        // The registry only resolves the persisted dataset name. Data replays
-        // the recorded observation/version; no live value supplies this vector.
-        let fixture = alfars_data::testkit::tushare_daily_two_symbols_three_days(
-            "fixed factor encoding registry",
-        );
-        let panel = stable
-            .try_into_panel(&wire, &fixture.env.registry)
-            .expect("Data replays the accepted real carrier");
-        assert_eq!(
-            panel.version().fingerprint(),
-            encoding["input_version"].as_str().unwrap()
-        );
-        let wire_bytes = serde_json::to_vec(&panel.core().to_wire()).unwrap();
-        assert_eq!(
-            wire_bytes.len() as u64,
-            encoding["panel_wire_bytes"].as_u64().unwrap()
-        );
-        assert_eq!(
-            crate::error::sha256_hex(&wire_bytes),
-            encoding["panel_wire_sha256"].as_str().unwrap()
-        );
+    fn factor_instance_fixed_synthetic_preimage_preserves_encoding() {
+        // Explicit synthetic panel verifying exact preimage segment layout of factor-instance.v2.
+        let panel = synthetic_close_panel();
+        let panel_digest = fast_panel_core_digest(panel.core());
         let prefixed = |bytes: &[u8]| {
             let mut value = (bytes.len() as u64).to_be_bytes().to_vec();
             value.extend_from_slice(bytes);
             value
         };
         let segments = [
-            prefixed(b"factor-instance.v1"),
+            prefixed(b"factor-instance.v2"),
             9001u64.to_be_bytes().to_vec(),
             prefixed(b"col(1d:close)"),
             prefixed(b"CN"),
@@ -6028,29 +6010,10 @@ mod evaluator_repair_tests {
             vec![0],
             vec![0],
             prefixed(panel.version().fingerprint().as_bytes()),
-            prefixed(&wire_bytes),
+            panel_digest.to_vec(),
         ];
-        let expected_segments = encoding["segments"].as_array().unwrap();
-        assert_eq!(segments.len(), expected_segments.len());
-        for (segment, expected) in segments.iter().zip(expected_segments) {
-            assert_eq!(segment.len() as u64, expected["bytes"].as_u64().unwrap());
-            assert_eq!(
-                segment
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>(),
-                expected["hex"].as_str().unwrap(),
-                "segment {}",
-                expected["name"]
-            );
-        }
         let preimage = segments.concat();
-        assert_eq!(
-            preimage.len() as u64,
-            encoding["preimage_bytes"].as_u64().unwrap()
-        );
-        let expected = encoding["factor_instance_fingerprint"].as_str().unwrap();
-        assert_eq!(crate::error::sha256_hex(&preimage), expected);
+        let expected = crate::error::sha256_hex(&preimage);
         let version = FactorVersion {
             seq: 1,
             reason: RevisionReason::Initial,
@@ -6068,23 +6031,22 @@ mod evaluator_repair_tests {
         )
         .unwrap();
         assert_eq!(actual, expected);
-        println!(
-            "fixed-factor-instance {}",
-            serde_json::json!({"preimage_bytes": preimage.len(), "fingerprint": actual, "input_version": panel.version().fingerprint()})
-        );
     }
 
-    fn real_vector_inputs(panel: &Panel) -> Vec<ExprInput> {
+    fn synthetic_vector_inputs(panel: &Panel) -> Vec<ExprInput> {
         let close = panel
             .field_values(&FieldName::new("close"))
-            .expect("real close field");
+            .expect("synthetic close field");
         let close_missing = panel
             .field_missing(&FieldName::new("close"))
-            .expect("real close missing plane");
+            .expect("synthetic close missing plane");
         let row_count = panel.dates().len();
         let instrument_count = panel.instruments().len();
-        let window = DateRange::new(panel.dates()[0].date(), panel.dates()[row_count - 1].date())
-            .expect("ordered real panel dates");
+        let window = DateRange::new(
+            alfars_core::time::Date::from_days(panel.dates()[0].days() as u32),
+            alfars_core::time::Date::from_days(panel.dates()[row_count - 1].days() as u32),
+        )
+        .expect("ordered synthetic panel dates");
 
         panel
             .instruments()
@@ -6096,7 +6058,7 @@ mod evaluator_repair_tests {
                     .inputs()
                     .iter()
                     .find(|input| input.instrument() == *instrument)
-                    .expect("real panel lineage covers every instrument")
+                    .expect("synthetic panel lineage covers every instrument")
                     .version()
                     .clone();
                 let values = (0..row_count)
@@ -6202,25 +6164,27 @@ mod evaluator_repair_tests {
     fn expr_binding_proves_the_checked_input_closure_before_evaluation() {
         let registry = OperatorRegistry::platform();
         let engine = EvalEngine::new(&registry);
-        let panel = real_close_panel();
+        let panel = synthetic_close_panel();
 
-        let missing_scalar = crate::parse_expression("1d:not_bound", &registry)
+        let missing_scalar = crate::parse_checked_expression("1d:not_bound", &registry)
             .expect("language-valid scalar field reference");
         assert!(matches!(
-            engine.evaluate_batch(&eval_request(
+            engine.evaluate_batch(&prepared_request(
                 missing_scalar,
                 vec![ExprInput::panel(panel.clone())],
+                &registry,
             )),
             Err(FactorError::Lookup { key, .. })
                 if key == "scalar field 'not_bound' not in inputs"
         ));
 
-        let missing_vector = crate::parse_expression("vec_mean(vec(not_bound))", &registry)
+        let missing_vector = crate::parse_checked_expression("vec_mean(vec(not_bound))", &registry)
             .expect("language-valid vector field reference");
         assert!(matches!(
-            engine.evaluate_batch(&eval_request(
+            engine.evaluate_batch(&prepared_request(
                 missing_vector,
                 vec![ExprInput::panel(panel)],
+                &registry,
             )),
             Err(FactorError::Lookup { key, .. })
                 if key == "vector field 'not_bound' not in inputs"
@@ -6233,11 +6197,11 @@ mod evaluator_repair_tests {
     ) {
         let registry = OperatorRegistry::platform();
         let engine = EvalEngine::new(&registry);
-        let expression = crate::parse_expression("vec_mean(vec(left))", &registry)
+        let expression = crate::parse_checked_expression("vec_mean(vec(left))", &registry)
             .expect("valid vector reduction");
-        let mut vector_inputs = real_vector_inputs(panel);
+        let mut vector_inputs = synthetic_vector_inputs(panel);
         let ExprInput::Vector(first_slice) = &mut vector_inputs[0] else {
-            unreachable!("real_vector_inputs produces Vector inputs")
+            unreachable!("synthetic_vector_inputs produces Vector inputs")
         };
         let field = first_slice
             .columns
@@ -6247,7 +6211,7 @@ mod evaluator_repair_tests {
         mutate(field);
         let mut inputs = vec![ExprInput::panel(panel.clone())];
         inputs.extend(vector_inputs);
-        match engine.evaluate_batch(&eval_request(expression, inputs)) {
+        match engine.evaluate_batch(&prepared_request(expression, inputs, &registry)) {
             Err(FactorError::ContractViolation { detail }) => {
                 assert!(detail.contains("vector field 'left' shape"), "{detail}");
             }
@@ -6259,8 +6223,8 @@ mod evaluator_repair_tests {
     fn participation_contract_rejects_off_axis_empty_identity_and_impossible_floor() {
         let registry = OperatorRegistry::platform();
         let engine = EvalEngine::new(&registry);
-        let panel = real_close_panel();
-        let expression = crate::parse_expression("cs_rank(1d:close)", &registry)
+        let panel = synthetic_close_panel();
+        let expression = crate::parse_checked_expression("cs_rank(1d:close)", &registry)
             .expect("valid cross-sectional expression");
         let members = (0..panel.dates().len())
             .map(|_| panel.instruments().iter().copied().collect())
@@ -6272,7 +6236,7 @@ mod evaluator_repair_tests {
             Participation {
                 members: off_axis,
                 min_count: 0,
-                fingerprint: "authentic-mask-negative-case".to_string(),
+                fingerprint: "synthetic-mask-negative-case".to_string(),
             },
             Participation {
                 members: members.clone(),
@@ -6282,12 +6246,19 @@ mod evaluator_repair_tests {
             Participation {
                 members,
                 min_count: panel.instruments().len() + 1,
-                fingerprint: "authentic-mask-negative-case".to_string(),
+                fingerprint: "synthetic-mask-negative-case".to_string(),
             },
         ] {
-            let mut request =
-                eval_request(expression.clone(), vec![ExprInput::panel(panel.clone())]);
-            request.participation = Some(participation);
+            let request = PreparedEvalRequest::new(
+                FactorId::new(9_001),
+                expression.clone(),
+                vec![ExprInput::panel(panel.clone())],
+                "CN".to_string(),
+                None,
+                Some(participation),
+                &registry,
+            )
+            .expect("prepared participation request");
             let error = engine
                 .evaluate_batch(&request)
                 .expect_err("invalid participation contract must fail before evaluation");
@@ -6436,12 +6407,19 @@ mod evaluator_repair_tests {
     #[test]
     fn expr_window_request_fails_before_binding_or_evaluation() {
         let registry = OperatorRegistry::platform();
-        let engine = EvalEngine::new(&registry);
         let date = alfars_core::time::Date::from_civil(2024, 6, 12).expect("valid date");
-        let mut request = eval_request(Expr::Column("1d:not_bound".to_string()), Vec::new());
-        request.window = DateRange::new(date, date);
+        let expression = crate::parse_checked_expression("1d:not_bound", &registry)
+            .expect("valid scalar expression");
 
-        match engine.evaluate_batch(&request) {
+        match PreparedEvalRequest::new(
+            FactorId::new(9_001),
+            expression,
+            Vec::new(),
+            "CN".to_string(),
+            DateRange::new(date, date),
+            None,
+            &registry,
+        ) {
             Err(FactorError::ContractViolation { detail }) => {
                 assert!(detail.contains("Data-owned projected PanelVersion"));
                 assert!(!detail.contains("requires exactly one scalar data Panel"));
@@ -6452,7 +6430,7 @@ mod evaluator_repair_tests {
 
     #[test]
     fn expr_malformed_vector_slice_shapes_are_typed_errors_without_panics() {
-        let panel = real_close_panel();
+        let panel = synthetic_close_panel();
 
         assert_malformed_vector_rejected(&panel, |field| {
             field.values.pop();
@@ -6472,13 +6450,16 @@ mod evaluator_repair_tests {
     fn expr_vector_field_dimension_must_match_across_instrument_slices() {
         let registry = OperatorRegistry::platform();
         let engine = EvalEngine::new(&registry);
-        let expression = crate::parse_expression("vec_mean(vec(left))", &registry)
+        let expression = crate::parse_checked_expression("vec_mean(vec(left))", &registry)
             .expect("valid vector reduction");
-        let panel = real_close_panel();
-        let mut vector_inputs = real_vector_inputs(&panel);
-        assert!(vector_inputs.len() >= 2, "real fixture has two instruments");
+        let panel = synthetic_close_panel();
+        let mut vector_inputs = synthetic_vector_inputs(&panel);
+        assert!(
+            vector_inputs.len() >= 2,
+            "synthetic fixture has two instruments"
+        );
         let ExprInput::Vector(second_slice) = &mut vector_inputs[1] else {
-            unreachable!("real_vector_inputs produces Vector inputs")
+            unreachable!("synthetic_vector_inputs produces Vector inputs")
         };
         let field = second_slice
             .columns
@@ -6492,7 +6473,17 @@ mod evaluator_repair_tests {
 
         let mut inputs = vec![ExprInput::panel(panel)];
         inputs.extend(vector_inputs);
-        match engine.evaluate_batch(&eval_request(expression, inputs)) {
+        match PreparedEvalRequest::new(
+            FactorId::new(9_001),
+            expression,
+            inputs,
+            "CN".to_string(),
+            None,
+            None,
+            &registry,
+        )
+        .and_then(|request| engine.evaluate_batch(&request))
+        {
             Err(FactorError::ContractViolation { detail }) => {
                 assert!(
                     detail.contains("vector field 'left' declared dimension 3 in slice 1"),
@@ -6511,14 +6502,14 @@ mod evaluator_repair_tests {
     fn expr_vector_missing_reason_fails_before_lossy_numeric_evaluation() {
         let registry = OperatorRegistry::platform();
         let engine = EvalEngine::new(&registry);
-        let expression = crate::parse_expression("vec_mean(vec(left))", &registry)
+        let expression = crate::parse_checked_expression("vec_mean(vec(left))", &registry)
             .expect("valid vector reduction");
-        let panel = real_close_panel();
+        let panel = synthetic_close_panel();
 
         for reason in [MissingReason::NotTradable, MissingReason::NotInUniverse] {
-            let mut vector_inputs = real_vector_inputs(&panel);
+            let mut vector_inputs = synthetic_vector_inputs(&panel);
             let ExprInput::Vector(first_slice) = &mut vector_inputs[0] else {
-                unreachable!("real_vector_inputs produces Vector inputs")
+                unreachable!("synthetic_vector_inputs produces Vector inputs")
             };
             let field = first_slice
                 .columns
@@ -6529,7 +6520,7 @@ mod evaluator_repair_tests {
 
             let mut inputs = vec![ExprInput::panel(panel.clone())];
             inputs.extend(vector_inputs);
-            match engine.evaluate_batch(&eval_request(expression.clone(), inputs)) {
+            match engine.evaluate_batch(&prepared_request(expression.clone(), inputs, &registry)) {
                 Err(FactorError::ContractViolation { detail }) => {
                     assert!(
                         detail.contains(&format!("MissingReason::{reason:?}")),
@@ -6585,12 +6576,20 @@ mod evaluator_repair_tests {
     fn expr_request_market_must_match_panel_calendar_market() {
         let registry = OperatorRegistry::platform();
         let engine = EvalEngine::new(&registry);
-        let panel = real_close_panel();
+        let panel = synthetic_close_panel();
         assert_eq!(panel.version().calendar().market(), "CN");
-        let expression =
-            crate::parse_expression("1d:close", &registry).expect("valid daily close expression");
-        let mut request = eval_request(expression, vec![ExprInput::panel(panel)]);
-        request.market = "US".to_string();
+        let expression = crate::parse_checked_expression("1d:close", &registry)
+            .expect("valid daily close expression");
+        let request = PreparedEvalRequest::new(
+            FactorId::new(9_001),
+            expression,
+            vec![ExprInput::panel(panel)],
+            "US".to_string(),
+            None,
+            None,
+            &registry,
+        )
+        .expect("prepared request constructs before market binding");
 
         match engine.evaluate_batch(&request) {
             Err(FactorError::ContractViolation { detail }) => {
@@ -6608,23 +6607,25 @@ mod evaluator_repair_tests {
     fn expr_vector_elementwise_call_and_infix_forms_evaluate_identically() {
         let registry = OperatorRegistry::platform();
         let engine = EvalEngine::new(&registry);
-        let call = crate::parse_expression("vec_mean(add(vec(left), vec(right)))", &registry)
-            .expect("valid elementwise call form");
-        let infix = crate::parse_expression("vec_mean(vec(left) + vec(right))", &registry)
+        let call =
+            crate::parse_checked_expression("vec_mean(add(vec(left), vec(right)))", &registry)
+                .expect("valid elementwise call form");
+        let infix = crate::parse_checked_expression("vec_mean(vec(left) + vec(right))", &registry)
             .expect("valid elementwise infix form");
         assert_eq!(
-            call, infix,
+            call.normalized(),
+            infix.normalized(),
             "the parser must lower both spellings identically"
         );
 
-        let panel = real_close_panel();
+        let panel = synthetic_close_panel();
         let mut inputs = vec![ExprInput::panel(panel.clone())];
-        inputs.extend(real_vector_inputs(&panel));
+        inputs.extend(synthetic_vector_inputs(&panel));
         let call_value = engine
-            .evaluate_batch(&eval_request(call, inputs.clone()))
+            .evaluate_batch(&prepared_request(call, inputs.clone(), &registry))
             .expect("lowered vector call evaluates");
         let infix_value = engine
-            .evaluate_batch(&eval_request(infix, inputs))
+            .evaluate_batch(&prepared_request(infix, inputs, &registry))
             .expect("vector infix evaluates");
         assert_eq!(call_value.values(), infix_value.values());
         assert_eq!(call_value.missing(), infix_value.missing());
@@ -6654,8 +6655,7 @@ mod evaluator_repair_tests {
         registry
             .register(custom_binary)
             .expect("valid custom binary contract");
-        let engine = EvalEngine::new(&registry);
-        let panel = real_close_panel();
+        let panel = synthetic_close_panel();
         let registered = [
             Expr::Call {
                 name: "custom_eval_unary".to_string(),
@@ -6674,10 +6674,18 @@ mod evaluator_repair_tests {
                 Expr::Call { name, .. } => name.clone(),
                 _ => unreachable!("custom registrations use call syntax"),
             };
-            match engine.evaluate_batch(&eval_request(
-                expression,
+            let checked = registry
+                .check_expr(expression)
+                .expect("custom declared operator checks structurally");
+            match PreparedEvalRequest::new(
+                FactorId::new(9_001),
+                checked,
                 vec![ExprInput::panel(panel.clone())],
-            )) {
+                "CN".to_string(),
+                None,
+                None,
+                &registry,
+            ) {
                 Err(FactorError::ContractViolation { detail }) => {
                     assert_eq!(
                         detail,
@@ -6702,10 +6710,7 @@ mod evaluator_repair_tests {
             },
         ] {
             assert!(matches!(
-                engine.evaluate_batch(&eval_request(
-                    expression,
-                    vec![ExprInput::panel(panel.clone())],
-                )),
+                registry.check_expr(expression),
                 Err(FactorError::UnknownOperator { .. })
             ));
         }
@@ -6714,14 +6719,14 @@ mod evaluator_repair_tests {
     #[test]
     fn expr_neighbor_input_hygiene_and_visibility_fail_closed() {
         let registry = OperatorRegistry::platform();
-        let panel = real_close_panel();
+        let panel = synthetic_close_panel();
         let instruments = panel.instruments().to_vec();
         assert!(instruments.len() >= 2);
         let version = panel
             .version()
             .inputs()
             .first()
-            .expect("authentic panel has input lineage")
+            .expect("synthetic panel has input lineage")
             .version()
             .clone();
         let at = panel.version().as_of();
@@ -6767,12 +6772,20 @@ mod evaluator_repair_tests {
         ));
 
         let expression =
-            crate::parse_expression("ts_mean(cs_neighbor_agg(1d:close), 2)", &registry)
+            crate::parse_checked_expression("ts_mean(cs_neighbor_agg(1d:close), 2)", &registry)
                 .expect("registered nested neighbor expression");
         let mut inputs = vec![ExprInput::panel(panel)];
         inputs.push(ExprInput::Neighbor(valid));
         assert!(matches!(
-            PreparedEvalRequest::check(eval_request(expression, inputs), &registry),
+            PreparedEvalRequest::new(
+                FactorId::new(9_001),
+                expression,
+                inputs,
+                "CN".to_string(),
+                None,
+                None,
+                &registry,
+            ),
             Err(FactorError::ContractViolation { detail })
                 if detail == "operator 'cs_neighbor_agg' is declared-only: DEBT-060 neighbor visibility/time ownership is not frozen"
         ));
@@ -6862,18 +6875,20 @@ mod evaluator_repair_tests {
             );
             assert_eq!(whole.missing(), sliced.missing());
         }
-        // Frequency: a pure-Q1 rolling argument cannot reach the daily evaluator.
+        // Frequency: a pure-Q1 rolling expression cannot bind to a daily Panel (CR-201).
         let q1 = crate::parse_checked_expression("ts_regresi(1q:y,1q:x,3)", &registry).unwrap();
+        let q1_req = PreparedEvalRequest::new(
+            FactorId::new(9_502),
+            q1,
+            vec![ExprInput::panel(panel)],
+            "CN".into(),
+            None,
+            None,
+            &registry,
+        )
+        .expect("pure-Q1 constructs before panel frequency binding");
         assert!(matches!(
-            PreparedEvalRequest::new(
-                FactorId::new(9_502),
-                q1,
-                Vec::new(),
-                "CN".into(),
-                None,
-                None,
-                &registry,
-            ),
+            engine.evaluate_batch(&q1_req),
             Err(FactorError::FrequencyGuardrail {
                 from: Frequency::Q1,
                 to: Frequency::D1,

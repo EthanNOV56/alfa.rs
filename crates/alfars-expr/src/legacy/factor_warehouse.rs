@@ -4812,7 +4812,7 @@ mod tests {
         for (freq, expected_tag) in cases {
             assert_eq!(frequency_tag(freq), expected_tag);
             assert_eq!(frequency_from_tag(expected_tag), Ok(freq));
-            let mut canonical = Canonical::new();
+            let mut canonical = Canonical::domain(b"");
             encode_frequency(freq, &mut canonical);
             assert_eq!(canonical.as_bytes(), &expected_tag.to_be_bytes());
         }

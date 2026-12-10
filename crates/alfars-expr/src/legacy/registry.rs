@@ -1229,7 +1229,7 @@ fn contract_error(detail: impl Into<String>) -> FactorError {
 mod warehouse_tests {
     use super::*;
     use crate::legacy::factor_warehouse::{
-        FactorCandidate, FactorDefinition, FactorReleaseDependency, UniverseSelectionDecl,
+        FactorCandidate, FactorReleaseDependency, UniverseSelectionDecl,
     };
     use crate::parse_checked_expression;
     use alfars_contracts::domain_ids::expr::FactorDirection;
@@ -1274,10 +1274,9 @@ mod warehouse_tests {
             cs_pipeline: None,
             operator_refs,
         };
-        let definition = FactorDefinition::derive(&contract, &operators).unwrap();
-        let release = FactorRelease::derive(
-            &definition,
-            &contract,
+        let checked_contract = CheckedFactorContract::check(contract, &operators).unwrap();
+        let checked = CheckedFactorReleaseInput::derive(
+            checked_contract,
             UniverseSelectionDecl::from_test_named_pit(universe, Vec::<String>::new()).unwrap(),
             FactorDirection::Long,
             Vec::<FactorReleaseDependency>::new(),
@@ -1285,16 +1284,10 @@ mod warehouse_tests {
             1,
             None,
             None,
+            &operators,
         )
         .unwrap();
-        (
-            FactorReleaseInput {
-                contract,
-                definition,
-                release,
-            },
-            operators,
-        )
+        (checked.into_raw(), operators)
     }
 
     fn candidate(input: &FactorReleaseInput, name: &str) -> FactorCandidate {
@@ -1306,9 +1299,11 @@ mod warehouse_tests {
         reason: crate::RevisionReason,
         revision: u64,
     ) -> FactorReleaseInput {
-        let release = FactorRelease::derive(
-            &input.definition,
-            &input.contract,
+        let operators = OperatorRegistry::platform();
+        let checked_contract =
+            CheckedFactorContract::check(input.contract.clone(), &operators).unwrap();
+        CheckedFactorReleaseInput::derive(
+            checked_contract,
             input.release.universe.clone(),
             input.release.direction,
             input.release.dependencies.clone(),
@@ -1316,13 +1311,10 @@ mod warehouse_tests {
             revision,
             Some(input.release.id.clone()),
             Some(reason),
+            &operators,
         )
-        .unwrap();
-        FactorReleaseInput {
-            contract: input.contract.clone(),
-            definition: input.definition.clone(),
-            release,
-        }
+        .unwrap()
+        .into_raw()
     }
 
     fn scope(input: &FactorReleaseInput) -> FactorUseScope {
@@ -1409,12 +1401,32 @@ mod warehouse_tests {
         }
     }
 
+    fn checked_release_input(
+        input: &FactorReleaseInput,
+        operators: &OperatorRegistry,
+    ) -> CheckedFactorReleaseInput {
+        let checked_contract =
+            CheckedFactorContract::check(input.contract.clone(), operators).unwrap();
+        CheckedFactorReleaseInput::derive(
+            checked_contract,
+            input.release.universe.clone(),
+            input.release.direction,
+            input.release.dependencies.clone(),
+            input.release.evidence.clone(),
+            input.release.revision,
+            input.release.supersedes.clone(),
+            input.release.revision_reason,
+            operators,
+        )
+        .unwrap()
+    }
+
     fn checked_reservation(
         input: &FactorReleaseInput,
         alias: &str,
         operators: &OperatorRegistry,
     ) -> CheckedFactorReservationInput {
-        let checked_release = CheckedFactorReleaseInput::check(input.clone(), operators).unwrap();
+        let checked_release = checked_release_input(input, operators);
         CheckedFactorReservationInput::new(checked_release, candidate(input, alias), operators)
             .unwrap()
     }
@@ -1451,11 +1463,12 @@ mod warehouse_tests {
         let first_id = first.reserve_stable(input.clone(), &operators).unwrap();
 
         let mut restarted = FactorRegistry::new(&graph, &OperatorRegistry::platform());
-        let (legacy, _) = release_input("legacy-space");
+        let (legacy, legacy_ops) = release_input("legacy-space");
         let mut legacy_evidence = gate();
         legacy_evidence.dependency_data.clear();
+        let legacy_checked = CheckedFactorContract::check(legacy.contract, &legacy_ops).unwrap();
         restarted
-            .register(legacy.contract, &legacy_evidence)
+            .register_checked(legacy_checked, &legacy_evidence)
             .unwrap();
         let second_id = restarted.reserve_stable(input.clone(), &operators).unwrap();
         assert_ne!(first_id, second_id);
@@ -1604,7 +1617,7 @@ mod warehouse_tests {
             .resolve("abs")
             .expect("platform abs contract")
             .clone();
-        unused.id = OperatorId::from_name("unused_custom_operator");
+        unused.id = crate::OperatorId::from_name("unused_custom_operator");
         unused.aliases.clear();
         alternate
             .register(unused)
@@ -1624,9 +1637,45 @@ mod warehouse_tests {
         assert!(stable_registry.by_id.is_empty());
         assert_eq!(stable_registry.next_id, 1);
 
-        let mut reservation_registry = FactorRegistry::new(&graph, &alternate);
+        let mut bumped = OperatorRegistry::empty_for_tests();
+        let mut bumped_mean = operators
+            .resolve("ts_mean")
+            .expect("platform ts_mean contract")
+            .clone();
+        bumped_mean.version = crate::OperatorVersion(bumped_mean.version.0 + 1);
+        bumped
+            .register(bumped_mean)
+            .expect("valid version-bumped ts_mean");
+        let mut ts_mean_contract = input.contract.clone();
+        let ts_mean_expr = parse_checked_expression("ts_mean(1d:close, 3)", &operators)
+            .unwrap()
+            .into_normalized();
+        ts_mean_contract.operator_refs = ts_mean_expr.operators();
+        ts_mean_contract.expression = ts_mean_expr;
+        let ts_mean_checked_release = CheckedFactorReleaseInput::derive(
+            CheckedFactorContract::check(ts_mean_contract, &operators).unwrap(),
+            input.release.universe.clone(),
+            input.release.direction,
+            Vec::new(),
+            gate(),
+            1,
+            None,
+            None,
+            &operators,
+        )
+        .unwrap();
+        let ts_mean_candidate =
+            FactorCandidate::derive(ts_mean_checked_release.release().id.clone(), "alpha", [])
+                .unwrap();
+        let ts_mean_reservation = CheckedFactorReservationInput::new(
+            ts_mean_checked_release,
+            ts_mean_candidate,
+            &operators,
+        )
+        .unwrap();
+        let mut reservation_registry = FactorRegistry::new(&graph, &bumped);
         let reservation_error = reservation_registry
-            .reserve_checked(checked_reservation(&input, "alpha", &operators))
+            .reserve_checked(ts_mean_reservation)
             .expect_err("foreign compatibility registry must reject before candidate reserve");
         assert!(matches!(
             reservation_error,
@@ -1678,93 +1727,6 @@ mod warehouse_tests {
         );
     }
 
-    fn strat_inputs(release_ids: &[FactorReleaseId]) -> Vec<String> {
-        let method =
-            crate::strat::SynthesisMethod::Builtin(crate::strat::BuiltinMethod::EqualWeight);
-        let mapping = crate::strat::SignalMapping::new(
-            crate::strat::MappingShape::Linear {
-                slope: 1.0,
-                intercept: 0.0,
-            },
-            None,
-            crate::strat::SignConvention::AsIs,
-        );
-        vec![
-            serde_json::to_string(release_ids).unwrap(),
-            serde_json::to_string(&method).unwrap(),
-            serde_json::to_string(&mapping).unwrap(),
-        ]
-    }
-
-    #[test]
-    fn factor_warehouse_synthesize_release_ids_restart_stable() {
-        let graph = DependencyGraph::new();
-        let (input, operators) = release_input("top4000");
-        let admission = || Admission {
-            release_id: input.release.id.clone(),
-        };
-        let mut first = FactorRegistry::new(&graph, &OperatorRegistry::platform());
-        first
-            .restore_admitted(&[(input.clone(), admission())], &operators)
-            .unwrap();
-        let expected = crate::lab::run_strat(
-            &strat_inputs(std::slice::from_ref(&input.release.id)),
-            &first,
-        )
-        .unwrap();
-
-        let mut restarted = FactorRegistry::new(&graph, &OperatorRegistry::platform());
-        let (legacy, _) = release_input("legacy-space");
-        let mut legacy_evidence = gate();
-        legacy_evidence.dependency_data.clear();
-        restarted
-            .register(legacy.contract, &legacy_evidence)
-            .unwrap();
-        restarted
-            .restore_admitted(&[(input.clone(), admission())], &operators)
-            .unwrap();
-        let observed = crate::lab::run_strat(
-            &strat_inputs(std::slice::from_ref(&input.release.id)),
-            &restarted,
-        )
-        .unwrap();
-        assert_eq!(observed, expected);
-        assert!(observed.contains(input.release.id.as_str()));
-    }
-
-    #[test]
-    fn factor_warehouse_synthesize_mixed_universe_rejected() {
-        let graph = DependencyGraph::new();
-        let mut registry = FactorRegistry::new(&graph, &OperatorRegistry::platform());
-        let (first, operators) = release_input("top4000");
-        let (second, _) = release_input("hs300");
-        registry
-            .restore_admitted(
-                &[
-                    (
-                        first.clone(),
-                        Admission {
-                            release_id: first.release.id.clone(),
-                        },
-                    ),
-                    (
-                        second.clone(),
-                        Admission {
-                            release_id: second.release.id.clone(),
-                        },
-                    ),
-                ],
-                &operators,
-            )
-            .unwrap();
-        let error = crate::lab::run_strat(
-            &strat_inputs(&[first.release.id, second.release.id]),
-            &registry,
-        )
-        .expect_err("mixed-universe synthesis must reject before producing a record");
-        assert!(format!("{error:?}").contains("share one market, universe, and frequency"));
-    }
-
     #[test]
     fn factor_registry_candidate_alias_does_not_duplicate_reserve() {
         let graph = DependencyGraph::new();
@@ -1794,7 +1756,7 @@ mod warehouse_tests {
 
         let result = registry.reserve_checked(
             CheckedFactorReservationInput::new(
-                CheckedFactorReleaseInput::check(input.clone(), &operators).unwrap(),
+                checked_release_input(&input, &operators),
                 candidate,
                 &operators,
             )

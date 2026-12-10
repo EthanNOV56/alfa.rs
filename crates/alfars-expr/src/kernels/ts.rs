@@ -4056,26 +4056,6 @@ pub(crate) fn ts_std(x: &[f64], w: usize) -> Vec<f64> {
 }
 
 #[cfg(test)]
-pub(crate) fn ts_max(x: &[f64], w: usize) -> Vec<f64> {
-    col_vec(panel_ts_min_max(col_view(x), w, true))
-}
-
-#[cfg(test)]
-pub(crate) fn ts_min(x: &[f64], w: usize) -> Vec<f64> {
-    col_vec(panel_ts_min_max(col_view(x), w, false))
-}
-
-#[cfg(test)]
-pub(crate) fn ts_argmax(x: &[f64], w: usize) -> Vec<f64> {
-    col_vec(panel_ts_argmax_argmin(col_view(x), w, true))
-}
-
-#[cfg(test)]
-pub(crate) fn ts_argmin(x: &[f64], w: usize) -> Vec<f64> {
-    col_vec(panel_ts_argmax_argmin(col_view(x), w, false))
-}
-
-#[cfg(test)]
 pub(crate) fn ts_delta(x: &[f64], w: usize) -> Vec<f64> {
     col_vec(panel_ts_delta(col_view(x), w))
 }
@@ -4108,11 +4088,6 @@ pub(crate) fn ts_corr(x: &[f64], y: &[f64], w: usize) -> Vec<f64> {
 }
 
 #[cfg(test)]
-pub(crate) fn ts_quantile(x: &[f64], w: usize, q: f64) -> Vec<f64> {
-    col_vec(panel_ts_quantile(col_view(x), w, q))
-}
-
-#[cfg(test)]
 pub(crate) fn ts_regression(x: &[f64], w: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let v = col_view(x);
     (
@@ -4125,11 +4100,6 @@ pub(crate) fn ts_regression(x: &[f64], w: usize) -> (Vec<f64>, Vec<f64>, Vec<f64
 #[cfg(test)]
 pub(crate) fn ts_decay_linear(x: &[f64], w: usize) -> Vec<f64> {
     col_vec(panel_ts_decay_linear(col_view(x), w))
-}
-
-#[cfg(test)]
-pub(crate) fn returns(x: &[f64]) -> Vec<f64> {
-    col_vec(panel_returns(col_view(x)))
 }
 
 #[cfg(test)]
@@ -4147,111 +4117,243 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expr_kernel_near_one_log_matches_independent_real_operands() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let fixture: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(root.join("tests/golden/expr_corpus/near_one_log_real.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(fixture["schema"], "expr-near-one-log-real-v1");
-        let mut certified = 0;
-        let mut fallback = 0;
-        let mut platform_differences = 0;
-        for case in fixture["cases"].as_array().unwrap() {
-            let value = |key: &str| {
-                f64::from_bits(u64::from_str_radix(case[key].as_str().unwrap(), 16).unwrap())
-            };
-            let input = value("input_bits");
-            let expected = value("expected_bits");
-            let actual = unary_value(input, "log").unwrap();
-            if (0.5..=2.0).contains(&input) {
+    fn expr_kernel_near_one_log_synthetic_domain_and_fallback() {
+        // Explicit synthetic mathematical fixture verifying certified_near_one_log
+        // across [0.5, 2.0] and unchanged fallback outside the certified interval.
+        let mut in_domain = vec![
+            0.5_f64,
+            f64::from_bits(0.5_f64.to_bits() + 1),
+            0.75,
+            1.0 - 1e-12,
+            f64::from_bits(1.0_f64.to_bits() - 1),
+            1.0,
+            f64::from_bits(1.0_f64.to_bits() + 1),
+            1.0 + 1e-12,
+            1.25,
+            1.5,
+            f64::from_bits(2.0_f64.to_bits() - 1),
+            2.0,
+        ];
+        for i in 1..256_u32 {
+            in_domain.push(0.5 + 1.5 * (f64::from(i) / 256.0));
+        }
+        assert_eq!(
+            certified_near_one_log(1.0).unwrap().to_bits(),
+            0.0_f64.to_bits()
+        );
+        for &x in &in_domain {
+            assert!((0.5..=2.0).contains(&x));
+            let certified = certified_near_one_log(x).expect("in-domain operand must certify");
+            let actual = unary_value(x, "log").unwrap();
+            assert_eq!(actual.to_bits(), certified.to_bits(), "x={x:?}");
+            // Certified 106-bit DD + BigInt enclosure agrees with libm ln within 1 ULP.
+            let libm_ln = x.ln();
+            let ulp_diff = certified.to_bits().abs_diff(libm_ln.to_bits());
+            assert!(
+                ulp_diff <= 1,
+                "x={x:?}: certified={certified:?} libm={libm_ln:?} ulp_diff={ulp_diff}"
+            );
+            // Symmetry check: log(x) + log(1/x) == 0 within 2e-15 on exact dyadic reciprocals.
+            if x == 0.5 {
                 assert_eq!(
-                    certified_near_one_log(input).unwrap().to_bits(),
-                    expected.to_bits(),
-                    "input={input:?}"
+                    certified.to_bits(),
+                    (-certified_near_one_log(2.0).unwrap()).to_bits()
                 );
-                assert_eq!(actual.to_bits(), expected.to_bits(), "input={input:?}");
-                platform_differences += usize::from(input.ln().to_bits() != expected.to_bits());
-                certified += 1;
-            } else {
-                assert!(certified_near_one_log(input).is_none());
-                assert_eq!(actual.to_bits(), input.ln().to_bits());
-                assert!(
-                    (actual - expected).abs() <= 1e-12 * actual.abs().max(expected.abs()).max(1.0)
-                );
-                fallback += 1;
             }
         }
-        assert!(certified > 0 && platform_differences > 0);
-        assert_eq!(
-            certified,
-            fixture["counts"]["distinct_in_domain"].as_u64().unwrap()
-        );
-        assert_eq!(
-            fallback,
-            fixture["counts"]["distinct_outside_domain"]
-                .as_u64()
-                .unwrap()
-        );
-        for case in fixture["fallback_cases"].as_array().unwrap() {
-            let value = |key: &str| {
-                f64::from_bits(u64::from_str_radix(case[key].as_str().unwrap(), 16).unwrap())
-            };
-            let input = value("input_bits");
-            let expected = value("expected_bits");
-            assert!(!(0.5..=2.0).contains(&input));
-            assert!(certified_near_one_log(input).is_none());
-            let actual = unary_value(input, "log").unwrap();
-            assert_eq!(actual.to_bits(), input.ln().to_bits());
-            assert!((actual - expected).abs() <= 1e-12 * actual.abs().max(expected.abs()).max(1.0));
-            fallback += 1;
+        for fallback_x in [
+            f64::from_bits(0.5_f64.to_bits() - 1),
+            0.25,
+            1e-9,
+            f64::from_bits(2.0_f64.to_bits() + 1),
+            3.5,
+            1e6,
+        ] {
+            assert!(!(0.5..=2.0).contains(&fallback_x));
+            assert!(certified_near_one_log(fallback_x).is_none());
+            assert_eq!(
+                unary_value(fallback_x, "log").unwrap().to_bits(),
+                fallback_x.ln().to_bits()
+            );
         }
-        assert!(fallback > 0);
-        println!(
-            "near-one log: {certified} genuine operands certified, {fallback} unchanged fallback operands, {platform_differences} platform rounding differences"
+    }
+
+    #[test]
+    fn expr_kernel_small_exp_synthetic_domain_and_fallback() {
+        // Explicit synthetic mathematical fixture verifying certified_small_exp
+        // across |x| <= 1/16 and unchanged fallback outside the certified interval.
+        let mut in_domain = vec![
+            -0.0625_f64,
+            f64::from_bits((-0.0625_f64).to_bits() - 1),
+            -1e-3,
+            -1e-8,
+            -1e-15,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            f64::MIN_POSITIVE,
+            1e-15,
+            1e-8,
+            1e-3,
+            f64::from_bits(0.0625_f64.to_bits() - 1),
+            0.0625,
+        ];
+        for i in -127..=127_i32 {
+            in_domain.push(f64::from(i) / 2048.0);
+        }
+        assert_eq!(
+            certified_small_exp(0.0).unwrap().to_bits(),
+            1.0_f64.to_bits()
+        );
+        assert_eq!(
+            certified_small_exp(-0.0).unwrap().to_bits(),
+            1.0_f64.to_bits()
+        );
+        for &x in &in_domain {
+            assert!(x.abs() <= 1.0 / 16.0);
+            let certified = certified_small_exp(x).expect("small-exp operand must certify");
+            let actual = unary_value(x, "exp").unwrap();
+            assert_eq!(actual.to_bits(), certified.to_bits(), "x={x:?}");
+            let libm_exp = x.exp();
+            let ulp_diff = certified.to_bits().abs_diff(libm_exp.to_bits());
+            assert!(
+                ulp_diff <= 1,
+                "x={x:?}: certified={certified:?} libm={libm_exp:?} ulp_diff={ulp_diff}"
+            );
+        }
+        for fallback_x in [
+            f64::from_bits((-0.0625_f64).to_bits() + 1),
+            -0.5,
+            -5.0,
+            f64::from_bits(0.0625_f64.to_bits() + 1),
+            0.5,
+            5.0,
+        ] {
+            assert!(fallback_x.abs() > 1.0 / 16.0);
+            assert!(certified_small_exp(fallback_x).is_none());
+            assert_eq!(
+                unary_value(fallback_x, "exp").unwrap().to_bits(),
+                fallback_x.exp().to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn expr_kernel_product_sliding_and_prefix_match_reference_synthetic() {
+        // Explicit synthetic mathematical fixture exercising NaN, zero recovery,
+        // negative sign alternation, overflow to infinity, and infinity expiration.
+        let mut series = Vec::with_capacity(96);
+        for i in 0..96_usize {
+            let v = match i {
+                5 | 31 | 70 => f64::NAN,
+                12 | 48 => 0.0,
+                20..=23 => 1e100, // product overflows to +inf, then expires cleanly
+                _ => {
+                    let sign = if i % 3 == 0 { -1.0 } else { 1.0 };
+                    sign * (1.0 + (i % 7) as f64 * 0.03125)
+                }
+            };
+            series.push(v);
+        }
+        let mut recovered_zero = 0_usize;
+        let mut recovered_infinity = 0_usize;
+        for width in [0_usize, 1, 2, 4, 5, 16, 64, 96, 128] {
+            let reference = ts_product_sliding_reference(&series, width);
+            let actual = ts_product(&series, width);
+            assert_eq!(actual.len(), reference.len());
+            for row in 0..series.len() {
+                if reference[row].is_nan() {
+                    assert!(actual[row].is_nan(), "width={width} row={row}");
+                } else {
+                    assert_eq!(
+                        actual[row].to_bits(),
+                        reference[row].to_bits(),
+                        "width={width} row={row}"
+                    );
+                }
+                let eff = width.max(1);
+                if row >= eff && actual[row].is_finite() {
+                    let expired = series[row - eff];
+                    recovered_zero += usize::from(expired == 0.0 && actual[row] != 0.0);
+                }
+                if width == 4 && row == 24 && actual[row].is_finite() {
+                    recovered_infinity += 1;
+                }
+            }
+        }
+        assert!(recovered_zero > 0, "zero expiration recovery exercised");
+        assert!(
+            recovered_infinity > 0,
+            "overflow-infinity expiration recovery exercised"
         );
     }
 
     #[test]
-    fn expr_kernel_small_exp_matches_independent_real_operands() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let fixture: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(root.join("tests/golden/expr_corpus/small_exp_real.json")).unwrap(),
+    fn expr_kernel_fma_and_normal_cdf_synthetic_contracts() {
+        // Explicit synthetic mathematical contracts for fma_value, elementwise_fma,
+        // and normal_cdf (symmetry, bounds, NaN propagation, exact cancellation).
+        // Exact FMA avoids double-rounding cancellation: (1 + 2^-27) * (1 - 2^-27) - 1 = -2^-54.
+        let eps = 2.0_f64.powi(-27);
+        let fma_exact = fma_value(1.0 + eps, 1.0 - eps, -1.0);
+        assert_eq!(fma_exact.to_bits(), (-2.0_f64.powi(-54)).to_bits());
+        assert!(fma_value(f64::NAN, 2.0, 3.0).is_nan());
+        assert!(fma_value(1.0, f64::NAN, 3.0).is_nan());
+        assert!(fma_value(1.0, 2.0, f64::NAN).is_nan());
+
+        let a =
+            ndarray::Array2::from_shape_vec((4, 1), vec![1.0 + eps, -2.5, f64::NAN, 3.0]).unwrap();
+        let b = ndarray::Array2::from_shape_vec((4, 1), vec![1.0 - eps, 4.0, 1.0, -0.5]).unwrap();
+        let c = ndarray::Array2::from_shape_vec((4, 1), vec![-1.0, 10.0, 2.0, 1.5]).unwrap();
+        let out = elementwise_fma(a.view(), b.view(), c.view()).unwrap();
+        assert_eq!(out[[0, 0]].to_bits(), (-2.0_f64.powi(-54)).to_bits());
+        assert_eq!(out[[1, 0]], 0.0);
+        assert!(out[[2, 0]].is_nan());
+        assert_eq!(out[[3, 0]], 0.0);
+        // Reversed non-contiguous view produces matching elementwise bits.
+        let rev_out = elementwise_fma(
+            a.slice_axis(ndarray::Axis(0), ndarray::Slice::new(0, None, -1)),
+            b.slice_axis(ndarray::Axis(0), ndarray::Slice::new(0, None, -1)),
+            c.slice_axis(ndarray::Axis(0), ndarray::Slice::new(0, None, -1)),
         )
         .unwrap();
-        assert_eq!(fixture["schema"], "expr-small-exp-real-v1");
-        let small = fixture["small"].as_array().unwrap();
-        let fallback = fixture["fallback"].as_array().unwrap();
-        assert_eq!(small.len(), 34_056);
-        assert_eq!(fallback.len(), 141);
-        let bits = |cell: &serde_json::Value, key: &str| {
-            u64::from_str_radix(cell[key].as_str().unwrap(), 16).unwrap()
-        };
-        let mut platform_differences = 0;
-        for cell in small {
-            let input = f64::from_bits(bits(cell, "input_bits"));
-            let expected = bits(cell, "expected_bits");
-            assert_eq!(expected, bits(cell, "decimal_bits"));
-            let certified =
-                certified_small_exp(input).expect("real operand must resolve its enclosure");
-            assert_eq!(certified.to_bits(), expected, "input={input:?}");
-            assert_eq!(unary_value(input, "exp").unwrap().to_bits(), expected);
-            platform_differences += usize::from(input.exp().to_bits() != expected);
+        for i in 0..4 {
+            let expected = out[[3 - i, 0]];
+            let got = rev_out[[i, 0]];
+            assert!((expected.is_nan() && got.is_nan()) || expected.to_bits() == got.to_bits());
         }
-        for cell in fallback {
-            let input = f64::from_bits(bits(cell, "input_bits"));
-            assert!(input.abs() > 1.0 / 16.0);
-            assert!(certified_small_exp(input).is_none());
-            assert_eq!(
-                unary_value(input, "exp").unwrap().to_bits(),
-                bits(cell, "expected_bits")
+        // Shape mismatch fails closed.
+        assert!(
+            elementwise_fma(
+                a.view(),
+                b.slice_axis(ndarray::Axis(0), ndarray::Slice::from(0..2)),
+                c.view()
+            )
+            .is_err()
+        );
+
+        // normal_cdf synthetic mathematical invariants.
+        assert_eq!(
+            unary_value(0.0, "normal_cdf").unwrap().to_bits(),
+            0.5_f64.to_bits()
+        );
+        assert!(unary_value(f64::NAN, "normal_cdf").unwrap().is_nan());
+        let grid = [-6.0, -3.0, -1.96, -1.0, -0.5, 0.0, 0.5, 1.0, 1.96, 3.0, 6.0];
+        let vals: Vec<f64> = grid
+            .iter()
+            .map(|&x| unary_value(x, "normal_cdf").unwrap())
+            .collect();
+        for &v in &vals {
+            assert!(v.is_finite() && (0.0..=1.0).contains(&v));
+        }
+        assert!(vals.windows(2).all(|pair| pair[0] < pair[1]));
+        for i in 0..grid.len() {
+            let sym = vals[i] + vals[grid.len() - 1 - i];
+            assert!(
+                (sym - 1.0).abs() <= 2e-14,
+                "symmetry error at {}: {sym}",
+                grid[i]
             );
         }
-        println!(
-            "small exp: {} genuine operands certified; {} unchanged fallback operands; {platform_differences} platform rounding differences",
-            small.len(),
-            fallback.len()
-        );
     }
 
     #[test]

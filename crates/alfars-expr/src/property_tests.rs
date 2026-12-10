@@ -1,7 +1,8 @@
-//! Deterministic CR-100 construction properties.
+//! Deterministic construction properties.
 //!
-//! These are internal regression anchors. Numerical correctness remains owned
-//! by the independently frozen operator oracle and authentic Data carriers.
+//! These are offline internal regression anchors over explicit synthetic
+//! fixtures. Independent cross-language numerical verification is owned by
+//! `py-alfars/tests/test_expr_semantics.py` and `test_human_oracles.py`.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -240,10 +241,33 @@ fn expr_construction_proptest_alias_call_infix_parentheses_1024() {
     .expect("1,024 deterministic alias/call/infix/parenthesis cases");
 }
 
+/// Explicit synthetic 2-instrument × 4-session daily OHLC panel for offline
+/// AST/builder evaluation-equivalence property checks.
+fn synthetic_daily_ohlc_panel() -> alfars_data::Panel {
+    use alfars_core::ids::InstrumentId;
+    use alfars_core::time::TradingDate;
+    use alfars_data::{FieldName, Panel, PanelCore, PanelPriceBasis};
+
+    let dates = (19_886..19_890)
+        .map(TradingDate::from_days)
+        .collect::<Vec<_>>();
+    let instruments = vec![InstrumentId::new(1), InstrumentId::new(2)];
+    let close = vec![10.25, 20.50, 10.40, 20.25, 10.15, 20.80, 10.60, 21.10];
+    let missing = vec![None; close.len()];
+    let core = PanelCore::try_new(1, dates, instruments, close, missing)
+        .expect("valid synthetic PanelCore");
+    Panel::try_new_ephemeral(
+        core,
+        vec![FieldName::new("close")],
+        "CN",
+        PanelPriceBasis::Raw,
+    )
+    .expect("valid synthetic ephemeral Panel")
+}
+
 #[test]
 fn expr_construction_proptest_ast_builder_evaluation_equivalence_1024() {
-    let carriers = alfars_data::legacy::research::oracle_export::expr_oracle_test_carriers()
-        .expect("approved authentic Tushare carrier");
+    let synthetic_daily_ohlc = synthetic_daily_ohlc_panel();
     let registry = OperatorRegistry::platform();
     let engine = EvalEngine::new(&registry);
     let strategy = (0_usize..5, 1_i64..9);
@@ -280,7 +304,7 @@ fn expr_construction_proptest_ast_builder_evaluation_equivalence_1024() {
         let parsed_request = PreparedEvalRequest::new(
             FactorId::new(91_001),
             parsed,
-            vec![ExprInput::panel(carriers.daily_ohlc.clone())],
+            vec![ExprInput::panel(synthetic_daily_ohlc.clone())],
             "CN".to_string(),
             None,
             None,
@@ -290,7 +314,7 @@ fn expr_construction_proptest_ast_builder_evaluation_equivalence_1024() {
         let built_request = PreparedEvalRequest::new(
             FactorId::new(91_002),
             built,
-            vec![ExprInput::panel(carriers.daily_ohlc.clone())],
+            vec![ExprInput::panel(synthetic_daily_ohlc.clone())],
             "CN".to_string(),
             None,
             None,

@@ -15,7 +15,6 @@ pub mod legacy_industry;
 pub mod local_mine_inputs;
 pub mod mining_snapshot;
 pub mod official_industry;
-pub mod oracle_export;
 pub mod pit_neutral_snapshots;
 pub mod research_index;
 pub mod security_code_history;
