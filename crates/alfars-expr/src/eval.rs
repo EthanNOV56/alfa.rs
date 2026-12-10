@@ -1,5 +1,8 @@
 //! Evaluation engine (L2-P2; cr-l2-007 A-09/A-15).
-#![allow(clippy::needless_range_loop)] // index-heavy panel loops
+#![allow(
+    clippy::needless_range_loop,
+    reason = "index-heavy multi-panel row/column evaluation loops"
+)]
 
 //!
 //! Daily batch evaluation consumes one data `Panel`; scalar columns are
@@ -7,18 +10,19 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::sync::Arc;
 
 use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_contracts::market::missing::MissingReason;
-use alfars_core::ids::{FieldName, InstrumentId, stable_category_hash_i64};
+use alfars_core::codec::canonical_json::Sha256Sink;
+use alfars_core::ids::{FieldName, InstrumentId, Sha256Hex, stable_category_hash_i64};
 use alfars_core::time::{DateRange, Frequency, TradingDate};
 use alfars_data::{
     EventView, NeighborView, Panel, PanelCore, PanelVersion, QualityMark, VectorSlice,
 };
 use chrono::Datelike;
 use ndarray::{Array2, ArrayView2};
-use sha2::{Digest, Sha256};
 
 use crate::ast::{
     Expr, Literal, ValueType, decode_calendar_agg, decode_calendar_freq, split_field,
@@ -98,7 +102,6 @@ pub struct PreparedEvalRequest {
 }
 
 impl PreparedEvalRequest {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         factor_id: FactorId,
         expression: CheckedExpr,
@@ -121,7 +124,6 @@ impl PreparedEvalRequest {
 
     /// Reuse immutable input carriers without cloning their owned panels.
     /// Capability checks retain the same ordering as the owning constructor.
-    #[allow(clippy::too_many_arguments)]
     pub fn new_shared(
         factor_id: FactorId,
         expression: CheckedExpr,
@@ -168,7 +170,6 @@ impl PreparedEvalRequest {
 
     /// Reuse immutable input carriers with a pre-built dense `(n_rows * n_instr)`
     /// membership byte mask, avoiding `BTreeSet` round-trips in cascading universe evaluation.
-    #[allow(clippy::too_many_arguments)]
     pub fn new_shared_with_dense_mask(
         factor_id: FactorId,
         expression: CheckedExpr,
@@ -264,12 +265,7 @@ fn checked_input_requirements(
             }
             _ => {}
         }
-        for index in (0..node.child_count()).rev() {
-            stack.push(
-                node.child_at(index)
-                    .expect("child_count and child_at share one definition"),
-            );
-        }
+        node.for_each_child_rev(|child| stack.push(child));
     }
     let mut requirements = requirements.into_values().collect::<Vec<_>>();
     requirements.sort_by(|left, right| {
@@ -337,21 +333,10 @@ fn validate_prepared_vector_indices(
                         detail: format!("vec_index out of bounds: {index}"),
                     });
                 }
-                for child_index in 0..candidate.child_count() {
-                    subtree.push(
-                        candidate
-                            .child_at(child_index)
-                            .expect("child_count and child_at share one definition"),
-                    );
-                }
+                candidate.for_each_child(|child| subtree.push(child));
             }
         }
-        for child_index in 0..node.child_count() {
-            stack.push(
-                node.child_at(child_index)
-                    .expect("child_count and child_at share one definition"),
-            );
-        }
+        node.for_each_child(|child| stack.push(child));
     }
     Ok(())
 }
@@ -370,9 +355,9 @@ fn evaluation_children(node: &Expr) -> impl DoubleEndedIterator<Item = &Expr> {
         Expr::Align { .. } | Expr::GroupBy { .. } => 0,
         _ => node.child_count(),
     };
-    (0..count).map(move |index| match node {
-        Expr::Let { body, .. } => body.as_ref(),
-        _ => node.child_at(index).expect("counted child slot").as_ref(),
+    (0..count).filter_map(move |index| match node {
+        Expr::Let { body, .. } => Some(body.as_ref()),
+        _ => node.child_at(index).map(Arc::as_ref),
     })
 }
 
@@ -589,11 +574,10 @@ impl EvalEngine {
     /// Static memory estimate (DEBT-013): Σ unique nodes × rows × instruments
     /// × 8B + rolling-window scratch (max window × 8B per series).
     // DEBT-013: authentic peak-RSS calibration and Lab admission remain pending.
-    #[allow(dead_code)] // DEBT-013 API; consumed by lane2_ memory tests
     pub fn estimate_memory(&self, request: &PreparedEvalRequest) -> Result<usize, FactorError> {
         request.expression.exact_matches_registry(&self.registry)?;
         let stats = request.expression.structural();
-        let ctx = self.bind(request)?;
+        let ctx = Self::bind(request)?;
         let rows = ctx.rows.len().max(1);
         let instruments = ctx.instruments.len().max(1);
         let max_window = max_ts_window(request.expression.normalized()).unwrap_or(1);
@@ -623,7 +607,7 @@ impl EvalEngine {
     }
 
     /// I-14 engine-entry hygiene: reject Inf in input columns.
-    fn entry_hygiene(&self, ctx: &EvalCtx) -> Result<(), FactorError> {
+    fn entry_hygiene(ctx: &EvalCtx) -> Result<(), FactorError> {
         for field in ctx.scalar_panel.fields() {
             let values = ctx
                 .scalar_panel
@@ -663,11 +647,11 @@ impl EvalEngine {
                     .to_string(),
             });
         }
-        let ctx = self.bind(request)?;
-        self.entry_hygiene(&ctx)?;
+        let ctx = Self::bind(request)?;
+        Self::entry_hygiene(&ctx)?;
         ensure_composed_scalar_missing_reasons(request.expression.normalized(), ctx.scalar_panel)?;
         let matrix = self.eval_panel(request.expression.normalized(), &ctx)?;
-        self.build_factor_value(request, &ctx, matrix)
+        Self::build_factor_value(request, &ctx, matrix)
     }
 
     /// Evaluate directly into a flat row-major `(n_rows * n_instr)` `Vec<f64>` with
@@ -684,8 +668,8 @@ impl EvalEngine {
                     .to_string(),
             });
         }
-        let ctx = self.bind(request)?;
-        self.entry_hygiene(&ctx)?;
+        let ctx = Self::bind(request)?;
+        Self::entry_hygiene(&ctx)?;
         ensure_composed_scalar_missing_reasons(request.expression.normalized(), ctx.scalar_panel)?;
         let mut matrix = self.eval_panel(request.expression.normalized(), &ctx)?;
         if ctx.has_participation() {
@@ -706,7 +690,7 @@ impl EvalEngine {
     // Binding
     // ------------------------------------------------------------------
 
-    fn bind<'a>(&self, request: &'a PreparedEvalRequest) -> Result<EvalCtx<'a>, FactorError> {
+    fn bind<'a>(request: &'a PreparedEvalRequest) -> Result<EvalCtx<'a>, FactorError> {
         let mut data_panel = None;
         let mut vector_fields: HashMap<String, Vec<&VectorSlice>> = HashMap::new();
         let mut neighbor = None;
@@ -1271,7 +1255,7 @@ impl EvalEngine {
                             kernels::vec_reduce(&values[row][instrument], *op);
                     }
                 }
-                self.hygiene(&panel, is_terminal, valid_from)?;
+                Self::hygiene(&panel, is_terminal, valid_from)?;
                 Ok(EvalResult::Scalar(Arc::new(panel)))
             }
             Expr::VectorIndex { expr, index } => {
@@ -1284,7 +1268,7 @@ impl EvalEngine {
                                 .map_err(|detail| FactorError::ContractViolation { detail })?;
                     }
                 }
-                self.hygiene(&panel, is_terminal, valid_from)?;
+                Self::hygiene(&panel, is_terminal, valid_from)?;
                 Ok(EvalResult::Scalar(Arc::new(panel)))
             }
             Expr::Binary { left, op, right } => {
@@ -1292,12 +1276,12 @@ impl EvalEngine {
                     (EvalResult::Scalar(left), EvalResult::Scalar(right)) => {
                         let out = kernels::elementwise_binary(left.view(), right.view(), op)
                             .map_err(|detail| operator_kernel_error(&self.registry, op, detail))?;
-                        self.hygiene(&out, is_terminal, valid_from)?;
+                        Self::hygiene(&out, is_terminal, valid_from)?;
                         Ok(EvalResult::Scalar(Arc::new(out)))
                     }
                     (EvalResult::Vector(left), EvalResult::Vector(right)) => {
                         let out = vector_binary(&left, &right, op, &self.registry)?;
-                        self.hygiene_vec(&out)?;
+                        Self::hygiene_vec(&out)?;
                         Ok(EvalResult::Vector(Arc::new(out)))
                     }
                     _ => Err(FactorError::ContractViolation {
@@ -1309,12 +1293,12 @@ impl EvalEngine {
                 EvalResult::Scalar(value) => {
                     let out = kernels::elementwise_unary(value.view(), op)
                         .map_err(|detail| operator_kernel_error(&self.registry, op, detail))?;
-                    self.hygiene(&out, is_terminal, valid_from)?;
+                    Self::hygiene(&out, is_terminal, valid_from)?;
                     Ok(EvalResult::Scalar(Arc::new(out)))
                 }
                 EvalResult::Vector(value) => {
                     let out = vector_unary(&value, op, &self.registry)?;
-                    self.hygiene_vec(&out)?;
+                    Self::hygiene_vec(&out)?;
                     Ok(EvalResult::Vector(Arc::new(out)))
                 }
             },
@@ -1323,7 +1307,7 @@ impl EvalEngine {
                     .iter()
                     .map(|arg| scalar(arg))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(EvalResult::Scalar(Arc::new(self.eval_call(
+                Ok(EvalResult::Scalar(Arc::new(Self::eval_call(
                     name,
                     args,
                     &panels,
@@ -1385,7 +1369,7 @@ impl EvalEngine {
                     }
                     (EvalResult::Vector(then_value), EvalResult::Vector(else_value)) => {
                         let out = vector_conditional(condition.view(), &then_value, &else_value)?;
-                        self.hygiene_vec(&out)?;
+                        Self::hygiene_vec(&out)?;
                         Ok(EvalResult::Vector(Arc::new(out)))
                     }
                     _ => Err(FactorError::ContractViolation {
@@ -1397,7 +1381,6 @@ impl EvalEngine {
     }
 
     fn eval_call(
-        &self,
         name: &str,
         args: &[Arc<Expr>],
         arg_panels: &[Arc<Array2<f64>>],
@@ -1898,7 +1881,7 @@ impl EvalEngine {
             _ => None,
         };
         if let Some(panel) = fast_result {
-            self.hygiene(&panel, is_terminal, valid_from)?;
+            Self::hygiene(&panel, is_terminal, valid_from)?;
             return Ok(panel);
         }
         let mut panel = Array2::from_elem((n_rows, n_instr), f64::NAN);
@@ -2038,9 +2021,9 @@ impl EvalEngine {
                     let response = arg_panels[0].column(instrument).to_vec();
                     let predictor = arg_panels[1].column(instrument).to_vec();
                     let output = if name == "ts_ols_slope" {
-                        kernels::ts_ols_slope(&response, &predictor, window)
+                        kernels::ts_ols_slope(&response, &predictor, window)?
                     } else {
-                        kernels::ts_ols_intercept(&response, &predictor, window)
+                        kernels::ts_ols_intercept(&response, &predictor, window)?
                     };
                     for row in 0..n_rows {
                         panel[[row, instrument]] = output[row];
@@ -2082,13 +2065,13 @@ impl EvalEngine {
                             predictors.iter().map(Vec::as_slice).collect::<Vec<_>>();
                         let output = match name {
                             "ts_regresi" | "ts_regresi2" | "ts_regresi3" => {
-                                regression_exact::ts_regresi(&response, &predictor_views, window)
+                                regression_exact::ts_regresi(&response, &predictor_views, window)?
                             }
                             _ => regression_exact::ts_regbeta_last(
                                 &response,
                                 &predictor_views,
                                 window,
-                            ),
+                            )?,
                         };
                         for row in 0..n_rows {
                             panel[[row, instrument]] = output[row];
@@ -2128,9 +2111,9 @@ impl EvalEngine {
                     let x_row = x.row(r).to_vec();
                     let key_row = key.row(r).to_vec();
                     let output = match name {
-                        "group_zscore" => group_stats::group_zscore(&x_row, &key_row),
-                        "group_pct" => group_stats::group_pct(&x_row, &key_row),
-                        _ => group_stats::group_median(&x_row, &key_row),
+                        "group_zscore" => group_stats::group_zscore(&x_row, &key_row)?,
+                        "group_pct" => group_stats::group_pct(&x_row, &key_row)?,
+                        _ => group_stats::group_median(&x_row, &key_row)?,
                     };
                     for instrument in 0..n_instr {
                         panel[[r, instrument]] = output[instrument];
@@ -2260,7 +2243,7 @@ impl EvalEngine {
                         &predictor_views,
                         weight_row.as_deref(),
                         group_row.as_deref(),
-                    );
+                    )?;
                     for instrument in 0..n_instr {
                         panel[[r, instrument]] = output[instrument];
                     }
@@ -2326,7 +2309,7 @@ impl EvalEngine {
                         &predictor_views,
                         group_row.as_deref(),
                         coefficient,
-                    );
+                    )?;
                     for instrument in 0..n_instr {
                         panel[[r, instrument]] = output[instrument];
                     }
@@ -2482,7 +2465,7 @@ impl EvalEngine {
                             });
                         }
                     }
-                    for (i, value) in cs::cs_paired_ols(&y, &x, selected).into_iter().enumerate() {
+                    for (i, value) in cs::cs_paired_ols(&y, &x, selected)?.into_iter().enumerate() {
                         panel[[r, i]] = value;
                     }
                 }
@@ -3668,12 +3651,11 @@ impl EvalEngine {
                 });
             }
         }
-        self.hygiene(&panel, is_terminal, valid_from)?;
+        Self::hygiene(&panel, is_terminal, valid_from)?;
         Ok(panel)
     }
 
     fn hygiene(
-        &self,
         panel: &Array2<f64>,
         is_terminal: bool,
         valid_from: usize,
@@ -3704,12 +3686,11 @@ impl EvalEngine {
         }
     }
 
-    fn hygiene_vec(&self, panel: &VecPanel) -> Result<(), FactorError> {
+    fn hygiene_vec(panel: &VecPanel) -> Result<(), FactorError> {
         operator_output_hygiene(panel.iter().flatten().flatten().copied())
     }
 
     fn build_factor_value(
-        &self,
         request: &PreparedEvalRequest,
         ctx: &EvalCtx<'_>,
         mut matrix: Array2<f64>,
@@ -3817,10 +3798,6 @@ pub struct FactorValue {
     pub version: FactorVersion,
     panel: PanelCore,
     pub input_version: PanelVersion,
-    /// Stable Data-owned projection required by the strict factor-test
-    /// path. General Expr evaluation may leave it absent; Lab binds it
-    /// immediately after real Pool evaluation, before strict qcut use.
-    pub input_version_wire: Option<alfars_data::legacy::research::StablePanelVersion>,
     pub instance_fingerprint: String,
     pub marks: Vec<QualityMark>,
     /// cr-064 (I-46): the participation-mask fingerprint riding the value
@@ -3830,7 +3807,10 @@ pub struct FactorValue {
 }
 
 impl FactorValue {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "public FactorValue constructor preserves explicit provenance arguments"
+    )]
     pub fn try_new(
         id: FactorId,
         expression: Expr,
@@ -3856,22 +3836,17 @@ impl FactorValue {
                 detail: "FactorValue requires non-empty date and instrument axes".to_string(),
             });
         }
-        let mut instance_fingerprint = factor_instance_fingerprint(
-            &id,
-            &expression,
-            &market,
-            &version,
-            &input_version,
-            &panel,
+        let instance_fingerprint = apply_mask_fingerprint(
+            factor_instance_fingerprint(
+                &id,
+                &expression,
+                &market,
+                &version,
+                &input_version,
+                &panel,
+            )?,
+            mask_fingerprint.as_deref(),
         )?;
-        if let Some(mask) = &mask_fingerprint {
-            use sha2::{Digest, Sha256};
-            let mut hasher = Sha256::new();
-            hasher.update(instance_fingerprint.as_bytes());
-            hasher.update(b"|mask:");
-            hasher.update(mask.as_bytes());
-            instance_fingerprint = format!("mask:{:x}", hasher.finalize());
-        }
         Ok(Self {
             id,
             expression,
@@ -3879,8 +3854,7 @@ impl FactorValue {
             version,
             panel,
             input_version,
-            input_version_wire: None,
-            mask_fingerprint: mask_fingerprint.clone(),
+            mask_fingerprint,
             instance_fingerprint,
             marks,
         })
@@ -3897,24 +3871,18 @@ impl FactorValue {
         &mut self,
         input_version: PanelVersion,
     ) -> Result<(), FactorError> {
-        let mut instance_fingerprint = factor_instance_fingerprint(
-            &self.id,
-            &self.expression,
-            &self.market,
-            &self.version,
-            &input_version,
-            &self.panel,
+        let instance_fingerprint = apply_mask_fingerprint(
+            factor_instance_fingerprint(
+                &self.id,
+                &self.expression,
+                &self.market,
+                &self.version,
+                &input_version,
+                &self.panel,
+            )?,
+            self.mask_fingerprint.as_deref(),
         )?;
-        if let Some(mask) = &self.mask_fingerprint {
-            use sha2::{Digest, Sha256};
-            let mut hasher = Sha256::new();
-            hasher.update(instance_fingerprint.as_bytes());
-            hasher.update(b"|mask:");
-            hasher.update(mask.as_bytes());
-            instance_fingerprint = format!("mask:{:x}", hasher.finalize());
-        }
         self.input_version = input_version;
-        self.input_version_wire = None;
         self.instance_fingerprint = instance_fingerprint;
         Ok(())
     }
@@ -3924,9 +3892,7 @@ impl FactorValue {
     }
 
     pub fn values(&self) -> &[f64] {
-        self.panel
-            .channel_values(0)
-            .expect("FactorValue constructor enforces one channel")
+        self.panel.channel_values(0).unwrap_or(&[])
     }
 
     /// cr-064: the participation-mask fingerprint riding this value.
@@ -3935,41 +3901,11 @@ impl FactorValue {
     }
 
     pub fn missing(&self) -> &[Option<MissingReason>] {
-        self.panel
-            .channel_missing(0)
-            .expect("FactorValue constructor enforces one channel")
+        self.panel.channel_missing(0).unwrap_or(&[])
     }
 
     pub fn panel(&self) -> &PanelCore {
         &self.panel
-    }
-
-    pub fn bind_input_version_wire(
-        &mut self,
-        wire: alfars_data::legacy::research::StablePanelVersion,
-    ) -> Result<(), FactorError> {
-        wire.validate_code_history()
-            .map_err(|error| FactorError::ContractViolation {
-                detail: format!("stable input-version code-history context: {error}"),
-            })?;
-        if wire.security_code_history.as_ref() != self.input_version.security_code_history()
-            || wire.fingerprint != self.input_version.fingerprint()
-            || wire.dates != self.dates()
-            || wire.instruments != self.instruments()
-            || wire.market != self.market
-            || wire.frequency_code
-                != alfars_data::catalog_frequency_label(self.input_version.frequency())
-        {
-            return Err(FactorError::ContractViolation {
-                detail: "stable input-version wire does not match FactorValue".into(),
-            });
-        }
-        self.input_version_wire = Some(wire);
-        Ok(())
-    }
-
-    pub fn input_version_wire(&self) -> Option<&alfars_data::legacy::research::StablePanelVersion> {
-        self.input_version_wire.as_ref()
     }
 
     pub fn input_version(&self) -> &PanelVersion {
@@ -3985,7 +3921,7 @@ impl FactorValue {
         panel: PanelCore,
         marks: Vec<QualityMark>,
     ) -> Result<Self, FactorError> {
-        let mut rebuilt = Self::try_new(
+        Self::try_new(
             self.id.clone(),
             self.expression.clone(),
             self.market.clone(),
@@ -3994,14 +3930,7 @@ impl FactorValue {
             self.input_version.clone(),
             marks,
             self.mask_fingerprint.clone(),
-        )?;
-        if let Some(wire) = self.input_version_wire.clone() {
-            // CS/value transforms do not change the input data provenance.
-            // Rebinding also proves that callers did not smuggle changed axes
-            // through this helper while retaining the old stable identity.
-            rebuilt.bind_input_version_wire(wire)?;
-        }
-        Ok(rebuilt)
+        )
     }
 
     #[cfg(test)]
@@ -4064,7 +3993,7 @@ impl FactorValue {
                 },
             });
         }
-        let mut published = Self::try_new(
+        Self::try_new(
             self.id.clone(),
             self.expression.clone(),
             self.market.clone(),
@@ -4077,14 +4006,7 @@ impl FactorValue {
             self.input_version.clone(),
             self.marks.clone(),
             self.mask_fingerprint.clone(),
-        )?;
-        if let Some(wire) = self.input_version_wire.clone() {
-            // Publishing changes the factor revision, not the Data snapshot.
-            // Retain the verified stable projection and re-check its axes and
-            // runtime fingerprint against the rebuilt value.
-            published.bind_input_version_wire(wire)?;
-        }
-        Ok(published)
+        )
     }
 
     pub fn version(&self) -> &FactorVersion {
@@ -4503,12 +4425,7 @@ fn require_structural_evaluation_capability(expression: &CheckedExpr) -> Result<
             // the body's shared Arc.
             Expr::Let { body, .. } => stack.push(body),
             _ => {
-                for index in (0..node.child_count()).rev() {
-                    stack.push(
-                        node.child_at(index)
-                            .expect("child_count and child_at share one definition"),
-                    );
-                }
+                node.for_each_child_rev(|child| stack.push(child));
             }
         }
     }
@@ -4803,26 +4720,60 @@ fn data_contract_error(error: alfars_data::DataError) -> FactorError {
     }
 }
 
-fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
-    hasher.update((bytes.len() as u64).to_be_bytes());
-    hasher.update(bytes);
+fn hash_write_error(error: std::io::Error) -> FactorError {
+    FactorError::ResourceLimit {
+        detail: format!("fingerprint hash byte count overflow: {error}"),
+    }
 }
 
-fn hash_factor_version(hasher: &mut Sha256, version: &FactorVersion) {
-    hasher.update((version.seq as u64).to_be_bytes());
-    hasher.update([match version.reason {
-        RevisionReason::Initial => 0,
-        RevisionReason::ImplementationChange => 1,
-        RevisionReason::UpstreamDataChange => 2,
-        RevisionReason::ParameterChange => 3,
-        RevisionReason::MarketReparameterized => 4,
-    }]);
+fn apply_mask_fingerprint(
+    instance_fingerprint: String,
+    mask_fingerprint: Option<&str>,
+) -> Result<String, FactorError> {
+    let Some(mask) = mask_fingerprint else {
+        return Ok(instance_fingerprint);
+    };
+    let mut sink = Sha256Sink::new();
+    sink.write_all(instance_fingerprint.as_bytes())
+        .and_then(|()| sink.write_all(b"|mask:"))
+        .and_then(|()| sink.write_all(mask.as_bytes()))
+        .map_err(hash_write_error)?;
+    let (_, digest) = sink.finish();
+    Ok(format!(
+        "mask:{}",
+        Sha256Hex::<()>::from_bytes(digest).as_str()
+    ))
+}
+
+fn hash_len_prefixed(hasher: &mut Sha256Sink, bytes: &[u8]) -> Result<(), FactorError> {
+    hasher
+        .write_all(&(bytes.len() as u64).to_be_bytes())
+        .and_then(|()| hasher.write_all(bytes))
+        .map_err(hash_write_error)
+}
+
+fn hash_factor_version(
+    hasher: &mut Sha256Sink,
+    version: &FactorVersion,
+) -> Result<(), FactorError> {
+    hasher
+        .write_all(&(version.seq as u64).to_be_bytes())
+        .map_err(hash_write_error)?;
+    hasher
+        .write_all(&[match version.reason {
+            RevisionReason::Initial => 0,
+            RevisionReason::ImplementationChange => 1,
+            RevisionReason::UpstreamDataChange => 2,
+            RevisionReason::ParameterChange => 3,
+            RevisionReason::MarketReparameterized => 4,
+        }])
+        .map_err(hash_write_error)?;
     match &version.supersedes {
         Some(previous) => {
-            hasher.update([1]);
-            hash_factor_version(hasher, previous);
+            hasher.write_all(&[1]).map_err(hash_write_error)?;
+            hash_factor_version(hasher, previous)
         }
-        None => hasher.update([0]),
+        None => hasher.write_all(&[0]).map_err(hash_write_error),
     }
 }
 
@@ -4890,19 +4841,18 @@ fn factor_instance_fingerprint(
     panel: &PanelCore,
 ) -> Result<String, FactorError> {
     let panel_digest = fast_panel_core_digest(panel);
-    let mut hasher = Sha256::new();
-    hash_len_prefixed(&mut hasher, b"factor-instance.v2");
-    hasher.update(id.as_u64().to_be_bytes());
-    hash_len_prefixed(&mut hasher, expression.canonical().as_bytes());
-    hash_len_prefixed(&mut hasher, market.as_bytes());
-    hash_factor_version(&mut hasher, version);
-    hash_len_prefixed(&mut hasher, input_version.fingerprint().as_bytes());
-    hasher.update(panel_digest);
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    let mut hasher = Sha256Sink::new();
+    hash_len_prefixed(&mut hasher, b"factor-instance.v2")?;
+    hasher
+        .write_all(&id.as_u64().to_be_bytes())
+        .map_err(hash_write_error)?;
+    hash_len_prefixed(&mut hasher, expression.canonical().as_bytes())?;
+    hash_len_prefixed(&mut hasher, market.as_bytes())?;
+    hash_factor_version(&mut hasher, version)?;
+    hash_len_prefixed(&mut hasher, input_version.fingerprint().as_bytes())?;
+    hasher.write_all(&panel_digest).map_err(hash_write_error)?;
+    let (_, digest) = hasher.finish();
+    Ok(Sha256Hex::<()>::from_bytes(digest).into_inner())
 }
 
 fn max_ts_window(expr: &Expr) -> Option<usize> {
@@ -5573,7 +5523,7 @@ mod evaluator_repair_tests {
             ));
         }
         let request = request(source, true);
-        let ctx = engine.bind(&request).unwrap();
+        let ctx = EvalEngine::bind(&request).unwrap();
         let mut observed = 0;
         engine
             .eval_expression_with_cache::<true>(
@@ -5741,7 +5691,7 @@ mod evaluator_repair_tests {
         )
         .unwrap();
         let engine = EvalEngine::new(&registry);
-        let ctx = engine.bind(&request).unwrap();
+        let ctx = EvalEngine::bind(&request).unwrap();
         let mut observed_slots = 0;
         let new = engine
             .eval_expression_with_cache::<true>(
@@ -5804,7 +5754,7 @@ mod evaluator_repair_tests {
                 &registry,
             )
             .expect("admitted genuine-input request");
-            let ctx = engine.bind(&request).expect("bind genuine Data inputs");
+            let ctx = EvalEngine::bind(&request).expect("bind genuine Data inputs");
             let run = |release| {
                 let mut dispatch = Vec::new();
                 let mut trace = Vec::new();
@@ -5850,7 +5800,7 @@ mod evaluator_repair_tests {
                     )
                 };
                 let value = result.and_then(|result| match result {
-                    EvalResult::Scalar(matrix) => engine.build_factor_value(
+                    EvalResult::Scalar(matrix) => EvalEngine::build_factor_value(
                         &request,
                         &ctx,
                         Arc::try_unwrap(matrix).unwrap_or_else(|matrix| (*matrix).clone()),
@@ -5934,7 +5884,7 @@ mod evaluator_repair_tests {
     struct WireWriteProbe {
         bytes: u64,
         largest_write: usize,
-        digest: Sha256,
+        digest: Sha256Sink,
     }
 
     impl Write for WireWriteProbe {
@@ -5944,7 +5894,7 @@ mod evaluator_repair_tests {
                 .checked_add(buffer.len() as u64)
                 .ok_or_else(|| io::Error::other("test PanelWire length overflow"))?;
             self.largest_write = self.largest_write.max(buffer.len());
-            self.digest.update(buffer);
+            self.digest.write_all(buffer)?;
             Ok(buffer.len())
         }
 
@@ -5965,8 +5915,8 @@ mod evaluator_repair_tests {
             .expect("stream canonical PanelWire");
         assert_eq!(probe.bytes, legacy.len() as u64);
         assert_eq!(
-            format!("{:x}", probe.digest.finalize()),
-            format!("{:x}", Sha256::digest(&legacy))
+            Sha256Hex::<()>::from_bytes(probe.digest.finish().1).into_inner(),
+            crate::error::sha256_hex(&legacy)
         );
         assert!(
             probe.largest_write <= PanelCore::CANONICAL_WIRE_MAX_WRITE_BYTES,
@@ -5987,15 +5937,15 @@ mod evaluator_repair_tests {
         };
         let wire =
             serde_json::to_vec(&panel.core().to_wire()).expect("legacy canonical PanelWire bytes");
-        let mut legacy = Sha256::new();
-        hash_len_prefixed(&mut legacy, b"factor-instance.v1");
-        legacy.update(id.as_u64().to_be_bytes());
-        hash_len_prefixed(&mut legacy, expression.canonical().as_bytes());
-        hash_len_prefixed(&mut legacy, b"CN");
-        hash_factor_version(&mut legacy, &version);
-        hash_len_prefixed(&mut legacy, panel.version().fingerprint().as_bytes());
-        hash_len_prefixed(&mut legacy, &wire);
-        let expected = format!("{:x}", legacy.finalize());
+        let mut legacy = Sha256Sink::new();
+        hash_len_prefixed(&mut legacy, b"factor-instance.v1").unwrap();
+        legacy.write_all(&id.as_u64().to_be_bytes()).unwrap();
+        hash_len_prefixed(&mut legacy, expression.canonical().as_bytes()).unwrap();
+        hash_len_prefixed(&mut legacy, b"CN").unwrap();
+        hash_factor_version(&mut legacy, &version).unwrap();
+        hash_len_prefixed(&mut legacy, panel.version().fingerprint().as_bytes()).unwrap();
+        hash_len_prefixed(&mut legacy, &wire).unwrap();
+        let expected = Sha256Hex::<()>::from_bytes(legacy.finish().1).into_inner();
         let actual = factor_instance_fingerprint(
             &id,
             &expression,
@@ -6011,7 +5961,7 @@ mod evaluator_repair_tests {
                 "canonical_expression": expression.canonical(),
                 "input_version": panel.version().fingerprint(),
                 "panel_wire_bytes": wire.len(),
-                "panel_wire_sha256": format!("{:x}", Sha256::digest(&wire)),
+                "panel_wire_sha256": crate::error::sha256_hex(&wire),
                 "streaming_fingerprint": actual,
                 "legacy_fingerprint": expected,
             })
@@ -6030,11 +5980,11 @@ mod evaluator_repair_tests {
         let carrier_bytes = crate::load_evidence_bytes("rolling-v1/carrier.json");
         let encoding_bytes = crate::load_evidence_bytes("failure-repair-v1/fixed-encoder.json");
         assert_eq!(
-            format!("{:x}", Sha256::digest(&carrier_bytes)),
+            crate::error::sha256_hex(&carrier_bytes),
             "9ce391b39993a4f22264ae5b0cd7b7b53ff83f8493620d8652414898b38624aa"
         );
         assert_eq!(
-            format!("{:x}", Sha256::digest(&encoding_bytes)),
+            crate::error::sha256_hex(&encoding_bytes),
             "37efba4becdf46e17a4797dc5a70e5fa610f8b7e83dc1ed1a067eba3ec41476a"
         );
         let carrier: serde_json::Value = serde_json::from_slice(&carrier_bytes).unwrap();
@@ -6061,7 +6011,7 @@ mod evaluator_repair_tests {
             encoding["panel_wire_bytes"].as_u64().unwrap()
         );
         assert_eq!(
-            format!("{:x}", Sha256::digest(&wire_bytes)),
+            crate::error::sha256_hex(&wire_bytes),
             encoding["panel_wire_sha256"].as_str().unwrap()
         );
         let prefixed = |bytes: &[u8]| {
@@ -6100,7 +6050,7 @@ mod evaluator_repair_tests {
             encoding["preimage_bytes"].as_u64().unwrap()
         );
         let expected = encoding["factor_instance_fingerprint"].as_str().unwrap();
-        assert_eq!(format!("{:x}", Sha256::digest(&preimage)), expected);
+        assert_eq!(crate::error::sha256_hex(&preimage), expected);
         let version = FactorVersion {
             seq: 1,
             reason: RevisionReason::Initial,

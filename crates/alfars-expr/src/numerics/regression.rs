@@ -6,13 +6,17 @@
 //! from the unrounded coefficients/residuals. Singular designs and windows
 //! below the stated minimum produce Missing (NaN), never a ridge, epsilon or
 //! pseudo-inverse repair.
-#![allow(clippy::needless_range_loop)]
+#![allow(
+    clippy::needless_range_loop,
+    reason = "index-heavy Bareiss elimination and rolling Gram matrix loops"
+)]
 
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Signed, Zero};
 
 use super::exact::{finite_binary_integer, rounded_f64_from_big_ratio};
+use crate::error::FactorError;
 
 /// Exact least-squares fit with an optional intercept.
 ///
@@ -242,31 +246,38 @@ fn row_eligible(y: &[f64], xs: &[&[f64]], row: usize) -> bool {
     y[row].is_finite() && xs.iter().all(|predictor| predictor[row].is_finite())
 }
 
-fn assert_series_inputs(y: &[f64], xs: &[&[f64]], w: usize) {
-    assert!(w > 0, "rolling regression requires a positive window");
-    assert!(
-        !xs.is_empty(),
-        "rolling regression requires at least one predictor"
-    );
-    for predictor in xs {
-        assert_eq!(
-            y.len(),
-            predictor.len(),
-            "rolling regression requires identical column lengths"
-        );
+fn validate_series_inputs(y: &[f64], xs: &[&[f64]], w: usize) -> Result<(), FactorError> {
+    if w == 0 {
+        return Err(FactorError::ContractViolation {
+            detail: "rolling regression requires a positive window".to_string(),
+        });
     }
-    assert!(
-        y.iter()
-            .chain(xs.iter().flat_map(|predictor| predictor.iter()))
-            .all(|value| value.is_finite() || value.is_nan()),
-        "rolling regression private inputs must be finite or Missing"
-    );
+    if xs.is_empty() {
+        return Err(FactorError::ContractViolation {
+            detail: "rolling regression requires at least one predictor".to_string(),
+        });
+    }
+    for predictor in xs {
+        if y.len() != predictor.len() {
+            return Err(FactorError::ContractViolation {
+                detail: "rolling regression requires identical column lengths".to_string(),
+            });
+        }
+    }
+    if y.iter()
+        .chain(xs.iter().flat_map(|predictor| predictor.iter()))
+        .any(|value| value.is_infinite())
+    {
+        return Err(FactorError::Numerical {
+            detail: "rolling regression private inputs must be finite or Missing".to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// `ts_regresi*`: current-row residual from the exact one-shot fit.
-pub(crate) fn ts_regresi(y: &[f64], xs: &[&[f64]], w: usize) -> Vec<f64> {
-    assert_series_inputs(y, xs, w);
-    let w = w.max(1);
+pub(crate) fn ts_regresi(y: &[f64], xs: &[&[f64]], w: usize) -> Result<Vec<f64>, FactorError> {
+    validate_series_inputs(y, xs, w)?;
     let minimum = xs.len() + 1;
     let mut equations = RollingEquations::new(xs.len(), true);
     let mut output = Vec::with_capacity(y.len());
@@ -286,15 +297,14 @@ pub(crate) fn ts_regresi(y: &[f64], xs: &[&[f64]], w: usize) -> Vec<f64> {
             None => output.push(f64::NAN),
         }
     }
-    output
+    Ok(output)
 }
 
 /// `ts_regbeta2`/`ts_regbeta3`: coefficient of the last data argument (earlier
 /// ones are controls). The 1-X `ts_regbeta` spelling is a definition-layer
 /// desugar of the existing `ts_ols_slope` and has no kernel here (review M5).
-pub(crate) fn ts_regbeta_last(y: &[f64], xs: &[&[f64]], w: usize) -> Vec<f64> {
-    assert_series_inputs(y, xs, w);
-    let w = w.max(1);
+pub(crate) fn ts_regbeta_last(y: &[f64], xs: &[&[f64]], w: usize) -> Result<Vec<f64>, FactorError> {
+    validate_series_inputs(y, xs, w)?;
     let minimum = xs.len() + 1;
     let coefficient = xs.len();
     let mut equations = RollingEquations::new(xs.len(), true);
@@ -315,7 +325,7 @@ pub(crate) fn ts_regbeta_last(y: &[f64], xs: &[&[f64]], w: usize) -> Vec<f64> {
             None => output.push(f64::NAN),
         }
     }
-    output
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -332,9 +342,9 @@ mod tests {
     fn cr202_rolling_univariate_matches_fraction_reference() {
         let y = [1.0, 2.0, 3.0, 4.0, 10.0];
         let x = [2.0, 1.0, 4.0, 3.0, 5.0];
-        let slope = ts_regbeta_last(&y, &[&x], 5);
+        let slope = ts_regbeta_last(&y, &[&x], 5).expect("slope");
         assert_bits(slope[4], "0x3ffccccccccccccd"); // 9/5
-        let residual = ts_regresi(&y, &[&x], 5);
+        let residual = ts_regresi(&y, &[&x], 5).expect("residual");
         assert_bits(residual[4], "0x4003333333333333"); // 12/5
     }
 
@@ -343,12 +353,12 @@ mod tests {
         let y = [1.0, 2.0, 4.0, 7.0, 11.0, 16.0];
         let x1 = [1.0, 2.0, 3.0, 5.0, 8.0, 13.0];
         let x2 = [2.0, 1.0, 4.0, 3.0, 5.0, 9.0];
-        let beta = ts_regbeta_last(&y, &[&x1, &x2], 6);
+        let beta = ts_regbeta_last(&y, &[&x1, &x2], 6).expect("beta");
         assert_bits(beta[5], "0xbfc0909090909091"); // -11/85
-        let residual = ts_regresi(&y, &[&x1, &x2], 6);
+        let residual = ts_regresi(&y, &[&x1, &x2], 6).expect("residual");
         assert_bits(residual[5], "0xbfe1e1e1e1e1e1e2"); // -19/34
         // Positional window: w=4 at row 5 uses rows 2..=5 only.
-        let short = ts_regresi(&y, &[&x1, &x2], 4);
+        let short = ts_regresi(&y, &[&x1, &x2], 4).expect("short");
         assert_bits(short[5], "0xbfbd12e109d12e11"); // -77/678
     }
 
@@ -358,9 +368,9 @@ mod tests {
         let x1 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         let x2 = [2.0, 1.0, 3.0, 1.0, 4.0, 2.0, 5.0, 3.0];
         let x3 = [1.0, 3.0, 2.0, 5.0, 4.0, 7.0, 6.0, 8.0];
-        let beta = ts_regbeta_last(&y, &[&x1, &x2, &x3], 8);
+        let beta = ts_regbeta_last(&y, &[&x1, &x2, &x3], 8).expect("beta");
         assert_bits(beta[7], "0xbfe1087755108775"); // -338/635
-        let residual = ts_regresi(&y, &[&x1, &x2, &x3], 8);
+        let residual = ts_regresi(&y, &[&x1, &x2, &x3], 8).expect("residual");
         assert_bits(residual[7], "0xbfbdd54421dd5442"); // -74/635
     }
 
@@ -368,17 +378,18 @@ mod tests {
     fn cr202_singular_and_short_windows_are_missing_never_ridged() {
         let y = [1.0, 2.0, 4.0, 8.0];
         let duplicate = [1.0, 2.0, 3.0, 4.0];
-        let singular = ts_regresi(&y, &[&duplicate, &duplicate], 4);
+        let singular = ts_regresi(&y, &[&duplicate, &duplicate], 4).expect("singular");
         assert!(singular.iter().all(|value| value.is_nan()));
         let constant = [2.0, 2.0, 2.0, 2.0];
         assert!(
             ts_regresi(&y, &[&constant], 4)
+                .expect("constant")
                 .iter()
                 .skip(1)
                 .all(|value| value.is_nan())
         );
         // k=2 needs k+1=3 eligible rows.
-        let short = ts_regresi(&[1.0, 2.0], &[&[1.0, 2.0], &[2.0, 1.0]], 2);
+        let short = ts_regresi(&[1.0, 2.0], &[&[1.0, 2.0], &[2.0, 1.0]], 2).expect("short");
         assert!(short.iter().all(|value| value.is_nan()));
     }
 
@@ -386,11 +397,11 @@ mod tests {
     fn cr202_missing_rows_occupy_positions_and_are_skipped() {
         let y = [1.0, 2.0, f64::NAN, 4.0, 10.0];
         let x = [2.0, 1.0, 4.0, 3.0, 5.0];
-        let residual = ts_regresi(&y, &[&x], 5);
+        let residual = ts_regresi(&y, &[&x], 5).expect("residual");
         assert!(residual[2].is_nan());
         assert_bits(residual[4], "0x3fe999999999999a"); // 4/5
         // Coefficient output needs no current row; the window still skips it.
-        let beta = ts_regbeta_last(&y, &[&x], 5);
+        let beta = ts_regbeta_last(&y, &[&x], 5).expect("beta");
         assert!(beta[2].is_finite());
         assert_bits(beta[4], "0x400199999999999a"); // 11/5
     }

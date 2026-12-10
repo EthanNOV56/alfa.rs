@@ -689,16 +689,21 @@ pub(crate) enum CsOlsOutput {
 }
 
 /// Current paired OLS, rounding only the requested complete output (CR-108).
-pub(crate) fn cs_paired_ols(y: &[f64], x: &[f64], selected: CsOlsOutput) -> Vec<f64> {
-    assert_eq!(
-        y.len(),
-        x.len(),
-        "paired OLS requires identical input lengths"
-    );
-    assert!(
-        y.iter().chain(x).all(|v| v.is_finite() || v.is_nan()),
-        "paired OLS private inputs must be finite or Missing"
-    );
+pub(crate) fn cs_paired_ols(
+    y: &[f64],
+    x: &[f64],
+    selected: CsOlsOutput,
+) -> Result<Vec<f64>, FactorError> {
+    if y.len() != x.len() {
+        return Err(FactorError::ContractViolation {
+            detail: "paired OLS requires identical input lengths".to_string(),
+        });
+    }
+    if y.iter().chain(x).any(|v| v.is_infinite()) {
+        return Err(FactorError::Numerical {
+            detail: "paired OLS private inputs must be finite or Missing".to_string(),
+        });
+    }
     let mut moments = ExactDyadicBivariateMoments::default();
     for (&y, &x) in y.iter().zip(x) {
         if y.is_finite() && x.is_finite() {
@@ -706,29 +711,36 @@ pub(crate) fn cs_paired_ols(y: &[f64], x: &[f64], selected: CsOlsOutput) -> Vec<
         }
     }
     if moments.x.count < 2 {
-        return vec![f64::NAN; y.len()];
+        return Ok(vec![f64::NAN; y.len()]);
     }
     let denominator = moments.x.centered_numerator();
     if denominator.is_zero() {
-        return vec![f64::NAN; y.len()];
+        return Ok(vec![f64::NAN; y.len()]);
     }
     let cross = moments.cross_numerator();
     if matches!(selected, CsOlsOutput::Slope) {
-        return vec![rounded_f64_from_big_ratio(&cross, &denominator, 0); y.len()];
+        return Ok(vec![
+            rounded_f64_from_big_ratio(&cross, &denominator, 0);
+            y.len()
+        ]);
     }
     let intercept_numerator =
         &moments.y.sum * BigInt::from(denominator.clone()) - &cross * &moments.x.sum;
     let count = BigUint::from(moments.x.count);
     let denominator = count * denominator;
     if matches!(selected, CsOlsOutput::Intercept) {
-        return vec![
-            rounded_f64_from_big_ratio(&intercept_numerator, &denominator, -1074);
+        return Ok(vec![
+            rounded_f64_from_big_ratio(
+                &intercept_numerator,
+                &denominator,
+                -1074
+            );
             y.len()
-        ];
+        ]);
     }
     let slope_numerator = BigInt::from(moments.x.count) * cross;
     let response_multiplier = BigInt::from(denominator.clone());
-    y.iter()
+    Ok(y.iter()
         .zip(x)
         .map(|(&y, &x)| {
             if !x.is_finite() || (matches!(selected, CsOlsOutput::Residual) && !y.is_finite()) {
@@ -743,7 +755,7 @@ pub(crate) fn cs_paired_ols(y: &[f64], x: &[f64], selected: CsOlsOutput) -> Vec<
             };
             rounded_f64_from_big_ratio(&numerator, &denominator, -1074)
         })
-        .collect()
+        .collect())
 }
 
 /// Per-date cross-sectional OLS residual with intercept over joint-finite rows

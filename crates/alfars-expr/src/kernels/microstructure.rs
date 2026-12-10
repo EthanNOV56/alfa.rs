@@ -4,7 +4,10 @@
 //! - `volume_clock_vpin`: strictly causal per-symbol $O(1)$-spike-safe volume-clock VPIN.
 //! - `ekop_pin_mle`: strictly causal rolling EKOP (1996) PIN via deterministic
 //!   log-sum-exp Expectation-Maximization on the 3-state Poisson mixture.
-#![allow(clippy::needless_range_loop)]
+#![allow(
+    clippy::needless_range_loop,
+    reason = "index-heavy rolling microstructure and EM matrix loops"
+)]
 
 use alfars_finmath::norm_cdf;
 

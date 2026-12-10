@@ -1,7 +1,10 @@
 //! Causal variable-alpha EMA (`ts_ema_dynamic`) and exponentially weighted
 //! moments / bivariate WLS (`ts_ewm_var`, `ts_ewm_std`, `ts_ewm_cov`,
 //! `ts_ewm_beta`, `ts_ewm_alpha`, `ts_ewm_resid`) (AF-067).
-#![allow(clippy::needless_range_loop)]
+#![allow(
+    clippy::needless_range_loop,
+    reason = "index-heavy multi-slice recursive EWM loops"
+)]
 
 /// Causal variable-alpha EMA: `state_t = a_t * x_t + (1 - a_t) * state_{t-1}`.
 ///

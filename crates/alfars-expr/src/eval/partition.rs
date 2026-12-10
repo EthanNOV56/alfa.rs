@@ -103,11 +103,11 @@ impl EvalEngine {
             .iter()
             .map(|(key, support)| (*key, support.lookback))
             .collect::<HashMap<_, _>>();
-        let full = self.bind(request)?;
+        let full = Self::bind(request)?;
         if !full.vector_fields.is_empty() || full.neighbor.is_some() {
             return Err(unsupported("non-scalar input carrier"));
         }
-        self.entry_hygiene(&full)?;
+        Self::entry_hygiene(&full)?;
         ensure_composed_scalar_missing_reasons(request.expression.normalized(), full.scalar_panel)?;
         let rows = full.rows.len();
         let columns = full.instruments.len();
@@ -176,6 +176,6 @@ impl EvalEngine {
         if let Some((_, error)) = failure {
             return Err(error);
         }
-        self.build_factor_value(request, &full, complete)
+        Self::build_factor_value(request, &full, complete)
     }
 }

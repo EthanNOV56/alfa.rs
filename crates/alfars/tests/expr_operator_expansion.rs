@@ -20,6 +20,11 @@ use alfars::expr::{
 use alfars::time::Frequency;
 
 #[allow(dead_code)]
+mod error {
+    pub(crate) use alfars::expr::FactorError;
+}
+
+#[allow(dead_code)]
 #[path = "."]
 mod numerics {
     #[path = "../../alfars-expr/src/numerics/exact.rs"]

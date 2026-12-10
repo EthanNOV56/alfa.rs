@@ -175,7 +175,11 @@ pub(crate) fn certify_f64(dd: Dd, err: f64) -> Option<f64> {
 
 /// Exact 106-bit Double-Double table of `ln((16 + k) / 32)` for `k = 0..=48`,
 /// covering `[0.5, 2.0]` with step `1/32` so `|t| = |(x - c)/(x + c)| <= 1/64`.
-#[allow(clippy::excessive_precision, clippy::approx_constant)]
+#[allow(
+    clippy::excessive_precision,
+    clippy::approx_constant,
+    reason = "exact 106-bit Double-Double (hi, lo) lookup table for ln((16 + k) / 32)"
+)]
 const NEAR_ONE_LN_TABLE: [(f64, f64); 49] = [
     (-6.93147180559945286e-01, -2.31904681384629956e-17),
     (-6.32522558743510488e-01, 2.10852978788530662e-17),
@@ -228,7 +232,10 @@ const NEAR_ONE_LN_TABLE: [(f64, f64); 49] = [
     (6.93147180559945286e-01, 2.31904681384629956e-17),
 ];
 
-#[allow(clippy::excessive_precision)]
+#[allow(
+    clippy::excessive_precision,
+    reason = "exact 106-bit Double-Double (hi, lo) odd-reciprocal polynomial coefficients"
+)]
 const ODD_RECIP_DD: [(f64, f64); 9] = [
     (1.00000000000000000e+00, 0.00000000000000000e+00),
     (3.33333333333333315e-01, 1.85037170770859413e-17),
@@ -241,7 +248,10 @@ const ODD_RECIP_DD: [(f64, f64); 9] = [
     (5.88235294117647051e-02, 8.16340459283203327e-19),
 ];
 
-#[allow(clippy::excessive_precision)]
+#[allow(
+    clippy::excessive_precision,
+    reason = "exact 106-bit Double-Double (hi, lo) inverse-factorial Taylor coefficients"
+)]
 const INV_FACT_DD: [(f64, f64); 16] = [
     (1.00000000000000000e+00, 0.00000000000000000e+00),
     (1.00000000000000000e+00, 0.00000000000000000e+00),

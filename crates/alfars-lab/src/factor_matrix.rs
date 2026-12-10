@@ -1302,13 +1302,9 @@ pub fn run_factor_matrix(
                             "factor matrix stable panel-version projection failed: {error:?}"
                         ))
                     })?;
-                    value.bind_input_version_wire(wire).map_err(|error| {
-                        LabError::Internal(format!(
-                            "factor matrix stable panel-version binding failed: {error:?}"
-                        ))
-                    })?;
                     let record = FactorValueRecord::from_value(
                         &value,
+                        wire,
                         registry,
                         direction_label(candidate.direction).to_string(),
                         candidate.candidate.expression.clone(),

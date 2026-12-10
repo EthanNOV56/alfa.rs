@@ -1982,6 +1982,7 @@ impl FactorValueRecord {
 
     pub fn from_value(
         value: &FactorValue,
+        stable_input_version: alfars_data::legacy::research::StablePanelVersion,
         registry: &DatasetRegistry,
         direction: String,
         expression: String,
@@ -2008,10 +2009,26 @@ impl FactorValueRecord {
         };
         let input_version = StablePanelVersion::from_version(value.input_version(), registry)?;
         input_version.try_into_version_for_axes(&panel, registry)?;
-        let stable_input_version = value
-            .input_version_wire()
-            .ok_or_else(|| record_error("strict FactorRun requires stable Data panel version"))?
-            .clone();
+        stable_input_version
+            .validate_code_history()
+            .map_err(|error| {
+                record_error(format!(
+                    "stable input-version code-history context: {error}"
+                ))
+            })?;
+        if stable_input_version.security_code_history.as_ref()
+            != value.input_version().security_code_history()
+            || stable_input_version.fingerprint != value.input_version().fingerprint()
+            || stable_input_version.dates != value.dates()
+            || stable_input_version.instruments != value.instruments()
+            || stable_input_version.market != value.market
+            || stable_input_version.frequency_code
+                != alfars_data::catalog_frequency_label(value.input_version().frequency())
+        {
+            return Err(record_error(
+                "stable input-version wire does not match FactorValue",
+            ));
+        }
         let raw_factor_fingerprint = value.instance_fingerprint().to_string();
         let provenance = FactorValueProvenance::from_value(value)?;
         let mut record = Self {
@@ -3151,7 +3168,7 @@ mod q1_record_tests {
             &operators,
         )
         .expect("pure-Q1 expression checks");
-        let mut value = FactorValue::try_new(
+        let value = FactorValue::try_new(
             alfars_contracts::domain_ids::expr::FactorId::new(1),
             checked.into_normalized(),
             "CN".to_string(),
@@ -3176,12 +3193,10 @@ mod q1_record_tests {
             None,
         )
         .expect("Q1 stable panel version");
-        value
-            .bind_input_version_wire(wire)
-            .expect("Q1 stable wire binds");
 
         let record = FactorValueRecord::from_value(
             &value,
+            wire,
             &registry,
             "long".to_string(),
             "1q:total_assets / 1q:total_hldr_eqy_exc_min_int".to_string(),

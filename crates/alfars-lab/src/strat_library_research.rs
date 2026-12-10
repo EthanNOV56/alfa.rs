@@ -394,12 +394,10 @@ pub(crate) fn calculate_library_feature_bound(
         None,
     )
     .map_err(|e| super::super::scheduler::data_resource_error("stable Data version", e))?;
-    value
-        .bind_input_version_wire(stable)
-        .map_err(|e| super::super::scheduler::factor_resource_error("Data binding", e))?;
     let projected = started.elapsed().as_secs_f64();
     let mut factor = FactorValueRecord::from_value(
         &value,
+        stable,
         registry,
         direction.into(),
         candidate.expression.clone(),

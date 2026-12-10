@@ -3,8 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
-
 use alfars_core::ids::FieldName;
 use alfars_core::time::Frequency;
 
@@ -12,7 +10,7 @@ use super::ast::{
     Expr, FactorKey, GroupKeyDecl, Literal, MAX_PROGRAM_DEPTH, MAX_PROGRAM_EDGES,
     MAX_PROGRAM_NODES, ValueType, is_reserved_binding_name, parse_freq, vec_reduce_name,
 };
-use super::error::FactorError;
+use super::error::{FactorError, sha256_hex};
 use super::operator::{
     ConstructionArgRole, ConstructionDomain, OperatorCapability, OperatorDescriptor, OperatorId,
     OperatorRegistry, OperatorSyntax, OperatorVersion,
@@ -176,9 +174,11 @@ impl CheckedExpr {
     pub fn require_executable(&self, registry: &OperatorRegistry) -> Result<(), FactorError> {
         self.exact_matches_registry(registry)?;
         for entry in &self.operator_construction_closure {
-            let descriptor = registry
-                .descriptor(&entry.operator.0)
-                .expect("closure match proved descriptor existence");
+            let descriptor = registry.descriptor(&entry.operator.0).ok_or_else(|| {
+                FactorError::UnknownOperator {
+                    name: entry.operator.0.clone(),
+                }
+            })?;
             if let OperatorCapability::DeclaredOnly { detail } = descriptor.capability() {
                 return Err(contract((*detail).to_string()));
             }
@@ -745,13 +745,9 @@ fn check_expression(raw: Expr, registry: &OperatorRegistry) -> Result<CheckedExp
                     let next_depth = depth
                         .checked_add(1)
                         .ok_or_else(|| resource("expression depth counter overflow"))?;
-                    for index in (0..node.child_count()).rev() {
-                        frames.push(Frame::Enter(
-                            node.child_at(index)
-                                .expect("child_count and child_at share one definition"),
-                            next_depth,
-                        ));
-                    }
+                    node.for_each_child_rev(|child| {
+                        frames.push(Frame::Enter(child, next_depth));
+                    });
                 }
             }
             Frame::Exit(node) => {
@@ -820,8 +816,7 @@ fn check_expression(raw: Expr, registry: &OperatorRegistry) -> Result<CheckedExp
         ));
     }
     let canonical = raw.canonical_for_version("expr-canonical-v2")?;
-    let digest = Sha256::digest(canonical.as_bytes());
-    let key = FactorKey(digest.iter().map(|byte| format!("{byte:02x}")).collect());
+    let key = FactorKey(sha256_hex(canonical.as_bytes()));
     let mut referenced_fields = referenced_fields.into_values().collect::<Vec<_>>();
     referenced_fields.sort_by(|left, right| left.0.cmp(&right.0));
     let mut operator_construction_closure = descriptors.into_values().collect::<Vec<_>>();
@@ -953,7 +948,6 @@ fn expand_descriptor_closure(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_node(
     node: &Expr,
     registry: &OperatorRegistry,
@@ -961,14 +955,14 @@ fn validate_node(
     referenced_fields: &mut HashMap<String, FieldName>,
     descriptors: &mut HashMap<String, OperatorConstructionClosureEntry>,
 ) -> Result<NodeMeta, FactorError> {
-    let child = |index: usize| {
+    let child = |index: usize| -> Result<NodeMeta, FactorError> {
+        let child_node = node
+            .child_at(index)
+            .ok_or_else(|| contract("validated node child index out of bounds"))?;
         metadata
-            .get(&node_ptr(
-                node.child_at(index)
-                    .expect("validated node child index exists"),
-            ))
+            .get(&node_ptr(child_node))
             .copied()
-            .expect("postorder validation computes child metadata first")
+            .ok_or_else(|| contract("postorder validation missing child metadata"))
     };
     let meta = match node {
         Expr::Literal(Literal::Float(value)) if !value.is_finite() => {
@@ -1007,29 +1001,31 @@ fn validate_node(
             let operator = vec_reduce_name(*op);
             let descriptor = require_descriptor(registry, operator, descriptors)?;
             require_syntax(descriptor, OperatorSyntax::VectorReduce)?;
-            if child(0).dtype != ValueType::Vector {
+            let arg0 = child(0)?;
+            if arg0.dtype != ValueType::Vector {
                 return Err(contract(format!(
                     "operator '{operator}' requires a Vector input, got Scalar"
                 )));
             }
             NodeMeta {
                 dtype: descriptor.output().dtype,
-                frequency: child(0).frequency,
-                neutral: child(0).neutral,
+                frequency: arg0.frequency,
+                neutral: arg0.neutral,
             }
         }
         Expr::VectorIndex { .. } => {
             let descriptor = require_descriptor(registry, "vec_index", descriptors)?;
             require_syntax(descriptor, OperatorSyntax::VectorIndex)?;
-            if child(0).dtype != ValueType::Vector {
+            let arg0 = child(0)?;
+            if arg0.dtype != ValueType::Vector {
                 return Err(contract(
                     "operator 'vec_index' requires a Vector input, got Scalar",
                 ));
             }
             NodeMeta {
                 dtype: descriptor.output().dtype,
-                frequency: child(0).frequency,
-                neutral: child(0).neutral,
+                frequency: arg0.frequency,
+                neutral: arg0.neutral,
             }
         }
         Expr::Binary { op, .. } => {
@@ -1040,17 +1036,17 @@ fn validate_node(
                     "binary operator '{op}' must have arity 2"
                 )));
             }
-            if child(0).dtype != child(1).dtype {
+            let lhs = child(0)?;
+            let rhs = child(1)?;
+            if lhs.dtype != rhs.dtype {
                 return Err(contract(format!(
                     "binary operator '{op}' received mixed value types"
                 )));
             }
-            let (frequency, neutral) = merge_frequency(
-                (child(0).frequency, child(0).neutral),
-                (child(1).frequency, child(1).neutral),
-            )?;
+            let (frequency, neutral) =
+                merge_frequency((lhs.frequency, lhs.neutral), (rhs.frequency, rhs.neutral))?;
             NodeMeta {
-                dtype: if child(0).dtype == ValueType::Vector {
+                dtype: if lhs.dtype == ValueType::Vector {
                     ValueType::Vector
                 } else {
                     descriptor.output().dtype
@@ -1065,14 +1061,15 @@ fn validate_node(
             if descriptor.arguments().len() != 1 {
                 return Err(contract(format!("unary operator '{op}' must have arity 1")));
             }
+            let arg0 = child(0)?;
             NodeMeta {
-                dtype: if child(0).dtype == ValueType::Vector {
+                dtype: if arg0.dtype == ValueType::Vector {
                     ValueType::Vector
                 } else {
                     descriptor.output().dtype
                 },
-                frequency: child(0).frequency,
-                neutral: child(0).neutral,
+                frequency: arg0.frequency,
+                neutral: arg0.neutral,
             }
         }
         Expr::Call { name, args } => {
@@ -1080,11 +1077,12 @@ fn validate_node(
             require_syntax(descriptor, OperatorSyntax::Call)?;
             if name == "ts_rsquare" && (args.len() == 3 || args.len() == 4) {
                 for index in 0..2 {
-                    if child(index).dtype != ValueType::Scalar {
+                    let arg_meta = child(index)?;
+                    if arg_meta.dtype != ValueType::Scalar {
                         return Err(contract(format!(
                             "call 'ts_rsquare' arg {} value type {:?} != schema Scalar",
                             index + 1,
-                            child(index).dtype
+                            arg_meta.dtype
                         )));
                     }
                 }
@@ -1167,21 +1165,24 @@ fn validate_node(
                             specification.domain(),
                             argument,
                         )?;
-                    } else if child(index).dtype != specification.dtype() {
-                        return Err(contract(format!(
-                            "call '{name}' arg {} value type {:?} != schema {:?}",
-                            index + 1,
-                            child(index).dtype,
-                            specification.dtype()
-                        )));
+                    } else {
+                        let arg_meta = child(index)?;
+                        if arg_meta.dtype != specification.dtype() {
+                            return Err(contract(format!(
+                                "call '{name}' arg {} value type {:?} != schema {:?}",
+                                index + 1,
+                                arg_meta.dtype,
+                                specification.dtype()
+                            )));
+                        }
                     }
                 }
                 validate_cross_parameters(name, args)?;
             }
             let mut frequency = (Frequency::D1, true);
             for index in 0..args.len() {
-                frequency =
-                    merge_frequency(frequency, (child(index).frequency, child(index).neutral))?;
+                let arg_meta = child(index)?;
+                frequency = merge_frequency(frequency, (arg_meta.frequency, arg_meta.neutral))?;
             }
             NodeMeta {
                 dtype: descriptor.output().dtype,
@@ -1198,17 +1199,18 @@ fn validate_node(
             if is_reserved_binding_name(name) {
                 return Err(parse(format!("binding name '{name}' is reserved")));
             }
-            child(1)
+            child(1)?
         }
         Expr::Align { rule, target, .. } => {
             // CR-201: `align` is the declared Q1→D1 boundary. It may consume a
             // pure-Q1 subtree, but a mixed subtree already failed at its own
             // node; the boundary does not exempt descendants.
-            let from = child(0).frequency;
+            let arg0 = child(0)?;
+            let from = arg0.frequency;
             alfars_core::time::check_frequency(from, *target, *rule)
                 .map_err(|_| FactorError::FrequencyGuardrail { from, to: *target })?;
             NodeMeta {
-                dtype: child(0).dtype,
+                dtype: arg0.dtype,
                 frequency: *target,
                 neutral: false,
             }
@@ -1233,22 +1235,24 @@ fn validate_node(
                     return Err(contract("group_by keys must be unique"));
                 }
             }
-            child(0)
+            child(0)?
         }
         Expr::Conditional { .. } => {
-            if child(0).dtype != ValueType::Scalar {
+            let cond = child(0)?;
+            let then_meta = child(1)?;
+            let else_meta = child(2)?;
+            if cond.dtype != ValueType::Scalar {
                 return Err(contract("conditional condition must be Scalar"));
             }
-            if child(1).dtype != child(2).dtype {
+            if then_meta.dtype != else_meta.dtype {
                 return Err(contract("conditional branches must share a value type"));
             }
             let mut frequency = (Frequency::D1, true);
-            for index in 0..3 {
-                frequency =
-                    merge_frequency(frequency, (child(index).frequency, child(index).neutral))?;
+            for branch in [cond, then_meta, else_meta] {
+                frequency = merge_frequency(frequency, (branch.frequency, branch.neutral))?;
             }
             NodeMeta {
-                dtype: child(1).dtype,
+                dtype: then_meta.dtype,
                 frequency: frequency.0,
                 neutral: frequency.1,
             }

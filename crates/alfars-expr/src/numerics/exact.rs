@@ -6,7 +6,10 @@
 //! Nothing here allocates a frame or reads a panel: the module is pure and
 //! deliberately independent of the other `expr` modules so the expansion
 //! kernels can be unit-tested in isolation.
-#![allow(clippy::needless_range_loop)]
+#![allow(
+    clippy::needless_range_loop,
+    reason = "index-heavy fixed-limb superaccumulator arithmetic loops"
+)]
 
 use num_bigint::{BigInt, BigUint, Sign};
 use num_integer::Integer;

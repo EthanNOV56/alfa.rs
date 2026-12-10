@@ -4026,13 +4026,6 @@ pub fn run_factor_run(
             "FactorRun stable panel-version projection failed: {error:?}"
         ))
     })?;
-    value
-        .bind_input_version_wire(input_version_wire)
-        .map_err(|error| {
-            LabError::Internal(format!(
-                "FactorRun stable panel-version binding failed: {error:?}"
-            ))
-        })?;
     let normalization = if direction == "reverse" {
         "neg(expr)".to_string()
     } else {
@@ -4042,6 +4035,7 @@ pub fn run_factor_run(
         stable_input.map(|input| (&input.release.id, &input.release.evaluation_id));
     let record = FactorValueRecord::from_value(
         &value,
+        input_version_wire,
         data_registry,
         direction,
         inputs[1].clone(),

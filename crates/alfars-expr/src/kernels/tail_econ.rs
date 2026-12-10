@@ -3,7 +3,10 @@
 //!
 //! All rolling estimators are strictly point-in-time over `[t - w + 1, t]` per
 //! symbol, completely deterministic (zero RNG), and guarantee zero `±Inf` outputs.
-#![allow(clippy::needless_range_loop)]
+#![allow(
+    clippy::needless_range_loop,
+    reason = "index-heavy rolling ARMA and EVT window loops"
+)]
 
 use crate::numerics::qr::qr_solve_full_rank;
 

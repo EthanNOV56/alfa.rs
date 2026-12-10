@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use sha2::{Digest, Sha256};
 
 use alfars_contracts::domain_ids::expr::{
     FactorCandidateId, FactorDefinitionId, FactorDirection, FactorEvaluationId, FactorId,
@@ -21,7 +20,7 @@ use alfars_data::ResolvedExplicitUniverseSelection;
 use alfars_data::legacy::research::universe::ResolvedUniverseSelection;
 
 use crate::ast::{Expr, GroupKeyDecl, Literal, ValueType, VecReduceOp};
-use crate::error::{FactorError, FactorVersion, RevisionReason};
+use crate::error::{FactorError, FactorVersion, RevisionReason, sha256_hex};
 use crate::operator::{
     AllMissing, EmptyInput, NegativeValue, OperatorContract, OperatorDepKind, OperatorId,
     OperatorRegistry, OperatorVersion, RankStability, TieRule, ValueDomain, WindowFill,
@@ -831,7 +830,10 @@ impl CheckedFactorReleaseInput {
     pub const FORMAT_VERSION: u16 = FORMAT_VERSION;
     pub const CONSTRUCTION_VERSION: &'static str = CONSTRUCTION_VERSION;
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "quarantined legacy release constructor signature preserved for external callers"
+    )]
     pub fn derive(
         contract: CheckedFactorContract,
         universe: UniverseSelectionDecl,
@@ -1354,7 +1356,10 @@ impl FactorDefinition {
 }
 
 impl FactorRelease {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "quarantined legacy release constructor signature preserved for external callers"
+    )]
     pub fn derive(
         definition: &FactorDefinition,
         contract: &FactorContract,
@@ -1385,7 +1390,10 @@ impl FactorRelease {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "quarantined legacy internal release constructor mirrors FactorRelease::derive fields"
+    )]
     fn derive_with_codec(
         definition: &FactorDefinition,
         contract: &FactorContract,
@@ -3639,10 +3647,7 @@ fn resource_error(detail: impl Into<String>) -> FactorError {
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    sha256_hex(bytes)
 }
 
 struct Canonical(Vec<u8>);

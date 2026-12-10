@@ -3,11 +3,10 @@
 //! `label = floor((rank-1)*bins/count)` clipped to `[0, bins-1]`, and equal-weight
 //! / long-short layer weight conventions.
 
-use sha2::{Digest, Sha256};
-
 use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_contracts::market::missing::MissingReason;
-use alfars_core::ids::InstrumentId;
+use alfars_core::codec::canonical_json::Sha256Sink;
+use alfars_core::ids::{InstrumentId, Sha256Hex};
 use alfars_core::time::TradingDate;
 use alfars_data::PanelCore;
 use alfars_data::legacy::research::StablePanelVersion;
@@ -111,7 +110,7 @@ impl QcutLabels {
             self.formation_policy,
         ))
         .map_err(|error| qcut_error(format!("qcut carrier serialization failed: {error}")))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(crate::error::sha256_hex(&bytes))
     }
 
     pub fn validate_integrity(&self) -> Result<(), FactorError> {
@@ -236,7 +235,7 @@ impl FactorWeightMatrix {
             self.qcut_label_fingerprint.as_str(),
         ))
         .map_err(|error| qcut_error(format!("qcut carrier serialization failed: {error}")))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(crate::error::sha256_hex(&bytes))
     }
 
     pub fn validate_integrity(&self) -> Result<(), FactorError> {
@@ -343,24 +342,17 @@ fn qcut_vec<T>(capacity: usize, name: &str) -> Result<Vec<T>, FactorError> {
 }
 
 fn fingerprint<T: serde::Serialize>(value: &T) -> Result<String, FactorError> {
-    struct Writer(Sha256);
-    impl std::io::Write for Writer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = Writer(Sha256::new());
-    serde_json::to_writer(&mut writer, value)
+    let mut sink = Sha256Sink::new();
+    serde_json::to_writer(&mut sink, value)
         .map_err(|error| qcut_error(format!("qcut carrier serialization failed: {error}")))?;
-    Ok(format!("{:x}", writer.0.finalize()))
+    let (_, digest) = sink.finish();
+    Ok(Sha256Hex::<()>::from_bytes(digest).into_inner())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "quarantined legacy qcut carrier constructor signature preserved for external callers"
+)]
 pub fn factor_qcut_labels_from_panel(
     panel: &PanelCore,
     panel_version: StablePanelVersion,

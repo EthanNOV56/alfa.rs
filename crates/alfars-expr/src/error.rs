@@ -93,3 +93,11 @@ impl From<alfars_contracts::domain_ids::expr::FactorIdError> for FactorError {
         }
     }
 }
+
+/// Compute canonical lowercase 64-char SHA-256 hex via L0a `alfars-core`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut sink = alfars_core::codec::canonical_json::Sha256Sink::new();
+    let _ = std::io::Write::write_all(&mut sink, bytes);
+    let (_, digest) = sink.finish();
+    alfars_core::ids::Sha256Hex::<()>::from_bytes(digest).into_inner()
+}

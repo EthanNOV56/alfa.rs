@@ -1,7 +1,10 @@
 //! Cross-sectional peer weighted averages and causal rolling correlation-graph
 //! operators (`cs_peer_wmean`, `cs_mean_abs_tscorr`, `cs_topk_corr_mean`,
 //! `cs_topk_corr_csad`) (AF-069).
-#![allow(clippy::needless_range_loop)]
+#![allow(
+    clippy::needless_range_loop,
+    reason = "index-heavy pairwise correlation-graph matrix loops"
+)]
 
 use ndarray::{Array2, ArrayView2};
 use rayon::prelude::*;

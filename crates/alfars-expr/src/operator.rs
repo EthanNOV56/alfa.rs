@@ -1,10 +1,8 @@
 //! Operator contracts and registry (expr-surface §1.1 / appendix A; L2-P1).
 use std::collections::{HashMap, HashSet};
 
-use sha2::{Digest, Sha256};
-
 use super::ast::{Expr, ValueType};
-use super::error::FactorError;
+use super::error::{FactorError, sha256_hex};
 
 // ---------------------------------------------------------------------------
 // IDs
@@ -466,8 +464,7 @@ fn descriptor_fingerprint(
             RankStability::Unstable => "unstable",
         },
     );
-    let digest = Sha256::digest(encoded.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    sha256_hex(encoded.as_bytes())
 }
 
 fn push_tag(encoded: &mut String, tag: &str, value: &str) {

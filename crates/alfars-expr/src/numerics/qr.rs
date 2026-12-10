@@ -1,7 +1,10 @@
 //! Pure-`f64` equilibrated Householder QR least-squares solvers for rolling
 //! multivariate OLS/WLS, rescaled rolling polynomial OLS, and cross-sectional
 //! multivariate / industry+size regression (AF-068, AF-069).
-#![allow(clippy::needless_range_loop)]
+#![allow(
+    clippy::needless_range_loop,
+    reason = "index-heavy Householder QR matrix factorization loops"
+)]
 
 /// Strict full-rank Householder QR least-squares solution for `min ||A beta - b||_2`.
 ///

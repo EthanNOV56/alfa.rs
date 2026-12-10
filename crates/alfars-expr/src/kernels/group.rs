@@ -3,11 +3,15 @@
 //! Group keys are ordinary numeric values with exact `f64` equality
 //! (`-0.0 == +0.0`); a NaN key joins no group. Every member of a group shares
 //! one key at one date; statistics are exact and rounded once.
-#![allow(clippy::needless_range_loop)]
+#![allow(
+    clippy::needless_range_loop,
+    reason = "index-heavy grouped cross-sectional partition loops"
+)]
 
 use num_bigint::{BigInt, BigUint};
 use num_traits::{Signed, Zero};
 
+use crate::error::FactorError;
 use crate::numerics::exact::{
     finite_binary_integer, finite_moments, interpolate_finite, rounded_f64_from_big_ratio,
     rounded_f64_from_big_sqrt_ratio, stable_numeric_sort,
@@ -318,17 +322,25 @@ pub(crate) fn group_demean(x: &[f64], key: &[f64]) -> Vec<f64> {
     output
 }
 
+fn validate_group_inputs(x: &[f64], key: &[f64], op: &str) -> Result<(), FactorError> {
+    if x.len() != key.len() {
+        return Err(FactorError::ContractViolation {
+            detail: format!("{op} requires aligned inputs"),
+        });
+    }
+    if x.iter().chain(key).any(|value| value.is_infinite()) {
+        return Err(FactorError::Numerical {
+            detail: format!("{op} private inputs must be finite or Missing"),
+        });
+    }
+    Ok(())
+}
+
 /// `group_zscore`: sample-standard-deviation z-score within each exact-key
 /// group. Groups with fewer than two finite values or zero dispersion are
 /// Missing; the current value's sign is preserved on underflow.
-pub(crate) fn group_zscore(x: &[f64], key: &[f64]) -> Vec<f64> {
-    assert_eq!(x.len(), key.len(), "group zscore requires aligned inputs");
-    assert!(
-        x.iter()
-            .chain(key)
-            .all(|value| value.is_finite() || value.is_nan()),
-        "group zscore private inputs must be finite or Missing"
-    );
+pub(crate) fn group_zscore(x: &[f64], key: &[f64]) -> Result<Vec<f64>, FactorError> {
+    validate_group_inputs(x, key, "group zscore")?;
     let mut output = vec![f64::NAN; x.len()];
     for group in partition_by_key(key) {
         let values = group
@@ -368,19 +380,13 @@ pub(crate) fn group_zscore(x: &[f64], key: &[f64]) -> Vec<f64> {
             }
         }
     }
-    output
+    Ok(output)
 }
 
 /// `group_pct`: average-rank percentile `(average_rank - 1) / (n - 1)` in
 /// `[0, 1]`; a one-member group is `0.5`. Average ties, stable order.
-pub(crate) fn group_pct(x: &[f64], key: &[f64]) -> Vec<f64> {
-    assert_eq!(x.len(), key.len(), "group pct requires aligned inputs");
-    assert!(
-        x.iter()
-            .chain(key)
-            .all(|value| value.is_finite() || value.is_nan()),
-        "group pct private inputs must be finite or Missing"
-    );
+pub(crate) fn group_pct(x: &[f64], key: &[f64]) -> Result<Vec<f64>, FactorError> {
+    validate_group_inputs(x, key, "group pct")?;
     let mut output = vec![f64::NAN; x.len()];
     for group in partition_by_key(key) {
         let mut members = group
@@ -434,20 +440,14 @@ pub(crate) fn group_pct(x: &[f64], key: &[f64]) -> Vec<f64> {
             start = end;
         }
     }
-    output
+    Ok(output)
 }
 
 /// `group_median`: exact median within each exact-key group, reusing the
 /// existing median convention (odd: exact middle; even: one midpoint
 /// interpolation). Broadcast to the group's finite members; empty → Missing.
-pub(crate) fn group_median(x: &[f64], key: &[f64]) -> Vec<f64> {
-    assert_eq!(x.len(), key.len(), "group median requires aligned inputs");
-    assert!(
-        x.iter()
-            .chain(key)
-            .all(|value| value.is_finite() || value.is_nan()),
-        "group median private inputs must be finite or Missing"
-    );
+pub(crate) fn group_median(x: &[f64], key: &[f64]) -> Result<Vec<f64>, FactorError> {
+    validate_group_inputs(x, key, "group median")?;
     let mut output = vec![f64::NAN; x.len()];
     for group in partition_by_key(key) {
         let mut values = group
@@ -467,7 +467,7 @@ pub(crate) fn group_median(x: &[f64], key: &[f64]) -> Vec<f64> {
             }
         }
     }
-    output
+    Ok(output)
 }
 
 fn median_of_sorted(values: &mut [f64]) -> f64 {
@@ -503,7 +503,7 @@ mod tests {
     fn cr202_group_zscore_uses_sample_std() {
         let x = [1.0, 2.0, 3.0, 10.0, 20.0, 99.0];
         let key = [1.0, 1.0, 1.0, 2.0, 2.0, f64::NAN];
-        let z = group_zscore(&x, &key);
+        let z = group_zscore(&x, &key).expect("group_zscore");
         assert_eq!(z[0].to_bits(), (-1.0f64).to_bits());
         assert_eq!(z[1].to_bits(), 0.0f64.to_bits());
         assert_eq!(z[2].to_bits(), 1.0f64.to_bits());
@@ -517,14 +517,15 @@ mod tests {
         let constant = [2.0, 2.0, 2.0];
         assert!(
             group_zscore(&constant, &[1.0, 1.0, 1.0])
+                .expect("constant group_zscore")
                 .iter()
                 .all(|value| value.is_nan())
         );
         let singleton = [7.0];
-        assert!(group_zscore(&singleton, &[3.0])[0].is_nan());
+        assert!(group_zscore(&singleton, &[3.0]).expect("singleton")[0].is_nan());
         // Missing x is excluded from n but keeps a Missing output.
         let x = [1.0, 2.0, f64::NAN];
-        let z = group_zscore(&x, &[1.0, 1.0, 1.0]);
+        let z = group_zscore(&x, &[1.0, 1.0, 1.0]).expect("missing x");
         assert_bits(z[0], "0xbfe6a09e667f3bcd"); // -1/sqrt(2)
         assert_bits(z[1], "0x3fe6a09e667f3bcd");
         assert!(z[2].is_nan());
@@ -533,23 +534,26 @@ mod tests {
     #[test]
     fn cr202_group_pct_average_rank_and_one_member_group() {
         let x = [1.0, 1.0, 2.0];
-        let pct = group_pct(&x, &[1.0, 1.0, 1.0]);
+        let pct = group_pct(&x, &[1.0, 1.0, 1.0]).expect("group_pct");
         assert_bits(pct[0], "0x3fd0000000000000"); // 1/4
         assert_eq!(pct[0].to_bits(), pct[1].to_bits());
         assert_bits(pct[2], "0x3ff0000000000000"); // 1
 
         let tied = [2.0, 2.0];
-        let pct = group_pct(&tied, &[1.0, 1.0]);
+        let pct = group_pct(&tied, &[1.0, 1.0]).expect("tied group_pct");
         assert_bits(pct[0], "0x3fe0000000000000"); // 1/2
         assert_eq!(pct[0].to_bits(), pct[1].to_bits());
 
         let singleton = [4.0];
-        assert_bits(group_pct(&singleton, &[1.0])[0], "0x3fe0000000000000");
+        assert_bits(
+            group_pct(&singleton, &[1.0]).expect("singleton pct")[0],
+            "0x3fe0000000000000",
+        );
 
         // Independent groups rank separately; NaN keys and Missing x are NaN.
         let x = [1.0, 3.0, 2.0, 4.0, f64::NAN];
         let key = [7.0, 7.0, 7.0, 9.0, 9.0];
-        let pct = group_pct(&x, &key);
+        let pct = group_pct(&x, &key).expect("multi group_pct");
         assert_eq!(pct[0].to_bits(), 0.0f64.to_bits());
         assert_bits(pct[1], "0x3ff0000000000000"); // max -> 1
         assert_bits(pct[2], "0x3fe0000000000000"); // middle -> 1/2
@@ -560,22 +564,23 @@ mod tests {
     fn cr202_group_median_convention_and_broadcast() {
         let odd = [3.0, 1.0, 2.0];
         assert_bits(
-            group_median(&odd, &[1.0, 1.0, 1.0])[0],
+            group_median(&odd, &[1.0, 1.0, 1.0]).expect("odd median")[0],
             "0x4000000000000000", // 2
         );
         let even = [1.0, 2.0, 3.0, 4.0];
-        let median = group_median(&even, &[1.0; 4]);
+        let median = group_median(&even, &[1.0; 4]).expect("even median");
         assert_bits(median[2], "0x4004000000000000"); // 2.5
         assert_eq!(median[0].to_bits(), median[3].to_bits());
         let empty = [f64::NAN, f64::NAN];
         assert!(
             group_median(&empty, &[1.0, 1.0])
+                .expect("empty median")
                 .iter()
                 .all(|value| value.is_nan())
         );
         let keyed = [1.0, 10.0, 3.0, f64::NAN];
         let key = [1.0, 1.0, 2.0, 2.0];
-        let median = group_median(&keyed, &key);
+        let median = group_median(&keyed, &key).expect("keyed median");
         assert_bits(median[0], "0x4016000000000000"); // (1 + 10) / 2 = 5.5
         assert_eq!(median[0].to_bits(), median[1].to_bits());
         assert_bits(median[2], "0x4008000000000000"); // 3
@@ -589,16 +594,16 @@ mod tests {
         let order = [4, 0, 5, 2, 3, 1];
         for (plain, permuted) in [
             (
-                group_zscore(&x, &key),
-                group_zscore(&permute(&x, &order), &permute(&key, &order)),
+                group_zscore(&x, &key).expect("zscore"),
+                group_zscore(&permute(&x, &order), &permute(&key, &order)).expect("perm zscore"),
             ),
             (
-                group_pct(&x, &key),
-                group_pct(&permute(&x, &order), &permute(&key, &order)),
+                group_pct(&x, &key).expect("pct"),
+                group_pct(&permute(&x, &order), &permute(&key, &order)).expect("perm pct"),
             ),
             (
-                group_median(&x, &key),
-                group_median(&permute(&x, &order), &permute(&key, &order)),
+                group_median(&x, &key).expect("median"),
+                group_median(&permute(&x, &order), &permute(&key, &order)).expect("perm median"),
             ),
         ] {
             for (index, original) in order.iter().enumerate() {

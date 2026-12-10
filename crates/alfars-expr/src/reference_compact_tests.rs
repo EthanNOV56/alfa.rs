@@ -2244,7 +2244,8 @@ fn expr_cs_paired_ols_kernel_matches_native() {
         let y = cs_ols_values(&case["y_bits"]);
         let x = cs_ols_values(&case["x_bits"]);
         for name in ["slope", "intercept", "fitted", "residual"] {
-            let actual = crate::kernels::cs::cs_paired_ols(&y, &x, cs_ols_selection(name));
+            let actual =
+                crate::kernels::cs::cs_paired_ols(&y, &x, cs_ols_selection(name)).expect("aligned");
             let expected = cs_ols_values(&case["outputs"][name]);
             assert_eq!(actual.len(), expected.len());
             for (column, (a, e)) in actual.iter().zip(&expected).enumerate() {
@@ -2472,23 +2473,19 @@ fn expr_cs_paired_ols_participation_and_boundaries() {
         crate::kernels::cs::CsOlsOutput::Fitted,
         crate::kernels::cs::CsOlsOutput::Residual,
     ] {
-        assert!(crate::kernels::cs::cs_paired_ols(&[], &[], output).is_empty());
         assert!(
-            std::panic::catch_unwind(|| crate::kernels::cs::cs_paired_ols(
-                &[],
-                &[f64::NAN],
-                output
-            ))
-            .is_err()
+            crate::kernels::cs::cs_paired_ols(&[], &[], output)
+                .expect("empty slice")
+                .is_empty()
         );
-        assert!(
-            std::panic::catch_unwind(|| crate::kernels::cs::cs_paired_ols(
-                &[f64::INFINITY],
-                &[f64::NAN],
-                output
-            ))
-            .is_err()
-        );
+        assert!(matches!(
+            crate::kernels::cs::cs_paired_ols(&[], &[f64::NAN], output),
+            Err(crate::FactorError::ContractViolation { .. })
+        ));
+        assert!(matches!(
+            crate::kernels::cs::cs_paired_ols(&[f64::INFINITY], &[f64::NAN], output),
+            Err(crate::FactorError::Numerical { .. })
+        ));
     }
     println!(
         "CS paired OLS participation:24 actual selected programs, four nested postmasks, joint-pair and off-axis floors, shape/Inf rejection"

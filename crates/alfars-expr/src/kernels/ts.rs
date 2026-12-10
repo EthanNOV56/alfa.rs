@@ -2,8 +2,12 @@
 //!
 //! NaN = missing placeholder; Inf is rejected by the engine hygiene layer
 //! (never produced by kernels except where noted).
-#![allow(clippy::needless_range_loop)] // index-heavy numeric kernels
+#![allow(
+    clippy::needless_range_loop,
+    reason = "index-heavy rolling time-series window and sliding-limb loops"
+)]
 
+use crate::error::FactorError;
 use crate::numerics::dd::{
     DD_UNIT, Dd, SAFE_MAX, SAFE_MIN, certify_f64, dd_from_i128, dd_from_u128, exact_window_corr,
     exact_window_cov, exact_window_std, exact_window_total, two_prod,
@@ -1650,17 +1654,20 @@ fn multiply_dynamic_limbs(limbs: &mut Vec<u64>, factor: u64) {
     }
 }
 
-fn divide_dynamic_limbs_exact(limbs: &mut Vec<u64>, divisor: u64) {
+fn divide_dynamic_limbs_exact(limbs: &mut Vec<u64>, divisor: u64) -> bool {
+    if divisor == 0 {
+        return false;
+    }
     let mut remainder = 0_u128;
     for limb in limbs.iter_mut().rev() {
         let numerator = (remainder << 64) | u128::from(*limb);
         *limb = (numerator / u128::from(divisor)) as u64;
         remainder = numerator % u128::from(divisor);
     }
-    assert_eq!(remainder, 0, "expired product factor must divide exactly");
     while limbs.len() > 1 && limbs.last() == Some(&0) {
         limbs.pop();
     }
+    remainder == 0
 }
 
 fn dynamic_bit_length(limbs: &[u64]) -> usize {
@@ -1913,6 +1920,7 @@ struct ExactSlidingProduct {
     present: usize,
     zeros: usize,
     infinities: usize,
+    corrupted: bool,
 }
 
 impl ExactSlidingProduct {
@@ -1952,14 +1960,16 @@ impl ExactSlidingProduct {
                 multiply_dynamic_limbs(&mut self.limbs, significand);
                 self.binary_exponent += value_exponent;
             } else {
-                divide_dynamic_limbs_exact(&mut self.limbs, significand);
+                if !divide_dynamic_limbs_exact(&mut self.limbs, significand) {
+                    self.corrupted = true;
+                }
                 self.binary_exponent -= value_exponent;
             }
         }
     }
 
     fn value(&self) -> f64 {
-        if self.present == 0 {
+        if self.present == 0 || self.corrupted {
             return f64::NAN;
         }
         let magnitude = if self.zeros > 0 {
@@ -2021,6 +2031,7 @@ pub(crate) fn ts_product(x: &[f64], w: usize) -> Vec<f64> {
         present: 0,
         zeros: 0,
         infinities: 0,
+        corrupted: false,
     };
     let mut output = Vec::with_capacity(x.len());
     for row in 0..x.len() {
@@ -2063,19 +2074,27 @@ enum PairedOlsCoefficient {
     Intercept,
 }
 
-fn paired_ols(y: &[f64], x: &[f64], w: usize, coefficient: PairedOlsCoefficient) -> Vec<f64> {
-    assert_eq!(
-        y.len(),
-        x.len(),
-        "paired OLS requires identical input lengths"
-    );
-    assert!(w > 0, "paired OLS requires a positive window");
-    assert!(
-        y.iter()
-            .chain(x)
-            .all(|value| value.is_finite() || value.is_nan()),
-        "paired OLS private inputs must be finite or Missing"
-    );
+fn paired_ols(
+    y: &[f64],
+    x: &[f64],
+    w: usize,
+    coefficient: PairedOlsCoefficient,
+) -> Result<Vec<f64>, FactorError> {
+    if y.len() != x.len() {
+        return Err(FactorError::ContractViolation {
+            detail: "paired OLS requires identical input lengths".to_string(),
+        });
+    }
+    if w == 0 {
+        return Err(FactorError::ContractViolation {
+            detail: "paired OLS requires a positive window".to_string(),
+        });
+    }
+    if y.iter().chain(x).any(|value| value.is_infinite()) {
+        return Err(FactorError::Numerical {
+            detail: "paired OLS private inputs must be finite or Missing".to_string(),
+        });
+    }
     let mut moments = ExactDyadicBivariateMoments::default();
     let mut output = Vec::with_capacity(y.len());
     for row in 0..y.len() {
@@ -2113,14 +2132,14 @@ fn paired_ols(y: &[f64], x: &[f64], w: usize, coefficient: PairedOlsCoefficient)
         };
         output.push(value);
     }
-    output
+    Ok(output)
 }
 
-pub(crate) fn ts_ols_slope(y: &[f64], x: &[f64], w: usize) -> Vec<f64> {
+pub(crate) fn ts_ols_slope(y: &[f64], x: &[f64], w: usize) -> Result<Vec<f64>, FactorError> {
     paired_ols(y, x, w, PairedOlsCoefficient::Slope)
 }
 
-pub(crate) fn ts_ols_intercept(y: &[f64], x: &[f64], w: usize) -> Vec<f64> {
+pub(crate) fn ts_ols_intercept(y: &[f64], x: &[f64], w: usize) -> Result<Vec<f64>, FactorError> {
     paired_ols(y, x, w, PairedOlsCoefficient::Intercept)
 }
 
@@ -4832,12 +4851,12 @@ mod tests {
     /// `y_mean - rounded_slope * x_mean`.  No epsilon threshold is applied.
     #[test]
     fn expr_kernel_ts_ols_exact_constant_and_near_collinear() {
-        assert!(ts_ols_slope(&[1.0, 2.0], &[5.0, 5.0], 2)[1].is_nan());
-        assert!(ts_ols_intercept(&[1.0, 2.0], &[5.0, 5.0], 2)[1].is_nan());
-        let slope = ts_ols_slope(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0], 3)[2];
+        assert!(ts_ols_slope(&[1.0, 2.0], &[5.0, 5.0], 2).expect("slope")[1].is_nan());
+        assert!(ts_ols_intercept(&[1.0, 2.0], &[5.0, 5.0], 2).expect("intercept")[1].is_nan());
+        let slope = ts_ols_slope(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0], 3).expect("slope")[2];
         assert_eq!(slope, 1.0);
         assert_eq!(
-            ts_ols_intercept(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0], 3)[2],
+            ts_ols_intercept(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0], 3).expect("intercept")[2],
             0.0
         );
         // Witness from the Q1 differential: two predictor bits one ULP apart.
@@ -4845,8 +4864,8 @@ mod tests {
         let y2 = f64::from_bits(0x3ffa_a3b9_d023_5460);
         let x1 = f64::from_bits(0x3fe6_a09e_667f_3bbb);
         let x2 = f64::from_bits(0x3fe6_a09e_667f_3bcc);
-        let slope = ts_ols_slope(&[y1, y2], &[x1, x2], 2)[1];
-        let intercept = ts_ols_intercept(&[y1, y2], &[x1, x2], 2)[1];
+        let slope = ts_ols_slope(&[y1, y2], &[x1, x2], 2).expect("slope")[1];
+        let intercept = ts_ols_intercept(&[y1, y2], &[x1, x2], 2).expect("intercept")[1];
         assert_eq!(slope.to_bits(), 0x42cc_4c5c_8bbb_9ac4);
         assert_eq!(intercept.to_bits(), 0xc2c4_0289_8278_8073);
         // The two input differences are exact (Sterbenz), so f64 division is

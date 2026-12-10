@@ -202,6 +202,7 @@ crates = [
     "crates/alfars-contracts/src/lib.rs",
     "crates/alfars-finmath/src/lib.rs",
     "crates/alfars-persistence/src/lib.rs",
+    "crates/alfars-expr/src/lib.rs",
 ]
 
 [diff_guard]

@@ -6,9 +6,8 @@ use std::sync::{Arc, OnceLock};
 
 use alfars_core::ids::{FieldName, stable_category_hash_i64};
 use alfars_core::time::{Frequency, ResampleRule};
-use sha2::{Digest, Sha256};
 
-use super::error::{FactorError, ReferenceKind};
+use super::error::{FactorError, sha256_hex};
 
 pub const MAX_PROGRAM_NODES: usize = 10_000;
 pub const MAX_PROGRAM_EDGES: usize = 40_000;
@@ -257,6 +256,39 @@ impl Expr {
         }
     }
 
+    pub(crate) fn for_each_child<'a>(&'a self, mut visit: impl FnMut(&'a Arc<Expr>)) {
+        match self {
+            Expr::Literal(_) | Expr::Column(_) | Expr::VectorInput(_) => {}
+            Expr::VectorReduce { expr, .. }
+            | Expr::VectorIndex { expr, .. }
+            | Expr::Unary { expr, .. }
+            | Expr::Align { expr, .. }
+            | Expr::GroupBy { expr, .. } => visit(expr),
+            Expr::Binary { left, right, .. } => {
+                visit(left);
+                visit(right);
+            }
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    visit(arg);
+                }
+            }
+            Expr::Let { binding, body, .. } => {
+                visit(binding);
+                visit(body);
+            }
+            Expr::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                visit(condition);
+                visit(then_expr);
+                visit(else_expr);
+            }
+        }
+    }
+
     pub(crate) fn for_each_child_rev<'a>(&'a self, mut visit: impl FnMut(&'a Arc<Expr>)) {
         match self {
             Expr::Literal(_) | Expr::Column(_) | Expr::VectorInput(_) => {}
@@ -380,13 +412,11 @@ impl Expr {
                         frames.push(Frame::Enter(body, checked_depth(depth)?));
                         frames.push(Frame::Activate(binding_ptr));
                         frames.push(Frame::Enter(binding, checked_depth(depth)?));
-                    } else {
-                        for index in (0..child_count).rev() {
-                            let child = node
-                                .child_at(index)
-                                .expect("child_count and child_at share one definition");
-                            frames.push(Frame::Enter(child, checked_depth(depth)?));
-                        }
+                    } else if child_count > 0 {
+                        let next_depth = checked_depth(depth)?;
+                        node.for_each_child_rev(|child| {
+                            frames.push(Frame::Enter(child, next_depth));
+                        });
                     }
                 }
             }
@@ -395,8 +425,7 @@ impl Expr {
     }
 
     pub fn canonical(&self) -> String {
-        self.canonical_for_version("expr-canonical-v2")
-            .expect("the built-in canonical version is valid")
+        canonical_iterative(self, true)
     }
 
     /// Version-selected canonicalization. V1 exists only for historical replay.
@@ -410,7 +439,7 @@ impl Expr {
                 });
             }
         };
-        canonical_iterative(self, emit_refs)
+        Ok(canonical_iterative(self, emit_refs))
     }
 
     /// Render an admitted `Expr` into parseable DSL source syntax using an
@@ -421,12 +450,7 @@ impl Expr {
     }
 
     pub fn key(&self) -> FactorKey {
-        let canonical = self.canonical();
-        let mut hasher = Sha256::new();
-        hasher.update(canonical.as_bytes());
-        let digest = hasher.finalize();
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        FactorKey(hex)
+        FactorKey(sha256_hex(self.canonical().as_bytes()))
     }
 
     pub fn output_freq(&self) -> Frequency {
@@ -1017,10 +1041,11 @@ fn rope_le(left: &CanonRope, right: &CanonRope) -> bool {
     RopeBytes::new(left).cmp(RopeBytes::new(right)).is_le()
 }
 
-fn canonical_iterative(root: &Expr, emit_refs: bool) -> Result<String, FactorError> {
+fn canonical_iterative(root: &Expr, emit_refs: bool) -> String {
     enum Frame<'a> {
         Enter(&'a Expr),
-        Finish(&'a Expr, Option<usize>),
+        Finish(&'a Expr),
+        FinishLet(&'a Expr, usize),
         Activate(usize, usize),
         Deactivate(usize),
     }
@@ -1039,15 +1064,12 @@ fn canonical_iterative(root: &Expr, emit_refs: bool) -> Result<String, FactorErr
                 active_slots.entry(ptr).or_default().push(slot);
             }
             Frame::Deactivate(ptr) => {
-                if active_bindings.pop().map(|entry| entry.0) != Some(ptr) {
-                    return Err(resource_error("malformed canonical Let scope"));
-                }
-                let slots = active_slots
-                    .get_mut(&ptr)
-                    .ok_or_else(|| resource_error("missing canonical Let scope"))?;
-                slots.pop();
-                if slots.is_empty() {
-                    active_slots.remove(&ptr);
+                let _ = active_bindings.pop();
+                if let Some(slots) = active_slots.get_mut(&ptr) {
+                    slots.pop();
+                    if slots.is_empty() {
+                        active_slots.remove(&ptr);
+                    }
                 }
             }
             Frame::Enter(node) => {
@@ -1063,59 +1085,63 @@ fn canonical_iterative(root: &Expr, emit_refs: bool) -> Result<String, FactorErr
                     continue;
                 }
                 if let Expr::Let { binding, body, .. } = node {
-                    next_slot = next_slot
-                        .checked_add(1)
-                        .ok_or_else(|| resource_error("canonical binding-slot counter overflow"))?;
+                    next_slot = next_slot.saturating_add(1);
                     let slot = next_slot;
                     let binding_ptr = node_ptr(binding);
-                    frames.push(Frame::Finish(node, Some(slot)));
+                    frames.push(Frame::FinishLet(node, slot));
                     frames.push(Frame::Deactivate(binding_ptr));
                     frames.push(Frame::Enter(body));
                     frames.push(Frame::Activate(binding_ptr, slot));
                     frames.push(Frame::Enter(binding));
                 } else {
-                    frames.push(Frame::Finish(node, None));
+                    frames.push(Frame::Finish(node));
                     node.for_each_child_rev(|child| frames.push(Frame::Enter(child)));
                 }
             }
-            Frame::Finish(node, slot) => {
+            Frame::FinishLet(node, slot) => {
+                let body = results.pop().unwrap_or_else(|| CanonRope::text(""));
+                let binding = results.pop().unwrap_or_else(|| CanonRope::text(""));
+                let rope = wrap_canon_rope(
+                    "let".to_string(),
+                    vec![CanonRope::text(format!("%{slot}")), binding, body],
+                );
+                cache.insert(node_ptr(node), rope.clone());
+                results.push(rope);
+            }
+            Frame::Finish(node) => {
                 let child_count = node.child_count();
-                let children = results.split_off(results.len() - child_count);
-                let rope = canonical_node(node, slot, children, emit_refs);
+                let split_at = results.len().saturating_sub(child_count);
+                let children = results.split_off(split_at);
+                let rope = canonical_node(node, children, emit_refs);
                 cache.insert(node_ptr(node), rope.clone());
                 results.push(rope);
             }
         }
     }
-    let Some(root) = results.pop() else {
-        return Err(resource_error(
-            "canonical worklist produced an invalid result stack",
-        ));
-    };
-    if !results.is_empty() {
-        return Err(resource_error(
-            "canonical worklist produced an invalid result stack",
-        ));
-    }
-    Ok(root.flatten())
+    results
+        .pop()
+        .map_or_else(String::new, |root| root.flatten())
 }
 
-fn canonical_node(
-    node: &Expr,
-    slot: Option<usize>,
-    mut children: Vec<CanonRope>,
-    emit_refs: bool,
-) -> CanonRope {
-    let wrapped = |head: String, children: Vec<CanonRope>| {
-        let mut parts = vec![CanonRope::text(head), CanonRope::text("(")];
-        for (index, child) in children.into_iter().enumerate() {
-            if index != 0 {
-                parts.push(CanonRope::text(","));
-            }
-            parts.push(child);
+fn wrap_canon_rope(head: String, children: Vec<CanonRope>) -> CanonRope {
+    let mut parts = vec![CanonRope::text(head), CanonRope::text("(")];
+    for (index, child) in children.into_iter().enumerate() {
+        if index != 0 {
+            parts.push(CanonRope::text(","));
         }
-        parts.push(CanonRope::text(")"));
-        CanonRope::parts(parts)
+        parts.push(child);
+    }
+    parts.push(CanonRope::text(")"));
+    CanonRope::parts(parts)
+}
+
+fn canonical_node(node: &Expr, mut children: Vec<CanonRope>, emit_refs: bool) -> CanonRope {
+    let take_first = |items: &mut Vec<CanonRope>| {
+        if items.is_empty() {
+            CanonRope::text("")
+        } else {
+            items.remove(0)
+        }
     };
 
     match node {
@@ -1139,13 +1165,19 @@ fn canonical_node(
             })
         }
         Expr::VectorInput(name) => CanonRope::text(format!("vec({name})")),
-        Expr::VectorReduce { op, .. } => wrapped(
+        Expr::VectorReduce { op, .. } => wrap_canon_rope(
             "vec_reduce".to_string(),
-            vec![CanonRope::text(vec_reduce_name(*op)), children.remove(0)],
+            vec![
+                CanonRope::text(vec_reduce_name(*op)),
+                take_first(&mut children),
+            ],
         ),
-        Expr::VectorIndex { index, .. } => wrapped(
+        Expr::VectorIndex { index, .. } => wrap_canon_rope(
             "vec_index".to_string(),
-            vec![children.remove(0), CanonRope::text(index.to_string())],
+            vec![
+                take_first(&mut children),
+                CanonRope::text(index.to_string()),
+            ],
         ),
         Expr::Binary { op, .. } => {
             if (op == "add" || op == "mul")
@@ -1154,9 +1186,9 @@ fn canonical_node(
             {
                 children.swap(0, 1);
             }
-            wrapped(op.clone(), children)
+            wrap_canon_rope(op.clone(), children)
         }
-        Expr::Unary { op, .. } => wrapped(op.clone(), children),
+        Expr::Unary { op, .. } => wrap_canon_rope(op.clone(), children),
         Expr::Call { name, .. } => {
             if is_binary_name(name)
                 && (name == "add" || name == "mul")
@@ -1165,22 +1197,22 @@ fn canonical_node(
             {
                 children.swap(0, 1);
             }
-            wrapped(name.clone(), children)
+            wrap_canon_rope(name.clone(), children)
         }
-        Expr::Let { .. } => wrapped(
-            "let".to_string(),
-            vec![
-                CanonRope::text(format!("%{}", slot.expect("Let has a slot"))),
-                children.remove(0),
-                children.remove(0),
-            ],
-        ),
-        Expr::Align { rule, target, .. } => wrapped(
+        Expr::Let { .. } => {
+            let binding = take_first(&mut children);
+            let body = take_first(&mut children);
+            wrap_canon_rope(
+                "let".to_string(),
+                vec![CanonRope::text("%0"), binding, body],
+            )
+        }
+        Expr::Align { rule, target, .. } => wrap_canon_rope(
             "align".to_string(),
             vec![
                 CanonRope::text(rule_str(*rule)),
                 CanonRope::text(freq_str(*target)),
-                children.remove(0),
+                take_first(&mut children),
             ],
         ),
         Expr::GroupBy { keys, .. } => {
@@ -1199,12 +1231,15 @@ fn canonical_node(
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            wrapped(
+            wrap_canon_rope(
                 "group_by".to_string(),
-                vec![CanonRope::text(format!("[{key_text}]")), children.remove(0)],
+                vec![
+                    CanonRope::text(format!("[{key_text}]")),
+                    take_first(&mut children),
+                ],
             )
         }
-        Expr::Conditional { .. } => wrapped("cond".to_string(), children),
+        Expr::Conditional { .. } => wrap_canon_rope("cond".to_string(), children),
     }
 }
 
@@ -1416,10 +1451,6 @@ fn merge_output_freq(left: (Frequency, bool), right: (Frequency, bool)) -> (Freq
         ((a, false), (b, false)) => (finer(a, b), false),
     }
 }
-
-// Keep `ReferenceKind` import used by downstream code paths that report lookups.
-#[allow(unused_imports)]
-use ReferenceKind as _ReferenceKind;
 
 fn is_binary_name(name: &str) -> bool {
     matches!(

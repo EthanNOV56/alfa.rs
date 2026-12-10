@@ -983,8 +983,8 @@ impl FactorRegistry {
         ids
     }
 
-    pub fn coverage(&self, id: &FactorId) -> &CoverageDecl {
-        &self.by_id.get(id).expect("registered factor").coverage
+    pub fn coverage(&self, id: &FactorId) -> Option<&CoverageDecl> {
+        self.by_id.get(id).map(|c| &c.coverage)
     }
 
     pub fn collinearity(&self, id: &FactorId) -> CollinearityReport {
@@ -1060,8 +1060,8 @@ impl FactorRegistry {
         self.by_id.get(id).map(|c| &c.premise)
     }
 
-    pub fn markets(&self, id: &FactorId) -> &MarketParamsDecl {
-        &self.by_id.get(id).expect("registered factor").market_params
+    pub fn markets(&self, id: &FactorId) -> Option<&MarketParamsDecl> {
+        self.by_id.get(id).map(|c| &c.market_params)
     }
 
     pub fn deregister(&mut self, id: &FactorId) -> Result<(), FactorError> {

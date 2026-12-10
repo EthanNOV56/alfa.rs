@@ -2,8 +2,19 @@
 //! warmup inference, 35-limb exact summation, and rolling/cross-sectional kernels.
 
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(unreachable_pub))]
-#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![cfg_attr(
+    not(test),
+    deny(
+        unreachable_pub,
+        unused_crate_dependencies,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::unused_self,
+        clippy::allow_attributes_without_reason,
+    )
+)]
 
 pub mod ast;
 pub mod checked;
