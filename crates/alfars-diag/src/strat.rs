@@ -7,7 +7,9 @@ use alfars_contracts::alpha::signal::SignalValues;
 use alfars_contracts::domain_ids::expr::FactorResearchScopeId;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, TradingDate};
-use alfars_strat::{StratBenchmarkDecl, StratCommonLabel, StratInputSnapshot};
+use alfars_strat::legacy::factor_warehouse::{
+    StratBenchmarkDecl, StratCommonLabel, StratInputSnapshot,
+};
 
 use super::{DiagEngine, DiagError};
 
@@ -304,9 +306,6 @@ impl DiagEngine {
 mod tests {
     use super::*;
     use alfars_contracts::market::missing::MissingReason;
-    use alfars_data::legacy::research::{
-        StableCalendarVersion, StablePanelVersion, StablePriceBasis,
-    };
 
     #[test]
     fn strat_benchmark_score_bounded_json_roundtrip() {
@@ -348,31 +347,7 @@ mod tests {
         let label = StratCommonLabel {
             format_version: 1,
             ordered_binding_fingerprints: vec!["1".repeat(64), "2".repeat(64)],
-            label_panel_version: StablePanelVersion {
-                security_code_history: None,
-                schema_version: "panel-version.v1".into(),
-                market: "CN".into(),
-                frequency_code: "1d".into(),
-                fields: vec!["close".into(), "prev_close".into()],
-                dates: dates.clone(),
-                instruments: instruments.clone(),
-                inputs: Vec::new(),
-                as_of_micros: 0,
-                calendar: StableCalendarVersion {
-                    source_name: "published-cn-calendar".into(),
-                    market: "CN".into(),
-                    calendar_kind: "trading".into(),
-                    version_code: "official".into(),
-                    published_at_micros: 0,
-                    rule_schema: "sse".into(),
-                    content_fingerprint: "c".repeat(64),
-                },
-                universe: None,
-                participation_fingerprint: None,
-                price_basis: StablePriceBasis::Raw,
-                methodology_version: None,
-                fingerprint: "d".repeat(64),
-            },
+            label_panel_version_fingerprint: "d".repeat(64),
             dates,
             instruments,
             values: vec![

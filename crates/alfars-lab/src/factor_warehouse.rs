@@ -7120,8 +7120,8 @@ fn replay_phase_one_owner(
 }
 
 pub struct ReplayedStratFactor {
-    pub input: alfars_strat::StratFactorInput,
-    pub panel: alfars_strat::OwnerFactorPanel,
+    pub input: alfars_strat::legacy::factor_warehouse::StratFactorInput,
+    pub panel: alfars_strat::legacy::factor_warehouse::OwnerFactorPanel,
     pub binding: StrictFactorTestBinding,
     pub research_scope_id: FactorResearchScopeId,
     pub calendar_fingerprint: String,
@@ -7207,7 +7207,7 @@ pub fn replay_strat_factor(
     )
     .map_err(|error| owner_error("Strat evaluation id", format!("{error:?}")))?;
     let research_scope_id = owner.value.research_scope_id.clone();
-    let input = alfars_strat::StratFactorInput {
+    let input = alfars_strat::legacy::factor_warehouse::StratFactorInput {
         release_id: release_id.clone(),
         evaluation_id,
         value_id: owner.value.value_id.clone(),
@@ -7230,7 +7230,7 @@ pub fn replay_strat_factor(
             })
         })
         .collect();
-    let panel = alfars_strat::OwnerFactorPanel {
+    let panel = alfars_strat::legacy::factor_warehouse::OwnerFactorPanel {
         release_id: release_id.clone(),
         local_factor_id: current.local_factor_id.clone(),
         dates: owner.factor.dates().to_vec(),

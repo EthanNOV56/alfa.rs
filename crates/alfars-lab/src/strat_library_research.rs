@@ -7,6 +7,7 @@ use super::super::strat_lgbm_research::{StratResearchWindow, check_label_version
 use super::super::{AlfarsLab, LabError, StratLgbmResearch, StratLibrarySelection, StratPreview};
 use super::parallel::{FeatureJob, ResearchPool, Workers, feature_batch, feature_stream};
 use super::{FittedScores, PREDICTION_ROWS};
+use crate::strat_feature_columns::FeatureColumns;
 use alfars_contracts::alpha::signal::SignalValues;
 use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_contracts::market::missing::MissingReason;
@@ -17,7 +18,7 @@ use alfars_diag::{LabelCaliber, build_factor_label_evidence};
 use alfars_expr::eval::{EvalEngine, ExprInput, PreparedEvalRequest, ScalarPartition};
 use alfars_expr::kernels::cs::{CsStandardizeMode, standardize_row_in_place};
 use alfars_expr::{OperatorRegistry, parse_checked_program};
-use alfars_strat::{FeatureColumns, fit_native_columns, native_lightgbm_parameters};
+use alfars_strat::{fit_native_columns, native_lightgbm_parameters};
 
 #[cfg(test)]
 #[path = "strat_fitted_scores_real.rs"]

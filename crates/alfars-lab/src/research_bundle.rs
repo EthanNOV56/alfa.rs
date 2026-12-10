@@ -18,7 +18,7 @@ use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
 use alfars_executor::{AccountBacktestId, AccountBacktestRecord};
 use alfars_persistence::checkpoint::CheckpointBatchEntry;
 use alfars_persistence::{Checkpoint, PersistenceError};
-use alfars_strat::StratRecord;
+use alfars_strat::legacy::factor_warehouse::StratRecord;
 
 use super::{AlfarsLab, LabError, OptRunRecord};
 

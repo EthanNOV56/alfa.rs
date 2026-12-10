@@ -8,9 +8,11 @@ use alfars_contracts::alpha::signal::SignalValues;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::TradingDate;
-use alfars_data::PanelWire;
 use alfars_data::legacy::research::StableCalendarVersion;
-use alfars_strat::{BuiltinMethod, MissingPolicy, PreviewMethod, StratContract, StratError};
+use alfars_strat::legacy::factor_warehouse::BuiltinMethod;
+use alfars_strat::{
+    FactorPanelView, MissingPolicy, PreviewMethod, StratError, preview, preview_ext,
+};
 
 /// An inspection result. Deliberately has no serialization or production owner id.
 #[derive(Debug)]
@@ -260,7 +262,7 @@ impl AlfarsLab {
             ),
             (
                 factors.len(),
-                size_of::<&PanelWire>() + 2 * size_of::<String>(),
+                size_of::<FactorPanelView<'_>>() + 2 * size_of::<String>(),
             ),
             (lineage_count, size_of::<&NamedPanelInputLineage>()),
             (metadata_bytes, 1),
@@ -307,15 +309,30 @@ impl AlfarsLab {
             return Err(invalid("preview shared Data input versions differ"));
         }
         let mut panels = Vec::with_capacity(factors.len());
-        panels.extend(factors.iter().map(|factor| factor.panel()));
-        let signal = StratContract::preview_ext(
-            method,
-            &panels,
-            weights,
-            mask,
-            missing_policy,
-            max_task_allocation_bytes,
-        )
+        panels.extend(factors.iter().map(|factor| {
+            let panel = factor.panel();
+            FactorPanelView {
+                dates: &panel.dates,
+                instruments: &panel.instruments,
+                values: &panel.values,
+                missing: &panel.missing,
+            }
+        }));
+        let signal = if weights.is_none()
+            && mask.is_none()
+            && missing_policy == MissingPolicy::Renormalize
+        {
+            preview(method, &panels, max_task_allocation_bytes)
+        } else {
+            preview_ext(
+                method,
+                &panels,
+                weights,
+                mask,
+                missing_policy,
+                max_task_allocation_bytes,
+            )
+        }
         .map_err(LabError::Strat)?;
         let mut factor_fingerprints = Vec::with_capacity(factors.len());
         let mut input_version_fingerprints = Vec::with_capacity(factors.len());

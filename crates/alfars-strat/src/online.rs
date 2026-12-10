@@ -12,8 +12,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::StratError;
-use crate::model::linear_wf::{FeatureTransformKind, transform_cs_row_in_place};
+use crate::error::StratError;
+use crate::preprocess::{FeatureTransformKind, transform_cs_row_in_place};
 
 fn invalid(detail: impl Into<String>) -> StratError {
     StratError::InvalidRequest {
@@ -473,7 +473,10 @@ pub fn run_online_expert(
 ///
 /// Bit-exact with `run_online_expert` at every `as_of_idx < n_dates`, and also supports
 /// `as_of_idx >= n_dates` for live next-day scoring in `predict_live` / `run_pseudo_prod`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "causal PIT online expert evaluation takes explicit panels, labels, mask, shape, start/as-of indices, and config"
+)]
 pub fn live_weights_as_of(
     experts: &[&[f64]],
     labels: &[f64],

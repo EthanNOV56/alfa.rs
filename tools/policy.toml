@@ -71,7 +71,6 @@ time = ["alfars-cli"]
     "alfars-mine",
     "alfars-py",
     "alfars-risk",
-    "alfars-strat",
     "alfars-warehouse",
 ]
 "alfars_persistence::legacy::research_transfer" = [
@@ -103,6 +102,12 @@ time = ["alfars-cli"]
     "alfars-book",
     "alfars-diag",
     "alfars-executor",
+    "alfars-lab",
+    "alfars-py",
+]
+"alfars_strat::legacy::factor_warehouse" = [
+    "alfars",
+    "alfars-diag",
     "alfars-lab",
     "alfars-py",
 ]
@@ -159,6 +164,19 @@ time = ["alfars-cli"]
     "FactorValue",
     "OperatorRegistry",
 ]
+"crates/alfars-strat/src/legacy" = [
+    "FactorPanelView",
+    "FittedLgbmPredictor",
+    "LgbmTrainingDecl",
+    "LinearWfConfig",
+    "MissingPolicy",
+    "OnlineExpertConfig",
+    "PrefixGrams",
+    "PreviewMethod",
+    "ResearchLgbmParams",
+    "StratError",
+    "StratStage",
+]
 
 [unsafe_audit]
 forbid_crates = [
@@ -182,7 +200,7 @@ forbid_crates = [
 ]
 
 [unsafe_audit.allowed_files]
-"crates/alfars-strat/src/model/gbdt_blocks.rs" = "FFI: LightGBM C-API bridge with RAII handles"
+"crates/alfars-strat/src/lgbm/ffi.rs" = "FFI: LightGBM C-API bridge with RAII handles"
 "crates/alfars-py/src/arrow_bridge.rs" = "FFI: Arrow C Stream PyCapsule ABI ownership transfer"
 "crates/alfars-executor/src/gpu_t1.rs" = "GPU: CUDA kernel launch via cudarc (optional feature)"
 "crates/alfars-mine/src/gpu_similarity.rs" = "GPU: CUDA kernel launch via cudarc (optional feature)"

@@ -1,41 +1,43 @@
-//! Strategy & signal synthesis layer: walk-forward linear models, online Hedge
-//! experts, and native LightGBM C-API GBDT integration.
+//! Strategy & signal synthesis layer: pure-compute walk-forward linear models,
+//! online Hedge experts, stateless preview blending, and native LightGBM C-API
+//! integration (`ADR-011`, zero L1 production dependencies, zero disk I/O).
 
+#![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-mod contract;
-mod error;
-mod factor_warehouse;
-mod method;
-mod model;
-mod synthesis;
-mod version;
-mod weight;
+pub mod error;
+pub mod legacy;
+pub mod lgbm;
+pub mod linear;
+pub mod online;
+pub mod preprocess;
+pub mod synthesis;
 
 #[cfg(test)]
 mod tests;
 
-pub use contract::{MissingAction, MissingHandling, StratContract};
-pub use error::StratError;
-pub use factor_warehouse::*;
-pub use method::{BuiltinMethod, SynthesisMethod};
-pub use model::train_native_lightgbm_series;
-pub use model::{
-    FEATURE_BLOCK_ROWS, FeatureColumns, FeatureTransformKind, FittedLgbmPredictor, GramStats,
-    ImputePolicy, LinearModelKind, LinearWfConfig, LinearWindowFit, NativeLgbmFit,
-    OnlineExpertConfig, OnlineExpertMethod, OnlineExpertOutput, OnlineLossKind, PrefixGrams,
-    ResearchLgbmFit, ResearchLgbmParams, fit_linear_window, fit_native_columns,
-    fit_predict_research, is_multiclass_objective, live_weights_as_of, post_zscore_plane,
-    predict_online_live_row, project_bounded_simplex, purged_date_tscv_splits, run_online_expert,
-    solve_cd_gram, solve_ridge_gram, training_allocation, transform_and_impute_cs_row,
+pub use error::{StratError, StratStage};
+pub use lgbm::FeatureColumnSource;
+pub use lgbm::booster::{
+    FittedLgbmPredictor, NativeLgbmFit, ResearchLgbmFit, fit_native_columns, fit_native_lightgbm,
+    fit_predict_research, predict_booster_bytes,
+};
+pub use lgbm::ffi::{FEATURE_BLOCK_ROWS, training_allocation};
+pub use lgbm::params::{
+    LgbmTrainingDecl, NATIVE_LGBM_PACKAGE_VERSION, ResearchLgbmParams, is_multiclass_objective,
+    native_lightgbm_parameters,
+};
+pub use linear::{
+    GramStats, LinearModelKind, LinearWfConfig, LinearWindowFit, PrefixGrams, fit_linear_window,
+    post_zscore_plane, project_bounded_simplex, purged_date_tscv_splits, solve_cd_gram,
+    solve_ridge_gram,
+};
+pub use online::{
+    OnlineExpertConfig, OnlineExpertMethod, OnlineExpertOutput, OnlineLossKind, live_weights_as_of,
+    predict_online_live_row, run_online_expert,
+};
+pub use preprocess::{
+    FactorPanelView, FeatureTransformKind, ImputePolicy, transform_and_impute_cs_row,
     transform_cs_row_in_place,
 };
-pub use model::{
-    ModelContract, ModelFitInput, ModelHyperparams, ModelId, ModelInputSchema, ModelOutputKind,
-    ModelOutputSchema, ModelParams, ModelPredictInput, ModelRegistry, ModelSnapshot, ModelVersion,
-    NativeLightgbmModel, ResourceDecl,
-};
-pub use model::{fit_native_lightgbm, native_lightgbm_parameters};
-pub use synthesis::{MissingPolicy, PreviewMethod, synthesize_owner_builtin};
-pub use version::SynthesisParamVersionId;
-pub use weight::{AdjustmentTrigger, BuiltinPayload, WeightAdjustmentRecord, WeightVersion};
+pub use synthesis::{MissingPolicy, PreviewMethod, preview, preview_ext};

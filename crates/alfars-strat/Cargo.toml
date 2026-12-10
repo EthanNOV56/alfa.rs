@@ -10,19 +10,13 @@ repository.workspace = true
 [dependencies]
 alfars-contracts.workspace = true
 alfars-core.workspace = true
-alfars-data.workspace = true
 alfars-expr.workspace = true
-alfars-persistence.workspace = true
 lightgbm3.workspace = true
 lightgbm3-sys.workspace = true
 nalgebra.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-alfars-data = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true
 
 [lints]
 workspace = true

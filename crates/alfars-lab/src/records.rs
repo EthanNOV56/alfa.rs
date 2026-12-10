@@ -28,7 +28,7 @@ use alfars_expr::legacy::qcut::{
     FactorFormationPolicy, FactorWeightMatrix, FactorWeightSubject, QcutFormationState, QcutLabels,
 };
 use alfars_expr::legacy::registry::FactorRegistry;
-use alfars_strat::{MissingAction, MissingHandling, SynthesisMethod};
+use alfars_strat::legacy::factor_warehouse::{MissingAction, MissingHandling, SynthesisMethod};
 
 /// One historical revision in a flat DataVersion predecessor chain.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

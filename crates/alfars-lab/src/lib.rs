@@ -58,6 +58,7 @@ pub mod scheduler;
 mod security_code_history_real;
 mod strat_catalog;
 mod strat_catalog_source;
+mod strat_feature_columns;
 pub mod strat_label;
 mod strat_lgbm_research;
 mod strat_library;
@@ -217,7 +218,7 @@ pub use scheduler::{encode_portfolio_request_envelope, portfolio_request_from_ta
 pub enum Report {
     Reservation(alfars_expr::legacy::registry::FactorReservation),
     Diag(DiagReport),
-    Strat(alfars_strat::StratRecord),
+    Strat(alfars_strat::legacy::factor_warehouse::StratRecord),
     Opt(crate::OptRunRecord),
     Book(crate::records::BookRecord),
     LegacyPortfolio(crate::records::PortfolioRecord),
@@ -354,7 +355,12 @@ pub struct AlfarsLab {
         String,
         std::sync::Arc<alfars_data::legacy::research::factor_inputs::DailyFactorInputs>,
     )>,
-    strat_models: Mutex<alfars_strat::ModelRegistry>,
+    strat_model_versions: Mutex<
+        HashMap<
+            alfars_strat::legacy::factor_warehouse::ModelId,
+            Vec<alfars_strat::legacy::factor_warehouse::ModelVersion>,
+        >,
+    >,
     capital: Option<f64>,
     next_plan: u64,
     next_session: u64,
@@ -464,7 +470,7 @@ impl AlfarsLab {
             alfars_core::ids::StorageHandle::new(0),
             "closed".into(),
         ));
-        self.strat_models = Mutex::new(alfars_strat::ModelRegistry::new());
+        self.strat_model_versions = Mutex::new(HashMap::new());
         self.registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
         self.tags = FactorTagStore::new();
         self.graphs.clear();
@@ -490,10 +496,6 @@ impl AlfarsLab {
         // cr-055: reload the persisted research epoch (cutoff, generation,
         // data_range) — epoch continuity across process restarts.
         let (cutoff, generation, data_range, epoch_load_error) = Self::load_epoch(&persistence);
-        let strat_models = alfars_strat::ModelRegistry::with_named(
-            alfars_strat::native_lightgbm_model_id(),
-            Box::new(alfars_strat::NativeLightgbmModel::new(persistence.clone())),
-        );
         Self {
             closed: false,
             clock,
@@ -519,7 +521,7 @@ impl AlfarsLab {
             factor_warehouse: None,
             factor_research_profile: None,
             onboarding_inputs: None,
-            strat_models: Mutex::new(strat_models),
+            strat_model_versions: Mutex::new(HashMap::new()),
             capital: None,
             next_plan: 1,
             next_session: 1,
@@ -579,7 +581,7 @@ impl AlfarsLab {
             factor_warehouse: None,
             factor_research_profile: None,
             onboarding_inputs: None,
-            strat_models: Mutex::new(alfars_strat::ModelRegistry::new()),
+            strat_model_versions: Mutex::new(HashMap::new()),
             capital: None,
             next_plan: 1,
             next_session: 1,
@@ -2349,8 +2351,10 @@ impl AlfarsLab {
                     ));
                 }
                 if let Some(json) = artifact.strip_prefix("strat:") {
-                    let rec: alfars_strat::StratRecord = serde_json::from_str(json)
-                        .map_err(|e| LabError::Internal(format!("strat artifact invalid: {e}")))?;
+                    let rec: alfars_strat::legacy::factor_warehouse::StratRecord =
+                        serde_json::from_str(json).map_err(|e| {
+                            LabError::Internal(format!("strat artifact invalid: {e}"))
+                        })?;
                     return Ok(Report::Strat(rec));
                 }
                 if let Some(json) = artifact.strip_prefix("diag:") {

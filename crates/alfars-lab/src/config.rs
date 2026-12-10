@@ -5,7 +5,7 @@ use crate::scheduler::{ErrorClass, RetryPolicy, TaskId, TaskKind, TaskSpec};
 use alfars_contracts::alpha::signal::SignalMapping;
 use alfars_contracts::domain_ids::expr::FactorReleaseId;
 use alfars_core::time::Duration;
-use alfars_strat::SynthesisMethod;
+use alfars_strat::legacy::factor_warehouse::SynthesisMethod;
 
 fn retry() -> RetryPolicy {
     RetryPolicy {

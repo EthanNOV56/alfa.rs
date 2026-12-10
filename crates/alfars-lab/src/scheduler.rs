@@ -55,7 +55,7 @@ use super::records::{
 use alfars_contracts::alpha::signal::SignalMapping;
 use alfars_portfolio::PositionSemantics;
 use alfars_portfolio::{RebalancePlan, TargetPosition};
-use alfars_strat::{StratContract, SynthesisMethod};
+use alfars_strat::legacy::factor_warehouse::{LegacyStratContract, SynthesisMethod};
 
 use alfars_mine::{
     MineExternalCompletionDecl, MineExternalSourceId, MineInputCheckpoint, MinePhase,
@@ -1280,7 +1280,7 @@ pub fn run_strat(inputs: &[String], registry: &FactorRegistry) -> Result<String,
         .map_err(|e| LabError::Internal(format!("mapping json invalid: {e}")))?;
     let sampling = super::records::default_sampling();
     let missing = super::records::default_missing();
-    let contract = StratContract::new(
+    let contract = LegacyStratContract::new(
         method.clone(),
         mapping.clone(),
         sampling,
@@ -7123,7 +7123,7 @@ mod tests {
     use alfars_executor::FactorLag;
     use alfars_expr::legacy::registry::{DependencyGraph, FactorRegistry};
     use alfars_mine::MineScoreEvidence;
-    use alfars_strat::SynthesisMethod;
+    use alfars_strat::legacy::factor_warehouse::{BuiltinMethod, SynthesisMethod};
     use serde_json::json;
     use sha2::Digest;
 
@@ -8322,7 +8322,7 @@ mod tests {
 
     #[test]
     fn lab_strat_run_rejects_unadmitted_release() {
-        let method = SynthesisMethod::Builtin(alfars_strat::BuiltinMethod::EqualWeight);
+        let method = SynthesisMethod::Builtin(BuiltinMethod::EqualWeight);
         let mapping = SignalMapping::new(
             MappingShape::Linear {
                 slope: 1.0,

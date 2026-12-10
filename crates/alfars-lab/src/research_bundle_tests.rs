@@ -14,7 +14,7 @@ use alfars_core::ids::StorageHandle;
 use alfars_core::time::{FrozenClock, Timestamp};
 use alfars_executor::AccountBacktestRecord;
 use alfars_persistence::{PersistenceLimits, ResearchLocalPersistenceConfig};
-use alfars_strat::StratRecord;
+use alfars_strat::legacy::factor_warehouse::StratRecord;
 
 use super::super::research_bundle_transport::{
     ResearchBundleArchiveMember, ValidatedResearchBundleArchive, read_validate_bundle,

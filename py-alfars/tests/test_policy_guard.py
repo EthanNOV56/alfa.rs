@@ -149,9 +149,36 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-mine",
         "alfars-py",
         "alfars-risk",
-        "alfars-strat",
         "alfars-warehouse",
     ]
+    assert cfg["architecture"]["legacy_quarantine"][
+        "alfars_strat::legacy::factor_warehouse"
+    ] == [
+        "alfars",
+        "alfars-diag",
+        "alfars-lab",
+        "alfars-py",
+    ]
+    assert "alfars_strat::legacy::factor_warehouse" not in cfg["architecture"].get(
+        "legacy_internal_seams", {}
+    )
+    assert set(
+        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-strat/src/legacy"]
+    ) == {
+        "FactorPanelView",
+        "FittedLgbmPredictor",
+        "LgbmTrainingDecl",
+        "LinearWfConfig",
+        "MissingPolicy",
+        "OnlineExpertConfig",
+        "PrefixGrams",
+        "PreviewMethod",
+        "ResearchLgbmParams",
+        "StratError",
+        "StratStage",
+    }
+    assert "crates/alfars-strat/src/lgbm/ffi.rs" in cfg["unsafe_audit"]["allowed_files"]
+    assert "crates/alfars-strat/src/model/gbdt_blocks.rs" not in cfg["unsafe_audit"]["allowed_files"]
     assert "alfars_data::legacy::execution" not in cfg["architecture"].get(
         "legacy_internal_seams", {}
     )

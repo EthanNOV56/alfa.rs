@@ -7,6 +7,10 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use alfars_core::time::TradingDate;
+use alfars_strat::legacy::factor_warehouse::{
+    BuiltinMethod, NATIVE_LGBM_MODEL_ID, StratBenchmarkDecl, StratPreparation, StratRecord,
+    StratRunRequest, SynthesisMethod, native_lightgbm_model_id,
+};
 
 use super::factor::PyFactor;
 use super::factor_warehouse::{format_factor_research_range, parse_factor_research_range};
@@ -20,7 +24,7 @@ use super::conversions::*;
 #[pyclass(name = "SynthesizeConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PySynthesizeConfig {
-    pub(super) inner: alfars_strat::StratRunRequest,
+    pub(super) inner: StratRunRequest,
 }
 
 pub(super) fn exact_py_dict_keys(
@@ -59,22 +63,12 @@ where
         .map_err(|_| PyTypeError::new_err(format!("{label}.{key} has the wrong type")))
 }
 
-pub(super) fn strat_method_name(method: &alfars_strat::SynthesisMethod) -> &'static str {
+pub(super) fn strat_method_name(method: &SynthesisMethod) -> &'static str {
     match method {
-        alfars_strat::SynthesisMethod::Builtin(alfars_strat::BuiltinMethod::EqualWeight) => {
-            "equal_weight"
-        }
-        alfars_strat::SynthesisMethod::Builtin(alfars_strat::BuiltinMethod::ICWeighted {
-            ..
-        }) => "ic_weighted",
-        alfars_strat::SynthesisMethod::Builtin(
-            alfars_strat::BuiltinMethod::InverseVolatility { .. },
-        ) => "inverse_volatility",
-        alfars_strat::SynthesisMethod::Model(id)
-            if id.as_str() == alfars_strat::NATIVE_LGBM_MODEL_ID =>
-        {
-            "lgbm"
-        }
+        SynthesisMethod::Builtin(BuiltinMethod::EqualWeight) => "equal_weight",
+        SynthesisMethod::Builtin(BuiltinMethod::ICWeighted { .. }) => "ic_weighted",
+        SynthesisMethod::Builtin(BuiltinMethod::InverseVolatility { .. }) => "inverse_volatility",
+        SynthesisMethod::Model(id) if id.as_str() == NATIVE_LGBM_MODEL_ID => "lgbm",
         _ => "unsupported",
     }
 }
@@ -147,21 +141,14 @@ impl PySynthesizeConfig {
         let (method, lgbm) = match method.as_str() {
             "equal_weight" => {
                 exact_py_dict_keys(method_params, &[], &[], "method_params")?;
-                (
-                    alfars_strat::SynthesisMethod::Builtin(
-                        alfars_strat::BuiltinMethod::EqualWeight,
-                    ),
-                    None,
-                )
+                (SynthesisMethod::Builtin(BuiltinMethod::EqualWeight), None)
             }
             "ic_weighted" => {
                 exact_py_dict_keys(method_params, &[], &[], "method_params")?;
                 (
-                    alfars_strat::SynthesisMethod::Builtin(
-                        alfars_strat::BuiltinMethod::ICWeighted {
-                            lookback_days: None,
-                        },
-                    ),
+                    SynthesisMethod::Builtin(BuiltinMethod::ICWeighted {
+                        lookback_days: None,
+                    }),
                     None,
                 )
             }
@@ -173,25 +160,23 @@ impl PySynthesizeConfig {
                     "method_params",
                 )?;
                 (
-                    alfars_strat::SynthesisMethod::Builtin(
-                        alfars_strat::BuiltinMethod::InverseVolatility {
-                            lookback_days: required_py_item(
-                                method_params,
-                                "lookback_days",
-                                "method_params",
-                            )?,
-                            min_observations: required_py_item(
-                                method_params,
-                                "min_observations",
-                                "method_params",
-                            )?,
-                            volatility_floor: required_py_item(
-                                method_params,
-                                "volatility_floor",
-                                "method_params",
-                            )?,
-                        },
-                    ),
+                    SynthesisMethod::Builtin(BuiltinMethod::InverseVolatility {
+                        lookback_days: required_py_item(
+                            method_params,
+                            "lookback_days",
+                            "method_params",
+                        )?,
+                        min_observations: required_py_item(
+                            method_params,
+                            "min_observations",
+                            "method_params",
+                        )?,
+                        volatility_floor: required_py_item(
+                            method_params,
+                            "volatility_floor",
+                            "method_params",
+                        )?,
+                    }),
                     None,
                 )
             }
@@ -229,7 +214,7 @@ impl PySynthesizeConfig {
                 )
                 .map_err(|error| PyValueError::new_err(error.to_string()))?;
                 (
-                    alfars_strat::SynthesisMethod::Model(alfars_strat::native_lightgbm_model_id()),
+                    SynthesisMethod::Model(native_lightgbm_model_id()),
                     Some(declaration),
                 )
             }
@@ -250,7 +235,7 @@ impl PySynthesizeConfig {
             &[],
             "benchmark_params",
         )?;
-        let benchmark = alfars_strat::StratBenchmarkDecl {
+        let benchmark = StratBenchmarkDecl {
             inverse_volatility_lookback_days: required_py_item(
                 benchmark_params,
                 "inverse_volatility_lookback_days",
@@ -272,7 +257,7 @@ impl PySynthesizeConfig {
                 "benchmark_params",
             )?,
         };
-        let inner = alfars_strat::StratRunRequest {
+        let inner = StratRunRequest {
             release_ids,
             method,
             lgbm,
@@ -316,7 +301,7 @@ impl PySynthesizeConfig {
 #[pyclass(name = "StratPreparation", from_py_object)]
 #[derive(Clone)]
 pub struct PyStratPreparation {
-    pub(super) inner: alfars_strat::StratPreparation,
+    pub(super) inner: StratPreparation,
 }
 
 #[pymethods]
@@ -403,7 +388,7 @@ impl PyStratBenchmarkComparison {
 #[pyclass(name = "Strat", from_py_object)]
 #[derive(Clone)]
 pub struct PyStrat {
-    pub(super) inner: alfars_strat::StratRecord,
+    pub(super) inner: StratRecord,
 }
 
 #[pyclass(name = "StratPreview", frozen)]

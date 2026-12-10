@@ -1,18 +1,23 @@
 //! CR-160 sampled Dataset bridge, matching the pinned safe wrapper's defaults.
 //!
-//! The unsafe boundary removes 8*training_rows*features resident raw bytes.
+//! The unsafe boundary removes `8 * training_rows * features` resident raw bytes.
 //! All buffers live through synchronous C calls; handles have single RAII owners.
-#![allow(unsafe_code)]
+#![allow(
+    unsafe_code,
+    reason = "LightGBM C-API FFI bridge with RAII Dataset and Training handles"
+)]
 
 use std::ffi::{CStr, CString};
-use std::ops::Range;
 use std::ptr;
 
 use lightgbm3_sys as ffi;
 
-use super::columns::{FEATURE_BLOCK_ROWS, FeatureColumns};
-use super::gbdt::{FittedLgbmPredictor, NativeLgbmFit, native_parameters};
-use crate::{LgbmTrainingDecl, StratError, StratStage};
+use super::FeatureColumnSource;
+use super::params::{LgbmTrainingDecl, native_lightgbm_parameters};
+use crate::error::{StratError, StratStage};
+
+/// Row block size used for bounded streaming prediction and dataset pushes.
+pub const FEATURE_BLOCK_ROWS: usize = 4096;
 
 fn invalid(detail: impl std::fmt::Display) -> StratError {
     StratError::Model {
@@ -58,8 +63,8 @@ impl Drop for Training<'_> {
     }
 }
 
-/// Empty parameters reproduce Dataset::from_slice, independently of Booster seed.
-pub(super) fn sample_indices(rows: i32) -> Result<Vec<i32>, StratError> {
+/// Empty parameters reproduce `Dataset::from_slice`, independently of Booster seed.
+fn sample_indices(rows: i32) -> Result<Vec<i32>, StratError> {
     let mut count = 0;
     // SAFETY: valid terminated parameters and writable count; no ownership transfer.
     checked(unsafe { ffi::LGBM_GetSampleCount(rows, c"".as_ptr(), &mut count) })?;
@@ -82,7 +87,7 @@ pub(super) fn sample_indices(rows: i32) -> Result<Vec<i32>, StratError> {
 }
 
 fn dataset(
-    columns: &FeatureColumns,
+    columns: &dyn FeatureColumnSource,
     rows: &[usize],
     labels: &[f32],
 ) -> Result<Dataset, StratError> {
@@ -112,7 +117,7 @@ fn dataset(
         column_indices
             .try_reserve_exact(samples.len())
             .map_err(invalid)?;
-        columns.gather_column(feature, &sampled_rows, |position, value| {
+        columns.gather_column(feature, &sampled_rows, &mut |position, value| {
             // Official CreateFromMat uses sampled-row-relative sparse indices.
             if value.abs() > 1e-35 || value.is_nan() {
                 column_values.push(value);
@@ -191,7 +196,7 @@ fn train(
     dataset: &Dataset,
     features: usize,
 ) -> Result<(Vec<u8>, Vec<f64>), StratError> {
-    let parameters = native_parameters(declaration)?;
+    let parameters = native_lightgbm_parameters(declaration)?;
     let iterations = parameters["num_iterations"].as_i64().unwrap_or(100);
     let encoded = parameters
         .as_object()
@@ -294,49 +299,17 @@ fn train(
     Ok((bytes, importance))
 }
 
-pub fn fit_columns(
+/// Construct C-API dataset column-by-column from `FeatureColumnSource`, train the LightGBM
+/// booster, serialize model text within `declaration.max_model_bytes_per_window`, extract gain
+/// feature importances, and drop all native training handles before returning.
+pub(super) fn train_columns_raw(
     declaration: &LgbmTrainingDecl,
-    columns: &FeatureColumns,
+    columns: &dyn FeatureColumnSource,
     rows: &[usize],
     labels: &[f32],
-    inference: Range<usize>,
-) -> Result<NativeLgbmFit, StratError> {
-    columns.validate()?;
-    native_parameters(declaration)?;
-    if inference.is_empty() || inference.end > columns.rows() {
-        return Err(invalid("empty or out-of-bounds inference range"));
-    }
+) -> Result<(Vec<u8>, Vec<f64>), StratError> {
     let dataset = dataset(columns, rows, labels)?;
-    let (model_bytes, feature_importance) = train(declaration, &dataset, columns.features())?;
-    // Release all training owners before restoring the small prediction model.
-    drop(dataset);
-    let predictor = FittedLgbmPredictor::new(&model_bytes, columns.features())?;
-    let serialized = predictor.model_text()?;
-    let restored = FittedLgbmPredictor::new(serialized.as_bytes(), columns.features())?;
-    let mut predictions = Vec::new();
-    predictions
-        .try_reserve_exact(inference.len())
-        .map_err(invalid)?;
-    for begin in (inference.start..inference.end).step_by(FEATURE_BLOCK_ROWS) {
-        let rows: Vec<_> = (begin..(begin + FEATURE_BLOCK_ROWS).min(inference.end)).collect();
-        let block = columns.read_rows(&rows)?;
-        let result = predictor.predict(&block)?;
-        let again = restored.predict(&block)?;
-        if result
-            .iter()
-            .zip(again)
-            .any(|(a, b)| a.to_bits() != b.to_bits())
-        {
-            return Err(invalid("model/prediction restart mismatch"));
-        }
-        predictions.extend(result);
-    }
-    columns.validate()?;
-    Ok(NativeLgbmFit {
-        model_bytes,
-        predictions,
-        feature_importance,
-    })
+    train(declaration, &dataset, columns.features())
 }
 
 /// Logical owned bytes, excluding undocumented native allocator overhead (A-33).
@@ -365,26 +338,89 @@ pub fn training_allocation(rows: usize, features: usize, histogram_mb: usize) ->
 }
 
 #[cfg(test)]
-pub(super) fn verify_native_error_cleanup(
-    columns: &FeatureColumns,
-    rows: &[usize],
-    labels: &[f32],
-) {
-    let owned = dataset(columns, rows, labels).unwrap();
-    // The fault is an invalid C API field name, not a fabricated financial row.
-    // SAFETY: original finite labels and exact valid Dataset row count; the
-    // unsupported name must return a C error while both buffers remain owned.
-    let code = unsafe {
-        ffi::LGBM_DatasetSetField(
-            owned.0,
-            c"unsupported-field".as_ptr(),
-            labels.as_ptr().cast(),
-            labels.len() as i32,
-            ffi::C_API_DTYPE_FLOAT32 as i32,
-        )
-    };
-    assert!(checked(code).is_err());
-    drop(owned);
-    let successor = dataset(columns, rows, labels).unwrap();
-    drop(successor);
+mod tests {
+    use super::*;
+
+    struct MemoryColumns {
+        cols: Vec<Vec<f64>>,
+        rows: usize,
+    }
+
+    impl FeatureColumnSource for MemoryColumns {
+        fn features(&self) -> usize {
+            self.cols.len()
+        }
+
+        fn rows(&self) -> usize {
+            self.rows
+        }
+
+        fn validate(&self) -> Result<(), StratError> {
+            Ok(())
+        }
+
+        fn gather_column(
+            &self,
+            feature: usize,
+            rows: &[usize],
+            consume: &mut dyn FnMut(usize, f64),
+        ) -> Result<(), StratError> {
+            let col = self
+                .cols
+                .get(feature)
+                .ok_or_else(|| invalid("feature oob"))?;
+            for (pos, &row) in rows.iter().enumerate() {
+                let value = *col.get(row).ok_or_else(|| invalid("row oob"))?;
+                consume(pos, value);
+            }
+            Ok(())
+        }
+
+        fn read_rows(&self, rows: &[usize]) -> Result<Vec<f64>, StratError> {
+            let mut out = Vec::with_capacity(rows.len() * self.cols.len());
+            for &row in rows {
+                for col in &self.cols {
+                    out.push(*col.get(row).ok_or_else(|| invalid("row oob"))?);
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn native_ffi_error_raii_cleanup_and_allocation_bounds_offline() {
+        let rows: Vec<usize> = (0..128).collect();
+        let col0: Vec<f64> = (0..128).map(|i| i as f64 / 128.0).collect();
+        let col1: Vec<f64> = (0..128).map(|i| (i % 7) as f64).collect();
+        let labels: Vec<f32> = (0..128)
+            .map(|i| (i as f32 / 128.0) + (i % 7) as f32 * 0.05)
+            .collect();
+        let cols = MemoryColumns {
+            cols: vec![col0, col1],
+            rows: 128,
+        };
+        let owned = dataset(&cols, &rows, &labels).unwrap();
+        // SAFETY: valid finite labels and exact row count; invalid field name must fail cleanly.
+        let code = unsafe {
+            ffi::LGBM_DatasetSetField(
+                owned.0,
+                c"unsupported-field".as_ptr(),
+                labels.as_ptr().cast(),
+                labels.len() as i32,
+                ffi::C_API_DTYPE_FLOAT32 as i32,
+            )
+        };
+        assert!(checked(code).is_err());
+        drop(owned);
+        let successor = dataset(&cols, &rows, &labels).unwrap();
+        drop(successor);
+
+        let sample = sample_indices(128).unwrap();
+        assert_eq!(sample.len(), 128);
+        assert!(sample.windows(2).all(|pair| pair[0] < pair[1]));
+
+        assert!(training_allocation(128, 2, 32).is_some());
+        assert!(training_allocation(usize::MAX, 2, 32).is_none());
+        assert!(training_allocation(128, 0, 32).is_none());
+    }
 }

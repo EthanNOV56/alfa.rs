@@ -1,17 +1,30 @@
+//! Pure alpha-modeling error taxonomy and pipeline stage identifiers (zero internal deps).
+
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StratStage {
+    OwnerReplay,
+    InputMaterialization,
+    BuiltinFit,
+    NativeTraining,
+    ModelPersistence,
+    SignalAssembly,
+    OwnerEncoding,
+    DiagComparison,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StratError {
     FitInput {
-        detail: String,
-    },
-    WeightConflict {
         detail: String,
     },
     Model {
         detail: String,
     },
-    UnknownModel(crate::model::ModelId),
     InvalidRequest {
         detail: String,
     },
@@ -28,7 +41,7 @@ pub enum StratError {
     ResourceLimit {
         requested: u64,
         limit: u64,
-        stage: crate::StratStage,
+        stage: StratStage,
     },
     Internal {
         detail: String,

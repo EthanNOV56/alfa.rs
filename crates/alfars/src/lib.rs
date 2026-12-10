@@ -41,7 +41,7 @@ mod b23_public_surface_tests {
 
     use crate::book::OptRunId;
     use crate::lab::{AlfarsLab, LabError, OptRunRecord};
-    use crate::strat::StratRecord;
+    use crate::strat::legacy::factor_warehouse::StratRecord;
     use crate::{
         ResearchBundleImportReceipt, ResearchBundleLimits, ResearchBundleManifest,
         ResearchBundleRoot, ResearchBundleRootRecord,

@@ -3,8 +3,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
 use super::{LabError, invalid, resource};
+use crate::strat_feature_columns::FeatureColumns;
 use alfars_diag::FactorLabelEvidence;
-use alfars_strat::FeatureColumns;
 
 const IO_BYTES: usize = 64 * 1024;
 

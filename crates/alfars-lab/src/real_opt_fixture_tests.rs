@@ -309,9 +309,11 @@ max_task_allocation_bytes = 2147483648
         32 * 1024 * 1024,
     )
     .expect("construct pinned native LightGBM declaration");
-    let strat_request = alfars_strat::StratRunRequest {
+    let strat_request = alfars_strat::legacy::factor_warehouse::StratRunRequest {
         release_ids: release_ids.clone(),
-        method: alfars_strat::SynthesisMethod::Model(alfars_strat::native_lightgbm_model_id()),
+        method: alfars_strat::legacy::factor_warehouse::SynthesisMethod::Model(
+            alfars_strat::legacy::factor_warehouse::native_lightgbm_model_id(),
+        ),
         lgbm: Some(lgbm),
         fit_window: alfars_core::time::DateRange::new(
             alfars_core::time::Date::from_civil(2024, 1, 2).expect("valid fit start"),
@@ -328,7 +330,7 @@ max_task_allocation_bytes = 2147483648
             None,
             alfars_contracts::alpha::signal::SignConvention::AsIs,
         ),
-        benchmark: alfars_strat::StratBenchmarkDecl {
+        benchmark: alfars_strat::legacy::factor_warehouse::StratBenchmarkDecl {
             inverse_volatility_lookback_days: 8,
             inverse_volatility_min_observations: 5,
             inverse_volatility_floor: 1e-6,

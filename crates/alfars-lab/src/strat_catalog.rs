@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use super::factor_library::{LibraryDefinition, LibraryDirection};
 use super::strat_catalog_source::{CatalogInputs, CatalogSource};
+use super::strat_feature_columns::FeatureColumns;
 use super::strat_lgbm_research::check_label_version;
 use super::strat_lgbm_research::library::{library_labels, preflight_library_features};
 use super::strat_lgbm_research::parallel::{
@@ -239,7 +240,7 @@ fn visited_correlations(
 
 fn correlation_batch(
     pool: &ResearchPool,
-    columns: &alfars_strat::FeatureColumns,
+    columns: &FeatureColumns,
     values: &[f64],
     sorted: &[u32],
     peers: &[usize],
@@ -636,8 +637,8 @@ impl AlfarsLab {
             workers,
             max_task_allocation_bytes as u64,
         )?;
-        let mut columns = alfars_strat::FeatureColumns::new(&warehouse_root, rows, work.len())
-            .map_err(LabError::Strat)?;
+        let mut columns =
+            FeatureColumns::new(&warehouse_root, rows, work.len()).map_err(LabError::Strat)?;
         let context = self
             .research_ctx()
             .ok_or_else(|| invalid("research cutoff is required"))?;
@@ -953,279 +954,290 @@ impl AlfarsLab {
     }
 }
 
-#[test]
-#[ignore = "requires authentic factor planes retained by the ranked consumer witness"]
-fn research_parallel_correlation_real() {
-    let root = std::path::PathBuf::from(
-        std::env::var_os("ALFARS_TEST_RANKED_CATALOG_ORACLE_DIR").unwrap(),
-    );
-    let output = std::path::PathBuf::from(std::env::var_os("ALFARS_TEST_PARALLEL_OUTPUT").unwrap());
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(root.join("metadata.json")).unwrap()).unwrap();
-    let features = metadata["features"].as_array().unwrap();
-    let rows = metadata["dates"].as_array().unwrap().len()
-        * metadata["instruments"].as_array().unwrap().len();
-    let retained = (rows * (features.len() * 12 + 40) + METADATA_BYTES) as u64;
-    let cap = 512 * 1024 * 1024;
-    let mut columns = alfars_strat::FeatureColumns::new(&output, rows, features.len() + 1).unwrap();
-    let originals = features
-        .iter()
-        .map(|feature| {
-            let bytes = std::fs::read(root.join(feature["values_file"].as_str().unwrap())).unwrap();
-            assert_eq!(bytes.len(), rows * 8);
-            bytes
-                .chunks_exact(8)
-                .map(|bytes| f64::from_le_bytes(bytes.try_into().unwrap()))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    for (i, values) in originals.iter().enumerate() {
-        columns.write_column(i, values.iter().copied()).unwrap();
-    }
-    // Real values, with deliberately absent order metadata for the failure probe.
-    columns
-        .write_column(features.len(), originals[0].iter().copied())
-        .unwrap();
-    columns.seal().unwrap();
-    let orders = originals
-        .iter()
-        .map(|values| sorted_finite(values).unwrap())
-        .collect::<Vec<_>>();
-    for (i, order) in orders.iter().enumerate() {
-        columns.write_order(i, order).unwrap();
-    }
-    let peers = (0..features.len()).collect::<Vec<_>>();
-    let pool = ResearchPool::new(Workers::for_test(8), retained, cap).unwrap();
-    let mut report = Vec::new();
-    let mut left = filled(rows, f64::NAN).unwrap();
-    let mut right = filled(rows, f64::NAN).unwrap();
-    for (i, values) in originals.iter().enumerate() {
-        let parallel = correlation_batch(&pool, &columns, values, &orders[i], &peers).unwrap();
-        assert_eq!(parallel.len(), peers.len());
-        for (j, actual) in parallel.into_iter().enumerate() {
-            let expected = pair_correlation(
-                values,
-                &orders[i],
-                &originals[j],
-                &orders[j],
-                &mut left,
-                &mut right,
-            );
-            let actual = actual.unwrap();
-            assert_eq!(
-                (actual.0.map(f64::to_bits), actual.1),
-                (expected.0.map(f64::to_bits), expected.1)
-            );
-            report.push(
-                serde_json::json!({"left":i,"right":j,"statistic":actual.0,"pairs":actual.1}),
-            );
-        }
-    }
-    let error_batch = correlation_batch(
-        &pool,
-        &columns,
-        &originals[0],
-        &orders[0],
-        &[0, features.len()],
-    )
-    .unwrap();
-    assert_eq!(error_batch[0].as_ref().unwrap().0, Some(1.0));
-    assert!(
-        error_batch[1]
-            .as_ref()
-            .unwrap_err()
-            .to_string()
-            .contains("unwritten sorted order")
-    );
-    assert_eq!(visited_correlations(error_batch, 0.70).unwrap().len(), 1);
-    let early_error = correlation_batch(
-        &pool,
-        &columns,
-        &originals[0],
-        &orders[0],
-        &[features.len(), 0],
-    )
-    .unwrap();
-    assert!(visited_correlations(early_error, 0.70).is_err());
-    // Separate authentic immutable factor arrays under coexisting local pools.
-    let other_pool = ResearchPool::new(Workers::for_test(1), retained, cap).unwrap();
-    let other = correlation_batch(&other_pool, &columns, &originals[1], &orders[1], &[0]).unwrap();
-    assert_eq!(
-        other[0].as_ref().unwrap(),
-        &pair_correlation(
-            &originals[1],
-            &orders[1],
-            &originals[0],
-            &orders[0],
-            &mut left,
-            &mut right
-        )
-    );
-    drop(other_pool);
-    assert!(correlation_batch(&pool, &columns, &originals[0], &orders[0], &[0, 0]).is_err());
-    let (peak_active, peak_grant) = pool.measurements();
-    assert!(peak_active > 1);
-    assert!(peak_grant <= cap);
-    let report = serde_json::json!({"results":report,"rows":rows,"peak_active":peak_active,"peak_grant":peak_grant,"cap":cap,
-        "ordered_error":true,"duplicate_readers_rejected":true,
-        "later_error_discarded":true,"earlier_error_propagated":true,"separate_immutable_inputs":true});
-    serde_json::to_writer_pretty(
-        std::fs::File::create(output.join("parallel-correlation.json")).unwrap(),
-        &report,
-    )
-    .unwrap();
-    println!("PARALLEL_CORRELATION_REAL {report}");
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-#[ignore = "requires genuine catalog oracle files and independent SciPy correlation references"]
-fn strat_catalog_correlation_real_witness() {
-    let directory =
-        std::path::PathBuf::from(std::env::var_os("ALFARS_TEST_LGBM_CATALOG_ORACLE_DIR").unwrap());
-    let read_json = |path: &std::path::Path| -> serde_json::Value {
-        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-    };
-    let metadata = read_json(&directory.join("metadata.json"));
-    let run = directory.parent().unwrap();
-    let selection = read_json(&run.join("catalog-real-fixture/selection.json"));
-    let references = read_json(&run.join("catalog-correlation-accuracy.json"));
-    assert_eq!(metadata["plan_id"], selection["plan_id"]);
-    assert_eq!(metadata["selection_window"], selection["selection_window"]);
-    assert_eq!(metadata["source_identity"], selection["source_identity"]);
-    assert_eq!(metadata["lag_sessions"], 1);
-    let features = metadata["features"].as_array().unwrap();
-    assert_eq!(features.len(), 6);
-    let days = metadata["dates"].as_array().unwrap();
-    let width = metadata["instruments"].as_array().unwrap().len();
-    let cells = days.len().checked_mul(width).unwrap();
-    let membership =
-        std::fs::read(directory.join(metadata["participation_file"].as_str().unwrap())).unwrap();
-    assert_eq!(membership.len(), cells);
-    assert!(membership.iter().all(|value| *value <= 1));
-    let start = selection["selection_window"]["start"].as_i64().unwrap();
-    let end = selection["selection_window"]["end"].as_i64().unwrap();
-    assert!(
-        end < alfars_core::time::Date::from_civil(2020, 1, 1)
-            .unwrap()
-            .days() as i64
-    );
-    let rows = (0..cells)
-        .filter(|cell| {
-            let day = days[*cell / width].as_i64().unwrap();
-            day >= start && day <= end && membership[*cell] == 1
-        })
-        .collect::<Vec<_>>();
-    // Compact values/orders, row indices, two ranks, a sign transform, and one
-    // streamed-file decode coexist; no lake or source acquisition is needed.
-    let estimate = rows.len() * (features.len() * 12 + 32) + cells * 9 + 16 * 1024 * 1024;
-    assert!(
-        estimate <= 200 * 1024 * 1024,
-        "real witness exceeds its 200 MiB allowance"
-    );
-    let mut columns = BTreeMap::new();
-    for feature in features {
-        let index = columns.len();
-        let saved = &selection["selected"][index];
-        assert_eq!(feature["definition_id"], saved["definition_id"]);
-        assert_eq!(
-            metadata["selected_definition_ids"][index],
-            saved["definition_id"]
+    #[test]
+    #[ignore = "requires authentic factor planes retained by the ranked consumer witness"]
+    fn research_parallel_correlation_real() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("ALFARS_TEST_RANKED_CATALOG_ORACLE_DIR").unwrap(),
         );
-        let bytes =
-            std::fs::read(directory.join(feature["values_file"].as_str().unwrap())).unwrap();
-        let missing =
-            std::fs::read(directory.join(feature["missing_file"].as_str().unwrap())).unwrap();
-        assert_eq!(bytes.len(), cells * 8);
-        assert_eq!(missing.len(), cells);
-        let values = rows
+        let output =
+            std::path::PathBuf::from(std::env::var_os("ALFARS_TEST_PARALLEL_OUTPUT").unwrap());
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("metadata.json")).unwrap()).unwrap();
+        let features = metadata["features"].as_array().unwrap();
+        let rows = metadata["dates"].as_array().unwrap().len()
+            * metadata["instruments"].as_array().unwrap().len();
+        let retained = (rows * (features.len() * 12 + 40) + METADATA_BYTES) as u64;
+        let cap = 512 * 1024 * 1024;
+        let mut columns = FeatureColumns::new(&output, rows, features.len() + 1).unwrap();
+        let originals = features
             .iter()
-            .map(|cell| {
-                let value = f64::from_le_bytes(bytes[cell * 8..cell * 8 + 8].try_into().unwrap());
-                assert!(missing[*cell] <= 4);
-                assert_eq!(value.is_finite(), missing[*cell] == 0);
-                value
+            .map(|feature| {
+                let bytes =
+                    std::fs::read(root.join(feature["values_file"].as_str().unwrap())).unwrap();
+                assert_eq!(bytes.len(), rows * 8);
+                bytes
+                    .chunks_exact(8)
+                    .map(|bytes| f64::from_le_bytes(bytes.try_into().unwrap()))
+                    .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        let order = sorted_finite(&values).unwrap();
+        for (i, values) in originals.iter().enumerate() {
+            columns.write_column(i, values.iter().copied()).unwrap();
+        }
+        // Real values, with deliberately absent order metadata for the failure probe.
+        columns
+            .write_column(features.len(), originals[0].iter().copied())
+            .unwrap();
+        columns.seal().unwrap();
+        let orders = originals
+            .iter()
+            .map(|values| sorted_finite(values).unwrap())
+            .collect::<Vec<_>>();
+        for (i, order) in orders.iter().enumerate() {
+            columns.write_order(i, order).unwrap();
+        }
+        let peers = (0..features.len()).collect::<Vec<_>>();
+        let pool = ResearchPool::new(Workers::for_test(8), retained, cap).unwrap();
+        let mut report = Vec::new();
+        let mut left = filled(rows, f64::NAN).unwrap();
+        let mut right = filled(rows, f64::NAN).unwrap();
+        for (i, values) in originals.iter().enumerate() {
+            let parallel = correlation_batch(&pool, &columns, values, &orders[i], &peers).unwrap();
+            assert_eq!(parallel.len(), peers.len());
+            for (j, actual) in parallel.into_iter().enumerate() {
+                let expected = pair_correlation(
+                    values,
+                    &orders[i],
+                    &originals[j],
+                    &orders[j],
+                    &mut left,
+                    &mut right,
+                );
+                let actual = actual.unwrap();
+                assert_eq!(
+                    (actual.0.map(f64::to_bits), actual.1),
+                    (expected.0.map(f64::to_bits), expected.1)
+                );
+                report.push(
+                    serde_json::json!({"left":i,"right":j,"statistic":actual.0,"pairs":actual.1}),
+                );
+            }
+        }
+        let error_batch = correlation_batch(
+            &pool,
+            &columns,
+            &originals[0],
+            &orders[0],
+            &[0, features.len()],
+        )
+        .unwrap();
+        assert_eq!(error_batch[0].as_ref().unwrap().0, Some(1.0));
         assert!(
-            columns
-                .insert(saved["name"].as_str().unwrap().to_string(), (values, order))
-                .is_none()
+            error_batch[1]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("unwritten sorted order")
         );
+        assert_eq!(visited_correlations(error_batch, 0.70).unwrap().len(), 1);
+        let early_error = correlation_batch(
+            &pool,
+            &columns,
+            &originals[0],
+            &orders[0],
+            &[features.len(), 0],
+        )
+        .unwrap();
+        assert!(visited_correlations(early_error, 0.70).is_err());
+        // Separate authentic immutable factor arrays under coexisting local pools.
+        let other_pool = ResearchPool::new(Workers::for_test(1), retained, cap).unwrap();
+        let other =
+            correlation_batch(&other_pool, &columns, &originals[1], &orders[1], &[0]).unwrap();
+        assert_eq!(
+            other[0].as_ref().unwrap(),
+            &pair_correlation(
+                &originals[1],
+                &orders[1],
+                &originals[0],
+                &orders[0],
+                &mut left,
+                &mut right
+            )
+        );
+        drop(other_pool);
+        assert!(correlation_batch(&pool, &columns, &originals[0], &orders[0], &[0, 0]).is_err());
+        let (peak_active, peak_grant) = pool.measurements();
+        assert!(peak_active > 1);
+        assert!(peak_grant <= cap);
+        let report = serde_json::json!({"results":report,"rows":rows,"peak_active":peak_active,"peak_grant":peak_grant,"cap":cap,
+        "ordered_error":true,"duplicate_readers_rejected":true,
+        "later_error_discarded":true,"earlier_error_propagated":true,"separate_immutable_inputs":true});
+        serde_json::to_writer_pretty(
+            std::fs::File::create(output.join("parallel-correlation.json")).unwrap(),
+            &report,
+        )
+        .unwrap();
+        println!("PARALLEL_CORRELATION_REAL {report}");
     }
-    let mut left_ranks = vec![f64::NAN; rows.len()];
-    let mut right_ranks = vec![f64::NAN; rows.len()];
-    let results = references["results"].as_array().unwrap();
-    assert_eq!(results.len(), features.len() * (features.len() - 1) / 2);
-    let mut maximum = 0.0_f64;
-    for expected in results {
-        let (left, left_order) = &columns[expected["left"].as_str().unwrap()];
-        let (right, right_order) = &columns[expected["right"].as_str().unwrap()];
-        let (actual, count) = pair_correlation(
-            left,
-            left_order,
-            right,
-            right_order,
+
+    #[test]
+    #[ignore = "requires genuine catalog oracle files and independent SciPy correlation references"]
+    fn strat_catalog_correlation_real_witness() {
+        let directory = std::path::PathBuf::from(
+            std::env::var_os("ALFARS_TEST_LGBM_CATALOG_ORACLE_DIR").unwrap(),
+        );
+        let read_json = |path: &std::path::Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let metadata = read_json(&directory.join("metadata.json"));
+        let run = directory.parent().unwrap();
+        let selection = read_json(&run.join("catalog-real-fixture/selection.json"));
+        let references = read_json(&run.join("catalog-correlation-accuracy.json"));
+        assert_eq!(metadata["plan_id"], selection["plan_id"]);
+        assert_eq!(metadata["selection_window"], selection["selection_window"]);
+        assert_eq!(metadata["source_identity"], selection["source_identity"]);
+        assert_eq!(metadata["lag_sessions"], 1);
+        let features = metadata["features"].as_array().unwrap();
+        assert_eq!(features.len(), 6);
+        let days = metadata["dates"].as_array().unwrap();
+        let width = metadata["instruments"].as_array().unwrap().len();
+        let cells = days.len().checked_mul(width).unwrap();
+        let membership =
+            std::fs::read(directory.join(metadata["participation_file"].as_str().unwrap()))
+                .unwrap();
+        assert_eq!(membership.len(), cells);
+        assert!(membership.iter().all(|value| *value <= 1));
+        let start = selection["selection_window"]["start"].as_i64().unwrap();
+        let end = selection["selection_window"]["end"].as_i64().unwrap();
+        assert!(
+            end < alfars_core::time::Date::from_civil(2020, 1, 1)
+                .unwrap()
+                .days() as i64
+        );
+        let rows = (0..cells)
+            .filter(|cell| {
+                let day = days[*cell / width].as_i64().unwrap();
+                day >= start && day <= end && membership[*cell] == 1
+            })
+            .collect::<Vec<_>>();
+        // Compact values/orders, row indices, two ranks, a sign transform, and one
+        // streamed-file decode coexist; no lake or source acquisition is needed.
+        let estimate = rows.len() * (features.len() * 12 + 32) + cells * 9 + 16 * 1024 * 1024;
+        assert!(
+            estimate <= 200 * 1024 * 1024,
+            "real witness exceeds its 200 MiB allowance"
+        );
+        let mut columns = BTreeMap::new();
+        for feature in features {
+            let index = columns.len();
+            let saved = &selection["selected"][index];
+            assert_eq!(feature["definition_id"], saved["definition_id"]);
+            assert_eq!(
+                metadata["selected_definition_ids"][index],
+                saved["definition_id"]
+            );
+            let bytes =
+                std::fs::read(directory.join(feature["values_file"].as_str().unwrap())).unwrap();
+            let missing =
+                std::fs::read(directory.join(feature["missing_file"].as_str().unwrap())).unwrap();
+            assert_eq!(bytes.len(), cells * 8);
+            assert_eq!(missing.len(), cells);
+            let values = rows
+                .iter()
+                .map(|cell| {
+                    let value =
+                        f64::from_le_bytes(bytes[cell * 8..cell * 8 + 8].try_into().unwrap());
+                    assert!(missing[*cell] <= 4);
+                    assert_eq!(value.is_finite(), missing[*cell] == 0);
+                    value
+                })
+                .collect::<Vec<_>>();
+            let order = sorted_finite(&values).unwrap();
+            assert!(
+                columns
+                    .insert(saved["name"].as_str().unwrap().to_string(), (values, order))
+                    .is_none()
+            );
+        }
+        let mut left_ranks = vec![f64::NAN; rows.len()];
+        let mut right_ranks = vec![f64::NAN; rows.len()];
+        let results = references["results"].as_array().unwrap();
+        assert_eq!(results.len(), features.len() * (features.len() - 1) / 2);
+        let mut maximum = 0.0_f64;
+        for expected in results {
+            let (left, left_order) = &columns[expected["left"].as_str().unwrap()];
+            let (right, right_order) = &columns[expected["right"].as_str().unwrap()];
+            let (actual, count) = pair_correlation(
+                left,
+                left_order,
+                right,
+                right_order,
+                &mut left_ranks,
+                &mut right_ranks,
+            );
+            assert_eq!(count as u64, expected["pairs"].as_u64().unwrap());
+            let error = (actual.unwrap() - expected["reference"].as_f64().unwrap()).abs();
+            assert!(
+                error <= 1e-12,
+                "external Spearman mismatch: {expected}, error={error}"
+            );
+            maximum = maximum.max(error);
+        }
+        let (values, order) = columns.values().next().unwrap();
+        let (same, same_count) = pair_correlation(
+            values,
+            order,
+            values,
+            order,
             &mut left_ranks,
             &mut right_ranks,
         );
-        assert_eq!(count as u64, expected["pairs"].as_u64().unwrap());
-        let error = (actual.unwrap() - expected["reference"].as_f64().unwrap()).abs();
-        assert!(
-            error <= 1e-12,
-            "external Spearman mismatch: {expected}, error={error}"
+        assert!((same.unwrap() - 1.0).abs() <= 1e-12);
+        let reversed = values.iter().map(|value| -*value).collect::<Vec<_>>();
+        let reverse_order = sorted_finite(&reversed).unwrap();
+        let (reverse, reverse_count) = pair_correlation(
+            values,
+            order,
+            &reversed,
+            &reverse_order,
+            &mut left_ranks,
+            &mut right_ranks,
         );
-        maximum = maximum.max(error);
+        assert_eq!(same_count, reverse_count);
+        assert!((reverse.unwrap() + 1.0).abs() <= 1e-12);
+        let (tied, tied_order) = &columns["technical.imax_10:root"];
+        let actual_tie = tied_order
+            .windows(MIN_PAIRS)
+            .find(|group| tied[group[0] as usize] == tied[group[MIN_PAIRS - 1] as usize])
+            .unwrap();
+        let constant = actual_tie
+            .iter()
+            .map(|row| tied[*row as usize])
+            .collect::<Vec<_>>();
+        let constant_order = sorted_finite(&constant).unwrap();
+        assert_eq!(
+            pair_correlation(
+                &constant,
+                &constant_order,
+                &constant,
+                &constant_order,
+                &mut left_ranks[..MIN_PAIRS],
+                &mut right_ranks[..MIN_PAIRS]
+            ),
+            (None, MIN_PAIRS)
+        );
+        println!(
+            "REAL_CATALOG_CORRELATION comparisons={} max_abs_error={maximum:e} same={} reverse={} authentic_constant_pairs={} constant_value={}",
+            results.len(),
+            same.unwrap(),
+            reverse.unwrap(),
+            constant.len(),
+            constant[0]
+        );
     }
-    let (values, order) = columns.values().next().unwrap();
-    let (same, same_count) = pair_correlation(
-        values,
-        order,
-        values,
-        order,
-        &mut left_ranks,
-        &mut right_ranks,
-    );
-    assert!((same.unwrap() - 1.0).abs() <= 1e-12);
-    let reversed = values.iter().map(|value| -*value).collect::<Vec<_>>();
-    let reverse_order = sorted_finite(&reversed).unwrap();
-    let (reverse, reverse_count) = pair_correlation(
-        values,
-        order,
-        &reversed,
-        &reverse_order,
-        &mut left_ranks,
-        &mut right_ranks,
-    );
-    assert_eq!(same_count, reverse_count);
-    assert!((reverse.unwrap() + 1.0).abs() <= 1e-12);
-    let (tied, tied_order) = &columns["technical.imax_10:root"];
-    let actual_tie = tied_order
-        .windows(MIN_PAIRS)
-        .find(|group| tied[group[0] as usize] == tied[group[MIN_PAIRS - 1] as usize])
-        .unwrap();
-    let constant = actual_tie
-        .iter()
-        .map(|row| tied[*row as usize])
-        .collect::<Vec<_>>();
-    let constant_order = sorted_finite(&constant).unwrap();
-    assert_eq!(
-        pair_correlation(
-            &constant,
-            &constant_order,
-            &constant,
-            &constant_order,
-            &mut left_ranks[..MIN_PAIRS],
-            &mut right_ranks[..MIN_PAIRS]
-        ),
-        (None, MIN_PAIRS)
-    );
-    println!(
-        "REAL_CATALOG_CORRELATION comparisons={} max_abs_error={maximum:e} same={} reverse={} authentic_constant_pairs={} constant_value={}",
-        results.len(),
-        same.unwrap(),
-        reverse.unwrap(),
-        constant.len(),
-        constant[0]
-    );
 }

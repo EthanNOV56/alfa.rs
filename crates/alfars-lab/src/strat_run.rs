@@ -1,21 +1,24 @@
 //! CR-082 owner-complete Strat orchestration.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use alfars_contracts::alpha::signal::SignalValues;
 use alfars_core::codec::canonical_json::canonical_json_exact_len;
 use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
 use alfars_core::time::{Date, DateRange, ResearchCutoff, Timestamp, TradingDate};
-use alfars_data::PanelCore;
+use alfars_data::legacy::research::LabelMissingReason;
 use alfars_diag::{DiagEngine, StratBenchmarkComparison, StratBenchmarkComparisonInput};
 use alfars_persistence::{Checkpoint, CheckpointInsert, PersistenceError};
-use alfars_strat::{
-    BuiltinMethod, LgbmArtifactSeries, ModelHyperparams, ModelParams, ModelPredictInput,
-    ModelSnapshot, ModelVersion, OwnerFactorPanel, StratCommonLabel, StratInputSnapshot,
-    StratOwnerSynthesisRecord, StratPreparation, StratRecord, StratResourceDimensions,
-    StratResourcePlan, StratRunRequest, StratStage, StratTrainingBatch, StratTrainingLayout,
-    SynthesisMethod, synthesize_owner_builtin, train_native_lightgbm_series,
+use alfars_strat::legacy::factor_warehouse::{
+    BuiltinMethod, LgbmArtifactSeries, ModelHyperparams, ModelId, ModelParams, ModelSnapshot,
+    ModelVersion, NATIVE_LGBM_MODEL_ID, OwnerFactorPanel, StratCommonLabel, StratInputSnapshot,
+    StratLabelEvidenceView, StratOwnerSynthesisRecord, StratPreparation, StratRecord,
+    StratResourceDimensions, StratResourcePlan, StratRunRequest, StratTrainingBatch,
+    StratTrainingLayout, SynthesisMethod, SynthesisVersionGovernance, WeightVersion,
+    predict_lgbm_window, synthesize_owner_builtin, train_native_lightgbm_series,
 };
+use alfars_strat::{FactorPanelView, StratStage};
 use sha2::{Digest, Sha256};
 
 use super::{AlfarsLab, LabError};
@@ -41,11 +44,11 @@ struct ReplayedStratRequest {
 }
 
 struct ReplayedBuiltinStrat {
-    equal_version: alfars_strat::WeightVersion,
+    equal_version: WeightVersion,
     equal_signal: SignalValues,
-    ic_version: alfars_strat::WeightVersion,
+    ic_version: WeightVersion,
     ic_signal: SignalValues,
-    inverse_version: alfars_strat::WeightVersion,
+    inverse_version: WeightVersion,
     inverse_signal: SignalValues,
 }
 
@@ -422,53 +425,56 @@ fn walk_forward_windows(
     Ok(windows)
 }
 
-fn feature_panel(panels: &[OwnerFactorPanel], window: DateRange) -> Result<PanelCore, LabError> {
-    let rows = selected_rows(&panels[0].dates, window);
-    let instruments = panels[0].instruments.clone();
-    let cells = rows
-        .len()
-        .checked_mul(instruments.len())
-        .and_then(|value| value.checked_mul(panels.len()))
-        .ok_or_else(|| {
-            strat_error(alfars_strat::StratError::ResourceLimit {
-                requested: u64::MAX,
-                limit: u64::MAX - 1,
-                stage: StratStage::SignalAssembly,
-            })
-        })?;
-    let mut values = Vec::new();
-    let mut missing = Vec::new();
-    values.try_reserve_exact(cells).map_err(|_| {
-        strat_error(alfars_strat::StratError::ResourceLimit {
-            requested: cells as u64,
-            limit: cells.saturating_sub(1) as u64,
-            stage: StratStage::SignalAssembly,
-        })
-    })?;
-    missing.try_reserve_exact(cells).map_err(|_| {
-        strat_error(alfars_strat::StratError::ResourceLimit {
-            requested: cells as u64,
-            limit: cells.saturating_sub(1) as u64,
-            stage: StratStage::SignalAssembly,
-        })
-    })?;
-    for panel in panels {
-        for row in &rows {
-            let start = row * instruments.len();
-            for cell in start..start + instruments.len() {
-                values.push(panel.values[cell].unwrap_or(f64::NAN));
-                missing.push(panel.missing[cell].clone());
-            }
-        }
+fn label_missing_reason_tag(reason: LabelMissingReason) -> &'static str {
+    match reason {
+        LabelMissingReason::OutsideParticipation => "OutsideParticipation",
+        LabelMissingReason::ReturnSessionUnavailable => "ReturnSessionUnavailable",
+        LabelMissingReason::CloseMissing => "CloseMissing",
+        LabelMissingReason::PrevCloseMissing => "PrevCloseMissing",
+        LabelMissingReason::NonfiniteOrNonpositiveClose => "NonfiniteOrNonpositiveClose",
+        LabelMissingReason::NonfiniteOrNonpositivePrevClose => "NonfiniteOrNonpositivePrevClose",
     }
-    PanelCore::try_new(
-        panels.len(),
-        rows.iter().map(|row| panels[0].dates[*row]).collect(),
-        instruments,
-        values,
-        missing,
-    )
-    .map_err(|error| LabError::Internal(format!("Strat feature panel failed: {error}")))
+}
+
+fn owner_panel_views(panels: &[OwnerFactorPanel]) -> Vec<FactorPanelView<'_>> {
+    panels
+        .iter()
+        .map(|panel| FactorPanelView {
+            dates: &panel.dates,
+            instruments: &panel.instruments,
+            values: &panel.values,
+            missing: &panel.missing,
+        })
+        .collect()
+}
+
+fn record_model_version(
+    versions: &mut HashMap<ModelId, Vec<ModelVersion>>,
+    version: ModelVersion,
+) -> Result<(), LabError> {
+    if version.model.as_str() != NATIVE_LGBM_MODEL_ID {
+        return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+            detail: format!("unknown Strat model {:?}", version.model.as_str()),
+        }));
+    }
+    let chain = versions.entry(version.model.clone()).or_default();
+    if let Some(existing) = chain.iter().find(|item| item.id == version.id) {
+        if existing == &version {
+            return Ok(());
+        }
+        return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+            detail: "same model-version id has different bytes".into(),
+        }));
+    }
+    if let Some(predecessor) = version.record.supersedes()
+        && !chain.iter().any(|item| &item.id == predecessor)
+    {
+        return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+            detail: "model-version predecessor is absent".into(),
+        }));
+    }
+    chain.push(version);
+    Ok(())
 }
 
 impl AlfarsLab {
@@ -547,12 +553,45 @@ impl AlfarsLab {
             .iter()
             .map(|owner| owner.binding.deterministic_fingerprint.clone())
             .collect::<Vec<_>>();
-        let labels = replayed
+        let first_label_version = &first.binding.label.source_input_version;
+        for owner in &replayed {
+            owner.binding.label.validate().map_err(|_| {
+                strat_error(alfars_strat::StratError::OwnerMismatch {
+                    detail: "strict label owner is invalid".into(),
+                })
+            })?;
+            if &owner.binding.label.source_input_version != first_label_version {
+                return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
+                    detail: "strict labels do not share axes/panel version".into(),
+                }));
+            }
+        }
+        let missing_tag_vecs: Vec<Vec<Option<&'static str>>> = replayed
             .iter()
-            .map(|owner| owner.binding.label.clone())
-            .collect::<Vec<_>>();
+            .map(|owner| {
+                owner
+                    .binding
+                    .label
+                    .panel
+                    .missing
+                    .iter()
+                    .map(|reason| reason.map(label_missing_reason_tag))
+                    .collect()
+            })
+            .collect();
+        let label_views: Vec<StratLabelEvidenceView<'_>> = replayed
+            .iter()
+            .zip(&missing_tag_vecs)
+            .map(|(owner, tags)| StratLabelEvidenceView {
+                panel_version_fingerprint: &owner.binding.label.source_input_version.fingerprint,
+                dates: &owner.binding.label.panel.dates,
+                instruments: &owner.binding.label.panel.instruments,
+                values: &owner.binding.label.panel.values,
+                missing_reason_tags: tags,
+            })
+            .collect();
         let common_label =
-            StratCommonLabel::derive(binding_fingerprints, &labels).map_err(strat_error)?;
+            StratCommonLabel::derive(binding_fingerprints, &label_views).map_err(strat_error)?;
         let mut snapshot = StratInputSnapshot {
             format_version: 1,
             request: request.clone(),
@@ -741,7 +780,12 @@ impl AlfarsLab {
                     format!("lab.strat.model.{}", series.deterministic_fingerprint),
                     &series,
                 )?;
+                let persisted_series: LgbmArtifactSeries = load_owner(
+                    self,
+                    format!("lab.strat.model.{}", series.deterministic_fingerprint),
+                )?;
                 model_artifact_fingerprint = Some(series.deterministic_fingerprint.clone());
+                let feature_views = owner_panel_views(&replay.panels);
                 let mut combined_values = Vec::new();
                 let mut combined_missing = Vec::new();
                 let mut combined_dates = Vec::new();
@@ -793,27 +837,20 @@ impl AlfarsLab {
                     )
                     .map_err(strat_error)?;
                     predecessor = Some(version.id.clone());
-                    self.strat_models
-                        .lock()
-                        .map_err(|_| LabError::Internal("Strat model registry poisoned".into()))?
-                        .append_version(version.clone())
-                        .map_err(strat_error)?;
-                    let features = feature_panel(&replay.panels, *inference_window)?;
-                    let registry = self
-                        .strat_models
-                        .lock()
-                        .map_err(|_| LabError::Internal("Strat model registry poisoned".into()))?;
-                    let predicted = registry
-                        .resolve(model_id)
-                        .map_err(strat_error)?
-                        .predict(
-                            &ModelPredictInput {
-                                features,
-                                window: *inference_window,
-                            },
-                            &version,
-                        )
-                        .map_err(strat_error)?;
+                    {
+                        let mut versions_guard =
+                            self.strat_model_versions.lock().map_err(|_| {
+                                LabError::Internal("Strat model version store poisoned".into())
+                            })?;
+                        record_model_version(&mut versions_guard, version.clone())?;
+                    }
+                    let predicted = predict_lgbm_window(
+                        &persisted_series,
+                        &version,
+                        &feature_views,
+                        *inference_window,
+                    )
+                    .map_err(strat_error)?;
                     combined_dates.extend(predicted.rows);
                     combined_values.extend(predicted.values);
                     combined_missing.extend(predicted.missing);
@@ -954,6 +991,7 @@ impl AlfarsLab {
                         detail: "model artifact key changed on restart".into(),
                     }));
                 }
+                let feature_views = owner_panel_views(&replay.panels);
                 let mut versions = Vec::new();
                 let mut rows = Vec::new();
                 let mut values = Vec::new();
@@ -1003,26 +1041,16 @@ impl AlfarsLab {
                         ModelVersion::from_native_artifact(model_id.clone(), snapshot, governance)
                             .map_err(strat_error)?;
                     predecessor = Some(version.id.clone());
-                    let mut registry = self
-                        .strat_models
-                        .lock()
-                        .map_err(|_| LabError::Internal("Strat model registry poisoned".into()))?;
-                    registry
-                        .restore_version(version.clone())
-                        .map_err(strat_error)?;
-                    let features = feature_panel(&replay.panels, *inference_window)?;
-                    let predicted = registry
-                        .resolve(model_id)
-                        .map_err(strat_error)?
-                        .predict(
-                            &ModelPredictInput {
-                                features,
-                                window: *inference_window,
-                            },
-                            &version,
-                        )
-                        .map_err(strat_error)?;
-                    drop(registry);
+                    {
+                        let mut versions_guard =
+                            self.strat_model_versions.lock().map_err(|_| {
+                                LabError::Internal("Strat model version store poisoned".into())
+                            })?;
+                        record_model_version(&mut versions_guard, version.clone())?;
+                    }
+                    let predicted =
+                        predict_lgbm_window(&series, &version, &feature_views, *inference_window)
+                            .map_err(strat_error)?;
                     rows.extend(predicted.rows);
                     values.extend(predicted.values);
                     missing.extend(predicted.missing);
@@ -1502,10 +1530,8 @@ impl AlfarsLab {
                 .enumerate()
             {
                 let governance = match &version.record {
-                    alfars_strat::SynthesisVersionGovernance::OwnerSynthesis(governance) => {
-                        governance
-                    }
-                    alfars_strat::SynthesisVersionGovernance::Adjustment(_) => {
+                    SynthesisVersionGovernance::OwnerSynthesis(governance) => governance,
+                    SynthesisVersionGovernance::Adjustment(_) => {
                         return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
                             detail: "committed Strat model version has foreign governance".into(),
                         }));
@@ -1760,7 +1786,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(ordinal, (training_window, inference_window, rows))| {
-                    alfars_strat::LgbmWindowArtifact {
+                    alfars_strat::legacy::factor_warehouse::LgbmWindowArtifact {
                         ordinal,
                         training_window: *training_window,
                         inference_window: *inference_window,
@@ -1778,5 +1804,52 @@ mod tests {
             .validate("preparation", &declaration(), 2, 2, &windows)
             .unwrap();
         assert_eq!(series.windows.len(), windows.len());
+    }
+
+    #[test]
+    fn strat_model_version_chain_validation_exact() {
+        use alfars_contracts::domain_ids::audit::DecisionEventId;
+        use alfars_strat::legacy::factor_warehouse::{
+            SynthesisParamVersionId, native_lightgbm_model_id,
+        };
+
+        let make_ver = |supersedes: Option<SynthesisParamVersionId>, seed: u64| {
+            let gov = StratOwnerSynthesisRecord {
+                input_snapshot_fingerprint: "a".repeat(64),
+                ordered_release_decision_event_ids: vec![
+                    DecisionEventId::parse("b".repeat(64)).unwrap(),
+                    DecisionEventId::parse("c".repeat(64)).unwrap(),
+                ],
+                effective_date: TradingDate::from_days(3),
+                supersedes,
+                deterministic_fingerprint: String::new(),
+            }
+            .seal()
+            .unwrap();
+            ModelVersion::from_native_artifact(
+                native_lightgbm_model_id(),
+                ModelSnapshot::new(
+                    "test-build",
+                    DateRange::new(Date::from_days(1), Date::from_days(2)).unwrap(),
+                    ModelHyperparams::new(),
+                    seed,
+                    alfars_strat::NATIVE_LGBM_PACKAGE_VERSION,
+                    ModelParams::new(),
+                ),
+                gov,
+            )
+            .unwrap()
+        };
+
+        let mut versions = HashMap::new();
+        let first = make_ver(None, 7);
+        let second = make_ver(Some(first.id.clone()), 8);
+        record_model_version(&mut versions, first.clone()).unwrap();
+        record_model_version(&mut versions, first.clone()).unwrap(); // idempotent replay
+        record_model_version(&mut versions, second.clone()).unwrap();
+        assert_eq!(versions[&native_lightgbm_model_id()], vec![first, second]);
+
+        let foreign = make_ver(Some(SynthesisParamVersionId::new("foreign")), 9);
+        assert!(record_model_version(&mut versions, foreign).is_err());
     }
 }
