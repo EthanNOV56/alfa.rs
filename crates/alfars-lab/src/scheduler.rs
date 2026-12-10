@@ -35,13 +35,12 @@ use alfars_executor::{
 };
 use alfars_expr::OperatorRegistry;
 use alfars_expr::eval::{EvalEngine, ExprInput, PreparedEvalRequest};
-use alfars_expr::registry::{
+use alfars_expr::legacy::qcut::{factor_qcut_labels_from_panel, signed_top_bottom_weights};
+use alfars_expr::legacy::registry::{
     CheckedFactorContract, CoverageDecl, FactorContract, FactorRegistry, GateEvidence,
     MarketParams, MarketParamsDecl, PremiseDecl,
 };
-use alfars_expr::{
-    factor_qcut_labels_from_panel, parse_checked_program, signed_top_bottom_weights,
-};
+use alfars_expr::parse_checked_program;
 
 use super::error::LabError;
 use super::records::{
@@ -1230,7 +1229,7 @@ pub fn run_strat(inputs: &[String], registry: &FactorRegistry) -> Result<String,
             "StratRun release ids must be unique".into(),
         ));
     }
-    let mut common_scope: Option<alfars_expr::FactorUseScope> = None;
+    let mut common_scope: Option<alfars_expr::legacy::factor_warehouse::FactorUseScope> = None;
     let mut handles = Vec::new();
     handles
         .try_reserve_exact(release_ids.len())
@@ -5528,9 +5527,9 @@ fn run_matrix_screen_t1(
     };
     let weight_layers = (0..request.bins)
         .map(|bin| {
-            alfars_expr::factor_weight_matrix(
+            alfars_expr::legacy::qcut::factor_weight_matrix(
                 &labels,
-                alfars_expr::FactorWeightSubject::Layer { bin: bin as u32 },
+                alfars_expr::legacy::qcut::FactorWeightSubject::Layer { bin: bin as u32 },
                 u64::MAX,
             )
             .map_err(|error| factor_resource_error("matrix layer failed", error))
@@ -7121,8 +7120,7 @@ mod tests {
     use alfars_core::ids::StorageHandle;
     use alfars_core::time::FrozenClock;
     use alfars_executor::FactorLag;
-    use alfars_expr::deps::DependencyGraph;
-    use alfars_expr::registry::FactorRegistry;
+    use alfars_expr::legacy::registry::{DependencyGraph, FactorRegistry};
     use alfars_mine::MineScoreEvidence;
     use alfars_strat::{MappingShape, SignConvention, SignalMapping, SynthesisMethod};
     use serde_json::json;
@@ -10150,7 +10148,7 @@ mod tests {
         alfars_diag::StrictFactorTestBinding,
         Option<MatrixScreenRecord>,
         alfars_data::DatasetRegistry,
-        alfars_expr::FactorReleaseInput,
+        alfars_expr::legacy::factor_warehouse::FactorReleaseInput,
         OperatorRegistry,
     ) {
         strict_factor_products_real_data_source(
@@ -10177,7 +10175,7 @@ mod tests {
         alfars_diag::StrictFactorTestBinding,
         Option<MatrixScreenRecord>,
         alfars_data::DatasetRegistry,
-        alfars_expr::FactorReleaseInput,
+        alfars_expr::legacy::factor_warehouse::FactorReleaseInput,
         OperatorRegistry,
     ) {
         strict_factor_products_real_data_source_inner(
@@ -10206,7 +10204,7 @@ mod tests {
         alfars_diag::StrictFactorTestBinding,
         Option<MatrixScreenRecord>,
         alfars_data::DatasetRegistry,
-        alfars_expr::FactorReleaseInput,
+        alfars_expr::legacy::factor_warehouse::FactorReleaseInput,
         OperatorRegistry,
     ) {
         let anchor = "factor_backtest_run_signed_t2_real_data";
@@ -10406,8 +10404,9 @@ mod tests {
             dependencies: Vec::new(),
             cs_pipeline: None,
         };
-        let definition = alfars_expr::FactorDefinition::derive(&contract, &operators)
-            .expect("stable factor definition");
+        let definition =
+            alfars_expr::legacy::factor_warehouse::FactorDefinition::derive(&contract, &operators)
+                .expect("stable factor definition");
         let release_universe = PoolContract {
             base: PoolBase::Explicit(
                 symbols
@@ -10419,10 +10418,10 @@ mod tests {
             permission_floor: Permission::Full,
             mask_fingerprint: Some(mask_fingerprint),
         };
-        let release = alfars_expr::FactorRelease::derive(
+        let release = alfars_expr::legacy::factor_warehouse::FactorRelease::derive(
             &definition,
             &contract,
-            alfars_expr::UniverseSelectionDecl::from_explicit_selection(
+            alfars_expr::legacy::factor_warehouse::UniverseSelectionDecl::from_explicit_selection(
                 &env.pool
                     .resolve_explicit_selection(&release_universe)
                     .expect("Data-owned explicit-universe selection"),
@@ -10443,7 +10442,7 @@ mod tests {
             None,
         )
         .expect("stable factor release");
-        let stable_input = alfars_expr::FactorReleaseInput {
+        let stable_input = alfars_expr::legacy::factor_warehouse::FactorReleaseInput {
             contract,
             definition,
             release,
@@ -10545,7 +10544,8 @@ mod tests {
             },
             trading_constraints: alfars_executor::TradingConstraints::strict_factor(),
             schedule: alfars_executor::RebalanceSchedule::Daily,
-            formation_policy: alfars_expr::FactorFormationPolicy::LeadingUnavailablePrefixThenFail,
+            formation_policy:
+                alfars_expr::legacy::qcut::FactorFormationPolicy::LeadingUnavailablePrefixThenFail,
             price_coordinate:
                 super::super::records::FactorResearchPriceCoordinate::BackwardAdjustedFirstValid,
             cost_profile: alfars_executor::FactorCostProfile::AlphaBaseline,
@@ -11252,7 +11252,7 @@ mod tests {
             &context,
         )
         .unwrap();
-        let candidate = alfars_expr::FactorCandidate::derive(
+        let candidate = alfars_expr::legacy::factor_warehouse::FactorCandidate::derive(
             release.release.id.clone(),
             "source-aware real factor",
             ["source-aware".to_owned()],
@@ -11324,7 +11324,7 @@ mod tests {
         alfars_diag::StrictFactorTestBinding,
         Option<MatrixScreenRecord>,
         alfars_data::DatasetRegistry,
-        alfars_expr::FactorReleaseInput,
+        alfars_expr::legacy::factor_warehouse::FactorReleaseInput,
         OperatorRegistry,
     ) {
         strict_factor_products_real_data_for_expression(
@@ -11554,7 +11554,7 @@ mod tests {
             W2CohortResourcePlanInput, W2PolicyResourcePlanInput,
             W2PotentialCandidateResourceInput,
         };
-        use alfars_expr::FactorCandidate;
+        use alfars_expr::legacy::factor_warehouse::FactorCandidate;
 
         let (factor, backtest, report, binding, _, data_registry, release, operators) =
             strict_factor_products_real_data_inner(false);
@@ -13169,7 +13169,7 @@ mod tests {
             Err(LabError::ResourceLimit { .. })
         ));
         assert!(matches!(
-            alfars_expr::signed_top_bottom_weights(&record.qcut_labels, 1),
+            alfars_expr::legacy::qcut::signed_top_bottom_weights(&record.qcut_labels, 1),
             Err(alfars_expr::FactorError::ResourceLimit { .. })
         ));
     }
@@ -13197,9 +13197,9 @@ mod tests {
     #[test]
     fn factor_backtest_no_downstream_lag_symbols() {
         let (record, _) = strict_factor_products_real_data();
-        let expr_matrix = alfars_expr::factor_weight_matrix(
+        let expr_matrix = alfars_expr::legacy::qcut::factor_weight_matrix(
             &record.qcut_labels,
-            alfars_expr::FactorWeightSubject::LongShort,
+            alfars_expr::legacy::qcut::FactorWeightSubject::LongShort,
             u64::MAX,
         )
         .expect("Expr long-short matrix");

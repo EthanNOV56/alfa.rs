@@ -29,7 +29,7 @@ pub struct PackagedAdmissionEvidence {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactorPackageRelease {
-    pub input: alfars_expr::CheckedFactorReleaseInput,
+    pub input: alfars_expr::legacy::factor_warehouse::CheckedFactorReleaseInput,
     pub source_admission: PackagedAdmissionEvidence,
 }
 
@@ -62,11 +62,12 @@ impl<'de> serde::Deserialize<'de> for FactorPackageRelease {
         D: serde::Deserializer<'de>,
     {
         let wire = FactorPackageReleaseWire::deserialize(deserializer)?;
-        let input = alfars_expr::CheckedFactorReleaseInput::decode_canonical(
-            &wire.input,
-            &OperatorRegistry::platform(),
-        )
-        .map_err(|error| serde::de::Error::custom(format!("{error:?}")))?;
+        let input =
+            alfars_expr::legacy::factor_warehouse::CheckedFactorReleaseInput::decode_canonical(
+                &wire.input,
+                &OperatorRegistry::platform(),
+            )
+            .map_err(|error| serde::de::Error::custom(format!("{error:?}")))?;
         Ok(Self {
             input,
             source_admission: wire.source_admission,
@@ -261,7 +262,7 @@ mod lane6_tests {
     use crate::{AlfarsLab, ErrorClass, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec};
     use alfars_core::ids::{DatasetHandle, StorageHandle};
     use alfars_core::time::{Date, DateRange, FrozenClock, Timestamp};
-    use alfars_expr::registry::GateEvidence;
+    use alfars_expr::legacy::registry::GateEvidence;
     use alfars_persistence::PersistenceStore;
 
     fn evidence(ok: bool) -> GateEvidence {
@@ -303,38 +304,41 @@ mod lane6_tests {
 
     fn sample_release_input(
         evidence_ok: bool,
-    ) -> Result<alfars_expr::CheckedFactorReleaseInput, alfars_expr::FactorError> {
+    ) -> Result<
+        alfars_expr::legacy::factor_warehouse::CheckedFactorReleaseInput,
+        alfars_expr::FactorError,
+    > {
         let operators = OperatorRegistry::platform();
         let expression = alfars_expr::parse_checked_program("x = close; x", &operators)?;
         let raw_expression = expression.normalized().clone();
-        let contract = alfars_expr::registry::CheckedFactorContract::check(
-            alfars_expr::registry::FactorContract {
+        let contract = alfars_expr::legacy::registry::CheckedFactorContract::check(
+            alfars_expr::legacy::registry::FactorContract {
                 id: alfars_contracts::domain_ids::expr::FactorId::unassigned(),
                 expression: raw_expression.clone(),
                 output_freq: expression.root_frequency(),
-                market_params: alfars_expr::registry::MarketParamsDecl {
-                    markets: vec![alfars_expr::registry::MarketParams {
+                market_params: alfars_expr::legacy::registry::MarketParamsDecl {
+                    markets: vec![alfars_expr::legacy::registry::MarketParams {
                         market: "CN".into(),
                         params: vec![],
                         version: "cn-equity-daily".into(),
                     }],
                 },
-                coverage: alfars_expr::registry::CoverageDecl {
+                coverage: alfars_expr::legacy::registry::CoverageDecl {
                     covered_range: None,
                     min_coverage: 0.0,
                     expected_missing_ratio: 0.0,
                     changes_watch: false,
                 },
-                premise: alfars_expr::registry::PremiseDecl { premises: vec![] },
+                premise: alfars_expr::legacy::registry::PremiseDecl { premises: vec![] },
                 dependencies: vec![],
                 cs_pipeline: None,
                 operator_refs: raw_expression.operators(),
             },
             &operators,
         )?;
-        alfars_expr::CheckedFactorReleaseInput::derive(
+        alfars_expr::legacy::factor_warehouse::CheckedFactorReleaseInput::derive(
             contract,
-            alfars_expr::UniverseSelectionDecl::from_test_named_pit(
+            alfars_expr::legacy::factor_warehouse::UniverseSelectionDecl::from_test_named_pit(
                 "000300.SH",
                 Vec::<String>::new(),
             )

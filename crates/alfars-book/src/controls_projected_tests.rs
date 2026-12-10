@@ -111,11 +111,11 @@ fn acquire(top: bool, age_filter: bool, modern: bool, held: &[InstrumentId]) -> 
         assert!(price.is_finite() && price > 0.0);
         prices[i] = Some(price);
     }
-    let labels = alfars_expr::qcut::cs_qcut(&prices, 5).unwrap();
+    let labels = alfars_expr::kernels::cs::cs_qcut(&prices, 5).unwrap();
     assert!((0..5).all(|bin| labels.contains(&Some(bin))));
     let labels: Vec<_> = labels.into_iter().map(|v| v.map(|v| v as u32)).collect();
     let mut target_positions = vec![0.0; n];
-    alfars_expr::qcut::signed_top_bottom_row(&labels, &mut target_positions, 4, 0).unwrap();
+    alfars_expr::legacy::qcut::signed_top_bottom_row(&labels, &mut target_positions, 4, 0).unwrap();
     Case {
         projection,
         styles,

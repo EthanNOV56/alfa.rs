@@ -2,11 +2,11 @@
 //!
 //! One fit per date, optionally per exact-key group. Residual rows include an
 //! intercept; through-origin coefficient rows (`cs_regbeta3_k`) exclude it.
-//! Every fit reuses the exact solver in [`super::regression_exact`].
+//! Every fit reuses the exact solver in [`crate::numerics::regression`].
 #![allow(clippy::needless_range_loop)]
 
-use super::group_stats::{partition_by_key, partition_by_key_rows};
-use super::regression_exact::solve_rows;
+use super::group::{partition_by_key, partition_by_key_rows};
+use crate::numerics::regression::solve_rows;
 
 /// Fit eligibility for one cross-sectional row.
 ///
@@ -49,7 +49,7 @@ fn assert_aligned(y: &[f64], xs: &[&[f64]], weights: Option<&[f64]>, group: Opti
 /// `cs_regresi*`: with-intercept residual at each member, rounded once from
 /// unrounded coefficients. The minimum cell size is `k + 2` jointly finite
 /// rows; rank deficiency makes the whole cell Missing.
-pub fn cs_residual(
+pub(crate) fn cs_residual(
     y: &[f64],
     xs: &[&[f64]],
     weights: Option<&[f64]>,
@@ -82,7 +82,7 @@ pub fn cs_residual(
 /// `cs_regbeta3_k`: through-origin coefficient `k`, broadcast to every member
 /// of the fitted group (the fit is a group property, so a member whose own
 /// response/predictor is Missing still receives it).
-pub fn cs_through_origin_coefficient(
+pub(crate) fn cs_through_origin_coefficient(
     y: &[f64],
     xs: &[&[f64]],
     group: Option<&[f64]>,

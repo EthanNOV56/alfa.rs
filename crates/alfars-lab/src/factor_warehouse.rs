@@ -45,12 +45,16 @@ use alfars_contracts::domain_ids::expr::{
 use alfars_contracts::market::missing::MissingReason;
 use alfars_data::DatasetRegistry;
 use alfars_diag::{StrictFactorTestBinding, StrictFactorTestReport};
-use alfars_expr::{
-    CheckedFactorReleaseInput, CommittedAdmissionEvidence, CommittedAdmissionInput,
-    CommittedMaintenanceEvidence, CommittedMaintenanceInput, CommittedMaintenanceTransition,
-    FactorAdmissionEvidence, FactorAliasProjection, FactorCandidate, FactorRegistry, FactorRelease,
-    FactorReleaseInput, OperatorRegistry, parse_checked_program, project_candidate_aliases,
+use alfars_expr::legacy::factor_warehouse::{
+    CheckedFactorReleaseInput, FactorAliasProjection, FactorCandidate, FactorRelease,
+    FactorReleaseInput, project_candidate_aliases,
 };
+use alfars_expr::legacy::registry::{
+    CommittedAdmissionEvidence, CommittedAdmissionInput, CommittedMaintenanceEvidence,
+    CommittedMaintenanceInput, CommittedMaintenanceTransition, FactorAdmissionEvidence,
+    FactorRegistry,
+};
+use alfars_expr::{OperatorRegistry, parse_checked_program};
 use alfars_persistence::PersistenceError;
 use alfars_warehouse::storage::ARTIFACT_CHUNK_BYTES;
 use alfars_warehouse::{
@@ -5769,7 +5773,7 @@ fn factor_event_row(
 pub fn packaged_admission_evidence(
     store: &FactorWarehouseStore,
     registry: &FactorRegistry,
-    input: &alfars_expr::CheckedFactorReleaseInput,
+    input: &alfars_expr::legacy::factor_warehouse::CheckedFactorReleaseInput,
 ) -> Result<super::package::PackagedAdmissionEvidence, LabError> {
     let operators = alfars_expr::OperatorRegistry::platform();
     input
@@ -5796,7 +5800,7 @@ pub fn packaged_admission_evidence(
             "package publication requires Registered + Valid",
         ));
     }
-    let scope = alfars_expr::FactorUseScope {
+    let scope = alfars_expr::legacy::factor_warehouse::FactorUseScope {
         market_params: input.release().market_params.clone(),
         universe: input.release().universe.clone(),
         output_frequency: input.definition().output_frequency,

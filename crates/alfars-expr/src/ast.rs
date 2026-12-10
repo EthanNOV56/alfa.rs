@@ -4,12 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use alfars_core::ids::FieldName;
+use alfars_core::ids::{FieldName, stable_category_hash_i64};
 use alfars_core::time::{Frequency, ResampleRule};
 use sha2::{Digest, Sha256};
 
 use super::error::{FactorError, ReferenceKind};
-use super::operator::{OperatorId, OperatorRegistry};
 
 pub const MAX_PROGRAM_NODES: usize = 10_000;
 pub const MAX_PROGRAM_EDGES: usize = 40_000;
@@ -496,7 +495,7 @@ impl Expr {
             .unwrap_or(ValueType::Scalar)
     }
 
-    pub fn operators(&self) -> Vec<OperatorId> {
+    pub(crate) fn operator_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         for node in preorder_nodes(self) {
             match node {
@@ -511,7 +510,7 @@ impl Expr {
                 _ => {}
             }
         }
-        names.into_iter().map(OperatorId::from_name).collect()
+        names
     }
 
     pub fn inputs(&self) -> Vec<FieldName> {
@@ -532,15 +531,6 @@ impl Expr {
             }
         }
         out
-    }
-
-    #[deprecated(note = "use OperatorRegistry::check_expr")]
-    pub fn validate(&self, registry: &OperatorRegistry) -> Result<(), FactorError> {
-        // The 0.5.x raw-AST compatibility entry must not maintain a weaker,
-        // parallel validator. A shallow clone preserves the admitted Arc DAG;
-        // the registry-bound checker performs the exact same construction
-        // pass used by checked parsing and production sinks.
-        registry.check_expr(self.clone()).map(|_| ())
     }
 
     pub fn require_scalar_top(&self) -> Result<(), FactorError> {
@@ -1257,4 +1247,73 @@ fn is_binary_name(name: &str) -> bool {
             | "and"
             | "or"
     )
+}
+
+// ---------------------------------------------------------------------------
+// Pure AST/parameter literal helpers (shared by `checked`, `kernels`, `eval`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalendarFreq {
+    W1,
+    M1,
+    Q1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalendarAgg {
+    Last,
+    First,
+    Sum,
+    Mean,
+    Std,
+    Max,
+    Min,
+    Prod,
+}
+
+/// Decode string-literal category hash for `resample_calendar` frequency (`"1W"`, `"1M"`, `"1Q"`).
+pub(crate) fn decode_calendar_freq(hash: i64) -> Option<CalendarFreq> {
+    if hash == stable_category_hash_i64("1W") {
+        Some(CalendarFreq::W1)
+    } else if hash == stable_category_hash_i64("1M") {
+        Some(CalendarFreq::M1)
+    } else if hash == stable_category_hash_i64("1Q") {
+        Some(CalendarFreq::Q1)
+    } else {
+        None
+    }
+}
+
+/// Decode string-literal category hash for `resample_calendar` aggregation.
+pub(crate) fn decode_calendar_agg(hash: i64) -> Option<CalendarAgg> {
+    if hash == stable_category_hash_i64("last") {
+        Some(CalendarAgg::Last)
+    } else if hash == stable_category_hash_i64("first") {
+        Some(CalendarAgg::First)
+    } else if hash == stable_category_hash_i64("sum") {
+        Some(CalendarAgg::Sum)
+    } else if hash == stable_category_hash_i64("mean") {
+        Some(CalendarAgg::Mean)
+    } else if hash == stable_category_hash_i64("std") {
+        Some(CalendarAgg::Std)
+    } else if hash == stable_category_hash_i64("max") {
+        Some(CalendarAgg::Max)
+    } else if hash == stable_category_hash_i64("min") {
+        Some(CalendarAgg::Min)
+    } else if hash == stable_category_hash_i64("prod") {
+        Some(CalendarAgg::Prod)
+    } else {
+        None
+    }
+}
+
+/// Exact scalar power semantics shared by compile-time parameter folding and runtime `pow`.
+#[inline]
+pub(crate) fn power_f64(base: f64, exponent: f64) -> f64 {
+    if exponent == 0.5 && base.is_finite() && base >= 0.0 {
+        if base == 0.0 { 0.0 } else { base.sqrt() }
+    } else {
+        base.powf(exponent)
+    }
 }

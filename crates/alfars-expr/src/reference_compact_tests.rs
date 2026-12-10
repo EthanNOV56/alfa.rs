@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::eval::PreparedEvalRequest;
-use crate::kernels;
+use crate::kernels::ts as kernels;
 use crate::parser::parse_checked_program;
 
 #[test]
@@ -1019,12 +1019,12 @@ fn expr_reference_idiosyncratic_size_compact_matches_native() {
 
 #[test]
 fn expr_mass_selection_descriptor_closure() {
-    use crate::factor_warehouse::{CheckedFactorReleaseInput, UniverseSelectionDecl};
+    use crate::legacy::factor_warehouse::{CheckedFactorReleaseInput, UniverseSelectionDecl};
+    use crate::legacy::registry::CheckedFactorContract;
     use crate::operator::{
         ConstructionArgRole, ConstructionDomain, OperatorCapability, OperatorSyntax,
     };
-    use crate::qcut::FactorDirection;
-    use crate::registry::CheckedFactorContract;
+    use alfars_contracts::domain_ids::expr::FactorDirection;
     let registry = platform();
     let all = registry.list();
     let listed = &all[..81];
@@ -1286,12 +1286,12 @@ fn expr_normal_cdf_kernel_matches_native() {
 
 #[test]
 fn expr_fma_descriptor_closure() {
-    use crate::factor_warehouse::{CheckedFactorReleaseInput, UniverseSelectionDecl};
+    use crate::legacy::factor_warehouse::{CheckedFactorReleaseInput, UniverseSelectionDecl};
+    use crate::legacy::registry::CheckedFactorContract;
     use crate::operator::{
         ConstructionArgRole, ConstructionDomain, OperatorCapability, OperatorSyntax,
     };
-    use crate::qcut::FactorDirection;
-    use crate::registry::CheckedFactorContract;
+    use alfars_contracts::domain_ids::expr::FactorDirection;
 
     expr_normal_cdf_descriptor_closure();
     let registry = platform();
@@ -2491,12 +2491,12 @@ fn expr_cs_paired_ols_participation_and_boundaries() {
 
 #[test]
 fn expr_cs_paired_ols_descriptor_closure() {
-    use crate::factor_warehouse::{CheckedFactorReleaseInput, UniverseSelectionDecl};
+    use crate::legacy::factor_warehouse::{CheckedFactorReleaseInput, UniverseSelectionDecl};
+    use crate::legacy::registry::CheckedFactorContract;
     use crate::operator::{
         ConstructionArgRole, ConstructionDomain, OperatorCapability, OperatorSyntax,
     };
-    use crate::qcut::FactorDirection;
-    use crate::registry::CheckedFactorContract;
+    use alfars_contracts::domain_ids::expr::FactorDirection;
     let registry = platform();
     let carriers =
         alfars_data::legacy::research::oracle_export::cs_rank_reference_carriers().unwrap();

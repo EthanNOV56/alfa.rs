@@ -2524,21 +2524,24 @@ impl DistributedResearchCoordinator {
                 &instrument_ids,
             ),
         )?;
-        let stable_universe = alfars_expr::UniverseSelectionDecl::from_named_pit(&selection)
+        let stable_universe =
+            alfars_expr::legacy::factor_warehouse::UniverseSelectionDecl::from_named_pit(
+                &selection,
+            )
             .map_err(|error| {
                 distributed_error(
                     DistributedResearchErrorCode::ScopeMismatch,
                     format!("stable universe projection failed: {error:?}"),
                 )
             })?;
-        let market_params = alfars_expr::registry::MarketParamsDecl {
-            markets: vec![alfars_expr::registry::MarketParams {
+        let market_params = alfars_expr::legacy::registry::MarketParamsDecl {
+            markets: vec![alfars_expr::legacy::registry::MarketParams {
                 market: profile.market.clone(),
                 params: Vec::new(),
                 version: "cn-equity-daily".into(),
             }],
         };
-        let research_scope_id = alfars_expr::factor_warehouse::derive_research_scope_id(
+        let research_scope_id = alfars_expr::legacy::factor_warehouse::derive_research_scope_id(
             &market_params,
             &stable_universe,
             alfars_core::time::Frequency::D1,
@@ -4029,7 +4032,7 @@ impl DistributedResearchCoordinator {
                 name: format!("mined-{}-{direction}", candidate.definition_id),
                 tags: vec!["distributed-mine".to_string(), "gp".to_string()],
                 expression: candidate.expression.clone(),
-                evidence: alfars_expr::GateEvidence {
+                evidence: alfars_expr::legacy::registry::GateEvidence {
                     definition_doc: "CR-092 distributed Mine discovery".to_string(),
                     inspection_report: format!("mine-run:{}", candidate.source_owner_id),
                     code_id: alfars_core::provenance::git_hash().to_string(),

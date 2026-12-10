@@ -23,8 +23,7 @@ use alfars_data::{
     PitRule, RawBatch, RawRows, SourceCapabilities, SourceSchemaMap, SubscriptionList, SyncCursor,
     SyncMode, TypedRawRow, TypedValue,
 };
-use alfars_expr::deps::DependencyGraph;
-use alfars_expr::registry::FactorRegistry;
+use alfars_expr::legacy::registry::{DependencyGraph, FactorRegistry};
 use arrow::array::Array;
 use std::collections::BTreeMap;
 use std::sync::Arc;

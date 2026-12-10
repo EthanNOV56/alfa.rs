@@ -40,6 +40,9 @@ alfars-data = { workspace = true, features = ["test-support"] }
 approx.workspace = true
 criterion.workspace = true
 flate2.workspace = true
+num-bigint.workspace = true
+num-integer.workspace = true
+num-traits.workspace = true
 parquet.workspace = true
 proptest.workspace = true
 rand.workspace = true

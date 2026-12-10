@@ -8,7 +8,7 @@
 use num_bigint::{BigInt, BigUint};
 use num_traits::{Signed, Zero};
 
-use super::exact::{
+use crate::numerics::exact::{
     finite_binary_integer, finite_moments, interpolate_finite, rounded_f64_from_big_ratio,
     rounded_f64_from_big_sqrt_ratio, stable_numeric_sort,
 };
@@ -20,7 +20,7 @@ use super::exact::{
 /// member lists are in stable input order within each group and the groups
 /// themselves are ordered by their least member index, so callers never
 /// depend on input permutation for group identity.
-pub fn partition_by_key_rows(key: &[f64], members: &[usize]) -> Vec<Vec<usize>> {
+pub(crate) fn partition_by_key_rows(key: &[f64], members: &[usize]) -> Vec<Vec<usize>> {
     let mut ordered = members
         .iter()
         .copied()
@@ -58,7 +58,7 @@ pub fn partition_by_key_rows(key: &[f64], members: &[usize]) -> Vec<Vec<usize>> 
 }
 
 /// All row indices partitioned by key (NaN keys excluded).
-pub fn partition_by_key(key: &[f64]) -> Vec<Vec<usize>> {
+pub(crate) fn partition_by_key(key: &[f64]) -> Vec<Vec<usize>> {
     let members = (0..key.len()).collect::<Vec<_>>();
     partition_by_key_rows(key, &members)
 }
@@ -67,7 +67,7 @@ pub fn partition_by_key(key: &[f64]) -> Vec<Vec<usize>> {
 ///
 /// Exact `f64` equality (`-0.0 == +0.0`), stable input order within each group,
 /// and groups ordered by their least member index.
-pub fn partition_by_finite_key(key: &[f64]) -> Vec<Vec<usize>> {
+pub(crate) fn partition_by_finite_key(key: &[f64]) -> Vec<Vec<usize>> {
     let mut ordered: Vec<usize> = key
         .iter()
         .enumerate()
@@ -106,7 +106,7 @@ pub fn partition_by_finite_key(key: &[f64]) -> Vec<Vec<usize>> {
 
 /// `group_mean`: within-group arithmetic mean of finite `x` values, broadcast
 /// to all finite-key members of the group (`NaN` if group has zero finite values).
-pub fn group_mean(x: &[f64], key: &[f64]) -> Vec<f64> {
+pub(crate) fn group_mean(x: &[f64], key: &[f64]) -> Vec<f64> {
     let mut output = vec![f64::NAN; x.len()];
     if x.len() != key.len() {
         return output;
@@ -138,7 +138,7 @@ pub fn group_mean(x: &[f64], key: &[f64]) -> Vec<f64> {
 
 /// `group_sum`: within-group sum of finite `x` values, broadcast to all finite-key
 /// members. Strictly returns `NaN` (never `0.0`) when a group has zero finite values.
-pub fn group_sum(x: &[f64], key: &[f64]) -> Vec<f64> {
+pub(crate) fn group_sum(x: &[f64], key: &[f64]) -> Vec<f64> {
     let mut output = vec![f64::NAN; x.len()];
     if x.len() != key.len() {
         return output;
@@ -167,7 +167,7 @@ pub fn group_sum(x: &[f64], key: &[f64]) -> Vec<f64> {
 
 /// `group_std`: within-group standard deviation with `ddof` in `{0, 1}`.
 /// Returns `NaN` when finite count `<= ddof`.
-pub fn group_std(x: &[f64], key: &[f64], ddof: usize) -> Vec<f64> {
+pub(crate) fn group_std(x: &[f64], key: &[f64], ddof: usize) -> Vec<f64> {
     let mut output = vec![f64::NAN; x.len()];
     if x.len() != key.len() || ddof > 1 {
         return output;
@@ -209,7 +209,7 @@ pub fn group_std(x: &[f64], key: &[f64], ddof: usize) -> Vec<f64> {
 
 /// `group_count`: within-group count of finite `x` observations as `f64`.
 /// Emits `0.0` for finite-key groups with zero finite `x`; `NaN` for null/non-finite keys.
-pub fn group_count(x: &[f64], key: &[f64]) -> Vec<f64> {
+pub(crate) fn group_count(x: &[f64], key: &[f64]) -> Vec<f64> {
     let mut output = vec![f64::NAN; x.len()];
     if x.len() != key.len() {
         return output;
@@ -230,7 +230,7 @@ pub fn group_count(x: &[f64], key: &[f64]) -> Vec<f64> {
 
 /// `group_rank` / `group_rank_desc`: within-group average-tie ordinal rank in `1..=n`.
 /// Non-finite `x` or null/non-finite keys emit `NaN` and do not enter `n`.
-pub fn group_rank(x: &[f64], key: &[f64], descending: bool) -> Vec<f64> {
+pub(crate) fn group_rank(x: &[f64], key: &[f64], descending: bool) -> Vec<f64> {
     let mut output = vec![f64::NAN; x.len()];
     if x.len() != key.len() {
         return output;
@@ -284,7 +284,7 @@ pub fn group_rank(x: &[f64], key: &[f64], descending: bool) -> Vec<f64> {
 
 /// `group_demean` / `group_neutralize`: `x - group_mean(x, key)` (`NaN` if `x`
 /// non-finite or `key` non-finite).
-pub fn group_demean(x: &[f64], key: &[f64]) -> Vec<f64> {
+pub(crate) fn group_demean(x: &[f64], key: &[f64]) -> Vec<f64> {
     let mut output = vec![f64::NAN; x.len()];
     if x.len() != key.len() {
         return output;
@@ -321,7 +321,7 @@ pub fn group_demean(x: &[f64], key: &[f64]) -> Vec<f64> {
 /// `group_zscore`: sample-standard-deviation z-score within each exact-key
 /// group. Groups with fewer than two finite values or zero dispersion are
 /// Missing; the current value's sign is preserved on underflow.
-pub fn group_zscore(x: &[f64], key: &[f64]) -> Vec<f64> {
+pub(crate) fn group_zscore(x: &[f64], key: &[f64]) -> Vec<f64> {
     assert_eq!(x.len(), key.len(), "group zscore requires aligned inputs");
     assert!(
         x.iter()
@@ -373,7 +373,7 @@ pub fn group_zscore(x: &[f64], key: &[f64]) -> Vec<f64> {
 
 /// `group_pct`: average-rank percentile `(average_rank - 1) / (n - 1)` in
 /// `[0, 1]`; a one-member group is `0.5`. Average ties, stable order.
-pub fn group_pct(x: &[f64], key: &[f64]) -> Vec<f64> {
+pub(crate) fn group_pct(x: &[f64], key: &[f64]) -> Vec<f64> {
     assert_eq!(x.len(), key.len(), "group pct requires aligned inputs");
     assert!(
         x.iter()
@@ -440,7 +440,7 @@ pub fn group_pct(x: &[f64], key: &[f64]) -> Vec<f64> {
 /// `group_median`: exact median within each exact-key group, reusing the
 /// existing median convention (odd: exact middle; even: one midpoint
 /// interpolation). Broadcast to the group's finite members; empty → Missing.
-pub fn group_median(x: &[f64], key: &[f64]) -> Vec<f64> {
+pub(crate) fn group_median(x: &[f64], key: &[f64]) -> Vec<f64> {
     assert_eq!(x.len(), key.len(), "group median requires aligned inputs");
     assert!(
         x.iter()

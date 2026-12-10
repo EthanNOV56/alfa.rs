@@ -4,7 +4,7 @@ use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::Date;
 use alfars_data::PanelCore;
 use alfars_data::legacy::research::share_scale_testkit::{BUDGET, Fixture, fixture};
-use alfars_expr::{factor_qcut_labels_from_panel, signed_top_bottom_weights};
+use alfars_expr::legacy::qcut::{factor_qcut_labels_from_panel, signed_top_bottom_weights};
 
 fn weights(f: &Fixture, reverse: bool) -> (FactorWeightMatrix, FactorWeightExecution, QcutLabels) {
     let n = f.scale.instruments().len();

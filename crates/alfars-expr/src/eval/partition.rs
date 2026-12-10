@@ -1,9 +1,18 @@
 //! Private complete-owner evaluation in bounded scalar slices. No slice is a
 //! published factor or a Data panel, and no projected PanelVersion is minted.
 use std::cell::Cell;
+use std::collections::HashMap;
 
-use super::*;
-use crate::operator::{ConstructionDomain, OperatorSyntax};
+use ndarray::Array2;
+
+use super::{
+    EvalCtx, EvalEngine, FactorValue, PreparedEvalRequest, ensure_composed_scalar_missing_reasons,
+    ensure_daily_leaves, evaluation_children, positive_window,
+};
+use crate::ast::Expr;
+use crate::checked::CheckedExpr;
+use crate::error::FactorError;
+use crate::operator::{ConstructionDomain, OperatorRegistry, OperatorSyntax};
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Support {

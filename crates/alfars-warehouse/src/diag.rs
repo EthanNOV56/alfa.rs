@@ -25,7 +25,7 @@ use alfars_contracts::domain_ids::expr::{
 };
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, TradingDate};
-use alfars_expr::{FactorCandidate, FactorReleaseInput};
+use alfars_expr::legacy::factor_warehouse::{FactorCandidate, FactorReleaseInput};
 
 use alfars_diag::{
     ChronologicalValidation, DatedRankIc, DatedRankIcState, DiagError, EvidenceState,

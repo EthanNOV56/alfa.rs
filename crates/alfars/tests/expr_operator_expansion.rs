@@ -19,15 +19,23 @@ use alfars::expr::{
 };
 use alfars::time::Frequency;
 
-#[path = "../../alfars-expr/src/exact.rs"]
-mod exact;
+#[allow(dead_code)]
+#[path = "."]
+mod numerics {
+    #[path = "../../alfars-expr/src/numerics/exact.rs"]
+    pub(crate) mod exact;
+    #[path = "../../alfars-expr/src/numerics/regression.rs"]
+    pub(crate) mod regression;
+}
 
-#[path = "../../alfars-expr/src/group_stats.rs"]
-mod group_stats;
-#[path = "../../alfars-expr/src/regression_cs.rs"]
-mod regression_cs;
-#[path = "../../alfars-expr/src/regression_exact.rs"]
-mod regression_exact;
+#[allow(dead_code)]
+#[path = "."]
+mod kernels {
+    #[path = "../../alfars-expr/src/kernels/group.rs"]
+    pub(crate) mod group;
+    #[path = "../../alfars-expr/src/kernels/regression_cs.rs"]
+    pub(crate) mod regression_cs;
+}
 
 fn operator_name(id: &OperatorId) -> String {
     let debug = format!("{id:?}");
@@ -50,7 +58,10 @@ fn cr202_registry_appends_the_fifteen_rows_after_fma() {
         .iter()
         .map(operator_name)
         .collect::<Vec<_>>();
-    assert_eq!(listed.len(), 98, "83 historical + 15 rows");
+    assert!(
+        listed.len() >= 98,
+        "83 historical + 15 CR-202 rows + later additions"
+    );
     assert_eq!(listed[82], "fma", "historical prefix ends at fma");
     let expected = [
         "ts_regresi",
@@ -69,10 +80,10 @@ fn cr202_registry_appends_the_fifteen_rows_after_fma() {
         "cs_regbeta3_2",
         "cs_regbeta3_3",
     ];
-    assert_eq!(&listed[83..], &expected);
-    // bcast / resample / lag_g are definition-layer spellings with no row;
-    // single-X ts_regbeta is likewise a desugar of ts_ols_slope (review M5).
-    for absent in ["bcast", "resample", "lag_g", "ts_regbeta"] {
+    assert_eq!(&listed[83..98], &expected);
+    // bcast / resample / lag_g remain definition-layer spellings with no row
+    // (`ts_regbeta` was later registered as a canonical operator in AF-004).
+    for absent in ["bcast", "resample", "lag_g"] {
         assert!(
             registry.resolve(absent).is_none(),
             "{absent} must not be a canonical row"
@@ -100,7 +111,7 @@ fn cr202_registry_rows_carry_the_contract_metadata() {
     let rows = [
         Row {
             name: "ts_regresi",
-            args: &[Y, X, W],
+            args: &[Y, X, W, ("min_samples", true, true)],
             min_periods: Some(2),
             aliases: &[],
         },
@@ -345,9 +356,9 @@ fn cr202_parser_arity_types_and_fail_closed_parameters() {
     }
 
     for source in [
-        // Arity below/above the declared schema.
+        // Arity below/above the declared schema (`ts_regresi` accepts optional `min_samples`).
         "ts_regresi(1d:y,1d:x)",
-        "ts_regresi(1d:y,1d:x,5,5)",
+        "ts_regresi(1d:y,1d:x,5,3,1)",
         "group_zscore(1d:x)",
         "group_median(1d:x,1d:key,1d:extra)",
         "cs_regresi2(1d:y,1d:x1)",
@@ -377,11 +388,8 @@ fn cr202_parser_arity_types_and_fail_closed_parameters() {
         "alias canonicalized to {}",
         aliased.canonical()
     );
-    // Single-X ts_regbeta has no row: the desugar target is ts_ols_slope.
-    assert!(matches!(
-        parse_checked_expression("ts_regbeta(1d:y,1d:x,5)", &registry),
-        Err(FactorError::UnknownOperator { name }) if name == "ts_regbeta"
-    ));
+    // `ts_regbeta` (registered in AF-004) and `ts_ols_slope` both check cleanly.
+    assert!(parse_checked_expression("ts_regbeta(1d:y,1d:x,5)", &registry).is_ok());
     assert!(parse_checked_expression("ts_ols_slope(1d:y,1d:x,5)", &registry).is_ok());
 }
 
@@ -428,14 +436,11 @@ fn cr202_surface_desugars_and_align_boundary() {
         Frequency::Q1
     );
 
-    // Single-X ts_regbeta is a definition-layer desugar of ts_ols_slope.
-    assert!(matches!(
-        parse_checked_expression("ts_regbeta(1d:y,1d:close,5)", &registry),
-        Err(FactorError::UnknownOperator { name }) if name == "ts_regbeta"
-    ));
+    // `ts_regbeta` (AF-004) and `ts_ols_slope` both check cleanly.
+    assert!(parse_checked_expression("ts_regbeta(1d:y,1d:close,5)", &registry).is_ok());
     assert!(
         parse_checked_expression("ts_ols_slope(1d:y,1d:close,5)", &registry).is_ok(),
-        "ts_regbeta desugar target checks"
+        "ts_ols_slope checks"
     );
 
     // lag_g is not an operator; its defined v1 desugar is ts_delay.

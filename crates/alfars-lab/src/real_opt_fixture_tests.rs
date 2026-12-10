@@ -196,7 +196,7 @@ max_task_allocation_bytes = 2147483648
     )
     .expect("sync real factor/return dataset");
 
-    let evidence = alfars_expr::GateEvidence {
+    let evidence = alfars_expr::legacy::registry::GateEvidence {
         definition_doc: "docs/user-guide/expression-engine.md".into(),
         inspection_report: "docs/developer/architecture/verification-and-oracles.md".into(),
         code_id: "src/expr/factor_warehouse.rs".into(),

@@ -20,7 +20,7 @@ use super::exact::{finite_binary_integer, rounded_f64_from_big_ratio};
 /// unrounded coefficient of design column `i` (the intercept is column 0 when
 /// present). Rounding happens only in [`ExactFit::coefficient`] and
 /// [`ExactFit::residual`].
-pub struct ExactFit {
+pub(crate) struct ExactFit {
     with_intercept: bool,
     denominator: BigInt,
     numerators: Vec<BigInt>,
@@ -32,7 +32,7 @@ impl ExactFit {
     }
 
     /// Unrounded coefficient `i`, rounded once to binary64.
-    pub fn coefficient(&self, index: usize) -> f64 {
+    pub(crate) fn coefficient(&self, index: usize) -> f64 {
         debug_assert!(index < self.dimension());
         rounded_f64_from_big_ratio(&self.numerators[index], self.denominator.magnitude(), 0)
     }
@@ -49,7 +49,7 @@ impl ExactFit {
     }
 
     /// Exact residual numerator `denominator * y - sum(numerator_i * design_i)`.
-    pub fn residual_numerator(&self, y: &[f64], xs: &[&[f64]], row: usize) -> BigInt {
+    pub(crate) fn residual_numerator(&self, y: &[f64], xs: &[&[f64]], row: usize) -> BigInt {
         let design = self.design(xs, row);
         let mut numerator = &self.denominator * finite_binary_integer(y[row]);
         for (coefficient, value) in self.numerators.iter().zip(&design) {
@@ -59,7 +59,7 @@ impl ExactFit {
     }
 
     /// Current-row residual rounded once from the unrounded fit.
-    pub fn residual(&self, y: &[f64], xs: &[&[f64]], row: usize) -> f64 {
+    pub(crate) fn residual(&self, y: &[f64], xs: &[&[f64]], row: usize) -> f64 {
         let numerator = self.residual_numerator(y, xs, row);
         rounded_f64_from_big_ratio(&numerator, self.denominator.magnitude(), -1074)
     }
@@ -145,7 +145,7 @@ fn solve_equations(matrix: &[Vec<BigInt>], rhs: &[BigInt]) -> Option<(BigInt, Ve
 ///
 /// Callers are responsible for eligibility (finite response/predictors,
 /// finite positive weights); this function only encodes and solves.
-pub fn solve_rows(
+pub(crate) fn solve_rows(
     y: &[f64],
     xs: &[&[f64]],
     rows: &[usize],
@@ -264,7 +264,7 @@ fn assert_series_inputs(y: &[f64], xs: &[&[f64]], w: usize) {
 }
 
 /// `ts_regresi*`: current-row residual from the exact one-shot fit.
-pub fn ts_regresi(y: &[f64], xs: &[&[f64]], w: usize) -> Vec<f64> {
+pub(crate) fn ts_regresi(y: &[f64], xs: &[&[f64]], w: usize) -> Vec<f64> {
     assert_series_inputs(y, xs, w);
     let w = w.max(1);
     let minimum = xs.len() + 1;
@@ -292,7 +292,7 @@ pub fn ts_regresi(y: &[f64], xs: &[&[f64]], w: usize) -> Vec<f64> {
 /// `ts_regbeta2`/`ts_regbeta3`: coefficient of the last data argument (earlier
 /// ones are controls). The 1-X `ts_regbeta` spelling is a definition-layer
 /// desugar of the existing `ts_ols_slope` and has no kernel here (review M5).
-pub fn ts_regbeta_last(y: &[f64], xs: &[&[f64]], w: usize) -> Vec<f64> {
+pub(crate) fn ts_regbeta_last(y: &[f64], xs: &[&[f64]], w: usize) -> Vec<f64> {
     assert_series_inputs(y, xs, w);
     let w = w.max(1);
     let minimum = xs.len() + 1;

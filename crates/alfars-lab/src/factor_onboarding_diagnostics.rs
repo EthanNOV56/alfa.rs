@@ -1256,7 +1256,14 @@ fn factor_library_alpha190_domain_missing() {
     assert!(counts["positive_pre2020"] > 0);
     assert!(counts["zero_members"] > 0);
     let raw = policy.panel().to_wire();
-    let lagged = alfars_expr::lag_factor_panel_once(&raw).unwrap();
+    let lagged_res = alfars_expr::eval::lag_factor_panel_once(&raw);
+    assert!(
+        lagged_res.is_ok(),
+        "lag_factor_panel_once failed: {lagged_res:?}"
+    );
+    let Ok(lagged) = lagged_res else {
+        return;
+    };
     drop(raw);
     let target_day = Date::from_civil(2021, 11, 2).unwrap();
     let target_row = inputs

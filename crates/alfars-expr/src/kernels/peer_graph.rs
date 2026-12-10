@@ -6,14 +6,14 @@
 use ndarray::{Array2, ArrayView2};
 use rayon::prelude::*;
 
-use super::group_stats::partition_by_finite_key;
+use super::group::partition_by_finite_key;
 
 /// Within-`(t, grp)` weighted mean with optional leave-one-out (`exclude_self`).
 ///
 /// Assumes caller has already applied active-universe masking (non-members have
 /// `NaN` in `val`/`grp`/`w`). Null/non-finite `grp` rows receive `NaN` and never
 /// form a synthetic null group.
-pub fn cs_peer_wmean_row(
+pub(crate) fn cs_peer_wmean_row(
     val: &[f64],
     grp: &[f64],
     w: Option<&[f64]>,
@@ -83,7 +83,7 @@ pub fn cs_peer_wmean_row(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CorrGraphKind {
+pub(crate) enum CorrGraphKind {
     MeanAbsCorr,
     TopKMean { k: usize },
     TopKCsad { k: usize },
@@ -143,7 +143,7 @@ fn pairwise_pearson_joint(a: &[f64], b: &[f64], min_n: usize) -> Option<f64> {
 ///
 /// `active_mask`: optional row-major `(n_rows * n_instr)` boolean mask (`1` = active
 /// member on date `t`, `0` = excluded).
-pub fn panel_corr_graph(
+pub(crate) fn panel_corr_graph(
     ret: ArrayView2<'_, f64>,
     w: usize,
     min_samples: usize,

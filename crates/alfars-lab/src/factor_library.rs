@@ -493,7 +493,7 @@ pub(super) fn definition_candidate(
         name: format!("{}:{direction:?}", definition.name),
         tags: definition.source_ids.clone(),
         expression: definition.expression.clone(),
-        evidence: alfars_expr::registry::GateEvidence {
+        evidence: alfars_expr::legacy::registry::GateEvidence {
             definition_doc: format!(
                 "{}#{}",
                 definition.library_version, definition.definition_id

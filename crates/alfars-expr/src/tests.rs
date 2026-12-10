@@ -840,7 +840,7 @@ fn lane2_platform_operator_roster_metadata_and_parse_closure() {
             };
             assert!(
                 matches!(
-                    too_few.validate(&registry),
+                    registry.check_expr(too_few),
                     Err(FactorError::ContractViolation { .. })
                 ),
                 "{} must reject arity below {}",
@@ -856,7 +856,7 @@ fn lane2_platform_operator_roster_metadata_and_parse_closure() {
         };
         assert!(
             matches!(
-                too_many.validate(&registry),
+                registry.check_expr(too_many),
                 Err(FactorError::ContractViolation { .. })
             ),
             "{} must reject arity above {}",
@@ -866,8 +866,8 @@ fn lane2_platform_operator_roster_metadata_and_parse_closure() {
 
         let expression = parse_expression(case.source, &registry)
             .unwrap_or_else(|error| panic!("{} sample did not parse: {error:?}", case.name));
-        expression
-            .validate(&registry)
+        registry
+            .check_expr(expression.clone())
             .unwrap_or_else(|error| panic!("{} sample did not validate: {error:?}", case.name));
         expression.require_scalar_top().unwrap();
         assert!(
@@ -921,7 +921,7 @@ fn lane2_align_requires_explicit_rule() {
 fn lane2_align_guardrail_behavior_s1_pending() {
     let reg = platform();
     let e = parse("align(1m:close, down_last, 1d)");
-    assert!(e.validate(&reg).is_ok());
+    assert!(reg.check_expr(e).is_ok());
     assert!(matches!(
         parse_expression("align(1d:close, up_forbidden, 5m)", &reg),
         Err(FactorError::FrequencyGuardrail { .. })
@@ -1106,11 +1106,11 @@ use alfars_data::{
     PanelVersion, PitRule, VectorField, VectorSlice,
 };
 
-use super::cs::{
+use super::eval::{EvalEngine, ExprInput, FactorValue};
+use crate::legacy::registry::{
     CsPipelineDecl, MissingAction, MissingHandlingDecl, NeutralizeDecl, NeutralizeFactor,
     StatsWindow, StatsWindowKind, WinsorDecl, WinsorMethod,
 };
-use super::eval::{EvalEngine, ExprInput, FactorValue};
 
 /// Canonical-Panel migration of the pre-CR-060 unit fixture. The hand-authored
 /// values remain an internal regression/lower-bound anchor only; correctness
@@ -5201,7 +5201,9 @@ fn expr_ast_resource_near_limit_validate_canonical_eval_drop_real_data() {
             let expression = parse_expression(&source, &registry).expect("near-limit parse");
             let stats = expression.admit().expect("near-limit admission");
             assert_eq!(stats.unique_nodes, pair_count * 2 + 1);
-            expression.validate(&registry).expect("near-limit validate");
+            registry
+                .check_expr(expression.clone())
+                .expect("near-limit validate");
             let canonical = expression.canonical();
             assert!(canonical.starts_with("neg(neg("));
             let dates = panel.dates().to_vec();
@@ -5298,20 +5300,20 @@ fn expr_ast_resource_limit_plus_one_rejected_before_eval() {
     let raw_contract = |expression: Expr| {
         let output_freq = expression.output_freq();
         let operator_refs = expression.operators();
-        super::registry::FactorContract {
-            id: super::registry::FactorId::new(0),
+        crate::legacy::registry::FactorContract {
+            id: FactorId::new(0),
             expression,
             output_freq,
-            market_params: super::registry::MarketParamsDecl {
+            market_params: crate::legacy::registry::MarketParamsDecl {
                 markets: Vec::new(),
             },
-            coverage: super::registry::CoverageDecl {
+            coverage: crate::legacy::registry::CoverageDecl {
                 covered_range: None,
                 min_coverage: 0.8,
                 expected_missing_ratio: 0.1,
                 changes_watch: false,
             },
-            premise: super::registry::PremiseDecl {
+            premise: crate::legacy::registry::PremiseDecl {
                 premises: Vec::new(),
             },
             dependencies: Vec::new(),
@@ -5319,9 +5321,9 @@ fn expr_ast_resource_limit_plus_one_rejected_before_eval() {
             operator_refs,
         }
     };
-    let graph = super::deps::DependencyGraph::new();
+    let graph = crate::legacy::registry::DependencyGraph::new();
     let mut factor_registry =
-        super::registry::FactorRegistry::new(&graph, &OperatorRegistry::platform());
+        crate::legacy::registry::FactorRegistry::new(&graph, &OperatorRegistry::platform());
     assert!(
         factor_registry
             .register(raw_contract(exact_nodes), &gate_evidence())
@@ -5339,7 +5341,7 @@ fn expr_ast_resource_limit_plus_one_rejected_before_eval() {
     let eval_rejects_before_binding = |expression: Expr, boundary: &str| {
         let engine = super::eval::EvalEngine::new(&registry);
         let result = engine.evaluate_batch(&super::eval::EvalRequest {
-            factor_id: super::registry::FactorId::new(9_009),
+            factor_id: FactorId::new(9_009),
             expression,
             inputs: Vec::new(),
             market: "CN".to_string(),
@@ -6202,7 +6204,7 @@ fn lane2_cs_pipeline_rejects_nonfinite_or_unordered_configuration() {
         },
     };
     assert!(matches!(
-        pipeline.validate(&empty_neutralize_field),
+        empty_neutralize_field.validate(),
         Err(FactorError::ContractViolation { ref detail })
             if detail.contains("fields must be non-empty")
     ));
@@ -6225,7 +6227,7 @@ fn lane2_cs_pipeline_rejects_nonfinite_or_unordered_configuration() {
         },
     };
     assert!(matches!(
-        pipeline.validate(&declared_neutralization),
+        declared_neutralization.validate(),
         Err(FactorError::ContractViolation { ref detail })
             if detail.contains("requires external factor columns")
     ));
@@ -6370,11 +6372,10 @@ fn lane2_engine_entry_hygiene() {
 // L2-P3 (cr-l2-009): registry / deps / version / mine landing
 // ---------------------------------------------------------------------------
 
-use super::deps::{Dependency, DependencyGraph, DependencyKind};
 use super::error::RevisionReason;
-use super::registry::{
-    CollinearVerdict, CoverageDecl, FactorContract, FactorRegistry, GateEvidence, MarketParams,
-    MarketParamsDecl, Premise, PremiseDecl,
+use crate::legacy::registry::{
+    CollinearVerdict, CoverageDecl, Dependency, DependencyGraph, DependencyKind, FactorContract,
+    FactorRegistry, GateEvidence, MarketParams, MarketParamsDecl, Premise, PremiseDecl,
 };
 
 fn gate_evidence() -> GateEvidence {
@@ -7393,7 +7394,7 @@ fn oracle_numeric_matrix(case: &serde_json::Value, name: &str) -> Vec<Vec<f64>> 
 
 fn kernel_oracle_output(operator: &str, case: &serde_json::Value) -> Vec<f64> {
     use crate::ast::VecReduceOp;
-    use crate::kernels::{self, CsAgg};
+    use crate::kernels::ts::{self as kernels, CsAgg};
 
     let x = oracle_numeric_vector(case, "x_f64_bits");
     let y = oracle_numeric_vector(case, "y_f64_bits");
@@ -8054,7 +8055,7 @@ fn expr_oracle_comparator_requires_exact_error_variant_and_detail() {
 fn expr_operator_oracle_construction_and_hygiene_closure() {
     use crate::eval::{ExprInput, PreparedEvalRequest, operator_output_hygiene};
     use crate::parser::parse_checked_expression;
-    use crate::registry::FactorId;
+    use alfars_contracts::domain_ids::expr::FactorId;
 
     const ORACLE: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -8242,7 +8243,7 @@ fn assert_public_oracle_value(
 fn expr_operator_oracle_public_closure() {
     use crate::eval::{EvalEngine, ExprInput, Participation, PreparedEvalRequest};
     use crate::parser::parse_checked_expression;
-    use crate::registry::FactorId;
+    use alfars_contracts::domain_ids::expr::FactorId;
 
     const ORACLE: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),

@@ -3356,7 +3356,7 @@ mod research_driver {
     };
     use alfars_data::{DataPool, catalog_frequency_label, from_config};
     use alfars_expr::OperatorRegistry;
-    use alfars_expr::registry::GateEvidence;
+    use alfars_expr::legacy::registry::GateEvidence;
     use alfars_persistence::PersistenceStore;
 
     use super::super::AlfarsLab;

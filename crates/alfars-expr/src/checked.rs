@@ -1070,7 +1070,7 @@ fn validate_parameter(
             if operator == "resample_calendar" && name == "freq" {
                 let valid = literal
                     .as_exact_i64()
-                    .and_then(crate::calendar_resample::decode_calendar_freq)
+                    .and_then(crate::ast::decode_calendar_freq)
                     .is_some();
                 if !valid {
                     return Err(contract(
@@ -1081,7 +1081,7 @@ fn validate_parameter(
             if operator == "resample_calendar" && name == "agg" {
                 let valid = literal
                     .as_exact_i64()
-                    .and_then(crate::calendar_resample::decode_calendar_agg)
+                    .and_then(crate::ast::decode_calendar_agg)
                     .is_some();
                 if !valid {
                     return Err(contract(
@@ -1334,7 +1334,7 @@ pub(crate) fn evaluate_parameter_literal(expression: &Expr) -> Option<ParameterL
                     ("sub", left, right) => ParameterLiteral::Float(left.as_f64() - right.as_f64()),
                     ("mul", left, right) => ParameterLiteral::Float(left.as_f64() * right.as_f64()),
                     ("div", left, right) => ParameterLiteral::Float(left.as_f64() / right.as_f64()),
-                    ("pow", left, right) => ParameterLiteral::Float(super::kernels::power_value(
+                    ("pow", left, right) => ParameterLiteral::Float(crate::ast::power_f64(
                         left.as_f64(),
                         right.as_f64(),
                     )),

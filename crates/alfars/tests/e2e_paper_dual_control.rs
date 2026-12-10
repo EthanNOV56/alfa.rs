@@ -45,7 +45,7 @@ fn e2e_public_exchange_chain_real_data() {
     // Build a minimal valid package (all six evidence fields present; content fingerprint self-consistent).
     // DatasetHandle is a managed identity type (no public constructor); GateEvidence is built
     // via the serde JSON channel (same path as cross-instance package import).
-    let evidence: alfars::expr::registry::GateEvidence =
+    let evidence: alfars::expr::legacy::registry::GateEvidence =
         serde_json::from_str(r#"{"definition_doc":"doc","inspection_report":"rep","code_id":"code","dependency_data":[1],"version":"v1","author":"e2e"}"#)
             .unwrap();
     // Constructed via ResearchPackage JSON (public serde fields).

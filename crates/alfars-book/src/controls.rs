@@ -1228,11 +1228,11 @@ mod tests {
 
     pub(super) fn positions(scores: &[f64]) -> Vec<f64> {
         let raw: Vec<_> = scores.iter().copied().map(Some).collect();
-        let labels = alfars_expr::qcut::cs_qcut(&raw, 5).unwrap();
+        let labels = alfars_expr::kernels::cs::cs_qcut(&raw, 5).unwrap();
         assert!((0..5).all(|bin| labels.contains(&Some(bin))));
         let labels: Vec<_> = labels.into_iter().map(|v| v.map(|v| v as u32)).collect();
         let mut positions = vec![0.0; scores.len()];
-        alfars_expr::qcut::signed_top_bottom_row(&labels, &mut positions, 4, 0).unwrap();
+        alfars_expr::legacy::qcut::signed_top_bottom_row(&labels, &mut positions, 4, 0).unwrap();
         positions
     }
 

@@ -9,7 +9,12 @@
 /// When `clamp` is true, finite `alpha_t` is clamped to `[0.0, 1.0]`.
 /// When `clamp` is false, `alpha_t` outside `[0.0, 1.0]` is treated as invalid/skipped.
 /// Invalid rows emit `NaN` while carrying forward the last finite state.
-pub fn ts_ema_dynamic(x: &[f64], alpha: &[f64], clamp: bool, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_ema_dynamic(
+    x: &[f64],
+    alpha: &[f64],
+    clamp: bool,
+    min_samples: usize,
+) -> Vec<f64> {
     let n = x.len().min(alpha.len());
     let mut out = vec![f64::NAN; n];
     let min_n = min_samples.max(1);
@@ -59,7 +64,7 @@ fn alpha_from_halflife(halflife: f64) -> Option<f64> {
 
 /// Causal exponentially weighted moving variance or standard deviation matching
 /// pandas/Polars `ewm(half_life=hl, adjust=False, ignore_nulls=True)`.
-pub fn ts_ewm_var_or_std(
+pub(crate) fn ts_ewm_var_or_std(
     x: &[f64],
     halflife: f64,
     min_samples: usize,
@@ -121,7 +126,13 @@ pub fn ts_ewm_var_or_std(
 
 /// Causal exponentially weighted moving covariance over jointly finite `(y_t, x_t)`
 /// matching pandas/Polars `ewm(half_life=hl, adjust=False, ignore_nulls=True)`.
-pub fn ts_ewm_cov(y: &[f64], x: &[f64], halflife: f64, min_samples: usize, bias: bool) -> Vec<f64> {
+pub(crate) fn ts_ewm_cov(
+    y: &[f64],
+    x: &[f64],
+    halflife: f64,
+    min_samples: usize,
+    bias: bool,
+) -> Vec<f64> {
     let n = y.len().min(x.len());
     let mut out = vec![f64::NAN; n];
     let Some(alpha) = alpha_from_halflife(halflife) else {
@@ -180,14 +191,14 @@ pub fn ts_ewm_cov(y: &[f64], x: &[f64], halflife: f64, min_samples: usize, bias:
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EwmWlsOutput {
+pub(crate) enum EwmWlsOutput {
     Beta,
     Alpha,
     Resid,
 }
 
 /// Causal exponentially weighted bivariate OLS with intercept over jointly finite `(y_t, x_t)`.
-pub fn ts_ewm_wls(
+pub(crate) fn ts_ewm_wls(
     y: &[f64],
     x: &[f64],
     halflife: f64,

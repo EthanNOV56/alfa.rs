@@ -143,9 +143,9 @@ use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::universe::{UniverseDefinition, UniverseError, UniverseLake};
 use alfars_executor::ExecSessionId;
 use alfars_expr::OperatorRegistry;
-use alfars_expr::deps::DependencyGraph;
-use alfars_expr::registry::{
-    CoverageDecl, FactorContract, FactorRegistry, MarketParams, MarketParamsDecl, PremiseDecl,
+use alfars_expr::legacy::registry::{
+    CoverageDecl, DependencyGraph, FactorContract, FactorRegistry, MarketParams, MarketParamsDecl,
+    PremiseDecl,
 };
 use alfars_persistence::{
     Checkpoint, CheckpointStore, PersistenceError, PersistenceStore,
@@ -215,7 +215,7 @@ pub use scheduler::{encode_portfolio_request_envelope, portfolio_request_from_ta
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Report {
-    Reservation(alfars_expr::FactorReservation),
+    Reservation(alfars_expr::legacy::registry::FactorReservation),
     Diag(DiagReport),
     Strat(alfars_strat::StratRecord),
     Opt(crate::OptRunRecord),
@@ -816,7 +816,7 @@ impl AlfarsLab {
     fn reserve_factor_candidate(
         &mut self,
         candidate: &FactorCandidateSpec,
-    ) -> Result<alfars_expr::FactorReservation, LabError> {
+    ) -> Result<alfars_expr::legacy::registry::FactorReservation, LabError> {
         if candidate.market != "CN" {
             return Err(LabError::Internal(
                 "factor candidate market must be exactly CN".to_string(),
@@ -855,8 +855,11 @@ impl AlfarsLab {
         let resolved = lake
             .resolve_selection(definition)
             .map_err(Self::universe_err)?;
-        let universe = alfars_expr::UniverseSelectionDecl::from_named_pit(&resolved)
-            .map_err(|error| LabError::Internal(format!("factor universe invalid: {error:?}")))?;
+        let universe =
+            alfars_expr::legacy::factor_warehouse::UniverseSelectionDecl::from_named_pit(&resolved)
+                .map_err(|error| {
+                    LabError::Internal(format!("factor universe invalid: {error:?}"))
+                })?;
         // The warehouse wire requires AST unique preorder, whereas the checked
         // construction closure is sorted by operator name for its own identity.
         let operator_refs = expression.normalized().operators();
@@ -884,8 +887,11 @@ impl AlfarsLab {
             cs_pipeline: None,
             operator_refs,
         };
-        let checked_contract = alfars_expr::CheckedFactorContract::check(contract, &operators)
-            .map_err(|error| LabError::Internal(format!("factor contract invalid: {error:?}")))?;
+        let checked_contract =
+            alfars_expr::legacy::registry::CheckedFactorContract::check(contract, &operators)
+                .map_err(|error| {
+                    LabError::Internal(format!("factor contract invalid: {error:?}"))
+                })?;
         let (revision, revision_reason) = match (&candidate.supersedes, &candidate.revision_reason)
         {
             (None, None) => (1, None),
@@ -921,30 +927,32 @@ impl AlfarsLab {
                 ));
             }
         };
-        let checked_release = alfars_expr::CheckedFactorReleaseInput::derive(
-            checked_contract,
-            universe,
-            candidate.direction,
-            Vec::new(),
-            candidate.evidence.clone(),
-            revision,
-            candidate.supersedes.clone(),
-            revision_reason,
-            &operators,
-        )
-        .map_err(|error| LabError::Internal(format!("factor release invalid: {error:?}")))?;
-        let presentation = alfars_expr::FactorCandidate::derive(
+        let checked_release =
+            alfars_expr::legacy::factor_warehouse::CheckedFactorReleaseInput::derive(
+                checked_contract,
+                universe,
+                candidate.direction,
+                Vec::new(),
+                candidate.evidence.clone(),
+                revision,
+                candidate.supersedes.clone(),
+                revision_reason,
+                &operators,
+            )
+            .map_err(|error| LabError::Internal(format!("factor release invalid: {error:?}")))?;
+        let presentation = alfars_expr::legacy::factor_warehouse::FactorCandidate::derive(
             checked_release.release().id.clone(),
             candidate.name.clone(),
             candidate.tags.clone(),
         )
         .map_err(|error| LabError::Internal(format!("factor candidate invalid: {error:?}")))?;
-        let reservation = alfars_expr::CheckedFactorReservationInput::new(
-            checked_release,
-            presentation,
-            &operators,
-        )
-        .map_err(|error| LabError::Internal(format!("factor reserve invalid: {error:?}")))?;
+        let reservation =
+            alfars_expr::legacy::factor_warehouse::CheckedFactorReservationInput::new(
+                checked_release,
+                presentation,
+                &operators,
+            )
+            .map_err(|error| LabError::Internal(format!("factor reserve invalid: {error:?}")))?;
         self.registry
             .reserve_checked(reservation)
             .map_err(|error| LabError::Internal(format!("factor reserve rejected: {error:?}")))
@@ -4487,9 +4495,12 @@ mod lane4_tests {
 
     #[test]
     fn lab_results_returns_reports_by_exact_task_id() {
-        fn reservation(seed: char, local_id: u64) -> alfars_expr::FactorReservation {
+        fn reservation(
+            seed: char,
+            local_id: u64,
+        ) -> alfars_expr::legacy::registry::FactorReservation {
             let value = seed.to_string().repeat(64);
-            alfars_expr::FactorReservation {
+            alfars_expr::legacy::registry::FactorReservation {
                 candidate_id: alfars_contracts::domain_ids::expr::FactorCandidateId::parse(&value)
                     .unwrap(),
                 definition_id: alfars_contracts::domain_ids::expr::FactorDefinitionId::parse(

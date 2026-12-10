@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
 
-use super::ast::ValueType;
+use super::ast::{Expr, ValueType};
 use super::error::FactorError;
 
 // ---------------------------------------------------------------------------
@@ -24,6 +24,15 @@ impl OperatorId {
     #[cfg(test)]
     pub fn from_name_for_tests(name: &str) -> Self {
         Self(name.to_string())
+    }
+}
+
+impl Expr {
+    pub fn operators(&self) -> Vec<OperatorId> {
+        self.operator_names()
+            .into_iter()
+            .map(OperatorId::from_name)
+            .collect()
     }
 }
 

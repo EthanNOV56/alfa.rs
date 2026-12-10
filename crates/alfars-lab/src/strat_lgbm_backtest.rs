@@ -213,14 +213,14 @@ fn qcut2weight(
     bins: usize,
     row: usize,
 ) -> Result<Option<Vec<f64>>, LabError> {
-    let labels = alfars_expr::qcut::cs_qcut(values, bins)
+    let labels = alfars_expr::kernels::cs::cs_qcut(values, bins)
         .map_err(|e| crate::scheduler::factor_resource_error("score qcut", e))?;
     if !(0..bins).all(|bin| labels.contains(&Some(bin as u64))) {
         return Ok(None);
     }
     let labels: Vec<_> = labels.into_iter().map(|v| v.map(|v| v as u32)).collect();
     let mut positions = filled(values.len(), 0.0)?;
-    alfars_expr::qcut::signed_top_bottom_row(&labels, &mut positions, bins as u32 - 1, row)
+    alfars_expr::legacy::qcut::signed_top_bottom_row(&labels, &mut positions, bins as u32 - 1, row)
         .map_err(|e| crate::scheduler::factor_resource_error("score sleeves", e))?;
     Ok(Some(positions))
 }
@@ -2098,7 +2098,7 @@ mod tests {
                 scores.len(),
                 day["finite_nonmissing"].as_u64().unwrap() as usize
             );
-            let labels = alfars_expr::qcut::cs_qcut(&scores, 5).unwrap();
+            let labels = alfars_expr::kernels::cs::cs_qcut(&scores, 5).unwrap();
             let mut occupied = [0_usize; 5];
             for label in labels {
                 occupied[label.unwrap() as usize] += 1;

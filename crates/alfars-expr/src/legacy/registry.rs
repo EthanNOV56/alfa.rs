@@ -7,114 +7,20 @@ use alfars_contracts::domain_ids::expr::{
     FactorCandidateId, FactorDefinitionId, FactorDueReason, FactorFreshness,
     FactorFreshnessVerdict, FactorId, FactorLifecycle, FactorReleaseId,
 };
-use alfars_core::ids::DatasetHandle;
-use alfars_core::time::{DateRange, Frequency};
 
-use super::ast::Expr;
-use super::checked::{CheckedExpr, OperatorConstructionClosureEntry};
-use super::deps::{Dependency, DependencyGraph};
-use super::error::FactorError;
-use super::operator::OperatorId;
-use super::operator::OperatorRegistry;
-use super::{
+use crate::error::FactorError;
+use crate::operator::OperatorRegistry;
+
+pub use super::contract_decls::{
+    CheckedFactorContract, CoverageDecl, CsPipelineDecl, Dependency, DependencyGraph,
+    DependencyKind, FactorContract, GateEvidence, MarketParams, MarketParamsDecl, MissingAction,
+    MissingHandlingDecl, NeutralizeDecl, NeutralizeFactor, Premise, PremiseDecl, StatsWindow,
+    StatsWindowKind, StdDecl, StdMethod, WinsorDecl, WinsorMethod,
+};
+use super::factor_warehouse::{
     CheckedFactorReleaseInput, CheckedFactorReservationInput, FactorRelease, FactorReleaseInput,
     FactorUseScope,
 };
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct FactorContract {
-    pub id: FactorId,
-    pub expression: Expr,
-    pub output_freq: Frequency,
-    pub market_params: MarketParamsDecl,
-    pub coverage: CoverageDecl,
-    pub premise: PremiseDecl,
-    pub dependencies: Vec<Dependency>,
-    pub cs_pipeline: Option<super::cs::CsPipelineDecl>,
-    pub operator_refs: Vec<OperatorId>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CheckedFactorContract {
-    raw: FactorContract,
-    expression: CheckedExpr,
-    explicit_dependencies: Vec<Dependency>,
-    operator_construction_closure: Vec<OperatorConstructionClosureEntry>,
-}
-
-impl CheckedFactorContract {
-    pub fn check(raw: FactorContract, registry: &OperatorRegistry) -> Result<Self, FactorError> {
-        let expression = registry.check_expr(raw.expression.clone())?;
-        if raw.output_freq != expression.root_frequency() {
-            return Err(contract_error(
-                "factor contract output frequency does not match checked expression",
-            ));
-        }
-        let mut expected_operators = expression
-            .operator_construction_closure()
-            .iter()
-            .map(|entry| entry.operator().clone())
-            .collect::<Vec<_>>();
-        expected_operators.sort_by(|left, right| left.0.cmp(&right.0));
-        let mut declared_operators = raw.operator_refs.clone();
-        declared_operators.sort_by(|left, right| left.0.cmp(&right.0));
-        if declared_operators.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(contract_error(
-                "factor contract operator references must be unique",
-            ));
-        }
-        if declared_operators != expected_operators {
-            return Err(contract_error(
-                "factor contract operator references do not match checked expression",
-            ));
-        }
-        validate_explicit_dependencies(&raw.dependencies)?;
-        Ok(Self {
-            explicit_dependencies: raw.dependencies.clone(),
-            operator_construction_closure: expression.operator_construction_closure().to_vec(),
-            raw,
-            expression,
-        })
-    }
-
-    pub fn expression(&self) -> &CheckedExpr {
-        &self.expression
-    }
-
-    pub fn explicit_dependencies(&self) -> &[Dependency] {
-        &self.explicit_dependencies
-    }
-
-    pub fn operator_construction_closure(&self) -> &[OperatorConstructionClosureEntry] {
-        &self.operator_construction_closure
-    }
-
-    pub fn raw(&self) -> &FactorContract {
-        &self.raw
-    }
-
-    pub fn into_raw(self) -> FactorContract {
-        self.raw
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct GateEvidence {
-    pub definition_doc: String,
-    pub inspection_report: String,
-    pub code_id: String,
-    pub dependency_data: Vec<DatasetHandle>,
-    pub version: String,
-    pub author: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CoverageDecl {
-    pub covered_range: Option<DateRange>,
-    pub min_coverage: f64,
-    pub expected_missing_ratio: f64,
-    pub changes_watch: bool,
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollinearPeer {
@@ -134,30 +40,6 @@ pub struct CollinearityReport {
     pub peers: Vec<CollinearPeer>,
     pub verdict: CollinearVerdict,
     pub basis: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PremiseDecl {
-    pub premises: Vec<Premise>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Premise {
-    pub kind: String,
-    pub description: String,
-    pub watch: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct MarketParamsDecl {
-    pub markets: Vec<MarketParams>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct MarketParams {
-    pub market: String,
-    pub params: Vec<(String, f64)>,
-    pub version: String,
 }
 
 /// Opaque registry handle for mine assembly (expr-surface appendix A).
@@ -500,10 +382,10 @@ impl FactorRegistry {
             .iter()
             .map(|dependency| {
                 let owner = match &dependency.kind {
-                    super::deps::DependencyKind::Factor(id) => {
+                    DependencyKind::Factor(id) => {
                         format!("factor:{}", id.as_u64())
                     }
-                    super::deps::DependencyKind::Data(handle) => {
+                    DependencyKind::Data(handle) => {
                         format!("data:{}", handle.0)
                     }
                 };
@@ -513,7 +395,7 @@ impl FactorRegistry {
         dependencies.sort();
         format!(
             "{}|market:{:?}|cs:{:?}|dependencies:{dependencies:?}",
-            checked.expression.key().0,
+            checked.expression().key().0,
             raw.market_params,
             raw.cs_pipeline,
         )
@@ -1005,19 +887,21 @@ impl FactorRegistry {
         checked: CheckedFactorContract,
         evidence: &GateEvidence,
     ) -> Result<FactorId, FactorError> {
-        checked.expression.exact_matches_registry(&self.operators)?;
+        checked
+            .expression()
+            .exact_matches_registry(&self.operators)?;
         let raw = checked.raw();
-        if raw.output_freq != checked.expression.root_frequency()
-            || checked.operator_construction_closure
-                != checked.expression.operator_construction_closure()
-            || raw.dependencies != checked.explicit_dependencies
+        if raw.output_freq != checked.expression().root_frequency()
+            || checked.operator_construction_closure()
+                != checked.expression().operator_construction_closure()
+            || raw.dependencies != checked.explicit_dependencies()
         {
             return Err(contract_error(
                 "checked factor contract metadata is internally inconsistent",
             ));
         }
         for dependency in &raw.dependencies {
-            if let super::deps::DependencyKind::Factor(id) = &dependency.kind
+            if let DependencyKind::Factor(id) = &dependency.kind
                 && !self.live_ids.contains(id)
             {
                 return Err(contract_error(format!(
@@ -1030,8 +914,8 @@ impl FactorRegistry {
             .dependencies
             .iter()
             .filter_map(|dependency| match &dependency.kind {
-                super::deps::DependencyKind::Data(handle) => Some(*handle),
-                super::deps::DependencyKind::Factor(_) => None,
+                DependencyKind::Data(handle) => Some(*handle),
+                DependencyKind::Factor(_) => None,
             })
             .collect::<Vec<_>>();
         let mut evidence_data = evidence.dependency_data.clone();
@@ -1183,7 +1067,7 @@ impl FactorRegistry {
     pub fn deregister(&mut self, id: &FactorId) -> Result<(), FactorError> {
         if !self.by_id.contains_key(id) || !self.live_ids.remove(id) {
             return Err(FactorError::Lookup {
-                kind: super::error::ReferenceKind::Factor,
+                kind: crate::error::ReferenceKind::Factor,
                 key: format!("{id:?}"),
             });
         }
@@ -1341,46 +1225,13 @@ fn contract_error(detail: impl Into<String>) -> FactorError {
     }
 }
 
-fn validate_explicit_dependencies(dependencies: &[Dependency]) -> Result<(), FactorError> {
-    let mut seen = HashSet::new();
-    for dependency in dependencies {
-        if dependency.role.trim().is_empty() {
-            return Err(contract_error("factor dependency role must be nonempty"));
-        }
-        let key = match &dependency.kind {
-            super::deps::DependencyKind::Factor(id) => {
-                if id.as_u64() == 0 {
-                    return Err(contract_error(
-                        "factor dependency must reference a registered FactorId",
-                    ));
-                }
-                format!("factor:{}", id.as_u64())
-            }
-            super::deps::DependencyKind::Data(handle) => {
-                if handle.0 == 0 {
-                    return Err(contract_error(
-                        "Data dependency must reference a valid DatasetHandle",
-                    ));
-                }
-                format!("data:{}", handle.0)
-            }
-        };
-        if !seen.insert(key) {
-            return Err(contract_error(
-                "factor dependency declarations must be unique and nonconflicting",
-            ));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod warehouse_tests {
     use super::*;
-    use crate::{
+    use crate::legacy::factor_warehouse::{
         FactorCandidate, FactorDefinition, FactorReleaseDependency, UniverseSelectionDecl,
-        parse_checked_expression,
     };
+    use crate::parse_checked_expression;
     use alfars_contracts::domain_ids::expr::FactorDirection;
     use alfars_core::ids::DatasetHandle;
 

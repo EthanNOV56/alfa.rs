@@ -294,7 +294,11 @@ fn strat_research_full_period_tied_scores_real() {
             value.as_f64()
         })
         .collect::<Vec<_>>();
-    let labels = alfars_expr::qcut::cs_qcut(&scores, 5).unwrap();
+    let labels_res = alfars_expr::kernels::cs::cs_qcut(&scores, 5);
+    assert!(labels_res.is_ok(), "cs_qcut failed: {labels_res:?}");
+    let Ok(labels) = labels_res else {
+        return;
+    };
     let counts: Vec<_> = (0..5)
         .map(|bin| labels.iter().filter(|label| **label == Some(bin)).count())
         .collect();

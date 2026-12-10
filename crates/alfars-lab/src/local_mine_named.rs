@@ -1038,7 +1038,7 @@ impl AlfarsLab {
                 name: format!("named-mine-{}-{:?}", row.definition_id, row.direction),
                 tags: vec!["named-mine-research".into()],
                 expression: row.expression,
-                evidence: alfars_expr::GateEvidence {
+                evidence: alfars_expr::legacy::registry::GateEvidence {
                     definition_doc: "CR-193 named-universe exploratory research".into(),
                     inspection_report: format!("named-mine-source:{}", row.source_owner_id),
                     code_id: plan.source_build.clone(),

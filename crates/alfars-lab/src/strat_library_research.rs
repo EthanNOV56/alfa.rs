@@ -230,8 +230,8 @@ pub(crate) fn factor_cache_unit(
 #[cfg(test)]
 pub(crate) fn calculate_library_feature(
     candidate: &super::super::factor_research::FactorCandidateSpec,
-    reservation: &alfars_expr::FactorReservation,
-    release: &alfars_expr::FactorRelease,
+    reservation: &alfars_expr::legacy::registry::FactorReservation,
+    release: &alfars_expr::legacy::factor_warehouse::FactorRelease,
     env: &alfars_data::AssembledDataEnv,
     inputs: &alfars_data::legacy::research::factor_inputs::DailyFactorInputs,
     operators: &OperatorRegistry,
@@ -258,8 +258,8 @@ pub(crate) fn calculate_library_feature(
 pub(crate) fn calculate_library_feature_bound(
     compatibility: Option<&super::super::research_stage_cache::Compatibility>,
     candidate: &super::super::factor_research::FactorCandidateSpec,
-    reservation: &alfars_expr::FactorReservation,
-    release: &alfars_expr::FactorRelease,
+    reservation: &alfars_expr::legacy::registry::FactorReservation,
+    release: &alfars_expr::legacy::factor_warehouse::FactorRelease,
     registry: &alfars_data::DatasetRegistry,
     symbols: &BTreeMap<u64, String>,
     inputs: &alfars_data::legacy::research::factor_inputs::DailyFactorInputs,
@@ -667,7 +667,7 @@ struct PreparedLibraryResearch {
     operators: OperatorRegistry,
     declarations: Vec<(
         super::super::factor_research::FactorCandidateSpec,
-        alfars_expr::FactorReservation,
+        alfars_expr::legacy::registry::FactorReservation,
     )>,
     required: BTreeMap<String, String>,
     calculation_window: DateRange,

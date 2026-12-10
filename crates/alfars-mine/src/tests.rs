@@ -9,7 +9,7 @@ use super::*;
 use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion, SourceId, StorageHandle};
 use alfars_core::time::{Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::{Disposition, FieldName, QualityMark};
-use alfars_expr::ExprRegistryHandle;
+use alfars_expr::legacy::registry::ExprRegistryHandle;
 use alfars_persistence::PersistenceStore;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1348,28 +1348,29 @@ fn factor_warehouse_mine_evidence_candidate_join_exact() {
         sorted_tags: vec!["mine".to_string()],
         output_frequency: Frequency::D1,
         cs_pipeline: None,
-        market_params: alfars_expr::registry::MarketParamsDecl {
-            markets: vec![alfars_expr::registry::MarketParams {
+        market_params: alfars_expr::legacy::registry::MarketParamsDecl {
+            markets: vec![alfars_expr::legacy::registry::MarketParams {
                 market: "CN".to_string(),
                 params: vec![],
                 version: "cn-equity-daily".to_string(),
             }],
         },
-        universe: alfars_expr::UniverseSelectionDecl::from_test_named_pit(
-            "000300.SH",
-            Vec::<String>::new(),
-        )
-        .unwrap(),
+        universe:
+            alfars_expr::legacy::factor_warehouse::UniverseSelectionDecl::from_test_named_pit(
+                "000300.SH",
+                Vec::<String>::new(),
+            )
+            .unwrap(),
         direction: alfars_contracts::domain_ids::expr::FactorDirection::Long,
         dependencies: vec![],
-        coverage: alfars_expr::registry::CoverageDecl {
+        coverage: alfars_expr::legacy::registry::CoverageDecl {
             covered_range: None,
             min_coverage: 0.0,
             expected_missing_ratio: 0.0,
             changes_watch: false,
         },
-        premise: alfars_expr::registry::PremiseDecl { premises: vec![] },
-        evidence: alfars_expr::registry::GateEvidence {
+        premise: alfars_expr::legacy::registry::PremiseDecl { premises: vec![] },
+        evidence: alfars_expr::legacy::registry::GateEvidence {
             definition_doc: "mine declaration".to_string(),
             inspection_report: "mine inspection".to_string(),
             code_id: "mine-code".to_string(),

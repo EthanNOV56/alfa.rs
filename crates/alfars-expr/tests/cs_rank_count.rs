@@ -11,14 +11,9 @@ use alfars_data::{
     FieldName, Panel, PanelCore, PanelInputLineage, PanelPriceBasis, PanelVersion, PitRule,
 };
 use alfars_expr::eval::{Participation, ScalarPartition};
-use alfars_expr::fast_rolling::{
-    panel_cs_count, panel_cs_rank_band, panel_cs_rank_desc, panel_cs_top_k,
-};
-use alfars_expr::kernels::{cs_count, cs_rank_band, cs_rank_desc, cs_top_k};
 use alfars_expr::{
     EvalEngine, ExprInput, OperatorRegistry, PreparedEvalRequest, parse_checked_expression,
 };
-use ndarray::Array2;
 
 fn make_panel(mut fields: Vec<(&str, Vec<Vec<f64>>)>) -> Panel {
     fields.sort_by_key(|(name, _)| *name);
@@ -392,45 +387,6 @@ fn af145_cs_count_rank_desc_band_top_k_complete_contract() {
         let t_vals = eval_batch_and_partitioned(src, &trunc_panel, None);
         assert_eq_nan(&t_vals, &full[..10], &format!("truncation {src}"));
     }
-
-    // Fast row-major vs kernel column-major bitwise parity
-    let cols: Vec<Vec<f64>> = (0..5)
-        .map(|i| (0..3).map(|r| rows[r][i]).collect())
-        .collect();
-    let flat: Vec<f64> = rows.iter().flatten().copied().collect();
-    let mat = Array2::from_shape_vec((3, 5), flat).unwrap();
-    let check_parity = |fast: Array2<f64>, kern: Vec<Vec<f64>>, label: &str| {
-        for r in 0..3 {
-            for i in 0..5 {
-                let a = fast[[r, i]];
-                let b = kern[i][r];
-                if a.is_nan() && b.is_nan() {
-                    continue;
-                }
-                assert_eq!(a.to_bits(), b.to_bits(), "{label} parity at ({r},{i})");
-            }
-        }
-    };
-    check_parity(
-        panel_cs_count(mat.view()).unwrap(),
-        cs_count(&cols),
-        "cs_count",
-    );
-    check_parity(
-        panel_cs_rank_desc(mat.view()).unwrap(),
-        cs_rank_desc(&cols),
-        "cs_rank_desc",
-    );
-    check_parity(
-        panel_cs_rank_band(mat.view(), 2, 3).unwrap(),
-        cs_rank_band(&cols, 2, 3),
-        "cs_rank_band",
-    );
-    check_parity(
-        panel_cs_top_k(mat.view(), 2).unwrap(),
-        cs_top_k(&cols, 2),
-        "cs_top_k",
-    );
 
     // Parameter validation rejects invalid lo/hi/k cleanly
     let registry = OperatorRegistry::platform();

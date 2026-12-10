@@ -16,7 +16,7 @@ use super::conversions::*;
 #[pyclass(name = "GateEvidence", from_py_object)]
 #[derive(Clone)]
 pub struct PyGateEvidence {
-    pub(super) inner: alfars_expr::registry::GateEvidence,
+    pub(super) inner: alfars_expr::legacy::registry::GateEvidence,
 }
 
 #[pymethods]
@@ -46,7 +46,7 @@ impl PyGateEvidence {
             return Err(PyValueError::new_err("dependency_data must be non-empty"));
         }
         Ok(Self {
-            inner: alfars_expr::registry::GateEvidence {
+            inner: alfars_expr::legacy::registry::GateEvidence {
                 definition_doc,
                 inspection_report,
                 code_id,
@@ -156,7 +156,7 @@ impl PyFactorCandidate {
         tags.dedup();
         let eff_evidence = match evidence {
             Some(ev) => ev.inner,
-            None => alfars_expr::registry::GateEvidence {
+            None => alfars_expr::legacy::registry::GateEvidence {
                 definition_doc: "declarative".to_string(),
                 inspection_report: "declarative".to_string(),
                 code_id: "declarative".to_string(),
@@ -280,7 +280,7 @@ impl PyFactorReserveConfig {
 #[pyclass(name = "FactorReservation", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorReservation {
-    pub(crate) inner: alfars_expr::FactorReservation,
+    pub(crate) inner: alfars_expr::legacy::registry::FactorReservation,
 }
 
 #[pymethods]

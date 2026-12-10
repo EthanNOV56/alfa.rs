@@ -44,7 +44,7 @@ pub fn replay_formation_failure(
         .clone()
         .try_into_core()
         .map_err(|e| owner_error("formation factor panel", format!("{e:?}")))?;
-    match alfars_expr::factor_qcut_labels_from_panel(
+    match alfars_expr::legacy::qcut::factor_qcut_labels_from_panel(
         &panel,
         factor.stable_input_version().clone(),
         factor.deterministic_fingerprint().into(),
@@ -846,7 +846,8 @@ mod tests {
             },
             trading_constraints: alfars_executor::TradingConstraints::strict_factor(),
             schedule: alfars_executor::RebalanceSchedule::Daily,
-            formation_policy: alfars_expr::FactorFormationPolicy::LeadingUnavailablePrefixThenFail,
+            formation_policy:
+                alfars_expr::legacy::qcut::FactorFormationPolicy::LeadingUnavailablePrefixThenFail,
             price_coordinate: FactorResearchPriceCoordinate::BackwardAdjustedFirstValid,
             cost_profile: alfars_executor::FactorCostProfile::AlphaBaseline,
             capacity_booksize: 1_000_000.0,
@@ -907,7 +908,7 @@ mod tests {
                 .values()
                 .chunks(n)
                 .position(|row| {
-                    let labels = alfars_expr::qcut::cs_qcut(row, 5).unwrap();
+                    let labels = alfars_expr::kernels::cs::cs_qcut(row, 5).unwrap();
                     labels
                         .iter()
                         .flatten()
@@ -937,7 +938,7 @@ mod tests {
         let observed = actual.iter().flatten().count();
         let zero_ties = actual.iter().filter(|value| **value == Some(0.0)).count();
         let mut counts = [0_usize; 5];
-        for bin in alfars_expr::qcut::cs_qcut(actual, 5)
+        for bin in alfars_expr::kernels::cs::cs_qcut(actual, 5)
             .unwrap()
             .iter()
             .flatten()
@@ -1247,7 +1248,7 @@ mod tests {
                 "cs_rank(close)"
             }
             .into(),
-            evidence: alfars_expr::registry::GateEvidence {
+            evidence: alfars_expr::legacy::registry::GateEvidence {
                 definition_doc: "docs/user-guide/expression-engine.md".into(),
                 inspection_report: "docs/developer/architecture/verification-and-oracles.md".into(),
                 code_id: "src/expr/rank.rs".into(),

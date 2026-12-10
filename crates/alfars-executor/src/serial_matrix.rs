@@ -18,7 +18,7 @@ use alfars_data::legacy::research::{
     ParticipationState, ShareExchangeSnapshot, StablePanelVersion, StablePriceBasis,
     VersionedPanelInput,
 };
-use alfars_expr::{
+use alfars_expr::legacy::qcut::{
     FactorFormationPolicy, FactorWeightMatrix, FactorWeightSubject, QcutLabelId, QcutLabels,
 };
 

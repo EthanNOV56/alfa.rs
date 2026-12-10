@@ -21,11 +21,11 @@ use alfars_executor::{
     factor_execution_declaration_fingerprint, summarize_additive_range,
 };
 use alfars_expr::eval::FactorValue;
-use alfars_expr::registry::FactorRegistry;
-use alfars_expr::{
-    FactorFormationPolicy, FactorRevisionChain, FactorWeightMatrix, FactorWeightSubject,
-    QcutFormationState, QcutLabels,
+use alfars_expr::legacy::factor_warehouse::FactorRevisionChain;
+use alfars_expr::legacy::qcut::{
+    FactorFormationPolicy, FactorWeightMatrix, FactorWeightSubject, QcutFormationState, QcutLabels,
 };
+use alfars_expr::legacy::registry::FactorRegistry;
 use alfars_strat::{
     MappingShape, MissingAction, MissingHandling, SamplingSemantics, SignalMapping, SynthesisMethod,
 };

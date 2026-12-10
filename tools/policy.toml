@@ -86,6 +86,26 @@ time = ["alfars-cli"]
     "alfars-lab",
     "alfars-audit",
 ]
+"alfars_expr::legacy::factor_warehouse" = [
+    "alfars-distributed",
+    "alfars-lab",
+    "alfars-mine",
+    "alfars-warehouse",
+]
+"alfars_expr::legacy::registry" = [
+    "alfars",
+    "alfars-distributed",
+    "alfars-lab",
+    "alfars-mine",
+    "alfars-py",
+]
+"alfars_expr::legacy::qcut" = [
+    "alfars-book",
+    "alfars-diag",
+    "alfars-executor",
+    "alfars-lab",
+    "alfars-py",
+]
 
 # Pre-Stage-3 core-to-legacy internal seams inside `alfars-data` (shrink-only; 0 seams for `legacy::execution`).
 [architecture.legacy_internal_seams]
@@ -130,6 +150,14 @@ time = ["alfars-cli"]
     "WindowsStableDirectory",
     "WindowsStableFile",
     "WindowsStableInput",
+]
+"crates/alfars-expr/src/legacy" = [
+    "CheckedExpr",
+    "EvalEngine",
+    "Expr",
+    "FactorError",
+    "FactorValue",
+    "OperatorRegistry",
 ]
 
 [unsafe_audit]

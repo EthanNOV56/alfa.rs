@@ -306,7 +306,8 @@ impl PanelFitnessEvaluator {
             let Ok(value) = self.engine.evaluate_batch(request) else {
                 return Ok((f64::NAN, 0));
             };
-            let Ok(lagged) = alfars_expr::lag_factor_panel_once(&value.panel().to_wire()) else {
+            let Ok(lagged) = alfars_expr::eval::lag_factor_panel_once(&value.panel().to_wire())
+            else {
                 return Ok((f64::NAN, 0));
             };
             return Ok(self.score_cells(|cell| {
@@ -394,7 +395,7 @@ impl PanelFitnessEvaluator {
         let Ok(value) = self.engine.evaluate_batch(request) else {
             return Ok(None);
         };
-        let Ok(lagged) = alfars_expr::lag_factor_panel_once(&value.panel().to_wire()) else {
+        let Ok(lagged) = alfars_expr::eval::lag_factor_panel_once(&value.panel().to_wire()) else {
             return Ok(None);
         };
         let values: Arc<[Option<f64>]> = lagged

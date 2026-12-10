@@ -5,70 +5,16 @@
 //! and emits the finalized summary at `completed.len() - 1 - lag_periods` (or `NaN` during
 //! warmup). Never peeks at the current incomplete period or any future date (`tol = 0.0`).
 
-use alfars_core::ids::stable_category_hash_i64;
 use alfars_core::time::TradingDate;
 use chrono::{Datelike, NaiveDate};
+
+use crate::ast::{CalendarAgg, CalendarFreq};
 
 /// Unix epoch (1970-01-01) in proleptic Gregorian CE days (matching `alfars_core::time`).
 const EPOCH_CE_DAYS: i32 = 719_163;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CalendarFreq {
-    W1,
-    M1,
-    Q1,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CalendarAgg {
-    Last,
-    First,
-    Sum,
-    Mean,
-    Std,
-    Max,
-    Min,
-    Prod,
-}
-
-/// Decode string-literal category hash for `resample_calendar` frequency (`"1W"`, `"1M"`, `"1Q"`).
-pub fn decode_calendar_freq(hash: i64) -> Option<CalendarFreq> {
-    if hash == stable_category_hash_i64("1W") {
-        Some(CalendarFreq::W1)
-    } else if hash == stable_category_hash_i64("1M") {
-        Some(CalendarFreq::M1)
-    } else if hash == stable_category_hash_i64("1Q") {
-        Some(CalendarFreq::Q1)
-    } else {
-        None
-    }
-}
-
-/// Decode string-literal category hash for `resample_calendar` aggregation.
-pub fn decode_calendar_agg(hash: i64) -> Option<CalendarAgg> {
-    if hash == stable_category_hash_i64("last") {
-        Some(CalendarAgg::Last)
-    } else if hash == stable_category_hash_i64("first") {
-        Some(CalendarAgg::First)
-    } else if hash == stable_category_hash_i64("sum") {
-        Some(CalendarAgg::Sum)
-    } else if hash == stable_category_hash_i64("mean") {
-        Some(CalendarAgg::Mean)
-    } else if hash == stable_category_hash_i64("std") {
-        Some(CalendarAgg::Std)
-    } else if hash == stable_category_hash_i64("max") {
-        Some(CalendarAgg::Max)
-    } else if hash == stable_category_hash_i64("min") {
-        Some(CalendarAgg::Min)
-    } else if hash == stable_category_hash_i64("prod") {
-        Some(CalendarAgg::Prod)
-    } else {
-        None
-    }
-}
-
 /// Convert a slice of `TradingDate`s into calendar period keys `(year, sub_period)`.
-pub fn calendar_period_keys(
+pub(crate) fn calendar_period_keys(
     dates: &[TradingDate],
     freq: CalendarFreq,
 ) -> Result<Vec<(i32, u32)>, String> {
@@ -127,7 +73,7 @@ fn finalize_period(vals: &[f64], agg: CalendarAgg) -> f64 {
 }
 
 /// Strictly causal completed-period calendar resample on a single instrument series.
-pub fn resample_calendar_series(
+pub(crate) fn resample_calendar_series(
     x: &[f64],
     period_keys: &[(i32, u32)],
     agg: CalendarAgg,

@@ -9,7 +9,7 @@
 /// Returns `None` if `n == 0`, `p == 0`, `n < p`, any column has negligible norm,
 /// or the equilibrated `R` diagonal violates the strict full-rank guard
 /// `|R[j, j]| <= 1e-10 * max_diag * sqrt(n)`.
-pub fn qr_solve_full_rank(cols: &[Vec<f64>], rhs: &[f64]) -> Option<Vec<f64>> {
+pub(crate) fn qr_solve_full_rank(cols: &[Vec<f64>], rhs: &[f64]) -> Option<Vec<f64>> {
     let p = cols.len();
     let n = rhs.len();
     if p == 0 || n < p {
@@ -148,14 +148,14 @@ pub fn qr_solve_full_rank(cols: &[Vec<f64>], rhs: &[f64]) -> Option<Vec<f64>> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MultiOlsOutput {
+pub(crate) enum MultiOlsOutput {
     Beta(usize),
     Resid,
     Rsquare,
 }
 
 /// Strictly causal rolling multivariate OLS / WLS over `[t - w + 1, t]`.
-pub fn ts_multi_ols(
+pub(crate) fn ts_multi_ols(
     y: &[f64],
     xs: &[&[f64]],
     weights: Option<&[f64]>,
@@ -300,7 +300,7 @@ pub fn ts_multi_ols(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolyOlsOutput {
+pub(crate) enum PolyOlsOutput {
     Coef(usize),
     Resid,
     Rsquare,
@@ -324,7 +324,7 @@ fn binomial_coeff(m: usize, k: usize) -> f64 {
 /// Rescales local window index `s in 0..win_len` onto `u = 2*s/(win_len - 1) - 1 in [-1, 1]`,
 /// solves via equilibrated Householder QR in the `u`-basis, and maps coefficients back
 /// to the canonical `[1, s, s^2, ..., s^d]` basis via the exact binomial transform.
-pub fn ts_poly_ols(
+pub(crate) fn ts_poly_ols(
     y: &[f64],
     w: usize,
     degree: usize,
@@ -453,7 +453,7 @@ pub fn ts_poly_ols(
 
 /// Daily cross-sectional multivariate OLS fitted coefficient `coef_idx`, broadcast
 /// across all cross-sectional entries on date `t` (caller applies universe mask).
-pub fn cs_regbetas_row(
+pub(crate) fn cs_regbetas_row(
     y: &[f64],
     xs: &[&[f64]],
     coef_idx: usize,
@@ -505,7 +505,7 @@ pub fn cs_regbetas_row(
 
 /// Daily cross-sectional OLS neutralization of `y` on `[1, size, ind_dummies]`
 /// with reference-dropped one-hot industry dummies and strict full-rank guard.
-pub fn cs_ind_cap_neu_row(
+pub(crate) fn cs_ind_cap_neu_row(
     y: &[f64],
     cap: &[f64],
     ind: &[f64],

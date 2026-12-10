@@ -6,7 +6,7 @@ use alfars_contracts::domain_ids::expr::{
     FactorDueReason, FactorFreshness, FactorFreshnessVerdict, FactorLifecycle, FactorReleaseId,
 };
 use alfars_core::time::DateRange;
-use alfars_expr::registry::GateEvidence;
+use alfars_expr::legacy::registry::GateEvidence;
 use alfars_warehouse::{
     AttemptPValue, CohortId, DecisionEventId, ExactDuplicateBasis, FactorDecisionKind,
     FactorValueId, FalseDiscoveryRateMethod, FamilyPolicyId, HypothesisAttemptId,
@@ -1388,8 +1388,8 @@ pub fn checkpoint_factor_batch_tasks(
 }
 
 pub(super) struct PhaseOneProduct {
-    pub release: alfars_expr::FactorReleaseInput,
-    pub candidate: alfars_expr::FactorCandidate,
+    pub release: alfars_expr::legacy::factor_warehouse::FactorReleaseInput,
+    pub candidate: alfars_expr::legacy::factor_warehouse::FactorCandidate,
     pub report: Arc<alfars_diag::StrictFactorTestReport>,
     pub binding: Arc<alfars_diag::StrictFactorTestBinding>,
     pub phase_one: super::factor_warehouse::PreparedPhaseOneArtifacts,
@@ -1399,15 +1399,15 @@ pub(super) struct PhaseOneProduct {
 pub(super) enum PhaseOneOutcome {
     Complete(Box<PhaseOneProduct>),
     FormationIncomplete {
-        candidate: alfars_expr::FactorCandidate,
+        candidate: alfars_expr::legacy::factor_warehouse::FactorCandidate,
         owner: Box<super::factor_warehouse::PreparedIncompletePhaseOne>,
     },
 }
 
 impl PhaseOneProduct {
     pub(super) fn from_owner(
-        release: alfars_expr::FactorReleaseInput,
-        candidate: alfars_expr::FactorCandidate,
+        release: alfars_expr::legacy::factor_warehouse::FactorReleaseInput,
+        candidate: alfars_expr::legacy::factor_warehouse::FactorCandidate,
         phase_one: super::factor_warehouse::PreparedPhaseOneArtifacts,
     ) -> Self {
         Self {
@@ -1595,7 +1595,7 @@ impl super::AlfarsLab {
 
     pub(super) fn strict_backtest_for_candidate(
         request: &FactorBatchTestRequest,
-        reservation: &alfars_expr::FactorReservation,
+        reservation: &alfars_expr::legacy::registry::FactorReservation,
         candidate: &FactorCandidateSpec,
     ) -> Result<FactorBacktestSpec, super::LabError> {
         Self::strict_backtest_for_local_factor(
@@ -1663,7 +1663,8 @@ impl super::AlfarsLab {
             },
             trading_constraints: alfars_executor::TradingConstraints::strict_factor(),
             schedule: alfars_executor::RebalanceSchedule::Daily,
-            formation_policy: alfars_expr::FactorFormationPolicy::LeadingUnavailablePrefixThenFail,
+            formation_policy:
+                alfars_expr::legacy::qcut::FactorFormationPolicy::LeadingUnavailablePrefixThenFail,
             price_coordinate:
                 super::records::FactorResearchPriceCoordinate::BackwardAdjustedFirstValid,
             cost_profile: alfars_executor::FactorCostProfile::AlphaBaseline,
@@ -1684,7 +1685,7 @@ impl super::AlfarsLab {
         &mut self,
         request: &FactorBatchTestRequest,
         candidate: &FactorCandidateSpec,
-        reservation: &alfars_expr::FactorReservation,
+        reservation: &alfars_expr::legacy::registry::FactorReservation,
         context: &alfars_warehouse::ArtifactWriteContext,
     ) -> Result<PhaseOneProduct, super::LabError> {
         match self.run_phase_one_candidate(
@@ -1706,7 +1707,7 @@ impl super::AlfarsLab {
         &mut self,
         request: &FactorBatchTestRequest,
         candidate: &FactorCandidateSpec,
-        reservation: &alfars_expr::FactorReservation,
+        reservation: &alfars_expr::legacy::registry::FactorReservation,
         context: &alfars_warehouse::ArtifactWriteContext,
         retain_graph_payloads: bool,
         operators: &alfars_expr::OperatorRegistry,
@@ -1716,7 +1717,7 @@ impl super::AlfarsLab {
             .stable_input_for_local(&reservation.local_factor_id)
             .cloned()
             .ok_or_else(|| profile_error("reserved release input is missing"))?;
-        let presentation = alfars_expr::FactorCandidate::derive(
+        let presentation = alfars_expr::legacy::factor_warehouse::FactorCandidate::derive(
             release.release.id.clone(),
             candidate.name.clone(),
             candidate.tags.clone(),

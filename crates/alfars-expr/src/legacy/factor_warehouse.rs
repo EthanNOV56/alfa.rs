@@ -20,20 +20,19 @@ use alfars_core::time::{Date, DateRange, Frequency, ResampleRule, Timestamp};
 use alfars_data::ResolvedExplicitUniverseSelection;
 use alfars_data::legacy::research::universe::ResolvedUniverseSelection;
 
-use super::ast::{Expr, GroupKeyDecl, Literal, ValueType, VecReduceOp};
-use super::cs::{
-    CsPipelineDecl, MissingAction, MissingHandlingDecl, NeutralizeDecl, NeutralizeFactor,
-    StatsWindow, StatsWindowKind, StdDecl, StdMethod, WinsorDecl, WinsorMethod,
-};
-use super::error::{FactorError, FactorVersion, RevisionReason};
-use super::operator::{
+use crate::ast::{Expr, GroupKeyDecl, Literal, ValueType, VecReduceOp};
+use crate::error::{FactorError, FactorVersion, RevisionReason};
+use crate::operator::{
     AllMissing, EmptyInput, NegativeValue, OperatorContract, OperatorDepKind, OperatorId,
     OperatorRegistry, OperatorVersion, RankStability, TieRule, ValueDomain, WindowFill,
     ZeroDivision,
 };
-use super::registry::{
-    CheckedFactorContract, CoverageDecl, FactorContract, GateEvidence, MarketParamsDecl,
-    PremiseDecl,
+
+use super::contract_decls::{
+    CheckedFactorContract, CoverageDecl, CsPipelineDecl, FactorContract, GateEvidence,
+    MarketParams, MarketParamsDecl, MissingAction, MissingHandlingDecl, NeutralizeDecl,
+    NeutralizeFactor, Premise, PremiseDecl, StatsWindow, StatsWindowKind, StdDecl, StdMethod,
+    WinsorDecl, WinsorMethod,
 };
 
 const LEGACY_FORMAT_VERSION: u16 = 1;
@@ -1886,8 +1885,8 @@ struct V2BuildFrame {
 }
 
 fn expr_from_v2_events(events: Vec<ExprEventV2>) -> Result<Expr, FactorError> {
-    let max_events = super::ast::MAX_PROGRAM_NODES
-        .checked_add(super::ast::MAX_PROGRAM_EDGES)
+    let max_events = crate::ast::MAX_PROGRAM_NODES
+        .checked_add(crate::ast::MAX_PROGRAM_EDGES)
         .ok_or_else(|| resource_error("factor event limit overflow"))?;
     if events.is_empty() {
         return Err(contract_error("factor expression event tape is empty"));
@@ -1911,20 +1910,20 @@ fn expr_from_v2_events(events: Vec<ExprEventV2>) -> Result<Expr, FactorError> {
             .len()
             .checked_add(1)
             .ok_or_else(|| resource_error("factor expression depth counter overflow"))?;
-        if depth > super::ast::MAX_PROGRAM_DEPTH {
+        if depth > crate::ast::MAX_PROGRAM_DEPTH {
             return Err(resource_error("factor expression depth limit exceeded"));
         }
         edges = edges
             .checked_add(arity)
             .ok_or_else(|| resource_error("factor expression edge counter overflow"))?;
-        if edges > super::ast::MAX_PROGRAM_EDGES {
+        if edges > crate::ast::MAX_PROGRAM_EDGES {
             return Err(resource_error("factor expression edge limit exceeded"));
         }
         if !matches!(&event, ExprEventV2::BindingRef { .. }) {
             unique_nodes = unique_nodes
                 .checked_add(1)
                 .ok_or_else(|| resource_error("factor expression node counter overflow"))?;
-            if unique_nodes > super::ast::MAX_PROGRAM_NODES {
+            if unique_nodes > crate::ast::MAX_PROGRAM_NODES {
                 return Err(resource_error("factor expression node limit exceeded"));
             }
         }
@@ -2712,8 +2711,8 @@ fn expr_from_v1_bytes(bytes: &[u8]) -> Result<Expr, FactorError> {
                 tasks.push(V1ParseTask::Expr);
             }
         }
-        let max_events = super::ast::MAX_PROGRAM_NODES
-            .checked_add(super::ast::MAX_PROGRAM_EDGES)
+        let max_events = crate::ast::MAX_PROGRAM_NODES
+            .checked_add(crate::ast::MAX_PROGRAM_EDGES)
             .ok_or_else(|| resource_error("factor v1 event limit overflow"))?;
         if events.len() > max_events || tasks.len() > max_events {
             return Err(resource_error(
@@ -2806,7 +2805,7 @@ fn market_from_wire(markets: Vec<MarketWire>) -> Result<MarketParamsDecl, Factor
         markets: markets
             .into_iter()
             .map(|market| {
-                Ok(super::registry::MarketParams {
+                Ok(MarketParams {
                     market: canonical_text(market.market, "market", true)?,
                     params: market
                         .params
@@ -2884,7 +2883,7 @@ fn premise_from_wire(premises: Vec<PremiseWire>) -> Result<PremiseDecl, FactorEr
         premises: premises
             .into_iter()
             .map(|entry| {
-                Ok(super::registry::Premise {
+                Ok(Premise {
                     kind: canonical_text(entry.kind, "premise kind", true)?,
                     description: canonical_text(entry.description, "premise description", true)?,
                     watch: entry
@@ -3356,7 +3355,7 @@ fn operator_contract_fingerprint(contract: &OperatorContract) -> Result<String, 
     Ok(hex_sha256(out.as_bytes()))
 }
 
-fn operator_dependency_key(dependency: &super::operator::OperatorDep) -> (u16, String, String) {
+fn operator_dependency_key(dependency: &crate::operator::OperatorDep) -> (u16, String, String) {
     match &dependency.kind {
         OperatorDepKind::Field(field) => (1, field.0.clone(), dependency.reference.clone()),
         OperatorDepKind::Operator(operator) => {
@@ -3540,7 +3539,7 @@ fn canonicalize_premise(premise: &PremiseDecl) -> Result<PremiseDecl, FactorErro
                 .collect::<Result<Vec<_>, FactorError>>()?;
             watch.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
             watch.dedup();
-            Ok(super::registry::Premise {
+            Ok(Premise {
                 kind: canonical_text(entry.kind.clone(), "premise kind", true)?,
                 description: canonical_text(
                     entry.description.clone(),
@@ -3722,10 +3721,7 @@ impl Canonical {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        CheckedFactorContract, CoverageDecl, FactorContract, GateEvidence, MarketParams,
-        MarketParamsDecl, PremiseDecl, parse_checked_expression,
-    };
+    use crate::parse_checked_expression;
     use alfars_contracts::domain_ids::expr::FactorId;
     use alfars_core::ids::DatasetHandle;
     use alfars_data::{Archive, DatasetRegistry, Master, Pool, Store};
@@ -4087,8 +4083,8 @@ mod tests {
         assert!(Arc::ptr_eq(outer_binding, inner_binding));
         assert!(Arc::ptr_eq(inner_binding, inner_body));
 
-        let binding_nodes = super::super::ast::MAX_PROGRAM_NODES - 2;
-        let reference_edges = super::super::ast::MAX_PROGRAM_EDGES - binding_nodes - 1;
+        let binding_nodes = crate::ast::MAX_PROGRAM_NODES - 2;
+        let reference_edges = crate::ast::MAX_PROGRAM_EDGES - binding_nodes - 1;
         let mut near_binding = Arc::new(Expr::Column("1d:close".to_string()));
         for _ in 1..binding_nodes {
             near_binding = Arc::new(Expr::Unary {
@@ -4107,15 +4103,12 @@ mod tests {
             }),
         };
         let expected_stats = near_limit.admit().unwrap();
-        assert_eq!(
-            expected_stats.unique_nodes,
-            super::super::ast::MAX_PROGRAM_NODES
-        );
-        assert_eq!(expected_stats.edges, super::super::ast::MAX_PROGRAM_EDGES);
+        assert_eq!(expected_stats.unique_nodes, crate::ast::MAX_PROGRAM_NODES);
+        assert_eq!(expected_stats.edges, crate::ast::MAX_PROGRAM_EDGES);
         let expected_key = near_limit.key();
         let expected_canonical = near_limit.canonical();
         let near_events = expr_to_v2_events(&near_limit).unwrap();
-        assert_eq!(near_events.len(), super::super::ast::MAX_PROGRAM_EDGES + 1);
+        assert_eq!(near_events.len(), crate::ast::MAX_PROGRAM_EDGES + 1);
         assert_eq!(
             near_events
                 .iter()
@@ -4251,13 +4244,13 @@ mod tests {
             events.extend((0..children).map(|_| ExprEventV2::Literal { tag: 4, bits: 0 }));
             events
         };
-        let near_node_tape = flat(super::super::ast::MAX_PROGRAM_NODES - 1);
+        let near_node_tape = flat(crate::ast::MAX_PROGRAM_NODES - 1);
         let near_node_expression = expr_from_v2_events(near_node_tape.clone()).unwrap();
         assert_eq!(
             serde_json::to_vec(&expr_to_v2_events(&near_node_expression).unwrap()).unwrap(),
             serde_json::to_vec(&near_node_tape).unwrap()
         );
-        assert!(expr_from_v2_events(flat(super::super::ast::MAX_PROGRAM_NODES)).is_err());
+        assert!(expr_from_v2_events(flat(crate::ast::MAX_PROGRAM_NODES)).is_err());
 
         let deep = |depth: usize| {
             let mut events = (1..depth)
@@ -4268,12 +4261,11 @@ mod tests {
             events.push(ExprEventV2::Literal { tag: 1, bits: 1 });
             events
         };
-        let deep_expression =
-            expr_from_v2_events(deep(super::super::ast::MAX_PROGRAM_DEPTH)).unwrap();
+        let deep_expression = expr_from_v2_events(deep(crate::ast::MAX_PROGRAM_DEPTH)).unwrap();
         let deep_v1 = expr_to_v1_bytes(&deep_expression).unwrap();
         let deep_v1_restored = expr_from_v1_bytes(&deep_v1).unwrap();
         assert_eq!(expr_to_v1_bytes(&deep_v1_restored).unwrap(), deep_v1);
-        assert!(expr_from_v2_events(deep(super::super::ast::MAX_PROGRAM_DEPTH + 1)).is_err());
+        assert!(expr_from_v2_events(deep(crate::ast::MAX_PROGRAM_DEPTH + 1)).is_err());
 
         let fanout = |references: usize| {
             let mut events = vec![
@@ -4290,8 +4282,8 @@ mod tests {
             events.extend((0..references).map(|_| ExprEventV2::BindingRef { slot: 1 }));
             events
         };
-        assert!(expr_from_v2_events(fanout(super::super::ast::MAX_PROGRAM_EDGES - 2)).is_ok());
-        assert!(expr_from_v2_events(fanout(super::super::ast::MAX_PROGRAM_EDGES - 1)).is_err());
+        assert!(expr_from_v2_events(fanout(crate::ast::MAX_PROGRAM_EDGES - 2)).is_ok());
+        assert!(expr_from_v2_events(fanout(crate::ast::MAX_PROGRAM_EDGES - 1)).is_err());
     }
 
     #[test]
@@ -4674,7 +4666,7 @@ mod tests {
     fn factor_warehouse_release_codec_canonical_gate_and_premise_sets() {
         let (mut left_contract, operators) = contract("1d:close", 100.0);
         left_contract.premise = PremiseDecl {
-            premises: vec![super::super::registry::Premise {
+            premises: vec![Premise {
                 kind: " economic ".into(),
                 description: " stable relation ".into(),
                 watch: vec!["b".into(), "a".into(), "a".into()],

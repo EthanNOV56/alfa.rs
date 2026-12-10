@@ -14,7 +14,7 @@ use alfars_data::{
     AdjustmentAnchor, ColumnSlice, FeedStream, FieldName, Panel, PanelCore, PanelPriceBasis,
     PanelVersion,
 };
-use alfars_expr::{FactorWeightMatrix, FactorWeightSubject};
+use alfars_expr::legacy::qcut::{FactorWeightMatrix, FactorWeightSubject};
 use alfars_portfolio::{RebalancePlan, TargetPosition};
 use std::collections::{BTreeMap, HashMap};
 
@@ -2073,7 +2073,7 @@ mod lane4_tests {
             let day: Vec<Option<f64>> = (0..instruments)
                 .map(|i| missing[start + i].is_none().then_some(values[start + i]))
                 .collect();
-            let labels = alfars_expr::qcut::cs_qcut(&day, bins)
+            let labels = alfars_expr::kernels::cs::cs_qcut(&day, bins)
                 .unwrap_or_else(|error| panic!("{anchor}: cs_qcut failed: {error:?}"));
             let mut occupied = vec![false; bins];
             for label in labels.iter().flatten() {

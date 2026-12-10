@@ -51,14 +51,14 @@ use alfars_contracts::domain_ids::expr::{
 use alfars_core::ids::DataVersion;
 use alfars_core::time::{Duration, Frequency, Timestamp};
 use alfars_data::QualityMark;
-use alfars_expr::registry::{
-    CoverageDecl, FactorContract, GateEvidence, MarketParamsDecl, PremiseDecl,
+use alfars_expr::legacy::factor_warehouse::{
+    CheckedFactorReleaseInput, FactorCandidate, FactorReleaseDependency, UniverseSelectionDecl,
 };
-use alfars_expr::{
-    CheckedExpr, CheckedFactorContract, CheckedFactorReleaseInput, CsPipelineDecl, Expr,
-    ExprRegistryHandle, FactorCandidate, FactorReleaseDependency, OperatorRegistry, RevisionReason,
-    UniverseSelectionDecl, parse_checked_program,
+use alfars_expr::legacy::registry::{
+    CheckedFactorContract, CoverageDecl, CsPipelineDecl, ExprRegistryHandle, FactorContract,
+    GateEvidence, MarketParamsDecl, PremiseDecl,
 };
+use alfars_expr::{CheckedExpr, Expr, OperatorRegistry, RevisionReason, parse_checked_program};
 use alfars_persistence::PersistenceStore;
 use alfars_warehouse::{
     FactorDecisionEvent, FactorWarehouseView, FamilyQueryIndexKind, FamilyQueryIndexValue,

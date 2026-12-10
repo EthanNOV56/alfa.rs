@@ -20,16 +20,24 @@ use chrono::Datelike;
 use ndarray::{Array2, ArrayView2};
 use sha2::{Digest, Sha256};
 
-use super::ast::{Expr, Literal, ValueType, split_field};
-use super::checked::{CheckedExpr, OperatorConstructionClosureEntry};
-use super::error::{FactorError, FactorVersion, RevisionReason};
-use super::group_stats;
-use super::kernels;
-use super::operator::OperatorRegistry;
-use super::regression_cs;
-use super::regression_exact;
+use crate::ast::{
+    Expr, Literal, ValueType, decode_calendar_agg, decode_calendar_freq, split_field,
+};
+use crate::checked::{CheckedExpr, OperatorConstructionClosureEntry};
+use crate::error::{FactorError, FactorVersion, RevisionReason};
+use crate::kernels::calendar;
+use crate::kernels::ewm;
+use crate::kernels::fast_rolling;
+use crate::kernels::group as group_stats;
+use crate::kernels::microstructure;
+use crate::kernels::peer_graph;
+use crate::kernels::regression_cs;
+use crate::kernels::tail_econ;
+use crate::kernels::ts as kernels;
+use crate::numerics::qr as ols_qr;
+use crate::numerics::regression as regression_exact;
+use crate::operator::OperatorRegistry;
 
-#[path = "eval_partition.rs"]
 mod partition;
 pub use partition::ScalarPartition;
 
@@ -1604,7 +1612,7 @@ impl EvalEngine {
                     .map_err(|detail| FactorError::ContractViolation { detail })?,
             ),
             "returns" if args.len() == 1 => {
-                super::fast_rolling::panel_returns(arg_view(arg_panels, 0, name)?)
+                fast_rolling::panel_returns(arg_view(arg_panels, 0, name)?)
             }
             "clip" => Some(
                 kernels::elementwise_clip(
@@ -1675,7 +1683,7 @@ impl EvalEngine {
                         } else {
                             2
                         };
-                        (super::peer_graph::CorrGraphKind::MeanAbsCorr, mp)
+                        (peer_graph::CorrGraphKind::MeanAbsCorr, mp)
                     }
                     "cs_topk_corr_mean" => {
                         let k = positive_window(args, 2, name)?;
@@ -1684,7 +1692,7 @@ impl EvalEngine {
                         } else {
                             2
                         };
-                        (super::peer_graph::CorrGraphKind::TopKMean { k }, mp)
+                        (peer_graph::CorrGraphKind::TopKMean { k }, mp)
                     }
                     _ => {
                         let k = positive_window(args, 2, name)?;
@@ -1693,7 +1701,7 @@ impl EvalEngine {
                         } else {
                             2
                         };
-                        (super::peer_graph::CorrGraphKind::TopKCsad { k }, mp)
+                        (peer_graph::CorrGraphKind::TopKCsad { k }, mp)
                     }
                 };
                 let ret_view = arg_view(arg_panels, 0, name)?;
@@ -1724,7 +1732,7 @@ impl EvalEngine {
                 } else {
                     None
                 };
-                Some(super::peer_graph::panel_corr_graph(
+                Some(peer_graph::panel_corr_graph(
                     ret_view,
                     w,
                     min_samples,
@@ -1744,21 +1752,19 @@ impl EvalEngine {
                     None
                 };
                 let mut res = match name {
-                    "ts_mean" => super::fast_rolling::panel_ts_total(x, w, true),
-                    "ts_sum" => super::fast_rolling::panel_ts_total(x, w, false),
-                    "ts_std" => super::fast_rolling::panel_ts_std(x, w),
-                    "ts_max" => super::fast_rolling::panel_ts_min_max(x, w, true),
-                    "ts_min" => super::fast_rolling::panel_ts_min_max(x, w, false),
-                    "ts_delay" => super::fast_rolling::panel_ts_delay(x, w),
-                    "ts_delta" => super::fast_rolling::panel_ts_delta(x, w),
-                    "ts_count" => super::fast_rolling::panel_ts_count(x, w),
-                    "ts_decay_linear" | "ts_wma" => {
-                        super::fast_rolling::panel_ts_decay_linear(x, w)
-                    }
+                    "ts_mean" => fast_rolling::panel_ts_total(x, w, true),
+                    "ts_sum" => fast_rolling::panel_ts_total(x, w, false),
+                    "ts_std" => fast_rolling::panel_ts_std(x, w),
+                    "ts_max" => fast_rolling::panel_ts_min_max(x, w, true),
+                    "ts_min" => fast_rolling::panel_ts_min_max(x, w, false),
+                    "ts_delay" => fast_rolling::panel_ts_delay(x, w),
+                    "ts_delta" => fast_rolling::panel_ts_delta(x, w),
+                    "ts_count" => fast_rolling::panel_ts_count(x, w),
+                    "ts_decay_linear" | "ts_wma" => fast_rolling::panel_ts_decay_linear(x, w),
                     _ => unreachable!(),
                 };
                 if let (Some(out), Some(mp)) = (res.as_mut(), min_samples) {
-                    super::fast_rolling::apply_min_samples_unary(out, x, w, mp);
+                    fast_rolling::apply_min_samples_unary(out, x, w, mp);
                 }
                 res
             }
@@ -1772,9 +1778,9 @@ impl EvalEngine {
                 } else {
                     None
                 };
-                let mut res = super::fast_rolling::panel_ts_quantile(x, w, 0.5);
+                let mut res = fast_rolling::panel_ts_quantile(x, w, 0.5);
                 if let (Some(out), Some(mp)) = (res.as_mut(), min_samples) {
-                    super::fast_rolling::apply_min_samples_unary(out, x, w, mp);
+                    fast_rolling::apply_min_samples_unary(out, x, w, mp);
                 }
                 res
             }
@@ -1789,9 +1795,9 @@ impl EvalEngine {
                 } else {
                     None
                 };
-                let mut res = super::fast_rolling::panel_ts_quantile(x, w, q);
+                let mut res = fast_rolling::panel_ts_quantile(x, w, q);
                 if let (Some(out), Some(mp)) = (res.as_mut(), min_samples) {
-                    super::fast_rolling::apply_min_samples_unary(out, x, w, mp);
+                    fast_rolling::apply_min_samples_unary(out, x, w, mp);
                 }
                 res
             }
@@ -1805,7 +1811,7 @@ impl EvalEngine {
                 } else {
                     4
                 };
-                super::fast_rolling::panel_ts_skew_kurt(x, window, min_samples, name == "ts_kurt")
+                fast_rolling::panel_ts_skew_kurt(x, window, min_samples, name == "ts_kurt")
             }
             "ts_correlation" | "ts_cov" => {
                 let (x, y, w) = (
@@ -1818,10 +1824,9 @@ impl EvalEngine {
                 } else {
                     None
                 };
-                let mut res =
-                    super::fast_rolling::panel_ts_bivariate(x, y, w, name == "ts_correlation");
+                let mut res = fast_rolling::panel_ts_bivariate(x, y, w, name == "ts_correlation");
                 if let (Some(out), Some(mp)) = (res.as_mut(), min_samples) {
-                    super::fast_rolling::apply_min_samples_bivariate(out, x, y, w, mp);
+                    fast_rolling::apply_min_samples_bivariate(out, x, y, w, mp);
                 }
                 res
             }
@@ -1831,11 +1836,11 @@ impl EvalEngine {
                     positive_window(args, 1, name)?,
                 );
                 let kind = match name {
-                    "ts_slope" => super::fast_rolling::TsRegKind::Slope,
-                    "ts_rsquare" => super::fast_rolling::TsRegKind::Rsquare,
-                    _ => super::fast_rolling::TsRegKind::Resi,
+                    "ts_slope" => fast_rolling::TsRegKind::Slope,
+                    "ts_rsquare" => fast_rolling::TsRegKind::Rsquare,
+                    _ => fast_rolling::TsRegKind::Resi,
                 };
-                super::fast_rolling::panel_ts_regression(x, w, kind)
+                fast_rolling::panel_ts_regression(x, w, kind)
             }
             "startswith" | "endswith" | "contains_str"
                 if n_rows > 0
@@ -1980,7 +1985,7 @@ impl EvalEngine {
                     }
                 }
                 if let Some(mp) = min_samples {
-                    super::fast_rolling::apply_min_samples_unary(&mut panel, x, w, mp);
+                    fast_rolling::apply_min_samples_unary(&mut panel, x, w, mp);
                 }
             }
             "ts_argmax" | "ts_argmin" => {
@@ -2002,7 +2007,7 @@ impl EvalEngine {
                     }
                 }
                 if let Some(mp) = min_samples {
-                    super::fast_rolling::apply_min_samples_unary(&mut panel, x, w, mp);
+                    fast_rolling::apply_min_samples_unary(&mut panel, x, w, mp);
                 }
             }
             "ts_correlation" | "ts_cov" => {
@@ -2030,7 +2035,7 @@ impl EvalEngine {
                     }
                 }
                 if let Some(mp) = min_samples {
-                    super::fast_rolling::apply_min_samples_bivariate(&mut panel, x, y, w, mp);
+                    fast_rolling::apply_min_samples_bivariate(&mut panel, x, y, w, mp);
                 }
             }
             "ts_regbeta" => {
@@ -2440,7 +2445,7 @@ impl EvalEngine {
                     }
                 }
                 if let Some(mp) = min_samples {
-                    super::fast_rolling::apply_min_samples_unary(&mut panel, x, w, mp);
+                    fast_rolling::apply_min_samples_unary(&mut panel, x, w, mp);
                 }
             }
             "ts_quantile" => {
@@ -2462,7 +2467,7 @@ impl EvalEngine {
                     }
                 }
                 if let Some(mp) = min_samples {
-                    super::fast_rolling::apply_min_samples_unary(&mut panel, x, w, mp);
+                    fast_rolling::apply_min_samples_unary(&mut panel, x, w, mp);
                 }
             }
             "ts_slope" | "ts_rsquare" | "ts_resi" => {
@@ -2683,13 +2688,11 @@ impl EvalEngine {
                 }
                 let x = x_owned.view();
                 let fast_cs = match name {
-                    "cs_rank" => super::fast_rolling::panel_cs_rank(x),
-                    "cs_rank_pct" => super::fast_rolling::panel_cs_rank_pct(x),
-                    "cs_rank_min_percentile" => {
-                        super::fast_rolling::panel_cs_rank_min_percentile(x)
-                    }
-                    "cs_count" => super::fast_rolling::panel_cs_count(x),
-                    "cs_rank_desc" => super::fast_rolling::panel_cs_rank_desc(x),
+                    "cs_rank" => fast_rolling::panel_cs_rank(x),
+                    "cs_rank_pct" => fast_rolling::panel_cs_rank_pct(x),
+                    "cs_rank_min_percentile" => fast_rolling::panel_cs_rank_min_percentile(x),
+                    "cs_count" => fast_rolling::panel_cs_count(x),
+                    "cs_rank_desc" => fast_rolling::panel_cs_rank_desc(x),
                     "cs_rank_band" => {
                         let lo = positive_window(args, 1, name)?;
                         let hi = positive_window(args, 2, name)?;
@@ -2700,11 +2703,11 @@ impl EvalEngine {
                                 ),
                             });
                         }
-                        super::fast_rolling::panel_cs_rank_band(x, lo, hi)
+                        fast_rolling::panel_cs_rank_band(x, lo, hi)
                     }
                     "cs_top_k" => {
                         let k = positive_window(args, 1, name)?;
-                        super::fast_rolling::panel_cs_top_k(x, k)
+                        fast_rolling::panel_cs_top_k(x, k)
                     }
                     _ => None,
                 };
@@ -3038,13 +3041,8 @@ impl EvalEngine {
                     let x_rows: Vec<Vec<f64>> =
                         predictors.iter().map(|p| p.row(r).to_vec()).collect();
                     let x_views: Vec<&[f64]> = x_rows.iter().map(Vec::as_slice).collect();
-                    let out = super::ols_qr::cs_regbetas_row(
-                        &y_row,
-                        &x_views,
-                        coef_idx,
-                        min_obs,
-                        add_intercept,
-                    );
+                    let out =
+                        ols_qr::cs_regbetas_row(&y_row, &x_views, coef_idx, min_obs, add_intercept);
                     write_panel_row(&mut panel, r, &out);
                 }
                 mask_nonmembers(&mut panel, ctx);
@@ -3100,9 +3098,8 @@ impl EvalEngine {
                     let y_row = y.row(r).to_vec();
                     let cap_row = cap.row(r).to_vec();
                     let ind_row = ind.row(r).to_vec();
-                    let out = super::ols_qr::cs_ind_cap_neu_row(
-                        &y_row, &cap_row, &ind_row, log_cap, min_obs,
-                    );
+                    let out =
+                        ols_qr::cs_ind_cap_neu_row(&y_row, &cap_row, &ind_row, log_cap, min_obs);
                     write_panel_row(&mut panel, r, &out);
                 }
                 mask_nonmembers(&mut panel, ctx);
@@ -3129,7 +3126,7 @@ impl EvalEngine {
                     let val_row = val.row(r).to_vec();
                     let grp_row = grp.row(r).to_vec();
                     let w_row = w_panel.map(|wp| wp.row(r).to_vec());
-                    let out = super::peer_graph::cs_peer_wmean_row(
+                    let out = peer_graph::cs_peer_wmean_row(
                         &val_row,
                         &grp_row,
                         w_row.as_deref(),
@@ -3273,7 +3270,7 @@ impl EvalEngine {
                 for i in 0..n_instr {
                     let cx = x.column(i).to_vec();
                     let ca = alpha.column(i).to_vec();
-                    let out = super::ewm::ts_ema_dynamic(&cx, &ca, clamp, min_samples);
+                    let out = ewm::ts_ema_dynamic(&cx, &ca, clamp, min_samples);
                     write_panel_col(&mut panel, i, &out);
                 }
             }
@@ -3293,8 +3290,7 @@ impl EvalEngine {
                 let take_sqrt = name == "ts_ewm_std";
                 for i in 0..n_instr {
                     let col = x.column(i).to_vec();
-                    let out =
-                        super::ewm::ts_ewm_var_or_std(&col, halflife, min_samples, bias, take_sqrt);
+                    let out = ewm::ts_ewm_var_or_std(&col, halflife, min_samples, bias, take_sqrt);
                     write_panel_col(&mut panel, i, &out);
                 }
             }
@@ -3315,7 +3311,7 @@ impl EvalEngine {
                 for i in 0..n_instr {
                     let cy = y.column(i).to_vec();
                     let cx = x.column(i).to_vec();
-                    let out = super::ewm::ts_ewm_cov(&cy, &cx, halflife, min_samples, bias);
+                    let out = ewm::ts_ewm_cov(&cy, &cx, halflife, min_samples, bias);
                     write_panel_col(&mut panel, i, &out);
                 }
             }
@@ -3329,14 +3325,14 @@ impl EvalEngine {
                     3
                 };
                 let out_kind = match name {
-                    "ts_ewm_beta" => super::ewm::EwmWlsOutput::Beta,
-                    "ts_ewm_alpha" => super::ewm::EwmWlsOutput::Alpha,
-                    _ => super::ewm::EwmWlsOutput::Resid,
+                    "ts_ewm_beta" => ewm::EwmWlsOutput::Beta,
+                    "ts_ewm_alpha" => ewm::EwmWlsOutput::Alpha,
+                    _ => ewm::EwmWlsOutput::Resid,
                 };
                 for i in 0..n_instr {
                     let cy = y.column(i).to_vec();
                     let cx = x.column(i).to_vec();
-                    let out = super::ewm::ts_ewm_wls(&cy, &cx, halflife, min_samples, out_kind);
+                    let out = ewm::ts_ewm_wls(&cy, &cx, halflife, min_samples, out_kind);
                     write_panel_col(&mut panel, i, &out);
                 }
             }
@@ -3353,16 +3349,16 @@ impl EvalEngine {
                 let (output, min_pos, ai_pos, x_start) = if is_beta {
                     let coef_idx = nonnegative_usize_parameter(args, w_pos + 1, name)?;
                     (
-                        super::ols_qr::MultiOlsOutput::Beta(coef_idx),
+                        ols_qr::MultiOlsOutput::Beta(coef_idx),
                         w_pos + 2,
                         w_pos + 3,
                         w_pos + 4,
                     )
                 } else {
                     let kind = if name.ends_with("_resid") {
-                        super::ols_qr::MultiOlsOutput::Resid
+                        ols_qr::MultiOlsOutput::Resid
                     } else {
-                        super::ols_qr::MultiOlsOutput::Rsquare
+                        ols_qr::MultiOlsOutput::Rsquare
                     };
                     (kind, w_pos + 1, w_pos + 2, w_pos + 3)
                 };
@@ -3381,7 +3377,7 @@ impl EvalEngine {
                     let cxs: Vec<Vec<f64>> =
                         x_panels.iter().map(|p| p.column(i).to_vec()).collect();
                     let x_views: Vec<&[f64]> = cxs.iter().map(Vec::as_slice).collect();
-                    let out = super::ols_qr::ts_multi_ols(
+                    let out = ols_qr::ts_multi_ols(
                         &cy,
                         &x_views,
                         cw.as_deref(),
@@ -3399,12 +3395,12 @@ impl EvalEngine {
                 let degree = nonnegative_usize_parameter(args, 2, name)?;
                 let (output, mp_idx) = if name == "ts_poly_coef" {
                     let coef_idx = nonnegative_usize_parameter(args, 3, name)?;
-                    (super::ols_qr::PolyOlsOutput::Coef(coef_idx), 4usize)
+                    (ols_qr::PolyOlsOutput::Coef(coef_idx), 4usize)
                 } else {
                     let kind = match name {
-                        "ts_poly_resid" => super::ols_qr::PolyOlsOutput::Resid,
-                        "ts_poly_rsquare" => super::ols_qr::PolyOlsOutput::Rsquare,
-                        _ => super::ols_qr::PolyOlsOutput::Fitted,
+                        "ts_poly_resid" => ols_qr::PolyOlsOutput::Resid,
+                        "ts_poly_rsquare" => ols_qr::PolyOlsOutput::Rsquare,
+                        _ => ols_qr::PolyOlsOutput::Fitted,
                     };
                     (kind, 3usize)
                 };
@@ -3415,7 +3411,7 @@ impl EvalEngine {
                 };
                 for i in 0..n_instr {
                     let cy = y.column(i).to_vec();
-                    let out = super::ols_qr::ts_poly_ols(&cy, w, degree, min_samples, output);
+                    let out = ols_qr::ts_poly_ols(&cy, w, degree, min_samples, output);
                     write_panel_col(&mut panel, i, &out);
                 }
             }
@@ -3439,7 +3435,7 @@ impl EvalEngine {
                 };
                 for i in 0..n_instr {
                     let col = x.column(i).to_vec();
-                    let out = super::tail_econ::ts_arma_resi(&col, w, p, q, min_samples);
+                    let out = tail_econ::ts_arma_resi(&col, w, p, q, min_samples);
                     write_panel_col(&mut panel, i, &out);
                 }
             }
@@ -3455,9 +3451,9 @@ impl EvalEngine {
                 for i in 0..n_instr {
                     let col = x.column(i).to_vec();
                     let out = if name == "ts_hill" {
-                        super::tail_econ::ts_hill(&col, w, tail_frac, min_samples)
+                        tail_econ::ts_hill(&col, w, tail_frac, min_samples)
                     } else {
-                        super::tail_econ::ts_gpd_gamma(&col, w, tail_frac, min_samples)
+                        tail_econ::ts_gpd_gamma(&col, w, tail_frac, min_samples)
                     };
                     write_panel_col(&mut panel, i, &out);
                 }
@@ -3473,7 +3469,7 @@ impl EvalEngine {
                 };
                 for i in 0..n_instr {
                     let col = x.column(i).to_vec();
-                    let out = super::tail_econ::ts_es(&col, w, alpha, min_samples);
+                    let out = tail_econ::ts_es(&col, w, alpha, min_samples);
                     write_panel_col(&mut panel, i, &out);
                 }
             }
@@ -3488,9 +3484,9 @@ impl EvalEngine {
                 for i in 0..n_instr {
                     let col = x.column(i).to_vec();
                     let out = if name == "ts_mdd" {
-                        super::tail_econ::ts_mdd(&col, w, min_samples)
+                        tail_econ::ts_mdd(&col, w, min_samples)
                     } else {
-                        super::tail_econ::ts_mdd_dur(&col, w, min_samples)
+                        tail_econ::ts_mdd_dur(&col, w, min_samples)
                     };
                     write_panel_col(&mut panel, i, &out);
                 }
@@ -3534,7 +3530,7 @@ impl EvalEngine {
                 for r in 0..n_rows {
                     let x_row = x.row(r).to_vec();
                     let b_row = b.row(r).to_vec();
-                    let out = super::microstructure::crowd_contrast_row(&x_row, &b_row, n_buckets);
+                    let out = microstructure::crowd_contrast_row(&x_row, &b_row, n_buckets);
                     write_panel_row(&mut panel, r, &out);
                 }
                 mask_nonmembers(&mut panel, ctx);
@@ -3565,7 +3561,7 @@ impl EvalEngine {
                 for i in 0..n_instr {
                     let cp = price.column(i).to_vec();
                     let cv = volume.column(i).to_vec();
-                    let out = super::microstructure::volume_clock_vpin_series(
+                    let out = microstructure::volume_clock_vpin_series(
                         &cp,
                         &cv,
                         n_buckets,
@@ -3598,7 +3594,7 @@ impl EvalEngine {
                 for i in 0..n_instr {
                     let cb = buy.column(i).to_vec();
                     let cs = sell.column(i).to_vec();
-                    let out = super::microstructure::ekop_pin_mle_series(
+                    let out = microstructure::ekop_pin_mle_series(
                         &cb,
                         &cs,
                         window,
@@ -3618,26 +3614,22 @@ impl EvalEngine {
                 } else {
                     0
                 };
-                let freq = super::calendar_resample::decode_calendar_freq(freq_hash).ok_or_else(
+                let freq = decode_calendar_freq(freq_hash).ok_or_else(
                     || FactorError::ContractViolation {
                         detail: "operator 'resample_calendar' parameter 'freq' must be one of \"1W\", \"1M\", or \"1Q\"".to_string(),
                     },
                 )?;
-                let agg = super::calendar_resample::decode_calendar_agg(agg_hash).ok_or_else(
+                let agg = decode_calendar_agg(agg_hash).ok_or_else(
                     || FactorError::ContractViolation {
                         detail: "operator 'resample_calendar' parameter 'agg' must be one of \"last\", \"first\", \"sum\", \"mean\", \"std\", \"max\", \"min\", or \"prod\"".to_string(),
                     },
                 )?;
-                let period_keys = super::calendar_resample::calendar_period_keys(&ctx.rows, freq)
+                let period_keys = calendar::calendar_period_keys(&ctx.rows, freq)
                     .map_err(|detail| FactorError::ContractViolation { detail })?;
                 for i in 0..n_instr {
                     let col = x.column(i).to_vec();
-                    let out = super::calendar_resample::resample_calendar_series(
-                        &col,
-                        &period_keys,
-                        agg,
-                        lag_periods,
-                    );
+                    let out =
+                        calendar::resample_calendar_series(&col, &period_keys, agg, lag_periods);
                     write_panel_col(&mut panel, i, &out);
                 }
             }
@@ -5257,6 +5249,55 @@ fn max_ts_window(expr: &Expr) -> Option<usize> {
         }
     }
     maximum
+}
+
+/// Applies the sole one-session factor lag to a single-channel factor panel.
+///
+/// The first date is unavailable. For `t >= 1`, row `t` carries strictly the
+/// decision-day `t - 1` value AND membership (`raw.missing[t - 1]`), never
+/// peeking at day-`t` EOD universe membership or intraday halts (CR-205).
+/// Day-`t` tradability (`Normal`/`Suspended`/`LimitUp`/`LimitDown`/`Delisted`)
+/// is enforced by the execution layer (`TradableState`). Downstream consumers
+/// receive this panel and must not lag again.
+pub fn lag_factor_panel_once(
+    raw: &alfars_data::PanelWire,
+) -> Result<alfars_data::PanelWire, FactorError> {
+    let dates = raw.dates.len();
+    let instruments = raw.instruments.len();
+    let cells = dates
+        .checked_mul(instruments)
+        .ok_or_else(|| FactorError::ContractViolation {
+            detail: "factor lag panel shape overflow".into(),
+        })?;
+    if raw.channel_count != 1
+        || dates == 0
+        || instruments == 0
+        || raw.values.len() != cells
+        || raw.missing.len() != cells
+    {
+        return Err(FactorError::ContractViolation {
+            detail: "factor lag requires one non-empty, shape-valid channel".into(),
+        });
+    }
+    let mut lagged = raw.clone();
+    lagged.values.fill(None);
+    lagged.missing.fill(Some(MissingReason::Missing));
+    for i in 0..instruments {
+        if matches!(raw.missing[i], Some(MissingReason::NotInUniverse)) {
+            lagged.missing[i] = Some(MissingReason::NotInUniverse);
+        }
+    }
+    for t in 1..dates {
+        let source = (t - 1) * instruments;
+        let target = t * instruments;
+        for i in 0..instruments {
+            let source_cell = source + i;
+            let target_cell = target + i;
+            lagged.values[target_cell] = raw.values[source_cell];
+            lagged.missing[target_cell] = raw.missing[source_cell].clone();
+        }
+    }
+    Ok(lagged)
 }
 
 #[cfg(test)]
@@ -7676,22 +7717,22 @@ mod evaluator_repair_tests {
             }
         };
         check_fast_vs_kernel(
-            super::fast_rolling::panel_cs_count(mat.view()).unwrap(),
+            fast_rolling::panel_cs_count(mat.view()).unwrap(),
             kernels::cs_count(&cols),
             "cs_count",
         );
         check_fast_vs_kernel(
-            super::fast_rolling::panel_cs_rank_desc(mat.view()).unwrap(),
+            fast_rolling::panel_cs_rank_desc(mat.view()).unwrap(),
             kernels::cs_rank_desc(&cols),
             "cs_rank_desc",
         );
         check_fast_vs_kernel(
-            super::fast_rolling::panel_cs_rank_band(mat.view(), 2, 3).unwrap(),
+            fast_rolling::panel_cs_rank_band(mat.view(), 2, 3).unwrap(),
             kernels::cs_rank_band(&cols, 2, 3),
             "cs_rank_band",
         );
         check_fast_vs_kernel(
-            super::fast_rolling::panel_cs_top_k(mat.view(), 2).unwrap(),
+            fast_rolling::panel_cs_top_k(mat.view(), 2).unwrap(),
             kernels::cs_top_k(&cols, 2),
             "cs_top_k",
         );
@@ -7700,5 +7741,44 @@ mod evaluator_repair_tests {
         assert!(crate::parse_checked_expression("cs_rank_band(1d:x, 0, 5)", &registry).is_err());
         assert!(crate::parse_checked_expression("cs_rank_band(1d:x, 5, 2)", &registry).is_err());
         assert!(crate::parse_checked_expression("cs_top_k(1d:x, 0)", &registry).is_err());
+    }
+
+    #[test]
+    fn cr205_lag_factor_panel_once_does_not_peek_day_t_membership() {
+        // Mathematical fixture (CR-205 #1): instrument 0 is in-universe at t=0
+        // with value 1.5, then drops out of the universe at t=1 EOD
+        // (`NotInUniverse`). Causal lag must carry (Some(1.5), None) into t=1
+        // without overwriting it with day-1 EOD `NotInUniverse`.
+        let raw = alfars_data::PanelWire {
+            schema_version: "panel-wire.v1".to_string(),
+            layout: "row-major".to_string(),
+            channel_count: 1,
+            dates: vec![
+                TradingDate(20_000),
+                TradingDate(20_001),
+                TradingDate(20_002),
+            ],
+            instruments: vec![InstrumentId(1), InstrumentId(2)],
+            values: vec![Some(1.5), Some(2.5), None, Some(3.0), Some(4.0), Some(5.0)],
+            missing: vec![
+                None,
+                None,
+                Some(MissingReason::NotInUniverse),
+                None,
+                None,
+                None,
+            ],
+        };
+        let lagged = lag_factor_panel_once(&raw).unwrap();
+        assert_eq!(lagged.values[0], None);
+        assert_eq!(lagged.values[1], None);
+        assert_eq!(lagged.values[2], Some(1.5));
+        assert_eq!(lagged.missing[2], None);
+        assert_eq!(lagged.values[3], Some(2.5));
+        assert_eq!(lagged.missing[3], None);
+        assert_eq!(lagged.values[4], None);
+        assert_eq!(lagged.missing[4], Some(MissingReason::NotInUniverse));
+        assert_eq!(lagged.values[5], Some(3.0));
+        assert_eq!(lagged.missing[5], None);
     }
 }

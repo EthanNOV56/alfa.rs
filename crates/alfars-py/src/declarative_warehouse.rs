@@ -95,7 +95,7 @@ pub(crate) fn alias_record_to_py_candidate(a: DeclarativeAliasRecord) -> PyFacto
             name: a.name,
             tags: a.tags,
             expression: a.expression,
-            evidence: alfars_expr::registry::GateEvidence {
+            evidence: alfars_expr::legacy::registry::GateEvidence {
                 definition_doc: "declarative".to_string(),
                 inspection_report: "declarative".to_string(),
                 code_id: "declarative".to_string(),

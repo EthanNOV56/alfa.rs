@@ -227,7 +227,8 @@ impl PyFactorBacktestConfig {
             },
             trading_constraints: alfars_executor::TradingConstraints::strict_factor(),
             schedule: alfars_executor::RebalanceSchedule::Daily,
-            formation_policy: alfars_expr::FactorFormationPolicy::LeadingUnavailablePrefixThenFail,
+            formation_policy:
+                alfars_expr::legacy::qcut::FactorFormationPolicy::LeadingUnavailablePrefixThenFail,
             price_coordinate:
                 alfars_lab::records::FactorResearchPriceCoordinate::BackwardAdjustedFirstValid,
             cost_profile: alfars_executor::FactorCostProfile::AlphaBaseline,

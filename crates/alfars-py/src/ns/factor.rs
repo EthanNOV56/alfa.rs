@@ -1483,7 +1483,7 @@ impl PyFactorNS {
         let release_id = alfars_contracts::domain_ids::expr::FactorReleaseId::parse(res.release_id)
             .map_err(|e| PyRuntimeError::new_err(format!("release_id error: {e:?}")))?;
         Ok(PyFactorReservation {
-            inner: alfars_expr::FactorReservation {
+            inner: alfars_expr::legacy::registry::FactorReservation {
                 candidate_id,
                 definition_id,
                 release_id,

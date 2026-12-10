@@ -89,23 +89,23 @@ pub fn directed_definition(expression: &str, market: &str) -> Result<(String, St
         .iter()
         .map(|entry| entry.operator().clone())
         .collect();
-    let contract = alfars_expr::FactorContract {
+    let contract = alfars_expr::legacy::registry::FactorContract {
         id: alfars_contracts::domain_ids::expr::FactorId::unassigned(),
         output_freq,
-        market_params: alfars_expr::MarketParamsDecl {
-            markets: vec![alfars_expr::MarketParams {
+        market_params: alfars_expr::legacy::registry::MarketParamsDecl {
+            markets: vec![alfars_expr::legacy::registry::MarketParams {
                 market: market.to_string(),
                 params: Vec::new(),
                 version: "cn-equity-daily".to_string(),
             }],
         },
-        coverage: alfars_expr::CoverageDecl {
+        coverage: alfars_expr::legacy::registry::CoverageDecl {
             covered_range: None,
             min_coverage: 0.0,
             expected_missing_ratio: 0.0,
             changes_watch: false,
         },
-        premise: alfars_expr::PremiseDecl {
+        premise: alfars_expr::legacy::registry::PremiseDecl {
             premises: Vec::new(),
         },
         dependencies: Vec::new(),
@@ -113,10 +113,14 @@ pub fn directed_definition(expression: &str, market: &str) -> Result<(String, St
         operator_refs,
         expression: expression.normalized().clone(),
     };
-    let checked_contract = alfars_expr::CheckedFactorContract::check(contract, &operators)
-        .map_err(|error| err(format!("recommended factor contract is invalid: {error:?}")))?;
-    let definition = alfars_expr::FactorDefinition::derive_checked(&checked_contract, &operators)
-        .map_err(|error| {
+    let checked_contract =
+        alfars_expr::legacy::registry::CheckedFactorContract::check(contract, &operators)
+            .map_err(|error| err(format!("recommended factor contract is invalid: {error:?}")))?;
+    let definition = alfars_expr::legacy::factor_warehouse::FactorDefinition::derive_checked(
+        &checked_contract,
+        &operators,
+    )
+    .map_err(|error| {
         err(format!(
             "recommended factor definition is invalid: {error:?}"
         ))
@@ -1411,7 +1415,7 @@ impl AlfarsLab {
                     name: format!("local-mine-{}-{:?}", c.definition_id, c.direction),
                     tags: vec!["local-mine".into()],
                     expression: c.expression,
-                    evidence: alfars_expr::GateEvidence {
+                    evidence: alfars_expr::legacy::registry::GateEvidence {
                         definition_doc: "CR-190 local mining".into(),
                         inspection_report: format!("mine-source:{}", c.source_owner_id),
                         code_id: alfars_core::provenance::source_build_id().into(),

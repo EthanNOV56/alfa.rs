@@ -8,7 +8,7 @@
 
 use alfars_finmath::norm_cdf;
 
-use crate::group_stats;
+use super::group as group_stats;
 
 /// Cross-sectional crowding contrast on a single date row:
 /// `expr - mean(expr | bucket)` strictly over finite active entries.
@@ -16,7 +16,11 @@ use crate::group_stats;
 /// When `n_buckets = Some(k)` (`k >= 2`), first discretizes `bucket` into
 /// equal-frequency buckets `1..=k` over finite active entries (exact same
 /// ranking formula as `cs_qbucket_panel`), then demeans `expr` within each bucket.
-pub fn crowd_contrast_row(expr: &[f64], bucket: &[f64], n_buckets: Option<usize>) -> Vec<f64> {
+pub(crate) fn crowd_contrast_row(
+    expr: &[f64],
+    bucket: &[f64],
+    n_buckets: Option<usize>,
+) -> Vec<f64> {
     let n = expr.len();
     if n == 0 || bucket.len() != n {
         return vec![f64::NAN; n];
@@ -215,7 +219,7 @@ impl VolumeClockState {
 ///   prefix into the volume clock.
 /// - Emits rolling mean bucket imbalance in `[0.0, 1.0]` over the last
 ///   `window_buckets` completed buckets once `total_completed >= min_buckets`.
-pub fn volume_clock_vpin_series(
+pub(crate) fn volume_clock_vpin_series(
     price: &[f64],
     volume: &[f64],
     n_buckets: usize,
@@ -305,7 +309,7 @@ pub fn volume_clock_vpin_series(
 /// Poisson log-likelihoods never overflow or underflow. Returns
 /// `PIN = (alpha * mu) / (alpha * mu + eps_b + eps_s)` in `(0.0, 1.0)` or `NaN`
 /// when insufficient valid observations or degenerate inputs occur.
-pub fn ekop_pin_mle_series(
+pub(crate) fn ekop_pin_mle_series(
     buy_cnt: &[f64],
     sell_cnt: &[f64],
     window: usize,

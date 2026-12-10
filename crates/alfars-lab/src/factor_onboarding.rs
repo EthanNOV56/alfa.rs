@@ -1783,7 +1783,7 @@ impl AlfarsLab {
             }
             progress.current_candidate = Some(expected.candidate_id.clone());
             save_progress(store, &plan.plan_id, progress, context)?;
-            let presentation = alfars_expr::FactorCandidate::derive(
+            let presentation = alfars_expr::legacy::factor_warehouse::FactorCandidate::derive(
                 reservation.release_id.clone(),
                 candidate.name.clone(),
                 candidate.tags.clone(),

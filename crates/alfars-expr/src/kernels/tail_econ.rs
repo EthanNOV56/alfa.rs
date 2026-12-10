@@ -5,7 +5,7 @@
 //! symbol, completely deterministic (zero RNG), and guarantee zero `±Inf` outputs.
 #![allow(clippy::needless_range_loop)]
 
-use crate::ols_qr::qr_solve_full_rank;
+use crate::numerics::qr::qr_solve_full_rank;
 
 /// Exact Schur-Cohn unit-circle stability check for polynomial
 /// `P(z) = 1 + a_1 z + ... + a_d z^d`.
@@ -90,7 +90,13 @@ fn passes_variance_floor(vals: &[f64]) -> bool {
 ///   estimator over `[t - w + 1, t]` (long AR(`m`) innovation proxies followed by
 ///   full-rank QR regression on `[1, x_{s-1}..x_{s-p}, e_tilde_{s-1}..e_tilde_{s-q}]`,
 ///   Schur-Cohn stationarity/invertibility guard, and forward causal innovation filter).
-pub fn ts_arma_resi(x: &[f64], w: usize, p: usize, q: usize, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_arma_resi(
+    x: &[f64],
+    w: usize,
+    p: usize,
+    q: usize,
+    min_samples: usize,
+) -> Vec<f64> {
     let n = x.len();
     let mut out = vec![f64::NAN; n];
     if n == 0 || w == 0 || (p == 0 && q == 0) {
@@ -315,7 +321,7 @@ pub fn ts_arma_resi(x: &[f64], w: usize, p: usize, q: usize, min_samples: usize)
 /// positive upper order statistics `x_(0) >= ... >= x_(k-1) >= u = x_(k) > 0`, whereas
 /// [`ts_gpd_gamma`] estimates the signed Generalized Pareto Distribution (GPD) Peaks-Over-Threshold
 /// shape parameter $\hat{\xi} \in (-0.5, 0.99)$.
-pub fn ts_hill(x: &[f64], w: usize, tail_frac: f64, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_hill(x: &[f64], w: usize, tail_frac: f64, min_samples: usize) -> Vec<f64> {
     let n = x.len();
     let mut out = vec![f64::NAN; n];
     if n == 0 || w < 4 || !(tail_frac.is_finite() && tail_frac > 0.0 && tail_frac < 1.0) {
@@ -376,7 +382,7 @@ pub fn ts_hill(x: &[f64], w: usize, tail_frac: f64, min_samples: usize) -> Vec<f
 /// shape $\hat{\xi} = \frac{1}{2}(1 - \bar{y}^2 / s_y^2)$ on positive exceedances
 /// `y_j = x_(j) - u > 0` above threshold `u = x_(k)` (requiring scale-relative variance
 /// guard, scale $\hat{\beta} = \bar{y}(1 - \hat{\xi}) > 0$, and $\hat{\xi} \in (-0.5, 0.99)$).
-pub fn ts_gpd_gamma(x: &[f64], w: usize, tail_frac: f64, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_gpd_gamma(x: &[f64], w: usize, tail_frac: f64, min_samples: usize) -> Vec<f64> {
     let n = x.len();
     let mut out = vec![f64::NAN; n];
     if n == 0 || w < 4 || !(tail_frac.is_finite() && tail_frac > 0.0 && tail_frac < 1.0) {
@@ -447,7 +453,7 @@ pub fn ts_gpd_gamma(x: &[f64], w: usize, tail_frac: f64, min_samples: usize) -> 
 ///
 /// Computes the arithmetic mean of the `k = max(1, floor(alpha * nw))` smallest finite
 /// observations in `[t - w + 1, t]`. Returns `NaN` when finite count `< max(1, min_samples)`.
-pub fn ts_es(x: &[f64], w: usize, alpha: f64, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_es(x: &[f64], w: usize, alpha: f64, min_samples: usize) -> Vec<f64> {
     let n = x.len();
     let mut out = vec![f64::NAN; n];
     if n == 0 || w == 0 || !(alpha.is_finite() && alpha > 0.0 && alpha < 1.0) {
@@ -483,7 +489,7 @@ pub fn ts_es(x: &[f64], w: usize, alpha: f64, min_samples: usize) -> Vec<f64> {
 /// For strictly positive `x > 0`, returns `max_{s in W} (1.0 - x_s / running_max_s)`
 /// in `[0.0, 1.0]`. Returns `NaN` if any finite value in `[t - w + 1, t]` is `<= 0.0`
 /// or the finite observation count is `< max(2, min_samples)`.
-pub fn ts_mdd(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_mdd(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
     let n = x.len();
     let mut out = vec![f64::NAN; n];
     if n == 0 || w < 2 {
@@ -526,7 +532,7 @@ pub fn ts_mdd(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
 /// Returns the longest consecutive run of finite bars inside `[t - w + 1, t]` where
 /// `x_s < running_max_s`, in `[0.0, (w - 1) as f64]`. Returns `NaN` if the finite
 /// observation count is `< max(2, min_samples)`.
-pub fn ts_mdd_dur(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_mdd_dur(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
     let n = x.len();
     let mut out = vec![f64::NAN; n];
     if n == 0 || w < 2 {
