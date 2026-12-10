@@ -305,7 +305,7 @@ pub fn assemble_factor_weight_execution(
         ));
     }
     let mut row_states = Vec::with_capacity(dates.len());
-    for t in 0..dates.len() {
+    for (t, formation) in labels.formation.iter().enumerate().take(dates.len()) {
         if t == 0 {
             if signed.weights[..instruments.len()]
                 .iter()
@@ -318,7 +318,7 @@ pub fn assemble_factor_weight_execution(
             row_states.push(WeightRowState::NoExecution(NoExecutionReason::UpstreamLag));
             continue;
         }
-        match labels.formation[t] {
+        match formation {
             QcutFormationState::UnavailableFormation => row_states.push(
                 WeightRowState::NoExecution(NoExecutionReason::FormationWarmup),
             ),
@@ -2086,9 +2086,9 @@ impl FactorValueRecord {
         let mut missing: Vec<Option<alfars_contracts::market::missing::MissingReason>> =
             vec![None; cells];
         if apply_lag {
-            for c in 0..n_assets {
-                missing[c] = Some(alfars_contracts::market::missing::MissingReason::Missing);
-            }
+            missing[..n_assets].fill(Some(
+                alfars_contracts::market::missing::MissingReason::Missing,
+            ));
             for t in 1..n_dates {
                 let src_off = (t - 1) * n_assets;
                 let dst_off = t * n_assets;
@@ -2110,9 +2110,9 @@ impl FactorValueRecord {
                      (lag_sessions == 1 anti-lookahead guard)",
                 ));
             }
-            for c in 0..n_assets {
-                missing[c] = Some(alfars_contracts::market::missing::MissingReason::Missing);
-            }
+            missing[..n_assets].fill(Some(
+                alfars_contracts::market::missing::MissingReason::Missing,
+            ));
             for idx in n_assets..cells {
                 let v = raw_values[idx];
                 if v.is_finite() {

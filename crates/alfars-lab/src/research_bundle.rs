@@ -2849,7 +2849,7 @@ fn validate_archive_blob_roster(
 fn decode_lower_hex_sha256(value: &str) -> Result<[u8; 32], ResearchBundleError> {
     validate_sha256(value, "bundle_sha256")?;
     let mut output = [0_u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let high = match pair[0] {
             b'0'..=b'9' => pair[0] - b'0',
             b'a'..=b'f' => pair[0] - b'a' + 10,

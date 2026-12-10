@@ -210,7 +210,7 @@ fn parse_yyyymmdd(text: &str, role: &str) -> Result<Date, DataError> {
     Date::from_civil(year, month, day).ok_or_else(invalid)
 }
 
-fn text_at<'a>(array: &'a dyn Array, row: usize) -> Result<Option<&'a str>, DataError> {
+fn text_at(array: &dyn Array, row: usize) -> Result<Option<&str>, DataError> {
     if array.is_null(row) {
         return Ok(None);
     }
@@ -1257,7 +1257,7 @@ pub fn assemble_q1_asof_d1_panel(
     };
     let derived_version = DataVersion::new(
         dataset,
-        &format!(
+        format!(
             "{Q1_ASOF_RULE}:{}:{}",
             file_version.fingerprint,
             calendar.lineage().content_fingerprint()
@@ -1282,7 +1282,7 @@ pub fn assemble_q1_asof_d1_panel(
         calendar.lineage().clone(),
         universe,
         spec.price_basis,
-        &days,
+        days,
         &instruments,
         None,
     )?;

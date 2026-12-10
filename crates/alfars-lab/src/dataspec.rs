@@ -832,19 +832,10 @@ pub struct SidecarJoinInput {
 }
 
 /// Options for direct in-memory `AlfarsLab` construction.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DirectLabOptions {
     pub env_opts: InMemoryEnvOptions,
     pub data_range: Option<(NaiveDate, NaiveDate)>,
-}
-
-impl Default for DirectLabOptions {
-    fn default() -> Self {
-        Self {
-            env_opts: InMemoryEnvOptions::default(),
-            data_range: None,
-        }
-    }
 }
 
 /// Metadata retained for in-memory `AlfarsLab` instances (supports `attach` & `audit_truncation`).

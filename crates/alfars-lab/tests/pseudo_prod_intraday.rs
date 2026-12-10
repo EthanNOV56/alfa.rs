@@ -6,7 +6,6 @@
 //! market files passes cleanly.
 
 use std::collections::HashSet;
-use std::path::Path;
 
 use arrow::array::StringArray;
 

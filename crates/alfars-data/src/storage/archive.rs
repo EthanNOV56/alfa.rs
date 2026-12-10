@@ -89,7 +89,7 @@ impl Archive {
         let dataset = batch.raw_version.dataset;
         let version = DataVersion {
             dataset,
-            schema: batch.raw_version.schema.clone(),
+            schema: batch.raw_version.schema,
             fingerprint,
             created_at,
             supersedes: None,
@@ -157,7 +157,7 @@ impl Archive {
         let created_at = batch.marks.first().map(|m| m.at).unwrap_or(received_at);
         let version = DataVersion {
             dataset,
-            schema: batch.raw_version.schema.clone(),
+            schema: batch.raw_version.schema,
             fingerprint,
             created_at,
             supersedes: None,
@@ -310,7 +310,7 @@ impl Archive {
         let prev = chain.last().cloned();
         let version = DataVersion {
             dataset,
-            schema: batch.raw_version.schema.clone(),
+            schema: batch.raw_version.schema,
             fingerprint: decl.fingerprint,
             created_at,
             supersedes: prev.clone().map(Box::new),
@@ -611,8 +611,8 @@ pub fn apply_schema_map(
                     .iter()
                     .map(|(n, _)| n.as_str().to_string())
                     .collect();
-                let mut cached_map: Vec<(Option<FieldName>, Option<(String, String)>)> =
-                    Vec::with_capacity(cached_src.len());
+                type CachedFieldMapping = (Option<FieldName>, Option<(String, String)>);
+                let mut cached_map: Vec<CachedFieldMapping> = Vec::with_capacity(cached_src.len());
                 let mut identity_all = true;
                 for name in &cached_src {
                     let (mapped, conv) = map_field(name.as_str())?;

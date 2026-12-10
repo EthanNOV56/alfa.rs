@@ -322,10 +322,9 @@ pub struct UniverseLake {
     /// `Arc<RwLock<_>>` so parallel participation resolution can share one
     /// warmed organ safely across worker threads.
     stock_basic_cache: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<RecordBatch>>>>,
-    delist_cache: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<BTreeMap<String, i64>>>>>,
+    delist_cache: DelistCache,
     trade_cal_cache: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<RecordBatch>>>>,
-    index_members_cache:
-        std::sync::Arc<std::sync::RwLock<BTreeMap<String, BTreeMap<i64, Vec<String>>>>>,
+    index_members_cache: IndexMembersCache,
     /// namechange per-symbol batches; `None` = remembered "no file" (the
     /// st layer treats a missing file as "never ST", and re-probing the
     /// filesystem per day is the read amplification this cache removes).
@@ -333,6 +332,10 @@ pub struct UniverseLake {
         std::sync::RwLock<std::collections::HashMap<String, Option<std::sync::Arc<RecordBatch>>>>,
     >,
 }
+
+type DelistCache = std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<BTreeMap<String, i64>>>>>;
+type IndexMembersCache =
+    std::sync::Arc<std::sync::RwLock<BTreeMap<String, BTreeMap<i64, Vec<String>>>>>;
 
 // ---------------------------------------------------------------------------
 // Arrow cell readers (vendor-shaped parquet read defensively:
@@ -2533,7 +2536,7 @@ impl UniverseLake {
         let pool_set: std::collections::BTreeSet<&str> = pool.iter().map(|s| s.as_str()).collect();
         let mut selected_seen = [false; 2];
         for row in 0..batch.num_rows() {
-            let Some(code) = cell_str(&batch, "ts_code", row) else {
+            let Some(code) = cell_str(batch, "ts_code", row) else {
                 continue;
             };
             let (target_code, is_fallback) = if self.selected_numeric_code(&code) {
@@ -2563,12 +2566,12 @@ impl UniverseLake {
                 selected_seen[slot] = true;
             }
             let metric = match rank {
-                RankBase::CapTop(_) => cell_f64(&batch, "total_mv", row),
-                RankBase::FloatCapTop(_) => cell_f64(&batch, "circ_mv", row),
+                RankBase::CapTop(_) => cell_f64(batch, "total_mv", row),
+                RankBase::FloatCapTop(_) => cell_f64(batch, "circ_mv", row),
                 RankBase::FreeCapTop(_) => {
                     match (
-                        cell_f64(&batch, "close", row),
-                        cell_f64(&batch, "free_share", row),
+                        cell_f64(batch, "close", row),
+                        cell_f64(batch, "free_share", row),
                     ) {
                         (Some(close), Some(free)) => Some(close * free),
                         _ => None,

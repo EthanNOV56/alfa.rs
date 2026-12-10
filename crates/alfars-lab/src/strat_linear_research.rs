@@ -250,9 +250,9 @@ pub(crate) fn prepare_feature_matrix(
             for f in 0..p {
                 let f_vals = factors[f].values();
                 let f_miss = &factors[f].panel().missing;
-                for a in 0..n_assets {
+                for (a, slot) in col_buf.iter_mut().enumerate().take(n_assets) {
                     let cell = row_base + a;
-                    col_buf[a] = if cell_missing[cell].is_none() && f_miss[cell].is_none() {
+                    *slot = if cell_missing[cell].is_none() && f_miss[cell].is_none() {
                         f_vals[cell].filter(|v| v.is_finite()).unwrap_or(f64::NAN)
                     } else {
                         f64::NAN
@@ -262,10 +262,10 @@ pub(crate) fn prepare_feature_matrix(
                 if let Some(policy) = impute {
                     match policy {
                         ImputePolicy::Zero => {
-                            for a in 0..n_assets {
+                            for (a, slot) in col_buf.iter_mut().enumerate().take(n_assets) {
                                 let cell = row_base + a;
-                                if cell_missing[cell].is_none() && !col_buf[a].is_finite() {
-                                    col_buf[a] = 0.0;
+                                if cell_missing[cell].is_none() && !slot.is_finite() {
+                                    *slot = 0.0;
                                 }
                             }
                         }
@@ -283,10 +283,10 @@ pub(crate) fn prepare_feature_matrix(
                                     0.5 * (finite[mid - 1] + finite[mid])
                                 }
                             };
-                            for a in 0..n_assets {
+                            for (a, slot) in col_buf.iter_mut().enumerate().take(n_assets) {
                                 let cell = row_base + a;
-                                if cell_missing[cell].is_none() && !col_buf[a].is_finite() {
-                                    col_buf[a] = fill;
+                                if cell_missing[cell].is_none() && !slot.is_finite() {
+                                    *slot = fill;
                                 }
                             }
                         }
@@ -555,7 +555,7 @@ impl AlfarsLab {
             let coefficients: BTreeMap<String, f64> = feature_names
                 .iter()
                 .cloned()
-                .zip(fit.coefficients.into_iter())
+                .zip(fit.coefficients)
                 .collect();
             windows.push(StratLinearWindow {
                 training_start: dates[tr_s].days(),

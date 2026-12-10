@@ -464,10 +464,8 @@ pub(crate) fn backtest_quantiles_many_impl<'py>(
                 first_rep.window_active[0].clone(),
                 first_rep.window_active[1].clone(),
             )
-        } else if let Some(fb) = fallback_window {
-            fb
         } else {
-            (String::new(), String::new())
+            fallback_window.unwrap_or_default()
         };
         let target_h = ledger_horizon.unwrap_or(ic_horizon);
         let exec_str = match exec_val {

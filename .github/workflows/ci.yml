@@ -30,11 +30,12 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
-      - name: Workspace check & production clippy (15/21 core crates)
+      - name: Workspace check & production clippy (20/21 Rust crates)
         run: |
           cargo check --workspace
           cargo check -p alfars --benches
-          cargo clippy -p alfars-core -p alfars-contracts -p alfars-finmath -p alfars-persistence -p alfars-audit -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book -p alfars-portfolio -p alfars-executor -p alfars-diag -p alfars-warehouse -p alfars-distributed -p alfars --lib --no-deps -- -D warnings
+          cargo clippy -p alfars-core -p alfars-contracts -p alfars-finmath -p alfars-data -p alfars-persistence -p alfars-audit -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book -p alfars-portfolio -p alfars-executor -p alfars-diag -p alfars-warehouse -p alfars-mine -p alfars-lab -p alfars-distributed -p alfars -p alfars-cli --lib --no-deps -- -D warnings
+          cargo clippy -p alfars-server -p alfars-cli --bins --no-deps -- -D warnings
 
       - name: Install cargo-deny
         uses: EmbarkStudios/cargo-deny-action@v2
@@ -75,6 +76,9 @@ jobs:
       - name: Build PyO3 extension (maturin develop --release)
         working-directory: py-alfars
         run: uv run maturin develop --release
+
+      - name: PyO3 crate clippy (alfars-py, 21/21 coverage)
+        run: uv run --project py-alfars --no-sync cargo clippy -p alfars-py --lib --no-deps -- -D warnings
 
       - name: Ruff lint
         run: uv run --project py-alfars --no-sync ruff check --config py-alfars/pyproject.toml py-alfars/alfars/ py-alfars/tests/ py-alfars/benches/ examples/

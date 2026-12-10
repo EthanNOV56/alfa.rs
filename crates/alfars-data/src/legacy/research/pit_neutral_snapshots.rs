@@ -229,17 +229,16 @@ impl IndustryMembershipSnapshot {
         .map_err(|error| UniverseError::Coverage {
             detail: error.to_string(),
         })?;
-        if let Some(context) = &security_code_history {
-            if crate::legacy::execution::account_market::compact_cutoff(context.run_cutoff_micros())
+        if let Some(context) = &security_code_history
+            && crate::legacy::execution::account_market::compact_cutoff(context.run_cutoff_micros())
                 .map_err(|error| UniverseError::Coverage {
                     detail: error.to_string(),
                 })?
                 != cutoff
-            {
-                return Err(UniverseError::Coverage {
-                    detail: "industry and code-history cutoffs differ".into(),
-                });
-            }
+        {
+            return Err(UniverseError::Coverage {
+                detail: "industry and code-history cutoffs differ".into(),
+            });
         }
         if !matches!(
             source_revision,
@@ -455,17 +454,16 @@ impl BenchmarkWeightSnapshot {
         .map_err(|error| UniverseError::Coverage {
             detail: error.to_string(),
         })?;
-        if let Some(context) = &security_code_history {
-            if crate::legacy::execution::account_market::compact_cutoff(context.run_cutoff_micros())
+        if let Some(context) = &security_code_history
+            && crate::legacy::execution::account_market::compact_cutoff(context.run_cutoff_micros())
                 .map_err(|error| UniverseError::Coverage {
                     detail: error.to_string(),
                 })?
                 != cutoff
-            {
-                return Err(UniverseError::Coverage {
-                    detail: "benchmark and code-history cutoffs differ".into(),
-                });
-            }
+        {
+            return Err(UniverseError::Coverage {
+                detail: "benchmark and code-history cutoffs differ".into(),
+            });
         }
         if resolved_base.is_empty()
             || cutoff.is_empty()

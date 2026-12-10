@@ -767,7 +767,7 @@ fn load_raw_fields_panel(
         .registry
         .resolve(&dataset_name)
         .map_err(|error| LabError::Internal(format!("Strat label dataset: {error:?}")))?;
-    let fields: Vec<FieldName> = field_names.iter().map(|s| FieldName::new(s)).collect();
+    let fields: Vec<FieldName> = field_names.iter().map(FieldName::new).collect();
     let inputs = instruments
         .iter()
         .map(|instrument| PanelInput::new(dataset, *instrument, fields.clone()))

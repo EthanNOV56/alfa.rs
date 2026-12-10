@@ -856,13 +856,13 @@ fn fmt_sci_3(v: f64) -> String {
         return format!("{v}");
     }
     let s = format!("{v:.3e}");
-    if let Some((mantissa, exp)) = s.split_once('e') {
-        if let Ok(e_num) = exp.parse::<i32>() {
-            if e_num >= 0 {
-                return format!("{mantissa}e+{e_num:02}");
-            }
-            return format!("{mantissa}e-{:02}", e_num.unsigned_abs());
+    if let Some((mantissa, exp)) = s.split_once('e')
+        && let Ok(e_num) = exp.parse::<i32>()
+    {
+        if e_num >= 0 {
+            return format!("{mantissa}e+{e_num:02}");
         }
+        return format!("{mantissa}e-{:02}", e_num.unsigned_abs());
     }
     s
 }

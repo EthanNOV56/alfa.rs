@@ -2,13 +2,14 @@
 """Minimal workspace policy guard for `alfa.rs`.
 
 Standard checks (rustfmt, clippy, cargo-deny, ruff, pytest) run directly via
-Makefile and CI. This script enforces only the four workspace-specific invariants
+Makefile and CI. This script enforces the five workspace-specific invariants
 that standard tools do not provide out of the box:
 
-  1. arch         - Acyclic L0->L4 crate DAG & heavy-dependency isolation (`cargo metadata`)
-  2. unsafe-audit - `#![forbid(unsafe_code)]` on pure-Rust crates & audited unsafe allowlist
-  3. diff-guard   - Block newly added `.unwrap()` / `.expect()` / `panic!` / `unsafe` in prod diff
-  4. hygiene      - OSS desensitization (personal paths, dangling internal refs, secrets, version parity)
+  1. arch                - Acyclic L0->L4 crate DAG & heavy-dependency isolation (`cargo metadata`)
+  2. unsafe-audit        - `#![forbid(unsafe_code)]` on pure-Rust crates & audited unsafe allowlist
+  3. strict-lint-ratchet - Refactored-crate `#![cfg_attr(not(test), deny(...))]` strict lint lock
+  4. diff-guard          - Block newly added panics/unsafe, bare `#[allow(...)]`, and 0-caller `pub` symbols
+  5. hygiene             - OSS desensitization (personal paths, dangling internal refs, secrets, version parity)
 
 Usage:
     uv run --project py-alfars --no-sync python tools/check_policy.py
@@ -36,6 +37,21 @@ RE_UNSAFE_USE = re.compile(r"\bunsafe\s*\{|\bunsafe\s+fn\b|\bunsafe\s+impl\b|\bu
 RE_ALLOW_UNSAFE = re.compile(r"#!?\[allow\([^)]*unsafe_code[^)]*\)\]")
 RE_TEST_MOD_START = re.compile(r"^\s*(?:pub\s+)?mod\s+[a-zA-Z0-9_]+\s*\{")
 RE_CFG_TEST = re.compile(r"^\s*#\[cfg\([^)]*\btest\b[^)]*\)\]")
+RE_ALLOW_ATTR_START = re.compile(r"#!?\[allow\(")
+RE_ALLOW_REASON = re.compile(r"\breason\s*=")
+RE_STR_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+RE_IDENT = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+RE_PUB_ITEM_DECL = re.compile(
+    r'^\s*pub\s+(?:(?:async|const|unsafe|extern(?:\s+"[^"]+")?)\s+)*'
+    r"(?:fn|struct|enum|trait|type|const|static)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+RE_TRAIT_IMPL_START = re.compile(r"^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+.*?\bfor\b")
+RE_PUB_USE = re.compile(r"^\s*pub\s+use\b")
+RE_CRATE_DENY_DIRECT = re.compile(r"^#!\[\s*(?:deny|forbid)\s*\((.*)\)\s*\]$", re.DOTALL)
+RE_CRATE_DENY_CFG_NOT_TEST = re.compile(
+    r"^#!\[\s*cfg_attr\s*\(\s*not\s*\(\s*test\s*\)\s*,\s*(?:deny|forbid)\s*\((.*)\)\s*,?\s*\)\s*\]$",
+    re.DOTALL,
+)
 
 DIFF_FORBIDDEN: list[tuple[str, re.Pattern[str], str | None]] = [
     ("unwrap", re.compile(r"\.unwrap\s*\("), None),
@@ -121,8 +137,7 @@ def is_test_rs(rel: str) -> bool:
         "/tests/" in f"/{rel}"
         or "/benches/" in f"/{rel}"
         or name == "tests.rs"
-        or name.endswith("_tests.rs")
-        or name.endswith("_test.rs")
+        or name.endswith(("_tests.rs", "_test.rs"))
     )
 
 
@@ -376,11 +391,195 @@ def check_unsafe_audit(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> Chec
     )
 
 
+def _extract_balanced_bracket(text: str, start_idx: int) -> str:
+    """Extract `#![...]` or `#[...]` from `start_idx` through its matching `]`."""
+    open_idx = text.find("[", start_idx)
+    if open_idx == -1:
+        return text[start_idx:]
+    depth = 0
+    in_str = False
+    escaped = False
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return text[start_idx : idx + 1]
+    return text[start_idx:]
+
+
+def _extract_crate_denied_lints(src: str) -> set[str]:
+    """Return lint names denied/forbidden at crate root (`#![deny(...)]` or `#![cfg_attr(not(test), deny(...))]`)."""
+    prod_lines = [
+        ln.split("//", 1)[0]
+        for ln in src.splitlines()[: production_prefix_end_line(src) - 1]
+    ]
+    prod = "\n".join(prod_lines)
+    lints: set[str] = set()
+    pos = 0
+    while True:
+        idx = prod.find("#![", pos)
+        if idx == -1:
+            break
+        attr = _extract_balanced_bracket(prod, idx)
+        pos = idx + max(len(attr), 3)
+        m = RE_CRATE_DENY_DIRECT.match(attr) or RE_CRATE_DENY_CFG_NOT_TEST.match(attr)
+        if not m:
+            continue
+        for token in m.group(1).split(","):
+            name = re.sub(r"\s+", "", token)
+            if name:
+                lints.add(name)
+    return lints
+
+
+def check_strict_lint_ratchet(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
+    t0 = time.monotonic()
+    slr = cfg.get("strict_lint_ratchet", {})
+    required_lints: list[str] = slr.get("required_lints", [])
+    crate_files: list[str] = slr.get("crates", [])
+    findings: list[str] = []
+
+    for rel in crate_files:
+        p = repo_root / rel
+        if not p.is_file():
+            findings.append(f"configured strict_lint_ratchet crate missing: {rel}")
+            continue
+        enforced = _extract_crate_denied_lints(p.read_text(encoding="utf-8"))
+        missing = [lint for lint in required_lints if lint not in enforced]
+        if missing:
+            findings.append(f"{rel}: missing strict ratchet lint(s): {', '.join(missing)}")
+
+    return CheckResult(
+        "strict-lint-ratchet",
+        not findings,
+        time.monotonic() - t0,
+        f"verified {len(crate_files)} refactored crate(s) enforce {len(required_lints)} strict lint(s)"
+        if not findings
+        else f"{len(findings)} strict-lint-ratchet violation(s)",
+        findings,
+    )
+
+
+def _is_item_cfg_test(lines: list[str], lineno_1based: int) -> bool:
+    """Return True if the item/attribute at `lineno_1based` is directly preceded by `#[cfg(test)]`."""
+    idx = lineno_1based - 2
+    while idx >= 0:
+        stripped = lines[idx].strip()
+        if not stripped or stripped.startswith("//"):
+            idx -= 1
+            continue
+        if stripped.startswith("#["):
+            if RE_CFG_TEST.match(lines[idx]) and "not(test)" not in stripped:
+                return True
+            idx -= 1
+            continue
+        break
+    return False
+
+
+def _extract_allow_attr_at(lines: list[str], lineno_1based: int, fallback_code: str) -> str:
+    """Return full balanced `#[allow(...)]` attribute at `lineno_1based` (supports multiline attributes)."""
+    idx = lineno_1based - 1
+    if 0 <= idx < len(lines):
+        m = RE_ALLOW_ATTR_START.search(lines[idx])
+        if m:
+            raw_window = [
+                ln
+                for ln in lines[idx : min(len(lines), idx + 25)]
+                if not ln.lstrip().startswith("//")
+            ]
+            if raw_window:
+                return _extract_balanced_bracket("\n".join(raw_window), m.start())
+    return fallback_code
+
+
+def _in_trait_impl_block(lines: list[str], target_lineno_1based: int) -> bool:
+    """Return True if `target_lineno_1based` lies inside an `impl <Trait> for <Type> { ... }` block."""
+    depth = 0
+    pending_trait_impl = False
+    trait_impl_depth: int | None = None
+    limit = min(max(target_lineno_1based - 1, 0), len(lines))
+    for i in range(limit):
+        code = RE_STR_LITERAL.sub('""', lines[i].split("//", 1)[0])
+        if trait_impl_depth is None and RE_TRAIT_IMPL_START.match(code):
+            pending_trait_impl = True
+        for ch in code:
+            if ch == "{":
+                depth += 1
+                if pending_trait_impl and trait_impl_depth is None:
+                    trait_impl_depth = depth
+                    pending_trait_impl = False
+            elif ch == "}":
+                depth = max(depth - 1, 0)
+                if trait_impl_depth is not None and depth < trait_impl_depth:
+                    trait_impl_depth = None
+            elif ch == ";" and pending_trait_impl and trait_impl_depth is None:
+                pending_trait_impl = False
+    return trait_impl_depth is not None and depth >= trait_impl_depth
+
+
+def _build_prod_ident_index(repo_root: Path) -> dict[str, set[tuple[str, str, bool]]]:
+    """Map identifier -> set of `(rel_path, crate_name, is_reexport_only)` across prod `crates/*/src/**/*.rs`."""
+    crates_dir = repo_root / "crates"
+    index: dict[str, set[tuple[str, str, bool]]] = defaultdict(set)
+    if not crates_dir.is_dir():
+        return index
+
+    for rs in sorted(crates_dir.rglob("*.rs")):
+        rel = rs.relative_to(repo_root).as_posix()
+        parts = rel.split("/")
+        if len(parts) < 4 or parts[0] != "crates" or parts[2] != "src" or is_test_rs(rel):
+            continue
+        crate_name = parts[1]
+        is_mod_root = rel == f"crates/{crate_name}/src/lib.rs" or parts[-1] == "mod.rs"
+        src = rs.read_text(encoding="utf-8")
+        lines = src.splitlines()[: production_prefix_end_line(src) - 1]
+        in_pub_use = False
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("//"):
+                continue
+            code = RE_STR_LITERAL.sub('""', line.split("//", 1)[0])
+            if is_mod_root and RE_PUB_USE.match(code):
+                in_pub_use = True
+            is_reexport = is_mod_root and in_pub_use
+            for ident in RE_IDENT.findall(code):
+                index[ident].add((rel, crate_name, is_reexport))
+            if in_pub_use and ";" in code:
+                in_pub_use = False
+    return index
+
+
 def scan_added_prod_lines(
-    added: list[tuple[str, int, str]], cfg: dict[str, Any], repo_root: Path = REPO_ROOT
+    added: list[tuple[str, int, str]],
+    cfg: dict[str, Any],
+    repo_root: Path = REPO_ROOT,
+    *,
+    removed_pub_idents: set[str] | None = None,
 ) -> list[str]:
     allowed_unsafe = set(cfg.get("unsafe_audit", {}).get("allowed_files", {}).keys())
+    skip_zero_caller_crates = set(
+        cfg.get("diff_guard", {}).get(
+            "skip_zero_caller_crates",
+            ["alfars", "alfars-py", "alfars-cli", "alfars-server"],
+        )
+    )
     prefix_cache: dict[str, int] = {}
+    lines_cache: dict[str, list[str]] = {}
+    prod_ident_index: dict[str, set[tuple[str, str, bool]]] | None = None
     findings: list[str] = []
 
     for rel, lineno, content in added:
@@ -388,20 +587,64 @@ def scan_added_prod_lines(
             continue
         if rel not in prefix_cache:
             full = repo_root / rel
-            prefix_cache[rel] = (
-                production_prefix_end_line(full.read_text(encoding="utf-8")) if full.is_file() else 10**9
-            )
+            if full.is_file():
+                text = full.read_text(encoding="utf-8")
+                prefix_cache[rel] = production_prefix_end_line(text)
+                lines_cache[rel] = text.splitlines()
+            else:
+                prefix_cache[rel] = 10**9
+                lines_cache[rel] = []
         if lineno >= prefix_cache[rel]:
             continue
         stripped = content.strip()
         if stripped.startswith("//"):
             continue
         code_only = content.split("//", 1)[0]
+        code_no_str = RE_STR_LITERAL.sub('""', code_only)
+        file_lines = lines_cache[rel]
         if rel not in allowed_unsafe and (RE_UNSAFE_USE.search(code_only) or RE_ALLOW_UNSAFE.search(code_only)):
             findings.append(f"{rel}:{lineno} [unsafe] {stripped}")
         for label, rx, allow_tag in DIFF_FORBIDDEN:
             if rx.search(code_only) and not (allow_tag and allow_tag in content):
                 findings.append(f"{rel}:{lineno} [{label}] {stripped}")
+
+        # Tier 3a: Zero new bare #[allow(...)] / #![allow(...)] without `reason = "..."`.
+        if RE_ALLOW_ATTR_START.search(code_no_str) and not _is_item_cfg_test(file_lines, lineno):
+            attr_text = _extract_allow_attr_at(file_lines, lineno, code_only)
+            if not RE_ALLOW_REASON.search(attr_text):
+                findings.append(
+                    f'{rel}:{lineno} [bare_allow] {stripped} (add `reason = "..."` to #[allow(...)])'
+                )
+
+        # Tier 3b: Zero-caller new `pub` symbol guard for internal crates (`crates/<crate>/src/**/*.rs`).
+        parts = rel.split("/")
+        if len(parts) >= 4 and parts[0] == "crates" and parts[2] == "src":
+            crate_name = parts[1]
+            is_legacy_or_testkit = (
+                rel.startswith(f"crates/{crate_name}/src/legacy/")
+                or rel == f"crates/{crate_name}/src/legacy.rs"
+                or rel == f"crates/{crate_name}/src/testkit.rs"
+            )
+            if crate_name not in skip_zero_caller_crates and not is_legacy_or_testkit:
+                m_pub = RE_PUB_ITEM_DECL.match(code_no_str)
+                if m_pub:
+                    ident = m_pub.group(1)
+                    if (
+                        not (removed_pub_idents and ident in removed_pub_idents)
+                        and not _is_item_cfg_test(file_lines, lineno)
+                        and not _in_trait_impl_block(file_lines, lineno)
+                    ):
+                        if prod_ident_index is None:
+                            prod_ident_index = _build_prod_ident_index(repo_root)
+                        has_caller = any(
+                            ref_rel != rel and not (is_reexport and ref_crate == crate_name)
+                            for ref_rel, ref_crate, is_reexport in prod_ident_index.get(ident, set())
+                        )
+                        if not has_caller:
+                            findings.append(
+                                f"{rel}:{lineno}: new pub symbol '{ident}' has 0 cross-file production callers "
+                                f"(make it pub(crate)/private or wire its caller in the same commit)"
+                            )
     return findings
 
 
@@ -412,6 +655,7 @@ def check_diff_guard(cfg: dict[str, Any], repo_root: Path = REPO_ROOT, base_ref:
         return CheckResult("diff-guard", True, time.monotonic() - t0, "skipped (git diff unavailable)")
 
     added: list[tuple[str, int, str]] = []
+    removed_pub_idents: set[str] = set()
     cur_file: str | None = None
     cur_line = 0
     for line in res.stdout.splitlines():
@@ -423,13 +667,18 @@ def check_diff_guard(cfg: dict[str, Any], repo_root: Path = REPO_ROOT, base_ref:
         elif line.startswith("+") and not line.startswith("+++") and cur_file:
             added.append((cur_file, cur_line, line[1:]))
             cur_line += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            code_no_str = RE_STR_LITERAL.sub('""', line[1:].split("//", 1)[0])
+            m_pub = RE_PUB_ITEM_DECL.match(code_no_str)
+            if m_pub:
+                removed_pub_idents.add(m_pub.group(1))
 
-    findings = scan_added_prod_lines(added, cfg, repo_root)
+    findings = scan_added_prod_lines(added, cfg, repo_root, removed_pub_idents=removed_pub_idents)
     return CheckResult(
         "diff-guard",
         not findings,
         time.monotonic() - t0,
-        f"scanned {len(added)} added diff line(s); zero new panic/unsafe regressions"
+        f"scanned {len(added)} added diff line(s); zero new panic/unsafe/bare-allow/0-caller-pub regressions"
         if not findings
         else f"{len(findings)} diff-guard regression(s)",
         findings,
@@ -537,6 +786,7 @@ def main(argv: list[str] | None = None) -> int:
         else [
             check_arch(cfg, REPO_ROOT),
             check_unsafe_audit(cfg, REPO_ROOT),
+            check_strict_lint_ratchet(cfg, REPO_ROOT),
             check_diff_guard(cfg, REPO_ROOT, args.base),
             check_hygiene(REPO_ROOT),
         ]
@@ -545,7 +795,7 @@ def main(argv: list[str] | None = None) -> int:
     print("\n=== alfa.rs Policy Check ===")
     for r in results:
         tag = "PASS" if r.passed else "FAIL"
-        print(f"  [{tag}] {r.name:<13s} ({r.duration_s:4.2f}s)  {r.summary}")
+        print(f"  [{tag}] {r.name:<20s} ({r.duration_s:4.2f}s)  {r.summary}")
         for f in r.findings[:20]:
             print(f"         - {f}")
     ok = all(r.passed for r in results)

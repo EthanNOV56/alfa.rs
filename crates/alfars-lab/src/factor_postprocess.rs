@@ -1308,8 +1308,8 @@ pub fn extract_factor_plane_for_target(
     let src_cols = source.instruments().len();
     let src_vals = source.values();
     let mut out = vec![f64::NAN; cells];
-    for t in 0..n_dates {
-        let Some(&sr) = src_date_idx.get(&target_dates[t]) else {
+    for (t, target_date) in target_dates.iter().enumerate().take(n_dates) {
+        let Some(&sr) = src_date_idx.get(target_date) else {
             continue;
         };
         let dst_off = t * n_assets;

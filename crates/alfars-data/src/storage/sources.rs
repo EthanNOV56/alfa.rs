@@ -11,11 +11,11 @@ use crate::schema::types::*;
 use alfars_core::time::{Date, DateRange, Timestamp};
 use arrow::array::Array;
 
-fn extract_arrow_dict_str<'a>(col: &'a dyn Array, row: usize) -> Option<&'a str> {
+fn extract_arrow_dict_str(col: &dyn Array, row: usize) -> Option<&str> {
     use arrow::array::{DictionaryArray, LargeStringArray, StringArray, StringViewArray};
     use arrow::datatypes::{Int8Type, Int16Type, Int32Type, UInt8Type, UInt16Type, UInt32Type};
 
-    fn lookup_val<'a>(values: &'a dyn Array, idx: usize) -> Option<&'a str> {
+    fn lookup_val(values: &dyn Array, idx: usize) -> Option<&str> {
         if values.is_null(idx) {
             return None;
         }
@@ -2076,10 +2076,10 @@ fn extract_arrow_str(col: &dyn Array, row: usize) -> Option<String> {
         .downcast_ref::<arrow::array::LargeStringArray>()
     {
         Some(a.value(row).to_string())
-    } else if let Some(a) = col.as_any().downcast_ref::<arrow::array::StringViewArray>() {
-        Some(a.value(row).to_string())
     } else {
-        None
+        col.as_any()
+            .downcast_ref::<arrow::array::StringViewArray>()
+            .map(|a| a.value(row).to_string())
     }
 }
 
@@ -2442,7 +2442,7 @@ fn validate_hive_layout(root: &str, keys: &[String], source: SourceId) -> Result
 }
 
 /// Extract a UTF-8 string scalar from any Arrow string or dictionary column.
-fn arrow_str_at<'a>(col: &'a dyn Array, row: usize) -> Option<&'a str> {
+fn arrow_str_at(col: &dyn Array, row: usize) -> Option<&str> {
     if col.is_null(row) {
         return None;
     }

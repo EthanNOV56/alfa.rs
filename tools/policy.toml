@@ -186,3 +186,24 @@ forbid_crates = [
 "crates/alfars-py/src/arrow_bridge.rs" = "FFI: Arrow C Stream PyCapsule ABI ownership transfer"
 "crates/alfars-executor/src/gpu_t1.rs" = "GPU: CUDA kernel launch via cudarc (optional feature)"
 "crates/alfars-mine/src/gpu_similarity.rs" = "GPU: CUDA kernel launch via cudarc (optional feature)"
+
+[strict_lint_ratchet]
+required_lints = [
+    "unreachable_pub",
+    "unused_crate_dependencies",
+    "clippy::expect_used",
+    "clippy::print_stdout",
+    "clippy::print_stderr",
+    "clippy::unused_self",
+    "clippy::allow_attributes_without_reason",
+]
+crates = [
+    "crates/alfars-core/src/lib.rs",
+    "crates/alfars-contracts/src/lib.rs",
+    "crates/alfars-finmath/src/lib.rs",
+    "crates/alfars-persistence/src/lib.rs",
+]
+
+[diff_guard]
+# L4 public surface crates expose `pub` APIs consumed outside Rust (Python/HTTP/CLI/facade).
+skip_zero_caller_crates = ["alfars", "alfars-py", "alfars-cli", "alfars-server"]

@@ -342,10 +342,10 @@ impl PanelFitnessEvaluator {
         for row in 0..rows {
             let mut factor_row = Vec::with_capacity(instruments);
             let mut return_row = Vec::with_capacity(instruments);
-            for instrument in 0..instruments {
+            for (instrument, return_slice) in self.returns.iter().enumerate().take(instruments) {
                 let cell = row * instruments + instrument;
                 let factor = factor_at(cell).filter(|number| number.is_finite());
-                let label = Self::return_column(&self.returns[instrument])
+                let label = Self::return_column(return_slice)
                     .and_then(|column| column.get(row))
                     .copied()
                     .filter(|number| number.is_finite());

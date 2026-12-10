@@ -14,10 +14,10 @@ use alfars_cli::ingest::migrate::{
     MigrateError, MigrationReport, VerifyMode, migrate_all, migrate_year,
 };
 use std::path::PathBuf;
-use std::process;
+use std::process::ExitCode;
 use std::time::Instant;
 
-fn main() {
+fn main() -> ExitCode {
     let default_src = std::env::var("ALFARS_MIGRATE_SRC")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("data/daily_1d"));
@@ -34,40 +34,31 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
-        let take = |i: &mut usize| -> String {
+        let take = |i: &mut usize| -> Result<String, String> {
             *i += 1;
-            args.get(*i).cloned().unwrap_or_else(|| {
-                eprintln!("missing value for {}", args[*i - 1]);
-                process::exit(2);
-            })
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {}", args[*i - 1]))
         };
-        match args[i].as_str() {
-            "--src" => src = PathBuf::from(take(&mut i)),
-            "--out" => out = PathBuf::from(take(&mut i)),
-            "--years" => {
-                years = Some(
-                    take(&mut i)
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .collect(),
-                )
-            }
-            "--full-verify" => {
-                full_verify = take(&mut i)
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .collect()
-            }
-            "--sample" => {
-                sample = take(&mut i).parse().unwrap_or_else(|_| {
-                    eprintln!("--sample expects a positive integer");
-                    process::exit(2);
-                })
-            }
-            other => {
-                eprintln!("unknown argument {other:?}");
-                process::exit(2);
-            }
+        let parsed: Result<(), String> = match args[i].as_str() {
+            "--src" => take(&mut i).map(|v| src = PathBuf::from(v)),
+            "--out" => take(&mut i).map(|v| out = PathBuf::from(v)),
+            "--years" => take(&mut i).map(|v| {
+                years = Some(v.split(',').map(|s| s.trim().to_string()).collect());
+            }),
+            "--full-verify" => take(&mut i).map(|v| {
+                full_verify = v.split(',').map(|s| s.trim().to_string()).collect();
+            }),
+            "--sample" => take(&mut i).and_then(|v| {
+                v.parse()
+                    .map(|n| sample = n)
+                    .map_err(|_| "--sample expects a positive integer".to_string())
+            }),
+            other => Err(format!("unknown argument {other:?}")),
+        };
+        if let Err(msg) = parsed {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
         }
         i += 1;
     }
@@ -118,10 +109,11 @@ fn main() {
                 total_rows as f64 / secs,
                 total_bytes as f64 / (1024.0 * 1024.0) / secs,
             );
+            ExitCode::SUCCESS
         }
         Err(e) => {
             eprintln!("MIGRATION GATE FAILURE: {e}");
-            process::exit(1);
+            ExitCode::FAILURE
         }
     }
 }

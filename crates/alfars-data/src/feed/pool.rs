@@ -1771,10 +1771,9 @@ impl Pool {
                     continue;
                 };
                 // Map instrument -> list of (instrument_index, Vec<(channel, Option<table_col>, field_name)>).
-                let mut per_inst: HashMap<
-                    InstrumentId,
-                    Vec<(usize, Vec<(usize, Option<usize>, &str)>)>,
-                > = HashMap::with_capacity(indices.len());
+                type InstChannelBindings<'a> = Vec<(usize, Vec<(usize, Option<usize>, &'a str)>)>;
+                let mut per_inst: HashMap<InstrumentId, InstChannelBindings<'_>> =
+                    HashMap::with_capacity(indices.len());
                 for &idx in indices {
                     let input = &spec.inputs[idx];
                     let Some(instrument_index) = instrument_indices.get(&input.instrument).copied()

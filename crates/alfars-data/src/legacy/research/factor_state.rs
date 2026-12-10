@@ -1794,8 +1794,7 @@ fn execution_listing_primary_bytes(dates: &ListingDates) -> Result<u64, DataErro
 /// a supplement additionally needs the independently retained research cutoff.
 pub(super) fn execution_listing_dates(
     root: &Path,
-    primary_cutoff: &str,
-    research_cutoff: Option<u64>,
+    (primary_cutoff, research_cutoff): (&str, Option<u64>),
     source_name: &str,
     symbols: &BTreeSet<String>,
     cap: u64,
@@ -2364,8 +2363,7 @@ impl FactorStateEnvImpl for AssembledDataEnv {
         let code_history = self.security_code_history(source_name).map(AsRef::as_ref);
         let resolved = execution_listing_dates(
             &root,
-            &cutoff,
-            Some(version.as_of_micros),
+            (&cutoff, Some(version.as_of_micros)),
             source_name,
             &symbols,
             u64::MAX,
@@ -2489,8 +2487,7 @@ impl FactorStateEnvImpl for AssembledDataEnv {
         let symbol_set = symbols.iter().cloned().collect::<BTreeSet<_>>();
         let resolved = execution_listing_dates(
             &root,
-            &cutoff,
-            Some(raw_benchmark.version.as_of_micros),
+            (&cutoff, Some(raw_benchmark.version.as_of_micros)),
             source_name,
             &symbol_set,
             allocation_budget_bytes - required as u64,
@@ -2617,8 +2614,7 @@ impl FactorStateEnvImpl for AssembledDataEnv {
         if historical_listing_source.is_some() || code_history.is_some() {
             let reopened = execution_listing_dates(
                 &root,
-                &cutoff,
-                Some(raw_benchmark.version.as_of_micros),
+                (&cutoff, Some(raw_benchmark.version.as_of_micros)),
                 source_name,
                 &symbol_set,
                 allocation_budget_bytes - required as u64,
@@ -2988,8 +2984,10 @@ mod tests {
         }
         let coverage_resolution = execution_listing_dates(
             &root,
-            &state.listing_source.as_ref().unwrap().observed_at,
-            Some(fixture.input.version.as_of_micros),
+            (
+                &state.listing_source.as_ref().unwrap().observed_at,
+                Some(fixture.input.version.as_of_micros),
+            ),
             &supplement.source_name,
             &symbols,
             256 * 1024 * 1024,
@@ -3049,8 +3047,7 @@ mod tests {
         );
         let state_resolution = execution_listing_dates(
             &root,
-            &cutoff,
-            Some(fixture.input.version.as_of_micros),
+            (&cutoff, Some(fixture.input.version.as_of_micros)),
             &supplement.source_name,
             &symbols,
             256 * 1024 * 1024,
@@ -3417,8 +3414,7 @@ mod tests {
         assert!(matches!(
             execution_listing_dates(
                 &root,
-                primary_cutoff,
-                Some(fixture.input.version.as_of_micros),
+                (primary_cutoff, Some(fixture.input.version.as_of_micros)),
                 &state.limit_source.source_name,
                 &requested,
                 1,
@@ -3429,8 +3425,7 @@ mod tests {
         ));
         let legacy = execution_listing_dates(
             &root,
-            primary_cutoff,
-            None,
+            (primary_cutoff, None),
             &state.limit_source.source_name,
             &requested,
             128 * 1024 * 1024,
@@ -3445,8 +3440,7 @@ mod tests {
         assert!(
             execution_listing_dates(
                 &root,
-                primary_cutoff,
-                Some(before_archive),
+                (primary_cutoff, Some(before_archive)),
                 &state.limit_source.source_name,
                 &requested,
                 128 * 1024 * 1024,
@@ -4264,8 +4258,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
         let direct = execution_listing_dates(
             &root,
-            &cutoff,
-            Some(version.as_of_micros),
+            (&cutoff, Some(version.as_of_micros)),
             source_name,
             &symbols,
             u64::MAX,

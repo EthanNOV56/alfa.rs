@@ -1224,8 +1224,8 @@ pub fn run_factor_matrix(
             Ready {
                 eval_seconds: f64,
                 record_seconds: f64,
-                record: FactorValueRecord,
-                meta: FactorMatrixValueMeta,
+                record: Box<FactorValueRecord>,
+                meta: Box<FactorMatrixValueMeta>,
             },
         }
         let panel_fp_shared = &panel_meta.panel_fingerprint;
@@ -1369,8 +1369,8 @@ pub fn run_factor_matrix(
                     Ok((record, meta)) => Ok(WorkerOutcome::Ready {
                         eval_seconds,
                         record_seconds: meta.record_seconds,
-                        record,
-                        meta,
+                        record: Box::new(record),
+                        meta: Box::new(meta),
                     }),
                     Err(error) => Ok(WorkerOutcome::RecordErr {
                         eval_seconds,
@@ -1413,10 +1413,10 @@ pub fn run_factor_matrix(
                             factor_cache::write_cached_factor(&path, cache_key, &record, None)?;
                         }
                         emit(FactorMatrixValue {
-                            meta: meta.clone(),
-                            record,
+                            meta: (*meta).clone(),
+                            record: *record,
                         })?;
-                        values.push(meta);
+                        values.push(*meta);
                     }
                 }
                 Ok(())
@@ -2302,9 +2302,8 @@ pub(crate) fn build_dynamic_participation_chain(
                 }
             }
         } else if let Some(ref prev_p) = acc {
-            for r in 0..n_dates {
+            for (r, prev_row) in prev_p.members.iter().enumerate().take(n_dates) {
                 let off = r * n_instr;
-                let prev_row = &prev_p.members[r];
                 for (c, inst) in instruments.iter().enumerate() {
                     let v = mask_vals[off + c];
                     if v.is_finite() && v != 0.0 && prev_row.contains(inst) {
@@ -2485,9 +2484,8 @@ pub fn eval_universe_masks_matrix(
 
     let base_bits: Option<(Arc<Vec<u8>>, usize, String)> = base_participation.as_ref().map(|bp| {
         let mut bits = vec![0u8; total_cells];
-        for r in 0..n_dates {
+        for (r, row_set) in bp.members.iter().enumerate().take(n_dates) {
             let off = r * n_instr;
-            let row_set = &bp.members[r];
             for (c, inst) in instruments.iter().enumerate() {
                 if row_set.contains(inst) {
                     bits[off + c] = 1;

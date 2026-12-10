@@ -233,7 +233,7 @@ fn acklam_norm_inv(p: f64) -> f64 {
         -3.969_683_028_665_376e+01,
         2.209_460_984_245_205e+02,
         -2.759_285_104_469_687e+02,
-        1.383_577_518_672_690e+02,
+        1.383_577_518_672_69e+02,
         -3.066_479_806_614_716e+01,
         2.506_628_277_459_239e+00,
     ];
@@ -1025,10 +1025,12 @@ pub fn import_desensitized_predictions(
 ///
 /// Returns `(manifest.bundle_id, files)` where `files` starts with `("manifest.json", manifest_bytes)`
 /// followed by each verified `(fname, bytes)`.
+type VerifiedBundleFiles = (String, Vec<(String, Vec<u8>)>);
+
 pub fn verify_desensitized_bundle_dir(
     bundle_dir: &Path,
     expected_bundle_id: Option<&str>,
-) -> Result<(String, Vec<(String, Vec<u8>)>), LabError> {
+) -> Result<VerifiedBundleFiles, LabError> {
     let manifest_path = bundle_dir.join("manifest.json");
     let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|e| {
         LabError::Internal(format!(

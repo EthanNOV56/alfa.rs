@@ -15,13 +15,15 @@ fmt:
 	cargo fmt --all -- --check
 
 CLIPPY_CRATES := \
-	-p alfars-core -p alfars-contracts -p alfars-finmath -p alfars-persistence -p alfars-audit \
+	-p alfars-core -p alfars-contracts -p alfars-finmath -p alfars-data -p alfars-persistence -p alfars-audit \
 	-p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book \
 	-p alfars-portfolio -p alfars-executor -p alfars-diag \
-	-p alfars-warehouse -p alfars-distributed -p alfars
+	-p alfars-warehouse -p alfars-mine -p alfars-lab -p alfars-distributed \
+	-p alfars -p alfars-py -p alfars-cli
 
 lint:
 	cargo clippy $(CLIPPY_CRATES) --lib --no-deps -- -D warnings
+	cargo clippy -p alfars-server -p alfars-cli --bins --no-deps -- -D warnings
 	$(UV) ruff check --config py-alfars/pyproject.toml py-alfars/alfars/ py-alfars/tests/ py-alfars/benches/ examples/
 
 deny:

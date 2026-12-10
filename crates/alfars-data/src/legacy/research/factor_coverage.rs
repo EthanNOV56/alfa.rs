@@ -1446,13 +1446,13 @@ impl FactorCoverageEnvImpl for AssembledDataEnv {
                 root,
                 selection.resolved_base(),
                 selection.sorted_excludes(),
-                &rank_dates,
+                rank_dates,
                 grant,
             )?,
             None => calendar
                 .semantics()
                 .trading_days_in(window)
-                .into_iter()
+                .iter()
                 .filter_map(|date| {
                     let civil = alfars_core::time::Date::try_from(*date).ok()?;
                     lake.members("000300.SH", &[], civil).ok()
@@ -1484,8 +1484,7 @@ impl FactorCoverageEnvImpl for AssembledDataEnv {
         };
         let execution_listings = super::factor_state::execution_listing_dates(
             root,
-            &observation_versions["stock_basic"],
-            execution_cutoff,
+            (&observation_versions["stock_basic"], execution_cutoff),
             source_name,
             &symbols,
             grant,
@@ -1729,8 +1728,7 @@ impl FactorCoverageEnvImpl for AssembledDataEnv {
         if execution_listings.historical.is_some() || security_code_history.is_some() {
             let reopened = super::factor_state::execution_listing_dates(
                 root,
-                &observation_versions["stock_basic"],
-                execution_cutoff,
+                (&observation_versions["stock_basic"], execution_cutoff),
                 source_name,
                 &symbols,
                 execution_grant,

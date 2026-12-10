@@ -11,7 +11,7 @@
 use alfars_cli::ingest::tushare::config::{default_config_path, init_config};
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
-use std::process;
+use std::process::ExitCode;
 
 const USAGE: &str = "\
 alfars — project CLI
@@ -24,11 +24,12 @@ Subcommands:
           embedded template; refuses to overwrite an existing file.
 ";
 
-fn main() {
+fn main() -> ExitCode {
     if let Err(e) = run() {
         eprintln!("error: {e:#}");
-        process::exit(1);
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
 }
 
 fn run() -> Result<()> {

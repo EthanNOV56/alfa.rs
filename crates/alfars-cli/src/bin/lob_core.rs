@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 const ALGORITHM: &str = include_str!("../../../../docs/developer/reference/lob-experiment.md");
 
@@ -43,11 +44,12 @@ struct CoreReport {
     cases: Vec<CaseResult>,
 }
 
-fn main() {
+fn main() -> ExitCode {
     if let Err(error) = execute() {
         eprintln!("lob_core: {error}");
-        std::process::exit(2);
+        return ExitCode::from(2);
     }
+    ExitCode::SUCCESS
 }
 
 fn execute() -> Result<(), Box<dyn std::error::Error>> {

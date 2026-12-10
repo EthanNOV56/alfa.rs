@@ -349,8 +349,8 @@ impl SecurityCodeHistoryIssuerSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "SecurityCodeHistoryContextWire")]
 pub enum SecurityCodeHistorySnapshot {
-    Legacy(SecurityCodeHistoryIssuerSnapshot),
-    Pair(SecurityCodeHistoryPairSnapshot),
+    Legacy(Box<SecurityCodeHistoryIssuerSnapshot>),
+    Pair(Box<SecurityCodeHistoryPairSnapshot>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,7 +435,7 @@ impl TryFrom<SecurityCodeHistoryContextWire> for SecurityCodeHistorySnapshot {
                 if wire.profiles.is_some() {
                     return Err(invalid("legacy wire contains pair members"));
                 }
-                Self::Legacy(SecurityCodeHistoryIssuerSnapshot {
+                Self::Legacy(Box::new(SecurityCodeHistoryIssuerSnapshot {
                     schema_version: wire.schema_version,
                     source_name: wire.source_name,
                     run_cutoff_micros: wire.run_cutoff_micros,
@@ -467,7 +467,7 @@ impl TryFrom<SecurityCodeHistoryContextWire> for SecurityCodeHistorySnapshot {
                     manifest_sha256: wire
                         .manifest_sha256
                         .ok_or_else(|| invalid("missing manifest_sha256"))?,
-                })
+                }))
             }
             PAIR_SCHEMA => {
                 if wire.rule_version.is_some()
@@ -482,7 +482,7 @@ impl TryFrom<SecurityCodeHistoryContextWire> for SecurityCodeHistorySnapshot {
                 {
                     return Err(invalid("pair wire contains legacy-only fields"));
                 }
-                Self::Pair(SecurityCodeHistoryPairSnapshot {
+                Self::Pair(Box::new(SecurityCodeHistoryPairSnapshot {
                     schema_version: wire.schema_version,
                     source_name: wire.source_name,
                     run_cutoff_micros: wire.run_cutoff_micros,
@@ -490,7 +490,7 @@ impl TryFrom<SecurityCodeHistoryContextWire> for SecurityCodeHistorySnapshot {
                         .profiles
                         .ok_or_else(|| invalid("missing pair profiles"))?,
                     content_fingerprint: wire.content_fingerprint,
-                })
+                }))
             }
             _ => return Err(invalid("unsupported context schema")),
         };
@@ -587,7 +587,7 @@ impl SecurityCodeHistorySnapshot {
     }
     pub fn profiles(&self) -> &[SecurityCodeHistoryIssuerSnapshot] {
         match self {
-            Self::Legacy(p) => std::slice::from_ref(p),
+            Self::Legacy(p) => std::slice::from_ref(p.as_ref()),
             Self::Pair(p) => &p.profiles,
         }
     }
@@ -616,9 +616,12 @@ impl SecurityCodeHistorySnapshot {
     pub fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + match self {
-                Self::Legacy(profile) => profile.heap_bytes(),
+                Self::Legacy(profile) => {
+                    std::mem::size_of::<SecurityCodeHistoryIssuerSnapshot>() + profile.heap_bytes()
+                }
                 Self::Pair(pair) => {
-                    pair.schema_version.capacity()
+                    std::mem::size_of::<SecurityCodeHistoryPairSnapshot>()
+                        + pair.schema_version.capacity()
                         + pair.source_name.capacity()
                         + pair.content_fingerprint.capacity()
                         + pair
@@ -682,8 +685,8 @@ struct OwnedIssuer {
 
 #[derive(Debug)]
 enum OwnedProfiles {
-    Legacy(OwnedIssuer),
-    Pair([OwnedIssuer; 2]),
+    Legacy(Box<OwnedIssuer>),
+    Pair(Box<[OwnedIssuer; 2]>),
 }
 
 #[derive(Debug)]
@@ -693,9 +696,10 @@ pub struct SecurityCodeHistory {
 }
 
 // Each member: bounded manifest strings, manifest hash and two bounded paths.
-// The enum's maximum inline variant and Arc counters appear exactly once.
+// The enum's inline footprint, optional boxed pair, and Arc counters appear once.
 const PROFILE_HEAP_MAX_BYTES: usize = 2642 + 64 + 8192;
 const OWNER_MAX_BYTES: usize = std::mem::size_of::<SecurityCodeHistory>()
+    + std::mem::size_of::<[OwnedIssuer; 2]>()
     + 2 * std::mem::size_of::<usize>()
     + 2 * PROFILE_HEAP_MAX_BYTES;
 pub const ACQUISITION_MAX_BYTES: usize = OWNER_MAX_BYTES + WORKSPACE;
@@ -721,9 +725,10 @@ pub fn snapshot_bytes(snapshot: Option<&SecurityCodeHistorySnapshot>) -> usize {
     snapshot.map_or(0, SecurityCodeHistorySnapshot::retained_bytes)
 }
 
-// E is charged once; two issuer heaps and the three envelope strings are live.
-pub const SNAPSHOT_OWNER_MAX_BYTES: usize =
-    std::mem::size_of::<SecurityCodeHistorySnapshot>() + 5668;
+// E is charged once; optional boxed pair, two issuer heaps and the three envelope strings are live.
+pub const SNAPSHOT_OWNER_MAX_BYTES: usize = std::mem::size_of::<SecurityCodeHistorySnapshot>()
+    + std::mem::size_of::<SecurityCodeHistoryPairSnapshot>()
+    + 5668;
 // Bounded field-union decoding may retain both variants' field temporaries;
 // this allowance covers incremental decoded text, scratch and owned copies.
 // The enclosing reader separately admits and charges its complete encoded input.
@@ -856,8 +861,8 @@ impl OwnedIssuer {
 impl SecurityCodeHistory {
     fn members(&self) -> &[OwnedIssuer] {
         match &self.profiles {
-            OwnedProfiles::Legacy(profile) => std::slice::from_ref(profile),
-            OwnedProfiles::Pair(profiles) => profiles,
+            OwnedProfiles::Legacy(profile) => std::slice::from_ref(profile.as_ref()),
+            OwnedProfiles::Pair(profiles) => profiles.as_slice(),
         }
     }
 
@@ -867,7 +872,7 @@ impl SecurityCodeHistory {
     ) -> Result<SecurityCodeHistorySnapshot, DataError> {
         let result = match &self.profiles {
             OwnedProfiles::Legacy(profile) => {
-                SecurityCodeHistorySnapshot::Legacy(profile.snapshot(inclusive_as_of)?)
+                SecurityCodeHistorySnapshot::Legacy(Box::new(profile.snapshot(inclusive_as_of)?))
             }
             OwnedProfiles::Pair(profiles) => {
                 let mut pair = SecurityCodeHistoryPairSnapshot {
@@ -881,7 +886,7 @@ impl SecurityCodeHistory {
                     content_fingerprint: String::new(),
                 };
                 pair.content_fingerprint = pair.computed_fingerprint();
-                SecurityCodeHistorySnapshot::Pair(pair)
+                SecurityCodeHistorySnapshot::Pair(Box::new(pair))
             }
         };
         result.validate()?;
@@ -1151,17 +1156,22 @@ pub fn load_security_code_history(
         &ORIGINAL_PROFILE,
     )?;
     let profiles = match second {
-        None => OwnedProfiles::Legacy(original),
-        Some((path, digest)) => OwnedProfiles::Pair([
+        None => OwnedProfiles::Legacy(Box::new(original)),
+        Some((path, digest)) => OwnedProfiles::Pair(Box::new([
             load_owned_issuer(path, digest, source_name, &SECOND_PROFILE)?,
             original,
-        ]),
+        ])),
+    };
+    let boxed_profiles_bytes = match &profiles {
+        OwnedProfiles::Legacy(_) => std::mem::size_of::<OwnedIssuer>(),
+        OwnedProfiles::Pair(_) => std::mem::size_of::<[OwnedIssuer; 2]>(),
     };
     let mut result = SecurityCodeHistory {
         profiles,
         retained_bytes: 0,
     };
     result.retained_bytes = std::mem::size_of::<SecurityCodeHistory>()
+        + boxed_profiles_bytes
         + 2 * std::mem::size_of::<usize>()
         + result
             .members()

@@ -450,3 +450,230 @@ def test_alfars_persistence_forbid_inherent_impls_in_legacy(tmp_path: Path) -> N
     findings = cp.scan_legacy_inherent_impls(rules, tmp_path)
     assert len(findings) == 1
     assert "bad.rs:1" in findings[0] and "WindowsCacheContext" in findings[0]
+
+
+def test_strict_lint_ratchet_passes_and_rejects_missing_lint(tmp_path: Path) -> None:
+    required = [
+        "unreachable_pub",
+        "unused_crate_dependencies",
+        "clippy::expect_used",
+        "clippy::print_stdout",
+        "clippy::print_stderr",
+        "clippy::unused_self",
+        "clippy::allow_attributes_without_reason",
+    ]
+    good = tmp_path / "crates" / "alfars-good" / "src" / "lib.rs"
+    good.parent.mkdir(parents=True)
+    good.write_text(
+        """\
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        unreachable_pub,
+        unused_crate_dependencies,
+        clippy::expect_used,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::unused_self,
+        clippy::allow_attributes_without_reason,
+    )
+)]
+""",
+        encoding="utf-8",
+    )
+
+    bad = tmp_path / "crates" / "alfars-bad" / "src" / "lib.rs"
+    bad.parent.mkdir(parents=True)
+    bad.write_text(
+        """\
+#![cfg_attr(
+    not(test),
+    deny(
+        unreachable_pub,
+        // clippy::expect_used (commented out — must not satisfy ratchet!)
+        clippy::print_stdout,
+    )
+)]
+""",
+        encoding="utf-8",
+    )
+
+    cfg_ok = {
+        "strict_lint_ratchet": {
+            "required_lints": required,
+            "crates": ["crates/alfars-good/src/lib.rs"],
+        }
+    }
+    res_ok = cp.check_strict_lint_ratchet(cfg_ok, tmp_path)
+    assert res_ok.passed, res_ok.findings
+
+    cfg_bad = {
+        "strict_lint_ratchet": {
+            "required_lints": required,
+            "crates": [
+                "crates/alfars-good/src/lib.rs",
+                "crates/alfars-bad/src/lib.rs",
+                "crates/alfars-missing/src/lib.rs",
+            ],
+        }
+    }
+    res_bad = cp.check_strict_lint_ratchet(cfg_bad, tmp_path)
+    assert not res_bad.passed
+    joined = "\n".join(res_bad.findings)
+    assert "alfars-bad/src/lib.rs" in joined
+    assert "clippy::expect_used" in joined
+    assert "unused_crate_dependencies" in joined
+    assert "alfars-missing/src/lib.rs" in joined
+    assert "alfars-good/src/lib.rs" not in joined
+
+
+def test_repo_strict_lint_ratchet_and_diff_guard_config() -> None:
+    cfg = cp.load_config(REPO_ROOT / "tools" / "policy.toml")
+    slr = cfg["strict_lint_ratchet"]
+    assert slr["crates"] == [
+        "crates/alfars-core/src/lib.rs",
+        "crates/alfars-contracts/src/lib.rs",
+        "crates/alfars-finmath/src/lib.rs",
+        "crates/alfars-persistence/src/lib.rs",
+    ]
+    assert set(slr["required_lints"]) == {
+        "unreachable_pub",
+        "unused_crate_dependencies",
+        "clippy::expect_used",
+        "clippy::print_stdout",
+        "clippy::print_stderr",
+        "clippy::unused_self",
+        "clippy::allow_attributes_without_reason",
+    }
+    assert set(cfg["diff_guard"]["skip_zero_caller_crates"]) == {
+        "alfars",
+        "alfars-py",
+        "alfars-cli",
+        "alfars-server",
+    }
+    assert cp.check_strict_lint_ratchet(cfg, REPO_ROOT).passed
+
+
+def test_diff_guard_zero_caller_pub_symbol_ratchet(tmp_path: Path) -> None:
+    def write(rel: str, body: str) -> None:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+
+    # Internal crate `alfars-core`: defines orphan pub fn, test-only pub fn, reexported-only pub struct,
+    # pub(crate) helper, and wired pub fn called from another crate.
+    write(
+        "crates/alfars-core/src/lib.rs",
+        "pub mod api;\npub use api::ReexportedOnly;\n",
+    )
+    write(
+        "crates/alfars-core/src/api.rs",
+        """\
+pub fn orphan_zero_caller() -> i32 { 1 }
+pub fn tested_only_caller() -> i32 { 2 }
+pub struct ReexportedOnly;
+pub(crate) fn internal_helper() -> i32 { 3 }
+pub fn wired_prod_api() -> i32 { 4 }
+pub fn moved_existing_api() -> i32 { 5 }
+#[cfg(test)]
+pub fn cfg_test_helper() -> i32 { 6 }
+""",
+    )
+    # Cross-file test-only reference MUST NOT satisfy production caller requirement.
+    write(
+        "crates/alfars-core/tests/api_test.rs",
+        "fn t() { let _ = alfars_core::api::tested_only_caller(); }\n",
+    )
+    # Real cross-file production caller for `wired_prod_api`.
+    write(
+        "crates/alfars-lab/src/consumer.rs",
+        "pub fn use_it() -> i32 { alfars_core::api::wired_prod_api() }\n",
+    )
+    # L4 public surface crate (`alfars-py`) is exempt from zero-caller guard.
+    write(
+        "crates/alfars-py/src/surface.rs",
+        "pub fn py_entrypoint() -> i32 { 99 }\n",
+    )
+    # Quarantined legacy tree is exempt.
+    write(
+        "crates/alfars-data/src/legacy/compat.rs",
+        "pub fn quarantined_fn() -> i32 { 0 }\n",
+    )
+
+    cfg = {
+        "unsafe_audit": {"allowed_files": {}},
+        "diff_guard": {
+            "skip_zero_caller_crates": ["alfars", "alfars-py", "alfars-cli", "alfars-server"]
+        },
+    }
+    added = [
+        ("crates/alfars-core/src/api.rs", 1, "pub fn orphan_zero_caller() -> i32 { 1 }"),
+        ("crates/alfars-core/src/api.rs", 2, "pub fn tested_only_caller() -> i32 { 2 }"),
+        ("crates/alfars-core/src/api.rs", 3, "pub struct ReexportedOnly;"),
+        ("crates/alfars-core/src/api.rs", 4, "pub(crate) fn internal_helper() -> i32 { 3 }"),
+        ("crates/alfars-core/src/api.rs", 5, "pub fn wired_prod_api() -> i32 { 4 }"),
+        ("crates/alfars-core/src/api.rs", 6, "pub fn moved_existing_api() -> i32 { 5 }"),
+        ("crates/alfars-core/src/api.rs", 8, "pub fn cfg_test_helper() -> i32 { 6 }"),
+        ("crates/alfars-py/src/surface.rs", 1, "pub fn py_entrypoint() -> i32 { 99 }"),
+        ("crates/alfars-data/src/legacy/compat.rs", 1, "pub fn quarantined_fn() -> i32 { 0 }"),
+    ]
+    findings = cp.scan_added_prod_lines(
+        added, cfg, tmp_path, removed_pub_idents={"moved_existing_api"}
+    )
+    joined = "\n".join(findings)
+    assert len(findings) == 3, findings
+    assert "new pub symbol 'orphan_zero_caller' has 0 cross-file production callers" in joined
+    assert "new pub symbol 'tested_only_caller' has 0 cross-file production callers" in joined
+    assert "new pub symbol 'ReexportedOnly' has 0 cross-file production callers" in joined
+    assert "internal_helper" not in joined
+    assert "wired_prod_api" not in joined
+    assert "moved_existing_api" not in joined
+    assert "cfg_test_helper" not in joined
+    assert "py_entrypoint" not in joined
+    assert "quarantined_fn" not in joined
+
+
+def test_diff_guard_rejects_bare_allow_and_accepts_reasoned_allow(tmp_path: Path) -> None:
+    demo = tmp_path / "crates" / "alfars-lab" / "src" / "allows.rs"
+    demo.parent.mkdir(parents=True)
+    demo.write_text(
+        """\
+#![allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+fn bad_single() {}
+#[allow(dead_code, reason = "pending B5 wiring")]
+fn good_single() {}
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches spec https://example.com/spec"
+)]
+fn good_multiline() {}
+// #[allow(dead_code)]
+#[cfg(test)]
+mod tests {
+    #[allow(dead_code)]
+    fn test_only() {}
+}
+""",
+        encoding="utf-8",
+    )
+
+    cfg = {"unsafe_audit": {"allowed_files": {}}}
+    added = [
+        ("crates/alfars-lab/src/allows.rs", 1, "#![allow(clippy::too_many_arguments)]"),
+        ("crates/alfars-lab/src/allows.rs", 2, "#[allow(dead_code)]"),
+        ("crates/alfars-lab/src/allows.rs", 4, '#[allow(dead_code, reason = "pending B5 wiring")]'),
+        ("crates/alfars-lab/src/allows.rs", 6, "#[allow("),
+        ("crates/alfars-lab/src/allows.rs", 11, "// #[allow(dead_code)]"),
+        ("crates/alfars-lab/src/allows.rs", 14, "    #[allow(dead_code)]"),
+    ]
+    findings = cp.scan_added_prod_lines(added, cfg, tmp_path)
+    joined = "\n".join(findings)
+    assert len(findings) == 2, findings
+    assert ":1 [bare_allow]" in joined
+    assert ":2 [bare_allow]" in joined
+    assert ":4 " not in joined
+    assert ":6 " not in joined
+    assert ":11 " not in joined
+    assert ":14 " not in joined

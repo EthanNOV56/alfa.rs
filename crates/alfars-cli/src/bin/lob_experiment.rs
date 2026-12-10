@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 const DATES: [&str; 3] = ["20170106", "20251231", "20260724"];
 const ALGORITHM: &str = include_str!("../../../../docs/developer/reference/lob-experiment.md");
@@ -61,12 +62,12 @@ struct Report {
     cases: Vec<ReportCase>,
 }
 
-fn main() {
+fn main() -> ExitCode {
     match execute() {
-        Ok(code) => std::process::exit(code),
+        Ok(code) => code,
         Err(error) => {
             eprintln!("lob_experiment: {error}");
-            std::process::exit(2);
+            ExitCode::from(2)
         }
     }
 }
@@ -163,9 +164,9 @@ fn interval(mut times: impl Iterator<Item = u32>) -> Option<[u32; 2]> {
     }))
 }
 
-fn execute() -> Result<i32, Box<dyn std::error::Error>> {
+fn execute() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let Some(opts) = options().map_err(std::io::Error::other)? else {
-        return Ok(0);
+        return Ok(ExitCode::SUCCESS);
     };
     let limits = ReadLimits::default();
     let experiment_limits = ExperimentLimits::default();
@@ -262,7 +263,7 @@ fn execute() -> Result<i32, Box<dyn std::error::Error>> {
         report.cases.len(),
         opts.output.display()
     );
-    Ok(i32::from(
+    Ok(ExitCode::from(u8::from(
         opts.strict && (!report.invariants_ok || !report.reconstruction_consistent),
-    ))
+    )))
 }

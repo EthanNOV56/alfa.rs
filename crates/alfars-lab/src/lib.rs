@@ -431,7 +431,7 @@ pub(crate) fn bound_calendar_epoch_days(
     if days.is_empty() {
         return None;
     }
-    let vec: Vec<i32> = days.into_iter().map(|d| d.days() as i32).collect();
+    let vec: Vec<i32> = days.iter().map(|d| d.days() as i32).collect();
     Some(std::sync::Arc::from(vec.into_boxed_slice()))
 }
 

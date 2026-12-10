@@ -25,20 +25,23 @@ use alfars_cli::ingest::tushare::health::run_health;
 use alfars_data::legacy::research::lake_lock::{FetchLocks, FetchState};
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
-use std::process;
+use std::process::ExitCode;
 
-fn main() {
-    if let Err(e) = run() {
-        if alfars_cli::ingest::tushare::logging::is_initialized() {
-            tracing::error!("error: {e:#}");
-        } else {
-            eprintln!("error: {e:#}");
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(e) => {
+            if alfars_cli::ingest::tushare::logging::is_initialized() {
+                tracing::error!("error: {e:#}");
+            } else {
+                eprintln!("error: {e:#}");
+            }
+            ExitCode::FAILURE
         }
-        process::exit(1);
     }
 }
 
-fn run() -> Result<()> {
+fn run() -> Result<ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut config_path: Option<PathBuf> = None;
     let mut sample: Option<usize> = None;
@@ -163,9 +166,9 @@ fn run() -> Result<()> {
         let state = FetchState::load(&cfg.state_path())?;
         let report = run_health(&cfg, &state)?;
         if report.status != "ok" {
-            process::exit(1);
+            return Ok(ExitCode::FAILURE);
         }
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let log_dir = alfars_cli::ingest::tushare::logging::init(&cfg.logs_dir())?;
@@ -212,10 +215,12 @@ fn run() -> Result<()> {
     let _locks = FetchLocks::acquire(&cfg.save_dir, &lock_tables)?;
     // A selected checkpoint does not certify or resume the whole table.
     if let Some(code) = index_code {
-        return refresh_index_weight_code(&cfg, &client, &code);
+        refresh_index_weight_code(&cfg, &client, &code)?;
+        return Ok(ExitCode::SUCCESS);
     }
     if let Some(day) = trade_date {
-        return refresh_backup_listing_date(&cfg, &client, &day);
+        refresh_backup_listing_date(&cfg, &client, &day)?;
+        return Ok(ExitCode::SUCCESS);
     }
     let mut state = if sample.is_some() || raw_only {
         FetchState::default()
@@ -237,8 +242,8 @@ fn run() -> Result<()> {
     if health {
         let report = run_health(&cfg, &state)?;
         if report.status != "ok" {
-            process::exit(1);
+            return Ok(ExitCode::FAILURE);
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

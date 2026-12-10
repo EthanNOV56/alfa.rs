@@ -271,12 +271,13 @@ pub(crate) fn enrich_executor_coords(
 /// Exact point-in-time CN A-share fee breakdown for one trading date:
 /// - Stamp duty (sell only): 10 bps before 2023-08-28, 5 bps from 2023-08-28 (MOF/STA 2023 No. 39).
 /// - Exchange handling + CSRC regulatory (both sides):
-///   - < 2015-08-01: 0.696 + 0.200 = 0.896 bps
-///   - 2015-08-01 .. 2023-08-27: 0.487 + 0.200 = 0.687 bps
-///   - >= 2023-08-28: 0.341 + 0.200 = 0.541 bps
+///   - `< 2015-08-01`: 0.696 + 0.200 = 0.896 bps
+///   - `2015-08-01 .. 2023-08-27`: 0.487 + 0.200 = 0.687 bps
+///   - `>= 2023-08-28`: 0.341 + 0.200 = 0.541 bps
 /// - CSDC transfer fee (both sides):
-///   - < 2022-04-29: 0.20 bps (unified from 2015-08-01; pre-2015-08-01 market-avg approx)
-///   - >= 2022-04-29: 0.10 bps
+///   - `< 2022-04-29`: 0.20 bps (unified from 2015-08-01; pre-2015-08-01 market-avg approx)
+///   - `>= 2022-04-29`: 0.10 bps
+///
 /// Exact PIT CN A-share statutory + brokerage cost declaration with independent
 /// buy-side and sell-side brokerage commissions and slippages.
 /// Stamp duty (10 bps before 2023-08-28, 5 bps from 2023-08-28 onward) is
@@ -289,15 +290,15 @@ pub(crate) fn enrich_executor_coords(
 /// minimum commission floors (`AF-134`) without swallowing statutory tax/transfer fees.
 pub fn cn_ashare_pit_statutory_rates(date: Date) -> (f64, f64) {
     let ymd = date_to_ymd_i64(date);
-    let handling_and_reg = if ymd < 2015_08_01 {
+    let handling_and_reg = if ymd < 20150801 {
         0.0000896
-    } else if ymd < 2023_08_28 {
+    } else if ymd < 20230828 {
         0.0000687
     } else {
         0.0000541
     };
-    let transfer = if ymd < 2022_04_29 { 0.00002 } else { 0.00001 };
-    let stamp_sell = if ymd < 2023_08_28 { 0.0010 } else { 0.0005 };
+    let transfer = if ymd < 20220429 { 0.00002 } else { 0.00001 };
+    let stamp_sell = if ymd < 20230828 { 0.0010 } else { 0.0005 };
     let statutory_both = handling_and_reg + transfer;
     (statutory_both, statutory_both + stamp_sell)
 }
@@ -1146,9 +1147,10 @@ fn resolve_effective_limit_rule(rule: LimitRule, fee_schedule: FeeSchedule) -> L
 
 fn ashare_board_limit_thresholds(symbol: &str, ymd: i64) -> (f64, f64) {
     let code = symbol.split('.').next().unwrap_or(symbol);
-    if code.starts_with("688") || code.starts_with("689") {
-        (1.198, 0.802)
-    } else if (code.starts_with("300") || code.starts_with("301")) && ymd >= 2020_08_24 {
+    if code.starts_with("688")
+        || code.starts_with("689")
+        || ((code.starts_with("300") || code.starts_with("301")) && ymd >= 20200824)
+    {
         (1.198, 0.802)
     } else if code.starts_with('8') || code.starts_with('4') || code.starts_with("920") {
         (1.298, 0.702)
@@ -1227,7 +1229,7 @@ pub(crate) fn load_optional_adv_plane(
         env,
         &market_dataset,
         window,
-        &[field_name.clone()],
+        std::slice::from_ref(&field_name),
         None,
         Some(req.max_task_allocation_bytes),
         req.max_threads,
@@ -1786,7 +1788,7 @@ fn build_market(
                 let ymd = date_ymds[t];
                 let thresholds = match eff_limit_rule {
                     LimitRule::CnCbPit => {
-                        if ymd >= 2022_08_01 {
+                        if ymd >= 20220801 {
                             Some((1.198, 0.802))
                         } else {
                             None
@@ -1986,6 +1988,8 @@ pub(crate) fn select_execution_prices(market: &CachedMarket, exec: ExplicitExecu
 /// Fill strictly pre-listing leading-NaN price cells with a neutral sentinel `1.0`
 /// only when the instrument has exact zero target weight and `Suspended` state on
 /// those days. Any nonzero weight on a missing price fails closed immediately.
+type PreparedLongOnlyPrices = (Vec<f64>, Vec<f64>, Vec<f64>);
+
 fn prepare_long_only_prices(
     weights: &[f64],
     close_raw: &[f64],
@@ -1994,7 +1998,7 @@ fn prepare_long_only_prices(
     symbols: &[String],
     n_dates: usize,
     n_assets: usize,
-) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), LabError> {
+) -> Result<PreparedLongOnlyPrices, LabError> {
     let mut close = close_raw.to_vec();
     let mut exec = exec_raw.to_vec();
     for i in 0..n_assets {
@@ -4790,8 +4794,7 @@ fn summarize_rank_autocorr_lag(
     dates: &[TradingDate],
     values: &[f64],
     valid_mask: &[bool],
-    n_dates: usize,
-    n_assets: usize,
+    (n_dates, n_assets): (usize, usize),
     start_t: usize,
     lag: usize,
     oos_start: Option<Date>,
@@ -4806,7 +4809,12 @@ fn summarize_rank_autocorr_lag(
     let mut sum_oos = 0.0_f64;
     let mut n_oos = 0usize;
 
-    for t in start_t.saturating_add(lag)..n_dates {
+    for (t, date) in dates
+        .iter()
+        .enumerate()
+        .take(n_dates)
+        .skip(start_t.saturating_add(lag))
+    {
         let prev_off = (t - lag) * n_assets;
         let curr_off = t * n_assets;
         prev_buf.clear();
@@ -4828,7 +4836,7 @@ fn summarize_rank_autocorr_lag(
             sum_all += rho;
             n_all += 1;
             if let Some(split) = oos_start {
-                if dates[t] < TradingDate::from(split) {
+                if *date < TradingDate::from(split) {
                     sum_is += rho;
                     n_is += 1;
                 } else {
@@ -4875,13 +4883,25 @@ fn summarize_rank_autocorr(
 ) -> RankAutocorrSummary {
     let lag = rebalance_every.max(1);
     let (mean, scored_days, is_mean, oos_mean) = summarize_rank_autocorr_lag(
-        dates, values, valid_mask, n_dates, n_assets, start_t, lag, oos_start,
+        dates,
+        values,
+        valid_mask,
+        (n_dates, n_assets),
+        start_t,
+        lag,
+        oos_start,
     );
     let (lag_1_mean, lag_1_scored_days, is_lag_1_mean, oos_lag_1_mean) = if lag == 1 {
         (mean, scored_days, is_mean, oos_mean)
     } else {
         summarize_rank_autocorr_lag(
-            dates, values, valid_mask, n_dates, n_assets, start_t, 1, oos_start,
+            dates,
+            values,
+            valid_mask,
+            (n_dates, n_assets),
+            start_t,
+            1,
+            oos_start,
         )
     };
     RankAutocorrSummary {

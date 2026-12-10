@@ -2,12 +2,12 @@
 //!
 //! Renders a publication-grade 3-panel factor diagnostic tearsheet matching
 //! standard quant research conventions:
-//!   1. Top panel:    Cumulative `H`-day RankIC curve with Peak/Trough markers,
-//!                    top-left legend, and top-right amber Statistical Metrics card.
+//!   1. Top panel: Cumulative `H`-day RankIC curve with Peak/Trough markers,
+//!      top-left legend, and top-right amber Statistical Metrics card.
 //!   2. Middle panel: Daily RankIC bar chart + italic summary footer strip.
 //!   3. Bottom panel: Grouped Cumulative Net Value (`Decile 1..N`) in a smooth
-//!                    diverging palette (deep navy -> teal -> yellow -> coral-red)
-//!                    with an outer right legend card.
+//!      diverging palette (deep navy -> teal -> yellow -> coral-red)
+//!      with an outer right legend card.
 //!
 //! All coordinates, tick formatting, sign inversion, and SVG/HTML escaping live
 //! strictly in Rust so Jupyter notebooks (`_repr_svg_()` / `_repr_html_()`) and

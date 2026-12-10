@@ -105,7 +105,6 @@ fn hive_file_exceeds_trunc(
 /// Evaluate `col <= trunc_date` for any supported Arrow date/timestamp/int/string/dict column.
 fn build_date_le_mask(
     col: &dyn Array,
-    trunc_date: NaiveDate,
     trunc_days: i32,
     trunc_ymd: i64,
     ymd_str: &str,
@@ -322,13 +321,8 @@ fn build_date_le_mask(
                         .ok_or_else(|| DataError::Contract {
                             detail: "failed to downcast DictionaryArray".into(),
                         })?;
-                    let val_mask = build_date_le_mask(
-                        dict.values().as_ref(),
-                        trunc_date,
-                        trunc_days,
-                        trunc_ymd,
-                        ymd_str,
-                    )?;
+                    let val_mask =
+                        build_date_le_mask(dict.values().as_ref(), trunc_days, trunc_ymd, ymd_str)?;
                     let keys = dict.keys();
                     Ok((0..len)
                         .map(|i| {
@@ -612,7 +606,6 @@ pub fn filter_parquet_physically_with_options(
                     })?;
             let mask = build_date_le_mask(
                 aug_batch.column(date_idx).as_ref(),
-                trunc_date,
                 trunc_days,
                 trunc_ymd,
                 &ymd_str,

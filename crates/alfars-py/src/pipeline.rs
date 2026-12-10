@@ -4221,7 +4221,8 @@ fn audit_truncation_callback_or_universes_for_lab(
         };
 
         // Configure child lab, invoke callback and/or universes, ALWAYS closing child lab.
-        let run_res: PyResult<(Vec<(String, RawMatrix)>, Vec<(String, RawMatrix)>)> = (|| {
+        type NamedMatrices = Vec<(String, RawMatrix)>;
+        let run_res: PyResult<(NamedMatrices, NamedMatrices)> = (|| {
             if budget_max_bytes.is_some() || budget_max_threads.is_some() {
                 let bkw = PyDict::new(py);
                 bkw.set_item("max_bytes", budget_max_bytes)?;
@@ -5356,27 +5357,25 @@ impl PyPseudoProdResult {
         weight_tol: f64,
         tracking_error_tol: f64,
     ) -> PyResult<Py<PyAny>> {
-        let (sig_obj_opt, opt_obj_opt, bt_obj_opt): (
-            Option<Bound<'_, PyAny>>,
-            Option<Bound<'_, PyAny>>,
-            Option<Bound<'_, PyAny>>,
-        ) = if let Ok(run) = matrix_run.extract::<PyRef<'_, PyPipelineRun>>() {
-            let sig = run.signal.bind(py).clone();
-            let opt = (!run.opt.is_none(py)).then(|| run.opt.bind(py).clone());
-            let bt = (!run.backtest.is_none(py)).then(|| run.backtest.bind(py).clone());
-            (Some(sig), opt, bt)
-        } else if is_mapping(matrix_run) {
-            (
-                py_mapping_get(matrix_run, "signal")?,
-                py_mapping_get(matrix_run, "opt")?,
-                py_mapping_get(matrix_run, "backtest")?,
-            )
-        } else {
-            let sig = matrix_run.getattr("signal").ok().filter(|v| !v.is_none());
-            let opt = matrix_run.getattr("opt").ok().filter(|v| !v.is_none());
-            let bt = matrix_run.getattr("backtest").ok().filter(|v| !v.is_none());
-            (sig, opt, bt)
-        };
+        type OptPyAny<'py> = Option<Bound<'py, PyAny>>;
+        let (sig_obj_opt, opt_obj_opt, bt_obj_opt): (OptPyAny<'_>, OptPyAny<'_>, OptPyAny<'_>) =
+            if let Ok(run) = matrix_run.extract::<PyRef<'_, PyPipelineRun>>() {
+                let sig = run.signal.bind(py).clone();
+                let opt = (!run.opt.is_none(py)).then(|| run.opt.bind(py).clone());
+                let bt = (!run.backtest.is_none(py)).then(|| run.backtest.bind(py).clone());
+                (Some(sig), opt, bt)
+            } else if is_mapping(matrix_run) {
+                (
+                    py_mapping_get(matrix_run, "signal")?,
+                    py_mapping_get(matrix_run, "opt")?,
+                    py_mapping_get(matrix_run, "backtest")?,
+                )
+            } else {
+                let sig = matrix_run.getattr("signal").ok().filter(|v| !v.is_none());
+                let opt = matrix_run.getattr("opt").ok().filter(|v| !v.is_none());
+                let bt = matrix_run.getattr("backtest").ok().filter(|v| !v.is_none());
+                (sig, opt, bt)
+            };
 
         let mat_sig: Option<RawMatrix> = match &sig_obj_opt {
             Some(s) if !s.is_none() => Some(extract_matrix_with_axes(py, s)?),

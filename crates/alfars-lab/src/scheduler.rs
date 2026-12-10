@@ -180,14 +180,14 @@ fn encode_base64url_no_pad(bytes: &[u8]) -> Result<String, LabError> {
     encoded.try_reserve_exact(encoded_len).map_err(|_| {
         portfolio_transport_resource("unable to reserve Portfolio request base64url envelope")
     })?;
-    let mut chunks = bytes.chunks_exact(3);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for chunk in chunks {
         encoded.push(ALPHABET[(chunk[0] >> 2) as usize]);
         encoded.push(ALPHABET[(((chunk[0] & 0x03) << 4) | (chunk[1] >> 4)) as usize]);
         encoded.push(ALPHABET[(((chunk[1] & 0x0f) << 2) | (chunk[2] >> 6)) as usize]);
         encoded.push(ALPHABET[(chunk[2] & 0x3f) as usize]);
     }
-    match chunks.remainder() {
+    match remainder {
         [] => {}
         [first] => {
             encoded.push(ALPHABET[(first >> 2) as usize]);
@@ -246,7 +246,7 @@ fn decode_base64url_no_pad(encoded: &str, maximum_bytes: usize) -> Result<Vec<u8
     let complete_end = complete.checked_mul(4).ok_or_else(|| {
         portfolio_transport_resource("Portfolio request base64url index overflows usize")
     })?;
-    for chunk in bytes[..complete_end].chunks_exact(4) {
+    for chunk in bytes[..complete_end].as_chunks::<4>().0 {
         let a = base64url_value(chunk[0]).ok_or_else(|| {
             portfolio_transport_format("invalid alfars-portfolio-request-v1 base64url alphabet")
         })?;
@@ -4279,11 +4279,9 @@ fn materialize_on_demand_with_chunk(
     chunk_sessions: usize,
 ) -> Result<(), LabError> {
     if env.env.registry.find(handle).is_some() {
-        let name = env.env.registry.descriptor(handle).name.clone();
         return materialize_physical_on_demand(
             env,
             handle,
-            &name,
             window,
             audit,
             task_id,
@@ -4334,13 +4332,13 @@ fn materialize_on_demand_with_chunk(
 fn materialize_physical_on_demand(
     env: &mut LabDataEnv,
     handle: &DatasetHandle,
-    name: &str,
     window: DateRange,
     audit: &mut AuditEngine,
     task_id: &TaskId,
     cap: Option<u64>,
     chunk_sessions: usize,
 ) -> Result<(), LabError> {
+    let name = env.env.registry.descriptor(handle).name.clone();
     // Only an attempt that started with no current version may roll the
     // archive chain back on a cap rejection (a prior version is not ours).
     let started_unmaterialized = env.env.archive.try_current_version(handle).is_none();
@@ -4350,7 +4348,7 @@ fn materialize_physical_on_demand(
         let mut last_version: Option<DataVersion> = None;
         for chunk in &chunks {
             let before = env.pool.retained_data_bytes();
-            let (_, receipt) = sync_dataset(env, name, Some(*chunk), SyncMode::Incremental)?;
+            let (_, receipt) = sync_dataset(env, &name, Some(*chunk), SyncMode::Incremental)?;
             let after = env.pool.retained_data_bytes();
             let growth = after.saturating_sub(before);
             // The chunk sync holds a few bounded copies of the chunk rows
@@ -4392,7 +4390,7 @@ fn materialize_physical_on_demand(
             })
     })();
     match outcome {
-        Ok(version) => audit_materialization(audit, task_id, name, window, &version),
+        Ok(version) => audit_materialization(audit, task_id, &name, window, &version),
         Err(error) => {
             if started_unmaterialized && env.env.archive.try_current_version(handle).is_some() {
                 env.pool.clear_rows(handle);

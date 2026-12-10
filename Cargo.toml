@@ -142,6 +142,10 @@ debug = false
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+dead_code = "deny"
+unused_imports = "deny"
+unused_variables = "deny"
+unused_mut = "deny"
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
@@ -160,3 +164,5 @@ neg_cmp_op_on_partial_ord = "deny"
 suspicious_open_options = "deny"
 drop_non_drop = "deny"
 unnecessary_unwrap = "deny"
+exit = "deny"
+fallible_impl_from = "deny"

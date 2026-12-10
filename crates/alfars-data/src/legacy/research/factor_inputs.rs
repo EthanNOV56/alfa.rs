@@ -369,7 +369,7 @@ impl DailyFactorInputs {
         let mask_fingerprint = super::universe::UniverseLake::participation_fingerprint_rows(
             &self.resolved_base,
             &self.resolved_excludes,
-            participation.into_iter(),
+            participation,
         );
         Ok(DailyFactorScope {
             first,
@@ -1777,8 +1777,10 @@ fn native_coverage_workspace_real() {
     let symbols = coverage.symbols.iter().cloned().collect();
     let execution = super::factor_state::execution_listing_dates(
         &root,
-        &coverage.observation_versions["stock_basic"],
-        Some(as_of.micros()),
+        (
+            &coverage.observation_versions["stock_basic"],
+            Some(as_of.micros()),
+        ),
         &coverage.source,
         &symbols,
         plan.execution_peak,
@@ -3102,24 +3104,16 @@ mod execution_demand {
         fn floats(&mut self, n: usize, remaining: &mut usize) -> Result<Vec<f64>, DataError> {
             let raw = self.array(n, 8)?;
             let mut values = reserve(remaining, n)?;
-            for word in raw.chunks_exact(8) {
-                values.push(f64::from_bits(u64::from_le_bytes(
-                    word.try_into().map_err(|_| invalid("invalid float word"))?,
-                )));
+            for word in raw.as_chunks::<8>().0 {
+                values.push(f64::from_bits(u64::from_le_bytes(*word)));
             }
             Ok(values)
         }
         fn ordinals(&mut self, n: usize, remaining: &mut usize) -> Result<Vec<usize>, DataError> {
             let raw = self.array(n, 8)?;
             let mut values = reserve(remaining, n)?;
-            for word in raw.chunks_exact(8) {
-                values.push(
-                    usize::try_from(u64::from_le_bytes(
-                        word.try_into()
-                            .map_err(|_| invalid("invalid ordinal word"))?,
-                    ))
-                    .map_err(|_| limited())?,
-                );
+            for word in raw.as_chunks::<8>().0 {
+                values.push(usize::try_from(u64::from_le_bytes(*word)).map_err(|_| limited())?);
             }
             Ok(values)
         }

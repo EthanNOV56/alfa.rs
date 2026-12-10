@@ -1053,7 +1053,7 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
         )?;
         let event_input = ShareExchangeKernelInputs {
             dates: &dates[start..end],
-            symbols: &symbols,
+            symbols,
             source: exchange,
             share_scales: &scales[start * m..end * m],
             allocation_budget_bytes: execution_cap as u64,
@@ -1077,7 +1077,7 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
                 ControlledChunkInput {
                     dates: &dates[start..end],
                     asset_keys: &axis,
-                    price_owner: &price_owner,
+                    price_owner,
                     close: chunk_close,
                     execution_price: &execution_values[start * m..end * m],
                     tradable_state: &tradable[start * m..end * m],

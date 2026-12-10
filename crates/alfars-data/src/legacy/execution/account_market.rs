@@ -1076,6 +1076,8 @@ fn source_rows_for_symbols(
     Ok(rows)
 }
 
+type CatalogRowMatches = (Vec<(String, usize)>, BTreeSet<String>);
+
 /// Canonical-first row resolver for CR-203 `CodeChangeCatalog`:
 /// returns `(sorted (canonical_symbol, row_idx), fallback_symbols)`.
 fn source_rows_for_symbols_with_catalog(
@@ -1083,7 +1085,7 @@ fn source_rows_for_symbols_with_catalog(
     symbols: &[String],
     ymd: &str,
     catalog: Option<&crate::CodeChangeCatalog>,
-) -> Result<(Vec<(String, usize)>, BTreeSet<String>), DataError> {
+) -> Result<CatalogRowMatches, DataError> {
     let Some(catalog) = catalog else {
         return Ok((source_rows_for_symbols(batch, symbols)?, BTreeSet::new()));
     };
@@ -2105,7 +2107,7 @@ impl AccountMarketQueryEnvImpl for AssembledDataEnv {
             .ok_or_else(|| owner_error("account calendar metadata window is reversed"))?;
         let open_dates = bound_calendar.semantics().trading_days_in(search_window);
         select_account_axes(
-            &open_dates,
+            open_dates,
             window,
             warmup_span,
             maximum_dates,

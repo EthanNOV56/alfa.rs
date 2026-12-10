@@ -1063,8 +1063,8 @@ fn normalize_ingest_dtypes(raw: RawBatch, contract: &DataContract) -> Result<Raw
         let n_cols = first.values.len();
         for i in 0..n_cols {
             let ni = first.values[i].0.as_str();
-            for j in (i + 1)..n_cols {
-                if first.values[j].0.as_str() == ni {
+            for (nj, _) in &first.values[(i + 1)..n_cols] {
+                if nj.as_str() == ni {
                     return None;
                 }
             }
@@ -1126,8 +1126,8 @@ fn normalize_ingest_dtypes(raw: RawBatch, contract: &DataContract) -> Result<Raw
         let mut has_dup = false;
         for i in 0..n_cols {
             let ni = row.values[i].0.as_str();
-            for j in (i + 1)..n_cols {
-                if row.values[j].0.as_str() == ni {
+            for (nj, _) in &row.values[(i + 1)..n_cols] {
+                if nj.as_str() == ni {
                     has_dup = true;
                     break;
                 }

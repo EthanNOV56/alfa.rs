@@ -16,8 +16,8 @@ use super::conversions::*;
 /// Objective conventions (exact 1/2 scaling):
 /// - `solver="kkt"`: min (gamma/2) * ||w||_2^2 - alpha^T w + turnover_l1 * ||w - w_prev||_1
 ///   s.t. lb <= w <= ub, sum(w) = target_sum, group cap with glidepath, hard 1-way turnover cap.
-/// - `solver="qp"` (Clarabel): min (risk_aversion/2) * (w - w_b)^T Sigma (w - w_b) + (regularization_l2/2) * ||w - w_b||_2^2
-///   + (turnover_l2/2) * ||w - w_prev||_2^2 - alpha^T w + turnover_l1 * ||w - w_prev||_1
+/// - `solver="qp"` (Clarabel): min (risk_aversion/2) * (w - w_b)^T Sigma (w - w_b) + (regularization_l2/2) * ||w - w_b||_2^2 +
+///   (turnover_l2/2) * ||w - w_prev||_2^2 - alpha^T w + turnover_l1 * ||w - w_prev||_1
 ///   s.t. long-only, market-neutral, or signed constraints, optional group/style neutrality or bands,
 ///   active-risk / `max_active_weight` around `benchmark_weights` (including `"equal_weight"`),
 ///   `net_bounds`, gross & turnover caps.

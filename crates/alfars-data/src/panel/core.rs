@@ -166,7 +166,7 @@ impl BoundCalendar {
         let lineage = PanelCalendarLineage {
             source,
             market: facts.market.clone(),
-            kind: facts.kind.clone(),
+            kind: facts.kind,
             version: facts.version,
             published_at: facts.published_at,
             rule_schema: PANEL_CALENDAR_RULE_SCHEMA.to_string(),
@@ -956,12 +956,10 @@ impl PanelVersion {
             }
             PanelPriceBasis::BackwardAdjusted {
                 anchor: AdjustmentAnchor::Cumulative,
-            } => {
-                if input_names != expected_physical_names {
-                    return Err(panel_error(
-                        "Cumulative BackwardAdjusted Panel inputs must equal required physical fields",
-                    ));
-                }
+            } if input_names != expected_physical_names => {
+                return Err(panel_error(
+                    "Cumulative BackwardAdjusted Panel inputs must equal required physical fields",
+                ));
             }
             _ => {}
         }
