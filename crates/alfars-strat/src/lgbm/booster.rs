@@ -26,7 +26,7 @@ fn model_error(context: &str, error: impl std::fmt::Display) -> StratError {
 
 /// Restore a serialized LightGBM booster text buffer and predict on a row-major feature slice
 /// (`num_threads=1`).
-pub fn predict_booster_bytes(
+pub(crate) fn predict_booster_bytes(
     model_bytes: &[u8],
     row_major_features: &[f64],
     feature_count: usize,
@@ -303,7 +303,7 @@ pub fn fit_predict_research(
 }
 
 /// Pinned native LightGBM fit + restart-verified prediction over dense row-major feature slices.
-pub fn fit_native_lightgbm(
+pub(crate) fn fit_native_lightgbm(
     declaration: &LgbmTrainingDecl,
     training_features: &[f64],
     labels: &[f32],
@@ -571,6 +571,18 @@ mod tests {
         for (a, b) in dense.predictions.iter().zip(&replayed) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+        let mut research_params = ResearchLgbmParams::defaults(4);
+        research_params.include_model_text = true;
+        let research =
+            fit_predict_research(&research_params, &dense_x, &labels, &dense_x, None, 2).unwrap();
+        assert_eq!(
+            research.model_text.as_bytes(),
+            bounded.model_bytes.as_slice()
+        );
+        assert_eq!(research.feature_importance, bounded.feature_importance);
+        for (a, b) in research.predictions.iter().zip(&bounded.predictions) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 
     #[test]
@@ -639,6 +651,17 @@ mod tests {
                 fit_012.predictions[i].to_bits()
             );
         }
+
+        // Explicit metric override is preserved.
+        let mut custom_metric = ResearchLgbmParams::defaults(10);
+        custom_metric
+            .apply_overrides(&BTreeMap::from([
+                ("objective".into(), "multiclass".into()),
+                ("num_class".into(), "3".into()),
+                ("metric".into(), "multi_error".into()),
+            ]))
+            .unwrap();
+        assert_eq!(custom_metric.metric, "multi_error");
 
         let bad_labels = vec![0.5_f32; n_train];
         assert!(fit_predict_research(&params, &train_x, &bad_labels, &inf_x, None, 2).is_err());

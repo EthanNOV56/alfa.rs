@@ -714,7 +714,7 @@ pub fn run_online_expert(
     clippy::too_many_arguments,
     reason = "causal PIT online expert evaluation takes explicit panels, labels, mask, shape, start/as-of indices, and config"
 )]
-pub fn live_weights_as_of(
+pub(crate) fn live_weights_as_of(
     experts: &[&[f64]],
     labels: &[f64],
     mask: Option<&[bool]>,
@@ -739,7 +739,7 @@ pub fn live_weights_as_of(
 /// Score a single cross-sectional live row using PIT causal expert `weights`.
 ///
 /// Bit-exact with `run_online_expert(...).scores[t, :]`.
-pub fn predict_online_live_row(
+pub(crate) fn predict_online_live_row(
     expert_rows: &[&[f64]],
     weights: &[f64],
     mask_row: Option<&[bool]>,

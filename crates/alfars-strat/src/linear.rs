@@ -258,13 +258,13 @@ impl LinearWfConfig {
 /// Exact per-date sufficient statistics `(n, sum_x, sum_y, sum_yy, X^T X, X^T y)`.
 #[derive(Debug, Clone)]
 pub struct GramStats {
-    pub p: usize,
-    pub n: usize,
-    pub sx: Vec<f64>,
-    pub sy: f64,
-    pub syy: f64,
-    pub xtx: Vec<f64>,
-    pub xty: Vec<f64>,
+    p: usize,
+    n: usize,
+    sx: Vec<f64>,
+    sy: f64,
+    syy: f64,
+    xtx: Vec<f64>,
+    xty: Vec<f64>,
 }
 
 impl GramStats {
@@ -280,7 +280,7 @@ impl GramStats {
         }
     }
 
-    pub fn add_row(&mut self, x: &[f64], y: f64) {
+    fn add_row(&mut self, x: &[f64], y: f64) {
         let p = self.p;
         debug_assert_eq!(x.len(), p);
         self.n += 1;
@@ -297,7 +297,7 @@ impl GramStats {
         }
     }
 
-    pub fn symmetrize(&mut self) {
+    fn symmetrize(&mut self) {
         let p = self.p;
         for i in 0..p {
             for j in (i + 1)..p {
@@ -306,7 +306,7 @@ impl GramStats {
         }
     }
 
-    pub fn add_assign(&mut self, other: &Self) {
+    fn add_assign(&mut self, other: &Self) {
         self.n += other.n;
         self.sy += other.sy;
         self.syy += other.syy;
@@ -322,7 +322,7 @@ impl GramStats {
     }
 
     /// Exact difference `end - start` for prefix-sum range queries in O(p^2).
-    pub fn diff(end: &Self, start: &Self) -> Self {
+    fn diff(end: &Self, start: &Self) -> Self {
         let p = end.p;
         let mut sx = vec![0.0; p];
         let mut xtx = vec![0.0; p * p];
@@ -364,7 +364,7 @@ impl GramStats {
     }
 
     /// Validation mean squared error `(1/n) * sum_i (y_i - (x_i . w + intercept))^2` in O(p^2).
-    pub fn mse(&self, w: &[f64], intercept: f64) -> f64 {
+    fn mse(&self, w: &[f64], intercept: f64) -> f64 {
         if self.n == 0 {
             return f64::INFINITY;
         }
@@ -414,13 +414,13 @@ impl PrefixGrams {
     }
 
     /// Inclusive date range `[start, end_incl]`.
-    pub fn range(&self, start: usize, end_incl: usize) -> GramStats {
+    fn range(&self, start: usize, end_incl: usize) -> GramStats {
         debug_assert!(start <= end_incl && end_incl + 1 < self.prefix.len());
         GramStats::diff(&self.prefix[end_incl + 1], &self.prefix[start])
     }
 
     /// Number of features `p` represented by this prefix Gram table.
-    pub fn num_features(&self) -> usize {
+    fn num_features(&self) -> usize {
         self.prefix.first().map_or(0, |g| g.p)
     }
 }
@@ -428,7 +428,7 @@ impl PrefixGrams {
 /// Purged date-grouped TimeSeriesSplit folds strictly enforcing
 /// `tr_end + purge_gap < va_start` (zero cross-instrument date leakage and
 /// zero label-horizon overlap across train/val folds).
-pub fn purged_date_tscv_splits(
+pub(crate) fn purged_date_tscv_splits(
     train_start: usize,
     train_end_incl: usize,
     cv_folds: usize,
@@ -473,7 +473,7 @@ fn soft_threshold(z: f64, lambda: f64, positive: bool) -> f64 {
 ///
 /// Objective: `||y - X w - b||_2^2 + alpha * ||w||_2^2` (unnormalized `alpha`,
 /// matching `sklearn.linear_model.Ridge`).
-pub fn solve_ridge_gram(
+pub(crate) fn solve_ridge_gram(
     gram: &GramStats,
     alpha: f64,
     fit_intercept: bool,
@@ -545,7 +545,7 @@ pub fn solve_ridge_gram(
     clippy::too_many_arguments,
     reason = "Gram-matrix coordinate descent takes explicit L1/L2 penalties, intercept/positivity flags, warm-start buffer, and convergence limits"
 )]
-pub fn solve_cd_gram(
+pub(crate) fn solve_cd_gram(
     gram: &GramStats,
     l1: f64,
     l2: f64,
@@ -711,7 +711,7 @@ fn default_ridge_alphas() -> Vec<f64> {
 /// Exact Euclidean projection onto the bounded simplex
 /// `{v : lo <= v_j <= hi, sum_j v_j = 1}` via 1D monotone bisection on the
 /// dual multiplier `tau` to `1e-13` precision (60 iterations).
-pub fn project_bounded_simplex(w: &[f64], lo: f64, hi: f64) -> Vec<f64> {
+pub(crate) fn project_bounded_simplex(w: &[f64], lo: f64, hi: f64) -> Vec<f64> {
     let p = w.len();
     if p == 0 {
         return Vec::new();
@@ -1248,6 +1248,7 @@ mod tests {
         assert_eq!(LinearModelKind::EqualWeight.as_str(), "equal_weight");
         assert!(LinearModelKind::EqualWeight.is_label_free());
         assert!(!LinearModelKind::LassoCv.is_label_free());
+        assert!(!LinearModelKind::Ridge.is_label_free());
         let err = LinearModelKind::parse("bogus").unwrap_err().to_string();
         assert!(err.contains("equal_weight"), "err={err}");
 
@@ -1263,6 +1264,14 @@ mod tests {
         assert_eq!(fit_eq.coefficients, vec![0.25; 4]);
         assert_eq!(fit_eq.n_nonzero, 4);
         assert_eq!(fit_eq.training_samples, 0);
+
+        // Works even with a zero-date prefix table.
+        let zero_date_prefix = PrefixGrams::build(Vec::new(), 3);
+        let fit_zero = fit_linear_window(&zero_date_prefix, 0, 0, 0, &cfg_eq).unwrap();
+        assert_eq!(fit_zero.coefficients.len(), 3);
+        for &w in &fit_zero.coefficients {
+            assert!((w - 1.0 / 3.0).abs() < 1e-12);
+        }
 
         // Fixed prior weights with l1_normalize + max_feature_weight cap.
         let cfg_fixed = LinearWfConfig {
@@ -1328,6 +1337,13 @@ mod tests {
             }
         }
 
+        // Also test hi = +inf (lower bound only).
+        let v_lo_only = project_bounded_simplex(&[0.95, 0.01, 0.01, 0.03], 0.10, f64::INFINITY);
+        assert!((v_lo_only.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        for &vj in &v_lo_only {
+            assert!(vj >= 0.10 - 1e-12);
+        }
+
         // Infeasible max_feature_weight * p < 1.0 must return InvalidRequest.
         let empty_prefix = PrefixGrams::build(vec![GramStats::zeros(4); 2], 4);
         let cfg_infeas = LinearWfConfig {
@@ -1350,6 +1366,18 @@ mod tests {
         };
         assert!(matches!(
             fit_linear_window(&empty_prefix, 0, 1, 0, &cfg_infeas_min),
+            Err(StratError::InvalidRequest { .. })
+        ));
+
+        // Inverted bounds (min > max) must return InvalidRequest.
+        let cfg_inverted = LinearWfConfig {
+            model: LinearModelKind::EqualWeight,
+            min_feature_weight: Some(0.50),
+            max_feature_weight: Some(0.20),
+            ..Default::default()
+        };
+        assert!(matches!(
+            cfg_inverted.validate(),
             Err(StratError::InvalidRequest { .. })
         ));
     }
@@ -1417,6 +1445,90 @@ mod tests {
         // Ordering among features must remain preserved.
         assert!(fit_capped.coefficients[0] >= fit_capped.coefficients[1] - 1e-12);
         assert!(fit_capped.coefficients[1] >= fit_capped.coefficients[2] - 1e-12);
+
+        // Signed weights with l1_normalize=true and positive=false: preserves signs and caps |w_j|.
+        let cfg_signed = LinearWfConfig {
+            model: LinearModelKind::EqualWeight,
+            positive: false,
+            l1_normalize: true,
+            fixed_weights: Some(vec![-0.8, 0.1, -0.05, 0.03, 0.02]),
+            max_feature_weight: Some(0.35),
+            ..Default::default()
+        };
+        let fit_signed = fit_linear_window(&prefix, 0, 9, 0, &cfg_signed).unwrap();
+        let l1_sum: f64 = fit_signed.coefficients.iter().map(|v| v.abs()).sum();
+        assert!((l1_sum - 1.0).abs() < 1e-12, "l1_sum={l1_sum}");
+        assert!(fit_signed.coefficients[0] < 0.0);
+        assert!((fit_signed.coefficients[0].abs() - 0.35).abs() < 1e-12);
+        assert!(fit_signed.coefficients[1] > 0.0);
+        assert!(fit_signed.coefficients[2] < 0.0);
+
+        // Non-normalized clamping mode.
+        let cfg_clamp = LinearWfConfig {
+            model: LinearModelKind::EqualWeight,
+            positive: false,
+            l1_normalize: false,
+            fixed_weights: Some(vec![-0.8, 0.1, 0.5, 0.03, 0.02]),
+            min_feature_weight: Some(-0.3),
+            max_feature_weight: Some(0.3),
+            ..Default::default()
+        };
+        let fit_clamp = fit_linear_window(&prefix, 0, 9, 0, &cfg_clamp).unwrap();
+        assert_eq!(fit_clamp.coefficients, vec![-0.3, 0.1, 0.3, 0.03, 0.02]);
+
+        // All-zero Lasso output (huge alpha) with bounded simplex falls back cleanly to uniform projection.
+        let cfg_all_zero = LinearWfConfig {
+            model: LinearModelKind::Lasso,
+            alpha: Some(1000.0),
+            positive: true,
+            l1_normalize: true,
+            min_feature_weight: Some(0.05),
+            max_feature_weight: Some(0.35),
+            ..Default::default()
+        };
+        let fit_zero = fit_linear_window(&prefix, 0, 9, 0, &cfg_all_zero).unwrap();
+        assert!((fit_zero.coefficients.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        for &wj in &fit_zero.coefficients {
+            assert!((wj - 0.20).abs() < 1e-12, "expected uniform 0.20, got {wj}");
+        }
+
+        // Non-finite fixed_weights rejected.
+        let cfg_nan = LinearWfConfig {
+            model: LinearModelKind::EqualWeight,
+            fixed_weights: Some(vec![0.5, f64::NAN, 0.5, 0.0, 0.0]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            cfg_nan.validate(),
+            Err(StratError::InvalidRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn post_zscore_plane_matches_rowwise_cs_zscore_bit_exact() {
+        let mut plane = vec![1.0, 2.0, 3.0, 10.0, f64::NAN, 20.0];
+        post_zscore_plane(&mut plane, 2, 3);
+        let exp0 = transform_and_impute_cs_row(
+            &[1.0, 2.0, 3.0],
+            None,
+            FeatureTransformKind::CsZScore,
+            ImputePolicy::Drop,
+        );
+        let exp1 = transform_and_impute_cs_row(
+            &[10.0, f64::NAN, 20.0],
+            None,
+            FeatureTransformKind::CsZScore,
+            ImputePolicy::Drop,
+        );
+        for (a, e) in plane[0..3].iter().zip(&exp0) {
+            assert_eq!(a.to_bits(), e.to_bits());
+        }
+        for (a, e) in plane[3..6].iter().zip(&exp1) {
+            if a.is_nan() && e.is_nan() {
+                continue;
+            }
+            assert_eq!(a.to_bits(), e.to_bits());
+        }
     }
 
     #[test]

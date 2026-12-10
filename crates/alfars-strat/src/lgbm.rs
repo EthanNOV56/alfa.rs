@@ -4,7 +4,7 @@
 use crate::error::StratError;
 
 pub mod booster;
-pub mod ffi;
+pub(crate) mod ffi;
 pub mod params;
 
 /// Zero-I/O, read-only columnar feature source consumed by LightGBM block dataset assembly.

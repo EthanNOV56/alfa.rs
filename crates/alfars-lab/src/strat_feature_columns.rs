@@ -254,8 +254,8 @@ mod bounded_real_tests {
     use alfars_core::time::Date;
     use alfars_data::{FieldName, Master, SyncMode};
     use alfars_strat::{
-        LgbmTrainingDecl, NATIVE_LGBM_PACKAGE_VERSION, fit_native_columns, fit_native_lightgbm,
-        native_lightgbm_parameters, training_allocation,
+        LgbmTrainingDecl, NATIVE_LGBM_PACKAGE_VERSION, ResearchLgbmParams, fit_native_columns,
+        fit_predict_research, native_lightgbm_parameters, training_allocation,
     };
 
     fn evidence() -> PathBuf {
@@ -473,7 +473,9 @@ mod bounded_real_tests {
         assert!(allocated < 1024 * 1024 * 1024);
         assert!(training_allocation(usize::MAX, 3, 32).is_none());
         let bounded = fit_native_columns(&parameters, &columns, &rows, &y, 0..y.len()).unwrap();
-        let dense = fit_native_lightgbm(&parameters, &x, &y, &x, 3).unwrap();
+        let mut dense_params = ResearchLgbmParams::defaults(8);
+        dense_params.include_model_text = true;
+        let dense = fit_predict_research(&dense_params, &x, &y, &x, None, 3).unwrap();
         let error = dense
             .predictions
             .iter()
@@ -482,7 +484,7 @@ mod bounded_real_tests {
             .fold(0.0_f64, f64::max);
         assert!(error <= 1e-12, "prediction error {error}");
         assert_eq!(dense.feature_importance, bounded.feature_importance);
-        assert_eq!(dense.model_bytes, bounded.model_bytes);
+        assert_eq!(dense.model_text.as_bytes(), bounded.model_bytes.as_slice());
         let mut tiny = parameters.clone();
         tiny.max_model_bytes_per_window = 1;
         assert!(fit_native_columns(&tiny, &columns, &rows, &y, 0..1).is_err());

@@ -26,7 +26,7 @@ pub struct FactorPanelView<'a> {
 }
 
 impl FactorPanelView<'_> {
-    pub fn validate(&self) -> Result<usize, StratError> {
+    pub(crate) fn validate(&self) -> Result<usize, StratError> {
         let cells = self
             .dates
             .len()
@@ -557,5 +557,170 @@ mod tests {
 
         // Shape mismatch rejected
         assert!(compute_fwd_ret_plane(&fwd_compiled.fwd_nodes[0], &prices, 5, 2).is_err());
+    }
+
+    fn reference_linear_wf_row(
+        vals: &[f64],
+        mask: Option<&[bool]>,
+        transform: FeatureTransformKind,
+        impute: ImputePolicy,
+    ) -> Vec<f64> {
+        let n = vals.len();
+        let mut col_buf = vec![f64::NAN; n];
+        for a in 0..n {
+            let active = mask.is_none_or(|m| m[a]);
+            col_buf[a] = if active && vals[a].is_finite() {
+                vals[a]
+            } else {
+                f64::NAN
+            };
+        }
+        transform_cs_row_in_place(&mut col_buf, transform);
+        match impute {
+            ImputePolicy::Zero => {
+                for a in 0..n {
+                    let active = mask.is_none_or(|m| m[a]);
+                    if active && !col_buf[a].is_finite() {
+                        col_buf[a] = 0.0;
+                    }
+                }
+            }
+            ImputePolicy::Median => {
+                let mut finite: Vec<f64> =
+                    col_buf.iter().copied().filter(|v| v.is_finite()).collect();
+                let fill = if finite.is_empty() {
+                    0.0
+                } else {
+                    finite.sort_by(f64::total_cmp);
+                    let mid = finite.len() / 2;
+                    if finite.len().is_multiple_of(2) {
+                        0.5 * (finite[mid - 1] + finite[mid])
+                    } else {
+                        finite[mid]
+                    }
+                };
+                for a in 0..n {
+                    let active = mask.is_none_or(|m| m[a]);
+                    if active && !col_buf[a].is_finite() {
+                        col_buf[a] = fill;
+                    }
+                }
+            }
+            ImputePolicy::Drop => {}
+        }
+        col_buf
+    }
+
+    fn assert_bit_identical(actual: &[f64], expected: &[f64], ctx: &str) {
+        assert_eq!(actual.len(), expected.len(), "{ctx}: length mismatch");
+        for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+            if a.is_nan() && e.is_nan() {
+                continue;
+            }
+            assert_eq!(
+                a.to_bits(),
+                e.to_bits(),
+                "{ctx}[{i}]: actual={a:?} ({:#x}) != expected={e:?} ({:#x})",
+                a.to_bits(),
+                e.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn af095_af093_transform_and_impute_cs_row_bit_parity_all_modes() {
+        type ParityCase<'a> = (&'a str, &'a [f64], Option<&'a [bool]>);
+        let cases: &[ParityCase<'_>] = &[
+            (
+                "skewed_with_ties_nan_inf_and_mask",
+                &[
+                    10.0,
+                    -0.0,
+                    2.0,
+                    2.0,
+                    f64::NAN,
+                    f64::INFINITY,
+                    100.0,
+                    -5.0,
+                    f64::NEG_INFINITY,
+                ],
+                Some(&[true, true, true, true, true, true, false, true, false]),
+            ),
+            (
+                "unmasked_even_finite_count",
+                &[1.0, 2.0, f64::NAN, 10.0, 100.0, f64::INFINITY],
+                None,
+            ),
+            (
+                "all_nan_active_with_masked_finite",
+                &[f64::NAN, f64::NAN, 42.0, f64::INFINITY],
+                Some(&[true, true, false, true]),
+            ),
+            (
+                "single_finite_active",
+                &[f64::NAN, 7.5, 99.0, f64::NAN],
+                Some(&[true, true, false, false]),
+            ),
+            (
+                "constant_cross_section",
+                &[3.0, 3.0, 3.0, f64::NAN],
+                Some(&[true, true, true, true]),
+            ),
+        ];
+
+        let transforms = [
+            FeatureTransformKind::None,
+            FeatureTransformKind::CsRank,
+            FeatureTransformKind::CsZScore,
+            FeatureTransformKind::CsRankGauss,
+        ];
+        let imputes = [ImputePolicy::Zero, ImputePolicy::Median, ImputePolicy::Drop];
+
+        for &(case_name, vals, mask) in cases {
+            for &transform in &transforms {
+                for &impute in &imputes {
+                    let actual = transform_and_impute_cs_row(vals, mask, transform, impute);
+                    let expected = reference_linear_wf_row(vals, mask, transform, impute);
+                    assert_bit_identical(
+                        &actual,
+                        &expected,
+                        &format!("{case_name}/{transform:?}/{impute:?}"),
+                    );
+                    if let Some(m) = mask {
+                        for (i, &active) in m.iter().enumerate() {
+                            if !active {
+                                assert!(
+                                    actual[i].is_nan(),
+                                    "{case_name}/{transform:?}/{impute:?}[{i}]: masked-out cell must stay NaN, got {}",
+                                    actual[i]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify ddof=1 on CsZScore and exact ndtri((avg_rank - 0.5)/N) on CsRankGauss.
+        let z = transform_and_impute_cs_row(
+            &[1.0, 2.0, 3.0, f64::NAN],
+            None,
+            FeatureTransformKind::CsZScore,
+            ImputePolicy::Zero,
+        );
+        assert!((z[0] - (-1.0)).abs() < 1e-14);
+        assert!((z[1] - 0.0).abs() < 1e-14);
+        assert!((z[2] - 1.0).abs() < 1e-14);
+        assert_eq!(z[3], 0.0);
+
+        // Skewed CsZScore with ImputePolicy::Median fills with median of transformed z-scores.
+        let z_med = transform_and_impute_cs_row(
+            &[0.0, 0.0, 0.0, 100.0, f64::NAN],
+            None,
+            FeatureTransformKind::CsZScore,
+            ImputePolicy::Median,
+        );
+        assert!(z_med[4] < -0.4);
+        assert_eq!(z_med[4].to_bits(), z_med[0].to_bits());
     }
 }

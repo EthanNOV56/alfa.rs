@@ -292,8 +292,33 @@ pub fn native_lightgbm_parameters(declaration: &LgbmTrainingDecl) -> Result<Valu
 }
 
 /// Returns `true` when `objective` is a LightGBM multiclass objective requiring `num_class >= 3`.
-pub fn is_multiclass_objective(objective: &str) -> bool {
+pub(super) fn is_multiclass_objective(objective: &str) -> bool {
     matches!(objective, "multiclass" | "multiclassova")
+}
+
+/// Returns `true` when a normalized LightGBM objective or metric token selects a ranking mode
+/// (`lambdarank`, `rank_xendcg` and aliases, `ndcg`, `map`, `mean_average_precision`), stripping
+/// any `@k` cutoff suffix.
+///
+/// In LightGBM 4.6.0 (`lightgbm3-sys-1.0.8`), `LambdarankNDCG::Init` and `NDCGMetric::NDCGMetric`
+/// unconditionally call `DCGCalculator::Init`, mutating unsynchronized process-global
+/// `static std::vector<double>` buffers (`label_gain_`, `discount_`). Concurrent walk-forward
+/// window training across Rayon threads (`window_workers > 1`) would trigger C++ data-race UB /
+/// heap corruption; moreover, `alfars-strat` never passes query groups.
+fn is_banned_ranking_token(raw: &str) -> bool {
+    let head = raw.trim().split('@').next().unwrap_or("").trim();
+    matches!(
+        head.to_ascii_lowercase().as_str(),
+        "lambdarank"
+            | "rank_xendcg"
+            | "xendcg"
+            | "xe_ndcg"
+            | "xe_ndcg_mart"
+            | "xendcg_mart"
+            | "ndcg"
+            | "map"
+            | "mean_average_precision"
+    )
 }
 
 /// Configurable research-mode LightGBM parameters (AF-017 / AF-019).
@@ -522,6 +547,24 @@ impl ResearchLgbmParams {
     }
 
     pub fn validate(&self) -> Result<(), StratError> {
+        if is_banned_ranking_token(&self.objective) {
+            return Err(invalid(format!(
+                "LightGBM ranking objective {:?} is unsupported (no query groups and LightGBM C++ DCGCalculator global state is not thread-safe)",
+                self.objective
+            )));
+        }
+        for token in self
+            .metric
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|t| !t.is_empty())
+        {
+            if is_banned_ranking_token(token) {
+                return Err(invalid(format!(
+                    "LightGBM ranking metric token {token:?} in {:?} is unsupported (no query groups and LightGBM C++ DCGCalculator global state is not thread-safe)",
+                    self.metric
+                )));
+            }
+        }
         if !(2..=131_072).contains(&self.num_leaves) {
             return Err(invalid(format!(
                 "LightGBM num_leaves must be in [2, 131072] (got {})",
@@ -1069,6 +1112,113 @@ mod tests {
         p4b.apply_overrides(&BTreeMap::new()).unwrap();
         assert_eq!(p4b.bagging_fraction, 1.0);
         assert_eq!(p4b.bagging_freq, 0);
+
+        let mut p_invalid = ResearchLgbmParams::defaults(20);
+        assert!(matches!(
+            p_invalid.apply_overrides(&BTreeMap::from([("subsample".into(), "0.0".into())])),
+            Err(StratError::InvalidRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn dcg_calculator_ranking_objectives_and_metrics_rejected_fail_closed() {
+        // Ranking objectives (including case variants and LightGBM 4.6.0 aliases) must fail closed.
+        for bad_obj in [
+            "lambdarank",
+            "LambdaRank",
+            "rank_xendcg",
+            "xendcg",
+            "xe_ndcg",
+            "xe_ndcg_mart",
+            "xendcg_mart",
+            "ndcg",
+            "map",
+        ] {
+            let mut p = ResearchLgbmParams::defaults(10);
+            p.objective = bad_obj.into();
+            assert!(
+                matches!(p.validate(), Err(StratError::InvalidRequest { .. })),
+                "expected ranking objective {bad_obj:?} to be rejected"
+            );
+            let mut p_override = ResearchLgbmParams::defaults(10);
+            assert!(
+                matches!(
+                    p_override
+                        .apply_overrides(&BTreeMap::from([("objective".into(), bad_obj.into())])),
+                    Err(StratError::InvalidRequest { .. })
+                ),
+                "expected ranking objective override {bad_obj:?} to be rejected"
+            );
+        }
+
+        // Single-token, @k-suffixed, and multi-token ranking metrics must fail closed.
+        for bad_metric in [
+            "ndcg",
+            "NDCG",
+            "ndcg@5",
+            "ndcg@1,3,5",
+            "rmse,ndcg",
+            "l2, ndcg@5",
+            "l2 ndcg@10",
+            "map",
+            "MAP@10",
+            "rmse,map@5",
+            "mean_average_precision",
+            "rmse, mean_average_precision@5",
+            "lambdarank",
+            "rank_xendcg",
+            "xendcg",
+            "xe_ndcg_mart",
+        ] {
+            let mut p = ResearchLgbmParams::defaults(10);
+            p.metric = bad_metric.into();
+            assert!(
+                matches!(p.validate(), Err(StratError::InvalidRequest { .. })),
+                "expected ranking metric {bad_metric:?} to be rejected"
+            );
+        }
+
+        // Strict production LgbmTrainingDecl also rejects ranking objective/metric.
+        let mut decl_obj = declaration();
+        decl_obj
+            .parameters
+            .insert("objective".into(), "lambdarank".into());
+        assert!(matches!(
+            decl_obj.validate(),
+            Err(StratError::InvalidRequest { .. })
+        ));
+        let mut decl_metric = declaration();
+        decl_metric
+            .parameters
+            .insert("metric".into(), "ndcg".into());
+        assert!(matches!(
+            decl_metric.validate(),
+            Err(StratError::InvalidRequest { .. })
+        ));
+
+        // Valid regression, binary, and multiclass objectives & metrics continue to pass
+        // (including `mape`, which shares the `map` prefix but is a regression metric).
+        for (obj, metric, num_class) in [
+            ("regression", "l2", None),
+            ("regression", "rmse", None),
+            ("regression", "rmse,mae", None),
+            ("huber", "l2", None),
+            ("l1", "mae", None),
+            ("mape", "mape", None),
+            ("binary", "binary_logloss", None),
+            ("multiclass", "multi_logloss", Some(3)),
+            ("multiclassova", "multi_error", Some(4)),
+        ] {
+            let mut p = ResearchLgbmParams::defaults(10);
+            p.objective = obj.into();
+            p.metric = metric.into();
+            p.num_class = num_class;
+            assert!(
+                p.validate().is_ok(),
+                "expected valid ({obj:?}, {metric:?}, {num_class:?}) to pass, got {:?}",
+                p.validate()
+            );
+        }
     }
 
     #[test]
