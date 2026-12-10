@@ -2,11 +2,15 @@
 //! LassoCV, ElasticNet, ElasticNetCV) with exact Gram-matrix coordinate descent
 //! and strictly purged date-grouped TimeSeriesSplit CV (AF-017 / AF-019).
 
+use alfars_contracts::market::missing::MissingReason;
 use nalgebra::{DMatrix, DVector};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::StratError;
-use crate::preprocess::{FeatureTransformKind, transform_cs_row_in_place};
+use crate::preprocess::{
+    FeatureTransformKind, ImputePolicy, transform_and_impute_cs_row, transform_cs_row_in_place,
+};
 
 fn invalid(detail: impl Into<String>) -> StratError {
     StratError::InvalidRequest {
@@ -1027,6 +1031,149 @@ pub fn fit_linear_window(
     })
 }
 
+/// Build daily [`GramStats`] over `0..n_dates` in parallel via `rayon`, honoring any
+/// caller-installed `rayon::ThreadPool::install(...)` budget.
+///
+/// Accumulates only cells `(t, a)` where `missing[cell].is_none()`, `label_plane[cell].is_finite()`,
+/// and every packed feature entry `feature_matrix[cell * n_features + k]` is finite.
+pub fn accumulate_per_date_grams(
+    feature_matrix: &[f64],
+    missing: &[Option<MissingReason>],
+    label_plane: &[f64],
+    n_dates: usize,
+    n_assets: usize,
+    n_features: usize,
+) -> Result<Vec<GramStats>, StratError> {
+    if n_features == 0 {
+        return Err(invalid(
+            "accumulate_per_date_grams requires at least 1 feature",
+        ));
+    }
+    let cells = n_dates
+        .checked_mul(n_assets)
+        .ok_or_else(|| invalid("accumulate_per_date_grams dimensions overflow"))?;
+    let x_len = cells
+        .checked_mul(n_features)
+        .ok_or_else(|| invalid("accumulate_per_date_grams feature matrix overflow"))?;
+    if feature_matrix.len() != x_len {
+        return Err(invalid(format!(
+            "accumulate_per_date_grams feature_matrix length {} != expected {x_len}",
+            feature_matrix.len()
+        )));
+    }
+    if missing.len() != cells {
+        return Err(invalid(format!(
+            "accumulate_per_date_grams missing length {} != expected {cells}",
+            missing.len()
+        )));
+    }
+    if label_plane.len() != cells {
+        return Err(invalid(format!(
+            "accumulate_per_date_grams label_plane length {} != expected {cells}",
+            label_plane.len()
+        )));
+    }
+
+    let per_date: Vec<GramStats> = (0..n_dates)
+        .into_par_iter()
+        .map(|d| {
+            let mut g = GramStats::zeros(n_features);
+            let base = d * n_assets;
+            for a in 0..n_assets {
+                let cell = base + a;
+                if missing[cell].is_some() {
+                    continue;
+                }
+                let y = label_plane[cell];
+                if !y.is_finite() {
+                    continue;
+                }
+                let row = &feature_matrix[cell * n_features..(cell + 1) * n_features];
+                if row.iter().all(|v| v.is_finite()) {
+                    g.add_row(row, y);
+                }
+            }
+            g
+        })
+        .collect();
+    Ok(per_date)
+}
+
+/// Score a single unlagged bar-`as_of` cross-section using fitted `(weights, intercept)`.
+///
+/// Applies [`transform_and_impute_cs_row`] per feature, evaluates `intercept + sum_k w_k * x_k`,
+/// and optionally applies cross-sectional Z-score standardization (`post_zscore`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single-row linear inference takes explicit raw features, mask, weights, intercept, transform, impute, and post_zscore"
+)]
+pub fn score_linear_live_row(
+    raw_features: &[&[f64]],
+    mask: Option<&[bool]>,
+    weights: &[f64],
+    intercept: f64,
+    transform: FeatureTransformKind,
+    impute: ImputePolicy,
+    post_zscore: bool,
+) -> Result<Vec<f64>, StratError> {
+    let Some(first_feat) = raw_features.first() else {
+        return Err(invalid(
+            "score_linear_live_row: feature count mismatch with weights",
+        ));
+    };
+    if raw_features.len() != weights.len() {
+        return Err(invalid(format!(
+            "score_linear_live_row: feature count {} != weights length {}",
+            raw_features.len(),
+            weights.len()
+        )));
+    }
+    let n = first_feat.len();
+    for (idx, row) in raw_features.iter().enumerate() {
+        if row.len() != n {
+            return Err(invalid(format!(
+                "score_linear_live_row: raw_features[{idx}] length {} != expected {n}",
+                row.len()
+            )));
+        }
+    }
+    if let Some(m) = mask
+        && m.len() != n
+    {
+        return Err(invalid(format!(
+            "score_linear_live_row: mask length {} != expected {n}",
+            m.len()
+        )));
+    }
+    let transformed: Vec<Vec<f64>> = raw_features
+        .iter()
+        .map(|f| transform_and_impute_cs_row(f, mask, transform, impute))
+        .collect();
+    let mut out = vec![f64::NAN; n];
+    for (i, out_slot) in out.iter_mut().enumerate().take(n) {
+        if !mask.is_none_or(|m| m.get(i).copied().unwrap_or(false)) {
+            continue;
+        }
+        let mut acc = intercept;
+        let mut ok = true;
+        for (tr_row, &coef) in transformed.iter().zip(weights) {
+            let v = tr_row.get(i).copied().unwrap_or(f64::NAN);
+            if !v.is_finite() {
+                ok = false;
+                break;
+            }
+            acc += v * coef;
+        }
+        if ok && acc.is_finite() {
+            *out_slot = acc;
+        }
+    }
+    if post_zscore {
+        transform_cs_row_in_place(&mut out, FeatureTransformKind::CsZScore);
+    }
+    Ok(out)
+}
+
 /// Apply daily cross-sectional Z-score standardization to an OOS prediction plane `[T, N]`.
 pub fn post_zscore_plane(values: &mut [f64], n_dates: usize, n_assets: usize) {
     if n_assets == 0 {
@@ -1270,5 +1417,152 @@ mod tests {
         // Ordering among features must remain preserved.
         assert!(fit_capped.coefficients[0] >= fit_capped.coefficients[1] - 1e-12);
         assert!(fit_capped.coefficients[1] >= fit_capped.coefficients[2] - 1e-12);
+    }
+
+    #[test]
+    fn accumulate_per_date_grams_and_score_linear_live_row_batch_parity() {
+        use crate::preprocess::{FactorPanelView, prepare_feature_matrix};
+        use alfars_core::ids::InstrumentId;
+        use alfars_core::time::TradingDate;
+
+        let n_dates = 3;
+        let n_assets = 4;
+        let p = 2;
+        let dates: Vec<TradingDate> = (0..n_dates)
+            .map(|i| TradingDate::from_days(19_800 + i as u64))
+            .collect();
+        let instruments: Vec<InstrumentId> = (1..=n_assets as u64).map(InstrumentId).collect();
+        let vals0 = vec![
+            Some(1.0),
+            Some(2.0),
+            None,
+            Some(4.0),
+            Some(2.0),
+            Some(5.0),
+            Some(3.0),
+            Some(1.0),
+            Some(4.0),
+            Some(1.0),
+            Some(2.0),
+            Some(3.0),
+        ];
+        let vals1 = vec![
+            Some(10.0),
+            Some(20.0),
+            Some(30.0),
+            Some(40.0),
+            Some(5.0),
+            Some(1.0),
+            Some(2.0),
+            Some(4.0),
+            Some(3.0),
+            Some(2.0),
+            Some(1.0),
+            Some(5.0),
+        ];
+        let miss = vec![None; n_dates * n_assets];
+        let mask = vec![
+            true, true, true, false, true, true, true, true, true, true, false, true,
+        ];
+        let panels = [
+            FactorPanelView {
+                dates: &dates,
+                instruments: &instruments,
+                values: &vals0,
+                missing: &miss,
+            },
+            FactorPanelView {
+                dates: &dates,
+                instruments: &instruments,
+                values: &vals1,
+                missing: &miss,
+            },
+        ];
+        let (x_all, cell_missing) = prepare_feature_matrix(
+            &panels,
+            Some(&mask),
+            FeatureTransformKind::CsRank,
+            Some(ImputePolicy::Median),
+        )
+        .unwrap();
+        let labels = vec![
+            0.1,
+            0.2,
+            f64::NAN,
+            0.4,
+            0.3,
+            -0.1,
+            0.2,
+            0.5,
+            -0.2,
+            0.1,
+            0.0,
+            0.4,
+        ];
+
+        let grams = accumulate_per_date_grams(&x_all, &cell_missing, &labels, n_dates, n_assets, p)
+            .unwrap();
+        assert_eq!(grams.len(), n_dates);
+        // Date 0: asset 2 has NaN label, asset 3 masked out -> 2 obs
+        assert_eq!(grams[0].n, 2);
+        // Date 1: all 4 obs valid
+        assert_eq!(grams[1].n, 4);
+        // Date 2: asset 2 masked out -> 3 obs
+        assert_eq!(grams[2].n, 3);
+
+        // Verify live row scoring matches batch dot-product + post_zscore bit-for-bit
+        let w = [0.6, -0.4];
+        let b = 0.05;
+        let mut batch_scores = vec![f64::NAN; n_dates * n_assets];
+        for cell in 0..(n_dates * n_assets) {
+            if cell_missing[cell].is_none() {
+                batch_scores[cell] = b + x_all[cell * p] * w[0] + x_all[cell * p + 1] * w[1];
+            }
+        }
+        post_zscore_plane(&mut batch_scores, n_dates, n_assets);
+
+        for d in 0..n_dates {
+            let f0: Vec<f64> = (0..n_assets)
+                .map(|a| vals0[d * n_assets + a].unwrap_or(f64::NAN))
+                .collect();
+            let f1: Vec<f64> = (0..n_assets)
+                .map(|a| vals1[d * n_assets + a].unwrap_or(f64::NAN))
+                .collect();
+            let live = score_linear_live_row(
+                &[&f0, &f1],
+                Some(&mask[d * n_assets..(d + 1) * n_assets]),
+                &w,
+                b,
+                FeatureTransformKind::CsRank,
+                ImputePolicy::Median,
+                true,
+            )
+            .unwrap();
+            for a in 0..n_assets {
+                assert_eq!(
+                    live[a].to_bits(),
+                    batch_scores[d * n_assets + a].to_bits(),
+                    "date={d} asset={a}"
+                );
+            }
+        }
+
+        // Validation guards
+        assert!(
+            accumulate_per_date_grams(&x_all, &cell_missing, &labels, n_dates, n_assets, 0)
+                .is_err()
+        );
+        assert!(
+            score_linear_live_row(
+                &[],
+                None,
+                &w,
+                0.0,
+                FeatureTransformKind::None,
+                ImputePolicy::Zero,
+                false
+            )
+            .is_err()
+        );
     }
 }

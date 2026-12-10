@@ -707,6 +707,227 @@ impl ResearchLgbmParams {
     }
 }
 
+/// Parsed representation of `monotone_constraints` from declarative JSON or Python inputs (`AF-133`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedMonotoneConstraints {
+    Positional(Vec<i8>),
+    Named(BTreeMap<String, i8>),
+}
+
+/// Resolve positional or named monotone constraints against ordered `feature_names`.
+///
+/// Rejects specifying both `positional` and `named`, rejects empty constraints, validates
+/// every sign in `{-1, 0, 1}`, checks positional length == `feature_names.len()`, rejects
+/// unknown named feature keys (defaulting unspecified features to `0`), and returns
+/// `Ok(None)` when no non-zero constraint is active.
+pub fn resolve_lgbm_monotone_constraints(
+    feature_names: &[String],
+    positional: Option<&[i8]>,
+    named: Option<&BTreeMap<String, i8>>,
+) -> Result<Option<Vec<i8>>, StratError> {
+    if positional.is_some() && named.is_some() {
+        return Err(invalid(
+            "pass monotone_constraints either via ResearchLgbmOptions.monotone_constraints or lgbm_params['monotone_constraints'], not both",
+        ));
+    }
+    if let Some(map) = named {
+        if map.is_empty() {
+            return Err(invalid(
+                "LightGBM monotone_constraints map must not be empty when specified",
+            ));
+        }
+        let mut resolved = vec![0_i8; feature_names.len()];
+        for (name, &dir) in map {
+            if !(-1..=1).contains(&dir) {
+                return Err(invalid(format!(
+                    "LightGBM monotone_constraints[{name:?}] must be in {{-1, 0, 1}} (got {dir})"
+                )));
+            }
+            let mut matched = false;
+            for (idx, fname) in feature_names.iter().enumerate() {
+                if fname == name {
+                    resolved[idx] = dir;
+                    matched = true;
+                }
+            }
+            if !matched {
+                return Err(invalid(format!(
+                    "LightGBM monotone_constraints references unknown feature {name:?} (available: {feature_names:?})"
+                )));
+            }
+        }
+        return Ok(resolved.iter().any(|&v| v != 0).then_some(resolved));
+    }
+    if let Some(pos) = positional {
+        if pos.is_empty() {
+            return Err(invalid(
+                "LightGBM monotone_constraints must not be empty when specified",
+            ));
+        }
+        if pos.len() != feature_names.len() {
+            return Err(invalid(format!(
+                "LightGBM monotone_constraints length {} != feature count {}",
+                pos.len(),
+                feature_names.len()
+            )));
+        }
+        for (idx, &dir) in pos.iter().enumerate() {
+            if !(-1..=1).contains(&dir) {
+                return Err(invalid(format!(
+                    "LightGBM monotone_constraints[{idx}] must be in {{-1, 0, 1}} (got {dir})"
+                )));
+            }
+        }
+        return Ok(pos.iter().any(|&v| v != 0).then_some(pos.to_vec()));
+    }
+    Ok(None)
+}
+
+/// Parse monotone constraints from a JSON `Value` (mapping, array, CSV string, or null).
+pub fn parse_monotone_from_json_value(
+    value: &Value,
+) -> Result<Option<ParsedMonotoneConstraints>, StratError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Object(obj) => {
+            let mut map = BTreeMap::new();
+            for (k, v) in obj {
+                let raw = v.as_i64().ok_or_else(|| {
+                    invalid(format!(
+                        "monotone_constraints[{k:?}] must be an integer in {{-1, 0, 1}} (got {v})"
+                    ))
+                })?;
+                if raw != -1 && raw != 0 && raw != 1 {
+                    return Err(invalid(format!(
+                        "monotone_constraints[{k:?}] must be -1, 0, or 1 (got {raw})"
+                    )));
+                }
+                map.insert(k.clone(), raw as i8);
+            }
+            Ok(Some(ParsedMonotoneConstraints::Named(map)))
+        }
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, v) in arr.iter().enumerate() {
+                let raw = v.as_i64().ok_or_else(|| {
+                    invalid(format!(
+                        "monotone_constraints[{i}] must be an integer in {{-1, 0, 1}} (got {v})"
+                    ))
+                })?;
+                if raw != -1 && raw != 0 && raw != 1 {
+                    return Err(invalid(format!(
+                        "monotone_constraints[{i}] must be -1, 0, or 1 (got {raw})"
+                    )));
+                }
+                out.push(raw as i8);
+            }
+            Ok(Some(ParsedMonotoneConstraints::Positional(out)))
+        }
+        Value::String(s) => {
+            let trimmed = s
+                .trim()
+                .trim_start_matches(['[', '('])
+                .trim_end_matches([']', ')'])
+                .trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let mut out = Vec::new();
+            for part in trimmed.split(',') {
+                let raw: i64 = part.trim().parse().map_err(|_| {
+                    invalid(format!(
+                        "monotone_constraints string entry {part:?} must be -1, 0, or 1"
+                    ))
+                })?;
+                if raw != -1 && raw != 0 && raw != 1 {
+                    return Err(invalid(format!(
+                        "monotone_constraints value must be -1, 0, or 1 (got {raw})"
+                    )));
+                }
+                out.push(raw as i8);
+            }
+            Ok(Some(ParsedMonotoneConstraints::Positional(out)))
+        }
+        other => Err(invalid(format!(
+            "monotone_constraints must be a mapping or sequence of -1/0/1 (got {other})"
+        ))),
+    }
+}
+
+/// Canonicalize [`ParsedMonotoneConstraints`] back into a JSON `Value` (object or array).
+pub fn monotone_to_json_value(constraints: &ParsedMonotoneConstraints) -> Value {
+    match constraints {
+        ParsedMonotoneConstraints::Named(map) => {
+            let mut obj = Map::new();
+            for (k, &v) in map {
+                obj.insert(k.clone(), Value::Number(i64::from(v).into()));
+            }
+            Value::Object(obj)
+        }
+        ParsedMonotoneConstraints::Positional(vec) => Value::Array(
+            vec.iter()
+                .map(|&v| Value::Number(i64::from(v).into()))
+                .collect(),
+        ),
+    }
+}
+
+/// Convert JSON `lgbm_params` entries into the string-keyed parameter map consumed by
+/// [`ResearchLgbmParams::apply_overrides`].
+///
+/// Formats `monotone_constraints` arrays as CSV (`"1,0,-1"`), skips `Value::Null` entries,
+/// and rejects nested JSON objects.
+pub fn json_lgbm_params_to_string_map(
+    params: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, String>, StratError> {
+    let mut out = BTreeMap::new();
+    for (k, v) in params {
+        match v {
+            Value::Null => {}
+            Value::Bool(b) => {
+                out.insert(k.clone(), if *b { "true" } else { "false" }.to_string());
+            }
+            Value::Number(n) => {
+                out.insert(k.clone(), n.to_string());
+            }
+            Value::String(s) => {
+                out.insert(k.clone(), s.clone());
+            }
+            Value::Array(arr) => {
+                if k == "monotone_constraints" {
+                    if let Some(ParsedMonotoneConstraints::Positional(vec)) =
+                        parse_monotone_from_json_value(v)?
+                    {
+                        let csv = vec.iter().map(i8::to_string).collect::<Vec<_>>().join(",");
+                        out.insert(k.clone(), csv);
+                    }
+                } else {
+                    let mut parts = Vec::with_capacity(arr.len());
+                    for (idx, item) in arr.iter().enumerate() {
+                        match item {
+                            Value::Bool(b) => parts.push(if *b { "true" } else { "false" }.into()),
+                            Value::Number(n) => parts.push(n.to_string()),
+                            Value::String(s) => parts.push(s.clone()),
+                            other => {
+                                return Err(invalid(format!(
+                                    "LightGBM parameter {k:?}[{idx}] must be a scalar JSON value (got {other})"
+                                )));
+                            }
+                        }
+                    }
+                    out.insert(k.clone(), parts.join(","));
+                }
+            }
+            Value::Object(_) => {
+                return Err(invalid(format!(
+                    "LightGBM parameter {k:?} cannot be a nested JSON object"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,5 +1069,108 @@ mod tests {
         p4b.apply_overrides(&BTreeMap::new()).unwrap();
         assert_eq!(p4b.bagging_fraction, 1.0);
         assert_eq!(p4b.bagging_freq, 0);
+    }
+
+    #[test]
+    fn monotone_and_json_lgbm_param_resolvers_exact() {
+        let features = vec![
+            "f_pos".to_string(),
+            "f_zero".to_string(),
+            "f_neg".to_string(),
+        ];
+
+        // Named resolution: unspecified features default to 0
+        let named = BTreeMap::from([("f_pos".to_string(), 1_i8), ("f_neg".to_string(), -1_i8)]);
+        assert_eq!(
+            resolve_lgbm_monotone_constraints(&features, None, Some(&named)).unwrap(),
+            Some(vec![1, 0, -1])
+        );
+        // All-zero constraints normalize to None
+        let all_zero = BTreeMap::from([("f_pos".to_string(), 0_i8)]);
+        assert_eq!(
+            resolve_lgbm_monotone_constraints(&features, None, Some(&all_zero)).unwrap(),
+            None
+        );
+        // Positional resolution
+        assert_eq!(
+            resolve_lgbm_monotone_constraints(&features, Some(&[1, 0, -1]), None).unwrap(),
+            Some(vec![1, 0, -1])
+        );
+        // Reject specifying both, unknown feature, wrong length, out-of-range, empty
+        assert!(
+            resolve_lgbm_monotone_constraints(&features, Some(&[1, 0, -1]), Some(&named)).is_err()
+        );
+        let bad_key = BTreeMap::from([("missing".to_string(), 1_i8)]);
+        assert!(resolve_lgbm_monotone_constraints(&features, None, Some(&bad_key)).is_err());
+        assert!(resolve_lgbm_monotone_constraints(&features, Some(&[1, -1]), None).is_err());
+        assert!(resolve_lgbm_monotone_constraints(&features, Some(&[2, 0, 0]), None).is_err());
+        assert!(resolve_lgbm_monotone_constraints(&features, Some(&[]), None).is_err());
+
+        // JSON parse + canonical roundtrip
+        let parsed_obj =
+            parse_monotone_from_json_value(&serde_json::json!({"f_pos": 1, "f_neg": -1}))
+                .unwrap()
+                .unwrap();
+        assert_eq!(parsed_obj, ParsedMonotoneConstraints::Named(named));
+        assert_eq!(
+            monotone_to_json_value(&parsed_obj),
+            serde_json::json!({"f_pos": 1, "f_neg": -1})
+        );
+
+        let parsed_arr = parse_monotone_from_json_value(&serde_json::json!([1, 0, -1]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parsed_arr,
+            ParsedMonotoneConstraints::Positional(vec![1, 0, -1])
+        );
+        assert_eq!(
+            monotone_to_json_value(&parsed_arr),
+            serde_json::json!([1, 0, -1])
+        );
+
+        assert_eq!(
+            parse_monotone_from_json_value(&serde_json::json!("(1, 0, -1)")).unwrap(),
+            Some(ParsedMonotoneConstraints::Positional(vec![1, 0, -1]))
+        );
+        assert_eq!(parse_monotone_from_json_value(&Value::Null).unwrap(), None);
+        assert_eq!(
+            parse_monotone_from_json_value(&serde_json::json!("   ")).unwrap(),
+            None
+        );
+        assert!(parse_monotone_from_json_value(&serde_json::json!([true])).is_err());
+        assert!(parse_monotone_from_json_value(&serde_json::json!([1.5])).is_err());
+        assert!(parse_monotone_from_json_value(&serde_json::json!([2])).is_err());
+
+        // JSON params -> string map
+        let raw_params = BTreeMap::from([
+            ("num_leaves".to_string(), serde_json::json!(15)),
+            ("learning_rate".to_string(), serde_json::json!(0.03)),
+            ("deterministic".to_string(), serde_json::json!(true)),
+            ("ignored_null".to_string(), Value::Null),
+            (
+                "monotone_constraints".to_string(),
+                serde_json::json!([1, 0, -1]),
+            ),
+        ]);
+        let str_map = json_lgbm_params_to_string_map(&raw_params).unwrap();
+        assert_eq!(str_map.get("num_leaves").map(String::as_str), Some("15"));
+        assert_eq!(
+            str_map.get("learning_rate").map(String::as_str),
+            Some("0.03")
+        );
+        assert_eq!(
+            str_map.get("deterministic").map(String::as_str),
+            Some("true")
+        );
+        assert!(!str_map.contains_key("ignored_null"));
+        assert_eq!(
+            str_map.get("monotone_constraints").map(String::as_str),
+            Some("1,0,-1")
+        );
+
+        // Nested object rejected
+        let bad_nested = BTreeMap::from([("bad".to_string(), serde_json::json!({"a": 1}))]);
+        assert!(json_lgbm_params_to_string_map(&bad_nested).is_err());
     }
 }

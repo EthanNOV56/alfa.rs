@@ -11,6 +11,7 @@ pub mod lgbm;
 pub mod linear;
 pub mod online;
 pub mod preprocess;
+pub mod schedule;
 pub mod synthesis;
 
 #[cfg(test)]
@@ -24,20 +25,27 @@ pub use lgbm::booster::{
 };
 pub use lgbm::ffi::{FEATURE_BLOCK_ROWS, training_allocation};
 pub use lgbm::params::{
-    LgbmTrainingDecl, NATIVE_LGBM_PACKAGE_VERSION, ResearchLgbmParams, is_multiclass_objective,
-    native_lightgbm_parameters,
+    LgbmTrainingDecl, NATIVE_LGBM_PACKAGE_VERSION, ParsedMonotoneConstraints, ResearchLgbmParams,
+    is_multiclass_objective, json_lgbm_params_to_string_map, monotone_to_json_value,
+    native_lightgbm_parameters, parse_monotone_from_json_value, resolve_lgbm_monotone_constraints,
 };
 pub use linear::{
-    GramStats, LinearModelKind, LinearWfConfig, LinearWindowFit, PrefixGrams, fit_linear_window,
-    post_zscore_plane, project_bounded_simplex, purged_date_tscv_splits, solve_cd_gram,
-    solve_ridge_gram,
+    GramStats, LinearModelKind, LinearWfConfig, LinearWindowFit, PrefixGrams,
+    accumulate_per_date_grams, fit_linear_window, post_zscore_plane, project_bounded_simplex,
+    purged_date_tscv_splits, score_linear_live_row, solve_cd_gram, solve_ridge_gram,
 };
 pub use online::{
-    OnlineExpertConfig, OnlineExpertMethod, OnlineExpertOutput, OnlineLossKind, live_weights_as_of,
-    predict_online_live_row, run_online_expert,
+    LiveOnlineExpertOutcome, OnlineExpertConfig, OnlineExpertMethod, OnlineExpertOutput,
+    OnlineExpertSummary, OnlineLossKind, build_expert_planes, live_weights_as_of,
+    predict_online_live_row, run_online_expert, score_online_expert_live_row,
 };
 pub use preprocess::{
-    FactorPanelView, FeatureTransformKind, ImputePolicy, transform_and_impute_cs_row,
-    transform_cs_row_in_place,
+    FactorPanelView, FeatureTransformKind, ImputePolicy, compute_fwd_ret_plane,
+    prepare_feature_matrix, transform_and_impute_cs_row, transform_cs_row_in_place,
 };
-pub use synthesis::{MissingPolicy, PreviewMethod, preview, preview_ext};
+pub use schedule::{
+    DateWalkForwardChunk, FitMode, LiveRefitMode, WalkForwardBounds, WalkForwardWindow,
+    build_walkforward_schedule, resolve_live_refit_train_window, resolve_walkforward_windows,
+    walk_forward_windows,
+};
+pub use synthesis::{MissingPolicy, PreviewMethod, blend_live_rows, preview, preview_ext};

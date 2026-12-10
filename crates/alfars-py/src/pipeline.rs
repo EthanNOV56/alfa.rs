@@ -35,16 +35,18 @@ use alfars_lab::pipeline::{
     canonical_json_string, canonical_sha256_prefix16,
 };
 use alfars_lab::pipeline_runner::{
-    ExternalFactorPanel, FunnelRow, LGBM_MONOTONE_KEY, ParsedMonotoneConstraints,
-    PipelineBookConfig, PipelineLiveOptions, PipelineModelOutput, PipelineRunOptions,
-    PipelineRunner, PipelineSignalOutput, PseudoProdCacheContext, PseudoProdOutcome,
-    PseudoProdRequest, RawMatrix, RoutingTableInput, TruncationViolation,
-    compare_aligned_matrices_detailed, compare_callback_matrices_strict,
+    ExternalFactorPanel, FunnelRow, LGBM_MONOTONE_KEY, PipelineBookConfig, PipelineLiveOptions,
+    PipelineModelOutput, PipelineRunOptions, PipelineRunner, PipelineSignalOutput,
+    PseudoProdCacheContext, PseudoProdOutcome, PseudoProdRequest, RawMatrix, RoutingTableInput,
+    TruncationViolation, compare_aligned_matrices_detailed, compare_callback_matrices_strict,
     compare_universe_matrices_detailed, default_online_expert_pipeline_spec,
     effective_pipeline_factors, eval_lagged_factors_batch, eval_universe_mask_raw,
-    extract_lgbm_spec_monotone, is_alpha_free_risk_solver, monotone_to_json_value,
-    parse_lot_rounding, parse_monotone_from_json_value, update_per_key_max,
+    extract_lgbm_spec_monotone, is_alpha_free_risk_solver, parse_lot_rounding, update_per_key_max,
     validate_lgbm_spec_monotone_af109, validate_online_expert_spec,
+};
+use alfars_strat::{
+    LiveRefitMode, ParsedMonotoneConstraints, monotone_to_json_value,
+    parse_monotone_from_json_value,
 };
 
 use super::LookaheadError;
@@ -715,12 +717,25 @@ const LGBM_SPEC_FIELDS: [&str; 13] = [
     "monotone_constraints",
 ];
 
-fn parse_monotone_py(val: &Value) -> PyResult<ParsedMonotoneConstraints> {
-    parse_monotone_from_json_value(val).map_err(lab_err)
+fn parse_monotone_py(val: &Value) -> PyResult<Option<ParsedMonotoneConstraints>> {
+    parse_monotone_from_json_value(val)
+        .map_err(alfars_lab::LabError::Strat)
+        .map_err(lab_err)
 }
 
-fn extract_lgbm_monotone_py(lg: &LgbmSpec) -> PyResult<ParsedMonotoneConstraints> {
+fn extract_lgbm_monotone_py(lg: &LgbmSpec) -> PyResult<Option<ParsedMonotoneConstraints>> {
     extract_lgbm_spec_monotone(lg).map_err(lab_err)
+}
+
+fn monotone_arg_to_parsed(
+    mc_map: Option<BTreeMap<String, i8>>,
+    mc_vec: Option<Vec<i8>>,
+) -> Option<ParsedMonotoneConstraints> {
+    if let Some(map) = mc_map {
+        Some(ParsedMonotoneConstraints::Named(map))
+    } else {
+        mc_vec.map(ParsedMonotoneConstraints::Positional)
+    }
 }
 
 fn validate_lgbm_monotone_py(lg: &LgbmSpec, context: &str) -> PyResult<()> {
@@ -751,13 +766,13 @@ fn apply_lgbm_spec_field(spec: &mut LgbmSpec, key: &str, val: &Bound<'_, PyAny>)
                 }
                 if inner_mc.is_null() {
                     next.remove(LGBM_MONOTONE_KEY);
+                } else if let Some(parsed) = parse_monotone_py(&inner_mc)? {
+                    next.insert(
+                        LGBM_MONOTONE_KEY.to_string(),
+                        monotone_to_json_value(&parsed),
+                    );
                 } else {
-                    let (mm, mv) = parse_monotone_py(&inner_mc)?;
-                    if let Some(canon) = monotone_to_json_value(mm, mv) {
-                        next.insert(LGBM_MONOTONE_KEY.to_string(), canon);
-                    } else {
-                        next.remove(LGBM_MONOTONE_KEY);
-                    }
+                    next.remove(LGBM_MONOTONE_KEY);
                 }
             }
             if let Some(mc) = existing_mc {
@@ -768,14 +783,17 @@ fn apply_lgbm_spec_field(spec: &mut LgbmSpec, key: &str, val: &Bound<'_, PyAny>)
         "monotone_constraints" => {
             if !val.is_none() {
                 let (mm, mv) = parse_monotone_constraints_arg(Some(val))?;
-                if let Some(canon) = monotone_to_json_value(mm, mv) {
+                if let Some(parsed) = monotone_arg_to_parsed(mm, mv) {
                     let mut map = spec.lgbm_params.take().unwrap_or_default();
                     if map.get(LGBM_MONOTONE_KEY).is_some_and(|v| !v.is_null()) {
                         return Err(PyValueError::new_err(
                             "pass monotone_constraints either via monotone_constraints= or lgbm_params['monotone_constraints'], not both",
                         ));
                     }
-                    map.insert(LGBM_MONOTONE_KEY.to_string(), canon);
+                    map.insert(
+                        LGBM_MONOTONE_KEY.to_string(),
+                        monotone_to_json_value(&parsed),
+                    );
                     spec.lgbm_params = Some(map);
                 }
             }
@@ -836,24 +854,28 @@ impl PyLgbmSpec {
     ) -> PyResult<Self> {
         let mut params_map = extract_opt_lgbm_params(lgbm_params)?.unwrap_or_default();
         let (mc_map, mc_vec) = parse_monotone_constraints_arg(monotone_constraints)?;
+        let parsed_arg = monotone_arg_to_parsed(mc_map, mc_vec);
         if let Some(existing) = params_map.get(LGBM_MONOTONE_KEY).cloned() {
             if existing.is_null() {
                 params_map.remove(LGBM_MONOTONE_KEY);
-            } else if mc_map.is_some() || mc_vec.is_some() {
+            } else if parsed_arg.is_some() {
                 return Err(PyValueError::new_err(
                     "pass monotone_constraints either via monotone_constraints= or lgbm_params['monotone_constraints'], not both",
                 ));
+            } else if let Some(parsed) = parse_monotone_py(&existing)? {
+                params_map.insert(
+                    LGBM_MONOTONE_KEY.to_string(),
+                    monotone_to_json_value(&parsed),
+                );
             } else {
-                let (em, ev) = parse_monotone_py(&existing)?;
-                if let Some(canon) = monotone_to_json_value(em, ev) {
-                    params_map.insert(LGBM_MONOTONE_KEY.to_string(), canon);
-                } else {
-                    params_map.remove(LGBM_MONOTONE_KEY);
-                }
+                params_map.remove(LGBM_MONOTONE_KEY);
             }
         }
-        if let Some(canon) = monotone_to_json_value(mc_map, mc_vec) {
-            params_map.insert(LGBM_MONOTONE_KEY.to_string(), canon);
+        if let Some(parsed) = parsed_arg {
+            params_map.insert(
+                LGBM_MONOTONE_KEY.to_string(),
+                monotone_to_json_value(&parsed),
+            );
         }
         Ok(Self {
             inner: LgbmSpec {
@@ -918,17 +940,18 @@ impl PyLgbmSpec {
     }
     #[getter]
     fn monotone_constraints<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let (mc_map, mc_vec) = extract_lgbm_monotone_py(&self.inner)?;
-        if let Some(map) = mc_map {
-            let d = PyDict::new(py);
-            for (k, v) in map {
-                d.set_item(k, v)?;
+        match extract_lgbm_monotone_py(&self.inner)? {
+            Some(ParsedMonotoneConstraints::Named(map)) => {
+                let d = PyDict::new(py);
+                for (k, v) in map {
+                    d.set_item(k, v)?;
+                }
+                Ok(d.into_any())
             }
-            Ok(d.into_any())
-        } else if let Some(vec) = mc_vec {
-            Ok(PyTuple::new(py, vec)?.into_any())
-        } else {
-            Ok(py.None().into_bound(py))
+            Some(ParsedMonotoneConstraints::Positional(vec)) => {
+                Ok(PyTuple::new(py, vec)?.into_any())
+            }
+            None => Ok(py.None().into_bound(py)),
         }
     }
     #[getter]
@@ -981,17 +1004,20 @@ impl PyLgbmSpec {
                 }
             }
         }
-        let (mc_map, mc_vec) = extract_lgbm_monotone_py(&self.inner)?;
-        if let Some(map) = mc_map {
-            let md = PyDict::new(py);
-            for (k, v) in map {
-                md.set_item(k, v)?;
+        match extract_lgbm_monotone_py(&self.inner)? {
+            Some(ParsedMonotoneConstraints::Named(map)) => {
+                let md = PyDict::new(py);
+                for (k, v) in map {
+                    md.set_item(k, v)?;
+                }
+                d.set_item("monotone_constraints", md)?;
             }
-            d.set_item("monotone_constraints", md)?;
-        } else if let Some(vec) = mc_vec {
-            d.set_item("monotone_constraints", PyList::new(py, vec)?)?;
-        } else {
-            d.set_item("monotone_constraints", py.None())?;
+            Some(ParsedMonotoneConstraints::Positional(vec)) => {
+                d.set_item("monotone_constraints", PyList::new(py, vec)?)?;
+            }
+            None => {
+                d.set_item("monotone_constraints", py.None())?;
+            }
         }
         d.set_item("feature_transform", self.inner.feature_transform.as_str())?;
         d.set_item("post_zscore", self.inner.post_zscore)?;
@@ -5057,10 +5083,11 @@ pub(crate) fn predict_live_for_lab(
     unknown_initial_policy: &str,
     max_threads: Option<usize>,
 ) -> PyResult<PyLivePrediction> {
-    use alfars_lab::live_predict::{LiveRefitMode, UnknownInitialPolicy};
+    use alfars_lab::live_predict::UnknownInitialPolicy;
 
-    let parsed_refit_mode =
-        LiveRefitMode::parse(refit_mode).map_err(|e| PyValueError::new_err(format!("{e}")))?;
+    let parsed_refit_mode = LiveRefitMode::parse(refit_mode)
+        .map_err(alfars_lab::LabError::Strat)
+        .map_err(lab_err)?;
     let parsed_unknown_policy = UnknownInitialPolicy::parse(unknown_initial_policy)
         .map_err(|e| PyValueError::new_err(format!("{e}")))?;
 
@@ -5680,8 +5707,9 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
         None
     };
 
-    let parsed_refit_mode = alfars_lab::live_predict::LiveRefitMode::parse(refit_mode)
-        .map_err(|e| PyValueError::new_err(format!("{e}")))?;
+    let parsed_refit_mode = LiveRefitMode::parse(refit_mode)
+        .map_err(alfars_lab::LabError::Strat)
+        .map_err(lab_err)?;
 
     let (spec, ext_factors, pipe_opt, signal_opt_fp): (
         PipelineSpec,

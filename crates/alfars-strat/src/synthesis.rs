@@ -7,7 +7,10 @@ use alfars_core::time::TradingDate;
 use alfars_expr::kernels::cs::{CsStandardizeMode, standardize_row_in_place};
 
 use crate::error::{StratError, StratStage};
-use crate::preprocess::{FactorPanelView, FeatureTransformKind, transform_cs_row_in_place};
+use crate::preprocess::{
+    FactorPanelView, FeatureTransformKind, ImputePolicy, transform_and_impute_cs_row,
+    transform_cs_row_in_place,
+};
 
 fn ordered_mean(values: impl Iterator<Item = f64>) -> f64 {
     let mut sum = 0.0;
@@ -421,4 +424,203 @@ fn preview_unweighted_fast(
     let dates = first.dates.to_vec();
     let instruments = first.instruments.to_vec();
     Ok(SignalValues::new(dates, instruments, values, missing)?)
+}
+
+/// Blend multiple unlagged bar-`as_of` signal vectors according to a blend method (`AF-093`).
+///
+/// Uses the exact same cross-sectional transform kernel (`ddof = 1`, `CsRank`, `CsRankGauss`)
+/// and renormalization missing-policy as [`preview_ext`] (`MissingPolicy::Renormalize`), plus
+/// unnormalized `"weighted_sum"` / `"linear"`.
+pub fn blend_live_rows(
+    rows: &[Vec<f64>],
+    method: &str,
+    weights: Option<&[f64]>,
+    mask: Option<&[bool]>,
+) -> Result<Vec<f64>, StratError> {
+    let Some(first_row) = rows.first() else {
+        return Err(StratError::InvalidRequest {
+            detail: "blend_live_rows requires at least one factor or model score".into(),
+        });
+    };
+    let n = first_row.len();
+    let k = rows.len();
+    for (idx, row) in rows.iter().enumerate() {
+        if row.len() != n {
+            return Err(StratError::InvalidRequest {
+                detail: format!(
+                    "blend_live_rows row[{idx}] length {} != expected {n}",
+                    row.len()
+                ),
+            });
+        }
+    }
+    if let Some(m) = mask
+        && m.len() != n
+    {
+        return Err(StratError::InvalidRequest {
+            detail: format!("blend_live_rows mask length {} != expected {n}", m.len()),
+        });
+    }
+    let w_eff: Vec<f64> = match weights {
+        Some(w) if w.len() == k => {
+            if w.iter().any(|v| !v.is_finite()) {
+                return Err(StratError::InvalidRequest {
+                    detail: "blend_live_rows weights must all be finite".into(),
+                });
+            }
+            w.to_vec()
+        }
+        Some(w) => {
+            return Err(StratError::InvalidRequest {
+                detail: format!(
+                    "blend_live_rows weights length {} != number of signals ({k})",
+                    w.len()
+                ),
+            });
+        }
+        None => vec![1.0 / (k as f64); k],
+    };
+
+    let method_norm = method.trim().to_ascii_lowercase();
+    let transform = match method_norm.as_str() {
+        "rank_average" | "rank_avg" => Some(FeatureTransformKind::CsRank),
+        "zscore_average" | "zscore_avg" | "zscore_weighted" => Some(FeatureTransformKind::CsZScore),
+        "rank_gauss_average" | "rank_gauss_avg" => Some(FeatureTransformKind::CsRankGauss),
+        "weighted_sum" | "linear" | "equal_weight" | "average" => None,
+        _ => {
+            return Err(StratError::InvalidRequest {
+                detail: format!(
+                    "unsupported blend method {method:?}; expected 'equal_weight', 'rank_average', 'zscore_average', 'rank_gauss_average', or 'weighted_sum'"
+                ),
+            });
+        }
+    };
+
+    let norm_rows: Vec<Vec<f64>> = match transform {
+        Some(t) => rows
+            .iter()
+            .map(|r| transform_and_impute_cs_row(r, mask, t, ImputePolicy::Drop))
+            .collect(),
+        None => rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        if mask.is_none_or(|m| m.get(i).copied().unwrap_or(false)) && v.is_finite()
+                        {
+                            v
+                        } else {
+                            f64::NAN
+                        }
+                    })
+                    .collect()
+            })
+            .collect(),
+    };
+
+    let unnormalized = matches!(method_norm.as_str(), "weighted_sum" | "linear");
+    let mut out = vec![f64::NAN; n];
+    for (i, out_slot) in out.iter_mut().enumerate().take(n) {
+        if !mask.is_none_or(|m| m.get(i).copied().unwrap_or(false)) {
+            continue;
+        }
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for (&w_j, r) in w_eff.iter().zip(&norm_rows) {
+            let v = r.get(i).copied().unwrap_or(f64::NAN);
+            if v.is_finite() {
+                num += w_j * v;
+                den += w_j.abs();
+            }
+        }
+        if den > 1e-12 {
+            *out_slot = if unnormalized { num } else { num / den };
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blend_live_rows_matches_preview_ext_and_weighted_sum() {
+        let dates = vec![TradingDate::from_days(19_800)];
+        let instruments: Vec<InstrumentId> = (1..=5).map(InstrumentId).collect();
+        let r0 = vec![1.0, 2.0, f64::NAN, 4.0, 5.0];
+        let r1 = vec![10.0_f64, 30.0, 20.0, 40.0, 50.0];
+        let mask = vec![true, true, true, true, false];
+        let weights = [0.7, 0.3];
+
+        let p0_vals: Vec<Option<f64>> = r0.iter().map(|&v| v.is_finite().then_some(v)).collect();
+        let p1_vals: Vec<Option<f64>> = r1.iter().map(|&v| v.is_finite().then_some(v)).collect();
+        let miss = vec![None; 5];
+        let panels = [
+            FactorPanelView {
+                dates: &dates,
+                instruments: &instruments,
+                values: &p0_vals,
+                missing: &miss,
+            },
+            FactorPanelView {
+                dates: &dates,
+                instruments: &instruments,
+                values: &p1_vals,
+                missing: &miss,
+            },
+        ];
+
+        for (method_str, pm) in [
+            ("equal_weight", PreviewMethod::EqualWeight),
+            ("rank_average", PreviewMethod::RankAverage),
+            ("zscore_average", PreviewMethod::ZScoreAverage),
+            ("rank_gauss_average", PreviewMethod::RankGaussAverage),
+        ] {
+            let batch = preview_ext(
+                pm,
+                &panels,
+                Some(&weights),
+                Some(&mask),
+                MissingPolicy::Renormalize,
+                1 << 20,
+            )
+            .unwrap();
+            let live = blend_live_rows(
+                &[r0.clone(), r1.clone()],
+                method_str,
+                Some(&weights),
+                Some(&mask),
+            )
+            .unwrap();
+            for i in 0..5 {
+                assert_eq!(
+                    live[i].to_bits(),
+                    batch.values[i].to_bits(),
+                    "method={method_str} asset={i}"
+                );
+            }
+        }
+
+        // Unnormalized weighted_sum does not divide by sum(|w|)
+        let ws = blend_live_rows(
+            &[vec![2.0, 4.0], vec![3.0, 5.0]],
+            "weighted_sum",
+            Some(&[2.0, 3.0]),
+            None,
+        )
+        .unwrap();
+        assert!((ws[0] - 13.0).abs() < 1e-12);
+        assert!((ws[1] - 23.0).abs() < 1e-12);
+
+        // Validation guards
+        assert!(blend_live_rows(&[], "equal_weight", None, None).is_err());
+        assert!(blend_live_rows(&[vec![1.0, 2.0], vec![1.0]], "equal_weight", None, None).is_err());
+        assert!(blend_live_rows(&[vec![1.0, 2.0]], "bogus", None, None).is_err());
+        assert!(
+            blend_live_rows(&[vec![1.0, 2.0]], "equal_weight", Some(&[f64::NAN]), None).is_err()
+        );
+        assert!(blend_live_rows(&[vec![1.0, 2.0]], "equal_weight", None, Some(&[true])).is_err());
+    }
 }

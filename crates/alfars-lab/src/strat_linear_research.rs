@@ -10,15 +10,15 @@ use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::{DateRange, TradingDate};
 use alfars_diag::FactorLabelEvidence;
 use alfars_strat::{
-    FeatureTransformKind, GramStats, ImputePolicy, LinearModelKind, LinearWfConfig, PrefixGrams,
-    PreviewMethod, StratError, fit_linear_window, post_zscore_plane, transform_cs_row_in_place,
+    FeatureTransformKind, FitMode, GramStats, ImputePolicy, LinearModelKind, LinearWfConfig,
+    LiveRefitMode, PrefixGrams, PreviewMethod, StratError, WalkForwardBounds, WalkForwardWindow,
+    accumulate_per_date_grams, build_walkforward_schedule, fit_linear_window, post_zscore_plane,
+    prepare_feature_matrix, resolve_live_refit_train_window, resolve_walkforward_windows,
+    score_linear_live_row,
 };
 
 use super::records::FactorValueRecord;
-use super::strat_label::{
-    FitMode, build_walkforward_schedule, evaluate_strat_label, resolve_strat_mask,
-    resolve_walkforward_windows,
-};
+use super::strat_label::{evaluate_strat_label, factor_panel_views, resolve_strat_mask};
 use super::strat_lgbm_research::parallel::Workers;
 use super::{AlfarsLab, LabError, StratPreview};
 
@@ -197,118 +197,6 @@ impl Default for ResearchLinearOptions {
     }
 }
 
-/// Build contiguous row-major feature matrix `X[cell * p + f]` + per-cell
-/// missing reason after applying optional PIT mask, cross-sectional feature
-/// transform, and missing-value imputation.
-pub(crate) fn prepare_feature_matrix(
-    factors: &[&FactorValueRecord],
-    mask_active: Option<&[bool]>,
-    transform: FeatureTransformKind,
-    impute: Option<ImputePolicy>,
-) -> (Vec<f64>, Vec<Option<MissingReason>>) {
-    let n_dates = factors[0].dates().len();
-    let n_assets = factors[0].instruments().len();
-    let p = factors.len();
-    let cells = n_dates * n_assets;
-
-    let mut x = vec![f64::NAN; cells * p];
-    let mut cell_missing: Vec<Option<MissingReason>> = vec![None; cells];
-
-    // Precompute per-cell missing status (NotTradable / NotInUniverse / all-NaN)
-    for cell in 0..cells {
-        if let Some(m) = mask_active
-            && !m[cell]
-        {
-            cell_missing[cell] = Some(MissingReason::NotInUniverse);
-            continue;
-        }
-        if factors
-            .iter()
-            .any(|f| f.panel().missing[cell] == Some(MissingReason::NotTradable))
-        {
-            cell_missing[cell] = Some(MissingReason::NotTradable);
-        } else if factors
-            .iter()
-            .any(|f| f.panel().missing[cell] == Some(MissingReason::NotInUniverse))
-        {
-            cell_missing[cell] = Some(MissingReason::NotInUniverse);
-        } else if !factors
-            .iter()
-            .any(|f| f.values()[cell].is_some_and(f64::is_finite))
-        {
-            cell_missing[cell] = Some(MissingReason::Missing);
-        }
-    }
-
-    // Parallel row packing & cross-sectional feature transform across dates.
-    let row_stride = n_assets * p;
-    x.par_chunks_mut(row_stride)
-        .enumerate()
-        .for_each(|(d, x_day)| {
-            let row_base = d * n_assets;
-            let mut col_buf = vec![f64::NAN; n_assets];
-            for f in 0..p {
-                let f_vals = factors[f].values();
-                let f_miss = &factors[f].panel().missing;
-                for (a, slot) in col_buf.iter_mut().enumerate().take(n_assets) {
-                    let cell = row_base + a;
-                    *slot = if cell_missing[cell].is_none() && f_miss[cell].is_none() {
-                        f_vals[cell].filter(|v| v.is_finite()).unwrap_or(f64::NAN)
-                    } else {
-                        f64::NAN
-                    };
-                }
-                transform_cs_row_in_place(&mut col_buf, transform);
-                if let Some(policy) = impute {
-                    match policy {
-                        ImputePolicy::Zero => {
-                            for (a, slot) in col_buf.iter_mut().enumerate().take(n_assets) {
-                                let cell = row_base + a;
-                                if cell_missing[cell].is_none() && !slot.is_finite() {
-                                    *slot = 0.0;
-                                }
-                            }
-                        }
-                        ImputePolicy::Median => {
-                            let mut finite: Vec<f64> =
-                                col_buf.iter().copied().filter(|v| v.is_finite()).collect();
-                            let fill = if finite.is_empty() {
-                                0.0
-                            } else {
-                                finite.sort_by(f64::total_cmp);
-                                let mid = finite.len() / 2;
-                                if finite.len() % 2 == 1 {
-                                    finite[mid]
-                                } else {
-                                    0.5 * (finite[mid - 1] + finite[mid])
-                                }
-                            };
-                            for (a, slot) in col_buf.iter_mut().enumerate().take(n_assets) {
-                                let cell = row_base + a;
-                                if cell_missing[cell].is_none() && !slot.is_finite() {
-                                    *slot = fill;
-                                }
-                            }
-                        }
-                        ImputePolicy::Drop => {}
-                    }
-                }
-                for a in 0..n_assets {
-                    x_day[a * p + f] = col_buf[a];
-                }
-            }
-        });
-    if impute == Some(ImputePolicy::Drop) {
-        for cell in 0..cells {
-            if cell_missing[cell].is_none() && (0..p).any(|f| !x[cell * p + f].is_finite()) {
-                cell_missing[cell] = Some(MissingReason::Missing);
-            }
-        }
-    }
-
-    (x, cell_missing)
-}
-
 impl AlfarsLab {
     #[allow(clippy::too_many_arguments)]
     pub fn research_linear(
@@ -369,8 +257,23 @@ impl AlfarsLab {
             let days = ts.micros().saturating_sub(1) / 86_400_000_000;
             alfars_core::time::Date::from_days(days as u32)
         });
-        let (fit_start, _fit_end, inf_start, inf_end) =
-            resolve_walkforward_windows(&dates, fit_window, inference_window, cutoff_date)?;
+        let WalkForwardBounds {
+            fit_start,
+            inf_start,
+            inf_end,
+            ..
+        } = resolve_walkforward_windows(&dates, fit_window, inference_window)
+            .map_err(LabError::Strat)?;
+        if let Some(cut) = cutoff_date
+            && dates[inf_end] > TradingDate::from(cut)
+        {
+            return Err(LabError::Lookahead {
+                detail: format!(
+                    "resolved inference_window end {:?} exceeds Lab research cutoff {:?}",
+                    dates[inf_end], cut
+                ),
+            });
+        }
 
         let is_label_free = options.model.is_label_free() || options.fixed_weights.is_some();
         let data_budget = (max_task_allocation_bytes as u64).max(64 * 1024 * 1024);
@@ -402,7 +305,8 @@ impl AlfarsLab {
             options.fit_mode,
             options.rolling_window_days,
             effective_purge,
-        )?;
+        )
+        .map_err(LabError::Strat)?;
 
         let feature_names: Vec<String> = match options.feature_names {
             Some(ref names) if names.len() == p => names.clone(),
@@ -420,12 +324,14 @@ impl AlfarsLab {
                 .collect(),
         };
 
+        let panel_views = factor_panel_views(factors);
         let (x_all, cell_missing) = prepare_feature_matrix(
-            factors,
+            &panel_views,
             resolved_mask.as_deref(),
             options.feature_transform,
             Some(options.impute),
-        );
+        )
+        .map_err(LabError::Strat)?;
 
         let workers = Workers::resolve(
             options.max_threads.or_else(|| self.budget_max_threads()),
@@ -445,36 +351,46 @@ impl AlfarsLab {
         // Step 1: Compute per-date GramStats in parallel (O(T * N * p^2) once!),
         // or build zero PrefixGrams immediately for label-free models (AF-047).
         let per_date_grams: Vec<GramStats> = if has_label_values {
-            let label_vals = &evaluated_label.evidence.panel.values;
-            let build_day = |d: usize| -> GramStats {
-                let mut g = GramStats::zeros(p);
-                let base = d * assets;
-                for a in 0..assets {
-                    let cell = base + a;
-                    if cell_missing[cell].is_some() {
-                        continue;
-                    }
-                    let Some(y) = label_vals[cell].filter(|v| v.is_finite()) else {
-                        continue;
-                    };
-                    let row = &x_all[cell * p..(cell + 1) * p];
-                    if row.iter().all(|v| v.is_finite()) {
-                        g.add_row(row, y);
-                    }
-                }
-                g
-            };
+            let label_plane: Vec<f64> = evaluated_label
+                .evidence
+                .panel
+                .values
+                .iter()
+                .map(|v| v.filter(|x| x.is_finite()).unwrap_or(f64::NAN))
+                .collect();
             match &pool {
-                Some(tp) => tp.install(|| (0..n_dates).into_par_iter().map(build_day).collect()),
-                None => (0..n_dates).map(build_day).collect(),
+                Some(tp) => tp.install(|| {
+                    accumulate_per_date_grams(
+                        &x_all,
+                        &cell_missing,
+                        &label_plane,
+                        n_dates,
+                        assets,
+                        p,
+                    )
+                }),
+                None => accumulate_per_date_grams(
+                    &x_all,
+                    &cell_missing,
+                    &label_plane,
+                    n_dates,
+                    assets,
+                    p,
+                ),
             }
+            .map_err(LabError::Strat)?
         } else {
             (0..n_dates).map(|_| GramStats::zeros(p)).collect()
         };
         let prefix = PrefixGrams::build(per_date_grams, p);
 
         // Step 2: Fit every walk-forward window in parallel (O(p^2) per CV fold/alpha!)
-        let fit_one = |&(tr_s, tr_e, inf_s, inf_e): &(usize, usize, usize, usize)| {
+        let fit_one = |&WalkForwardWindow {
+                           train_start: tr_s,
+                           train_end: tr_e,
+                           inf_start: inf_s,
+                           inf_end: inf_e,
+                       }: &WalkForwardWindow| {
             let fit = fit_linear_window(&prefix, tr_s, tr_e, effective_purge, &wf_cfg)
                 .map_err(LabError::Strat)?;
             Ok::<_, LabError>((tr_s, tr_e, inf_s, inf_e, fit))
@@ -639,7 +555,7 @@ impl AlfarsLab {
         as_of_idx: usize,
         fit_window: Option<DateRange>,
         cadence_days: usize,
-        refit_mode: crate::live_predict::LiveRefitMode,
+        refit_mode: LiveRefitMode,
         options: ResearchLinearOptions,
         max_task_allocation_bytes: usize,
     ) -> Result<Vec<f64>, LabError> {
@@ -679,15 +595,17 @@ impl AlfarsLab {
             } else {
                 vec![1.0 / (p as f64); p]
             };
-            return crate::live_predict::score_linear_live_row(
-                raw_as_of_features,
+            let raw_slices: Vec<&[f64]> = raw_as_of_features.iter().map(Vec::as_slice).collect();
+            return score_linear_live_row(
+                &raw_slices,
                 live_mask_row,
                 &coefs,
                 0.0,
                 options.feature_transform,
                 options.impute,
                 options.post_zscore,
-            );
+            )
+            .map_err(LabError::Strat);
         }
 
         let wf_cfg = LinearWfConfig {
@@ -731,7 +649,7 @@ impl AlfarsLab {
             data_budget,
         )?;
         let effective_purge = evaluated_label.effective_purge_sessions;
-        let (tr_s, tr_e) = crate::strat_label::resolve_live_refit_train_window(
+        let (tr_s, tr_e) = resolve_live_refit_train_window(
             &dates,
             as_of_idx,
             fit_window,
@@ -740,46 +658,41 @@ impl AlfarsLab {
             options.rolling_window_days,
             effective_purge,
             refit_mode,
-        )?;
+        )
+        .map_err(LabError::Strat)?;
 
+        let panel_views = factor_panel_views(factors);
         let (x_all, cell_missing) = prepare_feature_matrix(
-            factors,
+            &panel_views,
             resolved_mask.as_deref(),
             options.feature_transform,
             Some(options.impute),
-        );
-        let label_vals = &evaluated_label.evidence.panel.values;
+        )
+        .map_err(LabError::Strat)?;
 
-        let n_dates = dates.len();
-        let mut per_date_grams: Vec<GramStats> = Vec::with_capacity(n_dates);
-        for d in 0..n_dates {
-            if d < tr_s || d > tr_e {
-                per_date_grams.push(GramStats::zeros(p));
-                continue;
-            }
-            let mut g = GramStats::zeros(p);
-            let base = d * assets;
-            for a in 0..assets {
-                let cell = base + a;
-                if cell_missing[cell].is_some() {
-                    continue;
-                }
-                let Some(y) = label_vals[cell].filter(|v| v.is_finite()) else {
-                    continue;
-                };
-                let row = &x_all[cell * p..(cell + 1) * p];
-                if row.iter().all(|v| v.is_finite()) {
-                    g.add_row(row, y);
-                }
-            }
-            per_date_grams.push(g);
-        }
+        let win_dates = tr_e - tr_s + 1;
+        let cell_start = tr_s * assets;
+        let cell_end = (tr_e + 1) * assets;
+        let label_plane: Vec<f64> = evaluated_label.evidence.panel.values[cell_start..cell_end]
+            .iter()
+            .map(|v| v.filter(|x| x.is_finite()).unwrap_or(f64::NAN))
+            .collect();
+        let per_date_grams = accumulate_per_date_grams(
+            &x_all[cell_start * p..cell_end * p],
+            &cell_missing[cell_start..cell_end],
+            &label_plane,
+            win_dates,
+            assets,
+            p,
+        )
+        .map_err(LabError::Strat)?;
         let prefix = PrefixGrams::build(per_date_grams, p);
-        let fit = fit_linear_window(&prefix, tr_s, tr_e, effective_purge, &wf_cfg)
+        let fit = fit_linear_window(&prefix, 0, win_dates - 1, effective_purge, &wf_cfg)
             .map_err(LabError::Strat)?;
 
-        crate::live_predict::score_linear_live_row(
-            raw_as_of_features,
+        let raw_slices: Vec<&[f64]> = raw_as_of_features.iter().map(Vec::as_slice).collect();
+        score_linear_live_row(
+            &raw_slices,
             live_mask_row,
             &fit.coefficients,
             fit.intercept,
@@ -787,5 +700,6 @@ impl AlfarsLab {
             options.impute,
             options.post_zscore,
         )
+        .map_err(LabError::Strat)
     }
 }

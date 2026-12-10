@@ -18,7 +18,7 @@ use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
@@ -34,8 +34,10 @@ use alfars_executor::{
     settle_continuous_rebalance, settle_lot_rebalance_step,
 };
 use alfars_strat::{
-    FeatureTransformKind, ImputePolicy, LinearModelKind, MissingPolicy, OnlineExpertConfig,
-    PreviewMethod, StratError,
+    FeatureTransformKind, FitMode, ImputePolicy, LinearModelKind, LiveRefitMode, MissingPolicy,
+    OnlineExpertConfig, OnlineExpertMethod, OnlineLossKind, ParsedMonotoneConstraints,
+    PreviewMethod, StratError, blend_live_rows, json_lgbm_params_to_string_map,
+    parse_monotone_from_json_value, score_linear_live_row,
 };
 
 use crate::AlfarsLab;
@@ -46,9 +48,8 @@ use crate::factor_matrix::{
     eval_universe_mask_matrix, eval_universe_masks_matrix, plan_field_chunks, run_factor_matrix,
 };
 use crate::live_predict::{
-    LiveOptExtras, LivePredictionResult, LiveRefitMode, UnknownInitialPolicy, blend_live_rows,
-    canonicalize_live_prediction, compute_live_max_weight_caps, resolve_live_as_of_index,
-    score_linear_live_row, solve_live_opt_step_with_extras,
+    LiveOptExtras, LivePredictionResult, UnknownInitialPolicy, canonicalize_live_prediction,
+    compute_live_max_weight_caps, resolve_live_as_of_index, solve_live_opt_step_with_extras,
 };
 use crate::pipeline::{
     BlendSpec, BlendWeights, LgbmSpec, ModelSpec, OnlineExpertPipelineSpec, PipelineSpec,
@@ -67,13 +68,10 @@ use crate::research_opt::{
     ResearchOptResult, ResearchOptSolver, ResearchOptSpec, ResearchSignalInput, RiskBudgetsSpec,
     run_closed_loop_opt_backtest, run_research_opt,
 };
-use crate::strat_label::{FitMode, reject_label_only_ops, resolve_strat_mask};
+use crate::strat_label::{reject_label_only_ops, resolve_strat_mask};
 use crate::strat_lgbm_research::{ResearchLgbmOptions, StratLgbmResearch};
 use crate::strat_linear_research::{ResearchLinearOptions, StratLinearResearch};
-use crate::strat_online_research::{
-    OnlineExpertResearchOptions, OnlineExpertResearchResult, parse_online_expert_method,
-    parse_online_loss_kind,
-};
+use crate::strat_online_research::{OnlineExpertResearchOptions, OnlineExpertResearchResult};
 use crate::strat_preview::StratPreview;
 use crate::t2_weights::{
     ExplicitExecution, ExplicitMode, ExplicitRebalance, ExplicitSizing, ExplicitTier,
@@ -334,119 +332,30 @@ pub struct DetailedUniverseCompare {
     pub first_violation: Option<TruncationViolation>,
 }
 
-/// Parsed monotone constraints: either named (`BTreeMap<String, i8>`) or positional (`Vec<i8>`).
-pub type ParsedMonotoneConstraints = (Option<BTreeMap<String, i8>>, Option<Vec<i8>>);
-
 /// LightGBM string parameters paired with optional named monotone constraints.
 pub type LgbmOptionsParams = (BTreeMap<String, String>, Option<BTreeMap<String, i8>>);
 
-/// Parse monotone constraints from a JSON `Value` (mapping, array, or CSV string).
-pub fn parse_monotone_from_json_value(val: &Value) -> Result<ParsedMonotoneConstraints, LabError> {
-    match val {
-        Value::Null => Ok((None, None)),
-        Value::Object(obj) => {
-            let mut map = BTreeMap::new();
-            for (k, v) in obj {
-                let raw = v.as_i64().ok_or_else(|| {
-                    invalid_arg(format!(
-                        "monotone_constraints[{k:?}] must be an integer in {{-1, 0, 1}} (got {v})"
-                    ))
-                })?;
-                if raw != -1 && raw != 0 && raw != 1 {
-                    return Err(invalid_arg(format!(
-                        "monotone_constraints[{k:?}] must be -1, 0, or 1 (got {raw})"
-                    )));
-                }
-                map.insert(k.clone(), raw as i8);
-            }
-            Ok((Some(map), None))
-        }
-        Value::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for (i, v) in arr.iter().enumerate() {
-                let raw = v.as_i64().ok_or_else(|| {
-                    invalid_arg(format!(
-                        "monotone_constraints[{i}] must be an integer in {{-1, 0, 1}} (got {v})"
-                    ))
-                })?;
-                if raw != -1 && raw != 0 && raw != 1 {
-                    return Err(invalid_arg(format!(
-                        "monotone_constraints[{i}] must be -1, 0, or 1 (got {raw})"
-                    )));
-                }
-                out.push(raw as i8);
-            }
-            Ok((None, Some(out)))
-        }
-        Value::String(s) => {
-            let trimmed = s
-                .trim()
-                .trim_start_matches(['[', '('])
-                .trim_end_matches([']', ')'])
-                .trim();
-            if trimmed.is_empty() {
-                return Ok((None, None));
-            }
-            let mut out = Vec::new();
-            for part in trimmed.split(',') {
-                let raw: i64 = part.trim().parse().map_err(|_| {
-                    invalid_arg(format!(
-                        "monotone_constraints string entry {part:?} must be -1, 0, or 1"
-                    ))
-                })?;
-                if raw != -1 && raw != 0 && raw != 1 {
-                    return Err(invalid_arg(format!(
-                        "monotone_constraints value must be -1, 0, or 1 (got {raw})"
-                    )));
-                }
-                out.push(raw as i8);
-            }
-            Ok((None, Some(out)))
-        }
-        other => Err(invalid_arg(format!(
-            "monotone_constraints must be a mapping or sequence of -1/0/1 (got {other})"
-        ))),
-    }
-}
-
-/// Canonicalize parsed monotone constraints back into a JSON `Value`.
-pub fn monotone_to_json_value(
-    mc_map: Option<BTreeMap<String, i8>>,
-    mc_vec: Option<Vec<i8>>,
-) -> Option<Value> {
-    if let Some(map) = mc_map {
-        let mut obj = Map::new();
-        for (k, v) in map {
-            obj.insert(k, Value::Number(i64::from(v).into()));
-        }
-        Some(Value::Object(obj))
-    } else if let Some(vec) = mc_vec {
-        let arr: Vec<Value> = vec
-            .into_iter()
-            .map(|v| Value::Number(i64::from(v).into()))
-            .collect();
-        Some(Value::Array(arr))
-    } else {
-        None
-    }
-}
-
 /// Extract parsed monotone constraints from an `LgbmSpec`.
-pub fn extract_lgbm_spec_monotone(lg: &LgbmSpec) -> Result<ParsedMonotoneConstraints, LabError> {
+pub fn extract_lgbm_spec_monotone(
+    lg: &LgbmSpec,
+) -> Result<Option<ParsedMonotoneConstraints>, LabError> {
     match lg
         .lgbm_params
         .as_ref()
         .and_then(|m| m.get(LGBM_MONOTONE_KEY))
     {
-        None => Ok((None, None)),
-        Some(v) => parse_monotone_from_json_value(v),
+        None => Ok(None),
+        Some(v) => parse_monotone_from_json_value(v).map_err(LabError::Strat),
     }
 }
 
 /// Enforce AF-109 invariant: positional `monotone_constraints` requires explicit `LgbmSpec.features`.
 pub fn validate_lgbm_spec_monotone_af109(lg: &LgbmSpec, context: &str) -> Result<(), LabError> {
-    let (_, pos_vec) = extract_lgbm_spec_monotone(lg)?;
-    if pos_vec.is_some() && lg.features.is_none() {
+    if matches!(
+        extract_lgbm_spec_monotone(lg)?,
+        Some(ParsedMonotoneConstraints::Positional(_))
+    ) && lg.features.is_none()
+    {
         return Err(invalid_arg(format!(
             "{context}: positional monotone_constraints requires LgbmSpec.features=[...] to be \
              specified explicitly, or pass a name-keyed dict[str, int] (e.g. {{'feat': 1}}) so \
@@ -456,34 +365,6 @@ pub fn validate_lgbm_spec_monotone_af109(lg: &LgbmSpec, context: &str) -> Result
     Ok(())
 }
 
-/// Convert JSON `lgbm_params` entries into LightGBM string-keyed parameter map.
-pub fn json_lgbm_params_to_string_map(
-    params: Option<&BTreeMap<String, Value>>,
-) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let Some(map) = params else {
-        return out;
-    };
-    for (k, v) in map {
-        match v {
-            Value::Null => {}
-            Value::Bool(b) => {
-                out.insert(k.clone(), if *b { "true" } else { "false" }.to_string());
-            }
-            Value::Number(n) => {
-                out.insert(k.clone(), n.to_string());
-            }
-            Value::String(s) => {
-                out.insert(k.clone(), s.clone());
-            }
-            other => {
-                out.insert(k.clone(), other.to_string());
-            }
-        }
-    }
-    out
-}
-
 /// Build LightGBM string params + optional named monotone constraint map for `ResearchLgbmOptions`.
 pub fn lgbm_spec_to_options_params(
     lg: &LgbmSpec,
@@ -491,24 +372,33 @@ pub fn lgbm_spec_to_options_params(
     context: &str,
 ) -> Result<LgbmOptionsParams, LabError> {
     validate_lgbm_spec_monotone_af109(lg, context)?;
-    let (mc_map, mc_vec) = extract_lgbm_spec_monotone(lg)?;
-    let mut params = json_lgbm_params_to_string_map(lg.lgbm_params.as_ref());
-    params.remove(LGBM_MONOTONE_KEY);
-    if let Some(map) = mc_map {
-        Ok((params, Some(map)))
-    } else if let Some(vec) = mc_vec {
-        if vec.len() != feat_names.len() {
-            return Err(invalid_arg(format!(
-                "{context}: monotone_constraints length {} != feature count {}",
-                vec.len(),
-                feat_names.len()
-            )));
+    let parsed_mc = extract_lgbm_spec_monotone(lg)?;
+    let filtered: BTreeMap<String, Value> = lg
+        .lgbm_params
+        .as_ref()
+        .map(|m| {
+            m.iter()
+                .filter(|(k, _)| k.as_str() != LGBM_MONOTONE_KEY)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut params = json_lgbm_params_to_string_map(&filtered).map_err(LabError::Strat)?;
+    match parsed_mc {
+        Some(ParsedMonotoneConstraints::Named(map)) => Ok((params, Some(map))),
+        Some(ParsedMonotoneConstraints::Positional(vec)) => {
+            if vec.len() != feat_names.len() {
+                return Err(invalid_arg(format!(
+                    "{context}: monotone_constraints length {} != feature count {}",
+                    vec.len(),
+                    feat_names.len()
+                )));
+            }
+            let csv = vec.iter().map(i8::to_string).collect::<Vec<_>>().join(",");
+            params.insert(LGBM_MONOTONE_KEY.to_string(), csv);
+            Ok((params, None))
         }
-        let csv = vec.iter().map(i8::to_string).collect::<Vec<_>>().join(",");
-        params.insert(LGBM_MONOTONE_KEY.to_string(), csv);
-        Ok((params, None))
-    } else {
-        Ok((params, None))
+        None => Ok((params, None)),
     }
 }
 
@@ -532,8 +422,8 @@ pub fn default_online_expert_pipeline_spec() -> OnlineExpertPipelineSpec {
 
 /// Validate an `OnlineExpertPipelineSpec` against `alfars_strat::OnlineExpertConfig` invariants.
 pub fn validate_online_expert_spec(spec: &OnlineExpertPipelineSpec) -> Result<(), LabError> {
-    let parsed_method = parse_online_expert_method(&spec.method)?;
-    let parsed_loss = parse_online_loss_kind(&spec.loss)?;
+    let parsed_method = OnlineExpertMethod::parse(&spec.method).map_err(LabError::Strat)?;
+    let parsed_loss = OnlineLossKind::parse(&spec.loss).map_err(LabError::Strat)?;
     FeatureTransformKind::parse(&spec.feature_transform)
         .map_err(|e| invalid_arg(format!("{e}")))?;
     let eff_purge = match spec.purge_gap {
@@ -2498,17 +2388,20 @@ pub fn evaluate_live_step_from_hoisted(
                         } else {
                             vec![1.0 / (p as f64); p]
                         };
+                        let raw_slices: Vec<&[f64]> = raw_feats.iter().map(Vec::as_slice).collect();
                         score_linear_live_row(
-                            &raw_feats,
+                            &raw_slices,
                             model_mask_slice,
                             &coefs,
                             0.0,
                             parsed_transform,
                             parsed_impute,
                             ls.post_zscore,
-                        )?
+                        )
+                        .map_err(LabError::Strat)?
                     } else {
-                        let parsed_fit_mode = FitMode::parse(&ls.fit_mode)?;
+                        let parsed_fit_mode =
+                            FitMode::parse(&ls.fit_mode).map_err(LabError::Strat)?;
                         let factor_refs: Vec<&FactorValueRecord> = feat_names
                             .iter()
                             .map(|nm| {
@@ -2576,7 +2469,7 @@ pub fn evaluate_live_step_from_hoisted(
                     }
                 }
                 ModelSpec::Lgbm(lg) => {
-                    let parsed_fit_mode = FitMode::parse(&lg.fit_mode)?;
+                    let parsed_fit_mode = FitMode::parse(&lg.fit_mode).map_err(LabError::Strat)?;
                     let parsed_transform = FeatureTransformKind::parse(&lg.feature_transform)
                         .map_err(|e| invalid_arg(format!("{e}")))?;
                     let factor_refs: Vec<&FactorValueRecord> = feat_names
@@ -2648,8 +2541,9 @@ pub fn evaluate_live_step_from_hoisted(
                     )?
                 }
                 ModelSpec::OnlineExpert(oe) => {
-                    let parsed_method = parse_online_expert_method(&oe.method)?;
-                    let parsed_loss = parse_online_loss_kind(&oe.loss)?;
+                    let parsed_method =
+                        OnlineExpertMethod::parse(&oe.method).map_err(LabError::Strat)?;
+                    let parsed_loss = OnlineLossKind::parse(&oe.loss).map_err(LabError::Strat)?;
                     let parsed_transform = FeatureTransformKind::parse(&oe.feature_transform)
                         .map_err(|e| invalid_arg(format!("{e}")))?;
                     let factor_refs: Vec<&FactorValueRecord> = feat_names
@@ -2758,7 +2652,8 @@ pub fn evaluate_live_step_from_hoisted(
             blend_method,
             blend_weights.as_deref(),
             blend_mask_slice,
-        )?
+        )
+        .map_err(LabError::Strat)?
     };
 
     let (
@@ -6497,7 +6392,8 @@ impl PipelineRunner {
                     ModelSpec::Linear(ls) => {
                         let parsed_model = LinearModelKind::parse(&ls.model)
                             .map_err(|e| invalid_arg(format!("{e}")))?;
-                        let parsed_fit_mode = FitMode::parse(&ls.fit_mode)?;
+                        let parsed_fit_mode =
+                            FitMode::parse(&ls.fit_mode).map_err(LabError::Strat)?;
                         let parsed_transform = FeatureTransformKind::parse(&ls.feature_transform)
                             .map_err(|e| invalid_arg(format!("{e}")))?;
                         let parsed_impute = ImputePolicy::parse(&ls.impute)
@@ -6554,7 +6450,8 @@ impl PipelineRunner {
                         PipelineModelOutput::Linear(Box::new(res))
                     }
                     ModelSpec::Lgbm(lg) => {
-                        let parsed_fit_mode = FitMode::parse(&lg.fit_mode)?;
+                        let parsed_fit_mode =
+                            FitMode::parse(&lg.fit_mode).map_err(LabError::Strat)?;
                         let parsed_transform = FeatureTransformKind::parse(&lg.feature_transform)
                             .map_err(|e| invalid_arg(format!("{e}")))?;
                         let cadence = usize::try_from(lg.cadence_days).map_err(|_| {
@@ -6597,8 +6494,10 @@ impl PipelineRunner {
                     }
                     ModelSpec::OnlineExpert(oe) => {
                         validate_online_expert_spec(oe)?;
-                        let parsed_method = parse_online_expert_method(&oe.method)?;
-                        let parsed_loss = parse_online_loss_kind(&oe.loss)?;
+                        let parsed_method =
+                            OnlineExpertMethod::parse(&oe.method).map_err(LabError::Strat)?;
+                        let parsed_loss =
+                            OnlineLossKind::parse(&oe.loss).map_err(LabError::Strat)?;
                         let parsed_transform = FeatureTransformKind::parse(&oe.feature_transform)
                             .map_err(|e| invalid_arg(format!("{e}")))?;
                         let pg_opt: Option<usize> = match oe.purge_gap {

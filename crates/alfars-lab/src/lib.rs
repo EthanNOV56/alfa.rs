@@ -111,17 +111,13 @@ pub use trial_ledger::{
 
 pub use strat_catalog::{StratCatalogSelection, StratCatalogSelectionSummary};
 pub use strat_catalog_source::StratCatalogPlanSummary;
-pub use strat_label::FitMode;
 pub use strat_lgbm_research::{
     ResearchLgbmOptions, StratFactorBenchmark, StratFactorBenchmarks, StratLgbmResearch,
     StratResearchBacktest,
 };
 pub use strat_library::{StratLibrarySelection, StratLibrarySelectionSummary};
 pub use strat_linear_research::{ResearchLinearOptions, StratLinearResearch, StratLinearWindow};
-pub use strat_online_research::{
-    OnlineExpertResearchOptions, OnlineExpertResearchResult, online_expert_method_str,
-    online_loss_kind_str, parse_online_expert_method, parse_online_loss_kind,
-};
+pub use strat_online_research::{OnlineExpertResearchOptions, OnlineExpertResearchResult};
 pub use strat_preview::StratPreview;
 
 pub use account_backtest::PreparedAccountBacktest;

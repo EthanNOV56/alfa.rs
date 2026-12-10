@@ -17,11 +17,9 @@ use alfars_diag::{
     FactorLabelEvidence, LabelCaliber, LabelMissingReason, LabelPanel, build_factor_label_evidence,
 };
 use alfars_expr::eval::{EvalEngine, ExprInput, Participation, PreparedEvalRequest};
-use alfars_expr::parser::{
-    CheckedLabelExpr, LabelFwdNode, LabelFwdOpKind, parse_checked_label_expression,
-};
+use alfars_expr::parser::{CheckedLabelExpr, parse_checked_label_expression};
 use alfars_expr::{CheckedExpr, FactorError, OperatorRegistry};
-use alfars_strat::StratError;
+use alfars_strat::{FactorPanelView, StratError, compute_fwd_ret_plane};
 use sha2::{Digest, Sha256};
 
 use super::records::FactorValueRecord;
@@ -104,264 +102,22 @@ pub(crate) fn check_label_version_with_pool(
     Ok(())
 }
 
-/// Resolve calendar `[start, end]` fit & inference windows cleanly onto the
-/// sorted trading-date axis `dates` (fixes AF-015 Blocker 3).
-///
-/// Fails closed if either resolved window has 0 trading sessions, if
-/// `fit_window` overlaps or follows `inference_window`, or if
-/// `inference_window.end > cutoff_date`.
-pub(crate) fn resolve_walkforward_windows(
-    dates: &[TradingDate],
-    fit_window: DateRange,
-    inference_window: DateRange,
-    cutoff_date: Option<Date>,
-) -> Result<(usize, usize, usize, usize), LabError> {
-    if dates.is_empty() {
-        return Err(invalid("walk-forward dates axis is empty"));
-    }
-    if fit_window.end() >= inference_window.start() {
-        return Err(invalid(
-            "fit_window must strictly precede inference_window without overlap",
-        ));
-    }
-    let fit_start_td = TradingDate::from(fit_window.start());
-    let fit_end_td = TradingDate::from(fit_window.end());
-    let inf_start_td = TradingDate::from(inference_window.start());
-    let inf_end_td = TradingDate::from(inference_window.end());
-    let fit_start = dates
+/// Zero-copy borrowed [`FactorPanelView`] projection for a slice of L3 [`FactorValueRecord`]s.
+pub(crate) fn factor_panel_views<'a>(
+    factors: &[&'a FactorValueRecord],
+) -> Vec<FactorPanelView<'a>> {
+    factors
         .iter()
-        .position(|&d| d >= fit_start_td)
-        .ok_or_else(|| invalid("fit_window contains no trading sessions"))?;
-    let fit_end = dates
-        .iter()
-        .rposition(|&d| d <= fit_end_td)
-        .ok_or_else(|| invalid("fit_window contains no trading sessions"))?;
-    if fit_start > fit_end {
-        return Err(invalid("fit_window contains no trading sessions"));
-    }
-    let inf_start = dates
-        .iter()
-        .position(|&d| d >= inf_start_td)
-        .ok_or_else(|| invalid("inference_window contains no trading sessions"))?;
-    let inf_end = dates
-        .iter()
-        .rposition(|&d| d <= inf_end_td)
-        .ok_or_else(|| invalid("inference_window contains no trading sessions"))?;
-    if inf_start > inf_end {
-        return Err(invalid("inference_window contains no trading sessions"));
-    }
-    if let Some(cut) = cutoff_date
-        && dates[inf_end] > TradingDate::from(cut)
-    {
-        return Err(LabError::Lookahead {
-            detail: format!(
-                "resolved inference_window end {:?} exceeds Lab research cutoff {:?}",
-                dates[inf_end], cut
-            ),
-        });
-    }
-    if fit_end >= inf_start {
-        return Err(invalid(
-            "resolved fit_window trading dates overlap or follow inference_window",
-        ));
-    }
-    Ok((fit_start, fit_end, inf_start, inf_end))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FitMode {
-    Expanding,
-    Rolling,
-}
-
-impl FitMode {
-    pub fn parse(name: &str) -> Result<Self, LabError> {
-        match name {
-            "expanding" => Ok(Self::Expanding),
-            "rolling" => Ok(Self::Rolling),
-            other => Err(invalid(format!(
-                "unknown fit_mode {other:?}; expected 'expanding' or 'rolling'"
-            ))),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Expanding => "expanding",
-            Self::Rolling => "rolling",
-        }
-    }
-}
-
-/// Compute per-window `(train_start, train_end_incl, inf_start, inf_end_incl)`
-/// enforcing `train_end_incl + effective_purge < inf_start`.
-pub(crate) fn build_walkforward_schedule(
-    fit_start: usize,
-    inf_start: usize,
-    inf_end: usize,
-    cadence_days: usize,
-    fit_mode: FitMode,
-    rolling_window_days: Option<usize>,
-    effective_purge: usize,
-) -> Result<Vec<(usize, usize, usize, usize)>, LabError> {
-    if cadence_days == 0 {
-        return Err(invalid("cadence_days must be positive"));
-    }
-    if fit_mode == FitMode::Rolling {
-        match rolling_window_days {
-            Some(w) if w > 0 => {}
-            _ => {
-                return Err(invalid(
-                    "rolling_window_days must be a positive integer when fit_mode='rolling'",
-                ));
+        .map(|factor| {
+            let panel = factor.panel();
+            FactorPanelView {
+                dates: &panel.dates,
+                instruments: &panel.instruments,
+                values: &panel.values,
+                missing: &panel.missing,
             }
-        }
-    }
-    let mut schedule = Vec::new();
-    let mut start = inf_start;
-    while start <= inf_end {
-        let end = start.saturating_add(cadence_days - 1).min(inf_end);
-        let Some(train_end) = start.checked_sub(1 + effective_purge) else {
-            return Err(invalid(format!(
-                "effective purge_gap ({effective_purge}) leaves no training sessions before inference row {start}"
-            )));
-        };
-        if train_end < fit_start {
-            return Err(invalid(format!(
-                "effective purge_gap ({effective_purge}) leaves no training sessions in fit_window (fit_start={fit_start}, train_end={train_end})"
-            )));
-        }
-        let train_start = match fit_mode {
-            FitMode::Expanding => fit_start,
-            FitMode::Rolling => {
-                let win = rolling_window_days.ok_or_else(|| {
-                    invalid("rolling_window_days is required for FitMode::Rolling")
-                })?;
-                train_end
-                    .saturating_add(1)
-                    .saturating_sub(win)
-                    .max(fit_start)
-            }
-        };
-        schedule.push((train_start, train_end, start, end));
-        start = start.saturating_add(cadence_days);
-    }
-    if schedule.is_empty() {
-        return Err(invalid("walk-forward schedule has no inference windows"));
-    }
-    Ok(schedule)
-}
-
-/// Resolve the active `(train_start, train_end_incl)` row indices for single-step live
-/// inference at `as_of_idx` (predicting `t_exec = as_of_idx + 1`), matching
-/// [`build_walkforward_schedule`] exactly under `LiveRefitMode::AnchoredCadence` (`AF-094`).
-///
-/// Strictly enforces `train_end_incl <= as_of_idx - effective_purge` (zero lookahead).
-#[allow(clippy::too_many_arguments)]
-pub fn resolve_live_refit_train_window(
-    dates: &[TradingDate],
-    as_of_idx: usize,
-    fit_window: Option<DateRange>,
-    cadence_days: usize,
-    fit_mode: FitMode,
-    rolling_window_days: Option<usize>,
-    effective_purge: usize,
-    refit_mode: crate::live_predict::LiveRefitMode,
-) -> Result<(usize, usize), LabError> {
-    if dates.is_empty() || as_of_idx >= dates.len() {
-        return Err(invalid("predict_live refit window: invalid as_of_idx"));
-    }
-    if cadence_days == 0 {
-        return Err(invalid("cadence_days must be positive"));
-    }
-    if fit_mode == FitMode::Rolling {
-        match rolling_window_days {
-            Some(w) if w > 0 => {}
-            _ => {
-                return Err(invalid(
-                    "rolling_window_days must be a positive integer when fit_mode='rolling'",
-                ));
-            }
-        }
-    }
-
-    let t_exec = as_of_idx.saturating_add(1);
-    let max_causal_train_end = t_exec.checked_sub(1 + effective_purge).ok_or_else(|| {
-        invalid(format!(
-            "effective purge_gap ({effective_purge}) leaves no training sessions before as_of row {as_of_idx}"
-        ))
-    })?;
-
-    let (fit_start, fit_end_opt) = match fit_window {
-        Some(fw) => {
-            let fs = dates
-                .iter()
-                .position(|&d| d >= TradingDate::from(fw.start()))
-                .ok_or_else(|| invalid("fit_window contains no trading sessions"))?;
-            let fe = dates
-                .iter()
-                .rposition(|&d| d <= TradingDate::from(fw.end()))
-                .ok_or_else(|| invalid("fit_window contains no trading sessions"))?;
-            if fs > fe {
-                return Err(invalid("fit_window contains no trading sessions"));
-            }
-            (fs, Some(fe))
-        }
-        None => (0usize, None),
-    };
-
-    let train_end = match (refit_mode, fit_end_opt) {
-        (crate::live_predict::LiveRefitMode::LatestExpanding, _) | (_, None) => {
-            max_causal_train_end
-        }
-        (crate::live_predict::LiveRefitMode::FixedFitWindow, Some(fit_end)) => {
-            let anchor_inf_start = fit_end.saturating_add(1);
-            let raw_end = anchor_inf_start
-                .checked_sub(1 + effective_purge)
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "effective purge_gap ({effective_purge}) leaves no training sessions in fit_window"
-                    ))
-                })?;
-            raw_end.min(max_causal_train_end)
-        }
-        (crate::live_predict::LiveRefitMode::AnchoredCadence, Some(fit_end)) => {
-            let anchor_inf_start = fit_end.saturating_add(1);
-            let active_inf_start = if t_exec >= anchor_inf_start {
-                let k = (t_exec - anchor_inf_start) / cadence_days;
-                anchor_inf_start.saturating_add(k.saturating_mul(cadence_days))
-            } else {
-                t_exec
-            };
-            let raw_end = active_inf_start
-                .checked_sub(1 + effective_purge)
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "effective purge_gap ({effective_purge}) leaves no training sessions before active refit row {active_inf_start}"
-                    ))
-                })?;
-            raw_end.min(max_causal_train_end)
-        }
-    };
-
-    if train_end < fit_start {
-        return Err(invalid(format!(
-            "effective purge_gap ({effective_purge}) leaves no training sessions in fit_window (fit_start={fit_start}, train_end={train_end})"
-        )));
-    }
-
-    let train_start = match fit_mode {
-        FitMode::Expanding => fit_start,
-        FitMode::Rolling => {
-            let win = rolling_window_days
-                .ok_or_else(|| invalid("rolling_window_days is required for FitMode::Rolling"))?;
-            train_end
-                .saturating_add(1)
-                .saturating_sub(win)
-                .max(fit_start)
-        }
-    };
-    Ok((train_start, train_end))
+        })
+        .collect()
 }
 
 /// Evaluate a dynamic PIT mask (field/Expr DSL string or lagged Factor) aligned
@@ -630,46 +386,6 @@ fn eval_checked_expr_on_panel(
         .evaluate_batch(&request)
         .map_err(|e| invalid(format!("label expr eval failed for {label_tag:?}: {e:?}")))?;
     Ok(fv.values().to_vec())
-}
-
-fn compute_fwd_ret_plane(
-    node: &LabelFwdNode,
-    price_plane: &[f64],
-    n_dates: usize,
-    n_assets: usize,
-    cells: usize,
-) -> Vec<f64> {
-    let h = node.horizon;
-    let mut ret_plane = vec![f64::NAN; cells];
-    match node.kind {
-        LabelFwdOpKind::Forward => {
-            if n_dates > h {
-                for t in 0..(n_dates - h) {
-                    for a in 0..n_assets {
-                        let p0 = price_plane[t * n_assets + a];
-                        let p1 = price_plane[(t + h) * n_assets + a];
-                        if p0.is_finite() && p1.is_finite() && p0 > 0.0 && p1 > 0.0 {
-                            ret_plane[t * n_assets + a] = p1 / p0 - 1.0;
-                        }
-                    }
-                }
-            }
-        }
-        LabelFwdOpKind::CloseToClose => {
-            if n_dates > h {
-                for t in h..n_dates {
-                    for a in 0..n_assets {
-                        let p0 = price_plane[(t - h) * n_assets + a];
-                        let p1 = price_plane[t * n_assets + a];
-                        if p0.is_finite() && p1.is_finite() && p0 > 0.0 && p1 > 0.0 {
-                            ret_plane[t * n_assets + a] = p1 / p0 - 1.0;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    ret_plane
 }
 
 /// Evaluate the training label for walk-forward synthesis:
@@ -942,7 +658,8 @@ pub fn evaluate_strat_label(
             calendar_days.clone(),
             &registry,
         )?;
-        let ret_plane = compute_fwd_ret_plane(node, &price_plane, n_dates, n_assets, cells);
+        let ret_plane = compute_fwd_ret_plane(node, &price_plane, n_dates, n_assets)
+            .map_err(LabError::Strat)?;
         synthetic_planes.push((node.placeholder.clone(), ret_plane));
     }
 

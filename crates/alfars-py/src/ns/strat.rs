@@ -800,7 +800,9 @@ impl PyStratNS {
         let factor_refs: Vec<&alfars_lab::records::FactorValueRecord> =
             owned_records.iter().collect();
         let (mask_expr, mask_factor) = extract_mask_arg(eff_mask.as_ref().map(|m| m.bind(py)))?;
-        let parsed_fit_mode = alfars_lab::FitMode::parse(fit_mode).map_err(lab_err)?;
+        let parsed_fit_mode = alfars_strat::FitMode::parse(fit_mode)
+            .map_err(LabError::Strat)
+            .map_err(lab_err)?;
         let parsed_transform = alfars_strat::FeatureTransformKind::parse(feature_transform)
             .map_err(|e| PyValueError::new_err(format!("{e}")))?;
         let params_dict_owned: Option<Bound<'_, PyDict>> = match lgbm_params {
@@ -987,7 +989,9 @@ impl PyStratNS {
         let (mask_expr, mask_factor) = extract_mask_arg(eff_mask.as_ref().map(|m| m.bind(py)))?;
         let parsed_model = alfars_strat::LinearModelKind::parse(model)
             .map_err(|e| PyValueError::new_err(format!("{e}")))?;
-        let parsed_fit_mode = alfars_lab::FitMode::parse(fit_mode).map_err(lab_err)?;
+        let parsed_fit_mode = alfars_strat::FitMode::parse(fit_mode)
+            .map_err(LabError::Strat)
+            .map_err(lab_err)?;
         let parsed_transform = alfars_strat::FeatureTransformKind::parse(feature_transform)
             .map_err(|e| PyValueError::new_err(format!("{e}")))?;
         let parsed_impute = alfars_strat::ImputePolicy::parse(impute)
@@ -1108,8 +1112,12 @@ impl PyStratNS {
             resolve_features(py, &self.lab, factors, eff_mask.as_ref(), max_threads)?;
         let owned_records = extract_strat_factor_records(&resolved_factors, "research_online")?;
         let (mask_expr, mask_factor) = extract_mask_arg(eff_mask.as_ref().map(|m| m.bind(py)))?;
-        let parsed_method = alfars_lab::parse_online_expert_method(method).map_err(lab_err)?;
-        let parsed_loss = alfars_lab::parse_online_loss_kind(loss).map_err(lab_err)?;
+        let parsed_method = alfars_strat::OnlineExpertMethod::parse(method)
+            .map_err(LabError::Strat)
+            .map_err(lab_err)?;
+        let parsed_loss = alfars_strat::OnlineLossKind::parse(loss)
+            .map_err(LabError::Strat)
+            .map_err(lab_err)?;
         let parsed_transform = alfars_strat::FeatureTransformKind::parse(feature_transform)
             .map_err(|e| PyValueError::new_err(format!("{e}")))?;
         let options = alfars_lab::OnlineExpertResearchOptions {

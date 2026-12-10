@@ -26,6 +26,7 @@ use crate::error::{StratError, StratStage};
 use crate::lgbm::booster::{fit_native_lightgbm, predict_booster_bytes};
 use crate::lgbm::params::LgbmTrainingDecl;
 use crate::preprocess::FactorPanelView;
+use crate::schedule::DateWalkForwardChunk;
 
 pub const STRAT_FORMAT_VERSION: u16 = 1;
 pub const NATIVE_LGBM_MODEL_ID: &str = "lightgbm-native-c-api";
@@ -1359,7 +1360,7 @@ impl LgbmArtifactSeries {
         training: &LgbmTrainingDecl,
         feature_count: usize,
         instruments: usize,
-        expected_windows: &[(DateRange, DateRange, usize)],
+        expected_windows: &[DateWalkForwardChunk],
     ) -> Result<(), StratError> {
         if self.format_version != STRAT_FORMAT_VERSION
             || self.preparation_id != preparation_id
@@ -1373,10 +1374,14 @@ impl LgbmArtifactSeries {
             });
         }
         for (ordinal, (window, expected)) in self.windows.iter().zip(expected_windows).enumerate() {
-            let predictions = checked_mul(expected.2, instruments, StratStage::ModelPersistence)?;
+            let predictions = checked_mul(
+                expected.inference_rows,
+                instruments,
+                StratStage::ModelPersistence,
+            )?;
             if window.ordinal != ordinal
-                || window.training_window != expected.0
-                || window.inference_window != expected.1
+                || window.training_window != expected.training_window
+                || window.inference_window != expected.inference_window
                 || window.model_bytes.len() > training.max_model_bytes_per_window
                 || window.predictions.len() != predictions
                 || window.feature_importance.len() != feature_count
@@ -2034,7 +2039,7 @@ fn inference_matrix(
 /// core [`fit_native_lightgbm`] and enforcing `max_artifact_series_bytes`.
 pub fn train_native_lightgbm_series(
     batch: &StratTrainingBatch,
-    windows: &[(DateRange, DateRange, usize)],
+    windows: &[DateWalkForwardChunk],
 ) -> Result<LgbmArtifactSeries, StratError> {
     batch.validate()?;
     let feature_count = batch.feature_release_ids.len();
@@ -2047,10 +2052,17 @@ pub fn train_native_lightgbm_series(
             stage: StratStage::BuiltinFit,
         })?;
 
-    for (ordinal, (training_window, inference_window, expected_rows)) in windows.iter().enumerate()
+    for (
+        ordinal,
+        &DateWalkForwardChunk {
+            training_window,
+            inference_window,
+            inference_rows: expected_rows,
+        },
+    ) in windows.iter().enumerate()
     {
-        let (training_features, labels) = training_matrix(batch, *training_window)?;
-        let (inference_features, inference_eligible) = inference_matrix(batch, *inference_window)?;
+        let (training_features, labels) = training_matrix(batch, training_window)?;
+        let (inference_features, inference_eligible) = inference_matrix(batch, inference_window)?;
         let fitted = fit_native_lightgbm(
             &batch.training,
             &training_features,
@@ -2059,7 +2071,7 @@ pub fn train_native_lightgbm_series(
             feature_count,
         )?;
         let expected_predictions = checked_mul(
-            *expected_rows,
+            expected_rows,
             batch.instruments.len(),
             StratStage::SignalAssembly,
         )?;
@@ -2072,8 +2084,8 @@ pub fn train_native_lightgbm_series(
         }
         artifacts.push(LgbmWindowArtifact {
             ordinal,
-            training_window: *training_window,
-            inference_window: *inference_window,
+            training_window,
+            inference_window,
             model_bytes: fitted.model_bytes,
             predictions: fitted
                 .predictions
@@ -2528,11 +2540,11 @@ mod tests {
     #[test]
     fn strat_lgbm_external_layout_shape_exact() {
         let training = training_decl();
-        let windows = vec![(
-            DateRange::new(Date::from_days(0), Date::from_days(1)).unwrap(),
-            DateRange::new(Date::from_days(2), Date::from_days(2)).unwrap(),
-            1,
-        )];
+        let windows = vec![DateWalkForwardChunk {
+            training_window: DateRange::new(Date::from_days(0), Date::from_days(1)).unwrap(),
+            inference_window: DateRange::new(Date::from_days(2), Date::from_days(2)).unwrap(),
+            inference_rows: 1,
+        }];
         let series = LgbmArtifactSeries {
             format_version: 1,
             preparation_id: "p".into(),
@@ -2540,8 +2552,8 @@ mod tests {
             producer_code_hash: "test-build".into(),
             windows: vec![LgbmWindowArtifact {
                 ordinal: 0,
-                training_window: windows[0].0,
-                inference_window: windows[0].1,
+                training_window: windows[0].training_window,
+                inference_window: windows[0].inference_window,
                 model_bytes: vec![1, 2, 3],
                 predictions: vec![Some(0.1), Some(0.2)],
                 feature_importance: vec![1.0, 2.0],
@@ -2557,11 +2569,11 @@ mod tests {
     #[test]
     fn strat_lgbm_bundle_nested_tamper_rejected() {
         let training = training_decl();
-        let windows = vec![(
-            DateRange::new(Date::from_days(0), Date::from_days(1)).unwrap(),
-            DateRange::new(Date::from_days(2), Date::from_days(2)).unwrap(),
-            1,
-        )];
+        let windows = vec![DateWalkForwardChunk {
+            training_window: DateRange::new(Date::from_days(0), Date::from_days(1)).unwrap(),
+            inference_window: DateRange::new(Date::from_days(2), Date::from_days(2)).unwrap(),
+            inference_rows: 1,
+        }];
         let mut series = LgbmArtifactSeries {
             format_version: 1,
             preparation_id: "p".into(),
@@ -2569,8 +2581,8 @@ mod tests {
             producer_code_hash: "test-build".into(),
             windows: vec![LgbmWindowArtifact {
                 ordinal: 0,
-                training_window: windows[0].0,
-                inference_window: windows[0].1,
+                training_window: windows[0].training_window,
+                inference_window: windows[0].inference_window,
                 model_bytes: vec![1],
                 predictions: vec![Some(0.1), Some(0.2)],
                 feature_importance: vec![1.0, 2.0],

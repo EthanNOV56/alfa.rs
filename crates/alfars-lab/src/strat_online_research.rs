@@ -13,13 +13,14 @@ use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, TradingDate};
 use alfars_diag::FactorLabelEvidence;
 use alfars_strat::{
-    FeatureTransformKind, MissingPolicy, OnlineExpertConfig, OnlineExpertMethod, OnlineLossKind,
-    PreviewMethod, StratError, live_weights_as_of, predict_online_live_row, run_online_expert,
-    transform_cs_row_in_place,
+    FeatureTransformKind, LiveOnlineExpertOutcome, MissingPolicy, OnlineExpertConfig,
+    OnlineExpertMethod, OnlineExpertSummary, OnlineLossKind, PreviewMethod, StratError,
+    WalkForwardBounds, build_expert_planes, resolve_walkforward_windows, run_online_expert,
+    score_online_expert_live_row,
 };
 
 use super::records::FactorValueRecord;
-use super::strat_label::{evaluate_strat_label, resolve_strat_mask, resolve_walkforward_windows};
+use super::strat_label::{evaluate_strat_label, factor_panel_views, resolve_strat_mask};
 use super::{AlfarsLab, LabError, StratPreview};
 
 fn invalid(detail: impl Into<String>) -> LabError {
@@ -31,38 +32,6 @@ fn invalid(detail: impl Into<String>) -> LabError {
 fn resource(detail: impl std::fmt::Display) -> LabError {
     LabError::ResourceLimit {
         detail: format!("Online expert research: {detail}"),
-    }
-}
-
-pub fn parse_online_expert_method(name: &str) -> Result<OnlineExpertMethod, LabError> {
-    match name {
-        "fixed_share" => Ok(OnlineExpertMethod::FixedShare),
-        "discounted_mwu" => Ok(OnlineExpertMethod::DiscountedMwu),
-        other => Err(invalid(format!(
-            "unknown online expert method {other:?}; expected 'fixed_share' or 'discounted_mwu'"
-        ))),
-    }
-}
-
-pub fn online_expert_method_str(method: OnlineExpertMethod) -> &'static str {
-    match method {
-        OnlineExpertMethod::FixedShare => "fixed_share",
-        OnlineExpertMethod::DiscountedMwu => "discounted_mwu",
-    }
-}
-
-pub fn parse_online_loss_kind(name: &str) -> Result<OnlineLossKind, LabError> {
-    match name {
-        "rank_ic" => Ok(OnlineLossKind::RankIc),
-        other => Err(invalid(format!(
-            "unknown online expert loss {other:?}; expected 'rank_ic'"
-        ))),
-    }
-}
-
-pub fn online_loss_kind_str(loss: OnlineLossKind) -> &'static str {
-    match loss {
-        OnlineLossKind::RankIc => "rank_ic",
     }
 }
 
@@ -254,79 +223,6 @@ fn resolve_expert_names(
     }
 }
 
-fn build_expert_planes(
-    factors: &[&FactorValueRecord],
-    resolved_mask: Option<&[bool]>,
-    n_dates: usize,
-    n_assets: usize,
-    transform: FeatureTransformKind,
-) -> (Vec<Vec<f64>>, Vec<bool>, Vec<Option<MissingReason>>) {
-    let cells = n_dates * n_assets;
-    let mut cell_missing: Vec<Option<MissingReason>> = vec![None; cells];
-    let mut active_mask: Vec<bool> = vec![true; cells];
-
-    for (cell, (miss_slot, active_slot)) in cell_missing
-        .iter_mut()
-        .zip(active_mask.iter_mut())
-        .enumerate()
-        .take(cells)
-    {
-        if let Some(m) = resolved_mask
-            && !m.get(cell).copied().unwrap_or(false)
-        {
-            *miss_slot = Some(MissingReason::NotInUniverse);
-            *active_slot = false;
-            continue;
-        }
-        if factors.iter().any(|f| {
-            f.panel()
-                .missing
-                .get(cell)
-                .is_some_and(|r| *r == Some(MissingReason::NotTradable))
-        }) {
-            *miss_slot = Some(MissingReason::NotTradable);
-            *active_slot = false;
-        } else if factors.iter().any(|f| {
-            f.panel()
-                .missing
-                .get(cell)
-                .is_some_and(|r| *r == Some(MissingReason::NotInUniverse))
-        }) {
-            *miss_slot = Some(MissingReason::NotInUniverse);
-            *active_slot = false;
-        }
-    }
-
-    let mut planes: Vec<Vec<f64>> = Vec::with_capacity(factors.len());
-    for factor in factors {
-        let f_vals = factor.values();
-        let f_miss = &factor.panel().missing;
-        let mut plane = vec![f64::NAN; cells];
-        if n_assets > 0 {
-            for (d, row) in plane.chunks_exact_mut(n_assets).enumerate().take(n_dates) {
-                let row_off = d * n_assets;
-                for (a, slot) in row.iter_mut().enumerate().take(n_assets) {
-                    let cell = row_off + a;
-                    let is_active = active_mask.get(cell).copied().unwrap_or(false);
-                    let not_missing = f_miss.get(cell).is_some_and(Option::is_none);
-                    if is_active && not_missing {
-                        *slot = f_vals
-                            .get(cell)
-                            .copied()
-                            .flatten()
-                            .filter(|v| v.is_finite())
-                            .unwrap_or(f64::NAN);
-                    }
-                }
-                transform_cs_row_in_place(row, transform);
-            }
-        }
-        planes.push(plane);
-    }
-
-    (planes, active_mask, cell_missing)
-}
-
 impl AlfarsLab {
     /// Strictly causal PIT Online Expert Stacking (`Fixed-Share` / `Discounted-MWU`)
     /// over `K >= 1` lagged `FactorValueRecord` expert score panels (`AF-132`).
@@ -385,8 +281,23 @@ impl AlfarsLab {
 
         let (start_idx, score_start, score_end) = match inference_window {
             Some(inf_win) => {
-                let (fit_start, _fit_end, inf_start, inf_end) =
-                    resolve_walkforward_windows(&dates, fit_window, inf_win, cutoff_date)?;
+                let WalkForwardBounds {
+                    fit_start,
+                    inf_start,
+                    inf_end,
+                    ..
+                } = resolve_walkforward_windows(&dates, fit_window, inf_win)
+                    .map_err(LabError::Strat)?;
+                if let Some(cut) = cutoff_date
+                    && dates[inf_end] > TradingDate::from(cut)
+                {
+                    return Err(LabError::Lookahead {
+                        detail: format!(
+                            "resolved inference_window end {:?} exceeds Lab research cutoff {:?}",
+                            dates[inf_end], cut
+                        ),
+                    });
+                }
                 (fit_start, inf_start, inf_end)
             }
             None => {
@@ -470,13 +381,14 @@ impl AlfarsLab {
         config.validate().map_err(LabError::Strat)?;
 
         let expert_names = resolve_expert_names(factors, options.feature_names.as_deref());
+        let panel_views = factor_panel_views(factors);
         let (expert_planes, active_mask, cell_missing_run) = build_expert_planes(
-            factors,
+            &panel_views,
             resolved_mask.as_deref(),
             run_dates,
-            n_assets,
             options.feature_transform,
-        );
+        )
+        .map_err(LabError::Strat)?;
         let expert_slices: Vec<&[f64]> = expert_planes.iter().map(Vec::as_slice).collect();
         let label_plane: Vec<f64> = evaluated_label
             .evidence
@@ -560,68 +472,21 @@ impl AlfarsLab {
         }
 
         // Compute summary diagnostics over the active scored range `score_start..=score_end`.
-        let final_w_slice = out
-            .weights
-            .get(score_end * n_experts..(score_end + 1) * n_experts)
-            .unwrap_or_default();
-        let final_weights: BTreeMap<String, f64> = expert_names
-            .iter()
-            .cloned()
-            .zip(final_w_slice.iter().copied())
-            .collect();
-
-        let mut neff_sum = 0.0;
-        let mut neff_cnt = 0usize;
-        let mut min_n_eff = f64::INFINITY;
-        for &val in out.n_eff.get(score_start..=score_end).unwrap_or_default() {
-            if val.is_finite() {
-                neff_sum += val;
-                neff_cnt += 1;
-                if val < min_n_eff {
-                    min_n_eff = val;
-                }
-            }
-        }
-        let mean_n_eff = if neff_cnt > 0 {
-            neff_sum / (neff_cnt as f64)
-        } else {
-            f64::NAN
-        };
-        if neff_cnt == 0 {
-            min_n_eff = f64::NAN;
-        }
-
-        let mut to_sum = 0.0;
-        let mut to_cnt = 0usize;
-        for t in (score_start + 1)..=score_end {
-            let Some(prev) = out.weights.get((t - 1) * n_experts..t * n_experts) else {
-                continue;
-            };
-            let Some(cur) = out.weights.get(t * n_experts..(t + 1) * n_experts) else {
-                continue;
-            };
-            if prev.iter().all(|v| v.is_finite()) && cur.iter().all(|v| v.is_finite()) {
-                let l1: f64 = prev
-                    .iter()
-                    .zip(cur.iter())
-                    .map(|(a, b)| (b - a).abs())
-                    .sum();
-                to_sum += 0.5 * l1;
-                to_cnt += 1;
-            }
-        }
-        let weight_turnover = if to_cnt > 0 {
-            to_sum / (to_cnt as f64)
-        } else {
-            0.0
-        };
+        let OnlineExpertSummary {
+            final_weights: final_w_vec,
+            mean_n_eff,
+            min_n_eff,
+            weight_turnover,
+        } = out.summarize(score_start, score_end);
+        let final_weights: BTreeMap<String, f64> =
+            expert_names.iter().cloned().zip(final_w_vec).collect();
 
         let parameters = serde_json::json!({
-            "method": online_expert_method_str(config.method),
+            "method": config.method.as_str(),
             "eta": config.eta,
             "alpha_share": config.alpha_share,
             "discount": config.discount,
-            "loss": online_loss_kind_str(config.loss),
+            "loss": config.loss.as_str(),
             "min_obs": config.min_obs,
             "post_zscore": config.post_zscore,
             "feature_transform": options.feature_transform.as_str(),
@@ -753,13 +618,14 @@ impl AlfarsLab {
 
         let hist_dates = as_of_idx + 1;
         let hist_cells = hist_dates * n_assets;
+        let panel_views = factor_panel_views(factors);
         let (expert_planes, active_mask, _) = build_expert_planes(
-            factors,
+            &panel_views,
             resolved_mask.as_deref(),
             hist_dates,
-            n_assets,
             options.feature_transform,
-        );
+        )
+        .map_err(LabError::Strat)?;
         let expert_slices: Vec<&[f64]> = expert_planes.iter().map(Vec::as_slice).collect();
         let label_plane: Vec<f64> = evaluated_label
             .evidence
@@ -772,7 +638,13 @@ impl AlfarsLab {
             .collect();
 
         // Live inference at close of `as_of_idx` targets next-day execution `t_exec = as_of_idx + 1`.
-        let (weights, n_eff, n_updates) = live_weights_as_of(
+        let raw_live_slices: Vec<&[f64]> = raw_as_of_features.iter().map(Vec::as_slice).collect();
+        let LiveOnlineExpertOutcome {
+            scores: live_scores,
+            weights,
+            n_eff,
+            n_updates,
+        } = score_online_expert_live_row(
             &expert_slices,
             &label_plane,
             Some(&active_mask),
@@ -780,30 +652,12 @@ impl AlfarsLab {
             n_assets,
             start_idx,
             as_of_idx + 1,
+            &raw_live_slices,
+            live_mask_row,
+            options.feature_transform,
             &config,
         )
         .map_err(LabError::Strat)?;
-
-        let transformed_rows: Vec<Vec<f64>> = raw_as_of_features
-            .iter()
-            .map(|row| {
-                let mut buf: Vec<f64> = row
-                    .iter()
-                    .enumerate()
-                    .map(|(a, &v)| {
-                        let active =
-                            live_mask_row.is_none_or(|m| m.get(a).copied().unwrap_or(false));
-                        if active && v.is_finite() { v } else { f64::NAN }
-                    })
-                    .collect();
-                transform_cs_row_in_place(&mut buf, options.feature_transform);
-                buf
-            })
-            .collect();
-        let row_slices: Vec<&[f64]> = transformed_rows.iter().map(Vec::as_slice).collect();
-        let live_scores =
-            predict_online_live_row(&row_slices, &weights, live_mask_row, config.post_zscore)
-                .map_err(LabError::Strat)?;
 
         Ok((live_scores, weights, n_eff, n_updates))
     }

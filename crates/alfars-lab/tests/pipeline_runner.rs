@@ -13,7 +13,7 @@ use chrono::{Datelike, Duration, NaiveDate};
 use alfars_data::panel::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
 use alfars_lab::AlfarsLab;
 use alfars_lab::dataspec::{DirectLabOptions, cutoff_date_to_timestamp};
-use alfars_lab::live_predict::{LiveRefitMode, UnknownInitialPolicy};
+use alfars_lab::live_predict::UnknownInitialPolicy;
 use alfars_lab::pipeline::{LinearSpec, ModelSpec, PipelineSpec, UniverseSpecDto};
 use alfars_lab::pipeline_runner::{
     PipelineBookConfig, PipelineLiveOptions, PipelineRunOptions, PipelineRunner, PseudoProdRequest,
@@ -24,6 +24,7 @@ use alfars_lab::research_opt::{
     ResearchCovModel, ResearchOptMode, ResearchOptSolver, ResearchOptSpec,
 };
 use alfars_lab::t2_weights::format_ymd;
+use alfars_strat::LiveRefitMode;
 
 /// Build a deterministic synthetic business-day calendar.
 fn synthetic_business_dates(start: NaiveDate, count: usize) -> Vec<NaiveDate> {

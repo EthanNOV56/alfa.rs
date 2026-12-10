@@ -10,10 +10,14 @@
 //! Truncating the panel at any intermediate date `T_cut` produces bit-identical weights,
 //! `n_eff`, and scores on all dates `t < T_cut`.
 
+use alfars_contracts::market::missing::MissingReason;
 use serde::{Deserialize, Serialize};
 
 use crate::error::StratError;
-use crate::preprocess::{FeatureTransformKind, transform_cs_row_in_place};
+use crate::preprocess::{
+    FactorPanelView, FeatureTransformKind, ImputePolicy, transform_and_impute_cs_row,
+    transform_cs_row_in_place,
+};
 
 fn invalid(detail: impl Into<String>) -> StratError {
     StratError::InvalidRequest {
@@ -34,6 +38,25 @@ pub enum OnlineExpertMethod {
     DiscountedMwu,
 }
 
+impl OnlineExpertMethod {
+    pub fn parse(raw: &str) -> Result<Self, StratError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fixed_share" | "fixedshare" => Ok(Self::FixedShare),
+            "discounted_mwu" | "dmwu" | "mwu" => Ok(Self::DiscountedMwu),
+            _ => Err(invalid(format!(
+                "unknown online expert method {raw:?}; expected 'fixed_share' or 'discounted_mwu'"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FixedShare => "fixed_share",
+            Self::DiscountedMwu => "discounted_mwu",
+        }
+    }
+}
+
 /// Cross-sectional realized loss function for online expert updates (AF-132).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +64,23 @@ pub enum OnlineLossKind {
     /// Bounded continuous Rank-IC loss: `l_{s,k} = 0.5 * (1 - SpearmanRankIC(expert_k[s], y[s])) in [0, 1]`.
     #[default]
     RankIc,
+}
+
+impl OnlineLossKind {
+    pub fn parse(raw: &str) -> Result<Self, StratError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rank_ic" | "spearman" => Ok(Self::RankIc),
+            _ => Err(invalid(format!(
+                "unknown online expert loss {raw:?}; expected 'rank_ic'"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RankIc => "rank_ic",
+        }
+    }
 }
 
 /// Configuration for the strictly causal PIT online expert stacking kernel.
@@ -115,6 +155,203 @@ pub struct OnlineExpertOutput {
     pub n_eff: Vec<f64>,
     /// Number of valid realized PIT dates applied as updates.
     pub n_updates: usize,
+}
+
+/// Summary diagnostics over an active scored range `[score_start, score_end]` of an
+/// [`OnlineExpertOutput`] weight trajectory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnlineExpertSummary {
+    pub final_weights: Vec<f64>,
+    pub mean_n_eff: f64,
+    pub min_n_eff: f64,
+    pub weight_turnover: f64,
+}
+
+impl OnlineExpertOutput {
+    /// Summarize final weights, effective expert count (`N_eff`), and average 1-way daily
+    /// weight turnover across the inclusive date range `[score_start, score_end]`.
+    pub fn summarize(&self, score_start: usize, score_end: usize) -> OnlineExpertSummary {
+        let n_dates = self.n_eff.len();
+        let n_experts = self.weights.len().checked_div(n_dates).unwrap_or(0);
+        if n_dates == 0 || score_start > score_end || score_end >= n_dates {
+            return OnlineExpertSummary {
+                final_weights: Vec::new(),
+                mean_n_eff: f64::NAN,
+                min_n_eff: f64::NAN,
+                weight_turnover: 0.0,
+            };
+        }
+
+        let final_weights = self
+            .weights
+            .get(score_end * n_experts..(score_end + 1) * n_experts)
+            .unwrap_or_default()
+            .to_vec();
+
+        let mut neff_sum = 0.0;
+        let mut neff_cnt = 0usize;
+        let mut min_n_eff = f64::INFINITY;
+        for &val in self.n_eff.get(score_start..=score_end).unwrap_or_default() {
+            if val.is_finite() {
+                neff_sum += val;
+                neff_cnt += 1;
+                if val < min_n_eff {
+                    min_n_eff = val;
+                }
+            }
+        }
+        let mean_n_eff = if neff_cnt > 0 {
+            neff_sum / (neff_cnt as f64)
+        } else {
+            f64::NAN
+        };
+        if neff_cnt == 0 {
+            min_n_eff = f64::NAN;
+        }
+
+        let mut to_sum = 0.0;
+        let mut to_cnt = 0usize;
+        if n_experts > 0 && score_start < score_end {
+            for t in (score_start + 1)..=score_end {
+                let Some(prev) = self.weights.get((t - 1) * n_experts..t * n_experts) else {
+                    continue;
+                };
+                let Some(cur) = self.weights.get(t * n_experts..(t + 1) * n_experts) else {
+                    continue;
+                };
+                if prev.iter().all(|v| v.is_finite()) && cur.iter().all(|v| v.is_finite()) {
+                    let l1: f64 = prev
+                        .iter()
+                        .zip(cur.iter())
+                        .map(|(a, b)| (b - a).abs())
+                        .sum();
+                    to_sum += 0.5 * l1;
+                    to_cnt += 1;
+                }
+            }
+        }
+        let weight_turnover = if to_cnt > 0 {
+            to_sum / (to_cnt as f64)
+        } else {
+            0.0
+        };
+
+        OnlineExpertSummary {
+            final_weights,
+            mean_n_eff,
+            min_n_eff,
+            weight_turnover,
+        }
+    }
+}
+
+/// Result of single-step causal online-expert live prediction (`AF-132`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveOnlineExpertOutcome {
+    /// Combined cross-sectional score row for `as_of` (length `n_assets`).
+    pub scores: Vec<f64>,
+    /// Causal PIT expert weights active for the live execution session (length `n_experts`).
+    pub weights: Vec<f64>,
+    /// Effective number of experts `1 / sum_k(w_k^2)`.
+    pub n_eff: f64,
+    /// Number of realized PIT dates applied as updates.
+    pub n_updates: usize,
+}
+
+/// Assemble cross-sectionally transformed dense expert planes, unified boolean active mask,
+/// and per-cell missing provenance from zero-copy [`FactorPanelView`] slices over the leading
+/// `run_dates` sessions.
+#[allow(
+    clippy::type_complexity,
+    reason = "build_expert_planes returns the 3-tuple (planes, active_mask, cell_missing) specified in linear-and-online.md"
+)]
+pub fn build_expert_planes(
+    panels: &[FactorPanelView<'_>],
+    resolved_mask: Option<&[bool]>,
+    run_dates: usize,
+    transform: FeatureTransformKind,
+) -> Result<(Vec<Vec<f64>>, Vec<bool>, Vec<Option<MissingReason>>), StratError> {
+    let first = panels
+        .first()
+        .ok_or_else(|| invalid("build_expert_planes requires at least one factor panel"))?;
+    let full_cells = first.validate()?;
+    for panel in panels.iter().skip(1) {
+        panel.validate()?;
+        if panel.dates != first.dates || panel.instruments != first.instruments {
+            return Err(invalid("build_expert_planes factor panel axes differ"));
+        }
+    }
+    let n_dates = first.dates.len();
+    let n_assets = first.instruments.len();
+    if run_dates > n_dates {
+        return Err(invalid(format!(
+            "build_expert_planes run_dates {run_dates} exceeds panel dates {n_dates}"
+        )));
+    }
+    let cells = run_dates
+        .checked_mul(n_assets)
+        .ok_or_else(|| invalid("build_expert_planes dimensions overflow"))?;
+    if let Some(m) = resolved_mask
+        && m.len() != cells
+        && m.len() != full_cells
+    {
+        return Err(invalid(format!(
+            "build_expert_planes mask length {} != run cells ({cells}) or panel cells ({full_cells})",
+            m.len()
+        )));
+    }
+
+    let mut cell_missing: Vec<Option<MissingReason>> = vec![None; cells];
+    let mut active_mask: Vec<bool> = vec![true; cells];
+    for (cell, (miss_slot, active_slot)) in cell_missing
+        .iter_mut()
+        .zip(active_mask.iter_mut())
+        .enumerate()
+        .take(cells)
+    {
+        if let Some(m) = resolved_mask
+            && !m.get(cell).copied().unwrap_or(false)
+        {
+            *miss_slot = Some(MissingReason::NotInUniverse);
+            *active_slot = false;
+            continue;
+        }
+        if panels
+            .iter()
+            .any(|panel| panel.missing[cell] == Some(MissingReason::NotTradable))
+        {
+            *miss_slot = Some(MissingReason::NotTradable);
+            *active_slot = false;
+        } else if panels
+            .iter()
+            .any(|panel| panel.missing[cell] == Some(MissingReason::NotInUniverse))
+        {
+            *miss_slot = Some(MissingReason::NotInUniverse);
+            *active_slot = false;
+        }
+    }
+
+    let mut planes: Vec<Vec<f64>> = Vec::with_capacity(panels.len());
+    for panel in panels {
+        let f_vals = panel.values;
+        let f_miss = panel.missing;
+        let mut plane = vec![f64::NAN; cells];
+        if n_assets > 0 {
+            for (d, row) in plane.chunks_exact_mut(n_assets).enumerate().take(run_dates) {
+                let row_off = d * n_assets;
+                for (a, slot) in row.iter_mut().enumerate().take(n_assets) {
+                    let cell = row_off + a;
+                    if active_mask[cell] && f_miss[cell].is_none() {
+                        *slot = f_vals[cell].filter(|v| v.is_finite()).unwrap_or(f64::NAN);
+                    }
+                }
+                transform_cs_row_in_place(row, transform);
+            }
+        }
+        planes.push(plane);
+    }
+
+    Ok((planes, active_mask, cell_missing))
 }
 
 fn average_ranks(values: &[f64]) -> Vec<f64> {
@@ -545,6 +782,90 @@ pub fn predict_online_live_row(
     Ok(out)
 }
 
+/// Unified single-step causal online-expert live inference (`AF-132`).
+///
+/// Computes strictly causal PIT expert weights for execution session `t_exec_idx` from
+/// pre-transformed `hist_experts` (e.g. from [`build_expert_planes`]), transforms
+/// `raw_live_expert_rows` with `live_transform` (and `ImputePolicy::Drop`), and scores
+/// the bar-`as_of` cross-section bit-identically with [`run_online_expert`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "unified live online-expert scoring takes historical panels, labels, masks, shape, indices, raw live rows, transform, and config"
+)]
+pub fn score_online_expert_live_row(
+    hist_experts: &[&[f64]],
+    hist_labels: &[f64],
+    hist_mask: Option<&[bool]>,
+    n_hist_dates: usize,
+    n_assets: usize,
+    start_idx: usize,
+    t_exec_idx: usize,
+    raw_live_expert_rows: &[&[f64]],
+    live_mask: Option<&[bool]>,
+    live_transform: FeatureTransformKind,
+    config: &OnlineExpertConfig,
+) -> Result<LiveOnlineExpertOutcome, StratError> {
+    if hist_experts.is_empty() || hist_experts.len() != raw_live_expert_rows.len() {
+        return Err(invalid(format!(
+            "score_online_expert_live_row: expert count mismatch (hist={}, live={})",
+            hist_experts.len(),
+            raw_live_expert_rows.len()
+        )));
+    }
+    for (k, row) in raw_live_expert_rows.iter().enumerate() {
+        if row.len() != n_assets {
+            return Err(invalid(format!(
+                "score_online_expert_live_row: raw_live_expert_rows[{k}] length {} != expected {n_assets}",
+                row.len()
+            )));
+        }
+    }
+    if let Some(m) = live_mask
+        && m.len() != n_assets
+    {
+        return Err(invalid(format!(
+            "score_online_expert_live_row: live_mask length {} != expected {n_assets}",
+            m.len()
+        )));
+    }
+
+    let (weights, n_eff, n_updates) = live_weights_as_of(
+        hist_experts,
+        hist_labels,
+        hist_mask,
+        n_hist_dates,
+        n_assets,
+        start_idx,
+        t_exec_idx,
+        config,
+    )?;
+
+    let scores = if live_transform == FeatureTransformKind::None {
+        predict_online_live_row(
+            raw_live_expert_rows,
+            &weights,
+            live_mask,
+            config.post_zscore,
+        )?
+    } else {
+        let transformed_live: Vec<Vec<f64>> = raw_live_expert_rows
+            .iter()
+            .map(|row| {
+                transform_and_impute_cs_row(row, live_mask, live_transform, ImputePolicy::Drop)
+            })
+            .collect();
+        let live_refs: Vec<&[f64]> = transformed_live.iter().map(Vec::as_slice).collect();
+        predict_online_live_row(&live_refs, &weights, live_mask, config.post_zscore)?
+    };
+
+    Ok(LiveOnlineExpertOutcome {
+        scores,
+        weights,
+        n_eff,
+        n_updates,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,5 +1177,151 @@ mod tests {
         // End of Regime 2 (t=39): expert 1 dominates (> 0.95) and N_eff concentrated near 1.0
         assert!(out.weights[39 * 2 + 1] > 0.95);
         assert!(out.n_eff[39] < 1.15);
+    }
+
+    #[test]
+    fn parse_summarize_build_planes_and_unified_live_row_parity() {
+        use alfars_core::ids::InstrumentId;
+        use alfars_core::time::TradingDate;
+
+        // Parse & format methods/losses
+        assert_eq!(
+            OnlineExpertMethod::parse("fixed_share").unwrap(),
+            OnlineExpertMethod::FixedShare
+        );
+        assert_eq!(
+            OnlineExpertMethod::parse(" DMWU ").unwrap(),
+            OnlineExpertMethod::DiscountedMwu
+        );
+        assert_eq!(OnlineExpertMethod::FixedShare.as_str(), "fixed_share");
+        assert_eq!(OnlineExpertMethod::DiscountedMwu.as_str(), "discounted_mwu");
+        assert!(OnlineExpertMethod::parse("bogus").is_err());
+
+        assert_eq!(
+            OnlineLossKind::parse("rank_ic").unwrap(),
+            OnlineLossKind::RankIc
+        );
+        assert_eq!(
+            OnlineLossKind::parse("Spearman").unwrap(),
+            OnlineLossKind::RankIc
+        );
+        assert_eq!(OnlineLossKind::RankIc.as_str(), "rank_ic");
+        assert!(OnlineLossKind::parse("mse").is_err());
+
+        // Build expert planes + run batch vs unified live scoring parity
+        let n_dates = 8;
+        let n_assets = 6;
+        let dates: Vec<TradingDate> = (0..n_dates)
+            .map(|i| TradingDate::from_days(19_800 + i as u64))
+            .collect();
+        let instruments: Vec<InstrumentId> = (1..=n_assets as u64).map(InstrumentId).collect();
+
+        let mut e0_vals = Vec::with_capacity(n_dates * n_assets);
+        let mut e1_vals = Vec::with_capacity(n_dates * n_assets);
+        let mut labels = Vec::with_capacity(n_dates * n_assets);
+        let mut mask = vec![true; n_dates * n_assets];
+        for t in 0..n_dates {
+            for a in 0..n_assets {
+                let x = (a as f64) + 0.1 * (t as f64);
+                e0_vals.push(Some(x));
+                e1_vals.push(Some(-x));
+                labels.push(x);
+            }
+            mask[t * n_assets + (n_assets - 1)] = t % 2 == 0;
+        }
+        let miss = vec![None; n_dates * n_assets];
+        let panels = [
+            FactorPanelView {
+                dates: &dates,
+                instruments: &instruments,
+                values: &e0_vals,
+                missing: &miss,
+            },
+            FactorPanelView {
+                dates: &dates,
+                instruments: &instruments,
+                values: &e1_vals,
+                missing: &miss,
+            },
+        ];
+
+        let (planes, active_mask, cell_missing) =
+            build_expert_planes(&panels, Some(&mask), n_dates, FeatureTransformKind::CsRank)
+                .unwrap();
+        assert_eq!(planes.len(), 2);
+        assert_eq!(
+            cell_missing[n_assets + (n_assets - 1)],
+            Some(MissingReason::NotInUniverse)
+        );
+        assert!(!active_mask[n_assets + (n_assets - 1)]);
+
+        let cfg = OnlineExpertConfig {
+            method: OnlineExpertMethod::FixedShare,
+            eta: 1.5,
+            alpha_share: 0.05,
+            discount: 0.95,
+            loss: OnlineLossKind::RankIc,
+            purge_gap: 2,
+            min_obs: 4,
+            post_zscore: true,
+        };
+        let plane_refs: Vec<&[f64]> = planes.iter().map(Vec::as_slice).collect();
+        let batch = run_online_expert(
+            &plane_refs,
+            &labels,
+            Some(&active_mask),
+            n_dates,
+            n_assets,
+            0,
+            &cfg,
+        )
+        .unwrap();
+
+        // Summarize checks
+        let summary = batch.summarize(2, n_dates - 1);
+        assert_eq!(summary.final_weights.len(), 2);
+        assert!((summary.final_weights.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!(summary.mean_n_eff.is_finite() && summary.min_n_eff <= summary.mean_n_eff);
+        assert!(summary.weight_turnover >= 0.0);
+
+        // Unified live scoring at t = n_dates - 1 using history 0..n_dates-1 matches batch row t bit-for-bit
+        let t_live = n_dates - 1;
+        let (hist_planes, hist_mask, _) =
+            build_expert_planes(&panels, Some(&mask), t_live, FeatureTransformKind::CsRank)
+                .unwrap();
+        let hist_refs: Vec<&[f64]> = hist_planes.iter().map(Vec::as_slice).collect();
+        let raw_live_0: Vec<f64> = (0..n_assets)
+            .map(|a| e0_vals[t_live * n_assets + a].unwrap_or(f64::NAN))
+            .collect();
+        let raw_live_1: Vec<f64> = (0..n_assets)
+            .map(|a| e1_vals[t_live * n_assets + a].unwrap_or(f64::NAN))
+            .collect();
+        let live_mask_row = &mask[t_live * n_assets..(t_live + 1) * n_assets];
+
+        let outcome = score_online_expert_live_row(
+            &hist_refs,
+            &labels[..t_live * n_assets],
+            Some(&hist_mask),
+            t_live,
+            n_assets,
+            0,
+            t_live,
+            &[&raw_live_0, &raw_live_1],
+            Some(live_mask_row),
+            FeatureTransformKind::CsRank,
+            &cfg,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.weights, summary.final_weights);
+        assert_eq!(outcome.n_eff.to_bits(), batch.n_eff[t_live].to_bits());
+        assert_eq!(outcome.n_updates, batch.n_updates);
+        for a in 0..n_assets {
+            assert_eq!(
+                outcome.scores[a].to_bits(),
+                batch.scores[t_live * n_assets + a].to_bits(),
+                "asset={a}"
+            );
+        }
     }
 }

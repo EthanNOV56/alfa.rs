@@ -8,17 +8,18 @@ use rayon::prelude::*;
 use super::records::FactorValueRecord;
 use super::strat_catalog_source::{CatalogInputs, CatalogSource};
 use super::strat_label::{
-    FitMode, build_walkforward_schedule, check_label_version_with_pool, evaluate_strat_label,
-    resolve_strat_mask, resolve_walkforward_windows,
+    check_label_version_with_pool, evaluate_strat_label, factor_panel_views, resolve_strat_mask,
 };
-use super::strat_linear_research::prepare_feature_matrix;
 use super::{AlfarsLab, LabError, StratPreview};
 use alfars_contracts::market::missing::MissingReason;
-use alfars_core::time::DateRange;
+use alfars_core::time::{DateRange, TradingDate};
 use alfars_diag::FactorLabelEvidence;
 use alfars_strat::{
-    FeatureTransformKind, LgbmTrainingDecl, PreviewMethod, ResearchLgbmParams, StratError,
-    fit_predict_research, post_zscore_plane,
+    FeatureTransformKind, FitMode, ImputePolicy, LgbmTrainingDecl, LiveRefitMode, PreviewMethod,
+    ResearchLgbmParams, StratError, WalkForwardBounds, WalkForwardWindow,
+    build_walkforward_schedule, fit_predict_research, post_zscore_plane, prepare_feature_matrix,
+    resolve_lgbm_monotone_constraints, resolve_live_refit_train_window,
+    resolve_walkforward_windows, transform_and_impute_cs_row,
 };
 
 #[path = "strat_factor_benchmarks.rs"]
@@ -695,57 +696,6 @@ fn resolve_lgbm_feature_names(
     }
 }
 
-fn resolve_lgbm_monotone_constraints(
-    named: Option<&BTreeMap<String, i8>>,
-    feature_names: &[String],
-    lgbm_params: &mut ResearchLgbmParams,
-) -> Result<(), LabError> {
-    if let Some(map) = named {
-        if lgbm_params.monotone_constraints.is_some() {
-            return Err(invalid(
-                "pass monotone_constraints either via ResearchLgbmOptions.monotone_constraints or lgbm_params['monotone_constraints'], not both",
-            ));
-        }
-        if map.is_empty() {
-            return Err(invalid(
-                "LightGBM monotone_constraints map must not be empty when specified",
-            ));
-        }
-        let mut resolved = vec![0_i8; feature_names.len()];
-        for (name, &dir) in map {
-            if !(-1..=1).contains(&dir) {
-                return Err(invalid(format!(
-                    "LightGBM monotone_constraints[{name:?}] must be in {{-1, 0, 1}} (got {dir})"
-                )));
-            }
-            let mut matched = false;
-            for (idx, fname) in feature_names.iter().enumerate() {
-                if fname == name {
-                    resolved[idx] = dir;
-                    matched = true;
-                }
-            }
-            if !matched {
-                return Err(invalid(format!(
-                    "LightGBM monotone_constraints references unknown feature {name:?} (available: {feature_names:?})"
-                )));
-            }
-        }
-        lgbm_params.monotone_constraints = Some(resolved);
-    }
-    if let Some(ref mc) = lgbm_params.monotone_constraints
-        && mc.len() != feature_names.len()
-    {
-        return Err(invalid(format!(
-            "LightGBM monotone_constraints length {} != feature count {}",
-            mc.len(),
-            feature_names.len()
-        )));
-    }
-    lgbm_params.validate().map_err(LabError::Strat)?;
-    Ok(())
-}
-
 fn invalid(detail: impl Into<String>) -> LabError {
     LabError::Strat(StratError::InvalidRequest {
         detail: detail.into(),
@@ -874,11 +824,13 @@ impl AlfarsLab {
             .ok_or_else(|| invalid("LightGBM research requires at least one factor"))?;
         let resolved_feature_names =
             resolve_lgbm_feature_names(factors, options.feature_names.as_deref());
-        resolve_lgbm_monotone_constraints(
-            options.monotone_constraints.as_ref(),
+        lgbm_params.monotone_constraints = resolve_lgbm_monotone_constraints(
             &resolved_feature_names,
-            &mut lgbm_params,
-        )?;
+            lgbm_params.monotone_constraints.as_deref(),
+            options.monotone_constraints.as_ref(),
+        )
+        .map_err(LabError::Strat)?;
+        lgbm_params.validate().map_err(LabError::Strat)?;
         let resolved_mask = resolve_strat_mask(
             self,
             first,
@@ -913,8 +865,23 @@ impl AlfarsLab {
             let days = ts.micros().saturating_sub(1) / 86_400_000_000;
             alfars_core::time::Date::from_days(days as u32)
         });
-        let (fit_start, _fit_end, inference_start, inference_end) =
-            resolve_walkforward_windows(&dates, fit_window, inference_window, cutoff_date)?;
+        let WalkForwardBounds {
+            fit_start,
+            inf_start: inference_start,
+            inf_end: inference_end,
+            ..
+        } = resolve_walkforward_windows(&dates, fit_window, inference_window)
+            .map_err(LabError::Strat)?;
+        if let Some(cut) = cutoff_date
+            && dates[inference_end] > TradingDate::from(cut)
+        {
+            return Err(LabError::Lookahead {
+                detail: format!(
+                    "resolved inference_window end {:?} exceeds Lab research cutoff {:?}",
+                    dates[inference_end], cut
+                ),
+            });
+        }
 
         let window_count = (inference_end - inference_start + 1).div_ceil(cadence_days);
         let model_bytes = if options.include_model_text {
@@ -992,16 +959,19 @@ impl AlfarsLab {
             options.fit_mode,
             options.rolling_window_days,
             effective_purge,
-        )?;
+        )
+        .map_err(LabError::Strat)?;
 
         // Pre-pack contiguous row-major feature matrix ONCE across all windows
         // (eliminates O(W * T * N * F) pointer chasing across separate factor vectors).
+        let panel_views = factor_panel_views(factors);
         let (x_all, cell_missing) = prepare_feature_matrix(
-            factors,
+            &panel_views,
             resolved_mask.as_deref(),
             options.feature_transform,
             None,
-        );
+        )
+        .map_err(LabError::Strat)?;
         let label_vals = &evaluated_label.evidence.panel.values;
 
         // Resolve Rayon parallelism across independent walk-forward windows.
@@ -1022,7 +992,12 @@ impl AlfarsLab {
             &x_all[fit_start * assets * features..inference_start * assets * features];
 
         let run_window = |w_idx: usize,
-                          (tr_s, tr_e, inf_s, inf_e): (usize, usize, usize, usize)|
+                          WalkForwardWindow {
+                              train_start: tr_s,
+                              train_end: tr_e,
+                              inf_start: inf_s,
+                              inf_end: inf_e,
+                          }: WalkForwardWindow|
          -> Result<
             (
                 usize,
@@ -1222,7 +1197,7 @@ impl AlfarsLab {
         fit_window: Option<DateRange>,
         cadence_days: usize,
         n_estimators: usize,
-        refit_mode: crate::live_predict::LiveRefitMode,
+        refit_mode: LiveRefitMode,
         options: ResearchLgbmOptions,
         max_task_allocation_bytes: usize,
     ) -> Result<Vec<f64>, LabError> {
@@ -1249,11 +1224,13 @@ impl AlfarsLab {
             .map_err(LabError::Strat)?;
         let resolved_feature_names =
             resolve_lgbm_feature_names(factors, options.feature_names.as_deref());
-        resolve_lgbm_monotone_constraints(
-            options.monotone_constraints.as_ref(),
+        lgbm_params.monotone_constraints = resolve_lgbm_monotone_constraints(
             &resolved_feature_names,
-            &mut lgbm_params,
-        )?;
+            lgbm_params.monotone_constraints.as_deref(),
+            options.monotone_constraints.as_ref(),
+        )
+        .map_err(LabError::Strat)?;
+        lgbm_params.validate().map_err(LabError::Strat)?;
         if !options.lgbm_params.contains_key("num_threads") {
             let requested_threads = options.max_threads.or_else(|| self.budget_max_threads());
             let workers = parallel::Workers::resolve(requested_threads, true)?;
@@ -1284,7 +1261,7 @@ impl AlfarsLab {
             data_budget,
         )?;
         let effective_purge = evaluated_label.effective_purge_sessions;
-        let (tr_s, tr_e) = crate::strat_label::resolve_live_refit_train_window(
+        let (tr_s, tr_e) = resolve_live_refit_train_window(
             &dates,
             as_of_idx,
             fit_window,
@@ -1293,14 +1270,17 @@ impl AlfarsLab {
             options.rolling_window_days,
             effective_purge,
             refit_mode,
-        )?;
+        )
+        .map_err(LabError::Strat)?;
 
+        let panel_views = factor_panel_views(factors);
         let (x_all, cell_missing) = prepare_feature_matrix(
-            factors,
+            &panel_views,
             resolved_mask.as_deref(),
             options.feature_transform,
             None,
-        );
+        )
+        .map_err(LabError::Strat)?;
         let label_vals = &evaluated_label.evidence.panel.values;
 
         let tr_cell_start = tr_s * assets;
@@ -1343,11 +1323,11 @@ impl AlfarsLab {
         let transformed: Vec<Vec<f64>> = raw_as_of_features
             .iter()
             .map(|f| {
-                crate::live_predict::transform_live_feature_row(
+                transform_and_impute_cs_row(
                     f,
                     live_mask_row,
                     options.feature_transform,
-                    alfars_strat::ImputePolicy::Drop,
+                    ImputePolicy::Drop,
                 )
             })
             .collect();

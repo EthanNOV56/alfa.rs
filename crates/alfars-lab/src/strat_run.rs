@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use alfars_contracts::alpha::signal::SignalValues;
 use alfars_core::codec::canonical_json::canonical_json_exact_len;
 use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
-use alfars_core::time::{Date, DateRange, ResearchCutoff, Timestamp, TradingDate};
+use alfars_core::time::{DateRange, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::legacy::research::LabelMissingReason;
 use alfars_diag::{DiagEngine, StratBenchmarkComparison, StratBenchmarkComparisonInput};
 use alfars_persistence::{Checkpoint, CheckpointInsert, PersistenceError};
@@ -18,7 +18,7 @@ use alfars_strat::legacy::factor_warehouse::{
     StratTrainingLayout, SynthesisMethod, SynthesisVersionGovernance, WeightVersion,
     predict_lgbm_window, synthesize_owner_builtin, train_native_lightgbm_series,
 };
-use alfars_strat::{FactorPanelView, StratStage};
+use alfars_strat::{DateWalkForwardChunk, FactorPanelView, StratStage, walk_forward_windows};
 use sha2::{Digest, Sha256};
 
 use super::{AlfarsLab, LabError};
@@ -268,7 +268,8 @@ fn resource_schedule_dimensions(
                 request.fit_window,
                 request.inference_window,
                 training.cadence_days,
-            )?;
+            )
+            .map_err(strat_error)?;
             let maximum_fit_rows = maximum_walk_forward_fit_rows(dates, &windows)?;
             (maximum_fit_rows, windows.len())
         }
@@ -279,11 +280,11 @@ fn resource_schedule_dimensions(
 
 fn maximum_walk_forward_fit_rows(
     dates: &[TradingDate],
-    windows: &[(DateRange, DateRange, usize)],
+    windows: &[DateWalkForwardChunk],
 ) -> Result<usize, LabError> {
     windows
         .iter()
-        .map(|(training_window, _, _)| selected_rows(dates, *training_window).len())
+        .map(|window| selected_rows(dates, window.training_window).len())
         .max()
         .ok_or_else(|| {
             strat_error(alfars_strat::StratError::InvalidRequest {
@@ -353,76 +354,6 @@ fn signal_values_exact(left: &SignalValues, right: &SignalValues) -> bool {
             .iter()
             .zip(&right.values)
             .all(|(left, right)| left.to_bits() == right.to_bits())
-}
-
-fn walk_forward_windows(
-    dates: &[TradingDate],
-    fit: DateRange,
-    inference: DateRange,
-    cadence: usize,
-) -> Result<Vec<(DateRange, DateRange, usize)>, LabError> {
-    let inference_rows = selected_rows(dates, inference);
-    if cadence == 0 || inference_rows.is_empty() {
-        return Err(strat_error(alfars_strat::StratError::InvalidRequest {
-            detail: "walk-forward cadence/window is empty".into(),
-        }));
-    }
-    let mut windows = Vec::new();
-    windows
-        .try_reserve_exact(inference_rows.len().div_ceil(cadence))
-        .map_err(|_| {
-            strat_error(alfars_strat::StratError::ResourceLimit {
-                requested: inference_rows.len() as u64,
-                limit: inference_rows.len().saturating_sub(1) as u64,
-                stage: StratStage::NativeTraining,
-            })
-        })?;
-    for chunk in inference_rows.chunks(cadence) {
-        let start = *chunk.first().ok_or_else(|| {
-            strat_error(alfars_strat::StratError::InvalidRequest {
-                detail: "empty walk-forward chunk".into(),
-            })
-        })?;
-        let end = *chunk.last().ok_or_else(|| {
-            strat_error(alfars_strat::StratError::InvalidRequest {
-                detail: "empty walk-forward chunk".into(),
-            })
-        })?;
-        if start == 0 {
-            return Err(strat_error(alfars_strat::StratError::InvalidRequest {
-                detail: "walk-forward training predecessor is absent".into(),
-            }));
-        }
-        let fit_end = Date::try_from(dates[start - 1]).map_err(|_| {
-            strat_error(alfars_strat::StratError::InvalidRequest {
-                detail: "walk-forward training end date is out of range".into(),
-            })
-        })?;
-        let inf_start = Date::try_from(dates[start]).map_err(|_| {
-            strat_error(alfars_strat::StratError::InvalidRequest {
-                detail: "walk-forward inference start date is out of range".into(),
-            })
-        })?;
-        let inf_end = Date::try_from(dates[end]).map_err(|_| {
-            strat_error(alfars_strat::StratError::InvalidRequest {
-                detail: "walk-forward inference end date is out of range".into(),
-            })
-        })?;
-        windows.push((
-            DateRange::new(fit.start(), fit_end).ok_or_else(|| {
-                strat_error(alfars_strat::StratError::InvalidRequest {
-                    detail: "walk-forward training range is invalid".into(),
-                })
-            })?,
-            DateRange::new(inf_start, inf_end).ok_or_else(|| {
-                strat_error(alfars_strat::StratError::InvalidRequest {
-                    detail: "walk-forward inference range is invalid".into(),
-                })
-            })?,
-            chunk.len(),
-        ));
-    }
-    Ok(windows)
 }
 
 fn label_missing_reason_tag(reason: LabelMissingReason) -> &'static str {
@@ -756,7 +687,8 @@ impl AlfarsLab {
                     expected.request.fit_window,
                     expected.request.inference_window,
                     training.cadence_days,
-                )?;
+                )
+                .map_err(strat_error)?;
                 let plan = derive_resource_plan(&replay, &expected.request)?;
                 let training_batch = materialize_training_batch(&replay, &expected.request, plan)?
                     .ok_or_else(|| {
@@ -790,8 +722,17 @@ impl AlfarsLab {
                 let mut combined_missing = Vec::new();
                 let mut combined_dates = Vec::new();
                 let mut predecessor = None;
-                for (ordinal, ((training_window, inference_window, _), artifact)) in
-                    windows.iter().zip(&series.windows).enumerate()
+                for (
+                    ordinal,
+                    (
+                        DateWalkForwardChunk {
+                            training_window,
+                            inference_window,
+                            ..
+                        },
+                        artifact,
+                    ),
+                ) in windows.iter().zip(&series.windows).enumerate()
                 {
                     let mut hyperparams = ModelHyperparams::new();
                     hyperparams.insert(
@@ -976,7 +917,8 @@ impl AlfarsLab {
                     expected.request.fit_window,
                     expected.request.inference_window,
                     training.cadence_days,
-                )?;
+                )
+                .map_err(strat_error)?;
                 series
                     .validate(
                         &record.preparation_id,
@@ -997,8 +939,17 @@ impl AlfarsLab {
                 let mut values = Vec::new();
                 let mut missing = Vec::new();
                 let mut predecessor = None;
-                for (ordinal, ((training_window, inference_window, _), artifact)) in
-                    windows.iter().zip(&series.windows).enumerate()
+                for (
+                    ordinal,
+                    (
+                        DateWalkForwardChunk {
+                            training_window,
+                            inference_window,
+                            ..
+                        },
+                        artifact,
+                    ),
+                ) in windows.iter().zip(&series.windows).enumerate()
                 {
                     let mut hyperparams = ModelHyperparams::new();
                     hyperparams.insert(
@@ -1496,7 +1447,8 @@ impl AlfarsLab {
                 record.request.fit_window,
                 record.request.inference_window,
                 training.cadence_days,
-            )?;
+            )
+            .map_err(strat_error)?;
             series
                 .validate(
                     &record.preparation_id,
@@ -1543,7 +1495,7 @@ impl AlfarsLab {
                     .any(|seen| seen.id == version.id)
                     || &version.model != model
                     || version.snapshot.code_commit != training.producer_code_hash()
-                    || version.snapshot.data_window != window.0
+                    || version.snapshot.data_window != window.training_window
                     || version.snapshot.seed != training.seed
                     || version.snapshot.framework_version != training.package_version
                     || !committed_json_string_map_matches(
@@ -1627,6 +1579,8 @@ impl AlfarsLab {
 mod tests {
     use std::collections::BTreeMap;
 
+    use alfars_core::time::Date;
+
     use super::*;
 
     #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -1704,10 +1658,22 @@ mod tests {
             2,
         )
         .unwrap();
-        assert_eq!(TradingDate::from(windows[0].0.end()), dates[2]);
-        assert_eq!(TradingDate::from(windows[0].1.start()), dates[3]);
-        assert_eq!(TradingDate::from(windows[1].0.end()), dates[4]);
-        assert_eq!(TradingDate::from(windows[1].1.start()), dates[5]);
+        assert_eq!(
+            TradingDate::from(windows[0].training_window.end()),
+            dates[2]
+        );
+        assert_eq!(
+            TradingDate::from(windows[0].inference_window.start()),
+            dates[3]
+        );
+        assert_eq!(
+            TradingDate::from(windows[1].training_window.end()),
+            dates[4]
+        );
+        assert_eq!(
+            TradingDate::from(windows[1].inference_window.start()),
+            dates[5]
+        );
     }
 
     #[test]
@@ -1731,9 +1697,9 @@ mod tests {
         assert!(
             windows
                 .iter()
-                .all(|(fit, inference, _)| fit.end() < inference.start())
+                .all(|w| w.training_window.end() < w.inference_window.start())
         );
-        assert_eq!(windows.iter().map(|(_, _, rows)| *rows).sum::<usize>(), 3);
+        assert_eq!(windows.iter().map(|w| w.inference_rows).sum::<usize>(), 3);
     }
 
     #[test]
@@ -1754,8 +1720,8 @@ mod tests {
             2,
         )
         .unwrap();
-        assert_eq!(selected_rows(&dates, windows[0].0).len(), 3);
-        assert_eq!(selected_rows(&dates, windows[1].0).len(), 5);
+        assert_eq!(selected_rows(&dates, windows[0].training_window).len(), 3);
+        assert_eq!(selected_rows(&dates, windows[1].training_window).len(), 5);
         assert_eq!(maximum_walk_forward_fit_rows(&dates, &windows).unwrap(), 5);
     }
 
@@ -1785,17 +1751,17 @@ mod tests {
             windows: windows
                 .iter()
                 .enumerate()
-                .map(|(ordinal, (training_window, inference_window, rows))| {
-                    alfars_strat::legacy::factor_warehouse::LgbmWindowArtifact {
+                .map(
+                    |(ordinal, w)| alfars_strat::legacy::factor_warehouse::LgbmWindowArtifact {
                         ordinal,
-                        training_window: *training_window,
-                        inference_window: *inference_window,
+                        training_window: w.training_window,
+                        inference_window: w.inference_window,
                         model_bytes: vec![ordinal as u8 + 1],
-                        predictions: vec![Some(ordinal as f64); rows * 2],
+                        predictions: vec![Some(ordinal as f64); w.inference_rows * 2],
                         feature_importance: vec![1.0, 2.0],
                         deterministic_fingerprint: String::new(),
-                    }
-                })
+                    },
+                )
                 .collect(),
             deterministic_fingerprint: String::new(),
         };
