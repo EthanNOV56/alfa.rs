@@ -27,7 +27,7 @@
     <img src="https://img.shields.io/badge/rust-edition%202024-orange.svg" alt="Rust Edition 2024"/>
   </a>
   <a href="#license">
-    <img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-yellow.svg" alt="License: MIT OR Apache-2.0"/>
+    <img src="https://img.shields.io/badge/License-AGPL%20v3-blue.svg" alt="License: AGPL-3.0-only"/>
   </a>
 </div>
 
@@ -243,4 +243,8 @@ Active Phase 2 priorities:
 
 ## License
 
-Dual-licensed under either **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)), at your option. See [NOTICE](NOTICE) for third-party attributions and public benchmark factor citations.
+Licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** — see [LICENSE](LICENSE) for the full text, and [NOTICE](NOTICE) for third-party permissive dependency attributions and public benchmark factor citations.
+
+- **Built for technology democratization**: `alfa.rs` is free and open-source for individual quants, researchers, students, and internal teams to run local or private research, backtesting, and trading — **using `alfa.rs` privately does not require you to open-source your own factors, strategies, or datasets**.
+- **Anti-black-box SaaS copyleft**: If you modify or integrate `alfa.rs` to provide a hosted platform, SaaS, or network service to external users, `AGPL-3.0-only` (including Section 13) requires you to make the complete Corresponding Source of that service available under the same license.
+- **Note on prior snapshots**: Historical releases published prior to this license change (`v0.5.0` and earlier) remain subject to the license under which they were originally distributed; all subsequent commits and releases are licensed exclusively under `AGPL-3.0-only`.

@@ -9,7 +9,7 @@ no-default-features = false
 feature-depth = 1
 
 # ---------------------------------------------------------------------------
-# 0. Open-Source License Compliance (Compatible with MIT OR Apache-2.0)
+# 0. Open-Source License Compliance (Permissive Third-Party Deps Compatible with AGPL-3.0-only)
 # ---------------------------------------------------------------------------
 [licenses]
 confidence-threshold = 0.8
@@ -27,6 +27,12 @@ allow = [
     "BSL-1.0",
     "Unicode-3.0",
 ]
+
+# Workspace crates (`publish = false`) are licensed under `AGPL-3.0-only`,
+# while third-party dependencies remain strictly limited to the permissive
+# allowlist above (all one-way compatible with AGPL-3.0-only).
+[licenses.private]
+ignore = true
 
 # ---------------------------------------------------------------------------
 # 1. Security Advisories, Unsoundness, Unmaintained & Yanked Crates (RustSec)

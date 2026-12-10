@@ -20,8 +20,8 @@
   <a href="https://pypi.org/project/alfars/">
     <img src="https://img.shields.io/pypi/pyversions/alfars.svg" alt="Python versions"/>
   </a>
-  <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/LICENSE-MIT">
-    <img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-yellow.svg" alt="License: MIT OR Apache-2.0"/>
+  <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/LICENSE">
+    <img src="https://img.shields.io/badge/License-AGPL%20v3-blue.svg" alt="License: AGPL-3.0-only"/>
   </a>
 </div>
 
@@ -118,4 +118,6 @@ assert audit.passed and audit.max_abs_diff == 0.0
 
 ## License
 
-Dual-licensed under either **MIT** or **Apache-2.0**, at your option. See [GitHub](https://github.com/EthanNOV56/alfa.rs) for `LICENSE-MIT`, `LICENSE-APACHE`, and `NOTICE`.
+Licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**. See [GitHub](https://github.com/EthanNOV56/alfa.rs) for `LICENSE` and `NOTICE`.
+
+Personal, academic, and internal private research/trading use does **not** require disclosing your private factors or strategies; if you wrap or integrate `alfa.rs` into a hosted/network service for external users, AGPL-3.0 requires providing the Corresponding Source under the same license.

@@ -28,7 +28,7 @@ members = [
 version = "0.5.0"
 edition = "2024"
 authors = ["EthanNOV56 <EthanNOV56@users.noreply.github.com>"]
-license = "MIT OR Apache-2.0"
+license = "AGPL-3.0-only"
 repository = "https://github.com/EthanNOV56/alfa.rs"
 
 [workspace.dependencies]

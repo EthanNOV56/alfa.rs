@@ -33,5 +33,6 @@ make test    # Rust unit/integration suites + Python oracle/policy/contract test
 ## Licensing of Contributions
 
 Unless you explicitly state otherwise, any contribution intentionally submitted
-for inclusion in `alfa.rs`, as defined in the Apache-2.0 license, shall be dual
-licensed under **MIT OR Apache-2.0**, without any additional terms or conditions.
+for inclusion in `alfa.rs` shall be licensed under the **GNU Affero General
+Public License v3.0 (`AGPL-3.0-only`)**, as set forth in [LICENSE](LICENSE),
+without any additional terms or conditions.
