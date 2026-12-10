@@ -28,6 +28,10 @@ use alfars_core::time::{
 use alfars_data::PanelPriceBasis;
 use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::universe::ShenwanLevel;
+use alfars_expr::kernels::cs::{
+    CsStandardizeMode, CsWinsorizeMode, FwlRowBasis, standardize_row_in_place,
+    winsorize_row_in_place,
+};
 
 use super::AlfarsLab;
 use super::error::LabError;
@@ -37,7 +41,6 @@ use super::scheduler::{LabDataEnv, factor_market_role};
 use super::strat_lgbm_research::parallel::{ResearchPool, Workers};
 use super::t2_weights::resolve_symbols;
 
-const MAD_NORMAL_SCALE: f64 = 1.4826;
 const POSTPROCESS_FIXED_SLACK_BYTES: u64 = 64 * 1024 * 1024;
 
 type PostprocessChunkOutput = (Vec<Option<f64>>, Vec<Option<MissingReason>>);
@@ -481,72 +484,6 @@ fn load_or_cache_context(
     Ok(ctx)
 }
 
-/// Exact quantile via linear interpolation on a sorted non-empty finite slice.
-fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
-    let n = sorted.len();
-    if n == 1 {
-        return sorted[0];
-    }
-    let pos = q.clamp(0.0, 1.0) * ((n - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(n - 1);
-    let frac = pos - (lo as f64);
-    sorted[lo] + frac * (sorted[hi] - sorted[lo])
-}
-
-/// Acklam's rational approximation to the standard normal inverse CDF $\Phi^{-1}(p)$.
-/// Maximum relative error < 1.15e-9 across `(0, 1)`.
-#[allow(clippy::excessive_precision)]
-fn norm_ppf(p: f64) -> f64 {
-    const A: [f64; 6] = [
-        -3.969_683_028_665_376e1,
-        2.209_460_984_245_205e2,
-        -2.759_285_104_469_687e2,
-        1.383_577_518_672_690e2,
-        -3.066_479_806_614_716e1,
-        2.506_628_277_459_239e0,
-    ];
-    const B: [f64; 5] = [
-        -5.447_609_879_822_406e1,
-        1.615_858_368_580_409e2,
-        -1.556_989_798_598_866e2,
-        6.680_131_188_771_972e1,
-        -1.328_068_155_288_572e1,
-    ];
-    const C: [f64; 6] = [
-        -7.784_894_002_430_293e-3,
-        -3.223_964_580_411_365e-1,
-        -2.400_758_277_161_838e0,
-        -2.549_732_539_343_734e0,
-        4.374_664_141_464_968e0,
-        2.938_163_982_698_783e0,
-    ];
-    const D: [f64; 4] = [
-        7.784_695_709_041_462e-3,
-        3.224_671_290_700_398e-1,
-        2.445_134_137_142_996e0,
-        3.754_408_661_907_416e0,
-    ];
-    const P_LOW: f64 = 0.02425;
-    const P_HIGH: f64 = 1.0 - P_LOW;
-
-    let p = p.clamp(1e-15, 1.0 - 1e-15);
-    if p < P_LOW {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if p <= P_HIGH {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    }
-}
-
 /// Custom continuous neutralization covariate (strictly 1-session lagged so
 /// row `t` holds `cov[t - 1]`, matching `Factor.lag_sessions == 1`).
 #[derive(Debug, Clone)]
@@ -594,25 +531,6 @@ pub fn postprocess_cross_section_row(
     );
 }
 
-/// Precomputed per-date Frisch-Waugh-Lovell orthonormal basis for a given
-/// active asset index vector `active_idx` (AF-074).
-///
-/// Depends strictly on `(active_idx, lagged_mv_row, lagged_ind_row, n_industries,
-/// extra_cov_rows, cfg)` — never on factor values — so multiple factors sharing
-/// an identical active mask on date `t` can reuse the exact $O(N \cdot k^2)$
-/// Gram-Schmidt basis with zero cross-factor contamination and bit-exact parity.
-struct FwlRowBasis {
-    dropped_assets: Vec<usize>,
-    kept_positions: Vec<usize>,
-    reg_assets: Vec<usize>,
-    reg_g: Vec<usize>,
-    reg_w: Vec<f64>,
-    n_b: usize,
-    sum_w: Vec<f64>,
-    zero_dof: bool,
-    ortho: Vec<(Vec<f64>, f64)>,
-}
-
 fn build_fwl_row_basis(
     active_idx: &[usize],
     lagged_mv_row: Option<&[f64]>,
@@ -621,333 +539,144 @@ fn build_fwl_row_basis(
     extra_cov_rows: &[&[f64]],
     cfg: &PostprocessConfig,
 ) -> FwlRowBasis {
-    let need_mv = cfg.size.is_some() || cfg.weights == RegressWeightSpec::SqrtMv;
-    let other_bucket_id = n_industries;
+    let n_assets = active_idx.iter().copied().max().map_or(0, |m| m + 1);
     let total_buckets = if cfg.industry.is_some() {
         n_industries + usize::from(cfg.missing_industry == MissingIndustryPolicy::OtherBucket)
     } else {
         1
     };
 
-    let mut dropped_assets: Vec<usize> = Vec::new();
-    let mut cand_pos: Vec<usize> = Vec::with_capacity(active_idx.len());
-    let mut cand_grp: Vec<usize> = Vec::with_capacity(active_idx.len());
-    let mut cand_mv: Vec<f64> = Vec::with_capacity(active_idx.len());
-    let mut grp_counts = vec![0usize; total_buckets.max(1)];
-
-    for (pos, &asset_i) in active_idx.iter().enumerate() {
-        let mv_val = if need_mv {
-            let mv = lagged_mv_row
-                .and_then(|row| row.get(asset_i).copied())
-                .unwrap_or(f64::NAN);
-            if !mv.is_finite() || mv <= 0.0 {
-                dropped_assets.push(asset_i);
-                continue;
-            }
-            mv
-        } else {
-            1.0
-        };
-
-        if extra_cov_rows
-            .iter()
-            .any(|row| !row.get(asset_i).copied().unwrap_or(f64::NAN).is_finite())
-        {
-            dropped_assets.push(asset_i);
-            continue;
-        }
-
-        let grp = if cfg.industry.is_some() {
+    let group_ids: Option<Vec<Option<usize>>> = cfg.industry.map(|_| {
+        let mut gids = vec![None; n_assets];
+        for &asset_i in active_idx {
             let raw_code = lagged_ind_row
                 .and_then(|row| row.get(asset_i).copied())
                 .unwrap_or(-1_i16);
-            if raw_code >= 0 && (raw_code as usize) < n_industries {
-                raw_code as usize
+            gids[asset_i] = if raw_code >= 0 && (raw_code as usize) < n_industries {
+                Some(raw_code as usize)
             } else {
                 match cfg.missing_industry {
-                    MissingIndustryPolicy::Drop => {
-                        dropped_assets.push(asset_i);
+                    MissingIndustryPolicy::Drop => None,
+                    MissingIndustryPolicy::OtherBucket => Some(n_industries),
+                }
+            };
+        }
+        gids
+    });
+
+    let weights: Option<Vec<f64>> = (cfg.weights == RegressWeightSpec::SqrtMv).then(|| {
+        let mut w_vec = vec![f64::NAN; n_assets];
+        for &asset_i in active_idx {
+            let mv = lagged_mv_row
+                .and_then(|row| row.get(asset_i).copied())
+                .unwrap_or(f64::NAN);
+            if mv.is_finite() && mv > 0.0 {
+                w_vec[asset_i] = mv.sqrt();
+            }
+        }
+        w_vec
+    });
+
+    let log_mv: Option<Vec<f64>> = cfg.size.map(|_| {
+        let mut lmv = vec![f64::NAN; n_assets];
+        for &asset_i in active_idx {
+            let mv = lagged_mv_row
+                .and_then(|row| row.get(asset_i).copied())
+                .unwrap_or(f64::NAN);
+            if mv.is_finite() && mv > 0.0 {
+                lmv[asset_i] = mv.ln();
+            }
+        }
+        lmv
+    });
+
+    let nl_cubic: Option<Vec<f64>> = matches!(cfg.size, Some(SizeSpec::CircMvNl)).then(|| {
+        let mut cubic = vec![f64::NAN; n_assets];
+        if let Some(lmv) = log_mv.as_deref() {
+            let mut grp_counts = vec![0usize; total_buckets.max(1)];
+            let mut cand: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(active_idx.len());
+            for &asset_i in active_idx {
+                let x1 = lmv[asset_i];
+                if !x1.is_finite() {
+                    continue;
+                }
+                let w = if let Some(w_row) = weights.as_deref() {
+                    let wv = w_row[asset_i];
+                    if !wv.is_finite() || wv <= 0.0 {
                         continue;
                     }
-                    MissingIndustryPolicy::OtherBucket => other_bucket_id,
-                }
-            }
-        } else {
-            0
-        };
-
-        if let Some(cnt) = grp_counts.get_mut(grp) {
-            *cnt += 1;
-        }
-        cand_pos.push(pos);
-        cand_grp.push(grp);
-        cand_mv.push(mv_val);
-    }
-
-    let drop_singletons = cfg.industry.is_some();
-
-    let mut kept_positions: Vec<usize> = Vec::with_capacity(cand_pos.len());
-    let mut reg_assets: Vec<usize> = Vec::with_capacity(cand_pos.len());
-    let mut reg_g: Vec<usize> = Vec::with_capacity(cand_pos.len());
-    let mut reg_w: Vec<f64> = Vec::with_capacity(cand_pos.len());
-    let mut reg_x1: Vec<f64> = Vec::with_capacity(cand_pos.len());
-    let mut reg_extras: Vec<Vec<f64>> = (0..extra_cov_rows.len())
-        .map(|_| Vec::with_capacity(cand_pos.len()))
-        .collect();
-
-    for ((&pos, &g), &mv) in cand_pos.iter().zip(cand_grp.iter()).zip(cand_mv.iter()) {
-        let Some(&asset_i) = active_idx.get(pos) else {
-            continue;
-        };
-        if drop_singletons && grp_counts.get(g).copied().unwrap_or(0) < 2 {
-            dropped_assets.push(asset_i);
-            continue;
-        }
-        let w = match cfg.weights {
-            RegressWeightSpec::Ols => 1.0,
-            RegressWeightSpec::SqrtMv => mv.sqrt(),
-        };
-        kept_positions.push(pos);
-        reg_assets.push(asset_i);
-        reg_g.push(g);
-        reg_w.push(w);
-        if cfg.size.is_some() {
-            reg_x1.push(mv.ln());
-        }
-        for (extra_col, cov_row) in reg_extras.iter_mut().zip(extra_cov_rows.iter()) {
-            if let Some(&cov_v) = cov_row.get(asset_i) {
-                extra_col.push(cov_v);
-            }
-        }
-    }
-
-    let m = reg_assets.len();
-    let n_b = total_buckets.max(1);
-    if m == 0 {
-        return FwlRowBasis {
-            dropped_assets,
-            kept_positions,
-            reg_assets,
-            reg_g,
-            reg_w,
-            n_b,
-            sum_w: Vec::new(),
-            zero_dof: true,
-            ortho: Vec::new(),
-        };
-    }
-
-    let active_buckets = if cfg.industry.is_some() {
-        grp_counts.iter().filter(|&&c| c >= 2).count()
-    } else {
-        1
-    };
-    let n_cont = cfg.size_term_count().saturating_add(extra_cov_rows.len());
-    let n_params = active_buckets.saturating_add(n_cont);
-    if m <= n_params {
-        return FwlRowBasis {
-            dropped_assets,
-            kept_positions,
-            reg_assets,
-            reg_g,
-            reg_w,
-            n_b,
-            sum_w: Vec::new(),
-            zero_dof: true,
-            ortho: Vec::new(),
-        };
-    }
-
-    // Assemble continuous regressor matrix: [size_linear?, size_cubic?, extra_covs...].
-    let mut cont_cols: Vec<Vec<f64>> = Vec::with_capacity(n_cont);
-    if cfg.size.is_some() {
-        if matches!(cfg.size, Some(SizeSpec::CircMvNl)) {
-            let sum_w_total: f64 = reg_w.iter().sum();
-            let mean_x1 = reg_x1.iter().zip(&reg_w).map(|(&x, &w)| w * x).sum::<f64>()
-                / sum_w_total.max(1e-18);
-            let var_x1 = reg_x1
-                .iter()
-                .zip(&reg_w)
-                .map(|(&x, &w)| w * (x - mean_x1).powi(2))
-                .sum::<f64>()
-                / sum_w_total.max(1e-18);
-            let sd_x1 = var_x1.sqrt();
-            let mut reg_x2 = Vec::with_capacity(m);
-            if sd_x1 > 1e-12 {
-                for &x in &reg_x1 {
-                    let z = (x - mean_x1) / sd_x1;
-                    reg_x2.push(z * z * z);
-                }
-            } else {
-                reg_x2.resize(m, 0.0);
-            }
-            cont_cols.push(reg_x1);
-            cont_cols.push(reg_x2);
-        } else {
-            cont_cols.push(reg_x1);
-        }
-    }
-    cont_cols.extend(reg_extras);
-
-    let mut sum_w = vec![0.0_f64; n_b];
-    for (&g, &w) in reg_g.iter().zip(reg_w.iter()) {
-        if let Some(slot) = sum_w.get_mut(g) {
-            *slot += w;
-        }
-    }
-
-    let mut x_tildes: Vec<Vec<f64>> = Vec::with_capacity(cont_cols.len());
-    for col in &cont_cols {
-        let mut sum_wx = vec![0.0_f64; n_b];
-        for ((&g, &w), &x) in reg_g.iter().zip(reg_w.iter()).zip(col.iter()) {
-            if let Some(slot) = sum_wx.get_mut(g) {
-                *slot += w * x;
-            }
-        }
-        let xt: Vec<f64> = reg_g
-            .iter()
-            .zip(col.iter())
-            .map(|(&g, &x)| {
-                let sw = sum_w.get(g).copied().unwrap_or(0.0);
-                let swx = sum_wx.get(g).copied().unwrap_or(0.0);
-                let inv_w = if sw > 0.0 { 1.0 / sw } else { 0.0 };
-                x - swx * inv_w
-            })
-            .collect();
-        x_tildes.push(xt);
-    }
-
-    // FWL Step B: Weighted Modified Gram-Schmidt (2 passes for machine-precision
-    // orthogonality) over all continuous regressors.
-    let mut ortho: Vec<(Vec<f64>, f64)> = Vec::with_capacity(x_tildes.len());
-    for mut xj in x_tildes {
-        let orig_norm2: f64 = xj.iter().zip(&reg_w).map(|(&x, &w)| w * x * x).sum();
-        if !(orig_norm2.is_finite() && orig_norm2 > 1e-18) {
-            continue;
-        }
-        for _ in 0..2 {
-            for (qk, qk_norm2) in &ortho {
-                let dot: f64 = xj
+                    wv
+                } else {
+                    1.0
+                };
+                if extra_cov_rows
                     .iter()
-                    .zip(qk)
-                    .zip(&reg_w)
-                    .map(|((&x, &q), &w)| w * x * q)
-                    .sum();
-                let alpha = dot / *qk_norm2;
-                for (xj_k, &qk_k) in xj.iter_mut().zip(qk.iter()) {
-                    *xj_k -= alpha * qk_k;
+                    .any(|row| !row.get(asset_i).copied().unwrap_or(f64::NAN).is_finite())
+                {
+                    continue;
                 }
-            }
-        }
-        let norm2: f64 = xj.iter().zip(&reg_w).map(|(&x, &w)| w * x * x).sum();
-        if norm2.is_finite() && norm2 > 1e-18 * orig_norm2.max(1.0) {
-            ortho.push((xj, norm2));
-        }
-    }
-
-    FwlRowBasis {
-        dropped_assets,
-        kept_positions,
-        reg_assets,
-        reg_g,
-        reg_w,
-        n_b,
-        sum_w,
-        zero_dof: false,
-        ortho,
-    }
-}
-
-fn winsorize_in_place(vals: &mut [f64], w_spec: WinsorizeSpec) {
-    match w_spec {
-        WinsorizeSpec::Mad(k) => {
-            let mut sorted = vals.to_vec();
-            sorted.sort_by(f64::total_cmp);
-            let med = sorted_quantile(&sorted, 0.5);
-            let mut abs_dev: Vec<f64> = vals.iter().map(|&x| (x - med).abs()).collect();
-            abs_dev.sort_by(f64::total_cmp);
-            let mad = sorted_quantile(&abs_dev, 0.5);
-            if mad > 0.0 {
-                let half = k * MAD_NORMAL_SCALE * mad;
-                let lo = med - half;
-                let hi = med + half;
-                for v in vals.iter_mut() {
-                    *v = v.clamp(lo, hi);
-                }
-            }
-        }
-        WinsorizeSpec::Sigma(k) => {
-            let m = vals.len();
-            if m > 1 {
-                let mean = vals.iter().sum::<f64>() / (m as f64);
-                let var = vals.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / ((m - 1) as f64);
-                let sd = var.sqrt();
-                let w_scale = vals.iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
-                if w_scale > 0.0 && sd > 1e-12 * w_scale {
-                    let lo = mean - k * sd;
-                    let hi = mean + k * sd;
-                    for v in vals.iter_mut() {
-                        *v = v.clamp(lo, hi);
+                let grp = if let Some(g_row) = group_ids.as_deref() {
+                    match g_row[asset_i] {
+                        Some(g) if g < total_buckets => g,
+                        _ => continue,
                     }
+                } else {
+                    0
+                };
+                if let Some(cnt) = grp_counts.get_mut(grp) {
+                    *cnt += 1;
+                }
+                cand.push((asset_i, grp, x1, w));
+            }
+            let drop_singletons = cfg.industry.is_some();
+            let surv: Vec<(usize, f64, f64)> = cand
+                .into_iter()
+                .filter(|&(_, g, _, _)| {
+                    !drop_singletons || grp_counts.get(g).copied().unwrap_or(0) >= 2
+                })
+                .map(|(asset_i, _, x1, w)| (asset_i, x1, w))
+                .collect();
+            if !surv.is_empty() {
+                let sum_w_total: f64 = surv.iter().map(|&(_, _, w)| w).sum();
+                let denom = sum_w_total.max(1e-18);
+                let mean_x1 = surv.iter().map(|&(_, x, w)| w * x).sum::<f64>() / denom;
+                let var_x1 = surv
+                    .iter()
+                    .map(|&(_, x, w)| w * (x - mean_x1).powi(2))
+                    .sum::<f64>()
+                    / denom;
+                let sd_x1 = var_x1.sqrt();
+                for (asset_i, x1, _) in surv {
+                    cubic[asset_i] = if sd_x1 > 1e-12 {
+                        let z = (x1 - mean_x1) / sd_x1;
+                        z * z * z
+                    } else {
+                        0.0
+                    };
                 }
             }
         }
-        WinsorizeSpec::Quantile(q_lo, q_hi) => {
-            let mut sorted = vals.to_vec();
-            sorted.sort_by(f64::total_cmp);
-            let lo = sorted_quantile(&sorted, q_lo);
-            let hi = sorted_quantile(&sorted, q_hi);
-            for v in vals.iter_mut() {
-                *v = v.clamp(lo, hi);
-            }
-        }
-    }
-}
+        cubic
+    });
 
-fn project_with_basis(basis: &FwlRowBasis, vals: &[f64]) -> (Vec<f64>, f64) {
-    let m = basis.reg_assets.len();
-    let mut reg_y = Vec::with_capacity(m);
-    for &pos in &basis.kept_positions {
-        if let Some(&v) = vals.get(pos) {
-            reg_y.push(v);
-        }
+    let mut covariates: Vec<&[f64]> =
+        Vec::with_capacity(cfg.size_term_count().saturating_add(extra_cov_rows.len()));
+    if let Some(lmv) = log_mv.as_deref() {
+        covariates.push(lmv);
     }
-    let y_scale = reg_y.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    if basis.zero_dof {
-        return (vec![0.0_f64; m], y_scale);
+    if let Some(cubic) = nl_cubic.as_deref() {
+        covariates.push(cubic);
     }
-    let mut sum_wy = vec![0.0_f64; basis.n_b];
-    for ((&g, &w), &y) in basis.reg_g.iter().zip(basis.reg_w.iter()).zip(reg_y.iter()) {
-        if let Some(slot) = sum_wy.get_mut(g) {
-            *slot += w * y;
-        }
-    }
-    let mut y_tilde: Vec<f64> = basis
-        .reg_g
-        .iter()
-        .zip(reg_y.iter())
-        .map(|(&g, &y)| {
-            let sw = basis.sum_w.get(g).copied().unwrap_or(0.0);
-            let swy = sum_wy.get(g).copied().unwrap_or(0.0);
-            let inv_w = if sw > 0.0 { 1.0 / sw } else { 0.0 };
-            y - swy * inv_w
-        })
-        .collect();
-    for _ in 0..2 {
-        for (qk, qk_norm2) in &basis.ortho {
-            let dot: f64 = qk
-                .iter()
-                .zip(&y_tilde)
-                .zip(&basis.reg_w)
-                .map(|((&q, &y), &w)| w * q * y)
-                .sum();
-            let beta = dot / *qk_norm2;
-            for (yt_k, &qk_k) in y_tilde.iter_mut().zip(qk.iter()) {
-                *yt_k -= beta * qk_k;
-            }
-        }
-    }
-    (y_tilde, y_scale)
+    covariates.extend_from_slice(extra_cov_rows);
+
+    FwlRowBasis::build(
+        active_idx,
+        group_ids.as_deref(),
+        total_buckets,
+        cfg.industry.is_some(),
+        weights.as_deref(),
+        &covariates,
+    )
 }
 
 fn standardize_and_write_row(
@@ -959,69 +688,27 @@ fn standardize_and_write_row(
     out_values: &mut [Option<f64>],
     out_missing: &mut [Option<MissingReason>],
 ) {
-    let m = keep_idx.len();
-    if m == 0 {
+    if keep_idx.is_empty() {
         return;
     }
-    if let Some(std_spec) = cfg.standardize {
-        let mean = keep_val.iter().sum::<f64>() / (m as f64);
-        let sd = if m > 1 {
-            let var = keep_val.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / ((m - 1) as f64);
-            var.sqrt()
-        } else {
-            0.0
-        };
-        let eps = if y_scale == 0.0 { 0.0 } else { 1e-12 * y_scale };
-        if zero_dof || m <= 1 || sd <= eps {
-            keep_val.fill(0.0);
-        } else {
-            match std_spec {
-                StandardizeSpec::ZScore => {
-                    for v in &mut keep_val {
-                        *v = (*v - mean) / sd;
-                    }
-                }
-                StandardizeSpec::Rank | StandardizeSpec::RankGauss => {
-                    let mut order: Vec<(f64, usize)> = keep_val
-                        .iter()
-                        .enumerate()
-                        .map(|(k, &v)| (if v == 0.0 { 0.0 } else { v }, k))
-                        .collect();
-                    order.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    let mut avg_ranks = vec![0.0_f64; m];
-                    let mut i = 0usize;
-                    while i < m {
-                        let mut j = i + 1;
-                        while j < m && order[j].0.to_bits() == order[i].0.to_bits() {
-                            j += 1;
-                        }
-                        let avg = 0.5 * ((i + j - 1) as f64);
-                        for entry in &order[i..j] {
-                            avg_ranks[entry.1] = avg;
-                        }
-                        i = j;
-                    }
-                    match std_spec {
-                        StandardizeSpec::Rank => {
-                            let denom = (m - 1) as f64;
-                            for k in 0..m {
-                                keep_val[k] = 2.0 * (avg_ranks[k] / denom) - 1.0;
-                            }
-                        }
-                        StandardizeSpec::RankGauss => {
-                            let denom = m as f64;
-                            for k in 0..m {
-                                let p = (avg_ranks[k] + 0.5) / denom;
-                                keep_val[k] = norm_ppf(p);
-                            }
-                        }
-                        StandardizeSpec::ZScore => unreachable!(),
-                    }
-                }
-            }
-        }
-    } else if zero_dof {
+    if zero_dof {
         keep_val.fill(0.0);
+    } else if let Some(std_spec) = cfg.standardize {
+        let mode = match std_spec {
+            StandardizeSpec::ZScore => CsStandardizeMode::ZScore {
+                relative_floor: Some(1e-12),
+                singleton_zero: true,
+            },
+            StandardizeSpec::Rank => CsStandardizeMode::Rank {
+                lo: -1.0,
+                hi: 1.0,
+                singleton_zero: true,
+            },
+            StandardizeSpec::RankGauss => CsStandardizeMode::RankGauss {
+                singleton_zero: true,
+            },
+        };
+        standardize_row_in_place(&mut keep_val, mode, Some(y_scale));
     }
 
     for (k, &asset_i) in keep_idx.iter().enumerate() {
@@ -1087,7 +774,12 @@ fn postprocess_cross_section_row_cached(
     }
 
     if let Some(w_spec) = cfg.winsorize {
-        winsorize_in_place(&mut vals, w_spec);
+        let mode = match w_spec {
+            WinsorizeSpec::Mad(k) => CsWinsorizeMode::Mad(k),
+            WinsorizeSpec::Sigma(k) => CsWinsorizeMode::Sigma(k),
+            WinsorizeSpec::Quantile(q_lo, q_hi) => CsWinsorizeMode::Quantile(q_lo, q_hi),
+        };
+        winsorize_row_in_place(&mut vals, mode);
     }
 
     let has_neutralization =
@@ -1116,18 +808,18 @@ fn postprocess_cross_section_row_cached(
             );
             &local_basis
         };
-        for &asset_i in &basis.dropped_assets {
+        for &asset_i in basis.dropped_assets() {
             out_missing[asset_i] = Some(MissingReason::Missing);
         }
-        if basis.reg_assets.is_empty() {
+        if basis.reg_assets().is_empty() {
             return;
         }
-        let (keep_val, y_scale) = project_with_basis(basis, &vals);
+        let (keep_val, y_scale) = basis.project(&vals);
         standardize_and_write_row(
-            &basis.reg_assets,
+            basis.reg_assets(),
             keep_val,
             y_scale,
-            basis.zero_dof,
+            basis.zero_dof(),
             cfg,
             out_values,
             out_missing,

@@ -2,7 +2,7 @@
 //! LassoCV, ElasticNet, ElasticNetCV) with exact Gram-matrix coordinate descent
 //! and strictly purged date-grouped TimeSeriesSplit CV (AF-017 / AF-019).
 
-use alfars_expr::kernels::norm_ppf;
+use alfars_expr::kernels::cs::{CsStandardizeMode, sorted_quantile, standardize_row_in_place};
 use nalgebra::{DMatrix, DVector};
 use serde::{Deserialize, Serialize};
 
@@ -1087,84 +1087,22 @@ pub fn fit_linear_window(
 /// - `CsZScore`: `(x - mean) / std` with `ddof = 1` (constant cross-section -> `0.0`).
 /// - `CsRankGauss`: Van der Waerden / Blom `ndtri((avg_rank - 0.5) / N)`.
 pub fn transform_cs_row_in_place(row: &mut [f64], transform: FeatureTransformKind) {
-    match transform {
-        FeatureTransformKind::None => {}
-        FeatureTransformKind::CsRank | FeatureTransformKind::CsRankGauss => {
-            let mut order: Vec<(f64, usize)> = row
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &v)| v.is_finite().then_some((if v == 0.0 { 0.0 } else { v }, i)))
-                .collect();
-            let m = order.len();
-            if m == 0 {
-                return;
-            }
-            if m == 1 {
-                row[order[0].1] = 0.0;
-                return;
-            }
-            order.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut i = 0usize;
-            while i < m {
-                let mut j = i + 1;
-                while j < m && order[j].0.to_bits() == order[i].0.to_bits() {
-                    j += 1;
-                }
-                let val = match transform {
-                    FeatureTransformKind::CsRank => {
-                        let avg = 0.5 * ((i + j - 1) as f64);
-                        avg / ((m - 1) as f64) - 0.5
-                    }
-                    FeatureTransformKind::CsRankGauss => {
-                        let p = (0.5 * ((i + j) as f64)) / (m as f64);
-                        norm_ppf(p)
-                    }
-                    _ => unreachable!(),
-                };
-                for &(_, idx) in &order[i..j] {
-                    row[idx] = val;
-                }
-                i = j;
-            }
-        }
-        FeatureTransformKind::CsZScore => {
-            let mut sum = 0.0;
-            let mut cnt = 0usize;
-            for &v in row.iter() {
-                if v.is_finite() {
-                    sum += v;
-                    cnt += 1;
-                }
-            }
-            if cnt == 0 {
-                return;
-            }
-            if cnt == 1 {
-                for v in row.iter_mut() {
-                    if v.is_finite() {
-                        *v = 0.0;
-                    }
-                }
-                return;
-            }
-            let mean = sum / (cnt as f64);
-            let mut var_sum = 0.0;
-            let mut scale = 0.0_f64;
-            for &v in row.iter() {
-                if v.is_finite() {
-                    var_sum += (v - mean).powi(2);
-                    scale = scale.max(v.abs());
-                }
-            }
-            let sd = (var_sum / ((cnt - 1) as f64)).sqrt();
-            let eps = if scale == 0.0 { 0.0 } else { 1e-12 * scale };
-            for v in row.iter_mut() {
-                if v.is_finite() {
-                    *v = if sd <= eps { 0.0 } else { (*v - mean) / sd };
-                }
-            }
-        }
-    }
+    let mode = match transform {
+        FeatureTransformKind::None => return,
+        FeatureTransformKind::CsRank => CsStandardizeMode::Rank {
+            lo: -0.5,
+            hi: 0.5,
+            singleton_zero: true,
+        },
+        FeatureTransformKind::CsZScore => CsStandardizeMode::ZScore {
+            relative_floor: Some(1e-12),
+            singleton_zero: true,
+        },
+        FeatureTransformKind::CsRankGauss => CsStandardizeMode::RankGauss {
+            singleton_zero: true,
+        },
+    };
+    standardize_row_in_place(row, mode, None);
 }
 
 /// Apply optional universe mask, cross-sectional feature transform, and
@@ -1214,14 +1152,7 @@ pub fn transform_and_impute_cs_row(
                 0.0
             } else {
                 finite.sort_by(f64::total_cmp);
-                let mid = finite.len() / 2;
-                if finite.len().is_multiple_of(2) {
-                    let lo = finite.get(mid.saturating_sub(1)).copied().unwrap_or(0.0);
-                    let hi = finite.get(mid).copied().unwrap_or(0.0);
-                    0.5 * (lo + hi)
-                } else {
-                    finite.get(mid).copied().unwrap_or(0.0)
-                }
+                sorted_quantile(&finite, 0.5)
             };
             for (i, v) in out.iter_mut().enumerate() {
                 let active = mask.is_none_or(|m| m.get(i).copied().unwrap_or(false));

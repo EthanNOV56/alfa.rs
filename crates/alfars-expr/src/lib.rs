@@ -15,7 +15,9 @@ pub mod operator;
 pub mod parser;
 
 pub use ast::{Expr, FactorKey, GroupKeyDecl, Literal, ValueType, VecReduceOp};
-pub use checked::{CheckedExpr, ExprStructuralStats, OperatorConstructionClosureEntry};
+pub use checked::{
+    CheckedExpr, ExprStructuralStats, OperatorConstructionClosureEntry, WarmupRequirements,
+};
 pub use error::{FactorError, FactorVersion, ReferenceKind, RevisionReason};
 pub use eval::{
     CheckedInputRequirement, EvalEngine, ExprInput, FactorValue, PreparedEvalRequest,

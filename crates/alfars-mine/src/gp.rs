@@ -89,7 +89,7 @@ pub struct Individual {
 impl Individual {
     fn from_tree(tree: Expr, registry: &OperatorRegistry) -> Result<Self, MineError> {
         tree.admit().map_err(|_| MineError::BudgetExceeded)?;
-        let expression = render(&tree);
+        let expression = tree.render_source();
         parse_checked_expression(&expression, registry).map_err(|_| MineError::Internal)?;
         Ok(Self {
             expression,
@@ -382,7 +382,7 @@ impl GpSource {
             .pop()
             .expect("the expression build task produces exactly one root");
         tree.admit().map_err(|_| MineError::BudgetExceeded)?;
-        let generated = render(&tree);
+        let generated = tree.render_source();
         parse_checked_expression(&generated, registry).map_err(|_| MineError::Internal)?;
         Ok(tree)
     }
@@ -531,7 +531,7 @@ impl GpSource {
             *ind = original;
             return Ok(());
         }
-        let expression = render(&ind.tree);
+        let expression = ind.tree.render_source();
         if parse_checked_expression(&expression, registry).is_err() {
             *ind = original;
             return Ok(());
@@ -649,47 +649,6 @@ impl ExprSource for GpSource {
 // ---------------------------------------------------------------------------
 // Expression tree helpers (GP-internal; deterministic traversal order)
 // ---------------------------------------------------------------------------
-
-fn render(e: &Expr) -> String {
-    enum Action<'a> {
-        Visit(&'a Expr),
-        FinishCall { name: &'a str, arity: usize },
-    }
-
-    let mut actions = vec![Action::Visit(e)];
-    let mut values = Vec::new();
-    while let Some(action) = actions.pop() {
-        match action {
-            Action::Visit(Expr::Call { name, args }) => {
-                actions.push(Action::FinishCall {
-                    name,
-                    arity: args.len(),
-                });
-                for arg in args.iter().rev() {
-                    actions.push(Action::Visit(arg));
-                }
-            }
-            Action::Visit(Expr::Column(field)) => values.push(field.clone()),
-            Action::Visit(Expr::Literal(Literal::Integer(value))) => {
-                values.push(value.to_string());
-            }
-            Action::Visit(Expr::Literal(Literal::Float(value))) => {
-                values.push(value.to_string());
-            }
-            Action::Visit(Expr::Literal(Literal::Boolean(value))) => {
-                values.push(value.to_string());
-            }
-            Action::Visit(Expr::Literal(Literal::Null)) => values.push("null".to_string()),
-            Action::Visit(other) => values.push(other.canonical()),
-            Action::FinishCall { name, arity } => {
-                let start = values.len().saturating_sub(arity);
-                let args = values.split_off(start);
-                values.push(format!("{name}({})", args.join(", ")));
-            }
-        }
-    }
-    values.pop().unwrap_or_default()
-}
 
 fn depth(e: &Expr) -> usize {
     e.admit().map(|stats| stats.max_depth).unwrap_or(usize::MAX)

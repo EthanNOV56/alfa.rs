@@ -22,6 +22,6 @@ pub(crate) mod ts;
 
 // Stage 1b transitional explicit re-exports (retired/internalized in ADR-010 Stage 2).
 pub use ts::{
-    cs_regresi_f64, elementwise_bond_ytm, elementwise_bs_implied_vol, ema, ffill, norm_ppf,
-    ts_kurt, ts_regbeta, ts_skew, unary_value,
+    cs_regresi_f64, elementwise_bond_ytm, elementwise_bs_implied_vol, ema, ffill, ts_kurt,
+    ts_regbeta, ts_skew, unary_value,
 };

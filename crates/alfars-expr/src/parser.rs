@@ -378,6 +378,7 @@ struct Parser<'a> {
     tokens: Vec<Tok>,
     position: usize,
     registry: &'a OperatorRegistry,
+    allow_label_ops: bool,
     scope: Vec<(String, Arc<Expr>)>,
     nodes: usize,
     edges: usize,
@@ -1143,7 +1144,11 @@ impl<'a> Parser<'a> {
         tasks: &mut Vec<Task>,
         values: &mut Vec<Arc<Expr>>,
     ) -> Result<(), FactorError> {
-        let name = self.resolve_operator(&spelling)?;
+        let name = if self.allow_label_ops && is_label_fwd_op(&spelling) {
+            spelling
+        } else {
+            self.resolve_operator(&spelling)?
+        };
         self.expect(Tok::LParen, "'(' after operator name")?;
         let reduce = match name.as_str() {
             "vec_std" => Some(VecReduceOp::Std),
@@ -1670,6 +1675,7 @@ fn parse_program_raw(
         tokens,
         position: 0,
         registry,
+        allow_label_ops: false,
         scope: Vec::new(),
         nodes: 0,
         edges: 0,
@@ -1736,15 +1742,17 @@ fn parse_program_raw(
     Ok((into_expr(body), parser.string_literals))
 }
 
-fn parse_expression_raw(
+fn parse_expression_raw_with_mode(
     expression: &str,
     registry: &OperatorRegistry,
+    allow_label_ops: bool,
 ) -> Result<(Expr, std::collections::BTreeMap<i64, Arc<str>>), FactorError> {
     let tokens = collapse_redundant_parentheses(lex(expression)?);
     let mut parser = Parser {
         tokens,
         position: 0,
         registry,
+        allow_label_ops,
         scope: Vec::new(),
         nodes: 0,
         edges: 0,
@@ -1773,6 +1781,13 @@ fn parse_expression_raw(
     Ok((into_expr(root), parser.string_literals))
 }
 
+fn parse_expression_raw(
+    expression: &str,
+    registry: &OperatorRegistry,
+) -> Result<(Expr, std::collections::BTreeMap<i64, Arc<str>>), FactorError> {
+    parse_expression_raw_with_mode(expression, registry, false)
+}
+
 pub fn parse_checked_program(
     program: &str,
     registry: &OperatorRegistry,
@@ -1791,6 +1806,253 @@ pub fn parse_checked_expression(
     Ok(registry
         .check_expr(raw)?
         .with_string_literals(string_literals))
+}
+
+/// Forward-return label primitive semantics (non-causal label-mode only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelFwdOpKind {
+    /// `fwd_ret(price, h)`: `price[t + h] / price[t] - 1.0`, settles at `t + h` -> `settlement_offset = h`.
+    Forward,
+    /// `fwd_ret_c2c(price, h)`: `price[t] / price[t - h] - 1.0`, settles at `t` -> `settlement_offset = 0`.
+    CloseToClose,
+}
+
+/// Extracted forward-return node rewritten into a synthetic placeholder column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LabelFwdNode {
+    pub placeholder: String,
+    pub kind: LabelFwdOpKind,
+    pub inner: super::checked::CheckedExpr,
+    pub horizon: usize,
+}
+
+impl LabelFwdNode {
+    fn settlement_offset(&self) -> usize {
+        match self.kind {
+            LabelFwdOpKind::Forward => self.horizon,
+            LabelFwdOpKind::CloseToClose => 0,
+        }
+    }
+}
+
+/// Compiled non-causal label expression with causal inner price expressions,
+/// placeholder-rewritten outer expression, and exact walk-forward purge gap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckedLabelExpr {
+    pub original_source: String,
+    pub rewritten: super::checked::CheckedExpr,
+    pub fwd_nodes: Vec<LabelFwdNode>,
+    pub required_purge_sessions: usize,
+}
+
+fn is_label_fwd_op(name: &str) -> bool {
+    matches!(name, "fwd_ret" | "fwd_ret_c2c")
+}
+
+/// Fail-closed lexer-level causal firewall: rejects any call-position invocation
+/// of `fwd_ret` or `fwd_ret_c2c` in causal factor/feature source, ignoring `#`
+/// comments and quoted string literals.
+pub fn reject_label_only_ops(source: &str) -> Result<(), FactorError> {
+    let tokens = lex(source)?;
+    let has_content = tokens
+        .iter()
+        .any(|tok| !matches!(tok, Tok::Newline | Tok::Semi | Tok::Eof));
+    if !has_content {
+        return Err(parse_error("expression must not be empty"));
+    }
+    for (idx, tok) in tokens.iter().enumerate() {
+        if let Tok::Ident(name) = tok
+            && is_label_fwd_op(name)
+            && tokens.get(idx + 1) == Some(&Tok::LParen)
+            && (idx == 0 || tokens.get(idx - 1) != Some(&Tok::Dot))
+        {
+            return Err(FactorError::ContractViolation {
+                detail: "fwd_ret/fwd_ret_c2c is a label-only forward-return primitive and is forbidden in causal factor/feature expressions".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn contains_label_fwd_op(root: &Expr) -> bool {
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(node) = stack.pop() {
+        let ptr = std::ptr::from_ref(node) as usize;
+        if !seen.insert(ptr) {
+            continue;
+        }
+        if let Expr::Call { name, .. } = node
+            && is_label_fwd_op(name)
+        {
+            return true;
+        }
+        node.for_each_child_rev(|child| stack.push(child.as_ref()));
+    }
+    false
+}
+
+/// Explicit non-causal label-mode AST compiler: lexes and parses `source`,
+/// extracts every `fwd_ret(price, h)` / `fwd_ret_c2c(price, h)` node, validates
+/// each causal `inner` price expression and the placeholder-rewritten outer
+/// expression against `registry`, and computes `required_purge_sessions`.
+pub fn parse_checked_label_expression(
+    source: &str,
+    registry: &OperatorRegistry,
+) -> Result<CheckedLabelExpr, FactorError> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err(parse_error("label expression must not be empty"));
+    }
+    let (raw, string_literals) = parse_expression_raw_with_mode(trimmed, registry, true)?;
+
+    enum Frame<'a> {
+        Enter(&'a Expr),
+        Exit(&'a Expr),
+    }
+
+    let mut frames = vec![Frame::Enter(&raw)];
+    let mut rebuilt: Vec<Arc<Expr>> = Vec::new();
+    let mut fwd_nodes: Vec<LabelFwdNode> = Vec::new();
+
+    while let Some(frame) = frames.pop() {
+        match frame {
+            Frame::Enter(node) => {
+                if let Expr::Call { name, args } = node
+                    && is_label_fwd_op(name)
+                {
+                    let kind = if name == "fwd_ret" {
+                        LabelFwdOpKind::Forward
+                    } else {
+                        LabelFwdOpKind::CloseToClose
+                    };
+                    if args.len() != 2 {
+                        return Err(FactorError::ContractViolation {
+                            detail: format!(
+                                "{name}(price, h) requires exactly 2 arguments (got {})",
+                                args.len()
+                            ),
+                        });
+                    }
+                    if contains_label_fwd_op(&args[0]) || contains_label_fwd_op(&args[1]) {
+                        return Err(FactorError::ContractViolation {
+                            detail: "nested fwd_ret inside fwd_ret is not supported".to_string(),
+                        });
+                    }
+                    let horizon = match super::checked::evaluate_parameter_literal(&args[1]) {
+                        Some(super::checked::ParameterLiteral::Integer(v)) => {
+                            usize::try_from(v).ok().filter(|&h| h >= 1)
+                        }
+                        _ => None,
+                    }
+                    .ok_or_else(|| FactorError::ContractViolation {
+                        detail: format!("{name} horizon must be a positive integer >= 1"),
+                    })?;
+                    let inner = registry
+                        .check_expr(args[0].as_ref().clone())?
+                        .with_string_literals(string_literals.clone());
+                    let placeholder = format!("__alfars_fwd_ret_{}__", fwd_nodes.len());
+                    fwd_nodes.push(LabelFwdNode {
+                        placeholder: placeholder.clone(),
+                        kind,
+                        inner,
+                        horizon,
+                    });
+                    rebuilt.push(Arc::new(Expr::Column(format!("1d:{placeholder}"))));
+                    continue;
+                }
+                frames.push(Frame::Exit(node));
+                node.for_each_child_rev(|child| frames.push(Frame::Enter(child.as_ref())));
+            }
+            Frame::Exit(node) => {
+                let expr = match node {
+                    Expr::Literal(v) => Expr::Literal(*v),
+                    Expr::Column(c) => Expr::Column(c.clone()),
+                    Expr::VectorInput(v) => Expr::VectorInput(v.clone()),
+                    Expr::VectorReduce { op, .. } => Expr::VectorReduce {
+                        expr: pop_value(&mut rebuilt)?,
+                        op: *op,
+                    },
+                    Expr::VectorIndex { index, .. } => Expr::VectorIndex {
+                        expr: pop_value(&mut rebuilt)?,
+                        index: *index,
+                    },
+                    Expr::Binary { op, .. } => {
+                        let right = pop_value(&mut rebuilt)?;
+                        let left = pop_value(&mut rebuilt)?;
+                        Expr::Binary {
+                            left,
+                            op: op.clone(),
+                            right,
+                        }
+                    }
+                    Expr::Unary { op, .. } => Expr::Unary {
+                        op: op.clone(),
+                        expr: pop_value(&mut rebuilt)?,
+                    },
+                    Expr::Call { name, args } => {
+                        let start = rebuilt
+                            .len()
+                            .checked_sub(args.len())
+                            .ok_or_else(|| parse_error("label rewrite stack underflow"))?;
+                        let new_args = rebuilt.split_off(start);
+                        Expr::Call {
+                            name: name.clone(),
+                            args: new_args,
+                        }
+                    }
+                    Expr::Let { name, .. } => {
+                        let body = pop_value(&mut rebuilt)?;
+                        let binding = pop_value(&mut rebuilt)?;
+                        Expr::Let {
+                            name: name.clone(),
+                            binding,
+                            body,
+                        }
+                    }
+                    Expr::Align { rule, target, .. } => Expr::Align {
+                        expr: pop_value(&mut rebuilt)?,
+                        rule: *rule,
+                        target: *target,
+                    },
+                    Expr::GroupBy { keys, .. } => Expr::GroupBy {
+                        expr: pop_value(&mut rebuilt)?,
+                        keys: keys.clone(),
+                    },
+                    Expr::Conditional { .. } => {
+                        let else_expr = pop_value(&mut rebuilt)?;
+                        let then_expr = pop_value(&mut rebuilt)?;
+                        let condition = pop_value(&mut rebuilt)?;
+                        Expr::Conditional {
+                            condition,
+                            then_expr,
+                            else_expr,
+                        }
+                    }
+                };
+                rebuilt.push(Arc::new(expr));
+            }
+        }
+    }
+
+    let root = pop_value(&mut rebuilt)?;
+    if !rebuilt.is_empty() {
+        return Err(parse_error("label rewrite produced unbalanced AST stack"));
+    }
+    let rewritten = registry
+        .check_expr(into_expr(root))?
+        .with_string_literals(string_literals);
+    let required_purge_sessions = fwd_nodes
+        .iter()
+        .map(LabelFwdNode::settlement_offset)
+        .max()
+        .unwrap_or(0);
+    Ok(CheckedLabelExpr {
+        original_source: trimmed.to_string(),
+        rewritten,
+        fwd_nodes,
+        required_purge_sessions,
+    })
 }
 
 fn pop_value(values: &mut Vec<Arc<Expr>>) -> Result<Arc<Expr>, FactorError> {
@@ -2266,6 +2528,7 @@ mod tests {
             tokens: vec![Tok::Eof],
             position: 0,
             registry: &registry,
+            allow_label_ops: false,
             scope: Vec::new(),
             nodes: 0,
             edges: 0,

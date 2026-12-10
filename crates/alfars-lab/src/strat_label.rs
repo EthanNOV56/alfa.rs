@@ -17,7 +17,10 @@ use alfars_diag::{
     FactorLabelEvidence, LabelCaliber, LabelMissingReason, LabelPanel, build_factor_label_evidence,
 };
 use alfars_expr::eval::{EvalEngine, ExprInput, Participation, PreparedEvalRequest};
-use alfars_expr::{OperatorRegistry, parse_checked_expression};
+use alfars_expr::parser::{
+    CheckedLabelExpr, LabelFwdNode, LabelFwdOpKind, parse_checked_label_expression,
+};
+use alfars_expr::{CheckedExpr, FactorError, OperatorRegistry};
 use alfars_strat::StratError;
 use sha2::{Digest, Sha256};
 
@@ -33,226 +36,17 @@ fn invalid(detail: impl Into<String>) -> LabError {
 
 /// Fail-closed firewall: reject label-only forward-return primitives (`fwd_ret`,
 /// `fwd_ret_c2c`) in causal factor/feature evaluation paths.
+///
+/// Delegates to `alfars_expr::parser::reject_label_only_ops` so `#` comments and
+/// quoted string literals never false-trigger.
 pub fn reject_label_only_ops(expr: &str) -> Result<(), LabError> {
-    if contains_call(expr, "fwd_ret") || contains_call(expr, "fwd_ret_c2c") {
-        return Err(LabError::Lookahead {
-            detail: "fwd_ret/fwd_ret_c2c is a label-only forward-return primitive and is forbidden in causal factor/feature expressions".into(),
-        });
+    match alfars_expr::parser::reject_label_only_ops(expr) {
+        Ok(()) => Ok(()),
+        Err(FactorError::ContractViolation { detail }) => Err(LabError::Lookahead { detail }),
+        Err(FactorError::ResourceLimit { detail }) => Err(LabError::ResourceLimit { detail }),
+        Err(FactorError::Parse { source }) => Err(invalid(source)),
+        Err(other) => Err(invalid(format!("{other:?}"))),
     }
-    Ok(())
-}
-
-fn is_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn contains_call(src: &str, name: &str) -> bool {
-    let bytes = src.as_bytes();
-    let needle = name.as_bytes();
-    let n = needle.len();
-    let mut i = 0;
-    while i + n <= bytes.len() {
-        if &bytes[i..i + n] == needle {
-            let left_ok = i == 0 || !is_ident_char(bytes[i - 1]);
-            if left_ok {
-                let mut j = i + n;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'(' {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FwdRetKind {
-    /// `price[t + h] / price[t] - 1.0`, settles at `t + h` -> `required_purge >= h`.
-    Forward,
-    /// `price[t] / price[t - h] - 1.0`, settles at `t` -> `required_purge >= 0`.
-    CloseToClose,
-}
-
-#[derive(Debug, Clone)]
-pub struct FwdRetNode {
-    pub placeholder: String,
-    pub kind: FwdRetKind,
-    pub inner_expr: String,
-    pub horizon: usize,
-}
-
-impl FwdRetNode {
-    pub fn settlement_offset(&self) -> usize {
-        match self.kind {
-            FwdRetKind::Forward => self.horizon,
-            FwdRetKind::CloseToClose => 0,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct CompiledLabelExpr {
-    pub original_expr: String,
-    pub rewritten_expr: String,
-    pub fwd_nodes: Vec<FwdRetNode>,
-    pub required_purge_sessions: usize,
-}
-
-/// Split top-level comma-separated arguments inside balanced parentheses.
-fn split_top_level_args(s: &str) -> Result<Vec<String>, LabError> {
-    let mut args = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0usize;
-    for (idx, ch) in s.char_indices() {
-        match ch {
-            '(' | '[' => depth += 1,
-            ')' | ']' => {
-                depth -= 1;
-                if depth < 0 {
-                    return Err(invalid("unbalanced parentheses in label expression"));
-                }
-            }
-            ',' if depth == 0 => {
-                args.push(s[start..idx].trim().to_string());
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return Err(invalid("unbalanced parentheses in label expression"));
-    }
-    let tail = s[start..].trim();
-    if !tail.is_empty() {
-        args.push(tail.to_string());
-    }
-    Ok(args)
-}
-
-/// Parse a label Expr DSL string containing zero or more `fwd_ret(price, h)` /
-/// `fwd_ret_c2c(price, h)` nodes, rewriting each to a synthetic placeholder
-/// column while deriving `required_purge_sessions = max(settlement_offset)`.
-pub fn parse_label_expr(label_expr: &str) -> Result<CompiledLabelExpr, LabError> {
-    let trimmed = label_expr.trim();
-    if trimmed.is_empty() {
-        return Err(invalid("label expression must not be empty"));
-    }
-    let bytes = trimmed.as_bytes();
-    let mut out = String::with_capacity(trimmed.len());
-    let mut fwd_nodes = Vec::new();
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        // Match identifier token
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            while i < bytes.len() && is_ident_char(bytes[i]) {
-                i += 1;
-            }
-            let ident = &trimmed[start..i];
-            let kind = match ident {
-                "fwd_ret" => Some(FwdRetKind::Forward),
-                "fwd_ret_c2c" => Some(FwdRetKind::CloseToClose),
-                _ => None,
-            };
-            if let Some(kind) = kind {
-                let mut j = i;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'(' {
-                    // Find matching ')'
-                    let arg_start = j + 1;
-                    let mut depth = 1i32;
-                    let mut k = arg_start;
-                    while k < bytes.len() && depth > 0 {
-                        match bytes[k] {
-                            b'(' | b'[' => depth += 1,
-                            b')' | b']' => depth -= 1,
-                            _ => {}
-                        }
-                        if depth > 0 {
-                            k += 1;
-                        }
-                    }
-                    if depth != 0 {
-                        return Err(invalid(format!(
-                            "unclosed '{ident}(...)' in label expression"
-                        )));
-                    }
-                    let inner = &trimmed[arg_start..k];
-                    let parts = split_top_level_args(inner)?;
-                    if parts.len() != 2 {
-                        return Err(invalid(format!(
-                            "{ident}(price, h) requires exactly 2 arguments (got {})",
-                            parts.len()
-                        )));
-                    }
-                    if contains_call(&parts[0], "fwd_ret")
-                        || contains_call(&parts[0], "fwd_ret_c2c")
-                    {
-                        return Err(invalid("nested fwd_ret inside fwd_ret is not supported"));
-                    }
-                    let horizon = parts[1].parse::<usize>().map_err(|_| {
-                        invalid(format!(
-                            "{ident} horizon must be a positive integer (got {:?})",
-                            parts[1]
-                        ))
-                    })?;
-                    if horizon == 0 {
-                        return Err(invalid(format!("{ident} horizon must be >= 1")));
-                    }
-                    let placeholder = format!("__alfars_fwd_ret_{}__", fwd_nodes.len());
-                    fwd_nodes.push(FwdRetNode {
-                        placeholder: placeholder.clone(),
-                        kind,
-                        inner_expr: parts[0].clone(),
-                        horizon,
-                    });
-                    out.push_str(&placeholder);
-                    i = k + 1;
-                    continue;
-                }
-            }
-            out.push_str(ident);
-        } else {
-            let Some(ch) = trimmed[i..].chars().next() else {
-                break;
-            };
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-
-    // Validate inner price expressions and rewritten outer expression using OperatorRegistry::platform()
-    let registry = OperatorRegistry::platform();
-    for node in &fwd_nodes {
-        parse_checked_expression(&node.inner_expr, &registry).map_err(|e| {
-            invalid(format!(
-                "invalid price expression {:?} in fwd_ret: {e:?}",
-                node.inner_expr
-            ))
-        })?;
-    }
-    parse_checked_expression(&out, &registry)
-        .map_err(|e| invalid(format!("invalid label expression {:?}: {e:?}", label_expr)))?;
-
-    let required_purge_sessions = fwd_nodes
-        .iter()
-        .map(FwdRetNode::settlement_offset)
-        .max()
-        .unwrap_or(0);
-
-    Ok(CompiledLabelExpr {
-        original_expr: trimmed.to_string(),
-        rewritten_expr: out,
-        fwd_nodes,
-        required_purge_sessions,
-    })
 }
 
 /// Pool-aware version compatibility check (fixes AF-015 Blocker 1).
@@ -807,16 +601,15 @@ fn load_raw_fields_panel(
     Ok((panel, version))
 }
 
-fn eval_single_expr_on_panel(
-    expr_str: &str,
+fn eval_checked_expr_on_panel(
+    checked: CheckedExpr,
+    label_tag: &str,
     panel: Panel,
     market: &str,
     participation: Option<Participation>,
     calendar_days: Option<std::sync::Arc<[i32]>>,
+    registry: &OperatorRegistry,
 ) -> Result<Vec<f64>, LabError> {
-    let registry = OperatorRegistry::platform();
-    let checked = parse_checked_expression(expr_str, &registry)
-        .map_err(|e| invalid(format!("label expr parse failed for {expr_str:?}: {e:?}")))?;
     let request = PreparedEvalRequest::new(
         FactorId(0),
         checked,
@@ -824,15 +617,59 @@ fn eval_single_expr_on_panel(
         market.to_string(),
         None,
         participation,
-        &registry,
+        registry,
     )
-    .map_err(|e| invalid(format!("label expr request failed for {expr_str:?}: {e:?}")))?
+    .map_err(|e| {
+        invalid(format!(
+            "label expr request failed for {label_tag:?}: {e:?}"
+        ))
+    })?
     .with_calendar_days(calendar_days);
-    let engine = EvalEngine::new(&registry);
+    let engine = EvalEngine::new(registry);
     let fv = engine
         .evaluate_batch(&request)
-        .map_err(|e| invalid(format!("label expr eval failed for {expr_str:?}: {e:?}")))?;
+        .map_err(|e| invalid(format!("label expr eval failed for {label_tag:?}: {e:?}")))?;
     Ok(fv.values().to_vec())
+}
+
+fn compute_fwd_ret_plane(
+    node: &LabelFwdNode,
+    price_plane: &[f64],
+    n_dates: usize,
+    n_assets: usize,
+    cells: usize,
+) -> Vec<f64> {
+    let h = node.horizon;
+    let mut ret_plane = vec![f64::NAN; cells];
+    match node.kind {
+        LabelFwdOpKind::Forward => {
+            if n_dates > h {
+                for t in 0..(n_dates - h) {
+                    for a in 0..n_assets {
+                        let p0 = price_plane[t * n_assets + a];
+                        let p1 = price_plane[(t + h) * n_assets + a];
+                        if p0.is_finite() && p1.is_finite() && p0 > 0.0 && p1 > 0.0 {
+                            ret_plane[t * n_assets + a] = p1 / p0 - 1.0;
+                        }
+                    }
+                }
+            }
+        }
+        LabelFwdOpKind::CloseToClose => {
+            if n_dates > h {
+                for t in h..n_dates {
+                    for a in 0..n_assets {
+                        let p0 = price_plane[(t - h) * n_assets + a];
+                        let p1 = price_plane[t * n_assets + a];
+                        if p0.is_finite() && p1.is_finite() && p0 > 0.0 && p1 > 0.0 {
+                            ret_plane[t * n_assets + a] = p1 / p0 - 1.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ret_plane
 }
 
 /// Evaluate the training label for walk-forward synthesis:
@@ -1027,7 +864,9 @@ pub fn evaluate_strat_label(
     // Case 2: Declarative label Expr DSL (`label_expr == Some(expr)`)
     // -----------------------------------------------------------------------
     let expr = label_expr.ok_or_else(|| invalid("label_expr is required"))?;
-    let compiled = parse_label_expr(expr)?;
+    let registry = OperatorRegistry::platform();
+    let compiled: CheckedLabelExpr = parse_checked_label_expression(expr, &registry)
+        .map_err(|e| invalid(format!("invalid label expression {expr:?}: {e:?}")))?;
     let required_purge_sessions = compiled.required_purge_sessions;
     if let Some(p) = user_purge_gap
         && p < required_purge_sessions
@@ -1040,12 +879,9 @@ pub fn evaluate_strat_label(
     }
     let effective_purge_sessions = user_purge_gap.unwrap_or(required_purge_sessions);
 
-    let registry = OperatorRegistry::platform();
     let mut inner_fields = BTreeSet::<String>::new();
     for node in &compiled.fwd_nodes {
-        let checked = parse_checked_expression(&node.inner_expr, &registry)
-            .map_err(|e| invalid(format!("fwd_ret inner expr invalid: {e:?}")))?;
-        for f in checked.referenced_fields() {
+        for f in node.inner.referenced_fields() {
             let name = f.as_str().strip_prefix("1d:").unwrap_or(f.as_str());
             inner_fields.insert(name.to_string());
         }
@@ -1055,10 +891,8 @@ pub fn evaluate_strat_label(
         .iter()
         .map(|n| n.placeholder.clone())
         .collect();
-    let outer_checked = parse_checked_expression(&compiled.rewritten_expr, &registry)
-        .map_err(|e| invalid(format!("rewritten label expr invalid: {e:?}")))?;
     let mut covariate_fields = BTreeSet::<String>::new();
-    for f in outer_checked.referenced_fields() {
+    for f in compiled.rewritten.referenced_fields() {
         let name = f.as_str().strip_prefix("1d:").unwrap_or(f.as_str());
         if !placeholder_set.contains(name) {
             covariate_fields.insert(name.to_string());
@@ -1099,43 +933,16 @@ pub fn evaluate_strat_label(
     // Compute each `fwd_ret` placeholder plane from raw (unlagged) prices
     let mut synthetic_planes: Vec<(String, Vec<f64>)> = Vec::new();
     for node in &compiled.fwd_nodes {
-        let price_plane = eval_single_expr_on_panel(
-            &node.inner_expr,
+        let price_plane = eval_checked_expr_on_panel(
+            node.inner.clone(),
+            &node.placeholder,
             raw_panel.clone(),
             &market,
             None,
             calendar_days.clone(),
+            &registry,
         )?;
-        let h = node.horizon;
-        let mut ret_plane = vec![f64::NAN; cells];
-        match node.kind {
-            FwdRetKind::Forward => {
-                if n_dates > h {
-                    for t in 0..(n_dates - h) {
-                        for a in 0..n_assets {
-                            let p0 = price_plane[t * n_assets + a];
-                            let p1 = price_plane[(t + h) * n_assets + a];
-                            if p0.is_finite() && p1.is_finite() && p0 > 0.0 && p1 > 0.0 {
-                                ret_plane[t * n_assets + a] = p1 / p0 - 1.0;
-                            }
-                        }
-                    }
-                }
-            }
-            FwdRetKind::CloseToClose => {
-                if n_dates > h {
-                    for t in h..n_dates {
-                        for a in 0..n_assets {
-                            let p0 = price_plane[(t - h) * n_assets + a];
-                            let p1 = price_plane[t * n_assets + a];
-                            if p0.is_finite() && p1.is_finite() && p0 > 0.0 && p1 > 0.0 {
-                                ret_plane[t * n_assets + a] = p1 / p0 - 1.0;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let ret_plane = compute_fwd_ret_plane(node, &price_plane, n_dates, n_assets, cells);
         synthetic_planes.push((node.placeholder.clone(), ret_plane));
     }
 
@@ -1228,12 +1035,14 @@ pub fn evaluate_strat_label(
         None
     };
 
-    let evaluated = eval_single_expr_on_panel(
-        &compiled.rewritten_expr,
+    let evaluated = eval_checked_expr_on_panel(
+        compiled.rewritten,
+        &compiled.original_source,
         syn_panel,
         &market,
         participation,
         calendar_days,
+        &registry,
     )?;
 
     let mut values = Vec::with_capacity(cells);
@@ -1260,10 +1069,10 @@ pub fn evaluate_strat_label(
         values,
         missing,
         version,
-        &compiled.original_expr,
+        &compiled.original_source,
     );
     Ok(EvaluatedStratLabel {
-        label_expr: compiled.original_expr,
+        label_expr: compiled.original_source,
         required_purge_sessions,
         effective_purge_sessions,
         evidence,

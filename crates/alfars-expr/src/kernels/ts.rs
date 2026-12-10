@@ -1597,71 +1597,6 @@ pub fn cs_regresi_f64(y: &[f64], xs: &[&[f64]], min_obs: Option<usize>) -> Vec<f
     out
 }
 
-/// Standard normal inverse CDF (`scipy.special.ndtri`) via Acklam rational
-/// approximation + one Halley refinement step (`|err| < 1e-15`).
-pub fn norm_ppf(p: f64) -> f64 {
-    const A: [f64; 6] = [
-        -3.969_683_028_665_376e1,
-        2.209_460_984_245_205e2,
-        -2.759_285_104_469_687e2,
-        1.383_577_518_672_69e2,
-        -3.066_479_806_614_716e1,
-        2.506_628_277_459_239e0,
-    ];
-    const B: [f64; 5] = [
-        -5.447_609_879_822_406e1,
-        1.615_858_368_580_409e2,
-        -1.556_989_798_598_866e2,
-        6.680_131_188_771_972e1,
-        -1.328_068_155_288_572e1,
-    ];
-    const C: [f64; 6] = [
-        -7.784_894_002_430_293e-3,
-        -3.223_964_580_411_365e-1,
-        -2.400_758_277_161_838e0,
-        -2.549_732_539_343_734e0,
-        4.374_664_141_464_968e0,
-        2.938_163_982_698_783e0,
-    ];
-    const D: [f64; 4] = [
-        7.784_695_709_041_462e-3,
-        3.224_671_290_700_398e-1,
-        2.445_134_137_142_996e0,
-        3.754_408_661_907_416e0,
-    ];
-    const P_LOW: f64 = 0.02425;
-    const P_HIGH: f64 = 1.0 - P_LOW;
-    const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
-
-    if !p.is_finite() {
-        return f64::NAN;
-    }
-    let p = p.clamp(1e-15, 1.0 - 1e-15);
-    let z = if p < P_LOW {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if p <= P_HIGH {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    };
-    // Single Halley refinement step for full IEEE-754 double precision (< 1e-15 vs scipy.special.ndtri).
-    let cdf = alfars_finmath::norm_cdf(z);
-    let pdf = INV_SQRT_2PI * (-0.5 * z * z).exp();
-    if pdf > 0.0 {
-        let u = (cdf - p) / pdf;
-        z - u / (1.0 + 0.5 * z * u)
-    } else {
-        z
-    }
-}
-
 /// Per-date cross-sectional Van der Waerden / Blom Rank-Gauss:
 /// `ndtri((avg_rank - 0.5) / N)` where `avg_rank` is 1-based average rank.
 pub fn cs_rank_gauss(panel: &[Vec<f64>]) -> Vec<Vec<f64>> {
@@ -1690,7 +1625,7 @@ pub fn cs_rank_gauss(panel: &[Vec<f64>]) -> Vec<Vec<f64>> {
             }
             // 0-based avg_rank = 0.5 * (i + j - 1); (1-based avg_rank - 0.5) / m = (0-based avg_rank + 0.5) / m
             let p = (0.5 * ((i + j) as f64)) / denom;
-            let z = norm_ppf(p);
+            let z = alfars_finmath::norm_inv_scalar(p.clamp(1e-15, 1.0 - 1e-15));
             for &(_, asset) in &order[i..j] {
                 out[asset][r] = z;
             }
@@ -1698,20 +1633,6 @@ pub fn cs_rank_gauss(panel: &[Vec<f64>]) -> Vec<Vec<f64>> {
         }
     }
     out
-}
-
-/// Linear-interpolated quantile on a pre-sorted non-empty slice (matching `numpy.quantile`).
-fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
-    let n = sorted.len();
-    debug_assert!(n > 0);
-    if n == 1 {
-        return sorted[0];
-    }
-    let pos = q.clamp(0.0, 1.0) * ((n - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    let frac = pos - (lo as f64);
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
 /// Per-date cross-sectional empirical quantile winsorization `[q(lo), q(hi)]`.
@@ -1739,8 +1660,8 @@ pub fn cs_winsorize_q(panel: &[Vec<f64>], lo_q: f64, hi_q: f64) -> Vec<Vec<f64>>
             continue;
         }
         valid.sort_by(f64::total_cmp);
-        let lo = sorted_quantile(&valid, lo_q);
-        let hi = sorted_quantile(&valid, hi_q);
+        let lo = super::cs::sorted_quantile(&valid, lo_q);
+        let hi = super::cs::sorted_quantile(&valid, hi_q);
         for (i, col) in panel.iter().enumerate() {
             let v = col[r];
             if v.is_finite() {
@@ -1753,7 +1674,6 @@ pub fn cs_winsorize_q(panel: &[Vec<f64>], lo_q: f64, hi_q: f64) -> Vec<Vec<f64>>
 
 /// Per-date cross-sectional scaled-MAD winsorization `[median - k * 1.4826 * MAD, median + k * 1.4826 * MAD]`.
 pub fn cs_winsorize_mad(panel: &[Vec<f64>], k: f64) -> Vec<Vec<f64>> {
-    const MAD_NORMAL_SCALE: f64 = 1.4826;
     let rows = panel.first().map(|s| s.len()).unwrap_or(0);
     let n_instr = panel.len();
     let mut out = vec![vec![f64::NAN; rows]; n_instr];
@@ -1772,11 +1692,11 @@ pub fn cs_winsorize_mad(panel: &[Vec<f64>], k: f64) -> Vec<Vec<f64>> {
             continue;
         }
         valid.sort_by(f64::total_cmp);
-        let med = sorted_quantile(&valid, 0.5);
+        let med = super::cs::sorted_quantile(&valid, 0.5);
         let mut abs_dev: Vec<f64> = valid.iter().map(|&x| (x - med).abs()).collect();
         abs_dev.sort_by(f64::total_cmp);
-        let mad = sorted_quantile(&abs_dev, 0.5);
-        let half = k * MAD_NORMAL_SCALE * mad;
+        let mad = super::cs::sorted_quantile(&abs_dev, 0.5);
+        let half = k * super::cs::MAD_NORMAL_SCALE * mad;
         let lo = med - half;
         let hi = med + half;
         for (i, col) in panel.iter().enumerate() {

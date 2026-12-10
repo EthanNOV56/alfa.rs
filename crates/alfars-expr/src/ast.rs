@@ -413,6 +413,13 @@ impl Expr {
         canonical_iterative(self, emit_refs)
     }
 
+    /// Render an admitted `Expr` into parseable DSL source syntax using an
+    /// iterative explicit worklist (zero recursion, stack-safe up to
+    /// `MAX_PROGRAM_DEPTH`).
+    pub fn render_source(&self) -> String {
+        render_source_iterative(self)
+    }
+
     pub fn key(&self) -> FactorKey {
         let canonical = self.canonical();
         let mut hasher = Sha256::new();
@@ -1198,6 +1205,190 @@ fn canonical_node(
             )
         }
         Expr::Conditional { .. } => wrapped("cond".to_string(), children),
+    }
+}
+
+fn render_source_iterative(root: &Expr) -> String {
+    enum Frame<'a> {
+        Enter(&'a Expr),
+        Finish(&'a Expr),
+        Activate(usize, &'a str),
+        Deactivate(usize),
+    }
+
+    let mut frames = vec![Frame::Enter(root)];
+    let mut results: Vec<CanonRope> = Vec::new();
+    let mut active_names: HashMap<usize, Vec<&str>> = HashMap::new();
+
+    while let Some(frame) = frames.pop() {
+        match frame {
+            Frame::Activate(ptr, name) => {
+                active_names.entry(ptr).or_default().push(name);
+            }
+            Frame::Deactivate(ptr) => {
+                if let Some(names) = active_names.get_mut(&ptr) {
+                    names.pop();
+                    if names.is_empty() {
+                        active_names.remove(&ptr);
+                    }
+                }
+            }
+            Frame::Enter(node) => {
+                let ptr = node_ptr(node);
+                if let Some(&bound_name) = active_names.get(&ptr).and_then(|names| names.last()) {
+                    results.push(CanonRope::text(bound_name));
+                    continue;
+                }
+                if let Expr::Let {
+                    name,
+                    binding,
+                    body,
+                } = node
+                {
+                    let binding_ptr = node_ptr(binding);
+                    frames.push(Frame::Finish(node));
+                    frames.push(Frame::Deactivate(binding_ptr));
+                    frames.push(Frame::Enter(body));
+                    frames.push(Frame::Activate(binding_ptr, name.as_str()));
+                    frames.push(Frame::Enter(binding));
+                } else {
+                    frames.push(Frame::Finish(node));
+                    node.for_each_child_rev(|child| frames.push(Frame::Enter(child)));
+                }
+            }
+            Frame::Finish(node) => {
+                let child_count = node.child_count();
+                let start = results.len().saturating_sub(child_count);
+                let children = results.split_off(start);
+                results.push(render_source_node(node, children));
+            }
+        }
+    }
+
+    results.pop().map(|rope| rope.flatten()).unwrap_or_default()
+}
+
+fn render_comma_separated(items: impl IntoIterator<Item = CanonRope>) -> Vec<CanonRope> {
+    let mut parts = Vec::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        if idx != 0 {
+            parts.push(CanonRope::text(", "));
+        }
+        parts.push(item);
+    }
+    parts
+}
+
+fn render_call_rope(head: impl Into<String>, args: Vec<CanonRope>) -> CanonRope {
+    let mut parts = Vec::with_capacity(args.len().saturating_mul(2) + 3);
+    parts.push(CanonRope::text(head));
+    parts.push(CanonRope::text("("));
+    parts.extend(render_comma_separated(args));
+    parts.push(CanonRope::text(")"));
+    CanonRope::parts(parts)
+}
+
+fn render_bracketed_multi_reg(
+    name: &str,
+    mut children: Vec<CanonRope>,
+    trailing_count: usize,
+) -> CanonRope {
+    let regressors_start = 1 + trailing_count;
+    if children.len() <= regressors_start {
+        return render_call_rope(name, children);
+    }
+    let regressors = children.split_off(regressors_start);
+    let mut iter = children.into_iter();
+    let Some(y) = iter.next() else {
+        return render_call_rope(name, Vec::new());
+    };
+    let trailing: Vec<CanonRope> = iter.collect();
+    let mut bracket = Vec::with_capacity(regressors.len().saturating_mul(2) + 2);
+    bracket.push(CanonRope::text("["));
+    bracket.extend(render_comma_separated(regressors));
+    bracket.push(CanonRope::text("]"));
+    let mut ordered = Vec::with_capacity(2 + trailing.len());
+    ordered.push(y);
+    ordered.push(CanonRope::parts(bracket));
+    ordered.extend(trailing);
+    render_call_rope(name, ordered)
+}
+
+fn render_source_node(node: &Expr, children: Vec<CanonRope>) -> CanonRope {
+    match node {
+        Expr::Literal(Literal::Boolean(b)) => CanonRope::text(if *b { "true" } else { "false" }),
+        Expr::Literal(Literal::Integer(i)) => {
+            if *i == i64::MIN {
+                CanonRope::text("sub(-9223372036854775807, 1)")
+            } else {
+                CanonRope::text(i.to_string())
+            }
+        }
+        Expr::Literal(Literal::Float(f)) => {
+            if *f == 0.0 {
+                CanonRope::text("0.0")
+            } else if f.is_finite() {
+                let s = f.to_string();
+                if s.contains('.') || s.contains('e') || s.contains('E') {
+                    CanonRope::text(s)
+                } else {
+                    CanonRope::text(format!("{s}.0"))
+                }
+            } else {
+                CanonRope::text("null")
+            }
+        }
+        Expr::Literal(Literal::Null) => CanonRope::text("null"),
+        Expr::Column(field) => CanonRope::text(field.clone()),
+        Expr::VectorInput(name) => CanonRope::text(format!("vec({name})")),
+        Expr::VectorReduce { op, .. } => render_call_rope(vec_reduce_name(*op), children),
+        Expr::VectorIndex { index, .. } => {
+            let mut args = children;
+            args.push(CanonRope::text(index.to_string()));
+            render_call_rope("vec_index", args)
+        }
+        Expr::Unary { op, .. } => render_call_rope(op.clone(), children),
+        Expr::Binary { op, .. } => render_call_rope(op.clone(), children),
+        Expr::Call { name, .. } => match name.as_str() {
+            "ts_multi_ols_beta" => render_bracketed_multi_reg(name, children, 4),
+            "ts_multi_ols_resid" | "ts_multi_ols_rsquare" | "cs_regbetas" => {
+                render_bracketed_multi_reg(name, children, 3)
+            }
+            "ts_multi_wls_beta" => render_bracketed_multi_reg(name, children, 5),
+            "ts_multi_wls_resid" | "ts_multi_wls_rsquare" => {
+                render_bracketed_multi_reg(name, children, 4)
+            }
+            _ => render_call_rope(name.clone(), children),
+        },
+        Expr::Let { name, .. } => {
+            let mut iter = children.into_iter();
+            let binding = iter.next().unwrap_or_else(|| CanonRope::text("null"));
+            let body = iter.next().unwrap_or_else(|| CanonRope::text("null"));
+            CanonRope::parts(vec![
+                CanonRope::text(name.clone()),
+                CanonRope::text(" = "),
+                binding,
+                CanonRope::text("; "),
+                body,
+            ])
+        }
+        Expr::Align { rule, target, .. } => {
+            let mut args = children;
+            args.push(CanonRope::text(rule_str(*rule)));
+            args.push(CanonRope::text(freq_str(*target)));
+            render_call_rope("align", args)
+        }
+        Expr::GroupBy { keys, .. } => {
+            let mut args = children;
+            for key in keys {
+                match key {
+                    GroupKeyDecl::Field(field) => args.push(CanonRope::text(field.0.clone())),
+                    GroupKeyDecl::Frequency(freq) => args.push(CanonRope::text(freq_str(*freq))),
+                }
+            }
+            render_call_rope("group_by", args)
+        }
+        Expr::Conditional { .. } => render_call_rope("if", children),
     }
 }
 

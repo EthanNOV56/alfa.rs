@@ -1,6 +1,6 @@
 //! CR-115 installed definitions. Discovery checks Expr identities without a lake.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use super::factor_research::FactorCandidateSpec;
 use super::{AlfarsLab, LabError};
 use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_core::ids::DatasetHandle;
-use alfars_expr::{CheckedExpr, Expr, Literal, OperatorRegistry};
+use alfars_expr::{CheckedExpr, OperatorRegistry, WarmupRequirements};
 
 const ASSET: &str = include_str!("../../../assets/factor_library/daily-v1.json");
 
@@ -239,90 +239,6 @@ fn checked_definition(
     Ok(expression)
 }
 
-fn warmup(expression: &CheckedExpr) -> Result<LibraryWarmup, String> {
-    let operators = OperatorRegistry::platform();
-    let mut history = HashMap::<usize, (u64, bool)>::new();
-    let mut pending = vec![(expression.normalized(), false)];
-    while let Some((node, visited)) = pending.pop() {
-        let pointer = std::ptr::from_ref(node) as usize;
-        if history.contains_key(&pointer) {
-            continue;
-        }
-        if !visited {
-            pending.push((node, true));
-            if let Expr::Let { body, .. } = node {
-                pending.push((body, false));
-                continue;
-            }
-            for index in (0..node.child_count()).rev() {
-                let child = node
-                    .child_at(index)
-                    .ok_or_else(|| format!("expression child {index} out of bounds"))?;
-                pending.push((child, false));
-            }
-            continue;
-        }
-        let mut length = 1;
-        let mut recursive = false;
-        if let Expr::Let { body, .. } = node {
-            let body_history = *history
-                .get(&(std::ptr::from_ref(body.as_ref()) as usize))
-                .ok_or_else(|| "missing warmup history for let-body expression".to_string())?;
-            history.insert(pointer, body_history);
-            continue;
-        }
-        for index in 0..node.child_count() {
-            let child_node = node
-                .child_at(index)
-                .ok_or_else(|| format!("expression child {index} out of bounds"))?;
-            let child = history
-                .get(&(std::ptr::from_ref(child_node.as_ref()) as usize))
-                .ok_or_else(|| format!("missing warmup history for expression child {index}"))?;
-            length = length.max(child.0);
-            recursive |= child.1;
-        }
-        if let Expr::Call { name, args } = node {
-            if matches!(
-                name.as_str(),
-                "sma" | "ts_sma" | "ema" | "ts_ema_var" | "ts_ewm_mean" | "cumsum"
-            ) {
-                recursive = true;
-            } else if name == "returns" {
-                length = length.checked_add(1).ok_or("warmup overflow")?;
-            } else if name.starts_with("ts_") {
-                let position = operators
-                    .descriptor(name)
-                    .and_then(|d| {
-                        d.arguments()
-                            .iter()
-                            .position(|a| matches!(a.name(), "w" | "window"))
-                    })
-                    .ok_or_else(|| format!("no window descriptor for {name}"))?;
-                if let Some(Expr::Literal(Literal::Integer(width))) =
-                    args.get(position).map(AsRef::as_ref)
-                {
-                    let width = u64::try_from(*width).map_err(|_| "negative warmup")?;
-                    let extra = if matches!(name.as_str(), "ts_delay" | "ts_delta") {
-                        width
-                    } else {
-                        width.saturating_sub(1)
-                    };
-                    length = length.checked_add(extra).ok_or("warmup overflow")?;
-                } else {
-                    return Err(format!("no static window for {name}"));
-                }
-            }
-        }
-        history.insert(pointer, (length, recursive));
-    }
-    let (minimum_observations, all_available_history) =
-        history[&(std::ptr::from_ref(expression.normalized()) as usize)];
-    Ok(LibraryWarmup {
-        minimum_observations,
-        all_available_history,
-    })
-}
-
 fn load_library() -> Result<Library, String> {
     let asset: Asset = serde_json::from_str(ASSET).map_err(|e| e.to_string())?;
     if asset.format_version != 1 || asset.sources.is_empty() {
@@ -367,11 +283,15 @@ fn load_library() -> Result<Library, String> {
         let mut ids = BTreeSet::new();
         for raw in source.definitions {
             let checked = checked_definition(&raw, &operators, expected_frequency)?;
-            let mut warmup = warmup(&checked)?;
-            warmup.minimum_observations = warmup
-                .minimum_observations
-                .max(raw.warmup.minimum_observations.unwrap_or(1));
-            warmup.all_available_history |= raw.warmup.recursive;
+            let inferred: WarmupRequirements = checked
+                .warmup_requirements(&operators)
+                .map_err(|e| format!("warmup inference failed for {}: {e:?}", raw.name))?;
+            let warmup = LibraryWarmup {
+                minimum_observations: inferred
+                    .minimum_observations
+                    .max(raw.warmup.minimum_observations.unwrap_or(1)),
+                all_available_history: inferred.all_available_history || raw.warmup.recursive,
+            };
             let canonical_identity = serde_json::to_vec(&(
                 checked.key().0.as_str(),
                 &raw.parameters,

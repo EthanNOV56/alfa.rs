@@ -11,6 +11,7 @@ use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::TradingDate;
 use alfars_data::ColumnSlice;
 use alfars_expr::FactorValue;
+use alfars_expr::kernels::cs::{CsStandardizeMode, standardize_row_in_place};
 use ndarray::{Array1, Array2};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -150,21 +151,23 @@ fn ordered_mean(values: impl Iterator<Item = f64>) -> f64 {
 }
 
 fn to_percentiles(mat: &Array2<f64>) -> Array2<f64> {
-    let (rows, cols) = mat.dim();
-    let mut out = Array2::zeros((rows, cols));
+    let mut out = mat.clone();
+    let (rows, cols) = out.dim();
+    let mode = CsStandardizeMode::Rank {
+        lo: 0.0,
+        hi: 1.0,
+        singleton_zero: false,
+    };
     let mut scratch = Vec::new();
     for t in 0..rows {
-        let mut pairs: Vec<(usize, f64)> = (0..cols)
-            .filter(|&a| mat[[t, a]].is_finite())
-            .map(|a| (a, mat[[t, a]]))
-            .collect();
         let mut row = out.row_mut(t);
         if let Some(slice) = row.as_slice_mut() {
-            assign_percentiles(&mut pairs, slice);
+            standardize_row_in_place(slice, mode, None);
         } else {
             scratch.clear();
-            scratch.resize(cols, 0.0);
-            assign_percentiles(&mut pairs, &mut scratch);
+            scratch.reserve(cols);
+            scratch.extend(row.iter().copied());
+            standardize_row_in_place(&mut scratch, mode, None);
             for (dst, &src) in row.iter_mut().zip(&scratch) {
                 *dst = src;
             }
@@ -174,29 +177,25 @@ fn to_percentiles(mat: &Array2<f64>) -> Array2<f64> {
 }
 
 fn zscore_rows(mat: &Array2<f64>) -> Array2<f64> {
-    let (rows, cols) = mat.dim();
-    let mut out = Array2::zeros((rows, cols));
+    let mut out = mat.clone();
+    let (rows, cols) = out.dim();
+    let mode = CsStandardizeMode::ZScore {
+        relative_floor: None,
+        singleton_zero: false,
+    };
+    let mut scratch = Vec::new();
     for t in 0..rows {
-        let row = mat.row(t);
-        let finite: Vec<f64> = row.iter().filter(|&&x| x.is_finite()).copied().collect();
-        if finite.len() < 2 {
-            out.row_mut(t).fill(f64::NAN);
-            continue;
-        }
-        let mean = finite.iter().sum::<f64>() / finite.len() as f64;
-        let var =
-            finite.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / (finite.len() - 1) as f64;
-        let std = var.sqrt();
-        if std < 1e-15 {
-            out.row_mut(t).fill(0.0);
-            continue;
-        }
-        for a in 0..cols {
-            out[[t, a]] = if mat[[t, a]].is_finite() {
-                (mat[[t, a]] - mean) / std
-            } else {
-                f64::NAN
-            };
+        let mut row = out.row_mut(t);
+        if let Some(slice) = row.as_slice_mut() {
+            standardize_row_in_place(slice, mode, None);
+        } else {
+            scratch.clear();
+            scratch.reserve(cols);
+            scratch.extend(row.iter().copied());
+            standardize_row_in_place(&mut scratch, mode, None);
+            for (dst, &src) in row.iter_mut().zip(&scratch) {
+                *dst = src;
+            }
         }
     }
     out

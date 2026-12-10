@@ -13,6 +13,7 @@ use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::DateRange;
 use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_expr::OperatorRegistry;
+use alfars_expr::kernels::cs::{CsStandardizeMode, standardize_row_in_place};
 use alfars_strat::SignalValues;
 
 fn filled<T: Clone>(n: usize, value: T) -> Result<Vec<T>, LabError> {
@@ -25,35 +26,30 @@ fn filled<T: Clone>(n: usize, value: T) -> Result<Vec<T>, LabError> {
 // Centered two-pass statistics retain the original finite mask. In particular,
 // a constant cross-section never turns its unavailable observations into zero.
 fn zscores(values: &[Option<f64>], output: &mut [f64]) -> Result<(), LabError> {
-    output.fill(f64::NAN);
-    let count = values.iter().flatten().filter(|v| v.is_finite()).count();
+    let mut count = 0usize;
+    for (value, slot) in values.iter().zip(output.iter_mut()) {
+        if let Some(v) = value.filter(|v| v.is_finite()) {
+            *slot = v;
+            count += 1;
+        } else {
+            *slot = f64::NAN;
+        }
+    }
     if count < 2 {
+        output.fill(f64::NAN);
         return Ok(());
     }
-    let mean = values
-        .iter()
-        .flatten()
-        .filter(|v| v.is_finite())
-        .sum::<f64>()
-        / count as f64;
-    let variance = values
-        .iter()
-        .flatten()
-        .filter(|v| v.is_finite())
-        .map(|v| (v - mean).powi(2))
-        .sum::<f64>()
-        / (count - 1) as f64;
-    let std = variance.sqrt();
-    if !mean.is_finite() || !std.is_finite() {
-        return Err(invalid("benchmark z-score moments exceed finite range"));
-    }
-    for (value, result) in values.iter().zip(output) {
-        if let Some(value) = value.filter(|v| v.is_finite()) {
-            *result = if std < 1e-15 {
-                0.0
-            } else {
-                (value - mean) / std
-            };
+    standardize_row_in_place(
+        output,
+        CsStandardizeMode::ZScore {
+            relative_floor: None,
+            singleton_zero: false,
+        },
+        None,
+    );
+    for (value, &result) in values.iter().zip(output.iter()) {
+        if value.is_some_and(|v| v.is_finite()) && !result.is_finite() {
+            return Err(invalid("benchmark z-score moments exceed finite range"));
         }
     }
     Ok(())
