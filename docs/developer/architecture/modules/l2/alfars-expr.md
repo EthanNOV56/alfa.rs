@@ -6,11 +6,11 @@
 ## Purpose & Responsibility Boundaries
 
 - **Owns (Target Architecture — ADR-010)**:
-  - Pure expression error taxonomy (`error`) covering parsing, type checking, numerical boundaries, and evaluation failures (with zero storage or golden-diff error variants).
+  - Pure expression error taxonomy and leaf revision value types (`error`: `FactorError`, `ReferenceKind`, `FactorVersion`, `RevisionReason`) covering parsing, type checking, numerical boundaries, and evaluation failures (with zero storage or golden-diff error variants).
   - Three isolated numerical precision engines (`numerics`): exact `BigInt` dyadic arithmetic and 35-limb superaccumulator summation (`numerics::exact`), certified 106-bit Double-Double arithmetic with `BigInt` fallback (`numerics::dd`), and equilibrated Householder QR + Bareiss exact OLS (`numerics::{qr, regression}`).
   - Expression AST (`ast`) including canonical AST-to-source rendering (`Expr::render_source()`), operator contracts/metadata (`operator`), checked AST-to-DAG validation and registry-driven warmup inference (`checked::CheckedExpr::warmup_requirements`), and checked expression/program parsing plus an explicit non-causal label-mode AST syntax guard (`parser`).
-  - Unified rolling, cross-sectional, group, exponential moving, microstructure, peer-graph, tail-economics, single-panel `1D→1W/1M/1Q` calendar resampling, and pricing-dispatch kernels (`kernels`), including stateless cross-sectional row transforms (MAD/Sigma/Quantile winsorize, FWL weighted group+covariate orthogonalization, ZScore/Rank/RankGauss), exact `u128` 0-based `cs_qcut` (`0..=bins-1`), unified 1-based DSL `cs_qbucket(x, k)` (`1..=k` delegating to `cs_qcut + 1`), and `lag_factor_panel_once`.
-  - Pure in-memory DAG evaluation (`eval`) with common subexpression elimination (CSE), partition evaluation, and read-only consumption of L1 `alfars-data` panel views (`Panel`, `PanelCore`, `VectorSlice`, `NeighborView`, `EventView`).
+  - Unified rolling, cross-sectional, group, exponential moving, microstructure, peer-graph, tail-economics, single-panel `1D→1W/1M/1Q` calendar resampling, and pricing-dispatch kernels (`kernels`), including stateless cross-sectional row transforms (MAD/Sigma/Quantile winsorize, FWL weighted group+covariate orthogonalization, ZScore/Rank/RankGauss), exact `u128` 0-based `cs_qcut` (`0..=bins-1`), and unified 1-based DSL `cs_qbucket(x, k)` (`1..=k` delegating to `cs_qcut + 1`).
+  - Pure in-memory DAG evaluation (`eval`) with common subexpression elimination (CSE), partition evaluation, causal single-session `lag_factor_panel_once`, and read-only consumption of L1 `alfars-data` panel views (`Panel`, `PanelCore`, `PanelWire`, `VectorSlice`, `NeighborView`, `EventView`).
 - **Does NOT own (Explicit Non-Goals & Single-Owner Boundaries)**:
   - **Filesystem, environment, CLI harnesses, or disk persistence** → owned by L1 `alfars-persistence` / L4 `alfars-cli` (delete zero-caller `corpus.rs`, `bulk.rs`, and all `std::fs`/`std::env`/`std::process`/`std::os` calls; drop `alfars-persistence`, `arrow`, `bytes`, `csv`, `parquet`, `parking_lot`, `tempfile`, `toml`).
   - **Factor identity IDs & shared domain enums** → owned by L0b `alfars-contracts` (6 Factor IDs and lifecycle/freshness/admission enums belong in `alfars_contracts::domain_ids::expr`; pure 2-variant `FactorDirection` sinks into `alfars-contracts`).
@@ -72,14 +72,14 @@ ADR-010 enforces a clean separation between `alfars-expr`'s pure compilation/num
 ```mermaid
 flowchart TB
     subgraph CORE["L2 Core · alfars-expr (Target Acyclic Rust 2024 DAG · #![forbid(unsafe_code)] · Pure Compute)"]
-        err["error (Compile · Type · Numerical · Eval Errors · 0 Internal Deps)"]
+        err["error (Compile · Type · Numerical · Eval Errors · FactorVersion · RevisionReason · 0 Internal Deps)"]
         num["numerics (exact · dd · qr · regression)"]
         ast["ast (Expr · Literal · ValueType · FactorKey · render_source)"]
         op["operator (OperatorRegistry · Contracts · BoundarySemantics)"]
         chk["checked (CheckedExpr · DAG Validation · warmup_requirements)"]
         par["parser (parse_checked_expression · parse_checked_program · Label-Mode AST Guard)"]
         kern["kernels (ts · cs · group · ewm · microstructure · peer_graph · tail_econ · calendar · pricing)"]
-        ev["eval (EvalEngine · CSE · Partition Eval · L1 Panel Dispatch)"]
+        ev["eval (EvalEngine · CSE · Partition Eval · lag_factor_panel_once · L1 Panel Dispatch)"]
 
         num --> err
         ast --> err
@@ -105,7 +105,7 @@ flowchart TB
 
     subgraph LEGACY["alfars-expr::legacy (Policy-Quarantined · Allowlisted · Zero Core Back-Edges)"]
         leg_fw["legacy::factor_warehouse (L3 Factor Warehouse Governance)"]
-        leg_reg["legacy::registry (L3 Registry · Admission · Thin deps/version/CsPipelineDecl Shims)"]
+        leg_reg["legacy::registry (L3 Registry · Admission · Thin deps/CsPipelineDecl Shims)"]
         leg_qcut["legacy::qcut (Portfolio Weight & Formation Carriers · Delegates to kernels::cs::cs_qcut)"]
     end
 
@@ -115,7 +115,7 @@ flowchart TB
 ```text
 crates/alfars-expr/src/              # Target Rust 2024 Layout (Pending Implementation · 0 mod.rs · 0 pub use *)
 ├── lib.rs                           # `#![forbid(unsafe_code)]`, explicit caller-backed exports, zero legacy root re-exports
-├── error.rs                         # [Leaf · 0 internal deps] Pure compile/type/numerical/eval error taxonomy
+├── error.rs                         # [Leaf · 0 internal deps] Pure compile/type/numerical/eval error taxonomy + `FactorVersion`/`RevisionReason`
 ├── numerics.rs                      # [Pure Leaf → error; numerics ⊥ ast] Unified precision engines:
 ├── numerics/
 │   ├── exact.rs                     #   Exact `BigInt` dyadic arithmetic & 35-limb superaccumulator summation
@@ -129,7 +129,7 @@ crates/alfars-expr/src/              # Target Rust 2024 Layout (Pending Implemen
 ├── kernels.rs                       # [→ {error, numerics, ast}; pub(crate) default] Unified rolling/CS kernels (23 duplicate pairs collapsed):
 ├── kernels/
 │   ├── ts.rs                        #   Rolling/time-series kernels (unified over `numerics/{exact, dd, qr, regression}`)
-│   ├── cs.rs                        #   Stateless CS row transforms (winsorize, FWL orthogonalize, ZScore/Rank/RankGauss), exact `u128` `cs_qcut`, `lag_factor_panel_once`
+│   ├── cs.rs                        #   Stateless CS row transforms (winsorize, FWL orthogonalize, ZScore/Rank/RankGauss), exact `u128` `cs_qcut`
 │   ├── group.rs                     #   Group-wise cross-sectional statistics
 │   ├── ewm.rs                       #   Exponentially weighted moving kernels
 │   ├── microstructure.rs            #   Intraday & microstructure kernels
@@ -137,13 +137,13 @@ crates/alfars-expr/src/              # Target Rust 2024 Layout (Pending Implemen
 │   ├── tail_econ.rs                 #   Tail risk & econometrics kernels
 │   ├── calendar.rs                  #   Single-panel causal `1D→1W/1M/1Q` calendar resampling
 │   └── pricing.rs                   #   L0 `alfars-finmath` pricing operator dispatch
-├── eval.rs                          # [→ {error, ast, operator, checked, kernels, numerics}] `EvalEngine`, CSE, `FactorValue`, L1 `Panel` read dispatch
+├── eval.rs                          # [→ {error, ast, operator, checked, kernels, numerics}] `EvalEngine`, CSE, `FactorValue`, `lag_factor_panel_once`, L1 `Panel` read dispatch
 ├── eval/
 │   └── partition.rs                 #   Internalized partition evaluator (breaks `eval <-> eval_partition`)
 ├── legacy.rs                        # [Quarantine] Policy-guarded sink; zero core back-edges; zero inherent impls on core types
 └── legacy/
     ├── factor_warehouse.rs          #   Misplaced L3 factor-warehouse governance (4,828 LOC baseline)
-    ├── registry.rs                  #   Misplaced L3 registry/admission governance (2,077 LOC baseline) + thin `deps`/`version`/`CsPipelineDecl` shims
+    ├── registry.rs                  #   Misplaced L3 registry/admission governance (2,077 LOC baseline) + thin `deps`/`CsPipelineDecl` shims
     └── qcut.rs                      #   Misplaced portfolio-weight/formation carriers (delegates binning directly to `kernels::cs::cs_qcut`)
 ```
 
@@ -165,14 +165,14 @@ crates/alfars-expr/src/              # Target Rust 2024 Layout (Pending Implemen
 
 | Module | Owns | Strictly Forbidden |
 |---|---|---|
-| **`error`** | Pure compile, type-check, numerical, resource-limit, and evaluation error variants | `GoldenDrift`, `Storage`, `std::io::Error` disk storage errors, L3 warehouse/registry errors |
+| **`error`** | Pure compile, type-check, numerical, resource-limit, and evaluation error variants (`FactorError`, `ReferenceKind`), plus leaf revision value types (`FactorVersion`, `RevisionReason`) | `GoldenDrift`, `Storage`, `std::io::Error` disk storage errors, L3 warehouse/registry errors |
 | **`numerics`** | Three precision engines: `exact` (`BigInt` dyadic + 35-limb superaccumulator), `dd` (certified 106-bit Double-Double with `BigInt` fallback), `qr`/`regression` (equilibrated Householder QR + Bareiss exact OLS) | `ast`/`operator`/`eval` imports, `alfars-data` imports, panicking `.expect()`/`assert!` |
 | **`ast`** | `Expr`, `ValueType`, `Literal`, `FactorKey`, `GroupKeyDecl`, `VecReduceOp`, `Expr::render_source()` | `OperatorRegistry` references, evaluation state, GP mutation/crossover logic (`alfars-mine`) |
 | **`operator`** | `OperatorRegistry`, `OperatorContract`, `BoundarySemantics`, `DomainSemantics`, capability metadata | Dead `Preflight*` types, runtime evaluation dispatch, warehouse registration |
 | **`checked`** | `CheckedExpr`, structural validation, operator construction closures, `CheckedExpr::warmup_requirements(&OperatorRegistry)` | Dead `ExprBuilder`/`ExprDraftId`, L1 panel I/O, warehouse release records |
 | **`parser`** | `parse_checked_expression`, `parse_checked_program`, explicit non-causal label-mode AST syntax guard/parser | Deprecated unchecked `parse_expression`/`parse_program`, allowing non-causal label operators in standard PIT-safe parsing |
-| **`kernels`** | Unified rolling, CS, group, EWM, microstructure, peer-graph, tail-econ, calendar resampling, and pricing-dispatch kernels (`pub(crate)` by default; exports `kernels::cs` row transforms, exact `u128` `cs_qcut`, `lag_factor_panel_once`) | Parallel `fast_rolling` duplicates, approximate `f64` `cs_qbucket` duplicate, local `norm_ppf` (must call `alfars_finmath::norm_inv_scalar`), portfolio weight carriers, `alfars-data` panel imports |
-| **`eval`** | `EvalEngine`, CSE DAG scheduling, partition execution, `FactorValue`, read-only L1 `Panel`/`VectorSlice`/`NeighborView`/`EventView` dispatch, unified `cs_qbucket(x, k) = cs_qcut + 1` | `alfars_data::legacy::*`, raw `alfars_data::storage::sources::*`, `ndarray::s![]`, `FactorStream`, `DebugSnapshot`, `EvalRequest`, `FactorValue.input_version_wire` |
+| **`kernels`** | Unified rolling, CS, group, EWM, microstructure, peer-graph, tail-econ, calendar resampling, and pricing-dispatch kernels (`pub(crate)` by default; exports `kernels::cs` row transforms and exact `u128` `cs_qcut`) | Parallel `fast_rolling` duplicates, approximate `f64` `cs_qbucket` duplicate, local `norm_ppf` (must call `alfars_finmath::norm_inv_scalar`), portfolio weight carriers, `alfars-data` panel imports |
+| **`eval`** | `EvalEngine`, CSE DAG scheduling, partition execution, `FactorValue`, causal single-session `lag_factor_panel_once`, read-only L1 `Panel`/`PanelWire`/`VectorSlice`/`NeighborView`/`EventView` dispatch, unified `cs_qbucket(x, k) = cs_qcut + 1` | `alfars_data::legacy::*`, raw `alfars_data::storage::sources::*`, `ndarray::s![]`, `FactorStream`, `DebugSnapshot`, `EvalRequest`, `FactorValue.input_version_wire` |
 
 ### Quantile Binning Unification (`cs_qcut` & `cs_qbucket`)
 
@@ -192,7 +192,7 @@ crates/alfars-expr/src/              # Target Rust 2024 Layout (Pending Implemen
 | Legacy Submodule | Quarantined Responsibility | Zero-Duplication & Policy Rules | Exit Direction |
 |---|---|---|---|
 | `legacy::factor_warehouse` | L3 factor-warehouse definitions, candidates, releases, revision chains, universe declarations, alias projection (`factor_warehouse.rs`, `4,828 LOC` baseline) | Per-crate allowlist locked in Stage 1; zero crate-root `pub use`; zero `core → legacy`; zero inherent core impls | Move into L3 `alfars-warehouse` / `alfars-lab` |
-| `legacy::registry` | L3 `FactorRegistry`, admission/maintenance verdicts, collinearity checks (`registry.rs`, `2,077 LOC` baseline) + thin `deps`/`version`/`CsPipelineDecl` shims | Per-crate allowlist locked in Stage 1; zero crate-root `pub use`; zero `core → legacy`; zero inherent core impls | Move into L3 `alfars-warehouse` / `alfars-lab` |
+| `legacy::registry` | L3 `FactorRegistry`, admission/maintenance verdicts, collinearity checks (`registry.rs`, `2,077 LOC` baseline) + thin `deps`/`CsPipelineDecl` shims | Per-crate allowlist locked in Stage 1; zero crate-root `pub use`; zero `core → legacy`; zero inherent core impls | Move into L3 `alfars-warehouse` / `alfars-lab` |
 | `legacy::qcut` | Portfolio-weight and formation-provenance carriers (`QcutLabels`, `QcutLabelId`, `QcutRule`, `QcutFormationState`, `FactorFormationPolicy`, `FactorWeightMatrix`, `FactorWeightSubject`, `factor_qcut_labels_from_panel`, `factor_weight_matrix`, `signed_top_bottom_weights`, `signed_top_bottom_row`) | Delegates all quantile binning directly to core `kernels::cs::cs_qcut`; per-crate allowlist locked in Stage 1; zero crate-root `pub use` | Retire into `alfars-book` / `alfars-diag` / `alfars-executor` (enforcing ADR-006) |
 
 Protected core types under `[architecture.legacy_forbid_inherent_impls]` for `crates/alfars-expr/src/legacy`:

@@ -29,3 +29,8 @@ A **spec** defines **what** a module guarantees across its public boundary:
 | **L1** | `alfars-persistence::checkpoint` (Memory-budgeted KV/snapshot store, `ALFARS-CKPT-V2`, Stage 1 direct-delete manifest) | [l1/alfars-persistence/checkpoint.md](l1/alfars-persistence/checkpoint.md) |
 | **L1** | `alfars-persistence::wal` (Append-only hash-chained byte-frame WAL, crash tail recovery, L3 consumer contract) | [l1/alfars-persistence/wal.md](l1/alfars-persistence/wal.md) |
 | **L1** | `alfars-persistence::legacy` (Quarantine allowlists, zero core back-edges & exit criteria) | [l1/alfars-persistence/legacy.md](l1/alfars-persistence/legacy.md) |
+| **L2** | `alfars-expr::{error, ast, operator, checked, parser}` (Pure frontend DAG, L0a/L0b seams, `render_source`, `warmup_requirements`, label-mode AST gate) | [l2/alfars-expr/ir-and-parser.md](l2/alfars-expr/ir-and-parser.md) |
+| **L2** | `alfars-expr::numerics` (Internal `pub(crate)` 35-limb superaccumulator, dyadic `BigInt`, certified 106-bit DD, Householder QR & Bareiss OLS) | [l2/alfars-expr/numerics.md](l2/alfars-expr/numerics.md) |
+| **L2** | `alfars-expr::kernels` (Caller-backed `kernels::cs` row transforms & exact `u128` `cs_qcut`, unified `pub(crate)` rolling/CS/group/EWM/pricing kernels) | [l2/alfars-expr/kernels.md](l2/alfars-expr/kernels.md) |
+| **L2** | `alfars-expr::eval` (`EvalEngine`, CSE, `ScalarPartition`, `FactorValue`, L1 `Panel` accessors, `lag_factor_panel_once`, `#![forbid(unsafe_code)]`, offline CI tests) | [l2/alfars-expr/eval.md](l2/alfars-expr/eval.md) |
+| **L2** | `alfars-expr::legacy` (Quarantine allowlists for `factor_warehouse`/`registry`/`qcut`, zero core back-edges & exit criteria) | [l2/alfars-expr/legacy.md](l2/alfars-expr/legacy.md) |

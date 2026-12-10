@@ -69,13 +69,13 @@ Split misplaced governance, identity, and portfolio-weight code cleanly across t
 1. **L2 Pure Compute Core (`alfars-expr::kernels::cs` & `eval`)**:
    - Retain exact `u128` 0-based `cs_qcut` (`0..=bins-1`) for Rust callers.
    - Unify the sole 1-based DSL operator `cs_qbucket(x, k)` (`1..=k`, avoiding synonym bloat) to delegate directly to `cs_qcut + 1`, deleting the approximate `f64` duplicate at `kernels.rs:5406`.
-   - Retain `lag_factor_panel_once` in core.
+   - Retain `lag_factor_panel_once` in core `eval` (taking `&alfars_data::PanelWire` so `kernels` maintains its strict zero-`alfars-data` invariant; re-exported at crate root).
 2. **L0b Domain Contracts (`alfars-contracts`)**:
    - Direct-cut external callers of the 6 Factor IDs (`FactorId`, `FactorDefinitionId`, `FactorEvaluationId`, `FactorReleaseId`, `FactorCandidateId`, `FactorResearchScopeId`) and lifecycle/freshness/admission enums directly to existing `alfars_contracts::domain_ids::expr` (removing duplicate re-exports from `alfars-expr`).
    - Sink the pure 2-variant `FactorDirection` (`Long`/`Reverse`) enum into `alfars-contracts`.
 3. **Policy-Quarantined `alfars_expr::legacy::{factor_warehouse, registry, qcut}`**:
    - **`legacy::factor_warehouse`**: Quarantines misplaced L3 factor-warehouse governance (`factor_warehouse.rs`, `4,828 LOC`).
-   - **`legacy::registry`**: Quarantines misplaced L3 registry/admission/dependency governance (`registry.rs`, `2,077 LOC` plus thin `deps`/`version`/`CsPipelineDecl` compatibility shims).
+   - **`legacy::registry`**: Quarantines misplaced L3 registry/admission/dependency governance (`registry.rs`, `2,077 LOC` plus thin `deps`/`CsPipelineDecl` compatibility shims).
    - **`legacy::qcut`**: Quarantines portfolio-weight and formation-provenance carriers (`QcutLabels`, `QcutLabelId`, `QcutRule`, `QcutFormationState`, `FactorFormationPolicy`, `FactorWeightMatrix`, `FactorWeightSubject`, `factor_qcut_labels_from_panel`, `factor_weight_matrix`, `signed_top_bottom_weights`, `signed_top_bottom_row`), enforcing [ADR-006](ADR-006-orthogonal-primitives-and-vertical-workflows.md)'s invariant that `alfars-expr` produces values, not target portfolio weights. `legacy::qcut` delegates all quantile binning directly to core `kernels::cs::cs_qcut` with zero algorithmic duplication.
    - **Mechanical enforcement (`tools/policy.toml`)**: Guard all three legacy submodules under `[architecture.legacy_quarantine]` with strict per-crate allowlists, zero crate-root `pub use` re-exports, zero `core → legacy` back-edges, and `[architecture.legacy_forbid_inherent_impls]` protecting core types (`Expr`, `CheckedExpr`, `OperatorRegistry`, `EvalEngine`, `FactorValue`, `FactorError`).
 
@@ -83,7 +83,7 @@ Split misplaced governance, identity, and portfolio-weight code cleanly across t
 
 Break all **6 internal cycles** by restructuring `alfars-expr` into a strict unidirectional Rust 2024 Edition DAG (`foo.rs` + `foo/*.rs`, zero `mod.rs`, zero `pub use ...::*`):
 
-- **`error`** (leaf, 0 internal deps): Pure expression compilation, type-checking, numerical, and evaluation error taxonomy (removing `GoldenDrift` and `Storage`).
+- **`error`** (leaf, 0 internal deps): Pure expression compilation, type-checking, numerical, and evaluation error taxonomy (removing `GoldenDrift` and `Storage`) plus leaf revision value types `FactorVersion` and `RevisionReason` (breaking `error <-> version <-> eval`).
 - **`numerics/{exact, dd, qr, regression}`** (pure leaf → `error`; `numerics ⊥ ast`): Houses the **3 distinct numerical precision engines** behind a clean internal boundary, permanently breaking `kernels <-> fast_rolling`:
   1. `exact`: Exact `BigInt` dyadic arithmetic and 35-limb superaccumulator summation.
   2. `dd`: Certified 106-bit Double-Double arithmetic with automatic `BigInt` fallback.
@@ -94,8 +94,8 @@ Break all **6 internal cycles** by restructuring `alfars-expr` into a strict uni
 - **`parser`** (→ `{checked, operator, ast, error}`): Checked expression/program parser (`parse_checked_expression`, `parse_checked_program`) plus explicit non-causal label-mode AST syntax guard/parser (keeping standard `parse_checked_*` 100% PIT-safe).
 - **`kernels/{ts, cs, group, ewm, microstructure, peer_graph, tail_econ, calendar, pricing}`** (→ `{error, numerics, ast}`; `kernels ⊥ {operator, checked, parser}`):
   - Collapses the **23 duplicated row-major vs. column-slice pairs** across `kernels.rs` and `fast_rolling.rs` into unified kernel implementations backed by `numerics/`, preserving 100% bit-exact accuracy and 106-bit DD performance.
-  - Defaults internal kernel functions to `pub(crate)`, eliminating the baseline public-API bloat (`210/302` zero-caller top-level `pub` items) and exposing only concrete caller-backed public APIs (`kernels::cs` stateless row transforms, `cs_qcut`, `lag_factor_panel_once`).
-- **`eval`** (→ `{error, ast, operator, checked, kernels, numerics}`): DAG evaluation engine with common subexpression elimination, partition evaluation (internalized, breaking `eval <-> eval_partition`), and L1 `alfars-data` read-view dispatch.
+  - Defaults internal kernel functions to `pub(crate)`, eliminating the baseline public-API bloat (`210/302` zero-caller top-level `pub` items) and exposing only concrete caller-backed public APIs (`kernels::cs` stateless row transforms and exact `u128` `cs_qcut`).
+- **`eval`** (→ `{error, ast, operator, checked, kernels, numerics}`): DAG evaluation engine with common subexpression elimination, partition evaluation (internalized, breaking `eval <-> eval_partition`), causal single-session `lag_factor_panel_once` (preserving `kernels`'s zero-`alfars-data` invariant), and L1 `alfars-data` read-view dispatch.
 - **`legacy/{factor_warehouse, registry, qcut}`** (→ `core` only): One-way quarantined sink with zero `core → legacy` edges.
 
 ### Target Topology (Pending Implementation)
@@ -103,14 +103,14 @@ Break all **6 internal cycles** by restructuring `alfars-expr` into a strict uni
 ```mermaid
 flowchart TB
     subgraph CORE["L2 Core · alfars-expr (Acyclic Rust 2024 DAG · #![forbid(unsafe_code)] · Pure Compute · Zero Disk IO)"]
-        err["error (Pure Compile, Type, Numerical & Eval Errors · 0 Internal Deps)"]
+        err["error (Pure Compile, Type, Numerical & Eval Errors · FactorVersion · RevisionReason · 0 Internal Deps)"]
         num["numerics (exact: BigInt + 35-Limb · dd: Certified 106-bit DD · qr & regression: Householder QR + Bareiss OLS)"]
         ast["ast (Expr · ValueType · Literal · FactorKey · Expr::render_source)"]
         op["operator (OperatorRegistry · Contracts · BoundarySemantics)"]
         chk["checked (CheckedExpr · DAG Validation · warmup_requirements)"]
         par["parser (parse_checked_expression · parse_checked_program · Explicit Label-Mode Guard)"]
         kern["kernels (ts · cs · group · ewm · microstructure · peer_graph · tail_econ · calendar · pricing · pub(crate) default)"]
-        ev["eval (EvalEngine · CSE · Partition Eval · L1 Panel Read Dispatch)"]
+        ev["eval (EvalEngine · CSE · Partition Eval · lag_factor_panel_once · L1 Panel Read Dispatch)"]
 
         num --> err
         ast --> err
@@ -136,7 +136,7 @@ flowchart TB
 
     subgraph LEGACY["alfars-expr::legacy (Policy-Quarantined · Allowlisted · Zero Core Back-Edges · Zero Core Inherent Impls)"]
         leg_fw["legacy::factor_warehouse (L3 Factor Warehouse Governance)"]
-        leg_reg["legacy::registry (L3 Registry · Admission · Thin deps/version/CsPipelineDecl Shims)"]
+        leg_reg["legacy::registry (L3 Registry · Admission · Thin deps/CsPipelineDecl Shims)"]
         leg_qcut["legacy::qcut (Portfolio Weight & Formation Carriers · Delegates Binning to kernels::cs::cs_qcut)"]
     end
 
