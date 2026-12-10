@@ -1834,10 +1834,22 @@ class StratNS:
     def research_lgbm(
         self,
         factors: (
-            Sequence[Factor | StratPreview | StratLgbmResearch | StratLinearResearch | str]
+            Sequence[
+                Factor
+                | StratPreview
+                | StratLgbmResearch
+                | StratLinearResearch
+                | OnlineExpertResult
+                | str
+            ]
             | Mapping[
                 str,
-                Factor | StratPreview | StratLgbmResearch | StratLinearResearch | str,
+                Factor
+                | StratPreview
+                | StratLgbmResearch
+                | StratLinearResearch
+                | OnlineExpertResult
+                | str,
             ]
         ),
         *,
@@ -1861,10 +1873,22 @@ class StratNS:
     def research_online(
         self,
         factors: (
-            Sequence[Factor | StratPreview | StratLgbmResearch | StratLinearResearch | str]
+            Sequence[
+                Factor
+                | StratPreview
+                | StratLgbmResearch
+                | StratLinearResearch
+                | OnlineExpertResult
+                | str
+            ]
             | Mapping[
                 str,
-                Factor | StratPreview | StratLgbmResearch | StratLinearResearch | str,
+                Factor
+                | StratPreview
+                | StratLgbmResearch
+                | StratLinearResearch
+                | OnlineExpertResult
+                | str,
             ]
         ),
         *,
@@ -1887,10 +1911,22 @@ class StratNS:
     def research_linear(
         self,
         features: (
-            Sequence[Factor | StratPreview | StratLgbmResearch | StratLinearResearch | str]
+            Sequence[
+                Factor
+                | StratPreview
+                | StratLgbmResearch
+                | StratLinearResearch
+                | OnlineExpertResult
+                | str
+            ]
             | Mapping[
                 str,
-                Factor | StratPreview | StratLgbmResearch | StratLinearResearch | str,
+                Factor
+                | StratPreview
+                | StratLgbmResearch
+                | StratLinearResearch
+                | OnlineExpertResult
+                | str,
             ]
         ),
         *,
@@ -1931,10 +1967,22 @@ class StratNS:
     def preview(
         self,
         factors: (
-            Sequence[Factor | StratPreview | StratLgbmResearch | StratLinearResearch | str]
+            Sequence[
+                Factor
+                | StratPreview
+                | StratLgbmResearch
+                | StratLinearResearch
+                | OnlineExpertResult
+                | str
+            ]
             | Mapping[
                 str,
-                Factor | StratPreview | StratLgbmResearch | StratLinearResearch | str,
+                Factor
+                | StratPreview
+                | StratLgbmResearch
+                | StratLinearResearch
+                | OnlineExpertResult
+                | str,
             ]
         ),
         *,
@@ -1957,6 +2005,7 @@ class OptNS:
             StratLgbmResearch
             | StratFactorBenchmark
             | StratLinearResearch
+            | OnlineExpertResult
             | StratPreview
             | Factor
             | OptResult
@@ -2034,6 +2083,7 @@ class OptNS:
             | StratPreview
             | StratLinearResearch
             | StratLgbmResearch
+            | OnlineExpertResult
             | str
         ),
         *,
@@ -2374,7 +2424,7 @@ class StratPreview:
     def lag_sessions(self) -> int: ...
     @property
     def estimated_allocation_bytes(self) -> int: ...
-    def to_factor(self, name: str | None = None, *, include_fitted: bool = False) -> Factor: ...
+    def to_factor(self, name: str | None = None) -> Factor: ...
     def to_polars(
         self, *, symbols: list[str] | None = None, align: Literal["lagged", "raw"] = "lagged"
     ) -> object: ...
@@ -4091,6 +4141,8 @@ class LinearSpec:
     def min_feature_weight(self) -> float | None: ...
     @property
     def max_feature_weight(self) -> float | None: ...
+    @property
+    def fingerprint(self) -> str: ...
     def to_dict(self) -> dict[str, object]: ...
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> LinearSpec: ...
@@ -4192,7 +4244,9 @@ class OnlineExpertSpec:
 
 class OnlineExpertResult:
     @property
-    def dates(self) -> list[str]: ...
+    def dates(self) -> list[int]: ...
+    @property
+    def date_strs(self) -> list[str]: ...
     @property
     def codes(self) -> list[str]: ...
     @property
@@ -4266,7 +4320,7 @@ class Pipeline:
     @property
     def universes(self) -> tuple[UniverseSpec, ...]: ...
     @property
-    def models(self) -> dict[str, LinearSpec | LgbmSpec] | None: ...
+    def models(self) -> dict[str, LinearSpec | LgbmSpec | OnlineExpertSpec] | None: ...
     @property
     def blend(self) -> BlendSpec | None: ...
     @property

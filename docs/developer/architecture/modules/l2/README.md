@@ -1,6 +1,6 @@
 # L2 Compute & Analytics Engines
 
-> Governing decisions: [ADR-006](../../../decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md), [ADR-007](../../../decisions/ADR-007-l0-core-contracts-decomposition.md), [ADR-008](../../../decisions/ADR-008-l1-data-plane-decomposition.md), [ADR-009](../../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md), [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md) (Implemented, Stages 1–3 Complete), and [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md) (Accepted, Pending Implementation).
+> Governing decisions: [ADR-006](../../../decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md), [ADR-007](../../../decisions/ADR-007-l0-core-contracts-decomposition.md), [ADR-008](../../../decisions/ADR-008-l1-data-plane-decomposition.md), [ADR-009](../../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md), [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md) (Implemented, Stages 1–3 Complete), and [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md) (Implemented, Stages 1–3 Complete).
 > Scope: **Living architectural boundaries & topology** — concrete API contracts and algorithm design notes live separately under [`specifications/`](../../../specifications/README.md) and [`algorithms/`](../../../algorithms/README.md).
 
 ## Layer Role & Intra-Layer Dependency Topology
@@ -17,7 +17,7 @@ flowchart TB
     end
 
     subgraph D1["Depth 1"]
-        strat["alfars-strat (Walk-Forward Linear · Online Experts · Isolated lightgbm3/lightgbm3-sys · Target Zero L1 under ADR-011)"]
+        strat["alfars-strat (Walk-Forward Linear · Online Experts · Isolated lightgbm3/lightgbm3-sys · Zero L1 prod deps · ADR-011)"]
         book["alfars-book (Single-Sleeve Construction · Isolated clarabel/amd · Zero L1 prod deps)"]
     end
 
@@ -50,7 +50,7 @@ flowchart TB
 |---|---|---|---|---|---|
 | **0** | `alfars-expr` | None | `alfars-data` (`eval` public read views only; zero `alfars-persistence` under [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md)) | None (pure Rust, `#![forbid(unsafe_code)]`) | Expression AST/DAG compiler, checked warmup & label-syntax validation, exact/106-bit DD/QR numerics, rolling & stateless CS row kernels, single-panel calendar resampling. |
 | **0** | `alfars-risk` | None | None (decoupled via L0 `data_views`/`prices`) | `nalgebra`, `ndarray` | Ex-ante shrinkage covariance estimation, weighted least-squares style neutralization, and pre-trade risk bounds. |
-| **1** | `alfars-strat` | `alfars-expr` | Currently `alfars-data`, `alfars-persistence` (target: **None — zero L1 prod deps** under [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md)) | `lightgbm3`, `lightgbm3-sys` (C++ build) | Alpha modeling and walk-forward learning (walk-forward linear, online experts, isolated LightGBM; target pure zero-L1 7-domain DAG under [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md)). |
+| **1** | `alfars-strat` | `alfars-expr` | None (**zero L1 prod deps** under [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md)) | `lightgbm3`, `lightgbm3-sys` (C++ build) | Pure-compute zero-L1 alpha modeling plane (acyclic 7-domain Rust 2024 DAG: walk-forward linear, strictly causal online experts, stateless blending, and isolated LightGBM C-API; [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md)). |
 | **1** | `alfars-book` | `alfars-risk` | None (decoupled via L0 views) | `clarabel`, `amd` | Single-sleeve portfolio construction via conic QP/SOCP optimization, exact KKT projection, ERC, and constraint relaxation. |
 | **2** | `alfars-portfolio` | `alfars-book` | None (decoupled via L0 views) | None | Multi-sleeve book aggregation, netting, capital conservation, and target-delta rebalance planning. |
 | **3** | `alfars-executor` | `alfars-expr`, `alfars-portfolio` | `alfars-data` | `cudarc` (optional `gpu`) | Offline T+1 cash-equity account backtesting, matrix signal screening, and limit-order-book replay/matching. |
@@ -66,7 +66,7 @@ flowchart TB
    - Ex-ante causal computation (`expr`, `risk`, `strat`, `book`, `portfolio`, `executor`) never depends on read-only ex-post analytics (`alfars-diag`).
 3. **Heavy-Dependency Isolation & Clean L0/L1 Seams**:
    - Heavy solvers, C++ ML builds, and optional GPU runtimes stay confined to their owning crate (`lightgbm3`/`lightgbm3-sys` in `strat`, `clarabel`/`amd` in `book`, optional `cudarc` in `executor`, `statrs` in `diag`).
-   - `{alfars-risk, alfars-book, alfars-portfolio}` remain decoupled from L1 `alfars-data` in production via L0 `alfars-contracts` views; `alfars-strat` is slated to join them as a **Zero L1 Production Dependencies** crate under [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md).
+   - `{alfars-strat, alfars-risk, alfars-book, alfars-portfolio}` are decoupled from L1 `alfars-data` and `alfars-persistence` in production (**Zero L1 Production Dependencies**; `alfars-strat` completed under [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md)).
 4. **Rust 2024 Edition Layout, `#![forbid(unsafe_code)]` & Policy-Guarded Quarantine**:
    - Decomposed L2 crates adopt acyclic Rust 2024 module trees (`foo.rs` + `foo/*.rs`, zero `mod.rs`, zero `pub use *`), `#![forbid(unsafe_code)]` (outside explicitly audited FFI/GPU files in `tools/policy.toml`), caller-backed public exports, and `tools/policy.toml`-guarded `legacy/` quarantine for misplaced external-caller code.
 
@@ -89,7 +89,7 @@ alfars-expr  ──▶  alfars-strat  ──▶  alfars-risk  ──▶  alfars-
 | Crate | Depth | Status | Governing ADR | Architecture Doc |
 |---|---|---|---|---|
 | `alfars-expr` | 0 | Implemented (Stages 1–3 Complete) | [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md) | [alfars-expr.md](alfars-expr.md) |
-| `alfars-strat` | 1 | Accepted (Pending Implementation — Route B #2) | [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md) | [alfars-strat.md](alfars-strat.md) |
+| `alfars-strat` | 1 | Implemented (Stages 1–3 Complete — Route B #2) | [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md) | [alfars-strat.md](alfars-strat.md) |
 | `alfars-risk` | 0 | Planned (Route B #3) | TBD | Planned |
 | `alfars-book` | 1 | Planned (Route B #4) | TBD | Planned |
 | `alfars-portfolio` | 2 | Planned (Route B #5) | TBD | Planned |

@@ -30,6 +30,7 @@
   <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/developer/architecture/overview.md">Architecture</a> ·
   <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/pit-and-causality.md">PIT &amp; Causality</a> ·
   <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/expression-engine.md">Expressions</a> ·
+  <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/alpha-modeling.md">Alpha Modeling</a> ·
   <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/optimization-and-risk.md">Optimization</a> ·
   <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/execution-and-backtest.md">Execution</a>
   |
@@ -112,7 +113,7 @@ audit = lab.audit_truncation(pipe, trunc_dates=["2024-06-28"], tol=0.0)
 assert audit.passed and audit.max_abs_diff == 0.0
 ```
 
-> **Status (`0.5.0`)**: Active development of the 19-crate Rust workspace architecture (ADR-006 Phase 2). See the [Engineering Workflow & Phase 2 Roadmap](https://github.com/EthanNOV56/alfa.rs/blob/master/docs/developer/architecture/engineering-workflow.md) on GitHub.
+> **Status (`0.5.0`)**: Active development of the 21-crate Rust workspace architecture (`ADR-006`–`ADR-011`, including pure zero-L1 `alfars-strat` and independent math oracles). See the [Engineering Workflow & Phase 2 Roadmap](https://github.com/EthanNOV56/alfa.rs/blob/master/docs/developer/architecture/engineering-workflow.md) on GitHub.
 >
 > **Disclaimer**: Provided strictly for quantitative infrastructure engineering, academic research, and educational purposes. Nothing in this package constitutes investment advice or trading recommendations.
 

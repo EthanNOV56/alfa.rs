@@ -1,11 +1,11 @@
 # `alfars-strat` Architecture
 
-> Layer: **L2 Pure-Compute Alpha Modeling Plane (`alfars-strat`)** · Governing ADR: [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md) (**Accepted — Pending Implementation**)
-> Scope: **Living architecture & target boundaries** — Phase 0B behavioral specifications (`specifications/l2/alfars-strat/`) and algorithm design notes (`algorithms/l2/alfars-strat/`) will be authored under [`specifications/`](../../../specifications/README.md) and [`algorithms/`](../../../algorithms/README.md) prior to Stage 1a.
+> Layer: **L2 Pure-Compute Alpha Modeling Plane (`alfars-strat`)** · Governing ADR: [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md) (**Implemented — Stages 1–3 Complete**)
+> Scope: **Living architecture & implemented boundaries** — behavioral specifications live under [`specifications/`](../../../specifications/README.md) (`schedule-and-preprocess.md`, `linear-and-online.md`, `lgbm.md`, `legacy.md`) and algorithm design notes under [`algorithms/`](../../../algorithms/README.md) (`purged-walkforward-and-linear-solvers.md`, `online-experts-and-causality.md`, `bounded-block-lgbm-and-ffi.md`).
 
 ## Purpose & Responsibility Boundaries
 
-- **Owns (Target — ADR-011)**:
+- **Owns (Implemented — ADR-011)**:
   - Pure alpha-modeling error taxonomy and pipeline stage identifiers (`error`: `StratError`, `StratStage`) with zero internal module dependencies and zero storage/registry conflict variants.
   - Walk-forward and live-refit date scheduling (`schedule`: `FitMode`, `LiveRefitMode`, `resolve_walkforward_windows`, `build_walkforward_schedule`, `resolve_live_refit_train_window`, `walk_forward_windows`).
   - Borrowed-view feature preprocessing and purged target matrix construction (`preprocess`: zero-copy `FactorPanelView<'a>`, `FeatureTransformKind`, `ImputePolicy`, `transform_cs_row_in_place`, `transform_and_impute_cs_row`, parallel `prepare_feature_matrix` honoring caller `ThreadPool::install` budgets and delegating median quantiles to `alfars_expr::kernels::cs::sorted_quantile`, and `compute_fwd_ret_plane` consuming `alfars_expr::parser::LabelFwdNode`).
@@ -27,19 +27,19 @@
     - `project_bounded_simplex` duplication across `alfars-book ⊥ alfars-strat` (future `alfars-book` ADR → candidate L0 `alfars-finmath` lift).
     - `label_evidence.rs` & `strat_factor_benchmarks.rs` (future `alfars-diag` / `alfars-lab` ADR).
 
-## Current Baseline vs. Target Architecture (ADR-011)
+## Baseline vs. Implemented Architecture (ADR-011)
 
-> **Status**: `ADR-011` is **Accepted (Pending Implementation)**. The left column records the verified Phase 0A baseline currently in `crates/alfars-strat`; the right column specifies the target architecture to be delivered across Stages 1a–3.
+> **Status**: `ADR-011` is **Implemented (Stages 1–3 Complete)**. The left column records the pre-ADR-011 baseline; the right column records the verified post-Stage-3 state of `crates/alfars-strat`.
 
-| Dimension | Current Baseline (Verified) | Target Architecture (ADR-011 — Pending Implementation) |
+| Dimension | Pre-ADR-011 Baseline (Verified) | Implemented Architecture (ADR-011 — Stages 1–3 Complete) |
 |---|---|---|
-| **Crate Footprint & Layout** | `26` `src/` files / **`12,531 LOC`** (`8,800` prod + `3,731` test) + `3` `tests/*.rs` (`996 LOC`) = **`13,527 LOC`**; `1` `mod.rs` (`src/model/mod.rs`), `1` glob export (`pub use factor_warehouse::*;`), `3` `#[path]` attributes (`ref.rs`, `bounded_real.rs`, `alignment_tests.rs`). | Acyclic Rust 2024 layout (**`0` `mod.rs`**, **`0` `pub use *`**, **`0` `#[path]`**); `~2,250+` prod LOC of 0-caller dead code deleted; `~1,150 LOC` of 6 pure L2 primitives absorbed from `alfars-lab`; redundant `tests/*.rs` deduplicated into `--lib`. |
+| **Crate Footprint & Layout** | `26` `src/` files / **`12,531 LOC`** (`8,800` prod + `3,731` test) + `3` `tests/*.rs` (`996 LOC`) = **`13,527 LOC`**; `1` `mod.rs` (`src/model/mod.rs`), `1` glob export (`pub use factor_warehouse::*;`), `3` `#[path]` attributes (`ref.rs`, `bounded_real.rs`, `alignment_tests.rs`). | **`14` `src/` files** / **`11,035 LOC`** (**`7,542` prod** + `3,493` unit-test) + `1` `tests/public_api_contract.rs` (`173 LOC`) = **`11,208 LOC`** (**-2,319 total / -1,258 prod LOC** net after absorbing ~1,150 LOC of 6 pure L2 primitives from `alfars-lab`); **`0` `mod.rs`**, **`0` `pub use *`**, **`0` `#[path]`**. |
 | **Internal Module Graph** | **11 of 21** prod leaf modules trapped in **1 giant SCC** (**8 mutual cycles**, **209–379 elementary cycles**). | **Strict acyclic 7-domain core DAG (`0` cycles)**: `error` ← `{schedule, preprocess, lgbm::params}`; `preprocess` ← `{synthesis, linear, online}`; `lgbm::params` ← `lgbm::ffi` ← `lgbm::booster`; `core` ← `legacy::factor_warehouse`. |
 | **L1 Dependencies & Disk I/O** | Depends on both **`alfars-persistence`** (`ScratchDirectory`/`std::fs::File` in `columns.rs`, `PersistenceStore` in `native_lightgbm.rs`) and **`alfars-data`** (`PanelWire` in `synthesis.rs`, `alfars_data::legacy::research` in `factor_warehouse.rs` & `bounded_real.rs`); allowlisted in `alfars_data::legacy::research`. | **Zero L1 Production Dependencies** (`0` `alfars-persistence`, `0` `alfars-data` prod/dev, `0` legacy allowlists, `0` prod disk I/O, `0` `RefCell` pub-sub); joins `{alfars-risk, alfars-book, alfars-portfolio}`. |
 | **Cargo Dependency Profile** | **`14` prod deps** (unused `chrono`/`rayon`; removable `alfars-persistence`, `alfars-data`, `ndarray`, `sha2`) + **`4` dev deps** (unused `approx`/`proptest`; removable `alfars-data[test-support]`, `tempfile`). | **`9` prod deps** (`alfars-core`, `alfars-contracts`, `alfars-expr`, `lightgbm3`, `lightgbm3-sys`, `nalgebra`, `rayon`, `serde`, `serde_json`) + **`0` dev deps** (`rayon` used strictly by parallel `prepare_feature_matrix`; `sha2` delegated to L0a `Sha256Sink`). |
 | **Quarantine & Core Boundaries** | `factor_warehouse.rs` (`1,404` prod LOC) glob-exported at root; `signal.rs` pass-through; `ModelContract`/`ModelRegistry` fake polymorphism; `StratCommonLabel` couples to `StablePanelVersion`/`FactorLabelEvidence`. | `legacy::factor_warehouse` quarantined in `tools/policy.toml` (allowlist `["alfars", "alfars-diag", "alfars-lab", "alfars-py"]`, 0 root re-exports, 0 core back-edges, `legacy_forbid_inherent_impls`); `signal.rs` deleted (direct-cut to `alfars-contracts`); `StratCommonLabel` uses `label_panel_version_fingerprint: String` + `StratLabelEvidenceView<'a>`. |
-| **Safety, Lints & Visibility** | Not in `[strict_lint_ratchet]`; `9` prod `.expect()`, `8` bare `#[allow]`, `3` prod `unreachable!`; `15` prod `unsafe` blocks in `model/gbdt_blocks.rs`; internal linear solvers over-exposed as `pub`. | Locked in **`[strict_lint_ratchet]` (7/7 lints, 6th crate)**; `#![deny(unsafe_code)]` at crate root with `unsafe` confined solely to `lgbm/ffi.rs` (`tools/policy.toml [unsafe_audit.allowed_files]`); `0` prod `.unwrap()`/`.expect()`/`unreachable!`/bare `#[allow]`; internal solvers `pub(crate)`. |
-| **Offline CI, Oracles & Python Surface** | `alfars-strat --lib` (`74` tests) fails to compile (`Cargo.lock` path) & hits local lake (`alignment_tests.rs:38`), skipped in `Makefile`/CI; `walk_forward_oracle.py` missing; `test_af015`, `test_factor_warehouse.py`, and `test_strat_ranked_catalog.py` broken; 2 `.pyi` union omissions + 4 Python surface inconsistencies. | `alfars-strat --lib` + offline Strat Python contract tests + independent `py-alfars/tests/oracles/walk_forward_oracle.py` running green in `Makefile` & CI; 3-place Python surface unified (`OnlineExpertResult.dates` epoch-day `int` + `.date_strs`, `LinearSpec.fingerprint`, fixed `StratPreview.to_factor`, `PyOnlineExpertResult` accepted in `conversions.rs`/`lab_backtest.rs`, `.pyi` unions complete). |
+| **Safety, Lints & Visibility** | Not in `[strict_lint_ratchet]`; `9` prod `.expect()`, `8` bare `#[allow]`, `3` prod `unreachable!`; `15` prod `unsafe` blocks in `model/gbdt_blocks.rs`; internal linear solvers over-exposed as `pub`. | Locked in **`[strict_lint_ratchet]` (7/7 lints, `6/21` crates)**; `#![deny(unsafe_code)]` at crate root with `unsafe` confined solely to `lgbm/ffi.rs` (`tools/policy.toml [unsafe_audit.allowed_files]`); `0` prod `.unwrap()`/`.expect()`/`unreachable!`/bare `#[allow]`; internal solvers `pub(crate)`. |
+| **Offline CI, Oracles & Python Surface** | `alfars-strat --lib` (`74` tests) fails to compile (`Cargo.lock` path) & hits local lake (`alignment_tests.rs:38`), skipped in `Makefile`/CI; `walk_forward_oracle.py` missing; `test_af015`, `test_factor_warehouse.py`, and `test_strat_ranked_catalog.py` broken; 2 `.pyi` union omissions + 4 Python surface inconsistencies. | **`54` `--lib` + `1` contract Rust tests**, **`57` newly wired offline Strat Python contract tests**, and independent **`py-alfars/tests/oracles/walk_forward_oracle.py`** (**26** tests in `test_human_oracles.py`) green in `Makefile` & CI; 3-place Python surface unified (`OnlineExpertResult.dates` epoch-day `int` + `.date_strs`, `LinearSpec.fingerprint`, cleaned `StratPreview.to_factor`, `PyOnlineExpertResult` accepted in `conversions.rs`/`lab_backtest.rs`, `.pyi` unions complete). |
 
 ## Cross-Layer Seam: Zero-L1 Boundary (`alfars-strat` ↔ L0/L2/L3)
 
@@ -69,7 +69,7 @@ Under ADR-011, `alfars-strat` has **zero dependencies on L1 (`alfars-data` or `a
 - **Causal feature vs. purged target boundary**: `alfars-expr` evaluates strictly causal feature expressions (`parse_checked_*`); `alfars-strat::preprocess::compute_fwd_ret_plane` consumes `alfars_expr::parser::LabelFwdNode` to compute explicitly purged non-causal forward-return training targets.
 - **Zero L1 legacy allowlists**: Replacing `StablePanelVersion`/`FactorLabelEvidence` in `StratCommonLabel` and moving `bounded_real.rs` to `alfars-lab` removes `"alfars-strat"` from `tools/policy.toml`'s `"alfars_data::legacy::research"` allowlist completely.
 
-## Target Core Topology (Rust 2024 Edition — Pending Implementation)
+## Implemented Core Topology (Rust 2024 Edition)
 
 ```mermaid
 flowchart TB
@@ -111,7 +111,7 @@ flowchart TB
 ```
 
 ```text
-crates/alfars-strat/src/             # Target Rust 2024 Layout (Pending Implementation · 0 mod.rs · 0 pub use * · 0 #[path])
+crates/alfars-strat/src/             # Implemented Rust 2024 Layout (14 files · 0 mod.rs · 0 pub use * · 0 #[path])
 ├── lib.rs                           # `#![deny(unsafe_code)]`, 7/7 strict lint ratchet, caller-backed exports, zero legacy root re-exports
 ├── error.rs                         # [Leaf · 0 internal deps] `StratError` (pruned) + `StratStage`
 ├── schedule.rs                      # [Leaf → error] `FitMode`, `LiveRefitMode`, walk-forward & live-refit date schedulers
@@ -141,9 +141,9 @@ crates/alfars-strat/src/             # Target Rust 2024 Layout (Pending Implemen
   - `legacy::factor_warehouse` → Core domains only. No core module may import `crate::legacy::*`.
   - `legacy/` is mechanically forbidden from defining inherent `impl` blocks on core `alfars-strat` types via `tools/policy.toml [architecture.legacy_forbid_inherent_impls]`.
 
-## Target Core Module Boundaries & Visibility
+## Core Module Boundaries & Visibility
 
-| Module | Owns (Target) | Strictly Forbidden |
+| Module | Owns | Strictly Forbidden |
 |---|---|---|
 | **`error`** | `StratError` (recoverable contract, input, model, validation, and resource-limit errors) and `StratStage` | `DegradedFit`, `ModelRegistrationConflict`, `std::io::Error` disk storage errors, L3 registry errors |
 | **`schedule`** | `FitMode`, `LiveRefitMode`, `resolve_walkforward_windows`, `build_walkforward_schedule`, `resolve_live_refit_train_window`, `walk_forward_windows` | Model fitting, panel data access, wall-clock or OS I/O |
@@ -204,14 +204,14 @@ Six pure L2 alpha-modeling primitives (`~1,150 LOC`) are absorbed vertically fro
 | **Quarantine (`legacy/`)** | `legacy::factor_warehouse` (CR-082 carriers incl. `StratTrainingBatch`, `LgbmWindowArtifact`, `LgbmArtifactSeries`, `synthesize_owner_builtin`, `LegacyStratContract`, `MissingHandling`, `ModelVersion`, `WeightVersion`, 4-variant `BuiltinMethod`/`SynthesisMethod`, decoupled `StratCommonLabel`, plus pure delegating adapters `train_native_lightgbm_series` & `predict_lgbm_window`) | Policy-guarded allowlist `["alfars", "alfars-diag", "alfars-lab", "alfars-py"]` + `legacy_forbid_inherent_impls` in `tools/policy.toml`; zero `core → legacy` back-edges |
 | **Core 7-Domain DAG + 6 Absorptions** | `error`, `schedule`, `preprocess`, `synthesis`, `linear`, `online`, `lgbm/{params, ffi, booster}` | Acyclic Rust 2024 tree (`0` `mod.rs`, `0` `pub use *`, `0` `#[path]`), absorb 6 L2 primitives from `alfars-lab`, internal linear solvers `pub(crate)` |
 
-### Safety Ratchet, Independent Oracle & Surface Lockdown (Target)
+### Safety Ratchet, Independent Oracle & Surface Lockdown (Verified)
 
 1. **Crate-root unsafe & strict lint ratchet**: `#![deny(unsafe_code)]` at crate root, `#![allow(unsafe_code, reason = "...")]` exclusively on `lgbm/ffi.rs` (moving the `tools/policy.toml [unsafe_audit.allowed_files]` entry from `model/gbdt_blocks.rs` to `lgbm/ffi.rs`), eliminate all `9` prod `.expect()`, `8` bare `#[allow]`, and `3` prod `unreachable!`, and register `crates/alfars-strat/src/lib.rs` in `tools/policy.toml [strict_lint_ratchet]` (**7/7 lints**, 6th workspace crate).
 2. **Offline Rust & Python CI coverage**: Fix stale `Cargo.lock` path and local-lake `alignment_tests.rs`, fold duplicate `tests/*.rs` suites into `--lib`, repair `test_strat_synthesis_v1.py::test_af015`, `test_factor_warehouse.py` (3 pre-ADR-005 paths), and `test_strat_ranked_catalog.py:142`, and wire `cargo test -p alfars-strat --lib` plus offline Strat Python tests into `Makefile` and `.github/workflows/ci.yml`.
 3. **Independent pure-Python reference oracle**: Author `py-alfars/tests/oracles/walk_forward_oracle.py` (zero `alfars` imports, NumPy/SciPy reference for `linear_wf` and `online_expert`) and gate it in `test_human_oracles.py` / CI.
 4. **Pre-release Python surface unification (three-place sync)**: Unify `OnlineExpertResult.dates` → `list[int]` epoch days + `.date_strs`, add `LinearSpec.fingerprint`, fix `StratPreview.to_factor(include_fitted)`, accept `PyOnlineExpertResult` in `conversions.rs` & `lab_backtest.rs`, and add the 2 missing `.pyi` unions (`Pipeline.models` + `OnlineExpertSpec`; `OptNS.{backtest, optimize}` + `OnlineExpertResult`).
 
-## Planned Migration Sequence (Stages 1a–3)
+## Completed Migration Sequence (Stages 1a–3)
 
 Full stage entry/exit criteria live in [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md#staged-migration-plan):
 

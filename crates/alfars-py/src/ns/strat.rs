@@ -220,7 +220,17 @@ pub struct PyOnlineExpertResult {
 #[pymethods]
 impl PyOnlineExpertResult {
     #[getter]
-    fn dates(&self) -> Vec<String> {
+    fn dates(&self) -> Vec<u64> {
+        self.inner
+            .dates()
+            .iter()
+            .copied()
+            .map(alfars_core::time::TradingDate::days)
+            .collect()
+    }
+
+    #[getter]
+    fn date_strs(&self) -> Vec<String> {
         self.inner
             .dates()
             .iter()

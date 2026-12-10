@@ -206,6 +206,10 @@ impl LinearSpec {
             "max_feature_weight": self.max_feature_weight,
         })
     }
+
+    pub fn fingerprint(&self) -> String {
+        canonical_sha256_prefix16(&self.to_json_value())
+    }
 }
 
 /// Declarative specification for `lab.strat.research_lgbm(...)`.

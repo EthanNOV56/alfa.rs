@@ -24,6 +24,7 @@ use crate::conversions::{
 };
 use crate::factor::PyFactor;
 use crate::lab::{PyLab, checked_lab};
+use crate::ns::PyOnlineExpertResult;
 use crate::ns::factor::eval_factor_inner;
 use crate::opt_spec::{PyBookSpec, PyOptResult};
 use crate::reports::{
@@ -1090,12 +1091,13 @@ pub(crate) fn backtest_impl<'py>(
     let is_signal = target.extract::<PyRef<'_, PyStratPreview>>().is_ok()
         || target.extract::<PyRef<'_, PyFactor>>().is_ok()
         || target.extract::<PyRef<'_, PyStratLgbmResearch>>().is_ok()
-        || target.extract::<PyRef<'_, PyStratLinearResearch>>().is_ok();
+        || target.extract::<PyRef<'_, PyStratLinearResearch>>().is_ok()
+        || target.extract::<PyRef<'_, PyOnlineExpertResult>>().is_ok();
     if is_signal {
         if outside_participation.is_some_and(|o| !o.is_none()) || universe.is_some() {
             return Err(PyValueError::new_err(
                 "outside_participation and universe are derived automatically for \
-                 Factor/StratPreview/StratLgbmResearch/StratLinearResearch targets",
+                 Factor/StratPreview/StratLgbmResearch/StratLinearResearch/OnlineExpertResult targets",
             ));
         }
         let raw = run_signal_backtest_dict(

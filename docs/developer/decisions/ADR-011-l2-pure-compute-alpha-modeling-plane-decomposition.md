@@ -1,6 +1,6 @@
 # ADR-011: First-Principles L2 Pure-Compute Alpha Modeling Plane (`alfars-strat`) Decomposition, Zero-L1 Decoupling & Legacy Quarantine
 
-Status: Accepted (Pending Implementation — amends [ADR-001](ADR-001-layered-rust-workspace.md), [ADR-006](ADR-006-orthogonal-primitives-and-vertical-workflows.md), and [ADR-007](ADR-007-l0-core-contracts-decomposition.md); coordinates with [ADR-008](ADR-008-l1-data-plane-decomposition.md), [ADR-009](ADR-009-l1-control-plane-persistence-decomposition.md), and [ADR-010](ADR-010-l2-pure-compute-expression-plane-decomposition.md))
+Status: Accepted / Implemented (Stages 1–3 Complete — amends [ADR-001](ADR-001-layered-rust-workspace.md), [ADR-006](ADR-006-orthogonal-primitives-and-vertical-workflows.md), and [ADR-007](ADR-007-l0-core-contracts-decomposition.md); coordinates with [ADR-008](ADR-008-l1-data-plane-decomposition.md), [ADR-009](ADR-009-l1-control-plane-persistence-decomposition.md), and [ADR-010](ADR-010-l2-pure-compute-expression-plane-decomposition.md))
 
 ## Problem
 
@@ -111,7 +111,7 @@ Break all **8 mutual cycles** (`209–379` elementary cycles) by restructuring `
 - Lock `crates/alfars-strat/src/lib.rs` into `tools/policy.toml [strict_lint_ratchet]` (**7/7 required lints**, 6th locked crate in the workspace).
 - Deduplicate the 3 redundant integration test files (`tests/*.rs`) into `--lib` unit tests alongside `pub(crate)` internal solver visibility.
 
-### Target Topology (Pending Implementation — Stages 1a–3)
+### Implemented Topology (Stages 1a–3 Complete)
 
 ```mermaid
 flowchart TB
@@ -218,12 +218,12 @@ Implementation begins after Phase 0B specifications (`specifications/l2/alfars-s
   - **Pre-release Python API adjustments**: Switching `OnlineExpertResult.dates` from ISO strings to epoch-day `int` (with `.date_strs` added) and cleaning up `StratPreview.to_factor(include_fitted)` adjusts pre-release Python signatures; mitigated by three-place synchronization checks (`tests/test_lib_surface.py`) and updated offline Strat contract tests in Stage 3.
   - **Deferred cross-crate cleanups**: Leaving `ml_bundle.rs`, `research_opt.rs::transform_alpha`, `project_bounded_simplex` across `book ⊥ strat`, and `label_evidence.rs`/`strat_factor_benchmarks.rs` for future ADRs keeps ADR-011 focused and low-risk at the cost of carrying minor known follow-up items into later Route B/L3 milestones.
 
-### Baseline vs. Target Architectural Metrics
+### Baseline vs. Verified Post-ADR-011 Architectural Metrics
 
-| Metric | Pre-ADR-011 Baseline (Verified) | Post-ADR-011 Target (Pending Implementation) |
+| Metric | Pre-ADR-011 Baseline (Verified) | Post-ADR-011 Actual (Verified — Stages 1–3 Complete) |
 |---|---|---|
-| `crates/alfars-strat` Footprint & Layout | `26` `src/` files (`12,531 LOC` = `8,800` prod + `3,731` test) + `3` `tests/` (`996 LOC`) = **`13,527 LOC`**; `1` `mod.rs`, `1` `pub use *`, `3` `#[path]`; `~2,250+` prod LOC dead 0-caller code | Acyclic Rust 2024 layout (`0` `mod.rs`, `0` `pub use *`, `0` `#[path]`); `~2,250+` prod LOC dead code pruned; `~1,150 LOC` of 6 pure L2 primitives absorbed from `alfars-lab` (Replace-Don't-Append); redundant `tests/*.rs` folded into `--lib` |
+| `crates/alfars-strat` Footprint & Layout | `26` `src/` files (`12,531 LOC` = `8,800` prod + `3,731` test) + `3` `tests/` (`996 LOC`) = **`13,527 LOC`**; `1` `mod.rs`, `1` `pub use *`, `3` `#[path]`; `~2,250+` prod LOC dead 0-caller code | **`14` `src/` files** (`11,035 LOC` = **`7,542` prod** + `3,493` unit-test) + `1` `tests/public_api_contract.rs` (`173 LOC`) = **`11,208 LOC`** (**-2,319 total LOC / -1,258 prod LOC** net even after absorbing ~1,150 LOC of 6 pure L2 primitives from `alfars-lab`); **`0` `mod.rs`**, **`0` `pub use *`**, **`0` `#[path]`** |
 | Internal Module Graph | `11/21` prod leaf modules in **1 giant SCC** (`8` mutual cycles, `209–379` elementary cycles) | **0 internal cycles** (strict 7-domain core DAG: `error`, `schedule`, `preprocess`, `synthesis`, `linear`, `online`, `lgbm/{params, booster, ffi}` + one-way `legacy/factor_warehouse`) |
 | Production & Dev Dependencies | **`14` prod deps** (`alfars-persistence`, `alfars-data`, `chrono`, `ndarray`, `sha2`, etc.) + **`4` dev deps** (`alfars-data[test-support]`, `approx`, `proptest`, `tempfile`); allowlisted in `alfars_data::legacy::research` | **`9` prod deps** (`alfars-core`, `alfars-contracts`, `alfars-expr`, `lightgbm3`, `lightgbm3-sys`, `nalgebra`, `rayon`, `serde`, `serde_json`), **`0` dev deps**; **Zero L1 prod deps**, **0 legacy allowlists**, **0 prod disk I/O**, **0 direct `sha2`** |
 | Quarantine & Core Boundaries | `factor_warehouse.rs` (`1,404` prod LOC) glob-exported at crate root; `signal.rs` L0b pass-through; `ModelContract`/`ModelRegistry` `RefCell` pub-sub; `FeatureColumns` disk I/O in L2 | `legacy::factor_warehouse` quarantined in `tools/policy.toml` (allowlist `["alfars", "alfars-diag", "alfars-lab", "alfars-py"]`, 0 root re-exports, 0 core back-edges, `legacy_forbid_inherent_impls`, holding CR-082 `StratTrainingBatch`/`LgbmArtifactSeries` + thin `train_native_lightgbm_series`/`predict_lgbm_window` adapters); L0b direct-cut to `alfars-contracts`; `FeatureColumnSource` port in L2 & disk spill in `alfars-lab`; pure core `predict_booster_bytes` |
-| Safety Ratchet, Oracles & Offline CI | Not in `[strict_lint_ratchet]`; `9` prod `.expect()`, `8` bare `#[allow]`, `3` prod `unreachable!`; `15` prod `unsafe` in `model/gbdt_blocks.rs`; `--lib` (`74` tests) fails to compile & excluded from CI; `walk_forward_oracle.py` missing; Python test failures & 6 surface gaps | **7/7 `[strict_lint_ratchet]`** (6th locked crate); `#![deny(unsafe_code)]` at root with audited FFI solely in `lgbm/ffi.rs`; **0** prod `.unwrap()`/`.expect()`/`unreachable!`/bare `#[allow]`; `alfars-strat --lib` + offline Strat Python tests + independent `walk_forward_oracle.py` green in CI; 3-place Python surface unified |
+| Safety Ratchet, Oracles & Offline CI | Not in `[strict_lint_ratchet]`; `9` prod `.expect()`, `8` bare `#[allow]`, `3` prod `unreachable!`; `15` prod `unsafe` in `model/gbdt_blocks.rs`; `--lib` (`74` tests) fails to compile & excluded from CI; `walk_forward_oracle.py` missing; Python test failures & 6 surface gaps | **7/7 `[strict_lint_ratchet]`** (**6/21** locked crates); `#![deny(unsafe_code)]` at root with audited FFI solely in `lgbm/ffi.rs`; **0** prod `.unwrap()`/`.expect()`/`unreachable!`/bare `#[allow]`; **`54` `--lib` + `1` contract Rust tests**, **`57` newly CI-wired offline Strat Python tests**, and independent **`walk_forward_oracle.py`** (**26** tests in `test_human_oracles.py`) green in `Makefile` & CI; 3-place Python surface unified |

@@ -27,10 +27,23 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from scipy.optimize import minimize
-from scipy.stats import spearmanr
 
 import alfars as al
+from tests.oracles.walk_forward_oracle import spearman_rank_ic as _pure_spearman
+
+try:
+    from scipy.optimize import minimize as _scipy_minimize
+    from scipy.stats import spearmanr as _scipy_spearmanr
+except ImportError:  # CI `uv sync --extra dev --extra interop` omits optional scipy
+    _scipy_minimize = None
+    _scipy_spearmanr = None
+
+
+def _spearman_stat(x: np.ndarray, y: np.ndarray) -> float:
+    if _scipy_spearmanr is not None:
+        return float(_scipy_spearmanr(x, y).statistic)
+    val = _pure_spearman(x, y)
+    return float("nan") if val is None else float(val)
 
 # ---------------------------------------------------------------------------
 # Shared deterministic fixture & oracle helpers
@@ -250,7 +263,7 @@ def _online_expert_oracle(
                     ok = valid_y & np.isfinite(e_row)
                     if int(np.sum(ok)) < min_obs or np.ptp(e_row[ok]) == 0.0:
                         continue
-                    ic = float(spearmanr(e_row[ok], y_row[ok]).statistic)
+                    ic = _spearman_stat(e_row[ok], y_row[ok])
                     if np.isfinite(ic):
                         any_valid = True
                         losses[e_idx] = float(np.clip(0.5 * (1.0 - ic), 0.0, 1.0))
@@ -629,17 +642,35 @@ def test_af115_af144_staggered_listing_sample_cov_oracle_and_live_warmup_parity(
     def jac(w: np.ndarray) -> np.ndarray:
         return lam_r * (sigma_np @ w) + lam_l2 * w - alpha_vec
 
-    sol = minimize(
-        obj,
-        x0=np.full(4, 0.25),
-        jac=jac,
-        method="SLSQP",
-        bounds=[(0.0, 0.60)] * 4,
-        constraints=[{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0), "jac": lambda _w: np.ones(4)}],
-        options={"ftol": 1e-13, "maxiter": 500},
-    )
-    assert sol.success
-    assert np.max(np.abs(w_got - sol.x)) < 1e-6, f"sample cov QP mismatch: got={w_got}, oracle={sol.x}"
+    if _scipy_minimize is not None:
+        sol = _scipy_minimize(
+            obj,
+            x0=np.full(4, 0.25),
+            jac=jac,
+            method="SLSQP",
+            bounds=[(0.0, 0.60)] * 4,
+            constraints=[
+                {
+                    "type": "eq",
+                    "fun": lambda w: float(np.sum(w) - 1.0),
+                    "jac": lambda _w: np.ones(4),
+                }
+            ],
+            options={"ftol": 1e-13, "maxiter": 500},
+        )
+        assert sol.success
+        assert np.max(np.abs(w_got - sol.x)) < 1e-6, f"sample cov QP mismatch: got={w_got}, oracle={sol.x}"
+    else:
+        # Pure-NumPy KKT stationarity verification when scipy is absent in minimal CI env
+        assert abs(float(np.sum(w_got)) - 1.0) < 1e-6
+        assert np.all(w_got >= -1e-7) and np.all(w_got <= 0.60 + 1e-7)
+        g = jac(w_got)
+        interior = (w_got > 1e-5) & (w_got < 0.60 - 1e-5)
+        if np.any(interior):
+            nu = -float(np.mean(g[interior]))
+            assert float(np.max(np.abs(g[interior] + nu))) < 1e-5
+            assert np.all(g[w_got <= 1e-5] + nu >= -1e-5)
+            assert np.all(g[w_got >= 0.60 - 1e-5] + nu <= 1e-5)
 
     # 3) AF-144: predict_live parity with batch opt.optimize AND warmup_cov emission when < cov_min_obs
     pipe = al.Pipeline(factors={"a": "sig"}, optimizer=spec_sample)
@@ -1726,8 +1757,13 @@ def test_af132_online_expert_oracle_pipeline_pseudo_prod_and_truncation() -> Non
             min_obs=5,
         )
         # Compare strictly on active dates [fit_start_idx .. inf_end_idx] (rows outside window are NaN)
+        epoch = dt.date(1970, 1, 1)
         full_date_strs = [d.isoformat() for d in dates]
-        res_idxs = [full_date_strs.index(d) for d in res.dates]
+        full_epoch_days = [(d - epoch).days for d in dates]
+        assert all(isinstance(d, int) for d in res.dates)
+        assert all(isinstance(s, str) for s in res.date_strs)
+        assert res.dates == [full_epoch_days[full_date_strs.index(s)] for s in res.date_strs]
+        res_idxs = [full_date_strs.index(s) for s in res.date_strs]
         active = np.isfinite(res.n_eff)
         assert int(np.sum(active)) == (len(dates) - 1) - fit_start_idx
         active_idxs = [res_idxs[k] for k in range(len(res_idxs)) if active[k]]
@@ -1860,8 +1896,8 @@ def test_af133_lgbm_multiclass_and_monotone_constraints() -> None:
     assert np.all(np.isfinite(scores_reg))
     f_pos_lag = lab.factor.eval("f_pos").values[25:-1]
     f_neg_lag = lab.factor.eval("f_neg").values[25:-1]
-    assert float(spearmanr(scores_reg.ravel(), f_pos_lag.ravel()).statistic) > 0.4
-    assert float(spearmanr(scores_reg.ravel(), f_neg_lag.ravel()).statistic) < -0.4
+    assert _spearman_stat(scores_reg.ravel(), f_pos_lag.ravel()) > 0.4
+    assert _spearman_stat(scores_reg.ravel(), f_neg_lag.ravel()) < -0.4
 
     # 2) Inside Pipeline with named monotone_constraints
     pipe_mc = al.Pipeline(

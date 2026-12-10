@@ -13,6 +13,7 @@ use alfars_lab::{ErrorDisposition, GateKind, GateVerdict, LabError, Report, Task
 
 use super::{AlfarsError, LookaheadError};
 
+use super::ns::PyOnlineExpertResult;
 use super::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
 
 use super::backtest_records::{
@@ -944,9 +945,17 @@ pub(super) fn extract_strat_factor_records(
                     .to_factor_record(Some(&name), false)
                     .map_err(lab_err)?,
             );
+        } else if let Ok(online) = item.extract::<PyRef<'_, PyOnlineExpertResult>>() {
+            let name = format!("online_{idx}");
+            records.push(
+                online
+                    .inner
+                    .to_factor_record(Some(&name))
+                    .map_err(lab_err)?,
+            );
         } else {
             return Err(PyTypeError::new_err(format!(
-                "{fn_name} expects Factor, StratPreview, StratLgbmResearch, or StratLinearResearch items"
+                "{fn_name} expects Factor, StratPreview, StratLgbmResearch, StratLinearResearch, or OnlineExpertResult items"
             )));
         }
     }
@@ -1369,6 +1378,31 @@ pub(super) fn extract_signal_matrix(
             Some(outside),
             linear.inner.baseline().lag_sessions,
         ))
+    } else if let Ok(online) = signal.extract::<PyRef<'_, PyOnlineExpertResult>>() {
+        let vals = online.inner.values().to_vec();
+        let miss = online.inner.missing();
+        let mask: Vec<bool> = vals
+            .iter()
+            .zip(miss)
+            .map(|(v, m)| m.is_none() && v.is_finite())
+            .collect();
+        let outside: Vec<bool> = miss
+            .iter()
+            .map(|m| {
+                matches!(
+                    m,
+                    Some(alfars_contracts::market::missing::MissingReason::NotInUniverse)
+                )
+            })
+            .collect();
+        Ok((
+            online.inner.dates().to_vec(),
+            online.inner.instruments().to_vec(),
+            vals,
+            mask,
+            Some(outside),
+            online.inner.baseline().lag_sessions,
+        ))
     } else if let Ok(factor) = signal.extract::<PyRef<'_, PyFactor>>() {
         let panel = factor.inner.panel();
         let mut vals = Vec::with_capacity(panel.values.len());
@@ -1400,7 +1434,7 @@ pub(super) fn extract_signal_matrix(
         ))
     } else {
         Err(PyTypeError::new_err(format!(
-            "{fn_name} expects a Factor, StratPreview, StratLgbmResearch, or StratLinearResearch"
+            "{fn_name} expects a Factor, StratPreview, StratLgbmResearch, StratLinearResearch, or OnlineExpertResult"
         )))
     }
 }

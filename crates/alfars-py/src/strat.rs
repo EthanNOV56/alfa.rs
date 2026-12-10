@@ -1351,9 +1351,8 @@ impl PyStratPreview {
         }
     }
 
-    #[pyo3(signature = (name=None, *, include_fitted=false))]
-    fn to_factor(&self, name: Option<&str>, include_fitted: bool) -> PyResult<PyFactor> {
-        let _ = include_fitted;
+    #[pyo3(signature = (name=None))]
+    fn to_factor(&self, name: Option<&str>) -> PyResult<PyFactor> {
         let record = self.inner.to_factor_record(name).map_err(lab_err)?;
         Ok(PyFactor {
             inner: record,
@@ -1368,7 +1367,7 @@ impl PyStratPreview {
         symbols: Option<Vec<String>>,
         align: &str,
     ) -> PyResult<Py<PyAny>> {
-        let factor = self.to_factor(None, false)?;
+        let factor = self.to_factor(None)?;
         factor.to_polars(py, symbols, align)
     }
 
@@ -1379,7 +1378,7 @@ impl PyStratPreview {
         symbols: Option<Vec<String>>,
         align: &str,
     ) -> PyResult<Py<PyAny>> {
-        let factor = self.to_factor(None, false)?;
+        let factor = self.to_factor(None)?;
         factor.to_pandas(py, symbols, align)
     }
 }

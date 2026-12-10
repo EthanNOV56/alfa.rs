@@ -17,6 +17,7 @@ This directory holds **independent, pure-Python mathematical reference implement
 |---|---|---|
 | `classic_factors_oracle.py` | `alfars-expr` (20d momentum, 5d reversal, realized vol, cross-sectional z-score, volume-price correlation) | Active (`tests/test_human_oracles.py`) |
 | `finmath_oracle.py` | `alfars-finmath` (distributions, BSM/Black-76/Bachelier pricing/Greeks/IV, bond YTM/IRR, TF CB tree, Merton DD via SciPy) | Active (`tests/test_finmath_oracle.py`) |
+| `walk_forward_oracle.py` | `alfars-strat` (purged expanding/rolling walk-forward OLS/Ridge/Lasso/ElasticNet without PrefixGrams, bounded simplex, strictly causal Fixed-Share & Discounted-MWU online experts, CS transforms & preview blending) | Active (`tests/test_human_oracles.py`) |
 | `pit_joins_oracle.py` | `alfars-data` (strict backward AsOf join, `ann_date` fundamental disclosure gating) | Planned (Phase 2 M2) |
 | `cov_and_neutralize_oracle.py` | `alfars-risk` (Ledoit-Wolf shrinkage covariance, WLS style neutralization) | Planned (Phase 2 M3) |
 | `qp_optimizer_oracle.py` | `alfars-book` (Markowitz QP + box constraints + L1 turnover epigraph via SciPy/CVXPY) | Planned (Phase 2 M3) |

@@ -85,11 +85,11 @@ def test_af015_blockers_col128_prev_close_window_and_from_matrix():
         # Blocker 4: from_matrix & from_polars axis sorting + cutoff binding
         raw_mat = rng.standard_normal((len(dates), len(codes)))
         fm = lab.factor.from_matrix(dates, codes, raw_mat, name="custom_iv")
-        # Instruments must be strictly increasing by AssetKey
-        insts = fm.instruments
-        assert all(insts[i] < insts[i + 1] for i in range(len(insts) - 1))
-        assert insts == f1.instruments
-        assert fm.symbols == f1.symbols
+        # Canonical lexicographical symbol ordering (AF-057) matching f1
+        syms = fm.symbols
+        assert all(syms[i] < syms[i + 1] for i in range(len(syms) - 1))
+        assert fm.instruments == f1.instruments
+        assert syms == f1.symbols
         # Backtest quantiles on from_matrix must succeed without axis error
         qr_fm = lab.backtest_quantiles(fm, groups=5, ic_horizon=5, fee_schedule="cn_cb_pit")
         assert qr_fm["rank_ic_vwap"]["scored_days"] > 0
@@ -500,7 +500,7 @@ def test_af019_determinism_and_lgbm_parity():
                 verbose=-1,
             )
             m.fit(X[tr], y[tr])
-            block = m.predict(X[b0:b1].reshape(-1, F)).reshape(b1 - b0, N)
+            block = m.booster_.predict(X[b0:b1].reshape(-1, F)).reshape(b1 - b0, N)
             py_preds[b0:b1] = np.where(valid[b0:b1], block, np.nan)
 
         cmp = np.isfinite(r1.values) & np.isfinite(py_preds)

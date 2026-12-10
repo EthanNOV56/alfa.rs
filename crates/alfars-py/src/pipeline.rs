@@ -589,6 +589,10 @@ impl PyLinearSpec {
     fn max_feature_weight(&self) -> Option<f64> {
         self.inner.max_feature_weight
     }
+    #[getter]
+    fn fingerprint(&self) -> String {
+        self.inner.fingerprint()
+    }
 
     pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);

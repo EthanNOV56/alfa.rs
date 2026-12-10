@@ -800,7 +800,9 @@ def test_strat_factor_values_not_lagged_downstream(strat_journey: _StratJourney)
     equal = strat_journey.builtins["equal_weight"]
     first_row = equal.signal_values[: len(equal.instruments)]
     assert any(value is not None for value in first_row)
-    source = (REPO_ROOT / "src" / "lab" / "strat_run.rs").read_text(encoding="utf-8")
+    source = (REPO_ROOT / "crates" / "alfars-lab" / "src" / "strat_run.rs").read_text(
+        encoding="utf-8"
+    )
     assert "lag_factor" not in source and "LagOp" not in source
 
 
@@ -904,8 +906,13 @@ def test_strat_lgbm_python_version_minimum_311() -> None:
 
 
 def test_strat_python_lightgbm_oracle_not_in_production_path() -> None:
-    lab_source = (REPO_ROOT / "src" / "lab" / "strat_run.rs").read_text(encoding="utf-8")
-    model_source = (REPO_ROOT / "src" / "strat" / "model" / "gbdt.rs").read_text(encoding="utf-8")
+    lab_source = (REPO_ROOT / "crates" / "alfars-lab" / "src" / "strat_run.rs").read_text(
+        encoding="utf-8"
+    )
+    model_source = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted((REPO_ROOT / "crates" / "alfars-strat" / "src" / "lgbm").glob("*.rs"))
+    )
     pybind_source = "\n".join(
         path.read_text(encoding="utf-8")
         for path in sorted((REPO_ROOT / "crates" / "alfars-py" / "src").glob("*.rs"))
@@ -922,7 +929,9 @@ def test_strat_python_lightgbm_oracle_not_in_production_path() -> None:
 
 
 def test_strat_native_reference_batch_not_production_input() -> None:
-    source = (REPO_ROOT / "src" / "lab" / "strat_run.rs").read_text(encoding="utf-8")
+    source = (REPO_ROOT / "crates" / "alfars-lab" / "src" / "strat_run.rs").read_text(
+        encoding="utf-8"
+    )
     complete = source[source.index("pub fn complete_strat") : source.index("pub fn get_strat")]
     assert "materialize_training_batch(&replay, &expected.request, plan)" in complete
     assert 'load_owner(self, format!("lab.strat.reference' not in complete

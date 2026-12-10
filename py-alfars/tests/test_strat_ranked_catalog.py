@@ -138,22 +138,153 @@ def test_ranked_catalog_native_predictions(witness):
             )
 
 
-def test_ranked_catalog_benchmark_reference(witness, monkeypatch):
-    import test_strat_factor_benchmarks as reference
+def _cs_zscore_row(values: np.ndarray) -> np.ndarray:
+    """Two-pass cross-sectional z-score (ddof=1) preserving non-finite/constant as NaN."""
+    out = np.full_like(values, np.nan, dtype=float)
+    fin = np.isfinite(values)
+    if int(fin.sum()) < 2:
+        return out
+    vals = values[fin]
+    std = float(np.std(vals, ddof=1))
+    if std > 0.0 and np.isfinite(std):
+        out[fin] = (vals - float(np.mean(vals))) / std
+    return out
 
+
+def _pearson_ic(x: np.ndarray, y: np.ndarray) -> float | None:
+    ok = np.isfinite(x) & np.isfinite(y)
+    if int(ok.sum()) < 2:
+        return None
+    dx = x[ok] - float(np.mean(x[ok]))
+    dy = y[ok] - float(np.mean(y[ok]))
+    xx = float(np.dot(dx, dx))
+    yy = float(np.dot(dy, dy))
+    scale = float(np.sqrt(xx) * np.sqrt(yy))
+    if xx <= 0.0 or yy <= 0.0 or not np.isfinite(scale):
+        return None
+    val = float(np.clip(np.dot(dx, dy) / scale, -1.0, 1.0))
+    return val if np.isfinite(val) else None
+
+
+def _benchmark_reference(
+    raw_dates: list[int],
+    factors: list[tuple[np.ndarray, np.ndarray]],
+    labels: np.ndarray,
+    fit_window: tuple[date, date],
+    inference_window: tuple[date, date],
+    cadence_days: int = 20,
+):
+    """Independent NumPy reference for CR-141 equal_weight & positive Pearson ic_weighted."""
+    epoch = date(1970, 1, 1)
+    dates = np.asarray(raw_dates, dtype=np.int64)
+    fit_start_day = (fit_window[0] - epoch).days
+    inf_start_day = (inference_window[0] - epoch).days
+    fit_start = int(np.searchsorted(dates, fit_start_day, side="left"))
+    inf_start = int(np.searchsorted(dates, inf_start_day, side="left"))
+    t_len, n_assets = labels.shape
+    n_features = len(factors)
+    starts = list(range(inf_start, t_len, cadence_days))
+    n_blocks = len(starts)
+
+    raw_weights = np.zeros((n_blocks, n_features), dtype=float)
+    equal_sum = np.zeros((t_len, n_assets), dtype=float)
+    equal_count = np.zeros((t_len, n_assets), dtype=np.int64)
+    weighted_sum = np.zeros((t_len, n_assets), dtype=float)
+    weight_sum = np.zeros((t_len, n_assets), dtype=float)
+    hard = np.zeros((t_len, n_assets), dtype=np.uint8)
+    zero_flag = np.zeros((t_len, n_assets), dtype=bool)
+
+    for f_idx, (vals, miss) in enumerate(factors):
+        ic_sum = 0.0
+        ic_count = 0
+        block = 0
+        for t in range(fit_start, t_len):
+            if t >= inf_start and (t - inf_start) % cadence_days == 0:
+                block = (t - inf_start) // cadence_days
+                mean_ic = (ic_sum / ic_count) if ic_count > 0 else 0.0
+                raw_weights[block, f_idx] = max(mean_ic, 0.0)
+            if t >= inf_start:
+                scores = _cs_zscore_row(vals[t])
+                w = raw_weights[block, f_idx]
+                hard[t, miss[t] == 2] = 2
+                niu = (miss[t] == 4) & (hard[t] != 2)
+                hard[t, niu] = 4
+                zero_flag[t, miss[t] == 3] = True
+                fin = np.isfinite(scores)
+                equal_sum[t, fin] += scores[fin]
+                equal_count[t, fin] += 1
+                weighted_sum[t, fin] += w * scores[fin]
+                weight_sum[t, fin] += w
+            ic = _pearson_ic(vals[t], labels[t])
+            if ic is not None:
+                ic_sum += ic
+                ic_count += 1
+
+    equal_vals = np.full((t_len, n_assets), np.nan, dtype=float)
+    ic_vals = np.full((t_len, n_assets), np.nan, dtype=float)
+    equal_miss = np.ones((t_len, n_assets), dtype=np.uint8)
+    ic_miss = np.ones((t_len, n_assets), dtype=np.uint8)
+    windows = []
+
+    for block, start in enumerate(starts):
+        end = min(start + cadence_days, t_len)
+        w_sum = float(raw_weights[block].sum())
+        fallback = w_sum <= 1e-12
+        weights = (
+            np.full(n_features, 1.0 / n_features) if fallback else raw_weights[block] / w_sum
+        )
+        windows.append(
+            {
+                "training_start": int(dates[fit_start]),
+                "training_end": int(dates[start - 1]),
+                "inference_start": int(dates[start]),
+                "inference_end": int(dates[end - 1]),
+                "weights": weights,
+            }
+        )
+        for t in range(start, end):
+            for a in range(n_assets):
+                avail = equal_count[t, a] > 0
+                if hard[t, a] != 0:
+                    code = int(hard[t, a])
+                elif not avail:
+                    code = 3 if zero_flag[t, a] else 1
+                else:
+                    code = 0
+                equal_miss[t, a] = code
+                ic_miss[t, a] = code
+                if code == 0:
+                    equal_vals[t, a] = equal_sum[t, a] / equal_count[t, a]
+                    if fallback:
+                        ic_vals[t, a] = equal_vals[t, a]
+                    elif weight_sum[t, a] > 0.0:
+                        ic_vals[t, a] = weighted_sum[t, a] / weight_sum[t, a]
+                    else:
+                        ic_miss[t, a] = 1
+
+    return (
+        {"equal_weight": equal_vals, "ic_weighted": ic_vals},
+        {"equal_weight": equal_miss, "ic_weighted": ic_miss},
+        windows,
+    )
+
+
+def test_ranked_catalog_benchmark_reference(witness):
     metadata, native, factors, labels = witness
     epoch = date(1970, 1, 1)
     selection = native["selection"]["selection_window"]
     inference = metadata["inference_window"]
-    monkeypatch.setattr(
-        reference, "FIT", tuple(epoch + timedelta(days=selection[k]) for k in ("start", "end"))
+    fit_window = (
+        epoch + timedelta(days=selection["start"]),
+        epoch + timedelta(days=selection["end"]),
     )
-    monkeypatch.setattr(
-        reference,
-        "INFERENCE",
-        tuple(epoch + timedelta(days=inference[k]) for k in ("start", "end")),
+    inference_window = (
+        epoch + timedelta(days=inference["start"]),
+        epoch + timedelta(days=inference["end"]),
     )
-    expected, missing, windows, _ = reference._reference(metadata["dates"], factors, labels)
+    expected, missing, windows = _benchmark_reference(
+        metadata["dates"], factors, labels, fit_window, inference_window
+    )
     first = metadata["first_row"]
     codes = np.asarray([None, "Missing", "NotTradable", "Zero", "NotInUniverse"], dtype=object)
     for prefix, method in [("equal", "equal_weight"), ("ic", "ic_weighted")]:

@@ -11,14 +11,70 @@ from __future__ import annotations
 import math
 from datetime import date, timedelta
 from pathlib import Path
+from statistics import NormalDist
 
 import numpy as np
 import polars as pl
 import pytest
-from scipy.optimize import brentq
-from scipy.stats import kurtosis, norm, skew
 
 import alfars as al
+
+try:
+    from scipy.optimize import brentq as _scipy_brentq
+    from scipy.stats import kurtosis as _scipy_kurtosis
+    from scipy.stats import norm as _scipy_norm
+    from scipy.stats import skew as _scipy_skew
+except ImportError:  # CI `uv sync --extra dev --extra interop` omits optional scipy
+    _scipy_brentq = None
+    _scipy_kurtosis = None
+    _scipy_norm = None
+    _scipy_skew = None
+
+_STD_NORM = NormalDist()
+
+
+def _norm_cdf(x: float) -> float:
+    return float(_scipy_norm.cdf(x)) if _scipy_norm is not None else _STD_NORM.cdf(x)
+
+
+def _norm_sf(x: float) -> float:
+    return float(_scipy_norm.sf(x)) if _scipy_norm is not None else (1.0 - _STD_NORM.cdf(x))
+
+
+def _norm_ppf(p: float) -> float:
+    return float(_scipy_norm.ppf(p)) if _scipy_norm is not None else _STD_NORM.inv_cdf(p)
+
+
+def _pop_skew(x: np.ndarray) -> float:
+    if _scipy_skew is not None:
+        return float(_scipy_skew(x, bias=True))
+    d = x - float(np.mean(x))
+    m2 = float(np.mean(d * d))
+    return float(np.mean(d**3) / (m2**1.5))
+
+
+def _pop_kurtosis_raw(x: np.ndarray) -> float:
+    if _scipy_kurtosis is not None:
+        return float(_scipy_kurtosis(x, fisher=False, bias=True))
+    d = x - float(np.mean(x))
+    m2 = float(np.mean(d * d))
+    return float(np.mean(d**4) / (m2 * m2))
+
+
+def _solve_root(f, lo: float, hi: float, xtol: float = 1e-13) -> float:
+    if _scipy_brentq is not None:
+        return float(_scipy_brentq(f, lo, hi, xtol=xtol))
+    flo = float(f(lo))
+    for _ in range(100):
+        mid = 0.5 * (lo + hi)
+        fmid = float(f(mid))
+        if abs(fmid) <= 1e-15 or (hi - lo) <= xtol:
+            return mid
+        if (flo > 0.0) == (fmid > 0.0):
+            lo, flo = mid, fmid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
 
 # ---------------------------------------------------------------------------
 # Fixture helpers (explicitly synthetic mathematical panels)
@@ -520,8 +576,8 @@ def _scipy_bs_price(s: float, k: float, t: float, r: float, sigma: float, is_cal
     d2 = d1 - srt
     disc = math.exp(-r * t)
     if is_call:
-        return s * float(norm.cdf(d1)) - k * disc * float(norm.cdf(d2))
-    return k * disc * float(norm.cdf(-d2)) - s * float(norm.cdf(-d1))
+        return s * _norm_cdf(d1) - k * disc * _norm_cdf(d2)
+    return k * disc * _norm_cdf(-d2) - s * _norm_cdf(-d1)
 
 
 def _scipy_bond_ytm_annual(price: float, t: float, redemption: float, avg_coupon: float) -> float:
@@ -537,7 +593,7 @@ def _scipy_bond_ytm_annual(price: float, t: float, redemption: float, avg_coupon
                 pv += avg_coupon * math.exp(-r_c * (t0 + j))
         return pv - price
 
-    return float(brentq(f, -0.95, 50.0, xtol=1e-13))
+    return _solve_root(f, -0.95, 50.0, xtol=1e-13)
 
 
 def test_af050_af051_pricing_ops_stage1_and_stage2_scipy_oracle(tmp_path: Path):
@@ -902,7 +958,7 @@ def test_af043_af045_af048_af061_ergonomics_multiple_testing_and_pm_tearsheet_or
     for _, qrow in qsum.iterrows():
         t_stat = float(qrow["hac_t"])
         if math.isfinite(t_stat):
-            oracle_p = float(2.0 * norm.sf(abs(t_stat)))
+            oracle_p = 2.0 * _norm_sf(abs(t_stat))
             assert abs(float(qrow["p_value"]) - oracle_p) < 1e-9
             assert float(qrow["bh_q"]) >= float(qrow["p_value"]) - 1e-12
             assert float(qrow["bh_q"]) <= 1.0 + 1e-12
@@ -958,13 +1014,16 @@ def test_af043_af045_af048_af061_ergonomics_multiple_testing_and_pm_tearsheet_or
     all_srs = [float(bt.sharpe) for bt in (bt1, bt2, bt3)]
     sr_std = float(np.std(all_srs, ddof=1))
     euler_gamma = 0.5772156649015329
-    sr0 = sr_std * ((1.0 - euler_gamma) * float(norm.ppf(1.0 - 1.0 / 3.0)) + euler_gamma * float(norm.ppf(1.0 - 1.0 / (3.0 * math.e))))
-    g3 = float(skew(ex1, bias=True))
-    g4 = float(kurtosis(ex1, fisher=False, bias=True))
+    sr0 = sr_std * (
+        (1.0 - euler_gamma) * _norm_ppf(1.0 - 1.0 / 3.0)
+        + euler_gamma * _norm_ppf(1.0 - 1.0 / (3.0 * math.e))
+    )
+    g3 = _pop_skew(ex1)
+    g4 = _pop_kurtosis_raw(ex1)
     sr1_d = sr1_ann / math.sqrt(252.0)
     sr0_d = sr0 / math.sqrt(252.0)
     denom = math.sqrt(max(1e-12, (1.0 - g3 * sr1_d + 0.25 * (g4 - 1.0) * sr1_d * sr1_d) / (n1 - 1.0)))
-    oracle_dsr1 = float(norm.cdf((sr1_d - sr0_d) / denom))
+    oracle_dsr1 = _norm_cdf((sr1_d - sr0_d) / denom)
     assert abs(float(row1["dsr"]) - oracle_dsr1) < 1e-8
 
     # Verify CSCV-PBO

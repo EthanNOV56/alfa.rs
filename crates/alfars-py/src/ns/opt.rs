@@ -467,13 +467,6 @@ impl PyOptNS {
                 None,
             )?;
             Bound::new(py, fac)?.into_any()
-        } else if let Ok(oe) = target.extract::<PyRef<'_, PyOnlineExpertResult>>() {
-            let record = oe.inner.to_factor_record(None).map_err(lab_err)?;
-            let fac = PyFactor {
-                inner: record,
-                symbols: oe.symbols.clone(),
-            };
-            Bound::new(py, fac)?.into_any()
         } else {
             target.clone()
         };
@@ -798,21 +791,6 @@ impl PyOptNS {
             ));
         }
 
-        let research_for_bt: Bound<'_, PyAny> =
-            if let Ok(oe) = research.extract::<PyRef<'_, PyOnlineExpertResult>>() {
-                let record = oe.inner.to_factor_record(None).map_err(lab_err)?;
-                Bound::new(
-                    py,
-                    PyFactor {
-                        inner: record,
-                        symbols: oe.symbols.clone(),
-                    },
-                )?
-                .into_any()
-            } else {
-                research.clone()
-            };
-
         let default_opt_spec: Option<Bound<'_, PyAny>> = if !has_spec {
             let max_w = 0.10f64.into_pyobject(py)?.into_any();
             let sp = PyBookSpec::new(
@@ -873,7 +851,7 @@ impl PyOptNS {
         let res = backtest_impl(
             py,
             &lab_ref,
-            &research_for_bt,
+            research,
             None,
             None,
             opt_arg,
