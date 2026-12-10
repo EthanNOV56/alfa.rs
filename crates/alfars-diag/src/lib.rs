@@ -464,7 +464,11 @@ impl DiagEngine {
             alerts,
         }
     }
-    pub fn strat_cmp(&self, strategy: &alfars_strat::StratId, at: Timestamp) -> StratCmpReport {
+    pub fn strat_cmp(
+        &self,
+        strategy: &alfars_contracts::domain_ids::strat_risk::StratId,
+        at: Timestamp,
+    ) -> StratCmpReport {
         // cr-045: time authority (at passed in; numeric dimension = DEBT-048 leftover item 2).
         StratCmpReport {
             strategy: strategy.clone(),
@@ -722,7 +726,7 @@ impl DiagEngine {
 #[allow(clippy::large_enum_variant)]
 pub enum MeasurementInput {
     Factor(alfars_expr::FactorValue),
-    Signal(alfars_strat::SignalHealth),
+    Signal(alfars_contracts::alpha::signal::SignalHealth),
     Book(alfars_book::BookId),
     Portfolio(alfars_portfolio::NetPositionView),
     Exec(alfars_executor::ExecReport),
@@ -1281,7 +1285,7 @@ pub struct MonitorReport {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StratCmpReport {
-    pub strategy: alfars_strat::StratId,
+    pub strategy: alfars_contracts::domain_ids::strat_risk::StratId,
     pub at: Timestamp,
 }
 

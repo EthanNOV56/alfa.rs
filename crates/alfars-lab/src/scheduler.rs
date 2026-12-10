@@ -52,9 +52,10 @@ use super::records::{
     MarketRoleBindings, MatrixScreenRecord, PortfolioRecord, RangeEvidence, StablePanelVersion,
     StoredPlanJson, WeightProvenanceWire, assemble_factor_weight_execution,
 };
+use alfars_contracts::alpha::signal::SignalMapping;
 use alfars_portfolio::PositionSemantics;
 use alfars_portfolio::{RebalancePlan, TargetPosition};
-use alfars_strat::{SignalMapping, StratContract, SynthesisMethod};
+use alfars_strat::{StratContract, SynthesisMethod};
 
 use alfars_mine::{
     MineExternalCompletionDecl, MineExternalSourceId, MineInputCheckpoint, MinePhase,
@@ -1086,8 +1087,9 @@ pub fn run_book(inputs: &[String]) -> Result<String, LabError> {
         .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
         .unwrap_or_default();
     let missing = vec![None; values.len()];
-    let signal_values = alfars_strat::SignalValues::new(rows, instruments, values, missing)
-        .map_err(|e| LabError::Internal(format!("signal values invalid: {e}")))?;
+    let signal_values =
+        alfars_contracts::alpha::signal::SignalValues::new(rows, instruments, values, missing)
+            .map_err(|e| LabError::Internal(format!("signal values invalid: {e}")))?;
     let objective: alfars_book::ObjectiveFunction = serde_json::from_str(&inputs[1])
         .map_err(|e| LabError::Internal(format!("objective json invalid: {e}")))?;
     let ladder: alfars_book::RelaxLadder = serde_json::from_str(&inputs[2])
@@ -1123,7 +1125,7 @@ pub fn run_book(inputs: &[String]) -> Result<String, LabError> {
         producer_code_hash: String::new(),
     };
     let signal_version = inputs[6].to_string();
-    let mapping: alfars_strat::SignalMapping = serde_json::from_str(&inputs[7])
+    let mapping: SignalMapping = serde_json::from_str(&inputs[7])
         .map_err(|e| LabError::Internal(format!("mapping json invalid: {e}")))?;
 
     let mut opt = alfars_book::Optimizer::new();
@@ -1182,22 +1184,28 @@ pub fn run_portfolio(inputs: &[String]) -> Result<String, LabError> {
 
 /// Static signal carrier for the BookRun station (cr-042).
 struct StaticSignal {
-    values: alfars_strat::SignalValues,
+    values: alfars_contracts::alpha::signal::SignalValues,
     version: String,
 }
 
-impl alfars_strat::Signal for StaticSignal {
+impl alfars_contracts::alpha::signal::Signal for StaticSignal {
     fn evaluate(
         &self,
-        _ctx: &alfars_strat::SignalCtx,
-    ) -> Result<alfars_strat::SignalValues, alfars_strat::SignalError> {
+        _ctx: &alfars_contracts::alpha::signal::SignalCtx,
+    ) -> Result<
+        alfars_contracts::alpha::signal::SignalValues,
+        alfars_contracts::alpha::signal::SignalError,
+    > {
         Ok(self.values.clone())
     }
-    fn info_set(&self) -> alfars_strat::InfoSet {
-        alfars_strat::InfoSet::All
+    fn info_set(&self) -> alfars_contracts::alpha::signal::InfoSet {
+        alfars_contracts::alpha::signal::InfoSet::All
     }
-    fn health(&self) -> alfars_strat::SignalHealth {
-        alfars_strat::SignalHealth::new(Some(alfars_core::time::Timestamp::from_micros(0)), 0.0)
+    fn health(&self) -> alfars_contracts::alpha::signal::SignalHealth {
+        alfars_contracts::alpha::signal::SignalHealth::new(
+            Some(alfars_core::time::Timestamp::from_micros(0)),
+            0.0,
+        )
     }
     fn version(&self) -> String {
         self.version.clone()
@@ -5688,7 +5696,7 @@ fn run_matrix_screen_t1(
         cost: CostConfig::default(),
         capital,
         range: window,
-        sampling: alfars_strat::SamplingSemantics::FixedPointLatest,
+        sampling: alfars_contracts::domain_ids::strat_risk::SamplingSemantics::FixedPointLatest,
         checkpoint: None,
         bar_form: BarComputeForm::MatrixScreen,
     };
@@ -7109,12 +7117,13 @@ mod tests {
 
     use super::*;
     use crate::records::{FactorBacktestEngine, FactorResearchPriceCoordinate};
+    use alfars_contracts::alpha::signal::{MappingShape, SignConvention, SignalMapping};
     use alfars_core::ids::StorageHandle;
     use alfars_core::time::FrozenClock;
     use alfars_executor::FactorLag;
     use alfars_expr::legacy::registry::{DependencyGraph, FactorRegistry};
     use alfars_mine::MineScoreEvidence;
-    use alfars_strat::{MappingShape, SignConvention, SignalMapping, SynthesisMethod};
+    use alfars_strat::SynthesisMethod;
     use serde_json::json;
     use sha2::Digest;
 

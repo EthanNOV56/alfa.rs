@@ -1,5 +1,3 @@
-use crate::model::ModelVersion;
-use crate::weight::WeightVersion;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -13,10 +11,4 @@ impl SynthesisParamVersionId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum SynthesisParamVersion {
-    BuiltinWeight(WeightVersion),
-    ModelVersion(ModelVersion),
 }

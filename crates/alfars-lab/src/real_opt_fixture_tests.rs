@@ -323,10 +323,10 @@ max_task_allocation_bytes = 2147483648
             alfars_core::time::Date::from_civil(2024, 5, 20).expect("valid infer end"),
         )
         .expect("valid inference window"),
-        mapping: alfars_strat::SignalMapping::new(
-            alfars_strat::MappingShape::ZScore,
+        mapping: alfars_contracts::alpha::signal::SignalMapping::new(
+            alfars_contracts::alpha::signal::MappingShape::ZScore,
             None,
-            alfars_strat::SignConvention::AsIs,
+            alfars_contracts::alpha::signal::SignConvention::AsIs,
         ),
         benchmark: alfars_strat::StratBenchmarkDecl {
             inverse_volatility_lookback_days: 8,

@@ -1,19 +1,10 @@
 use crate::error::StratError;
 use crate::method::SynthesisMethod;
-use crate::model::{ModelFitInput, ModelPredictInput, ModelRegistry, ModelVersion};
-use crate::signal::SignalValues;
-use crate::stream::{FitAccumulator, StreamCombiner};
 use crate::synthesis;
-use crate::version::{SynthesisParamVersion, SynthesisParamVersionId};
-use crate::weight::{WeightAdjustmentRecord, WeightVersion};
-use alfars_core::time::{DateRange, Timestamp};
-use alfars_data::ColumnSlice;
-use alfars_expr::FactorValue;
+use alfars_contracts::alpha::signal::{SignalMapping, SignalValues};
+use alfars_contracts::domain_ids::strat_risk::SamplingSemantics;
+use alfars_core::time::Timestamp;
 use serde::{Deserialize, Serialize};
-
-pub use alfars_contracts::alpha::signal::{MappingShape, SignConvention, SignalMapping};
-
-pub use alfars_contracts::domain_ids::strat_risk::SamplingSemantics;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MissingAction {
@@ -42,8 +33,6 @@ impl MissingHandling {
         }
     }
 }
-
-pub use alfars_contracts::domain_ids::strat_risk::StratId;
 
 #[derive(Serialize)]
 struct FingerprintView<'a> {
@@ -135,157 +124,4 @@ impl StratContract {
     pub fn synthesis(&self) -> &SynthesisMethod {
         &self.synthesis
     }
-
-    pub fn resolve_missing(&self, signal: SignalValues) -> Result<SignalValues, StratError> {
-        synthesis::resolve_missing(&self.missing, signal)
-    }
-
-    pub fn fit(
-        &self,
-        registry: &mut ModelRegistry,
-        factors: &[FactorValue],
-        forward_returns: &ColumnSlice,
-        record: &WeightAdjustmentRecord,
-    ) -> Result<SynthesisParamVersion, StratError> {
-        match &self.synthesis {
-            SynthesisMethod::Builtin(_) => {
-                let (weights, payload) =
-                    synthesis::fit_synthesis(&self.synthesis, factors, forward_returns)?;
-                let id = SynthesisParamVersionId::new(format!(
-                    "{}#{:?}",
-                    self.fingerprint(),
-                    forward_returns.window.start()
-                ));
-                let version = WeightVersion::new(id, weights, record.clone());
-                let version = match payload {
-                    Some(p) => version.with_payload(p),
-                    None => version,
-                };
-                Ok(SynthesisParamVersion::BuiltinWeight(version))
-            }
-            SynthesisMethod::Model(model_id) => {
-                let contract = registry.resolve(model_id)?;
-                let input = ModelFitInput {
-                    features: panel_from_factors(factors)?,
-                    forward_returns: forward_returns.clone(),
-                };
-                let snapshot = contract.fit(&input)?;
-                let version = ModelVersion::new(model_id.clone(), snapshot, record.clone());
-                registry.push_version(version.clone());
-                Ok(SynthesisParamVersion::ModelVersion(version))
-            }
-        }
-    }
-
-    pub fn combine(
-        &self,
-        registry: &ModelRegistry,
-        factors: &[FactorValue],
-        params: &SynthesisParamVersion,
-    ) -> Result<SignalValues, StratError> {
-        match &self.synthesis {
-            SynthesisMethod::Builtin(_) => {
-                synthesis::combine_factors(params, factors, &self.synthesis)
-            }
-            SynthesisMethod::Model(model_id) => {
-                let version = match params {
-                    SynthesisParamVersion::ModelVersion(v) => v.clone(),
-                    _ => {
-                        return Err(StratError::ContractViolation {
-                            detail: "model params required for model track".into(),
-                        });
-                    }
-                };
-                if version.model != *model_id {
-                    return Err(StratError::ContractViolation {
-                        detail: "model version does not match contract model".into(),
-                    });
-                }
-                let contract = registry.resolve(model_id)?;
-                let input = ModelPredictInput {
-                    features: panel_from_factors(factors)?,
-                    window: window_from_factors(factors)?,
-                };
-                contract.predict(&input, &version)
-            }
-        }
-    }
-
-    pub fn stream(
-        &self,
-        registry: &ModelRegistry,
-        params: &SynthesisParamVersion,
-    ) -> Box<dyn FitAccumulator> {
-        // Eagerly resolve an owned `Arc<dyn ModelContract>` so `StreamCombiner`
-        // remains `'static` and completely safe while preserving exact
-        // deferred-to-`finalize()` error ordering; builtin streaming is
-        // registry-independent.
-        let resolved_model = match &self.synthesis {
-            SynthesisMethod::Model(model_id) => Some(registry.resolve_arc(model_id)),
-            SynthesisMethod::Builtin(_) => None,
-        };
-        Box::new(StreamCombiner::new(
-            params.clone(),
-            self.synthesis.clone(),
-            resolved_model,
-        ))
-    }
-}
-
-/// Derive a DateRange from the factor dates (model-track predict window).
-pub fn window_from_factors(factors: &[FactorValue]) -> Result<DateRange, StratError> {
-    let dates = factors[0].dates();
-    let start = dates.first().ok_or_else(|| StratError::FitInput {
-        detail: "no dates for window derivation".into(),
-    })?;
-    let end = dates.last().ok_or_else(|| StratError::FitInput {
-        detail: "no dates for window derivation".into(),
-    })?;
-    let start = alfars_core::time::Date::from_days(start.0 as u32);
-    let end = alfars_core::time::Date::from_days(end.0 as u32);
-    DateRange::new(start, end).ok_or_else(|| StratError::FitInput {
-        detail: "invalid window from factor rows".into(),
-    })
-}
-
-/// Build a domain-neutral PanelCore from ordered factor values.
-///
-/// Channel meaning is owned by ModelInputSchema, not by data canonical
-/// fields. This avoids inventing data fields or provenance for derived
-/// factor features.
-pub fn panel_from_factors(factors: &[FactorValue]) -> Result<alfars_data::PanelCore, StratError> {
-    let shape = synthesis::validate_factors(factors)?;
-    let cells = shape
-        .rows
-        .checked_mul(shape.assets)
-        .and_then(|n| n.checked_mul(factors.len()))
-        .ok_or_else(|| StratError::FitInput {
-            detail: "factor feature panel shape overflow".into(),
-        })?;
-    let mut values = Vec::with_capacity(cells);
-    let mut missing = Vec::with_capacity(cells);
-    for factor in factors {
-        for idx in 0..shape.rows * shape.assets {
-            match factor.missing()[idx].clone() {
-                None => {
-                    values.push(factor.values()[idx]);
-                    missing.push(None);
-                }
-                Some(reason) => {
-                    values.push(f64::NAN);
-                    missing.push(Some(reason));
-                }
-            }
-        }
-    }
-    alfars_data::PanelCore::try_new(
-        factors.len(),
-        factors[0].dates().to_vec(),
-        factors[0].instruments().to_vec(),
-        values,
-        missing,
-    )
-    .map_err(|error| StratError::FitInput {
-        detail: format!("invalid factor feature panel: {error:?}"),
-    })
 }

@@ -1,19 +1,12 @@
-use crate::stream::L3Degradation;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StratError {
-    ContractViolation {
-        detail: String,
-    },
     FitInput {
         detail: String,
     },
     WeightConflict {
         detail: String,
-    },
-    DegradedFit {
-        degradation: L3Degradation,
     },
     Model {
         detail: String,
@@ -24,9 +17,6 @@ pub enum StratError {
     },
     OwnerMismatch {
         detail: String,
-    },
-    ModelRegistrationConflict {
-        id: crate::model::ModelId,
     },
     ArtifactMismatch {
         detail: String,

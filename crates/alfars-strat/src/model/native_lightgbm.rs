@@ -3,8 +3,9 @@
 use crate::{
     LgbmArtifactSeries, ModelContract, ModelFitInput, ModelInputSchema, ModelOutputKind,
     ModelOutputSchema, ModelPredictInput, ModelSnapshot, ModelVersion,
-    NATIVE_LGBM_REGISTRY_MEMORY_FLOOR_BYTES, ResourceDecl, SignalValues, StratError,
+    NATIVE_LGBM_REGISTRY_MEMORY_FLOOR_BYTES, ResourceDecl, StratError,
 };
+use alfars_contracts::alpha::signal::SignalValues;
 use alfars_core::time::{Date, DateRange};
 use alfars_data::FieldName;
 use alfars_persistence::{Checkpoint, CheckpointStore, PersistenceStore};

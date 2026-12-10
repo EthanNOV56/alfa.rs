@@ -5,7 +5,6 @@ use alfars_contracts::domain_ids::audit::ApprovalId;
 use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_core::time::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdjustmentTrigger {
@@ -116,63 +115,5 @@ impl WeightVersion {
         self.fingerprint =
             version_fingerprint(&self.id, &self.weights, &self.record, &self.builtin_payload);
         self
-    }
-}
-
-type WeightListener = Box<dyn FnMut(&WeightVersion)>;
-
-/// Governance handle: sole weight source, immutable versions, B13 notify.
-pub struct WeightLedger {
-    current: WeightVersion,
-    history: Vec<WeightVersion>,
-    listeners: RefCell<Vec<WeightListener>>,
-}
-
-impl WeightLedger {
-    pub fn new(initial: WeightVersion) -> Self {
-        Self {
-            current: initial,
-            history: Vec::new(),
-            listeners: RefCell::new(Vec::new()),
-        }
-    }
-
-    pub fn adjust_weights(
-        &mut self,
-        weights: Vec<(FactorId, f64)>,
-        trigger: AdjustmentTrigger,
-        basis: &str,
-        approval: &ApprovalId,
-        applied_at: Timestamp,
-    ) -> Result<WeightVersion, StratError> {
-        let seq = self.history.len() + 1;
-        let id = SynthesisParamVersionId::new(format!("w{seq}"));
-        let record = WeightAdjustmentRecord::new(
-            trigger,
-            basis,
-            approval,
-            applied_at,
-            Some(self.current.id.clone()),
-        );
-        let version = WeightVersion::new(id, weights, record);
-        let old = std::mem::replace(&mut self.current, version.clone());
-        self.history.push(old);
-        self.notify_downstream(&version);
-        Ok(version)
-    }
-
-    pub fn version_weights(&self) -> &WeightVersion {
-        &self.current
-    }
-
-    pub fn notify_downstream(&self, version: &WeightVersion) {
-        for listener in self.listeners.borrow_mut().iter_mut() {
-            listener(version);
-        }
-    }
-
-    #[allow(dead_code)] // DEBT-040: strat seam/contract surface (DEBT-049 or global-seam CR)
-    pub fn subscribe(&mut self, listener: Box<dyn FnMut(&WeightVersion)>) {
-        self.listeners.borrow_mut().push(listener);
     }
 }

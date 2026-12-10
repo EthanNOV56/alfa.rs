@@ -36,6 +36,7 @@ alfars-warehouse.workspace = true
 gpu = ["alfars-lab/gpu", "alfars-distributed/gpu"]
 
 [dev-dependencies]
+alfars-contracts.workspace = true
 alfars-data = { workspace = true, features = ["test-support"] }
 approx.workspace = true
 criterion.workspace = true

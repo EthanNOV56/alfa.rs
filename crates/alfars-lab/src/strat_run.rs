@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use alfars_contracts::alpha::signal::SignalValues;
 use alfars_core::codec::canonical_json::canonical_json_exact_len;
 use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
 use alfars_core::time::{Date, DateRange, ResearchCutoff, Timestamp, TradingDate};
@@ -10,10 +11,10 @@ use alfars_diag::{DiagEngine, StratBenchmarkComparison, StratBenchmarkComparison
 use alfars_persistence::{Checkpoint, CheckpointInsert, PersistenceError};
 use alfars_strat::{
     BuiltinMethod, LgbmArtifactSeries, ModelHyperparams, ModelParams, ModelPredictInput,
-    ModelSnapshot, ModelVersion, OwnerFactorPanel, SignalValues, StratCommonLabel,
-    StratInputSnapshot, StratOwnerSynthesisRecord, StratPreparation, StratRecord,
-    StratResourceDimensions, StratResourcePlan, StratRunRequest, StratStage, StratTrainingBatch,
-    StratTrainingLayout, SynthesisMethod, synthesize_owner_builtin, train_native_lightgbm_series,
+    ModelSnapshot, ModelVersion, OwnerFactorPanel, StratCommonLabel, StratInputSnapshot,
+    StratOwnerSynthesisRecord, StratPreparation, StratRecord, StratResourceDimensions,
+    StratResourcePlan, StratRunRequest, StratStage, StratTrainingBatch, StratTrainingLayout,
+    SynthesisMethod, synthesize_owner_builtin, train_native_lightgbm_series,
 };
 use sha2::{Digest, Sha256};
 

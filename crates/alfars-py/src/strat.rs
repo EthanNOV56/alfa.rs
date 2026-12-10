@@ -116,8 +116,8 @@ impl PySynthesizeConfig {
             .collect::<PyResult<Vec<_>>>()?;
         exact_py_dict_keys(mapping, &["shape", "sign"], &["clip"], "mapping")?;
         let shape = match required_py_item::<String>(mapping, "shape", "mapping")?.as_str() {
-            "rank" => alfars_strat::MappingShape::Rank,
-            "z_score" => alfars_strat::MappingShape::ZScore,
+            "rank" => alfars_contracts::alpha::signal::MappingShape::Rank,
+            "z_score" => alfars_contracts::alpha::signal::MappingShape::ZScore,
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unsupported mapping shape {other:?}"
@@ -125,8 +125,8 @@ impl PySynthesizeConfig {
             }
         };
         let sign = match required_py_item::<String>(mapping, "sign", "mapping")?.as_str() {
-            "as_is" => alfars_strat::SignConvention::AsIs,
-            "flip_fitted" => alfars_strat::SignConvention::FlipFitted,
+            "as_is" => alfars_contracts::alpha::signal::SignConvention::AsIs,
+            "flip_fitted" => alfars_contracts::alpha::signal::SignConvention::FlipFitted,
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unsupported sign convention {other:?}"
@@ -142,7 +142,7 @@ impl PySynthesizeConfig {
                 "mapping.clip must be finite low <= high",
             ));
         }
-        let mapping = alfars_strat::SignalMapping::new(shape, clip, sign);
+        let mapping = alfars_contracts::alpha::signal::SignalMapping::new(shape, clip, sign);
 
         let (method, lgbm) = match method.as_str() {
             "equal_weight" => {

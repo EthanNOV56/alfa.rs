@@ -13,20 +13,15 @@ alfars-core.workspace = true
 alfars-data.workspace = true
 alfars-expr.workspace = true
 alfars-persistence.workspace = true
-chrono.workspace = true
 lightgbm3.workspace = true
 lightgbm3-sys.workspace = true
 nalgebra.workspace = true
-ndarray.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 
 [dev-dependencies]
 alfars-data = { workspace = true, features = ["test-support"] }
-approx.workspace = true
-proptest.workspace = true
 tempfile.workspace = true
 
 [lints]

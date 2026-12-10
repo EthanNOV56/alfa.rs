@@ -37,6 +37,7 @@ version = "0.5.0"
 dependencies = [
  "alfars-audit",
  "alfars-book",
+ "alfars-contracts",
  "alfars-core",
  "alfars-data",
  "alfars-diag",
@@ -471,17 +472,12 @@ dependencies = [
  "alfars-data",
  "alfars-expr",
  "alfars-persistence",
- "approx",
- "chrono",
  "lightgbm3",
  "lightgbm3-sys",
  "nalgebra 0.34.2",
- "ndarray",
- "proptest",
  "rayon",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
 ]
 

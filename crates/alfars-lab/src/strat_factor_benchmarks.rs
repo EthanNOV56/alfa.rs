@@ -9,12 +9,12 @@ use super::{
     StratFactorBenchmark, StratFactorBenchmarks, StratPreview, check_label_version, invalid,
     resource,
 };
+use alfars_contracts::alpha::signal::SignalValues;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::DateRange;
 use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_expr::OperatorRegistry;
 use alfars_expr::kernels::cs::{CsStandardizeMode, standardize_row_in_place};
-use alfars_strat::SignalValues;
 
 fn filled<T: Clone>(n: usize, value: T) -> Result<Vec<T>, LabError> {
     let mut out = Vec::new();

@@ -4,15 +4,16 @@
 //! artifact persistence and serving.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 
 use serde::de::{DeserializeSeed, Error as DeError, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{
-    ModelId, ModelVersion, SignalMapping, SignalValues, SynthesisMethod, SynthesisParamVersionId,
-    WeightAdjustmentRecord, WeightVersion,
+    ModelId, ModelVersion, SynthesisMethod, SynthesisParamVersionId, WeightAdjustmentRecord,
+    WeightVersion,
 };
+use alfars_contracts::alpha::signal::{SignalArtifactRef, SignalMapping, SignalValues};
 use alfars_contracts::domain_ids::audit::DecisionEventId;
 use alfars_contracts::domain_ids::expr::{
     FactorEvaluationId, FactorReleaseId, FactorResearchScopeId,
@@ -21,7 +22,8 @@ use alfars_contracts::domain_ids::warehouse::{
     FactorValueContentId, FactorValueId, PerformanceSnapshotId,
 };
 use alfars_contracts::market::missing::MissingReason;
-use alfars_core::ids::InstrumentId;
+use alfars_core::codec::canonical_json::Sha256Sink;
+use alfars_core::ids::{InstrumentId, Sha256Hex};
 use alfars_core::time::{DateRange, TradingDate};
 use alfars_data::legacy::research::StablePanelVersion;
 
@@ -92,11 +94,21 @@ fn hash<T: Serialize>(domain: &[u8], value: &T) -> Result<String, StratError> {
     let bytes = serde_json::to_vec(value).map_err(|error| StratError::Internal {
         detail: format!("Strat canonical encoding failed: {error}"),
     })?;
-    let mut digest = Sha256::new();
-    digest.update(domain);
-    digest.update((bytes.len() as u64).to_be_bytes());
-    digest.update(bytes);
-    Ok(format!("{:x}", digest.finalize()))
+    let mut sink = Sha256Sink::new();
+    sink.write_all(domain)
+        .map_err(|error| StratError::Internal {
+            detail: format!("Strat hash write failed: {error}"),
+        })?;
+    sink.write_all(&(bytes.len() as u64).to_be_bytes())
+        .map_err(|error| StratError::Internal {
+            detail: format!("Strat hash write failed: {error}"),
+        })?;
+    sink.write_all(&bytes)
+        .map_err(|error| StratError::Internal {
+            detail: format!("Strat hash write failed: {error}"),
+        })?;
+    let (_, digest) = sink.finish();
+    Ok(Sha256Hex::<()>::from_bytes(digest).into_inner())
 }
 
 fn validate_hash(value: &str, label: &str) -> Result<(), StratError> {
@@ -1309,8 +1321,8 @@ pub struct StratRecord {
 }
 
 impl StratRecord {
-    pub fn as_signal_artifact_ref(&self) -> crate::SignalArtifactRef<'_> {
-        crate::SignalArtifactRef {
+    pub fn as_signal_artifact_ref(&self) -> SignalArtifactRef<'_> {
+        SignalArtifactRef {
             deterministic_fingerprint: &self.deterministic_fingerprint,
             signal: &self.signal,
         }
@@ -1445,7 +1457,7 @@ mod tests {
         DateRange,
         DateRange,
     ) {
-        let dates = (0..5).map(TradingDate::from_u64).collect::<Vec<_>>();
+        let dates = (0..5).map(TradingDate::from_days).collect::<Vec<_>>();
         let instruments = (1..=3).map(InstrumentId::new).collect::<Vec<_>>();
         let values = [
             vec![
@@ -1821,9 +1833,9 @@ mod tests {
                     inference_window: DateRange::new(Date::from_days(1), Date::from_days(1))
                         .unwrap(),
                     mapping: SignalMapping::new(
-                        crate::MappingShape::ZScore,
+                        alfars_contracts::alpha::signal::MappingShape::ZScore,
                         None,
-                        crate::SignConvention::AsIs
+                        alfars_contracts::alpha::signal::SignConvention::AsIs,
                     ),
                     benchmark: StratBenchmarkDecl {
                         inverse_volatility_lookback_days: 2,

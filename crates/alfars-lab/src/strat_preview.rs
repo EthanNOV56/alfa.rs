@@ -4,14 +4,13 @@ use std::mem::size_of;
 
 use super::records::{FactorValueRecord, NamedPanelInputLineage, StableCalendarLineage};
 use super::{AlfarsLab, LabError};
+use alfars_contracts::alpha::signal::SignalValues;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::TradingDate;
 use alfars_data::PanelWire;
 use alfars_data::legacy::research::StableCalendarVersion;
-use alfars_strat::{
-    BuiltinMethod, MissingPolicy, PreviewMethod, SignalValues, StratContract, StratError,
-};
+use alfars_strat::{BuiltinMethod, MissingPolicy, PreviewMethod, StratContract, StratError};
 
 /// An inspection result. Deliberately has no serialization or production owner id.
 #[derive(Debug)]

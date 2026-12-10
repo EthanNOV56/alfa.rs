@@ -2,7 +2,7 @@
 
 use crate::error::StratError;
 use crate::model::version::{ModelSnapshot, ModelVersion};
-use crate::signal::SignalValues;
+use alfars_contracts::alpha::signal::SignalValues;
 use alfars_core::time::DateRange;
 use alfars_data::{ColumnSlice, FieldName, PanelCore};
 
@@ -41,12 +41,6 @@ pub enum ModelOutputKind {
 pub struct ResourceDecl {
     pub memory_bytes: usize,
     pub compute: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModelStreaming {
-    Feedforward,
-    Stateful,
 }
 
 #[derive(Debug, Clone, PartialEq)]

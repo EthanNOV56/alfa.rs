@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 
+use alfars_contracts::alpha::signal::{MappingShape, SignalMapping};
 use alfars_contracts::domain_ids::expr::FactorDirection;
+use alfars_contracts::domain_ids::strat_risk::SamplingSemantics;
 use alfars_core::ids::{DataVersion, InstrumentId, SchemaVersion};
 use alfars_core::time::{CalendarKind, CalendarVersion};
 use alfars_core::time::{Date, DateRange, Frequency, Timestamp, TradingDate};
@@ -26,9 +28,7 @@ use alfars_expr::legacy::qcut::{
     FactorFormationPolicy, FactorWeightMatrix, FactorWeightSubject, QcutFormationState, QcutLabels,
 };
 use alfars_expr::legacy::registry::FactorRegistry;
-use alfars_strat::{
-    MappingShape, MissingAction, MissingHandling, SamplingSemantics, SignalMapping, SynthesisMethod,
-};
+use alfars_strat::{MissingAction, MissingHandling, SynthesisMethod};
 
 /// One historical revision in a flat DataVersion predecessor chain.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

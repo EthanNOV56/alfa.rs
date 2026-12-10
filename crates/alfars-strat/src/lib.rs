@@ -8,21 +8,14 @@ mod error;
 mod factor_warehouse;
 mod method;
 mod model;
-mod online;
-mod signal;
-mod stream;
 mod synthesis;
-pub use synthesis::assign_percentiles;
 mod version;
 mod weight;
 
 #[cfg(test)]
 mod tests;
 
-pub use contract::{
-    MappingShape, MissingAction, MissingHandling, SamplingSemantics, SignConvention, SignalMapping,
-    StratContract, StratId,
-};
+pub use contract::{MissingAction, MissingHandling, StratContract};
 pub use error::StratError;
 pub use factor_warehouse::*;
 pub use method::{BuiltinMethod, SynthesisMethod};
@@ -38,18 +31,11 @@ pub use model::{
     transform_cs_row_in_place,
 };
 pub use model::{
-    LinearModel, ModelContract, ModelFitInput, ModelHyperparams, ModelId, ModelInputSchema,
-    ModelOutputKind, ModelOutputSchema, ModelParams, ModelPredictInput, ModelRegistry,
-    ModelSnapshot, ModelStreaming, ModelVersion, NativeLightgbmModel, ResourceDecl,
+    ModelContract, ModelFitInput, ModelHyperparams, ModelId, ModelInputSchema, ModelOutputKind,
+    ModelOutputSchema, ModelParams, ModelPredictInput, ModelRegistry, ModelSnapshot, ModelVersion,
+    NativeLightgbmModel, ResourceDecl,
 };
 pub use model::{fit_native_lightgbm, native_lightgbm_parameters};
-pub use online::{InitWeights, MwuConfig, MwuLoss};
-pub use signal::{
-    InfoSet, Signal, SignalArtifactRef, SignalCtx, SignalError, SignalHealth, SignalValues,
-};
-pub use stream::{FitAccumulator, L3Degradation, plan_l3_fit};
 pub use synthesis::{MissingPolicy, PreviewMethod, synthesize_owner_builtin};
-pub use version::{SynthesisParamVersion, SynthesisParamVersionId};
-pub use weight::{
-    AdjustmentTrigger, BuiltinPayload, WeightAdjustmentRecord, WeightLedger, WeightVersion,
-};
+pub use version::SynthesisParamVersionId;
+pub use weight::{AdjustmentTrigger, BuiltinPayload, WeightAdjustmentRecord, WeightVersion};

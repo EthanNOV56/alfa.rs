@@ -8,8 +8,10 @@ use alfars::book::{
     CovTreatment, ObjectiveForm, ObjectiveFunction, ObjectiveParam, ObjectiveParamKey, Optimizer,
     ParamClass, Regularization, RelaxCategory, RelaxLadder, RelaxStep, SolverDecl,
 };
-use alfars::strat::{InfoSet, Signal, SignalCtx, SignalError, SignalHealth, SignalValues};
 use alfars::time::{Clock, SystemClock, TradingDate};
+use alfars_contracts::alpha::signal::{
+    InfoSet, Signal, SignalCtx, SignalError, SignalHealth, SignalValues,
+};
 use alfars_core::ids::InstrumentId;
 use criterion::{Criterion, criterion_group, criterion_main};
 use parquet::file::reader::{FileReader, SerializedFileReader};

@@ -1112,8 +1112,8 @@ mod tests {
 
     #[test]
     fn strat_lightgbm3_dependency_tuple_exact() {
-        let manifest = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
-        let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"));
+        let manifest = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"));
+        let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
         assert!(
             manifest.contains("lightgbm3 = { version = \"=1.0.10\", default-features = false }")
         );

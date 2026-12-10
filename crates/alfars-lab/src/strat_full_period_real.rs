@@ -156,7 +156,7 @@ fn check(
     full: &StratResearchBacktest,
     old: &StratResearchBacktest,
     first: usize,
-    signal: &alfars_strat::SignalValues,
+    signal: &alfars_contracts::alpha::signal::SignalValues,
     root: &std::path::Path,
     method: &str,
 ) {

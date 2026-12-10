@@ -316,7 +316,7 @@ fn score_positions(values: &[f64]) -> Result<Vec<f64>, LabError> {
 #[cfg_attr(test, derive(Clone))]
 struct ResearchScoreView<'a> {
     origin: &'a LibraryExecutionOrigin,
-    signal: &'a alfars_strat::SignalValues,
+    signal: &'a alfars_contracts::alpha::signal::SignalValues,
     values: &'a [f64],
     missing: &'a [Option<alfars_contracts::market::missing::MissingReason>],
     model_bytes: usize,
@@ -341,7 +341,7 @@ struct FittedScoreSpan<'a> {
 impl<'a> FittedScoreSpan<'a> {
     fn new(
         scores: &'a super::fitted::FittedScores,
-        signal: &alfars_strat::SignalValues,
+        signal: &alfars_contracts::alpha::signal::SignalValues,
         origin: &LibraryExecutionOrigin,
         training_start: u64,
         training_end: u64,

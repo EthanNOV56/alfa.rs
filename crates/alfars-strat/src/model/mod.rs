@@ -5,7 +5,6 @@ mod columns;
 pub mod contract;
 mod gbdt;
 mod gbdt_blocks;
-pub mod linear;
 pub mod linear_wf;
 #[path = "ref.rs"]
 pub mod model_ref;
@@ -26,13 +25,12 @@ pub mod version;
 
 pub use contract::{
     ModelContract, ModelFitInput, ModelInputSchema, ModelOutputKind, ModelOutputSchema,
-    ModelPredictInput, ModelStreaming, ResourceDecl,
+    ModelPredictInput, ResourceDecl,
 };
 pub use gbdt::train_series as train_native_lightgbm_series;
 pub use gbdt::{
     fit_predict as fit_native_lightgbm, native_parameters as native_lightgbm_parameters,
 };
-pub use linear::LinearModel;
 pub use linear_wf::{
     FeatureTransformKind, GramStats, ImputePolicy, LinearModelKind, LinearWfConfig,
     LinearWindowFit, PrefixGrams, fit_linear_window, post_zscore_plane, project_bounded_simplex,

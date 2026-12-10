@@ -7,6 +7,7 @@ use super::super::strat_lgbm_research::{StratResearchWindow, check_label_version
 use super::super::{AlfarsLab, LabError, StratLgbmResearch, StratLibrarySelection, StratPreview};
 use super::parallel::{FeatureJob, ResearchPool, Workers, feature_batch, feature_stream};
 use super::{FittedScores, PREDICTION_ROWS};
+use alfars_contracts::alpha::signal::SignalValues;
 use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::DateRange;
@@ -14,8 +15,9 @@ use alfars_data::legacy::research::{LegacyResearchEnvExt, StablePanelVersion};
 use alfars_data::{FieldName, PanelPriceBasis};
 use alfars_diag::{LabelCaliber, build_factor_label_evidence};
 use alfars_expr::eval::{EvalEngine, ExprInput, PreparedEvalRequest, ScalarPartition};
+use alfars_expr::kernels::cs::{CsStandardizeMode, standardize_row_in_place};
 use alfars_expr::{OperatorRegistry, parse_checked_program};
-use alfars_strat::{FeatureColumns, SignalValues, fit_native_columns, native_lightgbm_parameters};
+use alfars_strat::{FeatureColumns, fit_native_columns, native_lightgbm_parameters};
 
 #[cfg(test)]
 #[path = "strat_fitted_scores_real.rs"]
@@ -1294,11 +1296,13 @@ impl AlfarsLab {
 
                 check_label_version(&label.source_input_version, factor.stable_input_version())?;
                 let mut ranks = filled(assets, f64::NAN)?;
-                let mut pairs = Vec::with_capacity(assets);
+                let rank_mode = CsStandardizeMode::Rank {
+                    lo: 0.0,
+                    hi: 1.0,
+                    singleton_zero: false,
+                };
                 for t in 0..date_count {
-                    ranks.fill(f64::NAN);
-                    pairs.clear();
-                    for i in 0..assets {
+                    for (i, slot) in ranks.iter_mut().enumerate().take(assets) {
                         let cell = t * assets + i;
                         match factor.panel().missing[cell] {
                             Some(MissingReason::NotTradable) => {
@@ -1312,11 +1316,9 @@ impl AlfarsLab {
                             Some(MissingReason::Zero) => zero_reason[cell] = true,
                             _ => {}
                         }
-                        if let Some(v) = factor.values()[cell] {
-                            pairs.push((i, v));
-                        }
+                        *slot = factor.values()[cell].unwrap_or(f64::NAN);
                     }
-                    alfars_strat::assign_percentiles(&mut pairs, &mut ranks);
+                    standardize_row_in_place(&mut ranks, rank_mode, None);
                     for (i, rank) in ranks.iter().enumerate() {
                         if rank.is_finite() {
                             rank_sum[t * assets + i] += rank;
