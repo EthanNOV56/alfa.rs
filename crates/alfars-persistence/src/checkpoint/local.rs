@@ -70,18 +70,31 @@ pub struct ResearchLocalPersistenceConfig {
     pub limits: PersistenceLimits,
 }
 
+struct WriterLockGuard {
+    fd: OwnedFd,
+    opening_pid: i32,
+}
+
+impl Drop for WriterLockGuard {
+    fn drop(&mut self) {
+        if current_pid() == self.opening_pid {
+            let _ = flock_fd(&self.fd, UnixLockMode::Unlock);
+        }
+    }
+}
+
 struct ResearchLocalInner {
     root: PathBuf,
     schema: String,
     root_fd: OwnedFd,
     state_fd: OwnedFd,
-    _lock_fd: OwnedFd,
     state: Mutex<StoreState>,
     state_live_bytes: AtomicUsize,
     limits: PersistenceLimits,
     opening_pid: i32,
     health: AtomicU8,
     temp_counter: AtomicU64,
+    _lock: WriterLockGuard,
 }
 
 /// Lifetime-locked, fully checked durable research-local persistence handle.
@@ -115,6 +128,11 @@ impl ResearchLocalPersistenceStore {
                 research_io(format!("writer lock acquisition failed: {error}"))
             }
         })?;
+        let opening_pid = current_pid();
+        let lock = WriterLockGuard {
+            fd: lock_fd,
+            opening_pid,
+        };
 
         // All cleanup and bootstrap completion occur only after the lifetime
         // lock is held.
@@ -181,13 +199,13 @@ impl ResearchLocalPersistenceStore {
                 schema,
                 root_fd,
                 state_fd,
-                _lock_fd: lock_fd,
                 state: Mutex::new(state),
                 state_live_bytes: AtomicUsize::new(state_live_bytes),
                 limits: config.limits.clone(),
-                opening_pid: current_pid(),
+                opening_pid,
                 health: AtomicU8::new(HEALTHY),
                 temp_counter: AtomicU64::new(0),
+                _lock: lock,
             }),
         })
     }
@@ -1725,19 +1743,15 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Command;
-    use std::sync::Mutex;
 
     use super::*;
+    use crate::fs::unix::dup_fd;
 
     const CHILD_ACTION_ENV: &str = "ALFARS_RLOCAL_TEST_CHILD_ACTION";
     const CHILD_ANCHOR_ENV: &str = "ALFARS_RLOCAL_TEST_CHILD_ANCHOR";
     const CHILD_GENERATION_ENV: &str = "ALFARS_RLOCAL_TEST_GENERATION";
     const CHILD_ROOT_ENV: &str = "ALFARS_RLOCAL_TEST_ROOT";
     const INFRASTRUCTURE_SCHEMA: &str = "alfars-checkpoint-local-infrastructure-v2";
-
-    // Prevent parallel `Command::new()` fork() calls in sibling tests from briefly
-    // inheriting another test's `O_CLOEXEC` flock fd before execve completes.
-    static SUBPROCESS_LOCK: Mutex<()> = Mutex::new(());
 
     fn config(root: PathBuf) -> ResearchLocalPersistenceConfig {
         ResearchLocalPersistenceConfig {
@@ -1959,7 +1973,6 @@ mod tests {
         if run_child_action("persistence_disk_backend_atomic_write") {
             return;
         }
-        let _guard = SUBPROCESS_LOCK.lock().expect("subprocess lock");
         let root = admitted_root();
         let config = config(root.path().to_path_buf());
         let store = ResearchLocalPersistenceStore::open(&config, INFRASTRUCTURE_SCHEMA.into())
@@ -2044,7 +2057,6 @@ mod tests {
         if run_child_action("persistence_disk_restart_resume") {
             return;
         }
-        let _guard = SUBPROCESS_LOCK.lock().expect("subprocess lock");
         let root = admitted_root();
         spawn_fresh_child(
             "persistence_disk_restart_resume",
@@ -2066,7 +2078,6 @@ mod tests {
         if run_child_action("persistence_disk_full_state_roundtrip") {
             return;
         }
-        let _guard = SUBPROCESS_LOCK.lock().expect("subprocess lock");
         let golden_root = admitted_root();
         let config = config(golden_root.path().to_path_buf());
         let schema = "alfars-checkpoint-local-v2-golden";
@@ -2133,7 +2144,6 @@ mod tests {
 
     #[test]
     fn ckpt_v2_wire_format_rejects_corruption_and_noncanonical_order() {
-        let _guard = SUBPROCESS_LOCK.lock().expect("subprocess lock");
         let root = admitted_root();
         let cfg = config(root.path().to_path_buf());
         let schema = "ckpt-v2-validation";
@@ -2245,5 +2255,35 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn writer_lock_guard_explicitly_unlocks_ofd_on_drop_and_open_error() {
+        let root = admitted_root();
+        let cfg = config(root.path().to_path_buf());
+        let schema = "ofd-unlock-regression-v2";
+
+        let store = ResearchLocalPersistenceStore::open(&cfg, schema.into())
+            .expect("open research-local store");
+        // Simulate a concurrent fork() child briefly holding a duplicate fd to the
+        // same Open File Description before execve() closes O_CLOEXEC descriptors.
+        let inherited_ofd_dup = dup_fd(&store.inner._lock.fd).expect("dup writer lock fd");
+        drop(store);
+
+        // Explicit flock(LOCK_UN) on drop must release the OFD immediately even
+        // while `inherited_ofd_dup` remains open.
+        let reopened = ResearchLocalPersistenceStore::open(&cfg, schema.into())
+            .expect("reopen must succeed despite live dup of prior OFD");
+        drop(inherited_ofd_dup);
+        drop(reopened);
+
+        // Early Err return inside open() after acquiring flock must also unlock cleanly.
+        assert!(matches!(
+            ResearchLocalPersistenceStore::open(&cfg, "foreign-schema".into()),
+            Err(PersistenceError::ResearchConflict(_))
+        ));
+        let final_open = ResearchLocalPersistenceStore::open(&cfg, schema.into())
+            .expect("reopen after early open() error must succeed");
+        drop(final_open);
     }
 }

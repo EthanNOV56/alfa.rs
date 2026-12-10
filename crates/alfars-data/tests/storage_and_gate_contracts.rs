@@ -485,3 +485,35 @@ fn stage3_data_pool_trading_date_fidelity_and_visibility_contracts()
     assert!(matches!(err, Err(DataError::PriceUnavailable { .. })));
     Ok(())
 }
+
+#[test]
+fn panel_core_try_new_parallel_validation_reports_first_failing_offset() {
+    use alfars_data::PanelCore;
+
+    let dates: Vec<TradingDate> = (0..500u64).map(TradingDate::from_days).collect();
+    let instruments: Vec<InstrumentId> = (1..=1000u64).map(InstrumentId).collect();
+    let n = dates.len() * instruments.len();
+    assert!(n >= 500_000);
+    let mut values = vec![1.0f64; n];
+    let mut missing = vec![None; n];
+    // Inject faults across multiple 65_536-element chunks to exercise rayon parallel validation.
+    values[70_000] = f64::INFINITY;
+    values[200_000] = 42.0;
+    missing[200_000] = Some(MissingReason::Missing);
+    values[400_000] = f64::NAN;
+
+    for _ in 0..20 {
+        let err = PanelCore::try_new(
+            1,
+            dates.clone(),
+            instruments.clone(),
+            values.clone(),
+            missing.clone(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("offset 70000"),
+            "expected deterministic first offset 70000, got: {err}"
+        );
+    }
+}

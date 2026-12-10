@@ -18,14 +18,15 @@ use parquet::arrow::ArrowWriter;
 use tempfile::tempdir;
 
 use alfars_data::panel::dataspec::{
-    AsofJoin, ColumnData, DataSpec, DataTable, DateAsofJoin, DslEvalContext, EventCountJoin,
-    EventTriggerJoin, ForeignAsset, IntervalJoin, SanitizeAdjFactor, SourceRef, StaticJoin,
-    TableJoin, TableSource, UniverseSpec, apply_post_derived_and_finalize, assemble_no_foreign,
-    assemble_stage1_primary, compute_dataspec_cache_key, compute_safe_primary_min_date, eval_dsl,
-    foreign_asset_needs_full_market, infer_foreign_asset_lookback_td, load_calendar_dates,
-    load_table_raw, naive_date_to_epoch_days, parse_dsl, partition_derived_expressions,
-    read_cached_view, read_table_ipc, resolve_source_files, sanitize_adj_factor,
-    slim_source_columns, write_cached_view_atomic, write_table_ipc,
+    AsofJoin, AssembledDataSpec, ColumnData, DataSpec, DataTable, DateAsofJoin, DslEvalContext,
+    EventCountJoin, EventTriggerJoin, ForeignAsset, IntervalJoin, SanitizeAdjFactor, SourceRef,
+    StaticJoin, TableJoin, TableSource, UniverseSpec, apply_post_derived_and_finalize,
+    assemble_no_foreign, assemble_stage1_primary, compute_dataspec_cache_key,
+    compute_safe_primary_min_date, eval_dsl, foreign_asset_needs_full_market,
+    infer_foreign_asset_lookback_td, load_cached_table, load_calendar_dates, load_table_raw,
+    naive_date_to_epoch_days, parse_dsl, partition_derived_expressions, read_cached_view,
+    read_table_ipc, resolve_source_files, sanitize_adj_factor, slim_source_columns,
+    write_cached_view_atomic, write_table_ipc,
 };
 
 fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -1294,4 +1295,79 @@ fn test_dense_parallel_joins_55k_rows_exact_parity() {
     assert_eq!(susp[off + 12], Some(3.0));
     assert_eq!(susp[off + 15], Some(2.0)); // day 10 rolled out of 5-day window (11..=15)
     assert_eq!(susp[off + 17], Some(0.0)); // all rolled out
+}
+
+#[test]
+fn write_cached_view_atomic_concurrent_same_key_succeeds_without_corruption() {
+    use std::path::PathBuf;
+    use std::sync::Barrier;
+
+    let dir = tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let cache_key = "concurrent_same_key_test";
+
+    let d1 = d(2024, 1, 2);
+    let d2 = d(2024, 1, 3);
+    let table = DataTable::try_new(vec![
+        (
+            "trade_date".into(),
+            ColumnData::Date32 {
+                values: vec![naive_date_to_epoch_days(d1), naive_date_to_epoch_days(d2)],
+                valid: None,
+            },
+        ),
+        (
+            "ts_code".into(),
+            ColumnData::Str(StringArray::from(vec!["000001.SZ", "000001.SZ"])),
+        ),
+        ("close".into(), ColumnData::f64_non_null(vec![10.5, 11.25])),
+    ])
+    .unwrap();
+    let assembled = Arc::new(AssembledDataSpec {
+        table,
+        avail_dates: vec!["2024-01-02".into(), "2024-01-03".into()],
+        avail_symbols: vec!["000001.SZ".into()],
+        calendar_dates: vec![d1, d2],
+    });
+
+    let threads = 8usize;
+    let rounds = 10usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let dir_c = cache_dir.clone();
+        let asm_c = Arc::clone(&assembled);
+        let bar_c = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            bar_c.wait();
+            for _ in 0..rounds {
+                let (pq, cal) = write_cached_view_atomic(&dir_c, cache_key, &asm_c, true).unwrap();
+                assert!(pq.is_file());
+                assert!(cal.as_ref().is_some_and(|p| p.is_file()));
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let (hit_pq, meta) = read_cached_view(&cache_dir, cache_key).unwrap().unwrap();
+    assert_eq!(meta.dates, vec!["2024-01-02", "2024-01-03"]);
+    assert_eq!(meta.symbols, vec!["000001.SZ"]);
+    let loaded = load_cached_table(&hit_pq).unwrap();
+    assert_eq!(loaded.num_rows(), 2);
+    assert_eq!(f64_vec(&loaded, "close"), vec![Some(10.5), Some(11.25)]);
+    let cal_path = PathBuf::from(meta.calendar_path.expect("calendar path recorded"));
+    let cal_tbl = load_cached_table(&cal_path).unwrap();
+    assert_eq!(cal_tbl.num_rows(), 2);
+
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp."))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "unexpected leftover temp files: {leftover_tmps:?}"
+    );
 }

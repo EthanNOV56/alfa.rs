@@ -11,6 +11,14 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
+struct FileUnlockGuard(std::fs::File);
+
+impl Drop for FileUnlockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FetchState {
     pub version: u32,
@@ -79,6 +87,7 @@ impl FetchState {
             }
         }
         anyhow::ensure!(locked, "state lock {} is busy", lock_path.display());
+        let _lock_guard = FileUnlockGuard(lock_file);
 
         let mut merged = FetchState::load(path)
             .with_context(|| format!("state file {} unreadable", path.display()))?;
@@ -225,7 +234,13 @@ impl FetchLock {
                 path.display()
             )
         })?;
-        let root = std::fs::canonicalize(save_dir)?;
+        let root = match std::fs::canonicalize(save_dir) {
+            Ok(root) => root,
+            Err(err) => {
+                let _ = file.unlock();
+                return Err(err.into());
+            }
+        };
         Ok(FetchLock { file, root })
     }
 

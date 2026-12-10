@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ahash::AHashMap;
 use arrow::array::{Array, StringBuilder};
@@ -908,6 +909,31 @@ pub fn read_cached_view(
     Ok(Some((cache_pq, meta)))
 }
 
+static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+struct TempFileCleanup<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl<'a> TempFileCleanup<'a> {
+    fn arm(path: &'a Path) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileCleanup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
 /// Atomically write assembled table + optional calendar + metadata JSON into `cache_dir`.
 pub fn write_cached_view_atomic(
     cache_dir: &Path,
@@ -921,8 +947,10 @@ pub fn write_cached_view_atomic(
         reason: format!("failed to create cache dir {}: {e}", root.display()),
     })?;
     let pid = std::process::id();
+    let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let cache_pq = root.join(format!("view_{cache_key}.parquet"));
-    let tmp_pq = root.join(format!("view_{cache_key}.tmp.{pid}.parquet"));
+    let tmp_pq = root.join(format!("view_{cache_key}.tmp.{pid}.{nonce}.parquet"));
+    let mut tmp_pq_guard = TempFileCleanup::arm(&tmp_pq);
     write_table_parquet(&assembled.table, &tmp_pq, true)?;
     std::fs::rename(&tmp_pq, &cache_pq).map_err(|e| DataError::Storage {
         stage: "dataspec.cache".into(),
@@ -932,11 +960,12 @@ pub fn write_cached_view_atomic(
             cache_pq.display()
         ),
     })?;
+    tmp_pq_guard.disarm();
 
     let mut cal_out_path: Option<PathBuf> = None;
     if write_calendar && !assembled.calendar_dates.is_empty() {
         let cal_pq = root.join(format!("view_{cache_key}.cal.parquet"));
-        let tmp_cal = root.join(format!("view_{cache_key}.cal.tmp.{pid}.parquet"));
+        let tmp_cal = root.join(format!("view_{cache_key}.cal.tmp.{pid}.{nonce}.parquet"));
         let mut b = StringBuilder::with_capacity(
             assembled.calendar_dates.len(),
             assembled.calendar_dates.len() * 8,
@@ -945,6 +974,7 @@ pub fn write_cached_view_atomic(
             b.append_value(naive_date_to_ymd_str(d));
         }
         let cal_tbl = DataTable::try_new(vec![("trade_date".into(), ColumnData::Str(b.finish()))])?;
+        let mut tmp_cal_guard = TempFileCleanup::arm(&tmp_cal);
         write_table_parquet(&cal_tbl, &tmp_cal, false)?;
         std::fs::rename(&tmp_cal, &cal_pq).map_err(|e| DataError::Storage {
             stage: "dataspec.cache".into(),
@@ -954,6 +984,7 @@ pub fn write_cached_view_atomic(
                 cal_pq.display()
             ),
         })?;
+        tmp_cal_guard.disarm();
         cal_out_path = Some(cal_pq);
     }
 
@@ -963,10 +994,11 @@ pub fn write_cached_view_atomic(
         calendar_path: cal_out_path.as_deref().map(path_to_posix),
     };
     let cache_meta = root.join(format!("view_{cache_key}.meta.json"));
-    let tmp_meta = root.join(format!("view_{cache_key}.tmp.{pid}.json"));
+    let tmp_meta = root.join(format!("view_{cache_key}.tmp.{pid}.{nonce}.json"));
     let meta_json = serde_json::to_string(&meta).map_err(|e| DataError::Internal {
         reason: format!("failed to serialize cache metadata: {e}"),
     })?;
+    let mut tmp_meta_guard = TempFileCleanup::arm(&tmp_meta);
     std::fs::write(&tmp_meta, meta_json).map_err(|e| DataError::Storage {
         stage: "dataspec.cache".into(),
         reason: format!(
@@ -982,6 +1014,7 @@ pub fn write_cached_view_atomic(
             cache_meta.display()
         ),
     })?;
+    tmp_meta_guard.disarm();
 
     Ok((cache_pq, cal_out_path))
 }

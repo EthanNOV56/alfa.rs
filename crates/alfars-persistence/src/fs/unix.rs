@@ -1196,13 +1196,17 @@ impl UnixBoundLockFile {
                 PersistenceError::Io(format!("flock acquisition failed: {error}"))
             }
         })?;
-        let lock = Self {
+        let mut lock = Self {
             path: path.to_path_buf(),
             parent,
             file,
             released: false,
         };
-        lock.verify_binding()?;
+        if let Err(error) = lock.verify_binding() {
+            let _ = flock_fd(&lock.file, UnixLockMode::Unlock);
+            lock.released = true;
+            return Err(error);
+        }
         Ok(lock)
     }
 
@@ -1275,14 +1279,22 @@ impl UnixBoundLockFile {
         if self.released {
             return Ok(());
         }
-        self.verify_binding()
-            .map_err(|_| PersistenceError::Integrity("lock inode changed before release".into()))?;
-        self.parent.sync_all().map_err(|error| {
-            PersistenceError::Io(format!("fsync lock parent on release: {error}"))
-        })?;
-        flock_fd(&self.file, UnixLockMode::Unlock)
-            .map_err(|error| PersistenceError::Io(format!("flock unlock failed: {error}")))?;
+        let first_err = self
+            .verify_binding()
+            .map_err(|_| PersistenceError::Integrity("lock inode changed before release".into()))
+            .and_then(|()| {
+                self.parent.sync_all().map_err(|error| {
+                    PersistenceError::Io(format!("fsync lock parent on release: {error}"))
+                })
+            })
+            .err();
+        let unlock_err = flock_fd(&self.file, UnixLockMode::Unlock)
+            .map_err(|error| PersistenceError::Io(format!("flock unlock failed: {error}")))
+            .err();
         self.released = true;
+        if let Some(error) = first_err.or(unlock_err) {
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1552,10 +1564,17 @@ mod tests {
         ));
         lock.write_payload_durable(b"owner=1\n").unwrap();
         assert_eq!(std::fs::read(&lock_path).unwrap(), b"owner=1\n");
-        std::fs::rename(&lock_path, tmp.path().join("moved.lock")).unwrap();
+        let inherited_ofd_dup = dup_fd(&lock.file).unwrap();
+        let moved_lock = tmp.path().join("moved.lock");
+        std::fs::rename(&lock_path, &moved_lock).unwrap();
         std::fs::write(&lock_path, b"decoy\n").unwrap();
         let release_err = lock.release().unwrap_err();
         assert!(release_err.to_string().contains("inode changed"));
+        // Even when release() returned Err on inode substitution and a dup of the
+        // prior OFD is still open, flock(LOCK_UN) must have unlocked the inode.
+        let reacquired = UnixBoundLockFile::acquire_exclusive_nonblocking(&moved_lock).unwrap();
+        reacquired.release().unwrap();
+        drop(inherited_ofd_dup);
     }
 
     #[test]

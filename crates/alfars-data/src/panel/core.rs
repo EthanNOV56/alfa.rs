@@ -263,7 +263,7 @@ impl PanelCore {
                 .par_chunks(65_536)
                 .zip(missing.par_chunks(65_536))
                 .enumerate()
-                .find_map_any(|(chunk_idx, (vc, mc))| {
+                .find_map_first(|(chunk_idx, (vc, mc))| {
                     for (j, (value, reason)) in vc.iter().zip(mc.iter()).enumerate() {
                         let offset = chunk_idx * 65_536 + j;
                         match reason {
