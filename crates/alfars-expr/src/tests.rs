@@ -7394,7 +7394,8 @@ fn oracle_numeric_matrix(case: &serde_json::Value, name: &str) -> Vec<Vec<f64>> 
 
 fn kernel_oracle_output(operator: &str, case: &serde_json::Value) -> Vec<f64> {
     use crate::ast::VecReduceOp;
-    use crate::kernels::ts::{self as kernels, CsAgg};
+    use crate::kernels::cs::{self as cs_kernels, CsAgg};
+    use crate::kernels::ts as kernels;
 
     let x = oracle_numeric_vector(case, "x_f64_bits");
     let y = oracle_numeric_vector(case, "y_f64_bits");
@@ -7462,27 +7463,27 @@ fn kernel_oracle_output(operator: &str, case: &serde_json::Value) -> Vec<f64> {
         "sma" => kernels::sma(&x, w, m / w as f64),
         "cs_rank" | "cs_scale" | "cs_zscore" | "cs_winsor" | "cs_cap_neu" | "cs_mean"
         | "cs_sum" | "cs_max" | "cs_min" | "cs_median" | "cs_quantile" => {
-            let panel = x.iter().map(|value| vec![*value]).collect::<Vec<_>>();
+            let view = ndarray::ArrayView2::from_shape((1, x.len()), &x)
+                .expect("1-row cross-sectional view");
             let output = match operator {
-                "cs_rank" => kernels::cs_rank(&panel),
-                "cs_scale" => kernels::cs_scale(&panel),
-                "cs_zscore" => kernels::cs_zscore(&panel),
-                "cs_winsor" => kernels::cs_winsor(&panel, n),
+                "cs_rank" => cs_kernels::panel_cs_rank(view),
+                "cs_scale" => cs_kernels::panel_cs_scale(view),
+                "cs_zscore" => cs_kernels::panel_cs_zscore(view),
+                "cs_winsor" => cs_kernels::panel_cs_winsor(view, n),
                 "cs_cap_neu" => {
-                    let cap = oracle_numeric_vector(case, "cap_f64_bits")
-                        .into_iter()
-                        .map(|value| vec![value])
-                        .collect::<Vec<_>>();
-                    kernels::cs_cap_neu(&panel, &cap)
+                    let cap = oracle_numeric_vector(case, "cap_f64_bits");
+                    let cap_view = ndarray::ArrayView2::from_shape((1, cap.len()), &cap)
+                        .expect("1-row cap view");
+                    cs_kernels::panel_cs_cap_neu(view, cap_view)
                 }
-                "cs_mean" => kernels::cs_aggregate(&panel, CsAgg::Mean),
-                "cs_sum" => kernels::cs_aggregate(&panel, CsAgg::Sum),
-                "cs_max" => kernels::cs_aggregate(&panel, CsAgg::Max),
-                "cs_min" => kernels::cs_aggregate(&panel, CsAgg::Min),
-                "cs_median" => kernels::cs_aggregate(&panel, CsAgg::Median),
-                _ => kernels::cs_aggregate(&panel, CsAgg::Quantile(q)),
+                "cs_mean" => cs_kernels::panel_cs_aggregate(view, CsAgg::Mean),
+                "cs_sum" => cs_kernels::panel_cs_aggregate(view, CsAgg::Sum),
+                "cs_max" => cs_kernels::panel_cs_aggregate(view, CsAgg::Max),
+                "cs_min" => cs_kernels::panel_cs_aggregate(view, CsAgg::Min),
+                "cs_median" => cs_kernels::panel_cs_aggregate(view, CsAgg::Median),
+                _ => cs_kernels::panel_cs_aggregate(view, CsAgg::Quantile(q)),
             };
-            output.into_iter().map(|column| column[0]).collect()
+            output.row(0).to_vec()
         }
         "vec_std" | "vec_mean" | "vec_sum" | "vec_min" | "vec_max" | "vec_count" => {
             let reduction = match operator {

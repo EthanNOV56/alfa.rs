@@ -2211,12 +2211,13 @@ fn cs_ols_packet() -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-fn cs_ols_selection(name: &str) -> kernels::CsOlsOutput {
+fn cs_ols_selection(name: &str) -> crate::kernels::cs::CsOlsOutput {
+    use crate::kernels::cs::CsOlsOutput;
     match name {
-        "slope" => kernels::CsOlsOutput::Slope,
-        "intercept" => kernels::CsOlsOutput::Intercept,
-        "fitted" => kernels::CsOlsOutput::Fitted,
-        "residual" => kernels::CsOlsOutput::Residual,
+        "slope" => CsOlsOutput::Slope,
+        "intercept" => CsOlsOutput::Intercept,
+        "fitted" => CsOlsOutput::Fitted,
+        "residual" => CsOlsOutput::Residual,
         _ => panic!("unknown OLS output"),
     }
 }
@@ -2243,7 +2244,7 @@ fn expr_cs_paired_ols_kernel_matches_native() {
         let y = cs_ols_values(&case["y_bits"]);
         let x = cs_ols_values(&case["x_bits"]);
         for name in ["slope", "intercept", "fitted", "residual"] {
-            let actual = kernels::cs_paired_ols(&y, &x, cs_ols_selection(name));
+            let actual = crate::kernels::cs::cs_paired_ols(&y, &x, cs_ols_selection(name));
             let expected = cs_ols_values(&case["outputs"][name]);
             assert_eq!(actual.len(), expected.len());
             for (column, (a, e)) in actual.iter().zip(&expected).enumerate() {
@@ -2466,17 +2467,22 @@ fn expr_cs_paired_ols_participation_and_boundaries() {
     // raw-intermediate test checks postmask before finalization on this same Data.
     println!("Observed entering member coordinates: {nested_nonmembers}");
     for output in [
-        kernels::CsOlsOutput::Slope,
-        kernels::CsOlsOutput::Intercept,
-        kernels::CsOlsOutput::Fitted,
-        kernels::CsOlsOutput::Residual,
+        crate::kernels::cs::CsOlsOutput::Slope,
+        crate::kernels::cs::CsOlsOutput::Intercept,
+        crate::kernels::cs::CsOlsOutput::Fitted,
+        crate::kernels::cs::CsOlsOutput::Residual,
     ] {
-        assert!(kernels::cs_paired_ols(&[], &[], output).is_empty());
+        assert!(crate::kernels::cs::cs_paired_ols(&[], &[], output).is_empty());
         assert!(
-            std::panic::catch_unwind(|| kernels::cs_paired_ols(&[], &[f64::NAN], output)).is_err()
+            std::panic::catch_unwind(|| crate::kernels::cs::cs_paired_ols(
+                &[],
+                &[f64::NAN],
+                output
+            ))
+            .is_err()
         );
         assert!(
-            std::panic::catch_unwind(|| kernels::cs_paired_ols(
+            std::panic::catch_unwind(|| crate::kernels::cs::cs_paired_ols(
                 &[f64::INFINITY],
                 &[f64::NAN],
                 output

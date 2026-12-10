@@ -26,11 +26,12 @@ use crate::ast::{
 use crate::checked::{CheckedExpr, OperatorConstructionClosureEntry};
 use crate::error::{FactorError, FactorVersion, RevisionReason};
 use crate::kernels::calendar;
+use crate::kernels::cs;
 use crate::kernels::ewm;
-use crate::kernels::fast_rolling;
 use crate::kernels::group as group_stats;
 use crate::kernels::microstructure;
 use crate::kernels::peer_graph;
+use crate::kernels::pricing;
 use crate::kernels::regression_cs;
 use crate::kernels::tail_econ;
 use crate::kernels::ts as kernels;
@@ -1453,7 +1454,7 @@ impl EvalEngine {
                     });
                 }
                 Some(
-                    kernels::elementwise_bs_implied_vol(
+                    pricing::elementwise_bs_implied_vol(
                         arg_panels[0].view(),
                         arg_panels[1].view(),
                         arg_panels[2].view(),
@@ -1475,7 +1476,7 @@ impl EvalEngine {
                     });
                 }
                 Some(
-                    kernels::elementwise_bond_ytm_with_inclusive(
+                    pricing::elementwise_bond_ytm_with_inclusive(
                         arg_view(arg_panels, 0, name)?,
                         arg_view(arg_panels, 1, name)?,
                         arg_view(arg_panels, 2, name)?,
@@ -1503,14 +1504,14 @@ impl EvalEngine {
                         })?;
                 let pair_views: Vec<_> = rest_panels.iter().map(|p| p.view()).collect();
                 Some(
-                    kernels::elementwise_cashflow_irr(price_panel.view(), &pair_views)
+                    pricing::elementwise_cashflow_irr(price_panel.view(), &pair_views)
                         .map_err(|detail| FactorError::ContractViolation { detail })?,
                 )
             }
             "tf_binomial_cb" => {
                 let views: Vec<_> = arg_panels.iter().map(|p| p.view()).collect();
                 Some(
-                    kernels::elementwise_tf_binomial_cb(&views)
+                    pricing::elementwise_tf_binomial_cb(&views)
                         .map_err(|detail| FactorError::ContractViolation { detail })?,
                 )
             }
@@ -1524,7 +1525,7 @@ impl EvalEngine {
                     });
                 }
                 Some(
-                    kernels::elementwise_bs_metric(
+                    pricing::elementwise_bs_metric(
                         name,
                         arg_view(arg_panels, 0, name)?,
                         arg_view(arg_panels, 1, name)?,
@@ -1546,7 +1547,7 @@ impl EvalEngine {
                     });
                 }
                 Some(
-                    kernels::elementwise_black76_iv(
+                    pricing::elementwise_black76_iv(
                         arg_view(arg_panels, 0, name)?,
                         arg_view(arg_panels, 1, name)?,
                         arg_view(arg_panels, 2, name)?,
@@ -1569,7 +1570,7 @@ impl EvalEngine {
                     });
                 }
                 Some(
-                    kernels::elementwise_bachelier_iv(
+                    pricing::elementwise_bachelier_iv(
                         arg_view(arg_panels, 0, name)?,
                         arg_view(arg_panels, 1, name)?,
                         arg_view(arg_panels, 2, name)?,
@@ -1590,7 +1591,7 @@ impl EvalEngine {
                     });
                 }
                 Some(
-                    kernels::elementwise_merton_dd(
+                    pricing::elementwise_merton_dd(
                         arg_view(arg_panels, 0, name)?,
                         arg_view(arg_panels, 1, name)?,
                         arg_view(arg_panels, 2, name)?,
@@ -1601,18 +1602,18 @@ impl EvalEngine {
                 )
             }
             "t_cdf" => Some(
-                kernels::elementwise_t_cdf(
+                pricing::elementwise_t_cdf(
                     arg_view(arg_panels, 0, name)?,
                     arg_view(arg_panels, 1, name)?,
                 )
                 .map_err(|detail| FactorError::ContractViolation { detail })?,
             ),
             "norm_inv" => Some(
-                kernels::elementwise_norm_inv(arg_view(arg_panels, 0, name)?)
+                pricing::elementwise_norm_inv(arg_view(arg_panels, 0, name)?)
                     .map_err(|detail| FactorError::ContractViolation { detail })?,
             ),
             "returns" if args.len() == 1 => {
-                fast_rolling::panel_returns(arg_view(arg_panels, 0, name)?)
+                Some(kernels::panel_returns(arg_view(arg_panels, 0, name)?))
             }
             "clip" => Some(
                 kernels::elementwise_clip(
@@ -1740,8 +1741,8 @@ impl EvalEngine {
                     active_mask.as_deref(),
                 ))
             }
-            "ts_mean" | "ts_sum" | "ts_std" | "ts_max" | "ts_min" | "ts_delay" | "ts_delta"
-            | "ts_count" | "ts_decay_linear" | "ts_wma" => {
+            "ts_mean" | "ts_sum" | "ts_std" | "ts_max" | "ts_min" | "ts_argmax" | "ts_argmin"
+            | "ts_delay" | "ts_delta" | "ts_count" | "ts_decay_linear" | "ts_wma" => {
                 let (x, w) = (
                     arg_view(arg_panels, 0, name)?,
                     positive_window(args, 1, name)?,
@@ -1751,22 +1752,23 @@ impl EvalEngine {
                 } else {
                     None
                 };
-                let mut res = match name {
-                    "ts_mean" => fast_rolling::panel_ts_total(x, w, true),
-                    "ts_sum" => fast_rolling::panel_ts_total(x, w, false),
-                    "ts_std" => fast_rolling::panel_ts_std(x, w),
-                    "ts_max" => fast_rolling::panel_ts_min_max(x, w, true),
-                    "ts_min" => fast_rolling::panel_ts_min_max(x, w, false),
-                    "ts_delay" => fast_rolling::panel_ts_delay(x, w),
-                    "ts_delta" => fast_rolling::panel_ts_delta(x, w),
-                    "ts_count" => fast_rolling::panel_ts_count(x, w),
-                    "ts_decay_linear" | "ts_wma" => fast_rolling::panel_ts_decay_linear(x, w),
-                    _ => unreachable!(),
+                let mut out = match name {
+                    "ts_mean" => kernels::panel_ts_total(x, w, true),
+                    "ts_sum" => kernels::panel_ts_total(x, w, false),
+                    "ts_std" => kernels::panel_ts_std(x, w),
+                    "ts_max" => kernels::panel_ts_min_max(x, w, true),
+                    "ts_min" => kernels::panel_ts_min_max(x, w, false),
+                    "ts_argmax" => kernels::panel_ts_argmax_argmin(x, w, true),
+                    "ts_argmin" => kernels::panel_ts_argmax_argmin(x, w, false),
+                    "ts_delay" => kernels::panel_ts_delay(x, w),
+                    "ts_delta" => kernels::panel_ts_delta(x, w),
+                    "ts_count" => kernels::panel_ts_count(x, w),
+                    _ => kernels::panel_ts_decay_linear(x, w),
                 };
-                if let (Some(out), Some(mp)) = (res.as_mut(), min_samples) {
-                    fast_rolling::apply_min_samples_unary(out, x, w, mp);
+                if let Some(mp) = min_samples {
+                    kernels::apply_min_samples_unary(&mut out, x, w, mp);
                 }
-                res
+                Some(out)
             }
             "ts_median" => {
                 let (x, w) = (
@@ -1778,11 +1780,11 @@ impl EvalEngine {
                 } else {
                     None
                 };
-                let mut res = fast_rolling::panel_ts_quantile(x, w, 0.5);
-                if let (Some(out), Some(mp)) = (res.as_mut(), min_samples) {
-                    fast_rolling::apply_min_samples_unary(out, x, w, mp);
+                let mut out = kernels::panel_ts_quantile(x, w, 0.5);
+                if let Some(mp) = min_samples {
+                    kernels::apply_min_samples_unary(&mut out, x, w, mp);
                 }
-                res
+                Some(out)
             }
             "ts_quantile" => {
                 let (x, w, q) = (
@@ -1795,11 +1797,11 @@ impl EvalEngine {
                 } else {
                     None
                 };
-                let mut res = fast_rolling::panel_ts_quantile(x, w, q);
-                if let (Some(out), Some(mp)) = (res.as_mut(), min_samples) {
-                    fast_rolling::apply_min_samples_unary(out, x, w, mp);
+                let mut out = kernels::panel_ts_quantile(x, w, q);
+                if let Some(mp) = min_samples {
+                    kernels::apply_min_samples_unary(&mut out, x, w, mp);
                 }
-                res
+                Some(out)
             }
             "ts_skew" | "ts_kurt" => {
                 let x = arg_view(arg_panels, 0, name)?;
@@ -1811,7 +1813,12 @@ impl EvalEngine {
                 } else {
                     4
                 };
-                fast_rolling::panel_ts_skew_kurt(x, window, min_samples, name == "ts_kurt")
+                Some(kernels::panel_ts_skew_kurt(
+                    x,
+                    window,
+                    min_samples,
+                    name == "ts_kurt",
+                ))
             }
             "ts_correlation" | "ts_cov" => {
                 let (x, y, w) = (
@@ -1824,11 +1831,11 @@ impl EvalEngine {
                 } else {
                     None
                 };
-                let mut res = fast_rolling::panel_ts_bivariate(x, y, w, name == "ts_correlation");
-                if let (Some(out), Some(mp)) = (res.as_mut(), min_samples) {
-                    fast_rolling::apply_min_samples_bivariate(out, x, y, w, mp);
+                let mut out = kernels::panel_ts_bivariate(x, y, w, name == "ts_correlation");
+                if let Some(mp) = min_samples {
+                    kernels::apply_min_samples_bivariate(&mut out, x, y, w, mp);
                 }
-                res
+                Some(out)
             }
             "ts_slope" | "ts_rsquare" | "ts_resi" if args.len() == 2 => {
                 let (x, w) = (
@@ -1836,11 +1843,11 @@ impl EvalEngine {
                     positive_window(args, 1, name)?,
                 );
                 let kind = match name {
-                    "ts_slope" => fast_rolling::TsRegKind::Slope,
-                    "ts_rsquare" => fast_rolling::TsRegKind::Rsquare,
-                    _ => fast_rolling::TsRegKind::Resi,
+                    "ts_slope" => kernels::TsRegKind::Slope,
+                    "ts_rsquare" => kernels::TsRegKind::Rsquare,
+                    _ => kernels::TsRegKind::Resi,
                 };
-                fast_rolling::panel_ts_regression(x, w, kind)
+                Some(kernels::panel_ts_regression(x, w, kind))
             }
             "startswith" | "endswith" | "contains_str"
                 if n_rows > 0
@@ -1956,8 +1963,7 @@ impl EvalEngine {
                     }
                 }
             }
-            "ts_mean" | "ts_sum" | "ts_count" | "ts_std" | "ts_max" | "ts_min" | "ts_rank"
-            | "ts_product" | "ts_delay" | "ts_delta" | "ts_decay_linear" | "ts_wma" => {
+            "ts_rank" | "ts_product" => {
                 let (x, w) = (arg_panels[0].view(), positive_window(args, 1, name)?);
                 let min_samples = if args.len() > 2 {
                     Some(positive_window(args, 2, name)?)
@@ -1966,76 +1972,17 @@ impl EvalEngine {
                 };
                 for i in 0..n_instr {
                     let col = x.column(i).to_vec();
-                    let out = match name {
-                        "ts_mean" => kernels::ts_mean(&col, w),
-                        "ts_sum" => kernels::ts_sum(&col, w),
-                        "ts_count" => kernels::ts_count(&col, w),
-                        "ts_std" => kernels::ts_std(&col, w),
-                        "ts_max" => kernels::ts_max(&col, w),
-                        "ts_min" => kernels::ts_min(&col, w),
-                        "ts_rank" => kernels::ts_rank(&col, w),
-                        "ts_product" => kernels::ts_product(&col, w),
-                        "ts_delay" => kernels::ts_delay(&col, w),
-                        "ts_delta" => kernels::ts_delta(&col, w),
-                        "ts_decay_linear" | "ts_wma" => kernels::ts_decay_linear(&col, w),
-                        _ => unreachable!(),
-                    };
-                    for r in 0..n_rows {
-                        panel[[r, i]] = out[r];
-                    }
-                }
-                if let Some(mp) = min_samples {
-                    fast_rolling::apply_min_samples_unary(&mut panel, x, w, mp);
-                }
-            }
-            "ts_argmax" | "ts_argmin" => {
-                let (x, w) = (arg_panels[0].view(), positive_window(args, 1, name)?);
-                let min_samples = if args.len() > 2 {
-                    Some(positive_window(args, 2, name)?)
-                } else {
-                    None
-                };
-                for i in 0..n_instr {
-                    let col = x.column(i).to_vec();
-                    let out = if name == "ts_argmax" {
-                        kernels::ts_argmax(&col, w)
+                    let out = if name == "ts_rank" {
+                        kernels::ts_rank(&col, w)
                     } else {
-                        kernels::ts_argmin(&col, w)
+                        kernels::ts_product(&col, w)
                     };
                     for r in 0..n_rows {
                         panel[[r, i]] = out[r];
                     }
                 }
                 if let Some(mp) = min_samples {
-                    fast_rolling::apply_min_samples_unary(&mut panel, x, w, mp);
-                }
-            }
-            "ts_correlation" | "ts_cov" => {
-                let (x, y, w) = (
-                    arg_panels[0].view(),
-                    arg_panels[1].view(),
-                    positive_window(args, 2, name)?,
-                );
-                let min_samples = if args.len() > 3 {
-                    Some(positive_window(args, 3, name)?)
-                } else {
-                    None
-                };
-                let is_corr = name == "ts_correlation";
-                for i in 0..n_instr {
-                    let cx = x.column(i).to_vec();
-                    let cy = y.column(i).to_vec();
-                    let out = if is_corr {
-                        kernels::ts_corr(&cx, &cy, w)
-                    } else {
-                        kernels::ts_cov(&cx, &cy, w)
-                    };
-                    for r in 0..n_rows {
-                        panel[[r, i]] = out[r];
-                    }
-                }
-                if let Some(mp) = min_samples {
-                    fast_rolling::apply_min_samples_bivariate(&mut panel, x, y, w, mp);
+                    kernels::apply_min_samples_unary(&mut panel, x, w, mp);
                 }
             }
             "ts_regbeta" => {
@@ -2051,28 +1998,6 @@ impl EvalEngine {
                     let output = kernels::ts_regbeta(&response, &predictor, window, min_samples);
                     for row in 0..n_rows {
                         panel[[row, instrument]] = output[row];
-                    }
-                }
-            }
-            "ts_skew" | "ts_kurt" => {
-                let x = arg_panels[0].view();
-                let window = positive_window(args, 1, name)?;
-                let min_samples = if args.len() > 2 {
-                    positive_window(args, 2, name)?
-                } else if name == "ts_skew" {
-                    3
-                } else {
-                    4
-                };
-                for i in 0..n_instr {
-                    let col = x.column(i).to_vec();
-                    let out = if name == "ts_skew" {
-                        kernels::ts_skew(&col, window, min_samples)
-                    } else {
-                        kernels::ts_kurt(&col, window, min_samples)
-                    };
-                    for r in 0..n_rows {
-                        panel[[r, i]] = out[r];
                     }
                 }
             }
@@ -2254,9 +2179,9 @@ impl EvalEngine {
                     let predictor_views: Vec<&[f64]> =
                         predictor_rows.iter().map(Vec::as_slice).collect();
                     let output = if name == "cs_neutralize" {
-                        kernels::cs_neutralize_f64(&response_row, &predictor_views)
+                        cs::cs_neutralize_f64(&response_row, &predictor_views)
                     } else {
-                        kernels::cs_regresi_f64(&response_row, &predictor_views, min_obs)
+                        cs::cs_regresi_f64(&response_row, &predictor_views, min_obs)
                     };
                     for instrument in 0..n_instr {
                         panel[[r, instrument]] = output[instrument];
@@ -2430,84 +2355,30 @@ impl EvalEngine {
                     }
                 }
             }
-            "ts_median" => {
-                let (x, w) = (arg_panels[0].view(), positive_window(args, 1, name)?);
-                let min_samples = if args.len() > 2 {
-                    Some(positive_window(args, 2, name)?)
-                } else {
-                    None
-                };
-                for i in 0..n_instr {
-                    let col = x.column(i).to_vec();
-                    let out = kernels::ts_quantile(&col, w, 0.5);
-                    for r in 0..n_rows {
-                        panel[[r, i]] = out[r];
-                    }
-                }
-                if let Some(mp) = min_samples {
-                    fast_rolling::apply_min_samples_unary(&mut panel, x, w, mp);
-                }
-            }
-            "ts_quantile" => {
-                let (x, w, q) = (
-                    arg_panels[0].view(),
-                    positive_window(args, 1, name)?,
-                    quantile_parameter(args, 2, name)?,
-                );
+            "ts_rsquare" if args.len() >= 3 => {
+                let w = positive_window(args, 2, name)?;
                 let min_samples = if args.len() > 3 {
-                    Some(positive_window(args, 3, name)?)
+                    positive_window(args, 3, name)?.max(2)
                 } else {
-                    None
+                    2
                 };
                 for i in 0..n_instr {
-                    let col = x.column(i).to_vec();
-                    let out = kernels::ts_quantile(&col, w, q);
+                    let y_col = arg_panels[0].column(i).to_vec();
+                    let x_col = arg_panels[1].column(i).to_vec();
+                    let out = kernels::ts_rsquare_bivariate(&y_col, &x_col, w, min_samples);
                     for r in 0..n_rows {
                         panel[[r, i]] = out[r];
                     }
                 }
-                if let Some(mp) = min_samples {
-                    fast_rolling::apply_min_samples_unary(&mut panel, x, w, mp);
-                }
             }
-            "ts_slope" | "ts_rsquare" | "ts_resi" => {
-                if name == "ts_rsquare" && args.len() >= 3 {
-                    let w = positive_window(args, 2, name)?;
-                    let min_samples = if args.len() > 3 {
-                        positive_window(args, 3, name)?.max(2)
-                    } else {
-                        2
-                    };
-                    for i in 0..n_instr {
-                        let y_col = arg_panels[0].column(i).to_vec();
-                        let x_col = arg_panels[1].column(i).to_vec();
-                        let out = kernels::ts_rsquare_bivariate(&y_col, &x_col, w, min_samples);
-                        for r in 0..n_rows {
-                            panel[[r, i]] = out[r];
-                        }
-                    }
-                } else if name == "ts_slope" && args.len() > 2 {
-                    let w = positive_window(args, 1, name)?;
-                    let min_samples = positive_window(args, 2, name)?.max(2);
-                    for i in 0..n_instr {
-                        let col = arg_panels[0].column(i).to_vec();
-                        let out = kernels::ts_slope_min_samples(&col, w, min_samples);
-                        for r in 0..n_rows {
-                            panel[[r, i]] = out[r];
-                        }
-                    }
-                } else {
-                    let (x, w) = (arg_panels[0].view(), positive_window(args, 1, name)?);
-                    for i in 0..n_instr {
-                        let col = x.column(i).to_vec();
-                        let (slope_i, rsq_i, resi_i) = kernels::ts_regression(&col, w);
-                        for r in 0..n_rows {
-                            panel[[r, i]] = match name {
-                                "ts_slope" => slope_i[r],
-                                "ts_rsquare" => rsq_i[r],
-                                _ => resi_i[r],
-                            };
-                        }
+            "ts_slope" if args.len() > 2 => {
+                let w = positive_window(args, 1, name)?;
+                let min_samples = positive_window(args, 2, name)?.max(2);
+                for i in 0..n_instr {
+                    let col = arg_panels[0].column(i).to_vec();
+                    let out = kernels::ts_slope_min_samples(&col, w, min_samples);
+                    for r in 0..n_rows {
+                        panel[[r, i]] = out[r];
                     }
                 }
             }
@@ -2571,10 +2442,10 @@ impl EvalEngine {
             // --- cs family ---
             "cs_ols_slope" | "cs_ols_intercept" | "cs_ols_fitted" | "cs_ols_residual" => {
                 let selected = match name {
-                    "cs_ols_slope" => kernels::CsOlsOutput::Slope,
-                    "cs_ols_intercept" => kernels::CsOlsOutput::Intercept,
-                    "cs_ols_fitted" => kernels::CsOlsOutput::Fitted,
-                    _ => kernels::CsOlsOutput::Residual,
+                    "cs_ols_slope" => cs::CsOlsOutput::Slope,
+                    "cs_ols_intercept" => cs::CsOlsOutput::Intercept,
+                    "cs_ols_fitted" => cs::CsOlsOutput::Fitted,
+                    _ => cs::CsOlsOutput::Residual,
                 };
                 for r in 0..n_rows {
                     let y_row = arg_panels[0].row(r);
@@ -2611,10 +2482,7 @@ impl EvalEngine {
                             });
                         }
                     }
-                    for (i, value) in kernels::cs_paired_ols(&y, &x, selected)
-                        .into_iter()
-                        .enumerate()
-                    {
+                    for (i, value) in cs::cs_paired_ols(&y, &x, selected).into_iter().enumerate() {
                         panel[[r, i]] = value;
                     }
                 }
@@ -2687,12 +2555,13 @@ impl EvalEngine {
                     }
                 }
                 let x = x_owned.view();
-                let fast_cs = match name {
-                    "cs_rank" => fast_rolling::panel_cs_rank(x),
-                    "cs_rank_pct" => fast_rolling::panel_cs_rank_pct(x),
-                    "cs_rank_min_percentile" => fast_rolling::panel_cs_rank_min_percentile(x),
-                    "cs_count" => fast_rolling::panel_cs_count(x),
-                    "cs_rank_desc" => fast_rolling::panel_cs_rank_desc(x),
+                panel = match name {
+                    "cs_rank" => cs::panel_cs_rank(x),
+                    "cs_rank_pct" => cs::panel_cs_rank_pct(x),
+                    "cs_rank_min_percentile" => cs::panel_cs_rank_min_percentile(x),
+                    "cs_rank_gauss" => cs::panel_cs_rank_gauss(x),
+                    "cs_count" => cs::panel_cs_count(x),
+                    "cs_rank_desc" => cs::panel_cs_rank_desc(x),
                     "cs_rank_band" => {
                         let lo = positive_window(args, 1, name)?;
                         let hi = positive_window(args, 2, name)?;
@@ -2703,86 +2572,49 @@ impl EvalEngine {
                                 ),
                             });
                         }
-                        fast_rolling::panel_cs_rank_band(x, lo, hi)
+                        cs::panel_cs_rank_band(x, lo, hi)
                     }
                     "cs_top_k" => {
                         let k = positive_window(args, 1, name)?;
-                        fast_rolling::panel_cs_top_k(x, k)
+                        cs::panel_cs_top_k(x, k)
                     }
-                    _ => None,
+                    "cs_scale" => cs::panel_cs_scale(x),
+                    "cs_zscore" => cs::panel_cs_zscore(x),
+                    "cs_demean" => cs::panel_cs_demean(x),
+                    "cs_winsor" | "cs_winsorize_sigma" => {
+                        let n_sigma = if arg_panels.len() > 1 {
+                            nonnegative_parameter(args, 1, name)?
+                        } else {
+                            3.0
+                        };
+                        cs::panel_cs_winsor(x, n_sigma)
+                    }
+                    "cs_winsorize_mad" => {
+                        let k = if arg_panels.len() > 1 {
+                            nonnegative_parameter(args, 1, name)?
+                        } else {
+                            5.0
+                        };
+                        cs::panel_cs_winsorize_mad(x, k)
+                    }
+                    "cs_winsorize_q" => {
+                        let lo = nonnegative_parameter(args, 1, name)?;
+                        let hi = nonnegative_parameter(args, 2, name)?;
+                        if !(0.0..=1.0).contains(&lo) || !(0.0..=1.0).contains(&hi) || lo >= hi {
+                            return Err(FactorError::ContractViolation {
+                                detail: format!(
+                                    "cs_winsorize_q bounds must satisfy 0 <= lo < hi <= 1 (got lo={lo}, hi={hi})"
+                                ),
+                            });
+                        }
+                        cs::panel_cs_winsorize_q(x, lo, hi)
+                    }
+                    "cs_mean" => cs::panel_cs_aggregate(x, cs::CsAgg::Mean),
+                    "cs_sum" => cs::panel_cs_aggregate(x, cs::CsAgg::Sum),
+                    "cs_max" => cs::panel_cs_aggregate(x, cs::CsAgg::Max),
+                    "cs_min" => cs::panel_cs_aggregate(x, cs::CsAgg::Min),
+                    _ => cs::panel_cs_aggregate(x, cs::CsAgg::Median),
                 };
-                if let Some(fast_panel) = fast_cs {
-                    panel = fast_panel;
-                } else {
-                    let transposed: Vec<Vec<f64>> =
-                        (0..n_instr).map(|i| x.column(i).to_vec()).collect();
-                    let out = match name {
-                        "cs_rank" => kernels::cs_rank(&transposed),
-                        "cs_rank_pct" => kernels::cs_rank_pct(&transposed),
-                        "cs_rank_min_percentile" => kernels::cs_rank_min_percentile(&transposed),
-                        "cs_rank_gauss" => kernels::cs_rank_gauss(&transposed),
-                        "cs_count" => kernels::cs_count(&transposed),
-                        "cs_rank_desc" => kernels::cs_rank_desc(&transposed),
-                        "cs_rank_band" => {
-                            let lo = positive_window(args, 1, name)?;
-                            let hi = positive_window(args, 2, name)?;
-                            if lo > hi {
-                                return Err(FactorError::ContractViolation {
-                                    detail: format!(
-                                        "operator 'cs_rank_band' requires 1 <= lo <= hi, got lo={lo}, hi={hi}"
-                                    ),
-                                });
-                            }
-                            kernels::cs_rank_band(&transposed, lo, hi)
-                        }
-                        "cs_top_k" => {
-                            let k = positive_window(args, 1, name)?;
-                            kernels::cs_top_k(&transposed, k)
-                        }
-                        "cs_scale" => kernels::cs_scale(&transposed),
-                        "cs_zscore" => kernels::cs_zscore(&transposed),
-                        "cs_demean" => kernels::cs_demean(&transposed),
-                        "cs_winsor" | "cs_winsorize_sigma" => {
-                            let n_sigma = if arg_panels.len() > 1 {
-                                nonnegative_parameter(args, 1, name)?
-                            } else {
-                                3.0
-                            };
-                            kernels::cs_winsor(&transposed, n_sigma)
-                        }
-                        "cs_winsorize_mad" => {
-                            let k = if arg_panels.len() > 1 {
-                                nonnegative_parameter(args, 1, name)?
-                            } else {
-                                5.0
-                            };
-                            kernels::cs_winsorize_mad(&transposed, k)
-                        }
-                        "cs_winsorize_q" => {
-                            let lo = nonnegative_parameter(args, 1, name)?;
-                            let hi = nonnegative_parameter(args, 2, name)?;
-                            if !(0.0..=1.0).contains(&lo) || !(0.0..=1.0).contains(&hi) || lo >= hi
-                            {
-                                return Err(FactorError::ContractViolation {
-                                    detail: format!(
-                                        "cs_winsorize_q bounds must satisfy 0 <= lo < hi <= 1 (got lo={lo}, hi={hi})"
-                                    ),
-                                });
-                            }
-                            kernels::cs_winsorize_q(&transposed, lo, hi)
-                        }
-                        "cs_mean" => kernels::cs_aggregate(&transposed, kernels::CsAgg::Mean),
-                        "cs_sum" => kernels::cs_aggregate(&transposed, kernels::CsAgg::Sum),
-                        "cs_max" => kernels::cs_aggregate(&transposed, kernels::CsAgg::Max),
-                        "cs_min" => kernels::cs_aggregate(&transposed, kernels::CsAgg::Min),
-                        _ => kernels::cs_aggregate(&transposed, kernels::CsAgg::Median),
-                    };
-                    for (i, col) in out.iter().enumerate() {
-                        for r in 0..n_rows {
-                            panel[[r, i]] = col[r];
-                        }
-                    }
-                }
                 // Scalar aggregates broadcast across participating members,
                 // including members whose own input is missing. They must not
                 // reintroduce values for non-members before an enclosing node
@@ -2796,39 +2628,17 @@ impl EvalEngine {
             }
             "cs_cap_neu" => {
                 let masked = mask_args(&[arg_panels[0].view(), arg_panels[1].view()], ctx)?;
-                let x = masked[0].view();
-                let cap = masked[1].view();
-                let transposed_x: Vec<Vec<f64>> =
-                    (0..n_instr).map(|i| x.column(i).to_vec()).collect();
-                let transposed_cap: Vec<Vec<f64>> =
-                    (0..n_instr).map(|i| cap.column(i).to_vec()).collect();
-                let out = kernels::cs_cap_neu(&transposed_x, &transposed_cap);
-                for (i, col) in out.iter().enumerate() {
-                    for r in 0..n_rows {
-                        panel[[r, i]] = col[r];
-                    }
-                }
+                panel = cs::panel_cs_cap_neu(masked[0].view(), masked[1].view());
                 mask_nonmembers(&mut panel, ctx);
             }
             "cs_quantile" => {
                 let masked = mask_args(&[arg_panels[0].view()], ctx)?;
-                let x = masked[0].view();
                 let q = quantile_parameter(args, 1, name)?;
-                let transposed: Vec<Vec<f64>> =
-                    (0..n_instr).map(|i| x.column(i).to_vec()).collect();
-                let out = kernels::cs_aggregate(&transposed, kernels::CsAgg::Quantile(q));
-                for (i, col) in out.iter().enumerate() {
-                    for r in 0..n_rows {
-                        panel[[r, i]] = col[r];
-                    }
-                }
+                panel = cs::panel_cs_aggregate(masked[0].view(), cs::CsAgg::Quantile(q));
                 mask_nonmembers(&mut panel, ctx);
             }
             "cs_neighbor_agg" => {
                 let masked = mask_args(&[arg_panels[0].view()], ctx)?;
-                let x = masked[0].view();
-                let transposed: Vec<Vec<f64>> =
-                    (0..n_instr).map(|i| x.column(i).to_vec()).collect();
                 // V1 consumes the weights carried by NeighborView; an absent
                 // weight has the frozen equal-weight value 1.0.
                 let neighbor = ctx.neighbor.ok_or_else(|| FactorError::ContractViolation {
@@ -2849,12 +2659,7 @@ impl EvalEngine {
                         }
                     }
                 }
-                let out = kernels::cs_neighbor_agg_weights(&transposed, &weights);
-                for (i, col) in out.iter().enumerate() {
-                    for r in 0..n_rows {
-                        panel[[r, i]] = col[r];
-                    }
-                }
+                panel = cs::panel_cs_neighbor_agg_weights(masked[0].view(), &weights);
                 mask_nonmembers(&mut panel, ctx);
             }
             // --- elem ---
@@ -2865,15 +2670,15 @@ impl EvalEngine {
                 } else {
                     1
                 };
-                for i in 0..n_instr {
-                    let col = x.column(i).to_vec();
-                    let out = if k == 1 {
-                        kernels::returns(&col)
-                    } else {
-                        kernels::returns_lag(&col, k)
-                    };
-                    for r in 0..n_rows {
-                        panel[[r, i]] = out[r];
+                if k == 1 {
+                    panel = kernels::panel_returns(x);
+                } else {
+                    for i in 0..n_instr {
+                        let col = x.column(i).to_vec();
+                        let out = kernels::returns_lag(&col, k);
+                        for r in 0..n_rows {
+                            panel[[r, i]] = out[r];
+                        }
                     }
                 }
             }
@@ -2935,12 +2740,7 @@ impl EvalEngine {
                 };
                 let masked = mask_args(&[arg_view(arg_panels, 0, name)?], ctx)?;
                 let x = arg_view(&masked, 0, name)?;
-                let transposed: Vec<Vec<f64>> =
-                    (0..n_instr).map(|i| x.column(i).to_vec()).collect();
-                let out = kernels::cs_std_panel(&transposed, ddof);
-                for (i, col) in out.iter().enumerate() {
-                    write_panel_col(&mut panel, i, col);
-                }
+                panel = cs::panel_cs_std(x, ddof);
                 mask_nonmembers(&mut panel, ctx);
             }
             "cs_wmean" => {
@@ -2976,24 +2776,14 @@ impl EvalEngine {
                         }
                     }
                 }
-                let tx: Vec<Vec<f64>> = (0..n_instr).map(|i| x.column(i).to_vec()).collect();
-                let tw: Vec<Vec<f64>> = (0..n_instr).map(|i| w.column(i).to_vec()).collect();
-                let out = kernels::cs_wmean_panel(&tx, &tw);
-                for (i, col) in out.iter().enumerate() {
-                    write_panel_col(&mut panel, i, col);
-                }
+                panel = cs::panel_cs_wmean(x, w);
                 mask_nonmembers(&mut panel, ctx);
             }
             "cs_qbucket" => {
                 let k = positive_window(args, 1, name)?;
                 let masked = mask_args(&[arg_view(arg_panels, 0, name)?], ctx)?;
                 let x = arg_view(&masked, 0, name)?;
-                let transposed: Vec<Vec<f64>> =
-                    (0..n_instr).map(|i| x.column(i).to_vec()).collect();
-                let out = kernels::cs_qbucket_panel(&transposed, k);
-                for (i, col) in out.iter().enumerate() {
-                    write_panel_col(&mut panel, i, col);
-                }
+                panel = cs::panel_cs_qbucket(x, k);
                 mask_nonmembers(&mut panel, ctx);
             }
             "cs_regbetas" => {
@@ -3658,36 +3448,6 @@ impl EvalEngine {
                     detail: "operator 'event_agg' is declared-only: use DataSpec EventAggJoin for PIT event aggregations".to_string(),
                 });
             }
-            "neg" | "abs" | "sign" | "log" | "log10" | "exp" | "sqrt" | "not" | "normal_cdf"
-            | "norm_cdf" | "norm_pdf" | "isnan" | "isfinite" => {
-                panel = kernels::elementwise_unary(arg_view(arg_panels, 0, name)?, name)
-                    .map_err(|msg| FactorError::UnknownOperator { name: msg })?;
-            }
-            "add" | "sub" | "mul" | "div" | "pow" | "min" | "max" | "gt" | "ge" | "lt" | "le"
-            | "eq" | "ne" | "and" | "or" => {
-                panel = kernels::elementwise_binary(
-                    arg_view(arg_panels, 0, name)?,
-                    arg_view(arg_panels, 1, name)?,
-                    name,
-                )
-                .map_err(|msg| FactorError::UnknownOperator { name: msg })?;
-            }
-            "fma" => {
-                panel = kernels::elementwise_fma(
-                    arg_view(arg_panels, 0, name)?,
-                    arg_view(arg_panels, 1, name)?,
-                    arg_view(arg_panels, 2, name)?,
-                )
-                .map_err(|detail| FactorError::ContractViolation { detail })?;
-            }
-            "power" => {
-                panel = kernels::elementwise_binary(
-                    arg_view(arg_panels, 0, name)?,
-                    arg_view(arg_panels, 1, name)?,
-                    "pow",
-                )
-                .map_err(|msg| FactorError::UnknownOperator { name: msg })?;
-            }
             "where" => {
                 let cond = arg_view(arg_panels, 0, name)?;
                 let a = arg_view(arg_panels, 1, name)?;
@@ -3899,45 +3659,6 @@ impl EvalEngine {
                     };
                     *dst = out_v;
                 }
-            }
-            "bs_implied_vol" => {
-                if !(5..=7).contains(&arg_panels.len()) {
-                    return Err(FactorError::ContractViolation {
-                        detail: format!(
-                            "bs_implied_vol expects 5 to 7 arguments, got {}",
-                            arg_panels.len()
-                        ),
-                    });
-                }
-                panel = kernels::elementwise_bs_implied_vol(
-                    arg_view(arg_panels, 0, name)?,
-                    arg_view(arg_panels, 1, name)?,
-                    arg_view(arg_panels, 2, name)?,
-                    arg_view(arg_panels, 3, name)?,
-                    arg_view(arg_panels, 4, name)?,
-                    arg_panels.get(5).map(|p| p.view()),
-                    arg_panels.get(6).map(|p| p.view()),
-                )
-                .map_err(|detail| FactorError::ContractViolation { detail })?;
-            }
-            "bond_ytm" => {
-                if !(3..=6).contains(&arg_panels.len()) {
-                    return Err(FactorError::ContractViolation {
-                        detail: format!(
-                            "bond_ytm expects 3 to 6 arguments, got {}",
-                            arg_panels.len()
-                        ),
-                    });
-                }
-                panel = kernels::elementwise_bond_ytm_with_inclusive(
-                    arg_view(arg_panels, 0, name)?,
-                    arg_view(arg_panels, 1, name)?,
-                    arg_view(arg_panels, 2, name)?,
-                    arg_panels.get(3).map(|p| p.view()),
-                    arg_panels.get(4).map(|p| p.view()),
-                    arg_panels.get(5).map(|p| p.view()),
-                )
-                .map_err(|detail| FactorError::ContractViolation { detail })?;
             }
             other => {
                 return Err(FactorError::ContractViolation {
@@ -7678,7 +7399,7 @@ mod evaluator_repair_tests {
             assert_eq_nan(&t_vals, &full[..10], &format!("truncation {src}"));
         }
 
-        // 8. Bitwise parity between fast_rolling row-major and kernels column-major
+        // 8. Bitwise parity between contiguous row-major and strided column-major views
         let mat = Array2::from_shape_vec(
             (3, 5),
             vec![
@@ -7700,40 +7421,43 @@ mod evaluator_repair_tests {
             ],
         )
         .unwrap();
-        let check_fast_vs_kernel = |fast: Array2<f64>, kern: Vec<Vec<f64>>, label: &str| {
+        let mat_t = mat.t().as_standard_layout().to_owned();
+        let strided = mat_t.t();
+        assert!(strided.as_slice().is_none());
+        let check_layout_parity = |contig: Array2<f64>, non_contig: Array2<f64>, label: &str| {
             for r in 0..3 {
                 for i in 0..5 {
-                    let a = fast[[r, i]];
-                    let b = kern[i][r];
+                    let a = contig[[r, i]];
+                    let b = non_contig[[r, i]];
                     if a.is_nan() && b.is_nan() {
                         continue;
                     }
                     assert_eq!(
                         a.to_bits(),
                         b.to_bits(),
-                        "{label} fast vs kernel at ({r},{i})"
+                        "{label} contiguous vs strided at ({r},{i})"
                     );
                 }
             }
         };
-        check_fast_vs_kernel(
-            fast_rolling::panel_cs_count(mat.view()).unwrap(),
-            kernels::cs_count(&cols),
+        check_layout_parity(
+            cs::panel_cs_count(mat.view()),
+            cs::panel_cs_count(strided),
             "cs_count",
         );
-        check_fast_vs_kernel(
-            fast_rolling::panel_cs_rank_desc(mat.view()).unwrap(),
-            kernels::cs_rank_desc(&cols),
+        check_layout_parity(
+            cs::panel_cs_rank_desc(mat.view()),
+            cs::panel_cs_rank_desc(strided),
             "cs_rank_desc",
         );
-        check_fast_vs_kernel(
-            fast_rolling::panel_cs_rank_band(mat.view(), 2, 3).unwrap(),
-            kernels::cs_rank_band(&cols, 2, 3),
+        check_layout_parity(
+            cs::panel_cs_rank_band(mat.view(), 2, 3),
+            cs::panel_cs_rank_band(strided, 2, 3),
             "cs_rank_band",
         );
-        check_fast_vs_kernel(
-            fast_rolling::panel_cs_top_k(mat.view(), 2).unwrap(),
-            kernels::cs_top_k(&cols, 2),
+        check_layout_parity(
+            cs::panel_cs_top_k(mat.view(), 2),
+            cs::panel_cs_top_k(strided, 2),
             "cs_top_k",
         );
 

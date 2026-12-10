@@ -10,13 +10,11 @@ use alfars_data::{
     FieldName, Panel, PanelCore, PanelInputLineage, PanelPriceBasis, PanelVersion, PitRule,
 };
 use alfars_expr::eval::ScalarPartition;
-use alfars_expr::kernels::{elementwise_bond_ytm, elementwise_bs_implied_vol};
 use alfars_expr::{
     EvalEngine, ExprInput, FactorError, OperatorRegistry, PreparedEvalRequest,
     parse_checked_expression,
 };
 use alfars_finmath::bs_call_price_and_vega;
-use ndarray::Array2;
 
 /// Build a canonical multi-field daily `Panel` from `(field_name, rows_x_instr)` matrices.
 fn make_panel(mut fields: Vec<(&str, Vec<Vec<f64>>)>) -> Panel {
@@ -615,21 +613,23 @@ fn partitioned_evaluation_matches_batch_bit_exact() {
 }
 
 #[test]
-fn large_parallel_and_strided_kernel_paths_match_scalar_oracle() {
-    // 80 x 64 = 5,120 cells >= PAR_THRESHOLD (4,096) exercises rayon par_chunks_mut path.
+fn large_parallel_pricing_paths_match_scalar_oracle_via_public_dsl() {
+    // 80 x 64 = 5,120 cells >= PAR_THRESHOLD (4,096); exercises the public DSL
+    // parallel dispatch for both `bs_implied_vol` and `bond_ytm`.
+    // (Strided `.t()` view parity is covered inside `kernels::pricing::tests`.)
     let rows = 80;
     let cols = 64;
-    let mut opt_px = Array2::zeros((rows, cols));
-    let mut spot = Array2::zeros((rows, cols));
-    let mut strike = Array2::zeros((rows, cols));
-    let mut rf = Array2::zeros((rows, cols));
-    let mut tau = Array2::zeros((rows, cols));
-    let mut true_vols = Array2::zeros((rows, cols));
+    let mut opt_px = vec![vec![0.0; cols]; rows];
+    let mut spot = vec![vec![0.0; cols]; rows];
+    let mut strike = vec![vec![0.0; cols]; rows];
+    let mut rf = vec![vec![0.0; cols]; rows];
+    let mut tau = vec![vec![0.0; cols]; rows];
+    let mut true_vols = vec![vec![0.0; cols]; rows];
 
-    let mut bond_px = Array2::zeros((rows, cols));
-    let mut redemp = Array2::zeros((rows, cols));
-    let mut coupon = Array2::zeros((rows, cols));
-    let mut cont_flag = Array2::zeros((rows, cols));
+    let mut bond_px = vec![vec![0.0; cols]; rows];
+    let mut redemp = vec![vec![0.0; cols]; rows];
+    let mut coupon = vec![vec![0.0; cols]; rows];
+    let mut cont_flag = vec![vec![0.0; cols]; rows];
 
     for r in 0..rows {
         for c in 0..cols {
@@ -639,95 +639,94 @@ fn large_parallel_and_strided_kernel_paths_match_scalar_oracle() {
             let t = 1.0 + (r as f64) * 0.05;
             let vol = 0.15 + ((r + c) % 40) as f64 * 0.01;
             let (px, _) = bs_call_price_and_vega(s, k, r_rate, t, vol);
-            opt_px[[r, c]] = px;
-            spot[[r, c]] = s;
-            strike[[r, c]] = k;
-            rf[[r, c]] = r_rate;
-            tau[[r, c]] = t;
-            true_vols[[r, c]] = vol;
+            opt_px[r][c] = px;
+            spot[r][c] = s;
+            strike[r][c] = k;
+            rf[r][c] = r_rate;
+            tau[r][c] = t;
+            true_vols[r][c] = vol;
 
-            bond_px[[r, c]] = 100.0;
-            redemp[[r, c]] = 100.0;
-            coupon[[r, c]] = 3.0 + (c % 5) as f64;
-            cont_flag[[r, c]] = if r == 0 && c == 0 { f64::NAN } else { 0.0 };
+            bond_px[r][c] = 100.0;
+            redemp[r][c] = 100.0;
+            coupon[r][c] = 3.0 + (c % 5) as f64;
+            cont_flag[r][c] = if r == 0 && c == 0 { f64::NAN } else { 0.0 };
         }
     }
 
-    // Parallel contiguous path for bs_implied_vol
-    let iv = elementwise_bs_implied_vol(
-        opt_px.view(),
-        spot.view(),
-        strike.view(),
-        rf.view(),
-        tau.view(),
-        None,
-        None,
-    )
-    .unwrap();
-    for r in 0..rows {
-        for c in 0..cols {
-            assert!((iv[[r, c]] - true_vols[[r, c]]).abs() < 1e-8);
-        }
-    }
+    let panel = make_panel(vec![
+        ("opt_px", opt_px),
+        ("spot", spot),
+        ("strike", strike),
+        ("rf", rf),
+        ("tau", tau),
+        ("bond_px", bond_px),
+        ("redemp", redemp),
+        ("coupon", coupon.clone()),
+        ("cont_flag", cont_flag),
+    ]);
+    let reg = OperatorRegistry::platform();
+    let engine = EvalEngine::new(&reg);
 
-    // Non-contiguous (transposed) fallback path for bs_implied_vol
-    let iv_t = elementwise_bs_implied_vol(
-        opt_px.t(),
-        spot.t(),
-        strike.t(),
-        rf.t(),
-        tau.t(),
-        None,
-        None,
+    // Parallel contiguous path for bs_implied_vol through public DSL
+    let iv_expr = parse_checked_expression(
+        "bs_implied_vol(1d:opt_px, 1d:spot, 1d:strike, 1d:rf, 1d:tau)",
+        &reg,
     )
     .unwrap();
+    let iv_req = PreparedEvalRequest::new(
+        FactorId::new(50_090),
+        iv_expr,
+        vec![ExprInput::panel(panel.clone())],
+        "CN".into(),
+        None,
+        None,
+        &reg,
+    )
+    .unwrap();
+    let iv_out = engine.evaluate_batch(&iv_req).unwrap();
+    let iv_vals = iv_out.values();
     for r in 0..rows {
         for c in 0..cols {
-            assert_eq!(iv_t[[c, r]].to_bits(), iv[[r, c]].to_bits());
+            let got = iv_vals[r * cols + c];
+            assert!((got - true_vols[r][c]).abs() < 1e-8);
         }
     }
 
     // Parallel contiguous path for bond_ytm (including NaN continuous flag hygiene at (0, 0))
-    let ytm = elementwise_bond_ytm(
-        bond_px.view(),
-        tau.view(),
-        redemp.view(),
-        Some(coupon.view()),
-        Some(cont_flag.view()),
+    let ytm_expr = parse_checked_expression(
+        "bond_ytm(1d:bond_px, 1d:tau, 1d:redemp, 1d:coupon, 1d:cont_flag)",
+        &reg,
     )
     .unwrap();
-    assert!(ytm[[0, 0]].is_nan(), "NaN continuous flag must yield NaN");
+    let ytm_req = PreparedEvalRequest::new(
+        FactorId::new(50_091),
+        ytm_expr,
+        vec![ExprInput::panel(panel)],
+        "CN".into(),
+        None,
+        None,
+        &reg,
+    )
+    .unwrap();
+    let ytm_out = engine.evaluate_batch(&ytm_req).unwrap();
+    let ytm_vals = ytm_out.values();
+    assert!(ytm_vals[0].is_nan(), "NaN continuous flag must yield NaN");
     for r in 0..rows {
         for c in 0..cols {
             if r == 0 && c == 0 {
                 continue;
             }
+            let got = ytm_vals[r * cols + c];
             // Note: tau is integer when r % 20 == 0, where par bond YTM == coupon / 100 exactly.
             if r % 20 == 0 {
-                let expected = coupon[[r, c]] / 100.0;
+                let expected = coupon[r][c] / 100.0;
                 assert!(
-                    (ytm[[r, c]] - expected).abs() < 1e-10,
-                    "r={r} c={c} got={} expected={expected}",
-                    ytm[[r, c]]
+                    (got - expected).abs() < 1e-10,
+                    "r={r} c={c} got={got} expected={expected}",
                 );
             } else {
-                assert!(ytm[[r, c]].is_finite());
+                assert!(got.is_finite());
             }
-        }
-    }
-
-    // Non-contiguous (transposed) fallback path for bond_ytm
-    let ytm_t = elementwise_bond_ytm(
-        bond_px.t(),
-        tau.t(),
-        redemp.t(),
-        Some(coupon.t()),
-        Some(cont_flag.t()),
-    )
-    .unwrap();
-    for r in 0..rows {
-        for c in 0..cols {
-            assert_eq!(ytm_t[[c, r]].to_bits(), ytm[[r, c]].to_bits());
         }
     }
 }

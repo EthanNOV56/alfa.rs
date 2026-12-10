@@ -1,5 +1,5 @@
-//! Certified 106-bit Double-Double (`f64 + f64`) arithmetic and 1D rolling
-//! accumulators with single-window exact `BigInt` fallback (ADR-010).
+//! Certified 106-bit Double-Double (`f64 + f64`) arithmetic and single-window
+//! exact `BigInt` fallback helpers (ADR-010).
 //!
 //! Correctness invariant: every fast-path output is mathematically certified
 //! to round to the exact same IEEE-754 round-to-nearest-even `f64` bit pattern
@@ -332,6 +332,17 @@ pub(crate) fn exact_window_total(slice: &[f64], mean: bool) -> f64 {
     let mut count = 0_usize;
     for &v in slice {
         if !v.is_nan() {
+            if v.is_infinite() {
+                let mut raw = 0.0_f64;
+                let mut total_n = 0_usize;
+                for &x in slice {
+                    if !x.is_nan() {
+                        raw += x;
+                        total_n += 1;
+                    }
+                }
+                return if mean { raw / total_n as f64 } else { raw };
+            }
             sum += finite_binary_integer(v);
             count += 1;
         }
@@ -348,6 +359,9 @@ pub(crate) fn exact_window_std(slice: &[f64]) -> f64 {
     let mut moments = ExactDyadicMoments::default();
     for &v in slice {
         if !v.is_nan() {
+            if v.is_infinite() {
+                return f64::NAN;
+            }
             moments.push(&finite_binary_integer(v));
         }
     }
@@ -364,6 +378,9 @@ pub(crate) fn exact_window_cov(xs: &[f64], ys: &[f64]) -> f64 {
     let mut moments = ExactDyadicBivariateMoments::default();
     for (&x, &y) in xs.iter().zip(ys) {
         if !x.is_nan() && !y.is_nan() {
+            if x.is_infinite() || y.is_infinite() {
+                return f64::NAN;
+            }
             moments.push(&finite_binary_integer(x), &finite_binary_integer(y));
         }
     }
@@ -381,6 +398,9 @@ pub(crate) fn exact_window_corr(xs: &[f64], ys: &[f64]) -> f64 {
     let mut moments = ExactDyadicBivariateMoments::default();
     for (&x, &y) in xs.iter().zip(ys) {
         if !x.is_nan() && !y.is_nan() {
+            if x.is_infinite() || y.is_infinite() {
+                return f64::NAN;
+            }
             moments.push(&finite_binary_integer(x), &finite_binary_integer(y));
         }
     }
@@ -399,282 +419,6 @@ pub(crate) fn exact_window_corr(xs: &[f64], ys: &[f64]) -> f64 {
     let num = cross.magnitude() * cross.magnitude();
     let den = dx * dy;
     rounded_f64_from_big_sqrt_ratio(&num, &den, 0, cross.is_negative())
-}
-
-/// Certified Double-Double 1D rolling sum/mean with single-window exact BigInt fallback.
-pub(crate) fn certified_rolling_total(x: &[f64], w: usize, mean: bool) -> Vec<f64> {
-    let n = x.len();
-    let w = w.max(1);
-    let w_unit = (w.min(n) as f64 + 1.0) * DD_UNIT;
-    let mut out = Vec::with_capacity(n);
-    let mut sum = Dd::zero();
-    let mut cum_abs = 0.0_f64;
-    let mut count = 0_usize;
-
-    for row in 0..n {
-        if row >= w {
-            let old = x[row - w];
-            if !old.is_nan() {
-                sum = sum.add_f64(-old);
-                cum_abs += old.abs();
-                count -= 1;
-            }
-        }
-        let v = x[row];
-        if !v.is_nan() {
-            sum = sum.add_f64(v);
-            cum_abs += v.abs();
-            count += 1;
-        }
-        if count == 0 {
-            sum = Dd::zero();
-            cum_abs = 0.0;
-            out.push(f64::NAN);
-            continue;
-        }
-        if cum_abs == 0.0 {
-            out.push(0.0);
-            continue;
-        }
-        let err_sum = cum_abs * w_unit;
-        let candidate = if mean {
-            let m = sum.div_f64(count as f64);
-            certify_f64(m, (err_sum + sum.hi.abs() * DD_UNIT) / (count as f64))
-        } else {
-            certify_f64(sum, err_sum)
-        };
-        if let Some(val) = candidate {
-            out.push(val);
-        } else {
-            let start = row + 1 - w.min(row + 1);
-            out.push(exact_window_total(&x[start..=row], mean));
-        }
-    }
-    out
-}
-
-/// Certified Double-Double 1D rolling sample std (`ddof=1`) with exact fallback.
-pub(crate) fn certified_rolling_std(x: &[f64], w: usize) -> Vec<f64> {
-    let n = x.len();
-    let w = w.max(1);
-    let w_unit = (w.min(n) as f64 + 1.0) * DD_UNIT;
-    let mut out = Vec::with_capacity(n);
-    let mut sx = Dd::zero();
-    let mut sxx = Dd::zero();
-    let mut cum_abs_x = 0.0_f64;
-    let mut cum_abs_xx = 0.0_f64;
-    let mut count = 0_usize;
-
-    for row in 0..n {
-        if row >= w {
-            let old = x[row - w];
-            if !old.is_nan() {
-                sx = sx.add_f64(-old);
-                let (sq_hi, sq_lo) = two_prod(old, old);
-                sxx = sxx.sub(Dd {
-                    hi: sq_hi,
-                    lo: sq_lo,
-                });
-                cum_abs_x += old.abs();
-                cum_abs_xx += sq_hi.abs();
-                count -= 1;
-            }
-        }
-        let v = x[row];
-        if !v.is_nan() {
-            sx = sx.add_f64(v);
-            let (sq_hi, sq_lo) = two_prod(v, v);
-            sxx = sxx.add(Dd {
-                hi: sq_hi,
-                lo: sq_lo,
-            });
-            cum_abs_x += v.abs();
-            cum_abs_xx += sq_hi.abs();
-            count += 1;
-        }
-        if count < 2 {
-            if count == 0 {
-                sx = Dd::zero();
-                sxx = Dd::zero();
-                cum_abs_x = 0.0;
-                cum_abs_xx = 0.0;
-            }
-            out.push(f64::NAN);
-            continue;
-        }
-        let c = count as f64;
-        let term1 = sxx.mul_f64(c);
-        let term2 = sx.mul(sx);
-        let centered = term1.sub(term2);
-        let err_centered = (c * cum_abs_xx + 2.0 * sx.hi.abs() * cum_abs_x) * (8.0 * w_unit)
-            + (term1.hi.abs() + term2.hi.abs()) * (8.0 * DD_UNIT);
-        let denom = c * (c - 1.0);
-        let certified = if centered.hi > err_centered && centered.hi > SAFE_MIN {
-            let var = centered.div_f64(denom);
-            let err_var = (err_centered + centered.hi * DD_UNIT) / denom;
-            if var.hi > err_var && var.hi > SAFE_MIN && var.hi < SAFE_MAX {
-                let sd = var.sqrt();
-                let err_sd = err_var / (2.0 * sd.hi) + sd.hi * (4.0 * DD_UNIT);
-                certify_f64(sd, err_sd)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(val) = certified {
-            out.push(val);
-        } else {
-            let start = row + 1 - w.min(row + 1);
-            out.push(exact_window_std(&x[start..=row]));
-        }
-    }
-    out
-}
-
-/// Certified Double-Double 1D rolling sample covariance / Pearson correlation with exact fallback.
-pub(crate) fn certified_rolling_bivariate(x: &[f64], y: &[f64], w: usize, corr: bool) -> Vec<f64> {
-    let n = x.len().min(y.len());
-    let w = w.max(1);
-    let w_unit = (w.min(n) as f64 + 1.0) * DD_UNIT;
-    let mut out = Vec::with_capacity(n);
-    let mut sx = Dd::zero();
-    let mut sy = Dd::zero();
-    let mut sxx = Dd::zero();
-    let mut syy = Dd::zero();
-    let mut sxy = Dd::zero();
-    let mut cum_ax = 0.0_f64;
-    let mut cum_ay = 0.0_f64;
-    let mut cum_axx = 0.0_f64;
-    let mut cum_ayy = 0.0_f64;
-    let mut cum_axy = 0.0_f64;
-    let mut count = 0_usize;
-
-    for row in 0..n {
-        if row >= w {
-            let ox = x[row - w];
-            let oy = y[row - w];
-            if !ox.is_nan() && !oy.is_nan() {
-                sx = sx.add_f64(-ox);
-                sy = sy.add_f64(-oy);
-                let (p_xy, e_xy) = two_prod(ox, oy);
-                sxy = sxy.sub(Dd { hi: p_xy, lo: e_xy });
-                cum_ax += ox.abs();
-                cum_ay += oy.abs();
-                cum_axy += p_xy.abs();
-                if corr {
-                    let (p_xx, e_xx) = two_prod(ox, ox);
-                    let (p_yy, e_yy) = two_prod(oy, oy);
-                    sxx = sxx.sub(Dd { hi: p_xx, lo: e_xx });
-                    syy = syy.sub(Dd { hi: p_yy, lo: e_yy });
-                    cum_axx += p_xx.abs();
-                    cum_ayy += p_yy.abs();
-                }
-                count -= 1;
-            }
-        }
-        let vx = x[row];
-        let vy = y[row];
-        if !vx.is_nan() && !vy.is_nan() {
-            sx = sx.add_f64(vx);
-            sy = sy.add_f64(vy);
-            let (p_xy, e_xy) = two_prod(vx, vy);
-            sxy = sxy.add(Dd { hi: p_xy, lo: e_xy });
-            cum_ax += vx.abs();
-            cum_ay += vy.abs();
-            cum_axy += p_xy.abs();
-            if corr {
-                let (p_xx, e_xx) = two_prod(vx, vx);
-                let (p_yy, e_yy) = two_prod(vy, vy);
-                sxx = sxx.add(Dd { hi: p_xx, lo: e_xx });
-                syy = syy.add(Dd { hi: p_yy, lo: e_yy });
-                cum_axx += p_xx.abs();
-                cum_ayy += p_yy.abs();
-            }
-            count += 1;
-        }
-        if count < 2 {
-            if count == 0 {
-                sx = Dd::zero();
-                sy = Dd::zero();
-                sxx = Dd::zero();
-                syy = Dd::zero();
-                sxy = Dd::zero();
-                cum_ax = 0.0;
-                cum_ay = 0.0;
-                cum_axx = 0.0;
-                cum_ayy = 0.0;
-                cum_axy = 0.0;
-            }
-            out.push(f64::NAN);
-            continue;
-        }
-        let c = count as f64;
-        let t_xy1 = sxy.mul_f64(c);
-        let t_xy2 = sx.mul(sy);
-        let cross = t_xy1.sub(t_xy2);
-        let err_cross = (c * cum_axy + sx.hi.abs() * cum_ay + sy.hi.abs() * cum_ax)
-            * (8.0 * w_unit)
-            + (t_xy1.hi.abs() + t_xy2.hi.abs()) * (8.0 * DD_UNIT);
-
-        let certified = if !corr {
-            let denom = c * (c - 1.0);
-            let cov = cross.div_f64(denom);
-            let err_cov = (err_cross + cross.hi.abs() * DD_UNIT) / denom;
-            certify_f64(cov, err_cov)
-        } else {
-            let t_xx1 = sxx.mul_f64(c);
-            let t_xx2 = sx.mul(sx);
-            let dx = t_xx1.sub(t_xx2);
-            let err_dx = (c * cum_axx + 2.0 * sx.hi.abs() * cum_ax) * (8.0 * w_unit)
-                + (t_xx1.hi.abs() + t_xx2.hi.abs()) * (8.0 * DD_UNIT);
-
-            let t_yy1 = syy.mul_f64(c);
-            let t_yy2 = sy.mul(sy);
-            let dy = t_yy1.sub(t_yy2);
-            let err_dy = (c * cum_ayy + 2.0 * sy.hi.abs() * cum_ay) * (8.0 * w_unit)
-                + (t_yy1.hi.abs() + t_yy2.hi.abs()) * (8.0 * DD_UNIT);
-
-            if dx.hi > err_dx * 4.0
-                && dy.hi > err_dy * 4.0
-                && dx.hi > SAFE_MIN
-                && dy.hi > SAFE_MIN
-                && dx.hi < SAFE_MAX
-                && dy.hi < SAFE_MAX
-            {
-                let dxy = dx.mul(dy);
-                let err_dxy = dx.hi * err_dy + dy.hi * err_dx + dxy.hi * (4.0 * DD_UNIT);
-                if dxy.hi > err_dxy * 4.0 && dxy.hi > SAFE_MIN && dxy.hi < SAFE_MAX {
-                    let denom = dxy.sqrt();
-                    let err_denom = err_dxy / (2.0 * denom.hi) + denom.hi * (4.0 * DD_UNIT);
-                    let r = cross.div(denom);
-                    if r.hi.abs() < 1.0 - 1e-12 {
-                        let err_r = (err_cross + r.hi.abs() * err_denom) / denom.hi
-                            + r.hi.abs() * (8.0 * DD_UNIT);
-                        certify_f64(r, err_r)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
-        if let Some(val) = certified {
-            out.push(val);
-        } else {
-            let start = row + 1 - w.min(row + 1);
-            if corr {
-                out.push(exact_window_corr(&x[start..=row], &y[start..=row]));
-            } else {
-                out.push(exact_window_cov(&x[start..=row], &y[start..=row]));
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

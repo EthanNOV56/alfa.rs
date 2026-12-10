@@ -1,8 +1,13 @@
-//! Operator kernels (cr-l2-007 A-10..A-13): pure column / cross-section
-//! functions. NaN = missing placeholder; Inf is rejected by the engine
-//! hygiene layer (never produced by kernels except where noted).
+//! Unified rolling/time-series, elementwise, and vector operator kernels (ADR-010).
+//!
+//! NaN = missing placeholder; Inf is rejected by the engine hygiene layer
+//! (never produced by kernels except where noted).
 #![allow(clippy::needless_range_loop)] // index-heavy numeric kernels
 
+use crate::numerics::dd::{
+    DD_UNIT, Dd, SAFE_MAX, SAFE_MIN, certify_f64, dd_from_i128, dd_from_u128, exact_window_corr,
+    exact_window_cov, exact_window_std, exact_window_total, two_prod,
+};
 use crate::numerics::exact::{
     ExactDyadicBivariateMoments, exact_finite_mean, exact_finite_sum, exact_finite_weighted_mean,
     finite_binary_integer, finite_moments, interpolate_finite, rounded_f64_from_big_ratio,
@@ -13,11 +18,19 @@ use num_bigint::{BigInt, BigUint, Sign};
 use num_integer::Integer;
 use num_traits::{One, Signed, Zero};
 
+use super::contiguous_row_major;
+
+#[inline]
+fn shape_panel(n_rows: usize, n_instr: usize, out: Vec<f64>) -> Array2<f64> {
+    Array2::from_shape_vec((n_rows, n_instr), out)
+        .unwrap_or_else(|_| Array2::from_elem((n_rows, n_instr), f64::NAN))
+}
+
 /// Rolling window helper: output[i] = f(window of up to w entries ending at i).
 /// Window is considered filled with `w` entries; entries before the series
 /// start are absent. `min_periods` = minimum count of non-NaN entries inside
 /// the window for the kernel to run (otherwise NaN).
-pub fn windowed<F: Fn(&[f64]) -> f64>(x: &[f64], w: usize, min_periods: usize, f: F) -> Vec<f64> {
+fn windowed<F: Fn(&[f64]) -> f64>(x: &[f64], w: usize, min_periods: usize, f: F) -> Vec<f64> {
     let w = w.max(1);
     let n = x.len();
     let mut out = Vec::with_capacity(n);
@@ -35,7 +48,7 @@ pub fn windowed<F: Fn(&[f64]) -> f64>(x: &[f64], w: usize, min_periods: usize, f
 }
 
 /// NaN-aware mean (numpy nanmean semantics); empty/all-NaN → NaN.
-pub fn nanmean(x: &[f64]) -> f64 {
+pub(crate) fn nanmean(x: &[f64]) -> f64 {
     let vals: Vec<f64> = x.iter().copied().filter(|v| !v.is_nan()).collect();
     if vals.is_empty() {
         f64::NAN
@@ -46,7 +59,7 @@ pub fn nanmean(x: &[f64]) -> f64 {
     }
 }
 
-fn nansum(x: &[f64]) -> f64 {
+pub(crate) fn nansum(x: &[f64]) -> f64 {
     let vals: Vec<f64> = x.iter().copied().filter(|v| !v.is_nan()).collect();
     if vals.is_empty() {
         f64::NAN
@@ -57,7 +70,7 @@ fn nansum(x: &[f64]) -> f64 {
     }
 }
 
-fn nanmin(x: &[f64]) -> f64 {
+pub(crate) fn nanmin(x: &[f64]) -> f64 {
     x.iter()
         .copied()
         .filter(|v| !v.is_nan())
@@ -70,7 +83,7 @@ fn nanmin(x: &[f64]) -> f64 {
         })
 }
 
-fn nanmax(x: &[f64]) -> f64 {
+pub(crate) fn nanmax(x: &[f64]) -> f64 {
     x.iter()
         .copied()
         .filter(|v| !v.is_nan())
@@ -83,68 +96,8 @@ fn nanmax(x: &[f64]) -> f64 {
         })
 }
 
-fn normalized_centered(values: &[f64]) -> (Vec<f64>, f64, f64) {
-    debug_assert!(!values.is_empty());
-    let reference = values[0];
-    let raw_differences = values
-        .iter()
-        .map(|value| value - reference)
-        .collect::<Vec<_>>();
-    let (differences, coordinate_scale) = if raw_differences.iter().all(|value| value.is_finite()) {
-        (raw_differences, 1.0)
-    } else {
-        let scale = values.iter().map(|value| value.abs()).fold(0.0, f64::max);
-        if !scale.is_finite() || scale == 0.0 {
-            return (vec![f64::NAN; values.len()], f64::NAN, f64::NAN);
-        }
-        let normalized_reference = reference / scale;
-        (
-            values
-                .iter()
-                .map(|value| value / scale - normalized_reference)
-                .collect(),
-            scale,
-        )
-    };
-    let difference_scale = differences
-        .iter()
-        .map(|value| value.abs())
-        .fold(0.0, f64::max);
-    if difference_scale == 0.0 {
-        return (vec![0.0; values.len()], 0.0, coordinate_scale);
-    }
-    (
-        differences
-            .iter()
-            .map(|value| value / difference_scale)
-            .collect(),
-        difference_scale,
-        coordinate_scale,
-    )
-}
-
-fn sample_covariance(x: &[f64], y: &[f64]) -> f64 {
-    debug_assert_eq!(x.len(), y.len());
-    debug_assert!(x.len() >= 2);
-    let mut mean_x = x[0];
-    let mut mean_y = y[0];
-    let mut covariance_sum = 0.0;
-    for index in 1..x.len() {
-        let count = (index + 1) as f64;
-        let delta_x = x[index] - mean_x;
-        let delta_y = y[index] - mean_y;
-        mean_x += delta_x / count;
-        mean_y += delta_y / count;
-        covariance_sum = delta_x.mul_add(y[index] - mean_y, covariance_sum);
-        if !mean_x.is_finite() || !mean_y.is_finite() || !covariance_sum.is_finite() {
-            return f64::NAN;
-        }
-    }
-    covariance_sum / (x.len() as f64 - 1.0)
-}
-
 /// Sample standard deviation (ddof=1); n<2 → NaN.
-fn nanstd(x: &[f64]) -> f64 {
+pub(crate) fn nanstd(x: &[f64]) -> f64 {
     let vals: Vec<f64> = x.iter().copied().filter(|v| !v.is_nan()).collect();
     let n = vals.len();
     if n < 2 {
@@ -174,7 +127,7 @@ fn nanstd(x: &[f64]) -> f64 {
     }
 }
 
-fn nanmedian(x: &[f64]) -> f64 {
+pub(crate) fn nanmedian(x: &[f64]) -> f64 {
     let mut vals: Vec<f64> = x.iter().copied().filter(|v| !v.is_nan()).collect();
     if vals.is_empty() {
         return f64::NAN;
@@ -189,7 +142,7 @@ fn nanmedian(x: &[f64]) -> f64 {
 }
 
 /// Linear-interpolation quantile (numpy default); q∈[0,1].
-fn nanquantile(x: &[f64], q: f64) -> f64 {
+pub(crate) fn nanquantile(x: &[f64], q: f64) -> f64 {
     if !q.is_finite() || !(0.0..=1.0).contains(&q) {
         return f64::NAN;
     }
@@ -227,12 +180,1431 @@ fn avg_rank_of_window(window: &[f64], value: f64) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// ts family
+// Unified row-major SoA & cache-blocked rolling panel kernels (ADR-010)
+// ---------------------------------------------------------------------------
+
+/// Mask rolling unary output cells to `NaN` wherever the trailing `w`-session
+/// window has fewer than `min_samples` finite observations.
+pub(crate) fn apply_min_samples_unary(
+    panel: &mut Array2<f64>,
+    x: ArrayView2<'_, f64>,
+    w: usize,
+    min_samples: usize,
+) {
+    if min_samples <= 1 {
+        return;
+    }
+    let (rows, cols) = x.dim();
+    let w = w.max(1);
+    let mut counts = vec![0usize; cols];
+    if let (Some(out_s), Some(x_s)) = (panel.as_slice_mut(), x.as_slice()) {
+        for r in 0..rows {
+            let row_off = r * cols;
+            if r >= w {
+                let old_off = (r - w) * cols;
+                for c in 0..cols {
+                    if x_s[old_off + c].is_finite() {
+                        counts[c] -= 1;
+                    }
+                }
+            }
+            for c in 0..cols {
+                if x_s[row_off + c].is_finite() {
+                    counts[c] += 1;
+                }
+                if counts[c] < min_samples {
+                    out_s[row_off + c] = f64::NAN;
+                }
+            }
+        }
+    } else {
+        for r in 0..rows {
+            if r >= w {
+                for c in 0..cols {
+                    if x[[r - w, c]].is_finite() {
+                        counts[c] -= 1;
+                    }
+                }
+            }
+            for c in 0..cols {
+                if x[[r, c]].is_finite() {
+                    counts[c] += 1;
+                }
+                if counts[c] < min_samples {
+                    panel[[r, c]] = f64::NAN;
+                }
+            }
+        }
+    }
+}
+
+/// Mask rolling bivariate output cells to `NaN` wherever the trailing `w`-session
+/// window has fewer than `min_samples` jointly finite `(x, y)` pairs.
+pub(crate) fn apply_min_samples_bivariate(
+    panel: &mut Array2<f64>,
+    x: ArrayView2<'_, f64>,
+    y: ArrayView2<'_, f64>,
+    w: usize,
+    min_samples: usize,
+) {
+    if min_samples <= 1 {
+        return;
+    }
+    let (rows, cols) = x.dim();
+    let w = w.max(1);
+    let mut counts = vec![0usize; cols];
+    if let (Some(out_s), Some(x_s), Some(y_s)) = (panel.as_slice_mut(), x.as_slice(), y.as_slice())
+    {
+        for r in 0..rows {
+            let row_off = r * cols;
+            if r >= w {
+                let old_off = (r - w) * cols;
+                for c in 0..cols {
+                    if x_s[old_off + c].is_finite() && y_s[old_off + c].is_finite() {
+                        counts[c] -= 1;
+                    }
+                }
+            }
+            for c in 0..cols {
+                if x_s[row_off + c].is_finite() && y_s[row_off + c].is_finite() {
+                    counts[c] += 1;
+                }
+                if counts[c] < min_samples {
+                    out_s[row_off + c] = f64::NAN;
+                }
+            }
+        }
+    } else {
+        for r in 0..rows {
+            if r >= w {
+                for c in 0..cols {
+                    if x[[r - w, c]].is_finite() && y[[r - w, c]].is_finite() {
+                        counts[c] -= 1;
+                    }
+                }
+            }
+            for c in 0..cols {
+                if x[[r, c]].is_finite() && y[[r, c]].is_finite() {
+                    counts[c] += 1;
+                }
+                if counts[c] < min_samples {
+                    panel[[r, c]] = f64::NAN;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn extract_col_window(
+    data: &[f64],
+    n_instr: usize,
+    i: usize,
+    start: usize,
+    end_inclusive: usize,
+) -> Vec<f64> {
+    let mut buf = Vec::with_capacity(end_inclusive - start + 1);
+    for r in start..=end_inclusive {
+        buf.push(data[r * n_instr + i]);
+    }
+    buf
+}
+
+/// Unified row-major certified 106-bit DD `ts_mean` / `ts_sum` with exact fallback.
+pub(crate) fn panel_ts_total(x: ArrayView2<'_, f64>, w: usize, mean: bool) -> Array2<f64> {
+    let (n_rows, n_instr) = x.dim();
+    if n_rows == 0 || n_instr == 0 {
+        return shape_panel(n_rows, n_instr, Vec::new());
+    }
+    let data = contiguous_row_major(x);
+    let w = w.max(1);
+    let w_unit = (w.min(n_rows) as f64 + 1.0) * DD_UNIT;
+    let mut out = vec![f64::NAN; n_rows * n_instr];
+    let mut sum_hi = vec![0.0_f64; n_instr];
+    let mut sum_lo = vec![0.0_f64; n_instr];
+    let mut cum_abs = vec![0.0_f64; n_instr];
+    let mut count = vec![0_usize; n_instr];
+
+    for r in 0..n_rows {
+        let row_off = r * n_instr;
+        let row_in = &data[row_off..row_off + n_instr];
+        let row_out = &mut out[row_off..row_off + n_instr];
+        if r >= w {
+            let old_off = (r - w) * n_instr;
+            let old_in = &data[old_off..old_off + n_instr];
+            for i in 0..n_instr {
+                let old = old_in[i];
+                if !old.is_nan() {
+                    let next = Dd {
+                        hi: sum_hi[i],
+                        lo: sum_lo[i],
+                    }
+                    .add_f64(-old);
+                    sum_hi[i] = next.hi;
+                    sum_lo[i] = next.lo;
+                    cum_abs[i] += old.abs();
+                    count[i] -= 1;
+                }
+            }
+        }
+        for i in 0..n_instr {
+            let v = row_in[i];
+            if !v.is_nan() {
+                let next = Dd {
+                    hi: sum_hi[i],
+                    lo: sum_lo[i],
+                }
+                .add_f64(v);
+                sum_hi[i] = next.hi;
+                sum_lo[i] = next.lo;
+                cum_abs[i] += v.abs();
+                count[i] += 1;
+            }
+            let c = count[i];
+            if c == 0 {
+                sum_hi[i] = 0.0;
+                sum_lo[i] = 0.0;
+                cum_abs[i] = 0.0;
+                row_out[i] = f64::NAN;
+                continue;
+            }
+            if cum_abs[i] == 0.0 {
+                row_out[i] = 0.0;
+                continue;
+            }
+            let s = Dd {
+                hi: sum_hi[i],
+                lo: sum_lo[i],
+            };
+            let err_sum = cum_abs[i] * w_unit;
+            let cert = if mean {
+                let m = s.div_f64(c as f64);
+                certify_f64(m, (err_sum + s.hi.abs() * DD_UNIT) / (c as f64))
+            } else {
+                certify_f64(s, err_sum)
+            };
+            if let Some(val) = cert {
+                row_out[i] = val;
+            } else {
+                let start = r + 1 - w.min(r + 1);
+                let col_win = extract_col_window(&data, n_instr, i, start, r);
+                row_out[i] = exact_window_total(&col_win, mean);
+            }
+        }
+    }
+    shape_panel(n_rows, n_instr, out)
+}
+
+/// Unified row-major certified 106-bit DD `ts_std` (`ddof=1`) with exact fallback.
+pub(crate) fn panel_ts_std(x: ArrayView2<'_, f64>, w: usize) -> Array2<f64> {
+    let (n_rows, n_instr) = x.dim();
+    if n_rows == 0 || n_instr == 0 {
+        return shape_panel(n_rows, n_instr, Vec::new());
+    }
+    let data = contiguous_row_major(x);
+    let w = w.max(1);
+    let w_unit = (w.min(n_rows) as f64 + 1.0) * DD_UNIT;
+    let mut out = vec![f64::NAN; n_rows * n_instr];
+    let mut sx_hi = vec![0.0_f64; n_instr];
+    let mut sx_lo = vec![0.0_f64; n_instr];
+    let mut sxx_hi = vec![0.0_f64; n_instr];
+    let mut sxx_lo = vec![0.0_f64; n_instr];
+    let mut cum_ax = vec![0.0_f64; n_instr];
+    let mut cum_axx = vec![0.0_f64; n_instr];
+    let mut count = vec![0_usize; n_instr];
+
+    for r in 0..n_rows {
+        let row_off = r * n_instr;
+        let row_in = &data[row_off..row_off + n_instr];
+        let row_out = &mut out[row_off..row_off + n_instr];
+        if r >= w {
+            let old_off = (r - w) * n_instr;
+            let old_in = &data[old_off..old_off + n_instr];
+            for i in 0..n_instr {
+                let old = old_in[i];
+                if !old.is_nan() {
+                    let nsx = Dd {
+                        hi: sx_hi[i],
+                        lo: sx_lo[i],
+                    }
+                    .add_f64(-old);
+                    sx_hi[i] = nsx.hi;
+                    sx_lo[i] = nsx.lo;
+                    let (sq_hi, sq_lo) = two_prod(old, old);
+                    let nsxx = Dd {
+                        hi: sxx_hi[i],
+                        lo: sxx_lo[i],
+                    }
+                    .sub(Dd {
+                        hi: sq_hi,
+                        lo: sq_lo,
+                    });
+                    sxx_hi[i] = nsxx.hi;
+                    sxx_lo[i] = nsxx.lo;
+                    cum_ax[i] += old.abs();
+                    cum_axx[i] += sq_hi.abs();
+                    count[i] -= 1;
+                }
+            }
+        }
+        for i in 0..n_instr {
+            let v = row_in[i];
+            if !v.is_nan() {
+                let nsx = Dd {
+                    hi: sx_hi[i],
+                    lo: sx_lo[i],
+                }
+                .add_f64(v);
+                sx_hi[i] = nsx.hi;
+                sx_lo[i] = nsx.lo;
+                let (sq_hi, sq_lo) = two_prod(v, v);
+                let nsxx = Dd {
+                    hi: sxx_hi[i],
+                    lo: sxx_lo[i],
+                }
+                .add(Dd {
+                    hi: sq_hi,
+                    lo: sq_lo,
+                });
+                sxx_hi[i] = nsxx.hi;
+                sxx_lo[i] = nsxx.lo;
+                cum_ax[i] += v.abs();
+                cum_axx[i] += sq_hi.abs();
+                count[i] += 1;
+            }
+            let c_u = count[i];
+            if c_u < 2 {
+                if c_u == 0 {
+                    sx_hi[i] = 0.0;
+                    sx_lo[i] = 0.0;
+                    sxx_hi[i] = 0.0;
+                    sxx_lo[i] = 0.0;
+                    cum_ax[i] = 0.0;
+                    cum_axx[i] = 0.0;
+                }
+                row_out[i] = f64::NAN;
+                continue;
+            }
+            let c = c_u as f64;
+            let sx = Dd {
+                hi: sx_hi[i],
+                lo: sx_lo[i],
+            };
+            let sxx = Dd {
+                hi: sxx_hi[i],
+                lo: sxx_lo[i],
+            };
+            let term1 = sxx.mul_f64(c);
+            let term2 = sx.mul(sx);
+            let centered = term1.sub(term2);
+            let err_centered = (c * cum_axx[i] + 2.0 * sx.hi.abs() * cum_ax[i]) * (8.0 * w_unit)
+                + (term1.hi.abs() + term2.hi.abs()) * (8.0 * DD_UNIT);
+            let denom = c * (c - 1.0);
+            let cert = if centered.hi > err_centered && centered.hi > SAFE_MIN {
+                let var = centered.div_f64(denom);
+                let err_var = (err_centered + centered.hi * DD_UNIT) / denom;
+                if var.hi > err_var && var.hi > SAFE_MIN && var.hi < SAFE_MAX {
+                    let sd = var.sqrt();
+                    let err_sd = err_var / (2.0 * sd.hi) + sd.hi * (4.0 * DD_UNIT);
+                    certify_f64(sd, err_sd)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(val) = cert {
+                row_out[i] = val;
+            } else {
+                let start = r + 1 - w.min(r + 1);
+                let col_win = extract_col_window(&data, n_instr, i, start, r);
+                row_out[i] = exact_window_std(&col_win);
+            }
+        }
+    }
+    shape_panel(n_rows, n_instr, out)
+}
+
+/// Unified row-major certified 106-bit DD `ts_cov` / `ts_correlation` with exact fallback.
+pub(crate) fn panel_ts_bivariate(
+    x: ArrayView2<'_, f64>,
+    y: ArrayView2<'_, f64>,
+    w: usize,
+    corr: bool,
+) -> Array2<f64> {
+    let (n_rows, n_instr) = x.dim();
+    if n_rows == 0 || n_instr == 0 {
+        return shape_panel(n_rows, n_instr, Vec::new());
+    }
+    if x.dim() != y.dim() {
+        return Array2::from_elem((n_rows, n_instr), f64::NAN);
+    }
+    let dx_slice = contiguous_row_major(x);
+    let dy_slice = contiguous_row_major(y);
+    let w = w.max(1);
+    let w_unit = (w.min(n_rows) as f64 + 1.0) * DD_UNIT;
+    let mut out = vec![f64::NAN; n_rows * n_instr];
+    let mut sx_hi = vec![0.0_f64; n_instr];
+    let mut sx_lo = vec![0.0_f64; n_instr];
+    let mut sy_hi = vec![0.0_f64; n_instr];
+    let mut sy_lo = vec![0.0_f64; n_instr];
+    let mut sxy_hi = vec![0.0_f64; n_instr];
+    let mut sxy_lo = vec![0.0_f64; n_instr];
+    let mut sxx_hi = if corr {
+        vec![0.0_f64; n_instr]
+    } else {
+        Vec::new()
+    };
+    let mut sxx_lo = if corr {
+        vec![0.0_f64; n_instr]
+    } else {
+        Vec::new()
+    };
+    let mut syy_hi = if corr {
+        vec![0.0_f64; n_instr]
+    } else {
+        Vec::new()
+    };
+    let mut syy_lo = if corr {
+        vec![0.0_f64; n_instr]
+    } else {
+        Vec::new()
+    };
+    let mut cum_ax = vec![0.0_f64; n_instr];
+    let mut cum_ay = vec![0.0_f64; n_instr];
+    let mut cum_axy = vec![0.0_f64; n_instr];
+    let mut cum_axx = if corr {
+        vec![0.0_f64; n_instr]
+    } else {
+        Vec::new()
+    };
+    let mut cum_ayy = if corr {
+        vec![0.0_f64; n_instr]
+    } else {
+        Vec::new()
+    };
+    let mut count = vec![0_usize; n_instr];
+
+    for r in 0..n_rows {
+        let row_off = r * n_instr;
+        let rx = &dx_slice[row_off..row_off + n_instr];
+        let ry = &dy_slice[row_off..row_off + n_instr];
+        let row_out = &mut out[row_off..row_off + n_instr];
+        if r >= w {
+            let old_off = (r - w) * n_instr;
+            let ox_row = &dx_slice[old_off..old_off + n_instr];
+            let oy_row = &dy_slice[old_off..old_off + n_instr];
+            for i in 0..n_instr {
+                let ox = ox_row[i];
+                let oy = oy_row[i];
+                if !ox.is_nan() && !oy.is_nan() {
+                    let nsx = Dd {
+                        hi: sx_hi[i],
+                        lo: sx_lo[i],
+                    }
+                    .add_f64(-ox);
+                    sx_hi[i] = nsx.hi;
+                    sx_lo[i] = nsx.lo;
+                    let nsy = Dd {
+                        hi: sy_hi[i],
+                        lo: sy_lo[i],
+                    }
+                    .add_f64(-oy);
+                    sy_hi[i] = nsy.hi;
+                    sy_lo[i] = nsy.lo;
+                    let (p_xy, e_xy) = two_prod(ox, oy);
+                    let nsxy = Dd {
+                        hi: sxy_hi[i],
+                        lo: sxy_lo[i],
+                    }
+                    .sub(Dd { hi: p_xy, lo: e_xy });
+                    sxy_hi[i] = nsxy.hi;
+                    sxy_lo[i] = nsxy.lo;
+                    cum_ax[i] += ox.abs();
+                    cum_ay[i] += oy.abs();
+                    cum_axy[i] += p_xy.abs();
+                    if corr {
+                        let (p_xx, e_xx) = two_prod(ox, ox);
+                        let (p_yy, e_yy) = two_prod(oy, oy);
+                        let nsxx = Dd {
+                            hi: sxx_hi[i],
+                            lo: sxx_lo[i],
+                        }
+                        .sub(Dd { hi: p_xx, lo: e_xx });
+                        sxx_hi[i] = nsxx.hi;
+                        sxx_lo[i] = nsxx.lo;
+                        let nsyy = Dd {
+                            hi: syy_hi[i],
+                            lo: syy_lo[i],
+                        }
+                        .sub(Dd { hi: p_yy, lo: e_yy });
+                        syy_hi[i] = nsyy.hi;
+                        syy_lo[i] = nsyy.lo;
+                        cum_axx[i] += p_xx.abs();
+                        cum_ayy[i] += p_yy.abs();
+                    }
+                    count[i] -= 1;
+                }
+            }
+        }
+        for i in 0..n_instr {
+            let vx = rx[i];
+            let vy = ry[i];
+            if !vx.is_nan() && !vy.is_nan() {
+                let nsx = Dd {
+                    hi: sx_hi[i],
+                    lo: sx_lo[i],
+                }
+                .add_f64(vx);
+                sx_hi[i] = nsx.hi;
+                sx_lo[i] = nsx.lo;
+                let nsy = Dd {
+                    hi: sy_hi[i],
+                    lo: sy_lo[i],
+                }
+                .add_f64(vy);
+                sy_hi[i] = nsy.hi;
+                sy_lo[i] = nsy.lo;
+                let (p_xy, e_xy) = two_prod(vx, vy);
+                let nsxy = Dd {
+                    hi: sxy_hi[i],
+                    lo: sxy_lo[i],
+                }
+                .add(Dd { hi: p_xy, lo: e_xy });
+                sxy_hi[i] = nsxy.hi;
+                sxy_lo[i] = nsxy.lo;
+                cum_ax[i] += vx.abs();
+                cum_ay[i] += vy.abs();
+                cum_axy[i] += p_xy.abs();
+                if corr {
+                    let (p_xx, e_xx) = two_prod(vx, vx);
+                    let (p_yy, e_yy) = two_prod(vy, vy);
+                    let nsxx = Dd {
+                        hi: sxx_hi[i],
+                        lo: sxx_lo[i],
+                    }
+                    .add(Dd { hi: p_xx, lo: e_xx });
+                    sxx_hi[i] = nsxx.hi;
+                    sxx_lo[i] = nsxx.lo;
+                    let nsyy = Dd {
+                        hi: syy_hi[i],
+                        lo: syy_lo[i],
+                    }
+                    .add(Dd { hi: p_yy, lo: e_yy });
+                    syy_hi[i] = nsyy.hi;
+                    syy_lo[i] = nsyy.lo;
+                    cum_axx[i] += p_xx.abs();
+                    cum_ayy[i] += p_yy.abs();
+                }
+                count[i] += 1;
+            }
+            let c_u = count[i];
+            if c_u < 2 {
+                if c_u == 0 {
+                    sx_hi[i] = 0.0;
+                    sx_lo[i] = 0.0;
+                    sy_hi[i] = 0.0;
+                    sy_lo[i] = 0.0;
+                    sxy_hi[i] = 0.0;
+                    sxy_lo[i] = 0.0;
+                    cum_ax[i] = 0.0;
+                    cum_ay[i] = 0.0;
+                    cum_axy[i] = 0.0;
+                    if corr {
+                        sxx_hi[i] = 0.0;
+                        sxx_lo[i] = 0.0;
+                        syy_hi[i] = 0.0;
+                        syy_lo[i] = 0.0;
+                        cum_axx[i] = 0.0;
+                        cum_ayy[i] = 0.0;
+                    }
+                }
+                row_out[i] = f64::NAN;
+                continue;
+            }
+            let c = c_u as f64;
+            let sx = Dd {
+                hi: sx_hi[i],
+                lo: sx_lo[i],
+            };
+            let sy = Dd {
+                hi: sy_hi[i],
+                lo: sy_lo[i],
+            };
+            let sxy = Dd {
+                hi: sxy_hi[i],
+                lo: sxy_lo[i],
+            };
+            let t_xy1 = sxy.mul_f64(c);
+            let t_xy2 = sx.mul(sy);
+            let cross = t_xy1.sub(t_xy2);
+            let err_cross = (c * cum_axy[i] + sx.hi.abs() * cum_ay[i] + sy.hi.abs() * cum_ax[i])
+                * (8.0 * w_unit)
+                + (t_xy1.hi.abs() + t_xy2.hi.abs()) * (8.0 * DD_UNIT);
+            let cert = if !corr {
+                let denom = c * (c - 1.0);
+                let cov = cross.div_f64(denom);
+                let err_cov = (err_cross + cross.hi.abs() * DD_UNIT) / denom;
+                certify_f64(cov, err_cov)
+            } else {
+                let sxx = Dd {
+                    hi: sxx_hi[i],
+                    lo: sxx_lo[i],
+                };
+                let syy = Dd {
+                    hi: syy_hi[i],
+                    lo: syy_lo[i],
+                };
+                let t_xx1 = sxx.mul_f64(c);
+                let t_xx2 = sx.mul(sx);
+                let dx = t_xx1.sub(t_xx2);
+                let err_dx = (c * cum_axx[i] + 2.0 * sx.hi.abs() * cum_ax[i]) * (8.0 * w_unit)
+                    + (t_xx1.hi.abs() + t_xx2.hi.abs()) * (8.0 * DD_UNIT);
+                let t_yy1 = syy.mul_f64(c);
+                let t_yy2 = sy.mul(sy);
+                let dy = t_yy1.sub(t_yy2);
+                let err_dy = (c * cum_ayy[i] + 2.0 * sy.hi.abs() * cum_ay[i]) * (8.0 * w_unit)
+                    + (t_yy1.hi.abs() + t_yy2.hi.abs()) * (8.0 * DD_UNIT);
+                if dx.hi > err_dx * 4.0
+                    && dy.hi > err_dy * 4.0
+                    && dx.hi > SAFE_MIN
+                    && dy.hi > SAFE_MIN
+                    && dx.hi < SAFE_MAX
+                    && dy.hi < SAFE_MAX
+                {
+                    let dxy = dx.mul(dy);
+                    let err_dxy = dx.hi * err_dy + dy.hi * err_dx + dxy.hi * (4.0 * DD_UNIT);
+                    if dxy.hi > err_dxy * 4.0 && dxy.hi > SAFE_MIN && dxy.hi < SAFE_MAX {
+                        let denom = dxy.sqrt();
+                        let err_denom = err_dxy / (2.0 * denom.hi) + denom.hi * (4.0 * DD_UNIT);
+                        let res = cross.div(denom);
+                        if res.hi.abs() < 1.0 - 1e-12 {
+                            let err_r = (err_cross + res.hi.abs() * err_denom) / denom.hi
+                                + res.hi.abs() * (8.0 * DD_UNIT);
+                            certify_f64(res, err_r)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(val) = cert {
+                row_out[i] = val;
+            } else {
+                let start = r + 1 - w.min(r + 1);
+                let cx = extract_col_window(&dx_slice, n_instr, i, start, r);
+                let cy = extract_col_window(&dy_slice, n_instr, i, start, r);
+                row_out[i] = if corr {
+                    exact_window_corr(&cx, &cy)
+                } else {
+                    exact_window_cov(&cx, &cy)
+                };
+            }
+        }
+    }
+    shape_panel(n_rows, n_instr, out)
+}
+
+/// Unified row-major `ts_delay` directly on `ArrayView2` (zero column copy).
+pub(crate) fn panel_ts_delay(x: ArrayView2<'_, f64>, w: usize) -> Array2<f64> {
+    let (n_rows, n_instr) = x.dim();
+    if n_rows == 0 || n_instr == 0 {
+        return shape_panel(n_rows, n_instr, Vec::new());
+    }
+    let data = contiguous_row_major(x);
+    let w = w.max(1);
+    let mut out = vec![f64::NAN; n_rows * n_instr];
+    if w < n_rows {
+        let copy_len = (n_rows - w) * n_instr;
+        out[w * n_instr..w * n_instr + copy_len].copy_from_slice(&data[..copy_len]);
+    }
+    shape_panel(n_rows, n_instr, out)
+}
+
+/// Unified row-major `ts_delta` directly on `ArrayView2` (zero column copy).
+pub(crate) fn panel_ts_delta(x: ArrayView2<'_, f64>, w: usize) -> Array2<f64> {
+    let (n_rows, n_instr) = x.dim();
+    if n_rows == 0 || n_instr == 0 {
+        return shape_panel(n_rows, n_instr, Vec::new());
+    }
+    let data = contiguous_row_major(x);
+    let w = w.max(1);
+    let mut out = vec![f64::NAN; n_rows * n_instr];
+    for r in w..n_rows {
+        let cur = &data[r * n_instr..(r + 1) * n_instr];
+        let prev = &data[(r - w) * n_instr..(r - w + 1) * n_instr];
+        let dst = &mut out[r * n_instr..(r + 1) * n_instr];
+        for i in 0..n_instr {
+            dst[i] = cur[i] - prev[i];
+        }
+    }
+    shape_panel(n_rows, n_instr, out)
+}
+
+/// Unified row-major O(1)-per-cell `ts_count` directly on `ArrayView2`.
+pub(crate) fn panel_ts_count(x: ArrayView2<'_, f64>, w: usize) -> Array2<f64> {
+    let (n_rows, n_instr) = x.dim();
+    if n_rows == 0 || n_instr == 0 {
+        return shape_panel(n_rows, n_instr, Vec::new());
+    }
+    let data = contiguous_row_major(x);
+    let w = w.max(1);
+    let mut out = vec![0.0_f64; n_rows * n_instr];
+    let mut cnt = vec![0_usize; n_instr];
+    for r in 0..n_rows {
+        let row_off = r * n_instr;
+        let cur = &data[row_off..row_off + n_instr];
+        let dst = &mut out[row_off..row_off + n_instr];
+        if r >= w {
+            let old = &data[(r - w) * n_instr..(r - w + 1) * n_instr];
+            for i in 0..n_instr {
+                if !old[i].is_nan() {
+                    cnt[i] -= 1;
+                }
+            }
+        }
+        for i in 0..n_instr {
+            if !cur[i].is_nan() {
+                cnt[i] += 1;
+            }
+            dst[i] = cnt[i] as f64;
+        }
+    }
+    shape_panel(n_rows, n_instr, out)
+}
+
+/// Unified row-major `returns` (`x[t] / x[t-1] - 1`, NaN when `prev == 0.0` or NaN).
+pub(crate) fn panel_returns(x: ArrayView2<'_, f64>) -> Array2<f64> {
+    let (n_rows, n_instr) = x.dim();
+    if n_rows == 0 || n_instr == 0 {
+        return shape_panel(n_rows, n_instr, Vec::new());
+    }
+    let data = contiguous_row_major(x);
+    let mut out = vec![f64::NAN; n_rows * n_instr];
+    for r in 1..n_rows {
+        let cur = &data[r * n_instr..(r + 1) * n_instr];
+        let prev = &data[(r - 1) * n_instr..r * n_instr];
+        let dst = &mut out[r * n_instr..(r + 1) * n_instr];
+        for i in 0..n_instr {
+            let p = prev[i];
+            let c = cur[i];
+            dst[i] = if p.is_nan() || c.is_nan() || p == 0.0 {
+                f64::NAN
+            } else {
+                c / p - 1.0
+            };
+        }
+    }
+    shape_panel(n_rows, n_instr, out)
+}
+
+#[inline]
+fn exact_window_decay_linear(slice: &[f64], w: usize) -> f64 {
+    let m = slice.len();
+    let mut weighted = Vec::with_capacity(m);
+    for (j, &v) in slice.iter().enumerate() {
+        if v.is_nan() {
+            continue;
+        }
+        let Ok(weight) = u64::try_from(w - (m - 1 - j)) else {
+            return f64::NAN;
+        };
+        weighted.push((v, weight));
+    }
+    if weighted.is_empty() {
+        return f64::NAN;
+    }
+    if weighted.iter().any(|(value, _)| !value.is_finite()) {
+        let numerator: f64 = weighted
+            .iter()
+            .map(|(value, weight)| *value * (*weight as f64))
+            .sum();
+        let denominator: f64 = weighted.iter().map(|(_, weight)| *weight as f64).sum();
+        return numerator / denominator;
+    }
+    exact_finite_weighted_mean(&weighted)
+}
+
+/// Unified row-major O(1)-sliding certified Double-Double `ts_decay_linear` / `ts_wma`.
+///
+/// Tracks inductive running error bounds `(err_s, err_ws)` across every update
+/// (including `ws = ws - s` on zero/small rows, preventing unbounded O(r) drift
+/// after an expired dynamic-range spike) and periodically re-anchors `(s, ws)`
+/// from the active `w`-element window every `REANCHOR_INTERVAL` rows.
+/// Windows exceeding `2^52` bypass DD weight rounding and invoke the exact 35-limb
+/// superaccumulator directly.
+pub(crate) fn panel_ts_decay_linear(x: ArrayView2<'_, f64>, w: usize) -> Array2<f64> {
+    const REANCHOR_INTERVAL: usize = 4096;
+    const MAX_EXACT_DD_WEIGHT: usize = 1_usize << 52;
+    let (n_rows, n_instr) = x.dim();
+    if n_rows == 0 || n_instr == 0 {
+        return shape_panel(n_rows, n_instr, Vec::new());
+    }
+    let data = contiguous_row_major(x);
+    let w = w.max(1);
+    let mut out = vec![f64::NAN; n_rows * n_instr];
+    if w > MAX_EXACT_DD_WEIGHT {
+        for r in 0..n_rows {
+            let start = r + 1 - w.min(r + 1);
+            let row_out = &mut out[r * n_instr..(r + 1) * n_instr];
+            for i in 0..n_instr {
+                let col_win = extract_col_window(&data, n_instr, i, start, r);
+                row_out[i] = exact_window_decay_linear(&col_win, w);
+            }
+        }
+        return shape_panel(n_rows, n_instr, out);
+    }
+
+    let w_f = w as f64;
+    let w_u128 = w as u128;
+
+    let mut s_hi = vec![0.0_f64; n_instr];
+    let mut s_lo = vec![0.0_f64; n_instr];
+    let mut w_hi = vec![0.0_f64; n_instr];
+    let mut w_lo = vec![0.0_f64; n_instr];
+    let mut err_s = vec![0.0_f64; n_instr];
+    let mut err_ws = vec![0.0_f64; n_instr];
+    let mut cum_abs = vec![0.0_f64; n_instr];
+    let mut count = vec![0_u128; n_instr];
+    let mut den_sum = vec![0_u128; n_instr];
+
+    for r in 0..n_rows {
+        let row_off = r * n_instr;
+        let row_in = &data[row_off..row_off + n_instr];
+        let row_out = &mut out[row_off..row_off + n_instr];
+        let reanchor = r > 0 && r % REANCHOR_INTERVAL == 0;
+        if r >= w {
+            let old_in = &data[(r - w) * n_instr..(r - w + 1) * n_instr];
+            for i in 0..n_instr {
+                let old = old_in[i];
+                if !old.is_nan() {
+                    let prev_s = Dd {
+                        hi: s_hi[i],
+                        lo: s_lo[i],
+                    };
+                    let ns = prev_s.add_f64(-old);
+                    err_s[i] += (prev_s.hi.abs() + old.abs() + ns.hi.abs()) * (4.0 * DD_UNIT);
+                    s_hi[i] = ns.hi;
+                    s_lo[i] = ns.lo;
+
+                    let prev_w = Dd {
+                        hi: w_hi[i],
+                        lo: w_lo[i],
+                    };
+                    let nw = prev_w.add_f64(-old);
+                    err_ws[i] += (prev_w.hi.abs() + old.abs() + nw.hi.abs()) * (4.0 * DD_UNIT);
+                    w_hi[i] = nw.hi;
+                    w_lo[i] = nw.lo;
+
+                    cum_abs[i] += old.abs();
+                    count[i] -= 1;
+                    den_sum[i] -= 1;
+                }
+            }
+        }
+        for i in 0..n_instr {
+            let mut s = Dd {
+                hi: s_hi[i],
+                lo: s_lo[i],
+            };
+            let prev_w = Dd {
+                hi: w_hi[i],
+                lo: w_lo[i],
+            };
+            let mut ws = prev_w.sub(s);
+            let mut es = err_s[i];
+            let mut ews =
+                err_ws[i] + es + (prev_w.hi.abs() + s.hi.abs() + ws.hi.abs()) * (4.0 * DD_UNIT);
+            let mut d = den_sum[i] - count[i];
+            let v = row_in[i];
+            if !v.is_nan() {
+                let prev_s_abs = s.hi.abs();
+                s = s.add_f64(v);
+                es += (prev_s_abs + v.abs() + s.hi.abs()) * (4.0 * DD_UNIT);
+                let (p_hi, p_lo) = two_prod(v, w_f);
+                let prev_ws_abs = ws.hi.abs();
+                ws = ws.add(Dd { hi: p_hi, lo: p_lo });
+                ews += (prev_ws_abs + p_hi.abs() + ws.hi.abs()) * (4.0 * DD_UNIT);
+                cum_abs[i] += v.abs();
+                count[i] += 1;
+                d += w_u128;
+            }
+            if d == 0 {
+                s_hi[i] = 0.0;
+                s_lo[i] = 0.0;
+                w_hi[i] = 0.0;
+                w_lo[i] = 0.0;
+                err_s[i] = 0.0;
+                err_ws[i] = 0.0;
+                cum_abs[i] = 0.0;
+                den_sum[i] = 0;
+                row_out[i] = f64::NAN;
+                continue;
+            }
+            if reanchor {
+                let start = r + 1 - w.min(r + 1);
+                let m = r - start + 1;
+                let mut rs = Dd::zero();
+                let mut rws = Dd::zero();
+                let mut res = 0.0_f64;
+                let mut rews = 0.0_f64;
+                let mut rc = 0.0_f64;
+                for j in 0..m {
+                    let val = data[(start + j) * n_instr + i];
+                    if !val.is_nan() {
+                        let wt = (w - (m - 1 - j)) as f64;
+                        let ps = rs.hi.abs();
+                        rs = rs.add_f64(val);
+                        res += (ps + val.abs() + rs.hi.abs()) * (4.0 * DD_UNIT);
+                        let (ph, pl) = two_prod(val, wt);
+                        let pw = rws.hi.abs();
+                        rws = rws.add(Dd { hi: ph, lo: pl });
+                        rews += (pw + ph.abs() + rws.hi.abs()) * (4.0 * DD_UNIT);
+                        rc += val.abs();
+                    }
+                }
+                s = rs;
+                ws = rws;
+                es = res;
+                ews = rews;
+                cum_abs[i] = rc;
+            }
+            s_hi[i] = s.hi;
+            s_lo[i] = s.lo;
+            w_hi[i] = ws.hi;
+            w_lo[i] = ws.lo;
+            err_s[i] = es;
+            err_ws[i] = ews;
+            den_sum[i] = d;
+            if cum_abs[i] == 0.0 {
+                row_out[i] = 0.0;
+                continue;
+            }
+            let cert = if d <= (1_u128 << 53) {
+                let d_f = d as f64;
+                let q = ws.div_f64(d_f);
+                let total_err = ews + ws.hi.abs() * (2.0 * DD_UNIT);
+                certify_f64(q, total_err / d_f)
+            } else {
+                None
+            };
+            if let Some(val) = cert {
+                row_out[i] = val;
+            } else {
+                let start = r + 1 - w.min(r + 1);
+                let col_win = extract_col_window(&data, n_instr, i, start, r);
+                row_out[i] = exact_window_decay_linear(&col_win, w);
+            }
+        }
+    }
+    shape_panel(n_rows, n_instr, out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TsRegKind {
+    Slope,
+    Rsquare,
+    Resi,
+}
+
+#[inline]
+fn exact_window_regression(slice: &[f64], kind: TsRegKind) -> f64 {
+    let m = slice.len();
+    let mut moments = ExactDyadicBivariateMoments::default();
+    for (j, &v) in slice.iter().enumerate() {
+        if !v.is_nan() {
+            if v.is_infinite() {
+                return f64::NAN;
+            }
+            moments.push(&BigInt::from(j), &finite_binary_integer(v));
+        }
+    }
+    if moments.y.count < 2 {
+        return f64::NAN;
+    }
+    let dispersion_time = moments.x.centered_numerator();
+    if dispersion_time.is_zero() {
+        return f64::NAN;
+    }
+    let cross = moments.cross_numerator();
+    match kind {
+        TsRegKind::Slope => rounded_f64_from_big_ratio(&cross, &dispersion_time, -1074),
+        TsRegKind::Rsquare => {
+            let dispersion_response = moments.y.centered_numerator();
+            if dispersion_response.is_zero() {
+                return f64::NAN;
+            }
+            let num = BigInt::from_biguint(Sign::Plus, cross.magnitude() * cross.magnitude());
+            let den = &dispersion_time * &dispersion_response;
+            rounded_f64_from_big_ratio(&num, &den, 0)
+        }
+        TsRegKind::Resi => {
+            let cur = slice[m - 1];
+            if cur.is_nan() {
+                return f64::NAN;
+            }
+            let count = BigUint::from(moments.y.count);
+            let count_int = BigInt::from(moments.y.count);
+            let disp_t_int = BigInt::from_biguint(Sign::Plus, dispersion_time.clone());
+            let current = finite_binary_integer(cur);
+            let centered_cur_t = &count_int * BigInt::from(m - 1) - &moments.x.sum;
+            let res_num = &count_int * &disp_t_int * current
+                - &disp_t_int * &moments.y.sum
+                - &cross * centered_cur_t;
+            let res_den = count * dispersion_time;
+            rounded_f64_from_big_ratio(&res_num, &res_den, -1074)
+        }
+    }
+}
+
+/// Unified row-major O(1)-sliding certified Double-Double `ts_slope` / `ts_rsquare` / `ts_resi`.
+pub(crate) fn panel_ts_regression(
+    x: ArrayView2<'_, f64>,
+    w: usize,
+    kind: TsRegKind,
+) -> Array2<f64> {
+    let (n_rows, n_instr) = x.dim();
+    if n_rows == 0 || n_instr == 0 {
+        return shape_panel(n_rows, n_instr, Vec::new());
+    }
+    let data = contiguous_row_major(x);
+    let w = w.max(1);
+    let w_unit = (w.min(n_rows) as f64 + 1.0) * DD_UNIT;
+    let need_syy = kind == TsRegKind::Rsquare;
+
+    let mut out = vec![f64::NAN; n_rows * n_instr];
+    let mut count = vec![0_usize; n_instr];
+    let mut st = vec![0_u128; n_instr];
+    let mut stt = vec![0_u128; n_instr];
+    let mut sy_hi = vec![0.0_f64; n_instr];
+    let mut sy_lo = vec![0.0_f64; n_instr];
+    let mut sty_hi = vec![0.0_f64; n_instr];
+    let mut sty_lo = vec![0.0_f64; n_instr];
+    let mut syy_hi = if need_syy {
+        vec![0.0_f64; n_instr]
+    } else {
+        Vec::new()
+    };
+    let mut syy_lo = if need_syy {
+        vec![0.0_f64; n_instr]
+    } else {
+        Vec::new()
+    };
+    let mut cum_ay = vec![0.0_f64; n_instr];
+    let mut cum_aty = vec![0.0_f64; n_instr];
+    let mut cum_ayy = if need_syy {
+        vec![0.0_f64; n_instr]
+    } else {
+        Vec::new()
+    };
+
+    for r in 0..n_rows {
+        let row_off = r * n_instr;
+        let row_in = &data[row_off..row_off + n_instr];
+        let row_out = &mut out[row_off..row_off + n_instr];
+        let r_u = r as u128;
+        let r_f = r as f64;
+        if r >= w {
+            let old_r = r - w;
+            let old_u = old_r as u128;
+            let old_f = old_r as f64;
+            let old_in = &data[old_r * n_instr..(old_r + 1) * n_instr];
+            for i in 0..n_instr {
+                let oy = old_in[i];
+                if !oy.is_nan() {
+                    count[i] -= 1;
+                    st[i] -= old_u;
+                    stt[i] -= old_u * old_u;
+                    let nsy = Dd {
+                        hi: sy_hi[i],
+                        lo: sy_lo[i],
+                    }
+                    .add_f64(-oy);
+                    sy_hi[i] = nsy.hi;
+                    sy_lo[i] = nsy.lo;
+                    let (p_hi, p_lo) = two_prod(old_f, oy);
+                    let nsty = Dd {
+                        hi: sty_hi[i],
+                        lo: sty_lo[i],
+                    }
+                    .sub(Dd { hi: p_hi, lo: p_lo });
+                    sty_hi[i] = nsty.hi;
+                    sty_lo[i] = nsty.lo;
+                    cum_ay[i] += oy.abs();
+                    cum_aty[i] += p_hi.abs();
+                    if need_syy {
+                        let (q_hi, q_lo) = two_prod(oy, oy);
+                        let nsyy = Dd {
+                            hi: syy_hi[i],
+                            lo: syy_lo[i],
+                        }
+                        .sub(Dd { hi: q_hi, lo: q_lo });
+                        syy_hi[i] = nsyy.hi;
+                        syy_lo[i] = nsyy.lo;
+                        cum_ayy[i] += q_hi.abs();
+                    }
+                }
+            }
+        }
+        for i in 0..n_instr {
+            let vy = row_in[i];
+            if !vy.is_nan() {
+                count[i] += 1;
+                st[i] += r_u;
+                stt[i] += r_u * r_u;
+                let nsy = Dd {
+                    hi: sy_hi[i],
+                    lo: sy_lo[i],
+                }
+                .add_f64(vy);
+                sy_hi[i] = nsy.hi;
+                sy_lo[i] = nsy.lo;
+                let (p_hi, p_lo) = two_prod(r_f, vy);
+                let nsty = Dd {
+                    hi: sty_hi[i],
+                    lo: sty_lo[i],
+                }
+                .add(Dd { hi: p_hi, lo: p_lo });
+                sty_hi[i] = nsty.hi;
+                sty_lo[i] = nsty.lo;
+                cum_ay[i] += vy.abs();
+                cum_aty[i] += p_hi.abs();
+                if need_syy {
+                    let (q_hi, q_lo) = two_prod(vy, vy);
+                    let nsyy = Dd {
+                        hi: syy_hi[i],
+                        lo: syy_lo[i],
+                    }
+                    .add(Dd { hi: q_hi, lo: q_lo });
+                    syy_hi[i] = nsyy.hi;
+                    syy_lo[i] = nsyy.lo;
+                    cum_ayy[i] += q_hi.abs();
+                }
+            }
+            let c_u = count[i];
+            if c_u < 2 {
+                if c_u == 0 {
+                    st[i] = 0;
+                    stt[i] = 0;
+                    sy_hi[i] = 0.0;
+                    sy_lo[i] = 0.0;
+                    sty_hi[i] = 0.0;
+                    sty_lo[i] = 0.0;
+                    cum_ay[i] = 0.0;
+                    cum_aty[i] = 0.0;
+                    if need_syy {
+                        syy_hi[i] = 0.0;
+                        syy_lo[i] = 0.0;
+                        cum_ayy[i] = 0.0;
+                    }
+                }
+                row_out[i] = f64::NAN;
+                continue;
+            }
+            if kind == TsRegKind::Resi && vy.is_nan() {
+                row_out[i] = f64::NAN;
+                continue;
+            }
+            let disp_t_u = (c_u as u128) * stt[i] - st[i] * st[i];
+            if disp_t_u == 0 {
+                row_out[i] = f64::NAN;
+                continue;
+            }
+            let c = c_u as f64;
+            let disp_t = dd_from_u128(disp_t_u);
+            let st_dd = dd_from_u128(st[i]);
+            let sy = Dd {
+                hi: sy_hi[i],
+                lo: sy_lo[i],
+            };
+            let sty = Dd {
+                hi: sty_hi[i],
+                lo: sty_lo[i],
+            };
+            let t1 = sty.mul_f64(c);
+            let t2 = sy.mul(st_dd);
+            let cross = t1.sub(t2);
+            let err_cross = (c * cum_aty[i] + st_dd.hi * cum_ay[i]) * (8.0 * w_unit)
+                + (t1.hi.abs() + t2.hi.abs()) * (8.0 * DD_UNIT);
+
+            let cert = match kind {
+                TsRegKind::Slope => {
+                    let sl = cross.div(disp_t);
+                    let err_sl = err_cross / disp_t.hi + sl.hi.abs() * (8.0 * DD_UNIT);
+                    certify_f64(sl, err_sl)
+                }
+                TsRegKind::Rsquare => {
+                    let syy = Dd {
+                        hi: syy_hi[i],
+                        lo: syy_lo[i],
+                    };
+                    let y1 = syy.mul_f64(c);
+                    let y2 = sy.mul(sy);
+                    let disp_y = y1.sub(y2);
+                    let err_dy = (c * cum_ayy[i] + 2.0 * sy.hi.abs() * cum_ay[i]) * (8.0 * w_unit)
+                        + (y1.hi.abs() + y2.hi.abs()) * (8.0 * DD_UNIT);
+                    if disp_y.hi > err_dy * 4.0 && disp_y.hi > SAFE_MIN && disp_y.hi < SAFE_MAX {
+                        let num = cross.mul(cross);
+                        let err_num = 2.0 * cross.hi.abs() * err_cross
+                            + err_cross * err_cross
+                            + num.hi * (4.0 * DD_UNIT);
+                        let den = disp_t.mul(disp_y);
+                        let err_den = disp_t.hi * err_dy + den.hi * (4.0 * DD_UNIT);
+                        if den.hi > err_den * 4.0 && den.hi > SAFE_MIN && den.hi < SAFE_MAX {
+                            let r2 = num.div(den);
+                            if r2.hi > 1e-12 && r2.hi < 1.0 - 1e-12 {
+                                let err_r2 =
+                                    (err_num + r2.hi * err_den) / den.hi + r2.hi * (8.0 * DD_UNIT);
+                                certify_f64(r2, err_r2)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                TsRegKind::Resi => {
+                    let centered_t = dd_from_i128((c_u as i128) * (r as i128) - (st[i] as i128));
+                    let y_part = Dd::from_f64(vy).mul_f64(c).sub(sy);
+                    let term_a = disp_t.mul(y_part);
+                    let term_b = cross.mul(centered_t);
+                    let res_num = term_a.sub(term_b);
+                    let err_y = cum_ay[i] * (4.0 * w_unit) + y_part.hi.abs() * (4.0 * DD_UNIT);
+                    let err_num = disp_t.hi * err_y
+                        + centered_t.hi.abs() * err_cross
+                        + (term_a.hi.abs() + term_b.hi.abs()) * (8.0 * DD_UNIT);
+                    let res_den = disp_t.mul_f64(c);
+                    let res = res_num.div(res_den);
+                    let err_res = err_num / res_den.hi + res.hi.abs() * (8.0 * DD_UNIT);
+                    certify_f64(res, err_res)
+                }
+            };
+            if let Some(val) = cert {
+                row_out[i] = val;
+            } else {
+                let start = r + 1 - w.min(r + 1);
+                let col_win = extract_col_window(&data, n_instr, i, start, r);
+                row_out[i] = exact_window_regression(&col_win, kind);
+            }
+        }
+    }
+    shape_panel(n_rows, n_instr, out)
+}
+
+/// Column-blocked parallel helper (`BLOCK = 64`) for stateful rolling column kernels.
+fn eval_column_blocks<F>(x: ArrayView2<'_, f64>, col_fn: F) -> Array2<f64>
+where
+    F: Fn(&[f64], &mut [f64]) + Sync + Send,
+{
+    use rayon::prelude::*;
+
+    let (n_rows, n_instr) = x.dim();
+    if n_rows == 0 || n_instr == 0 {
+        return shape_panel(n_rows, n_instr, Vec::new());
+    }
+    let data = contiguous_row_major(x);
+    let data_ref: &[f64] = &data;
+    const BLOCK: usize = 64;
+    let n_blocks = n_instr.div_ceil(BLOCK);
+    let run_block = |b: usize| -> (usize, usize, Vec<f64>) {
+        let c0 = b * BLOCK;
+        let b_len = (n_instr - c0).min(BLOCK);
+        let mut col_in = vec![0.0_f64; b_len * n_rows];
+        for r in 0..n_rows {
+            let src = &data_ref[r * n_instr + c0..r * n_instr + c0 + b_len];
+            for j in 0..b_len {
+                col_in[j * n_rows + r] = src[j];
+            }
+        }
+        let mut col_out = vec![f64::NAN; n_rows];
+        let mut row_block = vec![f64::NAN; n_rows * b_len];
+        for j in 0..b_len {
+            let src_col = &col_in[j * n_rows..(j + 1) * n_rows];
+            col_fn(src_col, &mut col_out);
+            for r in 0..n_rows {
+                row_block[r * b_len + j] = col_out[r];
+            }
+        }
+        (c0, b_len, row_block)
+    };
+
+    let blocks: Vec<(usize, usize, Vec<f64>)> = if n_rows * n_instr >= 50_000 && n_blocks >= 2 {
+        (0..n_blocks).into_par_iter().map(run_block).collect()
+    } else {
+        (0..n_blocks).map(run_block).collect()
+    };
+
+    let mut out = vec![f64::NAN; n_rows * n_instr];
+    for (c0, b_len, row_block) in blocks {
+        for r in 0..n_rows {
+            out[r * n_instr + c0..r * n_instr + c0 + b_len]
+                .copy_from_slice(&row_block[r * b_len..(r + 1) * b_len]);
+        }
+    }
+    shape_panel(n_rows, n_instr, out)
+}
+
+/// Canonical O(T) monotone-deque 1D rolling extrema / rightmost-tie arg-offset kernel.
+fn monotone_deque_1d(col: &[f64], out: &mut [f64], w: usize, is_max: bool, return_offset: bool) {
+    use std::collections::VecDeque;
+
+    let w = w.max(1);
+    let mut dq: VecDeque<(usize, f64)> = VecDeque::with_capacity(w.min(col.len()) + 1);
+    for (r, &v) in col.iter().enumerate() {
+        if let Some(&(front_idx, _)) = dq.front()
+            && front_idx + w <= r
+        {
+            dq.pop_front();
+        }
+        if !v.is_nan() {
+            if is_max {
+                while let Some(&(_, back_v)) = dq.back() {
+                    if back_v <= v {
+                        dq.pop_back();
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                while let Some(&(_, back_v)) = dq.back() {
+                    if back_v >= v {
+                        dq.pop_back();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            dq.push_back((r, v));
+        }
+        out[r] = dq.front().map_or(
+            f64::NAN,
+            |&(idx, val)| {
+                if return_offset { (r - idx) as f64 } else { val }
+            },
+        );
+    }
+}
+
+/// Unified O(T * N) monotone-deque `ts_min` / `ts_max`.
+pub(crate) fn panel_ts_min_max(x: ArrayView2<'_, f64>, w: usize, is_max: bool) -> Array2<f64> {
+    eval_column_blocks(x, |col, out| monotone_deque_1d(col, out, w, is_max, false))
+}
+
+/// Unified O(T * N) monotone-deque `ts_argmax` / `ts_argmin` (rightmost tie wins).
+pub(crate) fn panel_ts_argmax_argmin(
+    x: ArrayView2<'_, f64>,
+    w: usize,
+    is_max: bool,
+) -> Array2<f64> {
+    eval_column_blocks(x, |col, out| monotone_deque_1d(col, out, w, is_max, true))
+}
+
+/// Unified zero-per-cell-allocation dual-regime `ts_quantile` / `ts_median`.
+pub(crate) fn panel_ts_quantile(x: ArrayView2<'_, f64>, w: usize, q: f64) -> Array2<f64> {
+    let (n_rows, n_instr) = x.dim();
+    if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+        return Array2::from_elem((n_rows, n_instr), f64::NAN);
+    }
+    let w = w.max(1);
+    eval_column_blocks(x, |col, out| {
+        let n_col = col.len();
+        if w <= 128 {
+            // FIFO-stable sorted sliding window in L1 cache: pushing at upper_bound (`<=`)
+            // and evicting at lower_bound (`<`) preserves exact insertion order of equal
+            // values (including `-0.0` vs `+0.0`), matching `stable_numeric_sort` bit-for-bit.
+            let mut sorted: Vec<f64> = Vec::with_capacity(w);
+            for r in 0..n_col {
+                if r >= w {
+                    let old = col[r - w];
+                    if !old.is_nan() {
+                        let evict_pos = sorted.partition_point(|&u| u < old);
+                        if evict_pos < sorted.len() {
+                            sorted.remove(evict_pos);
+                        }
+                    }
+                }
+                let v = col[r];
+                if !v.is_nan() {
+                    let ins_pos = sorted.partition_point(|&u| u <= v);
+                    sorted.insert(ins_pos, v);
+                }
+                let m = sorted.len();
+                if m == 0 {
+                    out[r] = f64::NAN;
+                } else if m == 1 {
+                    out[r] = sorted[0];
+                } else {
+                    let pos = q * (m as f64 - 1.0);
+                    let lo = pos.floor() as usize;
+                    let hi = pos.ceil() as usize;
+                    out[r] = if lo == hi {
+                        sorted[lo]
+                    } else {
+                        interpolate_finite(sorted[lo], sorted[hi], pos - lo as f64)
+                    };
+                }
+            }
+        } else {
+            let mut buf: Vec<f64> = Vec::with_capacity(w);
+            for r in 0..n_col {
+                let start = r + 1 - w.min(r + 1);
+                buf.clear();
+                for &v in &col[start..=r] {
+                    if !v.is_nan() {
+                        buf.push(v);
+                    }
+                }
+                let m = buf.len();
+                if m == 0 {
+                    out[r] = f64::NAN;
+                } else if m == 1 {
+                    out[r] = buf[0];
+                } else {
+                    stable_numeric_sort(&mut buf);
+                    let pos = q * (m as f64 - 1.0);
+                    let lo = pos.floor() as usize;
+                    let hi = pos.ceil() as usize;
+                    out[r] = if lo == hi {
+                        buf[lo]
+                    } else {
+                        interpolate_finite(buf[lo], buf[hi], pos - lo as f64)
+                    };
+                }
+            }
+        }
+    })
+}
+
+/// Unified column-blocked parallel `ts_skew` / `ts_kurt`.
+pub(crate) fn panel_ts_skew_kurt(
+    x: ArrayView2<'_, f64>,
+    w: usize,
+    min_samples: usize,
+    is_kurt: bool,
+) -> Array2<f64> {
+    eval_column_blocks(x, |col, out| {
+        if is_kurt {
+            ts_kurt_into(col, out, w, min_samples);
+        } else {
+            ts_skew_into(col, out, w, min_samples);
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Specialized per-column ts family
 // ---------------------------------------------------------------------------
 
 /// Complete-window mean absolute deviation around one current rounded mean.
 /// Each subtraction rounds before its absolute value enters the exact mean.
-pub fn ts_mad(x: &[f64], w: usize) -> Vec<f64> {
+pub(crate) fn ts_mad(x: &[f64], w: usize) -> Vec<f64> {
     windowed(x, w, w, |window| {
         let center = exact_finite_mean(window);
         let deviations = window
@@ -248,38 +1620,7 @@ pub fn ts_mad(x: &[f64], w: usize) -> Vec<f64> {
     })
 }
 
-pub fn ts_mean(x: &[f64], w: usize) -> Vec<f64> {
-    exact_rolling_total(x, w, true)
-}
-pub fn ts_sum(x: &[f64], w: usize) -> Vec<f64> {
-    exact_rolling_total(x, w, false)
-}
-
-/// Expire exact dyadic values instead of rescanning each finite window.
-fn exact_rolling_total(x: &[f64], w: usize, mean: bool) -> Vec<f64> {
-    if x.iter().any(|value| value.is_infinite()) {
-        return windowed(x, w, 1, if mean { nanmean } else { nansum });
-    }
-    crate::numerics::dd::certified_rolling_total(x, w, mean)
-}
-pub fn ts_count(x: &[f64], w: usize) -> Vec<f64> {
-    windowed(x, w, 0, |win| {
-        win.iter().filter(|v| !v.is_nan()).count() as f64
-    })
-}
-pub fn ts_std(x: &[f64], w: usize) -> Vec<f64> {
-    if x.iter().any(|value| value.is_infinite()) {
-        return windowed(x, w, 2, nanstd);
-    }
-    crate::numerics::dd::certified_rolling_std(x, w)
-}
-pub fn ts_max(x: &[f64], w: usize) -> Vec<f64> {
-    windowed(x, w, 1, nanmax)
-}
-pub fn ts_min(x: &[f64], w: usize) -> Vec<f64> {
-    windowed(x, w, 1, nanmin)
-}
-pub fn ts_rank(x: &[f64], w: usize) -> Vec<f64> {
+pub(crate) fn ts_rank(x: &[f64], w: usize) -> Vec<f64> {
     windowed(x, w, 1, |win| {
         let n = win.iter().filter(|v| !v.is_nan()).count();
         if n == 0 {
@@ -295,67 +1636,6 @@ pub fn ts_rank(x: &[f64], w: usize) -> Vec<f64> {
         let rank = avg_rank_of_window(win, value);
         (rank - 1.0) / (n as f64 - 1.0)
     })
-}
-pub fn ts_argmax(x: &[f64], w: usize) -> Vec<f64> {
-    windowed(x, w, 1, |win| {
-        let n = win.len();
-        let mut best = f64::NEG_INFINITY;
-        let mut best_idx = 0usize;
-        for (j, v) in win.iter().enumerate() {
-            if v.is_nan() {
-                continue;
-            }
-            // Ties: take the most recent (rightmost) extreme.
-            if !v.is_nan() && (*v >= best || best.is_nan()) {
-                best = *v;
-                best_idx = j;
-            }
-        }
-        if best.is_nan() || best == f64::NEG_INFINITY {
-            return f64::NAN;
-        }
-        (n - 1 - best_idx) as f64
-    })
-}
-pub fn ts_argmin(x: &[f64], w: usize) -> Vec<f64> {
-    windowed(x, w, 1, |win| {
-        let n = win.len();
-        let mut best = f64::INFINITY;
-        let mut best_idx = 0usize;
-        for (j, v) in win.iter().enumerate() {
-            if v.is_nan() {
-                continue;
-            }
-            if *v <= best || best.is_infinite() {
-                best = *v;
-                best_idx = j;
-            }
-        }
-        if best.is_nan() || best == f64::INFINITY {
-            return f64::NAN;
-        }
-        (n - 1 - best_idx) as f64
-    })
-}
-pub fn ts_delta(x: &[f64], w: usize) -> Vec<f64> {
-    let w = w.max(1);
-    let n = x.len();
-    (0..n)
-        .map(|i| {
-            if i < w || x[i - w].is_nan() || x[i].is_nan() {
-                f64::NAN
-            } else {
-                x[i] - x[i - w]
-            }
-        })
-        .collect()
-}
-pub fn ts_delay(x: &[f64], w: usize) -> Vec<f64> {
-    let w = w.max(1);
-    let n = x.len();
-    (0..n)
-        .map(|i| if i < w { f64::NAN } else { x[i - w] })
-        .collect()
 }
 
 fn multiply_dynamic_limbs(limbs: &mut Vec<u64>, factor: u64) {
@@ -589,7 +1869,7 @@ fn exact_sma_step(alpha: f64, current: f64, previous: f64) -> f64 {
     }
 }
 
-fn finite_product(values: &[f64]) -> f64 {
+pub(crate) fn finite_product(values: &[f64]) -> f64 {
     let negative = values
         .iter()
         .fold(false, |sign, value| sign ^ value.is_sign_negative());
@@ -693,7 +1973,7 @@ impl ExactSlidingProduct {
     }
 }
 
-pub fn ts_product(x: &[f64], w: usize) -> Vec<f64> {
+pub(crate) fn ts_product(x: &[f64], w: usize) -> Vec<f64> {
     if w >= x.len() {
         // Nothing expires in this query. Keep the exact significand product
         // across prefixes instead of rebuilding it for every output row.
@@ -754,7 +2034,7 @@ pub fn ts_product(x: &[f64], w: usize) -> Vec<f64> {
 }
 
 #[cfg(test)]
-pub fn ts_product_sliding_reference(x: &[f64], w: usize) -> Vec<f64> {
+pub(crate) fn ts_product_sliding_reference(x: &[f64], w: usize) -> Vec<f64> {
     // Retained pre-optimization implementation, used only by genuine-input
     // regression checks to detect changes in window or rounding behavior.
     windowed(x, w, 1, |win| {
@@ -836,222 +2116,17 @@ fn paired_ols(y: &[f64], x: &[f64], w: usize, coefficient: PairedOlsCoefficient)
     output
 }
 
-pub fn ts_ols_slope(y: &[f64], x: &[f64], w: usize) -> Vec<f64> {
+pub(crate) fn ts_ols_slope(y: &[f64], x: &[f64], w: usize) -> Vec<f64> {
     paired_ols(y, x, w, PairedOlsCoefficient::Slope)
 }
 
-pub fn ts_ols_intercept(y: &[f64], x: &[f64], w: usize) -> Vec<f64> {
+pub(crate) fn ts_ols_intercept(y: &[f64], x: &[f64], w: usize) -> Vec<f64> {
     paired_ols(y, x, w, PairedOlsCoefficient::Intercept)
 }
 
-#[derive(Clone, Copy)]
-pub enum CsOlsOutput {
-    Slope,
-    Intercept,
-    Fitted,
-    Residual,
-}
-
-/// Current paired OLS, rounding only the requested complete output (CR-108).
-pub fn cs_paired_ols(y: &[f64], x: &[f64], selected: CsOlsOutput) -> Vec<f64> {
-    assert_eq!(
-        y.len(),
-        x.len(),
-        "paired OLS requires identical input lengths"
-    );
-    assert!(
-        y.iter().chain(x).all(|v| v.is_finite() || v.is_nan()),
-        "paired OLS private inputs must be finite or Missing"
-    );
-    let mut moments = ExactDyadicBivariateMoments::default();
-    for (&y, &x) in y.iter().zip(x) {
-        if y.is_finite() && x.is_finite() {
-            moments.push(&finite_binary_integer(x), &finite_binary_integer(y));
-        }
-    }
-    if moments.x.count < 2 {
-        return vec![f64::NAN; y.len()];
-    }
-    let denominator = moments.x.centered_numerator();
-    if denominator.is_zero() {
-        return vec![f64::NAN; y.len()];
-    }
-    let cross = moments.cross_numerator();
-    if matches!(selected, CsOlsOutput::Slope) {
-        return vec![rounded_f64_from_big_ratio(&cross, &denominator, 0); y.len()];
-    }
-    let intercept_numerator =
-        &moments.y.sum * BigInt::from(denominator.clone()) - &cross * &moments.x.sum;
-    let count = BigUint::from(moments.x.count);
-    let denominator = count * denominator;
-    if matches!(selected, CsOlsOutput::Intercept) {
-        return vec![
-            rounded_f64_from_big_ratio(&intercept_numerator, &denominator, -1074);
-            y.len()
-        ];
-    }
-    let slope_numerator = BigInt::from(moments.x.count) * cross;
-    let response_multiplier = BigInt::from(denominator.clone());
-    y.iter()
-        .zip(x)
-        .map(|(&y, &x)| {
-            if !x.is_finite() || (matches!(selected, CsOlsOutput::Residual) && !y.is_finite()) {
-                return f64::NAN;
-            }
-            let fitted_numerator =
-                &intercept_numerator + &slope_numerator * finite_binary_integer(x);
-            let numerator = if matches!(selected, CsOlsOutput::Residual) {
-                &response_multiplier * finite_binary_integer(y) - fitted_numerator
-            } else {
-                fitted_numerator
-            };
-            rounded_f64_from_big_ratio(&numerator, &denominator, -1074)
-        })
-        .collect()
-}
-
-pub fn ts_cov(x: &[f64], y: &[f64], w: usize) -> Vec<f64> {
-    let w = w.max(1);
-    let n = x.len().min(y.len());
-    if x[..n]
-        .iter()
-        .zip(&y[..n])
-        .all(|(x, y)| x.is_nan() || y.is_nan() || (x.is_finite() && y.is_finite()))
-    {
-        return crate::numerics::dd::certified_rolling_bivariate(&x[..n], &y[..n], w, false);
-    }
-    (0..n)
-        .map(|i| {
-            let start = i + 1 - w.min(i + 1);
-            let xs = &x[start..=i];
-            let ys = &y[start..=i];
-            let mut px = Vec::new();
-            let mut py = Vec::new();
-            for j in 0..xs.len() {
-                if !xs[j].is_nan() && !ys[j].is_nan() {
-                    px.push(xs[j]);
-                    py.push(ys[j]);
-                }
-            }
-            if px.len() < 2 {
-                f64::NAN
-            } else if px.iter().all(|value| value.is_finite())
-                && py.iter().all(|value| value.is_finite())
-            {
-                let mut moments = ExactDyadicBivariateMoments::default();
-                for (x, y) in px.iter().zip(&py) {
-                    moments.push(&finite_binary_integer(*x), &finite_binary_integer(*y));
-                }
-                let count = BigUint::from(px.len());
-                let denominator = &count * BigUint::from(px.len() - 1);
-                rounded_f64_from_big_ratio(&moments.cross_numerator(), &denominator, -2148)
-            } else {
-                // Covariance is translation invariant. Always center before
-                // scaling: a finite raw Welford result can still be badly
-                // rounded when a large common offset hides the deviations.
-                let (normalized_x, difference_x, coordinate_x) = normalized_centered(&px);
-                let (normalized_y, difference_y, coordinate_y) = normalized_centered(&py);
-                if difference_x == 0.0 || difference_y == 0.0 {
-                    return 0.0;
-                }
-                let normalized = sample_covariance(&normalized_x, &normalized_y);
-                if normalized == 0.0 {
-                    0.0
-                } else {
-                    finite_product(&[
-                        normalized,
-                        difference_x,
-                        coordinate_x,
-                        difference_y,
-                        coordinate_y,
-                    ])
-                }
-            }
-        })
-        .collect()
-}
-pub fn ts_corr(x: &[f64], y: &[f64], w: usize) -> Vec<f64> {
-    let w = w.max(1);
-    let n = x.len().min(y.len());
-    if x[..n]
-        .iter()
-        .zip(&y[..n])
-        .all(|(x, y)| x.is_nan() || y.is_nan() || (x.is_finite() && y.is_finite()))
-    {
-        return crate::numerics::dd::certified_rolling_bivariate(&x[..n], &y[..n], w, true);
-    }
-    (0..n)
-        .map(|i| {
-            let start = i + 1 - w.min(i + 1);
-            let mut px = Vec::new();
-            let mut py = Vec::new();
-            for j in start..=i {
-                if !x[j].is_nan() && !y[j].is_nan() {
-                    px.push(x[j]);
-                    py.push(y[j]);
-                }
-            }
-            if px.len() < 2 {
-                return f64::NAN;
-            }
-            if px.iter().all(|value| value.is_finite()) && py.iter().all(|value| value.is_finite())
-            {
-                let mut moments = ExactDyadicBivariateMoments::default();
-                for (x, y) in px.iter().zip(&py) {
-                    moments.push(&finite_binary_integer(*x), &finite_binary_integer(*y));
-                }
-                let dispersion_x = moments.x.centered_numerator();
-                let dispersion_y = moments.y.centered_numerator();
-                if dispersion_x.is_zero() || dispersion_y.is_zero() {
-                    return f64::NAN;
-                }
-                let cross = moments.cross_numerator();
-                if cross.is_zero() {
-                    return 0.0;
-                }
-                let numerator = cross.magnitude() * cross.magnitude();
-                let denominator = dispersion_x * dispersion_y;
-                return rounded_f64_from_big_sqrt_ratio(
-                    &numerator,
-                    &denominator,
-                    0,
-                    cross.is_negative(),
-                );
-            }
-            let (normalized_x, difference_x, _) = normalized_centered(&px);
-            let (normalized_y, difference_y, _) = normalized_centered(&py);
-            if difference_x == 0.0 || difference_y == 0.0 {
-                return f64::NAN;
-            }
-            let mx = nanmean(&normalized_x);
-            let my = nanmean(&normalized_y);
-            let mut sxy = 0.0;
-            let mut sxx = 0.0;
-            let mut syy = 0.0;
-            for (a, b) in normalized_x.iter().zip(&normalized_y) {
-                let dx = a - mx;
-                let dy = b - my;
-                sxy += dx * dy;
-                sxx += dx * dx;
-                syy += dy * dy;
-            }
-            let den = sxx.sqrt() * syy.sqrt();
-            if den == 0.0 {
-                f64::NAN
-            } else {
-                let corr = sxy / den;
-                if (corr.abs() - 1.0).abs() <= 4.0 * f64::EPSILON {
-                    corr.signum()
-                } else {
-                    corr.clamp(-1.0, 1.0)
-                }
-            }
-        })
-        .collect()
-}
 /// Select inclusive descending-score prefixes by exact binary64 mass, then
 /// return endpoint membership or an oldest-first rounded payload sum (A-25).
-pub fn ts_mass_selection(
+pub(crate) fn ts_mass_selection(
     score: &[f64],
     mass: &[f64],
     payload: Option<&[f64]>,
@@ -1104,228 +2179,16 @@ pub fn ts_mass_selection(
     result
 }
 
-pub fn ts_quantile(x: &[f64], w: usize, q: f64) -> Vec<f64> {
-    windowed(x, w, 1, |win| nanquantile(win, q))
-}
-/// OLS slope / R² / current residual on window-relative time index.
-pub fn ts_regression(x: &[f64], w: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let w = w.max(1);
-    let n = x.len();
-    let mut slope = vec![f64::NAN; n];
-    let mut rsq = vec![f64::NAN; n];
-    let mut resi = vec![f64::NAN; n];
-    if x.iter().all(|value| value.is_nan() || value.is_finite()) {
-        let encoded = x
-            .iter()
-            .map(|value| (!value.is_nan()).then(|| finite_binary_integer(*value)))
-            .collect::<Vec<_>>();
-        let mut moments = ExactDyadicBivariateMoments::default();
-        for i in 0..n {
-            if let Some(value) = &encoded[i] {
-                moments.push(&BigInt::from(i), value);
-            }
-            if i >= w
-                && let Some(value) = &encoded[i - w]
-            {
-                moments.remove(&BigInt::from(i - w), value);
-            }
-            if moments.y.count < 2 {
-                continue;
-            }
-            let dispersion_time = moments.x.centered_numerator();
-            if dispersion_time.is_zero() {
-                continue;
-            }
-            let dispersion_response = moments.y.centered_numerator();
-            let cross = moments.cross_numerator();
-            slope[i] = rounded_f64_from_big_ratio(&cross, &dispersion_time, -1074);
-            if !dispersion_response.is_zero() {
-                let r_squared_numerator =
-                    BigInt::from_biguint(Sign::Plus, cross.magnitude() * cross.magnitude());
-                let r_squared_denominator = &dispersion_time * &dispersion_response;
-                rsq[i] =
-                    rounded_f64_from_big_ratio(&r_squared_numerator, &r_squared_denominator, 0);
-            }
-            if let Some(current) = &encoded[i] {
-                let count = BigUint::from(moments.y.count);
-                let count_integer = BigInt::from(moments.y.count);
-                let dispersion_time_integer =
-                    BigInt::from_biguint(Sign::Plus, dispersion_time.clone());
-                let centered_current_time = &count_integer * BigInt::from(i) - &moments.x.sum;
-                let residual_numerator = &count_integer * &dispersion_time_integer * current
-                    - &dispersion_time_integer * &moments.y.sum
-                    - &cross * centered_current_time;
-                let residual_denominator = count * dispersion_time;
-                resi[i] =
-                    rounded_f64_from_big_ratio(&residual_numerator, &residual_denominator, -1074);
-            }
-        }
-        return (slope, rsq, resi);
-    }
-    for i in 0..n {
-        let start = i + 1 - w.min(i + 1);
-        let win = &x[start..=i];
-        let m = win.len();
-        let mut xs = Vec::new();
-        let mut positions = Vec::new();
-        let mut ys = Vec::new();
-        for (j, v) in win.iter().enumerate() {
-            if !v.is_nan() {
-                xs.push(j as f64);
-                positions.push(j);
-                ys.push(*v);
-            }
-        }
-        if ys.len() < 2 {
-            continue;
-        }
-        if ys.iter().all(|value| value.is_finite()) {
-            let mut moments = ExactDyadicBivariateMoments::default();
-            for (position, value) in positions.iter().zip(&ys) {
-                moments.push(&BigInt::from(*position), &finite_binary_integer(*value));
-            }
-            let dispersion_time = moments.x.centered_numerator();
-            if dispersion_time.is_zero() {
-                continue;
-            }
-            let dispersion_response = moments.y.centered_numerator();
-            let cross = moments.cross_numerator();
-            slope[i] = rounded_f64_from_big_ratio(&cross, &dispersion_time, -1074);
-            if !dispersion_response.is_zero() {
-                let r_squared_numerator =
-                    BigInt::from_biguint(Sign::Plus, cross.magnitude() * cross.magnitude());
-                let r_squared_denominator = &dispersion_time * &dispersion_response;
-                rsq[i] =
-                    rounded_f64_from_big_ratio(&r_squared_numerator, &r_squared_denominator, 0);
-            }
-            if !win[m - 1].is_nan() {
-                let count = BigUint::from(ys.len());
-                let count_integer = BigInt::from(ys.len());
-                let dispersion_time_integer =
-                    BigInt::from_biguint(Sign::Plus, dispersion_time.clone());
-                let current = finite_binary_integer(win[m - 1]);
-                let centered_current_time = &count_integer * BigInt::from(m - 1) - &moments.x.sum;
-                let residual_numerator = &count_integer * &dispersion_time_integer * current
-                    - &dispersion_time_integer * &moments.y.sum
-                    - &cross * centered_current_time;
-                let residual_denominator = count * dispersion_time;
-                resi[i] =
-                    rounded_f64_from_big_ratio(&residual_numerator, &residual_denominator, -1074);
-            }
-            continue;
-        }
-        let mx = xs.iter().sum::<f64>() / xs.len() as f64;
-        let calculate = |values: &[f64]| {
-            let my = values.iter().sum::<f64>() / values.len() as f64;
-            let mut sxy = 0.0;
-            let mut sxx = 0.0;
-            for (a, b) in xs.iter().zip(values) {
-                sxy += (a - mx) * (b - my);
-                sxx += (a - mx) * (a - mx);
-            }
-            if sxx == 0.0 {
-                return None;
-            }
-            let beta = sxy / sxx;
-            let alpha = my - beta * mx;
-            let sst = values
-                .iter()
-                .map(|value| (value - my) * (value - my))
-                .sum::<f64>();
-            let sse = xs
-                .iter()
-                .zip(values)
-                .map(|(j, value)| {
-                    let error = value - (alpha + beta * j);
-                    error * error
-                })
-                .sum::<f64>();
-            Some((beta, alpha, sst, sse))
-        };
-
-        // OLS with an intercept is translation invariant in the response and
-        // homogeneous under response scaling. Always calculate in centered
-        // coordinates: finite raw arithmetic can still corrupt R²/residuals
-        // when a large common offset hides the response deviations.
-        let (normalized, difference_scale, coordinate_scale) = normalized_centered(&ys);
-        let (beta, alpha, sst, sse, current, response_scale) = if difference_scale == 0.0 {
-            (0.0, 0.0, 0.0, 0.0, 0.0, None)
-        } else {
-            let Some((beta, alpha, sst, sse)) = calculate(&normalized) else {
-                continue;
-            };
-            (
-                beta,
-                alpha,
-                sst,
-                sse,
-                normalized[normalized.len() - 1],
-                Some((difference_scale, coordinate_scale)),
-            )
-        };
-
-        slope[i] = response_scale.map_or(beta, |(difference_scale, coordinate_scale)| {
-            if beta == 0.0 {
-                0.0
-            } else {
-                finite_product(&[beta, difference_scale, coordinate_scale])
-            }
-        });
-        if sst > 0.0 {
-            rsq[i] = 1.0 - sse / sst;
-        }
-        if !win[m - 1].is_nan() {
-            let cur = (m - 1) as f64;
-            let residual = current - (alpha + beta * cur);
-            resi[i] = response_scale.map_or(residual, |(difference_scale, coordinate_scale)| {
-                if residual == 0.0 {
-                    0.0
-                } else {
-                    finite_product(&[residual, difference_scale, coordinate_scale])
-                }
-            });
-        }
-    }
-    (slope, rsq, resi)
-}
-pub fn ts_decay_linear(x: &[f64], w: usize) -> Vec<f64> {
-    windowed(x, w, 1, |win| {
-        let m = win.len();
-        let mut weighted = Vec::with_capacity(m);
-        for (j, v) in win.iter().enumerate() {
-            if v.is_nan() {
-                continue;
-            }
-            // A partial leading window occupies the newest `m` positions of
-            // the declared length-w window, so current-period weight remains
-            // exactly w instead of being silently renormalized to m.
-            let Ok(weight) = u64::try_from(w - (m - 1 - j)) else {
-                return f64::NAN;
-            };
-            weighted.push((*v, weight));
-        }
-        if weighted.is_empty() {
-            return f64::NAN;
-        }
-        if weighted.iter().any(|(value, _)| !value.is_finite()) {
-            let numerator = weighted
-                .iter()
-                .map(|(value, weight)| *value * *weight as f64)
-                .sum::<f64>();
-            let denominator = weighted
-                .iter()
-                .map(|(_, weight)| *weight as f64)
-                .sum::<f64>();
-            return numerator / denominator;
-        }
-        exact_finite_weighted_mean(&weighted)
-    })
-}
-pub fn sma(x: &[f64], w: usize, alpha: f64) -> Vec<f64> {
+pub(crate) fn sma(x: &[f64], w: usize, alpha: f64) -> Vec<f64> {
     sma_with_min_samples(x, w, alpha, 1)
 }
 
-pub fn sma_with_min_samples(x: &[f64], w: usize, alpha: f64, min_samples: usize) -> Vec<f64> {
+pub(crate) fn sma_with_min_samples(
+    x: &[f64],
+    w: usize,
+    alpha: f64,
+    min_samples: usize,
+) -> Vec<f64> {
     let n = x.len();
     let mut out = vec![f64::NAN; n];
     if n == 0 {
@@ -1357,7 +2220,7 @@ pub fn sma_with_min_samples(x: &[f64], w: usize, alpha: f64, min_samples: usize)
 /// Standard exponential moving average (`alpha = 2 / (span + 1)`, `adjust=False`,
 /// skipping NaNs without resetting state), emitting `NaN` until `min_samples`
 /// finite observations have been seen.
-pub fn ema(x: &[f64], span: usize, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ema(x: &[f64], span: usize, min_samples: usize) -> Vec<f64> {
     let alpha = 2.0 / (span.max(1) as f64 + 1.0);
     sma_with_min_samples(x, span, alpha, min_samples)
 }
@@ -1365,7 +2228,7 @@ pub fn ema(x: &[f64], span: usize, min_samples: usize) -> Vec<f64> {
 /// Strictly causal per-instrument forward fill carrying the latest finite
 /// observation forward, optionally bounded to at most `limit` consecutive
 /// missing sessions.
-pub fn ffill(x: &[f64], limit: Option<usize>) -> Vec<f64> {
+pub(crate) fn ffill(x: &[f64], limit: Option<usize>) -> Vec<f64> {
     let n = x.len();
     let mut out = vec![f64::NAN; n];
     let mut last: Option<f64> = None;
@@ -1388,7 +2251,7 @@ pub fn ffill(x: &[f64], limit: Option<usize>) -> Vec<f64> {
 /// Centered Float64 rolling OLS slope `cov(x, y) / var(x)` strictly over
 /// joint finite `(x, y)` pairs in the trailing `w`-session window.
 /// Returns `NaN` when joint count `< max(2, min_samples)` or `sxx <= 1e-18`.
-pub fn ts_regbeta(y: &[f64], x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_regbeta(y: &[f64], x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
     let n = y.len().min(x.len());
     let w = w.max(1);
     let min_n = min_samples.max(2);
@@ -1437,11 +2300,11 @@ pub fn ts_regbeta(y: &[f64], x: &[f64], w: usize, min_samples: usize) -> Vec<f64
 
 /// Centered unbiased Fisher-Pearson rolling sample skewness matching
 /// `pandas.Series.rolling(w, min_periods).skew()`.
-pub fn ts_skew(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
+fn ts_skew_into(x: &[f64], out: &mut [f64], w: usize, min_samples: usize) {
     let n = x.len();
     let w = w.max(1);
     let min_n = min_samples.max(3);
-    let mut out = vec![f64::NAN; n];
+    out.fill(f64::NAN);
     for i in 0..n {
         let start = i + 1 - w.min(i + 1);
         let mut cnt = 0usize;
@@ -1475,16 +2338,15 @@ pub fn ts_skew(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
             }
         }
     }
-    out
 }
 
 /// Centered unbiased Fisher rolling excess kurtosis matching
 /// `pandas.Series.rolling(w, min_periods).kurt()`.
-pub fn ts_kurt(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
+fn ts_kurt_into(x: &[f64], out: &mut [f64], w: usize, min_samples: usize) {
     let n = x.len();
     let w = w.max(1);
     let min_n = min_samples.max(4);
-    let mut out = vec![f64::NAN; n];
+    out.fill(f64::NAN);
     for i in 0..n {
         let start = i + 1 - w.min(i + 1);
         let mut cnt = 0usize;
@@ -1520,296 +2382,11 @@ pub fn ts_kurt(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
             }
         }
     }
-    out
-}
-
-/// Per-date cross-sectional OLS residual with intercept over joint-finite rows
-/// using centered Householder QR (exact `< 1e-12`, rank-deficiency safe).
-pub fn cs_regresi_f64(y: &[f64], xs: &[&[f64]], min_obs: Option<usize>) -> Vec<f64> {
-    let n = y.len();
-    let k = xs.len();
-    let mut out = vec![f64::NAN; n];
-    if k == 0 || n == 0 {
-        return out;
-    }
-    let min_n = min_obs.unwrap_or(k + 2).max(k + 2);
-    let eligible: Vec<usize> = (0..n)
-        .filter(|&i| y[i].is_finite() && xs.iter().all(|x| x[i].is_finite()))
-        .collect();
-    let m = eligible.len();
-    if m < min_n {
-        return out;
-    }
-    // Center y and each covariate column (FWL projection of the intercept) so
-    // the design matrix is well-conditioned even for large-level covariates like `conv_val^2`.
-    let mf = m as f64;
-    let y_mean = eligible.iter().map(|&i| y[i]).sum::<f64>() / mf;
-    let mut yc: Vec<f64> = eligible.iter().map(|&i| y[i] - y_mean).collect();
-    let mut cols: Vec<Vec<f64>> = Vec::with_capacity(k);
-    for &x in xs {
-        let xm = eligible.iter().map(|&i| x[i]).sum::<f64>() / mf;
-        let col: Vec<f64> = eligible.iter().map(|&i| x[i] - xm).collect();
-        cols.push(col);
-    }
-    // Column-scale for numerical stability, then Modified Gram-Schmidt with
-    // re-orthogonalization (equivalent accuracy to Householder QR, O(m * k^2)).
-    let mut q: Vec<Vec<f64>> = Vec::with_capacity(k);
-    for mut v in cols {
-        let orig_norm2: f64 = v.iter().map(|&a| a * a).sum();
-        if !(orig_norm2.is_finite() && orig_norm2 > 1e-24) {
-            return out;
-        }
-        // Two passes of MGS for machine-precision orthogonality.
-        for _ in 0..2 {
-            for qj in &q {
-                let dot: f64 = v.iter().zip(qj).map(|(&a, &b)| a * b).sum();
-                for (a, &b) in v.iter_mut().zip(qj) {
-                    *a -= dot * b;
-                }
-            }
-        }
-        let norm2: f64 = v.iter().map(|&a| a * a).sum();
-        if !(norm2.is_finite() && norm2 > 1e-18 * orig_norm2) {
-            // Rank-deficient covariate matrix -> emit NaN for the cross-section.
-            return out;
-        }
-        let inv_norm = 1.0 / norm2.sqrt();
-        for a in &mut v {
-            *a *= inv_norm;
-        }
-        q.push(v);
-    }
-    // Project yc onto orthogonal complement of span(Q).
-    for _ in 0..2 {
-        for qj in &q {
-            let dot: f64 = yc.iter().zip(qj).map(|(&a, &b)| a * b).sum();
-            for (a, &b) in yc.iter_mut().zip(qj) {
-                *a -= dot * b;
-            }
-        }
-    }
-    for (idx, &row) in eligible.iter().enumerate() {
-        let r = yc[idx];
-        if r.is_finite() {
-            out[row] = r;
-        }
-    }
-    out
-}
-
-/// Per-date cross-sectional Van der Waerden / Blom Rank-Gauss:
-/// `ndtri((avg_rank - 0.5) / N)` where `avg_rank` is 1-based average rank.
-pub fn cs_rank_gauss(panel: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let rows = panel.first().map(|s| s.len()).unwrap_or(0);
-    let n_instr = panel.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    for r in 0..rows {
-        let mut order: Vec<(f64, usize)> = Vec::with_capacity(n_instr);
-        for (i, col) in panel.iter().enumerate() {
-            let v = col[r];
-            if v.is_finite() {
-                order.push((if v == 0.0 { 0.0 } else { v }, i));
-            }
-        }
-        let m = order.len();
-        if m == 0 {
-            continue;
-        }
-        order.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let denom = m as f64;
-        let mut i = 0usize;
-        while i < m {
-            let mut j = i + 1;
-            while j < m && order[j].0.to_bits() == order[i].0.to_bits() {
-                j += 1;
-            }
-            // 0-based avg_rank = 0.5 * (i + j - 1); (1-based avg_rank - 0.5) / m = (0-based avg_rank + 0.5) / m
-            let p = (0.5 * ((i + j) as f64)) / denom;
-            let z = alfars_finmath::norm_inv_scalar(p.clamp(1e-15, 1.0 - 1e-15));
-            for &(_, asset) in &order[i..j] {
-                out[asset][r] = z;
-            }
-            i = j;
-        }
-    }
-    out
-}
-
-/// Per-date cross-sectional empirical quantile winsorization `[q(lo), q(hi)]`.
-pub fn cs_winsorize_q(panel: &[Vec<f64>], lo_q: f64, hi_q: f64) -> Vec<Vec<f64>> {
-    let rows = panel.first().map(|s| s.len()).unwrap_or(0);
-    let n_instr = panel.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    if !lo_q.is_finite()
-        || !hi_q.is_finite()
-        || !(0.0..=1.0).contains(&lo_q)
-        || !(0.0..=1.0).contains(&hi_q)
-        || lo_q >= hi_q
-    {
-        return out;
-    }
-    for r in 0..rows {
-        let mut valid: Vec<f64> = Vec::with_capacity(n_instr);
-        for col in panel {
-            let v = col[r];
-            if v.is_finite() {
-                valid.push(v);
-            }
-        }
-        if valid.is_empty() {
-            continue;
-        }
-        valid.sort_by(f64::total_cmp);
-        let lo = super::cs::sorted_quantile(&valid, lo_q);
-        let hi = super::cs::sorted_quantile(&valid, hi_q);
-        for (i, col) in panel.iter().enumerate() {
-            let v = col[r];
-            if v.is_finite() {
-                out[i][r] = v.clamp(lo, hi);
-            }
-        }
-    }
-    out
-}
-
-/// Per-date cross-sectional scaled-MAD winsorization `[median - k * 1.4826 * MAD, median + k * 1.4826 * MAD]`.
-pub fn cs_winsorize_mad(panel: &[Vec<f64>], k: f64) -> Vec<Vec<f64>> {
-    let rows = panel.first().map(|s| s.len()).unwrap_or(0);
-    let n_instr = panel.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    if !k.is_finite() || k < 0.0 {
-        return out;
-    }
-    for r in 0..rows {
-        let mut valid: Vec<f64> = Vec::with_capacity(n_instr);
-        for col in panel {
-            let v = col[r];
-            if v.is_finite() {
-                valid.push(v);
-            }
-        }
-        if valid.is_empty() {
-            continue;
-        }
-        valid.sort_by(f64::total_cmp);
-        let med = super::cs::sorted_quantile(&valid, 0.5);
-        let mut abs_dev: Vec<f64> = valid.iter().map(|&x| (x - med).abs()).collect();
-        abs_dev.sort_by(f64::total_cmp);
-        let mad = super::cs::sorted_quantile(&abs_dev, 0.5);
-        let half = k * super::cs::MAD_NORMAL_SCALE * mad;
-        let lo = med - half;
-        let hi = med + half;
-        for (i, col) in panel.iter().enumerate() {
-            let v = col[r];
-            if v.is_finite() {
-                out[i][r] = if mad > 0.0 { v.clamp(lo, hi) } else { v };
-            }
-        }
-    }
-    out
-}
-
-/// Per-date cross-sectional demeaning `x - cs_mean(x)`.
-pub fn cs_demean(panel: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let rows = panel.first().map(|s| s.len()).unwrap_or(0);
-    let n_instr = panel.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    for r in 0..rows {
-        let mut sum = 0.0_f64;
-        let mut count = 0usize;
-        for col in panel {
-            let v = col[r];
-            if v.is_finite() {
-                sum += v;
-                count += 1;
-            }
-        }
-        if count == 0 {
-            continue;
-        }
-        let mean = sum / (count as f64);
-        for (i, col) in panel.iter().enumerate() {
-            let v = col[r];
-            if v.is_finite() {
-                out[i][r] = v - mean;
-            }
-        }
-    }
-    out
-}
-
-/// Per-date cross-sectional multi-covariate OLS/FWL residual of `y` on `[1, x1, ..., xk]`.
-/// Skips zero-variance / collinear covariates gracefully instead of failing the cross-section.
-pub fn cs_neutralize_f64(y: &[f64], xs: &[&[f64]]) -> Vec<f64> {
-    let n = y.len();
-    let k = xs.len();
-    let mut out = vec![f64::NAN; n];
-    if k == 0 || n == 0 {
-        return out;
-    }
-    let eligible: Vec<usize> = (0..n)
-        .filter(|&i| y[i].is_finite() && xs.iter().all(|x| x[i].is_finite()))
-        .collect();
-    let m = eligible.len();
-    if m < 2 {
-        return out;
-    }
-    let mf = m as f64;
-    let y_mean = eligible.iter().map(|&i| y[i]).sum::<f64>() / mf;
-    let mut yc: Vec<f64> = eligible.iter().map(|&i| y[i] - y_mean).collect();
-    let mut q: Vec<Vec<f64>> = Vec::with_capacity(k);
-    for &x in xs {
-        let xm = eligible.iter().map(|&i| x[i]).sum::<f64>() / mf;
-        let mut v: Vec<f64> = eligible.iter().map(|&i| x[i] - xm).collect();
-        let orig_norm2: f64 = v.iter().map(|&a| a * a).sum();
-        if !(orig_norm2.is_finite() && orig_norm2 > 1e-24) {
-            continue;
-        }
-        for _ in 0..2 {
-            for qj in &q {
-                let dot: f64 = v.iter().zip(qj).map(|(&a, &b)| a * b).sum();
-                for (a, &b) in v.iter_mut().zip(qj) {
-                    *a -= dot * b;
-                }
-            }
-        }
-        let norm2: f64 = v.iter().map(|&a| a * a).sum();
-        if !(norm2.is_finite() && norm2 > 1e-18 * orig_norm2.max(1.0)) {
-            continue;
-        }
-        let inv_norm = 1.0 / norm2.sqrt();
-        for a in &mut v {
-            *a *= inv_norm;
-        }
-        q.push(v);
-    }
-    if m <= q.len() + 1 {
-        // Zero degrees of freedom -> exact 0 residuals on eligible assets.
-        for &row in &eligible {
-            out[row] = 0.0;
-        }
-        return out;
-    }
-    for _ in 0..2 {
-        for qj in &q {
-            let dot: f64 = yc.iter().zip(qj).map(|(&a, &b)| a * b).sum();
-            for (a, &b) in yc.iter_mut().zip(qj) {
-                *a -= dot * b;
-            }
-        }
-    }
-    for (idx, &row) in eligible.iter().enumerate() {
-        let r = yc[idx];
-        if r.is_finite() {
-            out[row] = r;
-        }
-    }
-    out
 }
 
 /// Source EWM profile (A-22): each named operation rounds separately.
 /// Do not fuse products, shortcut alpha endpoints, or reuse the old SMA kernel.
-pub fn source_ewm_mean(
+pub(crate) fn source_ewm_mean(
     x: &[f64],
     supplied_alpha: f64,
 ) -> Result<Vec<f64>, crate::error::FactorError> {
@@ -1867,7 +2444,7 @@ pub fn source_ewm_mean(
     Ok(output)
 }
 
-pub fn cumulative_sum(x: &[f64]) -> Vec<f64> {
+pub(crate) fn cumulative_sum(x: &[f64]) -> Vec<f64> {
     let mut out = vec![f64::NAN; x.len()];
     let mut state = None;
     for (index, value) in x.iter().copied().enumerate() {
@@ -1882,518 +2459,10 @@ pub fn cumulative_sum(x: &[f64]) -> Vec<f64> {
 }
 
 // ---------------------------------------------------------------------------
-// cs family (cross-section = one value per instrument at a fixed row)
-// ---------------------------------------------------------------------------
-
-fn cs_values(panel: &[Vec<f64>], row: usize) -> Vec<f64> {
-    panel.iter().map(|s| s[row]).collect()
-}
-
-pub fn cs_rank(panel: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let rows = panel.first().map(|s| s.len()).unwrap_or(0);
-    let n_instr = panel.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    let mut ordered: Vec<(f64, usize)> = Vec::with_capacity(n_instr);
-    for r in 0..rows {
-        ordered.clear();
-        for (i, col) in panel.iter().enumerate() {
-            let v = col[r];
-            if !v.is_nan() {
-                ordered.push((v, i));
-            }
-        }
-        let n = ordered.len();
-        if n == 0 {
-            continue;
-        }
-        if n == 1 {
-            out[ordered[0].1][r] = 0.5;
-            continue;
-        }
-        ordered.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or_else(|| a.0.total_cmp(&b.0)));
-        let denom = (n - 1) as f64;
-        let mut start = 0;
-        while start < n {
-            let mut end = start + 1;
-            while end < n && ordered[end].0 == ordered[start].0 {
-                end += 1;
-            }
-            let less = start as f64;
-            let equal = (end - start) as f64;
-            let avg = less + (equal + 1.0) / 2.0;
-            let rank = (avg - 1.0) / denom;
-            for &(_, col) in &ordered[start..end] {
-                out[col][r] = rank;
-            }
-            start = end;
-        }
-    }
-    out
-}
-
-/// Average-tie cross-sectional percentile rank `rank_avg / N in (0, 1]` (AF-031),
-/// matching Polars `rank(method="average") / count()` and Pandas `rank(pct=True)`.
-/// Returns `1.0` when `N == 1` and `NaN` on missing cells.
-pub fn cs_rank_pct(panel: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let rows = panel.first().map(|s| s.len()).unwrap_or(0);
-    let n_instr = panel.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    let mut ordered: Vec<(f64, usize)> = Vec::with_capacity(n_instr);
-    for r in 0..rows {
-        ordered.clear();
-        for (i, col) in panel.iter().enumerate() {
-            let v = col[r];
-            if !v.is_nan() {
-                ordered.push((v, i));
-            }
-        }
-        let n = ordered.len();
-        if n == 0 {
-            continue;
-        }
-        ordered.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or_else(|| a.0.total_cmp(&b.0)));
-        let n_f64 = n as f64;
-        let mut start = 0;
-        while start < n {
-            let mut end = start + 1;
-            while end < n && ordered[end].0 == ordered[start].0 {
-                end += 1;
-            }
-            let less = start as f64;
-            let equal = (end - start) as f64;
-            let avg = less + (equal + 1.0) / 2.0;
-            let rank = avg / n_f64;
-            for &(_, col) in &ordered[start..end] {
-                out[col][r] = rank;
-            }
-            start = end;
-        }
-    }
-    out
-}
-
-/// Alpha191 minimum tied ordinal divided by the present row count (CR-105).
-pub fn cs_rank_min_percentile(panel: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let rows = panel.first().map_or(0, Vec::len);
-    let mut output = vec![vec![f64::NAN; rows]; panel.len()];
-    let mut ordered = Vec::with_capacity(panel.len());
-    for row in 0..rows {
-        ordered.clear();
-        ordered.extend(panel.iter().enumerate().filter_map(|(column, values)| {
-            let value = values[row];
-            (!value.is_nan()).then_some((value, column))
-        }));
-        ordered.sort_by(|a, b| {
-            a.0.partial_cmp(&b.0)
-                .unwrap_or_else(|| a.0.total_cmp(&b.0))
-                .then_with(|| a.1.cmp(&b.1))
-        });
-        let n = ordered.len();
-        let n_f64 = n as f64;
-        let mut start = 0;
-        while start < n {
-            let mut end = start + 1;
-            while end < n && ordered[end].0 == ordered[start].0 {
-                end += 1;
-            }
-            // Both `start + 1` and `n` are exact integers < 2^53, so IEEE-754
-            // division yields the exact round-to-nearest-even `f64` quotient.
-            let rank = ((start + 1) as f64) / n_f64;
-            for &(_, column) in &ordered[start..end] {
-                output[column][row] = rank;
-            }
-            start = end;
-        }
-    }
-    output
-}
-
-/// Cross-sectional count of finite values per date row (AF-145).
-///
-/// Emits the finite count as `f64` on cells where the input is finite and
-/// `NaN` on non-finite cells so unlisted / masked cells stay `NaN`.
-pub fn cs_count(panel: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let rows = panel.first().map_or(0, Vec::len);
-    let n_instr = panel.len();
-    let mut output = vec![vec![f64::NAN; rows]; n_instr];
-    for row in 0..rows {
-        let mut count = 0usize;
-        for col in panel {
-            if col.get(row).copied().is_some_and(f64::is_finite) {
-                count += 1;
-            }
-        }
-        if count == 0 {
-            continue;
-        }
-        let count_f64 = count as f64;
-        for (i, col) in panel.iter().enumerate() {
-            if col.get(row).copied().is_some_and(f64::is_finite)
-                && let Some(slot) = output.get_mut(i).and_then(|c| c.get_mut(row))
-            {
-                *slot = count_f64;
-            }
-        }
-    }
-    output
-}
-
-/// 1-based descending competition (`min`) cross-sectional rank among finite values (AF-145).
-///
-/// Example: `[100.0, 100.0, 90.0] -> [1.0, 1.0, 3.0]`, `NaN -> NaN`.
-/// Deterministic and strictly symbol-order invariant.
-pub fn cs_rank_desc(panel: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let rows = panel.first().map_or(0, Vec::len);
-    let n_instr = panel.len();
-    let mut output = vec![vec![f64::NAN; rows]; n_instr];
-    let mut ordered: Vec<(f64, usize)> = Vec::with_capacity(n_instr);
-    for row in 0..rows {
-        ordered.clear();
-        for (column, values) in panel.iter().enumerate() {
-            if let Some(&v) = values.get(row)
-                && v.is_finite()
-            {
-                let canon = if v == 0.0 { 0.0 } else { v };
-                ordered.push((canon, column));
-            }
-        }
-        ordered.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let mut start = 0usize;
-        for group in ordered.chunk_by(|a, b| a.0 == b.0) {
-            let rank = (start + 1) as f64;
-            for &(_, column) in group {
-                if let Some(slot) = output.get_mut(column).and_then(|c| c.get_mut(row)) {
-                    *slot = rank;
-                }
-            }
-            start += group.len();
-        }
-    }
-    output
-}
-
-/// Cross-sectional descending competition rank band indicator (AF-145).
-///
-/// Emits `1.0` when `lo <= cs_rank_desc(x) <= hi`, `0.0` when `x` is finite and
-/// outside `[lo, hi]`, and `NaN` when `x` is non-finite.
-pub fn cs_rank_band(panel: &[Vec<f64>], lo: usize, hi: usize) -> Vec<Vec<f64>> {
-    let rows = panel.first().map_or(0, Vec::len);
-    let n_instr = panel.len();
-    let mut output = vec![vec![f64::NAN; rows]; n_instr];
-    if lo == 0 || lo > hi {
-        return output;
-    }
-    let mut ordered: Vec<(f64, usize)> = Vec::with_capacity(n_instr);
-    for row in 0..rows {
-        ordered.clear();
-        for (column, values) in panel.iter().enumerate() {
-            if let Some(&v) = values.get(row)
-                && v.is_finite()
-            {
-                let canon = if v == 0.0 { 0.0 } else { v };
-                ordered.push((canon, column));
-            }
-        }
-        ordered.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let mut start = 0usize;
-        for group in ordered.chunk_by(|a, b| a.0 == b.0) {
-            let rank = start + 1;
-            let indicator = if rank >= lo && rank <= hi { 1.0 } else { 0.0 };
-            for &(_, column) in group {
-                if let Some(slot) = output.get_mut(column).and_then(|c| c.get_mut(row)) {
-                    *slot = indicator;
-                }
-            }
-            start += group.len();
-        }
-    }
-    output
-}
-
-/// Cross-sectional top-`k` descending competition rank indicator (AF-145).
-///
-/// Equivalent to `cs_rank_band(x, 1, k)`.
-pub fn cs_top_k(panel: &[Vec<f64>], k: usize) -> Vec<Vec<f64>> {
-    cs_rank_band(panel, 1, k)
-}
-
-pub fn cs_scale(panel: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let rows = panel.first().map(|s| s.len()).unwrap_or(0);
-    let n_instr = panel.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    for r in 0..rows {
-        let xs = cs_values(panel, r);
-        let valid: Vec<f64> = xs.iter().copied().filter(|v| !v.is_nan()).collect();
-        if valid.is_empty() {
-            continue;
-        }
-        // The scale transform is affine-invariant, so do all arithmetic in
-        // centered coordinates. This preserves adjacent subnormals and also
-        // avoids overflowing a large absolute offset.
-        let (normalized, difference_scale, _) = normalized_centered(&valid);
-        let mean = normalized.iter().sum::<f64>() / normalized.len() as f64;
-        let lo = normalized.iter().copied().fold(f64::INFINITY, f64::min);
-        let hi = normalized.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let range = hi - lo;
-        let mut valid_index = 0;
-        for i in 0..n_instr {
-            if xs[i].is_nan() {
-                continue;
-            }
-            out[i][r] = if difference_scale == 0.0 || range == 0.0 {
-                0.0
-            } else {
-                (normalized[valid_index] - mean) / range
-            };
-            valid_index += 1;
-        }
-    }
-    out
-}
-
-pub fn cs_zscore(panel: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let rows = panel.first().map(|s| s.len()).unwrap_or(0);
-    let n_instr = panel.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    for r in 0..rows {
-        let xs = cs_values(panel, r);
-        let valid: Vec<f64> = xs.iter().copied().filter(|v| !v.is_nan()).collect();
-        if valid.len() < 2 {
-            continue;
-        }
-        if valid.iter().all(|value| value.is_finite()) {
-            let moments = finite_moments(&valid);
-            let dispersion = moments.centered_numerator();
-            if dispersion.is_zero() {
-                continue;
-            }
-            let count = BigUint::from(valid.len());
-            let denominator = &count * &dispersion;
-            let count_integer = BigInt::from(valid.len());
-            let mut valid_index = 0;
-            for i in 0..n_instr {
-                if xs[i].is_nan() {
-                    continue;
-                }
-                let value = finite_binary_integer(valid[valid_index]);
-                let centered = &count_integer * value - &moments.sum;
-                if centered.is_zero() {
-                    out[i][r] = 0.0;
-                } else {
-                    let numerator = centered.magnitude()
-                        * centered.magnitude()
-                        * BigUint::from(valid.len() - 1);
-                    out[i][r] = rounded_f64_from_big_sqrt_ratio(
-                        &numerator,
-                        &denominator,
-                        0,
-                        centered.is_negative(),
-                    );
-                }
-                valid_index += 1;
-            }
-            continue;
-        }
-        // Z-scores are translation/scale invariant. Always center before
-        // scaling so adjacent subnormals and large offsets retain their
-        // separation instead of being rounded onto the mean.
-        let (normalized, difference_scale, _) = normalized_centered(&valid);
-        if difference_scale == 0.0 {
-            continue;
-        }
-        let mean = normalized.iter().sum::<f64>() / normalized.len() as f64;
-        let sd = nanstd(&normalized);
-        if sd.is_nan() || sd == 0.0 {
-            continue;
-        }
-        let mut valid_index = 0;
-        for i in 0..n_instr {
-            if !xs[i].is_nan() {
-                let value = normalized[valid_index];
-                out[i][r] = (value - mean) / sd;
-                valid_index += 1;
-            }
-        }
-    }
-    out
-}
-
-pub fn cs_winsor(panel: &[Vec<f64>], n_sigma: f64) -> Vec<Vec<f64>> {
-    let rows = panel.first().map(|s| s.len()).unwrap_or(0);
-    let n_instr = panel.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    if !n_sigma.is_finite() || n_sigma < 0.0 {
-        return out;
-    }
-    for r in 0..rows {
-        let xs = cs_values(panel, r);
-        let valid: Vec<f64> = xs.iter().copied().filter(|v| !v.is_nan()).collect();
-        if valid.len() < 2 {
-            continue;
-        }
-        // Winsorization is affine-equivariant. Compute its bounds in centered,
-        // unit-scale coordinates so large offsets and adjacent subnormals do
-        // not overflow or round the dispersion away. Preserve every
-        // unclamped input bit-for-bit; reconstruct only a clamped boundary.
-        let reference = valid[0];
-        let (normalized, difference_scale, coordinate_scale) = normalized_centered(&valid);
-        if normalized.iter().any(|value| !value.is_finite())
-            || !difference_scale.is_finite()
-            || !coordinate_scale.is_finite()
-        {
-            continue;
-        }
-        let mean = normalized.iter().sum::<f64>() / normalized.len() as f64;
-        let sd = nanstd(&normalized);
-        if sd.is_nan() {
-            continue;
-        }
-        let lo = mean - n_sigma * sd;
-        let hi = mean + n_sigma * sd;
-        if lo.is_nan() || hi.is_nan() || lo > hi {
-            continue;
-        }
-        let mut valid_index = 0;
-        for i in 0..n_instr {
-            if xs[i].is_nan() {
-                continue;
-            }
-            let coordinate = normalized[valid_index];
-            let clamped = coordinate.clamp(lo, hi);
-            out[i][r] = if clamped == coordinate || difference_scale == 0.0 {
-                xs[i]
-            } else if coordinate_scale == 1.0 {
-                clamped.mul_add(difference_scale, reference)
-            } else {
-                clamped.mul_add(difference_scale, reference / coordinate_scale) * coordinate_scale
-            };
-            valid_index += 1;
-        }
-    }
-    out
-}
-
-pub fn cs_cap_neu(panel: &[Vec<f64>], cap: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let rows = panel.first().map(|s| s.len()).unwrap_or(0);
-    let n_instr = panel.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    for r in 0..rows {
-        let xs = cs_values(panel, r);
-        let caps = cs_values(cap, r);
-        let mut lx = Vec::new();
-        let mut ly = Vec::new();
-        for i in 0..n_instr {
-            if xs[i].is_finite() && caps[i].is_finite() && caps[i] > 0.0 {
-                lx.push(caps[i].ln());
-                ly.push(xs[i]);
-            }
-        }
-        if ly.len() < 2 {
-            continue;
-        }
-        let mx = lx.iter().sum::<f64>() / lx.len() as f64;
-        let fit = |values: &[f64]| {
-            let my = values.iter().sum::<f64>() / values.len() as f64;
-            let mut sxy = 0.0;
-            let mut sxx = 0.0;
-            for (a, b) in lx.iter().zip(values) {
-                sxy += (a - mx) * (b - my);
-                sxx += (a - mx) * (a - mx);
-            }
-            let beta = if sxx == 0.0 { 0.0 } else { sxy / sxx };
-            let alpha = my - beta * mx;
-            (beta, alpha)
-        };
-        let (normalized, difference_scale, coordinate_scale) = normalized_centered(&ly);
-        let (beta, alpha) = if difference_scale == 0.0 {
-            (0.0, 0.0)
-        } else {
-            fit(&normalized)
-        };
-        let mut fit_index = 0;
-        for i in 0..n_instr {
-            if xs[i].is_finite() && caps[i].is_finite() && caps[i] > 0.0 {
-                let pred = alpha + beta * caps[i].ln();
-                let residual = normalized[fit_index] - pred;
-                out[i][r] = if residual == 0.0 || difference_scale == 0.0 {
-                    0.0
-                } else {
-                    finite_product(&[residual, difference_scale, coordinate_scale])
-                };
-                fit_index += 1;
-            }
-        }
-    }
-    out
-}
-
-pub fn cs_aggregate(panel: &[Vec<f64>], kind: CsAgg) -> Vec<Vec<f64>> {
-    let rows = panel.first().map(|s| s.len()).unwrap_or(0);
-    let n_instr = panel.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    for r in 0..rows {
-        let xs = cs_values(panel, r);
-        let v = match kind {
-            CsAgg::Mean => nanmean(&xs),
-            CsAgg::Sum => nansum(&xs),
-            CsAgg::Max => nanmax(&xs),
-            CsAgg::Min => nanmin(&xs),
-            CsAgg::Median => nanmedian(&xs),
-            CsAgg::Quantile(q) => nanquantile(&xs, q),
-        };
-        for i in 0..n_instr {
-            out[i][r] = v;
-        }
-    }
-    out
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum CsAgg {
-    Mean,
-    Sum,
-    Max,
-    Min,
-    Median,
-    Quantile(f64),
-}
-
-pub fn cs_neighbor_agg_weights(
-    panel: &[Vec<f64>],
-    weights: &[(usize, usize, f64)],
-) -> Vec<Vec<f64>> {
-    // weights = (src_instrument, peer_instrument, weight) triples resolved
-    // from the NeighborView for the evaluated instrument (v1: static view).
-    let rows = panel.first().map(|s| s.len()).unwrap_or(0);
-    let n_instr = panel.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    for r in 0..rows {
-        for i in 0..n_instr {
-            let mut num = 0.0;
-            let mut den = 0.0;
-            for (src, j, w) in weights {
-                if *src != i || *j == i {
-                    continue;
-                }
-                let v = panel[*j][r];
-                if !v.is_nan() {
-                    num += w * v;
-                    den += w;
-                }
-            }
-            if den > 0.0 {
-                out[i][r] = num / den;
-            }
-        }
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------
 // vector family (fixed-length vector per row; dim = rows × dim matrix)
 // ---------------------------------------------------------------------------
 
-pub fn vec_reduce(values: &[f64], op: crate::ast::VecReduceOp) -> f64 {
+pub(crate) fn vec_reduce(values: &[f64], op: crate::ast::VecReduceOp) -> f64 {
     match op {
         crate::ast::VecReduceOp::Std => nanstd(values),
         crate::ast::VecReduceOp::Mean => nanmean(values),
@@ -2404,7 +2473,7 @@ pub fn vec_reduce(values: &[f64], op: crate::ast::VecReduceOp) -> f64 {
     }
 }
 
-pub fn vec_index(values: &[f64], index: usize) -> Result<f64, String> {
+pub(crate) fn vec_index(values: &[f64], index: usize) -> Result<f64, String> {
     values
         .get(index)
         .copied()
@@ -2412,7 +2481,7 @@ pub fn vec_index(values: &[f64], index: usize) -> Result<f64, String> {
 }
 
 /// Elementwise binary/unary over matrices (rows × instruments).
-pub fn elementwise_binary(
+pub(crate) fn elementwise_binary(
     a: ArrayView2<'_, f64>,
     b: ArrayView2<'_, f64>,
     op: &str,
@@ -2687,7 +2756,7 @@ pub fn elementwise_binary(
     Ok(out)
 }
 
-pub fn fma_value(a: f64, b: f64, c: f64) -> f64 {
+pub(crate) fn fma_value(a: f64, b: f64, c: f64) -> f64 {
     if a.is_nan() || b.is_nan() || c.is_nan() {
         f64::NAN
     } else {
@@ -2695,7 +2764,7 @@ pub fn fma_value(a: f64, b: f64, c: f64) -> f64 {
     }
 }
 
-pub fn elementwise_fma(
+pub(crate) fn elementwise_fma(
     a: ArrayView2<'_, f64>,
     b: ArrayView2<'_, f64>,
     c: ArrayView2<'_, f64>,
@@ -2713,1024 +2782,7 @@ pub fn elementwise_fma(
     }))
 }
 
-#[inline]
-fn opt_contiguous_slice<'a>(view: Option<ArrayView2<'a, f64>>) -> Option<Option<&'a [f64]>> {
-    match view {
-        None => Some(None),
-        Some(v) => v.to_slice().map(Some),
-    }
-}
-
-/// Elementwise Black-Scholes European call implied volatility solver (AF-050).
-///
-/// Delegates to [`alfars_finmath::bs_implied_vol_scalar`] and guarantees
-/// zero `±Inf` outputs (invalid, arbitrage-violating, out-of-bounds, or
-/// non-convergent cells emit `f64::NAN`).
-pub fn elementwise_bs_implied_vol(
-    option_price: ArrayView2<'_, f64>,
-    spot: ArrayView2<'_, f64>,
-    strike: ArrayView2<'_, f64>,
-    rf: ArrayView2<'_, f64>,
-    tau: ArrayView2<'_, f64>,
-    min_vol: Option<ArrayView2<'_, f64>>,
-    max_vol: Option<ArrayView2<'_, f64>>,
-) -> Result<Array2<f64>, String> {
-    use alfars_finmath::{DEFAULT_BS_IV_MAX_VOL, DEFAULT_BS_IV_MIN_VOL, bs_implied_vol_scalar};
-
-    let dim = option_price.dim();
-    if spot.dim() != dim || strike.dim() != dim || rf.dim() != dim || tau.dim() != dim {
-        return Err(format!(
-            "bs_implied_vol operand shape mismatch: option_price={dim:?}, spot={:?}, strike={:?}, rf={:?}, tau={:?}",
-            spot.dim(),
-            strike.dim(),
-            rf.dim(),
-            tau.dim(),
-        ));
-    }
-    if let Some(mv) = min_vol
-        && mv.dim() != dim
-    {
-        return Err(format!(
-            "bs_implied_vol min_vol shape mismatch: expected {dim:?}, got {:?}",
-            mv.dim()
-        ));
-    }
-    if let Some(xv) = max_vol
-        && xv.dim() != dim
-    {
-        return Err(format!(
-            "bs_implied_vol max_vol shape mismatch: expected {dim:?}, got {:?}",
-            xv.dim()
-        ));
-    }
-
-    let (rows, cols) = dim;
-    if let (Some(sp), Some(ss), Some(sk), Some(sr), Some(st), Some(s_min), Some(s_max)) = (
-        option_price.as_slice(),
-        spot.as_slice(),
-        strike.as_slice(),
-        rf.as_slice(),
-        tau.as_slice(),
-        opt_contiguous_slice(min_vol),
-        opt_contiguous_slice(max_vol),
-    ) {
-        let len = sp.len();
-        let mut out = vec![f64::NAN; len];
-        const PAR_THRESHOLD: usize = 4_096;
-        const PAR_CHUNK: usize = 1_024;
-        if len >= PAR_THRESHOLD {
-            use rayon::prelude::*;
-            out.par_chunks_mut(PAR_CHUNK)
-                .enumerate()
-                .for_each(|(chunk_idx, chunk)| {
-                    let base = chunk_idx * PAR_CHUNK;
-                    for (offset, dst) in chunk.iter_mut().enumerate() {
-                        let i = base + offset;
-                        let lo = s_min.map_or(DEFAULT_BS_IV_MIN_VOL, |s| s[i]);
-                        let hi = s_max.map_or(DEFAULT_BS_IV_MAX_VOL, |s| s[i]);
-                        let v = bs_implied_vol_scalar(sp[i], ss[i], sk[i], sr[i], st[i], lo, hi);
-                        *dst = if v.is_finite() { v } else { f64::NAN };
-                    }
-                });
-        } else {
-            for i in 0..len {
-                let lo = s_min.map_or(DEFAULT_BS_IV_MIN_VOL, |s| s[i]);
-                let hi = s_max.map_or(DEFAULT_BS_IV_MAX_VOL, |s| s[i]);
-                let v = bs_implied_vol_scalar(sp[i], ss[i], sk[i], sr[i], st[i], lo, hi);
-                out[i] = if v.is_finite() { v } else { f64::NAN };
-            }
-        }
-        return Array2::from_shape_vec((rows, cols), out)
-            .map_err(|err| format!("bs_implied_vol output shape error: {err}"));
-    }
-
-    Ok(Array2::from_shape_fn((rows, cols), |idx| {
-        let lo = min_vol.map_or(DEFAULT_BS_IV_MIN_VOL, |v| v[idx]);
-        let hi = max_vol.map_or(DEFAULT_BS_IV_MAX_VOL, |v| v[idx]);
-        let v = bs_implied_vol_scalar(
-            option_price[idx],
-            spot[idx],
-            strike[idx],
-            rf[idx],
-            tau[idx],
-            lo,
-            hi,
-        );
-        if v.is_finite() { v } else { f64::NAN }
-    }))
-}
-
-/// Elementwise bond Yield-To-Maturity (YTM) solver (AF-051, backward-compatible 5-arg entry).
-pub fn elementwise_bond_ytm(
-    price: ArrayView2<'_, f64>,
-    remain_years: ArrayView2<'_, f64>,
-    redemption: ArrayView2<'_, f64>,
-    avg_coupon: Option<ArrayView2<'_, f64>>,
-    continuous: Option<ArrayView2<'_, f64>>,
-) -> Result<Array2<f64>, String> {
-    elementwise_bond_ytm_with_inclusive(
-        price,
-        remain_years,
-        redemption,
-        avg_coupon,
-        continuous,
-        None,
-    )
-}
-
-/// Elementwise bond Yield-To-Maturity (YTM) solver with optional 6th argument
-/// `redemption_inclusive` (AF-051 / AF-070).
-///
-/// Delegates to [`alfars_finmath::bond_ytm_scalar_with_inclusive`] with defaults
-/// `avg_coupon = 1.0`, `continuous = false`, and `redemption_inclusive = false`.
-/// Guarantees zero `±Inf` outputs (invalid or non-convergent cells emit `f64::NAN`).
-pub fn elementwise_bond_ytm_with_inclusive(
-    price: ArrayView2<'_, f64>,
-    remain_years: ArrayView2<'_, f64>,
-    redemption: ArrayView2<'_, f64>,
-    avg_coupon: Option<ArrayView2<'_, f64>>,
-    continuous: Option<ArrayView2<'_, f64>>,
-    redemption_inclusive: Option<ArrayView2<'_, f64>>,
-) -> Result<Array2<f64>, String> {
-    use alfars_finmath::bond_ytm_scalar_with_inclusive;
-
-    const DEFAULT_AVG_COUPON: f64 = 1.0;
-
-    #[inline]
-    fn eval_cell(
-        p: f64,
-        t: f64,
-        r: f64,
-        c: f64,
-        cont_raw: Option<f64>,
-        incl_raw: Option<f64>,
-    ) -> f64 {
-        let cont = match cont_raw {
-            None => false,
-            Some(v) => {
-                if !v.is_finite() {
-                    return f64::NAN;
-                }
-                v != 0.0
-            }
-        };
-        let incl = match incl_raw {
-            None => false,
-            Some(v) => {
-                if !v.is_finite() {
-                    return f64::NAN;
-                }
-                v != 0.0
-            }
-        };
-        let y = bond_ytm_scalar_with_inclusive(p, t, r, c, cont, incl);
-        if y.is_finite() { y } else { f64::NAN }
-    }
-
-    let dim = price.dim();
-    if remain_years.dim() != dim || redemption.dim() != dim {
-        return Err(format!(
-            "bond_ytm operand shape mismatch: price={dim:?}, remain_years={:?}, redemption={:?}",
-            remain_years.dim(),
-            redemption.dim(),
-        ));
-    }
-    if let Some(c) = avg_coupon
-        && c.dim() != dim
-    {
-        return Err(format!(
-            "bond_ytm avg_coupon shape mismatch: expected {dim:?}, got {:?}",
-            c.dim()
-        ));
-    }
-    if let Some(cont) = continuous
-        && cont.dim() != dim
-    {
-        return Err(format!(
-            "bond_ytm continuous shape mismatch: expected {dim:?}, got {:?}",
-            cont.dim()
-        ));
-    }
-    if let Some(incl) = redemption_inclusive
-        && incl.dim() != dim
-    {
-        return Err(format!(
-            "bond_ytm redemption_inclusive shape mismatch: expected {dim:?}, got {:?}",
-            incl.dim()
-        ));
-    }
-
-    let (rows, cols) = dim;
-    if let (Some(sp), Some(st), Some(sr), Some(sc), Some(scont), Some(sincl)) = (
-        price.as_slice(),
-        remain_years.as_slice(),
-        redemption.as_slice(),
-        opt_contiguous_slice(avg_coupon),
-        opt_contiguous_slice(continuous),
-        opt_contiguous_slice(redemption_inclusive),
-    ) {
-        let len = sp.len();
-        let mut out = vec![f64::NAN; len];
-        let eval_idx = |i: usize| -> f64 {
-            let c = sc.map_or(DEFAULT_AVG_COUPON, |s| {
-                s.get(i).copied().unwrap_or(f64::NAN)
-            });
-            let cont_raw = scont.and_then(|s| s.get(i).copied());
-            let incl_raw = sincl.and_then(|s| s.get(i).copied());
-            eval_cell(
-                sp.get(i).copied().unwrap_or(f64::NAN),
-                st.get(i).copied().unwrap_or(f64::NAN),
-                sr.get(i).copied().unwrap_or(f64::NAN),
-                c,
-                cont_raw,
-                incl_raw,
-            )
-        };
-        const PAR_THRESHOLD: usize = 4_096;
-        const PAR_CHUNK: usize = 1_024;
-        if len >= PAR_THRESHOLD {
-            use rayon::prelude::*;
-            out.par_chunks_mut(PAR_CHUNK)
-                .enumerate()
-                .for_each(|(chunk_idx, chunk)| {
-                    let base = chunk_idx * PAR_CHUNK;
-                    for (offset, dst) in chunk.iter_mut().enumerate() {
-                        *dst = eval_idx(base + offset);
-                    }
-                });
-        } else {
-            for (i, dst) in out.iter_mut().enumerate() {
-                *dst = eval_idx(i);
-            }
-        }
-        return Array2::from_shape_vec((rows, cols), out)
-            .map_err(|err| format!("bond_ytm output shape error: {err}"));
-    }
-
-    Ok(Array2::from_shape_fn((rows, cols), |idx| {
-        let c = avg_coupon.map_or(DEFAULT_AVG_COUPON, |v| {
-            v.get(idx).copied().unwrap_or(f64::NAN)
-        });
-        let cont_raw = continuous.and_then(|v| v.get(idx).copied());
-        let incl_raw = redemption_inclusive.and_then(|v| v.get(idx).copied());
-        eval_cell(
-            price.get(idx).copied().unwrap_or(f64::NAN),
-            remain_years.get(idx).copied().unwrap_or(f64::NAN),
-            redemption.get(idx).copied().unwrap_or(f64::NAN),
-            c,
-            cont_raw,
-            incl_raw,
-        )
-    }))
-}
-
-/// Elementwise variadic cashflow IRR solver (AF-070).
-///
-/// Expects `dirty_price` followed by `m >= 1` `(cf_k, t_k)` panel pairs.
-/// Delegates to [`alfars_finmath::cashflow_irr_scalar`].
-pub fn elementwise_cashflow_irr(
-    dirty_price: ArrayView2<'_, f64>,
-    pair_panels: &[ArrayView2<'_, f64>],
-) -> Result<Array2<f64>, String> {
-    use alfars_finmath::{
-        DEFAULT_CASHFLOW_IRR_HIGH, DEFAULT_CASHFLOW_IRR_LOW, cashflow_irr_scalar,
-    };
-
-    if pair_panels.len() < 2 || !pair_panels.len().is_multiple_of(2) {
-        return Err(format!(
-            "cashflow_irr requires 1+ (cf_k, t_k) pairs, got {} pair operands",
-            pair_panels.len()
-        ));
-    }
-    let dim = dirty_price.dim();
-    for (idx, p) in pair_panels.iter().enumerate() {
-        if p.dim() != dim {
-            return Err(format!(
-                "cashflow_irr arg {} shape mismatch: expected {dim:?}, got {:?}",
-                idx + 2,
-                p.dim()
-            ));
-        }
-    }
-    let m = pair_panels.len() / 2;
-    let (rows, cols) = dim;
-
-    let all_slices: Option<Vec<&[f64]>> = pair_panels.iter().map(|p| p.as_slice()).collect();
-    if let (Some(sp), Some(slices)) = (dirty_price.as_slice(), all_slices) {
-        let len = sp.len();
-        let mut out = vec![f64::NAN; len];
-        let eval_idx = |i: usize, cfs: &mut [f64], ts: &mut [f64]| -> f64 {
-            for (([cf_s, t_s], cf_dst), t_dst) in slices
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .zip(cfs.iter_mut())
-                .zip(ts.iter_mut())
-            {
-                *cf_dst = cf_s.get(i).copied().unwrap_or(f64::NAN);
-                *t_dst = t_s.get(i).copied().unwrap_or(f64::NAN);
-            }
-            let y = cashflow_irr_scalar(
-                sp.get(i).copied().unwrap_or(f64::NAN),
-                cfs,
-                ts,
-                DEFAULT_CASHFLOW_IRR_LOW,
-                DEFAULT_CASHFLOW_IRR_HIGH,
-            );
-            if y.is_finite() { y } else { f64::NAN }
-        };
-        const PAR_THRESHOLD: usize = 4_096;
-        const PAR_CHUNK: usize = 1_024;
-        if len >= PAR_THRESHOLD {
-            use rayon::prelude::*;
-            out.par_chunks_mut(PAR_CHUNK)
-                .enumerate()
-                .for_each(|(chunk_idx, chunk)| {
-                    let base = chunk_idx * PAR_CHUNK;
-                    let mut cfs = vec![0.0_f64; m];
-                    let mut ts = vec![0.0_f64; m];
-                    for (offset, dst) in chunk.iter_mut().enumerate() {
-                        *dst = eval_idx(base + offset, &mut cfs, &mut ts);
-                    }
-                });
-        } else {
-            let mut cfs = vec![0.0_f64; m];
-            let mut ts = vec![0.0_f64; m];
-            for (i, dst) in out.iter_mut().enumerate() {
-                *dst = eval_idx(i, &mut cfs, &mut ts);
-            }
-        }
-        return Array2::from_shape_vec((rows, cols), out)
-            .map_err(|err| format!("cashflow_irr output shape error: {err}"));
-    }
-
-    let mut cfs = vec![0.0_f64; m];
-    let mut ts = vec![0.0_f64; m];
-    let mut out = Array2::from_elem((rows, cols), f64::NAN);
-    for ((r, c), dst) in out.indexed_iter_mut() {
-        for (([cf_p, t_p], cf_dst), t_dst) in pair_panels
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(cfs.iter_mut())
-            .zip(ts.iter_mut())
-        {
-            *cf_dst = cf_p.get((r, c)).copied().unwrap_or(f64::NAN);
-            *t_dst = t_p.get((r, c)).copied().unwrap_or(f64::NAN);
-        }
-        let y = cashflow_irr_scalar(
-            dirty_price.get((r, c)).copied().unwrap_or(f64::NAN),
-            &cfs,
-            &ts,
-            DEFAULT_CASHFLOW_IRR_LOW,
-            DEFAULT_CASHFLOW_IRR_HIGH,
-        );
-        *dst = if y.is_finite() { y } else { f64::NAN };
-    }
-    Ok(out)
-}
-
-/// Elementwise Tsiveriotis-Fernandes (1998) CB binomial pricer (AF-071).
-///
-/// Expects 8 to 16 scalar panels matching:
-/// `(S, K_conv, face, redemp, T, rf, vol, cs[, n_steps=50, call_trigger_cv=0.0,
-///   call_start_time=0.0, call_price=NaN, put_start_time=0.0, put_price=NaN,
-///   coupon=0.0, final_coupon_included=0.0])`.
-pub fn elementwise_tf_binomial_cb(args: &[ArrayView2<'_, f64>]) -> Result<Array2<f64>, String> {
-    use alfars_finmath::{TfBinomialCbParams, tf_binomial_cb_scalar};
-
-    let Some(first_arg) = args.first() else {
-        return Err("tf_binomial_cb expects 8 to 16 arguments, got 0".to_string());
-    };
-    if !(8..=16).contains(&args.len()) {
-        return Err(format!(
-            "tf_binomial_cb expects 8 to 16 arguments, got {}",
-            args.len()
-        ));
-    }
-    let dim = first_arg.dim();
-    for (idx, p) in args.iter().enumerate().skip(1) {
-        if p.dim() != dim {
-            return Err(format!(
-                "tf_binomial_cb arg {} shape mismatch: expected {dim:?}, got {:?}",
-                idx + 1,
-                p.dim()
-            ));
-        }
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn eval_cell(
-        spot: f64,
-        conv_price: f64,
-        face: f64,
-        redemp: f64,
-        tau: f64,
-        rf: f64,
-        vol: f64,
-        credit_spread: f64,
-        n_steps_raw: Option<f64>,
-        call_trigger_cv: f64,
-        call_start_time: f64,
-        call_price: f64,
-        put_start_time: f64,
-        put_price: f64,
-        coupon: f64,
-        final_coupon_raw: Option<f64>,
-    ) -> f64 {
-        let n_steps = match n_steps_raw {
-            None => 50usize,
-            Some(v) => {
-                if !v.is_finite() || v < 1.0 || v > 2000.0 || v.fract() != 0.0 {
-                    return f64::NAN;
-                }
-                v as usize
-            }
-        };
-        let final_coupon_included = match final_coupon_raw {
-            None => false,
-            Some(v) => {
-                if !v.is_finite() {
-                    return f64::NAN;
-                }
-                v != 0.0
-            }
-        };
-        let px = tf_binomial_cb_scalar(TfBinomialCbParams {
-            spot,
-            conv_price,
-            face,
-            redemp,
-            tau,
-            rf,
-            vol,
-            credit_spread,
-            n_steps,
-            call_trigger_cv,
-            call_start_time,
-            call_price,
-            put_start_time,
-            put_price,
-            coupon,
-            final_coupon_included,
-        });
-        if px.is_finite() { px } else { f64::NAN }
-    }
-
-    let (rows, cols) = dim;
-    let all_slices: Option<Vec<&[f64]>> = args.iter().map(|p| p.as_slice()).collect();
-    if let Some(slices) = all_slices {
-        let len = slices.first().map_or(0, |s| s.len());
-        let mut out = vec![f64::NAN; len];
-        let s_at = |arg_idx: usize, i: usize| -> f64 {
-            slices
-                .get(arg_idx)
-                .and_then(|s| s.get(i))
-                .copied()
-                .unwrap_or(f64::NAN)
-        };
-        let s_opt = |arg_idx: usize, i: usize| -> Option<f64> {
-            slices.get(arg_idx).and_then(|s| s.get(i)).copied()
-        };
-        let eval_idx = |i: usize| -> f64 {
-            eval_cell(
-                s_at(0, i),
-                s_at(1, i),
-                s_at(2, i),
-                s_at(3, i),
-                s_at(4, i),
-                s_at(5, i),
-                s_at(6, i),
-                s_at(7, i),
-                s_opt(8, i),
-                s_opt(9, i).unwrap_or(0.0),
-                s_opt(10, i).unwrap_or(0.0),
-                s_opt(11, i).unwrap_or(f64::NAN),
-                s_opt(12, i).unwrap_or(0.0),
-                s_opt(13, i).unwrap_or(f64::NAN),
-                s_opt(14, i).unwrap_or(0.0),
-                s_opt(15, i),
-            )
-        };
-        const PAR_THRESHOLD: usize = 512;
-        const PAR_CHUNK: usize = 256;
-        if len >= PAR_THRESHOLD {
-            use rayon::prelude::*;
-            out.par_chunks_mut(PAR_CHUNK)
-                .enumerate()
-                .for_each(|(chunk_idx, chunk)| {
-                    let base = chunk_idx * PAR_CHUNK;
-                    for (offset, dst) in chunk.iter_mut().enumerate() {
-                        *dst = eval_idx(base + offset);
-                    }
-                });
-        } else {
-            for (i, dst) in out.iter_mut().enumerate() {
-                *dst = eval_idx(i);
-            }
-        }
-        return Array2::from_shape_vec((rows, cols), out)
-            .map_err(|err| format!("tf_binomial_cb output shape error: {err}"));
-    }
-
-    let p_at = |arg_idx: usize, idx: (usize, usize)| -> f64 {
-        args.get(arg_idx)
-            .and_then(|p| p.get(idx))
-            .copied()
-            .unwrap_or(f64::NAN)
-    };
-    let p_opt = |arg_idx: usize, idx: (usize, usize)| -> Option<f64> {
-        args.get(arg_idx).and_then(|p| p.get(idx)).copied()
-    };
-    Ok(Array2::from_shape_fn((rows, cols), |idx| {
-        eval_cell(
-            p_at(0, idx),
-            p_at(1, idx),
-            p_at(2, idx),
-            p_at(3, idx),
-            p_at(4, idx),
-            p_at(5, idx),
-            p_at(6, idx),
-            p_at(7, idx),
-            p_opt(8, idx),
-            p_opt(9, idx).unwrap_or(0.0),
-            p_opt(10, idx).unwrap_or(0.0),
-            p_opt(11, idx).unwrap_or(f64::NAN),
-            p_opt(12, idx).unwrap_or(0.0),
-            p_opt(13, idx).unwrap_or(f64::NAN),
-            p_opt(14, idx).unwrap_or(0.0),
-            p_opt(15, idx),
-        )
-    }))
-}
-
-/// Elementwise analytical Black-Scholes European option prices & Greeks (AF-071):
-/// `bs_call`, `bs_put`, `bs_delta`, `bs_gamma`, `bs_vega`, `bs_theta`.
-pub fn elementwise_bs_metric(
-    op: &str,
-    spot: ArrayView2<'_, f64>,
-    strike: ArrayView2<'_, f64>,
-    tau: ArrayView2<'_, f64>,
-    vol: ArrayView2<'_, f64>,
-    rf: ArrayView2<'_, f64>,
-    q: Option<ArrayView2<'_, f64>>,
-) -> Result<Array2<f64>, String> {
-    use alfars_finmath::{
-        bs_call_scalar, bs_delta_scalar, bs_gamma_scalar, bs_put_scalar, bs_theta_scalar,
-        bs_vega_scalar,
-    };
-
-    let func: fn(f64, f64, f64, f64, f64, f64) -> f64 = match op {
-        "bs_call" => bs_call_scalar,
-        "bs_put" => bs_put_scalar,
-        "bs_delta" => bs_delta_scalar,
-        "bs_gamma" => bs_gamma_scalar,
-        "bs_vega" => bs_vega_scalar,
-        "bs_theta" => bs_theta_scalar,
-        _ => return Err(format!("unknown Black-Scholes metric '{op}'")),
-    };
-
-    let dim = spot.dim();
-    if strike.dim() != dim || tau.dim() != dim || vol.dim() != dim || rf.dim() != dim {
-        return Err(format!("{op} operand shape mismatch"));
-    }
-    if let Some(qv) = q
-        && qv.dim() != dim
-    {
-        return Err(format!("{op} q shape mismatch"));
-    }
-    let (rows, cols) = dim;
-    if let (Some(ss), Some(sk), Some(st), Some(sv), Some(sr), Some(sq)) = (
-        spot.as_slice(),
-        strike.as_slice(),
-        tau.as_slice(),
-        vol.as_slice(),
-        rf.as_slice(),
-        opt_contiguous_slice(q),
-    ) {
-        let len = ss.len();
-        let mut out = vec![f64::NAN; len];
-        let eval_idx = |i: usize| -> f64 {
-            let qv = sq.map_or(0.0, |s| s.get(i).copied().unwrap_or(f64::NAN));
-            let v = func(
-                ss.get(i).copied().unwrap_or(f64::NAN),
-                sk.get(i).copied().unwrap_or(f64::NAN),
-                st.get(i).copied().unwrap_or(f64::NAN),
-                sv.get(i).copied().unwrap_or(f64::NAN),
-                sr.get(i).copied().unwrap_or(f64::NAN),
-                qv,
-            );
-            if v.is_finite() { v } else { f64::NAN }
-        };
-        const PAR_THRESHOLD: usize = 8_192;
-        const PAR_CHUNK: usize = 2_048;
-        if len >= PAR_THRESHOLD {
-            use rayon::prelude::*;
-            out.par_chunks_mut(PAR_CHUNK)
-                .enumerate()
-                .for_each(|(chunk_idx, chunk)| {
-                    let base = chunk_idx * PAR_CHUNK;
-                    for (offset, dst) in chunk.iter_mut().enumerate() {
-                        *dst = eval_idx(base + offset);
-                    }
-                });
-        } else {
-            for (i, dst) in out.iter_mut().enumerate() {
-                *dst = eval_idx(i);
-            }
-        }
-        return Array2::from_shape_vec((rows, cols), out)
-            .map_err(|err| format!("{op} output shape error: {err}"));
-    }
-
-    Ok(Array2::from_shape_fn((rows, cols), |idx| {
-        let qv = q.map_or(0.0, |p| p.get(idx).copied().unwrap_or(f64::NAN));
-        let v = func(
-            spot.get(idx).copied().unwrap_or(f64::NAN),
-            strike.get(idx).copied().unwrap_or(f64::NAN),
-            tau.get(idx).copied().unwrap_or(f64::NAN),
-            vol.get(idx).copied().unwrap_or(f64::NAN),
-            rf.get(idx).copied().unwrap_or(f64::NAN),
-            qv,
-        );
-        if v.is_finite() { v } else { f64::NAN }
-    }))
-}
-
-/// Elementwise discounted Black (1976) forward option implied volatility (AF-071).
-#[allow(clippy::too_many_arguments)]
-pub fn elementwise_black76_iv(
-    option_price: ArrayView2<'_, f64>,
-    forward: ArrayView2<'_, f64>,
-    strike: ArrayView2<'_, f64>,
-    tau: ArrayView2<'_, f64>,
-    rf: ArrayView2<'_, f64>,
-    is_call: ArrayView2<'_, f64>,
-    min_vol: Option<ArrayView2<'_, f64>>,
-    max_vol: Option<ArrayView2<'_, f64>>,
-) -> Result<Array2<f64>, String> {
-    use alfars_finmath::{
-        Black76IvParams, DEFAULT_BS_IV_MAX_VOL, DEFAULT_BS_IV_MIN_VOL, black76_iv_scalar,
-    };
-
-    let dim = option_price.dim();
-    if forward.dim() != dim
-        || strike.dim() != dim
-        || tau.dim() != dim
-        || rf.dim() != dim
-        || is_call.dim() != dim
-    {
-        return Err("black76_iv operand shape mismatch".to_string());
-    }
-    if let Some(lo) = min_vol
-        && lo.dim() != dim
-    {
-        return Err("black76_iv min_vol shape mismatch".to_string());
-    }
-    if let Some(hi) = max_vol
-        && hi.dim() != dim
-    {
-        return Err("black76_iv max_vol shape mismatch".to_string());
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn eval_cell(px: f64, f: f64, k: f64, t: f64, r: f64, call_flag: f64, lo: f64, hi: f64) -> f64 {
-        if !call_flag.is_finite() {
-            return f64::NAN;
-        }
-        let v = black76_iv_scalar(Black76IvParams {
-            option_price: px,
-            forward: f,
-            strike: k,
-            tau: t,
-            rf: r,
-            is_call: call_flag != 0.0,
-            min_vol: lo,
-            max_vol: hi,
-        });
-        if v.is_finite() { v } else { f64::NAN }
-    }
-
-    let (rows, cols) = dim;
-    if let (Some(sp), Some(sf), Some(sk), Some(st), Some(sr), Some(sc), Some(slo), Some(shi)) = (
-        option_price.as_slice(),
-        forward.as_slice(),
-        strike.as_slice(),
-        tau.as_slice(),
-        rf.as_slice(),
-        is_call.as_slice(),
-        opt_contiguous_slice(min_vol),
-        opt_contiguous_slice(max_vol),
-    ) {
-        let len = sp.len();
-        let mut out = vec![f64::NAN; len];
-        let eval_idx = |i: usize| -> f64 {
-            let lo = slo.map_or(DEFAULT_BS_IV_MIN_VOL, |s| {
-                s.get(i).copied().unwrap_or(f64::NAN)
-            });
-            let hi = shi.map_or(DEFAULT_BS_IV_MAX_VOL, |s| {
-                s.get(i).copied().unwrap_or(f64::NAN)
-            });
-            eval_cell(
-                sp.get(i).copied().unwrap_or(f64::NAN),
-                sf.get(i).copied().unwrap_or(f64::NAN),
-                sk.get(i).copied().unwrap_or(f64::NAN),
-                st.get(i).copied().unwrap_or(f64::NAN),
-                sr.get(i).copied().unwrap_or(f64::NAN),
-                sc.get(i).copied().unwrap_or(f64::NAN),
-                lo,
-                hi,
-            )
-        };
-        const PAR_THRESHOLD: usize = 4_096;
-        const PAR_CHUNK: usize = 1_024;
-        if len >= PAR_THRESHOLD {
-            use rayon::prelude::*;
-            out.par_chunks_mut(PAR_CHUNK)
-                .enumerate()
-                .for_each(|(chunk_idx, chunk)| {
-                    let base = chunk_idx * PAR_CHUNK;
-                    for (offset, dst) in chunk.iter_mut().enumerate() {
-                        *dst = eval_idx(base + offset);
-                    }
-                });
-        } else {
-            for (i, dst) in out.iter_mut().enumerate() {
-                *dst = eval_idx(i);
-            }
-        }
-        return Array2::from_shape_vec((rows, cols), out)
-            .map_err(|err| format!("black76_iv output shape error: {err}"));
-    }
-
-    Ok(Array2::from_shape_fn((rows, cols), |idx| {
-        let lo = min_vol.map_or(DEFAULT_BS_IV_MIN_VOL, |p| {
-            p.get(idx).copied().unwrap_or(f64::NAN)
-        });
-        let hi = max_vol.map_or(DEFAULT_BS_IV_MAX_VOL, |p| {
-            p.get(idx).copied().unwrap_or(f64::NAN)
-        });
-        eval_cell(
-            option_price.get(idx).copied().unwrap_or(f64::NAN),
-            forward.get(idx).copied().unwrap_or(f64::NAN),
-            strike.get(idx).copied().unwrap_or(f64::NAN),
-            tau.get(idx).copied().unwrap_or(f64::NAN),
-            rf.get(idx).copied().unwrap_or(f64::NAN),
-            is_call.get(idx).copied().unwrap_or(f64::NAN),
-            lo,
-            hi,
-        )
-    }))
-}
-
-/// Elementwise discounted Bachelier (normal) forward option implied volatility (AF-071).
-pub fn elementwise_bachelier_iv(
-    option_price: ArrayView2<'_, f64>,
-    forward: ArrayView2<'_, f64>,
-    strike: ArrayView2<'_, f64>,
-    tau: ArrayView2<'_, f64>,
-    rf: ArrayView2<'_, f64>,
-    is_call: ArrayView2<'_, f64>,
-) -> Result<Array2<f64>, String> {
-    use alfars_finmath::bachelier_iv_scalar;
-
-    let dim = option_price.dim();
-    if forward.dim() != dim
-        || strike.dim() != dim
-        || tau.dim() != dim
-        || rf.dim() != dim
-        || is_call.dim() != dim
-    {
-        return Err("bachelier_iv operand shape mismatch".to_string());
-    }
-
-    #[inline]
-    fn eval_cell(px: f64, f: f64, k: f64, t: f64, r: f64, call_flag: f64) -> f64 {
-        if !call_flag.is_finite() {
-            return f64::NAN;
-        }
-        let v = bachelier_iv_scalar(px, f, k, t, r, call_flag != 0.0);
-        if v.is_finite() { v } else { f64::NAN }
-    }
-
-    let (rows, cols) = dim;
-    if let (Some(sp), Some(sf), Some(sk), Some(st), Some(sr), Some(sc)) = (
-        option_price.as_slice(),
-        forward.as_slice(),
-        strike.as_slice(),
-        tau.as_slice(),
-        rf.as_slice(),
-        is_call.as_slice(),
-    ) {
-        let len = sp.len();
-        let mut out = vec![f64::NAN; len];
-        let eval_idx = |i: usize| -> f64 {
-            eval_cell(
-                sp.get(i).copied().unwrap_or(f64::NAN),
-                sf.get(i).copied().unwrap_or(f64::NAN),
-                sk.get(i).copied().unwrap_or(f64::NAN),
-                st.get(i).copied().unwrap_or(f64::NAN),
-                sr.get(i).copied().unwrap_or(f64::NAN),
-                sc.get(i).copied().unwrap_or(f64::NAN),
-            )
-        };
-        const PAR_THRESHOLD: usize = 4_096;
-        const PAR_CHUNK: usize = 1_024;
-        if len >= PAR_THRESHOLD {
-            use rayon::prelude::*;
-            out.par_chunks_mut(PAR_CHUNK)
-                .enumerate()
-                .for_each(|(chunk_idx, chunk)| {
-                    let base = chunk_idx * PAR_CHUNK;
-                    for (offset, dst) in chunk.iter_mut().enumerate() {
-                        *dst = eval_idx(base + offset);
-                    }
-                });
-        } else {
-            for (i, dst) in out.iter_mut().enumerate() {
-                *dst = eval_idx(i);
-            }
-        }
-        return Array2::from_shape_vec((rows, cols), out)
-            .map_err(|err| format!("bachelier_iv output shape error: {err}"));
-    }
-
-    Ok(Array2::from_shape_fn((rows, cols), |idx| {
-        eval_cell(
-            option_price.get(idx).copied().unwrap_or(f64::NAN),
-            forward.get(idx).copied().unwrap_or(f64::NAN),
-            strike.get(idx).copied().unwrap_or(f64::NAN),
-            tau.get(idx).copied().unwrap_or(f64::NAN),
-            rf.get(idx).copied().unwrap_or(f64::NAN),
-            is_call.get(idx).copied().unwrap_or(f64::NAN),
-        )
-    }))
-}
-
-/// Elementwise Merton (1974) / KMV structural credit Distance-to-Default (AF-071).
-pub fn elementwise_merton_dd(
-    equity: ArrayView2<'_, f64>,
-    debt: ArrayView2<'_, f64>,
-    equity_vol: ArrayView2<'_, f64>,
-    rf: ArrayView2<'_, f64>,
-    horizon: Option<ArrayView2<'_, f64>>,
-) -> Result<Array2<f64>, String> {
-    use alfars_finmath::merton_dd_scalar;
-
-    let dim = equity.dim();
-    if debt.dim() != dim || equity_vol.dim() != dim || rf.dim() != dim {
-        return Err("merton_dd operand shape mismatch".to_string());
-    }
-    if let Some(h) = horizon
-        && h.dim() != dim
-    {
-        return Err("merton_dd horizon shape mismatch".to_string());
-    }
-
-    let (rows, cols) = dim;
-    if let (Some(se), Some(sd), Some(sv), Some(sr), Some(sh)) = (
-        equity.as_slice(),
-        debt.as_slice(),
-        equity_vol.as_slice(),
-        rf.as_slice(),
-        opt_contiguous_slice(horizon),
-    ) {
-        let len = se.len();
-        let mut out = vec![f64::NAN; len];
-        let eval_idx = |i: usize| -> f64 {
-            let h = sh.map_or(1.0, |s| s.get(i).copied().unwrap_or(f64::NAN));
-            let v = merton_dd_scalar(
-                se.get(i).copied().unwrap_or(f64::NAN),
-                sd.get(i).copied().unwrap_or(f64::NAN),
-                sv.get(i).copied().unwrap_or(f64::NAN),
-                sr.get(i).copied().unwrap_or(f64::NAN),
-                h,
-            );
-            if v.is_finite() { v } else { f64::NAN }
-        };
-        const PAR_THRESHOLD: usize = 4_096;
-        const PAR_CHUNK: usize = 1_024;
-        if len >= PAR_THRESHOLD {
-            use rayon::prelude::*;
-            out.par_chunks_mut(PAR_CHUNK)
-                .enumerate()
-                .for_each(|(chunk_idx, chunk)| {
-                    let base = chunk_idx * PAR_CHUNK;
-                    for (offset, dst) in chunk.iter_mut().enumerate() {
-                        *dst = eval_idx(base + offset);
-                    }
-                });
-        } else {
-            for (i, dst) in out.iter_mut().enumerate() {
-                *dst = eval_idx(i);
-            }
-        }
-        return Array2::from_shape_vec((rows, cols), out)
-            .map_err(|err| format!("merton_dd output shape error: {err}"));
-    }
-
-    Ok(Array2::from_shape_fn((rows, cols), |idx| {
-        let h = horizon.map_or(1.0, |p| p.get(idx).copied().unwrap_or(f64::NAN));
-        let v = merton_dd_scalar(
-            equity.get(idx).copied().unwrap_or(f64::NAN),
-            debt.get(idx).copied().unwrap_or(f64::NAN),
-            equity_vol.get(idx).copied().unwrap_or(f64::NAN),
-            rf.get(idx).copied().unwrap_or(f64::NAN),
-            h,
-        );
-        if v.is_finite() { v } else { f64::NAN }
-    }))
-}
-
-/// Elementwise Student-t cumulative distribution function `t_cdf(x, df)` (AF-072).
-pub fn elementwise_t_cdf(
-    x: ArrayView2<'_, f64>,
-    df: ArrayView2<'_, f64>,
-) -> Result<Array2<f64>, String> {
-    use alfars_finmath::student_t_cdf_scalar;
-
-    let dim = x.dim();
-    if df.dim() != dim {
-        return Err(format!(
-            "t_cdf operand shape mismatch: x={dim:?}, df={:?}",
-            df.dim()
-        ));
-    }
-    let (rows, cols) = dim;
-    if let (Some(sx), Some(sdf)) = (x.as_slice(), df.as_slice()) {
-        let len = sx.len();
-        let mut out = vec![f64::NAN; len];
-        const PAR_THRESHOLD: usize = 8_192;
-        const PAR_CHUNK: usize = 2_048;
-        if len >= PAR_THRESHOLD {
-            use rayon::prelude::*;
-            out.par_chunks_mut(PAR_CHUNK)
-                .zip(sx.par_chunks(PAR_CHUNK))
-                .zip(sdf.par_chunks(PAR_CHUNK))
-                .for_each(|((chunk, cx), cdf)| {
-                    for ((dst, &xv), &dfv) in chunk.iter_mut().zip(cx.iter()).zip(cdf.iter()) {
-                        let v = student_t_cdf_scalar(xv, dfv);
-                        *dst = if v.is_finite() { v } else { f64::NAN };
-                    }
-                });
-        } else {
-            for ((dst, &xv), &dfv) in out.iter_mut().zip(sx.iter()).zip(sdf.iter()) {
-                let v = student_t_cdf_scalar(xv, dfv);
-                *dst = if v.is_finite() { v } else { f64::NAN };
-            }
-        }
-        return Array2::from_shape_vec((rows, cols), out)
-            .map_err(|err| format!("t_cdf output shape error: {err}"));
-    }
-
-    Ok(Array2::from_shape_fn((rows, cols), |idx| {
-        let v = student_t_cdf_scalar(
-            x.get(idx).copied().unwrap_or(f64::NAN),
-            df.get(idx).copied().unwrap_or(f64::NAN),
-        );
-        if v.is_finite() { v } else { f64::NAN }
-    }))
-}
-
-/// Elementwise standard normal inverse CDF `norm_inv(p)` (AF-072).
-pub fn elementwise_norm_inv(p: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
-    use alfars_finmath::norm_inv_scalar;
-
-    let (rows, cols) = p.dim();
-    if let Some(sp) = p.as_slice() {
-        let len = sp.len();
-        let mut out = vec![f64::NAN; len];
-        const PAR_THRESHOLD: usize = 16_384;
-        const PAR_CHUNK: usize = 4_096;
-        if len >= PAR_THRESHOLD {
-            use rayon::prelude::*;
-            out.par_chunks_mut(PAR_CHUNK)
-                .zip(sp.par_chunks(PAR_CHUNK))
-                .for_each(|(chunk, cp)| {
-                    for (dst, &pv) in chunk.iter_mut().zip(cp.iter()) {
-                        let v = norm_inv_scalar(pv);
-                        *dst = if v.is_finite() { v } else { f64::NAN };
-                    }
-                });
-        } else {
-            for (dst, &pv) in out.iter_mut().zip(sp.iter()) {
-                let v = norm_inv_scalar(pv);
-                *dst = if v.is_finite() { v } else { f64::NAN };
-            }
-        }
-        return Array2::from_shape_vec((rows, cols), out)
-            .map_err(|err| format!("norm_inv output shape error: {err}"));
-    }
-
-    Ok(Array2::from_shape_fn((rows, cols), |idx| {
-        let v = norm_inv_scalar(p.get(idx).copied().unwrap_or(f64::NAN));
-        if v.is_finite() { v } else { f64::NAN }
-    }))
-}
-
-pub fn elementwise_unary(a: ArrayView2<'_, f64>, op: &str) -> Result<Array2<f64>, String> {
+pub(crate) fn elementwise_unary(a: ArrayView2<'_, f64>, op: &str) -> Result<Array2<f64>, String> {
     let (rows, n) = a.dim();
     if let Some(sa) = a.as_slice() {
         let len = sa.len();
@@ -3819,20 +2871,18 @@ pub fn elementwise_unary(a: ArrayView2<'_, f64>, op: &str) -> Result<Array2<f64>
                             };
                         }
                     }),
-                "norm_pdf" => {
-                    let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
-                    out.par_chunks_mut(PAR_CHUNK)
-                        .zip(sa.par_chunks(PAR_CHUNK))
-                        .for_each(|(o, xa)| {
-                            for (dst, &x) in o.iter_mut().zip(xa.iter()) {
-                                *dst = if !x.is_finite() {
-                                    f64::NAN
-                                } else {
-                                    (-0.5 * x * x).exp() * inv_sqrt_2pi
-                                };
-                            }
-                        });
-                }
+                "norm_pdf" => out
+                    .par_chunks_mut(PAR_CHUNK)
+                    .zip(sa.par_chunks(PAR_CHUNK))
+                    .for_each(|(o, xa)| {
+                        for (dst, &x) in o.iter_mut().zip(xa.iter()) {
+                            *dst = if !x.is_finite() {
+                                f64::NAN
+                            } else {
+                                alfars_finmath::norm_pdf(x)
+                            };
+                        }
+                    }),
                 "isnan" => out
                     .par_chunks_mut(PAR_CHUNK)
                     .zip(sa.par_chunks(PAR_CHUNK))
@@ -3934,12 +2984,11 @@ pub fn elementwise_unary(a: ArrayView2<'_, f64>, op: &str) -> Result<Array2<f64>
                 }
             }
             "norm_pdf" => {
-                let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
                 for (dst, &x) in out.iter_mut().zip(sa.iter()) {
                     *dst = if !x.is_finite() {
                         f64::NAN
                     } else {
-                        (-0.5 * x * x).exp() * inv_sqrt_2pi
+                        alfars_finmath::norm_pdf(x)
                     };
                 }
             }
@@ -3983,7 +3032,7 @@ fn power_value(base: f64, exponent: f64) -> f64 {
     crate::ast::power_f64(base, exponent)
 }
 
-pub fn binary_value(x: f64, y: f64, op: &str) -> Result<f64, String> {
+pub(crate) fn binary_value(x: f64, y: f64, op: &str) -> Result<f64, String> {
     Ok(match op {
         "add" => x + y,
         "sub" => x - y,
@@ -4128,7 +3177,7 @@ fn certified_near_one_log(x: f64) -> Option<f64> {
     None
 }
 
-pub fn unary_value(x: f64, op: &str) -> Result<f64, String> {
+pub(crate) fn unary_value(x: f64, op: &str) -> Result<f64, String> {
     Ok(match op {
         "neg" => -x,
         "abs" => x.abs(),
@@ -4174,7 +3223,7 @@ pub fn unary_value(x: f64, op: &str) -> Result<f64, String> {
             if !x.is_finite() {
                 f64::NAN
             } else {
-                (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
+                alfars_finmath::norm_pdf(x)
             }
         }
         "isnan" => bool01(x.is_nan()),
@@ -4195,23 +3244,8 @@ fn bool01(b: bool) -> f64 {
     if b { 1.0 } else { 0.0 }
 }
 
-/// returns(x) = x / ts_delay(x,1) − 1
-pub fn returns(x: &[f64]) -> Vec<f64> {
-    let d = ts_delay(x, 1);
-    x.iter()
-        .zip(d.iter())
-        .map(|(a, b)| {
-            if b.is_nan() || *b == 0.0 || a.is_nan() {
-                f64::NAN
-            } else {
-                a / b - 1.0
-            }
-        })
-        .collect()
-}
-
 /// quesval: c ≥ thr ? a : b ; quesval2: x ≥ y ? a : b
-pub fn quesval(thr: &[f64], c: &[f64], a: &[f64], b: &[f64]) -> Vec<f64> {
+pub(crate) fn quesval(thr: &[f64], c: &[f64], a: &[f64], b: &[f64]) -> Vec<f64> {
     c.iter()
         .zip(thr.iter().zip(a.iter().zip(b.iter())))
         .map(|(c, (t, (a, b)))| {
@@ -4226,7 +3260,7 @@ pub fn quesval(thr: &[f64], c: &[f64], a: &[f64], b: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-pub fn quesval2(x: &[f64], y: &[f64], a: &[f64], b: &[f64]) -> Vec<f64> {
+pub(crate) fn quesval2(x: &[f64], y: &[f64], a: &[f64], b: &[f64]) -> Vec<f64> {
     x.iter()
         .zip(y.iter().zip(a.iter().zip(b.iter())))
         .map(|(x, (y, (a, b)))| {
@@ -4246,7 +3280,7 @@ pub fn quesval2(x: &[f64], y: &[f64], a: &[f64], b: &[f64]) -> Vec<f64> {
 // ---------------------------------------------------------------------------
 
 /// Multi-period simple return `x_t / x_{t-k} - 1` for `k >= 1`.
-pub fn returns_lag(x: &[f64], k: usize) -> Vec<f64> {
+pub(crate) fn returns_lag(x: &[f64], k: usize) -> Vec<f64> {
     let n = x.len();
     let mut out = vec![f64::NAN; n];
     if k == 0 || k >= n {
@@ -4265,7 +3299,7 @@ pub fn returns_lag(x: &[f64], k: usize) -> Vec<f64> {
 
 /// Partial-window Mean Absolute Deviation around the current window's finite mean
 /// whenever `finite_count >= max(1, min_samples)`.
-pub fn ts_mad_min_samples(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_mad_min_samples(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
     let n = x.len();
     let mut out = vec![f64::NAN; n];
     if n == 0 || w == 0 {
@@ -4303,7 +3337,7 @@ pub fn ts_mad_min_samples(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
 
 /// Causal rolling sample variance (`ddof=1`), clamped `>= 0.0`, requiring
 /// `finite_count >= max(2, min_samples)`.
-pub fn ts_var(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_var(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
     let n = x.len();
     let mut out = vec![f64::NAN; n];
     if n == 0 || w == 0 {
@@ -4342,7 +3376,7 @@ pub fn ts_var(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
 
 /// Causal rolling z-score `(x_t - mu_w) / sd_w` (`ddof=1`) with scale-relative
 /// variance floor `m2 > max(1e-30, n * (1e-12 * mean(|x|))^2)`.
-pub fn ts_zscore(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_zscore(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
     let n = x.len();
     let mut out = vec![f64::NAN; n];
     if n == 0 || w == 0 {
@@ -4421,7 +3455,7 @@ fn average_ranks(values: &[f64]) -> Vec<f64> {
 
 /// Causal rolling Spearman rank correlation over jointly finite `(y, x)` pairs
 /// using average ranks for ties, clamped to `[-1, 1]`.
-pub fn ts_rankcorr(y: &[f64], x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_rankcorr(y: &[f64], x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
     let n = y.len().min(x.len());
     let mut out = vec![f64::NAN; n];
     if n == 0 || w == 0 {
@@ -4474,7 +3508,7 @@ pub fn ts_rankcorr(y: &[f64], x: &[f64], w: usize, min_samples: usize) -> Vec<f6
 
 /// Causal rolling linear time-trend slope over finite `(t_idx, x)` pairs
 /// with `finite_count >= max(2, min_samples)`.
-pub fn ts_slope_min_samples(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_slope_min_samples(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
     let n = x.len();
     let mut out = vec![f64::NAN; n];
     if n == 0 || w == 0 {
@@ -4523,7 +3557,12 @@ pub fn ts_slope_min_samples(x: &[f64], w: usize, min_samples: usize) -> Vec<f64>
 
 /// Causal bivariate rolling OLS residual `y_t - (alpha + beta * x_t)` with
 /// `min_samples >= 2` and scale-relative `S_xx` floor.
-pub fn ts_regresi_min_samples(y: &[f64], x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_regresi_min_samples(
+    y: &[f64],
+    x: &[f64],
+    w: usize,
+    min_samples: usize,
+) -> Vec<f64> {
     let n = y.len().min(x.len());
     let mut out = vec![f64::NAN; n];
     if n == 0 || w == 0 {
@@ -4581,7 +3620,7 @@ pub fn ts_regresi_min_samples(y: &[f64], x: &[f64], w: usize, min_samples: usize
 
 /// Causal bivariate rolling OLS `R^2` in `[0, 1]` over jointly finite `(y, x)` pairs
 /// with scale-relative variance floors on both `S_xx` and `S_yy`.
-pub fn ts_rsquare_bivariate(y: &[f64], x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_rsquare_bivariate(y: &[f64], x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
     let n = y.len().min(x.len());
     let mut out = vec![f64::NAN; n];
     if n == 0 || w == 0 {
@@ -4638,7 +3677,7 @@ pub fn ts_rsquare_bivariate(y: &[f64], x: &[f64], w: usize, min_samples: usize) 
 }
 
 /// Causal consecutive-True run length (`0.0` on `0.0` or non-finite, `+1.0` on finite nonzero).
-pub fn ts_streak(cond: &[f64]) -> Vec<f64> {
+pub(crate) fn ts_streak(cond: &[f64]) -> Vec<f64> {
     let mut out = Vec::with_capacity(cond.len());
     let mut run = 0.0_f64;
     for &c in cond {
@@ -4653,7 +3692,7 @@ pub fn ts_streak(cond: &[f64]) -> Vec<f64> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CondAggKind {
+pub(crate) enum CondAggKind {
     Mean,
     Sum,
     Std,
@@ -4664,7 +3703,7 @@ pub enum CondAggKind {
 
 /// Causal conditional rolling aggregation over bars in `[t - w + 1, t]` where
 /// `cond` is finite nonzero and `val` is finite.
-pub fn ts_cond_agg(
+pub(crate) fn ts_cond_agg(
     val: &[f64],
     cond: &[f64],
     w: usize,
@@ -4726,7 +3765,7 @@ pub fn ts_cond_agg(
 
 /// Causal rolling mean of top-`k` (`largest = true`) or bottom-`k` (`largest = false`)
 /// finite values in `[t - w + 1, t]`.
-pub fn ts_topk_mean(
+pub(crate) fn ts_topk_mean(
     x: &[f64],
     w: usize,
     k: usize,
@@ -4766,7 +3805,7 @@ pub fn ts_topk_mean(
 }
 
 /// Causal cumulative product ignoring interior NaNs and guarding overflow to `NaN`.
-pub fn ts_cumprod(x: &[f64]) -> Vec<f64> {
+pub(crate) fn ts_cumprod(x: &[f64]) -> Vec<f64> {
     let mut out = vec![f64::NAN; x.len()];
     let mut state: Option<f64> = None;
     let mut overflowed = false;
@@ -4786,7 +3825,7 @@ pub fn ts_cumprod(x: &[f64]) -> Vec<f64> {
 }
 
 /// Causal cumulative maximum ignoring interior NaNs without contaminating state.
-pub fn ts_cummax(x: &[f64]) -> Vec<f64> {
+pub(crate) fn ts_cummax(x: &[f64]) -> Vec<f64> {
     let mut out = vec![f64::NAN; x.len()];
     let mut state: Option<f64> = None;
     for (dst, &v) in out.iter_mut().zip(x.iter()) {
@@ -4801,7 +3840,7 @@ pub fn ts_cummax(x: &[f64]) -> Vec<f64> {
 }
 
 /// Causal cumulative minimum ignoring interior NaNs without contaminating state.
-pub fn ts_cummin(x: &[f64]) -> Vec<f64> {
+pub(crate) fn ts_cummin(x: &[f64]) -> Vec<f64> {
     let mut out = vec![f64::NAN; x.len()];
     let mut state: Option<f64> = None;
     for (dst, &v) in out.iter_mut().zip(x.iter()) {
@@ -4816,7 +3855,7 @@ pub fn ts_cummin(x: &[f64]) -> Vec<f64> {
 }
 
 /// Causal expanding mean (Welford) ignoring interior NaNs without contaminating state.
-pub fn ts_expanding_mean(x: &[f64], min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_expanding_mean(x: &[f64], min_samples: usize) -> Vec<f64> {
     let mut out = vec![f64::NAN; x.len()];
     let min_n = min_samples.max(1);
     let mut count = 0usize;
@@ -4834,7 +3873,7 @@ pub fn ts_expanding_mean(x: &[f64], min_samples: usize) -> Vec<f64> {
 }
 
 /// Causal expanding sample std (`ddof=1`, Welford) ignoring interior NaNs.
-pub fn ts_expanding_std(x: &[f64], min_samples: usize) -> Vec<f64> {
+pub(crate) fn ts_expanding_std(x: &[f64], min_samples: usize) -> Vec<f64> {
     let mut out = vec![f64::NAN; x.len()];
     let min_n = min_samples.max(2);
     let mut count = 0usize;
@@ -4859,7 +3898,7 @@ pub fn ts_expanding_std(x: &[f64], min_samples: usize) -> Vec<f64> {
 }
 
 /// Elementwise `clip(x, lo, hi)` preserving `NaN` on any non-finite input or `lo > hi`.
-pub fn elementwise_clip(
+pub(crate) fn elementwise_clip(
     x: ArrayView2<'_, f64>,
     lo: ArrayView2<'_, f64>,
     hi: ArrayView2<'_, f64>,
@@ -4887,7 +3926,7 @@ pub fn elementwise_clip(
 }
 
 /// Elementwise `signed_power(x, p) = sign(x) * |x|^p` (`0 -> 0` for `p > 0`, `NaN` on `0^p` with `p <= 0` or non-finite/overflow).
-pub fn elementwise_signed_power(
+pub(crate) fn elementwise_signed_power(
     x: ArrayView2<'_, f64>,
     p: ArrayView2<'_, f64>,
 ) -> Result<Array2<f64>, String> {
@@ -4922,7 +3961,7 @@ pub fn elementwise_signed_power(
 }
 
 /// Elementwise NaN-safe (`ne_safe`) and 3-valued comparison (`eq3`, `ne3`, `gt3`, `ge3`, `lt3`, `le3`).
-pub fn elementwise_cmp_safe(
+pub(crate) fn elementwise_cmp_safe(
     a: ArrayView2<'_, f64>,
     b: ArrayView2<'_, f64>,
     op: &str,
@@ -4961,111 +4000,127 @@ pub fn elementwise_cmp_safe(
     Ok(out)
 }
 
-/// Daily cross-sectional standard deviation (`ddof` in `{0, 1}`), broadcast across date `r`.
-pub fn cs_std_panel(panel: &[Vec<f64>], ddof: usize) -> Vec<Vec<f64>> {
-    let rows = panel.first().map_or(0, Vec::len);
-    let n_instr = panel.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    if ddof > 1 {
-        return out;
-    }
-    for r in 0..rows {
-        let mut sum = 0.0_f64;
-        let mut cnt = 0usize;
-        for col in panel {
-            if let Some(&v) = col.get(r)
-                && v.is_finite()
-            {
-                sum += v;
-                cnt += 1;
-            }
-        }
-        if cnt <= ddof {
-            continue;
-        }
-        let mean = sum / (cnt as f64);
-        let mut m2 = 0.0_f64;
-        for col in panel {
-            if let Some(&v) = col.get(r)
-                && v.is_finite()
-            {
-                let d = v - mean;
-                m2 += d * d;
-            }
-        }
-        let var = (m2 / ((cnt - ddof) as f64)).max(0.0);
-        if var.is_finite() {
-            let sd = var.sqrt();
-            for col in &mut out {
-                if let Some(slot) = col.get_mut(r) {
-                    *slot = sd;
-                }
-            }
-        }
-    }
-    out
+// ---------------------------------------------------------------------------
+// Test-only 1D adapters delegating directly to the single unified panel kernels
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+#[inline]
+fn col_view(x: &[f64]) -> ArrayView2<'_, f64> {
+    ndarray::ArrayView1::from(x).insert_axis(ndarray::Axis(1))
 }
 
-/// Daily cross-sectional weighted mean over jointly finite pairs with `w > 0.0`.
-pub fn cs_wmean_panel(x: &[Vec<f64>], w: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let rows = x.first().map_or(0, Vec::len);
-    let n_instr = x.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    if w.len() != n_instr {
-        return out;
-    }
-    for r in 0..rows {
-        let mut sum_w = 0.0_f64;
-        let mut sum_wx = 0.0_f64;
-        for (xc, wc) in x.iter().zip(w.iter()) {
-            let xv = xc.get(r).copied().unwrap_or(f64::NAN);
-            let wv = wc.get(r).copied().unwrap_or(f64::NAN);
-            if xv.is_finite() && wv.is_finite() && wv > 0.0 {
-                sum_w += wv;
-                sum_wx += wv * xv;
-            }
-        }
-        if sum_w > 0.0 && sum_w.is_finite() {
-            let wm = sum_wx / sum_w;
-            if wm.is_finite() {
-                for col in &mut out {
-                    if let Some(slot) = col.get_mut(r) {
-                        *slot = wm;
-                    }
-                }
-            }
-        }
-    }
-    out
+#[cfg(test)]
+#[inline]
+fn col_vec(panel: Array2<f64>) -> Vec<f64> {
+    panel.into_raw_vec_and_offset().0
 }
 
-/// Equal-frequency cross-sectional bucket assignment in `1.0 ..= k as f64` (`k >= 2`),
-/// unified directly onto exact `u128` `super::cs::cs_qcut` (+1 offset).
-pub fn cs_qbucket_panel(panel: &[Vec<f64>], k: usize) -> Vec<Vec<f64>> {
-    let rows = panel.first().map_or(0, Vec::len);
-    let n_instr = panel.len();
-    let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    if k < 2 || n_instr == 0 {
-        return out;
-    }
-    let mut row_in: Vec<Option<f64>> = Vec::with_capacity(n_instr);
-    for r in 0..rows {
-        row_in.clear();
-        for col in panel {
-            let entry = col.get(r).copied().filter(|v| v.is_finite());
-            row_in.push(entry);
-        }
-        if let Ok(labels) = super::cs::cs_qcut(&row_in, k) {
-            for (idx, label) in labels.into_iter().enumerate() {
-                if let Some(b) = label
-                    && let Some(slot) = out.get_mut(idx).and_then(|c| c.get_mut(r))
-                {
-                    *slot = (b + 1) as f64;
-                }
-            }
-        }
-    }
-    out
+#[cfg(test)]
+pub(crate) fn ts_mean(x: &[f64], w: usize) -> Vec<f64> {
+    col_vec(panel_ts_total(col_view(x), w, true))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_sum(x: &[f64], w: usize) -> Vec<f64> {
+    col_vec(panel_ts_total(col_view(x), w, false))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_count(x: &[f64], w: usize) -> Vec<f64> {
+    col_vec(panel_ts_count(col_view(x), w))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_std(x: &[f64], w: usize) -> Vec<f64> {
+    col_vec(panel_ts_std(col_view(x), w))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_max(x: &[f64], w: usize) -> Vec<f64> {
+    col_vec(panel_ts_min_max(col_view(x), w, true))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_min(x: &[f64], w: usize) -> Vec<f64> {
+    col_vec(panel_ts_min_max(col_view(x), w, false))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_argmax(x: &[f64], w: usize) -> Vec<f64> {
+    col_vec(panel_ts_argmax_argmin(col_view(x), w, true))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_argmin(x: &[f64], w: usize) -> Vec<f64> {
+    col_vec(panel_ts_argmax_argmin(col_view(x), w, false))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_delta(x: &[f64], w: usize) -> Vec<f64> {
+    col_vec(panel_ts_delta(col_view(x), w))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_delay(x: &[f64], w: usize) -> Vec<f64> {
+    col_vec(panel_ts_delay(col_view(x), w))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_cov(x: &[f64], y: &[f64], w: usize) -> Vec<f64> {
+    let n = x.len().min(y.len());
+    col_vec(panel_ts_bivariate(
+        col_view(&x[..n]),
+        col_view(&y[..n]),
+        w,
+        false,
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_corr(x: &[f64], y: &[f64], w: usize) -> Vec<f64> {
+    let n = x.len().min(y.len());
+    col_vec(panel_ts_bivariate(
+        col_view(&x[..n]),
+        col_view(&y[..n]),
+        w,
+        true,
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_quantile(x: &[f64], w: usize, q: f64) -> Vec<f64> {
+    col_vec(panel_ts_quantile(col_view(x), w, q))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_regression(x: &[f64], w: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let v = col_view(x);
+    (
+        col_vec(panel_ts_regression(v, w, TsRegKind::Slope)),
+        col_vec(panel_ts_regression(v, w, TsRegKind::Rsquare)),
+        col_vec(panel_ts_regression(v, w, TsRegKind::Resi)),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn ts_decay_linear(x: &[f64], w: usize) -> Vec<f64> {
+    col_vec(panel_ts_decay_linear(col_view(x), w))
+}
+
+#[cfg(test)]
+pub(crate) fn returns(x: &[f64]) -> Vec<f64> {
+    col_vec(panel_returns(col_view(x)))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_skew(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
+    col_vec(panel_ts_skew_kurt(col_view(x), w, min_samples, false))
+}
+
+#[cfg(test)]
+pub(crate) fn ts_kurt(x: &[f64], w: usize, min_samples: usize) -> Vec<f64> {
+    col_vec(panel_ts_skew_kurt(col_view(x), w, min_samples, true))
 }
 
 #[cfg(test)]
@@ -5360,10 +4415,6 @@ mod tests {
             0x3ffc_0000_0000_0000
         );
 
-        let zscore = cs_zscore(&[vec![-1.0], vec![0.0], vec![1.0], vec![4.0]]);
-        assert_eq!(zscore[0][0].to_bits(), 0xbfed_a051_7950_1504);
-        assert_eq!(zscore[1][0].to_bits(), 0xbfdd_a051_7950_1504);
-
         let covariance = ts_cov(&[0.0, -1.0, 1.0], &[-1.0, -0.0, 0.0], 3);
         assert_eq!(covariance[2].to_bits(), 0x0000_0000_0000_0000);
 
@@ -5629,38 +4680,6 @@ mod tests {
             exact_three_factor_product[2].to_bits(),
             0x4dba_2350_183b_a60f
         );
-
-        let scaled = cs_scale(&[vec![-1.0e308], vec![1.0e308]]);
-        assert_eq!(scaled[0][0], -0.5);
-        assert_eq!(scaled[1][0], 0.5);
-        let tiny_scaled = cs_scale(&[vec![tiny], vec![next_down]]);
-        assert_eq!(tiny_scaled[0][0], 0.5);
-        assert_eq!(tiny_scaled[1][0], -0.5);
-
-        let zscore = cs_zscore(&[vec![f64::MAX], vec![f64::MAX / 2.0]]);
-        let expected = 1.0 / 2.0_f64.sqrt();
-        assert!((zscore[0][0] - expected).abs() <= 4.0 * f64::EPSILON);
-        assert!((zscore[1][0] + expected).abs() <= 4.0 * f64::EPSILON);
-        let tiny_zscore = cs_zscore(&[vec![tiny], vec![next_down]]);
-        assert!((tiny_zscore[0][0] - expected).abs() <= 4.0 * f64::EPSILON);
-        assert!((tiny_zscore[1][0] + expected).abs() <= 4.0 * f64::EPSILON);
-
-        let winsor = std::panic::catch_unwind(|| cs_winsor(&[vec![f64::MAX], vec![f64::MAX]], 3.0))
-            .expect("finite winsor inputs must not panic");
-        assert_eq!(winsor, vec![vec![f64::MAX], vec![f64::MAX]]);
-        let tiny_winsor = cs_winsor(&[vec![tiny], vec![next_down]], 0.5);
-        assert_eq!(tiny_winsor, vec![vec![tiny], vec![next_down]]);
-
-        let residual = cs_cap_neu(
-            &[vec![f64::MAX], vec![f64::MAX]],
-            &[vec![1.0], vec![std::f64::consts::E]],
-        );
-        assert_eq!(residual, vec![vec![0.0], vec![0.0]]);
-        let tiny_residual = cs_cap_neu(
-            &[vec![tiny], vec![next_down]],
-            &[vec![1.0], vec![std::f64::consts::E]],
-        );
-        assert_eq!(tiny_residual, vec![vec![0.0], vec![0.0]]);
     }
 
     #[test]
@@ -5741,65 +4760,6 @@ mod tests {
             nanquantile(&negative_zero_middle, 0.5).to_bits(),
             (-0.0_f64).to_bits()
         );
-    }
-
-    #[test]
-    fn expr_kernel_cap_neutralization_excludes_invalid_fit_observations() {
-        let panel = vec![
-            vec![1.0],
-            vec![3.0],
-            vec![5.0],
-            vec![7.0],
-            vec![8.0],
-            vec![f64::INFINITY],
-            vec![f64::NAN],
-            vec![9.0],
-            vec![10.0],
-        ];
-        let cap = vec![
-            vec![2.0],
-            vec![2.0],
-            vec![2.0],
-            vec![0.0],
-            vec![-1.0],
-            vec![2.0],
-            vec![2.0],
-            vec![f64::INFINITY],
-            vec![f64::NAN],
-        ];
-
-        let residual = cs_cap_neu(&panel, &cap);
-        assert_eq!(residual[0][0], -2.0);
-        assert_eq!(residual[1][0], 0.0);
-        assert_eq!(residual[2][0], 2.0);
-        for excluded in &residual[3..] {
-            assert!(excluded[0].is_nan());
-        }
-    }
-
-    #[test]
-    fn expr_kernel_cross_section_aggregates_broadcast_over_missing_cells() {
-        let panel = vec![
-            vec![1.0, f64::NAN],
-            vec![f64::NAN, f64::NAN],
-            vec![3.0, f64::NAN],
-        ];
-        let cases = [
-            (CsAgg::Mean, 2.0),
-            (CsAgg::Sum, 4.0),
-            (CsAgg::Max, 3.0),
-            (CsAgg::Min, 1.0),
-            (CsAgg::Median, 2.0),
-            (CsAgg::Quantile(0.25), 1.5),
-        ];
-
-        for (kind, expected) in cases {
-            let aggregate = cs_aggregate(&panel, kind);
-            for instrument in aggregate {
-                assert_eq!(instrument[0], expected);
-                assert!(instrument[1].is_nan());
-            }
-        }
     }
 
     /// Hand-computed anchors for the exact pairwise correlation/covariance
@@ -5898,30 +4858,6 @@ mod tests {
         assert_ne!(intercept.to_bits(), rounded_intercept.to_bits());
     }
 
-    /// Hand-computed anchors for the A-12 rank class: missing values do not
-    /// participate in the denominator, ties share the average rank, and a
-    /// one-name cross-section is 0.5.  The differential's rank mismatches were
-    /// inputs that differed by one ULP, not a denominator rule.
-    #[test]
-    fn expr_kernel_cs_rank_ties_and_participation_hand_values() {
-        let panel = vec![vec![1.0], vec![2.0], vec![2.0], vec![4.0]];
-        let ranked = cs_rank(&panel);
-        assert_eq!(ranked[0][0], 0.0);
-        // Tied 2s average rank (2+3)/2 = 2.5 -> (2.5-1)/(4-1) = 0.5.
-        assert_eq!(ranked[1][0], 0.5);
-        assert_eq!(ranked[2][0], 0.5);
-        assert_eq!(ranked[3][0], 1.0);
-        let with_missing = vec![vec![1.0], vec![f64::NAN], vec![2.0], vec![2.0], vec![4.0]];
-        let ranked = cs_rank(&with_missing);
-        assert!(ranked[1][0].is_nan());
-        assert_eq!(ranked[0][0], 0.0);
-        // n = 4 valid: tied 2s average rank 2.5 -> (2.5-1)/(4-1) = 0.5.
-        assert_eq!(ranked[2][0], 0.5);
-        assert_eq!(ranked[3][0], 0.5);
-        assert_eq!(ranked[4][0], 1.0);
-        assert_eq!(cs_rank(&vec![vec![9.0]])[0][0], 0.5);
-    }
-
     /// Exact rolling totals round the exact sum once, so cancellation order
     /// cannot flip a downstream rank tie.  Naive left-to-right addition of
     /// 1e16 + 1 - 1e16 gives 0; the exact sum is 1.
@@ -5929,5 +4865,385 @@ mod tests {
     fn expr_kernel_rolling_totals_round_exact_sum_once() {
         assert_eq!(ts_sum(&[1.0e16, 1.0, -1.0e16], 3)[2], 1.0);
         assert_eq!(ts_mean(&[1.0e16, 1.0, -1.0e16], 3)[2], 1.0 / 3.0);
+    }
+
+    fn assert_bits_eq(a: &[f64], b: &[f64], label: &str) {
+        assert_eq!(a.len(), b.len(), "{label}: length mismatch");
+        for (idx, (&x, &y)) in a.iter().zip(b).enumerate() {
+            if x.is_nan() && y.is_nan() {
+                continue;
+            }
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "{label} mismatch at idx={idx}: actual={x:?} ({:#x}) vs expected={y:?} ({:#x})",
+                x.to_bits(),
+                y.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn panel_ts_matches_exact_bigint_and_strided_bitwise() {
+        let x: Vec<f64> = vec![
+            10.23,
+            10.25,
+            f64::NAN,
+            10.19,
+            10.19,
+            10.19,
+            1e9 + 0.1,
+            1e9 + 0.2,
+            1e9 + 0.3,
+            1e9 + 0.2,
+            1e-12,
+            2e-12,
+            3e-12,
+            f64::NAN,
+            -5.5,
+            5.5,
+            0.0,
+            0.0,
+            12.3456789012345,
+            12.3456789012346,
+            99.99,
+            100.01,
+            50.0,
+            50.0,
+            50.0,
+        ];
+        let y: Vec<f64> = vec![
+            100.0,
+            102.5,
+            103.0,
+            f64::NAN,
+            99.1,
+            99.1,
+            1e8 + 1.0,
+            1e8 + 2.0,
+            1e8 + 1.5,
+            1e8 + 3.0,
+            4e-12,
+            1e-12,
+            2e-12,
+            5.0,
+            7.5,
+            -7.5,
+            0.0,
+            1.0,
+            20.1,
+            20.2,
+            1.0,
+            2.0,
+            3.0,
+            3.0,
+            3.0,
+        ];
+        let mut mat_x = Array2::zeros((x.len(), 2));
+        let mut mat_y = Array2::zeros((x.len(), 2));
+        for r in 0..x.len() {
+            mat_x[[r, 0]] = x[r];
+            mat_x[[r, 1]] = y[r];
+            mat_y[[r, 0]] = y[r];
+            mat_y[[r, 1]] = x[r];
+        }
+        let mat_x_t = mat_x.t().as_standard_layout().to_owned();
+        let mat_y_t = mat_y.t().as_standard_layout().to_owned();
+        let strided_x = mat_x_t.t();
+        let strided_y = mat_y_t.t();
+        assert!(strided_x.as_slice().is_none());
+
+        for w in [1, 2, 3, 5, 10] {
+            let ref_mean: Vec<f64> = (0..x.len())
+                .map(|r| exact_window_total(&x[r + 1 - w.min(r + 1)..=r], true))
+                .collect();
+            let ref_sum: Vec<f64> = (0..x.len())
+                .map(|r| exact_window_total(&x[r + 1 - w.min(r + 1)..=r], false))
+                .collect();
+            let ref_std: Vec<f64> = (0..x.len())
+                .map(|r| exact_window_std(&x[r + 1 - w.min(r + 1)..=r]))
+                .collect();
+            let ref_cov: Vec<f64> = (0..x.len())
+                .map(|r| {
+                    let s = r + 1 - w.min(r + 1);
+                    exact_window_cov(&x[s..=r], &y[s..=r])
+                })
+                .collect();
+            let ref_corr: Vec<f64> = (0..x.len())
+                .map(|r| {
+                    let s = r + 1 - w.min(r + 1);
+                    exact_window_corr(&x[s..=r], &y[s..=r])
+                })
+                .collect();
+
+            assert_bits_eq(&ts_mean(&x, w), &ref_mean, "1d mean");
+            assert_bits_eq(&ts_sum(&x, w), &ref_sum, "1d sum");
+            assert_bits_eq(&ts_std(&x, w), &ref_std, "1d std");
+            assert_bits_eq(&ts_cov(&x, &y, w), &ref_cov, "1d cov");
+            assert_bits_eq(&ts_corr(&x, &y, w), &ref_corr, "1d corr");
+
+            let pm = panel_ts_total(mat_x.view(), w, true);
+            let ps = panel_ts_std(mat_x.view(), w);
+            let pcov = panel_ts_bivariate(mat_x.view(), mat_y.view(), w, false);
+            let pcorr = panel_ts_bivariate(mat_x.view(), mat_y.view(), w, true);
+            assert_bits_eq(&pm.column(0).to_vec(), &ref_mean, "panel mean");
+            assert_bits_eq(&ps.column(0).to_vec(), &ref_std, "panel std");
+            assert_bits_eq(&pcov.column(0).to_vec(), &ref_cov, "panel cov");
+            assert_bits_eq(&pcorr.column(0).to_vec(), &ref_corr, "panel corr");
+
+            // Non-contiguous strided view parity
+            assert_bits_eq(
+                &panel_ts_total(strided_x, w, true).column(0).to_vec(),
+                &ref_mean,
+                "strided mean",
+            );
+            assert_bits_eq(
+                &panel_ts_std(strided_x, w).column(0).to_vec(),
+                &ref_std,
+                "strided std",
+            );
+            assert_bits_eq(
+                &panel_ts_bivariate(strided_x, strided_y, w, true)
+                    .column(0)
+                    .to_vec(),
+                &ref_corr,
+                "strided corr",
+            );
+        }
+
+        // Stress test: large window (w=250), ±0.0, and 1e160 overflow spike + expiration.
+        let mut big_x = Vec::with_capacity(400);
+        let mut big_y = Vec::with_capacity(400);
+        for t in 0..400 {
+            let v = if t == 20 {
+                1e160
+            } else if t % 37 == 0 {
+                -0.0
+            } else if t % 19 == 0 {
+                f64::NAN
+            } else {
+                100.0 + (t as f64 * 0.13).sin() * 1e-4 + (t as f64) * 1e-3
+            };
+            big_x.push(v);
+            big_y.push(if t % 23 == 0 {
+                f64::NAN
+            } else {
+                50.0 + (t as f64 * 0.29).cos() * 2.0
+            });
+        }
+        let mut mat = Array2::zeros((big_x.len(), 2));
+        for r in 0..big_x.len() {
+            mat[[r, 0]] = big_x[r];
+            mat[[r, 1]] = big_y[r];
+        }
+        for w in [60, 250] {
+            let ref_m: Vec<f64> = (0..big_x.len())
+                .map(|r| exact_window_total(&big_x[r + 1 - w.min(r + 1)..=r], true))
+                .collect();
+            let ref_s: Vec<f64> = (0..big_x.len())
+                .map(|r| exact_window_std(&big_x[r + 1 - w.min(r + 1)..=r]))
+                .collect();
+            let ref_c: Vec<f64> = (0..big_x.len())
+                .map(|r| {
+                    let s = r + 1 - w.min(r + 1);
+                    exact_window_corr(&big_x[s..=r], &big_y[s..=r])
+                })
+                .collect();
+            let ref_dec_x: Vec<f64> = (0..big_x.len())
+                .map(|r| exact_window_decay_linear(&big_x[r + 1 - w.min(r + 1)..=r], w))
+                .collect();
+            let ref_dec_y: Vec<f64> = (0..big_y.len())
+                .map(|r| exact_window_decay_linear(&big_y[r + 1 - w.min(r + 1)..=r], w))
+                .collect();
+            let ref_sl: Vec<f64> = (0..big_y.len())
+                .map(|r| {
+                    exact_window_regression(&big_y[r + 1 - w.min(r + 1)..=r], TsRegKind::Slope)
+                })
+                .collect();
+            let ref_r2: Vec<f64> = (0..big_y.len())
+                .map(|r| {
+                    exact_window_regression(&big_y[r + 1 - w.min(r + 1)..=r], TsRegKind::Rsquare)
+                })
+                .collect();
+            let ref_re: Vec<f64> = (0..big_y.len())
+                .map(|r| exact_window_regression(&big_y[r + 1 - w.min(r + 1)..=r], TsRegKind::Resi))
+                .collect();
+
+            assert_bits_eq(&ts_mean(&big_x, w), &ref_m, "stress mean");
+            assert_bits_eq(&ts_std(&big_x, w), &ref_s, "stress std");
+            assert_bits_eq(&ts_corr(&big_x, &big_y, w), &ref_c, "stress corr");
+
+            let p_dec = panel_ts_decay_linear(mat.view(), w);
+            assert_bits_eq(
+                &p_dec.column(0).to_vec(),
+                &ref_dec_x,
+                "panel decay_linear x",
+            );
+            assert_bits_eq(
+                &p_dec.column(1).to_vec(),
+                &ref_dec_y,
+                "panel decay_linear y",
+            );
+            let p_sl = panel_ts_regression(mat.view(), w, TsRegKind::Slope);
+            let p_r2 = panel_ts_regression(mat.view(), w, TsRegKind::Rsquare);
+            let p_re = panel_ts_regression(mat.view(), w, TsRegKind::Resi);
+            assert_bits_eq(&p_sl.column(1).to_vec(), &ref_sl, "panel ts_slope");
+            assert_bits_eq(&p_r2.column(1).to_vec(), &ref_r2, "panel ts_rsquare");
+            assert_bits_eq(&p_re.column(1).to_vec(), &ref_re, "panel ts_resi");
+        }
+    }
+
+    #[test]
+    fn panel_ts_decay_linear_adversarial_zero_run_zero_bit_diff() {
+        // Adversarial counterexample from Carbon review F2:
+        // Dynamic-range spike [2^106, 2^53, 1.0] followed by 500,000 zeros and a
+        // near-midpoint window [2^71 - 262144, 2^71, 2^71 + 524288] with w = 3.
+        let n_zeros = 500_000_usize;
+        let mut xs = Vec::with_capacity(n_zeros + 6);
+        xs.push(2.0_f64.powi(106));
+        xs.push(2.0_f64.powi(53));
+        xs.push(1.0);
+        xs.resize(3 + n_zeros, 0.0);
+        let p71 = 2.0_f64.powi(71);
+        xs.push(p71 - 262_144.0);
+        xs.push(p71);
+        xs.push(p71 + 524_288.0);
+
+        let mat = Array2::from_shape_vec((xs.len(), 1), xs.clone()).unwrap();
+        let fast = panel_ts_decay_linear(mat.view(), 3);
+        let last = xs.len() - 1;
+        let expected = exact_window_decay_linear(&xs[last - 2..=last], 3);
+        assert_eq!(
+            fast[[last, 0]].to_bits(),
+            expected.to_bits(),
+            "row {last}: fast={:?} ({:#x}) vs exact={:?} ({:#x})",
+            fast[[last, 0]],
+            fast[[last, 0]].to_bits(),
+            expected,
+            expected.to_bits()
+        );
+    }
+
+    #[test]
+    fn panel_ts_min_max_argmax_argmin_quantile_skew_multi_block_match_reference() {
+        // Cover NaNs, -0.0/+0.0 ties, repeated values, small & large windows, and multi-column blocks.
+        let n_rows = 80;
+        let n_instr = 70; // > BLOCK (64) to exercise multi-block assembly
+        let mut flat = Vec::with_capacity(n_rows * n_instr);
+        for r in 0..n_rows {
+            for c in 0..n_instr {
+                let v = match (r * 7 + c * 13) % 19 {
+                    0 => f64::NAN,
+                    1 => -0.0_f64,
+                    2 => 0.0_f64,
+                    3 => 10.0,
+                    4 => 10.0,
+                    k => ((k as f64) * 1.37 - 9.5) * (1.0 + 0.01 * (c as f64)),
+                };
+                flat.push(v);
+            }
+        }
+        let mat = Array2::from_shape_vec((n_rows, n_instr), flat).unwrap();
+        for &w in &[1usize, 5, 20, 60] {
+            let f_max = panel_ts_min_max(mat.view(), w, true);
+            let f_min = panel_ts_min_max(mat.view(), w, false);
+            let f_amax = panel_ts_argmax_argmin(mat.view(), w, true);
+            let f_amin = panel_ts_argmax_argmin(mat.view(), w, false);
+            let f_med = panel_ts_quantile(mat.view(), w, 0.5);
+            let f_q25 = panel_ts_quantile(mat.view(), w, 0.25);
+            let f_skew = panel_ts_skew_kurt(mat.view(), w, 3, false);
+            for c in [0usize, 1, 31, 63, 64, 69] {
+                let col = mat.column(c).to_vec();
+                let ref_max = windowed(&col, w, 1, nanmax);
+                let ref_min = windowed(&col, w, 1, nanmin);
+                let ref_amax = windowed(&col, w, 1, |win| {
+                    let mut best = f64::NAN;
+                    let mut best_idx = 0usize;
+                    for (j, &v) in win.iter().enumerate() {
+                        if !v.is_nan() && (best.is_nan() || v >= best) {
+                            best = v;
+                            best_idx = j;
+                        }
+                    }
+                    if best.is_nan() {
+                        f64::NAN
+                    } else {
+                        (win.len() - 1 - best_idx) as f64
+                    }
+                });
+                let ref_amin = windowed(&col, w, 1, |win| {
+                    let mut best = f64::NAN;
+                    let mut best_idx = 0usize;
+                    for (j, &v) in win.iter().enumerate() {
+                        if !v.is_nan() && (best.is_nan() || v <= best) {
+                            best = v;
+                            best_idx = j;
+                        }
+                    }
+                    if best.is_nan() {
+                        f64::NAN
+                    } else {
+                        (win.len() - 1 - best_idx) as f64
+                    }
+                });
+                let ref_med = windowed(&col, w, 1, |win| nanquantile(win, 0.5));
+                let ref_q25 = windowed(&col, w, 1, |win| nanquantile(win, 0.25));
+                let mut ref_skew = vec![f64::NAN; col.len()];
+                ts_skew_into(&col, &mut ref_skew, w, 3);
+                assert_bits_eq(&f_max.column(c).to_vec(), &ref_max, "panel_ts_max");
+                assert_bits_eq(&f_min.column(c).to_vec(), &ref_min, "panel_ts_min");
+                assert_bits_eq(&f_amax.column(c).to_vec(), &ref_amax, "panel_ts_argmax");
+                assert_bits_eq(&f_amin.column(c).to_vec(), &ref_amin, "panel_ts_argmin");
+                assert_bits_eq(&f_med.column(c).to_vec(), &ref_med, "panel_ts_median");
+                assert_bits_eq(&f_q25.column(c).to_vec(), &ref_q25, "panel_ts_quantile_025");
+                assert_bits_eq(&f_skew.column(c).to_vec(), &ref_skew, "panel_ts_skew");
+            }
+        }
+    }
+
+    #[test]
+    fn af004_af005_scalar_and_ts_kernel_sanity() {
+        assert!(unary_value(0.0, "log").unwrap().is_nan());
+        assert!(unary_value(-1.0, "log").unwrap().is_nan());
+        assert!(unary_value(0.0, "log10").unwrap().is_nan());
+        assert!(unary_value(1000.0, "exp").unwrap().is_nan());
+        assert_eq!(unary_value(f64::NAN, "isnan").unwrap(), 1.0);
+        assert_eq!(unary_value(1.0, "isnan").unwrap(), 0.0);
+        assert_eq!(unary_value(1.0, "isfinite").unwrap(), 1.0);
+        assert_eq!(unary_value(f64::NAN, "isfinite").unwrap(), 0.0);
+        assert_eq!(unary_value(f64::INFINITY, "isfinite").unwrap(), 0.0);
+
+        let x = [1.0, 2.0, f64::NAN, 4.0, 5.0];
+        let y = [3.0, 5.0, 99.0, 9.0, 11.0];
+        let b = ts_regbeta(&y, &x, 5, 3);
+        assert!(b[0].is_nan() && b[1].is_nan() && b[2].is_nan());
+        assert!((b[3] - 2.0).abs() < 1e-12);
+        assert!((b[4] - 2.0).abs() < 1e-12);
+
+        let s = [f64::NAN, 10.0, f64::NAN, f64::NAN, 20.0, f64::NAN];
+        let u = ffill(&s, None);
+        assert!(u[0].is_nan());
+        assert_eq!(u[1..6], [10.0, 10.0, 10.0, 20.0, 20.0]);
+        let lim = ffill(&s, Some(1));
+        assert!(lim[0].is_nan());
+        assert_eq!(lim[1], 10.0);
+        assert_eq!(lim[2], 10.0);
+        assert!(lim[3].is_nan());
+        assert_eq!(lim[4], 20.0);
+        assert_eq!(lim[5], 20.0);
+
+        let e = ema(&[1.0, f64::NAN, 2.0, 3.0], 3, 2);
+        assert!(e[0].is_nan() && e[1].is_nan());
+        assert!((e[2] - 1.5).abs() < 1e-12);
+        assert!((e[3] - 2.25).abs() < 1e-12);
+
+        let sk = ts_skew(&[1.0, 2.0, 3.0, 4.0, 10.0], 5, 3);
+        assert!(sk[0].is_nan() && sk[1].is_nan());
+        assert!(sk[2].abs() < 1e-12);
+        assert!(sk[4] > 1.0);
+
+        let ku = ts_kurt(&[1.0, 2.0, 3.0, 4.0, 10.0], 5, 4);
+        assert!(ku[0].is_nan() && ku[1].is_nan() && ku[2].is_nan());
+        assert!(ku[3].is_finite() && ku[4].is_finite());
     }
 }
