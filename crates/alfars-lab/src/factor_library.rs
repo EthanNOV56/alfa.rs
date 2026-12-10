@@ -8,8 +8,9 @@ use sha2::{Digest, Sha256};
 
 use super::factor_research::FactorCandidateSpec;
 use super::{AlfarsLab, LabError};
+use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_core::ids::DatasetHandle;
-use alfars_expr::{CheckedExpr, Expr, FactorDirection, Literal, OperatorRegistry};
+use alfars_expr::{CheckedExpr, Expr, Literal, OperatorRegistry};
 
 const ASSET: &str = include_str!("../../../assets/factor_library/daily-v1.json");
 
@@ -1091,9 +1092,10 @@ mod tests {
 
     #[test]
     fn factor_library_binding_native_numerical_boundaries() {
+        use alfars_contracts::domain_ids::expr::FactorId;
         use alfars_core::time::{Date, DateRange, ProdCtx, VisibilityCtx};
         use alfars_data::{FieldName, PanelPriceBasis};
-        use alfars_expr::{EvalEngine, ExprInput, FactorId, PreparedEvalRequest};
+        use alfars_expr::{EvalEngine, ExprInput, PreparedEvalRequest};
         let _guard = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
             .lock()
             .unwrap();
@@ -1220,9 +1222,10 @@ mod tests {
     #[test]
     #[ignore = "full daily definition execution on genuine pre-holdout CSI 300 observations"]
     fn factor_library_binding_all_definitions_real_execution() {
+        use alfars_contracts::domain_ids::expr::FactorId;
         use alfars_core::time::{Date, DateRange, ProdCtx, VisibilityCtx};
         use alfars_data::{FieldName, PanelPriceBasis};
-        use alfars_expr::{EvalEngine, ExprInput, FactorId, PreparedEvalRequest};
+        use alfars_expr::{EvalEngine, ExprInput, PreparedEvalRequest};
         let _guard = alfars_data::legacy::research::factor_coverage::tests::REAL_LAKE
             .lock()
             .unwrap();

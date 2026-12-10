@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::{DataVersion, InstrumentId, SchemaVersion, SourceId, StorageHandle};
 use alfars_core::time::{CalendarDay, CalendarFacts, CalendarKind, CalendarVersion};
@@ -11,7 +12,7 @@ use alfars_data::{
 use alfars_expr::eval::ScalarPartition;
 use alfars_expr::kernels::{elementwise_bond_ytm, elementwise_bs_implied_vol};
 use alfars_expr::{
-    EvalEngine, ExprInput, FactorError, FactorId, OperatorRegistry, PreparedEvalRequest,
+    EvalEngine, ExprInput, FactorError, OperatorRegistry, PreparedEvalRequest,
     parse_checked_expression,
 };
 use alfars_finmath::bs_call_price_and_vega;

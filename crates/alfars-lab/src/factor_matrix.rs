@@ -22,14 +22,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use alfars_contracts::domain_ids::expr::FactorDirection;
+use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_core::time::Frequency;
 use alfars_data::legacy::research::StablePanelVersion;
 use alfars_data::{FieldName, Panel, catalog_frequency_label};
 use alfars_expr::eval::{
     EvalEngine, ExprInput, Participation, PreparedEvalRequest, scalar_cache_slots,
 };
-use alfars_expr::registry::FactorId;
-use alfars_expr::{CheckedExpr, FactorDirection, OperatorRegistry, parse_checked_program};
+use alfars_expr::{CheckedExpr, OperatorRegistry, parse_checked_program};
 
 use super::error::LabError;
 use super::factor_cache;

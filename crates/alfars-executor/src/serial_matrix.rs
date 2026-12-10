@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::ExecError;
 use crate::research::T1CostDecl;
+use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, TradingDate};
 use alfars_data::legacy::research::{
@@ -18,8 +19,7 @@ use alfars_data::legacy::research::{
     VersionedPanelInput,
 };
 use alfars_expr::{
-    FactorDirection, FactorFormationPolicy, FactorWeightMatrix, FactorWeightSubject, QcutLabelId,
-    QcutLabels,
+    FactorFormationPolicy, FactorWeightMatrix, FactorWeightSubject, QcutLabelId, QcutLabels,
 };
 
 #[path = "controlled_session.rs"]

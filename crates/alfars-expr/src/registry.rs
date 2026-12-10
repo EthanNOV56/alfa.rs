@@ -2,21 +2,24 @@
 
 use std::collections::{HashMap, HashSet};
 
+use alfars_contracts::domain_ids::expr::{
+    FactorAdmissionDisposition, FactorAdmissionRejection, FactorAdmissionVerdict,
+    FactorCandidateId, FactorDefinitionId, FactorDueReason, FactorFreshness,
+    FactorFreshnessVerdict, FactorId, FactorLifecycle, FactorReleaseId,
+};
 use alfars_core::ids::DatasetHandle;
-use alfars_core::time::{DateRange, Frequency, Timestamp};
+use alfars_core::time::{DateRange, Frequency};
 
 use super::ast::Expr;
 use super::checked::{CheckedExpr, OperatorConstructionClosureEntry};
-use super::deps::{ChangeKind, Dependency, DependencyGraph, UpstreamChange};
+use super::deps::{Dependency, DependencyGraph};
 use super::error::FactorError;
 use super::operator::OperatorId;
 use super::operator::OperatorRegistry;
 use super::{
-    CheckedFactorReleaseInput, CheckedFactorReservationInput, FactorCandidateId, FactorRelease,
-    FactorReleaseId, FactorReleaseInput, FactorReservationInput, FactorUseScope,
+    CheckedFactorReleaseInput, CheckedFactorReservationInput, FactorRelease, FactorReleaseInput,
+    FactorUseScope,
 };
-
-pub use alfars_contracts::domain_ids::expr::FactorId;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactorContract {
@@ -164,16 +167,11 @@ pub struct ExprRegistryHandle(pub u64);
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FactorReservation {
     pub candidate_id: FactorCandidateId,
-    pub definition_id: super::FactorDefinitionId,
+    pub definition_id: FactorDefinitionId,
     pub release_id: FactorReleaseId,
     pub local_factor_id: FactorId,
     pub existing_definition_alias: bool,
 }
-
-pub use alfars_contracts::domain_ids::expr::{
-    FactorAdmissionDisposition, FactorAdmissionRejection, FactorAdmissionVerdict, FactorDueReason,
-    FactorFreshness, FactorFreshnessVerdict, FactorLifecycle,
-};
 
 pub trait FactorAdmissionEvidence {
     fn release_id(&self) -> &FactorReleaseId;
@@ -543,9 +541,40 @@ impl FactorRegistry {
         input: CheckedFactorReservationInput,
     ) -> Result<FactorReservation, FactorError> {
         input.release().validate(&self.operators)?;
-        let raw = input.into_raw();
+        let (release, candidate) = input.into_parts();
+        let release = release.into_raw();
         let operators = self.operators.clone();
-        self.reserve(raw, &operators)
+        release.validate(&operators)?;
+        candidate.validate()?;
+        if candidate.release_id != release.release.id {
+            return Err(contract_error(
+                "factor candidate must identify the supplied factor release",
+            ));
+        }
+        let release_id = release.release.id.clone();
+        if self
+            .candidates
+            .get(&candidate.id)
+            .is_some_and(|existing_release| existing_release != &release_id)
+        {
+            return Err(contract_error("candidate id collision"));
+        }
+        let definition_id = release.definition.id.clone();
+        let existing_definition_alias = self.stable_inputs.values().any(|existing| {
+            existing.definition.id == definition_id && existing.release.id != release_id
+        });
+        let local_factor_id = self.reserve_stable(release, &operators)?;
+        if !self.candidates.contains_key(&candidate.id) {
+            self.candidates
+                .insert(candidate.id.clone(), release_id.clone());
+        }
+        Ok(FactorReservation {
+            candidate_id: candidate.id,
+            definition_id,
+            release_id,
+            local_factor_id,
+            existing_definition_alias,
+        })
     }
 
     pub fn reserve_stable_checked(
@@ -571,45 +600,6 @@ impl FactorRegistry {
         }
         let operators = self.operators.clone();
         self.restore_admitted(&raw, &operators)
-    }
-
-    pub fn reserve(
-        &mut self,
-        input: FactorReservationInput,
-        operators: &OperatorRegistry,
-    ) -> Result<FactorReservation, FactorError> {
-        self.require_operator_snapshot(operators)?;
-        input.release.validate(operators)?;
-        input.candidate.validate()?;
-        if input.candidate.release_id != input.release.release.id {
-            return Err(contract_error(
-                "factor candidate must identify the supplied factor release",
-            ));
-        }
-        let release_id = input.release.release.id.clone();
-        if self
-            .candidates
-            .get(&input.candidate.id)
-            .is_some_and(|existing_release| existing_release != &release_id)
-        {
-            return Err(contract_error("candidate id collision"));
-        }
-        let definition_id = input.release.definition.id.clone();
-        let existing_definition_alias = self.stable_inputs.values().any(|existing| {
-            existing.definition.id == definition_id && existing.release.id != release_id
-        });
-        let local_factor_id = self.reserve_stable(input.release, operators)?;
-        if !self.candidates.contains_key(&input.candidate.id) {
-            self.candidates
-                .insert(input.candidate.id.clone(), release_id.clone());
-        }
-        Ok(FactorReservation {
-            candidate_id: input.candidate.id,
-            definition_id,
-            release_id,
-            local_factor_id,
-            existing_definition_alias,
-        })
     }
 
     pub fn reserve_stable(
@@ -638,7 +628,8 @@ impl FactorRegistry {
         let id = self.allocate_id()?;
         let mut contract = input.contract.clone();
         contract.id = id.clone();
-        self.graph.register(&contract);
+        self.graph
+            .register_factor_edges(&id, &contract.dependencies);
         self.by_id.insert(id.clone(), contract);
         self.live_ids.insert(id.clone());
         self.stable_local.insert(release_id.clone(), id.clone());
@@ -1075,7 +1066,8 @@ impl FactorRegistry {
         let id = self.allocate_id()?;
         let mut contract = checked.into_raw();
         contract.id = id.clone();
-        self.graph.register(&contract);
+        self.graph
+            .register_factor_edges(&id, &contract.dependencies);
         self.by_id.insert(id.clone(), contract);
         self.by_semantic.insert(semantic, id.clone());
         self.live_ids.insert(id.clone());
@@ -1199,10 +1191,7 @@ impl FactorRegistry {
         // Only the live publication is retired; a later byte-identical
         // registration reactivates this same monotonic identity.
         // F-4: deregistration marks downstream factors stale.
-        let invalidated = self.graph.invalidate(&UpstreamChange {
-            kind: ChangeKind::Factor(id.clone()),
-            at: Timestamp(0),
-        });
+        let invalidated = self.graph.transitive_dependents(id);
         for affected in invalidated {
             self.live_ids.remove(&affected);
         }
@@ -1390,8 +1379,9 @@ mod warehouse_tests {
     use super::*;
     use crate::{
         FactorCandidate, FactorDefinition, FactorReleaseDependency, UniverseSelectionDecl,
-        parse_expression,
+        parse_checked_expression,
     };
+    use alfars_contracts::domain_ids::expr::FactorDirection;
     use alfars_core::ids::DatasetHandle;
 
     fn gate() -> GateEvidence {
@@ -1407,7 +1397,9 @@ mod warehouse_tests {
 
     fn release_input(universe: &str) -> (FactorReleaseInput, OperatorRegistry) {
         let operators = OperatorRegistry::platform();
-        let expression = parse_expression("1d:close", &operators).unwrap();
+        let expression = parse_checked_expression("1d:close", &operators)
+            .unwrap()
+            .into_normalized();
         let operator_refs = expression.operators();
         let contract = FactorContract {
             id: FactorId::unassigned(),
@@ -1436,7 +1428,7 @@ mod warehouse_tests {
             &definition,
             &contract,
             UniverseSelectionDecl::from_test_named_pit(universe, Vec::<String>::new()).unwrap(),
-            crate::FactorDirection::Long,
+            FactorDirection::Long,
             Vec::<FactorReleaseDependency>::new(),
             gate(),
             1,
@@ -1566,19 +1558,23 @@ mod warehouse_tests {
         }
     }
 
+    fn checked_reservation(
+        input: &FactorReleaseInput,
+        alias: &str,
+        operators: &OperatorRegistry,
+    ) -> CheckedFactorReservationInput {
+        let checked_release = CheckedFactorReleaseInput::check(input.clone(), operators).unwrap();
+        CheckedFactorReservationInput::new(checked_release, candidate(input, alias), operators)
+            .unwrap()
+    }
+
     #[test]
     fn factor_registry_reserve_complete_input_inactive() {
         let graph = DependencyGraph::new();
         let mut registry = FactorRegistry::new(&graph, &OperatorRegistry::platform());
         let (input, operators) = release_input("top4000");
         let reservation = registry
-            .reserve(
-                FactorReservationInput {
-                    candidate: candidate(&input, "alpha"),
-                    release: input.clone(),
-                },
-                &operators,
-            )
+            .reserve_checked(checked_reservation(&input, "alpha", &operators))
             .unwrap();
         assert_eq!(
             registry.lifecycle(&reservation.release_id),
@@ -1777,20 +1773,13 @@ mod warehouse_tests {
         assert!(stable_registry.by_id.is_empty());
         assert_eq!(stable_registry.next_id, 1);
 
-        let mut reservation_registry = FactorRegistry::new(&graph, &operators);
+        let mut reservation_registry = FactorRegistry::new(&graph, &alternate);
         let reservation_error = reservation_registry
-            .reserve(
-                FactorReservationInput {
-                    candidate: candidate(&input, "alpha"),
-                    release: input.clone(),
-                },
-                &alternate,
-            )
+            .reserve_checked(checked_reservation(&input, "alpha", &operators))
             .expect_err("foreign compatibility registry must reject before candidate reserve");
         assert!(matches!(
             reservation_error,
-            FactorError::ContractViolation { detail }
-                if detail.contains("does not exactly match")
+            FactorError::ContractViolation { .. }
         ));
         assert!(reservation_registry.candidates.is_empty());
         assert!(reservation_registry.stable_inputs.is_empty());
@@ -1931,22 +1920,10 @@ mod warehouse_tests {
         let mut registry = FactorRegistry::new(&graph, &OperatorRegistry::platform());
         let (input, operators) = release_input("top4000");
         let first = registry
-            .reserve(
-                FactorReservationInput {
-                    release: input.clone(),
-                    candidate: candidate(&input, "alpha"),
-                },
-                &operators,
-            )
+            .reserve_checked(checked_reservation(&input, "alpha", &operators))
             .unwrap();
         let second = registry
-            .reserve(
-                FactorReservationInput {
-                    release: input.clone(),
-                    candidate: candidate(&input, "alpha alias"),
-                },
-                &operators,
-            )
+            .reserve_checked(checked_reservation(&input, "alpha alias", &operators))
             .unwrap();
         assert_eq!(first.local_factor_id, second.local_factor_id);
         assert_eq!(registry.stable_inputs.len(), 1);
@@ -1964,12 +1941,13 @@ mod warehouse_tests {
             .candidates
             .insert(candidate.id.clone(), foreign.release.id);
 
-        let result = registry.reserve(
-            FactorReservationInput {
-                release: input.clone(),
+        let result = registry.reserve_checked(
+            CheckedFactorReservationInput::new(
+                CheckedFactorReleaseInput::check(input.clone(), &operators).unwrap(),
                 candidate,
-            },
-            &operators,
+                &operators,
+            )
+            .unwrap(),
         );
         assert!(matches!(
             result,
@@ -2029,22 +2007,10 @@ mod warehouse_tests {
         let mut registry = FactorRegistry::new(&graph, &OperatorRegistry::platform());
         let (input, operators) = release_input("top4000");
         registry
-            .reserve(
-                FactorReservationInput {
-                    release: input.clone(),
-                    candidate: candidate(&input, "alpha"),
-                },
-                &operators,
-            )
+            .reserve_checked(checked_reservation(&input, "alpha", &operators))
             .unwrap();
         registry
-            .reserve(
-                FactorReservationInput {
-                    release: input.clone(),
-                    candidate: candidate(&input, "alias"),
-                },
-                &operators,
-            )
+            .reserve_checked(checked_reservation(&input, "alias", &operators))
             .unwrap();
         registry
             .admit(

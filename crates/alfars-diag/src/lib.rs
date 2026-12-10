@@ -88,7 +88,7 @@ impl DiagEngine {
     /// produces an unmeasured report (None measurements, never fake values).
     pub fn factor_test(
         &self,
-        factor: &alfars_expr::FactorId,
+        factor: &alfars_contracts::domain_ids::expr::FactorId,
         inputs: &MeasurementInput,
     ) -> FactorTestReport {
         match inputs {
@@ -104,7 +104,7 @@ impl DiagEngine {
     /// values) with the static declarations carried by all paths.
     fn report_skeleton(
         &self,
-        factor: &alfars_expr::FactorId,
+        factor: &alfars_contracts::domain_ids::expr::FactorId,
         window: DateRange,
         annotated_at: TradingDate,
         label_source: &str,
@@ -182,7 +182,7 @@ impl DiagEngine {
     /// prefix-expansion pseudo IC, forbidden by I-19).
     fn factor_test_unmeasured(
         &self,
-        factor: &alfars_expr::FactorId,
+        factor: &alfars_contracts::domain_ids::expr::FactorId,
         retired_flat_form: bool,
     ) -> FactorTestReport {
         let window = DateRange::new(
@@ -230,7 +230,7 @@ impl DiagEngine {
     /// the IC family and the benchmark.
     fn factor_test_panel(
         &self,
-        factor: &alfars_expr::FactorId,
+        factor: &alfars_contracts::domain_ids::expr::FactorId,
         panel: &FactorPanelInput,
         screen: Option<&ScreenProduct>,
     ) -> FactorTestReport {
@@ -371,7 +371,11 @@ impl DiagEngine {
         report
     }
 
-    pub fn monitor(&self, factor: &alfars_expr::FactorId, at: Timestamp) -> MonitorReport {
+    pub fn monitor(
+        &self,
+        factor: &alfars_contracts::domain_ids::expr::FactorId,
+        at: Timestamp,
+    ) -> MonitorReport {
         // No measurement input on the pub face: structural report with
         // None measurement fields (never fake values). Real measurement
         // enters via `monitor_with` (internal face).
@@ -392,7 +396,7 @@ impl DiagEngine {
     #[allow(dead_code)] // DEBT-040: diag contract surface pending wiring (B5)
     pub fn monitor_with(
         &self,
-        factor: &alfars_expr::FactorId,
+        factor: &alfars_contracts::domain_ids::expr::FactorId,
         at: Timestamp,
         slice: &ColumnSlice,
     ) -> MonitorReport {
@@ -824,7 +828,7 @@ impl From<alfars_core::codec::wire::WireError> for DiagError {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactorTestReport {
-    pub factor: alfars_expr::FactorId,
+    pub factor: alfars_contracts::domain_ids::expr::FactorId,
     pub window: DateRange,
     pub standard_window: DateRange,
     pub checks: Vec<CheckResult>,
@@ -1266,7 +1270,7 @@ pub fn screen_section_from_wire(value: &serde_json::Value) -> Result<ScreenSecti
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorReport {
-    pub factor: alfars_expr::FactorId,
+    pub factor: alfars_contracts::domain_ids::expr::FactorId,
     pub at: Timestamp,
     pub drift: Option<DriftResult>,
     pub crowding: Option<CrowdingResult>,
@@ -2445,8 +2449,8 @@ mod lane4_tests {
         )
     }
 
-    fn factor(id: u64) -> alfars_expr::FactorId {
-        alfars_expr::FactorId::new(id)
+    fn factor(id: u64) -> alfars_contracts::domain_ids::expr::FactorId {
+        alfars_contracts::domain_ids::expr::FactorId::new(id)
     }
 
     #[test]

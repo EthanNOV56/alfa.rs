@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use alfars_expr::FactorDirection;
+use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_warehouse::{WarehouseArtifactManifest, WarehouseBatchId, WarehouseEntityKind};
 
 static ACCEPTANCE: Mutex<()> = Mutex::new(());

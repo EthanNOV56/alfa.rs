@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_core::ids::{DataVersion, InstrumentId, SchemaVersion};
 use alfars_core::time::{CalendarKind, CalendarVersion};
 use alfars_core::time::{Date, DateRange, Frequency, Timestamp, TradingDate};
@@ -22,8 +23,8 @@ use alfars_executor::{
 use alfars_expr::eval::FactorValue;
 use alfars_expr::registry::FactorRegistry;
 use alfars_expr::{
-    FactorDirection, FactorFormationPolicy, FactorRevisionChain, FactorWeightMatrix,
-    FactorWeightSubject, QcutFormationState, QcutLabels,
+    FactorFormationPolicy, FactorRevisionChain, FactorWeightMatrix, FactorWeightSubject,
+    QcutFormationState, QcutLabels,
 };
 use alfars_strat::{
     MappingShape, MissingAction, MissingHandling, SamplingSemantics, SignalMapping, SynthesisMethod,
@@ -834,8 +835,11 @@ impl FactorBacktestRecord {
         let stable_binding_valid = match (&self.stable_release_id, &self.stable_evaluation_id) {
             (None, None) => true,
             (Some(release), Some(evaluation)) => {
-                alfars_expr::FactorReleaseId::parse(release.clone()).is_ok()
-                    && alfars_expr::FactorEvaluationId::parse(evaluation.clone()).is_ok()
+                alfars_contracts::domain_ids::expr::FactorReleaseId::parse(release.clone()).is_ok()
+                    && alfars_contracts::domain_ids::expr::FactorEvaluationId::parse(
+                        evaluation.clone(),
+                    )
+                    .is_ok()
             }
             _ => false,
         };
@@ -1119,12 +1123,12 @@ impl alfars_diag::BacktestEvidence for FactorBacktestRecord {
             .map_err(|_| alfars_diag::DiagError::InvalidInput)
     }
 
-    fn factor_id(&self) -> alfars_expr::FactorId {
+    fn factor_id(&self) -> alfars_contracts::domain_ids::expr::FactorId {
         let value = self
             .factor_id
             .parse::<u64>()
             .ok()
-            .and_then(alfars_expr::FactorId::from_persisted);
+            .and_then(alfars_contracts::domain_ids::expr::FactorId::from_persisted);
         value.expect("validated FactorBacktestRecord has canonical nonzero factor_id")
     }
 
@@ -1653,7 +1657,7 @@ impl FactorSet {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LegacyStratRecord {
     pub fingerprint: String,
-    pub release_ids: Vec<alfars_expr::FactorReleaseId>,
+    pub release_ids: Vec<alfars_contracts::domain_ids::expr::FactorReleaseId>,
     pub method: SynthesisMethod,
     pub mapping: SignalMapping,
     pub sampling: SamplingSemantics,
@@ -1983,8 +1987,8 @@ impl FactorValueRecord {
         expression: String,
         normalization: String,
         stable_binding: Option<(
-            &alfars_expr::FactorReleaseId,
-            &alfars_expr::FactorEvaluationId,
+            &alfars_contracts::domain_ids::expr::FactorReleaseId,
+            &alfars_contracts::domain_ids::expr::FactorEvaluationId,
         )>,
     ) -> Result<Self, DataError> {
         // CR-201 §3.5: the "one Expr-owned lag" is a *session* lag. On the Q1
@@ -2174,9 +2178,9 @@ impl FactorValueRecord {
             methodology_version: None,
             fingerprint: panel_fp.clone(),
         };
-        let revision = FactorRevisionChain::from_version(&alfars_expr::version::FactorVersion {
+        let revision = FactorRevisionChain::from_version(&alfars_expr::error::FactorVersion {
             seq: 1,
-            reason: alfars_expr::version::RevisionReason::Initial,
+            reason: alfars_expr::error::RevisionReason::Initial,
             supersedes: None,
         })
         .map_err(|error| record_error(format!("custom factor revision chain: {error:?}")))?;
@@ -2287,9 +2291,9 @@ impl FactorValueRecord {
             methodology_version: None,
             fingerprint: panel_fp.clone(),
         };
-        let revision = FactorRevisionChain::from_version(&alfars_expr::version::FactorVersion {
+        let revision = FactorRevisionChain::from_version(&alfars_expr::error::FactorVersion {
             seq: 1,
-            reason: alfars_expr::version::RevisionReason::Initial,
+            reason: alfars_expr::error::RevisionReason::Initial,
             supersedes: None,
         })
         .map_err(|error| record_error(format!("signal factor revision chain: {error:?}")))?;
@@ -2384,8 +2388,12 @@ impl FactorValueRecord {
         match (&record.stable_release_id, &record.stable_evaluation_id) {
             (None, None) => {}
             (Some(release), Some(evaluation))
-                if alfars_expr::FactorReleaseId::parse(release.clone()).is_ok()
-                    && alfars_expr::FactorEvaluationId::parse(evaluation.clone()).is_ok() => {}
+                if alfars_contracts::domain_ids::expr::FactorReleaseId::parse(release.clone())
+                    .is_ok()
+                    && alfars_contracts::domain_ids::expr::FactorEvaluationId::parse(
+                        evaluation.clone(),
+                    )
+                    .is_ok() => {}
             _ => {
                 return Err(record_error(
                     "FactorRun stable release/evaluation binding is malformed",
@@ -3144,7 +3152,7 @@ mod q1_record_tests {
         )
         .expect("pure-Q1 expression checks");
         let mut value = FactorValue::try_new(
-            alfars_expr::FactorId::new(1),
+            alfars_contracts::domain_ids::expr::FactorId::new(1),
             checked.into_normalized(),
             "CN".to_string(),
             alfars_expr::FactorVersion {

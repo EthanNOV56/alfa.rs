@@ -6,7 +6,6 @@
 
 pub mod backup_listings;
 pub mod daily_styles;
-pub mod expr_corpus;
 pub mod factor_coverage;
 pub mod factor_inputs;
 pub mod factor_state;
@@ -38,9 +37,6 @@ pub use backup_listings::publish as publish_backup_listing;
 pub use daily_styles::{
     DailyStyleHistory, DailyStyleInput, DailyStyleObservations, DailyStyleProjection,
     DailyStyleSuspensions, ResearchBenchmarkDependencies,
-};
-pub use expr_corpus::{
-    ExprCorpusCarrier, rebind_expr_corpus_carrier, rebind_expr_corpus_carrier_for_diagnostics,
 };
 pub use factor_state::{
     AdjustmentFactor, BackwardAdjustmentScale, CalendarAnnualization, CnListedSecurityScope,
@@ -141,11 +137,6 @@ pub trait LegacyResearchEnvExt {
         verified_suspensions: bool,
         max_task_allocation_bytes: usize,
     ) -> Result<DailyStyleInput, DataError>;
-
-    fn bind_expr_corpus_symbol_authority(
-        &mut self,
-        authority: &[(String, u64)],
-    ) -> Result<(), DataError>;
 
     fn daily_factor_coverage(
         &self,
@@ -403,15 +394,6 @@ impl LegacyResearchEnvExt for AssembledDataEnv {
             history_sessions,
             verified_suspensions,
             max_task_allocation_bytes,
-        )
-    }
-
-    fn bind_expr_corpus_symbol_authority(
-        &mut self,
-        authority: &[(String, u64)],
-    ) -> Result<(), DataError> {
-        <Self as expr_corpus::ExprCorpusEnvImpl>::bind_expr_corpus_symbol_authority_impl(
-            self, authority,
         )
     }
 

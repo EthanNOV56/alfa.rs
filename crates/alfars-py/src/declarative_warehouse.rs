@@ -84,12 +84,12 @@ fn normalize_opt_text(raw: Option<String>) -> Option<String> {
 
 pub(crate) fn alias_record_to_py_candidate(a: DeclarativeAliasRecord) -> PyFactorCandidate {
     let direction = match a.direction.as_str() {
-        "reverse" => alfars_expr::FactorDirection::Reverse,
-        _ => alfars_expr::FactorDirection::Long,
+        "reverse" => alfars_contracts::domain_ids::expr::FactorDirection::Reverse,
+        _ => alfars_contracts::domain_ids::expr::FactorDirection::Long,
     };
     let supersedes = a
         .supersedes
-        .and_then(|s| alfars_expr::FactorReleaseId::parse(s).ok());
+        .and_then(|s| alfars_contracts::domain_ids::expr::FactorReleaseId::parse(s).ok());
     PyFactorCandidate {
         inner: alfars_lab::FactorCandidateSpec {
             name: a.name,
@@ -338,8 +338,8 @@ pub(crate) fn extract_declarative_candidate(
 ) -> PyResult<DeclarativeCandidateInput> {
     if let Ok(cand) = obj.extract::<PyRef<'_, PyFactorCandidate>>() {
         let direction = match cand.inner.direction {
-            alfars_expr::FactorDirection::Long => "long",
-            alfars_expr::FactorDirection::Reverse => "reverse",
+            alfars_contracts::domain_ids::expr::FactorDirection::Long => "long",
+            alfars_contracts::domain_ids::expr::FactorDirection::Reverse => "reverse",
         };
         let trimmed_u = cand.inner.universe.trim();
         let universe = if trimmed_u.is_empty() || trimmed_u == "default" {
@@ -1082,18 +1082,18 @@ pub(crate) fn legacy_records_to_record_batch(
         Field::new("reason", DataType::Utf8, false),
         Field::new("is_current", DataType::Boolean, false),
     ]));
-    let lifecycle_s = |lc: alfars_expr::FactorLifecycle| match lc {
-        alfars_expr::FactorLifecycle::Sandbox => "sandbox",
-        alfars_expr::FactorLifecycle::Candidate => "candidate",
-        alfars_expr::FactorLifecycle::Registered => "registered",
-        alfars_expr::FactorLifecycle::Rejected => "rejected",
-        alfars_expr::FactorLifecycle::Invalidated => "invalidated",
-        alfars_expr::FactorLifecycle::Retired => "retired",
+    let lifecycle_s = |lc: alfars_contracts::domain_ids::expr::FactorLifecycle| match lc {
+        alfars_contracts::domain_ids::expr::FactorLifecycle::Sandbox => "sandbox",
+        alfars_contracts::domain_ids::expr::FactorLifecycle::Candidate => "candidate",
+        alfars_contracts::domain_ids::expr::FactorLifecycle::Registered => "registered",
+        alfars_contracts::domain_ids::expr::FactorLifecycle::Rejected => "rejected",
+        alfars_contracts::domain_ids::expr::FactorLifecycle::Invalidated => "invalidated",
+        alfars_contracts::domain_ids::expr::FactorLifecycle::Retired => "retired",
     };
-    let freshness_s = |fr: alfars_expr::FactorFreshness| match fr {
-        alfars_expr::FactorFreshness::Valid => "valid",
-        alfars_expr::FactorFreshness::Due => "due",
-        alfars_expr::FactorFreshness::Invalid => "invalid",
+    let freshness_s = |fr: alfars_contracts::domain_ids::expr::FactorFreshness| match fr {
+        alfars_contracts::domain_ids::expr::FactorFreshness::Valid => "valid",
+        alfars_contracts::domain_ids::expr::FactorFreshness::Due => "due",
+        alfars_contracts::domain_ids::expr::FactorFreshness::Invalid => "invalid",
     };
     let arrays: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from_iter_values(

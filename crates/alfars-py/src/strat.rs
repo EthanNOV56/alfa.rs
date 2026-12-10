@@ -109,9 +109,9 @@ impl PySynthesizeConfig {
         let release_ids = release_ids
             .into_iter()
             .map(|value| {
-                alfars_expr::FactorReleaseId::parse(&value).map_err(|error| {
-                    PyValueError::new_err(format!("release id invalid: {error:?}"))
-                })
+                alfars_contracts::domain_ids::expr::FactorReleaseId::parse(&value).map_err(
+                    |error| PyValueError::new_err(format!("release id invalid: {error:?}")),
+                )
             })
             .collect::<PyResult<Vec<_>>>()?;
         exact_py_dict_keys(mapping, &["shape", "sign"], &["clip"], "mapping")?;

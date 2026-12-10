@@ -839,11 +839,11 @@ fn clean_batch(dataset: DatasetHandle, rows: Vec<CleanRow>) -> CleanBatch {
 #[test]
 fn lane1_unknown_frequency_prefix_hard_error() {
     assert!(matches!(
-        FieldName::try_new("9m:close"),
+        crate::schema::types::try_new_field_name("9m:close"),
         Err(DataError::UnsupportedFrequency { .. })
     ));
-    assert!(FieldName::try_new("5m:close").is_ok());
-    assert!(FieldName::try_new("close").is_ok());
+    assert!(crate::schema::types::try_new_field_name("5m:close").is_ok());
+    assert!(crate::schema::types::try_new_field_name("close").is_ok());
 }
 
 #[test]

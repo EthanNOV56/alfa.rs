@@ -1474,18 +1474,20 @@ impl PyFactorNS {
         let res = wh
             .reserve(&input)
             .map_err(crate::declarative_warehouse::map_warehouse_err)?;
-        let candidate_id = alfars_expr::FactorCandidateId::parse(res.candidate_id)
-            .map_err(|e| PyRuntimeError::new_err(format!("candidate_id error: {e:?}")))?;
-        let definition_id = alfars_expr::FactorDefinitionId::parse(res.definition_id)
-            .map_err(|e| PyRuntimeError::new_err(format!("definition_id error: {e:?}")))?;
-        let release_id = alfars_expr::FactorReleaseId::parse(res.release_id)
+        let candidate_id =
+            alfars_contracts::domain_ids::expr::FactorCandidateId::parse(res.candidate_id)
+                .map_err(|e| PyRuntimeError::new_err(format!("candidate_id error: {e:?}")))?;
+        let definition_id =
+            alfars_contracts::domain_ids::expr::FactorDefinitionId::parse(res.definition_id)
+                .map_err(|e| PyRuntimeError::new_err(format!("definition_id error: {e:?}")))?;
+        let release_id = alfars_contracts::domain_ids::expr::FactorReleaseId::parse(res.release_id)
             .map_err(|e| PyRuntimeError::new_err(format!("release_id error: {e:?}")))?;
         Ok(PyFactorReservation {
             inner: alfars_expr::FactorReservation {
                 candidate_id,
                 definition_id,
                 release_id,
-                local_factor_id: alfars_expr::registry::FactorId::new(res.factor_id),
+                local_factor_id: alfars_contracts::domain_ids::expr::FactorId::new(res.factor_id),
                 existing_definition_alias: res.existing_definition_alias,
             },
         })

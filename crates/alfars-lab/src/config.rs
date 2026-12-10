@@ -2,8 +2,8 @@
 //! ScreenConfig (FactorRegister screen query) + SynthesizeConfig (StratRun).
 
 use crate::scheduler::{ErrorClass, RetryPolicy, TaskId, TaskKind, TaskSpec};
+use alfars_contracts::domain_ids::expr::FactorReleaseId;
 use alfars_core::time::Duration;
-use alfars_expr::FactorReleaseId;
 use alfars_strat::{SignalMapping, SynthesisMethod};
 
 fn retry() -> RetryPolicy {

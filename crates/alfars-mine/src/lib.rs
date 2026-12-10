@@ -44,6 +44,10 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use alfars_contracts::domain_ids::audit::{ApprovalId, DecisionEventId};
+use alfars_contracts::domain_ids::expr::{
+    FactorCandidateId, FactorDefinitionId, FactorDirection, FactorEvaluationId, FactorFreshness,
+    FactorLifecycle, FactorReleaseId,
+};
 use alfars_core::ids::DataVersion;
 use alfars_core::time::{Duration, Frequency, Timestamp};
 use alfars_data::QualityMark;
@@ -52,9 +56,8 @@ use alfars_expr::registry::{
 };
 use alfars_expr::{
     CheckedExpr, CheckedFactorContract, CheckedFactorReleaseInput, CsPipelineDecl, Expr,
-    ExprRegistryHandle, FactorCandidate, FactorCandidateId, FactorDefinitionId, FactorDirection,
-    FactorEvaluationId, FactorFreshness, FactorLifecycle, FactorReleaseDependency, FactorReleaseId,
-    OperatorRegistry, RevisionReason, UniverseSelectionDecl, parse_checked_program,
+    ExprRegistryHandle, FactorCandidate, FactorReleaseDependency, OperatorRegistry, RevisionReason,
+    UniverseSelectionDecl, parse_checked_program,
 };
 use alfars_persistence::PersistenceStore;
 use alfars_warehouse::{
@@ -504,7 +507,7 @@ fn derive_mine_declaration(
         .map(|entry| entry.operator().clone())
         .collect();
     let raw_contract = FactorContract {
-        id: alfars_expr::registry::FactorId::unassigned(),
+        id: alfars_contracts::domain_ids::expr::FactorId::unassigned(),
         expression: expression.into_normalized(),
         output_freq: candidate.output_frequency,
         market_params: candidate.market_params.clone(),

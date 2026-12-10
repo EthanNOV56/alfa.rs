@@ -196,8 +196,8 @@ impl PyFactorBacktestConfig {
             final_holdout: factor_range_from_strings(&final_holdout)?,
         };
         let direction = match factor_run.direction.as_str() {
-            "long" => alfars_expr::FactorDirection::Long,
-            "reverse" => alfars_expr::FactorDirection::Reverse,
+            "long" => alfars_contracts::domain_ids::expr::FactorDirection::Long,
+            "reverse" => alfars_contracts::domain_ids::expr::FactorDirection::Reverse,
             _ => unreachable!("FactorRunConfig validates direction"),
         };
         let operator_registry = alfars_expr::OperatorRegistry::platform();

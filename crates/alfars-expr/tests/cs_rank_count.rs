@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::{DataVersion, InstrumentId, SchemaVersion, SourceId, StorageHandle};
 use alfars_core::time::{CalendarDay, CalendarFacts, CalendarKind, CalendarVersion};
@@ -15,8 +16,7 @@ use alfars_expr::fast_rolling::{
 };
 use alfars_expr::kernels::{cs_count, cs_rank_band, cs_rank_desc, cs_top_k};
 use alfars_expr::{
-    EvalEngine, ExprInput, FactorId, OperatorRegistry, PreparedEvalRequest,
-    parse_checked_expression,
+    EvalEngine, ExprInput, OperatorRegistry, PreparedEvalRequest, parse_checked_expression,
 };
 use ndarray::Array2;
 

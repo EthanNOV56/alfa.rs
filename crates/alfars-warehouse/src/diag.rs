@@ -19,12 +19,13 @@ use crate::storage::{
     FactorValueContentId, FactorValueId, PerformanceSnapshotId, PreparedArtifact,
     WarehouseArtifactId,
 };
+use alfars_contracts::domain_ids::expr::{
+    FactorCandidateId, FactorDefinitionId, FactorEvaluationId, FactorReleaseId,
+    FactorResearchScopeId,
+};
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, TradingDate};
-use alfars_expr::{
-    FactorCandidate, FactorCandidateId, FactorDefinitionId, FactorEvaluationId, FactorReleaseId,
-    FactorReleaseInput, FactorResearchScopeId,
-};
+use alfars_expr::{FactorCandidate, FactorReleaseInput};
 
 use alfars_diag::{
     ChronologicalValidation, DatedRankIc, DatedRankIcState, DiagError, EvidenceState,

@@ -4,13 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::scheduler;
+use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp};
 use alfars_data::legacy::research::factor_coverage::{DailyFactorCoverage, tests::REAL_LAKE};
 use alfars_data::{AssembledDataEnv, FieldName, Panel, PanelPriceBasis};
 use alfars_expr::eval::{EvalEngine, ExprInput, Participation, PreparedEvalRequest};
-use alfars_expr::registry::FactorId;
 use alfars_expr::{CheckedExpr, OperatorRegistry, parse_checked_expression};
 use alfars_mine::{CheckedFitnessEvaluator, MinePhase, MineRunRequest, MineRunSourceDecl};
 

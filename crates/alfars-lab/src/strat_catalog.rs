@@ -12,9 +12,10 @@ use super::strat_lgbm_research::parallel::{
     FeatureJob, ResearchPool, Workers, feature_batch, feature_stream,
 };
 use super::{AlfarsLab, LabError};
+use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_core::time::{DateRange, TradingDate};
 use alfars_data::legacy::research::LegacyResearchEnvExt;
-use alfars_expr::{FactorDirection, OperatorRegistry};
+use alfars_expr::OperatorRegistry;
 
 const ORIGIN: &str = "experimental_unadmitted_catalog";
 const METADATA_BYTES: usize = 32 * 1024 * 1024;

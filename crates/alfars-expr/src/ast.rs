@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+use alfars_core::ids::FieldName;
 use alfars_core::time::{Frequency, ResampleRule};
-use alfars_data::FieldName;
 use sha2::{Digest, Sha256};
 
 use super::error::{FactorError, ReferenceKind};

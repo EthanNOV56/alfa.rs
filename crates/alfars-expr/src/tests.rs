@@ -10,11 +10,12 @@ use super::ast::Literal;
 use super::error::FactorError;
 use super::operator::{
     AllMissing, ArgSpec, BoundarySemantics, DomainSemantics, EmptyInput, NegativeValue,
-    OperatorContract, OperatorId, OperatorVersion, OutputSpec, PreflightBoundary, PreflightProbe,
-    RankSemantics, RankStability, TieRule, ValueDomain, WindowFill, ZeroDivision,
+    OperatorContract, OperatorId, OperatorVersion, OutputSpec, RankSemantics, RankStability,
+    TieRule, ValueDomain, WindowFill, ZeroDivision,
 };
 use super::{Expr, OperatorRegistry, ValueType};
-use crate::parser::{parse_expression, parse_program};
+use crate::parser::{parse_checked_expression, parse_checked_program};
+use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_core::time::{Frequency, ResampleRule};
 
 fn platform() -> OperatorRegistry {
@@ -22,7 +23,9 @@ fn platform() -> OperatorRegistry {
 }
 
 fn parse(s: &str) -> Expr {
-    parse_expression(s, &platform()).expect("expression should parse")
+    parse_checked_expression(s, &platform())
+        .expect("expression should parse")
+        .into_normalized()
 }
 
 // ---------------------------------------------------------------------------
@@ -1049,32 +1052,6 @@ fn lane2_operator_contract_golden() {
         ],
     );
     assert!(reg.register(bad).is_err());
-    // Preflight: contract detail + resource detail.
-    let c = contract(
-        "probe_op",
-        vec![],
-        vec![ArgSpec {
-            name: "x".to_string(),
-            dtype: ValueType::Scalar,
-            is_parameter: false,
-            optional: false,
-        }],
-    );
-    let ok_report = reg.preflight(
-        &c,
-        &PreflightProbe {
-            boundary: vec![PreflightBoundary::Single],
-        },
-    );
-    assert!(ok_report.ok);
-    let big_report = reg.preflight(
-        &c,
-        &PreflightProbe {
-            boundary: vec![PreflightBoundary::Large(200_000_000)],
-        },
-    );
-    assert!(!big_report.resource.is_empty());
-    assert!(!big_report.ok);
 }
 
 #[test]
@@ -1130,10 +1107,10 @@ use alfars_data::{
 };
 
 use super::cs::{
-    CsCtx, CsPipeline, CsPipelineDecl, MissingAction, MissingHandlingDecl, NeutralizeDecl,
-    NeutralizeFactor, StatsWindow, StatsWindowKind, WinsorDecl, WinsorMethod,
+    CsPipelineDecl, MissingAction, MissingHandlingDecl, NeutralizeDecl, NeutralizeFactor,
+    StatsWindow, StatsWindowKind, WinsorDecl, WinsorMethod,
 };
-use super::eval::{EvalEngine, EvalRequest, ExprInput, FactorValue};
+use super::eval::{EvalEngine, ExprInput, FactorValue};
 
 /// Canonical-Panel migration of the pre-CR-060 unit fixture. The hand-authored
 /// values remain an internal regression/lower-bound anchor only; correctness
@@ -4524,42 +4501,6 @@ fn expr_strict_qcut_wire_roundtrip() {
 }
 
 #[test]
-fn expr_cs_pipeline_preserves_verified_input_version_for_downstream_qcut() {
-    let value = strict_qcut_value(
-        "expr_cs_pipeline_preserves_verified_input_version_for_downstream_qcut",
-        parse("1d:close"),
-    );
-    let original_wire = value
-        .input_version_wire()
-        .expect("strict fixture binds a Data-owned wire")
-        .clone();
-    let declaration = CsPipelineDecl {
-        winsorize: None,
-        standardize: None,
-        neutralize: None,
-        missing: MissingHandlingDecl {
-            mapping: Vec::new(),
-        },
-        statistics_window: StatsWindow {
-            kind: StatsWindowKind::Rolling,
-            length: 1,
-        },
-    };
-    let processed = CsPipeline::new()
-        .apply(
-            &declaration,
-            &value,
-            &CsCtx {
-                estimation_as_of: *value.dates().last().expect("non-empty authentic axis"),
-            },
-        )
-        .expect("no-op CS declaration preserves the value");
-    assert_eq!(processed.input_version_wire(), Some(&original_wire));
-    crate::factor_qcut_labels(&processed, crate::FactorDirection::Long, 2, 1 << 20)
-        .expect("verified input provenance remains available after CS processing");
-}
-
-#[test]
 fn expr_qcut_weight_construction_rejects_tampered_or_invalid_carriers_real_data() {
     let value = strict_qcut_value(
         "expr_qcut_weight_construction_rejects_tampered_or_invalid_carriers_real_data",
@@ -6118,7 +6059,6 @@ fn lane2_vector_reduce_index_semantics() {
 
 #[test]
 fn lane2_cs_undefined_window_winsor_and_mark_semantics_fail_closed() {
-    let pipeline = CsPipeline::new();
     let winsor = CsPipelineDecl {
         winsorize: Some(WinsorDecl {
             method: WinsorMethod::Quantile(0.25, 0.75),
@@ -6135,7 +6075,7 @@ fn lane2_cs_undefined_window_winsor_and_mark_semantics_fail_closed() {
         },
     };
     assert!(matches!(
-        pipeline.validate(&winsor),
+        winsor.validate(),
         Err(FactorError::ContractViolation { ref detail })
             if detail.contains("WinsorDecl.bounds has no frozen numeric application")
     ));
@@ -6144,7 +6084,7 @@ fn lane2_cs_undefined_window_winsor_and_mark_semantics_fail_closed() {
     multirow.winsorize = None;
     multirow.statistics_window.length = 4;
     assert!(matches!(
-        pipeline.validate(&multirow),
+        multirow.validate(),
         Err(FactorError::ContractViolation { ref detail })
             if detail.contains("Rolling/Expanding estimation semantics are not frozen")
     ));
@@ -6153,7 +6093,7 @@ fn lane2_cs_undefined_window_winsor_and_mark_semantics_fail_closed() {
     marked.statistics_window.length = 1;
     marked.missing.mapping = vec![(MissingReason::Missing, MissingAction::Mark)];
     assert!(matches!(
-        pipeline.validate(&marked),
+        marked.validate(),
         Err(FactorError::ContractViolation { ref detail })
             if detail.contains("authoritative QualityMark source/time provenance")
     ));
@@ -6161,7 +6101,6 @@ fn lane2_cs_undefined_window_winsor_and_mark_semantics_fail_closed() {
 
 #[test]
 fn lane2_cs_pipeline_rejects_nonfinite_or_unordered_configuration() {
-    let pipeline = CsPipeline::new();
     let decl = |method, bounds, length| CsPipelineDecl {
         winsorize: Some(WinsorDecl { method, bounds }),
         standardize: None,
@@ -6227,7 +6166,7 @@ fn lane2_cs_pipeline_rejects_nonfinite_or_unordered_configuration() {
     ] {
         assert!(
             matches!(
-                pipeline.validate(&invalid),
+                invalid.validate(),
                 Err(FactorError::ContractViolation { .. })
             ),
             "{label} must fail closed"
@@ -6239,7 +6178,7 @@ fn lane2_cs_pipeline_rejects_nonfinite_or_unordered_configuration() {
         decl(WinsorMethod::Quantile(0.5, 0.5), (0.0, 0.0), 1),
     ] {
         assert!(matches!(
-            pipeline.validate(&valid_but_unsupported),
+            valid_but_unsupported.validate(),
             Err(FactorError::ContractViolation { ref detail })
                 if detail.contains("WinsorDecl.bounds has no frozen numeric application")
         ));
@@ -6431,13 +6370,12 @@ fn lane2_engine_entry_hygiene() {
 // L2-P3 (cr-l2-009): registry / deps / version / mine landing
 // ---------------------------------------------------------------------------
 
-use super::deps::{ChangeKind, Dependency, DependencyGraph, DependencyKind, UpstreamChange};
-use super::mine::MineLanding;
+use super::deps::{Dependency, DependencyGraph, DependencyKind};
+use super::error::RevisionReason;
 use super::registry::{
-    CollinearVerdict, CoverageDecl, FactorContract, FactorId, FactorRegistry, GateEvidence,
-    MarketParams, MarketParamsDecl, Premise, PremiseDecl,
+    CollinearVerdict, CoverageDecl, FactorContract, FactorRegistry, GateEvidence, MarketParams,
+    MarketParamsDecl, Premise, PremiseDecl,
 };
-use super::version::{GoldenBaseline, RevisionReason};
 
 fn gate_evidence() -> GateEvidence {
     GateEvidence {
@@ -6745,16 +6683,6 @@ fn lane2_recompute_publishes_new_version() {
     // Old version content is immutable (unchanged object).
     assert_eq!(v1.version.seq, 1);
     assert_eq!(v1.values(), [1.0, 2.0, 3.0]);
-    // Golden baseline diff.
-    let mut baseline = GoldenBaseline::new(1e-12);
-    baseline.register(&v1).unwrap();
-    let same = baseline.diff(&v1);
-    assert!(same.matched);
-    let mut v3 = v1.clone();
-    v3.replace_cell_for_test(1, Some(100.0)).unwrap();
-    let drift = baseline.diff(&v3);
-    assert!(!drift.matched);
-    assert!(drift.max_delta >= 98.0);
 }
 
 #[test]
@@ -6765,24 +6693,6 @@ fn expr_factor_version_publish_overflow_is_typed() {
         value.publish(RevisionReason::ImplementationChange),
         Err(FactorError::ResourceLimit { .. })
     ));
-}
-
-#[test]
-fn expr_golden_baseline_invalid_tolerance_fails_closed() {
-    let value = eval_close(vec![1.0, 2.0, 3.0]);
-    for tolerance in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
-        let mut baseline = GoldenBaseline::new(tolerance);
-        assert!(matches!(
-            baseline.register(&value),
-            Err(FactorError::ContractViolation { .. })
-        ));
-        let report = baseline.diff(&value);
-        assert!(!report.matched);
-        assert_eq!(report.max_delta, f64::INFINITY);
-    }
-    let mut exact = GoldenBaseline::new(0.0);
-    exact.register(&value).expect("zero tolerance is valid");
-    assert!(exact.diff(&value).matched);
 }
 
 #[test]
@@ -6846,112 +6756,6 @@ fn expr_factor_registry_deregister_retires_downstream_live_closure() {
         downstream_id
     );
     assert_eq!(registry.list(), vec![upstream_id, downstream_id]);
-}
-
-#[test]
-fn expr_dependency_graph_direct_edges_are_unique_and_deterministic() {
-    let upstream = FactorId::new(41);
-    let mut dependent = make_contract(
-        parse("1d:close"),
-        Vec::new(),
-        vec![Dependency {
-            kind: DependencyKind::Factor(upstream.clone()),
-            role: "upstream".to_string(),
-        }],
-    );
-    dependent.id = FactorId::new(43);
-    let mut graph = DependencyGraph::new();
-    graph.register(&dependent);
-    graph.register(&dependent);
-    assert_eq!(graph.dependents(&upstream), vec![dependent.id]);
-}
-
-#[test]
-fn lane2_cascade_invalidation() {
-    let mut graph = DependencyGraph::new();
-    let a = make_contract(parse("1d:a"), Vec::new(), Vec::new());
-    let id_a = FactorId::new(1);
-    let mut b = make_contract(
-        parse("1d:b"),
-        Vec::new(),
-        vec![Dependency {
-            kind: DependencyKind::Factor(id_a.clone()),
-            role: "a".to_string(),
-        }],
-    );
-    b.id = FactorId::new(2);
-    let mut c = make_contract(
-        parse("1d:c"),
-        Vec::new(),
-        vec![Dependency {
-            kind: DependencyKind::Factor(FactorId::new(2)),
-            role: "b".to_string(),
-        }],
-    );
-    c.id = FactorId::new(3);
-    graph.register(&a);
-    graph.register(&b);
-    graph.register(&c);
-    let invalid = graph.invalidate(&UpstreamChange {
-        kind: ChangeKind::Factor(id_a.clone()),
-        at: Timestamp(0),
-    });
-    assert_eq!(invalid, vec![id_a, FactorId::new(2), FactorId::new(3)]);
-    // Operator reverse index (F-1).
-    let op = parse("ts_mean(1d:x, 2)").operators().remove(0);
-    let mut d = make_contract(parse("ts_mean(1d:x, 2)"), vec![op.clone()], Vec::new());
-    d.id = FactorId::new(4);
-    graph.register(&d);
-    let invalid_op = graph.invalidate(&UpstreamChange {
-        kind: ChangeKind::Operator(op),
-        at: Timestamp(0),
-    });
-    assert!(invalid_op.contains(&FactorId::new(4)));
-}
-
-#[test]
-fn lane2_dual_engine_compare_before_landing() {
-    let reg = platform();
-    let landing = MineLanding::new(&reg);
-    let expr = parse("ts_mean(1d:close, 2)");
-    let checked_expression = reg.check_expr(expr.clone()).unwrap();
-    let explicit_dependencies = vec![Dependency {
-        kind: DependencyKind::Data(DatasetHandle(77)),
-        role: "daily close input".into(),
-    }];
-    let checked_contract = landing
-        .convert_checked(&checked_expression, explicit_dependencies.clone())
-        .unwrap();
-    assert_eq!(
-        checked_contract.explicit_dependencies(),
-        explicit_dependencies
-    );
-    let contract = landing.convert(&expr).unwrap();
-    assert_eq!(contract.output_freq, expr.output_freq());
-    assert!(contract.dependencies.is_empty());
-    let engine = EvalEngine::new(&reg);
-    let request = eval_request(
-        expr,
-        vec![ExprInput::panel(regression_panel(vec![(
-            "close",
-            vec![vec![1.0, 2.0, 4.0]],
-        )]))],
-    );
-    let mine = engine.evaluate_batch(&request).unwrap();
-    let prod = engine.evaluate_batch(&request).unwrap();
-    assert!(landing.compare(&contract, &mine, &prod).is_ok());
-    let mut drifted = prod.clone();
-    drifted.replace_cell_for_test(0, Some(999.0)).unwrap();
-    assert!(matches!(
-        landing.compare(&contract, &mine, &drifted),
-        Err(FactorError::GoldenDrift { .. })
-    ));
-    let mut wrong_expression = prod.clone();
-    wrong_expression.expression = parse("1d:high");
-    assert!(matches!(
-        landing.compare(&contract, &mine, &wrong_expression),
-        Err(FactorError::ContractViolation { .. })
-    ));
 }
 
 #[test]
@@ -7347,48 +7151,8 @@ fn math_dossier_ts_properties_on_sampled_mathematical_vectors() {
 }
 
 // ---------------------------------------------------------------------------
-// cr-064 (expr I-31): per-day PIT participation mask — real-lake anchors.
+// cr-064 (expr I-31): per-day PIT participation mask.
 // ---------------------------------------------------------------------------
-
-/// Real lake close series for one extra (non-fixture) symbol over the
-/// fixture window: read straight from the tushare daily hive partitions
-/// through the organ's parquet reader (same rows the TushareHiveSource
-/// serves — no synthetic values).
-fn lake_close_series(root: &std::path::Path, symbol: &str, days: &[i64]) -> Vec<Option<f64>> {
-    use arrow::array::{Array, Float32Array, Float64Array};
-    let mut out = Vec::with_capacity(days.len());
-    for day in days {
-        let path = root
-            .join("hive")
-            .join("daily")
-            .join(format!("trade_date={day}"))
-            .join(format!("{day}.parquet"));
-        let batch = alfars_data::legacy::research::universe::read_batch(&path, "hive/daily")
-            .unwrap_or_else(|e| panic!("lake day file {path:?} unreadable: {e:?}"));
-        let mut hit: Option<f64> = None;
-        for row in 0..batch.num_rows() {
-            let code = alfars_data::legacy::research::universe::cell_str(&batch, "ts_code", row)
-                .unwrap_or_else(|| panic!("ts_code missing on row {row}"));
-            if code != symbol {
-                continue;
-            }
-            if let Some(col) = batch.column_by_name("close") {
-                if let Some(values) = col.as_any().downcast_ref::<Float64Array>() {
-                    if !values.is_null(row) {
-                        hit = Some(values.value(row));
-                    }
-                } else if let Some(values) = col.as_any().downcast_ref::<Float32Array>() {
-                    if !values.is_null(row) {
-                        hit = Some(values.value(row) as f64);
-                    }
-                }
-            }
-            break;
-        }
-        out.push(hit);
-    }
-    out
-}
 
 /// Build a Participation over the panel rows from the organ's per-day
 /// membership for `base` (real index_weight), mapped onto panel instrument
@@ -7444,152 +7208,70 @@ fn real_participation(
 }
 
 #[test]
-fn cs_rank_universe_mask_per_day_real_data() {
-    const ANCHOR: &str = "cs_rank_universe_mask_per_day_real_data";
-    let (panel, _registry) = real_close_panel(ANCHOR);
-    let rows: Vec<TradingDate> = panel.dates().to_vec();
-    let mut instruments = panel.instruments().to_vec();
-    let mut symbols = vec!["000001.SZ".to_string(), "000002.SZ".to_string()];
-    // A real non-member: first candidate the organ itself excludes today.
-    let organ =
-        alfars_data::legacy::research::universe::UniverseLake::from_config_root().expect("organ");
-    let d0 = Date::from_days(rows[0].days() as u32);
-    let day0_members: std::collections::BTreeSet<String> = organ
-        .members("000300.SH", &[], d0)
-        .expect("members")
-        .into_iter()
-        .collect();
-    let extra = ["600731.SH", "000005.SZ", "600000.SH", "600006.SH"]
-        .into_iter()
-        .find(|c| !day0_members.contains(*c))
-        .expect("at least one candidate outside hs300");
-    // Real close values for the extra symbol from the lake day files.
-    let root = alfars_data::testkit::require_tushare_root(ANCHOR);
-    let days: Vec<i64> = rows
-        .iter()
-        .map(|r| {
-            let d = Date::from_days(r.days() as u32);
-            let y = 1970 + d.days() / 365;
-            let _ = y;
-            date_to_yyyymmdd(d)
-        })
-        .collect();
-    let extra_close = lake_close_series(&root, extra, &days);
-    assert!(
-        extra_close.iter().all(Option::is_some),
-        "{ANCHOR}: extra symbol must have real rows on all fixture days"
-    );
-    let extra_id0 = alfars_data::storage::sources::stable_instrument_id(extra);
-    let _ = extra_id0;
-    instruments.push(extra_id0);
-    symbols.push(extra.to_string());
-    // PanelCore requires the instrument axis strictly increasing — order
-    // the (id, column) pairs by id before flattening.
-    let mut order: Vec<usize> = (0..instruments.len()).collect();
-    order.sort_by_key(|&i| instruments[i].as_u64());
-
-    // Reassemble the panel with the third (non-member) instrument column.
-    let n0 = panel.instruments().len();
-    let values0: Vec<f64> = panel
-        .field_values(&FieldName::new("close"))
-        .expect("real close field")
-        .to_vec();
-    let missing0: Vec<Option<MissingReason>> = panel
-        .field_missing(&FieldName::new("close"))
-        .expect("real close missing")
-        .to_vec();
-    let n = instruments.len();
-    let mut values = Vec::with_capacity(rows.len() * n);
-    let mut missing: Vec<Option<MissingReason>> = Vec::with_capacity(rows.len() * n);
-    let mut sorted_instruments = Vec::with_capacity(instruments.len());
-    let mut sorted_symbols = Vec::with_capacity(instruments.len());
-    for &i in &order {
-        sorted_instruments.push(instruments[i]);
-        sorted_symbols.push(symbols[i].clone());
-    }
-    let extra_col = order.iter().position(|&i| i == n0).expect("extra column");
-    let extra_id_sorted = sorted_instruments[extra_col];
-    for r in 0..rows.len() {
-        for &i in &order {
-            if i < n0 {
-                values.push(values0[r * n0 + i]);
-                missing.push(missing0[r * n0 + i].clone());
-            } else {
-                values.push(extra_close[r].expect("real close"));
-                missing.push(None);
-            }
-        }
-    }
-    let core = PanelCore::try_new(1, rows.clone(), sorted_instruments.clone(), values, missing)
-        .expect("extended real panel");
-    let version = panel.version().clone();
-    let extended = Panel::try_new(core, Vec::new(), version).expect("extended panel");
+fn cs_rank_universe_mask_per_day_synthetic() {
+    // Explicit synthetic fixture verifying per-day PIT participation masking
+    // (decoupled from direct Arrow/Parquet lake reads in ADR-010 Stage 1a).
+    let rows = vec![
+        TradingDate::from_days(19_000),
+        TradingDate::from_days(19_001),
+        TradingDate::from_days(19_002),
+    ];
+    let instruments = vec![
+        InstrumentId::new(1),
+        InstrumentId::new(2),
+        InstrumentId::new(3),
+    ];
+    let values = vec![
+        10.0, 20.0, 30.0, // day 0: inst 3 excluded
+        12.0, 18.0, 99.0, // day 1: inst 3 excluded
+        15.0, 25.0, 50.0, // day 2: inst 3 excluded
+    ];
+    let missing = vec![None; values.len()];
+    let core = PanelCore::try_new(1, rows.clone(), instruments.clone(), values, missing)
+        .expect("synthetic masked panel");
+    let panel = Panel::try_new_ephemeral(
+        core,
+        vec![FieldName::new("close")],
+        "CN",
+        PanelPriceBasis::Raw,
+    )
+    .expect("ephemeral panel");
 
     let reg = platform();
     let engine = crate::eval::EvalEngine::new(&reg);
-    let expr = parse("cs_rank(close)");
-    let mask = real_participation(&rows, &sorted_instruments, &sorted_symbols, extra);
-    // Participation counts recomputed independently: the organ's day set
-    // intersected with the two fixture symbols (the extra is excluded).
-    let organ2 =
-        alfars_data::legacy::research::universe::UniverseLake::from_config_root().expect("organ");
-    for (r, row) in rows.iter().enumerate() {
-        let d = Date::from_days(row.days() as u32);
-        let names: std::collections::BTreeSet<String> = organ2
-            .members("000300.SH", &[], d)
-            .expect("members")
-            .into_iter()
-            .collect();
-        let expected = ["000001.SZ", "000002.SZ"]
-            .iter()
-            .filter(|s| names.contains(**s))
-            .count();
-        assert_eq!(
-            mask.members[r].len(),
-            expected,
-            "{ANCHOR}: day {r} participation count = organ members ∩ panel symbols"
-        );
-    }
-    let request =
-        eval_request_with_mask(expr, vec![ExprInput::panel(extended)], Some(mask.clone()));
+    let expr = crate::parse_checked_expression("cs_rank(close)", &reg).expect("checked cs_rank");
+    let day_members: std::collections::BTreeSet<InstrumentId> =
+        [instruments[0], instruments[1]].into_iter().collect();
+    let mask = crate::eval::Participation {
+        members: vec![day_members; rows.len()],
+        min_count: 0,
+        fingerprint: "synthetic-participation-mask-v1".to_string(),
+    };
+    let request = crate::eval::PreparedEvalRequest::new(
+        alfars_contracts::domain_ids::expr::FactorId::new(9_064),
+        expr,
+        vec![ExprInput::panel(panel)],
+        "CN".to_string(),
+        None,
+        Some(mask.clone()),
+        &reg,
+    )
+    .expect("prepared masked request");
     let value = engine
         .evaluate_batch(&request)
-        .unwrap_or_else(|e| panic!("{ANCHOR}: masked cs_rank failed: {e:?}"));
-    // Non-member cells: NaN + NotInUniverse on EVERY fixture day; member
-    // cells (per the organ's own day set — the fixture pair may be partial
-    // members) are finite with no NotInUniverse.
+        .expect("masked cs_rank evaluates");
     for r in 0..rows.len() {
-        let offset = r * n + extra_col;
-        assert!(
-            value.values()[offset].is_nan(),
-            "{ANCHOR}: non-member cell must be NaN"
-        );
+        let extra_offset = r * 3 + 2;
+        assert!(value.values()[extra_offset].is_nan());
         assert_eq!(
-            value.missing()[offset],
-            Some(MissingReason::NotInUniverse),
-            "{ANCHOR}: non-member cell must carry NotInUniverse"
+            value.missing()[extra_offset],
+            Some(MissingReason::NotInUniverse)
         );
-        for i in 0..n {
-            let offset = r * n + i;
-            if mask.members[r].contains(&sorted_instruments[i]) {
-                assert!(
-                    value.values()[offset].is_finite(),
-                    "{ANCHOR}: member cell must be finite (day {r}, col {i})"
-                );
-                assert_ne!(
-                    value.missing()[offset],
-                    Some(MissingReason::NotInUniverse),
-                    "{ANCHOR}: member cell must not be NotInUniverse"
-                );
-            } else {
-                assert_eq!(
-                    value.missing()[offset],
-                    Some(MissingReason::NotInUniverse),
-                    "{ANCHOR}: fixture non-member must be NotInUniverse (day {r}, col {i})"
-                );
-            }
+        for i in 0..2 {
+            let offset = r * 3 + i;
+            assert!(value.values()[offset].is_finite());
+            assert_ne!(value.missing()[offset], Some(MissingReason::NotInUniverse));
         }
-        let _ = extra_id_sorted;
     }
 }
 

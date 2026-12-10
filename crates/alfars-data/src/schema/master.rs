@@ -167,13 +167,7 @@ fn instrument_symbol_intern_map()
 /// Expr DSL string predicates (`startswith`/`endswith`/`contains_str`/`str_slice`)
 /// can resolve the original UTF-8 text without expanding numeric `PanelCore` memory.
 pub fn stable_category_hash_i64(label: &str) -> i64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in label.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    let masked = h & ((1u64 << 52) - 1);
-    let key = if masked == 0 { 1 } else { masked as i64 };
+    let key = alfars_core::ids::stable_category_hash_i64(label);
     let map = category_intern_map();
     let already = map.read().map(|g| g.contains_key(&key)).unwrap_or(false);
     if !already && let Ok(mut g) = map.write() {

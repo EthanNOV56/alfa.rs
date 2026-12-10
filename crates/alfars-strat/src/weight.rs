@@ -2,8 +2,8 @@ use crate::error::StratError;
 use crate::version::SynthesisParamVersionId;
 use crate::{StratOwnerSynthesisRecord, SynthesisVersionGovernance};
 use alfars_contracts::domain_ids::audit::ApprovalId;
+use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_core::time::Timestamp;
-use alfars_expr::FactorId;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 

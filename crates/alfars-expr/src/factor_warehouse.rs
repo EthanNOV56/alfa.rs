@@ -11,28 +11,30 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
-use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion};
+use alfars_contracts::domain_ids::expr::{
+    FactorCandidateId, FactorDefinitionId, FactorDirection, FactorEvaluationId, FactorId,
+    FactorReleaseId, FactorResearchScopeId,
+};
+use alfars_core::ids::{DataVersion, DatasetHandle, FieldName, SchemaVersion};
 use alfars_core::time::{Date, DateRange, Frequency, ResampleRule, Timestamp};
+use alfars_data::ResolvedExplicitUniverseSelection;
 use alfars_data::legacy::research::universe::ResolvedUniverseSelection;
-use alfars_data::{FieldName, ResolvedExplicitUniverseSelection};
 
 use super::ast::{Expr, GroupKeyDecl, Literal, ValueType, VecReduceOp};
 use super::cs::{
-    CsPipeline, CsPipelineDecl, MissingAction, MissingHandlingDecl, NeutralizeDecl,
-    NeutralizeFactor, StatsWindow, StatsWindowKind, StdDecl, StdMethod, WinsorDecl, WinsorMethod,
+    CsPipelineDecl, MissingAction, MissingHandlingDecl, NeutralizeDecl, NeutralizeFactor,
+    StatsWindow, StatsWindowKind, StdDecl, StdMethod, WinsorDecl, WinsorMethod,
 };
-use super::error::FactorError;
+use super::error::{FactorError, FactorVersion, RevisionReason};
 use super::operator::{
     AllMissing, EmptyInput, NegativeValue, OperatorContract, OperatorDepKind, OperatorId,
     OperatorRegistry, OperatorVersion, RankStability, TieRule, ValueDomain, WindowFill,
     ZeroDivision,
 };
-use super::qcut::FactorDirection;
 use super::registry::{
     CheckedFactorContract, CoverageDecl, FactorContract, GateEvidence, MarketParamsDecl,
     PremiseDecl,
 };
-use super::version::{FactorVersion, RevisionReason};
 
 const LEGACY_FORMAT_VERSION: u16 = 1;
 const REPLAY_FORMAT_VERSION: u16 = 2;
@@ -41,11 +43,6 @@ const LEGACY_CANONICALIZATION_VERSION: &str = "expr-canonical-v1";
 const CANONICALIZATION_VERSION: &str = "expr-canonical-v2";
 const CONSTRUCTION_VERSION: &str = "expr-construction-v1";
 const MAX_RELEASE_ENVELOPE_BYTES: usize = 8_388_608;
-
-pub use alfars_contracts::domain_ids::expr::{
-    FactorCandidateId, FactorDefinitionId, FactorEvaluationId, FactorReleaseId,
-    FactorResearchScopeId,
-};
 
 pub fn derive_research_scope_id(
     market_params: &MarketParamsDecl,
@@ -289,12 +286,6 @@ pub struct CheckedFactorReleaseInput {
     contract: CheckedFactorContract,
     definition: FactorDefinition,
     release: FactorRelease,
-}
-
-#[derive(Clone)]
-pub struct FactorReservationInput {
-    pub release: FactorReleaseInput,
-    pub candidate: FactorCandidate,
 }
 
 #[derive(Clone)]
@@ -723,7 +714,7 @@ impl FactorReleaseInput {
         validate_contract_canonical(&self.contract)?;
         self.contract.expression.admit()?;
         if let Some(pipeline) = &self.contract.cs_pipeline {
-            CsPipeline::new().validate(pipeline)?;
+            pipeline.validate()?;
         }
         self.definition.validate(&self.contract, operators)?;
         self.release.validate(&self.definition, &self.contract)?;
@@ -1003,11 +994,8 @@ impl CheckedFactorReservationInput {
         &self.candidate
     }
 
-    pub fn into_raw(self) -> FactorReservationInput {
-        FactorReservationInput {
-            release: self.release.into_raw(),
-            candidate: self.candidate,
-        }
+    pub(crate) fn into_parts(self) -> (CheckedFactorReleaseInput, FactorCandidate) {
+        (self.release, self.candidate)
     }
 }
 
@@ -1068,7 +1056,7 @@ impl ContractWireRaw {
             }
         }
         Ok(FactorContract {
-            id: super::registry::FactorId::unassigned(),
+            id: FactorId::unassigned(),
             expression,
             output_freq,
             market_params: market_from_wire(self.market_params)?,
@@ -1681,7 +1669,7 @@ impl FactorRevisionChain {
 }
 
 fn validate_contract_canonical(contract: &FactorContract) -> Result<(), FactorError> {
-    if contract.id != super::registry::FactorId::unassigned() {
+    if contract.id != FactorId::unassigned() {
         return Err(contract_error(
             "stable factor input must not persist a process-local FactorId",
         ));
@@ -2981,7 +2969,7 @@ fn universe_from_wire(wire: UniverseWire) -> Result<UniverseSelectionDecl, Facto
 }
 
 fn cs_to_wire(pipeline: &CsPipelineDecl) -> Result<CsPipelineWire, FactorError> {
-    CsPipeline::new().validate(pipeline)?;
+    pipeline.validate()?;
     Ok(CsPipelineWire {
         winsorize: pipeline
             .winsorize
@@ -3105,7 +3093,7 @@ fn cs_from_wire(wire: CsPipelineWire) -> Result<CsPipelineDecl, FactorError> {
                 .map_err(|_| contract_error("statistics window length overflow"))?,
         },
     };
-    CsPipeline::new().validate(&pipeline)?;
+    pipeline.validate()?;
     Ok(pipeline)
 }
 
@@ -3735,9 +3723,10 @@ impl Canonical {
 mod tests {
     use super::*;
     use crate::{
-        CheckedFactorContract, CoverageDecl, FactorContract, FactorId, GateEvidence, MarketParams,
-        MarketParamsDecl, PremiseDecl, parse_expression,
+        CheckedFactorContract, CoverageDecl, FactorContract, GateEvidence, MarketParams,
+        MarketParamsDecl, PremiseDecl, parse_checked_expression,
     };
+    use alfars_contracts::domain_ids::expr::FactorId;
     use alfars_core::ids::DatasetHandle;
     use alfars_data::{Archive, DatasetRegistry, Master, Pool, Store};
 
@@ -3766,7 +3755,9 @@ mod tests {
 
     fn contract(expression: &str, market_value: f64) -> (FactorContract, OperatorRegistry) {
         let operators = OperatorRegistry::platform();
-        let expression = parse_expression(expression, &operators).expect("valid factor expression");
+        let expression = parse_checked_expression(expression, &operators)
+            .expect("valid factor expression")
+            .into_normalized();
         let operator_refs = expression.operators();
         (
             FactorContract {
@@ -3988,7 +3979,9 @@ mod tests {
 
         let (mut v2_contract, operators) = contract("1d:close", 100.0);
         v2_contract.expression =
-            crate::parse_program("x = 1d:close; ts_cov(x, x, 5)", &operators).unwrap();
+            crate::parse_checked_program("x = 1d:close; ts_cov(x, x, 5)", &operators)
+                .unwrap()
+                .into_normalized();
         v2_contract.output_freq = v2_contract.expression.output_freq();
         v2_contract.operator_refs = v2_contract.expression.operators();
         let definition = FactorDefinition::derive(&v2_contract, &operators).unwrap();
@@ -4017,7 +4010,9 @@ mod tests {
 
         let (mut distinct_contract, distinct_operators) = contract("1d:close", 100.0);
         distinct_contract.expression =
-            crate::parse_program("x = 1d:close; 1d:close", &distinct_operators).unwrap();
+            crate::parse_checked_program("x = 1d:close; 1d:close", &distinct_operators)
+                .unwrap()
+                .into_normalized();
         distinct_contract.output_freq = distinct_contract.expression.output_freq();
         distinct_contract.operator_refs = distinct_contract.expression.operators();
         let distinct_definition =
@@ -4046,7 +4041,9 @@ mod tests {
 
         let (mut alias_contract, alias_operators) = contract("1d:close", 100.0);
         alias_contract.expression =
-            crate::parse_program("x = 1d:close; y = x; y", &alias_operators).unwrap();
+            crate::parse_checked_program("x = 1d:close; y = x; y", &alias_operators)
+                .unwrap()
+                .into_normalized();
         assert_eq!(
             alias_contract.expression.canonical(),
             "let(%1,col(1d:close),let(%2,ref(%1),ref(%2)))"

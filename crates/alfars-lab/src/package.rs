@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::LabError;
 use crate::records::PortfolioRecord;
-use alfars_expr::{FactorReleaseId, OperatorRegistry};
+use alfars_contracts::domain_ids::expr::FactorReleaseId;
+use alfars_expr::OperatorRegistry;
 use alfars_warehouse::{
     DecisionEventId, FactorValueId, FamilyPolicyId, HypothesisAttemptId, HypothesisFamilyId,
     MultipleTestingSnapshotId, OutOfSampleLedgerEntryId, PerformanceSnapshotId, WarehouseBatchId,
@@ -308,7 +309,7 @@ mod lane6_tests {
         let raw_expression = expression.normalized().clone();
         let contract = alfars_expr::registry::CheckedFactorContract::check(
             alfars_expr::registry::FactorContract {
-                id: alfars_expr::registry::FactorId::unassigned(),
+                id: alfars_contracts::domain_ids::expr::FactorId::unassigned(),
                 expression: raw_expression.clone(),
                 output_freq: expression.root_frequency(),
                 market_params: alfars_expr::registry::MarketParamsDecl {
@@ -338,7 +339,7 @@ mod lane6_tests {
                 Vec::<String>::new(),
             )
             .unwrap(),
-            alfars_expr::FactorDirection::Long,
+            alfars_contracts::domain_ids::expr::FactorDirection::Long,
             vec![],
             evidence(evidence_ok),
             1,
@@ -527,7 +528,7 @@ mod lane6_tests {
         lab.import_package(package).unwrap();
         assert_eq!(
             lab.registry.lifecycle(&release),
-            Some(alfars_expr::FactorLifecycle::Candidate)
+            Some(alfars_contracts::domain_ids::expr::FactorLifecycle::Candidate)
         );
         let scope = lab.registry.use_scope(&release).unwrap();
         assert!(lab.registry.resolve_active_for(&release, &scope).is_err());

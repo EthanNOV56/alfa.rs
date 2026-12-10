@@ -8,10 +8,10 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_core::ids::DataVersion;
 use alfars_data::{ColumnSlice, Panel};
 use alfars_expr::eval::{EvalEngine, ExprInput, PreparedEvalRequest};
-use alfars_expr::registry::FactorId;
 use alfars_expr::{Expr, OperatorRegistry};
 
 use super::{CheckedFitnessEvaluator, MineError};

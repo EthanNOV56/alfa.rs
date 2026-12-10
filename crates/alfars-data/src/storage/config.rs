@@ -48,7 +48,6 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 // ---------------------------------------------------------------------------
 // raw TOML shapes (deny_unknown_fields = the unknown-key startup Err)
@@ -355,14 +354,6 @@ impl MarketInputBinding {
 
     pub fn dataset(&self) -> &str {
         &self.dataset
-    }
-
-    pub fn new_for_expr_corpus(market: String, frequency: Frequency, dataset: String) -> Self {
-        Self {
-            market,
-            frequency,
-            dataset,
-        }
     }
 }
 
@@ -936,11 +927,6 @@ pub struct AssembledDataEnv {
     /// Dataset name → hive partition keys (§D batch-4 consumption).
     pub partition_keys: BTreeMap<String, Vec<String>>,
     pub rule_catalogs: BTreeMap<String, RuleCatalogBinding>,
-    /// One-way lifecycle guard for the corpus-only authority binding.  The
-    /// physical source/supply scope is captured during assembly; once a Pool
-    /// has observed the environment, changing the panel symbol authority
-    /// would make two Pools from one environment disagree.
-    pub expr_corpus_pool_constructed: AtomicBool,
 }
 
 pub fn configured_tushare_dataset_root<'a>(
@@ -998,7 +984,6 @@ impl AssembledDataEnv {
             composites: Vec::new(),
             partition_keys: BTreeMap::new(),
             rule_catalogs: BTreeMap::new(),
-            expr_corpus_pool_constructed: AtomicBool::new(false),
         }
     }
 
@@ -1032,7 +1017,6 @@ impl AssembledDataEnv {
             composites: Vec::new(),
             partition_keys: BTreeMap::new(),
             rule_catalogs: BTreeMap::new(),
-            expr_corpus_pool_constructed: AtomicBool::new(false),
         }
     }
 
@@ -1187,8 +1171,6 @@ impl AssembledDataEnv {
     /// `mark_composite` pairing required), so a declared-but-never-stitched
     /// composite query is `Unmaterialized`, never an empty physical slice.
     pub fn pool(&self, master: &Master) -> Pool {
-        self.expr_corpus_pool_constructed
-            .store(true, Ordering::Release);
         let pool = Pool::new(self.archive.clone(), master, &self.registry);
         pool.bind_panel_authority(self.bound_calendar.clone(), self.symbol_ids.clone());
         pool
@@ -2476,7 +2458,6 @@ pub fn assemble(config: &StartupConfig) -> Result<AssembledDataEnv, DataError> {
             .iter()
             .map(|catalog| (catalog.name.clone(), catalog.clone()))
             .collect(),
-        expr_corpus_pool_constructed: AtomicBool::new(false),
     })
 }
 

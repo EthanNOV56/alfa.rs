@@ -1319,6 +1319,17 @@ impl Panel {
         self.core.channel_missing(channel)
     }
 
+    /// Resolve a 52-bit category hash emitted during L1 data ingestion back to
+    /// its canonical UTF-8 label, if present in the L1 label table.
+    pub fn lookup_category_label(&self, hash: i64) -> Option<Arc<str>> {
+        crate::storage::sources::lookup_category_label(hash)
+    }
+
+    /// Resolve a panel `InstrumentId` back to its canonical symbol string, if known.
+    pub fn lookup_instrument_symbol(&self, id: InstrumentId) -> Option<Arc<str>> {
+        crate::storage::sources::lookup_instrument_symbol(id)
+    }
+
     /// cr-068 (E-1/I-50): overlay the factor panel's participation mask onto
     /// this market panel. Every cell carrying `NotInUniverse` in `mask` (one
     /// dates×instruments row-major plane, the same materialization the

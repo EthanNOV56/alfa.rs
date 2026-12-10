@@ -42,8 +42,8 @@ impl PyDiagConfig {
                     PyValueError::new_err(format!("factor expression invalid: {error:?}"))
                 })?;
         let direction = match factor_run.direction.as_str() {
-            "long" => alfars_expr::FactorDirection::Long,
-            "reverse" => alfars_expr::FactorDirection::Reverse,
+            "long" => alfars_contracts::domain_ids::expr::FactorDirection::Long,
+            "reverse" => alfars_contracts::domain_ids::expr::FactorDirection::Reverse,
             _ => return Err(PyValueError::new_err(DIAG_FLAT_FORM_RETIRED)),
         };
         if backtest.spec.expected_factor_id != factor_run.factor_id

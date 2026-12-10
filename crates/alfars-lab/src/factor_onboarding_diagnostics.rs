@@ -1,9 +1,10 @@
 //! Read-only reproduction using the failed cohort's authentic Data inputs.
 
 use super::*;
+use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_core::time::{ResearchCtx, ResearchCutoff, Timestamp};
 use alfars_data::{FieldName, PanelPriceBasis};
-use alfars_expr::{EvalEngine, ExprInput, FactorError, FactorId, PreparedEvalRequest};
+use alfars_expr::{EvalEngine, ExprInput, FactorError, PreparedEvalRequest};
 use std::io::Write;
 
 #[test]

@@ -127,8 +127,8 @@ impl PyFactorCandidate {
         let parsed_role = alfars_lab::FactorRole::parse(role)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let direction = match direction {
-            "long" => alfars_expr::FactorDirection::Long,
-            "reverse" => alfars_expr::FactorDirection::Reverse,
+            "long" => alfars_contracts::domain_ids::expr::FactorDirection::Long,
+            "reverse" => alfars_contracts::domain_ids::expr::FactorDirection::Reverse,
             _ => {
                 return Err(PyValueError::new_err(
                     "direction must be \"long\"|\"reverse\"",
@@ -145,7 +145,7 @@ impl PyFactorCandidate {
             ));
         }
         let supersedes = supersedes
-            .map(alfars_expr::FactorReleaseId::parse)
+            .map(alfars_contracts::domain_ids::expr::FactorReleaseId::parse)
             .transpose()
             .map_err(|error| PyValueError::new_err(format!("invalid supersedes id: {error:?}")))?;
         let mut tags = tags.unwrap_or_default();
@@ -204,8 +204,8 @@ impl PyFactorCandidate {
     #[getter]
     fn direction(&self) -> &'static str {
         match self.inner.direction {
-            alfars_expr::FactorDirection::Long => "long",
-            alfars_expr::FactorDirection::Reverse => "reverse",
+            alfars_contracts::domain_ids::expr::FactorDirection::Long => "long",
+            alfars_contracts::domain_ids::expr::FactorDirection::Reverse => "reverse",
         }
     }
     #[getter]
@@ -549,22 +549,26 @@ impl PyFactorBatchTestConfig {
     }
 }
 
-pub(super) fn lifecycle_token(value: alfars_expr::FactorLifecycle) -> &'static str {
+pub(super) fn lifecycle_token(
+    value: alfars_contracts::domain_ids::expr::FactorLifecycle,
+) -> &'static str {
     match value {
-        alfars_expr::FactorLifecycle::Sandbox => "sandbox",
-        alfars_expr::FactorLifecycle::Candidate => "candidate",
-        alfars_expr::FactorLifecycle::Registered => "registered",
-        alfars_expr::FactorLifecycle::Rejected => "rejected",
-        alfars_expr::FactorLifecycle::Invalidated => "invalidated",
-        alfars_expr::FactorLifecycle::Retired => "retired",
+        alfars_contracts::domain_ids::expr::FactorLifecycle::Sandbox => "sandbox",
+        alfars_contracts::domain_ids::expr::FactorLifecycle::Candidate => "candidate",
+        alfars_contracts::domain_ids::expr::FactorLifecycle::Registered => "registered",
+        alfars_contracts::domain_ids::expr::FactorLifecycle::Rejected => "rejected",
+        alfars_contracts::domain_ids::expr::FactorLifecycle::Invalidated => "invalidated",
+        alfars_contracts::domain_ids::expr::FactorLifecycle::Retired => "retired",
     }
 }
 
-pub(super) fn freshness_token(value: alfars_expr::FactorFreshness) -> &'static str {
+pub(super) fn freshness_token(
+    value: alfars_contracts::domain_ids::expr::FactorFreshness,
+) -> &'static str {
     match value {
-        alfars_expr::FactorFreshness::Valid => "valid",
-        alfars_expr::FactorFreshness::Due => "due",
-        alfars_expr::FactorFreshness::Invalid => "invalid",
+        alfars_contracts::domain_ids::expr::FactorFreshness::Valid => "valid",
+        alfars_contracts::domain_ids::expr::FactorFreshness::Due => "due",
+        alfars_contracts::domain_ids::expr::FactorFreshness::Invalid => "invalid",
     }
 }
 
@@ -610,15 +614,15 @@ pub(super) fn disposition_token(value: &alfars_lab::CandidateDisposition) -> &'s
 }
 
 pub(super) fn admission_rejection_token(
-    value: alfars_expr::FactorAdmissionRejection,
+    value: alfars_contracts::domain_ids::expr::FactorAdmissionRejection,
 ) -> &'static str {
     match value {
-        alfars_expr::FactorAdmissionRejection::MultipleTestingNotSelected => {
+        alfars_contracts::domain_ids::expr::FactorAdmissionRejection::MultipleTestingNotSelected => {
             "multiple_testing_not_selected"
         }
-        alfars_expr::FactorAdmissionRejection::HoldoutNotFresh => "holdout_not_fresh",
-        alfars_expr::FactorAdmissionRejection::MinimumEffectNotMet => "minimum_effect_not_met",
-        alfars_expr::FactorAdmissionRejection::PowerNotAdequate => "power_not_adequate",
+        alfars_contracts::domain_ids::expr::FactorAdmissionRejection::HoldoutNotFresh => "holdout_not_fresh",
+        alfars_contracts::domain_ids::expr::FactorAdmissionRejection::MinimumEffectNotMet => "minimum_effect_not_met",
+        alfars_contracts::domain_ids::expr::FactorAdmissionRejection::PowerNotAdequate => "power_not_adequate",
     }
 }
 

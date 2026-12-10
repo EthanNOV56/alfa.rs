@@ -14,6 +14,9 @@ use crate::{
     WeightAdjustmentRecord, WeightVersion,
 };
 use alfars_contracts::domain_ids::audit::DecisionEventId;
+use alfars_contracts::domain_ids::expr::{
+    FactorEvaluationId, FactorReleaseId, FactorResearchScopeId,
+};
 use alfars_contracts::domain_ids::warehouse::{
     FactorValueContentId, FactorValueId, PerformanceSnapshotId,
 };
@@ -21,7 +24,6 @@ use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, TradingDate};
 use alfars_data::legacy::research::StablePanelVersion;
-use alfars_expr::{FactorEvaluationId, FactorReleaseId, FactorResearchScopeId};
 
 use super::StratError;
 
@@ -1389,7 +1391,7 @@ impl StratRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OwnerFactorPanel {
     pub release_id: FactorReleaseId,
-    pub local_factor_id: alfars_expr::FactorId,
+    pub local_factor_id: alfars_contracts::domain_ids::expr::FactorId,
     pub dates: Vec<TradingDate>,
     pub instruments: Vec<InstrumentId>,
     pub values: Vec<Option<f64>>,
@@ -1404,9 +1406,9 @@ pub fn native_lightgbm_model_id() -> ModelId {
 mod tests {
     use super::*;
     use crate::{BuiltinMethod, synthesize_owner_builtin};
+    use alfars_contracts::domain_ids::expr::{FactorId, FactorReleaseId};
     use alfars_core::time::{Date, DateRange, TradingDate};
     use alfars_data::legacy::research::{StableCalendarVersion, StablePriceBasis};
-    use alfars_expr::{FactorId, FactorReleaseId};
 
     #[test]
     fn strat_owner_synthesis_roundtrip_preserves_fields() {

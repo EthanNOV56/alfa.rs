@@ -5,14 +5,16 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use std::sync::Arc;
+
+use alfars_contracts::domain_ids::expr::FactorId;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence, RngSeed, TestRunner};
 
-use super::Literal;
 use super::eval::{EvalEngine, ExprInput, PreparedEvalRequest};
-use super::operator::{OperatorId, OperatorRegistry};
+use super::operator::OperatorRegistry;
 use super::parser::parse_checked_expression;
-use super::registry::FactorId;
+use super::{Expr, Literal};
 
 const PROPERTY_CASES: u32 = 1_024;
 
@@ -260,17 +262,13 @@ fn expr_construction_proptest_ast_builder_evaluation_equivalence_1024() {
         let parsed = parse_checked_expression(&format!("1d:close {surface} {literal}"), &registry)
             .expect("valid checked source");
 
-        let mut builder = registry.builder();
-        let column = builder
-            .column("1d:close".to_string())
-            .expect("column draft");
-        let parameter = builder
-            .literal(Literal::Integer(literal))
-            .expect("literal draft");
-        let root = builder
-            .binary(OperatorId::from_name(operator), column, parameter)
-            .expect("binary draft");
-        let built = builder.finish(root).expect("checked builder result");
+        let built = registry
+            .check_expr(Expr::Binary {
+                left: Arc::new(Expr::Column("1d:close".to_string())),
+                op: operator.to_string(),
+                right: Arc::new(Expr::Literal(Literal::Integer(literal))),
+            })
+            .expect("checked expr result");
 
         prop_assert_eq!(parsed.canonical(), built.canonical());
         prop_assert_eq!(parsed.key(), built.key());

@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
+use alfars_core::ids::FieldName;
 use alfars_core::time::Frequency;
-use alfars_data::FieldName;
 
 use super::ast::{
     Expr, GroupKeyDecl, Literal, MAX_PROGRAM_DEPTH, MAX_PROGRAM_EDGES, MAX_PROGRAM_NODES,
@@ -383,6 +383,7 @@ struct Parser<'a> {
     edges: usize,
     pending_call_edges: usize,
     depths: std::collections::HashMap<usize, usize>,
+    string_literals: std::collections::BTreeMap<i64, Arc<str>>,
 }
 
 impl<'a> Parser<'a> {
@@ -977,7 +978,10 @@ impl<'a> Parser<'a> {
                 values.push(self.allocate(expression, 0)?);
             }
             Tok::Str(text) => {
-                let hash = alfars_data::storage::sources::stable_category_hash_i64(&text);
+                let hash = alfars_core::ids::stable_category_hash_i64(&text);
+                self.string_literals
+                    .entry(hash)
+                    .or_insert_with(|| Arc::from(text));
                 values.push(self.allocate(Expr::Literal(Literal::Integer(hash)), 0)?);
             }
             Tok::FreqWord(word) => {
@@ -1657,7 +1661,10 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn parse_program_raw(program: &str, registry: &OperatorRegistry) -> Result<Expr, FactorError> {
+fn parse_program_raw(
+    program: &str,
+    registry: &OperatorRegistry,
+) -> Result<(Expr, std::collections::BTreeMap<i64, Arc<str>>), FactorError> {
     let tokens = collapse_redundant_parentheses(lex(program)?);
     let mut parser = Parser {
         tokens,
@@ -1668,6 +1675,7 @@ fn parse_program_raw(program: &str, registry: &OperatorRegistry) -> Result<Expr,
         edges: 0,
         pending_call_edges: 0,
         depths: std::collections::HashMap::new(),
+        string_literals: std::collections::BTreeMap::new(),
     };
     let mut bindings = Vec::new();
     let mut names = Vec::new();
@@ -1725,13 +1733,13 @@ fn parse_program_raw(program: &str, registry: &OperatorRegistry) -> Result<Expr,
     }
     reject_binding_field_collisions(&body)?;
     body.admit()?;
-    Ok(into_expr(body))
+    Ok((into_expr(body), parser.string_literals))
 }
 
 fn parse_expression_raw(
     expression: &str,
     registry: &OperatorRegistry,
-) -> Result<Expr, FactorError> {
+) -> Result<(Expr, std::collections::BTreeMap<i64, Arc<str>>), FactorError> {
     let tokens = collapse_redundant_parentheses(lex(expression)?);
     let mut parser = Parser {
         tokens,
@@ -1742,6 +1750,7 @@ fn parse_expression_raw(
         edges: 0,
         pending_call_edges: 0,
         depths: std::collections::HashMap::new(),
+        string_literals: std::collections::BTreeMap::new(),
     };
     while matches!(parser.peek(), Tok::Newline) {
         parser.next();
@@ -1749,7 +1758,9 @@ fn parse_expression_raw(
     if matches!(parser.peek(), Tok::Ident(_))
         && parser.tokens.get(parser.position + 1) == Some(&Tok::Assign)
     {
-        return Err(parse_error("parse_expression does not accept bindings"));
+        return Err(parse_error(
+            "parse_checked_expression does not accept bindings",
+        ));
     }
     let root = parser.parse_expr(0)?;
     while matches!(parser.peek(), Tok::Semi | Tok::Newline) {
@@ -1759,34 +1770,27 @@ fn parse_expression_raw(
         return Err(parse_error("unexpected trailing tokens"));
     }
     root.admit()?;
-    Ok(into_expr(root))
+    Ok((into_expr(root), parser.string_literals))
 }
 
 pub fn parse_checked_program(
     program: &str,
     registry: &OperatorRegistry,
 ) -> Result<super::checked::CheckedExpr, FactorError> {
-    registry.check_expr(parse_program_raw(program, registry)?)
+    let (raw, string_literals) = parse_program_raw(program, registry)?;
+    Ok(registry
+        .check_expr(raw)?
+        .with_string_literals(string_literals))
 }
 
 pub fn parse_checked_expression(
     expression: &str,
     registry: &OperatorRegistry,
 ) -> Result<super::checked::CheckedExpr, FactorError> {
-    registry.check_expr(parse_expression_raw(expression, registry)?)
-}
-
-#[deprecated(note = "use parse_checked_program")]
-pub fn parse_program(program: &str, registry: &OperatorRegistry) -> Result<Expr, FactorError> {
-    parse_checked_program(program, registry).map(super::checked::CheckedExpr::into_normalized)
-}
-
-#[deprecated(note = "use parse_checked_expression")]
-pub fn parse_expression(
-    expression: &str,
-    registry: &OperatorRegistry,
-) -> Result<Expr, FactorError> {
-    parse_checked_expression(expression, registry).map(super::checked::CheckedExpr::into_normalized)
+    let (raw, string_literals) = parse_expression_raw(expression, registry)?;
+    Ok(registry
+        .check_expr(raw)?
+        .with_string_literals(string_literals))
 }
 
 fn pop_value(values: &mut Vec<Arc<Expr>>) -> Result<Arc<Expr>, FactorError> {
@@ -1908,7 +1912,7 @@ mod tests {
         let registry = OperatorRegistry::empty_for_tests();
         for source in ["1 + 2", "not 1", "-1", "~1", "abs(1)"] {
             assert!(matches!(
-                parse_expression(source, &registry),
+                parse_checked_expression(source, &registry),
                 Err(FactorError::UnknownOperator { .. })
             ));
         }
@@ -1917,8 +1921,8 @@ mod tests {
     #[test]
     fn parser_tilde_resolves_to_not() {
         let registry = OperatorRegistry::platform();
-        let tilde = parse_expression("~1d:close", &registry).unwrap();
-        let word = parse_expression("not 1d:close", &registry).unwrap();
+        let tilde = parse_checked_expression("~1d:close", &registry).unwrap();
+        let word = parse_checked_expression("not 1d:close", &registry).unwrap();
         assert_eq!(tilde.canonical(), word.canonical());
     }
 
@@ -1932,8 +1936,12 @@ mod tests {
             ("neg(0.0)", "-0.0"),
         ] {
             assert_eq!(
-                parse_expression(call, &registry).unwrap(),
-                parse_expression(infix, &registry).unwrap()
+                parse_checked_expression(call, &registry)
+                    .unwrap()
+                    .into_normalized(),
+                parse_checked_expression(infix, &registry)
+                    .unwrap()
+                    .into_normalized()
             );
         }
     }
@@ -1982,7 +1990,7 @@ mod tests {
     #[test]
     fn parser_rejects_unknown_frequency_prefix() {
         assert!(matches!(
-            parse_expression("2h:close", &OperatorRegistry::platform()),
+            parse_checked_expression("2h:close", &OperatorRegistry::platform()),
             Err(FactorError::Parse { .. })
         ));
     }
@@ -1990,7 +1998,7 @@ mod tests {
     #[test]
     fn parser_vector_input_binding_collision_rejected() {
         assert!(matches!(
-            parse_program(
+            parse_checked_program(
                 "book_l1 = vec(book_l1); book_l1",
                 &OperatorRegistry::platform()
             ),
@@ -2003,7 +2011,9 @@ mod tests {
         let depth = super::super::ast::MAX_PROGRAM_DEPTH + 1;
         let source = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
         assert_eq!(
-            parse_expression(&source, &OperatorRegistry::platform()).unwrap(),
+            parse_checked_expression(&source, &OperatorRegistry::platform())
+                .unwrap()
+                .into_normalized(),
             Expr::Literal(Literal::Integer(1))
         );
     }
@@ -2013,17 +2023,20 @@ mod tests {
         let source = std::iter::repeat_n("1", 5_000)
             .collect::<Vec<_>>()
             .join("-");
-        let expression = parse_expression(&source, &OperatorRegistry::platform()).unwrap();
+        let expression = parse_checked_expression(&source, &OperatorRegistry::platform())
+            .unwrap()
+            .into_normalized();
         assert_eq!(expression.admit().unwrap().unique_nodes, 9_999);
     }
 
     #[test]
     fn expr_call_let_binding_arc_shared_linear() {
-        let expression = parse_program(
+        let expression = parse_checked_program(
             "x = power(1d:close, 2); y = ts_mean(x, 3); add(y, y)",
             &OperatorRegistry::platform(),
         )
-        .unwrap();
+        .unwrap()
+        .into_normalized();
         let Expr::Let { binding, body, .. } = &expression else {
             panic!("expected outer Let");
         };
@@ -2053,11 +2066,12 @@ mod tests {
             "let(%1,power(col(1d:close),lit(2)),let(%2,ts_mean(ref(%1),lit(3)),add(ref(%2),ref(%2))))"
         );
 
-        let alpha_renamed = parse_program(
+        let alpha_renamed = parse_checked_program(
             "alpha = power(1d:close, 2); beta = ts_mean(alpha, 3); add(beta, beta)",
             &OperatorRegistry::platform(),
         )
-        .unwrap();
+        .unwrap()
+        .into_normalized();
         assert_eq!(alpha_renamed.canonical(), expression.canonical());
         assert_eq!(alpha_renamed.key(), expression.key());
     }
@@ -2208,24 +2222,28 @@ mod tests {
         let registry = OperatorRegistry::platform();
         let exact_source = format!("{}1", " ".repeat(MAX_SOURCE_BYTES - 1));
         assert_eq!(
-            parse_expression(&exact_source, &registry).unwrap(),
+            parse_checked_expression(&exact_source, &registry)
+                .unwrap()
+                .into_normalized(),
             Expr::Literal(Literal::Integer(1))
         );
         let over_source = format!(" {exact_source}");
         assert!(matches!(
-            parse_expression(&over_source, &registry),
+            parse_checked_expression(&over_source, &registry),
             Err(FactorError::ResourceLimit { .. })
         ));
 
         let pairs = (MAX_LEXICAL_TOKENS - 2) / 2;
         let exact_tokens = format!("{}1{}", "(".repeat(pairs), ")".repeat(pairs));
         assert_eq!(
-            parse_expression(&exact_tokens, &registry).unwrap(),
+            parse_checked_expression(&exact_tokens, &registry)
+                .unwrap()
+                .into_normalized(),
             Expr::Literal(Literal::Integer(1))
         );
         let over_tokens = format!("{exact_tokens}\n");
         assert!(matches!(
-            parse_expression(&over_tokens, &registry),
+            parse_checked_expression(&over_tokens, &registry),
             Err(FactorError::ResourceLimit { .. })
         ));
     }
@@ -2238,7 +2256,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("-");
         assert!(matches!(
-            parse_expression(&over_nodes, &registry),
+            parse_checked_expression(&over_nodes, &registry),
             Err(FactorError::ResourceLimit { .. })
         ));
 
@@ -2253,6 +2271,7 @@ mod tests {
             edges: 0,
             pending_call_edges: 0,
             depths: std::collections::HashMap::from([(leaf_pointer, depth)]),
+            string_literals: std::collections::BTreeMap::new(),
         };
 
         let mut depth_parser = parser(MAX_PROGRAM_DEPTH);
@@ -2309,8 +2328,9 @@ mod tests {
             "abs(".repeat(wrappers),
             ")".repeat(wrappers)
         );
-        let expression = parse_program(&source, &OperatorRegistry::platform())
-            .expect("the conservative parser depth guard cannot reject an exact-node-limit DAG");
+        let expression = parse_checked_program(&source, &OperatorRegistry::platform())
+            .expect("the conservative parser depth guard cannot reject an exact-node-limit DAG")
+            .into_normalized();
         let stats = expression.admit().unwrap();
         assert_eq!(stats.unique_nodes, MAX_PROGRAM_NODES);
         assert_eq!(stats.max_depth, MAX_PROGRAM_NODES - 1);

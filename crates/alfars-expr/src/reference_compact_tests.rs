@@ -1482,23 +1482,23 @@ fn expr_fma_kernel_matches_native() {
         panels[3].view(),
     );
     verify(
-        panels[0].slice(ndarray::s![..;-1,..]),
-        panels[1].slice(ndarray::s![..;-1,..]),
-        panels[2].slice(ndarray::s![..;-1,..]),
-        panels[3].slice(ndarray::s![..;-1,..]),
+        panels[0].slice_axis(ndarray::Axis(0), ndarray::Slice::new(0, None, -1)),
+        panels[1].slice_axis(ndarray::Axis(0), ndarray::Slice::new(0, None, -1)),
+        panels[2].slice_axis(ndarray::Axis(0), ndarray::Slice::new(0, None, -1)),
+        panels[3].slice_axis(ndarray::Axis(0), ndarray::Slice::new(0, None, -1)),
     );
     for end in [0, 1, cases.len() / 2, cases.len()] {
         verify(
-            panels[0].slice(ndarray::s![..end, ..]),
-            panels[1].slice(ndarray::s![..end, ..]),
-            panels[2].slice(ndarray::s![..end, ..]),
-            panels[3].slice(ndarray::s![..end, ..]),
+            panels[0].slice_axis(ndarray::Axis(0), ndarray::Slice::from(0..end)),
+            panels[1].slice_axis(ndarray::Axis(0), ndarray::Slice::from(0..end)),
+            panels[2].slice_axis(ndarray::Axis(0), ndarray::Slice::from(0..end)),
+            panels[3].slice_axis(ndarray::Axis(0), ndarray::Slice::from(0..end)),
         );
     }
     assert!(
         kernels::elementwise_fma(
             panels[0].view(),
-            panels[1].slice(ndarray::s![..0, ..]),
+            panels[1].slice_axis(ndarray::Axis(0), ndarray::Slice::from(0..0)),
             panels[2].view()
         )
         .is_err()

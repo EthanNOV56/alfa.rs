@@ -65,7 +65,7 @@ fn invalid(detail: impl Into<String>) -> LabError {
 pub struct DirectedMineCandidate {
     pub definition_id: String,
     pub expression: String,
-    pub direction: alfars_expr::FactorDirection,
+    pub direction: alfars_contracts::domain_ids::expr::FactorDirection,
     pub source_owner_id: String,
 }
 
@@ -90,7 +90,7 @@ pub fn directed_definition(expression: &str, market: &str) -> Result<(String, St
         .map(|entry| entry.operator().clone())
         .collect();
     let contract = alfars_expr::FactorContract {
-        id: alfars_expr::FactorId::unassigned(),
+        id: alfars_contracts::domain_ids::expr::FactorId::unassigned(),
         output_freq,
         market_params: alfars_expr::MarketParamsDecl {
             markets: vec![alfars_expr::MarketParams {
@@ -186,8 +186,8 @@ pub fn expand_directed_definitions(
         .map_err(|_| limit_err("directed candidate cohort reservation failed"))?;
     for (definition_id, (expression, _, source_owner_id)) in definitions {
         for direction in [
-            alfars_expr::FactorDirection::Long,
-            alfars_expr::FactorDirection::Reverse,
+            alfars_contracts::domain_ids::expr::FactorDirection::Long,
+            alfars_contracts::domain_ids::expr::FactorDirection::Reverse,
         ] {
             directed.push(DirectedMineCandidate {
                 definition_id: definition_id.clone(),

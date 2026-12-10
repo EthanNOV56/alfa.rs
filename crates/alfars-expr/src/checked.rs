@@ -1,18 +1,16 @@
 //! Registry-bound expression construction (CR-100 / expr I-49..I-51).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
-use alfars_core::time::{Frequency, ResampleRule};
-use alfars_data::FieldName;
+use alfars_core::ids::FieldName;
+use alfars_core::time::Frequency;
 
 use super::ast::{
     Expr, FactorKey, GroupKeyDecl, Literal, MAX_PROGRAM_DEPTH, MAX_PROGRAM_EDGES,
-    MAX_PROGRAM_NODES, ValueType, VecReduceOp, is_reserved_binding_name, parse_freq,
-    vec_reduce_name,
+    MAX_PROGRAM_NODES, ValueType, is_reserved_binding_name, parse_freq, vec_reduce_name,
 };
 use super::error::FactorError;
 use super::operator::{
@@ -67,7 +65,7 @@ impl OperatorConstructionClosureEntry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct CheckedExpr {
     normalized: Expr,
     canonical: String,
@@ -77,6 +75,20 @@ pub struct CheckedExpr {
     structural: ExprStructuralStats,
     referenced_fields: Vec<FieldName>,
     operator_construction_closure: Vec<OperatorConstructionClosureEntry>,
+    string_literals: BTreeMap<i64, Arc<str>>,
+}
+
+impl PartialEq for CheckedExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.normalized == other.normalized
+            && self.canonical == other.canonical
+            && self.key == other.key
+            && self.root_type == other.root_type
+            && self.root_frequency == other.root_frequency
+            && self.structural == other.structural
+            && self.referenced_fields == other.referenced_fields
+            && self.operator_construction_closure == other.operator_construction_closure
+    }
 }
 
 impl CheckedExpr {
@@ -116,6 +128,15 @@ impl CheckedExpr {
         self.normalized
     }
 
+    pub(crate) fn string_literal(&self, hash: i64) -> Option<&str> {
+        self.string_literals.get(&hash).map(Arc::as_ref)
+    }
+
+    pub(crate) fn with_string_literals(mut self, literals: BTreeMap<i64, Arc<str>>) -> Self {
+        self.string_literals = literals;
+        self
+    }
+
     pub fn exact_matches_registry(&self, registry: &OperatorRegistry) -> Result<(), FactorError> {
         for entry in &self.operator_construction_closure {
             let descriptor = registry.descriptor(&entry.operator.0).ok_or_else(|| {
@@ -150,189 +171,9 @@ impl CheckedExpr {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ExprDraftId {
-    generation: u64,
-    index: usize,
-}
-
-pub struct ExprBuilder<'registry> {
-    registry: &'registry OperatorRegistry,
-    generation: u64,
-    arena: Vec<Arc<Expr>>,
-}
-
-static NEXT_BUILDER_GENERATION: AtomicU64 = AtomicU64::new(1);
-
 impl OperatorRegistry {
     pub fn check_expr(&self, raw: Expr) -> Result<CheckedExpr, FactorError> {
         check_expression(raw, self)
-    }
-
-    pub fn builder(&self) -> ExprBuilder<'_> {
-        ExprBuilder {
-            registry: self,
-            generation: NEXT_BUILDER_GENERATION.fetch_add(1, Ordering::Relaxed),
-            arena: Vec::new(),
-        }
-    }
-}
-
-impl<'registry> ExprBuilder<'registry> {
-    fn get(&self, id: ExprDraftId) -> Result<Arc<Expr>, FactorError> {
-        if id.generation != self.generation {
-            return Err(contract("expression draft belongs to a different builder"));
-        }
-        self.arena
-            .get(id.index)
-            .map(Arc::clone)
-            .ok_or_else(|| contract("expression draft id is stale or out of range"))
-    }
-
-    fn push(&mut self, expression: Expr) -> Result<ExprDraftId, FactorError> {
-        let index = self.arena.len();
-        if index >= MAX_PROGRAM_NODES {
-            return Err(resource(
-                "expression builder unique-node limit exceeds 10000",
-            ));
-        }
-        self.arena
-            .try_reserve(1)
-            .map_err(|_| resource("unable to reserve expression builder arena"))?;
-        self.arena.push(Arc::new(expression));
-        Ok(ExprDraftId {
-            generation: self.generation,
-            index,
-        })
-    }
-
-    pub fn literal(&mut self, value: Literal) -> Result<ExprDraftId, FactorError> {
-        self.push(Expr::Literal(value))
-    }
-
-    pub fn column(&mut self, field: String) -> Result<ExprDraftId, FactorError> {
-        self.push(Expr::Column(field))
-    }
-
-    pub fn vector_input(&mut self, field: String) -> Result<ExprDraftId, FactorError> {
-        self.push(Expr::VectorInput(field))
-    }
-
-    pub fn vector_reduce(
-        &mut self,
-        expression: ExprDraftId,
-        op: VecReduceOp,
-    ) -> Result<ExprDraftId, FactorError> {
-        let expr = self.get(expression)?;
-        self.push(Expr::VectorReduce { expr, op })
-    }
-
-    pub fn vector_index(
-        &mut self,
-        expression: ExprDraftId,
-        index: usize,
-    ) -> Result<ExprDraftId, FactorError> {
-        let expr = self.get(expression)?;
-        self.push(Expr::VectorIndex { expr, index })
-    }
-
-    pub fn binary(
-        &mut self,
-        canonical_operator: OperatorId,
-        left: ExprDraftId,
-        right: ExprDraftId,
-    ) -> Result<ExprDraftId, FactorError> {
-        let left = self.get(left)?;
-        let right = self.get(right)?;
-        self.push(Expr::Binary {
-            left,
-            op: canonical_operator.0,
-            right,
-        })
-    }
-
-    pub fn unary(
-        &mut self,
-        canonical_operator: OperatorId,
-        expression: ExprDraftId,
-    ) -> Result<ExprDraftId, FactorError> {
-        let expr = self.get(expression)?;
-        self.push(Expr::Unary {
-            op: canonical_operator.0,
-            expr,
-        })
-    }
-
-    pub fn call(
-        &mut self,
-        canonical_operator: OperatorId,
-        arguments: &[ExprDraftId],
-    ) -> Result<ExprDraftId, FactorError> {
-        let mut args = Vec::new();
-        args.try_reserve(arguments.len())
-            .map_err(|_| resource("unable to reserve expression call arguments"))?;
-        for argument in arguments {
-            args.push(self.get(*argument)?);
-        }
-        self.push(Expr::Call {
-            name: canonical_operator.0,
-            args,
-        })
-    }
-
-    pub fn conditional(
-        &mut self,
-        condition: ExprDraftId,
-        then_expression: ExprDraftId,
-        else_expression: ExprDraftId,
-    ) -> Result<ExprDraftId, FactorError> {
-        let condition = self.get(condition)?;
-        let then_expr = self.get(then_expression)?;
-        let else_expr = self.get(else_expression)?;
-        self.push(Expr::Conditional {
-            condition,
-            then_expr,
-            else_expr,
-        })
-    }
-
-    pub fn align(
-        &mut self,
-        expression: ExprDraftId,
-        target: Frequency,
-        rule: ResampleRule,
-    ) -> Result<ExprDraftId, FactorError> {
-        let expr = self.get(expression)?;
-        self.push(Expr::Align { expr, target, rule })
-    }
-
-    pub fn group_by(
-        &mut self,
-        expression: ExprDraftId,
-        keys: Vec<GroupKeyDecl>,
-    ) -> Result<ExprDraftId, FactorError> {
-        let expr = self.get(expression)?;
-        self.push(Expr::GroupBy { expr, keys })
-    }
-
-    pub fn let_binding(
-        &mut self,
-        name: String,
-        binding: ExprDraftId,
-        body: ExprDraftId,
-    ) -> Result<ExprDraftId, FactorError> {
-        let binding = self.get(binding)?;
-        let body = self.get(body)?;
-        self.push(Expr::Let {
-            name,
-            binding,
-            body,
-        })
-    }
-
-    pub fn finish(self, root: ExprDraftId) -> Result<CheckedExpr, FactorError> {
-        let expression = self.get(root)?;
-        self.registry.check_expr(expression.as_ref().clone())
     }
 }
 
@@ -596,6 +437,7 @@ fn check_expression(raw: Expr, registry: &OperatorRegistry) -> Result<CheckedExp
         structural: stats,
         referenced_fields,
         operator_construction_closure,
+        string_literals: BTreeMap::new(),
     })
 }
 
@@ -1779,27 +1621,6 @@ mod tests {
             name: "cs_cap_neu".to_string(),
             args: vec![column("close"), column("total_mv"), integer(5)],
         });
-
-        // Builder handles are arena-local and allocation is bounded before a
-        // node is appended.
-        let mut first = operators.builder();
-        let foreign = first.column("close".to_string()).expect("draft");
-        let mut second = operators.builder();
-        let local = second.column("open".to_string()).expect("draft");
-        assert!(
-            second
-                .binary(OperatorId("add".to_string()), foreign, local)
-                .is_err()
-        );
-
-        let mut bounded = operators.builder();
-        for _ in 0..MAX_PROGRAM_NODES {
-            bounded.literal(Literal::Integer(1)).expect("at limit");
-        }
-        assert!(matches!(
-            bounded.literal(Literal::Integer(1)),
-            Err(FactorError::ResourceLimit { .. })
-        ));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, Frequency, ResearchCtx, TradingDate};
@@ -16,7 +17,6 @@ use alfars_diag::{
     FactorLabelEvidence, LabelCaliber, LabelMissingReason, LabelPanel, build_factor_label_evidence,
 };
 use alfars_expr::eval::{EvalEngine, ExprInput, Participation, PreparedEvalRequest};
-use alfars_expr::registry::FactorId;
 use alfars_expr::{OperatorRegistry, parse_checked_expression};
 use alfars_strat::StratError;
 use sha2::{Digest, Sha256};

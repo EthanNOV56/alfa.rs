@@ -2,15 +2,14 @@
 
 use super::{contract, record};
 use crate::{BuiltinMethod, ModelRegistry, StratError};
+use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_core::time::{
     Date, DateRange, Frequency, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx,
 };
 use alfars_data::{
     FieldName, Master, Panel, PanelInput, PanelPriceBasis, PanelSpec, SyncMode, Usage,
 };
-use alfars_expr::{
-    EvalEngine, ExprInput, FactorId, FactorValue, OperatorRegistry, PreparedEvalRequest,
-};
+use alfars_expr::{EvalEngine, ExprInput, FactorValue, OperatorRegistry, PreparedEvalRequest};
 
 fn factors(panel: Panel) -> Vec<FactorValue> {
     let registry = OperatorRegistry::platform();

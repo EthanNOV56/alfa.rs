@@ -208,32 +208,32 @@ max_task_allocation_bytes = 2147483648
         (
             "close-rank",
             "cs_rank(close)",
-            alfars_expr::FactorDirection::Long,
+            alfars_contracts::domain_ids::expr::FactorDirection::Long,
         ),
         (
             "close-rank-alias",
             "cs_rank(close)",
-            alfars_expr::FactorDirection::Long,
+            alfars_contracts::domain_ids::expr::FactorDirection::Long,
         ),
         (
             "close-rank-reverse",
             "cs_rank(close)",
-            alfars_expr::FactorDirection::Reverse,
+            alfars_contracts::domain_ids::expr::FactorDirection::Reverse,
         ),
         (
             "return-rank-reverse",
             "cs_rank(returns(close))",
-            alfars_expr::FactorDirection::Reverse,
+            alfars_contracts::domain_ids::expr::FactorDirection::Reverse,
         ),
         (
             "return-rank-5-long",
             "cs_rank(ts_mean(returns(close), 5))",
-            alfars_expr::FactorDirection::Long,
+            alfars_contracts::domain_ids::expr::FactorDirection::Long,
         ),
         (
             "return-rank-10-long",
             "cs_rank(ts_mean(returns(close), 10))",
-            alfars_expr::FactorDirection::Long,
+            alfars_contracts::domain_ids::expr::FactorDirection::Long,
         ),
     ];
     let candidates = declarations
@@ -262,8 +262,8 @@ max_task_allocation_bytes = 2147483648
     .expect("publish real factor cohort");
     let page = lab
         .factor_list(
-            Some(alfars_expr::FactorLifecycle::Registered),
-            Some(alfars_expr::FactorFreshness::Valid),
+            Some(alfars_contracts::domain_ids::expr::FactorLifecycle::Registered),
+            Some(alfars_contracts::domain_ids::expr::FactorFreshness::Valid),
             None,
             &[],
             None,

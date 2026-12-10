@@ -93,6 +93,12 @@ stable_factor_id!(
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FactorDirection {
+    Long,
+    Reverse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FactorLifecycle {
     Sandbox,
     Candidate,

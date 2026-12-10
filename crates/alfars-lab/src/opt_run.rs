@@ -105,7 +105,7 @@ fn replayed_style_owner_bytes(
     let panel = &replayed.panel;
     let panel_bytes = [
         panel.release_id.as_str().len(),
-        std::mem::size_of::<alfars_expr::FactorId>(),
+        std::mem::size_of::<alfars_contracts::domain_ids::expr::FactorId>(),
         panel
             .dates
             .len()
@@ -245,7 +245,7 @@ pub(super) struct OptDependencyEdge {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OptStyleOwnerEndpoint {
-    pub(super) release_id: alfars_expr::FactorReleaseId,
+    pub(super) release_id: alfars_contracts::domain_ids::expr::FactorReleaseId,
     pub(super) value_id: alfars_contracts::domain_ids::warehouse::FactorValueId,
     pub(super) value_content_id: alfars_contracts::domain_ids::warehouse::FactorValueContentId,
     pub(super) factor_value_fingerprint: String,

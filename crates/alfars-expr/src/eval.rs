@@ -9,11 +9,12 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_contracts::market::missing::MissingReason;
-use alfars_core::ids::InstrumentId;
+use alfars_core::ids::{FieldName, InstrumentId, stable_category_hash_i64};
 use alfars_core::time::{DateRange, Frequency, TradingDate};
 use alfars_data::{
-    EventView, FieldName, NeighborView, Panel, PanelCore, PanelVersion, QualityMark, VectorSlice,
+    EventView, NeighborView, Panel, PanelCore, PanelVersion, QualityMark, VectorSlice,
 };
 use chrono::Datelike;
 use ndarray::{Array2, ArrayView2};
@@ -21,14 +22,12 @@ use sha2::{Digest, Sha256};
 
 use super::ast::{Expr, Literal, ValueType, split_field};
 use super::checked::{CheckedExpr, OperatorConstructionClosureEntry};
-use super::error::FactorError;
+use super::error::{FactorError, FactorVersion, RevisionReason};
 use super::group_stats;
 use super::kernels;
 use super::operator::OperatorRegistry;
-use super::registry::FactorId;
 use super::regression_cs;
 use super::regression_exact;
-use super::version::{FactorVersion, RevisionReason};
 
 #[path = "eval_partition.rs"]
 mod partition;
@@ -46,21 +45,6 @@ impl ExprInput {
     pub fn panel(panel: Panel) -> Self {
         Self::Panel(Box::new(panel))
     }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct EvalRequest {
-    pub factor_id: FactorId,
-    pub expression: Expr,
-    pub inputs: Vec<ExprInput>,
-    pub market: String,
-    pub window: Option<DateRange>,
-    /// cr-064 (expr I-31): the per-day PIT participation mask — cross-
-    /// sectional operators compute over each day's member set only;
-    /// time-series operators are mask-free (the panel carries the union
-    /// axis); non-member cells come back `NotInUniverse`. None = no mask
-    /// (every panel instrument participates; the pre-cr-064 behavior).
-    pub participation: Option<Participation>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,41 +86,6 @@ pub struct PreparedEvalRequest {
     pub calendar_days: Option<Arc<[i32]>>,
     required_inputs: Vec<CheckedInputRequirement>,
     executable_operator_closure: Vec<OperatorConstructionClosureEntry>,
-}
-
-/// Sealed 0.5.x compatibility bridge. Repository production callers use
-/// `PreparedEvalRequest`; a legacy raw request is checked through the same
-/// registry-bound construction path before any input is inspected.
-pub trait PreparedEvalRequestSource: private::Sealed {
-    #[doc(hidden)]
-    fn prepare_for<'a>(
-        &'a self,
-        registry: &OperatorRegistry,
-    ) -> Result<Cow<'a, PreparedEvalRequest>, FactorError>;
-}
-
-mod private {
-    pub trait Sealed {}
-    impl Sealed for super::EvalRequest {}
-    impl Sealed for super::PreparedEvalRequest {}
-}
-
-impl PreparedEvalRequestSource for PreparedEvalRequest {
-    fn prepare_for<'a>(
-        &'a self,
-        _registry: &OperatorRegistry,
-    ) -> Result<Cow<'a, PreparedEvalRequest>, FactorError> {
-        Ok(Cow::Borrowed(self))
-    }
-}
-
-impl PreparedEvalRequestSource for EvalRequest {
-    fn prepare_for<'a>(
-        &'a self,
-        registry: &OperatorRegistry,
-    ) -> Result<Cow<'a, PreparedEvalRequest>, FactorError> {
-        PreparedEvalRequest::check(self.clone(), registry).map(Cow::Owned)
-    }
 }
 
 impl PreparedEvalRequest {
@@ -225,28 +174,6 @@ impl PreparedEvalRequest {
         )?;
         req.dense_participation = dense_mask;
         Ok(req)
-    }
-
-    pub fn check(raw: EvalRequest, registry: &OperatorRegistry) -> Result<Self, FactorError> {
-        let EvalRequest {
-            factor_id,
-            expression,
-            inputs,
-            market,
-            window,
-            participation,
-        } = raw;
-        // The raw tree is checked before input carriers are bound or read.
-        let expression = registry.check_expr(expression)?;
-        Self::new(
-            factor_id,
-            expression,
-            inputs,
-            market,
-            window,
-            participation,
-            registry,
-        )
     }
 
     pub fn expression(&self) -> &CheckedExpr {
@@ -550,9 +477,28 @@ struct EvalCtx<'a> {
     progress: Option<&'a std::cell::Cell<usize>>,
     /// Optional sorted exchange trading calendar epoch days (AF-066).
     pub(crate) calendar_days: Option<Arc<[i32]>>,
+    expression: &'a CheckedExpr,
+    /// Evaluation-local derived string labels (from `str_slice` and synthetic `symbol`).
+    derived_labels: std::cell::RefCell<ahash::AHashMap<i64, Arc<str>>>,
 }
 
 impl EvalCtx<'_> {
+    fn lookup_label(&self, hash: i64) -> Option<Arc<str>> {
+        if let Some(label) = self.derived_labels.borrow().get(&hash) {
+            return Some(Arc::clone(label));
+        }
+        if let Some(literal) = self.expression.string_literal(hash) {
+            return Some(Arc::from(literal));
+        }
+        self.scalar_panel.lookup_category_label(hash)
+    }
+
+    fn record_derived_label(&self, hash: i64, label: Arc<str>) {
+        self.derived_labels
+            .borrow_mut()
+            .entry(hash)
+            .or_insert(label);
+    }
     #[inline(always)]
     fn has_participation(&self) -> bool {
         self.participation_mask.is_some() || self.participation.is_some()
@@ -635,18 +581,7 @@ impl EvalEngine {
     /// × 8B + rolling-window scratch (max window × 8B per series).
     // DEBT-013: authentic peak-RSS calibration and Lab admission remain pending.
     #[allow(dead_code)] // DEBT-013 API; consumed by lane2_ memory tests
-    pub fn estimate_memory<R: PreparedEvalRequestSource + ?Sized>(
-        &self,
-        request: &R,
-    ) -> Result<usize, FactorError> {
-        let request = request.prepare_for(&self.registry)?;
-        self.estimate_memory_prepared(&request)
-    }
-
-    fn estimate_memory_prepared(
-        &self,
-        request: &PreparedEvalRequest,
-    ) -> Result<usize, FactorError> {
+    pub fn estimate_memory(&self, request: &PreparedEvalRequest) -> Result<usize, FactorError> {
         request.expression.exact_matches_registry(&self.registry)?;
         let stats = request.expression.structural();
         let ctx = self.bind(request)?;
@@ -705,15 +640,7 @@ impl EvalEngine {
         Ok(())
     }
 
-    pub fn evaluate_batch<R: PreparedEvalRequestSource + ?Sized>(
-        &self,
-        request: &R,
-    ) -> Result<FactorValue, FactorError> {
-        let request = request.prepare_for(&self.registry)?;
-        self.evaluate_batch_prepared(&request)
-    }
-
-    fn evaluate_batch_prepared(
+    pub fn evaluate_batch(
         &self,
         request: &PreparedEvalRequest,
     ) -> Result<FactorValue, FactorError> {
@@ -764,72 +691,6 @@ impl EvalEngine {
         let (raw, offset) = matrix.into_raw_vec_and_offset();
         debug_assert_eq!(offset, Some(0));
         Ok(raw)
-    }
-
-    pub fn evaluate_stream<R: PreparedEvalRequestSource + ?Sized>(
-        &self,
-        request: &R,
-    ) -> Result<FactorStream, FactorError> {
-        let request = request.prepare_for(&self.registry)?;
-        let value = self.evaluate_batch_prepared(&request)?;
-        Ok(FactorStream { value, cursor: 0 })
-    }
-
-    pub fn debug_snapshot<R: PreparedEvalRequestSource + ?Sized>(
-        &self,
-        request: &R,
-        at: TradingDate,
-        instrument: InstrumentId,
-    ) -> Result<DebugSnapshot, FactorError> {
-        let request = request.prepare_for(&self.registry)?;
-        self.debug_snapshot_prepared(&request, at, instrument)
-    }
-
-    fn debug_snapshot_prepared(
-        &self,
-        request: &PreparedEvalRequest,
-        at: TradingDate,
-        instrument: InstrumentId,
-    ) -> Result<DebugSnapshot, FactorError> {
-        request.expression.require_executable(&self.registry)?;
-        ensure_constructible_leaves(&request.expression)?;
-        if request.window.is_some() {
-            // DEBT-098: debug evaluation shares the same provenance boundary.
-            return Err(FactorError::ContractViolation {
-                detail: "EvalRequest.window requires a Data-owned projected PanelVersion"
-                    .to_string(),
-            });
-        }
-        let ctx = self.bind(request)?;
-        self.entry_hygiene(&ctx)?;
-        ensure_composed_scalar_missing_reasons(request.expression.normalized(), ctx.scalar_panel)?;
-        let matrix = self.eval_panel(request.expression.normalized(), &ctx)?;
-        let row = ctx
-            .rows
-            .iter()
-            .position(|d| *d == at)
-            .ok_or_else(|| FactorError::Lookup {
-                kind: super::error::ReferenceKind::Factor,
-                key: format!("row {at:?}"),
-            })?;
-        let col = ctx
-            .instruments
-            .iter()
-            .position(|i| *i == instrument)
-            .ok_or_else(|| FactorError::Lookup {
-                kind: super::error::ReferenceKind::Factor,
-                key: format!("instrument {instrument:?}"),
-            })?;
-        let _ = (row, col, matrix);
-        Ok(DebugSnapshot {
-            at,
-            instrument,
-            stages: vec![
-                SnapshotStage::Input,
-                SnapshotStage::RawFactor,
-                SnapshotStage::CsApplied,
-            ],
-        })
     }
 
     // ------------------------------------------------------------------
@@ -1110,6 +971,8 @@ impl EvalEngine {
             partition_history: None,
             progress: None,
             calendar_days: request.calendar_days.clone(),
+            expression: &request.expression,
+            derived_labels: std::cell::RefCell::new(ahash::AHashMap::new()),
         })
     }
 
@@ -1192,7 +1055,10 @@ impl EvalEngine {
                         // Let aliases already point to the cleared body result.
                         if !matches!(node, Expr::Let { .. }) {
                             Arc::make_mut(panel)
-                                .slice_mut(ndarray::s![..valid_from, ..])
+                                .slice_axis_mut(
+                                    ndarray::Axis(0),
+                                    ndarray::Slice::from(0..valid_from),
+                                )
                                 .fill(f64::NAN);
                         }
                     }
@@ -1295,9 +1161,13 @@ impl EvalEngine {
                 {
                     let mut row_vals = Vec::with_capacity(n_instr);
                     for &inst in &ctx.instruments {
-                        let v = alfars_data::storage::sources::lookup_instrument_symbol(inst)
+                        let v = ctx
+                            .scalar_panel
+                            .lookup_instrument_symbol(inst)
                             .map(|s| {
-                                alfars_data::storage::sources::stable_category_hash_i64(&s) as f64
+                                let h = stable_category_hash_i64(&s);
+                                ctx.record_derived_label(h, s);
+                                h as f64
                             })
                             .unwrap_or(f64::NAN);
                         row_vals.push(v);
@@ -1976,16 +1846,14 @@ impl EvalEngine {
             {
                 let pat_val = arg_panels[1].view()[[0, 0]];
                 let pat_hash = pat_val.round() as i64;
-                if let Some(pat) = alfars_data::storage::sources::lookup_category_label(pat_hash) {
+                if let Some(pat) = ctx.lookup_label(pat_hash) {
                     let x = arg_panels[0].view();
                     let mut row0 = vec![0.0_f64; n_instr];
                     for i in 0..n_instr {
                         let v = x[[0, i]];
                         if v.is_finite() {
                             let h = v.round() as i64;
-                            if let Some(label) =
-                                alfars_data::storage::sources::lookup_category_label(h)
-                            {
+                            if let Some(label) = ctx.lookup_label(h) {
                                 let ok = match name {
                                     "startswith" => label.starts_with(pat.as_ref()),
                                     "endswith" => label.ends_with(pat.as_ref()),
@@ -3891,10 +3759,13 @@ impl EvalEngine {
             }
             "startswith" | "endswith" | "contains_str" => {
                 let pat_hash = integer_parameter(args, 1, name)?;
-                let pat = alfars_data::storage::sources::lookup_category_label(pat_hash)
-                    .ok_or_else(|| FactorError::ContractViolation {
-                        detail: format!("operator '{name}' string literal pattern is not interned"),
-                    })?;
+                let pat =
+                    ctx.lookup_label(pat_hash)
+                        .ok_or_else(|| FactorError::ContractViolation {
+                            detail: format!(
+                                "operator '{name}' string literal pattern is not interned"
+                            ),
+                        })?;
                 let x = arg_view(arg_panels, 0, name)?;
                 let is_symbol_col = matches!(
                     args.first().map(Arc::as_ref),
@@ -3906,9 +3777,7 @@ impl EvalEngine {
                     for (slot, &v) in row0.iter_mut().zip(x.row(0).iter()) {
                         if v.is_finite() {
                             let h = v.round() as i64;
-                            if let Some(label) =
-                                alfars_data::storage::sources::lookup_category_label(h)
-                            {
+                            if let Some(label) = ctx.lookup_label(h) {
                                 let ok = match name {
                                     "startswith" => label.starts_with(pat.as_ref()),
                                     "endswith" => label.ends_with(pat.as_ref()),
@@ -3937,18 +3806,16 @@ impl EvalEngine {
                             return;
                         }
                         let h = v.round() as i64;
-                        let matched = *memo.entry(h).or_insert_with(|| {
-                            match alfars_data::storage::sources::lookup_category_label(h) {
-                                Some(label) => {
-                                    let ok = match name {
-                                        "startswith" => label.starts_with(pat.as_ref()),
-                                        "endswith" => label.ends_with(pat.as_ref()),
-                                        _ => label.contains(pat.as_ref()),
-                                    };
-                                    if ok { 1.0 } else { 0.0 }
-                                }
-                                None => 0.0,
+                        let matched = *memo.entry(h).or_insert_with(|| match ctx.lookup_label(h) {
+                            Some(label) => {
+                                let ok = match name {
+                                    "startswith" => label.starts_with(pat.as_ref()),
+                                    "endswith" => label.ends_with(pat.as_ref()),
+                                    _ => label.contains(pat.as_ref()),
+                                };
+                                if ok { 1.0 } else { 0.0 }
                             }
+                            None => 0.0,
                         });
                         *dst = matched;
                     });
@@ -3965,15 +3832,14 @@ impl EvalEngine {
                         return;
                     }
                     let h = v.round() as i64;
-                    let out_v = *memo.entry(h).or_insert_with(|| {
-                        match alfars_data::storage::sources::lookup_category_label(h) {
-                            Some(label) => {
-                                let sliced: String = label.chars().skip(start).take(len).collect();
-                                alfars_data::storage::sources::stable_category_hash_i64(&sliced)
-                                    as f64
-                            }
-                            None => f64::NAN,
+                    let out_v = *memo.entry(h).or_insert_with(|| match ctx.lookup_label(h) {
+                        Some(label) => {
+                            let sliced: String = label.chars().skip(start).take(len).collect();
+                            let out_h = stable_category_hash_i64(&sliced);
+                            ctx.record_derived_label(out_h, Arc::from(sliced));
+                            out_h as f64
                         }
+                        None => f64::NAN,
                     });
                     *dst = out_v;
                 });
@@ -4511,43 +4377,6 @@ impl FactorValue {
     pub fn version(&self) -> &FactorVersion {
         &self.version
     }
-}
-
-pub struct FactorStream {
-    value: FactorValue,
-    cursor: usize,
-}
-
-impl FactorStream {
-    pub fn advance(&mut self) -> Option<Result<FactorValue, FactorError>> {
-        if self.cursor != 0 {
-            return None;
-        }
-        // Until the evaluator owns a registry-backed chunk producer, the
-        // only valid increment is the complete evaluated Panel. Returning a
-        // row slice while retaining the full input PanelVersion would make
-        // its axes and fingerprint unverifiable at the record boundary.
-        self.cursor = self.value.dates().len().max(1);
-        Some(Ok(self.value.clone()))
-    }
-
-    pub fn replay(&mut self) -> Result<FactorValue, FactorError> {
-        Ok(self.value.clone())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct DebugSnapshot {
-    pub at: TradingDate,
-    pub instrument: InstrumentId,
-    pub stages: Vec<SnapshotStage>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SnapshotStage {
-    Input,
-    RawFactor,
-    CsApplied,
 }
 
 // ---------------------------------------------------------------------------

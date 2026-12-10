@@ -8,6 +8,7 @@ use super::factor_library::{DefinitionReadiness, LibraryDirection};
 use super::factor_onboarding::{FrozenOnboarding, load_plan};
 use super::factor_warehouse::OwnerBytesEncoder;
 use super::{AlfarsLab, FactorCandidateSpec, LabError};
+use alfars_contracts::domain_ids::expr::{FactorCandidateId, FactorDirection, FactorReleaseId};
 use alfars_core::codec::canonical_json::{
     Sha256Sink, canonical_json_exact_len, canonical_json_to_vec_bounded,
 };
@@ -16,7 +17,6 @@ use alfars_core::time::{Date, DateRange, TradingDate};
 use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
 use alfars_data::legacy::research::universe::UniverseDefinition;
-use alfars_expr::{FactorCandidateId, FactorDirection, FactorReleaseId};
 use alfars_warehouse::{ArtifactWriteContext, FactorWarehouseStore, WarehouseForeignId};
 
 const PREFIX: &str = "catalog-research-v1-";

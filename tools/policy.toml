@@ -140,6 +140,7 @@ forbid_crates = [
     "crates/alfars-finmath/src/lib.rs",
     "crates/alfars-data/src/lib.rs",
     "crates/alfars-persistence/src/lib.rs",
+    "crates/alfars-expr/src/lib.rs",
     "crates/alfars-audit/src/lib.rs",
     "crates/alfars-risk/src/lib.rs",
     "crates/alfars-book/src/lib.rs",

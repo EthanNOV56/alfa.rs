@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use sha2::{Digest, Sha256};
 
 use alfars_audit::{AuditEngine, AuditEventKind, AuditPayload};
+use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::{DataVersion, DatasetHandle, InstrumentId, SchemaVersion};
 use alfars_core::time::{Clock, Frequency, ResearchCtx, TradingDate, VisibilityCtx};
@@ -39,8 +40,7 @@ use alfars_expr::registry::{
     MarketParams, MarketParamsDecl, PremiseDecl,
 };
 use alfars_expr::{
-    FactorDirection, factor_qcut_labels_from_panel, parse_checked_program,
-    signed_top_bottom_weights,
+    factor_qcut_labels_from_panel, parse_checked_program, signed_top_bottom_weights,
 };
 
 use super::error::LabError;
@@ -1012,7 +1012,7 @@ pub fn run_factor_register(
         .map(|entry| entry.operator().clone())
         .collect();
     let contract = FactorContract {
-        id: alfars_expr::registry::FactorId::unassigned(), // register immediately overrides the assignment (cr-044 opaque)
+        id: alfars_contracts::domain_ids::expr::FactorId::unassigned(), // register immediately overrides the assignment (cr-044 opaque)
         expression: expr.into_normalized(),
         output_freq,
         market_params: MarketParamsDecl {
@@ -1214,8 +1214,9 @@ pub fn run_strat(inputs: &[String], registry: &FactorRegistry) -> Result<String,
             "StratRun inputs must be [<release ids json>, <method json>, <mapping json>]".into(),
         ));
     }
-    let release_ids: Vec<alfars_expr::FactorReleaseId> = serde_json::from_str(&inputs[0])
-        .map_err(|e| LabError::Internal(format!("release ids json invalid: {e}")))?;
+    let release_ids: Vec<alfars_contracts::domain_ids::expr::FactorReleaseId> =
+        serde_json::from_str(&inputs[0])
+            .map_err(|e| LabError::Internal(format!("release ids json invalid: {e}")))?;
     if release_ids.is_empty() {
         return Err(LabError::Internal(
             "StratRun requires at least one release id".into(),
@@ -7467,7 +7468,8 @@ mod tests {
         assert_eq!(reconstructed, record);
         if !record.candidates.is_empty() {
             let mut tampered = record.clone();
-            tampered.candidates[0].direction = Some(alfars_expr::FactorDirection::Long);
+            tampered.candidates[0].direction =
+                Some(alfars_contracts::domain_ids::expr::FactorDirection::Long);
             tampered.deterministic_fingerprint = tampered.recompute_fingerprint().unwrap();
             assert!(
                 tampered.validate().is_err(),
@@ -10377,10 +10379,11 @@ mod tests {
         let mut registry =
             FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
         let operators = OperatorRegistry::platform();
-        let expression = alfars_expr::parse_program(expression_source, &operators)
-            .expect("stable factor expression");
+        let expression = alfars_expr::parse_checked_program(expression_source, &operators)
+            .expect("stable factor expression")
+            .into_normalized();
         let contract = FactorContract {
-            id: alfars_expr::FactorId::unassigned(),
+            id: alfars_contracts::domain_ids::expr::FactorId::unassigned(),
             output_freq: expression.output_freq(),
             operator_refs: expression.operators(),
             expression,
@@ -10425,7 +10428,7 @@ mod tests {
                     .expect("Data-owned explicit-universe selection"),
             )
             .expect("stable explicit-universe declaration"),
-            alfars_expr::FactorDirection::Long,
+            alfars_contracts::domain_ids::expr::FactorDirection::Long,
             Vec::new(),
             GateEvidence {
                 definition_doc: "Phase One immutable owner input".into(),
@@ -12093,7 +12096,7 @@ mod tests {
             "changed peer cells with retained owner ids/fingerprint must reject"
         );
         let missing_peers = [PeerSimilarityInput {
-            release_id: alfars_expr::FactorReleaseId::parse(format!(
+            release_id: alfars_contracts::domain_ids::expr::FactorReleaseId::parse(format!(
                 "{:x}",
                 sha2::Sha256::digest(b"missing-peer-release")
             ))

@@ -71,7 +71,7 @@ pub struct OperatorDep {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum OperatorDepKind {
-    Field(alfars_data::FieldName),
+    Field(alfars_core::ids::FieldName),
     Operator(OperatorId),
 }
 
@@ -533,34 +533,6 @@ impl OperatorContract {
 }
 
 // ---------------------------------------------------------------------------
-// Preflight
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PreflightProbe {
-    pub boundary: Vec<PreflightBoundary>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreflightBoundary {
-    Empty,
-    Single,
-    AllMissing,
-    Large(usize),
-    VectorDim(usize),
-    Neighbor,
-    Event,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PreflightReport {
-    pub ok: bool,
-    pub numerical: Vec<String>,
-    pub resource: Vec<String>,
-    pub contract: Vec<String>,
-}
-
-// ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
 
@@ -742,46 +714,6 @@ impl OperatorRegistry {
             .iter()
             .map(|s| OperatorId::from_name(s.clone()))
             .collect()
-    }
-
-    /// Preflight: contract + static resource checks in L2-P1; numerical
-    /// trial-run is wired with operator kernels in L2-P2 (cr-l2-005 A-08).
-    pub fn preflight(
-        &self,
-        contract: &OperatorContract,
-        probe: &PreflightProbe,
-    ) -> PreflightReport {
-        let mut report = PreflightReport {
-            ok: false,
-            numerical: Vec::new(),
-            resource: Vec::new(),
-            contract: Vec::new(),
-        };
-        if let Some(msg) = contract.shape_error() {
-            report.contract.push(msg);
-        }
-        report
-            .contract
-            .extend(self.registration_conflicts(contract));
-        // Static resource checks on declared boundary inputs.
-        for b in &probe.boundary {
-            match *b {
-                PreflightBoundary::Large(rows) if rows > 100_000_000 => {
-                    report.resource.push(format!(
-                        "large boundary input ({rows} rows) exceeds static memory bound"
-                    ));
-                }
-                PreflightBoundary::VectorDim(dim) if dim > 4096 => {
-                    report.resource.push(format!(
-                        "vector dimension ({dim}) exceeds static bound 4096"
-                    ));
-                }
-                _ => {}
-            }
-        }
-        report.ok =
-            report.contract.is_empty() && report.resource.is_empty() && report.numerical.is_empty();
-        report
     }
 
     // ------------------------------------------------------------------
@@ -2901,26 +2833,11 @@ mod tests {
     }
 
     #[test]
-    fn registry_preflight_and_register_reject_duplicate_incoming_aliases() {
-        let registry = OperatorRegistry::platform();
+    fn registry_register_rejects_duplicate_incoming_aliases() {
+        let mut registry = OperatorRegistry::platform();
         let mut contract = registry.resolve("abs").unwrap().clone();
         contract.id = OperatorId::from_name_for_tests("new_abs");
         contract.aliases = vec!["same".to_string(), "same".to_string()];
-        let report = registry.preflight(
-            &contract,
-            &PreflightProbe {
-                boundary: Vec::new(),
-            },
-        );
-        assert!(!report.ok);
-        assert!(
-            report
-                .contract
-                .iter()
-                .any(|detail| detail.contains("duplicate incoming alias"))
-        );
-
-        let mut registry = registry;
         assert!(matches!(
             registry.register(contract),
             Err(FactorError::ContractViolation { detail })

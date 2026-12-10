@@ -5,6 +5,7 @@
 
 use sha2::{Digest, Sha256};
 
+use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::TradingDate;
@@ -12,7 +13,6 @@ use alfars_data::PanelCore;
 use alfars_data::legacy::research::StablePanelVersion;
 
 use super::error::FactorError;
-use super::eval::FactorValue;
 
 const QCUT_LABEL_SCHEMA: &str = "qcut-label-carrier.v1";
 const FACTOR_WEIGHT_MATRIX_SCHEMA: &str = "factor-weight-matrix.v1";
@@ -64,12 +64,6 @@ pub fn lag_factor_panel_once(
         }
     }
     Ok(lagged)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum FactorDirection {
-    Long,
-    Reverse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -412,54 +406,6 @@ fn fingerprint<T: serde::Serialize>(value: &T) -> Result<String, FactorError> {
     serde_json::to_writer(&mut writer, value)
         .map_err(|error| qcut_error(format!("qcut carrier serialization failed: {error}")))?;
     Ok(format!("{:x}", writer.0.finalize()))
-}
-
-fn assign_equal_budget(out: &mut [f64], members: &[usize], budget: f64) -> Result<(), FactorError> {
-    let Some((&last, preceding)) = members.split_last() else {
-        return Err(qcut_error("cannot assign a budget to an empty member set"));
-    };
-    let equal = budget / members.len() as f64;
-    let mut assigned = 0.0;
-    for index in preceding {
-        let Some(cell) = out.get_mut(*index) else {
-            return Err(qcut_error(format!(
-                "member index {index} exceeds output length {}",
-                out.len()
-            )));
-        };
-        *cell = equal;
-        assigned += equal;
-    }
-    let output_len = out.len();
-    let cell = out.get_mut(last).ok_or_else(|| {
-        qcut_error(format!(
-            "member index {last} exceeds output length {output_len}"
-        ))
-    })?;
-    *cell = budget - assigned;
-    Ok(())
-}
-
-pub fn factor_qcut_labels(
-    value: &FactorValue,
-    direction: FactorDirection,
-    bins: usize,
-    allocation_budget_bytes: u64,
-) -> Result<QcutLabels, FactorError> {
-    let panel_version = value
-        .input_version_wire()
-        .ok_or_else(|| qcut_error("FactorValue lacks stable Data panel-version wire"))?
-        .clone();
-    factor_qcut_labels_from_panel(
-        value.panel(),
-        panel_version,
-        value.instance_fingerprint.clone(),
-        value.version.seq,
-        value.input_version.fingerprint().to_string(),
-        direction,
-        bins,
-        allocation_budget_bytes,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -805,256 +751,11 @@ pub fn cs_qcut(x: &[Option<f64>], bins: usize) -> Result<Vec<Option<u64>>, Facto
     Ok(out)
 }
 
-/// Layer weights from quantile labels (algo expr-core A-33).
-/// `equal`: all labeled members get equal weight `1/count` (single-layer
-/// equal-weight portfolio, Σ = 1; labels select members, layer identity is
-/// not otherwise used — matches alpha.py's single-group equal weight when
-/// the caller filters to one layer).
-/// `long_short`: top label members get `+1/count_top`, bottom label members
-/// `−1/count_bottom` (net zero, Σ = 0; attribute measurement only, never
-/// promoted into the advancement chain). No labeled members = explicit Err.
-pub fn qcut_weights(labels: &[Option<u64>], mode: &str) -> Result<Vec<f64>, FactorError> {
-    let mut present = qcut_vec(labels.len(), "qcut_weights present labels")?;
-    present.extend(
-        labels
-            .iter()
-            .enumerate()
-            .filter_map(|(i, l)| l.map(|l| (i, l))),
-    );
-    if present.is_empty() {
-        return Err(FactorError::ContractViolation {
-            detail: "qcut_weights: no labeled members (empty layer)".into(),
-        });
-    }
-    let mut out = qcut_vec(labels.len(), "qcut_weights output")?;
-    out.resize(labels.len(), 0.0f64);
-    match mode {
-        "equal" => {
-            let mut members = qcut_vec(present.len(), "qcut_weights equal members")?;
-            members.extend(present.iter().map(|(index, _)| *index));
-            assign_equal_budget(&mut out, &members, 1.0)?;
-        }
-        "long_short" => {
-            let (Some(top), Some(bottom)) = (
-                present.iter().map(|(_, l)| *l).max(),
-                present.iter().map(|(_, l)| *l).min(),
-            ) else {
-                return Err(FactorError::ContractViolation {
-                    detail: "qcut_weights: no labeled members (empty layer)".into(),
-                });
-            };
-            if top == bottom {
-                return Err(FactorError::ContractViolation {
-                    detail: "qcut_weights long_short: top and bottom layers coincide".into(),
-                });
-            }
-            let mut top_members = qcut_vec(present.len(), "qcut_weights top members")?;
-            top_members.extend(
-                present
-                    .iter()
-                    .filter_map(|(index, label)| (*label == top).then_some(*index)),
-            );
-            let mut bottom_members = qcut_vec(present.len(), "qcut_weights bottom members")?;
-            bottom_members.extend(
-                present
-                    .iter()
-                    .filter_map(|(index, label)| (*label == bottom).then_some(*index)),
-            );
-            assign_equal_budget(&mut out, &top_members, 1.0)?;
-            assign_equal_budget(&mut out, &bottom_members, -1.0)?;
-        }
-        other => {
-            return Err(FactorError::ContractViolation {
-                detail: format!("qcut_weights: unknown mode {other:?} (closed: equal|long_short)"),
-            });
-        }
-    }
-    Ok(out)
-}
-
-/// Ordered qcut weight family sharing the factor's exact axes.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg(test)]
-pub struct FactorWeightPanels {
-    pub layers: Vec<PanelCore>,
-    pub long_short: PanelCore,
-}
-
-/// Convert an already-aligned factor panel into same-date layer and long-short
-/// weights. Expr owns the sole lag before this function; this function never
-/// indexes another date.
-#[cfg(test)]
-fn factor_panel_weights_same_date(
-    panel: &PanelCore,
-    bins: usize,
-) -> Result<FactorWeightPanels, FactorError> {
-    let (channels, rows, instruments) = panel.shape();
-    if channels != 1 {
-        return Err(FactorError::ContractViolation {
-            detail: format!("factor_panel_weights: expected one channel, got {channels}"),
-        });
-    }
-    if rows == 0 || instruments == 0 {
-        return Err(FactorError::ContractViolation {
-            detail: "factor_panel_weights: rows/instruments must be non-empty".into(),
-        });
-    }
-    if bins < 2 {
-        return Err(FactorError::ContractViolation {
-            detail: format!("cs_qcut bins must be >= 2, got {bins}"),
-        });
-    }
-    let values = panel
-        .channel_values(0)
-        .map_err(|error| FactorError::ContractViolation {
-            detail: format!("factor_panel_weights: invalid values channel: {error}"),
-        })?;
-    let missing = panel
-        .channel_missing(0)
-        .map_err(|error| FactorError::ContractViolation {
-            detail: format!("factor_panel_weights: invalid missing channel: {error}"),
-        })?;
-
-    let mut labels_per_day = Vec::with_capacity(rows);
-    let mut formation = Vec::with_capacity(rows);
-    let mut available_seen = false;
-    for t in 0..rows {
-        let start = t * instruments;
-        let day: Vec<Option<f64>> = (0..instruments)
-            .map(|instrument| {
-                let offset = start + instrument;
-                missing[offset].is_none().then_some(values[offset])
-            })
-            .collect();
-        let labels = cs_qcut(&day, bins)?;
-        let mut occupied = vec![false; bins];
-        for label in labels.iter().flatten() {
-            occupied[*label as usize] = true;
-        }
-        let available = occupied.iter().all(|present| *present);
-        if available {
-            available_seen = true;
-        } else if available_seen {
-            return Err(FactorError::ContractViolation {
-                detail: format!(
-                    "factor_panel_weights: insufficient breadth after formation became available at date {:?}",
-                    panel.dates()[t]
-                ),
-            });
-        }
-        formation.push(available);
-        labels_per_day.push(labels);
-    }
-    if !available_seen {
-        return Err(FactorError::ContractViolation {
-            detail: "factor_panel_weights: no available factor row".into(),
-        });
-    }
-
-    let mut layers = Vec::with_capacity(bins);
-    for bin in 0..bins {
-        let mut flat = Vec::with_capacity(rows * instruments);
-        for (row, labels) in labels_per_day.iter().enumerate() {
-            if !formation[row] {
-                flat.extend(std::iter::repeat_n(0.0, instruments));
-                continue;
-            }
-            let selected: Vec<Option<u64>> = labels
-                .iter()
-                .map(|label| label.filter(|label| *label == bin as u64).map(|_| 0))
-                .collect();
-            let weights =
-                qcut_weights(&selected, "equal").map_err(|_| FactorError::ContractViolation {
-                    detail: format!(
-                        "factor_panel_weights: empty bin {bin} at date {:?}",
-                        panel.dates()[row]
-                    ),
-                })?;
-            flat.extend(weights);
-        }
-        layers.push(weight_core(panel, flat)?);
-    }
-
-    let top = (bins - 1) as u64;
-    let mut long_short = Vec::with_capacity(rows * instruments);
-    for (row, labels) in labels_per_day.iter().enumerate() {
-        if !formation[row] {
-            long_short.extend(std::iter::repeat_n(0.0, instruments));
-            continue;
-        }
-        let extremes: Vec<Option<u64>> = labels
-            .iter()
-            .map(|label| match label {
-                Some(label) if *label == top => Some(1),
-                Some(0) => Some(0),
-                _ => None,
-            })
-            .collect();
-        long_short.extend(qcut_weights(&extremes, "long_short").map_err(|_| {
-            FactorError::ContractViolation {
-                detail: format!(
-                    "factor_panel_weights: top/bottom coincide at date {:?}",
-                    panel.dates()[row]
-                ),
-            }
-        })?);
-    }
-    Ok(FactorWeightPanels {
-        layers,
-        long_short: weight_core(panel, long_short)?,
-    })
-}
-
-/// Convert the Expr-lagged factor artifact into same-date weights for T1 and
-/// T2. No downstream lag is permitted.
-#[cfg(test)]
-pub fn factor_panel_weights(
-    panel: &PanelCore,
-    bins: usize,
-) -> Result<FactorWeightPanels, FactorError> {
-    factor_panel_weights_same_date(panel, bins)
-}
-
-#[cfg(test)]
-fn weight_core(panel: &PanelCore, values: Vec<f64>) -> Result<PanelCore, FactorError> {
-    let missing = vec![None::<MissingReason>; values.len()];
-    PanelCore::try_new(
-        1,
-        panel.dates().to_vec(),
-        panel.instruments().to_vec(),
-        values,
-        missing,
-    )
-    .map_err(|error| FactorError::ContractViolation {
-        detail: format!("qcut weight PanelCore rejected: {error}"),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use alfars_core::ids::InstrumentId;
     use alfars_core::time::TradingDate;
-
-    /// Mechanical CR-060 migration of the existing unit fixture. This is an
-    /// internal lower-bound anchor; the correctness anchor uses real data.
-    fn regression_panel_core(rows: usize, instruments: usize, values: &[Option<f64>]) -> PanelCore {
-        let dates = (1..=rows)
-            .map(|row| TradingDate::from_days(row as u64))
-            .collect();
-        let instrument_axis = (0..instruments)
-            .map(|instrument| InstrumentId::new(instrument as u64 + 1))
-            .collect();
-        let raw: Vec<f64> = values
-            .iter()
-            .map(|value| value.unwrap_or(f64::NAN))
-            .collect();
-        let missing: Vec<Option<MissingReason>> = values
-            .iter()
-            .map(|value| value.is_none().then_some(MissingReason::Missing))
-            .collect();
-        PanelCore::try_new(1, dates, instrument_axis, raw, missing).unwrap()
-    }
 
     #[test]
     fn expr_cs_qcut_alpha_parity() {
@@ -1100,135 +801,6 @@ mod tests {
                 Err(FactorError::Numerical { .. })
             ));
         }
-    }
-
-    #[test]
-    fn expr_qcut_weights_normalization() {
-        // I-31: equal Σ=1; long_short Σ=0; empty layer Err; mode closed.
-        let labels = vec![Some(2), None, Some(0), Some(2), Some(0), Some(1)];
-        let eq = qcut_weights(&labels, "equal").unwrap();
-        assert!((eq.iter().sum::<f64>() - 1.0).abs() < 1e-12);
-        assert!(eq[0].abs() > 0.0 && eq[2].abs() > 0.0);
-        assert_eq!(eq[1], 0.0);
-        let ls = qcut_weights(&labels, "long_short").unwrap();
-        assert!((ls.iter().sum::<f64>()).abs() < 1e-12);
-        // Top label 2: +1/2 on indices 0,3; bottom label 0: -1/2 on 2,4.
-        assert!((ls[0] - 0.5).abs() < 1e-12);
-        assert!((ls[3] - 0.5).abs() < 1e-12);
-        assert!((ls[2] + 0.5).abs() < 1e-12);
-        assert!((ls[4] + 0.5).abs() < 1e-12);
-        assert_eq!(ls[1], 0.0);
-        assert_eq!(ls[5], 0.0);
-        // Empty layer (all None) -> Err.
-        assert!(qcut_weights(&[None, None], "equal").is_err());
-        // Long-short needs distinct top/bottom.
-        assert!(qcut_weights(&[Some(1), Some(1)], "long_short").is_err());
-        // Unknown mode -> Err.
-        assert!(qcut_weights(&labels, "bogus").is_err());
-    }
-
-    #[test]
-    fn expr_factor_panel_weights_per_date_buckets() {
-        // cr-058 v4: panel assembly buckets per DATE cross-section (never
-        // across dates); equal Σ=1 and long_short Σ=0 on every day; an
-        // all-missing day is an explicit Err.
-        // 3 dates × 4 instruments.
-        let values = vec![
-            Some(1.0),
-            Some(2.0),
-            Some(3.0),
-            Some(4.0), // d0: ranks 1..4
-            None,
-            Some(5.0),
-            Some(6.0),
-            Some(7.0), // d1: one missing
-            Some(4.0),
-            Some(3.0),
-            Some(2.0),
-            Some(1.0), // d2: reversed
-        ];
-        let panel = regression_panel_core(3, 4, &values);
-        let family = factor_panel_weights_same_date(&panel, 2).unwrap();
-        assert_eq!(family.layers.len(), 2);
-        for layer in &family.layers {
-            let weights = layer.channel_values(0).unwrap();
-            for row in weights.chunks_exact(4) {
-                assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-12);
-            }
-        }
-        let low = family.layers[0].channel_values(0).unwrap();
-        let high = family.layers[1].channel_values(0).unwrap();
-        assert!((low[0] - 0.5).abs() < 1e-12);
-        assert!((high[2] - 0.5).abs() < 1e-12);
-        let ls = family.long_short.channel_values(0).unwrap();
-        for row in ls.chunks_exact(4) {
-            assert!(row.iter().sum::<f64>().abs() < 1e-12);
-        }
-        // d0: top label 1 → +1/2 on [2,3]; bottom 0 → −1/2 on [0,1].
-        assert!((ls[2] - 0.5).abs() < 1e-12);
-        assert!((ls[0] + 0.5).abs() < 1e-12);
-        // All-missing day → empty-layer Err.
-        let all_missing = vec![None; 8];
-        let missing_panel = regression_panel_core(2, 4, &all_missing);
-        assert!(factor_panel_weights_same_date(&missing_panel, 2).is_err());
-        assert!(factor_panel_weights_same_date(&panel, 1).is_err());
-    }
-
-    #[test]
-    fn factor_weight_matrix_same_row_from_lagged_factor() {
-        let panel = regression_panel_core(
-            3,
-            4,
-            &[
-                None,
-                None,
-                None,
-                None,
-                Some(1.0),
-                Some(2.0),
-                Some(3.0),
-                Some(4.0),
-                Some(4.0),
-                Some(1.0),
-                Some(3.0),
-                Some(2.0),
-            ],
-        );
-        let weights = factor_panel_weights(&panel, 2).unwrap();
-        for carrier in weights.layers.iter().chain([&weights.long_short]) {
-            let values = carrier.channel_values(0).unwrap();
-            assert!(values[..4].iter().all(|value| value.to_bits() == 0));
-        }
-
-        let long_short = weights.long_short.channel_values(0).unwrap();
-        for row in long_short[4..].chunks_exact(4) {
-            assert!(
-                (row.iter()
-                    .copied()
-                    .filter(|value| *value > 0.0)
-                    .sum::<f64>()
-                    - 1.0)
-                    .abs()
-                    < 1e-12
-            );
-            assert!(
-                (row.iter()
-                    .copied()
-                    .filter(|value| *value < 0.0)
-                    .sum::<f64>()
-                    + 1.0)
-                    .abs()
-                    < 1e-12
-            );
-        }
-        assert!(long_short[4] < 0.0 && long_short[6] > 0.0);
-        assert!(long_short[8] > 0.0 && long_short[9] < 0.0);
-
-        // The conversion is deliberately same-row. Applying it twice to the
-        // already-lagged factor artifact is bitwise deterministic and cannot
-        // introduce a second date shift.
-        let repeated = factor_panel_weights_same_date(&panel, 2).unwrap();
-        assert_eq!(weights, repeated);
     }
 
     #[test]

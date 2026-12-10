@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::{DataVersion, InstrumentId, SchemaVersion, SourceId, StorageHandle};
 use alfars_core::time::{CalendarDay, CalendarFacts, CalendarKind, CalendarVersion};
@@ -12,8 +13,8 @@ use alfars_data::{
 };
 use alfars_expr::eval::ScalarPartition;
 use alfars_expr::{
-    EvalEngine, Expr, ExprInput, FactorError, FactorId, GroupKeyDecl, Literal, OperatorId,
-    OperatorRegistry, PreparedEvalRequest, parse_checked_expression, parse_checked_program,
+    EvalEngine, Expr, ExprInput, FactorError, GroupKeyDecl, Literal, OperatorRegistry,
+    PreparedEvalRequest, parse_checked_expression, parse_checked_program,
 };
 
 /// Build a canonical multi-field daily `Panel` from `(field_name, rows_x_instr)` matrices.
@@ -204,18 +205,17 @@ fn p0_1_frequency_prefix_normalization_and_canonicalization() {
         assert_eq!(checked.referenced_fields(), &[FieldName::new(expected_col)]);
     }
 
-    // Bare column, lowercase prefix, uppercase prefix, and ExprBuilder bare column all align.
+    // Bare column, lowercase prefix, uppercase prefix, and direct check_expr all align.
     let parsed_bare = parse_checked_expression("close", &reg).expect("bare");
     let parsed_lower = parse_checked_expression("1d:close", &reg).expect("lower");
     let parsed_upper = parse_checked_expression("1D:close", &reg).expect("upper");
 
-    let mut builder = reg.builder();
-    let b_col = builder.column("close".to_string()).expect("draft");
-    let built_bare = builder.finish(b_col).expect("finish bare");
-
-    let mut builder_upper = reg.builder();
-    let b_u = builder_upper.column("1D:close".to_string()).expect("draft");
-    let built_upper = builder_upper.finish(b_u).expect("finish upper");
+    let built_bare = reg
+        .check_expr(Expr::Column("close".to_string()))
+        .expect("check bare");
+    let built_upper = reg
+        .check_expr(Expr::Column("1D:close".to_string()))
+        .expect("check upper");
 
     for other in [&parsed_lower, &parsed_upper, &built_bare, &built_upper] {
         assert_eq!(parsed_bare.canonical(), other.canonical());
@@ -692,15 +692,14 @@ fn p2_8_boolean_null_literals_reserved_bindings_and_scope_call_shadowing() {
             ),
             "parser should reject reserved binding `{name}`"
         );
-        let mut builder = reg.builder();
-        let one = builder.literal(Literal::Integer(1)).expect("lit");
-        let two = builder.literal(Literal::Integer(2)).expect("lit");
-        let let_id = builder
-            .let_binding(name.to_string(), one, two)
-            .expect("draft");
+        let let_expr = Expr::Let {
+            name: name.to_string(),
+            binding: Arc::new(Expr::Literal(Literal::Integer(1))),
+            body: Arc::new(Expr::Literal(Literal::Integer(2))),
+        };
         assert!(
-            matches!(builder.finish(let_id), Err(FactorError::Parse { .. })),
-            "checked builder should reject reserved binding `{name}`"
+            matches!(reg.check_expr(let_expr), Err(FactorError::Parse { .. })),
+            "check_expr should reject reserved binding `{name}`"
         );
     }
 
@@ -833,62 +832,90 @@ fn p2_11_and_p3_polish() {
         );
     }
 
-    // Checked builder rejects binding colliding with GroupBy field key.
+    // check_expr rejects binding colliding with GroupBy field key.
     {
-        let mut b = reg.builder();
-        let c = b.column("1d:close".to_string()).expect("c");
-        let gb = b
-            .group_by(c, vec![GroupKeyDecl::Field(FieldName::new("1d:industry"))])
-            .expect("gb");
-        let root = b.let_binding("industry".to_string(), c, gb).expect("let");
+        let c = Arc::new(Expr::Column("1d:close".to_string()));
+        let gb = Arc::new(Expr::GroupBy {
+            expr: Arc::clone(&c),
+            keys: vec![GroupKeyDecl::Field(FieldName::new("1d:industry"))],
+        });
+        let root = Expr::Let {
+            name: "industry".to_string(),
+            binding: c,
+            body: gb,
+        };
         assert!(matches!(
-            b.finish(root),
+            reg.check_expr(root),
             Err(FactorError::Parse { ref source }) if source.contains("collides with a data field")
         ));
     }
 
-    // Checked builder catches pre-completed Let binding bypass:
+    // check_expr catches pre-completed Let binding bypass:
     // `let x = 1d:y + 1 in let y = 1d:close in x + y`.
     {
-        let mut b = reg.builder();
-        let col_y = b.column("1d:y".to_string()).expect("col_y");
-        let one = b.literal(Literal::Integer(1)).expect("one");
-        let x_val = b
-            .binary(OperatorId("add".to_string()), col_y, one)
-            .expect("x_val");
-        let y_val = b.column("1d:close".to_string()).expect("y_val");
-        let sum = b
-            .binary(OperatorId("add".to_string()), x_val, y_val)
-            .expect("sum");
-        let inner = b.let_binding("y".to_string(), y_val, sum).expect("inner");
-        let outer = b.let_binding("x".to_string(), x_val, inner).expect("outer");
+        let x_val = Arc::new(Expr::Binary {
+            left: Arc::new(Expr::Column("1d:y".to_string())),
+            op: "add".to_string(),
+            right: Arc::new(Expr::Literal(Literal::Integer(1))),
+        });
+        let y_val = Arc::new(Expr::Column("1d:close".to_string()));
+        let sum = Arc::new(Expr::Binary {
+            left: Arc::clone(&x_val),
+            op: "add".to_string(),
+            right: Arc::clone(&y_val),
+        });
+        let inner = Arc::new(Expr::Let {
+            name: "y".to_string(),
+            binding: y_val,
+            body: sum,
+        });
+        let outer = Expr::Let {
+            name: "x".to_string(),
+            binding: x_val,
+            body: inner,
+        };
         assert!(matches!(
-            b.finish(outer),
+            reg.check_expr(outer),
             Err(FactorError::Parse { ref source }) if source.contains("collides with a data field")
         ));
     }
 
-    // Disjoint sibling Let scopes and shadowing still succeed in checked builder.
+    // Disjoint sibling Let scopes and shadowing still succeed in check_expr.
     {
-        let mut b = reg.builder();
-        let a = b.column("1d:a".to_string()).expect("a");
-        let l1 = b.let_binding("local".to_string(), a, a).expect("l1");
-        let col_b = b.column("1d:b".to_string()).expect("b");
-        let l2 = b
-            .let_binding("local".to_string(), col_b, col_b)
-            .expect("l2");
-        let root = b
-            .binary(OperatorId("add".to_string()), l1, l2)
-            .expect("sum");
-        b.finish(root).expect("disjoint sibling Let scopes pass");
+        let a = Arc::new(Expr::Column("1d:a".to_string()));
+        let l1 = Arc::new(Expr::Let {
+            name: "local".to_string(),
+            binding: Arc::clone(&a),
+            body: a,
+        });
+        let col_b = Arc::new(Expr::Column("1d:b".to_string()));
+        let l2 = Arc::new(Expr::Let {
+            name: "local".to_string(),
+            binding: Arc::clone(&col_b),
+            body: col_b,
+        });
+        let root = Expr::Binary {
+            left: l1,
+            op: "add".to_string(),
+            right: l2,
+        };
+        reg.check_expr(root)
+            .expect("disjoint sibling Let scopes pass");
     }
     {
-        let mut b = reg.builder();
-        let one = b.literal(Literal::Integer(1)).expect("1");
-        let two = b.literal(Literal::Integer(2)).expect("2");
-        let inner = b.let_binding("x".to_string(), two, two).expect("inner");
-        let outer = b.let_binding("x".to_string(), one, inner).expect("outer");
-        b.finish(outer).expect("shadowed Let passes");
+        let one = Arc::new(Expr::Literal(Literal::Integer(1)));
+        let two = Arc::new(Expr::Literal(Literal::Integer(2)));
+        let inner = Arc::new(Expr::Let {
+            name: "x".to_string(),
+            binding: Arc::clone(&two),
+            body: two,
+        });
+        let outer = Expr::Let {
+            name: "x".to_string(),
+            binding: one,
+            body: inner,
+        };
+        reg.check_expr(outer).expect("shadowed Let passes");
     }
 
     // parse_checked_expression skips leading newlines, and still rejects bindings after newlines.
@@ -935,12 +962,13 @@ fn p2_11_and_p3_polish() {
     ));
 
     // Align with valid rule still parses and validates cleanly.
-    let mut b = reg.builder();
-    let q = b.column("1Q:net_profit".to_string()).expect("q");
-    let aligned = b
-        .align(q, Frequency::D1, ResampleRule::AsofPrevQuarterV1)
-        .expect("align");
-    let checked_aligned = b.finish(aligned).expect("finish aligned");
+    let checked_aligned = reg
+        .check_expr(Expr::Align {
+            expr: Arc::new(Expr::Column("1Q:net_profit".to_string())),
+            target: Frequency::D1,
+            rule: ResampleRule::AsofPrevQuarterV1,
+        })
+        .expect("check aligned");
     assert_eq!(checked_aligned.root_frequency(), Frequency::D1);
     assert_eq!(
         checked_aligned.referenced_fields(),
@@ -967,19 +995,16 @@ fn adversarial_review_regression_checks() {
         q_exact[0]
     );
 
-    // 2. GroupBy field-key canonicalization across bare, lowercase, uppercase, and ExprBuilder.
+    // 2. GroupBy field-key canonicalization across bare, lowercase, uppercase, and check_expr.
     let gb_bare = parse_checked_expression("group_by(1d:close, industry)", &reg).expect("gb_bare");
     let gb_low = parse_checked_expression("group_by(1d:close, 1d:industry)", &reg).expect("gb_low");
     let gb_up = parse_checked_expression("group_by(1d:close, 1D:industry)", &reg).expect("gb_up");
-    let mut builder = reg.builder();
-    let col = builder.column("1D:close".to_string()).expect("col");
-    let gb_draft = builder
-        .group_by(
-            col,
-            vec![GroupKeyDecl::Field(FieldName::new("1D:industry"))],
-        )
-        .expect("gb_draft");
-    let gb_built = builder.finish(gb_draft).expect("gb_built");
+    let gb_built = reg
+        .check_expr(Expr::GroupBy {
+            expr: Arc::new(Expr::Column("1D:close".to_string())),
+            keys: vec![GroupKeyDecl::Field(FieldName::new("1D:industry"))],
+        })
+        .expect("gb_built");
     for candidate in [&gb_bare, &gb_low, &gb_up, &gb_built] {
         assert_eq!(
             candidate.canonical(),

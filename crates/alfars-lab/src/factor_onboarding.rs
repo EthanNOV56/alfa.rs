@@ -13,10 +13,11 @@ use super::factor_research::FactorBatchTestRequest;
 use super::factor_warehouse::{self, OwnerBytesEncoder};
 use super::records::{ChronologicalFold, FactorDateRange};
 use super::{AlfarsLab, LabError};
+use alfars_contracts::domain_ids::expr::{FactorCandidateId, FactorDirection, FactorReleaseId};
 use alfars_core::time::{Date, DateRange, TradingDate};
 use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
-use alfars_expr::{FactorCandidateId, FactorDirection, FactorReleaseId, OperatorRegistry};
+use alfars_expr::OperatorRegistry;
 use alfars_warehouse::{
     ArtifactWriteContext, FactorCohort, FactorFamily, FactorFamilyAlias, FactorFamilyPolicy,
     FactorWarehouseStore, WarehouseCheckpoint, WarehouseForeignId,

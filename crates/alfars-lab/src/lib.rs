@@ -861,7 +861,7 @@ impl AlfarsLab {
         // construction closure is sorted by operator name for its own identity.
         let operator_refs = expression.normalized().operators();
         let contract = FactorContract {
-            id: alfars_expr::FactorId::unassigned(),
+            id: alfars_contracts::domain_ids::expr::FactorId::unassigned(),
             expression: expression.normalized().clone(),
             output_freq,
             market_params: MarketParamsDecl {
@@ -4490,10 +4490,15 @@ mod lane4_tests {
         fn reservation(seed: char, local_id: u64) -> alfars_expr::FactorReservation {
             let value = seed.to_string().repeat(64);
             alfars_expr::FactorReservation {
-                candidate_id: alfars_expr::FactorCandidateId::parse(&value).unwrap(),
-                definition_id: alfars_expr::FactorDefinitionId::parse(&value).unwrap(),
-                release_id: alfars_expr::FactorReleaseId::parse(&value).unwrap(),
-                local_factor_id: alfars_expr::FactorId::new(local_id),
+                candidate_id: alfars_contracts::domain_ids::expr::FactorCandidateId::parse(&value)
+                    .unwrap(),
+                definition_id: alfars_contracts::domain_ids::expr::FactorDefinitionId::parse(
+                    &value,
+                )
+                .unwrap(),
+                release_id: alfars_contracts::domain_ids::expr::FactorReleaseId::parse(&value)
+                    .unwrap(),
+                local_factor_id: alfars_contracts::domain_ids::expr::FactorId::new(local_id),
                 existing_definition_alias: false,
             }
         }

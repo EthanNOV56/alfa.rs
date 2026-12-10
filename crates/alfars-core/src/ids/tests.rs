@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 
 use super::{
-    DataVersion, DatasetHandle, DigestIdError, InstrumentId, SchemaVersion, Sha256Hex, SourceId,
-    StorageHandle, is_valid_sha256_hex, parse_freq, split_field, validate_sha256_hex,
+    DataVersion, DatasetHandle, DigestIdError, FieldName, InstrumentId, SchemaVersion, Sha256Hex,
+    SourceId, StorageHandle, is_valid_sha256_hex, parse_freq, split_field,
+    stable_category_hash_i64, validate_sha256_hex,
 };
 use crate::time::{Frequency, Timestamp};
 
@@ -214,4 +215,43 @@ fn split_field_without_prefix_returns_none_and_original() {
     assert_eq!(split_field("close"), (None, "close"));
     assert_eq!(split_field("Close"), (None, "Close"));
     assert_eq!(split_field(""), (None, ""));
+}
+
+#[test]
+fn field_name_accessors_prefix_validation_and_serde() {
+    let bare = FieldName::new("close");
+    assert_eq!(bare.as_str(), "close");
+    assert!(bare.has_valid_prefix());
+    assert!(bare.allocated_bytes() >= 5);
+
+    let prefixed = FieldName::new("5m:close");
+    assert!(prefixed.has_valid_prefix());
+    assert!(FieldName::new("1D:Close").has_valid_prefix());
+    assert!(!FieldName::new("9m:close").has_valid_prefix());
+    assert!(!FieldName::new(":close").has_valid_prefix());
+
+    let encoded = serde_json::to_string(&prefixed).expect("serialize FieldName");
+    assert_eq!(encoded, "\"5m:close\"");
+    let decoded: FieldName = serde_json::from_str(&encoded).expect("deserialize FieldName");
+    assert_eq!(decoded, prefixed);
+}
+
+#[test]
+fn stable_category_hash_i64_is_const_52bit_positive_and_fnv1a_exact() {
+    const EMPTY: i64 = stable_category_hash_i64("");
+    // FNV-1a offset basis masked to 52 bits: 0xcbf2_9ce4_8422_2325 & ((1 << 52) - 1)
+    assert_eq!(EMPTY, 0x0002_9ce4_8422_2325_i64);
+
+    for label in ["", "1W", "1M", "1Q", "ABC", "000001.SZ", "电子", "银行"] {
+        let h = stable_category_hash_i64(label);
+        assert!(
+            h >= 1 && h < (1i64 << 52),
+            "out of 52-bit range for {label}"
+        );
+        assert_eq!((h as f64).round() as i64, h, "f64 round-trip for {label}");
+    }
+    assert_ne!(
+        stable_category_hash_i64("1W"),
+        stable_category_hash_i64("1M")
+    );
 }

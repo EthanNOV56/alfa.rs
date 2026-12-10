@@ -1,8 +1,34 @@
-//! Unified error type for the expression module (expr-surface §1.8).
+//! Unified error type and leaf revision value types for the expression module
+//! (expr-surface §1.8; ADR-010 zero-internal-dep leaf).
 
 use alfars_core::time::{Frequency, TradingDate};
 
-use super::version::{FactorVersion, GoldenDiffReport};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RevisionReason {
+    Initial,
+    ImplementationChange,
+    UpstreamDataChange,
+    ParameterChange,
+    MarketReparameterized,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactorVersion {
+    pub seq: usize,
+    pub reason: RevisionReason,
+    pub supersedes: Option<Box<FactorVersion>>,
+}
+
+impl FactorVersion {
+    #[cfg(test)]
+    pub fn new(seq: usize, reason: RevisionReason) -> Self {
+        Self {
+            seq,
+            reason,
+            supersedes: None,
+        }
+    }
+}
 
 /// Reference kinds for `FactorError::Lookup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,9 +76,6 @@ pub enum FactorError {
         have: FactorVersion,
         want: FactorVersion,
     },
-    GoldenDrift {
-        report: GoldenDiffReport,
-    },
     Lookup {
         kind: ReferenceKind,
         key: String,
@@ -60,9 +83,6 @@ pub enum FactorError {
     FrequencyGuardrail {
         from: Frequency,
         to: Frequency,
-    },
-    Storage {
-        reason: String,
     },
 }
 

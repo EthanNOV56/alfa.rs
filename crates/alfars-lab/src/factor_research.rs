@@ -1,11 +1,12 @@
 //! Typed Phase Two factor research runtime and query projections.
 
-use alfars_core::time::DateRange;
-use alfars_expr::registry::{FactorId, GateEvidence};
-use alfars_expr::{
+use alfars_contracts::domain_ids::expr::FactorId;
+use alfars_contracts::domain_ids::expr::{
     FactorAdmissionRejection, FactorCandidateId, FactorDefinitionId, FactorDirection,
     FactorDueReason, FactorFreshness, FactorFreshnessVerdict, FactorLifecycle, FactorReleaseId,
 };
+use alfars_core::time::DateRange;
+use alfars_expr::registry::GateEvidence;
 use alfars_warehouse::{
     AttemptPValue, CohortId, DecisionEventId, ExactDuplicateBasis, FactorDecisionKind,
     FactorValueId, FalseDiscoveryRateMethod, FamilyPolicyId, HypothesisAttemptId,
@@ -1749,8 +1750,8 @@ impl super::AlfarsLab {
                         candidate.market.clone(),
                         serde_json::json!({
                             "direction": match candidate.direction {
-                                alfars_expr::FactorDirection::Long => "long",
-                                alfars_expr::FactorDirection::Reverse => "reverse",
+                                alfars_contracts::domain_ids::expr::FactorDirection::Long => "long",
+                                alfars_contracts::domain_ids::expr::FactorDirection::Reverse => "reverse",
                             },
                             "universe": candidate.universe,
                         })

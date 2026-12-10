@@ -259,8 +259,10 @@ impl AlfarsLab {
                 for selected in &admitted.summary.selected {
                     let current = self.factor_get(&selected.release_id)?;
                     if current.decision_event_id != selected.decision_event_id
-                        || current.lifecycle != alfars_expr::FactorLifecycle::Registered
-                        || current.freshness != alfars_expr::FactorFreshness::Valid
+                        || current.lifecycle
+                            != alfars_contracts::domain_ids::expr::FactorLifecycle::Registered
+                        || current.freshness
+                            != alfars_contracts::domain_ids::expr::FactorFreshness::Valid
                         || current.value_id.as_ref() != Some(&selected.value_id)
                     {
                         return Err(invalid(

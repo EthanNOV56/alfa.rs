@@ -431,6 +431,8 @@ impl EvalEngine {
                     partition_history: Some(&history),
                     progress: Some(&progress),
                     calendar_days: full.calendar_days.clone(),
+                    expression: full.expression,
+                    derived_labels: std::cell::RefCell::new(ahash::AHashMap::new()),
                 };
                 match self.eval_panel(request.expression.normalized(), &ctx) {
                     Ok(matrix) => {

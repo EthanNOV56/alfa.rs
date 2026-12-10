@@ -7,12 +7,13 @@ use std::io::Write;
 use sha2::{Digest, Sha256};
 use statrs::distribution::{ContinuousCDF, Normal};
 
+use alfars_contracts::domain_ids::expr::{FactorDirection, FactorId};
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::TradingDate;
 use alfars_data::PanelWire;
 use alfars_data::legacy::research::{DailyTradableState, StablePanelVersion, StablePriceBasis};
 use alfars_executor::{AdditiveBacktestReport, AdditiveMetric, SerialFactorResult};
-use alfars_expr::{FactorDirection, FactorId, QcutLabels};
+use alfars_expr::QcutLabels;
 
 use super::{DiagError, average_ranks, rank_ic};
 

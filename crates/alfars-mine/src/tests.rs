@@ -1360,7 +1360,7 @@ fn factor_warehouse_mine_evidence_candidate_join_exact() {
             Vec::<String>::new(),
         )
         .unwrap(),
-        direction: alfars_expr::FactorDirection::Long,
+        direction: alfars_contracts::domain_ids::expr::FactorDirection::Long,
         dependencies: vec![],
         coverage: alfars_expr::registry::CoverageDecl {
             covered_range: None,
@@ -1390,8 +1390,8 @@ fn factor_warehouse_mine_evidence_candidate_join_exact() {
         evaluation_id: input.release().evaluation_id.clone(),
         release_id: input.release().id.clone(),
         source_declaration_fingerprint: fingerprint,
-        lifecycle: alfars_expr::FactorLifecycle::Registered,
-        freshness: alfars_expr::FactorFreshness::Valid,
+        lifecycle: alfars_contracts::domain_ids::expr::FactorLifecycle::Registered,
+        freshness: alfars_contracts::domain_ids::expr::FactorFreshness::Valid,
         decision_event_id: alfars_contracts::domain_ids::audit::DecisionEventId::parse(
             "2".repeat(64),
         )
@@ -1403,7 +1403,8 @@ fn factor_warehouse_mine_evidence_candidate_join_exact() {
         Err(MineError::WarehouseIntegrity | MineError::WarehouseAdmissionRejected)
     ));
     let mut foreign = evidence.clone();
-    foreign.candidate_id = alfars_expr::FactorCandidateId::parse("4".repeat(64)).unwrap();
+    foreign.candidate_id =
+        alfars_contracts::domain_ids::expr::FactorCandidateId::parse("4".repeat(64)).unwrap();
     assert!(matches!(
         require_mine_admission(&declaration, &foreign, &view),
         Err(MineError::WarehouseIntegrity)

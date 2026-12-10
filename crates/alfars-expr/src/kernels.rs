@@ -5402,49 +5402,30 @@ pub fn cs_wmean_panel(x: &[Vec<f64>], w: &[Vec<f64>]) -> Vec<Vec<f64>> {
     out
 }
 
-/// Equal-frequency cross-sectional bucket assignment in `1.0 ..= k as f64` (`k >= 2`).
+/// Equal-frequency cross-sectional bucket assignment in `1.0 ..= k as f64` (`k >= 2`),
+/// unified directly onto exact `u128` `crate::qcut::cs_qcut` (+1 offset).
 pub fn cs_qbucket_panel(panel: &[Vec<f64>], k: usize) -> Vec<Vec<f64>> {
     let rows = panel.first().map_or(0, Vec::len);
     let n_instr = panel.len();
     let mut out = vec![vec![f64::NAN; rows]; n_instr];
-    if k < 2 {
+    if k < 2 || n_instr == 0 {
         return out;
     }
-    let kf = k as f64;
-    let max_b = (k - 1) as f64;
-    let mut order: Vec<(f64, usize)> = Vec::with_capacity(n_instr);
+    let mut row_in: Vec<Option<f64>> = Vec::with_capacity(n_instr);
     for r in 0..rows {
-        order.clear();
-        for (i, col) in panel.iter().enumerate() {
-            if let Some(&v) = col.get(r)
-                && v.is_finite()
-            {
-                order.push((if v == 0.0 { 0.0 } else { v }, i));
-            }
+        row_in.clear();
+        for col in panel {
+            let entry = col.get(r).copied().filter(|v| v.is_finite());
+            row_in.push(entry);
         }
-        let n = order.len();
-        if n == 0 {
-            continue;
-        }
-        order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let nf = n as f64;
-        let mut start = 0;
-        while start < n {
-            let Some(&(start_val, _)) = order.get(start) else {
-                break;
-            };
-            let mut end = start + 1;
-            while order.get(end).is_some_and(|&(v, _)| v == start_val) {
-                end += 1;
-            }
-            let rank_avg = 0.5 * ((start + 1 + end) as f64);
-            let bucket = (((rank_avg - 1.0) * kf) / nf).floor().clamp(0.0, max_b) + 1.0;
-            for &(_, idx) in order.get(start..end).unwrap_or_default() {
-                if let Some(slot) = out.get_mut(idx).and_then(|c| c.get_mut(r)) {
-                    *slot = bucket;
+        if let Ok(labels) = crate::qcut::cs_qcut(&row_in, k) {
+            for (idx, label) in labels.into_iter().enumerate() {
+                if let Some(b) = label
+                    && let Some(slot) = out.get_mut(idx).and_then(|c| c.get_mut(r))
+                {
+                    *slot = (b + 1) as f64;
                 }
             }
-            start = end;
         }
     }
     out

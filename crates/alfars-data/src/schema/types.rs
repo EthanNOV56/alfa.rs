@@ -566,41 +566,21 @@ pub trait DataSource: Send {
 // §1.4 contracts and quality marks
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct FieldName(pub String);
+pub use alfars_core::ids::FieldName;
 
-impl FieldName {
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
-    pub fn new(name: impl Into<String>) -> Self {
-        Self(name.into())
+/// Parse `[freq_prefix:]field`; unknown frequency prefix is a hard error
+/// (`DataError::UnsupportedFrequency`, I-18 / data-contract-registry A-01).
+#[cfg(test)]
+pub(crate) fn try_new_field_name(name: &str) -> Result<FieldName, DataError> {
+    let field = FieldName::new(name);
+    if !field.has_valid_prefix()
+        && let Some((prefix, _)) = name.split_once(':')
+    {
+        return Err(DataError::UnsupportedFrequency {
+            reference: prefix.to_string(),
+        });
     }
-
-    /// Parse `[freq_prefix:]field`; unknown frequency prefix is a hard error
-    /// (`DataError::UnsupportedFrequency`, I-18 / data-contract-registry A-01).
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
-    pub fn try_new(name: &str) -> Result<Self, DataError> {
-        const PREFIXES: &[&str] = &[
-            "1m", "5m", "15m", "30m", "1h", "8h", "1d", "1w", "1mn", "1q",
-        ];
-        if let Some((prefix, _field)) = name.split_once(':')
-            && !PREFIXES.contains(&prefix)
-        {
-            return Err(DataError::UnsupportedFrequency {
-                reference: prefix.to_string(),
-            });
-        }
-        Ok(Self(name.to_string()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Heap bytes retained by the owned field-name string (header counted by
-    /// the containing cell). Used only by resource accounting.
-    pub fn allocated_bytes(&self) -> u64 {
-        self.0.capacity() as u64
-    }
+    Ok(field)
 }
 
 #[derive(Debug, Clone, PartialEq)]

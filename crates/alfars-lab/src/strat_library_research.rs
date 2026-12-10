@@ -7,13 +7,14 @@ use super::super::strat_lgbm_research::{StratResearchWindow, check_label_version
 use super::super::{AlfarsLab, LabError, StratLgbmResearch, StratLibrarySelection, StratPreview};
 use super::parallel::{FeatureJob, ResearchPool, Workers, feature_batch, feature_stream};
 use super::{FittedScores, PREDICTION_ROWS};
+use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::DateRange;
 use alfars_data::legacy::research::{LegacyResearchEnvExt, StablePanelVersion};
 use alfars_data::{FieldName, PanelPriceBasis};
 use alfars_diag::{LabelCaliber, build_factor_label_evidence};
 use alfars_expr::eval::{EvalEngine, ExprInput, PreparedEvalRequest, ScalarPartition};
-use alfars_expr::{FactorDirection, OperatorRegistry, parse_checked_program};
+use alfars_expr::{OperatorRegistry, parse_checked_program};
 use alfars_strat::{FeatureColumns, SignalValues, fit_native_columns, native_lightgbm_parameters};
 
 #[cfg(test)]

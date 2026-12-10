@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use alfars_contracts::domain_ids::expr::FactorResearchScopeId;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, TradingDate};
-use alfars_expr::FactorResearchScopeId;
 use alfars_strat::{SignalValues, StratBenchmarkDecl, StratCommonLabel, StratInputSnapshot};
 
 use super::{DiagEngine, DiagError};

@@ -3,6 +3,7 @@
 
 use crate::*;
 use alfars_contracts::domain_ids::audit::ApprovalId;
+use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::{DataVersion, DatasetHandle, InstrumentId, SourceId, StorageHandle};
 use alfars_core::time::{CalendarDay, CalendarFacts, CalendarKind, CalendarVersion};
@@ -12,7 +13,7 @@ use alfars_data::{
     DisclosureDecl, FieldName, PanelCore, PanelInputLineage, PanelPriceBasis, PanelVersion,
     PitRule,
 };
-use alfars_expr::{FactorId, FactorValue, FactorVersion, RevisionReason};
+use alfars_expr::{FactorValue, FactorVersion, RevisionReason};
 use std::path::Path;
 use std::sync::Arc;
 

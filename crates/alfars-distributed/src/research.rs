@@ -12,9 +12,9 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use alfars_contracts::domain_ids::expr::FactorResearchScopeId;
 use alfars_core::time::{Duration, Timestamp};
 use alfars_data::legacy::research::{LegacyResearchEnvExt, MiningDataSnapshotId, MiningDateImage};
-use alfars_expr::FactorResearchScopeId;
 use alfars_mine::MineRunRequest;
 #[cfg(target_os = "linux")]
 use alfars_persistence::legacy::research_transfer::ResearchCoordinatorAuthorityBindingInput;
@@ -4022,8 +4022,8 @@ impl DistributedResearchCoordinator {
                 ));
             }
             let direction = match candidate.direction {
-                alfars_expr::FactorDirection::Long => "long",
-                alfars_expr::FactorDirection::Reverse => "reverse",
+                alfars_contracts::domain_ids::expr::FactorDirection::Long => "long",
+                alfars_contracts::domain_ids::expr::FactorDirection::Reverse => "reverse",
             };
             candidates.push(alfars_lab::FactorCandidateSpec {
                 name: format!("mined-{}-{direction}", candidate.definition_id),
@@ -6151,7 +6151,8 @@ mod tests {
         MiningWaveSpec::new(
             "distributed-test".into(),
             profile.clone(),
-            alfars_expr::FactorResearchScopeId::parse("9".repeat(64)).unwrap(),
+            alfars_contracts::domain_ids::expr::FactorResearchScopeId::parse("9".repeat(64))
+                .unwrap(),
             MiningDataSnapshotId::parse("a".repeat(64)).unwrap(),
             discovery_requests(&profile),
             test_limits(),
@@ -6785,7 +6786,8 @@ mod tests {
         let error = MiningWaveSpec::new(
             "distributed-test".into(),
             profile,
-            alfars_expr::FactorResearchScopeId::parse("9".repeat(64)).unwrap(),
+            alfars_contracts::domain_ids::expr::FactorResearchScopeId::parse("9".repeat(64))
+                .unwrap(),
             MiningDataSnapshotId::parse("a".repeat(64)).unwrap(),
             requests,
             test_limits(),
@@ -7307,8 +7309,9 @@ mod tests {
                 state: MiningWaveState::Discovering,
                 coordinator_generation: coordinator.journal.coordinator_generation,
                 profile_fingerprint: "f".repeat(64),
-                research_scope_id: alfars_expr::FactorResearchScopeId::parse("9".repeat(64))
-                    .unwrap(),
+                research_scope_id:
+                    alfars_contracts::domain_ids::expr::FactorResearchScopeId::parse("9".repeat(64))
+                        .unwrap(),
                 data_snapshot_id: lease.envelope.data_snapshot_id.clone(),
                 discovery_task_count: 1,
                 discovery_completed_task_count: 0,
@@ -7576,7 +7579,10 @@ mod tests {
                     state: MiningWaveState::Discovering,
                     coordinator_generation: coordinator.journal.coordinator_generation,
                     profile_fingerprint: "7".repeat(64),
-                    research_scope_id: alfars_expr::FactorResearchScopeId::parse("8".repeat(64))
+                    research_scope_id:
+                        alfars_contracts::domain_ids::expr::FactorResearchScopeId::parse(
+                            "8".repeat(64),
+                        )
                         .unwrap(),
                     data_snapshot_id: lease.envelope.data_snapshot_id.clone(),
                     discovery_task_count: 1,
@@ -7646,7 +7652,8 @@ mod tests {
             let spec = MiningWaveSpec::new(
                 format!("golden-4-batch/{ordinal:02}"),
                 one_fold_profile.clone(),
-                alfars_expr::FactorResearchScopeId::parse("9".repeat(64)).unwrap(),
+                alfars_contracts::domain_ids::expr::FactorResearchScopeId::parse("9".repeat(64))
+                    .unwrap(),
                 MiningDataSnapshotId::parse("a".repeat(64)).unwrap(),
                 vec![request.clone()],
                 test_limits(),

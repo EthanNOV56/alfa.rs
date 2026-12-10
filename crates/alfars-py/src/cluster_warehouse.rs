@@ -248,8 +248,11 @@ impl PyMiningWaveSpec {
         discovery_requests: Vec<PyMineConfig>,
         limits: PyDistributedTaskLimits,
     ) -> PyResult<Self> {
-        let scope = alfars_expr::FactorResearchScopeId::parse(research_scope_id)
-            .map_err(|error| PyValueError::new_err(format!("invalid research scope: {error:?}")))?;
+        let scope =
+            alfars_contracts::domain_ids::expr::FactorResearchScopeId::parse(research_scope_id)
+                .map_err(|error| {
+                    PyValueError::new_err(format!("invalid research scope: {error:?}"))
+                })?;
         let snapshot = alfars_data::legacy::research::MiningDataSnapshotId::parse(data_snapshot_id)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         alfars_distributed::MiningWaveSpec::new(
@@ -557,8 +560,8 @@ impl PyFactorResearch {
         direction: &str,
     ) -> PyResult<PyFactorCandidate> {
         let direction = match direction {
-            "long" => alfars_expr::FactorDirection::Long,
-            "reverse" => alfars_expr::FactorDirection::Reverse,
+            "long" => alfars_contracts::domain_ids::expr::FactorDirection::Long,
+            "reverse" => alfars_contracts::domain_ids::expr::FactorDirection::Reverse,
             _ => {
                 return Err(PyValueError::new_err(
                     "direction must be \"long\"|\"reverse\"",
@@ -781,7 +784,7 @@ impl PyFactorResearch {
     }
 
     pub(crate) fn get(&self, release_id: String) -> PyResult<PyFactorWarehouseRecord> {
-        let release_id = alfars_expr::FactorReleaseId::parse(release_id)
+        let release_id = alfars_contracts::domain_ids::expr::FactorReleaseId::parse(release_id)
             .map_err(|error| PyValueError::new_err(format!("invalid release_id: {error:?}")))?;
         let lab = checked_lab(&self.lab)?;
         Ok(PyFactorWarehouseRecord {
@@ -796,7 +799,7 @@ impl PyFactorResearch {
         after_event_id: Option<String>,
         limit: usize,
     ) -> PyResult<PyFactorHistory> {
-        let release_id = alfars_expr::FactorReleaseId::parse(release_id)
+        let release_id = alfars_contracts::domain_ids::expr::FactorReleaseId::parse(release_id)
             .map_err(|error| PyValueError::new_err(format!("invalid release_id: {error:?}")))?;
         let after_event_id = after_event_id
             .map(alfars_audit::DecisionEventId::parse)
@@ -817,10 +820,10 @@ impl PyFactorResearch {
         after_candidate_id: Option<String>,
         limit: usize,
     ) -> PyResult<Vec<PyFactorCandidate>> {
-        let release_id = alfars_expr::FactorReleaseId::parse(release_id)
+        let release_id = alfars_contracts::domain_ids::expr::FactorReleaseId::parse(release_id)
             .map_err(|error| PyValueError::new_err(format!("invalid release_id: {error:?}")))?;
         let after_candidate_id = after_candidate_id
-            .map(alfars_expr::FactorCandidateId::parse)
+            .map(alfars_contracts::domain_ids::expr::FactorCandidateId::parse)
             .transpose()
             .map_err(|error| {
                 PyValueError::new_err(format!("invalid candidate cursor: {error:?}"))
@@ -858,19 +861,19 @@ impl PyFactorResearch {
     ) -> PyResult<PyFactorWarehousePage> {
         let lifecycle = match status {
             "any" => None,
-            "sandbox" => Some(alfars_expr::FactorLifecycle::Sandbox),
-            "candidate" => Some(alfars_expr::FactorLifecycle::Candidate),
-            "registered" => Some(alfars_expr::FactorLifecycle::Registered),
-            "rejected" => Some(alfars_expr::FactorLifecycle::Rejected),
-            "invalidated" => Some(alfars_expr::FactorLifecycle::Invalidated),
-            "retired" => Some(alfars_expr::FactorLifecycle::Retired),
+            "sandbox" => Some(alfars_contracts::domain_ids::expr::FactorLifecycle::Sandbox),
+            "candidate" => Some(alfars_contracts::domain_ids::expr::FactorLifecycle::Candidate),
+            "registered" => Some(alfars_contracts::domain_ids::expr::FactorLifecycle::Registered),
+            "rejected" => Some(alfars_contracts::domain_ids::expr::FactorLifecycle::Rejected),
+            "invalidated" => Some(alfars_contracts::domain_ids::expr::FactorLifecycle::Invalidated),
+            "retired" => Some(alfars_contracts::domain_ids::expr::FactorLifecycle::Retired),
             _ => return Err(PyValueError::new_err("unknown factor lifecycle filter")),
         };
         let freshness = match freshness {
             "any" => None,
-            "valid" => Some(alfars_expr::FactorFreshness::Valid),
-            "due" => Some(alfars_expr::FactorFreshness::Due),
-            "invalid" => Some(alfars_expr::FactorFreshness::Invalid),
+            "valid" => Some(alfars_contracts::domain_ids::expr::FactorFreshness::Valid),
+            "due" => Some(alfars_contracts::domain_ids::expr::FactorFreshness::Due),
+            "invalid" => Some(alfars_contracts::domain_ids::expr::FactorFreshness::Invalid),
             _ => return Err(PyValueError::new_err("unknown factor freshness filter")),
         };
         let family_id = family_id
@@ -878,7 +881,7 @@ impl PyFactorResearch {
             .transpose()
             .map_err(|error| PyValueError::new_err(format!("invalid family_id: {error:?}")))?;
         let after_release_id = after_release_id
-            .map(alfars_expr::FactorReleaseId::parse)
+            .map(alfars_contracts::domain_ids::expr::FactorReleaseId::parse)
             .transpose()
             .map_err(|error| PyValueError::new_err(format!("invalid release cursor: {error:?}")))?;
         let mut tags = tags.unwrap_or_default();

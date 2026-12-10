@@ -67,7 +67,7 @@ impl PyChinaStyleExposureDimension {
         release_id: String,
         preprocess: PyExposurePreprocessDeclaration,
     ) -> PyResult<Self> {
-        let release_id = alfars_expr::FactorReleaseId::parse(&release_id)
+        let release_id = alfars_contracts::domain_ids::expr::FactorReleaseId::parse(&release_id)
             .map_err(|error| PyValueError::new_err(format!("release id invalid: {error:?}")))?;
         Ok(Self {
             inner: alfars_book::ChinaStyleExposureDimension {

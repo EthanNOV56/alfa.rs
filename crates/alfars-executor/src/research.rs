@@ -2058,6 +2058,91 @@ mod lane4_tests {
 
     const REGRESSION_FACTOR_INSTANCE: &str = "research-regression-factor-instance-v1";
 
+    fn test_factor_panel_weights(
+        panel: &PanelCore,
+        bins: usize,
+        anchor: &str,
+    ) -> (Vec<PanelCore>, PanelCore) {
+        let (_, rows, instruments) = panel.shape();
+        let values = panel.channel_values(0).expect("factor values");
+        let missing = panel.channel_missing(0).expect("factor missing");
+        let mut labels_per_day = Vec::with_capacity(rows);
+        let mut formation = Vec::with_capacity(rows);
+        for t in 0..rows {
+            let start = t * instruments;
+            let day: Vec<Option<f64>> = (0..instruments)
+                .map(|i| missing[start + i].is_none().then_some(values[start + i]))
+                .collect();
+            let labels = alfars_expr::qcut::cs_qcut(&day, bins)
+                .unwrap_or_else(|error| panic!("{anchor}: cs_qcut failed: {error:?}"));
+            let mut occupied = vec![false; bins];
+            for label in labels.iter().flatten() {
+                occupied[*label as usize] = true;
+            }
+            formation.push(occupied.iter().all(|present| *present));
+            labels_per_day.push(labels);
+        }
+        let make_core = |flat: Vec<f64>| {
+            PanelCore::try_new(
+                1,
+                panel.dates().to_vec(),
+                panel.instruments().to_vec(),
+                flat.clone(),
+                vec![None::<MissingReason>; flat.len()],
+            )
+            .expect("weight PanelCore")
+        };
+        let mut layers = Vec::with_capacity(bins);
+        for bin in 0..bins {
+            let mut flat = Vec::with_capacity(rows * instruments);
+            for (r, labels) in labels_per_day.iter().enumerate() {
+                if !formation[r] {
+                    flat.extend(std::iter::repeat_n(0.0, instruments));
+                    continue;
+                }
+                let members: Vec<usize> = labels
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, l)| (*l == Some(bin as u64)).then_some(i))
+                    .collect();
+                let mut row = vec![0.0; instruments];
+                let w = 1.0 / members.len() as f64;
+                for idx in members {
+                    row[idx] = w;
+                }
+                flat.extend(row);
+            }
+            layers.push(make_core(flat));
+        }
+        let top = (bins - 1) as u64;
+        let mut ls_flat = Vec::with_capacity(rows * instruments);
+        for (r, labels) in labels_per_day.iter().enumerate() {
+            if !formation[r] {
+                ls_flat.extend(std::iter::repeat_n(0.0, instruments));
+                continue;
+            }
+            let mut row = vec![0.0; instruments];
+            let top_idx: Vec<usize> = labels
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| (*l == Some(top)).then_some(i))
+                .collect();
+            let bot_idx: Vec<usize> = labels
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| (*l == Some(0)).then_some(i))
+                .collect();
+            for idx in &top_idx {
+                row[*idx] = 1.0 / top_idx.len() as f64;
+            }
+            for idx in &bot_idx {
+                row[*idx] = -1.0 / bot_idx.len() as f64;
+            }
+            ls_flat.extend(row);
+        }
+        (layers, make_core(ls_flat))
+    }
+
     struct RealResearchFixture {
         raw_factor: Panel,
         market: MatrixMarketInput,
@@ -2178,20 +2263,17 @@ mod lane4_tests {
         let lagged_factor = lagged_factor
             .try_into_core()
             .expect("FactorRun-shaped lagged factor fixture");
-        let weight_panels = alfars_expr::qcut::factor_panel_weights(&lagged_factor, 2)
-            .unwrap_or_else(|error| panic!("{anchor}: qcut failed: {error:?}"));
+        let (layer_panels, ls_panel) = test_factor_panel_weights(&lagged_factor, 2, anchor);
         let fingerprint = format!("{anchor}-factor-instance");
-        let layers = weight_panels
-            .layers
+        let layers = layer_panels
             .into_iter()
             .map(|panel| {
                 WeightMatrix::try_from_factor_instance(panel, fingerprint.clone())
                     .expect("real layer weight")
             })
             .collect();
-        let long_short =
-            WeightMatrix::try_from_factor_instance(weight_panels.long_short, fingerprint)
-                .expect("real long-short weight");
+        let long_short = WeightMatrix::try_from_factor_instance(ls_panel, fingerprint)
+            .expect("real long-short weight");
         let weights = LayerWeightSet::try_new(layers, long_short).expect("real weight family");
         let market = MatrixMarketInput::try_from_panel(market_panel).expect("real matrix market");
         market

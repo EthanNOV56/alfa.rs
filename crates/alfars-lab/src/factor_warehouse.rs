@@ -37,17 +37,19 @@ fn json_encoded_len<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize, La
 
 use sha2::{Digest, Sha256};
 
+use alfars_contracts::domain_ids::expr::{
+    FactorAdmissionDisposition, FactorAdmissionRejection, FactorAdmissionVerdict,
+    FactorCandidateId, FactorDirection, FactorEvaluationId, FactorFreshness,
+    FactorFreshnessVerdict, FactorLifecycle, FactorReleaseId, FactorResearchScopeId,
+};
 use alfars_contracts::market::missing::MissingReason;
 use alfars_data::DatasetRegistry;
 use alfars_diag::{StrictFactorTestBinding, StrictFactorTestReport};
 use alfars_expr::{
     CheckedFactorReleaseInput, CommittedAdmissionEvidence, CommittedAdmissionInput,
     CommittedMaintenanceEvidence, CommittedMaintenanceInput, CommittedMaintenanceTransition,
-    FactorAdmissionDisposition, FactorAdmissionEvidence, FactorAdmissionRejection,
-    FactorAdmissionVerdict, FactorAliasProjection, FactorCandidate, FactorCandidateId,
-    FactorDirection, FactorEvaluationId, FactorFreshness, FactorFreshnessVerdict, FactorLifecycle,
-    FactorRegistry, FactorRelease, FactorReleaseId, FactorReleaseInput, FactorResearchScopeId,
-    OperatorRegistry, parse_checked_program, project_candidate_aliases,
+    FactorAdmissionEvidence, FactorAliasProjection, FactorCandidate, FactorRegistry, FactorRelease,
+    FactorReleaseInput, OperatorRegistry, parse_checked_program, project_candidate_aliases,
 };
 use alfars_persistence::PersistenceError;
 use alfars_warehouse::storage::ARTIFACT_CHUNK_BYTES;
@@ -5539,7 +5541,7 @@ fn reconstruct_factor_cohort_report(
                 },
                 FactorDecisionKind::ConfirmValid => CandidateDisposition::KeptValid,
                 FactorDecisionKind::MarkDue => CandidateDisposition::MarkedDue {
-                    reason: alfars_expr::FactorDueReason::FamilyPolicyNoLongerPasses,
+                    reason: alfars_contracts::domain_ids::expr::FactorDueReason::FamilyPolicyNoLongerPasses,
                 },
                 FactorDecisionKind::Revalidate => CandidateDisposition::Revalidated,
                 FactorDecisionKind::ConfirmDue => CandidateDisposition::RemainsDue,
@@ -6875,8 +6877,8 @@ fn replay_phase_one_peer_owner(
 #[allow(clippy::too_many_arguments)]
 fn replay_phase_one_owner(
     store: &FactorWarehouseStore,
-    release_id: &alfars_expr::FactorReleaseId,
-    expected_evaluation_id: Option<&alfars_expr::FactorEvaluationId>,
+    release_id: &alfars_contracts::domain_ids::expr::FactorReleaseId,
+    expected_evaluation_id: Option<&alfars_contracts::domain_ids::expr::FactorEvaluationId>,
     expected_release_input_fingerprint: &str,
     value_id: &FactorValueId,
     value_content_id: &FactorValueContentId,
@@ -7130,8 +7132,8 @@ pub fn replay_strat_factor(
     release_id: &FactorReleaseId,
 ) -> Result<ReplayedStratFactor, LabError> {
     let current = factor_warehouse_get(store, registry, release_id)?;
-    if current.lifecycle != alfars_expr::FactorLifecycle::Registered
-        || current.freshness != alfars_expr::FactorFreshness::Valid
+    if current.lifecycle != alfars_contracts::domain_ids::expr::FactorLifecycle::Registered
+        || current.freshness != alfars_contracts::domain_ids::expr::FactorFreshness::Valid
         || !current.is_current
     {
         return Err(owner_error(
