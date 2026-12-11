@@ -33,7 +33,9 @@ use alfars_book::{
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::PanelPriceBasis;
-use alfars_executor::{NavAccountConfig, RebalanceSchedule, run_nav_account_closed_loop};
+use alfars_executor::{
+    NavAccountConfig, RebalanceSchedule, resolve_daily_costs, run_nav_account_closed_loop,
+};
 use alfars_risk::cov::masked::{
     MaskedCovarianceEstimate, MaskedCovarianceMethod, count_finite_returns_in_window,
     estimate_masked_covariance, expand_to_dense,
@@ -46,7 +48,7 @@ use super::scheduler::{factor_market_role, materialize_dataset_columns_on_demand
 use super::strat_label::reject_label_only_ops;
 use super::t2_weights::{
     ExplicitRebalance, ExplicitWeightsReport, ExplicitWeightsRequest, check_lookahead,
-    decode_states, format_ymd, load_optional_adv_plane, load_or_build_market, resolve_daily_costs,
+    decode_states, format_ymd, load_optional_adv_plane, load_or_build_market,
     resolve_market_dataset, select_execution_prices, summarize_backtest,
 };
 

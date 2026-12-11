@@ -34,7 +34,15 @@ use alfars_executor::legacy::serial_matrix::{
 };
 use alfars_executor::{
     LotRoundingPolicy, MatrixCostDecl, NavAccountConfig, NavMode, NavSlippageModel,
-    RebalanceSchedule, T1CostDecl, TradableState, run_nav_account_weights, t1_nav,
+    PanelExecutionPriceKind, PanelTradabilityInput, RebalanceSchedule, T1CostDecl, TradableState,
+    bar_availability_states, decode_tradable_state_u8, evaluate_panel_tradability,
+    resolve_limit_rule_for_schedule, run_nav_account_weights, t1_nav,
+};
+
+pub use alfars_executor::{
+    CommissionAndExtraRates, FeeSchedule, LimitRule, cn_ashare_pit_cost, cn_ashare_pit_cost_sided,
+    cn_ashare_pit_statutory_rates, cn_cb_pit_cost, cn_cb_pit_cost_sided,
+    resolve_commission_and_extra_rates, resolve_daily_costs,
 };
 
 use super::AlfarsLab;
@@ -79,37 +87,10 @@ pub enum ExplicitRebalance {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FeeSchedule {
-    #[default]
-    Constant,
-    /// Point-in-time CN A-share statutory fee schedule (MOF/STA stamp duty,
-    /// SSE/SZSE handling + CSRC regulatory, CSDC transfer) added on top of
-    /// `cost.buy_fee` (net brokerage commission) plus caller's slippage.
-    CnAsharePit,
-    /// Point-in-time CN Convertible Bond statutory fee schedule: zero stamp
-    /// duty, zero CSDC transfer fee, symmetric exchange handling + regulatory
-    /// fee (0.4 bps each side) added on top of net brokerage commission plus
-    /// caller's slippage.
-    CnCbPit,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ExplicitSizing {
     #[default]
     Booksize,
     Nav,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LimitRule {
-    #[default]
-    Auto,
-    ColumnsOnly,
-    CnCbPit,
-    CnAsharePit,
-    None,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,201 +251,6 @@ pub(crate) fn enrich_executor_coords(
         exec_field
     };
     format!("{err_msg} [date={date_str}, symbol={sym_str}, field={inferred_field}]")
-}
-
-/// Exact point-in-time CN A-share fee breakdown for one trading date:
-/// - Stamp duty (sell only): 10 bps before 2023-08-28, 5 bps from 2023-08-28 (MOF/STA 2023 No. 39).
-/// - Exchange handling + CSRC regulatory (both sides):
-///   - `< 2015-08-01`: 0.696 + 0.200 = 0.896 bps
-///   - `2015-08-01 .. 2023-08-27`: 0.487 + 0.200 = 0.687 bps
-///   - `>= 2023-08-28`: 0.341 + 0.200 = 0.541 bps
-/// - CSDC transfer fee (both sides):
-///   - `< 2022-04-29`: 0.20 bps (unified from 2015-08-01; pre-2015-08-01 market-avg approx)
-///   - `>= 2022-04-29`: 0.10 bps
-///
-/// Exact PIT CN A-share statutory + brokerage cost declaration with independent
-/// buy-side and sell-side brokerage commissions and slippages.
-/// Stamp duty (10 bps before 2023-08-28, 5 bps from 2023-08-28 onward) is
-/// charged strictly on sells (`delta < 0`).
-/// Return `(buy_statutory_rate, sell_statutory_rate)` for CN A-shares on `date`:
-/// - `buy_statutory = exchange_handling_and_reg + csdc_transfer`
-/// - `sell_statutory = exchange_handling_and_reg + csdc_transfer + stamp_duty`
-///
-/// Brokerage commission is intentionally excluded so callers can enforce brokerage-only
-/// minimum commission floors (`AF-134`) without swallowing statutory tax/transfer fees.
-pub fn cn_ashare_pit_statutory_rates(date: Date) -> (f64, f64) {
-    let ymd = date_to_ymd_i64(date);
-    let handling_and_reg = if ymd < 20150801 {
-        0.0000896
-    } else if ymd < 20230828 {
-        0.0000687
-    } else {
-        0.0000541
-    };
-    let transfer = if ymd < 20220429 { 0.00002 } else { 0.00001 };
-    let stamp_sell = if ymd < 20230828 { 0.0010 } else { 0.0005 };
-    let statutory_both = handling_and_reg + transfer;
-    (statutory_both, statutory_both + stamp_sell)
-}
-
-pub fn cn_ashare_pit_cost_sided(
-    date: Date,
-    buy_commission: f64,
-    sell_commission: f64,
-    buy_slippage: f64,
-    sell_slippage: f64,
-) -> MatrixCostDecl {
-    let (buy_statutory, sell_statutory) = cn_ashare_pit_statutory_rates(date);
-    MatrixCostDecl {
-        buy_fee: buy_commission + buy_statutory,
-        sell_fee: sell_commission + sell_statutory,
-        buy_slippage,
-        sell_slippage,
-    }
-}
-
-pub fn cn_ashare_pit_cost(
-    date: Date,
-    net_commission: f64,
-    buy_slippage: f64,
-    sell_slippage: f64,
-) -> MatrixCostDecl {
-    cn_ashare_pit_cost_sided(
-        date,
-        net_commission,
-        net_commission,
-        buy_slippage,
-        sell_slippage,
-    )
-}
-
-/// Exact PIT CN Convertible Bond statutory + brokerage cost declaration:
-/// - Stamp duty: 0.0 (exempt on CN convertible bonds)
-/// - CSDC transfer fee: 0.0 (exempt on CN convertible bonds)
-/// - Exchange handling + regulatory fee: 0.4 bps (`0.00004`) symmetric both sides
-///   added on top of caller's net brokerage commission and slippage.
-pub fn cn_cb_pit_cost_sided(
-    _date: Date,
-    buy_commission: f64,
-    sell_commission: f64,
-    buy_slippage: f64,
-    sell_slippage: f64,
-) -> MatrixCostDecl {
-    let statutory_both = 0.00004;
-    MatrixCostDecl {
-        buy_fee: buy_commission + statutory_both,
-        sell_fee: sell_commission + statutory_both,
-        buy_slippage,
-        sell_slippage,
-    }
-}
-
-pub fn cn_cb_pit_cost(
-    date: Date,
-    net_commission: f64,
-    buy_slippage: f64,
-    sell_slippage: f64,
-) -> MatrixCostDecl {
-    cn_cb_pit_cost_sided(
-        date,
-        net_commission,
-        net_commission,
-        buy_slippage,
-        sell_slippage,
-    )
-}
-
-/// Split per-side transaction fee rates into brokerage commission (subject to `min_commission` floor)
-/// and non-brokerage statutory + slippage extra rates (`AF-134`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CommissionAndExtraRates {
-    pub buy_commission_rate: f64,
-    pub sell_commission_rate: f64,
-    pub buy_extra_rate: f64,
-    pub sell_extra_rate: f64,
-}
-
-/// Resolve per-side brokerage commission vs statutory/slippage extra rates (`AF-134`).
-///
-/// Guarantees exact brokerage-only floor semantics:
-/// `fill_cost = max(min_commission, notional * comm_rate) + notional * (statutory_rate + slippage_rate)`.
-/// For `FeeSchedule::CnAsharePit`, `base.buy_fee` / `base.sell_fee` is brokerage commission while
-/// stamp duty, exchange handling/regulatory fees, and CSDC transfer fees stay strictly in `extra_rate`.
-pub fn resolve_commission_and_extra_rates(
-    date: Date,
-    base: &MatrixCostDecl,
-    schedule: FeeSchedule,
-    buy_commission_override: Option<f64>,
-    sell_commission_override: Option<f64>,
-) -> CommissionAndExtraRates {
-    let (buy_stat, sell_stat) = match schedule {
-        FeeSchedule::Constant => (0.0, 0.0),
-        FeeSchedule::CnAsharePit => cn_ashare_pit_statutory_rates(date),
-        FeeSchedule::CnCbPit => (0.00004, 0.00004),
-    };
-    let (buy_commission_rate, buy_extra_rate) = match buy_commission_override {
-        Some(c) => {
-            let comm = c.max(0.0);
-            let total = base.buy_fee + buy_stat + base.buy_slippage;
-            (comm, (total - comm).max(0.0))
-        }
-        None => (base.buy_fee.max(0.0), buy_stat + base.buy_slippage.max(0.0)),
-    };
-    let (sell_commission_rate, sell_extra_rate) = match sell_commission_override {
-        Some(c) => {
-            let comm = c.max(0.0);
-            let total = base.sell_fee + sell_stat + base.sell_slippage;
-            (comm, (total - comm).max(0.0))
-        }
-        None => (
-            base.sell_fee.max(0.0),
-            sell_stat + base.sell_slippage.max(0.0),
-        ),
-    };
-    CommissionAndExtraRates {
-        buy_commission_rate,
-        sell_commission_rate,
-        buy_extra_rate,
-        sell_extra_rate,
-    }
-}
-
-pub fn resolve_daily_costs(
-    dates: &[TradingDate],
-    base: &MatrixCostDecl,
-    schedule: FeeSchedule,
-) -> Option<Vec<MatrixCostDecl>> {
-    match schedule {
-        FeeSchedule::Constant => None,
-        FeeSchedule::CnAsharePit => Some(
-            dates
-                .iter()
-                .map(|d| {
-                    cn_ashare_pit_cost_sided(
-                        Date::try_from(*d).unwrap_or_else(|_| Date::from_days(u32::MAX)),
-                        base.buy_fee,
-                        base.sell_fee,
-                        base.buy_slippage,
-                        base.sell_slippage,
-                    )
-                })
-                .collect(),
-        ),
-        FeeSchedule::CnCbPit => Some(
-            dates
-                .iter()
-                .map(|d| {
-                    cn_cb_pit_cost_sided(
-                        Date::try_from(*d).unwrap_or_else(|_| Date::from_days(u32::MAX)),
-                        base.buy_fee,
-                        base.sell_fee,
-                        base.buy_slippage,
-                        base.sell_slippage,
-                    )
-                })
-                .collect(),
-        ),
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -871,20 +657,6 @@ fn validate(req: &ExplicitWeightsRequest) -> Result<(usize, ExplicitMode, usize)
     Ok((cells, resolved, warmup_days))
 }
 
-fn bar_availability_states(close: &[f64], exec: &[f64]) -> Vec<u8> {
-    close
-        .iter()
-        .zip(exec.iter())
-        .map(|(c, x)| {
-            if c.is_finite() && *c > 0.0 && x.is_finite() && *x > 0.0 {
-                TradableState::Normal as u8
-            } else {
-                TradableState::Suspended as u8
-            }
-        })
-        .collect()
-}
-
 /// Apply exact `FirstValid` backward adjustment (`raw * adj_factor / first_valid_adj`)
 /// for OHLC fields that `Panel::BackwardAdjusted` does not directly emit.
 fn apply_first_valid_backward_adj(
@@ -1121,31 +893,6 @@ fn compute_market_source_fingerprint(lab: &AlfarsLab, market_dataset: &str) -> S
     hex(hasher.finalize())
 }
 
-fn resolve_effective_limit_rule(rule: LimitRule, fee_schedule: FeeSchedule) -> LimitRule {
-    match rule {
-        LimitRule::Auto => match fee_schedule {
-            FeeSchedule::CnCbPit => LimitRule::CnCbPit,
-            FeeSchedule::CnAsharePit => LimitRule::CnAsharePit,
-            FeeSchedule::Constant => LimitRule::ColumnsOnly,
-        },
-        other => other,
-    }
-}
-
-fn ashare_board_limit_thresholds(symbol: &str, ymd: i64) -> (f64, f64) {
-    let code = symbol.split('.').next().unwrap_or(symbol);
-    if code.starts_with("688")
-        || code.starts_with("689")
-        || ((code.starts_with("300") || code.starts_with("301")) && ymd >= 20200824)
-    {
-        (1.198, 0.802)
-    } else if code.starts_with('8') || code.starts_with('4') || code.starts_with("920") {
-        (1.298, 0.702)
-    } else {
-        (1.098, 0.902)
-    }
-}
-
 pub(crate) fn load_optional_adv_plane(
     lab: &mut AlfarsLab,
     req: &ExplicitWeightsRequest,
@@ -1317,7 +1064,7 @@ fn build_market(
     let has_low = dataset_fields.contains("low");
     let has_prev_close = dataset_fields.contains("prev_close");
     let has_pre_close = dataset_fields.contains("pre_close");
-    let eff_limit_rule = resolve_effective_limit_rule(req.limit_rule, req.fee_schedule);
+    let eff_limit_rule = resolve_limit_rule_for_schedule(req.limit_rule, req.fee_schedule);
     let need_pit_limit_fallback =
         matches!(eff_limit_rule, LimitRule::CnCbPit | LimitRule::CnAsharePit)
             && !has_up_limit
@@ -1594,6 +1341,9 @@ fn build_market(
             ExplicitExecution::Vwap => &vwap_values,
         };
         bar_availability_states(&close_values, exec_ref)
+            .into_iter()
+            .map(|s| s as u8)
+            .collect()
     } else if use_panel_tradable {
         // Non-Tushare / Parquet / CB panel-derived tradability (AF-012):
         // strictly row-local on execution day `t`, no Tushare root required.
@@ -1706,7 +1456,6 @@ fn build_market(
             (None, None, None)
         };
         drop(raw_open);
-        let n_assets_local = req.instruments.len();
         let date_ymds: Vec<i64> = req
             .dates
             .iter()
@@ -1716,107 +1465,33 @@ fn build_market(
                     .map_err(|_| LabError::Internal("backtest date out of civil Date range".into()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut out = Vec::with_capacity(cells);
-        for idx in 0..cells {
-            let c_ok = close_values[idx].is_finite() && close_values[idx] > 0.0;
-            let x_ok = exec_ref[idx].is_finite() && exec_ref[idx] > 0.0;
-            if !c_ok || !x_ok {
-                out.push(TradableState::Suspended as u8);
-                continue;
-            }
-            if let Some(ref vol) = vol_col
-                && !(vol[idx].is_finite() && vol[idx] > 0.0)
-            {
-                out.push(TradableState::Suspended as u8);
-                continue;
-            }
-            if let Some(ref susp) = susp_col
-                && susp[idx].is_finite()
-                && susp[idx] != 0.0
-            {
-                out.push(TradableState::Suspended as u8);
-                continue;
-            }
-            if let Some(ref trad) = trad_col
-                && trad[idx].is_finite()
-                && trad[idx] == 0.0
-            {
-                out.push(TradableState::Suspended as u8);
-                continue;
-            }
-            if let Some(ref raw_px) = raw_exec_for_limit
-                && raw_px[idx].is_finite()
-                && raw_px[idx] > 0.0
-            {
-                if let Some(ref up) = up_col
-                    && up[idx].is_finite()
-                    && up[idx] > 0.0
-                    && raw_px[idx] >= up[idx] - 1e-6
-                {
-                    out.push(TradableState::LimitUp as u8);
-                    continue;
-                }
-                if let Some(ref dn) = dn_col
-                    && dn[idx].is_finite()
-                    && dn[idx] > 0.0
-                    && raw_px[idx] <= dn[idx] + 1e-6
-                {
-                    out.push(TradableState::LimitDown as u8);
-                    continue;
-                }
-            }
-            if need_pit_limit_fallback
-                && let Some(ref pc_vec) = pit_prev_close
-                && pc_vec[idx].is_finite()
-                && pc_vec[idx] > 0.0
-            {
-                let t = idx / n_assets_local;
-                let i = idx % n_assets_local;
-                let ymd = date_ymds[t];
-                let thresholds = match eff_limit_rule {
-                    LimitRule::CnCbPit => {
-                        if ymd >= 20220801 {
-                            Some((1.198, 0.802))
-                        } else {
-                            None
-                        }
-                    }
-                    LimitRule::CnAsharePit => {
-                        Some(ashare_board_limit_thresholds(&req.symbols[i], ymd))
-                    }
-                    _ => None,
-                };
-                if let Some((up_th, dn_th)) = thresholds {
-                    let pc = pc_vec[idx];
-                    let is_up = match req.execution {
-                        ExplicitExecution::Vwap => pit_low
-                            .as_ref()
-                            .is_some_and(|lo| lo[idx].is_finite() && lo[idx] >= pc * up_th),
-                        ExplicitExecution::Open | ExplicitExecution::Close => raw_exec_for_limit
-                            .as_ref()
-                            .is_some_and(|px| px[idx].is_finite() && px[idx] >= pc * up_th),
-                    };
-                    if is_up {
-                        out.push(TradableState::LimitUp as u8);
-                        continue;
-                    }
-                    let is_dn = match req.execution {
-                        ExplicitExecution::Vwap => pit_high
-                            .as_ref()
-                            .is_some_and(|hi| hi[idx].is_finite() && hi[idx] <= pc * dn_th),
-                        ExplicitExecution::Open | ExplicitExecution::Close => raw_exec_for_limit
-                            .as_ref()
-                            .is_some_and(|px| px[idx].is_finite() && px[idx] <= pc * dn_th),
-                    };
-                    if is_dn {
-                        out.push(TradableState::LimitDown as u8);
-                        continue;
-                    }
-                }
-            }
-            out.push(TradableState::Normal as u8);
-        }
-        out
+        let execution_kind = match req.execution {
+            ExplicitExecution::Open => PanelExecutionPriceKind::Open,
+            ExplicitExecution::Close => PanelExecutionPriceKind::Close,
+            ExplicitExecution::Vwap => PanelExecutionPriceKind::Vwap,
+        };
+        let evaluated = evaluate_panel_tradability(&PanelTradabilityInput {
+            n_dates: req.dates.len(),
+            n_assets: req.instruments.len(),
+            date_ymds: &date_ymds,
+            symbols: &req.symbols,
+            close: Some(&close_values),
+            exec_price: exec_ref,
+            raw_exec_price: raw_exec_for_limit.as_deref(),
+            volume: vol_col.as_deref(),
+            is_suspended: susp_col.as_deref(),
+            tradable_flag: trad_col.as_deref(),
+            up_limit: up_col.as_deref(),
+            down_limit: dn_col.as_deref(),
+            prev_close: pit_prev_close.as_deref(),
+            high: pit_high.as_deref(),
+            low: pit_low.as_deref(),
+            execution_kind,
+            effective_limit_rule: eff_limit_rule,
+            vwap_fallback_to_exec: false,
+        })
+        .ok_or_else(|| LabError::Internal("backtest panel tradability shape mismatch".into()))?;
+        evaluated.into_iter().map(|s| s as u8).collect()
     } else {
         let raw_open = raw_open.ok_or_else(|| {
             LabError::Internal("Tushare tradable state requires 'open' channel".into())
@@ -1950,16 +1625,10 @@ fn build_market(
 pub(crate) fn decode_states(bytes: &[u8]) -> Result<Vec<TradableState>, LabError> {
     bytes
         .iter()
-        .map(|b| match b {
-            0 => Ok(TradableState::Normal),
-            1 => Ok(TradableState::Suspended),
-            2 => Ok(TradableState::LimitUp),
-            3 => Ok(TradableState::LimitDown),
-            4 => Ok(TradableState::OutsideParticipation),
-            5 => Ok(TradableState::Delisted),
-            other => Err(LabError::Internal(format!(
-                "explicit weights cached state {other} invalid"
-            ))),
+        .map(|&b| {
+            decode_tradable_state_u8(b).ok_or_else(|| {
+                LabError::Internal(format!("explicit weights cached state {b} invalid"))
+            })
         })
         .collect()
 }
@@ -2303,6 +1972,7 @@ fn execute_kernel(
             min_trade_delta: 0.0,
             skip_rebalance: eff_skip_rebalance.map(<[bool]>::to_vec),
             allow_short: resolved == ExplicitMode::Signed,
+            sell_before_buy: true,
             contract_multipliers: req.contract_multipliers.clone(),
             min_commission: req.min_commission,
             buy_commission_rate,
@@ -2631,7 +2301,7 @@ pub(crate) fn load_or_build_market(
         .and_then(|env| resolve_market_dataset(&env.env).ok())
         .unwrap_or_default();
     let source_fp = compute_market_source_fingerprint(lab, &dataset_tag);
-    let eff_limit = resolve_effective_limit_rule(probe_req.limit_rule, probe_req.fee_schedule);
+    let eff_limit = resolve_limit_rule_for_schedule(probe_req.limit_rule, probe_req.fee_schedule);
     let market_key = hash_json(&(
         MARKET_SCHEMA,
         &dataset_tag,
@@ -2687,7 +2357,7 @@ pub fn run_explicit_weights(
         .and_then(|env| resolve_market_dataset(&env.env).ok())
         .unwrap_or_default();
     let source_fp = compute_market_source_fingerprint(lab, &dataset_tag);
-    let eff_limit = resolve_effective_limit_rule(req.limit_rule, req.fee_schedule);
+    let eff_limit = resolve_limit_rule_for_schedule(req.limit_rule, req.fee_schedule);
     let market_key = hash_json(&(
         MARKET_SCHEMA,
         &dataset_tag,

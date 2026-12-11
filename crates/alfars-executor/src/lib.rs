@@ -21,6 +21,7 @@ pub mod cost;
 pub mod error;
 #[cfg(feature = "gpu")]
 pub mod gpu_t1;
+pub mod intraday;
 pub mod legacy;
 pub mod nav_account;
 pub mod t1;
@@ -35,14 +36,29 @@ pub use alfars_contracts::trading::exec::{
     BacktestReport, ExecEventId, Fill, FillStatus, OrderId, OrderSide, PartialReason, RejectReason,
 };
 pub use cost::{
-    CostConfig, CostModelId, FactorCostProfile, MatrixCostDecl, NavSlippageModel, T1CostDecl,
-    compute_fill_cost,
+    CommissionAndExtraRates, CostConfig, CostModelId, FactorCostProfile, FeeSchedule,
+    MatrixCostDecl, NavFeeParams, NavSlippageModel, T1CostDecl, cn_ashare_pit_cost,
+    cn_ashare_pit_cost_sided, cn_ashare_pit_statutory_rates, cn_cb_pit_cost, cn_cb_pit_cost_sided,
+    compute_fill_cost, resolve_commission_and_extra_rates, resolve_daily_costs,
 };
 pub use error::ExecError;
+pub use intraday::{
+    BookSide, IntradayDayExecutionRequest, IntradayDayExecutionResult,
+    IntradayExecutionAttribution, IntradayMatchIndex, IntradayMatchMode, IntradayReplayConfig,
+    IntradayReplayResult, IntradayStepOptions, MboEvent, MboEventType, PriceLevel,
+    SnapshotBookEvent, execute_intraday_rebalance_step,
+    execute_intraday_rebalance_step_with_options, merge_attribution, run_intraday_replay,
+};
 pub use nav_account::{
     ContinuousSettlement, LotRoundingPolicy, LotSettlement, NavAccountConfig, NavAccountOutput,
-    RebalanceSchedule, run_nav_account_closed_loop, run_nav_account_weights,
-    settle_continuous_rebalance, settle_lot_rebalance_step,
+    RebalanceSchedule, resolve_limit_rule_for_schedule, run_nav_account_closed_loop,
+    run_nav_account_weights, settle_continuous_rebalance, settle_continuous_rebalance_with_fees,
+    settle_lot_rebalance_step, settle_lot_rebalance_step_with_fees,
+    settle_signed_continuous_rebalance, settle_signed_lot_rebalance_step,
 };
 pub use t1::{NavMode, T1FreezeEvent, T1Nav, t1_nav, t1_nav_flat_core};
-pub use tradability::TradableState;
+pub use tradability::{
+    LimitRule, PanelExecutionPriceKind, PanelTradabilityInput, TradableState,
+    bar_availability_states, decode_tradable_state_u8, evaluate_panel_tradability,
+    resolve_effective_limit_rule, tradable_state_can_buy, tradable_state_can_sell,
+};

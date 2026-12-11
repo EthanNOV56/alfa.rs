@@ -5561,7 +5561,7 @@ fn extract_single_intraday_table_source<'py>(
 
 fn extract_intraday_matching_sources<'py>(
     py: Python<'py>,
-    mode: alfars_lab::pseudo_prod_intraday::IntradayMatchMode,
+    mode: alfars_executor::IntradayMatchMode,
     matching_source: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(
     alfars_data::panel::dataspec::TableSource,
@@ -5574,7 +5574,7 @@ fn extract_intraday_matching_sources<'py>(
     };
 
     match mode {
-        alfars_lab::pseudo_prod_intraday::IntradayMatchMode::Snapshot => {
+        alfars_executor::IntradayMatchMode::Snapshot => {
             if is_mapping(ms) {
                 return Err(PyValueError::new_err(
                     "matching='snapshot' expects a single TableSource, path, or DataFrame (not a mapping)",
@@ -5583,7 +5583,7 @@ fn extract_intraday_matching_sources<'py>(
             let primary = extract_single_intraday_table_source(py, ms, "matching_source")?;
             Ok((primary, None))
         }
-        alfars_lab::pseudo_prod_intraday::IntradayMatchMode::Lob => {
+        alfars_executor::IntradayMatchMode::Lob => {
             if is_mapping(ms) {
                 let entries = mapping_entries(ms, "matching_source")?;
                 let mut orders_obj: Option<Bound<'py, PyAny>> = None;
@@ -5690,11 +5690,10 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
     execution: Option<&Bound<'py, PyAny>>,
     matching_symbol_field: Option<&str>,
 ) -> PyResult<PyPseudoProdResult> {
-    let intraday_mode: Option<alfars_lab::pseudo_prod_intraday::IntradayMatchMode> = match matching
-    {
+    let intraday_mode: Option<alfars_executor::IntradayMatchMode> = match matching {
         "bar" => None,
-        "snapshot" => Some(alfars_lab::pseudo_prod_intraday::IntradayMatchMode::Snapshot),
-        "lob" => Some(alfars_lab::pseudo_prod_intraday::IntradayMatchMode::Lob),
+        "snapshot" => Some(alfars_executor::IntradayMatchMode::Snapshot),
+        "lob" => Some(alfars_executor::IntradayMatchMode::Lob),
         _ => {
             return Err(PyValueError::new_err(
                 "matching must be 'bar', 'snapshot', or 'lob'",

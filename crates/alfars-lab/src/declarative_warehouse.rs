@@ -25,6 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use alfars_core::time::{Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate};
+use alfars_executor::FeeSchedule;
 use alfars_expr::OperatorRegistry;
 use alfars_finmath::{norm_cdf, norm_inv_scalar};
 use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
@@ -37,8 +38,7 @@ use super::factor_corr::{
 use super::factor_matrix::{FactorMatrixCandidate, FactorMatrixRequest, run_factor_matrix};
 use super::records::FactorValueRecord;
 use super::t2_weights::{
-    ExplicitExecution, ExplicitRebalance, FeeSchedule, QuantileBacktestRequest,
-    run_quantile_backtest,
+    ExplicitExecution, ExplicitRebalance, QuantileBacktestRequest, run_quantile_backtest,
 };
 use super::trial_ledger::{FactorTrialRecord, TrialLedgerMode, TrialScopeKey, TrialSplitRole};
 

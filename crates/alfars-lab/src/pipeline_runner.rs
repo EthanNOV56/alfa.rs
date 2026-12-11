@@ -35,12 +35,16 @@ use alfars_data::panel::dataspec::{
     naive_date_to_epoch_days,
 };
 use alfars_executor::{
-    MatrixCostDecl, NavSlippageModel, compute_fill_cost, settle_continuous_rebalance,
-    settle_lot_rebalance_step,
+    ExecError, FeeSchedule, LimitRule, MatrixCostDecl, NavFeeParams, NavSlippageModel,
+    PanelExecutionPriceKind, PanelTradabilityInput, TradableState, evaluate_panel_tradability,
+    resolve_commission_and_extra_rates, resolve_daily_costs, resolve_limit_rule_for_schedule,
+    settle_continuous_rebalance_with_fees, settle_lot_rebalance_step_with_fees,
+    settle_signed_continuous_rebalance, settle_signed_lot_rebalance_step, tradable_state_can_buy,
+    tradable_state_can_sell,
 };
 use alfars_portfolio::{
     DeadzoneSummary, FULL_EXIT_WEIGHT_EPS, LotRoundingPolicy, ValuationSummary,
-    apply_weight_deadzone_into, mark_to_market_into, max_lots_for_cap, round_target_shares,
+    apply_weight_deadzone_into, mark_to_market_into,
 };
 use alfars_strat::{
     FeatureTransformKind, FitMode, ImputePolicy, LinearModelKind, LiveRefitMode, MissingPolicy,
@@ -84,9 +88,9 @@ use crate::strat_online_research::{OnlineExpertResearchOptions, OnlineExpertRese
 use crate::strat_preview::StratPreview;
 use crate::t2_weights::{
     ExplicitExecution, ExplicitMode, ExplicitRebalance, ExplicitSizing, ExplicitTier,
-    ExplicitWeightsReport, ExplicitWeightsRequest, FeeSchedule, LimitRule, MarketPanelRequest,
-    format_ymd, load_market_panel, resolve_commission_and_extra_rates, resolve_daily_costs,
-    resolve_symbols, run_explicit_weights, run_signal_backtest, summarize_backtest_series,
+    ExplicitWeightsReport, ExplicitWeightsRequest, MarketPanelRequest, format_ymd,
+    load_market_panel, resolve_symbols, run_explicit_weights, run_signal_backtest,
+    summarize_backtest_series,
 };
 use crate::trial_ledger::{StrategyTrialRecord, TrialLedgerMode};
 
@@ -556,27 +560,18 @@ pub fn parse_lot_rounding(policy: &str) -> Result<LotRoundingPolicy, LabError> {
 }
 
 pub fn parse_fee_schedule(fee_schedule: Option<&str>) -> Result<FeeSchedule, LabError> {
-    match fee_schedule {
-        None | Some("constant") => Ok(FeeSchedule::Constant),
-        Some("cn_ashare_pit") => Ok(FeeSchedule::CnAsharePit),
-        Some("cn_cb_pit") => Ok(FeeSchedule::CnCbPit),
-        Some(other) => Err(invalid_arg(format!(
-            "unknown fee_schedule {other:?} (expected None, 'constant', 'cn_ashare_pit', or 'cn_cb_pit')"
-        ))),
-    }
+    FeeSchedule::parse(fee_schedule).map_err(|err| match err {
+        ExecError::InvalidCost(msg) => invalid_arg(msg),
+        other => invalid_arg(other.to_string()),
+    })
 }
 
 pub fn parse_limit_rule(s: &str) -> Result<LimitRule, LabError> {
-    match s {
-        "auto" => Ok(LimitRule::Auto),
-        "columns_only" => Ok(LimitRule::ColumnsOnly),
-        "cn_cb_pit" => Ok(LimitRule::CnCbPit),
-        "cn_ashare_pit" => Ok(LimitRule::CnAsharePit),
-        "none" => Ok(LimitRule::None),
-        other => Err(invalid_arg(format!(
-            "unknown limit_rule {other:?} (expected 'auto', 'columns_only', 'cn_cb_pit', 'cn_ashare_pit', or 'none')"
-        ))),
-    }
+    LimitRule::parse(s).ok_or_else(|| {
+        invalid_arg(format!(
+            "unknown limit_rule {s:?} (expected 'auto', 'columns_only', 'cn_cb_pit', 'cn_ashare_pit', or 'none')"
+        ))
+    })
 }
 
 pub fn parse_explicit_sizing(s: &str) -> Result<ExplicitSizing, LabError> {
@@ -2922,726 +2917,8 @@ pub fn evaluate_live_step_from_hoisted(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Pseudo-Production Settlement Math, Cache & Routing Panel (Zero PyO3)
 // ---------------------------------------------------------------------------
-
-pub fn effective_pseudo_rate(
-    base_rate: f64,
-    trade_notional: f64,
-    adv: Option<f64>,
-    model: NavSlippageModel,
-) -> f64 {
-    match model {
-        NavSlippageModel::Flat => base_rate,
-        NavSlippageModel::SqrtImpact {
-            impact_bps,
-            adv_floor,
-        } => {
-            if trade_notional <= 0.0 || impact_bps <= 0.0 {
-                return base_rate;
-            }
-            let denom = adv
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(adv_floor)
-                .max(adv_floor.max(1e-12));
-            let part = (trade_notional / denom).clamp(0.0, 1.0);
-            base_rate + impact_bps * 1e-4 * part.sqrt()
-        }
-    }
-}
-
-/// Buy-before-sell continuous settlement (when `sell_before_buy == false`),
-/// funding buys strictly from pre-existing cash before sells settle.
-#[allow(clippy::too_many_arguments)]
-pub fn settle_continuous_buy_then_sell(
-    old_vals: &[f64],
-    target_vals: &[f64],
-    can_buy: &[bool],
-    can_sell: &[bool],
-    cash: f64,
-    buy_rate: f64,
-    sell_rate: f64,
-    adv_row: Option<&[f64]>,
-    slippage_model: NavSlippageModel,
-) -> (Vec<f64>, f64, f64) {
-    let n = old_vals.len();
-    let mut buy_vals = vec![0.0_f64; n];
-    let mut buy_rates = vec![buy_rate; n];
-    let mut need_cash = 0.0_f64;
-
-    for i in 0..n {
-        let old_v = old_vals.get(i).copied().unwrap_or(0.0);
-        let tgt = target_vals.get(i).copied().unwrap_or(0.0).max(0.0);
-        let cb = can_buy.get(i).copied().unwrap_or(false);
-        if cb && tgt > old_v {
-            let bv = tgt - old_v;
-            let adv_i = adv_row.and_then(|r| r.get(i).copied());
-            let r_b = effective_pseudo_rate(buy_rate, bv, adv_i, slippage_model);
-            if let Some(slot) = buy_vals.get_mut(i) {
-                *slot = bv;
-            }
-            if let Some(slot) = buy_rates.get_mut(i) {
-                *slot = r_b;
-            }
-            need_cash += bv * (1.0 + r_b);
-        }
-    }
-    if need_cash > cash && need_cash > 1e-12 {
-        let scale = (cash / need_cash).max(0.0);
-        for (i, (bv, br)) in buy_vals.iter_mut().zip(buy_rates.iter_mut()).enumerate() {
-            if *bv > 0.0 {
-                *bv *= scale;
-                let adv_i = adv_row.and_then(|r| r.get(i).copied());
-                *br = effective_pseudo_rate(buy_rate, *bv, adv_i, slippage_model);
-            }
-        }
-        let need2: f64 = buy_vals
-            .iter()
-            .zip(buy_rates.iter())
-            .map(|(&bv, &br)| bv * (1.0 + br))
-            .sum();
-        if need2 > cash && need2 > 1e-12 {
-            let s2 = (cash / need2).max(0.0);
-            for bv in &mut buy_vals {
-                *bv *= s2;
-            }
-        }
-    }
-
-    let mut buy_val_sum = 0.0_f64;
-    let mut buy_fee_sum = 0.0_f64;
-    for (&bv, &br) in buy_vals.iter().zip(buy_rates.iter()) {
-        buy_val_sum += bv;
-        buy_fee_sum += bv * br;
-    }
-    let cash_after_buys = (cash - buy_val_sum - buy_fee_sum).max(0.0);
-
-    let mut sell_val_sum = 0.0_f64;
-    let mut sell_fee_sum = 0.0_f64;
-    let mut new_vals = vec![0.0_f64; n];
-    for (i, nv_dst) in new_vals.iter_mut().enumerate() {
-        let old_v = old_vals.get(i).copied().unwrap_or(0.0);
-        let tgt = target_vals.get(i).copied().unwrap_or(0.0).max(0.0);
-        let cs = can_sell.get(i).copied().unwrap_or(false);
-        let bv = buy_vals.get(i).copied().unwrap_or(0.0);
-        let sv = if cs && tgt < old_v { old_v - tgt } else { 0.0 };
-        if sv > 0.0 {
-            let adv_i = adv_row.and_then(|r| r.get(i).copied());
-            let r_s = effective_pseudo_rate(sell_rate, sv, adv_i, slippage_model);
-            sell_val_sum += sv;
-            sell_fee_sum += sv * r_s;
-        }
-        *nv_dst = (old_v - sv + bv).max(0.0);
-    }
-
-    let mut new_cash = cash_after_buys + (sell_val_sum - sell_fee_sum);
-    if new_cash.abs() < 1e-10 {
-        new_cash = 0.0;
-    }
-    (new_vals, new_cash, sell_val_sum + buy_val_sum)
-}
-
-/// Isolated brokerage commission vs statutory fee split for pseudo-production settlement (`AF-134`).
-#[derive(Debug, Clone, Copy)]
-pub struct PpFeeSplit {
-    pub buy_comm: f64,
-    pub sell_comm: f64,
-    pub buy_extra: f64,
-    pub sell_extra: f64,
-    pub min_commission: f64,
-    pub slippage_model: NavSlippageModel,
-}
-
-impl PpFeeSplit {
-    pub fn impact_rate(&self, notional: f64, adv: Option<f64>) -> f64 {
-        match self.slippage_model {
-            NavSlippageModel::Flat => 0.0,
-            NavSlippageModel::SqrtImpact {
-                impact_bps,
-                adv_floor,
-            } => {
-                if !notional.is_finite() || notional <= 0.0 || impact_bps <= 0.0 {
-                    return 0.0;
-                }
-                let denom = adv
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(adv_floor)
-                    .max(adv_floor.max(1e-12));
-                let part = (notional / denom).clamp(0.0, 1.0);
-                impact_bps * 1e-4 * part.sqrt()
-            }
-        }
-    }
-
-    pub fn fill_cost(&self, notional: f64, is_buy: bool, adv: Option<f64>) -> f64 {
-        let impact = self.impact_rate(notional, adv);
-        if is_buy {
-            compute_fill_cost(
-                notional,
-                true,
-                self.buy_comm,
-                self.buy_extra + impact,
-                self.min_commission,
-            )
-        } else {
-            compute_fill_cost(
-                notional,
-                false,
-                self.sell_comm,
-                self.sell_extra + impact,
-                self.min_commission,
-            )
-        }
-    }
-}
-
-/// Signed continuous rebalance for `run_pseudo_prod` (`AF-114`, `AF-119`, `AF-134`),
-/// matching `alfars-executor/src/nav_account.rs::settle_signed_continuous_rebalance`.
-#[allow(clippy::too_many_arguments)]
-pub fn settle_signed_continuous_pp(
-    shares: &mut [f64],
-    unit_px: &[f64],
-    old_vals: &[f64],
-    target_vals: &[f64],
-    can_buy: &[bool],
-    can_sell: &[bool],
-    cash: f64,
-    fee_split: PpFeeSplit,
-    adv_row: Option<&[f64]>,
-) -> (f64, f64) {
-    let mut new_cash = cash;
-    let mut total_traded = 0.0;
-    for (i, (((((sh, &upx), &old_v), &tgt_raw), &cb), &cs)) in shares
-        .iter_mut()
-        .zip(unit_px.iter())
-        .zip(old_vals.iter())
-        .zip(target_vals.iter())
-        .zip(can_buy.iter())
-        .zip(can_sell.iter())
-        .enumerate()
-    {
-        if !upx.is_finite() || upx <= 0.0 {
-            continue;
-        }
-        let mut tgt = tgt_raw;
-        if !cb {
-            tgt = tgt.min(old_v);
-        }
-        if !cs {
-            tgt = tgt.max(old_v);
-        }
-        let delta_val = tgt - old_v;
-        if delta_val.abs() <= 1e-12 {
-            continue;
-        }
-        let delta_shares = if tgt.abs() <= 1e-12 {
-            -*sh
-        } else {
-            delta_val / upx
-        };
-        if delta_shares.abs() <= 1e-12 {
-            continue;
-        }
-        let exec_delta_val = delta_shares * upx;
-        let notional = exec_delta_val.abs();
-        let is_buy = delta_shares > 0.0;
-        let adv_i = adv_row.and_then(|r| r.get(i).copied());
-        let fee = fee_split.fill_cost(notional, is_buy, adv_i);
-        *sh += delta_shares;
-        if sh.abs() < 1e-12 {
-            *sh = 0.0;
-        }
-        new_cash -= exec_delta_val + fee;
-        total_traded += notional;
-    }
-    if new_cash.abs() < 1e-10 {
-        new_cash = 0.0;
-    }
-    (new_cash, total_traded)
-}
-
-/// Signed integer-lot rebalance for `run_pseudo_prod` (`AF-114`, `AF-119`, `AF-134`),
-/// matching `alfars-executor/src/nav_account.rs::settle_signed_lot_rebalance_step`.
-#[allow(clippy::too_many_arguments)]
-pub fn settle_signed_lot_pp(
-    shares: &mut [f64],
-    unit_px: &[f64],
-    target_vals: &[f64],
-    can_buy: &[bool],
-    can_sell: &[bool],
-    cash: f64,
-    fee_split: PpFeeSplit,
-    lot_size: usize,
-    adv_row: Option<&[f64]>,
-    lot_rounding: LotRoundingPolicy,
-) -> (f64, f64) {
-    let lot = lot_size.max(1) as f64;
-    let mut new_cash = cash;
-    let mut total_traded = 0.0;
-    for (i, ((((sh, &upx), &tgt_val), &cb), &cs)) in shares
-        .iter_mut()
-        .zip(unit_px.iter())
-        .zip(target_vals.iter())
-        .zip(can_buy.iter())
-        .zip(can_sell.iter())
-        .enumerate()
-    {
-        if !upx.is_finite() || upx <= 0.0 {
-            continue;
-        }
-        let old_s = *sh;
-        let desired_shares = round_target_shares(tgt_val, upx, Some(lot), lot_rounding);
-        let mut delta_shares = desired_shares - old_s;
-        if !cb && delta_shares > 0.0 {
-            delta_shares = 0.0;
-        }
-        if !cs && delta_shares < 0.0 {
-            delta_shares = 0.0;
-        }
-        if delta_shares.abs() <= 1e-12 {
-            continue;
-        }
-        let exec_delta_val = delta_shares * upx;
-        let notional = exec_delta_val.abs();
-        let is_buy = delta_shares > 0.0;
-        let adv_i = adv_row.and_then(|r| r.get(i).copied());
-        let fee = fee_split.fill_cost(notional, is_buy, adv_i);
-        *sh = old_s + delta_shares;
-        if sh.abs() < 1e-12 {
-            *sh = 0.0;
-        }
-        new_cash -= exec_delta_val + fee;
-        total_traded += notional;
-    }
-    if new_cash.abs() < 1e-10 {
-        new_cash = 0.0;
-    }
-    (new_cash, total_traded)
-}
-
-/// Long-only continuous settlement with brokerage-only minimum commission (`AF-134`).
-#[allow(clippy::too_many_arguments)]
-pub fn settle_long_only_continuous_with_min_comm(
-    shares: &mut [f64],
-    unit_px: &[f64],
-    old_vals: &[f64],
-    target_vals: &[f64],
-    can_buy: &[bool],
-    can_sell: &[bool],
-    cash: f64,
-    fee_split: PpFeeSplit,
-    adv_row: Option<&[f64]>,
-    sell_before_buy: bool,
-) -> (f64, f64) {
-    let n = shares.len();
-    let mut new_cash = cash;
-    let mut total_traded = 0.0;
-    let mut new_vals = old_vals.to_vec();
-
-    let run_sells = |nv: &mut [f64], cur_cash: &mut f64, traded: &mut f64| {
-        for (i, (((nv_slot, &old_raw), &tgt_raw), &cs)) in nv
-            .iter_mut()
-            .zip(old_vals.iter())
-            .zip(target_vals.iter())
-            .zip(can_sell.iter())
-            .enumerate()
-        {
-            let old_v = old_raw.max(0.0);
-            let tgt = tgt_raw.max(0.0);
-            if cs && tgt < old_v {
-                let sv = old_v - tgt;
-                let adv_i = adv_row.and_then(|r| r.get(i).copied());
-                let fee = fee_split.fill_cost(sv, false, adv_i);
-                *cur_cash += sv - fee;
-                *traded += sv;
-                *nv_slot = tgt;
-            }
-        }
-    };
-
-    let run_buys = |nv: &mut [f64], cur_cash: &mut f64, traded: &mut f64| {
-        let mut buy_vals = vec![0.0_f64; n];
-        let mut need_cash = 0.0_f64;
-        let mut n_active_buys = 0usize;
-        for (i, (((bv_slot, &old_raw), &tgt_raw), &cb)) in buy_vals
-            .iter_mut()
-            .zip(old_vals.iter())
-            .zip(target_vals.iter())
-            .zip(can_buy.iter())
-            .enumerate()
-        {
-            let old_v = old_raw.max(0.0);
-            let tgt = tgt_raw.max(0.0);
-            if cb && tgt > old_v {
-                let bv = tgt - old_v;
-                let adv_i = adv_row.and_then(|r| r.get(i).copied());
-                let fee = fee_split.fill_cost(bv, true, adv_i);
-                *bv_slot = bv;
-                need_cash += bv + fee;
-                n_active_buys += 1;
-            }
-        }
-        let avail = cur_cash.max(0.0);
-        if need_cash > avail && need_cash > 1e-12 && n_active_buys > 0 {
-            for _ in 0..6 {
-                let total_out: f64 = buy_vals
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &bv)| bv > 1e-12)
-                    .map(|(i, &bv)| {
-                        let adv_i = adv_row.and_then(|r| r.get(i).copied());
-                        bv + fee_split.fill_cost(bv, true, adv_i)
-                    })
-                    .sum();
-                if total_out <= avail + 1e-9 || total_out <= 1e-12 {
-                    break;
-                }
-                let scale = (avail / total_out).clamp(0.0, 1.0) * 0.999999;
-                for bv in &mut buy_vals {
-                    *bv *= scale;
-                }
-            }
-        }
-        for (i, (&bv, nv_slot)) in buy_vals.iter().zip(nv.iter_mut()).enumerate() {
-            if bv > 1e-12 {
-                let adv_i = adv_row.and_then(|r| r.get(i).copied());
-                let fee = fee_split.fill_cost(bv, true, adv_i);
-                if bv + fee <= *cur_cash + 1e-6 {
-                    *cur_cash = (*cur_cash - bv - fee).max(0.0);
-                    *traded += bv;
-                    *nv_slot += bv;
-                }
-            }
-        }
-    };
-
-    if sell_before_buy {
-        run_sells(&mut new_vals, &mut new_cash, &mut total_traded);
-        run_buys(&mut new_vals, &mut new_cash, &mut total_traded);
-    } else {
-        run_buys(&mut new_vals, &mut new_cash, &mut total_traded);
-        run_sells(&mut new_vals, &mut new_cash, &mut total_traded);
-    }
-
-    for ((sh, &upx), &nv) in shares.iter_mut().zip(unit_px.iter()).zip(new_vals.iter()) {
-        if upx.is_finite() && upx > 0.0 {
-            *sh = (nv / upx).max(0.0);
-            if *sh < 1e-12 {
-                *sh = 0.0;
-            }
-        }
-    }
-    if new_cash.abs() < 1e-10 {
-        new_cash = 0.0;
-    }
-    (new_cash, total_traded)
-}
-
-/// Long-only integer-lot settlement with brokerage-only minimum commission (`AF-134`, `AF-152`),
-/// matching `alfars-executor/src/nav_account.rs::settle_lot_rebalance_step_with_fees`.
-#[allow(clippy::too_many_arguments)]
-pub fn settle_long_only_lot_with_min_comm(
-    shares: &mut [f64],
-    unit_px: &[f64],
-    target_vals: &[f64],
-    can_buy: &[bool],
-    can_sell: &[bool],
-    cash: f64,
-    fee_split: PpFeeSplit,
-    lot_size: usize,
-    adv_row: Option<&[f64]>,
-    lot_rounding: LotRoundingPolicy,
-    max_vals: Option<&[f64]>,
-    sell_before_buy: bool,
-) -> (f64, f64) {
-    let n = shares
-        .len()
-        .min(unit_px.len())
-        .min(target_vals.len())
-        .min(can_buy.len())
-        .min(can_sell.len());
-    let lot = lot_size.max(1) as f64;
-    let mut new_cash = cash;
-    let mut total_traded = 0.0;
-
-    let mut initial_pos_val = 0.0;
-    for (&s_i, &px) in shares.iter().zip(unit_px.iter()).take(n) {
-        if px.is_finite() && px > 0.0 && s_i > 1e-12 {
-            initial_pos_val += s_i * px;
-        }
-    }
-    let total_eq = (cash + initial_pos_val).max(1e-12);
-
-    let track_phase1_sells = !matches!(lot_rounding, LotRoundingPolicy::Floor);
-    let mut sold_in_phase1 = if track_phase1_sells {
-        vec![false; n]
-    } else {
-        Vec::new()
-    };
-    let mut bought_in_phase = if !sell_before_buy {
-        vec![false; n]
-    } else {
-        Vec::new()
-    };
-
-    let run_sells = |sh: &mut [f64],
-                     cur_cash: &mut f64,
-                     traded: &mut f64,
-                     sold_flags: &mut [bool],
-                     skip_bought: &[bool]| {
-        for (i, (((s_slot, &px), &tgt_raw), &sell_ok)) in sh
-            .iter_mut()
-            .zip(unit_px.iter())
-            .zip(target_vals.iter())
-            .zip(can_sell.iter())
-            .enumerate()
-            .take(n)
-        {
-            if skip_bought.get(i).copied().unwrap_or(false)
-                || !sell_ok
-                || !px.is_finite()
-                || px <= 0.0
-                || *s_slot <= 1e-12
-            {
-                continue;
-            }
-            let cur_val = *s_slot * px;
-            let tgt_val = tgt_raw.max(0.0);
-            if tgt_val >= cur_val {
-                continue;
-            }
-            let desired_sell_shares = (cur_val - tgt_val) / px;
-            let sell_shares = if tgt_val <= 1e-12 {
-                *s_slot
-            } else {
-                ((desired_sell_shares / lot).round() * lot).min(*s_slot)
-            };
-            if sell_shares <= 1e-12 {
-                continue;
-            }
-            let sv = sell_shares * px;
-            let adv_i = adv_row.and_then(|r| r.get(i).copied());
-            let fee = fee_split.fill_cost(sv, false, adv_i);
-            *s_slot = (*s_slot - sell_shares).max(0.0);
-            if *s_slot < 1e-12 {
-                *s_slot = 0.0;
-            }
-            if let Some(sold_slot) = sold_flags.get_mut(i) {
-                *sold_slot = true;
-            }
-            *cur_cash += sv - fee;
-            *traded += sv;
-        }
-    };
-
-    let run_buys = |sh: &mut [f64], cur_cash: &mut f64, traded: &mut f64, sold_flags: &[bool]| {
-        let mut buy_intents: Vec<(usize, f64)> = Vec::new();
-        let mut gross_need = 0.0;
-        for (i, (((&s_i, &px), &tgt_raw), &buy_ok)) in sh
-            .iter()
-            .zip(unit_px.iter())
-            .zip(target_vals.iter())
-            .zip(can_buy.iter())
-            .enumerate()
-            .take(n)
-        {
-            if !buy_ok || !px.is_finite() || px <= 0.0 {
-                continue;
-            }
-            if track_phase1_sells && sold_flags.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            let cur_val = s_i * px;
-            let tgt_val = tgt_raw.max(0.0);
-            if tgt_val <= cur_val {
-                continue;
-            }
-            let want_val = tgt_val - cur_val;
-            let adv_i = adv_row.and_then(|r| r.get(i).copied());
-            let want_fee = fee_split.fill_cost(want_val, true, adv_i);
-            gross_need += want_val + want_fee;
-            buy_intents.push((i, want_val));
-        }
-        let scale = if gross_need > *cur_cash && gross_need > 1e-12 {
-            (*cur_cash / gross_need).max(0.0)
-        } else {
-            1.0
-        };
-
-        let track_buys = matches!(lot_rounding, LotRoundingPolicy::GreedyTopup);
-        let mut bought_val = if track_buys { vec![0.0; n] } else { Vec::new() };
-        let mut bought_fee = if track_buys { vec![0.0; n] } else { Vec::new() };
-        let buy_base_rate = fee_split.buy_comm + fee_split.buy_extra;
-
-        for (i, want_val) in buy_intents {
-            let Some(&px) = unit_px.get(i) else {
-                continue;
-            };
-            let Some(s_slot) = sh.get_mut(i) else {
-                continue;
-            };
-            let scaled_val = want_val * scale;
-            let adv_i = adv_row.and_then(|r| r.get(i).copied());
-            let r_b = buy_base_rate + fee_split.impact_rate(scaled_val, adv_i);
-
-            let mut target_lots = match lot_rounding {
-                LotRoundingPolicy::Floor | LotRoundingPolicy::GreedyTopup => {
-                    (scaled_val / (px * lot)).floor()
-                }
-                LotRoundingPolicy::Nearest => (scaled_val / (px * lot)).round(),
-            };
-            if let Some(caps) = max_vals
-                && let Some(cap_lots) = max_lots_for_cap(*s_slot, px, lot, caps.get(i).copied())
-            {
-                target_lots = target_lots.min(cap_lots);
-            }
-
-            let max_lots_by_cash = (*cur_cash / (px * lot * (1.0 + r_b))).floor();
-            let mut lots = target_lots.min(max_lots_by_cash).max(0.0);
-            if lots < 1.0 {
-                continue;
-            }
-
-            while lots >= 1.0 {
-                let buy_shares = lots * lot;
-                let bv = buy_shares * px;
-                let fee = fee_split.fill_cost(bv, true, adv_i);
-                if bv + fee <= *cur_cash {
-                    *s_slot += buy_shares;
-                    *cur_cash -= bv + fee;
-                    *traded += bv;
-                    if track_buys {
-                        if let Some(slot) = bought_val.get_mut(i) {
-                            *slot = bv;
-                        }
-                        if let Some(slot) = bought_fee.get_mut(i) {
-                            *slot = fee;
-                        }
-                    }
-                    break;
-                }
-                lots -= 1.0;
-            }
-        }
-
-        if matches!(lot_rounding, LotRoundingPolicy::GreedyTopup) && *cur_cash > 0.0 {
-            loop {
-                let mut best: Option<(usize, f64, f64, f64, f64, f64)> = None;
-                for (i, ((((&s_i, &px), &tgt_val), &buy_ok), (&sold, (&bv_prev, &bf_prev)))) in sh
-                    .iter()
-                    .zip(unit_px.iter())
-                    .zip(target_vals.iter())
-                    .zip(can_buy.iter())
-                    .zip(
-                        sold_flags
-                            .iter()
-                            .zip(bought_val.iter().zip(bought_fee.iter())),
-                    )
-                    .enumerate()
-                    .take(n)
-                {
-                    if sold || !buy_ok {
-                        continue;
-                    }
-                    if !px.is_finite() || px <= 0.0 {
-                        continue;
-                    }
-                    if !tgt_val.is_finite() || tgt_val <= 0.0 {
-                        continue;
-                    }
-                    let cur_val = s_i * px;
-                    let deficit_w = tgt_val / total_eq - cur_val / total_eq;
-                    if deficit_w <= 1e-12 {
-                        continue;
-                    }
-
-                    let next_shares = s_i + lot;
-                    if let Some(caps) = max_vals {
-                        if let Some(cap) = caps.get(i).copied()
-                            && (cap.is_nan() || next_shares * px > cap + 1e-9)
-                        {
-                            continue;
-                        }
-                    } else {
-                        let max_shares = ((tgt_val / (px * lot)).floor() + 1.0) * lot;
-                        if next_shares > max_shares + 1e-9 {
-                            continue;
-                        }
-                    }
-
-                    let lot_val = lot * px;
-                    let adv_i = adv_row.and_then(|r| r.get(i).copied());
-                    let new_bv = bv_prev + lot_val;
-                    let new_fee = fee_split.fill_cost(new_bv, true, adv_i);
-                    let inc_fee = (new_fee - bf_prev).max(0.0);
-                    if lot_val + inc_fee > *cur_cash {
-                        continue;
-                    }
-
-                    let is_better = match best {
-                        None => true,
-                        Some((_, best_def, _, _, _, _)) => deficit_w > best_def,
-                    };
-                    if is_better {
-                        best = Some((i, deficit_w, lot_val, inc_fee, new_bv, new_fee));
-                    }
-                }
-
-                let Some((i, _, lot_val, inc_fee, new_bv, new_fee)) = best else {
-                    break;
-                };
-                if let Some(slot) = sh.get_mut(i) {
-                    *slot += lot;
-                }
-                if let Some(slot) = bought_val.get_mut(i) {
-                    *slot = new_bv;
-                }
-                if let Some(slot) = bought_fee.get_mut(i) {
-                    *slot = new_fee;
-                }
-                *cur_cash -= lot_val + inc_fee;
-                *traded += lot_val;
-            }
-        }
-    };
-
-    if sell_before_buy {
-        run_sells(
-            shares,
-            &mut new_cash,
-            &mut total_traded,
-            &mut sold_in_phase1,
-            &[],
-        );
-        run_buys(shares, &mut new_cash, &mut total_traded, &sold_in_phase1);
-    } else {
-        let pre_buy_shares = shares.to_vec();
-        run_buys(shares, &mut new_cash, &mut total_traded, &sold_in_phase1);
-        for (slot, (&before, &after)) in bought_in_phase
-            .iter_mut()
-            .zip(pre_buy_shares.iter().zip(shares.iter()))
-        {
-            if after > before + 1e-12 {
-                *slot = true;
-            }
-        }
-        run_sells(
-            shares,
-            &mut new_cash,
-            &mut total_traded,
-            &mut sold_in_phase1,
-            &bought_in_phase,
-        );
-    }
-
-    if new_cash.abs() < 1e-10 {
-        new_cash = 0.0;
-    }
-    (new_cash, total_traded)
-}
-
-// ---------------------------------------------------------------------------
-// Bounded Session-Level Pseudo-Prod Target-Weight LRU Cache (AF-125)
+// 5. Bounded Session-Level Pseudo-Prod Target-Weight LRU Cache (AF-125)
 // ---------------------------------------------------------------------------
 
 pub const PSEUDO_PROD_CACHE_CAPACITY: usize = 16;
@@ -4326,14 +3603,7 @@ pub fn run_pseudo_prod_pure(
 
     let fee_schedule_val = parse_fee_schedule(exec_spec.fee_schedule.as_deref())?;
     let limit_rule_val = parse_limit_rule(&exec_spec.limit_rule)?;
-    let eff_limit_rule = match limit_rule_val {
-        LimitRule::Auto => match fee_schedule_val {
-            FeeSchedule::CnCbPit => LimitRule::CnCbPit,
-            FeeSchedule::CnAsharePit => LimitRule::CnAsharePit,
-            FeeSchedule::Constant => LimitRule::ColumnsOnly,
-        },
-        other => other,
-    };
+    let eff_limit_rule = resolve_limit_rule_for_schedule(limit_rule_val, fee_schedule_val);
     let slippage_model = parse_slippage_model(
         &exec_spec.slippage_model,
         exec_spec.impact_bps,
@@ -4835,20 +4105,6 @@ pub fn run_pseudo_prod_pure(
         }
     }
 
-    let ashare_limit_thresholds = |symbol: &str, ymd: i64| -> (f64, f64) {
-        let code = symbol.split('.').next().unwrap_or(symbol);
-        if code.starts_with("688")
-            || code.starts_with("689")
-            || ((code.starts_with("300") || code.starts_with("301")) && ymd >= 20_200_824)
-        {
-            (1.198, 0.802)
-        } else if code.starts_with('8') || code.starts_with('4') || code.starts_with("920") {
-            (1.298, 0.702)
-        } else {
-            (1.098, 0.902)
-        }
-    };
-
     let mut drift_has_rebalanced = false;
     let mut drift_days_since_rebalance: usize = 0;
     let mut drift_prev_eligible: Vec<bool> = vec![false; n_syms];
@@ -5137,94 +4393,57 @@ pub fn run_pseudo_prod_pure(
                 .as_ref()
                 .and_then(|hm| hm.get(exec_off..exec_off + n_syms));
 
-            let mut can_buy = vec![false; n_syms];
-            let mut can_sell = vec![false; n_syms];
-            for i in 0..n_syms {
-                let px = exec_px_slice.get(i).copied().unwrap_or(f64::NAN);
-                let px_ok = px.is_finite() && px > 0.0;
-                let (cb, cs) = if !px_ok {
-                    (false, false)
-                } else if !exec_spec.tradable {
-                    (true, true)
-                } else {
-                    let vol_ok = vol_row_opt
-                        .and_then(|vr| vr.get(i).copied())
-                        .is_none_or(|v| v.is_finite() && v > 0.0);
-                    let trad_ok = trad_row_opt
-                        .and_then(|tr| tr.get(i).copied())
-                        .is_none_or(|v| !v.is_finite() || v != 0.0);
-                    let susp_ok = susp_row_opt
-                        .and_then(|sr| sr.get(i).copied())
-                        .is_none_or(|v| !v.is_finite() || v == 0.0);
-                    let base_ok = vol_ok && trad_ok && susp_ok;
-                    if !base_ok {
-                        (false, false)
-                    } else if eff_limit_rule == LimitRule::None {
-                        (true, true)
-                    } else {
-                        let col_up = up_row_opt
-                            .and_then(|ur| ur.get(i).copied())
-                            .is_some_and(|u| u.is_finite() && u > 0.0 && px >= u - 1e-6);
-                        let col_dn = dn_row_opt
-                            .and_then(|dr| dr.get(i).copied())
-                            .is_some_and(|d| d.is_finite() && d > 0.0 && px <= d + 1e-6);
-                        let (pit_up, pit_dn) = if !col_up && !col_dn {
-                            let pc = px_prev.get(i).copied().unwrap_or(0.0);
-                            if pc.is_finite() && pc > 0.0 {
-                                let thresholds = match eff_limit_rule {
-                                    LimitRule::CnCbPit => {
-                                        if exec_ymd >= 20_220_801 {
-                                            Some((1.198, 0.802))
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    LimitRule::CnAsharePit => {
-                                        let sym =
-                                            canon_symbols.get(i).map(String::as_str).unwrap_or("");
-                                        Some(ashare_limit_thresholds(sym, exec_ymd))
-                                    }
-                                    _ => None,
-                                };
-                                if let Some((up_th, dn_th)) = thresholds {
-                                    let is_up = if exec_field == "vwap" {
-                                        low_row_opt
-                                            .and_then(|lr| lr.get(i).copied())
-                                            .filter(|v| v.is_finite() && *v > 0.0)
-                                            .unwrap_or(px)
-                                            >= pc * up_th
-                                    } else {
-                                        px >= pc * up_th
-                                    };
-                                    let is_dn = if exec_field == "vwap" {
-                                        high_row_opt
-                                            .and_then(|hr| hr.get(i).copied())
-                                            .filter(|v| v.is_finite() && *v > 0.0)
-                                            .unwrap_or(px)
-                                            <= pc * dn_th
-                                    } else {
-                                        px <= pc * dn_th
-                                    };
-                                    (is_up, is_dn)
-                                } else {
-                                    (false, false)
-                                }
-                            } else {
-                                (false, false)
-                            }
+            let panel_exec_kind = match exec_field {
+                "open" => PanelExecutionPriceKind::Open,
+                "close" => PanelExecutionPriceKind::Close,
+                _ => PanelExecutionPriceKind::Vwap,
+            };
+            let day_states = if exec_spec.tradable {
+                evaluate_panel_tradability(&PanelTradabilityInput {
+                    n_dates: 1,
+                    n_assets: n_syms,
+                    date_ymds: &[exec_ymd],
+                    symbols: &canon_symbols,
+                    close: None,
+                    exec_price: exec_px_slice,
+                    raw_exec_price: Some(exec_px_slice),
+                    volume: vol_row_opt,
+                    is_suspended: susp_row_opt,
+                    tradable_flag: trad_row_opt,
+                    up_limit: up_row_opt,
+                    down_limit: dn_row_opt,
+                    prev_close: Some(&px_prev),
+                    high: high_row_opt,
+                    low: low_row_opt,
+                    execution_kind: panel_exec_kind,
+                    effective_limit_rule: eff_limit_rule,
+                    vwap_fallback_to_exec: true,
+                })
+                .ok_or_else(|| {
+                    LabError::Internal("run_pseudo_prod panel tradability shape mismatch".into())
+                })?
+            } else {
+                exec_px_slice
+                    .iter()
+                    .map(|&px| {
+                        if px.is_finite() && px > 0.0 {
+                            TradableState::Normal
                         } else {
-                            (false, false)
-                        };
-                        (!(col_up || pit_up), !(col_dn || pit_dn))
-                    }
-                };
-                if let Some(slot) = can_buy.get_mut(i) {
-                    *slot = cb;
-                }
-                if let Some(slot) = can_sell.get_mut(i) {
-                    *slot = cs;
-                }
-            }
+                            TradableState::Suspended
+                        }
+                    })
+                    .collect()
+            };
+            let can_buy: Vec<bool> = day_states
+                .iter()
+                .copied()
+                .map(tradable_state_can_buy)
+                .collect();
+            let can_sell: Vec<bool> = day_states
+                .iter()
+                .copied()
+                .map(tradable_state_can_sell)
+                .collect();
             let exec_val: ValuationSummary = mark_to_market_into(
                 cash,
                 &shares,
@@ -5279,8 +4498,6 @@ pub fn run_pseudo_prod_pure(
                     .and_then(|dc| dc.get(t_exec))
                     .copied()
                     .unwrap_or(base_cost);
-                let buy_rate = cost_t.buy_fee + cost_t.buy_slippage;
-                let sell_rate = cost_t.sell_fee + cost_t.sell_slippage;
                 let exec_civil = Date::try_from(*exec_date)
                     .map_err(|_| invalid_arg("run_pseudo_prod exec_date out of range"))?;
                 let split = resolve_commission_and_extra_rates(
@@ -5290,14 +4507,11 @@ pub fn run_pseudo_prod_pure(
                     None,
                     None,
                 );
-                let fee_split = PpFeeSplit {
-                    buy_comm: split.buy_commission_rate,
-                    sell_comm: split.sell_commission_rate,
-                    buy_extra: split.buy_extra_rate,
-                    sell_extra: split.sell_extra_rate,
-                    min_commission: exec_spec.min_commission,
+                let fee_params = NavFeeParams::from_commission_and_extra(
+                    split,
+                    exec_spec.min_commission,
                     slippage_model,
-                };
+                );
 
                 let unit_px: Vec<f64> = exec_px_slice
                     .iter()
@@ -5348,20 +4562,20 @@ pub fn run_pseudo_prod_pure(
                     day_res.total_traded_notional
                 } else if day_allow_short {
                     if let Some(lot) = eff_lot_size {
-                        let (new_cash, traded) = settle_signed_lot_pp(
+                        let settled = settle_signed_lot_rebalance_step(
                             &mut shares,
                             &unit_px,
                             &target_vals,
                             &can_buy,
                             &can_sell,
                             cash,
-                            fee_split,
+                            fee_params,
                             lot,
                             adv_row_opt,
                             lot_rounding_policy,
                         );
-                        cash = new_cash;
-                        traded
+                        cash = settled.new_cash;
+                        settled.total_traded
                     } else {
                         let mut old_vals = vec![0.0_f64; n_syms];
                         for ((&upx, &sh), ov_dst) in
@@ -5371,7 +4585,7 @@ pub fn run_pseudo_prod_pure(
                                 *ov_dst = sh * upx;
                             }
                         }
-                        let (new_cash, traded) = settle_signed_continuous_pp(
+                        let settled = settle_signed_continuous_rebalance(
                             &mut shares,
                             &unit_px,
                             &old_vals,
@@ -5379,83 +4593,29 @@ pub fn run_pseudo_prod_pure(
                             &can_buy,
                             &can_sell,
                             cash,
-                            fee_split,
+                            fee_params,
                             adv_row_opt,
-                        );
-                        cash = new_cash;
-                        traded
-                    }
-                } else if let Some(lot) = eff_lot_size {
-                    if exec_spec.min_commission > 0.0 {
-                        let (new_cash, traded) = settle_long_only_lot_with_min_comm(
-                            &mut shares,
-                            &unit_px,
-                            &target_vals,
-                            &can_buy,
-                            &can_sell,
-                            cash,
-                            fee_split,
-                            lot,
-                            adv_row_opt,
-                            lot_rounding_policy,
-                            max_vals.as_deref(),
-                            req.sell_before_buy,
-                        );
-                        cash = new_cash;
-                        traded
-                    } else if req.sell_before_buy {
-                        let settled = settle_lot_rebalance_step(
-                            &mut shares,
-                            &unit_px,
-                            &target_vals,
-                            &can_buy,
-                            &can_sell,
-                            cash,
-                            buy_rate,
-                            sell_rate,
-                            lot,
-                            adv_row_opt,
-                            slippage_model,
-                            lot_rounding_policy,
-                            max_vals.as_deref(),
                         );
                         cash = settled.new_cash;
                         settled.total_traded
-                    } else {
-                        let no_flags = vec![false; n_syms];
-                        let buy_phase = settle_lot_rebalance_step(
-                            &mut shares,
-                            &unit_px,
-                            &target_vals,
-                            &can_buy,
-                            &no_flags,
-                            cash,
-                            buy_rate,
-                            sell_rate,
-                            lot,
-                            adv_row_opt,
-                            slippage_model,
-                            lot_rounding_policy,
-                            max_vals.as_deref(),
-                        );
-                        let sell_phase = settle_lot_rebalance_step(
-                            &mut shares,
-                            &unit_px,
-                            &target_vals,
-                            &no_flags,
-                            &can_sell,
-                            buy_phase.new_cash,
-                            buy_rate,
-                            sell_rate,
-                            lot,
-                            adv_row_opt,
-                            slippage_model,
-                            lot_rounding_policy,
-                            max_vals.as_deref(),
-                        );
-                        cash = sell_phase.new_cash;
-                        buy_phase.total_traded + sell_phase.total_traded
                     }
+                } else if let Some(lot) = eff_lot_size {
+                    let settled = settle_lot_rebalance_step_with_fees(
+                        &mut shares,
+                        &unit_px,
+                        &target_vals,
+                        &can_buy,
+                        &can_sell,
+                        cash,
+                        fee_params,
+                        lot,
+                        adv_row_opt,
+                        lot_rounding_policy,
+                        max_vals.as_deref(),
+                        req.sell_before_buy,
+                    );
+                    cash = settled.new_cash;
+                    settled.total_traded
                 } else {
                     let mut old_vals = vec![0.0_f64; n_syms];
                     for ((&upx, &sh), ov_dst) in
@@ -5465,58 +4625,30 @@ pub fn run_pseudo_prod_pure(
                             *ov_dst = sh * upx;
                         }
                     }
-                    if exec_spec.min_commission > 0.0 {
-                        let (new_cash, traded) = settle_long_only_continuous_with_min_comm(
-                            &mut shares,
-                            &unit_px,
-                            &old_vals,
-                            &target_vals,
-                            &can_buy,
-                            &can_sell,
-                            cash,
-                            fee_split,
-                            adv_row_opt,
-                            req.sell_before_buy,
-                        );
-                        cash = new_cash;
-                        traded
-                    } else {
-                        let (new_vals, new_cash, total_traded) = if req.sell_before_buy {
-                            let settled = settle_continuous_rebalance(
-                                &old_vals,
-                                &target_vals,
-                                &can_buy,
-                                &can_sell,
-                                cash,
-                                buy_rate,
-                                sell_rate,
-                                adv_row_opt,
-                                slippage_model,
-                            );
-                            (settled.new_vals, settled.new_cash, settled.total_traded)
-                        } else {
-                            settle_continuous_buy_then_sell(
-                                &old_vals,
-                                &target_vals,
-                                &can_buy,
-                                &can_sell,
-                                cash,
-                                buy_rate,
-                                sell_rate,
-                                adv_row_opt,
-                                slippage_model,
-                            )
-                        };
-                        for ((&upx, &nv), sh_dst) in
-                            unit_px.iter().zip(new_vals.iter()).zip(shares.iter_mut())
-                        {
-                            if upx.is_finite() && upx > 0.0 {
-                                *sh_dst = (nv / upx).max(0.0);
+                    let settled = settle_continuous_rebalance_with_fees(
+                        &old_vals,
+                        &target_vals,
+                        &can_buy,
+                        &can_sell,
+                        cash,
+                        fee_params,
+                        adv_row_opt,
+                        req.sell_before_buy,
+                    );
+                    for ((&upx, &nv), sh_dst) in unit_px
+                        .iter()
+                        .zip(settled.new_vals.iter())
+                        .zip(shares.iter_mut())
+                    {
+                        if upx.is_finite() && upx > 0.0 {
+                            *sh_dst = (nv / upx).max(0.0);
+                            if *sh_dst < 1e-12 {
+                                *sh_dst = 0.0;
                             }
                         }
-                        cash = new_cash;
-                        total_traded
                     }
+                    cash = settled.new_cash;
+                    settled.total_traded
                 }
             }
         };

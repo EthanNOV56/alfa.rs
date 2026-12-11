@@ -870,15 +870,11 @@ pub(super) fn extract_tearsheet_data(
 
 pub(super) fn parse_fee_schedule(
     fee_schedule: Option<&str>,
-) -> PyResult<alfars_lab::t2_weights::FeeSchedule> {
-    match fee_schedule {
-        None | Some("constant") => Ok(alfars_lab::t2_weights::FeeSchedule::Constant),
-        Some("cn_ashare_pit") => Ok(alfars_lab::t2_weights::FeeSchedule::CnAsharePit),
-        Some("cn_cb_pit") => Ok(alfars_lab::t2_weights::FeeSchedule::CnCbPit),
-        Some(other) => Err(PyValueError::new_err(format!(
-            "unknown fee_schedule {other:?} (expected None, 'constant', 'cn_ashare_pit', or 'cn_cb_pit')"
-        ))),
-    }
+) -> PyResult<alfars_executor::FeeSchedule> {
+    alfars_executor::FeeSchedule::parse(fee_schedule).map_err(|err| match err {
+        alfars_executor::ExecError::InvalidCost(msg) => PyValueError::new_err(msg),
+        other => PyValueError::new_err(other.to_string()),
+    })
 }
 
 pub(super) fn parse_warmup_arg(warmup: Option<&Bound<'_, PyAny>>) -> PyResult<(usize, bool)> {
@@ -1559,17 +1555,12 @@ pub(super) fn parse_explicit_sizing(s: &str) -> PyResult<alfars_lab::t2_weights:
     }
 }
 
-pub(super) fn parse_limit_rule(s: &str) -> PyResult<alfars_lab::t2_weights::LimitRule> {
-    match s {
-        "auto" => Ok(alfars_lab::t2_weights::LimitRule::Auto),
-        "columns_only" => Ok(alfars_lab::t2_weights::LimitRule::ColumnsOnly),
-        "cn_cb_pit" => Ok(alfars_lab::t2_weights::LimitRule::CnCbPit),
-        "cn_ashare_pit" => Ok(alfars_lab::t2_weights::LimitRule::CnAsharePit),
-        "none" => Ok(alfars_lab::t2_weights::LimitRule::None),
-        other => Err(PyValueError::new_err(format!(
-            "unknown limit_rule {other:?} (expected 'auto', 'columns_only', 'cn_cb_pit', 'cn_ashare_pit', or 'none')"
-        ))),
-    }
+pub(super) fn parse_limit_rule(s: &str) -> PyResult<alfars_executor::LimitRule> {
+    alfars_executor::LimitRule::parse(s).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "unknown limit_rule {s:?} (expected 'auto', 'columns_only', 'cn_cb_pit', 'cn_ashare_pit', or 'none')"
+        ))
+    })
 }
 
 pub(super) fn parse_slippage_model(
