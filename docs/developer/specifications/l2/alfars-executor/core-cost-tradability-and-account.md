@@ -252,8 +252,9 @@ pub const fn resolve_effective_limit_rule(rule: LimitRule, auto_default: LimitRu
 }
 
 /// Exact PIT CN A-share board price-limit ratio thresholds `(up_ratio, down_ratio)`
-/// including the `0.002` rounding tolerance band.
-pub fn ashare_board_limit_thresholds(symbol: &str, ymd: i64) -> (f64, f64) {
+/// including the `0.002` rounding tolerance band (module-private helper invoked by
+/// `evaluate_panel_tradability`; tightened from `pub` in Stage 2 under Caller-First rules).
+fn ashare_board_limit_thresholds(symbol: &str, ymd: i64) -> (f64, f64) {
     let code = symbol.split('.').next().unwrap_or(symbol);
     if code.starts_with("688")
         || code.starts_with("689")
@@ -268,8 +269,9 @@ pub fn ashare_board_limit_thresholds(symbol: &str, ymd: i64) -> (f64, f64) {
 }
 
 /// Exact PIT CN convertible-bond daily price-limit ratio thresholds (`None` prior to
-/// `2022-08-01`; `Some((1.198, 0.802))` on and after `2022-08-01`).
-pub const fn cn_cb_pit_limit_thresholds(ymd: i64) -> Option<(f64, f64)> {
+/// `2022-08-01`; `Some((1.198, 0.802))` on and after `2022-08-01`; module-private helper
+/// invoked by `evaluate_panel_tradability`).
+const fn cn_cb_pit_limit_thresholds(ymd: i64) -> Option<(f64, f64)> {
     if ymd >= 20_220_801 {
         Some((1.198, 0.802))
     } else {
@@ -329,7 +331,7 @@ Evaluated strictly top-to-bottom per cell `(t, i)` at `idx = t * n_assets + i`:
 | `decode_tradable_state_u8` | `crates/alfars-lab/src/t2_weights.rs` (`decode_states`), `crates/alfars-py` Stage 3 `simulate_nav_backtest` |
 | `LimitRule`, `LimitRule::parse` | `crates/alfars-lab/src/t2_weights.rs:105,152,1319,2633,2689`, `crates/alfars-lab/src/pipeline_runner.rs:569,4330,4398`, `crates/alfars-py/src/conversions.rs:1562`, `crates/alfars-py/src/reports.rs` (Stage 3 `ExecutionSpec` validation) |
 | `resolve_effective_limit_rule` | `crates/alfars-executor/src/nav_account.rs` (`resolve_limit_rule_for_schedule`), `crates/alfars-executor/tests/public_api_contract.rs` |
-| `ashare_board_limit_thresholds`, `cn_cb_pit_limit_thresholds` | `evaluate_panel_tradability`, `crates/alfars-lab/src/t2_weights.rs:1776–1784` (replaced), `crates/alfars-lab/src/pipeline_runner.rs:4838–4850,5175–5186` (replaced) |
+| `ashare_board_limit_thresholds`, `cn_cb_pit_limit_thresholds` *(private in `tradability.rs`)* | Internal helpers invoked exclusively by `evaluate_panel_tradability` (replacing duplicated logic in `alfars-lab/src/t2_weights.rs` and `alfars-lab/src/pipeline_runner.rs`) |
 | `PanelExecutionPriceKind`, `PanelTradabilityInput`, `evaluate_panel_tradability`, `bar_availability_states` | `crates/alfars-lab/src/t2_weights.rs:1595,1718–1818` (`build_market`, replacing `~100` inline LOC), `crates/alfars-lab/src/pipeline_runner.rs:5140–5227` (`run_pseudo_prod`, replacing `~88` inline LOC) |
 
 ---
@@ -903,7 +905,7 @@ pub fn compound_nav(ret: &[f64]) -> Vec<f64>;
 `crates/alfars-executor/src/lib.rs` exports **ONLY** the 8 core modules (`pub mod error; pub mod tradability; pub mod cost; pub mod account; pub mod nav_account; pub mod intraday; pub mod t1; #[cfg(feature = "gpu")] pub mod gpu_t1;`), the policy-quarantined `pub mod legacy;` sink (**zero** `pub use legacy::*` root re-exports), and caller-backed core/L0b root re-exports:
 
 - From `error`: `ExecError`
-- From `tradability`: `LimitRule`, `PanelExecutionPriceKind`, `PanelTradabilityInput`, `TradableState`, `ashare_board_limit_thresholds`, `bar_availability_states`, `cn_cb_pit_limit_thresholds`, `decode_tradable_state_u8`, `evaluate_panel_tradability`, `resolve_effective_limit_rule`, `tradable_state_can_buy`, `tradable_state_can_sell`
+- From `tradability`: `LimitRule`, `PanelExecutionPriceKind`, `PanelTradabilityInput`, `TradableState`, `bar_availability_states`, `decode_tradable_state_u8`, `evaluate_panel_tradability`, `resolve_effective_limit_rule`, `tradable_state_can_buy`, `tradable_state_can_sell` *(with `ashare_board_limit_thresholds` and `cn_cb_pit_limit_thresholds` kept private inside `tradability.rs`)*
 - From `cost`: `CommissionAndExtraRates`, `CostConfig`, `CostModelId`, `FactorCostProfile`, `FeeSchedule`, `MatrixCostDecl`, `NavFeeParams`, `NavSlippageModel`, `T1CostDecl`, `cn_ashare_pit_cost`, `cn_ashare_pit_cost_sided`, `cn_ashare_pit_statutory_rates`, `cn_cb_pit_cost`, `cn_cb_pit_cost_sided`, `compute_fill_cost`, `resolve_commission_and_extra_rates`, `resolve_daily_costs`
 - From `account`: `Account`, `AccountId`, `AccountSnapshot`, `AccountState`, `CashBook`, `PositionBook`, `PositionLot`, `TieredAccountSnapshot`
 - From `nav_account`: `ContinuousSettlement`, `LotRoundingPolicy`, `LotSettlement`, `NavAccountConfig`, `NavAccountOutput`, `RebalanceSchedule`, `resolve_limit_rule_for_schedule`, `run_nav_account_closed_loop`, `run_nav_account_weights`, `settle_continuous_rebalance`, `settle_continuous_rebalance_with_fees`, `settle_lot_rebalance_step`, `settle_lot_rebalance_step_with_fees`, `settle_signed_continuous_rebalance`, `settle_signed_lot_rebalance_step`

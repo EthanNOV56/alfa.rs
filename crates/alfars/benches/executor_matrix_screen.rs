@@ -27,8 +27,8 @@
 //! serial algorithm are NOT the bottleneck; the plane form was the slow
 //! one (numpy materializes intermediate planes per op, ~8 plane passes
 //! even fused; the serial Rust kernel fuses everything into one streaming
-//! pass). Cross-check script: `scripts/numpy_t1_kernel_crosscheck.py`
-//! (recompute: `.venv/bin/python scripts/numpy_t1_kernel_crosscheck.py`).
+//! pass). Independent pure-NumPy parity is maintained in
+//! `py-alfars/tests/oracles/t1_backtest_oracle.py`.
 //!
 //! Verdict: the kernel is memory-bound, not FP-bound. The plane form pays
 //! 2×n×assets f64 plane writes + re-reads (16 MB round-trip at this scale)
@@ -127,7 +127,10 @@ struct RefNav {
     freeze_events: Vec<RefFreezeEvent>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Scalar reference mirrors t1_nav_flat_core parameter list for bitwise benchmark parity"
+)]
 fn t1_nav_flat_scalar_reference(
     weights: &[f64],
     closes: &[f64],
@@ -255,7 +258,10 @@ struct T1Lane {
 /// auto-vectorizes (selects only — never 0/1 multiplication — so a NaN
 /// lane blends to exactly 0.0).
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Branch-free SIMD lane kernel accepts explicit per-cell inputs to avoid struct packing overhead"
+)]
 fn t1_lane(
     target: f64,
     holding: f64,
@@ -338,7 +344,10 @@ fn t1_day_violation(
 /// per-day reduction serial asset-ascending (A-01 fixed order); freeze
 /// events extracted from the mask plane afterwards. Bitwise identical to
 /// the scalar reference (asserted in `check_parity`).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Plane SIMD reference mirrors t1_nav_flat_core parameter list for bitwise benchmark parity"
+)]
 fn t1_nav_flat_plane_simd(
     weights: &[f64],
     closes: &[f64],

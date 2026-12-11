@@ -162,7 +162,9 @@ from ._core import (
     WatchdogReport,
     blend_sleeves,
     estimate_covariance,
+    evaluate_t1_nav,
     plan_portfolio_rebalance,
+    simulate_nav_backtest,
     solve_kkt,
 )
 from ._core import __version__ as __version__
@@ -200,5 +202,5 @@ __all__ = [
     "StratPreparation", "StratPreview", "StratResearchBacktest", "StrategyLedgerReport", "SynthesizeConfig",
     "TableJoin", "TableSource", "TaskGraph", "TaskSpec", "Tearsheet", "TelemetryEvent",
     "TrialLedgerConfig", "TruncationAuditReport", "UniverseDefinition", "UniverseSpec", "WatchdogReport",
-    "blend_sleeves", "estimate_covariance", "plan_portfolio_rebalance", "solve_kkt",
+    "blend_sleeves", "estimate_covariance", "evaluate_t1_nav", "plan_portfolio_rebalance", "simulate_nav_backtest", "solve_kkt",
 ]

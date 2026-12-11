@@ -11,6 +11,7 @@ use super::tasks::{PyRetryPolicy, PyTaskSpec};
 
 use super::conversions::*;
 
+/// Completed backtest execution record exposing NAV, returns, fills, daily snapshots, and residuals.
 #[pyclass(name = "BacktestRunRecord", from_py_object)]
 #[derive(Clone)]
 pub struct PyBacktestRunRecord {
@@ -218,11 +219,28 @@ impl PyBacktestRunRecord {
             )),
         }
     }
+    fn __repr__(&self) -> String {
+        let fp = self.deterministic_fingerprint();
+        let short_fp = &fp[..fp.len().min(12)];
+        match &self.inner {
+            PyBacktestRunRecordInner::Legacy(value) => format!(
+                "BacktestRunRecord(kind='legacy', n_days={}, fills_count={}, fingerprint='{short_fp}')",
+                value.nav.len(),
+                value.fills_count,
+            ),
+            PyBacktestRunRecordInner::Account(value) => format!(
+                "BacktestRunRecord(kind='account', n_days={}, fills_count={}, id='{short_fp}')",
+                value.daily().len(),
+                value.fills().len(),
+            ),
+        }
+    }
 }
 
 type PyValuationMarkEntry = (u64, f64, f64, Py<PyDate>, String, String);
 type PyResidualDisposition = (String, Option<Py<PyDate>>, Option<String>, Option<f64>);
 
+/// Single executed fill record from a T3 account backtest run.
 #[pyclass(name = "BacktestFill", from_py_object)]
 #[derive(Clone)]
 pub struct PyBacktestFill {
@@ -283,8 +301,19 @@ impl PyBacktestFill {
     fn split_residual_quantity(&self) -> f64 {
         self.inner.split_residual_quantity
     }
+    fn __repr__(&self) -> String {
+        format!(
+            "BacktestFill(date='{}', instrument={}, filled_qty={}, fill_price={}, total_cost={})",
+            fmt_trading_day(&self.inner.date),
+            self.inner.instrument.as_u64(),
+            self.inner.filled_quantity,
+            self.inner.fill_price,
+            self.inner.total_cost,
+        )
+    }
 }
 
+/// Daily end-of-day account cash, NAV, positions, and valuation-mark snapshot from a T3 backtest.
 #[pyclass(name = "BacktestDailySnapshot", from_py_object)]
 #[derive(Clone)]
 pub struct PyBacktestDailySnapshot {
@@ -350,8 +379,18 @@ impl PyBacktestDailySnapshot {
     fn deterministic_fingerprint(&self) -> String {
         self.inner.deterministic_fingerprint.clone()
     }
+    fn __repr__(&self) -> String {
+        format!(
+            "BacktestDailySnapshot(date='{}', nav={}, cash={}, n_positions={})",
+            fmt_trading_day(&self.inner.date),
+            self.inner.nav,
+            self.inner.cash,
+            self.inner.positions.len(),
+        )
+    }
 }
 
+/// Unfilled order residual event and disposition recorded during a T3 account backtest.
 #[pyclass(name = "BacktestResidual", from_py_object)]
 #[derive(Clone)]
 pub struct PyBacktestResidual {
@@ -410,35 +449,74 @@ impl PyBacktestResidual {
             }
         }
     }
+    fn __repr__(&self) -> String {
+        format!(
+            "BacktestResidual(date='{}', instrument={}, residual_qty={}, reason='{:?}')",
+            fmt_trading_day(&self.inner.date),
+            self.inner.instrument.as_u64(),
+            self.inner.residual_quantity,
+            self.inner.reason,
+        )
+    }
 }
 
+/// Bar-execution runtime configuration (`capital` and `bar_form`).
 #[pyclass(name = "ExecConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyExecConfig {
     pub inner: serde_json::Value,
+    capital: f64,
+    bar_form: String,
 }
 
 #[pymethods]
 impl PyExecConfig {
     #[new]
     fn new(capital: f64, bar_form: String) -> PyResult<Self> {
+        if !capital.is_finite() || capital <= 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "capital must be finite and > 0.0 (got {capital})"
+            )));
+        }
         if bar_form != "matrix_screen" && bar_form != "faithful" {
             return Err(PyValueError::new_err(
                 "bar_form must be matrix_screen|faithful",
             ));
         }
+        let wire_form = if bar_form == "faithful" {
+            "Faithful"
+        } else {
+            "MatrixScreen"
+        };
         Ok(Self {
             inner: serde_json::json!({
                 "capital": capital,
-                "bar_form": if bar_form == "faithful" { "Faithful" } else { "MatrixScreen" },
+                "bar_form": wire_form,
             }),
+            capital,
+            bar_form,
         })
+    }
+    #[getter]
+    fn capital(&self) -> f64 {
+        self.capital
+    }
+    #[getter]
+    fn bar_form(&self) -> &str {
+        &self.bar_form
     }
     fn to_json(&self) -> String {
         self.inner.to_string()
     }
+    fn __repr__(&self) -> String {
+        format!(
+            "ExecConfig(capital={}, bar_form={:?})",
+            self.capital, self.bar_form
+        )
+    }
 }
 
+/// Owner-backed T3 daily account backtest configuration.
 #[pyclass(name = "BacktestConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyBacktestConfig {
@@ -449,7 +527,10 @@ pub struct PyBacktestConfig {
 impl PyBacktestConfig {
     #[new]
     #[pyo3(signature=(books, window, research_cutoff, market_dataset, rule_catalog, initial_cash, commission_rate, minimum_commission, fixed_fee_per_execution_event, sell_stamp_rate, impact, adverse_bps, half_spread_bps, kappa, volatility_ewma_span, minimum_rebalance_notional, maximum_participation, *, max_task_allocation_bytes, max_dates=4096, max_assets=10000, max_cells=40960000, max_fills=40960000, max_artifact_bytes=1073741824))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor exposes the full T3 AccountBacktestRequest keyword surface"
+    )]
     fn new(
         books: Vec<PyBook>,
         window: &Bound<'_, PyTuple>,
@@ -581,8 +662,18 @@ impl PyBacktestConfig {
             vec![],
         )
     }
+    fn __repr__(&self) -> String {
+        format!(
+            "BacktestConfig(n_books={}, window=('{}', '{}'), initial_cash={})",
+            self.inner.ordered_opt_runs.len(),
+            fmt_date(self.inner.window.start()),
+            fmt_date(self.inner.window.end()),
+            self.inner.initial_cash,
+        )
+    }
 }
 
+/// Execution reconciliation task configuration bound to a non-empty `plan_id`.
 #[pyclass(name = "ReconcileConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyReconcileConfig {
@@ -592,8 +683,15 @@ pub struct PyReconcileConfig {
 #[pymethods]
 impl PyReconcileConfig {
     #[new]
-    fn new(plan_id: String) -> Self {
-        Self { plan_id }
+    fn new(plan_id: String) -> PyResult<Self> {
+        if plan_id.trim().is_empty() {
+            return Err(PyValueError::new_err("plan_id must be non-empty"));
+        }
+        Ok(Self { plan_id })
+    }
+    #[getter]
+    fn plan_id(&self) -> &str {
+        &self.plan_id
     }
     fn to_spec(&self) -> PyResult<PyTaskSpec> {
         let plan_json = serde_json::json!({"plan_id": self.plan_id}).to_string();
@@ -612,8 +710,12 @@ impl PyReconcileConfig {
             vec![],
         )
     }
+    fn __repr__(&self) -> String {
+        format!("ReconcileConfig(plan_id={:?})", self.plan_id)
+    }
 }
 
+/// Execution reconciliation summary comparing expected vs. realized fill quantities and slippage.
 #[pyclass(name = "ExecutionReconcileReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyExecutionReconcileReport {
@@ -646,8 +748,15 @@ impl PyExecutionReconcileReport {
     fn deviation(&self) -> f64 {
         self.inner.deviation
     }
+    fn __repr__(&self) -> String {
+        format!(
+            "ExecutionReconcileReport(plan_id={:?}, fill_rate={:.4}, slippage_bps={:.2}, deviation={:.4})",
+            self.inner.plan_id, self.inner.fill_rate, self.inner.slippage_bps, self.inner.deviation,
+        )
+    }
 }
 
+/// Stateful paper-trading execution session handle emitting simulated fills until closed.
 #[pyclass(name = "PaperSession")]
 pub struct PyPaperSession {
     pub inner: Option<alfars_lab::PaperSession>,
@@ -680,8 +789,18 @@ impl PyPaperSession {
             inner: session.close(),
         })
     }
+    fn __repr__(&self) -> String {
+        match &self.inner {
+            Some(session) => format!(
+                "PaperSession(status='open', n_fills={})",
+                session.fills().len()
+            ),
+            None => "PaperSession(status='closed')".to_string(),
+        }
+    }
 }
 
+/// Immutable closeout report produced by closing a `PaperSession`.
 #[pyclass(name = "PaperReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyPaperReport {
@@ -706,8 +825,17 @@ impl PyPaperReport {
     fn at(&self) -> u64 {
         self.inner.at.0
     }
+    fn __repr__(&self) -> String {
+        format!(
+            "PaperReport(plan_id={:?}, n_fills={}, at={})",
+            self.inner.plan_id.as_str(),
+            self.inner.fills.len(),
+            self.inner.at.0,
+        )
+    }
 }
 
+/// Executed paper/simulation fill entry carrying instrument id, quantity, fill price, and fees.
 #[pyclass(name = "Fill", from_py_object)]
 #[derive(Clone)]
 pub struct PyFill {
@@ -731,5 +859,14 @@ impl PyFill {
     #[getter]
     fn fees(&self) -> f64 {
         self.inner.fees
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "Fill(instrument={}, filled_qty={}, price={}, fees={})",
+            self.inner.instrument.as_u64(),
+            self.inner.filled_qty,
+            self.inner.price,
+            self.inner.fees,
+        )
     }
 }

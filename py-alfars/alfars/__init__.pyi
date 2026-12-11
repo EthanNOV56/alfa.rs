@@ -2973,6 +2973,7 @@ class Portfolio:
     def resource_plan(self) -> dict[str, int]: ...
 
 class BacktestRunRecord:
+    """Completed backtest execution record exposing NAV, returns, fills, daily snapshots, and residuals."""
     @property
     def book_fingerprint(self) -> str: ...
     @property
@@ -3020,6 +3021,7 @@ ResidualDisposition: TypeAlias = tuple[
 ]
 
 class BacktestFill:
+    """Single executed fill record from a T3 account backtest run."""
     @property
     def date(self) -> date: ...
     @property
@@ -3048,6 +3050,7 @@ class BacktestFill:
     def split_residual_quantity(self) -> float: ...
 
 class BacktestDailySnapshot:
+    """Daily end-of-day account cash, NAV, positions, and valuation-mark snapshot from a T3 backtest."""
     @property
     def date(self) -> date: ...
     @property
@@ -3068,6 +3071,7 @@ class BacktestDailySnapshot:
     def deterministic_fingerprint(self) -> str: ...
 
 class BacktestResidual:
+    """Unfilled order residual event and disposition recorded during a T3 account backtest."""
     @property
     def date(self) -> date: ...
     @property
@@ -3132,7 +3136,16 @@ class DataEnv:
     def routes(self) -> dict[str, str]: ...
 
 class ExecConfig:
-    def __init__(self, capital: float, bar_form: str) -> None: ...
+    """Bar-execution runtime configuration (`capital` and `bar_form`)."""
+    def __init__(
+        self,
+        capital: float,
+        bar_form: Literal["matrix_screen", "faithful"],
+    ) -> None: ...
+    @property
+    def capital(self) -> float: ...
+    @property
+    def bar_form(self) -> Literal["matrix_screen", "faithful"]: ...
     def to_json(self) -> str: ...
 
 class MineProviderSelection:
@@ -3245,11 +3258,12 @@ class MineConfig:
     def to_spec(self) -> TaskSpec: ...
 
 class BacktestConfig:
+    """Owner-backed T3 daily account backtest configuration."""
     def __init__(
         self,
         books: list[Book],
-        window: tuple[date | datetime | int, date | datetime | int],
-        research_cutoff: date | datetime | int,
+        window: tuple[date | datetime | int | str, date | datetime | int | str],
+        research_cutoff: date | datetime | int | str,
         market_dataset: str,
         rule_catalog: str,
         initial_cash: float,
@@ -3275,7 +3289,10 @@ class BacktestConfig:
     def to_spec(self) -> TaskSpec: ...
 
 class ReconcileConfig:
+    """Execution reconciliation task configuration bound to a non-empty `plan_id`."""
     def __init__(self, plan_id: str) -> None: ...
+    @property
+    def plan_id(self) -> str: ...
     def to_spec(self) -> TaskSpec: ...
 
 class DataSyncConfig:
@@ -3440,6 +3457,7 @@ class FactorBacktestConfig:
     def cost_profile(self) -> str: ...
 
 class FactorBacktestReport:
+    """Completed strict CPU T2 single-factor backtest report with audit provenance."""
     @property
     def format_version(self) -> int: ...
     @property
@@ -3519,21 +3537,20 @@ class FactorBacktestReport:
     def to_json(self) -> str: ...
 
 class FactorScreenConfig:
-    """Declarative factor-screen backtest config: `mode`/
-    `market_refs` are RETIRED — the layered + long-short weight family is
-    assembled inside the library (per-date cross-section bucketing, each
-    layer equal-weight, top/bottom net-zero long-short). Market data derives
-    from the factor provenance. Empty layer / single-layer cross-sections =
-    construction-time ValueError naming the first offending date. Bilateral
-    cost rates default to the alpha.py fee/slippage family
-    (buy_fee=0.0005, sell_fee=0.0015, buy_slippage=0.001, sell_slippage=0.001
-    — non-zero); zero cost requires all four explicitly 0. `participation_cap`
-    = volume participation diagnostic threshold (default 0.05)."""
+    """Declarative factor-screen backtest config for layered quantile and long-short T1 screening.
+
+    Construction validates non-empty factor axes, valid dataset provenance, ``bins >= 2``,
+    ``nav_mode`` in ``{"Compound", "Additive"}``, finite positive ``capital`` and
+    ``participation_cap``, and finite non-negative bilateral cost rates (defaulting to
+    ``buy_fee=0.0005, sell_fee=0.0015, buy_slippage=0.001, sell_slippage=0.001``).
+    Per-date cross-section bucketing checks (empty/single-layer cross-sections) run
+    during screen execution.
+    """
     def __init__(
         self,
         factor: Factor,
         bins: int,
-        nav_mode: str,
+        nav_mode: Literal["Compound", "Additive"],
         capital: float,
         buy_fee: float = 0.0005,
         sell_fee: float = 0.0015,
@@ -3584,6 +3601,7 @@ class LongShortReport:
     def direction(self) -> str: ...
 
 class FactorScreenReport:
+    """Completed layered quantile and long-short T1 factor-screen report."""
     @property
     def long_short_weight_fingerprint(self) -> str: ...
     @property
@@ -3636,6 +3654,7 @@ class MineRecommendations:
     def valid(self) -> bool: ...
 
 class BacktestReport:
+    """Summary performance metrics for a completed backtest run."""
     @property
     def dates(self) -> list[date]: ...
     @property
@@ -3730,6 +3749,7 @@ class ResearchBundleImportReceipt:
     def payload_bytes(self) -> int: ...
 
 class ExecutionReconcileReport:
+    """Execution reconciliation summary comparing expected vs. realized fills and slippage."""
     @property
     def plan_id(self) -> str: ...
     @property
@@ -3744,12 +3764,14 @@ class ExecutionReconcileReport:
     def deviation(self) -> float: ...
 
 class PaperSession:
+    """Stateful paper-trading execution session handle emitting simulated fills until closed."""
     def run(self) -> None: ...
     @property
     def fills(self) -> list[Fill]: ...
     def close(self) -> PaperReport: ...
 
 class PaperReport:
+    """Immutable closeout report produced by closing a `PaperSession`."""
     @property
     def plan_id(self) -> str: ...
     @property
@@ -3758,6 +3780,7 @@ class PaperReport:
     def at(self) -> int: ...
 
 class Fill:
+    """Executed paper/simulation fill entry carrying instrument id, quantity, price, and fees."""
     @property
     def instrument(self) -> int: ...
     @property
@@ -3860,39 +3883,40 @@ class QuantileReportCollection(dict):
     ) -> QuantileReport | QuantileReportCollection: ...
 
 class ExecutionSpec:
+    """Reusable declarative execution, fee, slippage, lot-rounding, and limit-lock specification."""
     def __init__(
         self,
-        tier: str = "t2",
-        sizing: str | None = None,
-        execution: str = "vwap",
+        tier: Literal["t1", "t2"] = "t2",
+        sizing: Literal["booksize", "nav"] | None = None,
+        execution: Literal["vwap", "open", "close"] = "vwap",
         fee: float | None = None,
         slippage: float | None = None,
         buy_fee: float | None = None,
         sell_fee: float | None = None,
         buy_slippage: float | None = None,
         sell_slippage: float | None = None,
-        fee_schedule: str | None = None,
+        fee_schedule: Literal["constant", "cn_ashare_pit", "cn_cb_pit"] | None = None,
         booksize: float = 1.0,
         allow_cash: bool = False,
         tradable: bool = True,
-        limit_rule: str = "auto",
+        limit_rule: Literal["auto", "columns_only", "cn_cb_pit", "cn_ashare_pit", "none"] = "auto",
         lot_size: int | None = None,
-        slippage_model: str = "flat",
+        slippage_model: Literal["flat", "sqrt_impact"] = "flat",
         impact_bps: float = 0.0,
         adv_floor: float = 100.0,
         adv_field: str | None = None,
         min_trade_delta: float = 0.0,
-        lot_rounding: str = "floor",
+        lot_rounding: Literal["floor", "nearest", "greedy_topup"] = "floor",
         extra_lag_sessions: int = 0,
         contract_multiplier: float | str | Mapping[str, float] | None = None,
         min_commission: float = 0.0,
     ) -> None: ...
     @property
-    def tier(self) -> str: ...
+    def tier(self) -> Literal["t1", "t2"]: ...
     @property
-    def sizing(self) -> str | None: ...
+    def sizing(self) -> Literal["booksize", "nav"] | None: ...
     @property
-    def execution(self) -> str: ...
+    def execution(self) -> Literal["vwap", "open", "close"]: ...
     @property
     def fee(self) -> float | None: ...
     @property
@@ -3906,7 +3930,7 @@ class ExecutionSpec:
     @property
     def sell_slippage(self) -> float | None: ...
     @property
-    def fee_schedule(self) -> str | None: ...
+    def fee_schedule(self) -> Literal["constant", "cn_ashare_pit", "cn_cb_pit"] | None: ...
     @property
     def booksize(self) -> float: ...
     @property
@@ -3914,15 +3938,17 @@ class ExecutionSpec:
     @property
     def tradable(self) -> bool: ...
     @property
-    def limit_rule(self) -> str: ...
+    def limit_rule(
+        self,
+    ) -> Literal["auto", "columns_only", "cn_cb_pit", "cn_ashare_pit", "none"]: ...
     @property
     def lot_size(self) -> int | None: ...
     @property
-    def lot_rounding(self) -> str: ...
+    def lot_rounding(self) -> Literal["floor", "nearest", "greedy_topup"]: ...
     @property
     def extra_lag_sessions(self) -> int: ...
     @property
-    def slippage_model(self) -> str: ...
+    def slippage_model(self) -> Literal["flat", "sqrt_impact"]: ...
     @property
     def impact_bps(self) -> float: ...
     @property
@@ -5733,6 +5759,59 @@ def plan_portfolio_rebalance(
 ) -> dict[str, Any]:
     """Plan a stateless dense portfolio rebalance (MTM -> deadzone -> sells-first order intents)."""
 
+def evaluate_t1_nav(
+    weights: object,
+    exec_prices: object,
+    close_prices: object,
+    *,
+    nav_mode: Literal["compound", "additive"] = "compound",
+    capital: float = 1.0,
+    buy_fee: float = 0.0005,
+    sell_fee: float = 0.0015,
+    buy_slippage: float = 0.001,
+    sell_slippage: float = 0.001,
+) -> dict[str, Any]:
+    """Evaluate stateless T+1 two-leg matrix NAV with suspension-freeze carry and sided costs.
+
+    Returns a dictionary containing 1D float64 NumPy arrays ``ret`` (shape ``(T,)``),
+    ``nav`` (shape ``(T + 1,)``, ``nav[0] == capital``), ``turnover`` (shape ``(T,)``,
+    two-sided executed weight turnover), and ``freeze_events`` (list of span dicts).
+    """
+
+def simulate_nav_backtest(
+    weights: object,
+    exec_prices: object,
+    close_prices: object,
+    *,
+    booksize: float = 1.0,
+    buy_fee: float = 0.0005,
+    sell_fee: float = 0.0015,
+    buy_slippage: float = 0.001,
+    sell_slippage: float = 0.001,
+    lot_size: int | None = None,
+    lot_rounding: Literal["floor", "nearest", "greedy_topup"] = "floor",
+    slippage_model: Literal["flat", "sqrt_impact"] = "flat",
+    impact_bps: float = 0.0,
+    adv_floor: float = 1e6,
+    adv: object | None = None,
+    min_trade_delta: float = 0.0,
+    min_commission: float = 0.0,
+    allow_short: bool = False,
+    allow_cash: bool = True,
+    sell_before_buy: bool = True,
+    contract_multipliers: object | None = None,
+    can_buy: object | None = None,
+    can_sell: object | None = None,
+    skip_rebalance: object | None = None,
+    warmup_days: int = 0,
+) -> dict[str, Any]:
+    """Simulate a stateless compounding NAV account backtest directly via `run_nav_account_weights`.
+
+    Returns a dictionary with keys ``nav``, ``ret``, ``pnl``, ``turnover``, ``cost``,
+    ``cash_ratio``, ``realized_weights`` (2D ``(T, N)`` float64 array), and
+    ``active_holdings`` (1D ``(T,)`` int64 array).
+    """
+
 __all__ = [
     "AlfarsError",
     "AlfarsLab",
@@ -5893,6 +5972,8 @@ __all__ = [
     "WatchdogReport",
     "blend_sleeves",
     "estimate_covariance",
+    "evaluate_t1_nav",
     "plan_portfolio_rebalance",
+    "simulate_nav_backtest",
     "solve_kkt",
 ]

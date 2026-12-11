@@ -11,7 +11,7 @@ use arrow::record_batch::RecordBatch;
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyModule, PyString, PyTuple, PyType};
+use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyModule, PyString, PyTuple, PyType};
 
 use alfars_lab::reports::{
     BacktestComparisonTable, BacktestCurveMetricsInput, ExecutionSpec, QuantileFactorInput,
@@ -162,6 +162,108 @@ const EXECUTION_SPEC_FIELDS: [&str; 24] = [
     "min_commission",
 ];
 
+fn validate_tier(raw: &str) -> PyResult<String> {
+    match raw {
+        "t1" | "t2" => Ok(raw.to_string()),
+        other => Err(PyValueError::new_err(format!(
+            "unknown tier {other:?} (expected 't1' or 't2')"
+        ))),
+    }
+}
+
+fn validate_sizing(raw: Option<String>) -> PyResult<Option<String>> {
+    match raw.as_deref() {
+        None | Some("booksize" | "nav") => Ok(raw),
+        Some(other) => Err(PyValueError::new_err(format!(
+            "unknown sizing {other:?} (expected None, 'booksize', or 'nav')"
+        ))),
+    }
+}
+
+fn validate_execution(raw: &str) -> PyResult<String> {
+    match raw {
+        "vwap" | "open" | "close" => Ok(raw.to_string()),
+        other => Err(PyValueError::new_err(format!(
+            "unknown execution {other:?} (expected 'vwap', 'open', or 'close')"
+        ))),
+    }
+}
+
+fn validate_fee_schedule(raw: Option<String>) -> PyResult<Option<String>> {
+    match raw.as_deref() {
+        None | Some("constant" | "cn_ashare_pit" | "cn_cb_pit") => Ok(raw),
+        Some(other) => Err(PyValueError::new_err(format!(
+            "unknown fee_schedule {other:?} (expected None, 'constant', 'cn_ashare_pit', or 'cn_cb_pit')"
+        ))),
+    }
+}
+
+fn validate_limit_rule(raw: &str) -> PyResult<String> {
+    match raw {
+        "auto" | "columns_only" | "cn_cb_pit" | "cn_ashare_pit" | "none" => Ok(raw.to_string()),
+        other => Err(PyValueError::new_err(format!(
+            "unknown limit_rule {other:?} (expected 'auto', 'columns_only', 'cn_cb_pit', 'cn_ashare_pit', or 'none')"
+        ))),
+    }
+}
+
+fn validate_slippage_model(raw: &str) -> PyResult<String> {
+    match raw {
+        "flat" | "sqrt_impact" => Ok(raw.to_string()),
+        other => Err(PyValueError::new_err(format!(
+            "unknown slippage_model {other:?} (expected 'flat' or 'sqrt_impact')"
+        ))),
+    }
+}
+
+fn validate_positive_finite(name: &str, raw: f64) -> PyResult<f64> {
+    if !raw.is_finite() || raw <= 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be finite > 0.0 (got {raw})"
+        )));
+    }
+    Ok(raw)
+}
+
+fn validate_nonneg_finite(name: &str, raw: f64) -> PyResult<f64> {
+    if !raw.is_finite() || raw < 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be finite >= 0.0 (got {raw})"
+        )));
+    }
+    Ok(raw)
+}
+
+fn validate_opt_nonneg_finite(name: &str, raw: Option<f64>) -> PyResult<Option<f64>> {
+    match raw {
+        None => Ok(None),
+        Some(v) => Ok(Some(validate_nonneg_finite(name, v)?)),
+    }
+}
+
+fn validate_opt_lot_size(val: Option<&Bound<'_, PyAny>>) -> PyResult<Option<i64>> {
+    let Some(obj) = val else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if obj.is_instance_of::<PyBool>() || obj.cast::<PyInt>().is_err() {
+        return Err(PyTypeError::new_err(
+            "lot_size must be a positive integer or None",
+        ));
+    }
+    let v: i64 = obj
+        .extract()
+        .map_err(|_| PyValueError::new_err("lot_size must be a positive integer within i64"))?;
+    if v <= 0 {
+        return Err(PyValueError::new_err(format!(
+            "lot_size must be > 0 (got {v})"
+        )));
+    }
+    Ok(Some(v))
+}
+
 fn validate_lot_rounding(raw: &str) -> PyResult<String> {
     match raw {
         "floor" | "nearest" | "greedy_topup" => Ok(raw.to_string()),
@@ -182,12 +284,40 @@ fn validate_extra_lag_sessions(raw: i64) -> PyResult<usize> {
 }
 
 fn validate_min_commission(raw: f64) -> PyResult<f64> {
-    if !raw.is_finite() || raw < 0.0 {
-        return Err(PyValueError::new_err(format!(
-            "min_commission must be finite >= 0.0 (got {raw})"
+    validate_nonneg_finite("min_commission", raw)
+}
+
+fn extract_opt_nonneg_field(name: &str, val: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    if val.is_none() {
+        return Ok(None);
+    }
+    if val.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a float >= 0.0 or None, not bool"
         )));
     }
-    Ok(raw)
+    let v: f64 = val.extract()?;
+    Ok(Some(validate_nonneg_finite(name, v)?))
+}
+
+fn extract_positive_field(name: &str, val: &Bound<'_, PyAny>) -> PyResult<f64> {
+    if val.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a float > 0.0, not bool"
+        )));
+    }
+    let v: f64 = val.extract()?;
+    validate_positive_finite(name, v)
+}
+
+fn extract_nonneg_field(name: &str, val: &Bound<'_, PyAny>) -> PyResult<f64> {
+    if val.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a float >= 0.0, not bool"
+        )));
+    }
+    let v: f64 = val.extract()?;
+    validate_nonneg_finite(name, v)
 }
 
 fn apply_execution_spec_field(
@@ -196,21 +326,36 @@ fn apply_execution_spec_field(
     val: &Bound<'_, PyAny>,
 ) -> PyResult<()> {
     match key {
-        "tier" => spec.tier = val.extract()?,
-        "sizing" => spec.sizing = val.extract()?,
-        "execution" => spec.execution = val.extract()?,
-        "fee" => spec.fee = val.extract()?,
-        "slippage" => spec.slippage = val.extract()?,
-        "buy_fee" => spec.buy_fee = val.extract()?,
-        "sell_fee" => spec.sell_fee = val.extract()?,
-        "buy_slippage" => spec.buy_slippage = val.extract()?,
-        "sell_slippage" => spec.sell_slippage = val.extract()?,
-        "fee_schedule" => spec.fee_schedule = val.extract()?,
-        "booksize" => spec.booksize = val.extract()?,
+        "tier" => {
+            let s: String = val.extract()?;
+            spec.tier = validate_tier(&s)?;
+        }
+        "sizing" => {
+            let s: Option<String> = val.extract()?;
+            spec.sizing = validate_sizing(s)?;
+        }
+        "execution" => {
+            let s: String = val.extract()?;
+            spec.execution = validate_execution(&s)?;
+        }
+        "fee" => spec.fee = extract_opt_nonneg_field("fee", val)?,
+        "slippage" => spec.slippage = extract_opt_nonneg_field("slippage", val)?,
+        "buy_fee" => spec.buy_fee = extract_opt_nonneg_field("buy_fee", val)?,
+        "sell_fee" => spec.sell_fee = extract_opt_nonneg_field("sell_fee", val)?,
+        "buy_slippage" => spec.buy_slippage = extract_opt_nonneg_field("buy_slippage", val)?,
+        "sell_slippage" => spec.sell_slippage = extract_opt_nonneg_field("sell_slippage", val)?,
+        "fee_schedule" => {
+            let s: Option<String> = val.extract()?;
+            spec.fee_schedule = validate_fee_schedule(s)?;
+        }
+        "booksize" => spec.booksize = extract_positive_field("booksize", val)?,
         "allow_cash" => spec.allow_cash = val.extract()?,
         "tradable" => spec.tradable = val.extract()?,
-        "limit_rule" => spec.limit_rule = val.extract()?,
-        "lot_size" => spec.lot_size = val.extract()?,
+        "limit_rule" => {
+            let s: String = val.extract()?;
+            spec.limit_rule = validate_limit_rule(&s)?;
+        }
+        "lot_size" => spec.lot_size = validate_opt_lot_size(Some(val))?,
         "lot_rounding" => {
             let s: String = val.extract()?;
             spec.lot_rounding = validate_lot_rounding(&s)?;
@@ -224,11 +369,14 @@ fn apply_execution_spec_field(
             let v: i64 = val.extract()?;
             spec.extra_lag_sessions = validate_extra_lag_sessions(v)?;
         }
-        "slippage_model" => spec.slippage_model = val.extract()?,
-        "impact_bps" => spec.impact_bps = val.extract()?,
-        "adv_floor" => spec.adv_floor = val.extract()?,
+        "slippage_model" => {
+            let s: String = val.extract()?;
+            spec.slippage_model = validate_slippage_model(&s)?;
+        }
+        "impact_bps" => spec.impact_bps = extract_nonneg_field("impact_bps", val)?,
+        "adv_floor" => spec.adv_floor = extract_positive_field("adv_floor", val)?,
         "adv_field" => spec.adv_field = val.extract()?,
-        "min_trade_delta" => spec.min_trade_delta = val.extract()?,
+        "min_trade_delta" => spec.min_trade_delta = extract_nonneg_field("min_trade_delta", val)?,
         "contract_multiplier" => {
             spec.contract_multiplier = parse_contract_multiplier_arg(Some(val))?;
         }
@@ -316,7 +464,10 @@ impl PyExecutionSpec {
         contract_multiplier=None,
         min_commission=0.0,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor exposes the full declarative ExecutionSpec parameter surface"
+    )]
     fn new(
         tier: &str,
         sizing: Option<String>,
@@ -332,7 +483,7 @@ impl PyExecutionSpec {
         allow_cash: bool,
         tradable: bool,
         limit_rule: &str,
-        lot_size: Option<i64>,
+        lot_size: Option<&Bound<'_, PyAny>>,
         slippage_model: &str,
         impact_bps: f64,
         adv_floor: f64,
@@ -343,34 +494,51 @@ impl PyExecutionSpec {
         contract_multiplier: Option<&Bound<'_, PyAny>>,
         min_commission: f64,
     ) -> PyResult<Self> {
+        let valid_tier = validate_tier(tier)?;
+        let valid_sizing = validate_sizing(sizing)?;
+        let valid_execution = validate_execution(execution)?;
+        let valid_fee = validate_opt_nonneg_finite("fee", fee)?;
+        let valid_slippage = validate_opt_nonneg_finite("slippage", slippage)?;
+        let valid_buy_fee = validate_opt_nonneg_finite("buy_fee", buy_fee)?;
+        let valid_sell_fee = validate_opt_nonneg_finite("sell_fee", sell_fee)?;
+        let valid_buy_slippage = validate_opt_nonneg_finite("buy_slippage", buy_slippage)?;
+        let valid_sell_slippage = validate_opt_nonneg_finite("sell_slippage", sell_slippage)?;
+        let valid_fee_schedule = validate_fee_schedule(fee_schedule)?;
+        let valid_booksize = validate_positive_finite("booksize", booksize)?;
+        let valid_limit_rule = validate_limit_rule(limit_rule)?;
+        let valid_lot_size = validate_opt_lot_size(lot_size)?;
         let valid_lot_rounding = validate_lot_rounding(lot_rounding)?;
         let valid_extra_lag = validate_extra_lag_sessions(extra_lag_sessions)?;
+        let valid_slippage_model = validate_slippage_model(slippage_model)?;
+        let valid_impact_bps = validate_nonneg_finite("impact_bps", impact_bps)?;
+        let valid_adv_floor = validate_positive_finite("adv_floor", adv_floor)?;
+        let valid_min_trade_delta = validate_nonneg_finite("min_trade_delta", min_trade_delta)?;
         let parsed_mult = parse_contract_multiplier_arg(contract_multiplier)?;
         let valid_min_comm = validate_min_commission(min_commission)?;
         Ok(Self {
             inner: ExecutionSpec {
-                tier: tier.to_string(),
-                sizing,
-                execution: execution.to_string(),
-                fee,
-                slippage,
-                buy_fee,
-                sell_fee,
-                buy_slippage,
-                sell_slippage,
-                fee_schedule,
-                booksize,
+                tier: valid_tier,
+                sizing: valid_sizing,
+                execution: valid_execution,
+                fee: valid_fee,
+                slippage: valid_slippage,
+                buy_fee: valid_buy_fee,
+                sell_fee: valid_sell_fee,
+                buy_slippage: valid_buy_slippage,
+                sell_slippage: valid_sell_slippage,
+                fee_schedule: valid_fee_schedule,
+                booksize: valid_booksize,
                 allow_cash,
                 tradable,
-                limit_rule: limit_rule.to_string(),
-                lot_size,
+                limit_rule: valid_limit_rule,
+                lot_size: valid_lot_size,
                 lot_rounding: valid_lot_rounding,
                 extra_lag_sessions: valid_extra_lag,
-                slippage_model: slippage_model.to_string(),
-                impact_bps,
-                adv_floor,
+                slippage_model: valid_slippage_model,
+                impact_bps: valid_impact_bps,
+                adv_floor: valid_adv_floor,
                 adv_field,
-                min_trade_delta,
+                min_trade_delta: valid_min_trade_delta,
                 contract_multiplier: parsed_mult,
                 min_commission: valid_min_comm,
             },

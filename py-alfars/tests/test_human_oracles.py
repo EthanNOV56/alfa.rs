@@ -19,6 +19,7 @@ from tests.oracles import classic_factors_oracle as oracle
 from tests.oracles import cov_and_neutralize_oracle as risk_oracle
 from tests.oracles import portfolio_rebalance_oracle as port_oracle
 from tests.oracles import qp_optimizer_oracle as qp_oracle
+from tests.oracles import t1_backtest_oracle as exec_oracle
 from tests.oracles import walk_forward_oracle as wf_oracle
 
 
@@ -1842,3 +1843,270 @@ def test_portfolio_rebalance_oracle_exact_rational_caps_and_t1_snapshot_invarian
             positions={},
             prices={22: 15.0},
         )
+
+
+# ---------------------------------------------------------------------------
+# ADR-015: Independent Pure-NumPy Execution Simulation Oracle (`alfars-executor`)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("nav_mode", ["compound", "additive"])
+@pytest.mark.parametrize("with_freezes", [False, True])
+def test_evaluate_t1_nav_matches_independent_pure_numpy_oracle(
+    nav_mode: str, with_freezes: bool
+) -> None:
+    """Cross-check `alfars.evaluate_t1_nav` against pure-NumPy `t1_backtest_oracle.oracle_t1_nav`."""
+    rng = np.random.default_rng(20261215 + (1 if nav_mode == "additive" else 0) + (10 if with_freezes else 0))
+    n_dates, n_assets = 25, 8
+    raw = rng.uniform(0.0, 1.0, size=(n_dates, n_assets))
+    weights = raw / np.sum(raw, axis=1, keepdims=True)
+    # Introduce zero-target spans to exercise buy-in failure and full exits.
+    weights[5:9, 2] = 0.0
+    weights[12:18, 5] = 0.0
+    rets = rng.normal(0.0005, 0.015, size=(n_dates, n_assets))
+    close_px = 15.0 * np.exp(np.cumsum(rets, axis=0))
+    exec_px = close_px * (1.0 + rng.normal(0.0, 0.003, size=(n_dates, n_assets)))
+
+    if with_freezes:
+        # Closed suspension freeze while held + buy-in freeze + window-end unclosed freeze.
+        exec_px[6:9, 1] = np.nan
+        close_px[6:9, 1] = np.nan
+        exec_px[14:16, 5] = np.nan
+        exec_px[22:, 3] = np.nan
+
+    kwargs = {
+        "nav_mode": nav_mode,
+        "capital": 125_000.0,
+        "buy_fee": 0.0005,
+        "sell_fee": 0.0015,
+        "buy_slippage": 0.0008,
+        "sell_slippage": 0.0012,
+    }
+    got = al.evaluate_t1_nav(weights, exec_px, close_px, **kwargs)
+    exp = exec_oracle.oracle_t1_nav(weights, exec_px, close_px, **kwargs)
+
+    np.testing.assert_allclose(got["ret"], exp["ret"], atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(got["nav"], exp["nav"], atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(got["turnover"], exp["turnover"], atol=1e-12, rtol=1e-12)
+    assert got["freeze_events"] == exp["freeze_events"]
+
+
+@pytest.mark.parametrize(
+    ("label", "cfg_kwargs", "tol"),
+    [
+        (
+            "continuous_flat_sbb_true",
+            {
+                "booksize": 100_000.0,
+                "lot_size": None,
+                "slippage_model": "flat",
+                "min_commission": 0.0,
+                "sell_before_buy": True,
+            },
+            1e-11,
+        ),
+        (
+            "continuous_min_comm_sqrt_sbb_false",
+            {
+                "booksize": 40_000.0,
+                "lot_size": None,
+                "slippage_model": "sqrt_impact",
+                "impact_bps": 20.0,
+                "adv_floor": 10_000.0,
+                "min_commission": 5.0,
+                "sell_before_buy": False,
+                "min_trade_delta": 0.02,
+            },
+            1e-10,
+        ),
+        (
+            "lot_floor_flat",
+            {
+                "booksize": 150_000.0,
+                "lot_size": 100,
+                "lot_rounding": "floor",
+                "slippage_model": "flat",
+                "min_commission": 5.0,
+                "sell_before_buy": True,
+            },
+            1e-10,
+        ),
+        (
+            "lot_nearest_sqrt_sbb_false",
+            {
+                "booksize": 120_000.0,
+                "lot_size": 100,
+                "lot_rounding": "nearest",
+                "slippage_model": "sqrt_impact",
+                "impact_bps": 15.0,
+                "adv_floor": 5_000.0,
+                "min_commission": 5.0,
+                "sell_before_buy": False,
+            },
+            1e-10,
+        ),
+        (
+            "lot_greedy_topup_min_comm_sqrt",
+            {
+                "booksize": 85_000.0,
+                "lot_size": 100,
+                "lot_rounding": "greedy_topup",
+                "slippage_model": "sqrt_impact",
+                "impact_bps": 18.0,
+                "adv_floor": 10_000.0,
+                "min_commission": 5.0,
+                "sell_before_buy": True,
+            },
+            1e-10,
+        ),
+        (
+            "signed_lot_multipliers",
+            {
+                "booksize": 250_000.0,
+                "lot_size": 1,
+                "lot_rounding": "nearest",
+                "slippage_model": "sqrt_impact",
+                "impact_bps": 12.0,
+                "adv_floor": 20_000.0,
+                "min_commission": 5.0,
+                "allow_short": True,
+                "contract_multipliers": [10.0, 5.0, 2.0, 1.0, 5.0, 10.0],
+            },
+            1e-10,
+        ),
+    ],
+)
+def test_simulate_nav_backtest_matches_independent_pure_numpy_oracle(
+    label: str, cfg_kwargs: dict[str, object], tol: float
+) -> None:
+    """Cross-check `alfars.simulate_nav_backtest` across all settlement regimes against pure-NumPy oracle."""
+    rng = np.random.default_rng(20261220 + len(label))
+    n_dates, n_assets = 18, 6
+    rets = rng.normal(0.0004, 0.016, size=(n_dates, n_assets))
+    close_px = np.round(12.0 * np.exp(np.cumsum(rets, axis=0)), 2)
+    exec_px = np.round(close_px * (1.0 + rng.normal(0.0, 0.004, size=(n_dates, n_assets))), 2)
+    adv = rng.uniform(50_000.0, 500_000.0, size=(n_dates, n_assets))
+
+    if cfg_kwargs.get("allow_short"):
+        raw = rng.normal(0.0, 1.0, size=(n_dates, n_assets))
+        weights = 0.8 * raw / np.sum(np.abs(raw), axis=1, keepdims=True)
+    else:
+        raw = rng.uniform(0.0, 1.0, size=(n_dates, n_assets))
+        # Rotate sparse subset so sells, buys, full exits, and topups all activate.
+        for t in range(n_dates):
+            raw[t, (t % n_assets)] = 0.0
+        weights = raw / np.sum(raw, axis=1, keepdims=True)
+
+    can_buy = np.ones((n_dates, n_assets), dtype=bool)
+    can_sell = np.ones((n_dates, n_assets), dtype=bool)
+    can_buy[4, 1] = False  # Limit-up lock
+    can_sell[7, 3] = False  # Limit-down lock
+    can_buy[10, 2] = False  # Suspension
+    can_sell[10, 2] = False
+    skip = [t in (6, 13) for t in range(n_dates)]
+
+    common = {
+        "buy_fee": 0.0003,
+        "sell_fee": 0.0013,
+        "buy_slippage": 0.0005,
+        "sell_slippage": 0.0005,
+        "adv": adv,
+        "can_buy": can_buy,
+        "can_sell": can_sell,
+        "skip_rebalance": skip,
+        "warmup_days": 1,
+        **cfg_kwargs,
+    }
+    got = al.simulate_nav_backtest(weights, exec_px, close_px, **common)
+    exp = exec_oracle.oracle_simulate_nav_backtest(weights, exec_px, close_px, **common)
+
+    for key in ("nav", "ret", "pnl", "turnover", "cost", "cash_ratio", "realized_weights"):
+        np.testing.assert_allclose(got[key], exp[key], atol=tol, rtol=tol, err_msg=f"{label}:{key}")
+    np.testing.assert_array_equal(got["active_holdings"], exp["active_holdings"])
+    if not cfg_kwargs.get("allow_short"):
+        assert float(np.min(got["cash_ratio"])) >= -1e-12
+
+
+def test_execution_oracle_pit_rates_limits_snapshot_sweep_and_lob_fifo() -> None:
+    """Verify standalone CN PIT statutory/limit oracle tables and snapshot/LOB FIFO matching invariants."""
+    # 1. All 4 CN A-share statutory regimes (day-before & day-of boundary probes) + CB PIT.
+    assert exec_oracle.oracle_cn_ashare_pit_rates("2015-07-31") == pytest.approx((0.0001096, 0.0011096), abs=1e-15)
+    assert exec_oracle.oracle_cn_ashare_pit_rates("2015-08-01") == pytest.approx((0.0000887, 0.0010887), abs=1e-15)
+    assert exec_oracle.oracle_cn_ashare_pit_rates("2022-04-28") == pytest.approx((0.0000887, 0.0010887), abs=1e-15)
+    assert exec_oracle.oracle_cn_ashare_pit_rates("2022-04-29") == pytest.approx((0.0000787, 0.0010787), abs=1e-15)
+    assert exec_oracle.oracle_cn_ashare_pit_rates("2023-08-27") == pytest.approx((0.0000787, 0.0010787), abs=1e-15)
+    assert exec_oracle.oracle_cn_ashare_pit_rates("2023-08-28") == pytest.approx((0.0000641, 0.0005641), abs=1e-15)
+    assert exec_oracle.oracle_cn_cb_pit_rates("2024-01-02") == pytest.approx((0.00004, 0.00004), abs=1e-15)
+
+    # Brokerage-only min_commission never swallows statutory/extra rates.
+    assert exec_oracle.oracle_fill_cost(10_000.0, 0.00025, 0.0005641 + 0.0005, 5.0) == pytest.approx(
+        15.641, abs=1e-12
+    )
+
+    # 2. Board & CB PIT limit bands across historical reform dates.
+    assert exec_oracle.oracle_limit_thresholds("600000.SH", "2024-01-02") == (1.098, 0.902)
+    assert exec_oracle.oracle_limit_thresholds("688001.SH", "2019-07-22") == (1.198, 0.802)
+    assert exec_oracle.oracle_limit_thresholds("300750.SZ", "2020-08-23") == (1.098, 0.902)
+    assert exec_oracle.oracle_limit_thresholds("300750.SZ", "2020-08-24") == (1.198, 0.802)
+    assert exec_oracle.oracle_limit_thresholds("830799.BJ", "2024-01-02") == (1.298, 0.702)
+    assert exec_oracle.oracle_limit_thresholds("110059.SH", "2022-07-31", rule="cn_cb_pit") is None
+    assert exec_oracle.oracle_limit_thresholds("110059.SH", "2022-08-01", rule="cn_cb_pit") == (1.198, 0.802)
+
+    # 3. Snapshot sweep: limit-up gating, lot trimming, min_commission cash trimming, and exact bps identity.
+    snapshots = [
+        {
+            "bids": [(9.99, 500.0), (9.98, 500.0)],
+            "asks": [(10.01, 250.0), (10.05, 400.0), (11.20, 1_000.0)],
+            "limit_up": 11.00,
+            "limit_down": 9.00,
+        },
+        {
+            "bids": [(10.00, 500.0)],
+            "asks": [(10.02, 300.0), (10.06, 500.0)],
+            "limit_up": 11.00,
+            "limit_down": 9.00,
+        },
+    ]
+    snap_res = exec_oracle.oracle_snapshot_sweep(
+        snapshots,
+        "buy",
+        850.0,
+        exec_field="vwap",
+        avail_cash=5_100.0,
+        buy_comm_rate=0.00025,
+        buy_extra_rate=0.0000641,
+        min_commission=5.0,
+        lot_size=100.0,
+    )
+    assert snap_res["filled_qty"] == 500.0  # trimmed to 5 lots to preserve cash >= 0 with 5 RMB floor
+    fee = exec_oracle.oracle_fill_cost(snap_res["filled_notional"], 0.00025, 0.0000641, 5.0)
+    assert snap_res["filled_notional"] + fee <= 5_100.0 + 1e-10
+    assert snap_res["spread_bps"] + snap_res["impact_bps"] == pytest.approx(
+        snap_res["total_bps"], abs=1e-11
+    )
+
+    # 4. FIFO MBO LimitOrderBook: queue-preserving Modify decrease vs. priority-losing Modify increase & trade-through.
+    mbo_stream = [
+        {"event_type": "add", "side": "buy", "price": 10.00, "qty": 300.0, "order_id": 1},
+        {"event_type": "add", "side": "sell", "price": 10.02, "qty": 100.0, "order_id": 2},
+        # Injection occurs at index 2 (first non-Add once book is two-sided).
+        # Passive buy ("vwap") rests at 10.00 behind order 1 (300 shares ahead).
+        # Modify order 1 downward to 200 preserves its priority ahead of us:
+        {"event_type": "modify", "side": "buy", "price": 10.00, "qty": 200.0, "order_id": 1},
+        # At-level sell trade of 250 consumes 200 of order 1 and spills 50 into our resting buy!
+        {"event_type": "trade", "side": "sell", "price": 10.00, "qty": 250.0, "bid_order_id": 1},
+        # Trade-through below 10.00 fills remaining 150 immediately at our 10.00 limit:
+        {"event_type": "trade", "side": "sell", "price": 9.99, "qty": 200.0, "bid_order_id": 0},
+    ]
+    lob_res = exec_oracle.oracle_lob_fifo_replay(
+        mbo_stream,
+        "buy",
+        200.0,
+        exec_field="vwap",
+        lot_size=100.0,
+    )
+    assert lob_res["filled_qty"] == 200.0
+    assert lob_res["fill_vwap"] == pytest.approx(10.00, abs=1e-12)
+    assert lob_res["spread_bps"] + lob_res["impact_bps"] == pytest.approx(
+        lob_res["total_bps"], abs=1e-11
+    )

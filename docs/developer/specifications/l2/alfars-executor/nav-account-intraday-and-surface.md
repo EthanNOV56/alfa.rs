@@ -478,7 +478,6 @@ impl IntradayMatchIndex {
 
     pub fn mode(&self) -> IntradayMatchMode;
     pub fn cutoff_ymd(&self) -> i32;
-    pub fn session_count(&self) -> usize;
     pub fn event_count(&self) -> usize;
     pub fn has_session(&self, date: Date, symbol: &str) -> bool;
     pub fn snapshot_events(&self, date: Date, symbol: &str) -> Option<&[SnapshotBookEvent]>;
@@ -624,7 +623,7 @@ pub fn run_intraday_replay(
 
 | Symbol | Concrete Production / Contract Callers |
 |---|---|
-| `IntradayMatchMode`, `IntradayMatchIndex::{from_snapshot_sessions, from_mbo_sessions, mode, cutoff_ymd, session_count, event_count, has_session, snapshot_events, mbo_events}`, `PriceLevel`, `SnapshotBookEvent`, `BookSide`, `MboEventType`, `MboEvent` | `crates/alfars-lab/src/pseudo_prod_intraday.rs` (`load_intraday_match_index` L3 Arrow loader), `crates/alfars-lab/src/pipeline_runner.rs:5308`, `crates/alfars-lab/tests/pseudo_prod_intraday.rs`, `crates/alfars/benches/executor_matching.rs` |
+| `IntradayMatchMode`, `IntradayMatchIndex::{from_snapshot_sessions, from_mbo_sessions, mode, cutoff_ymd, event_count, has_session, snapshot_events, mbo_events}`, `PriceLevel`, `SnapshotBookEvent`, `BookSide`, `MboEventType`, `MboEvent` | `crates/alfars-lab/src/pseudo_prod_intraday.rs` (`load_intraday_match_index` L3 Arrow loader), `crates/alfars-lab/src/pipeline_runner.rs:5308`, `crates/alfars-lab/tests/pseudo_prod_intraday.rs`, `crates/alfars/benches/executor_matching.rs` |
 | `IntradayExecutionAttribution`, `merge_attribution` | `crates/alfars-lab/src/pipeline_runner.rs:5346`, `crates/alfars-lab/src/reports.rs`, `run_intraday_replay` |
 | `IntradayDayExecutionRequest`, `IntradayDayExecutionResult`, `IntradayStepOptions`, `execute_intraday_rebalance_step`, `execute_intraday_rebalance_step_with_options` | `crates/alfars-lab/src/pipeline_runner.rs:5313–5343`, `crates/alfars-lab/tests/pseudo_prod_intraday.rs`, `run_intraday_replay` |
 | `IntradayReplayConfig`, `IntradayReplayResult`, `run_intraday_replay` | `crates/alfars-lab/tests/pseudo_prod_intraday.rs`, `crates/alfars/benches/executor_matching.rs`, `crates/alfars-executor/tests/public_api_contract.rs` |
@@ -635,84 +634,76 @@ pub fn run_intraday_replay(
 
 All benchmarks MUST run 100% offline using deterministic xorshift64* synthetic fixtures (zero external disk data, zero `rand` dependency) and pass `cargo bench --bench <name> -- --test`.
 
-1. **`crates/alfars/benches/executor_matching.rs`** (replaces the 24-line no-op `MatchingDecl`/`BarPathDecl` stub):
-   - Group `"executor_matching"` containing five real core execution benchmarks:
-     1. `nav_account_continuous_250x500`: `run_nav_account_weights` continuous compounding (`250` days × `500` assets, `TradableState` with 2% limit-locks/suspensions).
-     2. `nav_account_lot_greedy_topup_250x200`: `run_nav_account_weights` with `lot_size: Some(100)`, `LotRoundingPolicy::GreedyTopup`, `NavSlippageModel::SqrtImpact`, and `min_commission: 5.0`.
-     3. `intraday_snapshot_replay_20x50`: `run_intraday_replay` in `IntradayMatchMode::Snapshot` (`20` days × `50` symbols × `10`-level depth snapshots, `"vwap"` 8-slice sweep).
-     4. `intraday_lob_fifo_replay_10x20`: `run_intraday_replay` in `IntradayMatchMode::Lob` (`10` days × `20` symbols × `Add`/`Cancel`/`Modify`/`Trade` FIFO MBO streams).
-     5. `t1_nav_flat_core_250x500`: `t1_nav_flat_core` with `1%` staggered suspension spans.
+1. **`crates/alfars/benches/executor_matching.rs`** (replaces the 24-line no-op `MatchingDecl`/`BarPathDecl` stub; `544` LOC, zero `.unwrap()`, zero bare `#[allow]`):
+   - Group `"executor_matching"` containing four real core execution benchmarks:
+     1. `nav_account_continuous_sqrt_impact`: `run_nav_account_weights` continuous compounding with `NavSlippageModel::SqrtImpact` and limit-lock/suspension `TradableState`s.
+     2. `nav_account_lot_greedy_topup_min_comm`: `run_nav_account_weights` with `lot_size: Some(100)`, `LotRoundingPolicy::GreedyTopup`, `NavSlippageModel::SqrtImpact`, and brokerage-only `min_commission`.
+     3. `intraday_snapshot_replay`: `run_intraday_replay` in `IntradayMatchMode::Snapshot` (multi-level depth snapshots, `"vwap"` 8-slice sweep).
+     4. `intraday_mbo_lob_replay`: `run_intraday_replay` in `IntradayMatchMode::Lob` (`Add`/`Cancel`/`Modify`/`Trade` FIFO MBO `LimitOrderBook` streams).
 2. **`crates/alfars/benches/executor_matrix_screen.rs`**:
-   - Migrate imports from `alfars::executor::research::{NavMode, T1CostDecl, t1_nav_flat_bench}` to `alfars::executor::t1::{NavMode, t1_nav_flat_core}` + `alfars::executor::cost::T1CostDecl`.
-   - Retire `t1_nav_flat_bench` (and its production `.expect()`).
+   - Migrated imports from `alfars::executor::research::{NavMode, T1CostDecl, t1_nav_flat_bench}` to `alfars::executor::t1::{NavMode, t1_nav_flat_core}` + `alfars::executor::cost::T1CostDecl`; retired `t1_nav_flat_bench` (and its production `.expect()`); added explicit `reason = "..."` on all `#[allow(clippy::too_many_arguments)]` sites and removed the stale reference to non-existent `scripts/numpy_t1_kernel_crosscheck.py`.
 3. **`crates/alfars/benches/executor_matrix_screen_gpu.rs`**:
-   - Update `T1CostDecl` import from `alfars::executor::research::T1CostDecl` to `alfars::executor::cost::T1CostDecl`; preserve hard-skip contract when CUDA/NVRTC is absent.
+   - Updated `T1CostDecl` import from `alfars::executor::research::T1CostDecl` to `alfars::executor::cost::T1CostDecl`; preserves hard-skip contract when CUDA/NVRTC is absent.
 
 ---
 
 ## 4. Stage 3 Synchronized 3-Place Python Execution Surface
 
-Every addition and repair below MUST stay synchronized across all three files:
-1. `crates/alfars-py/src/lib.rs` (plus module implementations in `crates/alfars-py/src/{backtest_records.rs, factor.rs, reports.rs, conversions.rs}`)
+Every addition and repair below is synchronized across all three files:
+1. `crates/alfars-py/src/lib.rs` (plus module implementations in `crates/alfars-py/src/{executor.rs, backtest_records.rs, factor.rs, reports.rs, conversions.rs}`)
 2. `py-alfars/alfars/__init__.py` (`from alfars._core import ...` and `__all__`)
 3. `py-alfars/alfars/__init__.pyi` (complete type annotations & docstrings)
 
 ### 4.1 New Stateless Function: `alfars.simulate_nav_backtest`
 
-Exposes core `nav_account::run_nav_account_weights` + `cost::resolve_daily_costs` directly to Python without requiring an `AlfarsLab` instance:
+Exposes core `nav_account::run_nav_account_weights` directly to Python without requiring an `AlfarsLab` instance:
 
 ```python
 def simulate_nav_backtest(
     weights: Sequence[Sequence[float]] | np.ndarray,
-    close: Sequence[Sequence[float]] | np.ndarray,
+    exec_prices: Sequence[Sequence[float]] | np.ndarray,
+    close_prices: Sequence[Sequence[float]] | np.ndarray,
     *,
-    execution_price: Sequence[Sequence[float]] | np.ndarray | None = None,
-    tradable_state: Sequence[Sequence[int]] | np.ndarray | None = None,
-    adv: Sequence[Sequence[float]] | np.ndarray | None = None,
-    dates: Sequence[date | datetime | int | str] | None = None,
     booksize: float = 1.0,
-    schedule: Literal["daily", "sparse"] | str = "daily",
-    rebalance_threshold: float = 0.0,
-    warmup_days: int = 1,
-    allow_cash: bool = True,
-    allow_short: bool = False,
-    sell_before_buy: bool = True,
-    buy_fee: float = 0.0,
-    sell_fee: float = 0.0,
-    buy_slippage: float = 0.0,
-    sell_slippage: float = 0.0,
-    fee_schedule: Literal["constant", "cn_ashare_pit", "cn_cb_pit"] | str = "constant",
+    buy_fee: float = 0.0005,
+    sell_fee: float = 0.0015,
+    buy_slippage: float = 0.001,
+    sell_slippage: float = 0.001,
     lot_size: int | None = None,
     lot_rounding: Literal["floor", "nearest", "greedy_topup"] | str = "floor",
     slippage_model: Literal["flat", "sqrt_impact"] | str = "flat",
     impact_bps: float = 0.0,
-    adv_floor: float = 100.0,
+    adv_floor: float = 1e6,
+    adv: Sequence[Sequence[float]] | np.ndarray | None = None,
     min_trade_delta: float = 0.0,
-    skip_rebalance: Sequence[bool] | None = None,
-    contract_multipliers: Sequence[float] | None = None,
     min_commission: float = 0.0,
-    buy_commission_rate: float | None = None,
-    sell_commission_rate: float | None = None,
-) -> dict[str, np.ndarray]: ...
+    allow_short: bool = False,
+    allow_cash: bool = True,
+    sell_before_buy: bool = True,
+    contract_multipliers: Sequence[float] | np.ndarray | None = None,
+    can_buy: Sequence[Sequence[bool]] | np.ndarray | None = None,
+    can_sell: Sequence[Sequence[bool]] | np.ndarray | None = None,
+    skip_rebalance: Sequence[bool] | np.ndarray | None = None,
+    warmup_days: int = 0,
+) -> dict[str, Any]: ...
 ```
 
 - **Input Semantics & Validation**:
-  - `weights` and `close` must be 2D numeric arrays of identical positive shape `(T, N)`; `execution_price` defaults to `close` when `None`.
-  - `tradable_state`: `None` defaults to all `TradableState::Normal` (`0`); otherwise 2D integer codes in `0..=5` (`0=Normal`, `1=Suspended`, `2=LimitUp`, `3=LimitDown`, `4=OutsideParticipation`, `5=Delisted`; rejects `bool` and out-of-range codes with `ValueError`).
-  - `fee_schedule`: `"constant"` (default) | `"cn_ashare_pit"` | `"cn_cb_pit"`. When `fee_schedule != "constant"`, `dates` is mandatory with length `T` (else `ValueError`) and expands daily costs via `cost::resolve_daily_costs`.
-  - `schedule`: `"daily"` | `"sparse"` (with `rebalance_threshold >= 0.0` finite).
-  - `lot_size`: `None` or integer `>= 1` (rejects `bool` and `<= 0` with `ValueError`).
-  - `slippage_model`: `"flat"` | `"sqrt_impact"` (validates finite `impact_bps >= 0.0` and `adv_floor > 0.0`).
-  - All rates (`buy_fee`, `sell_fee`, `buy_slippage`, `sell_slippage`, `min_commission`, `min_trade_delta`, optional commission overrides) must be finite `>= 0.0`; `booksize` must be finite `> 0.0`.
+  - `weights`, `exec_prices`, and `close_prices` must be 2D numeric arrays or nested sequences of identical positive shape `(T, N)` with finite `weights`.
+  - Optional 2D boolean masks `can_buy` and `can_sell` map bijectively onto `TradableState::{Normal, LimitUp, LimitDown, Suspended}` (`None` defaults to all `True`).
+  - `lot_size`: `None` or integer `>= 1` (rejects `bool` with `TypeError` and `<= 0` with `ValueError`).
+  - `lot_rounding`: `"floor"` | `"nearest"` | `"greedy_topup"`.
+  - `slippage_model`: `"flat"` | `"sqrt_impact"` (validates finite `impact_bps >= 0.0` and `adv_floor > 0.0`; optional 2D `adv` of shape `(T, N)`).
+  - All rates (`buy_fee`, `sell_fee`, `buy_slippage`, `sell_slippage`, `min_commission`, `min_trade_delta`) must be finite `>= 0.0`; `booksize` must be finite `> 0.0`; `warmup_days >= 0`; optional 1D `contract_multipliers` length `N` (finite `> 0.0`); optional 1D `skip_rebalance` length `T`.
 - **Return Dictionary Keys**:
-  - `"ret"`: 1D `np.ndarray[float64]` shape `(T,)`
   - `"nav"`: 1D `np.ndarray[float64]` shape `(T,)`
+  - `"ret"`: 1D `np.ndarray[float64]` shape `(T,)`
   - `"pnl"`: 1D `np.ndarray[float64]` shape `(T,)`
   - `"turnover"`: 1D `np.ndarray[float64]` shape `(T,)`
   - `"cost"`: 1D `np.ndarray[float64]` shape `(T,)`
-  - `"n_holdings"`: 1D `np.ndarray[int64]` shape `(T,)`
   - `"cash_ratio"`: 1D `np.ndarray[float64]` shape `(T,)`
   - `"realized_weights"`: 2D `np.ndarray[float64]` shape `(T, N)`
+  - `"active_holdings"`: 1D `np.ndarray[int64]` shape `(T,)`
 
 ### 4.2 New Stateless Function: `alfars.evaluate_t1_nav`
 
@@ -721,28 +712,26 @@ Exposes core panic-free `t1::t1_nav_flat_core` directly to Python:
 ```python
 def evaluate_t1_nav(
     weights: Sequence[Sequence[float]] | np.ndarray,
-    close: Sequence[Sequence[float]] | np.ndarray,
+    exec_prices: Sequence[Sequence[float]] | np.ndarray,
+    close_prices: Sequence[Sequence[float]] | np.ndarray,
     *,
-    exec_price: Sequence[Sequence[float]] | np.ndarray | None = None,
+    nav_mode: Literal["compound", "additive"] | str = "compound",
+    capital: float = 1.0,
     buy_fee: float = 0.0005,
     sell_fee: float = 0.0015,
     buy_slippage: float = 0.001,
     sell_slippage: float = 0.001,
-    capital: float = 1.0,
-    nav_mode: Literal["compound", "additive", "Compound", "Additive"] | str = "compound",
-    prev_weights: Sequence[float] | np.ndarray | None = None,
-    prev_closes: Sequence[float] | np.ndarray | None = None,
-) -> dict[str, object]: ...
+) -> dict[str, Any]: ...
 ```
 
 - **Input Semantics & Validation**:
-  - `weights`, `close`, and optional `exec_price` (defaults to `close`) must be 2D `float64` arrays of identical shape `(T, N)` with `T >= 1, N >= 1`.
-  - `nav_mode`: accepts `"compound" | "Compound"` → `NavMode::Compound` and `"additive" | "Additive"` → `NavMode::Additive` (else `ValueError`).
+  - `weights`, `exec_prices`, and `close_prices` must be 2D numeric arrays or nested sequences of identical positive shape `(T, N)` with finite `weights`.
+  - `nav_mode`: accepts `"compound"` → `NavMode::Compound` and `"additive"` → `NavMode::Additive` (else `ValueError`).
   - `capital` finite `> 0.0`; all four cost rates finite `>= 0.0`.
-  - `prev_weights` / `prev_closes`, when provided, must be 1D arrays of length `N`.
 - **Return Dictionary Keys**:
-  - `"nav"`: 1D `np.ndarray[float64]` shape `(T + 1,)` (`nav[0] == capital`)
   - `"ret"`: 1D `np.ndarray[float64]` shape `(T,)`
+  - `"nav"`: 1D `np.ndarray[float64]` shape `(T + 1,)` (`nav[0] == capital`)
+  - `"turnover"`: 1D `np.ndarray[float64]` shape `(T,)` (two-sided executed weight turnover honoring `t1_nav_flat_core` freeze rules)
   - `"freeze_events"`: `list[dict[str, int | None]]` — each entry carries `{"instrument": int, "start": int, "end": int | None, "days": int}`.
 
 ### 4.3 Python Error Mapper (`exec_err_to_py`)
@@ -761,9 +750,9 @@ Added to `crates/alfars-py/src/conversions.rs` and used by both stateless functi
 | **`ExecConfig`** | `crates/alfars-py/src/backtest_records.rs:415`, `__init__.pyi:3134` | Validate `capital.is_finite() && capital > 0.0` (rejecting `<= 0`, `NaN`, `inf`); add `capital` and `bar_form` read-only properties, `__repr__`, and class docstring; tighten `.pyi` `bar_form: Literal["matrix_screen", "faithful"] \| str`. |
 | **`ReconcileConfig`** | `crates/alfars-py/src/backtest_records.rs:581`, `__init__.pyi:3277` | Validate `!plan_id.trim().is_empty()` (`ValueError` on blank string); add `plan_id` property, `__repr__`, and class docstring; sync `.pyi`. |
 | **`BacktestConfig`** | `crates/alfars-py/src/backtest_records.rs:442`, `__init__.pyi:3247` | Add `reason = "..."` to `#[allow(clippy::too_many_arguments)]` (`L450`); add `__repr__` and class docstring; widen `.pyi` `impact` to `Literal["flat_bps", "square_root"] \| str`. |
-| **`FactorScreenConfig`** | `crates/alfars-py/src/factor.rs:349`, `__init__.pyi:3521` | Add `reason = "..."` to `#[allow(clippy::too_many_arguments)]` (`L374`); add `__repr__`; tighten `.pyi` `nav_mode: Literal["Compound", "Additive"] \| str`. |
-| **`FactorBacktestConfig`** | `crates/alfars-py/src/factor.rs:128`, `__init__.pyi` | Add `reason = "..."` to `#[allow(clippy::too_many_arguments)]` (`L161`); add `__repr__` and class docstring. |
-| **`BacktestRunRecord`**, **`BacktestFill`**, **`BacktestDailySnapshot`**, **`BacktestResidual`**, **`Fill`** | `crates/alfars-py/src/backtest_records.rs:16–728`, `__init__.pyi:2975–3085,3760` | Add concise deterministic `__repr__` and class docstrings across all five read-only record classes; verify `.pyi` property types match Rust getters 1:1. |
+| **`FactorScreenConfig`** | `crates/alfars-py/src/factor.rs:349`, `__init__.pyi:3521` | Fix inaccurate docstring claiming construction-time empty/single-layer check; add `reason = "..."` to `#[allow(clippy::too_many_arguments)]`; add `__repr__`; tighten `.pyi` `nav_mode: Literal["Compound", "Additive"] \| str`. |
+| **`FactorBacktestConfig`** | `crates/alfars-py/src/factor.rs:128`, `__init__.pyi` | Add `reason = "..."` to `#[allow(clippy::too_many_arguments)]`; add `__repr__` and class docstring. |
+| **`BacktestRunRecord`**, **`BacktestFill`**, **`BacktestDailySnapshot`**, **`BacktestResidual`**, **`ExecutionReconcileReport`**, **`PaperSession`**, **`PaperReport`**, **`Fill`**, **`FactorBacktestReport`**, **`FactorScreenReport`**, **`BacktestReport`**, **`LayerReport`**, **`LegReport`**, **`LongShortReport`** | `crates/alfars-py/src/{backtest_records.rs, factor.rs}`, `__init__.pyi` | Add concise deterministic `__repr__` and class docstrings across all execution & factor report/record classes; verify `.pyi` property types match Rust getters 1:1 with zero Ruff `PYI029`/`PYI048`/`PIE790` warnings. |
 
 ---
 
@@ -782,6 +771,6 @@ Stage 3 delivers an independent pure-Python + NumPy reference oracle at **`py-al
 | Oracle Function in `t1_backtest_oracle.py` | Independent Implementation Strategy | Rust / Python Target Cross-Checked | Required Parity Tolerance |
 |---|---|---|---|
 | `oracle_t1_nav(...)` | Pure NumPy / scalar two-leg recurrence with explicit suspension-freeze tracker (`effective`, `last_close`, open/closed freeze spans) and `Compound`/`Additive` accumulation | `alfars.evaluate_t1_nav` (`t1::t1_nav_flat_core`) | `max \|ret_rs - ret_py\| <= 1e-12`, `max \|nav_rs - nav_py\| <= 1e-12`, exact equality on `freeze_events` |
-| `oracle_cn_ashare_pit_rates(d)` & `oracle_cn_cb_pit_rates(d)` | Independent date-table lookup across all 4 statutory regimes (`2015-08-01`, `2022-04-29`, `2023-08-28`) and CB `0.4 bps` exemption | `alfars.simulate_nav_backtest(..., fee_schedule=...)` & Rust `cost::cn_*_pit_*` | `<= 1e-13` on per-day cost rates and brokerage-only `min_commission` floor isolation |
-| `oracle_simulate_nav_backtest(...)` | Independent daily cash/shares simulator implementing sells-first & buys-first continuous exact fixed-point min-commission scaling, integer-lot (`floor`, IEEE half-away-from-zero `nearest`, `greedy_topup`), `sqrt_impact`, signed shorting + multipliers + bankruptcy freeze, and strict equity conservation | `alfars.simulate_nav_backtest` (`nav_account::run_nav_account_weights`) | `<= 1e-11` single-step and flat multi-day; `<= 1e-10` multi-day geometric compounding with `sqrt_impact` + `min_commission`; exact `n_holdings` equality; cash conservation `<= 1e-9` and `new_cash >= -1e-12` |
+| `oracle_cn_ashare_pit_rates(d)` & `oracle_cn_cb_pit_rates(d)` & `oracle_limit_thresholds(...)` | Independent date-table lookup across all 4 statutory regimes (`2015-08-01`, `2022-04-29`, `2023-08-28`), CB `0.4 bps` exemption, and board/CB price-limit bands | Rust `cost::cn_*_pit_*` / `tradability` & standalone PIT oracle checks in `test_human_oracles.py` | `<= 1e-13` on per-day cost rates and brokerage-only `min_commission` floor isolation; exact `(up_th, dn_th)` equality |
+| `oracle_simulate_nav_backtest(...)` | Independent daily cash/shares simulator implementing sells-first & buys-first continuous exact fixed-point min-commission scaling, integer-lot (`floor`, IEEE half-away-from-zero `nearest`, `greedy_topup`), `sqrt_impact`, signed shorting + multipliers + bankruptcy freeze, and strict equity conservation | `alfars.simulate_nav_backtest` (`nav_account::run_nav_account_weights`) | `<= 1e-11` single-step and flat multi-day; `<= 1e-10` multi-day geometric compounding with `sqrt_impact` + `min_commission`; exact `active_holdings` equality; cash conservation `<= 1e-9` and `new_cash >= -1e-12` |
 | `oracle_snapshot_sweep(...)` & `oracle_lob_fifo_replay(...)` | Independent Python deque price-time FIFO book and multi-level snapshot sweeper validating queue-ahead consumption, modify priority loss vs. preservation, limit-price gates, and fill trimming | Rust `intraday` contract suite (`tests/public_api_contract.rs`) & standalone oracle unit invariants in `test_human_oracles.py` | `<= 1e-11` on filled quantity, fill VWAP, spread/impact bps, and cash conservation |

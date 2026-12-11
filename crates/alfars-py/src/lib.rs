@@ -14,6 +14,7 @@ mod data_env;
 mod dataspec;
 mod declarative_warehouse;
 mod diag;
+mod executor;
 mod factor;
 mod factor_warehouse;
 mod lab;
@@ -57,6 +58,7 @@ use declarative_warehouse::{
     PyDeclarativeFactorRecord, PyFactorBoardServer, PyFactorWarehouse, PyFactorWarehouseConfig,
 };
 use diag::{PyDiagConfig, PyFactorTestReport};
+use executor::{evaluate_t1_nav, simulate_nav_backtest};
 use factor::{
     PyBacktestReport, PyFactor, PyFactorBacktestConfig, PyFactorBacktestReport, PyFactorRunConfig,
     PyFactorScreenConfig, PyFactorScreenReport, PyLayerReport, PyLegReport, PyLongShortReport,
@@ -278,6 +280,8 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_kkt, m)?)?;
     m.add_function(wrap_pyfunction!(blend_sleeves, m)?)?;
     m.add_function(wrap_pyfunction!(plan_portfolio_rebalance, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_t1_nav, m)?)?;
+    m.add_function(wrap_pyfunction!(simulate_nav_backtest, m)?)?;
     Ok(())
 }
 

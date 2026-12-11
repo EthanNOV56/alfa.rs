@@ -49,7 +49,7 @@
 - **PIT-by-construction**: backward `AsofJoin`, disclosure-date `FundamentalAsofJoin`, typed `MissingReason` masks, durable session `cutoff`, and mechanical `audit_truncation(..., tol=0.0)`
 - **Expression compiler**: checked AST → DAG parser with canonical CSE, warmup inference, and O(1)-amortized rolling & cross-sectional kernels
 - **Convex optimization & book construction**: Ledoit-Wolf & EWMA covariance, dynamic-$K$ WLS style neutralization, lightweight Top-$K$/rank heuristics, exact KKT (`alfars.solve_kkt`), ERC risk budgeting, and native Clarabel linearly constrained convex QP (`ZeroConeT` + `NonnegativeConeT` only) with L1 turnover epigraph and hysteresis
-- **Multi-book portfolio planning & realistic execution**: market-agnostic multi-sleeve blending (`alfars.blend_sleeves`), stateless MTM / deadzone / lot-rounding rebalance planning (`alfars.plan_portfolio_rebalance`), date-serial cash-equity T+1 simulation (board lots, price-limit lockup, suspension freeze, sided fees) plus L1/L2 LOB replay
+- **Multi-book portfolio planning & realistic execution**: market-agnostic multi-sleeve blending (`alfars.blend_sleeves`), stateless MTM / deadzone / lot-rounding rebalance planning (`alfars.plan_portfolio_rebalance`), stateless T+1 matrix NAV (`alfars.evaluate_t1_nav`) and compounding NAV backtesting (`alfars.simulate_nav_backtest`: board lots, `greedy_topup`, `sqrt_impact`, brokerage-only `min_commission`, price-limit lockup, suspension freeze, sided fees), plus L1/L2 snapshot & FIFO MBO LOB replay
 - **Oracle-verified**: cross-checked against independent pure-Python mathematical reference oracles (`tests/oracles/`)
 - **Arrow & NumPy interop**: zero-friction ingestion from Parquet, Pandas, Polars, and PyArrow
 
@@ -113,7 +113,7 @@ audit = lab.audit_truncation(pipe, trunc_dates=["2024-06-28"], tol=0.0)
 assert audit.passed and audit.max_abs_diff == 0.0
 ```
 
-> **Status (`0.5.0`)**: Active development of the 21-crate Rust workspace architecture (`ADR-006`–`ADR-014`, including pure zero-L1 `alfars-strat`, `alfars-risk`, `alfars-book`, and zero-L1/zero-solver `alfars-portfolio`, `alfars.estimate_covariance`, `alfars.solve_kkt`, `alfars.blend_sleeves`, `alfars.plan_portfolio_rebalance`, and independent pure-NumPy math oracles). See the [Engineering Workflow & Phase 2 Roadmap](https://github.com/EthanNOV56/alfa.rs/blob/master/docs/developer/architecture/engineering-workflow.md) on GitHub.
+> **Status (`0.5.0`)**: Active development of the 21-crate Rust workspace architecture (`ADR-006`–`ADR-015`, including pure zero-L1 `alfars-strat`, `alfars-risk`, `alfars-book`, zero-L1/zero-solver `alfars-portfolio`, zero-L1-core `alfars-executor`, `alfars.estimate_covariance`, `alfars.solve_kkt`, `alfars.blend_sleeves`, `alfars.plan_portfolio_rebalance`, `alfars.evaluate_t1_nav`, `alfars.simulate_nav_backtest`, and independent pure-NumPy math oracles). See the [Engineering Workflow & Phase 2 Roadmap](https://github.com/EthanNOV56/alfa.rs/blob/master/docs/developer/architecture/engineering-workflow.md) on GitHub.
 >
 > **Disclaimer**: Provided strictly for quantitative infrastructure engineering, academic research, and educational purposes. Nothing in this package constitutes investment advice or trading recommendations.
 

@@ -1,11 +1,11 @@
 # `alfars-executor` Architecture
 
-> Layer: **L2 Pure-Compute Execution Simulation, Settlement & Matching Plane (`alfars-executor`, Depth 3 Allocation Pipeline)** · Governing ADR: [ADR-015](../../../decisions/ADR-015-l2-pure-compute-execution-simulation-plane-decomposition.md) (**Accepted — Phase 0A Architecture, Implementation Pending**)
-> Scope: **Living target architecture & boundaries (Phase 0A — Implementation Pending)** contrasted against the verified pre-ADR-015 baseline (`80fc9d9`). Behavioral specifications (`docs/developer/specifications/l2/alfars-executor/`) and algorithm design notes (`docs/developer/algorithms/l2/alfars-executor/`) will be authored in Phase 0B prior to Stage 1a implementation (see [`specifications/README.md`](../../../specifications/README.md) and [`algorithms/README.md`](../../../algorithms/README.md)).
+> Layer: **L2 Pure-Compute Execution Simulation, Settlement & Matching Plane (`alfars-executor`, Depth 3 Allocation Pipeline)** · Governing ADR: [ADR-015](../../../decisions/ADR-015-l2-pure-compute-execution-simulation-plane-decomposition.md) (**Accepted / Implemented — Stages 1a–3 Complete**)
+> Scope: **Living implemented architecture & boundaries (Stages 1a–3 Complete)** contrasted against the verified pre-ADR-015 baseline (`80fc9d9`). Behavioral specifications live in [`specifications/l2/alfars-executor/`](../../../specifications/l2/alfars-executor/core-cost-tradability-and-account.md) and algorithm design notes live in [`algorithms/l2/alfars-executor/`](../../../algorithms/l2/alfars-executor/t1-nav-settlement-and-costs.md).
 
 ## Purpose & Responsibility Boundaries
 
-- **Owns (Target — ADR-015, Phase 0A Architecture, Implementation Pending)**:
+- **Owns (Implemented — ADR-015 Stages 1a–3 Complete)**:
   - **Pure-compute execution simulation, tradability/limit-lock rules, PIT statutory fee & slippage models, account state, compounding NAV settlement, intraday snapshot & FIFO MBO order-book matching, and CPU/GPU T+1 matrix NAV kernels** inside L2 Depth 3 (`alfars-risk → alfars-book → alfars-portfolio → alfars-executor`):
     - **Native error taxonomy (`error`)**: Pure leaf `ExecError` drained directly out of `alfars-contracts::legacy::exec_decls` with zero internal dependencies.
     - **Tradability & limit-lock rules (`tradability`)**: Pure leaf unifying `TradableState` (retiring the duplicate in `alfars-data::legacy::execution::account_market`), `LimitRule`, `ashare_board_limit_thresholds`, `resolve_effective_limit_rule`, and pure panel tradability derivation absorbed from `alfars-lab`.
@@ -30,19 +30,19 @@
     - Ex-post `summarize_backtest*` and quantile/attribution analytics → Depth-4 `alfars-diag` (ADR-016);
     - Decoupling `AssembledDataEnv::capture_portfolio_market_replay` and retiring the remaining `43` L0-pinned types in `alfars-contracts::legacy` plus `alfars-data::legacy::execution/{account_market, lob_replay, portfolio_pricing}` → L3 `alfars-lab` decomposition.
 
-## Pre-ADR-015 Baseline vs. Target Architecture (Phase 0A — Implementation Pending)
+## Pre-ADR-015 Baseline vs. Implemented Architecture (Stages 1a–3 Complete)
 
-> **Status**: `ADR-015` is **Accepted (Phase 0A Architecture — Implementation Pending)**. The left column records the verified baseline (`crates/alfars-executor` at commit `80fc9d9`); the right column records the ratified target architecture across Stages 1a–3.
+> **Status**: `ADR-015` is **Accepted / Implemented (Stages 1a–3 Complete)**. The left column records the verified baseline (`crates/alfars-executor` at commit `80fc9d9`); the right column records the verified post-Stage-3 state.
 
-| Dimension | Pre-ADR-015 Baseline (Verified, `80fc9d9`) | Target Architecture (ADR-015 — Phase 0A, Implementation Pending) |
+| Dimension | Pre-ADR-015 Baseline (Verified, `80fc9d9`) | Implemented Architecture (ADR-015 Stages 1a–3 Complete) |
 |---|---|---|
-| **Crate Footprint & Layout** | `29` `src/` files / **`35,745` LOC** (`20,281` prod + `15,464` unit-test) + `3` `tests/` (`1,467` LOC: `executor_features.rs`, `nav_account_lot_rounding.rs`, `wave5_contracts.rs`) = **`37,212` Rust LOC**; `0` `mod.rs`, `0` `pub use *`, **`7` `#[path]` attributes** (`serial_matrix.rs`, `share_exchange.rs`, `share_exchange_tests.rs`); **`5` entire 0-caller modules** (`algo` `930`, `lob` `333`, `reconcile` `159`, `facts` `59`, `broker` `69`) + **`~30+` dead `pub` items**. | Standard Rust 2024 module tree (`0` `mod.rs`, `0` `pub use *`, **`0` `#[path]`**); all `5` dead modules + `~30+` dead items deleted directly; **`~3,527` prod + `192` test LOC** absorbed vertically from `alfars-lab` (`Replace-Don't-Append`) + **`~657` LOC** pure rules/DTOs drained from `alfars-data`; **`0`** zero-caller new `pub` symbols. |
+| **Crate Footprint & Layout** | `29` `src/` files / **`35,745` LOC** (`20,281` prod + `15,464` unit-test) + `3` `tests/` (`1,467` LOC: `executor_features.rs`, `nav_account_lot_rounding.rs`, `wave5_contracts.rs`) = **`37,212` Rust LOC**; `0` `mod.rs`, `0` `pub use *`, **`7` `#[path]` attributes** (`serial_matrix.rs`, `share_exchange.rs`, `share_exchange_tests.rs`); **`5` entire 0-caller modules** (`algo` `930`, `lob` `333`, `reconcile` `159`, `facts` `59`, `broker` `69`) + **`~30+` dead `pub` items**. | `30` `src/` files / **`36,691` LOC** (`22,074` prod + `14,617` unit-test: **`11` core files / `7,321 LOC`** [`5,934` prod + `1,387` unit-test] + **`19` `legacy/` files / `29,370 LOC`** [`16,140` prod + `13,230` unit-test]) + `4` `tests/` (`2,230` LOC) = **`38,921` Rust LOC**; `0` `mod.rs`, `0` `pub use *`, **`0` `#[path]`**; all dead modules/items deleted (`-4,952 LOC` in Stage 1a), **`-3,784` net LOC** removed from `alfars-lab` (`Replace-Don't-Append`), and **`0`** zero-caller new `pub` symbols. |
 | **Internal Module Graph** | **`4` production SCC cycles** (`{account, broker, facts, order}`, `{algo, cost, matching}`, `{research, serial_matrix}`, `{lob_engine, lob_experiment}`), collapsing into an **8-node SCC** through `lib.rs`. | **Strict acyclic 8-module zero-L1 core DAG (`0` cycles)**: pure leaves `error` & `tradability`; `{cost, account}` → `error`; `{nav_account, intraday}` → `{error, cost, tradability}` (+ `alfars-portfolio`); `{t1, gpu_t1}` → `{error, cost}`; plus one-way **`legacy::{matching, research, serial_matrix, account_matrix, portfolio_t4, lob_experiment}`** → `core`. |
-| **Cargo Dependency Profile** | **`17` prod deps** (`6` completely unused: `ahash`, `ndarray`, `num-bigint`, `num-integer`, `num-traits`, `rayon`; test-only `parquet`; `alfars-expr` solely for 5 `qcut` DTOs; `sha2` at 2 sites) + **`5` dev deps** (`3` unused: `approx`, `proptest`, `rand`). | **`8` prod deps** (`alfars-core`, `alfars-contracts`, `alfars-portfolio`, `alfars-data` [confined strictly to `legacy/*`], `chrono`, `serde`, `serde_json`, optional `cudarc` behind `gpu`) + **`≤2` dev deps** (`alfars-data[test-support]`, `tempfile`); **`0` `alfars-expr`**, **`0` `parquet`**, **`0` `sha2`** (→ L0a `Sha256Sink`), **`0` L1 deps in core**. |
-| **Legacy Quarantine & L0/L1 Drain** | Consumes **`5` `tools/policy.toml` allowlists** (`alfars_contracts::legacy`, `alfars_data::legacy::{execution, research}`, `alfars_expr::legacy::qcut`, `alfars_portfolio::legacy::t4`); `alfars-contracts::legacy` holds `47` types (`1,890 LOC`); `alfars-data::legacy::execution` holds `12,949 LOC`. | **Exits `alfars_expr::legacy::qcut` (`4 → 3` crates)**; core consumes **`0` legacy allowlists**; `6` `legacy/*` submodules policy-guarded (`0` root re-exports, `0` core back-edges, `legacy_forbid_inherent_impls` on all core types); **`4` L0 types drained** (`43` handed off to L3 `alfars-lab`); **`~1,430` LOC drained from `alfars-data::legacy::execution`** (`572` LOC archive reader → `alfars-cli`). |
-| **Cross-Workspace Stranded Code** | `~714` prod LOC verbatim NAV settlement in `pipeline_runner.rs:2928–3641`, `~2,563` prod + `192` test LOC pure intraday snapshot/FIFO MBO matching in `pseudo_prod_intraday.rs`, and `~250+` prod LOC `FeeSchedule`/`LimitRule`/tradability in `t2_weights.rs`/`pipeline_runner.rs` stranded in L3 `alfars-lab`. | Single authoritative L2 Depth-3 owner for all three pure execution clusters (**`~3,527` prod + `192` test LOC** absorbed into `cost`/`tradability`, `nav_account`, `intraday`; Arrow loader `pseudo_prod_intraday.rs:338–1887` retained in L3 `alfars-lab`). |
-| **Safety, Lints & Offline `--lib` CI** | Not in `[strict_lint_ratchet]`; `2` CUDA `unsafe` blocks in `gpu_t1.rs` without crate-root `#![deny(unsafe_code)]`; **`35` prod `.expect()`**, **`3` prod `unreachable!`**, **`93` bare `#[allow]`**, **`1` `unreachable_pub`** (`controlled_session.rs:54`); **`--lib` fails with `44` compile errors** (~212 unit tests excluded from `Makefile`/CI); `--features gpu` unchecked. | **`#![deny(unsafe_code)]`** (sole audited `gpu_t1.rs`, reasoned `#[allow(unsafe_code, reason = "...")]`) + locked as **`10th / 21` `[strict_lint_ratchet]` crate (7/7 lints)**; `0` prod `.unwrap()`/`.expect()`/`unreachable!`/bare `#[allow]`/`unreachable_pub`; offline **`--lib`** + **`tests/public_api_contract.rs`** wired into `Makefile` & CI. |
-| **Benchmarks, Python Surface, Oracle & Docs** | 24-line stub `executor_matching.rs`; `executor_matrix_screen.rs` calls `#[doc(hidden)] t1_nav_flat_bench` (with prod `.expect()`); `0` stateless Python execution functions; validation/`__repr__`/docstring/`.pyi`/bare-`#[allow]` gaps across Python classes; **`0` independent execution oracle**; **`4` factual errors** in `docs/user-guide/execution-and-backtest.md`. | Real Criterion benchmarks in `executor_matching.rs` (`nav_account`, `intraday`, `t1_nav`) + panic-free `t1_nav_flat_core` in `executor_matrix_screen.rs`; 3-place synced **`alfars.simulate_nav_backtest`** & **`alfars.evaluate_t1_nav`** + repaired Python classes; pure-NumPy **`py-alfars/tests/oracles/t1_backtest_oracle.py`** + offline **`test_executor_core.py`** in CI (under optional-dep blocker); all `4` user-guide errors fixed. |
+| **Cargo Dependency Profile** | **`17` prod deps** (`6` completely unused: `ahash`, `ndarray`, `num-bigint`, `num-integer`, `num-traits`, `rayon`; test-only `parquet`; `alfars-expr` solely for 5 `qcut` DTOs; `sha2` at 2 sites) + **`5` dev deps** (`3` unused: `approx`, `proptest`, `rand`). | **`8` prod deps** (`alfars-core`, `alfars-contracts`, `alfars-portfolio`, `alfars-data` [confined strictly to `legacy/*`], `chrono`, `serde`, `serde_json`, optional `cudarc` behind `gpu`) + **`1` dev dep** (`tempfile`); **`0` `alfars-expr`**, **`0` `parquet`**, **`0` `sha2`** (→ L0a `Sha256Sink`), **`0` L1 deps in core**. |
+| **Legacy Quarantine & L0/L1 Drain** | Consumes **`5` `tools/policy.toml` allowlists** (`alfars_contracts::legacy`, `alfars_data::legacy::{execution, research}`, `alfars_expr::legacy::qcut`, `alfars_portfolio::legacy::t4`); `alfars-contracts::legacy` holds `47` types (`1,890 LOC`); `alfars-data::legacy::execution` holds `12,949 LOC`. | **Exited `alfars_expr::legacy::qcut` (`4 → 3` crates)**; core consumes **`0` legacy allowlists**; `6` `legacy/*` submodules policy-guarded (`0` root re-exports, `0` core back-edges, **`37`** core nominal types locked in `legacy_forbid_inherent_impls`); **`4` L0 types drained** (`1,890 → 1,831 LOC`, `43` handed off to L3 `alfars-lab`); **`-1,782` net LOC drained from `alfars-data::legacy::execution`** (`12,949 → 10,958 LOC`, archive reader → `alfars-cli`). |
+| **Cross-Workspace Stranded Code** | `~714` prod LOC verbatim NAV settlement in `pipeline_runner.rs:2928–3641`, `~2,563` prod + `192` test LOC pure intraday snapshot/FIFO MBO matching in `pseudo_prod_intraday.rs`, and `~250+` prod LOC `FeeSchedule`/`LimitRule`/tradability in `t2_weights.rs`/`pipeline_runner.rs` stranded in L3 `alfars-lab`. | Single authoritative L2 Depth-3 owner for all three pure execution clusters (**`-3,909` net LOC** removed from `alfars-lab` in Stage 2; Arrow loader `load_intraday_match_index` retained cleanly in L3 `alfars-lab`). |
+| **Safety, Lints & Offline `--lib` CI** | Not in `[strict_lint_ratchet]`; `2` CUDA `unsafe` blocks in `gpu_t1.rs` without crate-root `#![deny(unsafe_code)]`; **`35` prod `.expect()`**, **`3` prod `unreachable!`**, **`93` bare `#[allow]`**, **`1` `unreachable_pub`** (`controlled_session.rs:54`); **`--lib` fails with `44` compile errors** (~212 unit tests excluded from `Makefile`/CI); `--features gpu` unchecked. | **`#![deny(unsafe_code, unreachable_pub)]`** (sole audited `gpu_t1.rs`, reasoned `#[allow(unsafe_code, reason = "...")]`) + locked as **`10th / 21` `[strict_lint_ratchet]` crate (7/7 lints)**; `0` prod `.unwrap()`/`.expect()`/`unreachable!`/bare `#[allow]`/`unreachable_pub`; **`177` offline `--lib` + `26` integration = `203` Rust tests** passing in `Makefile` & CI + `--features gpu` clippy verified. |
+| **Benchmarks, Python Surface, Oracle & Docs** | 24-line stub `executor_matching.rs`; `executor_matrix_screen.rs` calls `#[doc(hidden)] t1_nav_flat_bench` (with prod `.expect()`); `0` stateless Python execution functions; validation/`__repr__`/docstring/`.pyi`/bare-`#[allow]` gaps across Python classes; **`0` independent execution oracle**; **`4` factual errors** in `docs/user-guide/execution-and-backtest.md`. | `4` real Criterion benchmarks in `executor_matching.rs` (`544 LOC`) + panic-free `t1_nav_flat_core` in `executor_matrix_screen.rs`; 3-place synced **`alfars.evaluate_t1_nav`** & **`alfars.simulate_nav_backtest`** (`6` fns / `163` exports) + repaired Python classes; pure-NumPy **`py-alfars/tests/oracles/t1_backtest_oracle.py`** (`1,763 LOC`) + offline **`test_executor_core.py`** & **`test_intraday_snapshot_and_lob.py`** in CI (`209 passed, 2 skipped` under optional-dep blocker); all `4` user-guide errors fixed. |
 
 ## Cross-Layer Seam: Pure-Compute Core vs. Quarantined L1 Harness Boundary (`alfars-executor` ↔ L0/L1/L2/L3)
 
@@ -70,7 +70,7 @@ Under ADR-015, `alfars-executor` strictly separates its **pure-compute, zero-L1 
   rounding · planning           Fill · BacktestReport       (L3 handoff)               research} replay I/O
 ```
 
-## Target Core Topology (Rust 2024 Edition — ADR-015, Phase 0A Implementation Pending)
+## Implemented Core Topology (Rust 2024 Edition — ADR-015 Stages 1a–3 Complete)
 
 ```mermaid
 flowchart TB
@@ -116,41 +116,47 @@ flowchart TB
 ```
 
 ```text
-crates/alfars-executor/src/          # Target Rust 2024 Layout (0 mod.rs · 0 pub use * · 0 #[path] · Implementation Pending)
-├── lib.rs                           # `#![deny(unsafe_code)]`, 7/7 strict lint ratchet (10/21), caller-backed core exports, zero legacy root re-exports
+crates/alfars-executor/src/          # Implemented Rust 2024 Layout (30 files · 0 mod.rs · 0 pub use * · 0 #[path])
+├── lib.rs                           # `#![deny(unsafe_code, unreachable_pub)]`, 7/7 strict lint ratchet (10/21), caller-backed core exports, zero legacy root re-exports
 ├── error.rs                         # [Pure Leaf · 0 internal deps] Native `ExecError` drained out of `alfars-contracts::legacy::exec_decls`
-├── tradability.rs                   # [Pure Leaf · 0 internal deps] Unified `TradableState`, `LimitRule`, `ashare_board_limit_thresholds`, `resolve_effective_limit_rule`, pure panel tradability derivation
-├── cost.rs                          # [→ error] `CostModelId`, `CostConfig`, `MatrixCostDecl`, `T1CostDecl`, `FactorCostProfile`, `NavSlippageModel`, `NavFeeParams`, `compute_fill_cost`, `FeeSchedule` (`Constant`, `CnAsharePit`, `CnCbPit`), `CommissionAndExtraRates`
+├── tradability.rs                   # [Pure Leaf · 0 internal deps] L0b `TradableState` re-export, `LimitRule`, `PanelExecutionPriceKind`, `PanelTradabilityInput`, `evaluate_panel_tradability` (internal PIT board/CB helpers)
+├── cost.rs                          # [→ error] `CostModelId`, `CostConfig`, `MatrixCostDecl`, `T1CostDecl`, `FactorCostProfile`, `NavSlippageModel`, `NavFeeParams`, `compute_fill_cost`, `FeeSchedule`, `CommissionAndExtraRates`
 ├── account.rs                       # [→ error] `Account`, `AccountId`, `AccountState`, `CashBook`, `PositionBook`, `PositionLot`, `AccountSnapshot`, `to_tiered_snapshot`, `to_account_snapshot`, `apply`
 ├── nav_account.rs                   # [→ {error, cost, tradability}, alfars-portfolio] Unified continuous & integer-lot NAV settlement (`sell_before_buy`), signed steps, `GreedyTopup`, `run_nav_account_weights`, `run_nav_account_closed_loop`
-├── intraday.rs                      # [→ {error, cost, tradability}, alfars-portfolio] Pure snapshot & FIFO MBO `LimitOrderBook` matching, fill trimming, `GreedyTopup`, 2-leg futures roll, `run_intraday_replay` (absorbed from `pseudo_prod_intraday.rs`)
+├── intraday.rs                      # [→ {error, cost, tradability}, alfars-portfolio] Pure snapshot & FIFO MBO `LimitOrderBook` matching, fill trimming, `GreedyTopup`, 2-leg futures roll, `run_intraday_replay`
+├── intraday/
+│   └── index.rs                     #   Cutoff-pruned `IntradayMatchIndex`, `IntradayMatchMode`, `SnapshotBookEvent`, `MboEvent`, `PriceLevel`, `BookSide`, `MboEventType`
 ├── t1.rs                            # [→ {error, cost}] `NavMode`, `T1Nav`, `T1FreezeEvent`, `t1_nav`, panic-free `t1_nav_flat_core`
 ├── gpu_t1.rs                        # [#[cfg(feature = "gpu")] → {error, cost}] Sole audited `unsafe` file (`cudarc` CUDA launches with reasoned `#[allow(unsafe_code, reason = "...")]`)
-├── legacy.rs                        # [Quarantine] Policy-guarded sink; zero core back-edges; all core nominal types locked in `legacy_forbid_inherent_impls`
+├── legacy.rs                        # [Quarantine] Policy-guarded sink; zero core back-edges; 37 core nominal types locked in `legacy_forbid_inherent_impls`
 └── legacy/
-    ├── matching.rs                  #   Pruned `MatchEngine`, `MatchingDecl`, `ExecSession` / `execute_targets_against_bars` (`DEBT-040` dead code removed)
-    ├── research.rs                  #   `ResearchMode`, `ResearchConfig`, `MarketInput` runners (0 `alfars-expr`, dead `run_cv`/CV structs deleted)
-    ├── serial_matrix.rs             #   Date-serial matrix engine (0 `alfars-expr`, dead wrappers deleted)
-    ├── serial_matrix/               #   Replaces all 7 `#[path]` attributes with standard Rust 2024 child modules
+    ├── matching.rs                  #   Pruned `MatchEngine`, `MatchingDecl`, `ExecSession` / `execute_targets_against_bars`
+    ├── research.rs                  #   `ResearchMode`, `ResearchConfig`, `MarketInput` runners (0 `alfars-expr`)
+    ├── serial_matrix.rs             #   Date-serial matrix engine (0 `alfars-expr`)
+    ├── serial_matrix/               #   Standard Rust 2024 child modules (all 7 `#[path]` attributes eliminated)
     │   ├── controlled_session.rs    #     Controlled session (`unreachable_pub` fixed)
     │   ├── controlled_exchange.rs   #     Controlled exchange kernel
-    │   ├── share_exchange.rs        #     Share-exchange kernel
-    │   └── share_exchange_result.rs #     Share-exchange results (swapped to L0b `alfars_contracts::market::corporate_actions::ShareExchangeTerms`)
+    │   ├── share_exchange.rs        #     Share-exchange kernel (L0b `ShareExchangeTerms`)
+    │   ├── share_exchange/          #     Offline unit tests (`tests.rs`, `tests/controlled.rs`)
+    │   ├── share_exchange_result.rs #     Share-exchange results (L0b `ShareExchangeTerms`)
+    │   └── share_exchange_result_tests.rs
     ├── account_matrix.rs            #   Account backtest records & matrix orchestration glue
-    ├── portfolio_t4.rs              #   T4 LOB execution harness (6 dead internal `pub` structs pruned)
+    ├── portfolio_t4.rs              #   T4 LOB execution harness
     ├── portfolio_t4/
-    │   └── execution_rules.rs       #     457 LOC zero-I/O execution rules drained out of `alfars-data::legacy::execution`
-    ├── lob_experiment.rs            #   LOB hypothesis/diagnostic harness (dead `run_case_with_limits`/`run_matching` deleted)
-    └── lob_experiment/              #   Breaks `{lob_engine, lob_experiment}` cycle via acyclic child modules
-        ├── dto.rs                   #     200 LOC pure DTOs drained out of `alfars-data::legacy::execution::lob_experiment.rs`
+    │   └── rules.rs                 #     Zero-I/O execution rules drained out of `alfars-data::legacy::execution`
+    ├── lob_experiment.rs            #   LOB hypothesis/diagnostic harness
+    └── lob_experiment/              #   Acyclic child modules (breaks `{lob_engine, lob_experiment}` cycle)
+        ├── corpus.rs                #     Pure corpus DTOs drained out of `alfars-data::legacy::execution::lob_experiment.rs`
+        ├── native.rs                #     Native CN L2 reconstruction kernel
         ├── engine.rs                #     Finite-source order-book engine facade
-        ├── matching.rs              #     LOB snapshot matching kernel
-        └── replay.rs                #     LOB replay driver
-crates/alfars-executor/tests/
-├── public_api_contract.rs           # Offline external public-API contract suite wired into `Makefile` & CI
-├── executor_features.rs             # Existing execution feature integration tests
-├── nav_account_lot_rounding.rs      # Existing NAV lot-rounding settlement tests
-└── wave5_contracts.rs               # Existing contract integration tests
+        └── engine/
+            ├── matching.rs          #     LOB snapshot matching kernel
+            └── replay.rs            #     LOB replay driver
+crates/alfars-executor/tests/        # 4 external suites · 2,230 LOC · 26 tests
+├── public_api_contract.rs           # Offline external public-API contract suite (7 tests)
+├── executor_features.rs             # Execution feature integration tests (8 tests)
+├── nav_account_lot_rounding.rs      # NAV lot-rounding settlement tests (7 tests)
+└── wave5_contracts.rs               # Contract integration tests (4 tests)
 ```
 
 ### Internal Acyclic Dependency Rules
@@ -169,7 +175,7 @@ crates/alfars-executor/tests/
 
 ### Core Module Boundaries & Visibility
 
-| Module | Owns (Target — ADR-015, Implementation Pending) | Strictly Forbidden |
+| Module | Owns (Implemented — ADR-015) | Strictly Forbidden |
 |---|---|---|
 | **`error`** | Native `ExecError` drained from `alfars-contracts::legacy::exec_decls` | Internal module back-edges, `alfars-data` / `parquet` / `std::io` error coupling |
 | **`tradability`** | Unified `TradableState`, `LimitRule`, `ashare_board_limit_thresholds`, `resolve_effective_limit_rule`, pure panel tradability derivation | Duplicate `TradableState` in `alfars-data`, Arrow/Parquet scans, L3 universe filter strings |
@@ -227,17 +233,17 @@ Three pure Depth-3 execution clusters (**`~3,527` prod + `192` test LOC**) are a
 | **Moved to L4 `alfars-cli`** | `572` LOC `.7z`/`tar`/GBK archive reader split out of `alfars-data::legacy::execution::lob_experiment.rs` (sole prod caller: `alfars-cli`) | L4 `alfars-cli` |
 | **Explicitly Rejected (Wrong Layer / Domain)** | Ex-post `summarize_backtest*` and quantile-bucket diagnostics; Depth-2 multi-book blending/valuation/deadzone/rounding/planning; Depth-0 expression evaluation | Depth-4 `alfars-diag` (ADR-016), Depth-2 `alfars-portfolio` (ADR-014), Depth-0 `alfars-expr` (ADR-010) |
 
-## Dependency Isolation, Disposition & Safety/Benchmark/Oracle/Python Lockdown (Target)
+## Dependency Isolation, Disposition & Safety/Benchmark/Oracle/Python Lockdown (Implemented)
 
-### Dependency Profile (Pre-ADR-015 Baseline vs. Target)
+### Dependency Profile (Pre-ADR-015 Baseline vs. Final)
 
-| Dependency Group | Pre-ADR-015 Baseline (`80fc9d9`) | Target (ADR-015 — Implementation Pending) |
+| Dependency Group | Pre-ADR-015 Baseline (`80fc9d9`) | Final Achieved (ADR-015 Stages 1a–3 Complete) |
 |---|---|---|
 | **Unused Prod Dependencies** | `ahash`, `ndarray`, `num-bigint`, `num-integer`, `num-traits`, `rayon` (`6` unused) | **All `6` removed** |
 | **Eliminated Heavy / Cross-Layer Prod Deps** | `alfars-expr` (5 `qcut` DTOs only), `parquet` (`0` prod uses, test-only in `lib.rs`), `sha2` (`2` prod sites) | **All `3` removed** (`alfars_expr::legacy::qcut` allowlist `4 → 3` crates; `sha2` → L0a `Sha256Sink`) |
-| **Unused Dev Dependencies** | `approx`, `proptest`, `rand` (`3` unused) | **All `3` removed** (leaving `≤2` dev deps: `alfars-data[test-support]` for legacy harnesses, `tempfile` for `wave5_contracts.rs`) |
+| **Eliminated Dev Dependencies** | `approx`, `proptest`, `rand`, `alfars-data[test-support]` (`4` dropped) | **`1` dev dep retained** (`tempfile` only) |
 | **L1 `alfars-data` Containment** | Used across root modules & core files | **Strictly confined to `legacy/*` only (`0` L1 imports in core 8-module DAG)** |
-| **Permitted Prod Dependencies** | `17` prod / `5` dev deps | **`8` prod deps** (`alfars-core`, `alfars-contracts`, `alfars-portfolio`, `alfars-data` [legacy-only], `chrono`, `serde`, `serde_json`, optional `cudarc` behind `gpu`) / **`≤2` dev deps** |
+| **Final Dependency Count** | `17` prod / `5` dev deps | **`8` prod deps** (`alfars-core`, `alfars-contracts`, `alfars-portfolio`, `alfars-data` [legacy-only], `chrono`, `serde`, `serde_json`, optional `cudarc` behind `gpu`) / **`1` dev dep** (`tempfile`) |
 
 ### Module & Item Disposition Summary
 
@@ -247,22 +253,22 @@ Three pure Depth-3 execution clusters (**`~3,527` prod + `192` test LOC**) are a
 | **Quarantine (`legacy/*`)** | `matching`, `research`, `serial_matrix` (+ 4 `#[path]` children converted to Rust 2024), `account_matrix`, `portfolio_t4` (+ drained `execution_rules.rs`), `lob_experiment` (+ acyclic `lob_engine` + drained `200`-LOC DTOs) | Policy-guarded `alfars_executor::legacy/*` (`0` root re-exports, `0` core back-edges, `0` `#[path]`, `0` `mod.rs`, `legacy_forbid_inherent_impls` on all core types) |
 | **Core 8-Module DAG + 3 Absorptions** | `error`, `tradability`, `cost`, `account`, `nav_account`, `intraday`, `t1`, optional `gpu_t1` (absorbing `~3,527` prod + `192` test LOC from `alfars-lab`) | Strictly acyclic zero-L1 Rust 2024 core DAG; `#![deny(unsafe_code)]` with sole audited `gpu_t1.rs`; 10th 7/7 `[strict_lint_ratchet]` crate |
 
-### Safety Ratchet, Benchmarks, Independent Oracle & Python Surface Lockdown (Target)
+### Safety Ratchet, Benchmarks, Independent Oracle & Python Surface Lockdown (Implemented)
 
-1. **`#![deny(unsafe_code)]`, sole audited `gpu_t1.rs` & 10th 7/7 strict lint ratchet**: Enforce `#![deny(unsafe_code)]` at crate root with `unsafe` confined solely to `gpu_t1.rs`'s `2` CUDA launch blocks (reasoned `#[allow(unsafe_code, reason = "...")]`, audited in `tools/policy.toml [unsafe_audit.allowed_files]`); zero out all `35` prod `.expect()`, `3` prod `unreachable!`, `93` bare `#[allow]`, and `1` `unreachable_pub`; lock `crates/alfars-executor/src/lib.rs` into `tools/policy.toml [strict_lint_ratchet]` (**7/7 lints**, **`10/21`** locked crates).
-2. **Revived offline `--lib` & external contract suite in CI**: Fix all `44` `--lib` compile errors, isolate local-lake tests, add `crates/alfars-executor/tests/public_api_contract.rs`, and wire both into `Makefile` & `.github/workflows/ci.yml`.
-3. **Real Criterion benchmarks & panic-free T1 benchmark API**: Replace the 24-line stub `crates/alfars/benches/executor_matching.rs` with real benchmarks (`nav_account`, `intraday` snapshot & FIFO MBO `LimitOrderBook`, `t1_nav`), and migrate `executor_matrix_screen.rs` from `t1_nav_flat_bench` to panic-free `t1::t1_nav_flat_core`.
-4. **Independent pure-NumPy/stdlib reference oracle (`t1_backtest_oracle.py`)**: Author offline `py-alfars/tests/oracles/t1_backtest_oracle.py` (pure NumPy + Python stdlib only, zero optional-package imports, verified under the `sys.meta_path` import blocker in CI) validating T+1 matrix NAV/freezes, compounding continuous & integer-lot NAV settlement with PIT fees/limit-locks/`GreedyTopup`, and intraday FIFO/snapshot fills.
-5. **3-place synchronized Python execution surface & user-guide repair**: Sync `crates/alfars-py/src/lib.rs`, `py-alfars/alfars/__init__.py`, and `py-alfars/alfars/__init__.pyi` to expose stateless **`alfars.simulate_nav_backtest`** and **`alfars.evaluate_t1_nav`**, repair existing Python execution classes (`ExecutionSpec`, `ExecConfig`, `ReconcileConfig`, `BacktestConfig`, `FactorScreenConfig`, `BacktestRunRecord`, `BacktestFill`, `BacktestDailySnapshot`, `BacktestResidual`, `Fill`, etc.), wire offline `py-alfars/tests/test_executor_core.py` into CI, and fix all `4` factual errors in [`docs/user-guide/execution-and-backtest.md`](../../../../user-guide/execution-and-backtest.md).
+1. **`#![deny(unsafe_code, unreachable_pub)]`, sole audited `gpu_t1.rs` & 10th 7/7 strict lint ratchet**: Enforced `#![deny(unsafe_code, unreachable_pub)]` at crate root with `unsafe` confined solely to `gpu_t1.rs`'s `2` CUDA launch blocks (reasoned `#[allow(unsafe_code, reason = "...")]`, audited in `tools/policy.toml [unsafe_audit.allowed_files]`); zeroed out all `35` prod `.expect()`, `3` prod `unreachable!`, `93` bare `#[allow]`, and `1` `unreachable_pub`; locked `crates/alfars-executor/src/lib.rs` into `tools/policy.toml [strict_lint_ratchet]` (**7/7 lints**, **`10/21`** locked crates).
+2. **Revived offline `--lib` & external contract suite in CI**: Fixed all `44` `--lib` compile errors, isolated local-lake tests, added `crates/alfars-executor/tests/public_api_contract.rs` (`7` tests), and wired `177` `--lib` + `26` integration = **`203` offline Rust tests** into `Makefile` & `.github/workflows/ci.yml`.
+3. **Real Criterion benchmarks & panic-free T1 benchmark API**: Replaced the 24-line stub `crates/alfars/benches/executor_matching.rs` with 4 real benchmarks (`544 LOC`: `nav_account_continuous_sqrt_impact`, `nav_account_lot_greedy_topup_min_comm`, `intraday_snapshot_replay`, `intraday_mbo_lob_replay`), and migrated `executor_matrix_screen.rs` from `t1_nav_flat_bench` to panic-free `t1::t1_nav_flat_core`.
+4. **Independent pure-NumPy/stdlib reference oracle (`t1_backtest_oracle.py`)**: Delivered offline `py-alfars/tests/oracles/t1_backtest_oracle.py` (`1,763 LOC`, pure NumPy + Python stdlib only, zero optional-package imports, verified under the `sys.meta_path` import blocker in CI) validating T+1 matrix NAV/freezes, CN PIT statutory fees/limits, compounding continuous & integer-lot NAV settlement (`Floor`/`Nearest`/`GreedyTopup`, `sell_before_buy`, `min_commission`, `SqrtImpact`, signed shorting & multipliers), and intraday FIFO MBO/snapshot fills.
+5. **3-place synchronized Python execution surface & user-guide repair**: Synced `crates/alfars-py/src/{lib.rs, executor.rs}`, `py-alfars/alfars/__init__.py`, and `py-alfars/alfars/__init__.pyi` to expose stateless **`alfars.evaluate_t1_nav`** and **`alfars.simulate_nav_backtest`**, repaired `ExecutionSpec`, `ExecConfig`, `ReconcileConfig`, `BacktestConfig`, `FactorScreenConfig`, plus `__repr__` & docstrings across 15 execution report/record classes, wired offline `py-alfars/tests/test_executor_core.py` & `tests/test_intraday_snapshot_and_lob.py` into CI, and fixed all `4` factual errors in [`docs/user-guide/execution-and-backtest.md`](../../../../user-guide/execution-and-backtest.md).
 
-## Staged Implementation Roadmap (Stages 1a–3 — Implementation Pending)
+## Staged Implementation Summary (Stages 1a–3 — Complete)
 
-Full entry/exit criteria live in [ADR-015](../../../decisions/ADR-015-l2-pure-compute-execution-simulation-plane-decomposition.md#staged-vertical-implementation-plan-stages-1a3-implementation-pending):
+Full rationale and verified metrics live in [ADR-015](../../../decisions/ADR-015-l2-pure-compute-execution-simulation-plane-decomposition.md#staged-vertical-implementation-plan-stages-1a3--complete):
 
-1. **Stage 1a (Pending)**: Prune `5` dead modules + `~30+` dead items; drop `9` prod deps (including `alfars-expr` / `qcut` exit, `parquet`, `sha2`) + `3` dev deps; drain `4` L0 types + `~1,430` LOC from `alfars-data::legacy::execution`; break all `4` SCC cycles and `7` `#[path]` attributes into acyclic core (`error`, `tradability`, `cost`, `account`, `t1`, `gpu_t1`) + policy-quarantined `legacy/*`.
-2. **Stage 1b (Pending)**: Eliminate all `35` prod `.expect()`, `3` `unreachable!`, `93` bare `#[allow]`, `1` `unreachable_pub`, and `44` `--lib` compile errors; isolate local-lake tests; lock **10th** 7/7 `[strict_lint_ratchet]` crate under `#![deny(unsafe_code)]`; wire `--lib` + `tests/public_api_contract.rs` into CI.
-3. **Stage 2 (Pending)**: Vertically absorb all `3` pure execution clusters from `alfars-lab` (`cost`/`tradability`, `nav_account`, `intraday` — `~3,527` prod + `192` test LOC, `Replace-Don't-Append`) and lock every core nominal type in `legacy_forbid_inherent_impls`.
-4. **Stage 3 (Pending — Closeout)**: Deliver real `executor_matching.rs` benchmarks + panic-free `t1_nav_flat_core`, 3-place synced `alfars.simulate_nav_backtest`/`alfars.evaluate_t1_nav` + repaired Python classes, offline pure-NumPy `t1_backtest_oracle.py` + `test_executor_core.py` in CI, fix all `4` errors in `execution-and-backtest.md`, and close out all living docs.
+1. **Stage 1a (`0fb3f7e` — Complete)**: Pruned dead modules (`-4,952 LOC`), dropped `9` prod deps (including `alfars-expr` / `qcut` exit `4 → 3` crates, `parquet`, `sha2`) + `4` dev deps, drained `4` L0 types + `-1,782` net LOC from `alfars-data::legacy::execution`, and broke all `4` SCC cycles and `7` `#[path]` attributes into acyclic core + 6 policy-quarantined `legacy/*` submodules.
+2. **Stage 1b (`6072e22` — Complete)**: Eliminated all `35` prod `.expect()`, `3` `unreachable!`, `93` bare `#[allow]`, `1` `unreachable_pub`, and `44` `--lib` compile errors; locked **10th** 7/7 `[strict_lint_ratchet]` crate under `#![deny(unsafe_code, unreachable_pub)]`; wired offline `--lib` + `tests/public_api_contract.rs` into CI.
+3. **Stage 2 (`97b4e86` — Complete)**: Vertically absorbed all `3` pure execution clusters from `alfars-lab` (`cost`/`tradability`, `nav_account`, `intraday` — `-3,909` net LOC in `alfars-lab`, `Replace-Don't-Append`) and locked all **`37`** core nominal types in `legacy_forbid_inherent_impls`.
+4. **Stage 3 (Closeout — Complete)**: Delivered 4 real `executor_matching.rs` benchmarks + panic-free `t1_nav_flat_core`, 3-place synced `alfars.evaluate_t1_nav`/`alfars.simulate_nav_backtest` + repaired Python classes, offline pure-NumPy `t1_backtest_oracle.py` + `test_executor_core.py` + `test_intraday_snapshot_and_lob.py` in CI, fixed all `4` errors in `execution-and-backtest.md`, and closed out all living docs.
 
 ## Architectural Invariants
 

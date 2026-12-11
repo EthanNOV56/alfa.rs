@@ -312,7 +312,7 @@ External-reference candidates (resolvable; provider identity unverified):
   https://www.sseinfo.com/services/assortment/document/interface/c/10747483/files/a4de433d5dda438c9cafd7fa6ed15cde.pdf
 - Public raw-field dictionary (comparison only):
   https://t.meoz.cn/docs/query/history/level2/order-history
-- Existing accepted T4 snapshot/incremental semantics: algo:matching-lob#A-10.
+- Existing accepted T4 snapshot/incremental semantics: `alfars-executor::legacy::portfolio_t4` (`PortfolioLevelBook` snapshot replacement & price-level sweep).
 - SZSE own-best order definition (2009 investor education, applicable concept
   independently predating these samples):
   https://investor.szse.cn/institute/video/classroom/operation/t20090206_537349.html
@@ -325,7 +325,7 @@ without an external dictionary; this experiment reports that uncertainty.
 
 ## A-07. Stateful finite-source native replay
 
-Pins spec:executor-surface#I-85.
+Stateful finite-source native order-book replay contract (`alfars-executor::legacy::lob_experiment::OrderBookReplay`).
 OrderBookReplay borrows one immutable validated CorpusCase for its lifetime.
 Its venue/date and source member identities cannot change. The profile remains
 cn-l2-assumptions-v2: A-01/A-02 interpretations are retained. No archive I/O,
@@ -397,7 +397,7 @@ at finish, not by scanning every retained order on each advance.
 
 ## A-08. Stateful snapshot target matching
 
-Pins spec:executor-surface#I-86.
+Stateful displayed-depth snapshot target matching contract (`alfars-executor::legacy::lob_experiment::SnapshotMatchEngine`).
 SnapshotMatchEngine borrows the same finite Data representation and uses only
 genuine Quote rows for liquidity. Native state and inferred timing offsets do
 not alter its execution visibility. It shares the accepted integer
@@ -451,7 +451,7 @@ checked; never change overflow into a clamp or silently drop excess output.
 
 ## A-09. Core admission, provenance and correctness anchors
 
-Pins spec:executor-surface#I-87.
+Core admission, provenance, and resource-limit contract (`alfars-executor::legacy::lob_experiment::EngineLimits`).
 EngineLimits fields are positive. max_source_rows counts every Quote, Order,
 Trade and Queue row retained by the selected CorpusCase, using checked sums;
 admission rejects before new engine state allocation when exceeded. Existing
@@ -503,8 +503,8 @@ small positive resource budgets; initialization, equal advance, finish and
 multiple independent symbol/date sessions. Invocation controls may alter
 command keys or bounds but must not fabricate market rows/prices/quantities.
 
-Golden anchors: existing tests/golden/lob_reconstruction_v2.json and
-tests/golden/lob_assumptions_v1.json remain unchanged; tests compare complete
+Golden anchors: existing `py-alfars/tests/golden/lob_reconstruction_v2.json` and
+`py-alfars/tests/golden/lob_assumptions_v1.json` remain unchanged; tests compare complete
 new-core results with the immutable accepted result payloads. The new CLI
 records assumptions, source identity, final quality and exact matching facts
 for all six cases, without automatically promoting source capability.

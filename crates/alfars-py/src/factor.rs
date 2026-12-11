@@ -123,6 +123,7 @@ impl PyFactorRunConfig {
     }
 }
 
+/// Strict CPU T2 single-factor backtest configuration.
 #[pyclass(name = "FactorBacktestConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorBacktestConfig {
@@ -158,7 +159,10 @@ impl PyFactorBacktestConfig {
         max_task_allocation_bytes,
         participation_cap=0.05
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor exposes the full strict FactorBacktestConfig parameter set"
+    )]
     fn new(
         factor_run: PyFactorRunConfig,
         bins: usize,
@@ -345,8 +349,19 @@ impl PyFactorBacktestConfig {
     fn cost_profile(&self) -> String {
         "AlphaBaseline".into()
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorBacktestConfig(factor_id={:?}, bins={}, booksize={}, n_folds={})",
+            self.spec.expected_factor_id,
+            self.spec.bins,
+            self.booksize(),
+            self.spec.evaluation_plan.folds.len(),
+        )
+    }
 }
 
+/// Declarative factor-screen backtest configuration for layered quantile and long-short T1 screening.
 #[pyclass(name = "FactorScreenConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorScreenConfig {
@@ -363,19 +378,17 @@ pub struct PyFactorScreenConfig {
 
 #[pymethods]
 impl PyFactorScreenConfig {
-    /// Declarative factor-screen config (cr-058 v6): `mode`/`market_refs`
-    /// are RETIRED — the layered + long-short weight family is assembled
-    /// inside the library (per-date cross-section bucketing, each layer
-    /// equal-weight, top/bottom net-zero long-short). Market data derives
-    /// from the factor provenance (dataset + panel axis). Empty layer /
-    /// single-layer cross-sections = construction-time ValueError naming
-    /// the first offending date (2026-08-14 ruling). Bilateral cost rates
-    /// default to the alpha.py family (non-zero; zero cost = all four
-    /// explicitly 0, cr-058 v5). `participation_cap` = volume participation
-    /// diagnostic threshold (cr-058 v6).
+    /// Declarative factor-screen config (`Factor`, `bins`, `nav_mode`, `capital`, bilateral
+    /// cost rates, and `participation_cap`). Construction validates non-empty factor axes,
+    /// valid dataset provenance, `bins >= 2`, `nav_mode in {"Compound", "Additive"}`,
+    /// finite positive `capital` and `participation_cap`, and finite non-negative cost rates;
+    /// per-date cross-section bucketing checks (empty/single-layer cross-sections) run during
+    /// screen execution.
     #[new]
-    #[allow(clippy::too_many_arguments)]
-    // constructor = the full declarative config input set (factor/bins/nav/capital + 4 cost rates + cap)
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor exposes the full declarative FactorScreenConfig input set"
+    )]
     #[pyo3(signature = (factor, bins, nav_mode, capital, buy_fee=0.0005, sell_fee=0.0015, buy_slippage=0.001, sell_slippage=0.001, participation_cap=0.05))]
     fn new(
         factor: PyFactor,
@@ -487,14 +500,23 @@ impl PyFactorScreenConfig {
             vec![],
         )
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorScreenConfig(bins={}, nav_mode={:?}, capital={}, participation_cap={})",
+            self.bins, self.nav_mode, self.capital, self.participation_cap,
+        )
+    }
 }
 
+/// Completed layered quantile and long-short T1 factor-screen report.
 #[pyclass(name = "FactorScreenReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorScreenReport {
     pub inner: alfars_lab::records::MatrixScreenRecord,
 }
 
+/// Completed strict CPU T2 single-factor backtest report with audit provenance.
 #[pyclass(name = "FactorBacktestReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorBacktestReport {
@@ -702,6 +724,17 @@ impl PyFactorBacktestReport {
             PyRuntimeError::new_err(format!("factor backtest report encode failed: {error:?}"))
         })
     }
+
+    fn __repr__(&self) -> String {
+        let fp = &self.inner.deterministic_fingerprint;
+        let short_fp = &fp[..fp.len().min(12)];
+        format!(
+            "FactorBacktestReport(factor_id={:?}, n_dates={}, n_instruments={}, fingerprint='{short_fp}')",
+            self.inner.factor_id,
+            self.inner.dates.len(),
+            self.inner.instruments.len(),
+        )
+    }
 }
 
 #[pymethods]
@@ -891,6 +924,16 @@ impl PyFactorScreenReport {
     #[getter]
     fn at(&self) -> u64 {
         self.inner.at
+    }
+    fn __repr__(&self) -> String {
+        let fp = &self.inner.deterministic_fingerprint;
+        let short_fp = &fp[..fp.len().min(12)];
+        format!(
+            "FactorScreenReport(n_layers={}, n_dates={}, nav_mode={:?}, fingerprint='{short_fp}')",
+            self.inner.layers.len(),
+            self.inner.long_short.nav.len(),
+            self.inner.nav_mode,
+        )
     }
 }
 
@@ -1251,6 +1294,7 @@ impl PyFactor {
     }
 }
 
+/// Summary performance metrics for a completed backtest run (annualized return, Sharpe, drawdown, turnover).
 #[pyclass(name = "BacktestReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyBacktestReport {
@@ -1301,9 +1345,18 @@ impl PyBacktestReport {
     fn periods_per_year(&self) -> f64 {
         self.inner.periods_per_year
     }
+    fn __repr__(&self) -> String {
+        format!(
+            "BacktestReport(n_dates={}, ann_return={:.4}, sharpe={:.3}, max_dd={:.4})",
+            self.inner.dates.len(),
+            self.inner.annualized_return,
+            self.inner.sharpe_ratio,
+            self.inner.max_drawdown,
+        )
+    }
 }
 
-/// cr-058 v6 per-layer report projection (Python face).
+/// Per-layer factor-screen report projection (ascending bin order; bin 0 = lowest factor-value layer).
 #[pyclass(name = "LayerReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyLayerReport {
@@ -1331,9 +1384,17 @@ impl PyLayerReport {
     fn report(&self) -> PyBacktestReport {
         self.report.clone()
     }
+    fn __repr__(&self) -> String {
+        format!(
+            "LayerReport(bin={}, n_dates={}, sharpe={:.3})",
+            self.bin,
+            self.returns.len(),
+            self.report.inner.sharpe_ratio,
+        )
+    }
 }
 
-/// cr-058 v9 single long-short leg projection (Python face).
+/// Single long-short leg report projection from a factor screen.
 #[pyclass(name = "LegReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyLegReport {
@@ -1356,10 +1417,16 @@ impl PyLegReport {
     fn report(&self) -> PyBacktestReport {
         self.report.clone()
     }
+    fn __repr__(&self) -> String {
+        format!(
+            "LegReport(n_dates={}, sharpe={:.3})",
+            self.returns.len(),
+            self.report.inner.sharpe_ratio,
+        )
+    }
 }
 
-/// cr-058 v6/v9 long-short family projection (Python face): composite +
-/// two legs + factor direction self-description.
+/// Long-short factor-screen family report combining composite curve, long/short legs, spread, and direction.
 #[pyclass(name = "LongShortReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyLongShortReport {
@@ -1401,5 +1468,14 @@ impl PyLongShortReport {
     #[getter]
     fn direction(&self) -> String {
         self.direction.clone()
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "LongShortReport(direction={:?}, n_dates={}, spread={:.4}, sharpe={:.3})",
+            self.direction,
+            self.returns.len(),
+            self.spread,
+            self.report.inner.sharpe_ratio,
+        )
     }
 }

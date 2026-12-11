@@ -375,6 +375,17 @@ pub(super) fn core_portfolio_err(error: alfars_portfolio::PortfolioError) -> PyE
     }
 }
 
+pub(super) fn exec_err_to_py(error: alfars_executor::ExecError) -> PyErr {
+    match error {
+        alfars_executor::ExecError::CutoffViolation => {
+            LookaheadError::new_err("execution date exceeds research cutoff")
+        }
+        alfars_executor::ExecError::ResourceLimit(detail) => PyMemoryError::new_err(detail),
+        alfars_executor::ExecError::Venue => PyRuntimeError::new_err("venue error"),
+        other => PyValueError::new_err(other.to_string()),
+    }
+}
+
 pub(super) fn report_to_py<'py>(py: Python<'py>, report: Report) -> PyResult<Bound<'py, PyAny>> {
     match report {
         Report::Reservation(inner) => Ok(Bound::new(py, PyFactorReservation { inner })?.into_any()),
@@ -1864,6 +1875,197 @@ pub(super) fn extract_1d_i64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec
             "{name} must be a 1D integer array or sequence"
         )))
     }
+}
+
+fn is_bool_like(elem: &Bound<'_, PyAny>) -> bool {
+    if elem.is_instance_of::<PyBool>() {
+        return true;
+    }
+    elem.get_type()
+        .name()
+        .is_ok_and(|n| matches!(n.to_str(), Ok("bool_" | "bool")))
+}
+
+pub(super) fn extract_1d_bool(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<bool>> {
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a 1D boolean array or sequence"
+        )));
+    }
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray1<bool>>() {
+        return Ok(arr.as_array().iter().copied().collect());
+    }
+    if let Ok(ndim) = obj.getattr("ndim").and_then(|v| v.extract::<usize>())
+        && ndim != 1
+    {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be a 1D boolean array or sequence (got {ndim}D)"
+        )));
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(format!("{name} must be a 1D boolean array or sequence"))
+    })?;
+    let mut out = Vec::new();
+    for item in iter {
+        let elem = item?;
+        if !is_bool_like(&elem) {
+            return Err(PyTypeError::new_err(format!(
+                "{name} entries must be booleans"
+            )));
+        }
+        out.push(elem.extract::<bool>()?);
+    }
+    Ok(out)
+}
+
+pub(super) fn extract_2d_f64(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+) -> PyResult<(usize, usize, Vec<f64>)> {
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a 2D float array or nested sequence"
+        )));
+    }
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray2<f64>>() {
+        let view = arr.as_array();
+        let (rows, cols) = view.dim();
+        return Ok((rows, cols, view.iter().copied().collect()));
+    }
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray2<f32>>() {
+        let view = arr.as_array();
+        let (rows, cols) = view.dim();
+        return Ok((rows, cols, view.iter().map(|&v| f64::from(v)).collect()));
+    }
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray2<i64>>() {
+        let view = arr.as_array();
+        let (rows, cols) = view.dim();
+        return Ok((rows, cols, view.iter().map(|&v| v as f64).collect()));
+    }
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray2<i32>>() {
+        let view = arr.as_array();
+        let (rows, cols) = view.dim();
+        return Ok((rows, cols, view.iter().map(|&v| f64::from(v)).collect()));
+    }
+    if let Ok(ndim) = obj.getattr("ndim").and_then(|v| v.extract::<usize>())
+        && ndim != 2
+    {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be a 2D float array or nested sequence (got {ndim}D)"
+        )));
+    }
+    let outer = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{name} must be a 2D float array or nested sequence"
+        ))
+    })?;
+    let mut rows = 0usize;
+    let mut cols: Option<usize> = None;
+    let mut flat = Vec::new();
+    for (r_idx, row_item) in outer.enumerate() {
+        let row_obj = row_item?;
+        if row_obj.is_instance_of::<PyString>() || row_obj.is_instance_of::<PyBytes>() {
+            return Err(PyTypeError::new_err(format!(
+                "{name}[{r_idx}] must be a numeric sequence"
+            )));
+        }
+        let inner = row_obj.try_iter().map_err(|_| {
+            PyValueError::new_err(format!(
+                "{name} must be a 2D float array or nested sequence"
+            ))
+        })?;
+        let mut row_len = 0usize;
+        for elem_item in inner {
+            let elem = elem_item?;
+            if elem.is_instance_of::<PyBool>() {
+                return Err(PyTypeError::new_err(format!(
+                    "{name} entries must be floats, not bool"
+                )));
+            }
+            let val: f64 = elem.extract().map_err(|_| {
+                PyTypeError::new_err(format!("{name} entries must be numeric floats"))
+            })?;
+            flat.push(val);
+            row_len += 1;
+        }
+        match cols {
+            None => cols = Some(row_len),
+            Some(expected) if expected != row_len => {
+                return Err(PyValueError::new_err(format!(
+                    "{name} has ragged row {r_idx}: length {row_len} != expected {expected}"
+                )));
+            }
+            Some(_) => {}
+        }
+        rows += 1;
+    }
+    Ok((rows, cols.unwrap_or(0), flat))
+}
+
+pub(super) fn extract_2d_bool(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+) -> PyResult<(usize, usize, Vec<bool>)> {
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a 2D boolean array or nested sequence"
+        )));
+    }
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray2<bool>>() {
+        let view = arr.as_array();
+        let (rows, cols) = view.dim();
+        return Ok((rows, cols, view.iter().copied().collect()));
+    }
+    if let Ok(ndim) = obj.getattr("ndim").and_then(|v| v.extract::<usize>())
+        && ndim != 2
+    {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be a 2D boolean array or nested sequence (got {ndim}D)"
+        )));
+    }
+    let outer = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{name} must be a 2D boolean array or nested sequence"
+        ))
+    })?;
+    let mut rows = 0usize;
+    let mut cols: Option<usize> = None;
+    let mut flat = Vec::new();
+    for (r_idx, row_item) in outer.enumerate() {
+        let row_obj = row_item?;
+        if row_obj.is_instance_of::<PyString>() || row_obj.is_instance_of::<PyBytes>() {
+            return Err(PyTypeError::new_err(format!(
+                "{name}[{r_idx}] must be a boolean sequence"
+            )));
+        }
+        let inner = row_obj.try_iter().map_err(|_| {
+            PyValueError::new_err(format!(
+                "{name} must be a 2D boolean array or nested sequence"
+            ))
+        })?;
+        let mut row_len = 0usize;
+        for elem_item in inner {
+            let elem = elem_item?;
+            if !is_bool_like(&elem) {
+                return Err(PyTypeError::new_err(format!(
+                    "{name} entries must be booleans"
+                )));
+            }
+            flat.push(elem.extract::<bool>()?);
+            row_len += 1;
+        }
+        match cols {
+            None => cols = Some(row_len),
+            Some(expected) if expected != row_len => {
+                return Err(PyValueError::new_err(format!(
+                    "{name} has ragged row {r_idx}: length {row_len} != expected {expected}"
+                )));
+            }
+            Some(_) => {}
+        }
+        rows += 1;
+    }
+    Ok((rows, cols.unwrap_or(0), flat))
 }
 
 pub(crate) fn extract_factor_lagged_plane(
