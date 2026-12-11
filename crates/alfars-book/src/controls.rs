@@ -168,9 +168,14 @@ fn prepare(input: &ProjectedLongOnlyControlInput<'_>) -> Result<Layout, Feasibil
     let returns = input.covariance_source;
     let n = styles.asset_keys().len();
     let k = styles.style_names().len();
-    if n == 0 || k != 7 || projection.eligible_rows().len() < 2 {
+    if n == 0 || k == 0 || k > 128 || projection.eligible_rows().len() < 2 {
         return Err(invalid(
-            "projected Opt requires a nonempty seven-style owner and eligible population",
+            "projected Opt requires a nonempty style owner (1 <= k <= 128) and eligible population",
+        ));
+    }
+    if styles.declaration().descriptors.len() != k {
+        return Err(invalid(
+            "projected Opt style declaration descriptor count differs from style names",
         ));
     }
     let mut owners = add(
@@ -207,10 +212,15 @@ fn prepare(input: &ProjectedLongOnlyControlInput<'_>) -> Result<Layout, Feasibil
     if let Some(source) = input.termination_notices {
         source.validate().map_err(|e| invalid(e.to_string()))?;
     }
+    let as_of_day = covariance
+        .at()
+        .trading_date_in(styles.declaration().market_tz)
+        .map_err(|e| invalid(e.to_string()))?;
     let covariance_rows = styles
         .covariance_rows(projection)
         .map_err(|e| invalid(e.to_string()))?;
     if covariance_rows.is_empty()
+        || projection.industries_view().as_of() != as_of_day
         || returns.parent_fingerprint() != Some(projection.fingerprint())
         || returns.rebalance_at() != styles.at()
         || covariance.at() != styles.at()
@@ -276,7 +286,10 @@ fn prepare(input: &ProjectedLongOnlyControlInput<'_>) -> Result<Layout, Feasibil
     }
     let mut group = vec![None; n];
     for (&row, industry) in projection.industry_rows().iter().zip(industries) {
-        group[row] = Some(
+        let slot = group
+            .get_mut(row)
+            .ok_or_else(|| invalid("projected Opt industry row index out of bounds"))?;
+        *slot = Some(
             groups
                 .binary_search(industry)
                 .map_err(|_| invalid("projected industry mapping differs"))?,

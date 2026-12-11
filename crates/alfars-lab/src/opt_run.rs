@@ -1202,7 +1202,9 @@ where
         || !comparison.validate_owner()
         || book != run.book
         || book.fingerprint() != run.book_fingerprint
-        || book.validate_verified_metadata().is_err()
+        || book
+            .validate_verified_metadata(alfars_core::time::MarketTz::AsiaShanghai)
+            .is_err()
         || preparation.id != run.preparation_id
         || preparation.request != run.request
         || preparation.request_fingerprint != run.request_fingerprint
@@ -1883,9 +1885,10 @@ impl AlfarsLab {
             },
             &weight.id,
             evidence.signal_fingerprint(),
+            alfars_core::time::MarketTz::AsiaShanghai,
         )
         .map_err(|error| opt_error("neutral Book", error))?;
-        book.validate_verified_metadata()
+        book.validate_verified_metadata(alfars_core::time::MarketTz::AsiaShanghai)
             .map_err(|error| opt_error("neutral Book owner", error))?;
         Ok((comparison, book))
     }
@@ -2045,7 +2048,11 @@ impl AlfarsLab {
             format!("lab.opt.book.{}", book.fingerprint()),
             BOOK_CODEC,
         )?;
-        if persisted_book != book || persisted_book.validate_verified_metadata().is_err() {
+        if persisted_book != book
+            || persisted_book
+                .validate_verified_metadata(alfars_core::time::MarketTz::AsiaShanghai)
+                .is_err()
+        {
             return Err(LabError::Internal(
                 "Opt Book changed before final run publication".into(),
             ));
@@ -2336,7 +2343,9 @@ impl AlfarsLab {
         )?;
         if book != run.book
             || book.fingerprint() != run.book_fingerprint
-            || book.validate_verified_metadata().is_err()
+            || book
+                .validate_verified_metadata(alfars_core::time::MarketTz::AsiaShanghai)
+                .is_err()
         {
             return Err(LabError::Internal(
                 "OptRun Book endpoint differs from the run owner".into(),
@@ -2829,6 +2838,7 @@ pub mod tests {
             },
             &weight_id,
             output.evidence().signal_fingerprint(),
+            alfars_core::time::MarketTz::AsiaShanghai,
         )
         .expect("weight-bound neutral Book");
 
@@ -2888,7 +2898,11 @@ pub mod tests {
         let mut book_wire = serde_json::to_value(&book).expect("Book wire");
         book_wire["neutral_signal_fingerprint"] = serde_json::Value::String("f".repeat(64));
         let changed_book: Book = serde_json::from_value(book_wire).expect("changed Book wire");
-        assert!(changed_book.validate_verified_metadata().is_err());
+        assert!(
+            changed_book
+                .validate_verified_metadata(alfars_core::time::MarketTz::AsiaShanghai)
+                .is_err()
+        );
         let mut relaxed_book_wire = serde_json::to_value(&book).expect("Book wire");
         relaxed_book_wire["relax_events"] = serde_json::json!([{
             "at": at,
@@ -2904,7 +2918,9 @@ pub mod tests {
         let relaxed_book: Book =
             serde_json::from_value(relaxed_book_wire).expect("hostile relaxed Book wire");
         assert!(
-            relaxed_book.validate_verified_metadata().is_err(),
+            relaxed_book
+                .validate_verified_metadata(alfars_core::time::MarketTz::AsiaShanghai)
+                .is_err(),
             "the neutral Book profile must make legacy relaxation unrepresentable"
         );
 

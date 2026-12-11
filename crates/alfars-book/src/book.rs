@@ -150,26 +150,26 @@ impl Book {
     }
 
     /// Neutral-path construction binds the immutable weight content before
-    /// Book identity exists.
+    /// Book identity exists, projecting `rebalance_at` to a civil `TradingDate`
+    /// strictly via the caller-supplied `market_tz`.
     pub fn verified_metadata(
         rebalance_at: Timestamp,
         assets: Vec<InstrumentId>,
         markers: NumericalQualityMarkers,
         weight_artifact: &WeightArtifactId,
         signal_fingerprint: &str,
+        market_tz: MarketTz,
     ) -> Result<Self, FeasibilityError> {
         if signal_fingerprint.trim().is_empty() {
             return Err(FeasibilityError::Declaration {
                 reason: "verified Book requires the exact signal fingerprint".into(),
             });
         }
-        let rebalance_dates = vec![
-            rebalance_at
-                .trading_date_in(MarketTz::AsiaShanghai)
-                .map_err(|error| FeasibilityError::Declaration {
-                    reason: format!("neutral Book rebalance date is invalid: {error}"),
-                })?,
-        ];
+        let rebalance_dates = vec![rebalance_at.trading_date_in(market_tz).map_err(|error| {
+            FeasibilityError::Declaration {
+                reason: format!("neutral Book rebalance date is invalid: {error}"),
+            }
+        })?];
         let quality_markers = vec![markers];
         let fingerprint = Self::verified_fingerprint(
             rebalance_at,
@@ -191,7 +191,7 @@ impl Book {
         })
     }
 
-    pub fn validate_verified_metadata(&self) -> Result<(), FeasibilityError> {
+    pub fn validate_verified_metadata(&self, market_tz: MarketTz) -> Result<(), FeasibilityError> {
         let rebalance_at =
             self.neutral_rebalance_at
                 .ok_or_else(|| FeasibilityError::Declaration {
@@ -205,11 +205,11 @@ impl Book {
         if self.source != BookSource::Optimized
             || !self.relax_events.is_empty()
             || self.rebalance_dates
-                != [rebalance_at
-                    .trading_date_in(MarketTz::AsiaShanghai)
-                    .map_err(|error| FeasibilityError::Declaration {
+                != [rebalance_at.trading_date_in(market_tz).map_err(|error| {
+                    FeasibilityError::Declaration {
                         reason: format!("neutral Book rebalance date is invalid: {error}"),
-                    })?]
+                    }
+                })?]
             || self.fingerprint
                 != Self::verified_fingerprint(
                     rebalance_at,
@@ -383,9 +383,11 @@ mod tests {
             sample_markers(),
             &weight_id,
             &"e".repeat(64),
+            MarketTz::AsiaShanghai,
         )
         .unwrap();
-        book.validate_verified_metadata().unwrap();
+        book.validate_verified_metadata(MarketTz::AsiaShanghai)
+            .unwrap();
         assert_eq!(book.weights_artifact(), weight_id.as_str());
         assert_eq!(book.neutral_rebalance_at(), Some(at));
         assert_eq!(book.fingerprint().len(), 64);
@@ -398,6 +400,7 @@ mod tests {
                 sample_markers(),
                 &weight_id,
                 "   ",
+                MarketTz::Utc,
             ),
             Err(FeasibilityError::Declaration { .. })
         ));
@@ -405,10 +408,7 @@ mod tests {
 
     #[test]
     fn no_intraday_reoptimization_entry_in_lib() {
-        let src = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
-        )
-        .unwrap();
+        let src = include_str!("lib.rs");
         assert!(!src.contains("optimize_day"));
         assert!(!src.contains("intraday"));
     }

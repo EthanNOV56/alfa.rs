@@ -1495,11 +1495,11 @@ mod tests {
         let lb = vec![0.0; n];
         let ub = vec![0.05; n];
         let mut alpha: Vec<f64> = (0..n).map(|i| ((i * 7) % 13) as f64 * 0.1 - 0.6).collect();
-        for i in 0..10 {
-            alpha[i] += 8.0;
+        for v in &mut alpha[..10] {
+            *v += 8.0;
         }
-        for i in 10..20 {
-            alpha[i] += 4.0;
+        for v in &mut alpha[10..20] {
+            *v += 4.0;
         }
 
         // 1) lam_tc == 0 with tight turnover cap
@@ -1533,14 +1533,12 @@ mod tests {
         // 2) Initial h_prev violates group cap by > max_turnover_1way -> smooth glidepath
         let ind_g: Vec<i64> = (0..20).map(|i| (i / 4) as i64).collect();
         let mut hp_g = vec![0.0; 20];
-        for i in 0..8 {
-            hp_g[i] = 0.125;
-        }
+        hp_g[..8].fill(0.125);
         let h_g = solve_kkt_section(
-            &vec![0.0; 20],
+            &[0.0; 20],
             &hp_g,
-            &vec![0.0; 20],
-            &vec![0.20; 20],
+            &[0.0; 20],
+            &[0.20; 20],
             Some(&ind_g),
             &KktSolveParams {
                 gamma: 10.0,
@@ -1621,7 +1619,10 @@ mod tests {
             );
             let mut min_nz = f64::INFINITY;
             for (i, &w) in h.iter().enumerate() {
-                assert!(w >= -1e-9 && w <= 0.08 + 1e-6, "day {day} asset {i}: w={w}");
+                assert!(
+                    (-1e-9..=0.08 + 1e-6).contains(&w),
+                    "day {day} asset {i}: w={w}"
+                );
                 if w > 1e-9 {
                     min_nz = min_nz.min(w);
                 }

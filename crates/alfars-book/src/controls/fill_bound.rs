@@ -46,12 +46,19 @@ impl Plan {
             ));
         }
         let [n, t, k, groups, p] = counts;
-        let variables = checked_add(checked_mul(n, 1 + p)?, t)?;
+        let variables = checked_add(checked_mul(n, checked_add(1, p)?)?, t)?;
+        let two_n = checked_mul(2, n)?;
+        let active_rows = checked_add(checked_mul(2, groups)?, checked_mul(2, k)?)?;
+        let turnover_rows = checked_mul(p, checked_add(two_n, 1)?)?;
         let rows = checked_add(
-            checked_add(checked_add(1, t)?, checked_mul(2, n)?)?,
-            checked_add(2 * groups + 2 * k, checked_mul(p, checked_add(2 * n, 1)?)?)?,
+            checked_add(checked_add(1, t)?, two_n)?,
+            checked_add(active_rows, turnover_rows)?,
         )?;
-        let a_entries = checked_add(checked_mul(n, checked_add(t, 5 + 2 * k + 5 * p)?)?, t)?;
+        let per_var_entries = checked_add(
+            t,
+            checked_add(5, checked_add(checked_mul(2, k)?, checked_mul(5, p)?)?)?,
+        )?;
+        let a_entries = checked_add(checked_mul(n, per_var_entries)?, t)?;
         let plan = Self {
             variables,
             rows,

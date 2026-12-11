@@ -1412,7 +1412,7 @@ mod tests {
             let mut min_nz = f64::INFINITY;
             for (i, &w) in sol.weights.iter().enumerate() {
                 assert!(
-                    w >= -1e-9 && w <= 0.08 + 1e-6,
+                    (-1e-9..=0.08 + 1e-6).contains(&w),
                     "QP day {day} asset {i}: w={w}"
                 );
                 if w > 1e-9 {

@@ -48,3 +48,6 @@ pub use qp::{
     ClarabelSolverDeclaration, ResearchQpCovariance, ResearchQpMode, ResearchQpProblem,
     ResearchQpSolution, solve_research_qp,
 };
+
+#[cfg(test)]
+mod tests;
