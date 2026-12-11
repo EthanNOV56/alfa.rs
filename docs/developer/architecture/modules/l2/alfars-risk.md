@@ -1,7 +1,9 @@
 # `alfars-risk` Architecture
 
-> Layer: **L2 Pure-Compute Risk Modeling Plane (`alfars-risk`, Depth 0 Allocation Root)** · Governing ADR: [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md) (**Implemented — Stages 1–3 Complete**)
+> Layer: **L2 Pure-Compute Risk Modeling Plane (`alfars-risk`, Depth 0 Allocation Root — 100% Legacy-Free!)** · Governing ADR: [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md) (**Implemented — Stages 1–3 Complete**) · Amended by [ADR-016](../../../decisions/ADR-016-l2-pure-compute-ex-post-diagnostics-plane-decomposition.md) (**`legacy::book_compat` 100% retired & deleted in Stage 1**)
 > Scope: **Living implemented architecture & boundaries** — behavioral specifications (`docs/developer/specifications/l2/alfars-risk/`) and algorithm design notes (`docs/developer/algorithms/l2/alfars-risk/`) live alongside this architecture document (see [`specifications/`](../../../specifications/README.md) and [`algorithms/`](../../../algorithms/README.md)).
+>
+> **Milestone Update ([ADR-016](../../../decisions/ADR-016-l2-pure-compute-ex-post-diagnostics-plane-decomposition.md) Stage 1)**: Following `DEBT-081` absorption in [ADR-013](../../../decisions/ADR-013-l2-pure-compute-book-optimization-plane-decomposition.md) and deletion of dead `MeasurementInput::Risk` in [ADR-016](../../../decisions/ADR-016-l2-pure-compute-ex-post-diagnostics-plane-decomposition.md) Stage 1, **`alfars_risk::legacy::book_compat` (`crates/alfars-risk/src/legacy.rs` and `crates/alfars-risk/src/legacy/book_compat.rs`) and its `tools/policy.toml` allowlists have been 100% retired and deleted**, making `alfars-risk` (`13` `src/` + `1` `tests/` = `7,449` LOC) the workspace's **first 100% legacy-free L2 crate**.
 
 ## Purpose & Responsibility Boundaries
 

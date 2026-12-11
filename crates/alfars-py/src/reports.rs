@@ -11,7 +11,7 @@ use arrow::record_batch::RecordBatch;
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyModule, PyString, PyTuple, PyType};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyModule, PyString, PyTuple, PyType};
 
 use alfars_diag::compute_drawdown;
 use alfars_lab::reports::{
@@ -30,7 +30,7 @@ use alfars_lab::tearsheet::{
 use super::arrow_bridge::{record_batch_to_pandas, record_batch_to_polars};
 use super::conversions::{
     contract_multiplier_to_py, extract_tearsheet_data, lab_err, normalize_date_iso,
-    parse_contract_multiplier_arg, resolve_ic_source,
+    normalize_naive_date, parse_contract_multiplier_arg, resolve_ic_source,
 };
 
 // ---------------------------------------------------------------------------
@@ -1013,7 +1013,10 @@ impl PyQuantileReport {
         width=1200,
         height=1060,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 QuantileReport.plot mirrors TearsheetOptions rendering kwargs"
+    )]
     fn plot(
         slf: &Bound<'_, Self>,
         py: Python<'_>,
@@ -1112,6 +1115,19 @@ impl PyQuantileReport {
             sheet.save(py, p)?;
         }
         Ok(sheet)
+    }
+
+    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let dict = slf.cast::<PyDict>()?;
+        let exec = dict
+            .get_item("execution")?
+            .and_then(|v| v.extract::<String>().ok())
+            .unwrap_or_else(|| "unknown".to_string());
+        let oos = slf.borrow()._oos_start.clone();
+        Ok(format!(
+            "QuantileReport(execution={exec:?}, keys={}, oos_start={oos:?})",
+            dict.len()
+        ))
     }
 }
 
@@ -1366,7 +1382,10 @@ impl PyQuantileReportCollection {
     ///
     /// Note: cumulative `bh_q_cum`/`by_q_cum` columns use conservative two-sided `TrialLedger` p-values even when `alternative="greater"`.
     #[pyo3(signature = (*, ic_source="auto", sort_by="ann_icir", ascending=false, by_abs=false, alternative="two-sided", as_polars=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 QuantileReportCollection.summary_table mirrors scoreboard filter/sort kwargs"
+    )]
     fn summary_table<'py>(
         slf: &Bound<'py, Self>,
         py: Python<'py>,
@@ -1437,7 +1456,10 @@ impl PyQuantileReportCollection {
 
     /// Select the top-`k` factor (`QuantileReport` when `k=1`, `QuantileReportCollection` when `k>1`).
     #[pyo3(signature = (k=1, *, by="ann_icir", ic_source="auto", ascending=false, by_abs=false, alternative="two-sided"))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 QuantileReportCollection.top mirrors scoreboard ranking kwargs"
+    )]
     fn top<'py>(
         slf: &Bound<'py, Self>,
         py: Python<'py>,
@@ -1493,6 +1515,15 @@ impl PyQuantileReportCollection {
         let table = build_quantile_scoreboard_ext(&inputs, "ann_icir", false, false, "two-sided")
             .map_err(PyValueError::new_err)?;
         Ok(render_quantile_scoreboard_html(&table))
+    }
+
+    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let dict = slf.cast::<PyDict>()?;
+        let n_fail = slf.borrow().failures.len();
+        Ok(format!(
+            "QuantileReportCollection(n_factors={}, n_failures={n_fail})",
+            dict.len()
+        ))
     }
 }
 
@@ -1996,7 +2027,10 @@ impl PyBacktestResult {
 
     /// Render a native zero-matplotlib Rust SVG/HTML NAV + Drawdown tearsheet.
     #[pyo3(signature = (*, benchmark=None, title=None, interactive=false, save=None, width=1200, height=760))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 BacktestResult.plot mirrors BacktestComparisonOptions rendering kwargs"
+    )]
     fn plot(
         slf: &Bound<'_, Self>,
         py: Python<'_>,
@@ -2241,6 +2275,11 @@ impl PyBacktestResult {
         periods_per_year: f64,
         as_polars: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if !periods_per_year.is_finite() || periods_per_year <= 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "periods_per_year must be finite > 0.0 (got {periods_per_year})"
+            )));
+        }
         let pfreq = match freq.to_ascii_uppercase().as_str() {
             "M" | "ME" | "MONTHLY" => alfars_diag::tearsheet_metrics::PeriodicFreq::Monthly,
             "W" | "W-FRI" | "WEEKLY" => alfars_diag::tearsheet_metrics::PeriodicFreq::Weekly,
@@ -2379,7 +2418,7 @@ impl PyBacktestResult {
     fn rolling_metrics<'py>(
         slf: &Bound<'py, Self>,
         py: Python<'py>,
-        window: usize,
+        window: i64,
         benchmark: Option<&Bound<'py, PyAny>>,
         rf: Option<&Bound<'py, PyAny>>,
         periods_per_year: f64,
@@ -2390,11 +2429,21 @@ impl PyBacktestResult {
                 "rolling_metrics window must be >= 2 (got {window})"
             )));
         }
+        let window_usize = usize::try_from(window).map_err(|_| {
+            PyValueError::new_err(format!(
+                "rolling_metrics window out of range (got {window})"
+            ))
+        })?;
+        if !periods_per_year.is_finite() || periods_per_year <= 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "periods_per_year must be finite > 0.0 (got {periods_per_year})"
+            )));
+        }
         let dict = slf.cast::<PyDict>()?;
         let metrics = backtest_metrics_from_dict(dict, "Strategy")?;
         let naive_dates = parse_ymd_dates(&metrics.dates);
         let bm_aligned = extract_aligned_benchmark_returns(py, &metrics.dates, benchmark)?;
-        let rf_vec = extract_rf_per_period(rf, metrics.returns.len(), periods_per_year)?;
+        let rf_vec = extract_rf_per_period(rf, &metrics.dates, periods_per_year)?;
         let input = alfars_diag::tearsheet_metrics::BacktestSeriesInput {
             dates: &naive_dates,
             returns: &metrics.returns,
@@ -2404,7 +2453,7 @@ impl PyBacktestResult {
         };
         let rows = alfars_diag::tearsheet_metrics::compute_rolling_metrics(
             &input,
-            window,
+            window_usize,
             bm_aligned.as_deref(),
             &rf_vec,
             periods_per_year,
@@ -2472,15 +2521,34 @@ impl PyBacktestResult {
         py: Python<'py>,
         benchmark: Option<&Bound<'py, PyAny>>,
         rf: Option<&Bound<'py, PyAny>>,
-        ex_best_days: usize,
-        rolling_window: usize,
+        ex_best_days: i64,
+        rolling_window: i64,
         periods_per_year: f64,
     ) -> PyResult<Py<PyAny>> {
+        if ex_best_days < 0 {
+            return Err(PyValueError::new_err(format!(
+                "ex_best_days must be >= 0 (got {ex_best_days})"
+            )));
+        }
+        if rolling_window < 2 {
+            return Err(PyValueError::new_err(format!(
+                "rolling_window must be >= 2 (got {rolling_window})"
+            )));
+        }
+        if !periods_per_year.is_finite() || periods_per_year <= 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "periods_per_year must be finite > 0.0 (got {periods_per_year})"
+            )));
+        }
+        let ex_best_u = usize::try_from(ex_best_days)
+            .map_err(|_| PyValueError::new_err("ex_best_days out of range"))?;
+        let roll_u = usize::try_from(rolling_window)
+            .map_err(|_| PyValueError::new_err("rolling_window out of range"))?;
         let dict = slf.cast::<PyDict>()?;
         let metrics = backtest_metrics_from_dict(dict, "Strategy")?;
         let naive_dates = parse_ymd_dates(&metrics.dates);
         let bm_aligned = extract_aligned_benchmark_returns(py, &metrics.dates, benchmark)?;
-        let rf_vec = extract_rf_per_period(rf, metrics.returns.len(), periods_per_year)?;
+        let rf_vec = extract_rf_per_period(rf, &metrics.dates, periods_per_year)?;
         let input = alfars_diag::tearsheet_metrics::BacktestSeriesInput {
             dates: &naive_dates,
             returns: &metrics.returns,
@@ -2492,8 +2560,8 @@ impl PyBacktestResult {
             &input,
             bm_aligned.as_deref(),
             &rf_vec,
-            ex_best_days,
-            rolling_window,
+            ex_best_u,
+            roll_u,
             periods_per_year,
         );
         super::conversions::serde_to_py_dict(py, &ts)
@@ -2502,24 +2570,88 @@ impl PyBacktestResult {
 
 fn extract_rf_per_period(
     rf: Option<&Bound<'_, PyAny>>,
-    n_obs: usize,
+    dates: &[String],
     periods_per_year: f64,
 ) -> PyResult<Vec<f64>> {
+    if !periods_per_year.is_finite() || periods_per_year <= 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "periods_per_year must be finite > 0.0 (got {periods_per_year})"
+        )));
+    }
     let Some(obj) = rf else {
         return Ok(Vec::new());
     };
     if obj.is_none() {
         return Ok(Vec::new());
     }
+    if obj.is_instance_of::<PyBool>()
+        || obj.is_instance_of::<PyString>()
+        || obj.is_instance_of::<PyBytes>()
+    {
+        return Err(PyTypeError::new_err(
+            "rf must be a float, a per-period float sequence, or a date-keyed Mapping[date, float]",
+        ));
+    }
     if let Ok(v) = obj.extract::<f64>() {
         if !v.is_finite() {
             return Err(PyValueError::new_err("rf must be finite"));
         }
-        return Ok(vec![v / periods_per_year.max(1.0)]);
+        return Ok(vec![v / periods_per_year]);
     }
-    let mut vals = Vec::with_capacity(n_obs);
-    for item in obj.try_iter()? {
-        vals.push(item?.extract::<f64>()?);
+    // Python dict or Mapping: align per-period risk-free values by canonical YYYY-MM-DD date key.
+    if obj.is_instance_of::<PyDict>() || (obj.hasattr("items")? && obj.hasattr("get")?) {
+        let items = obj.call_method0("items")?;
+        let mut by_date: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+        for entry in items.try_iter()? {
+            let pair = entry?;
+            let (k, v): (Bound<'_, PyAny>, Bound<'_, PyAny>) = pair.extract()?;
+            let key_iso = normalize_naive_date(&k, "rf")?
+                .format("%Y-%m-%d")
+                .to_string();
+            if v.is_instance_of::<PyBool>() {
+                return Err(PyTypeError::new_err(
+                    "rf mapping values must be finite floats, not bool",
+                ));
+            }
+            let val: f64 = v
+                .extract()
+                .map_err(|_| PyTypeError::new_err("rf mapping values must be finite floats"))?;
+            if !val.is_finite() {
+                return Err(PyValueError::new_err(format!(
+                    "rf value for date {key_iso:?} must be finite (got {val})"
+                )));
+            }
+            by_date.insert(key_iso, val);
+        }
+        return Ok(dates
+            .iter()
+            .map(|d| by_date.get(d).copied().unwrap_or(f64::NAN))
+            .collect());
+    }
+    let mut vals = Vec::with_capacity(dates.len());
+    for (idx, item) in obj.try_iter()?.enumerate() {
+        let elem = item?;
+        if elem.is_instance_of::<PyBool>() {
+            return Err(PyTypeError::new_err(
+                "rf sequence values must be finite floats, not bool",
+            ));
+        }
+        let val: f64 = elem
+            .extract()
+            .map_err(|_| PyTypeError::new_err("rf sequence values must be numeric floats"))?;
+        if !val.is_finite() {
+            return Err(PyValueError::new_err(format!(
+                "rf[{idx}] must be finite (got {val})"
+            )));
+        }
+        vals.push(val);
+    }
+    if !dates.is_empty() && !vals.is_empty() && vals.len() != 1 && vals.len() != dates.len() {
+        return Err(PyValueError::new_err(format!(
+            "rf sequence length ({}) does not match dates length ({})",
+            vals.len(),
+            dates.len()
+        )));
     }
     Ok(vals)
 }
@@ -2809,8 +2941,8 @@ impl PyBacktestComparison {
                 None => None,
             }
         };
-        let n_obs = metrics.first().map(|m| m.returns.len()).unwrap_or(0);
-        let rf_vec = extract_rf_per_period(rf, n_obs, 252.0)?;
+        let ref_dates: &[String] = metrics.first().map(|m| m.dates.as_slice()).unwrap_or(&[]);
+        let rf_vec = extract_rf_per_period(rf, ref_dates, 252.0)?;
         Ok(build_backtest_comparison_table_ext(
             &metrics,
             bm_metrics.as_ref().map(|m| (bm_name.as_str(), m)),
@@ -2920,11 +3052,13 @@ impl PyBacktestComparison {
         )
     }
 
+    /// Optional benchmark `BacktestResult` attached to this comparison.
     #[getter]
     fn benchmark(&self, py: Python<'_>) -> Option<Py<PyBacktestResult>> {
         self.benchmark.as_ref().map(|b| b.clone_ref(py))
     }
 
+    /// Display label for the attached benchmark curve.
     #[getter]
     fn benchmark_name(&self) -> &str {
         &self.benchmark_name
@@ -2936,11 +3070,14 @@ impl PyBacktestComparison {
     /// - `window`: optional `(start, end)` date pair to slice all curves before summarizing.
     /// - `benchmark`: optional `BacktestResult` or `PipelineRun` override for excess/TE/IR & PM capture metrics.
     /// - `n_trials`: optional explicit trial count for single-batch Deflated Sharpe Ratio (`dsr`).
-    /// - `rf`: optional annualized risk-free rate (float) or per-period risk-free series.
+    /// - `rf`: optional annualized risk-free rate (float), per-period float sequence, or date-keyed mapping.
     /// - `detail`: `"compact"` (default) or `"pm"` (appends 11 PM tie-breaker columns plus `n_eff`/`dsr_cum` when recorded).
     /// - `as_polars`: return `polars.DataFrame` if `True`, else `pandas.DataFrame`.
     #[pyo3(signature = (*, window=None, benchmark=None, n_trials=None, rf=None, detail="compact", as_polars=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 BacktestComparison.summary_table mirrors multi-strategy table kwargs"
+    )]
     fn summary_table<'py>(
         slf: &Bound<'py, Self>,
         py: Python<'py>,
@@ -2962,29 +3099,63 @@ impl PyBacktestComparison {
 
     /// Compute CSCV Probability of Backtest Overfitting (PBO) across compared strategies (AF-048).
     #[pyo3(signature = (*, n_subperiods=16, max_combos=2000, seed=42, rf=None, periods_per_year=252.0, window=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 BacktestComparison.pbo mirrors CSCV-PBO configuration kwargs"
+    )]
     fn pbo<'py>(
         slf: &Bound<'py, Self>,
         py: Python<'py>,
-        n_subperiods: usize,
-        max_combos: usize,
+        n_subperiods: i64,
+        max_combos: i64,
         seed: u64,
         rf: Option<&Bound<'py, PyAny>>,
         periods_per_year: f64,
         window: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        if n_subperiods < 2 || n_subperiods % 2 != 0 {
+            return Err(PyValueError::new_err(format!(
+                "n_subperiods must be an even integer >= 2 (got {n_subperiods})"
+            )));
+        }
+        if max_combos < 1 {
+            return Err(PyValueError::new_err(format!(
+                "max_combos must be >= 1 (got {max_combos})"
+            )));
+        }
+        if !periods_per_year.is_finite() || periods_per_year <= 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "periods_per_year must be finite > 0.0 (got {periods_per_year})"
+            )));
+        }
+        let n_sub_u = usize::try_from(n_subperiods)
+            .map_err(|_| PyValueError::new_err("n_subperiods out of range"))?;
+        let max_combos_u = usize::try_from(max_combos)
+            .map_err(|_| PyValueError::new_err("max_combos out of range"))?;
+
         let (entries, _) = Self::aligned_entries(slf, py, window)?;
+        if entries.len() < 2 {
+            return Err(PyValueError::new_err(format!(
+                "BacktestComparison.pbo requires at least 2 strategies (got {})",
+                entries.len()
+            )));
+        }
         let mut metrics = Vec::with_capacity(entries.len());
         for (name, res) in &entries {
             let d = res.cast::<PyDict>()?;
             metrics.push(backtest_metrics_from_dict(d, name)?);
         }
-        let n_obs = metrics.first().map(|m| m.returns.len()).unwrap_or(0);
-        let rf_vec = extract_rf_per_period(rf, n_obs, periods_per_year)?;
+        let mut common_set: BTreeSet<&str> = metrics[0].dates.iter().map(String::as_str).collect();
+        for m in &metrics[1..] {
+            let cur: BTreeSet<&str> = m.dates.iter().map(String::as_str).collect();
+            common_set.retain(|d| cur.contains(d));
+        }
+        let common_dates: Vec<String> = common_set.into_iter().map(str::to_string).collect();
+        let rf_vec = extract_rf_per_period(rf, &common_dates, periods_per_year)?;
         let res = compute_backtest_comparison_pbo(
             &metrics,
-            n_subperiods,
-            max_combos,
+            n_sub_u,
+            max_combos_u,
             seed,
             &rf_vec,
             periods_per_year,
@@ -2999,8 +3170,12 @@ impl PyBacktestComparison {
         Ok(d)
     }
 
+    /// Export the aligned multi-strategy comparison table as a `polars.DataFrame`.
     #[pyo3(signature = (*, window=None, benchmark=None, n_trials=None, rf=None, detail="compact"))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 BacktestComparison.to_polars mirrors summary_table kwargs"
+    )]
     fn to_polars<'py>(
         slf: &Bound<'py, Self>,
         py: Python<'py>,
@@ -3013,8 +3188,12 @@ impl PyBacktestComparison {
         Self::summary_table(slf, py, window, benchmark, n_trials, rf, detail, true)
     }
 
+    /// Export the aligned multi-strategy comparison table as a `pandas.DataFrame`.
     #[pyo3(signature = (*, window=None, benchmark=None, n_trials=None, rf=None, detail="compact"))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 BacktestComparison.to_pandas mirrors summary_table kwargs"
+    )]
     fn to_pandas<'py>(
         slf: &Bound<'py, Self>,
         py: Python<'py>,
@@ -3027,8 +3206,12 @@ impl PyBacktestComparison {
         Self::summary_table(slf, py, window, benchmark, n_trials, rf, detail, false)
     }
 
+    /// Render a zero-dependency Rust SVG/HTML overlaid NAV + drawdown comparison tearsheet.
     #[pyo3(signature = (*, title=None, window=None, interactive=false, save=None, width=1200, height=760))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 BacktestComparison.plot mirrors BacktestComparisonOptions rendering kwargs"
+    )]
     fn plot(
         slf: &Bound<'_, Self>,
         py: Python<'_>,
@@ -3080,6 +3263,20 @@ impl PyBacktestComparison {
     fn _repr_html_(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<String> {
         let table = Self::build_table(slf, py, None, None, None, None, "compact")?;
         Ok(render_backtest_comparison_html(&table))
+    }
+
+    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let dict = slf.cast::<PyDict>()?;
+        let r = slf.borrow();
+        let bm = if r.benchmark.is_some() {
+            format!("{:?}", r.benchmark_name)
+        } else {
+            "None".to_string()
+        };
+        Ok(format!(
+            "BacktestComparison(n_strategies={}, benchmark={bm})",
+            dict.len()
+        ))
     }
 }
 

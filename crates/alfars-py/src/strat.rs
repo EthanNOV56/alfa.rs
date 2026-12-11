@@ -325,6 +325,10 @@ impl PyStratPreparation {
     }
 }
 
+/// Cryptographically fingerprinted strategy benchmark Rank IC comparison report (`CR-082`).
+///
+/// Compares the subject signal against built-in `equal_weight`, `ic_weighted`, and
+/// `inverse_volatility` benchmarks on a common forward-return label panel.
 #[pyclass(name = "StratBenchmarkComparison", from_py_object)]
 #[derive(Clone)]
 pub struct PyStratBenchmarkComparison {
@@ -333,16 +337,19 @@ pub struct PyStratBenchmarkComparison {
 
 #[pymethods]
 impl PyStratBenchmarkComparison {
+    /// Canonical SHA-256 deterministic fingerprint of the sealed benchmark comparison.
     #[getter]
     fn fingerprint(&self) -> String {
         self.inner.deterministic_fingerprint.clone()
     }
 
+    /// Mean cross-sectional Rank IC of the evaluated subject signal (`None` if unmeasured).
     #[getter]
     fn subject_mean_rank_ic(&self) -> Option<f64> {
         self.inner.subject.mean_rank_ic
     }
 
+    /// Mean cross-sectional Rank IC keyed by benchmark name (`equal_weight`, `ic_weighted`, `inverse_volatility`).
     #[getter]
     fn benchmark_mean_rank_ic(&self) -> std::collections::HashMap<String, Option<f64>> {
         [
@@ -363,6 +370,7 @@ impl PyStratBenchmarkComparison {
         .collect()
     }
 
+    /// Count of measured trading dates for `subject` and each built-in benchmark.
     #[getter]
     fn measured_dates(&self) -> std::collections::HashMap<String, u64> {
         [
@@ -382,6 +390,20 @@ impl PyStratBenchmarkComparison {
         ]
         .into_iter()
         .collect()
+    }
+
+    fn __repr__(&self) -> String {
+        let subj = self
+            .inner
+            .subject
+            .mean_rank_ic
+            .map_or_else(|| "None".to_string(), |v| format!("{v:.4}"));
+        let fp = &self.inner.deterministic_fingerprint
+            [..self.inner.deterministic_fingerprint.len().min(12)];
+        format!(
+            "StratBenchmarkComparison(subject_mean_rank_ic={subj}, measured_dates={}, fingerprint={fp:?})",
+            self.inner.subject.measured_dates,
+        )
     }
 }
 

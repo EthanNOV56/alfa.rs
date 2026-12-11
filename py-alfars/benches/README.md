@@ -15,7 +15,7 @@ Reproducible performance harnesses separated cleanly across the Python and Rust 
    - `expr_eval.rs`: Expression AST parse, canonicalization, and type checking.
    - `data_slice.rs`: Window slice filtering over synthetic (or `ALFARS_BENCH_DATA`) tick rows.
    - `opt_solve.rs`: Optimizer objective/solver/relax-ladder assembly.
-   - `executor_matching.rs`: Execution matching declaration surface.
+   - `executor_matching.rs`: 4 real Criterion execution & matching benchmarks over deterministic in-memory synthetic panels (`nav_account_continuous_sqrt_impact`, `nav_account_lot_greedy_topup_min_comm`, `intraday_snapshot_replay`, `intraday_mbo_lob_replay`).
    - `executor_matrix_screen.rs`: T1/T2 date-serial vs. rejected SIMD plane rewrite on 4,000 × 250 × 10 panels.
    - `executor_matrix_screen_gpu.rs`: Optional CUDA (`--features gpu`) matrix-screen throughput vs. CPU reference.
    - Run locally:

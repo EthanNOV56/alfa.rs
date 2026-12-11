@@ -1478,6 +1478,7 @@ class DiagConfig:
     def inference_lag(self) -> int: ...
 
 class FactorTestReport:
+    """Strict factor evidence and diagnostic test report emitted by a ``DiagRun`` task."""
     @property
     def format_version(self) -> int | None: ...
     @property
@@ -1493,15 +1494,15 @@ class FactorTestReport:
     @property
     def icir(self) -> float | None: ...
     @property
-    def ic_series(self) -> list[tuple[str, float]]: ...
+    def ic_series(self) -> list[tuple[str, float]]:
+        """Per-day cross-sectional Rank IC series as ``(YYYY-MM-DD, ic)`` pairs
+        (that-day members only, average-tie ranks, pairwise complete)."""
     @property
-    def cumulative_rank_ic_series(self) -> list[tuple[str, float]]: ...
-    """per-day cross-sectional Rank IC series as
-    (YYYY-MM-DD, ic) pairs (that-day members only, average-tie ranks,
-    pairwise complete)."""
+    def cumulative_rank_ic_series(self) -> list[tuple[str, float]]:
+        """Measured-only chronological cumulative Rank IC series as ``(YYYY-MM-DD, cum_ic)`` pairs."""
     @property
-    def ic_positive_ratio(self) -> float | None: ...
-    """share of IC > 0 days (None when the series has < 2 days)."""
+    def ic_positive_ratio(self) -> float | None:
+        """Share of ``IC > 0`` days (``None`` when the series has fewer than 2 measured days)."""
     @property
     def decay(self) -> str | None: ...
     @property
@@ -1565,18 +1566,13 @@ class FactorTestReport:
     @property
     def deterministic_fingerprint(self) -> str | None: ...
     @property
-    def screen(self) -> object | None: ...
-    """the T1 screen consumption section as a NON-ROSTER nested
-    getter projection (never in the §1.1 class roster / __all__ / this
-    stub's class set; None = the screen=None form, IC family only):
-    .layers -> list[LayerReport] (bin/nav/returns/report, I-20 bitwise),
-    .long_short -> LongShortReport, .long_only/.short_only -> projection
-    views (nav/returns/report/caliber, caliber = "CompoundProjection"),
-    .benchmark -> list[tuple[str, float]] (equal-weight universe daily
-    returns), .excess -> list of excess views (subject/series/
-    information_ratio), .monotonicity -> float, .freeze_events ->
-    list[tuple[str, int, str, str | None, int]] (matrix, instrument_id,
-    start, end, days; end None = unclosed freeze)."""
+    def screen(self) -> object | None:
+        """The T1 screen consumption section as a non-roster nested getter projection
+        (never in ``__all__`` / the stub class roster; ``None`` when ``screen=None``):
+        ``.layers`` -> ``list[LayerReport]``, ``.long_short`` -> ``LongShortReport``,
+        ``.long_only`` / ``.short_only`` -> projection views (``caliber == "CompoundProjection"``),
+        ``.benchmark`` -> equal-weight daily returns, ``.excess`` -> excess views,
+        ``.monotonicity`` -> ``float``, ``.freeze_events`` -> suspension-freeze tuples."""
 
 class TaskGraph:
     def __init__(
@@ -1755,6 +1751,7 @@ class StratPreparation:
     def reference_batch(self) -> str | None: ...
 
 class StratBenchmarkComparison:
+    """Cryptographically fingerprinted strategy benchmark Rank IC comparison report."""
     @property
     def fingerprint(self) -> str: ...
     @property
@@ -3813,6 +3810,14 @@ class LookaheadError(AlfarsError):
     clamped)."""
 
 class Tearsheet:
+    """Zero-dependency Rust-rendered factor/backtest tearsheet with native Jupyter display."""
+    def __init__(
+        self,
+        svg: str,
+        html: str | None = None,
+        *,
+        interactive: bool = False,
+    ) -> None: ...
     @property
     def svg(self) -> str: ...
     @property
@@ -3822,6 +3827,13 @@ class Tearsheet:
     def save(self, path: str | PathLike[str]) -> object: ...
 
 class QuantileReport(dict):
+    """Dict-compatible quantile backtest report returned by ``lab.backtest_quantiles(...)``."""
+    def __init__(
+        self,
+        data: Mapping[str, Any] | None = None,
+        *,
+        oos_start: str | None = None,
+    ) -> None: ...
     def plot(
         self,
         title: str | None = None,
@@ -3836,6 +3848,7 @@ class QuantileReport(dict):
     ) -> Tearsheet: ...
 
 class QuantileReportCollection(dict):
+    """Dict-compatible collection of ``QuantileReport`` objects returned by ``lab.backtest_quantiles_many(...)``."""
     @property
     def failures(self) -> dict[str, str]: ...
     def summary_table(
@@ -3987,6 +4000,15 @@ class BacktestSpec:
     def kwargs(self) -> dict[str, object]: ...
 
 class BacktestResult(dict):
+    """Dict-compatible backtest result returned by ``lab.backtest(...)`` and ``lab.benchmark(...)``."""
+    def __init__(
+        self,
+        data: Mapping[str, Any] | None = None,
+        *,
+        name: str | None = None,
+        booksize: float = 1.0,
+        compound: bool = True,
+    ) -> None: ...
     @property
     def cagr(self) -> float | None: ...
     @property
@@ -4017,12 +4039,13 @@ class BacktestResult(dict):
         """
     def periodic_table(
         self,
-        freq: Literal["Y", "Q", "M"] = "M",
+        freq: Literal["M", "W", "Y"] = "M",
         *,
         benchmark: BacktestResult | None = None,
         periods_per_year: float = 252.0,
         as_polars: bool = False,
-    ) -> object: ...
+    ) -> object:
+        """Compute calendar-aggregated periodic (Monthly ``"M"``, ISO Weekly ``"W"``, or Yearly ``"Y"``) performance table."""
     def monthly_matrix(
         self,
         *,
@@ -4033,7 +4056,7 @@ class BacktestResult(dict):
         window: int = 63,
         *,
         benchmark: BacktestResult | None = None,
-        rf: float | Sequence[float] | Mapping[object, float] | None = None,
+        rf: float | Sequence[float] | Mapping[date | int | str, float] | None = None,
         periods_per_year: float = 252.0,
         as_polars: bool = False,
     ) -> object: ...
@@ -4041,7 +4064,7 @@ class BacktestResult(dict):
         self,
         *,
         benchmark: BacktestResult | None = None,
-        rf: float | Sequence[float] | Mapping[object, float] | None = None,
+        rf: float | Sequence[float] | Mapping[date | int | str, float] | None = None,
         ex_best_days: int = 5,
         rolling_window: int = 63,
         periods_per_year: float = 252.0,
@@ -4058,6 +4081,14 @@ class BacktestResult(dict):
     ) -> Tearsheet: ...
 
 class BacktestComparison(dict):
+    """Side-by-side multi-strategy backtest comparison returned by ``lab.backtest_many(...)``."""
+    def __init__(
+        self,
+        results: Mapping[str, Any] | None = None,
+        *,
+        benchmark: Any | None = None,
+        benchmark_name: str = "Benchmark",
+    ) -> None: ...
     @classmethod
     def from_results(
         cls,
@@ -4076,7 +4107,7 @@ class BacktestComparison(dict):
         window: tuple[date | int | str, date | int | str] | None = None,
         benchmark: BacktestResult | None = None,
         n_trials: int | None = None,
-        rf: float | Sequence[float] | Mapping[object, float] | None = None,
+        rf: float | Sequence[float] | Mapping[date | int | str, float] | None = None,
         detail: Literal["compact", "pm"] = "compact",
         as_polars: bool = False,
     ) -> object: ...
@@ -4086,7 +4117,7 @@ class BacktestComparison(dict):
         n_subperiods: int = 16,
         max_combos: int = 2000,
         seed: int = 42,
-        rf: float | Sequence[float] | Mapping[object, float] | None = None,
+        rf: float | Sequence[float] | Mapping[date | int | str, float] | None = None,
         periods_per_year: float = 252.0,
         window: tuple[date | int | str, date | int | str] | None = None,
     ) -> dict[str, object]: ...
@@ -4096,7 +4127,7 @@ class BacktestComparison(dict):
         window: tuple[date | int | str, date | int | str] | None = None,
         benchmark: BacktestResult | None = None,
         n_trials: int | None = None,
-        rf: float | Sequence[float] | Mapping[object, float] | None = None,
+        rf: float | Sequence[float] | Mapping[date | int | str, float] | None = None,
         detail: Literal["compact", "pm"] = "compact",
     ) -> object: ...
     def to_pandas(
@@ -4105,7 +4136,7 @@ class BacktestComparison(dict):
         window: tuple[date | int | str, date | int | str] | None = None,
         benchmark: BacktestResult | None = None,
         n_trials: int | None = None,
-        rf: float | Sequence[float] | Mapping[object, float] | None = None,
+        rf: float | Sequence[float] | Mapping[date | int | str, float] | None = None,
         detail: Literal["compact", "pm"] = "compact",
     ) -> object: ...
     def plot(
@@ -5245,13 +5276,13 @@ class TrialLedgerConfig:
     def is_val_max_date(self) -> str | None: ...
 
 class FactorLedgerReport(dict[str, Any]):
-    """Typed Factor Ledger query report (dict-compatible subclass, )."""
+    """Typed Factor Ledger query report (dict-compatible subclass)."""
     def to_polars(self) -> Any: ...
     def to_pandas(self) -> Any: ...
     def summary_table(self, *, as_polars: bool = True) -> Any: ...
 
 class StrategyLedgerReport(dict[str, Any]):
-    """Typed Strategy Ledger query report (dict-compatible subclass, )."""
+    """Typed Strategy Ledger query report (dict-compatible subclass)."""
     def to_polars(self) -> Any: ...
     def to_pandas(self) -> Any: ...
     def summary_table(self, *, as_polars: bool = True) -> Any: ...
@@ -5812,6 +5843,45 @@ def simulate_nav_backtest(
     ``active_holdings`` (1D ``(T,)`` int64 array).
     """
 
+def evaluate_rank_ic(
+    factor: object,
+    forward_returns: object,
+    *,
+    lag: int = 0,
+    horizon: int = 1,
+    oos_start: date | int | str | None = None,
+    dates: Sequence[date | int | str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate cross-sectional Spearman Rank IC, Newey-West/Bartlett HAC inference, and lag-1 rank autocorrelation.
+
+    Accepts matching 2D ``(T, N)`` or 1D ``(N,)`` float64 NumPy arrays or nested sequences for
+    ``factor`` and ``forward_returns``. Returns a dictionary with keys ``daily_ic``
+    (1D ``(T,)`` float64 array), ``mean_ic``, ``std_ic``, ``icir``, ``ann_icir``, ``t_stat``,
+    ``t_stat_hac``, ``hac_se``, ``hac_p_value``, ``hac_failure``, ``scored_days``, ``pos_rate``,
+    ``rank_autocorr_lag1``, plus ``is_summary`` / ``oos_summary`` when ``oos_start`` and
+    ``dates`` are provided.
+    """
+
+def evaluate_multiple_testing(
+    *,
+    pvalues: Sequence[float] | object | None = None,
+    method: Literal["bh", "by"] = "bh",
+    returns: Sequence[float] | object | None = None,
+    n_trials: int = 1,
+    sr_trials_std_ann: float | None = None,
+    periods_per_year: float = 252.0,
+    strategy_returns: object | None = None,
+    n_subperiods: int = 16,
+    max_combos: int = 2000,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Evaluate stateless multiple-testing diagnostics: BH/BY FDR, Deflated Sharpe Ratio (DSR), and CSCV-PBO.
+
+    Provide at least one of ``pvalues`` (1D sequence/array, NaN-safe), ``returns`` (1D periodic
+    return sequence/array), or ``strategy_returns`` (2D ``(T, N)`` matrix with ``N >= 2``
+    strategies and ``T >= 2 * n_subperiods``).
+    """
+
 __all__ = [
     "AlfarsError",
     "AlfarsLab",
@@ -5972,6 +6042,8 @@ __all__ = [
     "WatchdogReport",
     "blend_sleeves",
     "estimate_covariance",
+    "evaluate_multiple_testing",
+    "evaluate_rank_ic",
     "evaluate_t1_nav",
     "plan_portfolio_rebalance",
     "simulate_nav_backtest",

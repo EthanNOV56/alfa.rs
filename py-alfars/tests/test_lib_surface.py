@@ -215,11 +215,11 @@ def test_three_place_sync():
     )
     assert (len(classes), len(functions), len(imported), len(exported), len(pyi), len(core)) == (
         155,
-        6,
-        163,
-        163,
-        172,
-        163,
+        8,
+        165,
+        165,
+        174,
+        165,
     )
     assert _B23_PUBLIC_NAMES <= classes & imported & exported & pyi
     assert _B24_PUBLIC_NAMES <= classes & imported & exported & pyi

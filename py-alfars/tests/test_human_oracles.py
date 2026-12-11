@@ -17,6 +17,7 @@ import pytest
 import alfars as al
 from tests.oracles import classic_factors_oracle as oracle
 from tests.oracles import cov_and_neutralize_oracle as risk_oracle
+from tests.oracles import diag_stats_oracle as diag_oracle
 from tests.oracles import portfolio_rebalance_oracle as port_oracle
 from tests.oracles import qp_optimizer_oracle as qp_oracle
 from tests.oracles import t1_backtest_oracle as exec_oracle
@@ -2110,3 +2111,358 @@ def test_execution_oracle_pit_rates_limits_snapshot_sweep_and_lob_fifo() -> None
     assert lob_res["spread_bps"] + lob_res["impact_bps"] == pytest.approx(
         lob_res["total_bps"], abs=1e-11
     )
+
+
+# ---------------------------------------------------------------------------
+# ADR-016: Independent Pure-NumPy Diagnostics Oracle Alignment (`alfars-diag`)
+# ---------------------------------------------------------------------------
+
+
+def _assert_scalar_or_nan(actual: float, expected: float, *, atol: float, label: str = "") -> None:
+    if np.isnan(expected):
+        assert np.isnan(actual), f"{label}: expected NaN, got {actual}"
+    else:
+        assert np.isfinite(actual), f"{label}: expected {expected}, got non-finite {actual}"
+        assert abs(float(actual) - float(expected)) <= atol, (
+            f"{label}: actual={actual} vs expected={expected} (diff={abs(actual - expected):.3e} > {atol:.3e})"
+        )
+
+
+@pytest.mark.parametrize("lag", [0, 1, 3])
+@pytest.mark.parametrize("horizon", [1, 5])
+@pytest.mark.parametrize("with_nans_and_ties", [False, True])
+def test_evaluate_rank_ic_matches_independent_pure_numpy_oracle(
+    lag: int, horizon: int, with_nans_and_ties: bool
+) -> None:
+    """Cross-check `alfars.evaluate_rank_ic` against pure-NumPy `diag_stats_oracle.oracle_rank_ic_and_hac`."""
+    rng = np.random.default_rng(20261230 + lag * 31 + horizon * 7 + int(with_nans_and_ties))
+    n_dates, n_assets = 28, 15
+    factor = rng.normal(0.0, 1.0, size=(n_dates, n_assets))
+    fwd_ret = 0.008 * factor + rng.normal(0.0, 0.025, size=(n_dates, n_assets))
+
+    if with_nans_and_ties:
+        # Inject exact ties, signed zero (-0.0 vs +0.0), sparse NaNs, and an unmeasurable day.
+        factor[:, 0] = -0.0
+        factor[:, 1] = 0.0
+        factor[3, 4] = np.nan
+        fwd_ret[7, 2] = np.nan
+        factor[12, :] = np.nan
+        factor[18, 2:] = np.nan  # leaves 2 finite pairs
+
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2024-01-02", periods=n_dates)]
+    oos_start = dates[n_dates // 2]
+
+    got = al.evaluate_rank_ic(
+        factor, fwd_ret, lag=lag, horizon=horizon, oos_start=oos_start, dates=dates
+    )
+    exp = diag_oracle.oracle_rank_ic_and_hac(
+        factor, fwd_ret, lag=lag, horizon=horizon, oos_start=oos_start, dates=dates
+    )
+
+    _assert_panel_matches(got["daily_ic"], exp["daily_ic"], abs_tol=1e-12)
+    assert got["scored_days"] == exp["scored_days"]
+    assert got["hac_failure"] == exp["hac_failure"]
+    for key in (
+        "mean_ic",
+        "std_ic",
+        "icir",
+        "ann_icir",
+        "t_stat",
+        "t_stat_hac",
+        "hac_se",
+        "hac_p_value",
+        "pos_rate",
+        "rank_autocorr_lag1",
+    ):
+        _assert_scalar_or_nan(got[key], exp[key], atol=1e-12, label=key)
+    for split_key in ("is_summary", "oos_summary"):
+        assert got[split_key]["days"] == exp[split_key]["days"]
+        for metric_key in ("mean_rank_ic", "ann_icir", "win_rate"):
+            _assert_scalar_or_nan(
+                got[split_key][metric_key],
+                exp[split_key][metric_key],
+                atol=1e-12,
+                label=f"{split_key}.{metric_key}",
+            )
+
+
+@pytest.mark.parametrize("method", ["bh", "by"])
+@pytest.mark.parametrize("n_trials", [1, 10, 50])
+@pytest.mark.parametrize("n_subperiods", [4, 8])
+def test_evaluate_multiple_testing_matches_independent_pure_numpy_oracle(
+    method: str, n_trials: int, n_subperiods: int
+) -> None:
+    """Cross-check `alfars.evaluate_multiple_testing` (FDR, DSR, CSCV-PBO) against pure-NumPy oracle."""
+    rng = np.random.default_rng(20261240 + n_trials * 13 + n_subperiods * 5)
+    pvals = np.array([0.0005, np.nan, 0.042, 0.015, 0.015, 0.35, np.inf, 0.89], dtype=np.float64)
+    # Asymmetric returns with negative skew & excess kurtosis to test non-normal DSR variance.
+    rets = rng.normal(0.0011, 0.012, size=140)
+    rets[::19] -= 0.035
+
+    # Strategy return matrix (T, N) with non-divisible T to exercise tail-aligned CSCV blocks.
+    t_len = n_subperiods * 6 + 3
+    n_strats = 5
+    strat_mat = rng.normal(0.0002, 0.011, size=(t_len, n_strats))
+    strat_mat[:, 2] += 0.0018
+
+    got = al.evaluate_multiple_testing(
+        pvalues=pvals,
+        method=method,
+        returns=rets,
+        n_trials=n_trials,
+        sr_trials_std_ann=0.75,
+        periods_per_year=252.0,
+        strategy_returns=strat_mat,
+        n_subperiods=n_subperiods,
+        max_combos=50,
+        seed=17,
+    )
+    exp_q = diag_oracle.oracle_fdr_bh_by(pvals, method=method)  # type: ignore[arg-type]
+    exp_dsr = diag_oracle.oracle_deflated_sharpe_ratio(
+        rets, n_trials=n_trials, periods_per_year=252.0, sr_trials_std_ann=0.75
+    )
+    exp_pbo = diag_oracle.oracle_cscv_pbo(
+        strat_mat, n_subperiods=n_subperiods, max_combos=50, seed=17, periods_per_year=252.0
+    )
+
+    assert got["fdr_method"] == method
+    _assert_panel_matches(got["qvalues"], exp_q, abs_tol=1e-12)
+
+    assert got["dsr"]["n_obs"] == exp_dsr["n_obs"]
+    assert got["dsr"]["n_trials"] == exp_dsr["n_trials"]
+    for key in ("dsr", "sr_ann", "sr_benchmark_ann", "skew", "excess_kurtosis"):
+        _assert_scalar_or_nan(got["dsr"][key], exp_dsr[key], atol=1e-11, label=f"dsr.{key}")
+
+    assert got["pbo"]["n_combos"] == exp_pbo["n_combos"]
+    assert got["pbo"]["n_subperiods"] == exp_pbo["n_subperiods"]
+    assert got["pbo"]["n_strategies"] == exp_pbo["n_strategies"]
+    for key in ("pbo", "logit_median", "logit_mean"):
+        _assert_scalar_or_nan(got["pbo"][key], exp_pbo[key], atol=1e-12, label=f"pbo.{key}")
+
+
+@pytest.mark.parametrize("freq", ["M", "W", "Y"])
+@pytest.mark.parametrize("rf_mode", ["none", "scalar", "date_mapping"])
+def test_backtest_tearsheet_periodic_matrix_rolling_match_pure_numpy_oracle(
+    freq: str, rf_mode: str
+) -> None:
+    """Cross-check `BacktestResult.{periodic_table, monthly_matrix, rolling_metrics, tearsheet}` vs pure-NumPy oracle."""
+    rng = np.random.default_rng(20261250 + len(rf_mode))
+    # Cross year boundary (2024-10 to 2025-03) so M, ISO-W, Y, and multi-year matrix are all exercised.
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2024-10-01", periods=110)]
+    bm_rets = rng.normal(0.0003, 0.011, size=len(dates))
+    strat_rets = 0.7 * bm_rets + rng.normal(0.0006, 0.008, size=len(dates))
+    # Inject a distinct drawdown trough and an unrecovered tail dip.
+    strat_rets[30:36] = -0.025
+    strat_rets[-4:] = -0.015
+    turnover_2way = rng.uniform(0.05, 0.30, size=len(dates))
+    cash_ratio = rng.uniform(0.02, 0.32, size=len(dates))
+    n_holdings = rng.integers(12, 35, size=len(dates)).astype(np.float64)
+
+    def _bt(rets: np.ndarray, name: str, extra: bool) -> al.BacktestResult:
+        nav = np.cumprod(1.0 + rets)
+        pnl = np.empty_like(rets)
+        pnl[0] = nav[0] - 1.0
+        pnl[1:] = nav[1:] - nav[:-1]
+        payload: dict[str, object] = {
+            "dates": dates,
+            "returns": rets.tolist(),
+            "nav": nav.tolist(),
+            "pnl": pnl.tolist(),
+            "turnover": turnover_2way.tolist(),
+        }
+        if extra:
+            payload["cash_ratio"] = cash_ratio.tolist()
+            payload["n_holdings"] = n_holdings.tolist()
+        return al.BacktestResult(payload, name=name)
+
+    bt = _bt(strat_rets, "strat_oracle", extra=True)
+    bm = _bt(bm_rets, "bm_oracle", extra=False)
+
+    if rf_mode == "none":
+        rf_arg: object = None
+    elif rf_mode == "scalar":
+        rf_arg = 0.025
+    else:
+        rf_arg = {d: 0.00008 + 0.00002 * (i % 4) for i, d in enumerate(dates)}
+
+    # 1. periodic_table (M / W / Y)
+    pt_df = bt.periodic_table(freq, benchmark=bm)  # type: ignore[arg-type]
+    pt_exp = diag_oracle.oracle_periodic_table(
+        dates,
+        strat_rets,
+        freq=freq,  # type: ignore[arg-type]
+        benchmark=bm_rets,
+        turnover_1way=0.5 * turnover_2way,
+        cash_ratio=cash_ratio,
+    )
+    assert len(pt_df) == len(pt_exp)
+    for row_got, row_exp in zip(pt_df.to_dict(orient="records"), pt_exp, strict=True):
+        assert row_got["period"] == row_exp["period"]
+        assert int(row_got["n_days"]) == row_exp["n_days"]
+        assert row_got["beat_bm"] == row_exp["beat_bm"]
+        for col in ("ret", "vol_ann", "mdd", "to_1way_mean", "cash_mean", "bm_ret", "active_ret"):
+            _assert_scalar_or_nan(float(row_got[col]), row_exp[col], atol=1e-11, label=f"pt.{col}")
+
+    # 2. monthly_matrix
+    mm_df = bt.monthly_matrix()
+    mm_exp = diag_oracle.oracle_monthly_matrix(dates, strat_rets)
+    assert len(mm_df) == len(mm_exp)
+    for row_got, row_exp in zip(mm_df.to_dict(orient="records"), mm_exp, strict=True):
+        assert int(row_got["year"]) == row_exp["year"]
+        for col in ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "YTD"):
+            val_got = float(row_got[col]) if pd.notna(row_got[col]) else float("nan")
+            _assert_scalar_or_nan(val_got, row_exp[col], atol=1e-11, label=f"mm.{col}")
+
+    # 3. rolling_metrics
+    roll_df = bt.rolling_metrics(window=20, benchmark=bm, rf=rf_arg)  # type: ignore[arg-type]
+    roll_exp = diag_oracle.oracle_rolling_metrics(
+        dates, strat_rets, window=20, benchmark=bm_rets, rf=rf_arg  # type: ignore[arg-type]
+    )
+    assert len(roll_df) == len(roll_exp)
+    for row_got, row_exp in zip(roll_df.to_dict(orient="records"), roll_exp, strict=True):
+        assert row_got["date"] == row_exp["date"]
+        for col in ("ret", "vol_ann", "sharpe", "mdd", "active_ret", "ir", "beta"):
+            val_got = float(row_got[col]) if pd.notna(row_got[col]) else float("nan")
+            _assert_scalar_or_nan(val_got, row_exp[col], atol=1e-11, label=f"roll.{col}")
+
+    # 4. 4-layer PM tearsheet
+    ts_got = bt.tearsheet(benchmark=bm, rf=rf_arg, ex_best_days=3, rolling_window=20)  # type: ignore[arg-type]
+    ts_exp = diag_oracle.oracle_pm_tearsheet(
+        dates,
+        strat_rets,
+        benchmark=bm_rets,
+        rf=rf_arg,  # type: ignore[arg-type]
+        turnover_1way=0.5 * turnover_2way,
+        cash_ratio=cash_ratio,
+        n_holdings=n_holdings,
+        ex_best_days=3,
+        rolling_window=20,
+    )
+    assert ts_got["max_losing_months_streak"] == ts_exp["max_losing_months_streak"]
+    assert ts_got["max_underwater_days"] == ts_exp["max_underwater_days"]
+    assert len(ts_got["top_drawdowns"]) == len(ts_exp["top_drawdowns"])
+    for ep_got, ep_exp in zip(ts_got["top_drawdowns"], ts_exp["top_drawdowns"], strict=True):
+        assert ep_got["peak_date"] == ep_exp["peak_date"]
+        assert ep_got["trough_date"] == ep_exp["trough_date"]
+        assert ep_got["recovery_date"] == ep_exp["recovery_date"]
+        assert ep_got["duration_days"] == ep_exp["duration_days"]
+        _assert_scalar_or_nan(ep_got["depth"], ep_exp["depth"], atol=1e-11, label="dd.depth")
+
+    vr_got = ts_got["vol_regime_active_ret"]
+    vr_exp = ts_exp["vol_regime_active_ret"]
+    for ck in ("n_low", "n_mid", "n_high"):
+        assert vr_got[ck] == vr_exp[ck]
+    for vk in ("low", "mid", "high"):
+        _assert_scalar_or_nan(vr_got[vk], vr_exp[vk], atol=1e-11, label=f"vol_regime.{vk}")
+
+    scalar_keys = [
+        k
+        for k in ts_exp
+        if k not in ("max_losing_months_streak", "max_underwater_days", "top_drawdowns", "vol_regime_active_ret")
+    ]
+    for k in scalar_keys:
+        _assert_scalar_or_nan(ts_got[k], ts_exp[k], atol=1e-11, label=f"tearsheet.{k}")
+
+    # 5. Strictly causal vol-regime invariance under a 15x future volatility shock.
+    bm_shocked = bm_rets.copy()
+    bm_shocked[80:] *= 15.0
+    reg_base = diag_oracle.oracle_classify_vol_regimes_causal(bm_rets)
+    reg_shock = diag_oracle.oracle_classify_vol_regimes_causal(bm_shocked)
+    assert reg_base[:80] == reg_shock[:80]
+
+
+def test_diag_oracle_quantile_decile_geometry_roles_and_mr_bootstrap(tmp_path: Path) -> None:
+    """Cross-check quantile bucketing, decile geometry, 7-role classifier, and MR bootstrap oracle."""
+    # 1. Cross-check live `lab.backtest_quantiles` decile geometry + MR bootstrap against pure-NumPy oracle.
+    parquet_path, date_strs, _symbols, _vwap = _build_synthetic_strat_panel(tmp_path, n_days=45, n_assets=15)
+    lab = al.AlfarsLab.from_data_spec(
+        al.DataSpec(primary=al.TableSource(parquet_path)),
+        cutoff=date_strs[-1],
+        data_range=(date_strs[0], date_strs[-1]),
+    )
+    fac = lab.factor.eval("sig1")
+    qr = lab.backtest_quantiles(
+        fac,
+        groups=3,
+        tradable=False,
+        mr_bootstrap_reps=100,
+        mr_block_len=4.0,
+        mr_seed=77,
+        return_series=True,
+    )
+    geom_got = qr["decile_geometry"]["full"]
+    dec_gross = [float(qr["deciles_gross"][f"Q{g}"]["ann_return"]) for g in range(1, 4)]
+    dec_daily = []
+    for g in range(1, 4):
+        nav_arr = np.asarray(qr["deciles_gross"][f"Q{g}"]["nav"], dtype=np.float64)
+        # Reconstruct daily gross returns from active-window compounded NAV (normalized to 1.0 before active_start).
+        prev = np.concatenate(([1.0], nav_arr[:-1]))
+        dec_daily.append(nav_arr / prev - 1.0)
+    ora_geom = diag_oracle.oracle_quantile_and_mr_bootstrap(
+        gross_ann=dec_gross,
+        oriented_daily=dec_daily,
+        mr_reps=100,
+        mr_block_len=4.0,
+        mr_seed=77,
+    )["geometry"]
+    for key in (
+        "spearman_mono",
+        "linearity_r2",
+        "step_pos_rate",
+        "spread_gross_ann",
+        "top_step_gross_ann",
+        "ew_decile_mean_gross_ann",
+    ):
+        _assert_scalar_or_nan(geom_got[key], ora_geom[key], atol=1e-11, label=f"geom.{key}")
+    if ora_geom["long_share"] is not None:
+        _assert_scalar_or_nan(geom_got["long_share"], ora_geom["long_share"], atol=1e-11, label="geom.long_share")
+        _assert_scalar_or_nan(geom_got["top_gap"], ora_geom["top_gap"], atol=1e-11, label="geom.top_gap")
+    assert geom_got["mr_pvalue"] == pytest.approx(ora_geom["mr_pvalue"], abs=1e-12)
+    if ora_geom["mr_studentized_pvalue"] is not None:
+        assert geom_got["mr_studentized_pvalue"] == pytest.approx(
+            ora_geom["mr_studentized_pvalue"], abs=1e-12
+        )
+    lab.close()
+
+    # 2. Verify all 7 DecileRole branches + FNV-1a/SplitMix64 tie-break + MR bootstrap monotonicity.
+    q_dates = ["2024-01-02", "2024-01-03", "2024-01-04"]
+    q_syms = ["000001.SZ", "000002.SZ", "600000.SH", "600001.SH", "600002.SH"]
+    # Exact tie on -0.0 and +0.0 across all assets on day 1 -> deterministic hash partition (sizes 2, 2, 1).
+    q_vals = np.array(
+        [
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+            [-0.0, 0.0, -0.0, 0.0, 0.0],
+            [1.0, 2.0, 3.0, 4.0, 5.0],
+        ],
+        dtype=np.float64,
+    )
+    asg = diag_oracle.oracle_quantile_and_mr_bootstrap(
+        dates=q_dates, values=q_vals, symbols=q_syms, groups=3, warmup=1
+    )["assignment"]
+    assert sorted(np.bincount(asg["group_of"][1])[1:].tolist()) == [1, 2, 2]
+    assert asg["group_of"][2].tolist() == [1, 1, 2, 2, 3]
+
+    # Strongly monotone daily decile returns -> very low MR p-value.
+    rng = np.random.default_rng(20261260)
+    t_mr = 80
+    base_noise = rng.normal(0.0, 0.002, size=(4, t_mr))
+    monotone_daily = np.array([base_noise[g] + 0.0025 * g for g in range(4)], dtype=np.float64)
+    mr_p, mr_stud_p = diag_oracle.oracle_mr_stationary_bootstrap(
+        monotone_daily, reps=250, block_len=5.0, seed=42
+    )
+    assert mr_p is not None and mr_p < 0.05
+    assert mr_stud_p is not None and mr_stud_p < 0.05
+
+    # All 7 role taxonomy branches.
+    role_cases = [
+        ([0.10, 0.05, 0.00], 0.30, "inverted"),
+        ([0.00, 0.05, 0.10], 0.05, "weak"),
+        ([0.00, 0.12, 0.08], 0.30, "head_collapse"),
+        ([0.02, 0.08, 0.00, 0.09], 0.30, "nonlinear"),
+        ([-0.10, 0.02, 0.03, 0.04], 0.30, "short_screen"),
+        ([0.00, 0.01, 0.02, 0.15], 0.30, "long_alpha"),
+        ([0.00, 0.04, 0.07, 0.10], 0.30, "balanced"),
+    ]
+    for ga_vec, icir_v, expected_role in role_cases:
+        res_role = diag_oracle.oracle_quantile_and_mr_bootstrap(gross_ann=ga_vec, daily_icir=icir_v)["role"]
+        assert res_role == expected_role

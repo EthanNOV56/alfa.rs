@@ -57,7 +57,7 @@ use declarative_warehouse::{
     PyDeclarativeFactorBatchReport, PyDeclarativeFactorHistory, PyDeclarativeFactorPage,
     PyDeclarativeFactorRecord, PyFactorBoardServer, PyFactorWarehouse, PyFactorWarehouseConfig,
 };
-use diag::{PyDiagConfig, PyFactorTestReport};
+use diag::{PyDiagConfig, PyFactorTestReport, evaluate_multiple_testing, evaluate_rank_ic};
 use executor::{evaluate_t1_nav, simulate_nav_backtest};
 use factor::{
     PyBacktestReport, PyFactor, PyFactorBacktestConfig, PyFactorBacktestReport, PyFactorRunConfig,
@@ -282,6 +282,8 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(plan_portfolio_rebalance, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_t1_nav, m)?)?;
     m.add_function(wrap_pyfunction!(simulate_nav_backtest, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_rank_ic, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_multiple_testing, m)?)?;
     Ok(())
 }
 

@@ -42,7 +42,8 @@
   <a href="docs/user-guide/expression-engine.md">Expressions</a> ·
   <a href="docs/user-guide/alpha-modeling.md">Alpha Modeling</a> ·
   <a href="docs/user-guide/optimization-and-risk.md">Optimization</a> ·
-  <a href="docs/user-guide/execution-and-backtest.md">Execution</a>
+  <a href="docs/user-guide/execution-and-backtest.md">Execution</a> ·
+  <a href="docs/user-guide/diagnostics-and-tearsheet.md">Diagnostics</a>
   |
   <b>Verification</b>:
   <a href="py-alfars/tests/oracles/README.md">Oracles</a> ·
@@ -61,6 +62,7 @@
 - **Expression compiler**: checked AST → DAG parser with canonical CSE, warmup inference, 35-limb exact IEEE-754 summation, and O(1)-amortized rolling & cross-sectional kernels
 - **Convex optimization & book construction**: Ledoit-Wolf & EWMA covariance, dynamic-$K$ WLS style neutralization, lightweight Top-$K$/rank heuristics, exact dual-bisection KKT solver (`alfars.solve_kkt`), Spinu Newton / CCD ERC risk budgeting, and native Clarabel linearly constrained convex QP (`ZeroConeT` + `NonnegativeConeT` only) with L1 turnover epigraph and hysteresis
 - **Multi-book portfolio planning & realistic execution**: market-agnostic multi-sleeve blending (`alfars.blend_sleeves`), stateless MTM / deadzone / lot-rounding rebalance planning (`alfars.plan_portfolio_rebalance`), stateless T+1 matrix NAV (`alfars.evaluate_t1_nav`) and compounding NAV backtesting (`alfars.simulate_nav_backtest`: board lots, `greedy_topup`, `sqrt_impact`, brokerage-only `min_commission`, price-limit lockup, suspension freeze, sided fees), pure intraday snapshot & FIFO MBO LOB replay, plus optional CUDA matrix screening (`--features gpu` in `alfars-executor`)
+- **Ex-post diagnostics & multiple-testing governance**: stateless cross-sectional Spearman Rank IC & Newey-West/Bartlett HAC (`alfars.evaluate_rank_ic`), NaN-safe BH/BY step-up FDR, Deflated Sharpe Ratio (DSR), and CSCV Probability of Backtest Overfitting (`alfars.evaluate_multiple_testing`), quantile bucketing & Patton-Timmermann MR stationary bootstrap, and institutional PM tearsheets with strictly causal expanding-quantile volatility regimes (`BacktestResult.tearsheet()`)
 - **Oracle-verified**: cross-checked against independent pure-Python mathematical reference oracles (`py-alfars/tests/oracles/`) and minimal workspace policy guards (`tools/check_policy.py`)
 - **Arrow & NumPy interop**: zero-friction ingestion from Parquet, Pandas, Polars, and PyArrow
 
@@ -151,7 +153,7 @@ See [`py-alfars/benches/README.md`](py-alfars/benches/README.md) to reproduce al
 
 ## Architecture
 
-`alfa.rs` is structured as a pure virtual **21-crate Cargo workspace** (`crates/*`, `L0` → `L4`) paired with a dedicated `py-alfars/` Python subproject (see [ADR-005](docs/developer/decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md) through [ADR-015](docs/developer/decisions/ADR-015-l2-pure-compute-execution-simulation-plane-decomposition.md)), isolating heavy dependencies (`lightgbm3`, `clarabel`, `amd`, `pyo3`, `axum`, `cudarc`) to their owning crates and enforcing layer boundaries mechanically via [`tools/check_policy.py`](tools/check_policy.py).
+`alfa.rs` is structured as a pure virtual **21-crate Cargo workspace** (`crates/*`, `L0` → `L4`) paired with a dedicated `py-alfars/` Python subproject (see [ADR-005](docs/developer/decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md) through [ADR-016](docs/developer/decisions/ADR-016-l2-pure-compute-ex-post-diagnostics-plane-decomposition.md)), isolating heavy dependencies (`lightgbm3`, `clarabel`, `amd`, `pyo3`, `axum`, `cudarc`) to their owning crates and enforcing layer boundaries mechanically via [`tools/check_policy.py`](tools/check_policy.py).
 
 <details>
 <summary><b>Workspace DAG &amp; repository layout</b></summary>
@@ -160,8 +162,8 @@ See [`py-alfars/benches/README.md`](py-alfars/benches/README.md) to reproduce al
 flowchart TB
     L4["L4 Surfaces<br/>alfars · alfars-py (PyO3/NumPy) · alfars-server (Axum) · alfars-cli"]
     L3["L3 Vertical Workflows & Governance<br/>alfars-lab (AlfarsLab · Epoch Guard · Pure-Rust PipelineRunner · Scheduler) · alfars-warehouse (Passive Registry) · alfars-distributed · alfars-audit · alfars-mine (GPU sim)"]
-    L2A["L2 Compute & Models (Zero Audit Deps)<br/>alfars-expr (AST/DAG · Exact Kernels) · alfars-strat (Zero-L1 Linear WF · Online Experts · Isolated LightGBM) · alfars-diag"]
-    L2B["L2 Allocation & Execution (Zero Audit Deps)<br/>alfars-risk (Zero-L1 O(TN) LW · Spectral · Attribution · Styles) → alfars-book (Zero-L1 Heuristic · Prep · KKT · Convex QP · ERC) → alfars-portfolio (Zero-L1 · Zero-Solver · 3 Deps: Blend · MTM · Deadzone · Rounding · Planning) → alfars-executor (Zero-L1 Core: T1 · PIT Cost · Tradability · NAV · Intraday LOB · GPU)"]
+    L2A["L2 Compute & Models (Zero Audit Deps)<br/>alfars-expr (AST/DAG · Exact Kernels) · alfars-strat (Zero-L1 Linear WF · Online Experts · Isolated LightGBM) · alfars-diag (Zero-L1/Zero-L2 Core · Zero statrs: Rank IC/HAC · FDR/DSR/PBO · Quantile/MR · PM Tearsheet)"]
+    L2B["L2 Allocation & Execution (Zero Audit Deps)<br/>alfars-risk (100% Legacy-Free · Zero-L1 O(TN) LW · Spectral · Attribution · Styles) → alfars-book (Zero-L1 Heuristic · Prep · KKT · Convex QP · ERC) → alfars-portfolio (Zero-L1 · Zero-Solver · 3 Deps: Blend · MTM · Deadzone · Rounding · Planning) → alfars-executor (Zero-L1 Core: T1 · PIT Cost · Tradability · NAV · Intraday LOB · GPU)"]
     L1["L1 Physical IO & Data (2 Independent Siblings)<br/>alfars-data (Native Arrow/Parquet/PIT · Zero DataFusion) · alfars-persistence (OS Atomic FS · Exclusive LZ4 · CAS Sweep · WAL)"]
     L0["L0 Foundation (3 Strict Crates · Zero Heavy Deps)<br/>alfars-core (Calendars · Codec · IDs · Provenance) · alfars-contracts (Domain DTOs & Views) · alfars-finmath (Scalar Pricing · Exclusive libm)"]
 
@@ -237,8 +239,8 @@ make bench   # Reproducible Python-vs-Rust benchmark
 `alfa.rs` is built under a transparent **human-in-the-loop (carbon-silicon)** workflow codified in [`AGENTS.md`](AGENTS.md) and [`docs/developer/architecture/engineering-workflow.md`](docs/developer/architecture/engineering-workflow.md): humans define financial invariants, crate boundaries, and independent mathematical oracles; standard toolchains (`rustfmt`, `clippy`, `cargo-deny`, `ruff`, `pytest`) handle formatting, linting, and advisories, while a minimal [`tools/check_policy.py`](tools/check_policy.py) guards crate layering, `unsafe` allowlists, diff regressions, and OSS hygiene.
 
 Active Phase 2 priorities:
-- Expanding human-authored pure-Python reference oracles (`tests/oracles/`) across PIT joins (building on active `classic_factors_oracle.py`, `finmath_oracle.py`, `walk_forward_oracle.py`, pure-NumPy `cov_and_neutralize_oracle.py`, pure-NumPy `qp_optimizer_oracle.py`, pure-NumPy `portfolio_rebalance_oracle.py`, and pure-NumPy `t1_backtest_oracle.py`).
-- Architectural decomposition across **21 crates** (`ADR-006`–`ADR-015`) has completed L0 (`alfars-core`, `alfars-contracts`, `alfars-finmath`), L1 (`alfars-data ⊥ alfars-persistence`), and the entire L2 allocation & execution pipeline (`alfars-expr`, zero-L1 `alfars-strat` with `walk_forward_oracle.py`, zero-L1 `alfars-risk` with `4 prod / 0 dev` deps, `alfars.estimate_covariance`, and `cov_and_neutralize_oracle.py`, zero-L1 `alfars-book` with `7 prod / 0 dev` deps, `alfars.solve_kkt`, and `qp_optimizer_oracle.py`, zero-L1 / zero-solver `alfars-portfolio` with `3 prod / 0 dev` deps, `alfars.blend_sleeves`, `alfars.plan_portfolio_rebalance`, and `portfolio_rebalance_oracle.py`, and zero-L1-core `alfars-executor` with `8 prod / 1 dev` deps, acyclic 8-module core DAG + 6 policy-quarantined `legacy/*` subtrees, `alfars.evaluate_t1_nav`, `alfars.simulate_nav_backtest`, 4 real Criterion matching benchmarks, and `t1_backtest_oracle.py`; **`10/21`** crates locked in `[strict_lint_ratchet]`, `0` `DEBT` `unsafe`); ongoing work advances Route B to `alfars-diag` while profiling `DataSpec` panel-build latency.
+- Expanding human-authored pure-Python reference oracles (`tests/oracles/`) across PIT joins (building on active `classic_factors_oracle.py`, `finmath_oracle.py`, `walk_forward_oracle.py`, pure-NumPy `cov_and_neutralize_oracle.py`, pure-NumPy `qp_optimizer_oracle.py`, pure-NumPy `portfolio_rebalance_oracle.py`, pure-NumPy `t1_backtest_oracle.py`, and pure-NumPy `diag_stats_oracle.py` — **all 7/7 L2 crates now oracle-gated**).
+- Architectural decomposition across **21 crates** (`ADR-006`–`ADR-016`) has completed **100% of L0** (`alfars-core`, `alfars-contracts`, `alfars-finmath`), **100% of L1** (`alfars-data ⊥ alfars-persistence`), and **100% of L2 Route B (`7/7` L2 crates)**: `alfars-expr`, zero-L1 `alfars-strat`, **100% legacy-free** `alfars-risk`, zero-L1 `alfars-book`, zero-L1 / zero-solver `alfars-portfolio` (`3 prod / 0 dev` deps), zero-L1-core `alfars-executor`, and zero-L1/zero-L2-core `alfars-diag` (`8 prod / 0 dev` deps, zero `statrs` workspace-wide, `alfars.evaluate_rank_ic`, `alfars.evaluate_multiple_testing`, pure-NumPy `diag_stats_oracle.py`, and `docs/user-guide/diagnostics-and-tearsheet.md`); **`11/21`** crates locked in `[strict_lint_ratchet]` (**100% L0 + 100% L2 + L1 `alfars-persistence`**), `0` `DEBT` `unsafe`; ongoing work advances to L3 decomposition (`alfars-lab` / `warehouse` / `mine`), legacy drainage, and profiling `DataSpec` panel-build latency.
 
 > **Disclaimer**: Provided strictly for quantitative infrastructure engineering, academic research, and educational purposes. Nothing in this repository constitutes investment advice or trading recommendations.
 

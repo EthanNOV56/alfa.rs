@@ -266,8 +266,12 @@ pub fn hac_inference(values: &[f64], lag: usize) -> Result<HacInferenceResult, H
 ///
 /// Replaces `crates/alfars-lab/src/t2_weights.rs:3909`. When `horizon <= 1` (`max_lag == 0`),
 /// `t_stat_hac == t_stat` identically. When `n < 2` or SE `<= 1e-12`, returns `0.0`.
+///
+/// Visibility note (Caller-First 0-caller rule): retained private `fn` inside `ic.rs`
+/// (invoked by `summarize_rank_ic_streaming` and tested internally) because all external
+/// callers consume `summarize_rank_ic_streaming` or `hac_inference`.
 #[must_use]
-pub fn compute_t_stats(ics: &[f64], mean_ic: f64, std_ic: f64, horizon: usize) -> (f64, f64);
+fn compute_t_stats(ics: &[f64], mean_ic: f64, std_ic: f64, horizon: usize) -> (f64, f64);
 
 /// Summarize an IC slice (`days`, `mean_rank_ic`, `ann_icir = mean / std * sqrt(252 / horizon)`,
 /// `win_rate`). Replaces `crates/alfars-lab/src/t2_weights.rs:3945`.
@@ -307,8 +311,11 @@ pub fn summarize_rank_ic_streaming(
 /// over active valid pairs (`>= 2` pairs per day), returning `(mean, scored_days, is_mean, oos_mean)`.
 ///
 /// Replaces `crates/alfars-lab/src/t2_weights.rs:4156–4234`. Bounds-safe on undersized slices.
+///
+/// Visibility note (Caller-First 0-caller rule): retained private `fn` inside `ic.rs`
+/// (invoked by `summarize_rank_autocorr` and tested internally).
 #[must_use]
-pub fn summarize_rank_autocorr_lag(
+fn summarize_rank_autocorr_lag(
     dates: &[TradingDate],
     values: &[f64],
     valid_mask: &[bool],
@@ -350,8 +357,8 @@ Both HAC routines intentionally coexist with clear mathematical semantics:
 | `pub` Symbol | Concrete Production Callers (`crate/file:line`) |
 |---|---|
 | `HacFailureReason`, `HacInferenceResult`, `hac_inference` | `crates/alfars-diag/src/legacy/factor_evidence.rs` (`hac_inference` evidence wrapper → `crates/alfars-warehouse/src/diag.rs:6503,6521,7738` & `strict_factor_test`), `crates/alfars-py/src/diag.rs` (Stage 3 `evaluate_rank_ic`) |
-| `YearlyRankIc`, `RankIcSummary`, `compute_t_stats`, `summarize_ic_slice`, `summarize_rank_ic_streaming` | `crates/alfars-lab/src/t2_weights.rs:2757–2759,2861–2863,4456,4469,4482,4584,4597,4610,5196,5209,5222`, `crates/alfars-py/src/diag.rs` (Stage 3 `evaluate_rank_ic`) |
-| `RankAutocorrSummary`, `summarize_rank_autocorr_lag`, `summarize_rank_autocorr` | `crates/alfars-lab/src/t2_weights.rs:2864,4623,5248`, `crates/alfars-py/src/diag.rs` (Stage 3 `evaluate_rank_ic`) |
+| `YearlyRankIc`, `RankIcSummary`, `summarize_ic_slice`, `summarize_rank_ic_streaming` | `crates/alfars-lab/src/t2_weights.rs:2757–2759,2861–2863,4456,4469,4482,4584,4597,4610,5196,5209,5222`, `crates/alfars-lab/src/tearsheet.rs`, `crates/alfars-py/src/diag.rs` (Stage 3 `evaluate_rank_ic`) |
+| `RankAutocorrSummary`, `summarize_rank_autocorr` | `crates/alfars-lab/src/t2_weights.rs:2864,4623,5248`, `crates/alfars-py/src/diag.rs` (Stage 3 `evaluate_rank_ic`) |
 
 ---
 
@@ -617,8 +624,11 @@ pub fn classify_decile_role(
 /// drawdown (`(0.0, 0.0, 0.0, 0.0)` when empty).
 ///
 /// Replaces `crates/alfars-lab/src/t2_weights.rs:3157–3194`.
+///
+/// Visibility note (Caller-First 0-caller rule): retained private `fn` inside `quantile.rs`
+/// (invoked by `build_long_only_excess` and tested internally).
 #[must_use]
-pub fn summarize_active_excess(top_ret: &[f64], ew_ret: &[f64]) -> (f64, f64, f64, f64);
+fn summarize_active_excess(top_ret: &[f64], ew_ret: &[f64]) -> (f64, f64, f64, f64);
 
 /// Assemble a [`LongOnlyExcessSummary`] from top/bottom/equal-weight slice summaries and
 /// daily return series via [`summarize_active_excess`].
@@ -650,7 +660,7 @@ pub fn build_long_only_excess(
 | `QuantileMinObsPolicy`, `QuantileCoverage`, `QuantileAssignment`, `build_quantile_assignment` | `crates/alfars-lab/src/t2_weights.rs:2682,2846,3587–3612,4718–4983`, `crates/alfars-py/src/lab_quantiles.rs` |
 | `RoleThresholds`, `DecileRole`, `classify_decile_role` | `crates/alfars-lab/src/t2_weights.rs:2677,2773–2775,4385,5402,5407`, `crates/alfars-py/src/lab_quantiles.rs` |
 | `DecileGeometrySummary`, `DecileGeometryBlock`, `MrBootstrapInput`, `compute_mr_stationary_bootstrap`, `compute_decile_geometry` | `crates/alfars-lab/src/t2_weights.rs:2782–2783,2852,5113,5141,5151,5379,5389` |
-| `QuantileSliceSummary`, `LongOnlyExcessSummary`, `summarize_active_excess`, `build_long_only_excess` | `crates/alfars-lab/src/t2_weights.rs:2776–2781,2812,2814,3653,5413,5424` |
+| `QuantileSliceSummary`, `LongOnlyExcessSummary`, `build_long_only_excess` | `crates/alfars-lab/src/t2_weights.rs:2776–2781,2812,2814,3653,5413,5424` |
 
 ---
 
@@ -665,35 +675,32 @@ def evaluate_rank_ic(
     factor: Any,
     forward_returns: Any,
     *,
+    lag: int = 0,
     horizon: int = 1,
-    hac_lag: int | None = None,
-    min_obs: int = 2,
-    periods_per_year: float = 252.0,
-    autocorr_lag: int = 1,
-    return_series: bool = False,
+    oos_start: str | Any | None = None,
+    dates: Sequence[Any] | None = None,
 ) -> dict[str, Any]: ...
 ```
 
 **Input Validation & Return Schema**:
-- `factor` and `forward_returns`: 2D `(T, N)` float64 NumPy arrays or nested sequences with matching shapes (`T >= 1`, `N >= 2`); non-finite cells are excluded pairwise per row.
-- Raises `ValueError` if shapes are not 2D, shapes mismatch, `T < 1` or `N < 2`, `horizon < 1`, `hac_lag` is negative, `min_obs < 2`, `not isfinite(periods_per_year) or periods_per_year <= 0.0`, or `autocorr_lag < 1`.
-- Computes per-row cross-sectional Spearman Rank IC via `stats::rank_ic` on rows with `>= min_obs` finite pairs; computes IID and DOF-adjusted Bartlett HAC t-statistics via `ic::compute_t_stats` (`horizon`), asymptotic centered Bartlett HAC via `ic::hac_inference` (`lag = hac_lag.unwrap_or(horizon - 1)`), and lag-`autocorr_lag` & lag-1 rank autocorrelation via `ic::summarize_rank_autocorr`.
+- `factor` and `forward_returns`: matching 2D `(T, N)` or 1D `(N,)` float64 NumPy arrays or nested sequences (`T >= 1`, `N >= 2`); non-finite cells are excluded pairwise per row, and signed zeros (`-0.0` / `+0.0`) tie identically.
+- Raises `ValueError` if dimensionalities or shapes mismatch, `T < 1` or `N < 2`, `lag < 0`, `horizon < 1`, `dates` length mismatches `T`, or `oos_start` is provided without `dates`.
+- Computes per-row cross-sectional Spearman Rank IC via `stats::rank_ic`, slice summary (`mean_ic`, `ann_icir`, `pos_rate`) via `ic::summarize_ic_slice`, asymptotic centered Bartlett HAC (`t_stat_hac`, `hac_se`, `hac_p_value`, `hac_failure`) via `ic::hac_inference(..., lag)`, and lag-1 rank autocorrelation (`rank_autocorr_lag1` when `T >= 2`, else `NaN`) via `ic::summarize_rank_autocorr`.
 - Returns a `dict[str, Any]`:
-  - `horizon: int`
-  - `scored_days: int`
-  - `mean_rank_ic: float`
-  - `std_rank_ic: float`
-  - `ann_icir: float` (`mean / std * sqrt(periods_per_year / horizon)`)
+  - `daily_ic: np.ndarray[float64]` (`shape (T,)`, `NaN` on unscored days)
+  - `mean_ic: float`
+  - `std_ic: float` (sample std `ddof=1`, `NaN` if `scored_days < 2`)
+  - `icir: float` (`mean_ic / std_ic`, `0.0` if `std_ic <= 1e-12`, `NaN` if `scored_days < 2`)
+  - `ann_icir: float` (`mean_ic / std_ic * sqrt(252 / horizon)`)
   - `t_stat: float` (IID sample-std t-stat)
-  - `t_stat_hac: float` (DOF-adjusted `n / (n - 1)` Bartlett HAC t-stat)
-  - `p_value: float` (`two_sided_normal_p(t_stat_hac)`)
-  - `hac_se: float` (asymptotic Newey-West/Bartlett SE, `NaN` when not evaluated)
-  - `hac_z: float` (asymptotic z-stat, `NaN` when not evaluated)
-  - `hac_p_value: float` (asymptotic two-sided normal p-value, `NaN` when not evaluated)
-  - `positive_ic_rate: float`
-  - `rank_autocorr: float`
-  - `rank_autocorr_lag_1: float`
-  - Present when `return_series=True`: `daily_ic: np.ndarray[float64]` (`shape (scored_days,)`) and `cum_ic: np.ndarray[float64]` (`shape (scored_days,)`).
+  - `t_stat_hac: float` (asymptotic Newey-West/Bartlett z-stat, `NaN` on failure)
+  - `hac_se: float` (asymptotic Newey-West/Bartlett SE, `NaN` on failure)
+  - `hac_p_value: float` (asymptotic two-sided normal p-value, `NaN` on failure)
+  - `hac_failure: str | None` (`None` on success, else `HacFailureReason` variant name)
+  - `scored_days: int`
+  - `pos_rate: float`
+  - `rank_autocorr_lag1: float`
+  - Present when `oos_start` is provided: `is_summary` & `oos_summary` (`dict` with `days`, `mean_rank_ic`, `ann_icir`, `win_rate`).
 
 ### 4.2 Dedicated User Guide Scope (`docs/user-guide/diagnostics-and-tearsheet.md`)
 

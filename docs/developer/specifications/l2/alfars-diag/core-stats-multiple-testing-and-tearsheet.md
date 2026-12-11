@@ -194,8 +194,11 @@ pub fn two_sided_normal_p(t_stat: f64) -> f64;
 ///
 /// Uses the direct tail complement `norm_cdf(-t_stat)` to avoid cancellation near `1.0`
 /// for large positive `t_stat`. Returns `f64::NAN` if `t_stat` is non-finite.
+///
+/// Visibility note (Caller-First 0-caller rule): retained private `fn` inside
+/// `multiple_testing.rs` (invoked by `normal_p_value` and tested internally).
 #[must_use]
-pub fn one_sided_normal_p(t_stat: f64) -> f64;
+fn one_sided_normal_p(t_stat: f64) -> f64;
 
 /// Directional standard normal p-value dispatching on `alternative`:
 /// - `"two-sided"` => [`two_sided_normal_p`]`(t_stat)`
@@ -317,9 +320,8 @@ pub fn statistical_power(effect: f64, standard_error: f64, alpha: f64) -> f64;
 
 | `pub` Symbol | Concrete Production Callers (`crate/file:line`) | Replaced Duplicate Sites (Deleted in Stages 1–2) |
 |---|---|---|
-| `two_sided_normal_p` | `crates/alfars-diag/src/{ic.rs, multiple_testing.rs}`, `crates/alfars-diag/tests/multiple_testing_and_tearsheet.rs:3`, `crates/alfars-py/src/diag.rs` (Stage 3 `evaluate_multiple_testing`) | `crates/alfars-diag/src/factor_evidence.rs:1236–1237` (eliminating `statrs::Normal::cdf` + `.expect()`) |
-| `one_sided_normal_p` | `crates/alfars-diag/src/multiple_testing.rs` (`normal_p_value`), `crates/alfars-py/src/diag.rs` (Stage 3 `evaluate_multiple_testing`) | `crates/alfars-lab/src/reports.rs:426–431` |
-| `normal_p_value` | `crates/alfars-lab/src/reports.rs:519`, `crates/alfars-py/src/diag.rs` (Stage 3 `evaluate_multiple_testing`) | `crates/alfars-lab/src/reports.rs:421–435` |
+| `two_sided_normal_p` | `crates/alfars-diag/src/{ic.rs, multiple_testing.rs}`, `crates/alfars-lab/src/declarative_warehouse.rs`, `crates/alfars-diag/tests/multiple_testing_and_tearsheet.rs:3` | `crates/alfars-diag/src/factor_evidence.rs:1236–1237` (eliminating `statrs::Normal::cdf` + `.expect()`) |
+| `normal_p_value` | `crates/alfars-lab/src/reports.rs:519` | `crates/alfars-lab/src/reports.rs:421–435` |
 | `inv_norm_cdf` | `crates/alfars-diag/src/multiple_testing.rs` (`deflated_sharpe_from_moments`, `statistical_power`), `crates/alfars-warehouse/src/diag.rs:7132` (replacing `statrs`), `crates/alfars-diag/tests/multiple_testing_and_tearsheet.rs:2` | `crates/alfars-diag/src/multiple_testing.rs:77–141` (`79`-LOC Acklam/Halley duplicate → L0 `alfars_finmath::norm_inv_scalar`), `crates/alfars-warehouse/src/diag.rs:7129–7132` (`statrs::Normal::inverse_cdf`) |
 | `bh_fdr_nan_safe` | `crates/alfars-lab/src/{reports.rs:523, trial_ledger.rs:716, declarative_warehouse.rs:2041,3087}`, `crates/alfars-warehouse/src/diag.rs:7128`, `crates/alfars-py/src/diag.rs` (Stage 3 `evaluate_multiple_testing`) | `crates/alfars-lab/src/{trial_ledger.rs:431, declarative_warehouse.rs:3976}`, `crates/alfars-warehouse/src/diag.rs:7245`, dead `crates/alfars-diag/src/lib.rs:2202` |
 | `by_fdr_nan_safe` | `crates/alfars-lab/src/{trial_ledger.rs:716, declarative_warehouse.rs:2041,3087}`, `crates/alfars-warehouse/src/diag.rs:7128`, `crates/alfars-py/src/diag.rs` (Stage 3 `evaluate_multiple_testing`) | `crates/alfars-lab/src/{trial_ledger.rs:431–474, declarative_warehouse.rs:3976–4035}`, `crates/alfars-warehouse/src/diag.rs:7245–7279` |
@@ -687,41 +689,33 @@ Defined in `crates/alfars-py/src/diag.rs` and exported as `alfars.evaluate_multi
 def evaluate_multiple_testing(
     *,
     pvalues: Sequence[float] | Any | None = None,
-    t_stats: Sequence[float] | Any | None = None,
-    alternative: Literal["two-sided", "greater", "less"] = "two-sided",
+    method: Literal["bh", "by"] = "bh",
     returns: Sequence[float] | Any | None = None,
     n_trials: int = 1,
     sr_trials_std_ann: float | None = None,
-    returns_matrix: Any | None = None,
+    periods_per_year: float = 252.0,
+    strategy_returns: Any | None = None,
     n_subperiods: int = 16,
     max_combos: int = 2000,
-    seed: int = 42,
-    rf: float | Sequence[float] | None = None,
-    periods_per_year: float = 252.0,
-    effect: float | None = None,
-    standard_error: float | None = None,
-    alpha: float = 0.05,
+    seed: int = 0,
 ) -> dict[str, Any]: ...
 ```
 
 **Input Validation & Return Schema**:
-- Raises `ValueError` if none of `(pvalues, t_stats, returns, returns_matrix, (effect, standard_error))` is provided, or if both `pvalues` and `t_stats` are provided, or if only one of `effect` / `standard_error` is provided.
-- Raises `ValueError` if `alternative not in {"two-sided", "greater", "less"}`, `not isfinite(periods_per_year) or periods_per_year <= 0.0`, `n_trials < 1`, `sr_trials_std_ann` is provided and (`not isfinite` or `< 0.0`), or `not isfinite(alpha) or alpha <= 0.0 or alpha >= 1.0`.
-- When `rf` is scalar float: validates finite and converts to `[rf / periods_per_year]`. When `rf` is a 1D sequence: validates all finite.
+- Raises `ValueError` if none of `(pvalues, returns, strategy_returns)` is provided.
+- Raises `ValueError` if `method not in {"bh", "by"}`, `not isfinite(periods_per_year) or periods_per_year <= 0.0`, `n_trials < 1`, `sr_trials_std_ann` is provided and (`not isfinite` or `< 0.0`), `n_subperiods < 2` or odd, `max_combos < 1`, or `seed < 0`.
 - Populated keys in returned `dict`:
-  - From `t_stats` (1D float64): `pvalues` (`np.ndarray[float64]` via `normal_p_value`), `bh_q` (`np.ndarray[float64]` via `bh_fdr_nan_safe`), `by_q` (`np.ndarray[float64]` via `by_fdr_nan_safe`).
-  - From `pvalues` (1D float64): `pvalues`, `bh_q`, `by_q`.
+  - From `pvalues` (1D float64; validates every finite entry lies in `[0.0, 1.0]`, preserving `NaN`/`±Inf` as `NaN`): `fdr_method: str` (`"bh"` or `"by"`), `qvalues: np.ndarray[float64]` (via `bh_fdr_nan_safe` / `by_fdr_nan_safe`).
   - From `returns` (1D float64): `dsr` (`dict` serialized from `DsrResult`: `dsr`, `sr_ann`, `sr_benchmark_ann`, `skew`, `excess_kurtosis`, `n_obs`, `n_trials`).
-  - From `returns_matrix` (2D `(N, T)` float64): validates `N >= 2`, `n_subperiods >= 2` and even, `T >= 2 * n_subperiods`, `max_combos >= 1`, returning `pbo` (`dict` serialized from `PboResult`: `pbo`, `logit_median`, `logit_mean`, `n_combos`, `n_subperiods`, `n_strategies`).
-  - From `(effect, standard_error)`: validates finite `effect` and finite `standard_error > 0.0`, returning `power: float` (via `statistical_power`).
+  - From `strategy_returns` (2D `(T, N)` float64; transposed to Rust's `N × T` layout): validates `N >= 2` and `T >= 2 * n_subperiods`, returning `pbo` (`dict` serialized from `PboResult`: `pbo`, `logit_median`, `logit_mean`, `n_combos`, `n_subperiods`, `n_strategies`).
 
-### 6.2 Audited Python Surface & `.pyi` Bug Fixes (Mandatory in Stage 3)
+### 6.2 Audited Python Surface & `.pyi` Bug Fixes (Implemented in Stage 3)
 
 | # | Defect Location | Baseline Defect | Stage 3 Fix Contract |
 |---|---|---|---|
-| **1** | `py-alfars/alfars/__init__.pyi:4020` | `BacktestResult.periodic_table` stub advertises `freq: Literal["Y", "Q", "M"] = "M"`, whereas Rust (`crates/alfars-py/src/reports.rs:2243–2252`) accepts `"M"`, `"W"`, `"Y"` and raises `ValueError` on `"Q"`. | Update `.pyi` stub to `freq: Literal["Y", "W", "M"] = "M"`. |
+| **1** | `py-alfars/alfars/__init__.pyi:4020` | `BacktestResult.periodic_table` stub advertises `freq: Literal["Y", "Q", "M"] = "M"`, whereas Rust (`crates/alfars-py/src/reports.rs:2243–2252`) accepts `"M"`, `"W"`, `"Y"` and raises `ValueError` on `"Q"`. | Updated `.pyi` stub to `freq: Literal["M", "W", "Y"] = "M"`. |
 | **2** | `crates/alfars-py/src/reports.rs:2502–2524` | `extract_rf_per_period` iterates `obj.try_iter()?` when passed a Python `Mapping[object, float]` (explicitly typed in `.pyi` L4036, 4044, 4079, 4089, 4099, 4108), iterating dictionary **keys** (raising `TypeError` on date strings or misreading `int` YYYYMMDD keys as daily risk-free rates!). | Accept `dates: &[String]` in `extract_rf_per_period`; detect `PyDict`/Python `Mapping` (has `items` + `get`), normalize each date key via `normalize_naive_date(..., "rf")?.format("%Y-%m-%d")`, validate finite `f64` values, and date-align onto `dates` (missing dates -> `f64::NAN`). Validate `periods_per_year.is_finite() && periods_per_year > 0.0` before scalar division (removing silent `.max(1.0)`). |
-| **3** | `crates/alfars-py/src/{reports.rs:2235,2378,2469,2965, diag.rs:32}` | Missing input validation: `periodic_table` / `rolling_metrics` / `tearsheet` accept `periods_per_year <= 0` or `NaN`; `tearsheet` accepts `rolling_window < 2`; `BacktestComparison.pbo` accepts `n_subperiods < 2`, odd `n_subperiods`, `max_combos == 0`, or invalid `periods_per_year` silently returning `NaN`; `DiagConfig.__init__` raises `OverflowError` on negative `inference_lag` and permits unbounded lags. | Validate and raise `PyValueError`: `periods_per_year.is_finite() && periods_per_year > 0.0` across `periodic_table`, `rolling_metrics`, `tearsheet`, `pbo`; `rolling_window >= 2` in `tearsheet`; `n_subperiods >= 2 && n_subperiods % 2 == 0` and `max_combos >= 1` in `BacktestComparison.pbo`; `0 <= inference_lag <= 2520` (`i64` extraction) in `DiagConfig.__init__`. |
+| **3** | `crates/alfars-py/src/{reports.rs:2235,2378,2469,2965, diag.rs:32}` | Missing input validation: `periodic_table` / `rolling_metrics` / `tearsheet` accept `periods_per_year <= 0` or `NaN`; `tearsheet` accepts `rolling_window < 2`; `BacktestComparison.pbo` accepts `n_subperiods < 2`, odd `n_subperiods`, `max_combos == 0`, `< 2` strategies, or invalid `periods_per_year` silently returning `NaN`; `DiagConfig.__init__` raises `OverflowError` on negative `inference_lag` and permits `0` / unbounded lags. | Validate and raise `PyValueError`: `periods_per_year.is_finite() && periods_per_year > 0.0` across `periodic_table`, `rolling_metrics`, `tearsheet`, `pbo`; `window >= 2` in `rolling_metrics`; `rolling_window >= 2` and `ex_best_days >= 0` in `tearsheet`; `>= 2` strategies, `n_subperiods >= 2 && n_subperiods % 2 == 0`, and `max_combos >= 1` in `BacktestComparison.pbo`; `1 <= inference_lag <= 2520` (`i64` extraction) in `DiagConfig.__init__`. |
 | **4** | `py-alfars/alfars/__init__.pyi:1495–1505,1568–1579` | Misplaced `FactorTestReport` docstrings: `ic_series`'s docstring sits after `cumulative_rank_ic_series: ...` (wrong property + detached from method body), and `ic_positive_ratio` / `screen` docstrings sit after `...`. | Place each docstring directly as the property body (replacing `...`), restoring `ic_series`'s docstring to `ic_series` and adding a dedicated docstring on `cumulative_rank_ic_series`. |
 | **5** | `crates/alfars-py/src/{diag.rs, strat.rs, reports.rs, trial_ledger.rs}` | Missing `__repr__` across `DiagConfig`, `FactorTestReport`, `LegProjectionView`, `LayerExcessView`, `ScreenSectionView`, `StratBenchmarkComparison`, `QuantileReport`, `QuantileReportCollection`, `BacktestComparison`, `FactorLedgerReport`, and `StrategyLedgerReport`. | Implement concise, deterministic `__repr__` formatting key identifying fields/counts on all 11 classes/views. |
 | **6** | `crates/alfars-py/src/{reports.rs, trial_ledger.rs}` | `9` bare `#[allow(clippy::too_many_arguments)]` in `reports.rs` (`L1015,1368,1439,1998,2942,2964,3002,3016,3030`) and `2` in `trial_ledger.rs` (`L200,380`) lack `reason = "..."`. | Add explicit `reason = "..."` justifications to all 11 attributes (matching `executor.rs` / `portfolio.rs` style). |

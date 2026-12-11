@@ -197,7 +197,10 @@ pub(crate) fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal builder mirrors FactorTrialRecord fields recorded into TrialLedger"
+)]
 pub(crate) fn build_factor_trial_record(
     scope_window: (String, String),
     label_spec: String,
@@ -246,6 +249,21 @@ impl PyFactorLedgerReport {
     ) -> PyResult<Py<PyAny>> {
         ledger_entries_to_df(slf.cast::<PyDict>()?, py, as_polars, true)
     }
+
+    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let dict = slf.cast::<PyDict>()?;
+        let m_cum = dict
+            .get_item("m_cum")?
+            .and_then(|v| v.extract::<usize>().ok())
+            .unwrap_or(0);
+        let n_entries = dict
+            .get_item("entries")?
+            .and_then(|v| v.len().ok())
+            .unwrap_or(0);
+        Ok(format!(
+            "FactorLedgerReport(m_cum={m_cum}, n_entries={n_entries})"
+        ))
+    }
 }
 
 /// Typed Strategy Ledger query report (dict-compatible subclass with `.to_polars()`, `.to_pandas()`, `.summary_table()`, `AF-099`).
@@ -272,6 +290,21 @@ impl PyStrategyLedgerReport {
         as_polars: bool,
     ) -> PyResult<Py<PyAny>> {
         ledger_entries_to_df(slf.cast::<PyDict>()?, py, as_polars, false)
+    }
+
+    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let dict = slf.cast::<PyDict>()?;
+        let k_trials = dict
+            .get_item("k_trials")?
+            .and_then(|v| v.extract::<usize>().ok())
+            .unwrap_or(0);
+        let n_eff = dict
+            .get_item("n_eff")?
+            .and_then(|v| v.extract::<f64>().ok())
+            .map_or_else(|| "None".to_string(), |v| format!("{v:.2}"));
+        Ok(format!(
+            "StrategyLedgerReport(k_trials={k_trials}, n_eff={n_eff})"
+        ))
     }
 }
 
@@ -377,7 +410,10 @@ pub(crate) fn factor_summary_to_py<'py>(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal builder mirrors StrategyTrialRecord fields recorded into TrialLedger"
+)]
 pub(crate) fn build_strategy_trial_record(
     scope_window: (String, String),
     pipeline_fingerprint: String,
