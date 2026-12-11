@@ -208,6 +208,15 @@ impl AuditWalLog {
     /// cryptographic chain verification and tail-recovery policy to L1 [`WalStore`],
     /// and validates logical audit event invariants across all committed records.
     pub fn open(config: AuditWalConfig) -> Result<(Self, WalRecoveryReport), AuditWalError> {
+        let (log, report, _) = Self::open_and_replay(config)?;
+        Ok((log, report))
+    }
+
+    /// Single-pass open + full logical replay used by [`crate::AuditEngine::with_wal`]
+    /// so WAL-backed engine construction never scans the physical file twice.
+    pub(crate) fn open_and_replay(
+        config: AuditWalConfig,
+    ) -> Result<(Self, WalRecoveryReport, Vec<AuditWalRecord>), AuditWalError> {
         if config.max_json_depth == 0 {
             return Err(AuditWalError::AuditInvariant(
                 "AuditWalConfig::max_json_depth must be >= 1".into(),
@@ -225,17 +234,20 @@ impl AuditWalLog {
             next_event_id: 0,
         };
 
-        if report.valid_frames > 0 {
-            let replayed = log.validate_entire_logical_chain(report.valid_frames)?;
-            if let Some(last) = replayed.last() {
+        let replayed = if report.valid_frames > 0 {
+            let records = log.validate_entire_logical_chain(report.valid_frames)?;
+            if let Some(last) = records.last() {
                 log.last_event_id = Some(last.event.event_id);
                 log.next_event_id = last.event.event_id.0.checked_add(1).ok_or_else(|| {
                     AuditWalError::AuditInvariant("audit event_id counter overflow".into())
                 })?;
             }
-        }
+            records
+        } else {
+            Vec::new()
+        };
 
-        Ok((log, report))
+        Ok((log, report, replayed))
     }
 
     /// Appends a pre-signed [`SignedAuditEvent`] to the durable WAL after
@@ -280,6 +292,12 @@ impl AuditWalLog {
     #[must_use]
     pub fn stats(&self) -> WalStats {
         self.wal.stats()
+    }
+
+    /// Crate-internal next expected `EventId` used by [`crate::AuditEngine::with_wal`].
+    #[must_use]
+    pub(crate) const fn next_event_id(&self) -> EventId {
+        EventId(self.next_event_id)
     }
 
     fn json_limits(&self) -> JsonLimits {

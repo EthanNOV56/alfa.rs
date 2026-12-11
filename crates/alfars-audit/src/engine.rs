@@ -8,13 +8,15 @@ use alfars_contracts::governance::artifact_closure::{
 };
 use alfars_core::ids::StorageHandle;
 use alfars_core::time::{Clock, DateRange};
+use alfars_persistence::wal::{WalRecoveryReport, WalStats};
 
 use crate::error::AuditError;
 use crate::event::{
     AuditEventKind, AuditPayload, AuditSink, EventId, SignatureId, SignedAuditEvent, SignerHandle,
 };
 use crate::query::{AuditQuery, AuditResult, run_query};
-use crate::state::{AuditState, RetentionPolicy, covers, lock_state};
+use crate::state::{AuditState, RetentionPolicy, covers, lock_state, map_wal_error};
+use crate::wal_log::{AuditWalConfig, AuditWalLog};
 
 /// Cloneable append-only sink handle sharing an [`AuditEngine`]'s encapsulated state.
 pub struct AuditSinkHandle {
@@ -53,6 +55,53 @@ impl AuditEngine {
         Self {
             state: Arc::new(Mutex::new(AuditState::new(signer.enabled(), seed))),
         }
+    }
+
+    /// Opens a WAL-backed durable audit engine over L1 `WalStore` (closing the ADR-009
+    /// Stage 3b handoff gap).
+    ///
+    /// Replays all committed WAL records in a single linear pass, advances the monotonic
+    /// logical clock seed to `max(clock.now().0, max_replayed_at)`, and attaches the open
+    /// [`AuditWalLog`] so every subsequent mutating append persists durably BEFORE
+    /// mutating in-memory state.
+    pub fn with_wal(
+        clock: &dyn Clock,
+        signer: SignerHandle,
+        wal_config: AuditWalConfig,
+    ) -> Result<(Self, WalRecoveryReport), AuditError> {
+        let (wal, report, replayed) =
+            AuditWalLog::open_and_replay(wal_config).map_err(map_wal_error)?;
+        let max_replayed_at = replayed.iter().map(|rec| rec.event.at.0).max().unwrap_or(0);
+        let seed = clock.now().0.max(max_replayed_at);
+        let next_event = wal.next_event_id().0;
+        let events = replayed.into_iter().map(|rec| rec.event).collect();
+        let state = AuditState::from_wal(signer.enabled(), seed, events, next_event, wal);
+        Ok((
+            Self {
+                state: Arc::new(Mutex::new(state)),
+            },
+            report,
+        ))
+    }
+
+    /// Re-verify the attached WAL's physical SHA-256 hash chain and logical audit chain.
+    ///
+    /// Returns `Ok(None)` for pure in-memory engines created via [`Self::new`],
+    /// `Ok(Some(report))` for intact WAL-backed engines, or `Err(AuditError)` fail-closed
+    /// on corruption, tamper, torn tail, or poisoned state lock.
+    pub fn verify_wal_chain(&self) -> Result<Option<WalRecoveryReport>, AuditError> {
+        let st = lock_state(&self.state)?;
+        match st.wal.as_ref() {
+            Some(wal) => wal.verify_chain().map(Some).map_err(map_wal_error),
+            None => Ok(None),
+        }
+    }
+
+    /// Return live physical WAL telemetry (`Ok(None)` for in-memory engines,
+    /// `Ok(Some(stats))` for WAL-backed engines, `Err(AuditError::Internal)` on lock poison).
+    pub fn wal_stats(&self) -> Result<Option<WalStats>, AuditError> {
+        let st = lock_state(&self.state)?;
+        Ok(st.wal.as_ref().map(AuditWalLog::stats))
     }
 
     /// Sign and append an immutable audit event (fail-closed on disabled signer,

@@ -48,6 +48,7 @@ test-py:
 		tests/test_policy_guard.py \
 		tests/test_human_oracles.py \
 		tests/test_expr_semantics.py \
+		tests/test_audit_core.py \
 		tests/test_backtest_edge_cases.py \
 		tests/test_diag_core.py \
 		tests/test_executor_core.py \

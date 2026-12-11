@@ -748,6 +748,14 @@ impl PyExecutionReconcileReport {
     fn deviation(&self) -> f64 {
         self.inner.deviation
     }
+    #[getter]
+    fn format_version(&self) -> String {
+        self.inner.format_version.clone()
+    }
+    #[getter]
+    fn at(&self) -> u64 {
+        self.inner.at
+    }
     fn __repr__(&self) -> String {
         format!(
             "ExecutionReconcileReport(plan_id={:?}, fill_rate={:.4}, slippage_bps={:.2}, deviation={:.4})",

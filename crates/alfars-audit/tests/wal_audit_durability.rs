@@ -6,12 +6,14 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use alfars_audit::{
-    AuditEngine, AuditError, AuditEventKind, AuditPayload, AuditWalConfig, AuditWalError,
-    AuditWalLog, EventId, SignatureId, SignedAuditEvent, SignerHandle,
+    AuditEngine, AuditError, AuditEventKind, AuditPayload, AuditQuery, AuditSink, AuditSinkHandle,
+    AuditWalConfig, AuditWalError, AuditWalLog, EventId, SignatureId, SignedAuditEvent,
+    SignerHandle,
 };
 use alfars_contracts::domain_ids::audit::ApprovalId;
 use alfars_contracts::governance::artifact_closure::{
-    ArtifactClosureId, ArtifactKind, PromotionBinding,
+    ArtifactClosure, ArtifactClosureId, ArtifactClosureInput, ArtifactKind, PromotionBinding,
+    PromotionReceipt,
 };
 use alfars_core::ids::StorageHandle;
 use alfars_core::time::{FrozenClock, Timestamp};
@@ -107,7 +109,7 @@ fn audit_wal_durable_append_reopen_replay_and_verify_chain() {
     let verified_live = log.verify_chain().expect("verify live chain");
     assert_eq!(verified_live.valid_frames, 4);
     assert_eq!(verified_live.head_hash, r3.frame_hash);
-    let expected_events = vec![ev0, ev1, ev2, ev3];
+    let expected_events = [ev0, ev1, ev2, ev3];
     let expected_head_hash = r3.frame_hash;
     drop(log);
 
@@ -423,4 +425,342 @@ fn audit_wal_concurrent_dual_writer_contention_returns_busy() {
     assert_eq!(report2.valid_frames, 1);
     assert_eq!(writer2.stats().next_seq, WalSeq(1));
     assert_eq!(writer2.replay_all().expect("writer 2 replay").len(), 1);
+}
+
+#[test]
+fn audit_engine_with_wal_append_reopen_replay_clock_hydration_and_verify() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let wal_path = tmp.path().join("engine_chain.wal");
+
+    // In-memory engine reports None for verify_wal_chain and wal_stats.
+    let mem = AuditEngine::new(
+        &FrozenClock::new(Timestamp(10)),
+        SignerHandle::new(),
+        StorageHandle(1),
+    );
+    assert_eq!(mem.verify_wal_chain().expect("in-memory verify"), None);
+    assert_eq!(mem.wal_stats().expect("in-memory stats"), None);
+
+    // Open WAL-backed engine at high clock timestamp.
+    let (mut engine, open_report) = AuditEngine::with_wal(
+        &FrozenClock::new(Timestamp(50_000)),
+        SignerHandle::new(),
+        AuditWalConfig::for_path(wal_path.clone(), WalOpenMode::ReadWriteStrict),
+    )
+    .expect("open fresh AuditEngine::with_wal");
+    assert_eq!(open_report.valid_frames, 0);
+    assert_eq!(open_report.truncated_tail_bytes, 0);
+
+    let ev0 = engine
+        .append(
+            &AuditEventKind::ParamChange,
+            "risk-ops",
+            &AuditPayload::Other("limit-v1".into()),
+        )
+        .expect("append ev0");
+    let mut sink = AuditSinkHandle::from_engine(&engine);
+    let ev1 = sink
+        .append(
+            &AuditEventKind::ResearchCoordination,
+            "distributed-coordinator",
+            &AuditPayload::Structured {
+                schema: "alfars.distributed.research_coordination.v1".into(),
+                payload_json: r#"{"format_version":1,"kind":"AuthorityOpened"}"#.into(),
+            },
+        )
+        .expect("append ev1 via sink");
+
+    let closure = ArtifactClosure::seal(ArtifactClosureInput {
+        kind: ArtifactKind::Factor,
+        source_namespace: "research-ns".into(),
+        source_artifact_id: "wal-factor-1".into(),
+        source_batch_id: None,
+        dependency_ids: vec![],
+        recipe_canonical_json: r#"{"expr":"close"}"#.into(),
+        preprocessing_params_json: r#"{}"#.into(),
+        code_git_hash: "waltest".into(),
+        created_at_micros: 50_000,
+        payload: b"wal-payload".to_vec(),
+    })
+    .expect("seal closure");
+    let binding = PromotionBinding {
+        closure_id: closure.id.clone(),
+        kind: closure.kind,
+        payload_sha256: closure.payload_sha256.clone(),
+        source_namespace: closure.source_namespace.clone(),
+        target_namespace: "prod-ns".into(),
+        approval: Some(ApprovalId::new(99)),
+    };
+    let ev2 = engine
+        .record_artifact_promotion("release-bot", &binding)
+        .expect("record promotion through WAL engine");
+    let receipt = PromotionReceipt::derive(
+        &binding,
+        "release-bot",
+        ev2.event_id.0,
+        ev2.signature.0,
+        ev2.at.0,
+        format!("artifact-closure/v1/{}", closure.id),
+    )
+    .expect("derive receipt");
+
+    let stats_live = engine
+        .wal_stats()
+        .expect("wal_stats")
+        .expect("wal attached");
+    assert_eq!(stats_live.frame_count, 3);
+    assert_eq!(stats_live.next_seq, WalSeq(3));
+
+    let verified_live = engine
+        .verify_wal_chain()
+        .expect("verify_wal_chain")
+        .expect("wal attached");
+    assert_eq!(verified_live.valid_frames, 3);
+    assert_eq!(verified_live.head_hash, stats_live.head_hash);
+    assert_eq!(verified_live.truncated_tail_bytes, 0);
+    let expected_head = stats_live.head_hash;
+    drop(sink);
+    drop(engine);
+
+    // Reopen with a *lower* clock seed (Timestamp(100) < ev2.at = 50_003):
+    // monotonic clock hydration MUST advance seed to max(100, 50_003) = 50_003.
+    let (mut reopened, reopen_report) = AuditEngine::with_wal(
+        &FrozenClock::new(Timestamp(100)),
+        SignerHandle::new(),
+        AuditWalConfig::for_path(wal_path.clone(), WalOpenMode::ReadWriteStrict),
+    )
+    .expect("reopen AuditEngine::with_wal");
+    assert_eq!(reopen_report.valid_frames, 3);
+    assert_eq!(reopen_report.head_hash, expected_head);
+    reopened
+        .verify_artifact_promotion(&receipt, &closure)
+        .expect("promotion binding survives WAL reopen");
+
+    let all_before = reopened.query(&AuditQuery::default());
+    assert_eq!(all_before.total, 3);
+    assert_eq!(all_before.events, vec![ev0, ev1, ev2.clone()]);
+    assert_eq!(all_before.query_at, ev2.at);
+
+    let ev3 = reopened
+        .append(
+            &AuditEventKind::IncidentReview,
+            "oncall",
+            &AuditPayload::Other("post-reopen".into()),
+        )
+        .expect("append ev3 after reopen");
+    assert_eq!(ev3.event_id, EventId(3));
+    assert_eq!(ev3.prev, Some(EventId(2)));
+    assert_eq!(ev3.at, Timestamp(ev2.at.0 + 1));
+    let stats_after = reopened
+        .wal_stats()
+        .expect("wal_stats after")
+        .expect("wal attached");
+    assert_eq!(stats_after.frame_count, 4);
+    assert_eq!(stats_after.next_seq, WalSeq(4));
+    drop(reopened);
+
+    // ReadOnlyStrict reopen rejects mutating append fail-closed with ZERO in-memory mutation.
+    let (mut ro_engine, ro_report) = AuditEngine::with_wal(
+        &FrozenClock::new(Timestamp(0)),
+        SignerHandle::new(),
+        AuditWalConfig::for_path(wal_path.clone(), WalOpenMode::ReadOnlyStrict),
+    )
+    .expect("open ReadOnlyStrict engine");
+    assert_eq!(ro_report.valid_frames, 4);
+    let ro_err = ro_engine.append(
+        &AuditEventKind::ParamChange,
+        "operator",
+        &AuditPayload::Other("must-not-commit".into()),
+    );
+    assert!(matches!(ro_err, Err(AuditError::StorageUnavailable(_))));
+    assert_eq!(ro_engine.query(&AuditQuery::default()).total, 4);
+    assert_eq!(
+        ro_engine
+            .wal_stats()
+            .expect("ro stats")
+            .expect("attached")
+            .frame_count,
+        4
+    );
+    let ro_verify = ro_engine
+        .verify_wal_chain()
+        .expect("ro verify")
+        .expect("attached");
+    assert_eq!(ro_verify.valid_frames, 4);
+    assert_eq!(ro_verify.head_hash, stats_after.head_hash);
+    drop(ro_engine);
+
+    // Disabled signer rejects append fail-closed with AuditError::UnsignedEvent and 0 WAL writes.
+    let (mut disabled_wal, _) = AuditEngine::with_wal(
+        &FrozenClock::new(Timestamp(0)),
+        SignerHandle::disabled(),
+        AuditWalConfig::for_path(wal_path, WalOpenMode::ReadWriteStrict),
+    )
+    .expect("open disabled-signer WAL engine");
+    assert_eq!(
+        disabled_wal.append(
+            &AuditEventKind::ParamChange,
+            "operator",
+            &AuditPayload::Other("unsigned".into()),
+        ),
+        Err(AuditError::UnsignedEvent)
+    );
+    assert_eq!(disabled_wal.query(&AuditQuery::default()).total, 4);
+    assert_eq!(
+        disabled_wal
+            .wal_stats()
+            .expect("disabled stats")
+            .expect("attached")
+            .frame_count,
+        4
+    );
+}
+
+#[test]
+fn audit_engine_with_wal_torn_tail_recovery_and_interior_tamper_fail_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let wal_path = tmp.path().join("engine_crash.wal");
+
+    let (mut engine, _) = AuditEngine::with_wal(
+        &FrozenClock::new(Timestamp(1_000)),
+        SignerHandle::new(),
+        AuditWalConfig::for_path(wal_path.clone(), WalOpenMode::ReadWriteRecoverTail),
+    )
+    .expect("open fresh WAL engine");
+    let ev0 = engine
+        .append(
+            &AuditEventKind::ParamChange,
+            "ops",
+            &AuditPayload::Other("committed-0".into()),
+        )
+        .expect("ev0");
+    let ev1 = engine
+        .append(
+            &AuditEventKind::ParamChange,
+            "ops",
+            &AuditPayload::Other("committed-1".into()),
+        )
+        .expect("ev1");
+    let valid_end_after_ev1 = engine
+        .wal_stats()
+        .expect("stats after ev1")
+        .expect("attached")
+        .file_bytes;
+    let _ev2 = engine
+        .append(
+            &AuditEventKind::ParamChange,
+            "ops",
+            &AuditPayload::Other("inflight-torn-2".into()),
+        )
+        .expect("ev2");
+    let full_len = engine
+        .wal_stats()
+        .expect("stats after ev2")
+        .expect("attached")
+        .file_bytes;
+    drop(engine);
+
+    // Inject torn final frame (13 bytes truncated off EOF).
+    let torn_len = full_len - 13;
+    {
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&wal_path)
+            .expect("open for torn tail");
+        file.set_len(torn_len).expect("truncate");
+        file.sync_all().expect("sync");
+    }
+
+    // Strict modes reject fail-closed without mutating file length.
+    for mode in [WalOpenMode::ReadOnlyStrict, WalOpenMode::ReadWriteStrict] {
+        let res = AuditEngine::with_wal(
+            &FrozenClock::new(Timestamp(0)),
+            SignerHandle::disabled(),
+            AuditWalConfig::for_path(wal_path.clone(), mode),
+        );
+        assert!(
+            matches!(res, Err(AuditError::StorageUnavailable(_))),
+            "strict mode {mode:?} must reject torn tail"
+        );
+        assert_eq!(std::fs::metadata(&wal_path).expect("stat").len(), torn_len);
+    }
+
+    // ReadWriteRecoverTail truncates torn tail, hydrates [ev0, ev1], and resumes cleanly.
+    let (mut recovered, rec_report) = AuditEngine::with_wal(
+        &FrozenClock::new(Timestamp(500)),
+        SignerHandle::new(),
+        AuditWalConfig::for_path(wal_path.clone(), WalOpenMode::ReadWriteRecoverTail),
+    )
+    .expect("recover torn tail via AuditEngine::with_wal");
+    assert_eq!(rec_report.valid_frames, 2);
+    assert_eq!(rec_report.valid_bytes, valid_end_after_ev1);
+    assert_eq!(
+        rec_report.truncated_tail_bytes,
+        torn_len - valid_end_after_ev1
+    );
+    assert_eq!(
+        recovered.query(&AuditQuery::default()).events,
+        vec![ev0, ev1.clone()]
+    );
+
+    let resumed = recovered
+        .append(
+            &AuditEventKind::DataConfigChange,
+            "ops",
+            &AuditPayload::Other("resumed-2".into()),
+        )
+        .expect("append after recovery");
+    assert_eq!(resumed.event_id, EventId(2));
+    assert_eq!(resumed.prev, Some(EventId(1)));
+    assert_eq!(resumed.at, Timestamp(ev1.at.0 + 1));
+    let verified = recovered
+        .verify_wal_chain()
+        .expect("verify post-recovery")
+        .expect("attached");
+    assert_eq!(verified.valid_frames, 3);
+    assert_eq!(verified.truncated_tail_bytes, 0);
+    let intact_len = recovered
+        .wal_stats()
+        .expect("stats intact")
+        .expect("attached")
+        .file_bytes;
+    drop(recovered);
+
+    // Flip 1 byte inside interior frame 0 payload (16B file header + 52B frame header + 5B).
+    let tamper_offset = 16 + 52 + 5;
+    {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&wal_path)
+            .expect("open for interior tamper");
+        file.seek(SeekFrom::Start(tamper_offset)).expect("seek");
+        let mut byte = [0u8; 1];
+        file.read_exact(&mut byte).expect("read byte");
+        file.seek(SeekFrom::Start(tamper_offset))
+            .expect("seek back");
+        file.write_all(&[byte[0] ^ 0x01]).expect("flip bit");
+        file.sync_all().expect("sync tamper");
+    }
+
+    for mode in [
+        WalOpenMode::ReadOnlyStrict,
+        WalOpenMode::ReadWriteStrict,
+        WalOpenMode::ReadWriteRecoverTail,
+    ] {
+        let res = AuditEngine::with_wal(
+            &FrozenClock::new(Timestamp(0)),
+            SignerHandle::disabled(),
+            AuditWalConfig::for_path(wal_path.clone(), mode),
+        );
+        assert!(
+            matches!(res, Err(AuditError::StorageUnavailable(_))),
+            "interior tamper must fail closed in mode {mode:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(&wal_path).expect("stat").len(),
+            intact_len,
+            "interior tamper must never truncate WAL"
+        );
+    }
 }

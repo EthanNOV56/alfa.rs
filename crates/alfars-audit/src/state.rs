@@ -10,6 +10,7 @@ use crate::event::{
     AuditEventKind, AuditPayload, EventId, SignatureId, SignedAuditEvent, validate_actor,
     validate_payload,
 };
+use crate::wal_log::{AuditWalError, AuditWalLog};
 
 /// Retention disposition attached to an archived audit slice.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,7 @@ pub(crate) struct AuditState {
     pub(crate) signer_enabled: bool,
     pub(crate) index_degraded: bool,
     pub(crate) archives: HashMap<u64, (DateRange, RetentionPolicy, Vec<SignedAuditEvent>)>,
+    pub(crate) wal: Option<AuditWalLog>,
 }
 
 impl AuditState {
@@ -46,6 +48,26 @@ impl AuditState {
             signer_enabled,
             index_degraded: false,
             archives: HashMap::new(),
+            wal: None,
+        }
+    }
+
+    pub(crate) fn from_wal(
+        signer_enabled: bool,
+        seed: u64,
+        events: Vec<SignedAuditEvent>,
+        next_event: u64,
+        wal: AuditWalLog,
+    ) -> Self {
+        Self {
+            events,
+            next_event,
+            next_archive: 0,
+            now: seed,
+            signer_enabled,
+            index_degraded: false,
+            archives: HashMap::new(),
+            wal: Some(wal),
         }
     }
 
@@ -83,10 +105,26 @@ impl AuditState {
             prev,
         };
 
+        // Fail-closed write-ahead durability: persist to L1 WAL BEFORE mutating in-memory state.
+        if let Some(wal) = self.wal.as_mut() {
+            let _ = wal.append_signed(&event).map_err(map_wal_error)?;
+        }
+
         self.next_event = next_event;
         self.now = next_now;
         self.events.push(event.clone());
         Ok(event)
+    }
+}
+
+/// Translate [`AuditWalError`] into [`AuditError`], preserving physical L1 diagnostics.
+pub(crate) fn map_wal_error(err: AuditWalError) -> AuditError {
+    match err {
+        AuditWalError::Persistence(persistence_err) => {
+            AuditError::StorageUnavailable(persistence_err.to_string())
+        }
+        AuditWalError::Codec(msg) => AuditError::Internal(format!("audit WAL codec error: {msg}")),
+        AuditWalError::AuditInvariant(_) => AuditError::ValidationFailed,
     }
 }
 

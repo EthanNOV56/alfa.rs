@@ -6,6 +6,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
 mod arrow_bridge;
+mod audit;
 mod backtest_records;
 mod bundle;
 mod cluster_warehouse;
@@ -32,6 +33,7 @@ mod strat;
 mod tasks;
 mod trial_ledger;
 
+use audit::{reconcile_plan_fills, verify_audit_wal};
 use backtest_records::{
     PyBacktestConfig, PyBacktestDailySnapshot, PyBacktestFill, PyBacktestResidual,
     PyBacktestRunRecord, PyExecConfig, PyExecutionReconcileReport, PyFill, PyPaperReport,
@@ -284,6 +286,8 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(simulate_nav_backtest, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_rank_ic, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_multiple_testing, m)?)?;
+    m.add_function(wrap_pyfunction!(reconcile_plan_fills, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_audit_wal, m)?)?;
     Ok(())
 }
 

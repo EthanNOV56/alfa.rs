@@ -2,8 +2,8 @@
 //!
 //! Strictly acyclic, 100% legacy-free 9-module Rust 2024 governance & audit plane:
 //! - Pure leaves (`0` internal deps): `error`, `exchange`
-//! - Core DAG: `event` → `error`; `wal_log` → `event`; `state` → `{error, event}`;
-//!   `query` → `{event, state}`; `engine` → `{error, event, state, query}`;
+//! - Core DAG: `event` → `error`; `wal_log` → `event`; `state` → `{error, event, wal_log}`;
+//!   `query` → `{event, state}`; `engine` → `{error, event, state, query, wal_log}`;
 //!   `factor_decision` → `error`; `recon` → `error`
 
 #![forbid(unsafe_code)]

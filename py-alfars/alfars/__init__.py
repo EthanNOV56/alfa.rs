@@ -166,8 +166,10 @@ from ._core import (
     evaluate_rank_ic,
     evaluate_t1_nav,
     plan_portfolio_rebalance,
+    reconcile_plan_fills,
     simulate_nav_backtest,
     solve_kkt,
+    verify_audit_wal,
 )
 from ._core import __version__ as __version__
 
@@ -204,5 +206,5 @@ __all__ = [
     "StratPreparation", "StratPreview", "StratResearchBacktest", "StrategyLedgerReport", "SynthesizeConfig",
     "TableJoin", "TableSource", "TaskGraph", "TaskSpec", "Tearsheet", "TelemetryEvent",
     "TrialLedgerConfig", "TruncationAuditReport", "UniverseDefinition", "UniverseSpec", "WatchdogReport",
-    "blend_sleeves", "estimate_covariance", "evaluate_multiple_testing", "evaluate_rank_ic", "evaluate_t1_nav", "plan_portfolio_rebalance", "simulate_nav_backtest", "solve_kkt",
+    "blend_sleeves", "estimate_covariance", "evaluate_multiple_testing", "evaluate_rank_ic", "evaluate_t1_nav", "plan_portfolio_rebalance", "reconcile_plan_fills", "simulate_nav_backtest", "solve_kkt", "verify_audit_wal",
 ]

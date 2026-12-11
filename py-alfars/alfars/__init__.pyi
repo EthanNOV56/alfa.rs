@@ -1575,6 +1575,7 @@ class FactorTestReport:
         ``.monotonicity`` -> ``float``, ``.freeze_events`` -> suspension-freeze tuples."""
 
 class TaskGraph:
+    """Directed acyclic workflow task graph submitted to ``AlfarsLab`` for scheduled execution."""
     def __init__(
         self, tasks: list[TaskSpec], edges: list[tuple[str, str]], version: str
     ) -> None: ...
@@ -1586,6 +1587,7 @@ class TaskGraph:
     def version(self) -> str: ...
 
 class TaskSpec:
+    """Immutable task specification node inside a ``TaskGraph`` or ``ResearchBatch``."""
     def __init__(
         self,
         id: str,
@@ -1607,6 +1609,7 @@ class TaskSpec:
     def depends_on(self) -> list[str]: ...
 
 class RetryPolicy:
+    """Error-classification retry policy attached to a ``TaskSpec``."""
     def __init__(self, error_class: str, max_attempts: int, backoff_micros: int) -> None: ...
     @property
     def error_class(self) -> str: ...
@@ -1616,6 +1619,7 @@ class RetryPolicy:
     def backoff_micros(self) -> int: ...
 
 class ResearchBatch:
+    """Batch submission envelope grouping research ``TaskSpec`` items with scheduling policies."""
     def __init__(
         self,
         batch_id: str,
@@ -1626,13 +1630,27 @@ class ResearchBatch:
     ) -> None: ...
     @property
     def batch_id(self) -> str: ...
+    @property
+    def tasks(self) -> list[TaskSpec]: ...
+    @property
+    def priority(self) -> int: ...
+    @property
+    def cancel_policy(self) -> str: ...
+    @property
+    def preemption(self) -> str: ...
 
 class GateRequest:
+    """Operational governance gate evaluation request specifying a gate kind and input keys."""
     def __init__(self, kind: str, inputs: list[str]) -> None: ...
     @property
     def kind(self) -> str: ...
+    @property
+    def inputs(self) -> list[str]: ...
 
 class GateReport:
+    """Deterministic verdict and check breakdown emitted by ``AlfarsLab.gate``."""
+    @property
+    def request(self) -> GateRequest: ...
     @property
     def verdict(self) -> str: ...
     @property
@@ -1641,6 +1659,7 @@ class GateReport:
     def at(self) -> int: ...
 
 class PreflightCheck:
+    """Single named pass/warn/fail check entry inside a gate, preflight, or watchdog report."""
     @property
     def name(self) -> str: ...
     @property
@@ -1649,12 +1668,16 @@ class PreflightCheck:
     def detail(self) -> str: ...
 
 class PreflightReport:
+    """Aggregate preflight readiness report emitted by ``AlfarsLab.preflight``."""
     @property
     def ok(self) -> bool: ...
     @property
     def checks(self) -> list[PreflightCheck]: ...
+    @property
+    def at(self) -> int: ...
 
 class RunReport:
+    """Execution status and emitted artifact handles for a submitted or rerun task."""
     @property
     def task_id(self) -> str: ...
     @property
@@ -1667,13 +1690,14 @@ class RunReport:
     def artifacts(self) -> list[str]: ...
 
 class ReleasePlan:
+    """Version-bound deployment plan binding release/config versions, window, steps, and rollback."""
     def __init__(
         self,
         release_id: str,
         version: str,
         config_version: str,
         target: str,
-        window: tuple[int, int],
+        window: tuple[date | datetime | int | str, date | datetime | int | str],
         shadow: bool = False,
         takeover_steps: list[tuple[str, str]] | None = None,
         rollback: tuple[str, list[str], str] | None = None,
@@ -1683,8 +1707,23 @@ class ReleasePlan:
     def release_id(self) -> str: ...
     @property
     def version(self) -> str: ...
+    @property
+    def config_version(self) -> str: ...
+    @property
+    def target(self) -> str: ...
+    @property
+    def shadow(self) -> bool: ...
+    @property
+    def takeover_steps(self) -> list[tuple[str, str, str]]: ...
+    @property
+    def window(self) -> tuple[str, str]: ...
+    @property
+    def rollback(self) -> tuple[str, list[str], str]: ...
+    @property
+    def approval(self) -> int | None: ...
 
 class DeploymentRecord:
+    """Immutable audited deployment or rollback record emitted by ``AlfarsLab.deploy`` / ``rollback``."""
     @property
     def release_id(self) -> str: ...
     @property
@@ -1692,25 +1731,36 @@ class DeploymentRecord:
     @property
     def config_version(self) -> str: ...
     @property
+    def env_diff(self) -> str | None: ...
+    @property
+    def at(self) -> int: ...
+    @property
     def audit_id(self) -> int: ...
 
 class WatchdogReport:
+    """Liveness health report emitted by ``AlfarsLab.watchdog``."""
     @property
     def self_ok(self) -> bool: ...
     @property
     def checks(self) -> list[PreflightCheck]: ...
+    @property
+    def at(self) -> int: ...
 
 class TelemetryEvent:
+    """Timestamped operational telemetry metric sample emitted by ``AlfarsLab.telemetry``."""
     @property
     def at(self) -> int: ...
     @property
     def kind(self) -> str: ...
+    @property
+    def module(self) -> str: ...
     @property
     def metric(self) -> str: ...
     @property
     def value(self) -> float: ...
 
 class IncidentProtocol:
+    """Mid-session incident response protocol recorded via ``AlfarsLab.incident``."""
     def __init__(
         self,
         protocol_id: str,
@@ -1721,6 +1771,14 @@ class IncidentProtocol:
     ) -> None: ...
     @property
     def protocol_id(self) -> str: ...
+    @property
+    def trigger(self) -> str: ...
+    @property
+    def disposition(self) -> str: ...
+    @property
+    def steps(self) -> list[str]: ...
+    @property
+    def audit_id(self) -> int: ...
 
 class SynthesizeConfig:
     def __init__(
@@ -3759,6 +3817,10 @@ class ExecutionReconcileReport:
     def slippage_bps(self) -> float: ...
     @property
     def deviation(self) -> float: ...
+    @property
+    def format_version(self) -> str: ...
+    @property
+    def at(self) -> int: ...
 
 class PaperSession:
     """Stateful paper-trading execution session handle emitting simulated fills until closed."""
@@ -4569,6 +4631,7 @@ class PseudoProdResult:
     ) -> dict[str, Any]: ...
 
 class TruncationAuditReport:
+    """Multi-date physical future-truncation zero-lookahead certification report (``AF-100``)."""
     @property
     def passed(self) -> bool: ...
     @property
@@ -5882,6 +5945,36 @@ def evaluate_multiple_testing(
     strategies and ``T >= 2 * n_subperiods``).
     """
 
+def reconcile_plan_fills(
+    plan_id: str,
+    targets: Sequence[Mapping[str, Any]],
+    fills: Sequence[Mapping[str, Any] | Fill],
+    *,
+    format_version: str = "v1",
+    at: int = 0,
+) -> ExecutionReconcileReport:
+    """Reconcile executed fills against planned target slices under gross aggregation and fail-closed slippage rules.
+
+    Each target mapping provides ``instrument``, ``quantity``, and ``value``; each fill is an
+    ``alfars.Fill`` or a mapping with ``instrument``, ``filled_qty``, ``price``, and optional
+    ``fees``, ``status`` (``"filled" | "partial" | "rejected"``), ``order_id``, and ``at``.
+    """
+
+def verify_audit_wal(
+    path: str | PathLike[str],
+    *,
+    max_frame_bytes: int = 1_048_576,
+    max_file_bytes: int = 67_108_864,
+    max_json_depth: int = 64,
+) -> dict[str, Any]:
+    """Strictly verify a hash-chained L3 audit WAL file in read-only mode (``ReadOnlyStrict``).
+
+    Validates both L1 physical SHA-256 frame hash chaining and L3 logical audit envelope invariants
+    without mutating or truncating disk state. Raises ``ValueError`` on invalid path/bounds,
+    ``FileNotFoundError`` if the path does not exist, and ``AlfarsError`` on any corruption,
+    torn tail, or logical chain discontinuity.
+    """
+
 __all__ = [
     "AlfarsError",
     "AlfarsLab",
@@ -6046,6 +6139,8 @@ __all__ = [
     "evaluate_rank_ic",
     "evaluate_t1_nav",
     "plan_portfolio_rebalance",
+    "reconcile_plan_fills",
     "simulate_nav_backtest",
     "solve_kkt",
+    "verify_audit_wal",
 ]
