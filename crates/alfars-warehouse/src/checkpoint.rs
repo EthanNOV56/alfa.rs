@@ -249,13 +249,20 @@ mod tests {
     use crate::fs_adapter::arm_fail_next_checkpoint_directory_flush;
     use crate::parquet_io::{open_artifact_reader, validate_artifact_storage};
     use crate::store::{test_config as config, test_context as context};
-    use crate::types::{CanonicalArtifactEncoder, hex_digest, sha256_digest};
+    use crate::types::{BytesArtifactEncoder, CanonicalArtifactEncoder, hex_digest, sha256_digest};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use std::fs::File;
     use std::io::{self, Read, Write};
     use std::path::{Path, PathBuf};
 
-    struct SourceArtifact(&'static [u8]);
+    fn source_artifact(bytes: &'static [u8]) -> BytesArtifactEncoder<'static> {
+        BytesArtifactEncoder {
+            kind: "factor-library-source",
+            semantic_version: "factor-library-source-1",
+            source_fingerprint: "factor-library-repository-source",
+            bytes,
+        }
+    }
 
     #[test]
     #[ignore = "requires ALFARS_TEST_WAREHOUSE_ARTIFACT pointing to a genuine old uncompressed owner"]
@@ -353,21 +360,6 @@ mod tests {
         );
     }
 
-    impl CanonicalArtifactEncoder for SourceArtifact {
-        fn artifact_kind(&self) -> &str {
-            "factor-library-source"
-        }
-        fn semantic_version(&self) -> &str {
-            "factor-library-source-1"
-        }
-        fn source_fingerprint(&self) -> &str {
-            "factor-library-repository-source"
-        }
-        fn encode_canonical(&self, sink: &mut dyn Write) -> Result<(), PersistenceError> {
-            sink.write_all(self.0).map_err(fs_error)
-        }
-    }
-
     fn key() -> WarehouseForeignId {
         WarehouseForeignId::parse(hex_digest(sha256_digest(b"factor-library-checkpoint-test")))
             .unwrap()
@@ -386,13 +378,13 @@ mod tests {
         ));
         let first = store
             .put_artifact(
-                &SourceArtifact(include_bytes!("../../../Cargo.toml")),
+                &source_artifact(include_bytes!("../../../Cargo.toml")),
                 &context(1),
             )
             .unwrap();
         let second = store
             .put_artifact(
-                &SourceArtifact(include_bytes!("../../../py-alfars/pyproject.toml")),
+                &source_artifact(include_bytes!("../../../py-alfars/pyproject.toml")),
                 &context(2),
             )
             .unwrap();
@@ -467,7 +459,7 @@ mod tests {
         let store = FactorWarehouseStore::open(&cfg).unwrap();
         let state = store
             .put_artifact(
-                &SourceArtifact(include_bytes!("../../../Cargo.toml")),
+                &source_artifact(include_bytes!("../../../Cargo.toml")),
                 &context(1),
             )
             .unwrap();
@@ -495,19 +487,19 @@ mod tests {
             FactorWarehouseStore::open(&config(directory.path(), "checkpoint-order")).unwrap();
         let state = store
             .put_artifact(
-                &SourceArtifact(include_bytes!("../../../Cargo.toml")),
+                &source_artifact(include_bytes!("../../../Cargo.toml")),
                 &context(1),
             )
             .unwrap();
         let first = store
             .put_artifact(
-                &SourceArtifact(include_bytes!("../../../py-alfars/pyproject.toml")),
+                &source_artifact(include_bytes!("../../../py-alfars/pyproject.toml")),
                 &context(2),
             )
             .unwrap();
         let second = store
             .put_artifact(
-                &SourceArtifact(include_bytes!("../../../README.md")),
+                &source_artifact(include_bytes!("../../../README.md")),
                 &context(3),
             )
             .unwrap();
@@ -536,7 +528,7 @@ mod tests {
         let store = FactorWarehouseStore::open(&cfg).unwrap();
         let state = store
             .put_artifact(
-                &SourceArtifact(include_bytes!("../../../Cargo.toml")),
+                &source_artifact(include_bytes!("../../../Cargo.toml")),
                 &context(1),
             )
             .unwrap();

@@ -3303,8 +3303,8 @@ mod tests {
 
     use crate::query_index::collect_query_index_entries;
     use crate::types::{
-        ARTIFACT_CHUNK_BYTES, WarehouseBatchTrigger, WarehouseDependencyEdge, WarehousePayloadRef,
-        canonical_empty_query_root, sha256_digest,
+        ARTIFACT_CHUNK_BYTES, BytesArtifactEncoder, WarehouseBatchTrigger, WarehouseDependencyEdge,
+        WarehousePayloadRef, canonical_empty_query_root, sha256_digest,
     };
     use alfars_contracts::domain_ids::warehouse::{
         CanonicalFactorValueInput, CanonicalMissingReason, FactorValueContentId,
@@ -3312,32 +3312,6 @@ mod tests {
     use arrow::array::{BinaryArray, StringArray};
     use parquet::arrow::ProjectionMask;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-
-    struct BytesEncoder {
-        kind: String,
-        version: String,
-        source: String,
-        bytes: Vec<u8>,
-    }
-
-    impl CanonicalArtifactEncoder for BytesEncoder {
-        fn artifact_kind(&self) -> &str {
-            &self.kind
-        }
-
-        fn semantic_version(&self) -> &str {
-            &self.version
-        }
-
-        fn source_fingerprint(&self) -> &str {
-            &self.source
-        }
-
-        fn encode_canonical(&self, sink: &mut dyn Write) -> Result<(), PersistenceError> {
-            sink.write_all(&self.bytes)
-                .map_err(|error| integrity(format!("test encoder failed: {error}")))
-        }
-    }
 
     pub(crate) fn hex(character: char) -> String {
         std::iter::repeat_n(character, 64).collect()
@@ -3562,11 +3536,11 @@ mod tests {
     ) -> WarehouseArtifactId {
         let artifact = store
             .put_artifact(
-                &BytesEncoder {
-                    kind: "owner-record".into(),
-                    version: "owner-record-1".into(),
-                    source: hex(marker),
-                    bytes: format!("orphan-{marker}").into_bytes(),
+                &BytesArtifactEncoder {
+                    kind: "owner-record",
+                    semantic_version: "owner-record-1",
+                    source_fingerprint: &hex(marker),
+                    bytes: format!("orphan-{marker}").as_bytes(),
                 },
                 &context(attempted_at_micros),
             )
@@ -3712,11 +3686,12 @@ mod tests {
 
     #[test]
     fn factor_warehouse_artifact_streaming_bounded_two_pass() {
-        let stable = BytesEncoder {
-            kind: "owner-record".to_string(),
-            version: "owner-record-2".to_string(),
-            source: "owner-source-fingerprint".to_string(),
-            bytes: vec![7; ARTIFACT_CHUNK_BYTES + 1],
+        let stable_bytes = vec![7; ARTIFACT_CHUNK_BYTES + 1];
+        let stable = BytesArtifactEncoder {
+            kind: "owner-record",
+            semantic_version: "owner-record-2",
+            source_fingerprint: "owner-source-fingerprint",
+            bytes: &stable_bytes,
         };
         let manifest =
             WarehouseArtifactManifest::plan(&stable, 2 * ARTIFACT_CHUNK_BYTES as u64).unwrap();
@@ -3738,11 +3713,13 @@ mod tests {
     #[test]
     fn factor_warehouse_artifact_identity_independent_of_physical_layout() {
         let (_directory, store, _family) = store("artifact-identity-layout");
-        let encoder = BytesEncoder {
-            kind: "owner-record".to_string(),
-            version: "owner-record-1".to_string(),
-            source: hex('a'),
-            bytes: vec![7; ARTIFACT_CHUNK_BYTES + 17],
+        let source_fp = hex('a');
+        let payload_bytes = vec![7; ARTIFACT_CHUNK_BYTES + 17];
+        let encoder = BytesArtifactEncoder {
+            kind: "owner-record",
+            semantic_version: "owner-record-1",
+            source_fingerprint: &source_fp,
+            bytes: &payload_bytes,
         };
         let first = store.put_artifact(&encoder, &context(1)).unwrap();
         let second = store.put_artifact(&encoder, &context(2)).unwrap();
@@ -3756,11 +3733,12 @@ mod tests {
     fn factor_warehouse_artifact_delayed_retry_first_writer_provenance_stable() {
         let (_directory, store, family) = store("artifact-delayed-retry");
         let head = store.claim_namespace(&family, &context(1)).unwrap();
-        let encoder = BytesEncoder {
-            kind: "owner-record".to_string(),
-            version: "owner-record-1".to_string(),
-            source: hex('a'),
-            bytes: b"owner bytes remain content addressed".to_vec(),
+        let source_fp = hex('a');
+        let encoder = BytesArtifactEncoder {
+            kind: "owner-record",
+            semantic_version: "owner-record-1",
+            source_fingerprint: &source_fp,
+            bytes: b"owner bytes remain content addressed",
         };
         let first = store.put_artifact(&encoder, &context(2)).unwrap();
         let batch = artifact_batch(&store, &head, &family, &first, 2);
@@ -3786,11 +3764,11 @@ mod tests {
         let payload = b"canonical owner payload".to_vec();
         let artifact = store
             .put_artifact(
-                &BytesEncoder {
-                    kind: "wrong-release-envelope".into(),
-                    version: "factor-release-input-1".into(),
-                    source: owner_id.clone(),
-                    bytes: payload.clone(),
+                &BytesArtifactEncoder {
+                    kind: "wrong-release-envelope",
+                    semantic_version: "factor-release-input-1",
+                    source_fingerprint: &owner_id,
+                    bytes: &payload,
                 },
                 &context(2),
             )
@@ -3854,11 +3832,11 @@ mod tests {
         let head = store.claim_namespace(&family, &context(1)).unwrap();
         let artifact = store
             .put_artifact(
-                &BytesEncoder {
-                    kind: "owner-record".to_string(),
-                    version: "owner-record-1".to_string(),
-                    source: hex('a'),
-                    bytes: b"prepared but deliberately omitted".to_vec(),
+                &BytesArtifactEncoder {
+                    kind: "owner-record",
+                    semantic_version: "owner-record-1",
+                    source_fingerprint: &hex('a'),
+                    bytes: b"prepared but deliberately omitted",
                 },
                 &context(2),
             )
@@ -3872,11 +3850,13 @@ mod tests {
 
     #[test]
     fn factor_warehouse_noncanonical_chunk_writer_rejected() {
-        let encoder = BytesEncoder {
-            kind: "owner-record".to_string(),
-            version: "owner-record-1".to_string(),
-            source: hex('a'),
-            bytes: vec![1; ARTIFACT_CHUNK_BYTES + 1],
+        let source_fp = hex('a');
+        let payload_bytes = vec![1; ARTIFACT_CHUNK_BYTES + 1];
+        let encoder = BytesArtifactEncoder {
+            kind: "owner-record",
+            semantic_version: "owner-record-1",
+            source_fingerprint: &source_fp,
+            bytes: &payload_bytes,
         };
         let manifest =
             WarehouseArtifactManifest::plan(&encoder, 2 * ARTIFACT_CHUNK_BYTES as u64).unwrap();
@@ -3954,11 +3934,12 @@ mod tests {
     #[test]
     fn factor_warehouse_parquet_prepared_handle_loss_reencodes_without_scan() {
         let (_directory, store, _family) = store("prepared-reencode");
-        let encoder = BytesEncoder {
-            kind: "owner-record".to_string(),
-            version: "owner-record-1".to_string(),
-            source: hex('a'),
-            bytes: b"immutable owner bytes".to_vec(),
+        let source_fp = hex('a');
+        let encoder = BytesArtifactEncoder {
+            kind: "owner-record",
+            semantic_version: "owner-record-1",
+            source_fingerprint: &source_fp,
+            bytes: b"immutable owner bytes",
         };
         let first = store.put_artifact(&encoder, &context(1)).unwrap();
         let second = store.put_artifact(&encoder, &context(2)).unwrap();
@@ -3971,11 +3952,11 @@ mod tests {
         let (_directory, store, _family) = store("partial-invisible");
         let prepared = store
             .put_artifact(
-                &BytesEncoder {
-                    kind: "owner-record".to_string(),
-                    version: "owner-record-1".to_string(),
-                    source: hex('a'),
-                    bytes: b"not committed".to_vec(),
+                &BytesArtifactEncoder {
+                    kind: "owner-record",
+                    semantic_version: "owner-record-1",
+                    source_fingerprint: &hex('a'),
+                    bytes: b"not committed",
                 },
                 &context(1),
             )
@@ -3992,11 +3973,11 @@ mod tests {
         store.claim_namespace(&family, &context(1)).unwrap();
         let prepared = store
             .put_artifact(
-                &BytesEncoder {
-                    kind: "owner-record".to_string(),
-                    version: "owner-record-1".to_string(),
-                    source: hex('a'),
-                    bytes: b"orphan bytes".to_vec(),
+                &BytesArtifactEncoder {
+                    kind: "owner-record",
+                    semantic_version: "owner-record-1",
+                    source_fingerprint: &hex('a'),
+                    bytes: b"orphan bytes",
                 },
                 &context(2),
             )
@@ -4014,11 +3995,11 @@ mod tests {
         let head = store.claim_namespace(&family, &context(1)).unwrap();
         let committed = store
             .put_artifact(
-                &BytesEncoder {
-                    kind: "owner-record".to_string(),
-                    version: "owner-record-1".to_string(),
-                    source: hex('a'),
-                    bytes: b"committed bytes".to_vec(),
+                &BytesArtifactEncoder {
+                    kind: "owner-record",
+                    semantic_version: "owner-record-1",
+                    source_fingerprint: &hex('a'),
+                    bytes: b"committed bytes",
                 },
                 &context(2),
             )
@@ -4031,11 +4012,11 @@ mod tests {
 
         let orphan = store
             .put_artifact(
-                &BytesEncoder {
-                    kind: "owner-record".to_string(),
-                    version: "owner-record-1".to_string(),
-                    source: hex('b'),
-                    bytes: b"orphan bytes".to_vec(),
+                &BytesArtifactEncoder {
+                    kind: "owner-record",
+                    semantic_version: "owner-record-1",
+                    source_fingerprint: &hex('b'),
+                    bytes: b"orphan bytes",
                 },
                 &context(3),
             )
@@ -4071,11 +4052,11 @@ mod tests {
         for marker in *b"abc" {
             let artifact = store
                 .put_artifact(
-                    &BytesEncoder {
-                        kind: "owner-record".to_string(),
-                        version: "owner-record-1".to_string(),
-                        source: hex(marker as char),
-                        bytes: vec![marker; 8],
+                    &BytesArtifactEncoder {
+                        kind: "owner-record",
+                        semantic_version: "owner-record-1",
+                        source_fingerprint: &hex(marker as char),
+                        bytes: &[marker; 8],
                     },
                     &context(u64::from(marker)),
                 )
@@ -4653,11 +4634,12 @@ mod tests {
     fn factor_warehouse_idempotent_retry_and_collision_reject() {
         let (_directory, store, family) = store("retry-collision");
         let head = store.claim_namespace(&family, &context(1)).unwrap();
-        let encoder = BytesEncoder {
-            kind: "owner-record".into(),
-            version: "owner-record-1".into(),
-            source: hex('a'),
-            bytes: b"canonical owner bytes".to_vec(),
+        let source_fp = hex('a');
+        let encoder = BytesArtifactEncoder {
+            kind: "owner-record",
+            semantic_version: "owner-record-1",
+            source_fingerprint: &source_fp,
+            bytes: b"canonical owner bytes",
         };
         let artifact = store.put_artifact(&encoder, &context(2)).unwrap();
         let batch = artifact_batch(&store, &head, &family, &artifact, 2);
@@ -5543,11 +5525,11 @@ mod tests {
         let head = store.claim_namespace(&family, &context(1)).unwrap();
         let artifact = store
             .put_artifact(
-                &BytesEncoder {
-                    kind: "owner-record".into(),
-                    version: "owner-record-1".into(),
-                    source: hex('a'),
-                    bytes: b"owner payload".to_vec(),
+                &BytesArtifactEncoder {
+                    kind: "owner-record",
+                    semantic_version: "owner-record-1",
+                    source_fingerprint: &hex('a'),
+                    bytes: b"owner payload",
                 },
                 &context(2),
             )
@@ -5615,11 +5597,11 @@ mod tests {
         let head = store.claim_namespace(&family, &context(1)).unwrap();
         let artifact = store
             .put_artifact(
-                &BytesEncoder {
-                    kind: "owner-record".into(),
-                    version: "owner-record-1".into(),
-                    source: hex('a'),
-                    bytes: b"ordinary".to_vec(),
+                &BytesArtifactEncoder {
+                    kind: "owner-record",
+                    semantic_version: "owner-record-1",
+                    source_fingerprint: &hex('a'),
+                    bytes: b"ordinary",
                 },
                 &context(2),
             )
@@ -5663,11 +5645,11 @@ mod tests {
         let head = store.claim_namespace(&family, &context(1)).unwrap();
         let artifact = store
             .put_artifact(
-                &BytesEncoder {
-                    kind: "owner-record".into(),
-                    version: "owner-record-1".into(),
-                    source: hex('a'),
-                    bytes: b"unreferenced".to_vec(),
+                &BytesArtifactEncoder {
+                    kind: "owner-record",
+                    semantic_version: "owner-record-1",
+                    source_fingerprint: &hex('a'),
+                    bytes: b"unreferenced",
                 },
                 &context(2),
             )
@@ -5688,11 +5670,11 @@ mod tests {
         let head = store.claim_namespace(&family, &context(1)).unwrap();
         let artifact = store
             .put_artifact(
-                &BytesEncoder {
-                    kind: "owner-record".into(),
-                    version: "owner-record-1".into(),
-                    source: hex('a'),
-                    bytes: b"committed".to_vec(),
+                &BytesArtifactEncoder {
+                    kind: "owner-record",
+                    semantic_version: "owner-record-1",
+                    source_fingerprint: &hex('a'),
+                    bytes: b"committed",
                 },
                 &context(2),
             )
@@ -5840,11 +5822,12 @@ mod tests {
         let artifact_directory = owned_directory.path().join("objects/artifacts");
         fs::remove_dir(&artifact_directory).unwrap();
         std::os::unix::fs::symlink(&redirected, &artifact_directory).unwrap();
-        let encoder = BytesEncoder {
-            kind: "owner-record".into(),
-            version: "owner-record-1".into(),
-            source: hex('a'),
-            bytes: b"must not escape through an internal symlink".to_vec(),
+        let source_fp = hex('a');
+        let encoder = BytesArtifactEncoder {
+            kind: "owner-record",
+            semantic_version: "owner-record-1",
+            source_fingerprint: &source_fp,
+            bytes: b"must not escape through an internal symlink",
         };
         assert!(matches!(
             owned_store.put_artifact(&encoder, &context(2)),
@@ -5857,11 +5840,12 @@ mod tests {
     fn factor_warehouse_committed_artifact_tamper_rejected() {
         let (_directory, store, family) = store("artifact-tamper");
         let head = store.claim_namespace(&family, &context(1)).unwrap();
-        let encoder = BytesEncoder {
-            kind: "owner-record".into(),
-            version: "owner-record-1".into(),
-            source: hex('a'),
-            bytes: b"immutable owner bytes".to_vec(),
+        let source_fp = hex('a');
+        let encoder = BytesArtifactEncoder {
+            kind: "owner-record",
+            semantic_version: "owner-record-1",
+            source_fingerprint: &source_fp,
+            bytes: b"immutable owner bytes",
         };
         let artifact = store.put_artifact(&encoder, &context(2)).unwrap();
         let batch = artifact_batch(&store, &head, &family, &artifact, 2);
@@ -5879,11 +5863,12 @@ mod tests {
     #[test]
     fn factor_warehouse_semantic_payload_ref_deterministic_roundtrip() {
         let (_directory, store, _family) = store("payload-ref-roundtrip");
-        let encoder = BytesEncoder {
-            kind: "factor-family".into(),
-            version: "factor-family-1".into(),
-            source: hex('a'),
-            bytes: b"owner-complete-family-payload".to_vec(),
+        let source_fp = hex('a');
+        let encoder = BytesArtifactEncoder {
+            kind: "factor-family",
+            semantic_version: "factor-family-1",
+            source_fingerprint: &source_fp,
+            bytes: b"owner-complete-family-payload",
         };
         let artifact = store.put_artifact(&encoder, &context(1)).unwrap();
         let reference = WarehousePayloadRef::from_manifest(artifact.manifest(), hex('a')).unwrap();
@@ -5901,11 +5886,12 @@ mod tests {
     #[test]
     fn factor_warehouse_semantic_payload_ref_inline_cutoff_invariant() {
         let (_directory, store, _family) = store("payload-ref-cutoff");
-        let encoder = BytesEncoder {
-            kind: "factor-cohort".into(),
-            version: "factor-cohort-1".into(),
-            source: hex('b'),
-            bytes: b"owner-complete-cohort-payload".to_vec(),
+        let source_fp = hex('b');
+        let encoder = BytesArtifactEncoder {
+            kind: "factor-cohort",
+            semantic_version: "factor-cohort-1",
+            source_fingerprint: &source_fp,
+            bytes: b"owner-complete-cohort-payload",
         };
         let artifact = store.put_artifact(&encoder, &context(1)).unwrap();
         let low_cutoff = WarehousePayloadRef::from_manifest(artifact.manifest(), hex('b')).unwrap();
@@ -5965,11 +5951,12 @@ mod tests {
     fn stage1b_deduped_put_and_promoted_artifact_clean_staging_dirs() {
         let (directory, rw_store, family) = store("stage1b-staging-cleanup");
         let head = rw_store.claim_namespace(&family, &context(1)).unwrap();
-        let encoder = BytesEncoder {
-            kind: "owner-record".into(),
-            version: "owner-record-1".into(),
-            source: hex('b'),
-            bytes: b"stage1b-staging-cleanup-payload".to_vec(),
+        let source_fp = hex('b');
+        let encoder = BytesArtifactEncoder {
+            kind: "owner-record",
+            semantic_version: "owner-record-1",
+            source_fingerprint: &source_fp,
+            bytes: b"stage1b-staging-cleanup-payload",
         };
         let first = rw_store.put_artifact(&encoder, &context(2)).unwrap();
         let batch = artifact_batch(&rw_store, &head, &family, &first, 3);

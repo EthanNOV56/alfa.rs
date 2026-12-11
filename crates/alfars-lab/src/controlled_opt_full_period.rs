@@ -711,7 +711,7 @@ fn publish(
         .map_err(resource)?;
     store
         .put_artifact(
-            &crate::factor_warehouse::OwnerBytesEncoder {
+            &alfars_warehouse::BytesArtifactEncoder {
                 kind,
                 semantic_version: SCHEMA,
                 source_fingerprint: key.as_str(),
@@ -840,7 +840,7 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
     let price_artifact = store
         .put_execution_artifact(
             plan,
-            &crate::factor_warehouse::OwnerBytesEncoder {
+            &alfars_warehouse::BytesArtifactEncoder {
                 kind: EXECUTION_PRICE_KIND,
                 semantic_version: EXECUTION_PRICE_SCHEMA,
                 source_fingerprint: prices.fingerprint(),

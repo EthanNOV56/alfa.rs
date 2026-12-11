@@ -14,7 +14,8 @@ use alfars_lab::AlfarsLab;
 use alfars_lab::dataspec::DirectLabOptions;
 use alfars_lab::declarative_warehouse::{
     DeclarativeBatchOptions, DeclarativeCandidateInput, DeclarativeFactorWarehouse,
-    DeclarativeLifecycle, DeclarativeWarehouseConfig, FactorRole, run_declarative_test_batch,
+    DeclarativeLifecycle, DeclarativeWarehouseConfig, FactorRole, corr_matrix_report,
+    run_declarative_test_batch,
 };
 use alfars_lab::factor_corr::FactorCorrMethod;
 
@@ -641,8 +642,7 @@ fn af111_standalone_readonly_discovery_filtering_corr_reload_and_guards() {
     assert_eq!(by_expr_search.records[0].display_name, "cb_noise_1");
 
     // 6. Persisted corr_matrix & corr_matrix_with_meta (zero market data!)
-    let cm_reg = ro
-        .corr_matrix(None, "registered")
+    let cm_reg = corr_matrix_report(&ro, None, "registered")
         .unwrap()
         .expect("2 registered factors");
     assert_eq!(cm_reg.names.len(), 2);
@@ -650,9 +650,9 @@ fn af111_standalone_readonly_discovery_filtering_corr_reload_and_guards() {
     assert_eq!(cm_reg.values.len(), 4);
     assert!(cm_reg.max_abs_offdiag.is_finite());
 
-    // Only 1 registered alpha right now -> corr_matrix(Some(Alpha), "registered") returns Ok(None)
+    // Only 1 registered alpha right now -> corr_matrix_report(Some(Alpha), "registered") returns Ok(None)
     assert!(
-        ro.corr_matrix(Some(FactorRole::Alpha), "registered")
+        corr_matrix_report(&ro, Some(FactorRole::Alpha), "registered")
             .unwrap()
             .is_none()
     );
@@ -791,5 +791,5 @@ fn af112_v1_schema_json_loads_backward_compatibly() {
     assert_eq!(sum.total_releases, 1);
     assert_eq!(sum.last_updated_micros, 1_700_000_000_000_000);
     assert!(sum.last_updated_iso.is_some());
-    assert!(ro.corr_matrix(None, "any").unwrap().is_none());
+    assert!(corr_matrix_report(&ro, None, "any").unwrap().is_none());
 }

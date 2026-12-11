@@ -24,7 +24,9 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::declarative_warehouse::{DeclarativeFactorWarehouse, FactorRole};
+use crate::declarative_warehouse::{
+    DeclarativeFactorWarehouse, DeclarativeWarehouseError, FactorRole,
+};
 use crate::error::LabError;
 
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -125,7 +127,7 @@ impl BoardState {
         }
 
         let fresh = DeclarativeFactorWarehouse::open_readonly(self.store_dir.clone(), asset)
-            .map_err(|err| map_lab_error_response(&err))?;
+            .map_err(|err| map_warehouse_error_response(&err))?;
         let handle = Arc::new(fresh);
         if let Ok(mut guard) = self.warehouses.lock() {
             drop(guard.insert(asset.to_string(), Arc::clone(&handle)));
@@ -610,17 +612,17 @@ fn json_error(status_code: u16, reason: &'static str, message: &str) -> HttpResp
     }
 }
 
-fn map_lab_error_response(err: &LabError) -> HttpResponse {
+fn map_warehouse_error_response(err: &DeclarativeWarehouseError) -> HttpResponse {
     let msg = err.to_string();
-    if msg.contains("not found") {
-        json_error(404, "Not Found", &msg)
-    } else if msg.contains("unknown factor lifecycle")
-        || msg.contains("unknown factor freshness")
-        || msg.contains("factor role must be")
-    {
-        json_error(400, "Bad Request", &msg)
-    } else {
-        json_error(500, "Internal Server Error", &msg)
+    match err {
+        DeclarativeWarehouseError::NotFound(_) => json_error(404, "Not Found", &msg),
+        DeclarativeWarehouseError::InvalidInput(_) => json_error(400, "Bad Request", &msg),
+        DeclarativeWarehouseError::ReadOnlyViolation(_) => {
+            json_error(405, "Method Not Allowed", &msg)
+        }
+        DeclarativeWarehouseError::Lookahead(_) | DeclarativeWarehouseError::Storage(_) => {
+            json_error(500, "Internal Server Error", &msg)
+        }
     }
 }
 
@@ -784,7 +786,7 @@ fn handle_asset_summary(state: &BoardState, asset: &str) -> HttpResponse {
     };
     match wh.summary() {
         Ok(summary) => json_ok(&summary),
-        Err(err) => map_lab_error_response(&err),
+        Err(err) => map_warehouse_error_response(&err),
     }
 }
 
@@ -881,7 +883,7 @@ fn handle_asset_factors(
 
     let summary = match wh.summary() {
         Ok(s) => s,
-        Err(err) => return map_lab_error_response(&err),
+        Err(err) => return map_warehouse_error_response(&err),
     };
     let mut page = match wh.list_filtered(
         status,
@@ -895,7 +897,7 @@ fn handle_asset_factors(
         limit,
     ) {
         Ok(p) => p,
-        Err(err) => return map_lab_error_response(&err),
+        Err(err) => return map_warehouse_error_response(&err),
     };
 
     // Anti-leaderboard governance: always sort deterministically by economic pillar,
@@ -935,15 +937,15 @@ fn handle_factor_detail(state: &BoardState, asset: &str, release_id: &str) -> Ht
 
     let record = match wh.get(release_id) {
         Ok(r) => r,
-        Err(err) => return map_lab_error_response(&err),
+        Err(err) => return map_warehouse_error_response(&err),
     };
     let history = match wh.history(release_id, None, MAX_DETAIL_HISTORY_LIMIT) {
         Ok(h) => h,
-        Err(err) => return map_lab_error_response(&err),
+        Err(err) => return map_warehouse_error_response(&err),
     };
     let aliases = match wh.aliases(release_id, None, MAX_DETAIL_ALIASES_LIMIT) {
         Ok(a) => a,
-        Err(err) => return map_lab_error_response(&err),
+        Err(err) => return map_warehouse_error_response(&err),
     };
 
     json_ok(&serde_json::json!({
@@ -981,7 +983,7 @@ fn handle_corr_matrix(
     match wh.corr_matrix_with_meta(role, status) {
         Ok(Some(view)) => json_ok(&view),
         Ok(None) => json_ok(&serde_json::json!({ "matrix": null })),
-        Err(err) => map_lab_error_response(&err),
+        Err(err) => map_warehouse_error_response(&err),
     }
 }
 

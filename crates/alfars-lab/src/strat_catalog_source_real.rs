@@ -1281,7 +1281,7 @@ fn strat_catalog_plan_real() {
         let bytes = serde_json::to_vec(&original).unwrap();
         let artifact = store
             .put_artifact(
-                &OwnerBytesEncoder {
+                &BytesArtifactEncoder {
                     kind: "wrong-owner",
                     semantic_version: VERSION,
                     source_fingerprint: key.as_str(),

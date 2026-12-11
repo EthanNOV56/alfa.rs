@@ -434,6 +434,38 @@ pub trait CanonicalArtifactEncoder {
     fn encode_canonical(&self, sink: &mut dyn Write) -> Result<(), PersistenceError>;
 }
 
+/// Borrowed canonical-bytes implementation of [`CanonicalArtifactEncoder`].
+///
+/// Consolidates slice-backed artifact encoders across `alfars-warehouse` and
+/// downstream L3 crates (ADR-018 Stage 2).
+#[derive(Debug, Clone, Copy)]
+pub struct BytesArtifactEncoder<'a> {
+    pub kind: &'a str,
+    pub semantic_version: &'a str,
+    pub source_fingerprint: &'a str,
+    pub bytes: &'a [u8],
+}
+
+impl CanonicalArtifactEncoder for BytesArtifactEncoder<'_> {
+    fn artifact_kind(&self) -> &str {
+        self.kind
+    }
+
+    fn semantic_version(&self) -> &str {
+        self.semantic_version
+    }
+
+    fn source_fingerprint(&self) -> &str {
+        self.source_fingerprint
+    }
+
+    fn encode_canonical(&self, sink: &mut dyn Write) -> Result<(), PersistenceError> {
+        sink.write_all(self.bytes).map_err(|error| {
+            PersistenceError::Internal(format!("artifact byte-slice write failed: {error}"))
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WarehouseArtifactManifest {

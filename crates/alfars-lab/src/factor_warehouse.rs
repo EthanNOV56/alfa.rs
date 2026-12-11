@@ -63,21 +63,29 @@ use alfars_expr::legacy::registry::{
 use alfars_expr::{OperatorRegistry, parse_checked_program};
 use alfars_persistence::PersistenceError;
 use alfars_warehouse::legacy::w2_diag::{
-    AdjustedHypothesis, CohortAttemptLink, CohortTestInput, CohortTestOutput, FactorCohort,
-    FactorFamily, FactorFamilyAlias, FactorFamilyPolicy, HoldoutAttemptInput, HypothesisAttempt,
-    MultipleTestingSnapshot, OutOfSampleLedgerEntry, PeerSimilarityInput, PolicyRevisionTestInput,
-    PowerEvidence, SimilarityInput, SimilarityMeasurementSet, SimilarityValuePanel,
-    W2CandidateResourceBound, W2CohortResourcePlanInput, W2EvidenceArtifactRef,
-    W2OwnerEncodingInput, W2PeerResourceBound, W2PolicyResourcePlanInput, W2PreparedOwnerEncoding,
-    W2ResourceExecution, W2ResourceTrigger, W2StageOutcomeEvidence, W2StageReceipt,
-    W2StageSkipReason, W2StatisticalResourcePlan, W2StatisticalRunInput, W2StatisticalRunRecord,
-    W2StatisticalRunTrigger, W2StatisticalStage, derive_holdout_attempt, measure_factor_similarity,
-    plan_w2_cohort_resources, plan_w2_policy_resources, prepare_final_w2_statistical_run,
-    prepare_next_w2_owner_encoding, replay_holdout_from_committed_bound, stage_actual_fingerprint,
+    AdjustedHypothesis, CandidateAliasRowPayload, CohortAttemptLink, CohortTestInput,
+    CohortTestOutput, FactorCohort, FactorFamily, FactorFamilyAlias, FactorFamilyPolicy,
+    HoldoutAttemptInput, HypothesisAttempt, MultipleTestingSnapshot, OutOfSampleLedgerEntry,
+    PeerSimilarityInput, PolicyRevisionTestInput, PowerEvidence, SimilarityInput,
+    SimilarityMeasurementSet, SimilarityValuePanel, W2CandidateResourceBound,
+    W2CohortResourcePlanInput, W2EvidenceArtifactRef, W2OwnerEncodingInput, W2PeerResourceBound,
+    W2PolicyResourcePlanInput, W2PreparedOwnerEncoding, W2ResourceExecution, W2ResourceTrigger,
+    W2StageOutcomeEvidence, W2StageReceipt, W2StageSkipReason, W2StatisticalResourcePlan,
+    W2StatisticalRunInput, W2StatisticalRunRecord, W2StatisticalRunTrigger, W2StatisticalStage,
+    committed_rows_for_identity as warehouse_committed_rows_for_identity,
+    decode_factor_decision_row as warehouse_decode_factor_decision_row, derive_holdout_attempt,
+    factor_decision_semantic_version as warehouse_factor_decision_semantic_version,
+    measure_factor_similarity, plan_w2_cohort_resources, plan_w2_policy_resources,
+    prepare_final_w2_statistical_run, prepare_next_w2_owner_encoding,
+    read_committed_artifact as warehouse_read_committed_artifact,
+    read_semantic_owner as warehouse_read_semantic_owner,
+    read_unique_inline_owner as warehouse_read_unique_inline_owner,
+    replay_holdout_from_committed_bound, replay_w3_decision_history, stage_actual_fingerprint,
     test_factor_cohort, test_factor_policy_revision,
 };
+pub use alfars_warehouse::legacy::w2_diag::{ReplayedW3DecisionHistory, ReplayedW3FamilyContext};
 use alfars_warehouse::{
-    ARTIFACT_CHUNK_BYTES, ArtifactWriteContext, CanonicalArtifactEncoder,
+    ARTIFACT_CHUNK_BYTES, ArtifactWriteContext, BytesArtifactEncoder, CanonicalArtifactEncoder,
     CanonicalFactorValueInput, CanonicalMissingReason, FactorValueContentId, FactorValueId,
     FactorValueManifest, FactorWarehouseStore, FamilyQueryIndexEntry, FamilyQueryIndexKind,
     FamilyQueryIndexValue, HypothesisFamilyId, NamespaceHeadRecord, OutOfSampleVerdict,
@@ -1109,375 +1117,10 @@ fn issue_factor_decision(
     .map_err(|error| owner_error("factor decision issue", error.to_string()))
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CandidateAliasRowPayload {
-    format_version: u16,
-    cohort_sequence: u64,
-    candidate: FactorCandidate,
-}
-
-pub struct ReplayedW3DecisionHistory {
-    pub factor_events: Vec<FactorDecisionEvent>,
-    pub family_events: Vec<FamilyDecisionEvent>,
-    pub candidate_aliases: Vec<(u64, FactorCandidate)>,
-}
-
-pub struct ReplayedW3FamilyContext {
-    pub family: FactorFamily,
-    pub family_alias: FactorFamilyAlias,
-    pub policy: FactorFamilyPolicy,
-    pub attempts: Vec<HypothesisAttempt>,
-    pub links: Vec<CohortAttemptLink>,
-    pub out_of_sample_entries: Vec<OutOfSampleLedgerEntry>,
-}
-
-pub fn replay_w3_decision_history(
-    store: &FactorWarehouseStore,
-    family_id: &HypothesisFamilyId,
-) -> Result<ReplayedW3DecisionHistory, LabError> {
-    let mut factor_events = Vec::new();
-    let mut family_events = Vec::new();
-    let mut candidate_aliases = Vec::new();
-    for kind in [
-        WarehouseEntityKind::DecisionEvent,
-        WarehouseEntityKind::CandidateAlias,
-    ] {
-        let mut after = None;
-        loop {
-            let page = match store.rows(&WarehouseQuery {
-                entity_kind: Some(kind),
-                entity_id: None,
-                subject_id: None,
-                family_id: Some(family_id.as_str().to_string()),
-                cohort_id: None,
-                after,
-                limit: store.config().max_query_rows,
-            }) {
-                Ok(page) => page,
-                Err(PersistenceError::NotFound) => break,
-                Err(error) => {
-                    return Err(owner_error("W3 history query", error.to_string()));
-                }
-            };
-            for row in page.rows {
-                match row.semantic_version.as_str() {
-                    "factor-decision-event-1" | "factor-decision-event-2" => {
-                        let event = decode_factor_decision_row(&row).map_err(|error| {
-                            owner_error("factor decision replay", error.to_string())
-                        })?;
-                        if row.entity_id != event.id.as_str()
-                            || row.subject_id != event.release_id.as_str()
-                            || row.event_sequence != event.sequence
-                        {
-                            return Err(owner_error(
-                                "factor decision replay",
-                                "row identity differs from the Audit owner",
-                            ));
-                        }
-                        factor_events.push(event);
-                    }
-                    "family-decision-event-1" => {
-                        let event = FamilyDecisionEvent::decode_canonical(&row.payload).map_err(
-                            |error| owner_error("family decision replay", error.to_string()),
-                        )?;
-                        if row.entity_id != event.id.as_str()
-                            || row.subject_id != event.family_id.as_str()
-                            || row.event_sequence != event.sequence
-                        {
-                            return Err(owner_error(
-                                "family decision replay",
-                                "row identity differs from the Audit owner",
-                            ));
-                        }
-                        family_events.push(event);
-                    }
-                    "factor-candidate-alias-1" => {
-                        let alias: CandidateAliasRowPayload = serde_json::from_slice(&row.payload)
-                            .map_err(|error| {
-                                owner_error("candidate alias replay", error.to_string())
-                            })?;
-                        if alias.format_version != 1
-                            || row.entity_id != alias.candidate.id.as_str()
-                            || row.subject_id != alias.candidate.release_id.as_str()
-                            || alias.encode_canonical()? != row.payload
-                        {
-                            return Err(owner_error(
-                                "candidate alias replay",
-                                "row identity differs from the Expr owner",
-                            ));
-                        }
-                        candidate_aliases.push((alias.cohort_sequence, alias.candidate));
-                    }
-                    _ => {
-                        return Err(owner_error(
-                            "W3 history query",
-                            "unknown decision/alias semantic version",
-                        ));
-                    }
-                }
-            }
-            match page.next {
-                Some(next) => after = Some(next),
-                None => break,
-            }
-        }
-    }
-    factor_events.sort_unstable_by(|left, right| {
-        left.release_id
-            .cmp(&right.release_id)
-            .then_with(|| left.sequence.cmp(&right.sequence))
-    });
-    family_events.sort_unstable_by_key(|event| event.sequence);
-    candidate_aliases.sort_unstable_by(|left, right| {
-        left.0
-            .cmp(&right.0)
-            .then_with(|| left.1.id.cmp(&right.1.id))
-    });
-    alfars_audit::replay_factor_decisions(&factor_events)
-        .map_err(|error| owner_error("factor decision replay", error.to_string()))?;
-    alfars_audit::replay_family_decisions(&family_events)
-        .map_err(|error| owner_error("family decision replay", error.to_string()))?;
-    Ok(ReplayedW3DecisionHistory {
-        factor_events,
-        family_events,
-        candidate_aliases,
-    })
-}
-
-fn read_family_owners<T>(
-    store: &FactorWarehouseStore,
-    family_id: &HypothesisFamilyId,
-    entity_kind: WarehouseEntityKind,
-    limit: usize,
-    mut decode: impl FnMut(&WarehouseRow) -> Result<T, LabError>,
-) -> Result<Vec<T>, LabError> {
-    let mut owners = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut after = None;
-    loop {
-        let page = store
-            .rows(&WarehouseQuery {
-                entity_kind: Some(entity_kind),
-                entity_id: None,
-                subject_id: None,
-                family_id: Some(family_id.as_str().to_string()),
-                cohort_id: None,
-                after,
-                limit,
-            })
-            .map_err(|error| owner_error("factor family ledger query", error.to_string()))?;
-        append_family_owners(&mut owners, &mut seen, page.rows, &mut decode)?;
-        after = page.next;
-        if after.is_none() {
-            break;
-        }
-    }
-    Ok(owners)
-}
-
-fn append_family_owners<T>(
-    owners: &mut Vec<T>,
-    seen: &mut BTreeSet<String>,
-    rows: Vec<WarehouseRow>,
-    decode: &mut impl FnMut(&WarehouseRow) -> Result<T, LabError>,
-) -> Result<(), LabError> {
-    owners
-        .try_reserve(rows.len())
-        .map_err(|_| LabError::ResourceLimit {
-            detail: "factor family ledger allocation failed".into(),
-        })?;
-    for row in rows {
-        // The namespace contains one family. Preserve the former per-identity
-        // lookup's ambiguity check across pages before decoding another owner.
-        if !seen.insert(row.entity_id.clone()) {
-            return Err(owner_error(
-                "W2 semantic lookup",
-                "semantic owner is ambiguous",
-            ));
-        }
-        owners.push(decode(&row)?);
-    }
-    Ok(())
-}
-
-pub fn replay_w3_family_context(
-    store: &FactorWarehouseStore,
-    history: &ReplayedW3DecisionHistory,
-    family_id: &HypothesisFamilyId,
-) -> Result<Option<ReplayedW3FamilyContext>, LabError> {
-    if history.family_events.is_empty() {
-        return Ok(None);
-    }
-    let current = alfars_audit::replay_family_decisions(&history.family_events)
-        .map_err(|error| owner_error("factor family replay", error.to_string()))?;
-    let [(current_family, current_policy)] = current.as_slice() else {
-        return Err(owner_error(
-            "factor family replay",
-            "namespace does not resolve exactly one family",
-        ));
-    };
-    if current_family != family_id {
-        return Err(owner_error(
-            "factor family replay",
-            "current family differs from the requested family",
-        ));
-    }
-    let alias_id = history
-        .family_events
-        .iter()
-        .filter_map(|event| event.alias_id.as_ref().map(|id| (event.sequence, id)))
-        .max_by_key(|(sequence, _)| *sequence)
-        .map(|(_, id)| id)
-        .ok_or_else(|| owner_error("factor family replay", "family alias is absent"))?;
-    let family = FactorFamily::decode_canonical(&read_semantic_owner(
-        store,
-        WarehouseEntityKind::Family,
-        family_id.as_str(),
-        "factor-family",
-        "factor-family-1",
-    )?)
-    .map_err(|error| owner_error("factor family decode", format!("{error:?}")))?;
-    let family_alias = FactorFamilyAlias::decode_canonical(&read_semantic_owner(
-        store,
-        WarehouseEntityKind::FamilyAlias,
-        alias_id.as_str(),
-        "factor-family-alias",
-        "factor-family-alias-1",
-    )?)
-    .map_err(|error| owner_error("factor family alias decode", format!("{error:?}")))?;
-    let policy = FactorFamilyPolicy::decode_canonical(&read_semantic_owner(
-        store,
-        WarehouseEntityKind::FamilyPolicy,
-        current_policy.as_str(),
-        "factor-family-policy",
-        "factor-family-policy-1",
-    )?)
-    .map_err(|error| owner_error("factor family policy decode", format!("{error:?}")))?;
-    if family.id != *family_id
-        || family_alias.family_id != *family_id
-        || policy.family_id != *family_id
-        || policy.id != *current_policy
-    {
-        return Err(owner_error(
-            "factor family replay",
-            "family/alias/current-policy owner join failed",
-        ));
-    }
-
-    let mut attempts = read_family_owners(
-        store,
-        family_id,
-        WarehouseEntityKind::HypothesisAttempt,
-        store.config().max_query_rows,
-        |row| {
-            let owner = HypothesisAttempt::decode_canonical(&read_semantic_owner_row(
-                store,
-                row,
-                "factor-hypothesis-attempt",
-                "factor-hypothesis-attempt-1",
-            )?)
-            .map_err(|error| owner_error("factor attempt decode", format!("{error:?}")))?;
-            if owner.id.as_str() != row.entity_id || &owner.family_id != family_id {
-                return Err(owner_error(
-                    "factor attempt decode",
-                    "owner identity/family differs from row",
-                ));
-            }
-            Ok(owner)
-        },
-    )?;
-    attempts.sort_unstable_by(|left, right| left.id.cmp(&right.id));
-    attempts.dedup_by(|left, right| left.id == right.id);
-    let mut links = read_family_owners(
-        store,
-        family_id,
-        WarehouseEntityKind::CohortAttemptLink,
-        store.config().max_query_rows,
-        |row| {
-            let owner = CohortAttemptLink::decode_canonical(&read_semantic_owner_row(
-                store,
-                row,
-                "factor-cohort-attempt-link",
-                "factor-cohort-attempt-link-1",
-            )?)
-            .map_err(|error| owner_error("factor cohort link decode", format!("{error:?}")))?;
-            if owner.id.as_str() != row.entity_id
-                || attempts
-                    .binary_search_by(|attempt| attempt.id.cmp(&owner.attempt_id))
-                    .is_err()
-            {
-                return Err(owner_error(
-                    "factor cohort link decode",
-                    "owner identity/family attempt differs from row",
-                ));
-            }
-            Ok(owner)
-        },
-    )?;
-    links.sort_unstable_by(|left, right| left.id.cmp(&right.id));
-    links.dedup_by(|left, right| left.id == right.id);
-    let mut out_of_sample_entries = read_family_owners(
-        store,
-        family_id,
-        WarehouseEntityKind::OutOfSampleLedgerEntry,
-        store.config().max_query_rows,
-        |row| {
-            let owner = OutOfSampleLedgerEntry::decode_canonical(&read_semantic_owner_row(
-                store,
-                row,
-                "factor-oos-ledger-entry",
-                "factor-oos-ledger-entry-1",
-            )?)
-            .map_err(|error| owner_error("factor OOS decode", format!("{error:?}")))?;
-            if owner.id.as_str() != row.entity_id || &owner.family_id != family_id {
-                return Err(owner_error(
-                    "factor OOS decode",
-                    "owner identity/family differs from row",
-                ));
-            }
-            Ok(owner)
-        },
-    )?;
-    out_of_sample_entries.sort_unstable_by(|left, right| left.id.cmp(&right.id));
-    out_of_sample_entries.dedup_by(|left, right| left.id == right.id);
-    Ok(Some(ReplayedW3FamilyContext {
-        family,
-        family_alias,
-        policy,
-        attempts,
-        links,
-        out_of_sample_entries,
-    }))
-}
-
-impl CandidateAliasRowPayload {
-    fn new(cohort_sequence: u64, candidate: FactorCandidate) -> Result<Self, LabError> {
-        candidate
-            .validate()
-            .map_err(|error| owner_error("candidate alias", format!("{error:?}")))?;
-        if cohort_sequence == 0 {
-            return Err(owner_error(
-                "candidate alias",
-                "cohort sequence must be positive",
-            ));
-        }
-        Ok(Self {
-            format_version: 1,
-            cohort_sequence,
-            candidate,
-        })
-    }
-
-    fn encode_canonical(&self) -> Result<Vec<u8>, LabError> {
-        if self.format_version != 1 || self.cohort_sequence == 0 {
-            return Err(owner_error("candidate alias", "invalid owner shape"));
-        }
-        self.candidate
-            .validate()
-            .map_err(|error| owner_error("candidate alias", format!("{error:?}")))?;
-        serde_json::to_vec(self)
-            .map_err(|error| owner_error("candidate alias encode", error.to_string()))
+pub(super) fn map_w3_replay_error(error: PersistenceError) -> LabError {
+    match error {
+        PersistenceError::LimitExceeded(detail) => LabError::ResourceLimit { detail },
+        other => LabError::Internal(other.to_string()),
     }
 }
 
@@ -1706,8 +1349,10 @@ fn append_w3_decision_rows(
     }
 
     for (cohort_sequence, candidate) in &decision_batch.candidate_aliases {
-        let payload = CandidateAliasRowPayload::new(*cohort_sequence, candidate.clone())?
-            .encode_canonical()?;
+        let payload = CandidateAliasRowPayload::new(*cohort_sequence, candidate.clone())
+            .map_err(map_w3_replay_error)?
+            .encode_canonical()
+            .map_err(map_w3_replay_error)?;
         push_immutable_row_if_new(
             rows,
             WarehouseRow::draft(
@@ -1801,38 +1446,6 @@ pub fn replay_committed_release(
         .map_err(|error| owner_error("committed release read", error.to_string()))?;
     CheckedFactorReleaseInput::decode_canonical(&bytes, operators)
         .map_err(|error| owner_error("committed release decode", format!("{error:?}")))
-}
-
-pub(super) struct OwnerBytesEncoder<'a> {
-    pub kind: &'static str,
-    pub semantic_version: &'static str,
-    pub source_fingerprint: &'a str,
-    pub bytes: &'a [u8],
-}
-
-impl CanonicalArtifactEncoder for OwnerBytesEncoder<'_> {
-    fn artifact_kind(&self) -> &str {
-        self.kind
-    }
-
-    fn semantic_version(&self) -> &str {
-        self.semantic_version
-    }
-
-    fn source_fingerprint(&self) -> &str {
-        self.source_fingerprint
-    }
-
-    fn encode_canonical(
-        &self,
-        sink: &mut dyn Write,
-    ) -> Result<(), alfars_persistence::PersistenceError> {
-        sink.write_all(self.bytes).map_err(|error| {
-            alfars_persistence::PersistenceError::Internal(format!(
-                "owner payload write failed: {error}"
-            ))
-        })
-    }
 }
 
 struct StrictBindingEncoder<'a> {
@@ -2269,11 +1882,8 @@ fn committed_rows_for_identity(
     entity_id: &str,
     label: &str,
 ) -> Result<Vec<WarehouseRow>, LabError> {
-    match store.committed_entity_rows_exact(entity_kind, entity_id) {
-        Ok(rows) => Ok(rows),
-        Err(PersistenceError::NotFound) => Ok(Vec::new()),
-        Err(error) => Err(owner_error(label, error.to_string())),
-    }
+    warehouse_committed_rows_for_identity(store, entity_kind, entity_id, label)
+        .map_err(map_w3_replay_error)
 }
 
 pub fn prepare_w2_cohort_run(
@@ -2947,26 +2557,11 @@ fn publish_and_apply_w3_cohort_owners(
 }
 
 fn factor_decision_semantic_version(version: u16) -> Result<&'static str, LabError> {
-    match version {
-        1 => Ok("factor-decision-event-1"),
-        2 => Ok("factor-decision-event-2"),
-        _ => Err(owner_error(
-            "factor decision version",
-            "unsupported Audit format",
-        )),
-    }
+    warehouse_factor_decision_semantic_version(version).map_err(map_w3_replay_error)
 }
 
 fn decode_factor_decision_row(row: &WarehouseRow) -> Result<FactorDecisionEvent, LabError> {
-    let event = FactorDecisionEvent::decode_canonical(&row.payload)
-        .map_err(|e| owner_error("factor decision decode", e.to_string()))?;
-    if row.semantic_version != factor_decision_semantic_version(event.format_version)? {
-        return Err(owner_error(
-            "factor decision version",
-            "warehouse semantic token differs from Audit format",
-        ));
-    }
-    Ok(event)
+    warehouse_decode_factor_decision_row(row).map_err(map_w3_replay_error)
 }
 
 fn read_committed_factor_decision(
@@ -5245,7 +4840,7 @@ pub fn restore_registry_from_committed_w3(
     };
     let family_id = HypothesisFamilyId::parse(view.head().family_id.as_str().to_string())
         .map_err(|error| owner_error("W3 restart family", format!("{error:?}")))?;
-    let replay = replay_w3_decision_history(store, &family_id)?;
+    let replay = replay_w3_decision_history(store, &family_id).map_err(map_w3_replay_error)?;
     for event in &replay.factor_events {
         apply_committed_factor_event(store, registry, event)?;
     }
@@ -5472,7 +5067,8 @@ fn reconstruct_factor_cohort_report(
         ));
     };
     let replayed = replay_committed_w2_cohort_run(store, run_artifact_id)?;
-    let history = replay_w3_decision_history(store, &replayed.family.id)?;
+    let history =
+        replay_w3_decision_history(store, &replayed.family.id).map_err(map_w3_replay_error)?;
     let factor_events = batch
         .rows
         .iter()
@@ -5668,7 +5264,8 @@ fn reconstruct_factor_policy_report(
         ));
     };
     let replayed = replay_committed_w2_policy_run(store, run_artifact_id)?;
-    let history = replay_w3_decision_history(store, &replayed.family.id)?;
+    let history =
+        replay_w3_decision_history(store, &replayed.family.id).map_err(map_w3_replay_error)?;
     let mut factor_events = batch
         .rows
         .iter()
@@ -6220,7 +5817,8 @@ pub fn factor_warehouse_get(
         store,
         &HypothesisFamilyId::parse(family_id.as_str().to_string())
             .map_err(|error| owner_error("factor family identity", format!("{error:?}")))?,
-    )?;
+    )
+    .map_err(map_w3_replay_error)?;
     let (hypothesis, power, oos, _) = event_statistics(store, &event)?;
     projected_record(
         store,
@@ -6233,69 +5831,6 @@ pub fn factor_warehouse_get(
         power.as_ref(),
         oos.as_ref(),
     )
-}
-
-pub fn factor_warehouse_aliases(
-    store: &FactorWarehouseStore,
-    release_id: &FactorReleaseId,
-    after_candidate_id: Option<&FactorCandidateId>,
-    limit: usize,
-) -> Result<Vec<FactorCandidate>, LabError> {
-    if limit == 0 || limit > store.config().max_query_rows {
-        return Err(LabError::ResourceLimit {
-            detail: "factor alias limit is outside the configured bound".to_string(),
-        });
-    }
-    let view = store
-        .committed_view()
-        .map_err(|error| owner_error("factor alias view", error.to_string()))?;
-    let mut after = after_candidate_id.map(|id| {
-        let mut key = release_id.as_str().as_bytes().to_vec();
-        key.extend_from_slice(id.as_str().as_bytes());
-        key
-    });
-    if after.is_none() {
-        let mut predecessor = release_id.as_str().as_bytes().to_vec();
-        predecessor.extend_from_slice(&[b'0'; 64]);
-        after = Some(predecessor);
-    }
-    let page = view
-        .query_family_index_after_key(
-            &view.head().family_id,
-            FamilyQueryIndexKind::CandidateAliases,
-            after,
-            limit,
-        )
-        .map_err(|error| owner_error("factor alias query", error.to_string()))?;
-    let mut aliases = Vec::new();
-    for entry in page.entries {
-        if !entry.key.starts_with(release_id.as_str().as_bytes()) {
-            break;
-        }
-        let FamilyQueryIndexValue::ImmutableRow { entity_id, .. } =
-            FamilyQueryIndexValue::decode(&entry.value)
-                .map_err(|error| owner_error("factor alias value", error.to_string()))?
-        else {
-            return Err(owner_error("factor alias value", "wrong index value kind"));
-        };
-        let row = read_unique_inline_owner(
-            store,
-            WarehouseEntityKind::CandidateAlias,
-            &entity_id,
-            "factor-candidate-alias-1",
-        )?;
-        let payload: CandidateAliasRowPayload = serde_json::from_slice(&row.payload)
-            .map_err(|error| owner_error("factor alias decode", error.to_string()))?;
-        if payload.candidate.release_id != *release_id || payload.encode_canonical()? != row.payload
-        {
-            return Err(owner_error(
-                "factor alias decode",
-                "alias owner join failed",
-            ));
-        }
-        aliases.push(payload.candidate);
-    }
-    Ok(aliases)
 }
 
 pub fn factor_warehouse_history(
@@ -6344,7 +5879,7 @@ pub fn factor_warehouse_history(
         .map_err(|error| owner_error("factor history query", error.to_string()))?;
     let family_id = HypothesisFamilyId::parse(view.head().family_id.as_str().to_string())
         .map_err(|error| owner_error("factor family identity", format!("{error:?}")))?;
-    let replay = replay_w3_decision_history(store, &family_id)?;
+    let replay = replay_w3_decision_history(store, &family_id).map_err(map_w3_replay_error)?;
     let current_event = current_event_for_release(&replay.factor_events, release_id)?;
     let mut records = Vec::new();
     let mut last = None;
@@ -6692,53 +6227,14 @@ fn read_semantic_owner(
     expected_artifact_kind: &str,
     expected_artifact_version: &str,
 ) -> Result<Vec<u8>, LabError> {
-    let rows = committed_rows_for_identity(store, entity_kind, entity_id, "W2 semantic lookup")?;
-    if rows.len() != 1 {
-        return Err(owner_error(
-            "W2 semantic lookup",
-            "semantic owner is absent or ambiguous",
-        ));
-    }
-    let row = &rows[0];
-    if row.entity_id != entity_id {
-        return Err(owner_error(
-            "W2 semantic lookup",
-            "semantic row identity differs",
-        ));
-    }
-    read_semantic_owner_row(
+    warehouse_read_semantic_owner(
         store,
-        row,
+        entity_kind,
+        entity_id,
         expected_artifact_kind,
         expected_artifact_version,
     )
-}
-
-fn read_semantic_owner_row(
-    store: &FactorWarehouseStore,
-    row: &WarehouseRow,
-    expected_artifact_kind: &str,
-    expected_artifact_version: &str,
-) -> Result<Vec<u8>, LabError> {
-    let reference = WarehousePayloadRef::decode_canonical(&row.payload)
-        .map_err(|error| owner_error("W2 semantic payload ref", error.to_string()))?;
-    if row.semantic_version != expected_artifact_version
-        || row.source_fingerprint != reference.owner_fingerprint
-        || reference.artifact_kind != expected_artifact_kind
-        || reference.artifact_semantic_version != expected_artifact_version
-    {
-        return Err(owner_error(
-            "W2 semantic lookup",
-            "semantic row/ref dispatch mismatch",
-        ));
-    }
-    read_committed_artifact(
-        store,
-        &reference.artifact_id,
-        expected_artifact_kind,
-        expected_artifact_version,
-        Some(&reference.owner_fingerprint),
-    )
+    .map_err(map_w3_replay_error)
 }
 
 fn read_committed_artifact(
@@ -6748,55 +6244,14 @@ fn read_committed_artifact(
     expected_version: &str,
     expected_source: Option<&str>,
 ) -> Result<Vec<u8>, LabError> {
-    let rows = committed_rows_for_identity(
+    warehouse_read_committed_artifact(
         store,
-        WarehouseEntityKind::ArtifactCommit,
-        artifact_id.as_str(),
-        "W2 artifact commit lookup",
-    )?;
-    if rows.len() != 1 {
-        return Err(owner_error(
-            "W2 artifact commit lookup",
-            "artifact commit is absent or ambiguous",
-        ));
-    }
-    let manifest: WarehouseArtifactManifest = serde_json::from_slice(&rows[0].payload)
-        .map_err(|error| owner_error("W2 artifact manifest decode", error.to_string()))?;
-    manifest
-        .validate()
-        .map_err(|error| owner_error("W2 artifact manifest", error.to_string()))?;
-    if manifest.id != *artifact_id
-        || manifest.artifact_kind != expected_kind
-        || manifest.semantic_version != expected_version
-        || expected_source.is_some_and(|source| manifest.source_fingerprint != source)
-    {
-        return Err(owner_error(
-            "W2 artifact commit lookup",
-            "artifact envelope mismatch",
-        ));
-    }
-    let mut reader = store
-        .open_artifact(artifact_id)
-        .map_err(|error| owner_error("W2 artifact open", error.to_string()))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(
-            usize::try_from(manifest.total_uncompressed_bytes).map_err(|_| {
-                LabError::ResourceLimit {
-                    detail: "W2 artifact length exceeds addressable memory".to_string(),
-                }
-            })?,
-        )
-        .map_err(|_| LabError::ResourceLimit {
-            detail: "W2 artifact replay allocation failed".to_string(),
-        })?;
-    reader
-        .read_to_end(&mut bytes)
-        .map_err(|error| owner_error("W2 artifact read", error.to_string()))?;
-    if bytes.len() as u64 != manifest.total_uncompressed_bytes {
-        return Err(owner_error("W2 artifact read", "artifact length mismatch"));
-    }
-    Ok(bytes)
+        artifact_id,
+        expected_kind,
+        expected_version,
+        expected_source,
+    )
+    .map_err(map_w3_replay_error)
 }
 
 struct ReplayedPhaseOneOwner {
@@ -6812,25 +6267,8 @@ fn read_unique_inline_owner(
     entity_id: &str,
     expected_semantic_version: &str,
 ) -> Result<WarehouseRow, LabError> {
-    let rows =
-        committed_rows_for_identity(store, entity_kind, entity_id, "Phase One semantic lookup")?;
-    if rows.len() != 1 {
-        return Err(owner_error(
-            "Phase One semantic lookup",
-            "owner row is absent or ambiguous",
-        ));
-    }
-    let row = rows
-        .into_iter()
-        .next()
-        .ok_or_else(|| owner_error("Phase One semantic lookup", "owner row unexpectedly absent"))?;
-    if row.entity_id != entity_id || row.semantic_version != expected_semantic_version {
-        return Err(owner_error(
-            "Phase One semantic lookup",
-            "owner row dispatch mismatch",
-        ));
-    }
-    Ok(row)
+    warehouse_read_unique_inline_owner(store, entity_kind, entity_id, expected_semantic_version)
+        .map_err(map_w3_replay_error)
 }
 
 fn replay_phase_one_candidate_owner(
@@ -7721,25 +7159,25 @@ fn prepare_phase_one_artifacts_inner(
 
     let release_source = release_input.release.id.as_str();
     let encoders = [
-        OwnerBytesEncoder {
+        BytesArtifactEncoder {
             kind: "factor-release-input",
             semantic_version: "factor-release-input-1",
             source_fingerprint: release_source,
             bytes: &release_bytes,
         },
-        OwnerBytesEncoder {
+        BytesArtifactEncoder {
             kind: "factor-value-record",
             semantic_version: "factor-value-record-2",
             source_fingerprint: factor.deterministic_fingerprint(),
             bytes: &factor_bytes,
         },
-        OwnerBytesEncoder {
+        BytesArtifactEncoder {
             kind: "factor-backtest-record",
             semantic_version: "serial-signed-factor-1",
             source_fingerprint: &backtest.deterministic_fingerprint,
             bytes: &backtest_bytes,
         },
-        OwnerBytesEncoder {
+        BytesArtifactEncoder {
             kind: "strict-factor-test-report",
             semantic_version: "strict-factor-test-1",
             source_fingerprint: &report.deterministic_fingerprint,
@@ -7801,7 +7239,7 @@ fn prepare_phase_one_artifacts_inner(
     let value_manifest_bytes = serde_json::to_vec(&value_manifest)
         .map_err(|error| owner_error("factor value manifest encode", error.to_string()))?;
     artifacts.push(
-        prepare(&OwnerBytesEncoder {
+        prepare(&BytesArtifactEncoder {
             kind: "factor-value-manifest",
             semantic_version: "factor-value-manifest-1",
             source_fingerprint: value_manifest.id.as_str(),
@@ -7812,7 +7250,7 @@ fn prepare_phase_one_artifacts_inner(
     let performance_snapshot_bytes = serde_json::to_vec(&performance_snapshot)
         .map_err(|error| owner_error("performance snapshot encode", error.to_string()))?;
     artifacts.push(
-        prepare(&OwnerBytesEncoder {
+        prepare(&BytesArtifactEncoder {
             kind: "performance-snapshot",
             semantic_version: "performance-snapshot-2",
             source_fingerprint: performance_snapshot.id.as_str(),

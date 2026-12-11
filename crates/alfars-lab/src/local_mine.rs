@@ -10,13 +10,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::factor_research::FactorBatchTestRequest;
-use super::factor_warehouse::OwnerBytesEncoder;
 use super::{AlfarsLab, FactorResearchProfile, LabError};
 use alfars_core::time::{Frequency, Timestamp, TradingDate};
 use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
 use alfars_mine::provider::{MineProviderProfileV2, ProviderCheckpointStore};
 use alfars_mine::{MinePhase, MinePhaseInputRecord, MineRunRequest, MineRunSourceDecl};
+use alfars_warehouse::BytesArtifactEncoder;
 use alfars_warehouse::{ArtifactWriteContext, FactorWarehouseStore, WarehouseForeignId};
 
 #[cfg(test)]
@@ -504,7 +504,7 @@ impl Journal {
         let artifact = self
             .store
             .put_artifact(
-                &OwnerBytesEncoder {
+                &BytesArtifactEncoder {
                     kind: "local-mine",
                     semantic_version: "local-mine-2",
                     source_fingerprint: key.as_str(),

@@ -28,8 +28,8 @@ use alfars_lab::declarative_warehouse::{
     DeclarativeFactorRecord, DeclarativeFactorWarehouse, DeclarativeFamilyPolicy,
     DeclarativeFreshness, DeclarativeLifecycle, DeclarativeOosVerdict, DeclarativePowerStatus,
     DeclarativeWarehouseConfig, DistributionSummaryPayload, FactorRole, IcDecayHorizonStats,
-    NearestPeerEntry, QuantileProfilePayload, YearlyIcStats, render_catalog_html,
-    render_catalog_markdown,
+    NearestPeerEntry, QuantileProfilePayload, YearlyIcStats, corr_matrix_report,
+    render_catalog_html, render_catalog_markdown,
 };
 use alfars_lab::factor_board::{FactorBoardConfig, FactorBoardServer};
 
@@ -41,15 +41,15 @@ use crate::ns::PyFactorCorrMatrix;
 pub(crate) const UNBOUND_WAREHOUSE_MSG: &str = "FactorWarehouse is not configured on this lab; \
     call lab.configure_factor_warehouse(store_dir, asset_class=...) first";
 
-pub(crate) fn map_warehouse_err(err: LabError) -> PyErr {
-    match err {
+pub(crate) fn map_warehouse_err(err: impl Into<LabError>) -> PyErr {
+    match err.into() {
         LabError::Lookahead { detail } => crate::LookaheadError::new_err(detail),
         other => lab_err(other),
     }
 }
 
-fn map_readonly_warehouse_err(err: LabError) -> PyErr {
-    match err {
+fn map_readonly_warehouse_err(err: impl Into<LabError>) -> PyErr {
+    match err.into() {
         LabError::Lookahead { detail } => crate::LookaheadError::new_err(detail),
         other => {
             let msg = other.to_string();
@@ -1959,9 +1959,7 @@ impl PyFactorWarehouse {
     ) -> PyResult<Option<PyFactorCorrMatrix>> {
         parse_lifecycle_filter(status)?;
         let parsed_role = parse_opt_role(role)?;
-        let maybe_rep = self
-            .inner
-            .corr_matrix(parsed_role, status)
+        let maybe_rep = corr_matrix_report(&self.inner, parsed_role, status)
             .map_err(map_readonly_warehouse_err)?;
         Ok(maybe_rep.map(|inner| PyFactorCorrMatrix { inner }))
     }

@@ -4890,22 +4890,13 @@ mod tests {
         ));
         // Create a dummy PreparedArtifact via ordinary RW put_artifact so we can verify
         // `save_execution_checkpoint` also rejects ProductionRo unconditionally.
-        struct DummyEnc;
-        impl CanonicalArtifactEncoder for DummyEnc {
-            fn artifact_kind(&self) -> &str {
-                "owner-record"
-            }
-            fn semantic_version(&self) -> &str {
-                "owner-record-1"
-            }
-            fn source_fingerprint(&self) -> &str {
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            }
-            fn encode_canonical(&self, sink: &mut dyn Write) -> Result<(), PersistenceError> {
-                sink.write_all(b"dummy").map_err(fs_error)
-            }
-        }
-        let dummy_prepared = rw.put_artifact(&DummyEnc, &ctx).unwrap();
+        let dummy_encoder = crate::types::BytesArtifactEncoder {
+            kind: "owner-record",
+            semantic_version: "owner-record-1",
+            source_fingerprint: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            bytes: b"dummy",
+        };
+        let dummy_prepared = rw.put_artifact(&dummy_encoder, &ctx).unwrap();
         assert!(matches!(
             ro.save_execution_checkpoint(&key, None, &dummy_prepared, &[], 0),
             Err(PersistenceError::ReadOnlyViolation(_))

@@ -1472,12 +1472,13 @@ impl super::AlfarsLab {
         limit: usize,
     ) -> Result<Vec<FactorCandidateSpec>, super::LabError> {
         let store = self.required_factor_warehouse()?;
-        super::factor_warehouse::factor_warehouse_aliases(
+        alfars_warehouse::legacy::w2_diag::factor_warehouse_aliases(
             store,
             release_id,
             after_candidate_id,
             limit,
-        )?
+        )
+        .map_err(super::factor_warehouse::map_w3_replay_error)?
         .into_iter()
         .map(|candidate| {
             let input = super::factor_warehouse::replay_committed_release_input(
@@ -2030,9 +2031,13 @@ impl super::AlfarsLab {
         )
         .map_err(|e| profile_error(format!("family: {e:?}")))?;
         let _lease = self.guard_onboarding_family(&family.id)?;
-        let history = super::factor_warehouse::replay_w3_decision_history(&store, &family.id)?;
-        let previous =
-            super::factor_warehouse::replay_w3_family_context(&store, &history, &family.id)?;
+        let history =
+            alfars_warehouse::legacy::w2_diag::replay_w3_decision_history(&store, &family.id)
+                .map_err(super::factor_warehouse::map_w3_replay_error)?;
+        let previous = alfars_warehouse::legacy::w2_diag::replay_w3_family_context(
+            &store, &history, &family.id,
+        )
+        .map_err(super::factor_warehouse::map_w3_replay_error)?;
         let (policy, sequence) = if let Some(previous) = previous {
             if previous.family != family
                 || previous.policy.method != request.fdr_method
@@ -2238,9 +2243,13 @@ impl super::AlfarsLab {
             FactorEffectCaliber::PositiveMeanHoldoutRankIc,
         )
         .map_err(|error| profile_error(format!("factor family invalid: {error:?}")))?;
-        let history = super::factor_warehouse::replay_w3_decision_history(&store, &family.id)?;
-        let replayed_context =
-            super::factor_warehouse::replay_w3_family_context(&store, &history, &family.id)?;
+        let history =
+            alfars_warehouse::legacy::w2_diag::replay_w3_decision_history(&store, &family.id)
+                .map_err(super::factor_warehouse::map_w3_replay_error)?;
+        let replayed_context = alfars_warehouse::legacy::w2_diag::replay_w3_family_context(
+            &store, &history, &family.id,
+        )
+        .map_err(super::factor_warehouse::map_w3_replay_error)?;
         let (
             family_alias,
             policy,
@@ -2402,13 +2411,17 @@ impl super::AlfarsLab {
             }
         })?;
         let _family_lease = self.guard_onboarding_family(&request.family_id)?;
-        let history =
-            super::factor_warehouse::replay_w3_decision_history(&store, &request.family_id)?;
-        let current = super::factor_warehouse::replay_w3_family_context(
+        let history = alfars_warehouse::legacy::w2_diag::replay_w3_decision_history(
+            &store,
+            &request.family_id,
+        )
+        .map_err(super::factor_warehouse::map_w3_replay_error)?;
+        let current = alfars_warehouse::legacy::w2_diag::replay_w3_family_context(
             &store,
             &history,
             &request.family_id,
-        )?
+        )
+        .map_err(super::factor_warehouse::map_w3_replay_error)?
         .ok_or_else(|| profile_error("factor policy revision requires an existing family"))?;
         if current.family.id != request.family_id {
             return Err(profile_error(

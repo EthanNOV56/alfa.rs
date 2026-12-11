@@ -265,7 +265,7 @@ pub fn prepare_incomplete_phase_one(
         ),
     ] {
         artifacts.push(
-            prepare(&OwnerBytesEncoder {
+            prepare(&BytesArtifactEncoder {
                 kind,
                 semantic_version,
                 source_fingerprint,
@@ -279,7 +279,7 @@ pub fn prepare_incomplete_phase_one(
     let bytes = serde_json::to_vec(&value_manifest)
         .map_err(|e| owner_error("incomplete value manifest", e.to_string()))?;
     artifacts.push(
-        prepare(&OwnerBytesEncoder {
+        prepare(&BytesArtifactEncoder {
             kind: "factor-value-manifest",
             semantic_version: "factor-value-manifest-1",
             source_fingerprint: value_manifest.id.as_str(),

@@ -1993,9 +1993,13 @@ impl PyFactorNS {
         let wh = lab.declarative_factor_warehouse().ok_or_else(|| {
             PyRuntimeError::new_err(crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG)
         })?;
-        let rendered = wh
-            .export_catalog(format, parsed_role, include_graveyard)
-            .map_err(crate::declarative_warehouse::map_warehouse_err)?;
+        let rendered = alfars_lab::declarative_warehouse::export_declarative_catalog(
+            wh,
+            format,
+            parsed_role,
+            include_graveyard,
+        )
+        .map_err(crate::declarative_warehouse::map_warehouse_err)?;
         if let Some(p) = path {
             let expanded = expand_tilde(p);
             if let Some(parent) = expanded.parent()

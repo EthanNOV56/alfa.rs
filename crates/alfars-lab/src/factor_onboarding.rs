@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::factor_library::{DefinitionReadiness, LibraryDirection};
 use super::factor_research::FactorBatchTestRequest;
-use super::factor_warehouse::{self, OwnerBytesEncoder};
+use super::factor_warehouse;
 use super::records::{ChronologicalFold, FactorDateRange};
 use super::{AlfarsLab, LabError};
 use alfars_contracts::domain_ids::expr::{FactorCandidateId, FactorDirection, FactorReleaseId};
@@ -1096,7 +1096,7 @@ fn save_state<T: Serialize>(
     }
     let state = store
         .put_artifact(
-            &OwnerBytesEncoder {
+            &alfars_warehouse::BytesArtifactEncoder {
                 kind: "factor-onboarding-plan",
                 semantic_version: "factor-onboarding-plan-1",
                 source_fingerprint: checkpoint.as_str(),
@@ -1879,9 +1879,15 @@ impl AlfarsLab {
         }
         drop(inputs);
         self.onboarding_inputs = None;
-        let history = factor_warehouse::replay_w3_decision_history(store, &frozen.family.id)?;
-        let previous =
-            factor_warehouse::replay_w3_family_context(store, &history, &frozen.family.id)?;
+        let history =
+            alfars_warehouse::legacy::w2_diag::replay_w3_decision_history(store, &frozen.family.id)
+                .map_err(factor_warehouse::map_w3_replay_error)?;
+        let previous = alfars_warehouse::legacy::w2_diag::replay_w3_family_context(
+            store,
+            &history,
+            &frozen.family.id,
+        )
+        .map_err(factor_warehouse::map_w3_replay_error)?;
         let (attempts, links, oos) = if let Some(previous) = previous {
             if previous.policy != plan.policy {
                 return Err(invalid("committed family policy changed"));
@@ -2493,8 +2499,13 @@ impl AlfarsLab {
         let _lease = store
             .checkpoint_lease(&active_key)
             .map_err(Self::research_persistence_error)?;
-        let history = factor_warehouse::replay_w3_decision_history(&store, &family.id)?;
-        let previous = factor_warehouse::replay_w3_family_context(&store, &history, &family.id)?;
+        let history =
+            alfars_warehouse::legacy::w2_diag::replay_w3_decision_history(&store, &family.id)
+                .map_err(factor_warehouse::map_w3_replay_error)?;
+        let previous = alfars_warehouse::legacy::w2_diag::replay_w3_family_context(
+            &store, &history, &family.id,
+        )
+        .map_err(factor_warehouse::map_w3_replay_error)?;
         let at = self.clock.now().micros();
         let (policy, alias, sequence) = match previous {
             Some(previous) => {

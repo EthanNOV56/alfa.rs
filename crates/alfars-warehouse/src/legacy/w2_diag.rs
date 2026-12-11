@@ -46,6 +46,15 @@ const FORMAT_VERSION: u16 = 1;
 const MIN_SIMILARITY_PAIRS: usize = 20;
 const MIN_VARIANCE: f64 = 1e-24;
 
+mod replay;
+pub use replay::{
+    CandidateAliasRowPayload, ReplayedW3DecisionHistory, ReplayedW3FamilyContext,
+    append_family_owners, committed_rows_for_identity, decode_factor_decision_row,
+    factor_decision_semantic_version, factor_warehouse_aliases, read_committed_artifact,
+    read_family_owners, read_semantic_owner, read_semantic_owner_row, read_unique_inline_owner,
+    replay_w3_decision_history, replay_w3_family_context,
+};
+
 mod streamed;
 pub use streamed::{
     StreamedSimilarityInput, W2BacktestDeclarationView, W2CompactCandidate, W2CompactCompletion,

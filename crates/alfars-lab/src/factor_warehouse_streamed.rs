@@ -9,6 +9,11 @@ use alfars_warehouse::legacy::w2_diag::{
     replay_streamed_incomplete_holdout, test_streamed_factor_cohort, w2_prior_ledger_live_bytes,
 };
 
+#[cfg(test)]
+use alfars_warehouse::legacy::w2_diag::{
+    append_family_owners, read_family_owners, read_semantic_owner_row, replay_w3_family_context,
+};
+
 pub(super) struct CohortPublicationCandidate {
     pub(super) candidate: FactorCandidate,
     pub(super) release: FactorReleaseInput,
@@ -305,7 +310,7 @@ pub fn checkpoint_phase_one_progress(
         serde_json::to_vec(&state).map_err(|e| owner_error("candidate progress", e.to_string()))?;
     let artifact = store
         .put_artifact(
-            &OwnerBytesEncoder {
+            &BytesArtifactEncoder {
                 kind: "factor-onboarding-pending",
                 semantic_version: "factor-onboarding-pending-1",
                 source_fingerprint: key.as_str(),
@@ -436,7 +441,7 @@ fn save_phase_one_checkpoint(
         serde_json::to_vec(&state).map_err(|e| owner_error("checkpoint state", e.to_string()))?;
     let prepared = store
         .put_artifact(
-            &OwnerBytesEncoder {
+            &BytesArtifactEncoder {
                 kind: "factor-onboarding-candidate",
                 semantic_version: if legacy {
                     "factor-onboarding-candidate-1"
@@ -1791,7 +1796,7 @@ fn factor_library_onboarding_checkpoint_receipt_real(
         let bytes = serde_json::to_vec(state).unwrap();
         let prepared = store
             .put_artifact(
-                &OwnerBytesEncoder {
+                &BytesArtifactEncoder {
                     kind: "factor-onboarding-candidate",
                     semantic_version: version,
                     source_fingerprint: key.as_str(),

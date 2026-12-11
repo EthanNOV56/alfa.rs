@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use alfars_audit::{AuditEngine, AuditEventKind, AuditQuery, SignerHandle};
@@ -16,7 +16,7 @@ use alfars_core::time::{FrozenClock, Timestamp};
 use alfars_persistence::{Checkpoint, CheckpointStore, PersistenceError, PersistenceStore};
 use alfars_warehouse::{
     ARTIFACT_CHUNK_BYTES, ArtifactClosure, ArtifactClosureId, ArtifactClosureInput, ArtifactKind,
-    ArtifactWriteContext, CanonicalArtifactEncoder, ClosureError, FactorWarehouseConfig,
+    ArtifactWriteContext, BytesArtifactEncoder, ClosureError, FactorWarehouseConfig,
     FactorWarehouseStore, FamilyQueryIndexKind, PreparedFamilyProjectionDelta, PromotionBinding,
     PromotionReceipt, WAREHOUSE_FORMAT_VERSION, WarehouseBatchDraft, WarehouseBatchTrigger,
     WarehouseEntityKind, WarehouseForeignId, WarehouseMode, WarehouseQuery, WarehouseRow,
@@ -46,32 +46,6 @@ fn write_ctx(ts: u64) -> ArtifactWriteContext {
     ArtifactWriteContext {
         attempted_at_micros: ts,
         code_git_hash: "wave3b-test-commit-sha".to_string(),
-    }
-}
-
-struct SimpleEncoder {
-    kind: String,
-    version: String,
-    source: String,
-    bytes: Vec<u8>,
-}
-
-impl CanonicalArtifactEncoder for SimpleEncoder {
-    fn artifact_kind(&self) -> &str {
-        &self.kind
-    }
-
-    fn semantic_version(&self) -> &str {
-        &self.version
-    }
-
-    fn source_fingerprint(&self) -> &str {
-        &self.source
-    }
-
-    fn encode_canonical(&self, sink: &mut dyn Write) -> Result<(), PersistenceError> {
-        sink.write_all(&self.bytes)
-            .map_err(|err| PersistenceError::Internal(err.to_string()))
     }
 }
 
@@ -170,11 +144,12 @@ fn physical_isolation_production_ro_blocks_all_mutations_and_allows_readonly_que
     let head = seed_rw
         .claim_namespace(&family, &write_ctx(1))
         .expect("claim namespace");
-    let encoder = SimpleEncoder {
-        kind: "owner-record".to_string(),
-        version: "owner-record-1".to_string(),
-        source: hex('a'),
-        bytes: b"immutable-production-artifact-bytes".to_vec(),
+    let source_fp = hex('a');
+    let encoder = BytesArtifactEncoder {
+        kind: "owner-record",
+        semantic_version: "owner-record-1",
+        source_fingerprint: &source_fp,
+        bytes: b"immutable-production-artifact-bytes",
     };
     let artifact = seed_rw
         .put_artifact(&encoder, &write_ctx(2))

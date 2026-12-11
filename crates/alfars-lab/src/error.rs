@@ -62,3 +62,14 @@ impl From<DistributedIdError> for LabError {
         }
     }
 }
+
+impl From<alfars_warehouse::declarative::DeclarativeWarehouseError> for LabError {
+    fn from(error: alfars_warehouse::declarative::DeclarativeWarehouseError) -> Self {
+        match error {
+            alfars_warehouse::declarative::DeclarativeWarehouseError::Lookahead(detail) => {
+                Self::Lookahead { detail }
+            }
+            other => Self::Internal(other.to_string()),
+        }
+    }
+}

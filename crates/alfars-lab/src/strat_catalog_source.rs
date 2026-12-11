@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 
 use super::factor_library::{DefinitionReadiness, LibraryDirection};
 use super::factor_onboarding::{FrozenOnboarding, load_plan};
-use super::factor_warehouse::OwnerBytesEncoder;
 use super::{AlfarsLab, FactorCandidateSpec, LabError};
 use alfars_contracts::domain_ids::expr::{FactorCandidateId, FactorDirection, FactorReleaseId};
 use alfars_core::codec::canonical_json::{
@@ -17,6 +16,7 @@ use alfars_core::time::{Date, DateRange, TradingDate};
 use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
 use alfars_data::legacy::research::universe::UniverseDefinition;
+use alfars_warehouse::BytesArtifactEncoder;
 use alfars_warehouse::{ArtifactWriteContext, FactorWarehouseStore, WarehouseForeignId};
 
 const PREFIX: &str = "catalog-research-v1-";
@@ -854,7 +854,7 @@ impl AlfarsLab {
             .validate(&frozen.summary.plan_id)?;
         let artifact = store
             .put_artifact(
-                &OwnerBytesEncoder {
+                &BytesArtifactEncoder {
                     kind: KIND,
                     semantic_version: VERSION,
                     source_fingerprint: key.as_str(),

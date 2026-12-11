@@ -1,4 +1,4 @@
-//! Public core API contract suite for L3 Depth-1 `alfars-warehouse` (ADR-018 Stage 1b).
+//! Public core API contract suite for L3 Depth-1 `alfars-warehouse` (ADR-018 Stages 1b–2).
 //!
 //! Exercises:
 //! 1. `FactorWarehouseStore` `ResearchRw` / `ProductionRo` isolation & staging hygiene.
@@ -7,10 +7,13 @@
 //!    lock verification (Defects #1 & #2).
 //! 4. `promote_closure` / `admit_promoted_closure` signed closure promotion.
 //! 5. `BlobRetentionPolicy` L3 Mark → L1 Sweep retention lifecycle.
+//! 6. `BytesArtifactEncoder` streaming canonical-bytes contract (Stage 2).
+//! 7. `DeclarativeFactorWarehouse` `ResearchRw` / `ProductionRo` isolation, alias dedup,
+//!    lookahead firewall, policy revision, and atomic reload (Stage 2).
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use alfars_audit::{AuditEngine, SignerHandle};
@@ -20,8 +23,11 @@ use alfars_persistence::blob::{BlobPublishOutcome, BlobStore, BlobStoreConfig};
 use alfars_persistence::{CheckpointStore, PersistenceError, PersistenceStore};
 use alfars_warehouse::legacy::execution_storage::LegacyExecutionStorageExt;
 use alfars_warehouse::{
-    ARTIFACT_CHUNK_BYTES, ArtifactClosure, ArtifactClosureId, ArtifactClosureInput, ArtifactKind,
-    ArtifactWriteContext, BlobRetentionPolicy, CanonicalArtifactEncoder, ClosureError,
+    ARTIFACT_CHUNK_BYTES, AlphaAttemptRecord, ArtifactClosure, ArtifactClosureId,
+    ArtifactClosureInput, ArtifactKind, ArtifactWriteContext, BlobRetentionPolicy,
+    BytesArtifactEncoder, CanonicalArtifactEncoder, ClosureError, DeclarativeCandidateInput,
+    DeclarativeFactorWarehouse, DeclarativeFreshness, DeclarativeLifecycle, DeclarativeOosVerdict,
+    DeclarativePowerStatus, DeclarativeWarehouseConfig, DeclarativeWarehouseError, FactorRole,
     FactorWarehouseConfig, FactorWarehouseStore, PreparedFamilyProjectionDelta, ResearchBlobPin,
     WAREHOUSE_FORMAT_VERSION, WarehouseBatchDraft, WarehouseBatchTrigger, WarehouseEntityKind,
     WarehouseForeignId, WarehouseMode, WarehouseQuery, WarehouseRow, admit_promoted_closure,
@@ -51,32 +57,6 @@ fn write_ctx(ts: u64) -> ArtifactWriteContext {
     ArtifactWriteContext {
         attempted_at_micros: ts,
         code_git_hash: "stage1b-public-contract-sha".to_string(),
-    }
-}
-
-struct ContractEncoder {
-    kind: &'static str,
-    version: &'static str,
-    source: String,
-    bytes: Vec<u8>,
-}
-
-impl CanonicalArtifactEncoder for ContractEncoder {
-    fn artifact_kind(&self) -> &str {
-        self.kind
-    }
-
-    fn semantic_version(&self) -> &str {
-        self.version
-    }
-
-    fn source_fingerprint(&self) -> &str {
-        &self.source
-    }
-
-    fn encode_canonical(&self, sink: &mut dyn Write) -> Result<(), PersistenceError> {
-        sink.write_all(&self.bytes)
-            .map_err(|err| PersistenceError::Internal(err.to_string()))
     }
 }
 
@@ -128,11 +108,12 @@ fn public_api_store_research_rw_and_production_ro_isolation() {
     let head = rw
         .claim_namespace(&family, &write_ctx(1))
         .expect("claim namespace");
-    let encoder = ContractEncoder {
+    let source_fp = hex('b');
+    let encoder = BytesArtifactEncoder {
         kind: "owner-record",
-        version: "owner-record-1",
-        source: hex('b'),
-        bytes: b"public-contract-artifact-bytes".to_vec(),
+        semantic_version: "owner-record-1",
+        source_fingerprint: &source_fp,
+        bytes: b"public-contract-artifact-bytes",
     };
     let artifact = rw
         .put_artifact(&encoder, &write_ctx(2))
@@ -336,11 +317,12 @@ fn public_api_checkpoint_and_execution_checkpoint_production_ro_rejection() {
     let ro = FactorWarehouseStore::open_production_ro(&cfg).expect("open ro");
 
     let key = WarehouseForeignId::parse(hex('d')).expect("checkpoint key");
-    let encoder = ContractEncoder {
+    let source_fp = hex('e');
+    let encoder = BytesArtifactEncoder {
         kind: "owner-record",
-        version: "owner-record-1",
-        source: hex('e'),
-        bytes: b"resumable-checkpoint-state-bytes".to_vec(),
+        semantic_version: "owner-record-1",
+        source_fingerprint: &source_fp,
+        bytes: b"resumable-checkpoint-state-bytes",
     };
     let lease = rw.checkpoint_lease(&key).expect("checkpoint_lease");
     assert!(matches!(
@@ -621,4 +603,164 @@ fn public_api_blob_retention_policy_mark_and_sweep() {
             .expect("kept explicit")
     );
     assert!(!blob_store.contains(&orphan.sha256).expect("orphan removed"));
+}
+
+#[test]
+fn public_api_bytes_artifact_encoder_contract() {
+    let source = hex('9');
+    let payload = b"canonical-bytes-encoder-contract-payload";
+    let encoder = BytesArtifactEncoder {
+        kind: "contract-artifact",
+        semantic_version: "contract-artifact-1",
+        source_fingerprint: &source,
+        bytes: payload,
+    };
+    assert_eq!(encoder.artifact_kind(), "contract-artifact");
+    assert_eq!(encoder.semantic_version(), "contract-artifact-1");
+    assert_eq!(encoder.source_fingerprint(), source);
+    let mut emitted = Vec::new();
+    encoder
+        .encode_canonical(&mut emitted)
+        .expect("encode_canonical");
+    assert_eq!(emitted, payload);
+}
+
+#[test]
+fn public_api_declarative_warehouse_rw_ro_isolation_and_policy_revision() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store_dir = tmp.path().join("decl_wh");
+
+    let cfg = DeclarativeWarehouseConfig {
+        store_dir: store_dir.clone(),
+        asset_class: "cn_cb".to_string(),
+        is_val_max_date: Some("2023-12-29".to_string()),
+        family: "cb_alpha".to_string(),
+        fdr_alpha: 0.05,
+        minimum_effect: 0.02,
+        desired_power: 0.80,
+        min_monotonicity: 0.50,
+        ..Default::default()
+    };
+    let family_id = cfg.family_id("cb_alpha");
+    let rw = DeclarativeFactorWarehouse::new(cfg).expect("open declarative rw");
+    assert_eq!(rw.mode(), WarehouseMode::ResearchRw);
+    assert!(!rw.is_read_only());
+
+    let cand = DeclarativeCandidateInput {
+        name: "cb_val_1".to_string(),
+        expression: "cs_rank(close)".to_string(),
+        universe: Some("U_entry".to_string()),
+        direction: "long".to_string(),
+        role: FactorRole::Alpha,
+        tags: vec!["value".to_string()],
+        market: "cn_cb".to_string(),
+        supersedes: None,
+        revision_reason: None,
+        truncation_max_diff: Some(0.0),
+        paper_vs_live_gap: None,
+        max_peer_corr: None,
+        pillar: Some("Valuation".to_string()),
+        hypothesis: Some("Cheapness predicts forward spread compression".to_string()),
+    };
+
+    // Lookahead label-only ops fail closed.
+    let mut leak = cand.clone();
+    leak.expression = "fwd_ret(close, 5)".to_string();
+    assert!(matches!(
+        rw.reserve(&leak),
+        Err(DeclarativeWarehouseError::Lookahead(_))
+    ));
+
+    // Reserve + AST synonym alias deduplication.
+    let res = rw.reserve(&cand).expect("reserve");
+    assert!(!res.existing_definition_alias);
+    let mut alias_cand = cand.clone();
+    alias_cand.name = "cb_val_1_alias".to_string();
+    alias_cand.expression = "cs_rank((close))".to_string();
+    let alias_res = rw.reserve(&alias_cand).expect("reserve alias");
+    assert!(alias_res.existing_definition_alias);
+    assert_eq!(alias_res.release_id, res.release_id);
+    assert_eq!(
+        rw.aliases(&res.release_id, None, 16)
+            .expect("aliases")
+            .len(),
+        2
+    );
+
+    // Record a persisted alpha attempt and run passive policy revision.
+    let mut state = rw.load_state_snapshot().expect("load snapshot");
+    state.alpha_attempts.push(AlphaAttemptRecord {
+        attempt_id: "att-1".to_string(),
+        release_id: res.release_id.clone(),
+        definition_id: res.definition_id.clone(),
+        canonical_ast_hash: res.canonical_ast_hash.clone(),
+        universe: "U_entry".to_string(),
+        family_id,
+        eval_window: ("2020-01-02".into(), "2022-12-30".into()),
+        effective_p_value: 0.001,
+        raw_p_value: Some(0.001),
+        mean_ic: Some(0.06),
+        std_rank_ic: Some(0.08),
+        scored_days: Some(250),
+        hac_t: Some(3.8),
+        monotonicity: Some(0.90),
+        coverage: Some(1.0),
+        finite_ratio: Some(1.0),
+        truncation_max_diff: Some(0.0),
+        paper_return_ann: Some(0.14),
+        live_return_ann: Some(0.12),
+        paper_vs_live_gap: Some(0.02),
+        max_peer_corr: None,
+        power_status: DeclarativePowerStatus::Adequate,
+        out_of_sample_verdict: DeclarativeOosVerdict::Fresh,
+        evaluation_failed: false,
+        recorded_at_micros: 100,
+    });
+    rw.commit_state_atomic(&mut state).expect("commit snapshot");
+    let rev = rw
+        .revise_policy(
+            "cb_alpha",
+            "bh",
+            0.05,
+            0.02,
+            0.80,
+            Some(0.50),
+            "qr",
+            "admit",
+        )
+        .expect("revise_policy");
+    assert_eq!(rev.m_cum, 1);
+
+    // Open same directory in ProductionRo and verify zero-write isolation.
+    let ro = DeclarativeFactorWarehouse::open_readonly(store_dir.clone(), "cn_cb")
+        .expect("open declarative ro");
+    assert_eq!(ro.mode(), WarehouseMode::ProductionRo);
+    assert!(ro.is_read_only());
+
+    let before = snapshot_tree(&store_dir);
+    assert!(matches!(
+        ro.reserve(&cand),
+        Err(DeclarativeWarehouseError::ReadOnlyViolation(_))
+    ));
+    assert!(matches!(
+        ro.revise_policy("cb_alpha", "by", 0.01, 0.05, 0.90, None, "qr", "blocked"),
+        Err(DeclarativeWarehouseError::ReadOnlyViolation(_))
+    ));
+    let mut ro_snap = ro.load_state_snapshot().expect("ro load snapshot");
+    assert!(matches!(
+        ro.commit_state_atomic(&mut ro_snap),
+        Err(DeclarativeWarehouseError::ReadOnlyViolation(_))
+    ));
+
+    let rec = ro.get(&res.release_id).expect("ro get");
+    assert_eq!(rec.lifecycle, DeclarativeLifecycle::Registered);
+    assert_eq!(rec.freshness, DeclarativeFreshness::Valid);
+    assert_eq!(ro.summary().expect("ro summary").admitted_alpha_count, 1);
+    assert!(!ro.reload().expect("ro reload unchanged"));
+
+    let after = snapshot_tree(&store_dir);
+    assert_eq!(
+        before, after,
+        "ProductionRo declarative handle must not mutate any byte or inode on disk"
+    );
 }
