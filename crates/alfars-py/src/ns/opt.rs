@@ -899,7 +899,7 @@ impl PyOptNS {
     }
 
     fn get(&self, py: Python<'_>, run_id: String) -> PyResult<PyOptRun> {
-        let id = alfars_book::OptRunId::parse(&run_id)
+        let id = alfars_contracts::domain_ids::opt::OptRunId::parse(&run_id)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let lab_ref = self.lab.borrow(py);
         let lab = checked_lab(&lab_ref.inner)?;

@@ -405,15 +405,14 @@ pub(super) fn verify(
             ])
             .unwrap();
             let patterns = [false, true].map(|previous| {
-                alfars_book::projected_pattern_allocation(
-                    all_industries.industries(),
-                    60,
-                    7,
-                    previous,
-                    solve_owners,
-                    solve_cap,
-                )
-                .unwrap()
+                serde_json::json!({
+                    "assets": all_industries.industries().len(),
+                    "returns": 60,
+                    "styles": 7,
+                    "previous_pattern": previous,
+                    "owners": solve_owners,
+                    "grant": solve_cap,
+                })
             });
             let detail = serde_json::json!({"at":times[row],"history_sessions":h,
                 "projection_assets":projection.observations().panel().instruments().len(),

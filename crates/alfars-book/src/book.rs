@@ -1,20 +1,35 @@
-//! Book: metadata-only product handle.
-//! Like Strat/Expr, Book carries metadata (axes/source/fingerprint/artifact
-//! reference), NOT the numeric weight matrix — weights live in the persisted
+//! Book: metadata-only single-book product handle and L0a canonical hashing (ADR-013).
+//!
+//! Like Strat/Expr, `Book` carries metadata (axes, source, fingerprint, and artifact
+//! reference) rather than the numeric weight matrix — weights live in the persisted
 //! artifact referenced by `weights_artifact`.
 
+use std::io::Write as _;
+
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use alfars_core::ids::InstrumentId;
-use alfars_core::time::{Timestamp, TradingDate};
+use alfars_contracts::domain_ids::audit::ApprovalId;
+use alfars_contracts::domain_ids::opt::WeightArtifactId;
+use alfars_core::codec::canonical_json::{Sha256Sink, canonical_json_to_vec};
+use alfars_core::ids::{InstrumentId, Sha256Hex};
+use alfars_core::time::{MarketTz, Timestamp, TradingDate};
 
-use super::constraints::ConstraintSource;
-use super::error::FeasibilityError;
-use super::relax::RelaxEvent;
+use crate::error::FeasibilityError;
+
+pub use alfars_contracts::governance::decision_facts::RelaxCategory;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BookId(pub u64);
+
+/// Absorbed from `alfars_risk::legacy::book_compat::ConstraintDeclId` (closes DEBT-081).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ConstraintDeclId(pub u64);
+
+impl ConstraintDeclId {
+    pub const fn new(v: u64) -> Self {
+        Self(v)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +48,13 @@ pub enum SolveStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConstraintSource {
+    pub name: String,
+    pub declaration: ConstraintDeclId,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConstraintViolation {
     pub constraint: ConstraintSource,
     pub amount: f64,
@@ -46,7 +68,24 @@ pub struct NumericalQualityMarkers {
     pub constraint_violations: Vec<ConstraintViolation>,
 }
 
-/// Metadata-only book: no numeric weight matrix.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelaxStep {
+    pub category: RelaxCategory,
+    pub upper_limit: f64,
+    pub requires_approval: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelaxEvent {
+    pub at: Timestamp,
+    pub level: usize,
+    pub step: RelaxStep,
+    pub reason: String,
+    pub approval: Option<ApprovalId>,
+}
+
+/// Metadata-only book: carries axes, quality markers, provenance, and artifact reference,
+/// never the numeric weight matrix.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Book {
@@ -73,6 +112,13 @@ struct FingerprintMeta<'a> {
     signal_version: &'a str,
 }
 
+fn write_hash_bytes(sink: &mut Sha256Sink, bytes: &[u8]) -> Result<(), FeasibilityError> {
+    sink.write_all(bytes)
+        .map_err(|error| FeasibilityError::Declaration {
+            reason: format!("verified Book SHA-256 stream error: {error}"),
+        })
+}
+
 impl Book {
     fn verified_fingerprint(
         rebalance_at: Timestamp,
@@ -81,7 +127,7 @@ impl Book {
         weight_artifact: &str,
         signal_fingerprint: &str,
     ) -> Result<String, FeasibilityError> {
-        let preimage = serde_json::to_vec(&(
+        let preimage = canonical_json_to_vec(&(
             "alfars.opt-book.v1",
             rebalance_at.micros(),
             assets
@@ -96,20 +142,20 @@ impl Book {
         .map_err(|error| FeasibilityError::Declaration {
             reason: format!("verified Book identity encoding failed: {error}"),
         })?;
-        let mut hash = Sha256::new();
-        hash.update(b"alfars.opt-book\0");
-        hash.update((preimage.len() as u64).to_be_bytes());
-        hash.update(preimage);
-        Ok(format!("{:x}", hash.finalize()))
+        let mut sink = Sha256Sink::new();
+        write_hash_bytes(&mut sink, b"alfars.opt-book\0")?;
+        write_hash_bytes(&mut sink, &(preimage.len() as u64).to_be_bytes())?;
+        write_hash_bytes(&mut sink, &preimage)?;
+        Ok(Sha256Hex::<()>::from_bytes(sink.finish().1).into_inner())
     }
 
     /// Neutral-path construction binds the immutable weight content before
-    /// Book identity exists; it cannot use the legacy post-hoc setter.
+    /// Book identity exists.
     pub fn verified_metadata(
         rebalance_at: Timestamp,
         assets: Vec<InstrumentId>,
         markers: NumericalQualityMarkers,
-        weight_artifact: &super::WeightArtifactId,
+        weight_artifact: &WeightArtifactId,
         signal_fingerprint: &str,
     ) -> Result<Self, FeasibilityError> {
         if signal_fingerprint.trim().is_empty() {
@@ -119,7 +165,7 @@ impl Book {
         }
         let rebalance_dates = vec![
             rebalance_at
-                .trading_date_in(alfars_core::time::MarketTz::AsiaShanghai)
+                .trading_date_in(MarketTz::AsiaShanghai)
                 .map_err(|error| FeasibilityError::Declaration {
                     reason: format!("neutral Book rebalance date is invalid: {error}"),
                 })?,
@@ -160,7 +206,7 @@ impl Book {
             || !self.relax_events.is_empty()
             || self.rebalance_dates
                 != [rebalance_at
-                    .trading_date_in(alfars_core::time::MarketTz::AsiaShanghai)
+                    .trading_date_in(MarketTz::AsiaShanghai)
                     .map_err(|error| FeasibilityError::Declaration {
                         reason: format!("neutral Book rebalance date is invalid: {error}"),
                     })?]
@@ -209,7 +255,14 @@ impl Book {
             source,
             signal_version,
         };
-        let fingerprint = serde_json::to_string(&meta).expect("book fingerprint");
+        let bytes =
+            canonical_json_to_vec(&meta).map_err(|error| FeasibilityError::Declaration {
+                reason: format!("book fingerprint encoding failed: {error}"),
+            })?;
+        let fingerprint =
+            String::from_utf8(bytes).map_err(|error| FeasibilityError::Declaration {
+                reason: format!("book fingerprint UTF-8 conversion failed: {error}"),
+            })?;
         Ok(Self {
             rebalance_dates,
             assets,
@@ -221,13 +274,6 @@ impl Book {
             neutral_rebalance_at: None,
             neutral_signal_fingerprint: None,
         })
-    }
-
-    /// Lab fills the weights-artifact key after persisting the weight matrix.
-    /// The key is metadata, NOT part of the fingerprint (weights are product).
-    pub fn with_weights_artifact(mut self, key: String) -> Self {
-        self.weights_artifact = key;
-        self
     }
 
     pub fn rebalance_dates(&self) -> &[TradingDate] {
@@ -251,8 +297,119 @@ impl Book {
     pub fn weights_artifact(&self) -> &str {
         &self.weights_artifact
     }
-
     pub fn neutral_rebalance_at(&self) -> Option<Timestamp> {
         self.neutral_rebalance_at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_markers() -> NumericalQualityMarkers {
+        NumericalQualityMarkers {
+            condition_number: None,
+            solve_status: SolveStatus::Converged,
+            constraint_violations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn book_rejects_empty_signal_version_and_constructs_signal_direct() {
+        let dates = vec![TradingDate::from_days(0)];
+        let assets = vec![InstrumentId::new(1), InstrumentId::new(2)];
+        let markers = vec![sample_markers()];
+        assert!(matches!(
+            Book::metadata(
+                dates.clone(),
+                assets.clone(),
+                markers.clone(),
+                Vec::new(),
+                BookSource::SignalDirect,
+                String::new(),
+                "",
+            ),
+            Err(FeasibilityError::Declaration { .. })
+        ));
+        let book = Book::metadata(
+            dates,
+            assets,
+            markers,
+            Vec::new(),
+            BookSource::SignalDirect,
+            String::new(),
+            "test-v1",
+        )
+        .unwrap();
+        assert_eq!(book.source(), BookSource::SignalDirect);
+        assert!(book.fingerprint().contains("converged"));
+    }
+
+    #[test]
+    fn book_fingerprint_binds_signal_version() {
+        let dates = vec![TradingDate::from_days(0)];
+        let assets = vec![InstrumentId::new(1), InstrumentId::new(2)];
+        let markers = vec![sample_markers()];
+        let b1 = Book::metadata(
+            dates.clone(),
+            assets.clone(),
+            markers.clone(),
+            Vec::new(),
+            BookSource::Optimized,
+            String::new(),
+            "v1",
+        )
+        .unwrap();
+        let b2 = Book::metadata(
+            dates,
+            assets,
+            markers,
+            Vec::new(),
+            BookSource::Optimized,
+            String::new(),
+            "v2",
+        )
+        .unwrap();
+        assert_ne!(b1.fingerprint(), b2.fingerprint());
+    }
+
+    #[test]
+    fn verified_metadata_roundtrip_and_validation() {
+        let at = Timestamp::from_civil_utc(2025, 4, 2, 7, 0, 0, 0).unwrap();
+        let weight_id = WeightArtifactId::from_digest([0xab; 32]);
+        let book = Book::verified_metadata(
+            at,
+            vec![InstrumentId::new(10), InstrumentId::new(20)],
+            sample_markers(),
+            &weight_id,
+            &"e".repeat(64),
+        )
+        .unwrap();
+        book.validate_verified_metadata().unwrap();
+        assert_eq!(book.weights_artifact(), weight_id.as_str());
+        assert_eq!(book.neutral_rebalance_at(), Some(at));
+        assert_eq!(book.fingerprint().len(), 64);
+
+        // Blank signal fingerprint rejected.
+        assert!(matches!(
+            Book::verified_metadata(
+                at,
+                vec![InstrumentId::new(10)],
+                sample_markers(),
+                &weight_id,
+                "   ",
+            ),
+            Err(FeasibilityError::Declaration { .. })
+        ));
+    }
+
+    #[test]
+    fn no_intraday_reoptimization_entry_in_lib() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+        )
+        .unwrap();
+        assert!(!src.contains("optimize_day"));
+        assert!(!src.contains("intraday"));
     }
 }

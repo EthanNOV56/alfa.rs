@@ -5,10 +5,13 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use alfars_book::{
-    Book, NeutralOptInput, NeutralityInputs, NumericalQualityMarkers, OptProblemArtifact, OptRunId,
-    OptRunRequest, OptSolveEvidence, OptSolveOutput, Optimizer, SolveStatus, WeightArtifactId,
+use alfars_book::legacy::neutral_qp::{
+    NeutralOptInput, NeutralityInputs, OptProblemArtifact, OptResourcePlan, OptResourceUsage,
+    OptRunRequest, OptSolveEvidence, OptSolveOutput, derive_weight_artifact_id, optimize_neutral,
+    preflight_neutral_resource_plan,
 };
+use alfars_book::{Book, NumericalQualityMarkers, SolveStatus};
+use alfars_contracts::domain_ids::opt::{OptRunId, WeightArtifactId};
 use alfars_core::codec::canonical_json::canonical_json_exact_len;
 use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
 use alfars_core::time::{ResearchCutoff, VisibilityCtx};
@@ -220,12 +223,9 @@ pub(super) struct OptWeightArtifact {
 
 impl OptWeightArtifact {
     fn validate_owner(&self) -> Result<(), LabError> {
-        let expected = alfars_book::benchmark_neutral_qp::derive_weight_artifact_id(
-            &self.problem_fingerprint,
-            &self.asset_keys,
-            &self.weights,
-        )
-        .map_err(|error| opt_error("weight artifact identity", error))?;
+        let expected =
+            derive_weight_artifact_id(&self.problem_fingerprint, &self.asset_keys, &self.weights)
+                .map_err(|error| opt_error("weight artifact identity", error))?;
         if expected != self.id {
             return Err(LabError::Internal(
                 "Opt weight endpoint id does not match its complete payload".into(),
@@ -1269,7 +1269,7 @@ pub struct OptPreparation {
     pub(super) covariance_fingerprint: String,
     pub(super) style_fingerprint: String,
     pub(super) style_owners: Vec<OptStyleOwnerEndpoint>,
-    pub(super) resource_plan: alfars_book::OptResourcePlan,
+    pub(super) resource_plan: OptResourcePlan,
 }
 
 impl OptPreparation {
@@ -1393,7 +1393,7 @@ struct ResolvedOptInputs {
     covariance: alfars_risk::CovarianceView,
     styles: alfars_risk::StyleExposureView,
     style_owners: Vec<OptStyleOwnerEndpoint>,
-    resource_plan: alfars_book::OptResourcePlan,
+    resource_plan: OptResourcePlan,
     research_cutoff_micros: u64,
     research_scope_id: String,
     calendar_fingerprint: String,
@@ -1667,12 +1667,12 @@ impl AlfarsLab {
             .enumerate()
             .filter(|(index, value)| !universe.industries().industries()[..*index].contains(value))
             .count();
-        let resource_plan = alfars_book::preflight_neutral_resource_plan(
+        let resource_plan = preflight_neutral_resource_plan(
             request,
             n,
             group_count,
             industry_name_bytes,
-            alfars_book::OptResourceUsage {
+            OptResourceUsage {
                 sessions: returns.dates().len(),
                 source_owner_bytes,
             },
@@ -1813,15 +1813,14 @@ impl AlfarsLab {
             benchmark: resolved.universe.benchmark(),
             styles: &resolved.styles,
         };
-        let output = Optimizer::new()
-            .optimize_neutral(
-                &resolved.neutral,
-                previous_weights,
-                &resolved.covariance,
-                &neutrality,
-                &resolved.resource_plan,
-            )
-            .map_err(|error| opt_error("neutral Clarabel solve", error))?;
+        let output = optimize_neutral(
+            &resolved.neutral,
+            previous_weights,
+            &resolved.covariance,
+            &neutrality,
+            &resolved.resource_plan,
+        )
+        .map_err(|error| opt_error("neutral Clarabel solve", error))?;
         let weight_id = WeightArtifactId::parse(output.evidence().weight_content_id())
             .map_err(|error| opt_error("weight content id", error))?;
         let weight = OptWeightArtifact {
@@ -2476,8 +2475,16 @@ fn validate_opt_task_identity(
 #[cfg(test)]
 pub mod tests {
     use alfars_audit::{AuditEngine, SignerHandle};
-    use alfars_book::{
-        Book, NeutralityInputs, NumericalQualityMarkers, Optimizer, SolveStatus, WeightArtifactId,
+    use alfars_book::legacy::neutral_qp::{
+        ChinaStyleExposureDimension, ChinaStyleExposureSet, NeutralConstraintDeclaration,
+        NeutralObjectiveDeclaration, NeutralityInputs,
+    };
+    use alfars_book::{Book, ClarabelSolverDeclaration, NumericalQualityMarkers, SolveStatus};
+    use alfars_contracts::alpha::signal::{SignalArtifactRef, SignalValues};
+    use alfars_contracts::domain_ids::expr::FactorReleaseId;
+    use alfars_contracts::domain_ids::opt::WeightArtifactId;
+    use alfars_contracts::market::data_views::{
+        BenchmarkWeightView, DataViewError, IndustryMembershipView,
     };
     use alfars_core::ids::StorageHandle;
     use alfars_core::time::{FrozenClock, ResearchCutoff};
@@ -2624,19 +2631,184 @@ pub mod tests {
 
     #[test]
     fn opt_endpoint_payload_identity_rejects_tamper() {
-        let (input, covariance, industries, benchmark, styles) =
-            alfars_book::test_real_neutral_inputs(256 * 1024 * 1024);
+        struct SyntheticInd {
+            as_of: alfars_core::time::TradingDate,
+            asset_keys: Vec<u64>,
+            industries: Vec<String>,
+            fp: String,
+        }
+        impl IndustryMembershipView for SyntheticInd {
+            fn as_of(&self) -> alfars_core::time::TradingDate {
+                self.as_of
+            }
+            fn asset_keys(&self) -> &[u64] {
+                &self.asset_keys
+            }
+            fn industries(&self) -> &[String] {
+                &self.industries
+            }
+            fn fingerprint(&self) -> &str {
+                &self.fp
+            }
+            fn logical_owner_bytes(&self) -> Result<usize, DataViewError> {
+                Ok(512)
+            }
+            fn project_assets(
+                &self,
+                _keys: &[u64],
+            ) -> Result<Box<dyn IndustryMembershipView>, DataViewError> {
+                Err(DataViewError::new("unused"))
+            }
+        }
+        struct SyntheticBench {
+            trade_date: alfars_core::time::TradingDate,
+            asset_keys: Vec<u64>,
+            unit_weights: Vec<f64>,
+            fp: String,
+        }
+        impl BenchmarkWeightView for SyntheticBench {
+            fn trade_date(&self) -> alfars_core::time::TradingDate {
+                self.trade_date
+            }
+            fn asset_keys(&self) -> &[u64] {
+                &self.asset_keys
+            }
+            fn unit_weights(&self) -> &[f64] {
+                &self.unit_weights
+            }
+            fn fingerprint(&self) -> &str {
+                &self.fp
+            }
+            fn logical_owner_bytes(&self) -> Result<usize, DataViewError> {
+                Ok(512)
+            }
+        }
+        let at = alfars_core::time::Timestamp::from_civil_utc(2025, 4, 2, 7, 0, 0, 0).unwrap();
+        let day = at
+            .trading_date_in(alfars_core::time::MarketTz::AsiaShanghai)
+            .unwrap();
+        let asset_keys = vec![10, 20, 30, 40];
+        let n = asset_keys.len();
+        let industries = SyntheticInd {
+            as_of: day,
+            asset_keys: asset_keys.clone(),
+            industries: vec!["FIN".into(), "FIN".into(), "TECH".into(), "TECH".into()],
+            fp: "1".repeat(64),
+        };
+        let benchmark = SyntheticBench {
+            trade_date: day,
+            asset_keys: asset_keys.clone(),
+            unit_weights: vec![0.3, 0.2, 0.3, 0.2],
+            fp: "2".repeat(64),
+        };
+        let style_input = StyleExposureInput::from_owner_values(
+            day,
+            asset_keys.clone(),
+            vec!["size".into()],
+            vec![1.0, 2.0, 1.5, 2.5],
+            vec![true; n],
+            vec!["3".repeat(64)],
+            vec![alfars_risk::ExposurePreprocessDeclaration {
+                winsorize_quantile: None,
+                standardize: true,
+            }],
+        )
+        .unwrap();
+        let styles =
+            style_exposures(style_input, at, alfars_core::time::MarketTz::AsiaShanghai).unwrap();
+        let mut cov_data = vec![0.0; n * n];
+        for i in 0..n {
+            cov_data[i * n + i] = 0.04 + 0.005 * (i as f64);
+        }
+        let covariance = alfars_risk::CovarianceView {
+            model: alfars_risk::RiskModelId::new(83),
+            at,
+            covariance: alfars_risk::CovarianceMatrix::try_new(n, cov_data).unwrap(),
+            version: "4".repeat(64),
+            asset_keys: asset_keys.clone(),
+            declaration: alfars_risk::LedoitWolfDeclaration {
+                lookback_sessions: 20,
+                minimum_observations: 10,
+            },
+            input_fingerprint: "5".repeat(64),
+            shrinkage: 0.0,
+            producer_code_hash: "6".repeat(64),
+        };
+        let strat_fp = "a".repeat(64);
+        let request = OptRunRequest {
+            strat_fingerprint: strat_fp.clone(),
+            rebalance_at: at,
+            previous_run: None,
+            universe_name: "synthetic-4".into(),
+            return_dataset_name: "stock_1d".into(),
+            style_set: ChinaStyleExposureSet {
+                dimensions: vec![ChinaStyleExposureDimension {
+                    name: "size".into(),
+                    release_id: FactorReleaseId::parse("b".repeat(64)).unwrap(),
+                    preprocess: alfars_risk::ExposurePreprocessDeclaration {
+                        winsorize_quantile: None,
+                        standardize: true,
+                    },
+                }],
+            },
+            covariance: alfars_risk::LedoitWolfDeclaration {
+                lookback_sessions: 20,
+                minimum_observations: 10,
+            },
+            objective: NeutralObjectiveDeclaration {
+                risk_aversion: 1.0,
+                turnover_l2: 0.0,
+                regularization_l2: 1e-4,
+            },
+            solver: ClarabelSolverDeclaration {
+                tolerance: 1e-8,
+                max_iterations: 500,
+            },
+            constraints: NeutralConstraintDeclaration {
+                max_position: Some(0.5),
+                industry_neutral: true,
+                style_neutral: true,
+            },
+            max_task_allocation_bytes: 256 * 1024 * 1024,
+        };
+        let signal = SignalValues::new(
+            vec![day],
+            asset_keys
+                .iter()
+                .copied()
+                .map(alfars_core::ids::InstrumentId::new)
+                .collect(),
+            vec![0.05, -0.02, 0.03, -0.06],
+            vec![None; n],
+        )
+        .unwrap();
+        let input = NeutralOptInput::from_signal_ref(
+            &request,
+            SignalArtifactRef {
+                deterministic_fingerprint: &strat_fp,
+                signal: &signal,
+            },
+            &signal,
+        )
+        .unwrap();
         let neutrality = NeutralityInputs {
             industries: &industries,
             benchmark: &benchmark,
             styles: &styles,
         };
-        let resource_plan =
-            alfars_book::test_real_neutral_resource_plan(&input, &industries, &styles)
-                .expect("real direct resource plan");
-        let output = Optimizer::new()
-            .optimize_neutral(&input, None, &covariance, &neutrality, &resource_plan)
-            .expect("real PIT owner solve");
+        let resource_plan = preflight_neutral_resource_plan(
+            &request,
+            n,
+            2,
+            16,
+            OptResourceUsage {
+                sessions: 15,
+                source_owner_bytes: 2048,
+            },
+        )
+        .expect("synthetic direct resource plan");
+        let output = optimize_neutral(&input, None, &covariance, &neutrality, &resource_plan)
+            .expect("synthetic PIT owner solve");
         let at = covariance.at;
         let comparison = DiagEngine::new(&FrozenClock::new(at), ResearchCutoff::at(at))
             .opt_cmp(output.weights(), output.evidence(), &neutrality, 1e-8, None)

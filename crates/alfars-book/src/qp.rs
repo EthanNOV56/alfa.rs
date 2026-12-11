@@ -1,18 +1,13 @@
-//! Decoupled Clarabel Convex QP Risk-Model Optimizer (AF-023).
+//! Shared linearly constrained convex QP layer (`clarabel`) and Research QP solver (ADR-013).
 //!
-//! Asset-agnostic single-section Clarabel conic/QP solver supporting both
-//! `LongOnly` (`sum w = target_sum`, `lb <= w <= ub`) and `MarketNeutral`
-//! (`sum w = target_sum`, `||w||_1 <= gross_limit`) portfolios, optional
-//! covariance risk aversion (`none` / `diagonal` / dense `ledoit_wolf`),
-//! L2 regularization, L1 turnover penalty (via epigraph `u >= |w - w_prev|`),
-//! L2 turnover penalty, hard 1-way turnover cap (`0.5 * sum u <= cap`),
-//! group caps or exact group neutrality, and arbitrary continuous style
-//! exposures with exact neutrality or box tolerance bands.
+//! Sole workspace integration point for `clarabel` interior-point settings and solves.
+//! Every formulation uses strictly `ZeroConeT` (equalities) and `NonnegativeConeT`
+//! (inequalities) — zero `SecondOrderConeT` cones.
 //!
-//! Objective convention (exact 1/2 scaling, matching KKT when `covariance=None`):
+//! Research QP objective convention (exact 1/2 scaling, matching KKT when `covariance=None`):
 //! ```text
-//! min  (risk_aversion / 2) * w^T Sigma w
-//!    + (regularization_l2 / 2) * ||w||_2^2
+//! min  (risk_aversion / 2) * (w - w_b)^T Sigma (w - w_b)
+//!    + (regularization_l2 / 2) * ||w - w_b||_2^2
 //!    + (turnover_l2 / 2) * ||w - w_prev||_2^2
 //!    - alpha^T w
 //!    + turnover_l1 * ||w - w_prev||_1
@@ -22,12 +17,184 @@ use std::collections::BTreeMap;
 
 use clarabel::algebra::CscMatrix;
 use clarabel::solver::{
-    DefaultSettingsBuilder, DefaultSolver, IPSolver, NonnegativeConeT, SolverStatus, ZeroConeT,
+    DefaultSettings, DefaultSettingsBuilder, DefaultSolver, IPSolver, NonnegativeConeT,
+    SolverStatus, SupportedConeT, ZeroConeT,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::error::FeasibilityError;
-use crate::kkt::enforce_min_pos_weight_active_set;
-use crate::numerics::{BOX_BOUND_TOL, safe_clamp};
+use crate::kkt::{DustEnforcementContext, enforce_min_pos_weight_active_set};
+use crate::numerics::{BOX_BOUND_TOL, project_box_simplex};
+
+/// Validated Clarabel interior-point linearly constrained convex QP solver settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClarabelSolverDeclaration {
+    pub tolerance: f64,
+    pub max_iterations: usize,
+}
+
+impl ClarabelSolverDeclaration {
+    /// Reject non-finite `tolerance`, `tolerance <= 0.0`, `tolerance > 1e-4`,
+    /// `max_iterations == 0`, or `max_iterations > 1_000_000`.
+    pub fn validate(&self) -> Result<(), FeasibilityError> {
+        if !self.tolerance.is_finite()
+            || self.tolerance <= 0.0
+            || self.tolerance > 1e-4
+            || self.max_iterations == 0
+            || self.max_iterations > 1_000_000
+        {
+            return Err(FeasibilityError::Declaration {
+                reason: "Clarabel tolerance/iteration declaration is outside the closed range"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Optional pre-solve symbolic KKT/factorization fill-bound assertion (used by `controls`
+/// after `amd::order` preflight to verify Clarabel's QDLDL pattern before interior-point iterations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SparseFactorCheck {
+    pub(crate) expected_kkt_entries: usize,
+    pub(crate) max_factor_entries: usize,
+}
+
+/// Unified settings builder parameters for single-threaded deterministic QDLDL Clarabel solves.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LinearQpSettings {
+    pub(crate) max_iterations: u32,
+    pub(crate) tol_feas: f64,
+    pub(crate) tol_gap_abs: f64,
+    pub(crate) tol_gap_rel: f64,
+    pub(crate) presolve_enable: Option<bool>,
+    pub(crate) input_sparse_dropzeros: Option<bool>,
+    pub(crate) static_regularization_constant: Option<f64>,
+}
+
+impl LinearQpSettings {
+    /// Standard deterministic single-threaded QDLDL profile (`solve_research_qp` and `legacy::neutral_qp`).
+    pub(crate) fn standard(tolerance: f64, max_iterations: usize) -> Self {
+        Self {
+            max_iterations: max_iterations as u32,
+            tol_feas: tolerance,
+            tol_gap_abs: tolerance,
+            tol_gap_rel: tolerance,
+            presolve_enable: None,
+            input_sparse_dropzeros: None,
+            static_regularization_constant: None,
+        }
+    }
+
+    /// Build a validated `DefaultSettings<f64>` (`verbose = false`, `max_threads = 1`, `qdldl`).
+    pub(crate) fn build(self) -> Result<DefaultSettings<f64>, FeasibilityError> {
+        let mut builder = DefaultSettingsBuilder::<f64>::default();
+        builder
+            .max_iter(self.max_iterations)
+            .verbose(false)
+            .tol_feas(self.tol_feas)
+            .tol_gap_abs(self.tol_gap_abs)
+            .tol_gap_rel(self.tol_gap_rel)
+            .max_threads(1)
+            .direct_solve_method("qdldl".to_string());
+        if let Some(presolve) = self.presolve_enable {
+            builder.presolve_enable(presolve);
+        }
+        if let Some(dropzeros) = self.input_sparse_dropzeros {
+            builder.input_sparse_dropzeros(dropzeros);
+        }
+        if let Some(reg) = self.static_regularization_constant {
+            builder.static_regularization_constant(reg);
+        }
+        builder
+            .build()
+            .map_err(|error| FeasibilityError::Declaration {
+                reason: format!("Clarabel settings rejected: {error}"),
+            })
+    }
+}
+
+/// Assemble a column-sorted Clarabel CSC matrix from column-wise `(row, val)` entries,
+/// dropping exact `0.0` entries.
+pub(crate) fn build_csc(
+    nrows: usize,
+    ncols: usize,
+    cols: Vec<Vec<(usize, f64)>>,
+) -> CscMatrix<f64> {
+    let mut colptr = Vec::with_capacity(ncols + 1);
+    let total_nnz: usize = cols.iter().map(Vec::len).sum();
+    let mut rowval = Vec::with_capacity(total_nnz);
+    let mut nzval = Vec::with_capacity(total_nnz);
+    colptr.push(0);
+    for mut entries in cols {
+        entries.sort_by_key(|(r, _)| *r);
+        for (r, v) in entries {
+            if v != 0.0 {
+                rowval.push(r);
+                nzval.push(v);
+            }
+        }
+        colptr.push(rowval.len());
+    }
+    CscMatrix::new(nrows, ncols, colptr, rowval, nzval)
+}
+
+/// Construct linear cone list strictly from `ZeroConeT` (equalities) and `NonnegativeConeT`
+/// (inequalities). Never emits `SecondOrderConeT`.
+pub(crate) fn build_linear_cones(eq_rows: usize, ineq_rows: usize) -> Vec<SupportedConeT<f64>> {
+    let mut cones = Vec::with_capacity(usize::from(eq_rows > 0) + usize::from(ineq_rows > 0));
+    if eq_rows > 0 {
+        cones.push(ZeroConeT(eq_rows));
+    }
+    if ineq_rows > 0 {
+        cones.push(NonnegativeConeT(ineq_rows));
+    }
+    cones
+}
+
+/// Raw Clarabel interior-point outcome returned by `solve_linear_qp`.
+pub(crate) struct LinearQpSolveOutput {
+    pub(crate) x: Vec<f64>,
+    pub(crate) status: SolverStatus,
+    pub(crate) iterations: usize,
+    pub(crate) r_prim: f64,
+    pub(crate) r_dual: f64,
+}
+
+/// Construct `DefaultSolver`, enforce optional `SparseFactorCheck` against `solver.info.linsolver`,
+/// run `solver.solve()`, and return the raw primal solution and diagnostics.
+pub(crate) fn solve_linear_qp(
+    p: &CscMatrix<f64>,
+    q: &[f64],
+    a: &CscMatrix<f64>,
+    b: &[f64],
+    cones: &[SupportedConeT<f64>],
+    settings: DefaultSettings<f64>,
+    factor_check: Option<SparseFactorCheck>,
+) -> Result<LinearQpSolveOutput, FeasibilityError> {
+    let mut solver = DefaultSolver::new(p, q, a, b, cones, settings).map_err(|error| {
+        FeasibilityError::InfeasibleSet {
+            reason: format!("Clarabel construction failed: {error}"),
+        }
+    })?;
+    if let Some(check) = factor_check
+        && (solver.info.linsolver.nnzA != check.expected_kkt_entries
+            || solver.info.linsolver.nnzL > check.max_factor_entries)
+    {
+        return Err(FeasibilityError::Declaration {
+            reason: "projected Opt factorization disagrees with compact preflight".into(),
+        });
+    }
+    solver.solve();
+    Ok(LinearQpSolveOutput {
+        x: solver.solution.x,
+        status: solver.solution.status,
+        iterations: solver.solution.iterations as usize,
+        r_prim: solver.solution.r_prim,
+        r_dual: solver.solution.r_dual,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResearchQpMode {
@@ -129,74 +296,6 @@ pub struct ResearchQpSolution {
     pub status: String,
     pub iterations: usize,
     pub max_constraint_residual: f64,
-}
-
-/// Exact Euclidean projection onto `{w : lb <= w <= ub, sum(w) == target_sum}`
-/// via water-filling bisection on dual multiplier `nu`: `w_i(nu) = clamp(w0_i - nu, lb_i, ub_i)`.
-fn project_bounded_simplex(w: &mut [f64], lb: &[f64], ub: &[f64], target_sum: f64) {
-    if w.is_empty() {
-        return;
-    }
-    let lb_sum: f64 = lb.iter().sum();
-    let ub_sum: f64 = ub.iter().sum();
-    if target_sum <= lb_sum {
-        for (wi, &lbi) in w.iter_mut().zip(lb) {
-            *wi = if lbi == 0.0 { 0.0 } else { lbi };
-        }
-        return;
-    }
-    if target_sum >= ub_sum {
-        for (wi, &ubi) in w.iter_mut().zip(ub) {
-            *wi = if ubi == 0.0 { 0.0 } else { ubi };
-        }
-        return;
-    }
-    let mut nu_lo = f64::INFINITY;
-    let mut nu_hi = f64::NEG_INFINITY;
-    for ((&wi, &lbi), &ubi) in w.iter().zip(lb).zip(ub) {
-        nu_lo = nu_lo.min(wi - ubi);
-        nu_hi = nu_hi.max(wi - lbi);
-    }
-    nu_lo -= 1.0;
-    nu_hi += 1.0;
-
-    for _ in 0..80 {
-        let nu_mid = 0.5 * (nu_lo + nu_hi);
-        let mut s = 0.0_f64;
-        for ((&wi, &lbi), &ubi) in w.iter().zip(lb).zip(ub) {
-            s += safe_clamp(wi - nu_mid, lbi, ubi);
-        }
-        if s > target_sum {
-            nu_lo = nu_mid;
-        } else {
-            nu_hi = nu_mid;
-        }
-    }
-    let nu = 0.5 * (nu_lo + nu_hi);
-    for ((wi, &lbi), &ubi) in w.iter_mut().zip(lb).zip(ub) {
-        let v = safe_clamp(*wi - nu, lbi, ubi);
-        *wi = if v == 0.0 { 0.0 } else { v };
-    }
-}
-
-/// Helper to assemble a Clarabel CSC matrix from column-sorted `(row, col, val)` triplets.
-fn build_csc(nrows: usize, ncols: usize, cols: Vec<Vec<(usize, f64)>>) -> CscMatrix<f64> {
-    let mut colptr = Vec::with_capacity(ncols + 1);
-    let total_nnz: usize = cols.iter().map(Vec::len).sum();
-    let mut rowval = Vec::with_capacity(total_nnz);
-    let mut nzval = Vec::with_capacity(total_nnz);
-    colptr.push(0);
-    for mut entries in cols {
-        entries.sort_by_key(|(r, _)| *r);
-        for (r, v) in entries {
-            if v != 0.0 {
-                rowval.push(r);
-                nzval.push(v);
-            }
-        }
-        colptr.push(rowval.len());
-    }
-    CscMatrix::new(nrows, ncols, colptr, rowval, nzval)
 }
 
 fn compute_qp_max_residual(
@@ -634,38 +733,11 @@ fn solve_research_qp_once(
     let ineq_rows = b.len() - eq_rows;
     let total_rows = b.len();
     let a_mat = build_csc(total_rows, n_vars, a_cols);
+    let cones = build_linear_cones(eq_rows, ineq_rows);
+    let settings = LinearQpSettings::standard(prob.solver_tol, prob.solver_max_iter).build()?;
 
-    let mut cones = Vec::new();
-    if eq_rows > 0 {
-        cones.push(ZeroConeT(eq_rows));
-    }
-    if ineq_rows > 0 {
-        cones.push(NonnegativeConeT(ineq_rows));
-    }
-
-    let settings = DefaultSettingsBuilder::<f64>::default()
-        .max_iter(prob.solver_max_iter as u32)
-        .verbose(false)
-        .tol_feas(prob.solver_tol)
-        .tol_gap_abs(prob.solver_tol)
-        .tol_gap_rel(prob.solver_tol)
-        .max_threads(1)
-        .direct_solve_method("qdldl".to_string())
-        .build()
-        .map_err(|e| FeasibilityError::Declaration {
-            reason: format!("Clarabel settings rejected: {e}"),
-        })?;
-
-    let mut solver = DefaultSolver::new(&p_mat, &q, &a_mat, &b, &cones, settings).map_err(|e| {
-        FeasibilityError::InfeasibleSet {
-            reason: format!(
-                "Clarabel construction failed (n_assets={n}, eq_rows={eq_rows}, ineq_rows={ineq_rows}): {e}"
-            ),
-        }
-    })?;
-    solver.solve();
-
-    let status = solver.solution.status;
+    let solved = solve_linear_qp(&p_mat, &q, &a_mat, &b, &cones, settings, None)?;
+    let status = solved.status;
     let acceptable = matches!(status, SolverStatus::Solved | SolverStatus::AlmostSolved);
     if !acceptable {
         return Err(FeasibilityError::InfeasibleSet {
@@ -676,8 +748,7 @@ fn solve_research_qp_once(
         });
     }
 
-    let weights = solver
-        .solution
+    let weights = solved
         .x
         .get(..n)
         .ok_or_else(|| FeasibilityError::InfeasibleSet {
@@ -689,7 +760,7 @@ fn solve_research_qp_once(
             reason: "Clarabel QP returned non-finite weights".into(),
         });
     }
-    Ok((weights, status, solver.solution.iterations as usize))
+    Ok((weights, status, solved.iterations))
 }
 
 pub fn solve_research_qp(
@@ -942,27 +1013,26 @@ pub fn solve_research_qp(
             None
         };
         let group_ctx = group_caps.as_deref().map(|caps| (g_pos.as_slice(), caps));
-
-        weights = enforce_min_pos_weight_active_set(
-            weights,
-            prob.alpha,
-            prob.h_prev,
-            &eff_lb,
-            &ub_safe,
+        let dust_ctx = DustEnforcementContext {
+            alpha: prob.alpha,
+            h_prev: prob.h_prev,
+            orig_lb: &eff_lb,
+            orig_ub: &ub_safe,
             group_ctx,
-            prob.regularization_l2 + prob.turnover_l2,
-            prob.turnover_l1,
-            prob.min_pos_weight,
-            prob.target_sum,
-            prob.max_turnover_1way,
-            &mut |cur_lb, cur_ub| {
-                let (w_next, st_next, iters_next) =
-                    solve_research_qp_once(prob, cur_lb, cur_ub, &group_members)?;
-                status = st_next;
-                total_iters += iters_next;
-                Ok(w_next)
-            },
-        );
+            gamma: prob.regularization_l2 + prob.turnover_l2,
+            lam_tc: prob.turnover_l1,
+            min_pos_weight: prob.min_pos_weight,
+            target_sum: prob.target_sum,
+            max_turnover_1way: prob.max_turnover_1way,
+        };
+
+        weights = enforce_min_pos_weight_active_set(weights, &dust_ctx, &mut |cur_lb, cur_ub| {
+            let (w_next, st_next, iters_next) =
+                solve_research_qp_once(prob, cur_lb, cur_ub, &group_members)?;
+            status = st_next;
+            total_iters += iters_next;
+            Ok(w_next)
+        });
     }
 
     let clamp_tol = (10.0 * prob.solver_tol).max(1e-9);
@@ -1015,7 +1085,7 @@ pub fn solve_research_qp(
                     .iter()
                     .map(|&i| proj_ub.get(i).copied().unwrap_or(0.0))
                     .collect();
-                project_bounded_simplex(&mut gw, &glb, &gub, g_target);
+                project_box_simplex(&mut gw, &glb, &gub, g_target);
                 for (&i, wv) in members.iter().zip(gw) {
                     if let Some(slot) = weights.get_mut(i) {
                         *slot = wv;
@@ -1023,7 +1093,7 @@ pub fn solve_research_qp(
                 }
             }
         } else {
-            project_bounded_simplex(&mut weights, &eff_lb, &proj_ub, prob.target_sum);
+            project_box_simplex(&mut weights, &eff_lb, &proj_ub, prob.target_sum);
         }
     }
 
@@ -1074,6 +1144,42 @@ pub fn solve_research_qp(
 mod tests {
     use super::*;
     use crate::kkt::{KktSolveParams, solve_kkt_section, solve_l1_capped_simplex};
+
+    #[test]
+    fn clarabel_solver_declaration_validation() {
+        assert!(
+            ClarabelSolverDeclaration {
+                tolerance: 1e-8,
+                max_iterations: 500,
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            ClarabelSolverDeclaration {
+                tolerance: 0.0,
+                max_iterations: 500,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ClarabelSolverDeclaration {
+                tolerance: 1e-3,
+                max_iterations: 500,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ClarabelSolverDeclaration {
+                tolerance: 1e-8,
+                max_iterations: 0,
+            }
+            .validate()
+            .is_err()
+        );
+    }
 
     #[test]
     fn qp_and_kkt_solve_exact_same_convex_program() {
@@ -1401,8 +1507,6 @@ mod tests {
 
     #[test]
     fn qp_af116_long_only_strictly_nonnegative_and_simplex_respects_ub() {
-        // Strong negative alphas force many assets onto the lb=0 boundary where
-        // interior-point solvers normally emit `-1e-11` / `-1e-9` epsilon dust.
         let n = 40;
         let alpha: Vec<f64> = (0..n)
             .map(|i| if i < 10 { 3.0 + 0.1 * (i as f64) } else { -5.0 })
@@ -1444,7 +1548,6 @@ mod tests {
         let ub = vec![0.2; n];
         let diag = vec![0.04; n];
 
-        // Case 1: provably zero-optimal market-neutral short-circuits directly without Clarabel
         let sol = solve_research_qp(&ResearchQpProblem {
             mode: ResearchQpMode::MarketNeutral,
             alpha: &alpha,
@@ -1463,8 +1566,6 @@ mod tests {
         assert_eq!(sol.weights, vec![0.0; n]);
         assert_eq!(sol.max_constraint_residual, 0.0);
 
-        // Case 2: nonzero h_prev with zero turnover penalty and zero alpha -> Clarabel runs,
-        // post-solve dust clamping snaps residual ~1e-11 noise to exact 0.0
         let h_prev_nz: Vec<f64> = (0..n)
             .map(|i| if i % 2 == 0 { 0.05 } else { -0.05 })
             .collect();
@@ -1495,13 +1596,11 @@ mod tests {
         let h_prev = [0.0; 5];
         let lb = [0.0; 5];
         let ub = [0.5; 5];
-        // Correlated dense PD covariance
         let mut sigma = vec![0.01; n * n];
         for i in 0..n {
             sigma[i * n + i] = 0.04 + 0.01 * (i as f64);
         }
 
-        // With alpha = 0 and active_risk = true (Dense covariance), unique global minimizer is w == wb!
         let sol_dense = solve_research_qp(&ResearchQpProblem {
             mode: ResearchQpMode::LongOnly,
             alpha: &alpha_zero,
@@ -1526,7 +1625,6 @@ mod tests {
             );
         }
 
-        // Same for Diagonal and None covariances
         let diag = [0.04, 0.05, 0.06, 0.07, 0.08];
         let sol_diag = solve_research_qp(&ResearchQpProblem {
             mode: ResearchQpMode::LongOnly,
@@ -1566,7 +1664,6 @@ mod tests {
             assert!((sol_none.weights[i] - wb[i]).abs() < 1e-6);
         }
 
-        // Strong alpha with max_active_weight = 0.05 strictly caps |w_i - wb_i| <= 0.05
         let alpha_strong = [5.0, -5.0, 4.0, -4.0, 2.0];
         let sol_capped = solve_research_qp(&ResearchQpProblem {
             mode: ResearchQpMode::LongOnly,
@@ -1593,8 +1690,7 @@ mod tests {
             );
         }
 
-        // Infeasible active weight bounds fail cleanly with InfeasibleSet
-        let tight_ub = [0.20, 0.5, 0.5, 0.5, 0.5]; // wb[0]=0.35, delta=0.05 -> eff_lb=0.30 > ub=0.20
+        let tight_ub = [0.20, 0.5, 0.5, 0.5, 0.5];
         let err = solve_research_qp(&ResearchQpProblem {
             mode: ResearchQpMode::LongOnly,
             alpha: &alpha_strong,
@@ -1614,7 +1710,6 @@ mod tests {
 
     #[test]
     fn qp_af129_signed_directional_unconstrained_and_net_bounds() {
-        // 1-asset directional CTA: positive alpha -> +1.0, negative alpha -> -1.0
         let sol_long = solve_research_qp(&ResearchQpProblem {
             mode: ResearchQpMode::MarketNeutral,
             alpha: &[10.0],
@@ -1649,7 +1744,6 @@ mod tests {
         .unwrap();
         assert!((sol_short.weights[0] + 1.0).abs() < 1e-6);
 
-        // N-asset all-positive CTA with net_bounds = Some((-0.3, 0.4)) and gross_limit = 1.0
         let n = 6;
         let alpha = vec![4.0; n];
         let h_prev = vec![0.0; n];

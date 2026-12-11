@@ -222,7 +222,7 @@ impl PyExposurePreprocessDeclaration {
 #[pyclass(name = "ChinaStyleExposureDimension", from_py_object)]
 #[derive(Clone)]
 pub struct PyChinaStyleExposureDimension {
-    pub(super) inner: alfars_book::ChinaStyleExposureDimension,
+    pub(super) inner: alfars_book::legacy::neutral_qp::ChinaStyleExposureDimension,
 }
 
 #[pymethods]
@@ -236,7 +236,7 @@ impl PyChinaStyleExposureDimension {
         let release_id = alfars_contracts::domain_ids::expr::FactorReleaseId::parse(&release_id)
             .map_err(|error| PyValueError::new_err(format!("release id invalid: {error:?}")))?;
         Ok(Self {
-            inner: alfars_book::ChinaStyleExposureDimension {
+            inner: alfars_book::legacy::neutral_qp::ChinaStyleExposureDimension {
                 name,
                 release_id,
                 preprocess: preprocess.inner,
@@ -264,7 +264,7 @@ impl PyChinaStyleExposureDimension {
 #[pyclass(name = "ChinaStyleExposureSet", from_py_object)]
 #[derive(Clone)]
 pub struct PyChinaStyleExposureSet {
-    pub(super) inner: alfars_book::ChinaStyleExposureSet,
+    pub(super) inner: alfars_book::legacy::neutral_qp::ChinaStyleExposureSet,
 }
 
 #[pymethods]
@@ -272,7 +272,7 @@ impl PyChinaStyleExposureSet {
     #[new]
     fn new(dimensions: Vec<PyChinaStyleExposureDimension>) -> Self {
         Self {
-            inner: alfars_book::ChinaStyleExposureSet {
+            inner: alfars_book::legacy::neutral_qp::ChinaStyleExposureSet {
                 dimensions: dimensions.into_iter().map(|value| value.inner).collect(),
             },
         }
@@ -327,7 +327,7 @@ impl PyLedoitWolfDeclaration {
 #[pyclass(name = "NeutralObjectiveDeclaration", from_py_object)]
 #[derive(Clone)]
 pub struct PyNeutralObjectiveDeclaration {
-    pub(super) inner: alfars_book::NeutralObjectiveDeclaration,
+    pub(super) inner: alfars_book::legacy::neutral_qp::NeutralObjectiveDeclaration,
 }
 
 #[pymethods]
@@ -335,7 +335,7 @@ impl PyNeutralObjectiveDeclaration {
     #[new]
     fn new(risk_aversion: f64, turnover_l2: f64, regularization_l2: f64) -> Self {
         Self {
-            inner: alfars_book::NeutralObjectiveDeclaration {
+            inner: alfars_book::legacy::neutral_qp::NeutralObjectiveDeclaration {
                 risk_aversion,
                 turnover_l2,
                 regularization_l2,
@@ -388,7 +388,7 @@ impl PyClarabelSolverDeclaration {
 #[pyclass(name = "NeutralConstraintDeclaration", from_py_object)]
 #[derive(Clone)]
 pub struct PyNeutralConstraintDeclaration {
-    pub(super) inner: alfars_book::NeutralConstraintDeclaration,
+    pub(super) inner: alfars_book::legacy::neutral_qp::NeutralConstraintDeclaration,
 }
 
 #[pymethods]
@@ -397,7 +397,7 @@ impl PyNeutralConstraintDeclaration {
     #[pyo3(signature = (max_position=None, industry_neutral=true, style_neutral=true))]
     fn new(max_position: Option<f64>, industry_neutral: bool, style_neutral: bool) -> Self {
         Self {
-            inner: alfars_book::NeutralConstraintDeclaration {
+            inner: alfars_book::legacy::neutral_qp::NeutralConstraintDeclaration {
                 max_position,
                 industry_neutral,
                 style_neutral,
@@ -422,7 +422,7 @@ impl PyNeutralConstraintDeclaration {
 #[pyclass(name = "OptimizeConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyOptimizeConfig {
-    pub(super) inner: alfars_book::OptRunRequest,
+    pub(super) inner: alfars_book::legacy::neutral_qp::OptRunRequest,
 }
 
 #[pymethods]
@@ -447,10 +447,10 @@ impl PyOptimizeConfig {
         max_task_allocation_bytes: usize,
     ) -> PyResult<Self> {
         let previous_run = previous_run_id
-            .map(|value| alfars_book::OptRunId::parse(&value))
+            .map(|value| alfars_contracts::domain_ids::opt::OptRunId::parse(&value))
             .transpose()
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let inner = alfars_book::OptRunRequest {
+        let inner = alfars_book::legacy::neutral_qp::OptRunRequest {
             strat_fingerprint,
             rebalance_at: ts_from_py(rebalance_at)?,
             previous_run,

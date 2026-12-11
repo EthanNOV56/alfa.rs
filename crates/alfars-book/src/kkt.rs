@@ -45,6 +45,19 @@ impl Default for KktSolveParams {
     }
 }
 
+/// Pre-validated inputs for zero-allocation safeguarded exact-Newton / bisection simplex solve.
+struct SimplexProblem<'a> {
+    alpha: &'a [f64],
+    h_prev: &'a [f64],
+    lb: &'a [f64],
+    ub_safe: &'a [f64],
+    sum_lb: f64,
+    sum_ub: f64,
+    gamma: f64,
+    lam_tc: f64,
+    target_sum: f64,
+}
+
 /// Inner zero-allocation safeguarded exact-Newton / bisection solver on pre-validated bounds.
 ///
 /// Exploits the fact that `S(nu) = sum_i clamp(prox((alpha_i + nu) / gamma), lb_i, ub_i)`
@@ -53,20 +66,22 @@ impl Default for KktSolveParams {
 /// When `nu_hint` is warm-started from a prior dual-ascent iterate, converges to
 /// `|S(nu) - target_sum| <= 1e-13` in 1–4 iterations while guaranteeing global convergence.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn solve_l1_capped_simplex_into(
-    alpha: &[f64],
-    h_prev: &[f64],
-    lb: &[f64],
-    ub_safe: &[f64],
-    sum_lb: f64,
-    sum_ub: f64,
-    gamma: f64,
-    lam_tc: f64,
-    target_sum: f64,
+    prob: &SimplexProblem<'_>,
     nu_hint: Option<f64>,
     out: &mut [f64],
 ) -> f64 {
+    let SimplexProblem {
+        alpha,
+        h_prev,
+        lb,
+        ub_safe,
+        sum_lb,
+        sum_ub,
+        gamma,
+        lam_tc,
+        target_sum,
+    } = *prob;
     let n = alpha.len();
     if n == 0 {
         return 0.0;
@@ -244,9 +259,18 @@ pub fn solve_l1_capped_simplex(
     }
 
     let mut out = vec![0.0_f64; n];
-    solve_l1_capped_simplex_into(
-        alpha, h_prev, lb, &ub_safe, sum_lb, sum_ub, gamma, lam_tc, target_sum, None, &mut out,
-    );
+    let prob = SimplexProblem {
+        alpha,
+        h_prev,
+        lb,
+        ub_safe: &ub_safe,
+        sum_lb,
+        sum_ub,
+        gamma,
+        lam_tc,
+        target_sum,
+    };
+    solve_l1_capped_simplex_into(&prob, None, &mut out);
     Ok(out)
 }
 
@@ -437,19 +461,18 @@ pub fn solve_kkt_section(
             }
 
             let mut h = vec![0.0_f64; n];
-            let mut nu_hint = Some(solve_l1_capped_simplex_into(
+            let base_prob = SimplexProblem {
                 alpha,
                 h_prev,
-                cur_lb,
-                &ub_safe,
+                lb: cur_lb,
+                ub_safe: &ub_safe,
                 sum_lb,
                 sum_ub,
-                params.gamma,
-                eff_lam_tc,
-                params.target_sum,
-                None,
-                &mut h,
-            ));
+                gamma: params.gamma,
+                lam_tc: eff_lam_tc,
+                target_sum: params.target_sum,
+            };
+            let mut nu_hint = Some(solve_l1_capped_simplex_into(&base_prob, None, &mut h));
             if !has_group_cap {
                 return Ok(h);
             }
@@ -523,19 +546,18 @@ pub fn solve_kkt_section(
                 for i in 0..n {
                     adj_alpha[i] = alpha[i] - mu[g_pos[i]];
                 }
-                nu_hint = Some(solve_l1_capped_simplex_into(
-                    &adj_alpha,
+                let adj_prob = SimplexProblem {
+                    alpha: &adj_alpha,
                     h_prev,
-                    cur_lb,
-                    &ub_safe,
+                    lb: cur_lb,
+                    ub_safe: &ub_safe,
                     sum_lb,
                     sum_ub,
-                    params.gamma,
-                    eff_lam_tc,
-                    params.target_sum,
-                    nu_hint,
-                    &mut h,
-                ));
+                    gamma: params.gamma,
+                    lam_tc: eff_lam_tc,
+                    target_sum: params.target_sum,
+                };
+                nu_hint = Some(solve_l1_capped_simplex_into(&adj_prob, nu_hint, &mut h));
             }
 
             ind_sums.fill(0.0);
@@ -622,20 +644,21 @@ pub fn solve_kkt_section(
         let eff_max_to = params
             .max_turnover_1way
             .map(|cap| cap.max(turnover_1way(&h)));
-        h = enforce_min_pos_weight_active_set(
-            h,
+        let dust_ctx = DustEnforcementContext {
             alpha,
             h_prev,
-            lb,
-            &ub_orig_safe,
+            orig_lb: lb,
+            orig_ub: &ub_orig_safe,
             group_ctx,
-            params.gamma,
-            params.lam_tc,
-            params.min_pos_weight,
-            params.target_sum,
-            eff_max_to,
-            &mut |cur_lb, cur_ub| solve_with_caps_bounds(cur_lb, cur_ub),
-        );
+            gamma: params.gamma,
+            lam_tc: params.lam_tc,
+            min_pos_weight: params.min_pos_weight,
+            target_sum: params.target_sum,
+            max_turnover_1way: eff_max_to,
+        };
+        h = enforce_min_pos_weight_active_set(h, &dust_ctx, &mut |cur_lb, cur_ub| {
+            solve_with_caps_bounds(cur_lb, cur_ub)
+        });
     }
 
     Ok(h)
@@ -643,20 +666,29 @@ pub fn solve_kkt_section(
 
 const DUST_ZERO_EPS: f64 = 1e-9;
 
+/// Shared context for iterative active-set minimum-position dust elimination and discrete fallback.
+pub(crate) struct DustEnforcementContext<'a> {
+    pub(crate) alpha: &'a [f64],
+    pub(crate) h_prev: &'a [f64],
+    pub(crate) orig_lb: &'a [f64],
+    pub(crate) orig_ub: &'a [f64],
+    pub(crate) group_ctx: Option<(&'a [usize], &'a [f64])>,
+    pub(crate) gamma: f64,
+    pub(crate) lam_tc: f64,
+    pub(crate) min_pos_weight: f64,
+    pub(crate) target_sum: f64,
+    pub(crate) max_turnover_1way: Option<f64>,
+}
+
 /// Returns true if any non-lower-bound-locked asset has weight in `(1e-9, min_pos_weight - 1e-9)`.
-pub(crate) fn has_dust_entries(h: &[f64], orig_lb: &[f64], min_pos_weight: f64) -> bool {
+fn has_dust_entries(h: &[f64], orig_lb: &[f64], min_pos_weight: f64) -> bool {
     h.iter().zip(orig_lb).any(|(&w, &l)| {
         w > DUST_ZERO_EPS && w < min_pos_weight - DUST_ZERO_EPS && l < DUST_ZERO_EPS
     })
 }
 
 /// Zero out sub-`1e-9` numerical noise on non-locked assets without creating dust.
-pub(crate) fn clean_numerical_zero_specks(
-    h: &mut [f64],
-    orig_lb: &[f64],
-    orig_ub: &[f64],
-    target_sum: f64,
-) {
+fn clean_numerical_zero_specks(h: &mut [f64], orig_lb: &[f64], orig_ub: &[f64], target_sum: f64) {
     let mut dropped = 0.0_f64;
     for (hi, &lb_i) in h.iter_mut().zip(orig_lb) {
         if lb_i <= DUST_ZERO_EPS && *hi <= DUST_ZERO_EPS {
@@ -688,24 +720,25 @@ pub(crate) fn clean_numerical_zero_specks(
 
 /// Iterative active-set fixed-point dust elimination (up to 16 rounds) followed by
 /// deterministic discrete worst-alpha turnover-budgeted fallback when needed (AF-059).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn enforce_min_pos_weight_active_set<F>(
     initial_h: Vec<f64>,
-    alpha: &[f64],
-    h_prev: &[f64],
-    orig_lb: &[f64],
-    orig_ub: &[f64],
-    group_ctx: Option<(&[usize], &[f64])>,
-    gamma: f64,
-    lam_tc: f64,
-    min_pos_weight: f64,
-    target_sum: f64,
-    max_turnover_1way: Option<f64>,
+    ctx: &DustEnforcementContext<'_>,
     solve_bounds: &mut F,
 ) -> Vec<f64>
 where
     F: FnMut(&[f64], &[f64]) -> Result<Vec<f64>, FeasibilityError>,
 {
+    let DustEnforcementContext {
+        alpha,
+        h_prev,
+        orig_lb,
+        orig_ub,
+        group_ctx,
+        min_pos_weight,
+        target_sum,
+        max_turnover_1way,
+        ..
+    } = *ctx;
     let n = alpha.len();
     let turnover_1way = |w: &[f64]| -> f64 {
         0.5 * w
@@ -869,18 +902,7 @@ where
     }
 
     // Deterministic discrete worst-alpha turnover-budgeted fallback (anti-cash-death-spiral).
-    let mut w = discrete_dust_free_fallback(
-        alpha,
-        h_prev,
-        orig_lb,
-        orig_ub,
-        group_ctx,
-        gamma,
-        lam_tc,
-        min_pos_weight,
-        target_sum,
-        max_turnover_1way,
-    );
+    let mut w = discrete_dust_free_fallback(ctx);
     clean_numerical_zero_specks(&mut w, orig_lb, orig_ub, target_sum);
     w
 }
@@ -888,20 +910,19 @@ where
 /// Deterministic discrete worst-alpha turnover-budgeted allocator that guarantees
 /// zero dust (`w[i] == 0 || w[i] >= min_pos_weight` for non-locked assets),
 /// `sum(w) == target_sum` whenever feasible, and `turnover_1way(w) <= max_to + 1e-6`.
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn discrete_dust_free_fallback(
-    alpha: &[f64],
-    h_prev: &[f64],
-    lb: &[f64],
-    ub: &[f64],
-    group_ctx: Option<(&[usize], &[f64])>,
-    gamma: f64,
-    lam_tc: f64,
-    min_w: f64,
-    target_sum: f64,
-    max_turnover_1way: Option<f64>,
-) -> Vec<f64> {
+pub(crate) fn discrete_dust_free_fallback(ctx: &DustEnforcementContext<'_>) -> Vec<f64> {
+    let DustEnforcementContext {
+        alpha,
+        h_prev,
+        orig_lb: lb,
+        orig_ub: ub,
+        group_ctx,
+        gamma,
+        lam_tc,
+        min_pos_weight: min_w,
+        target_sum,
+        max_turnover_1way,
+    } = *ctx;
     let n = alpha.len();
     let eps = DUST_ZERO_EPS;
     let new_lot_eps = 0.5 * eps;
@@ -1665,5 +1686,126 @@ mod tests {
             .filter(|&w| w > 1e-9)
             .fold(f64::INFINITY, f64::min);
         assert!(min_nz >= 0.04 - 1e-6, "min_nz={min_nz}");
+    }
+
+    #[test]
+    fn discrete_fallback_af091_boundary_ub_trim_and_inverted_bounds_no_panic() {
+        let n = 50;
+        let min_w = 0.025;
+        let target_sum = 1.0;
+
+        // Case A: Option A hits `amt_lo = 0.025 > amt_hi = 0.02499999999999966` via `ub[b]`.
+        let lb_a = vec![0.0; n];
+        let mut ub_a = vec![0.08; n];
+        for u in ub_a.iter_mut().take(35).skip(20) {
+            *u = min_w - 3.4e-16;
+        }
+        for u in ub_a.iter_mut().take(50).skip(35) {
+            *u = min_w - 1e-15;
+        }
+        let mut h_prev_a = vec![0.0; n];
+        for w in h_prev_a.iter_mut().take(20) {
+            *w = 0.05;
+        }
+        let alpha_a: Vec<f64> = (0..n)
+            .map(|i| {
+                if i < 20 {
+                    -2.0 - 0.01 * (i as f64)
+                } else {
+                    3.0 + 0.01 * ((n - i) as f64)
+                }
+            })
+            .collect();
+
+        let ctx_a = DustEnforcementContext {
+            alpha: &alpha_a,
+            h_prev: &h_prev_a,
+            orig_lb: &lb_a,
+            orig_ub: &ub_a,
+            group_ctx: None,
+            gamma: 12.0,
+            lam_tc: 0.05,
+            min_pos_weight: min_w,
+            target_sum,
+            max_turnover_1way: Some(0.35),
+        };
+        let w_a1 = discrete_dust_free_fallback(&ctx_a);
+        let w_a2 = discrete_dust_free_fallback(&ctx_a);
+        assert_eq!(w_a1, w_a2, "fallback Case A must be deterministic");
+        let sum_a: f64 = w_a1.iter().sum();
+        assert!((sum_a - target_sum).abs() <= 1e-6, "Case A sum={sum_a}");
+        let to_a: f64 = 0.5
+            * w_a1
+                .iter()
+                .zip(&h_prev_a)
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f64>();
+        assert!(to_a <= 0.35 + 1e-6, "Case A to={to_a}");
+        for (i, &w) in w_a1.iter().enumerate() {
+            assert!(
+                w <= 1e-9 || w >= min_w - 1e-9,
+                "Case A asset {i} dust w={w}"
+            );
+        }
+
+        // Case B: Option A hits `amt_lo = 0.025 > amt_hi = 0.025 - 3.4e-16` via `trim_max`.
+        let ub_b = vec![0.08; n];
+        let mut h_prev_b = vec![0.0; n];
+        for w in h_prev_b.iter_mut().take(19) {
+            *w = 0.05 - 3.4e-16;
+        }
+        h_prev_b[19] = 1.0 - 19.0 * (0.05 - 3.4e-16);
+        let ctx_b = DustEnforcementContext {
+            alpha: &alpha_a,
+            h_prev: &h_prev_b,
+            orig_lb: &lb_a,
+            orig_ub: &ub_b,
+            group_ctx: None,
+            gamma: 12.0,
+            lam_tc: 0.05,
+            min_pos_weight: min_w,
+            target_sum,
+            max_turnover_1way: Some(0.35),
+        };
+        let w_b = discrete_dust_free_fallback(&ctx_b);
+        let sum_b: f64 = w_b.iter().sum();
+        assert!((sum_b - target_sum).abs() <= 1e-6, "Case B sum={sum_b}");
+        for (i, &w) in w_b.iter().enumerate() {
+            assert!(
+                w <= 1e-9 || w >= min_w - 1e-9,
+                "Case B asset {i} dust w={w}"
+            );
+        }
+
+        // Case C: Direct inverted `lb[i] = 0.025 > ub[i] = 0.025 - 3.4e-16`.
+        let mut lb_c = vec![0.0; n];
+        let mut ub_c = vec![0.08; n];
+        lb_c[0] = min_w;
+        ub_c[0] = min_w - 3.4e-16;
+        lb_c[1] = min_w;
+        ub_c[1] = min_w - 1e-15;
+        let ctx_c = DustEnforcementContext {
+            alpha: &alpha_a,
+            h_prev: &h_prev_a,
+            orig_lb: &lb_c,
+            orig_ub: &ub_c,
+            group_ctx: None,
+            gamma: 12.0,
+            lam_tc: 0.05,
+            min_pos_weight: min_w,
+            target_sum,
+            max_turnover_1way: Some(0.35),
+        };
+        let w_c = discrete_dust_free_fallback(&ctx_c);
+        let sum_c: f64 = w_c.iter().sum();
+        assert!((sum_c - target_sum).abs() <= 1e-6, "Case C sum={sum_c}");
+        for (i, &w) in w_c.iter().enumerate() {
+            if lb_c[i] <= 1e-9 {
+                assert!(
+                    w <= 1e-9 || w >= min_w - 1e-9,
+                    "Case C asset {i} dust w={w}"
+                );
+            }
+        }
     }
 }

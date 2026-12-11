@@ -12,7 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
-use alfars_book::OptRunId;
+use alfars_contracts::domain_ids::opt::OptRunId;
 use alfars_core::codec::canonical_json::{CanonicalJsonError, canonical_json_to_vec_bounded};
 use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
 use alfars_executor::{AccountBacktestId, AccountBacktestRecord};

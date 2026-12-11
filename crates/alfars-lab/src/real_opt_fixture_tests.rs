@@ -349,34 +349,34 @@ max_task_allocation_bytes = 2147483648
         "the primary real Factor -> Strat -> Opt journey must use the native LightGBM model"
     );
 
-    let opt_request = alfars_book::OptRunRequest {
+    let opt_request = alfars_book::legacy::neutral_qp::OptRunRequest {
         strat_fingerprint: strat.deterministic_fingerprint.clone(),
         rebalance_at: alfars_core::time::Timestamp::from_civil_utc(2024, 5, 20, 7, 0, 0, 0)
             .expect("valid rebalance timestamp"),
         previous_run: None,
         universe_name: "hs300_rust_opt".into(),
         return_dataset_name: "stock_1d".into(),
-        style_set: alfars_book::ChinaStyleExposureSet {
+        style_set: alfars_book::legacy::neutral_qp::ChinaStyleExposureSet {
             dimensions: release_ids
                 .into_iter()
                 .enumerate()
-                .map(
-                    |(index, release_id)| alfars_book::ChinaStyleExposureDimension {
+                .map(|(index, release_id)| {
+                    alfars_book::legacy::neutral_qp::ChinaStyleExposureDimension {
                         name: format!("expr_style_{index}"),
                         release_id,
                         preprocess: alfars_risk::ExposurePreprocessDeclaration {
                             winsorize_quantile: Some(0.01),
                             standardize: true,
                         },
-                    },
-                )
+                    }
+                })
                 .collect(),
         },
         covariance: alfars_risk::LedoitWolfDeclaration {
             lookback_sessions: 2,
             minimum_observations: 2,
         },
-        objective: alfars_book::NeutralObjectiveDeclaration {
+        objective: alfars_book::legacy::neutral_qp::NeutralObjectiveDeclaration {
             risk_aversion: 1.0,
             turnover_l2: 0.0,
             regularization_l2: 1e-6,
@@ -385,7 +385,7 @@ max_task_allocation_bytes = 2147483648
             tolerance: 1e-14,
             max_iterations: 500,
         },
-        constraints: alfars_book::NeutralConstraintDeclaration {
+        constraints: alfars_book::legacy::neutral_qp::NeutralConstraintDeclaration {
             max_position: Some(0.1),
             industry_neutral: true,
             style_neutral: true,

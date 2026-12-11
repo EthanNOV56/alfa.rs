@@ -139,7 +139,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-lab",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_data::legacy::research"] == [
-        "alfars-book",
         "alfars-cli",
         "alfars-diag",
         "alfars-distributed",
@@ -149,6 +148,12 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-mine",
         "alfars-py",
         "alfars-warehouse",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::qcut"] == [
+        "alfars-diag",
+        "alfars-executor",
+        "alfars-lab",
+        "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"][
         "alfars_strat::legacy::factor_warehouse"
@@ -177,14 +182,49 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "StratStage",
     }
     assert cfg["architecture"]["legacy_quarantine"]["alfars_risk::legacy::book_compat"] == [
-        "alfars",
-        "alfars-book",
         "alfars-diag",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_book::legacy::optimizer"] == [
+        "alfars",
         "alfars-lab",
     ]
-    assert "alfars_risk::legacy::book_compat" not in cfg["architecture"].get(
-        "legacy_internal_seams", {}
-    )
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_book::legacy::neutral_qp"] == [
+        "alfars",
+        "alfars-diag",
+        "alfars-lab",
+        "alfars-py",
+    ]
+    for prefix in (
+        "alfars_risk::legacy::book_compat",
+        "alfars_book::legacy::optimizer",
+        "alfars_book::legacy::neutral_qp",
+    ):
+        assert prefix not in cfg["architecture"].get("legacy_internal_seams", {})
+    assert set(
+        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-book/src/legacy"]
+    ) == {
+        "Book",
+        "BookId",
+        "BookSource",
+        "ClarabelSolverDeclaration",
+        "ConstraintDeclId",
+        "ConstraintSource",
+        "ConstraintViolation",
+        "FeasibilityError",
+        "KktSolveParams",
+        "LongOnlyControlOutput",
+        "LongOnlyControls",
+        "NumericalQualityMarkers",
+        "ProjectedLongOnlyControlInput",
+        "RelaxEvent",
+        "RelaxStep",
+        "ResearchQpCovariance",
+        "ResearchQpMode",
+        "ResearchQpProblem",
+        "ResearchQpSolution",
+        "RiskBudgetSolution",
+        "SolveStatus",
+    }
     assert set(
         cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-risk/src/legacy"]
     ) == {

@@ -479,8 +479,8 @@ impl DiagEngine {
     pub fn opt_cmp(
         &self,
         weights: &[f64],
-        evidence: &alfars_book::OptSolveEvidence,
-        neutrality: &alfars_book::NeutralityInputs<'_>,
+        evidence: &alfars_book::legacy::neutral_qp::OptSolveEvidence,
+        neutrality: &alfars_book::legacy::neutral_qp::NeutralityInputs<'_>,
         tolerance: f64,
         max_position: Option<f64>,
     ) -> Result<OptCmpReport, String> {

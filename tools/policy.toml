@@ -61,7 +61,6 @@ time = ["alfars-cli"]
 "alfars_contracts::legacy" = ["alfars-data", "alfars-executor", "alfars-portfolio"]
 "alfars_data::legacy::execution" = ["alfars-cli", "alfars-executor", "alfars-lab"]
 "alfars_data::legacy::research" = [
-    "alfars-book",
     "alfars-cli",
     "alfars-diag",
     "alfars-distributed",
@@ -98,7 +97,6 @@ time = ["alfars-cli"]
     "alfars-py",
 ]
 "alfars_expr::legacy::qcut" = [
-    "alfars-book",
     "alfars-diag",
     "alfars-executor",
     "alfars-lab",
@@ -111,10 +109,17 @@ time = ["alfars-cli"]
     "alfars-py",
 ]
 "alfars_risk::legacy::book_compat" = [
+    "alfars-diag",
+]
+"alfars_book::legacy::optimizer" = [
     "alfars",
-    "alfars-book",
+    "alfars-lab",
+]
+"alfars_book::legacy::neutral_qp" = [
+    "alfars",
     "alfars-diag",
     "alfars-lab",
+    "alfars-py",
 ]
 
 # Pre-Stage-3 core-to-legacy internal seams inside `alfars-data` (shrink-only; 0 seams for `legacy::execution`).
@@ -201,6 +206,29 @@ time = ["alfars-cli"]
     "StyleExposureInput",
     "StyleExposureView",
     "StyleModelPreset",
+]
+"crates/alfars-book/src/legacy" = [
+    "Book",
+    "BookId",
+    "BookSource",
+    "ClarabelSolverDeclaration",
+    "ConstraintDeclId",
+    "ConstraintSource",
+    "ConstraintViolation",
+    "FeasibilityError",
+    "KktSolveParams",
+    "LongOnlyControlOutput",
+    "LongOnlyControls",
+    "NumericalQualityMarkers",
+    "ProjectedLongOnlyControlInput",
+    "RelaxEvent",
+    "RelaxStep",
+    "ResearchQpCovariance",
+    "ResearchQpMode",
+    "ResearchQpProblem",
+    "ResearchQpSolution",
+    "RiskBudgetSolution",
+    "SolveStatus",
 ]
 
 [unsafe_audit]

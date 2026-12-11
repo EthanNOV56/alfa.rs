@@ -4,10 +4,11 @@
 use std::fs::File;
 use std::path::PathBuf;
 
-use alfars::book::{
+use alfars::book::legacy::optimizer::{
     CovTreatment, ObjectiveForm, ObjectiveFunction, ObjectiveParam, ObjectiveParamKey, Optimizer,
-    ParamClass, Regularization, RelaxCategory, RelaxLadder, RelaxStep, SolverDecl,
+    ParamClass, Regularization, RelaxLadder, SolverDecl,
 };
+use alfars::book::{RelaxCategory, RelaxStep};
 use alfars::time::{Clock, SystemClock, TradingDate};
 use alfars_contracts::alpha::signal::{
     InfoSet, Signal, SignalCtx, SignalError, SignalHealth, SignalValues,
@@ -129,8 +130,7 @@ fn bench(c: &mut Criterion) {
                 .evaluate(&SignalCtx::new(SystemClock::new().now()))
                 .expect("signal");
             let mut opt = Optimizer::new();
-            opt.declare_objective(&objective(), None)
-                .expect("objective");
+            opt.declare_objective(&objective()).expect("objective");
             opt.declare_solver(&solver()).expect("solver");
             opt.declare_relax_ladder(&ladder()).expect("ladder");
             std::hint::black_box(values.rows.len());

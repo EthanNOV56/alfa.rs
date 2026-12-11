@@ -84,19 +84,11 @@ version = "0.5.0"
 dependencies = [
  "alfars-contracts",
  "alfars-core",
- "alfars-data",
- "alfars-expr",
  "alfars-risk",
  "amd",
- "approx",
- "chrono",
  "clarabel",
  "nalgebra 0.34.2",
- "ndarray",
- "proptest",
  "serde",
- "serde_json",
- "sha2",
 ]
 
 [[package]]

@@ -23,7 +23,7 @@ pub(super) enum PyBookInner {
     Legacy(alfars_lab::records::BookRecord),
     Neutral {
         book: alfars_book::Book,
-        opt_run_id: alfars_book::OptRunId,
+        opt_run_id: alfars_contracts::domain_ids::opt::OptRunId,
     },
 }
 

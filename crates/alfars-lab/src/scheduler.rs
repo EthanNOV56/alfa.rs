@@ -1090,14 +1090,16 @@ pub fn run_book(inputs: &[String]) -> Result<String, LabError> {
     let signal_values =
         alfars_contracts::alpha::signal::SignalValues::new(rows, instruments, values, missing)
             .map_err(|e| LabError::Internal(format!("signal values invalid: {e}")))?;
-    let objective: alfars_book::ObjectiveFunction = serde_json::from_str(&inputs[1])
-        .map_err(|e| LabError::Internal(format!("objective json invalid: {e}")))?;
-    let ladder: alfars_book::RelaxLadder = serde_json::from_str(&inputs[2])
+    let objective: alfars_book::legacy::optimizer::ObjectiveFunction =
+        serde_json::from_str(&inputs[1])
+            .map_err(|e| LabError::Internal(format!("objective json invalid: {e}")))?;
+    let ladder: alfars_book::legacy::optimizer::RelaxLadder = serde_json::from_str(&inputs[2])
         .map_err(|e| LabError::Internal(format!("ladder json invalid: {e}")))?;
-    let solver: alfars_book::SolverDecl = serde_json::from_str(&inputs[3])
+    let solver: alfars_book::legacy::optimizer::SolverDecl = serde_json::from_str(&inputs[3])
         .map_err(|e| LabError::Internal(format!("solver json invalid: {e}")))?;
-    let constraints: alfars_book::OptimizerConstraints = serde_json::from_str(&inputs[4])
-        .map_err(|e| LabError::Internal(format!("constraints json invalid: {e}")))?;
+    let constraints: alfars_book::legacy::optimizer::OptimizerConstraints =
+        serde_json::from_str(&inputs[4])
+            .map_err(|e| LabError::Internal(format!("constraints json invalid: {e}")))?;
     let covv: serde_json::Value = serde_json::from_str(&inputs[5])
         .map_err(|e| LabError::Internal(format!("cov json invalid: {e}")))?;
     let model = alfars_risk::RiskModelId::new(covv["model"].as_u64().unwrap_or(0));
@@ -1126,8 +1128,8 @@ pub fn run_book(inputs: &[String]) -> Result<String, LabError> {
     let mapping: SignalMapping = serde_json::from_str(&inputs[7])
         .map_err(|e| LabError::Internal(format!("mapping json invalid: {e}")))?;
 
-    let mut opt = alfars_book::Optimizer::new();
-    opt.declare_objective(&objective, None)
+    let mut opt = alfars_book::legacy::optimizer::Optimizer::new();
+    opt.declare_objective(&objective)
         .map_err(|e| LabError::Internal(format!("objective declaration rejected: {e:?}")))?;
     opt.declare_relax_ladder(&ladder)
         .map_err(|e| LabError::Internal(format!("ladder declaration rejected: {e:?}")))?;
@@ -7169,8 +7171,9 @@ mod tests {
         let start = Date::from_civil(2025, 12, 30).expect("start date");
         let end = Date::from_civil(2025, 12, 31).expect("end date");
         let window = DateRange::new(start, end).expect("ordered Portfolio window");
-        let opt_run = alfars_book::OptRunId::parse(&format!("{seed:02x}").repeat(32))
-            .expect("valid OptRun id");
+        let opt_run =
+            alfars_contracts::domain_ids::opt::OptRunId::parse(&format!("{seed:02x}").repeat(32))
+                .expect("valid OptRun id");
         let sleeves = vec![
             PortfolioSleeveInput::new(format!("alpha-{seed}"), vec![opt_run])
                 .expect("valid sleeve"),
@@ -8437,8 +8440,9 @@ mod tests {
     #[test]
     fn lane4_constraints_assembly_only() {
         // cr-042 lab I-25: constraints enter only via assemble_constraints.
-        use alfars_risk::legacy::book_compat::{
-            ConstraintDecl, ConstraintDeclId, ConstraintKind, GroupDecl, PortfolioBudget,
+        use alfars_book::ConstraintDeclId;
+        use alfars_book::legacy::optimizer::{
+            ConstraintDecl, ConstraintKind, GroupDecl, PortfolioBudget, assemble,
         };
         let decl = ConstraintDecl {
             id: ConstraintDeclId::new(9),
@@ -8461,7 +8465,7 @@ mod tests {
             turnover_limit: None,
             version: "1".into(),
         };
-        let cons = alfars_book::constraints::assemble(&[decl], &budget).unwrap();
+        let cons = assemble(&[decl], &budget).unwrap();
         assert_eq!(cons.group_constraints.len(), 1);
     }
 

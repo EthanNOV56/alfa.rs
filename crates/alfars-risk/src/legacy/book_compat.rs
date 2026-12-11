@@ -1,62 +1,13 @@
-//! Temporary policy-quarantined downstream constraint and reporting DTOs (ADR-012).
+//! Temporary policy-quarantined downstream reporting DTOs (ADR-012 / ADR-013).
 //!
-//! Retained strictly for active allowlisted callers in `alfars-book` (`DEBT-081`),
-//! `alfars-diag` (`MeasurementInput::Risk`), and `alfars-lab` until downstream ADRs
-//! absorb or retire them.
+//! `DEBT-081` constraint DTOs (`ConstraintDeclId`, `ConstraintKind`, `GroupDecl`,
+//! `ConstraintDecl`, `PortfolioBudget`) were retired into `alfars-book` in ADR-013.
+//! Retained strictly for `alfars-diag` (`MeasurementInput::Risk`) until the future
+//! `alfars-diag` ADR relocates or retires them.
 
-use alfars_core::ids::InstrumentId;
 use alfars_core::time::Timestamp;
 
 use crate::cov::RiskModelId;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct ConstraintDeclId(pub u64);
-
-impl ConstraintDeclId {
-    pub const fn new(v: u64) -> Self {
-        Self(v)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConstraintKind {
-    MaxPosition,
-    MinPosition,
-    MaxLeverage,
-    MaxTurnover,
-    CashFloor,
-    MarginFloor,
-    FactorExposure,
-    Group,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct GroupDecl {
-    pub members: Vec<InstrumentId>,
-    pub min_weight: Option<f64>,
-    pub max_weight: Option<f64>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConstraintDecl {
-    pub id: ConstraintDeclId,
-    pub name: String,
-    pub kind: ConstraintKind,
-    pub target: f64,
-    pub tolerance: Option<f64>,
-    pub version: String,
-    pub source: String,
-    pub group: Option<GroupDecl>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PortfolioBudget {
-    pub total: f64,
-    pub allocations: Vec<(String, f64)>,
-    pub leverage_limit: Option<f64>,
-    pub turnover_limit: Option<f64>,
-    pub version: String,
-}
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Exposure {

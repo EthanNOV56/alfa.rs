@@ -39,13 +39,13 @@ pub use persistence::{
 mod b23_public_surface_tests {
     use std::path::Path;
 
-    use crate::book::OptRunId;
     use crate::lab::{AlfarsLab, LabError, OptRunRecord};
     use crate::strat::legacy::factor_warehouse::StratRecord;
     use crate::{
         ResearchBundleImportReceipt, ResearchBundleLimits, ResearchBundleManifest,
         ResearchBundleRoot, ResearchBundleRootRecord,
     };
+    use alfars_contracts::domain_ids::opt::OptRunId;
 
     #[test]
     fn research_bundle_public_rust_python_surface_exact() {

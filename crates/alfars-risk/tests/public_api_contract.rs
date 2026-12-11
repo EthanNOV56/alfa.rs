@@ -16,10 +16,7 @@ use alfars_contracts::market::missing::MissingReason;
 use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_core::ids::{InstrumentId, Sha256Hex};
 use alfars_core::time::{MarketTz, Timestamp, TradingDate};
-use alfars_risk::legacy::book_compat::{
-    ConstraintDecl, ConstraintDeclId, ConstraintKind, Exposure, GroupDecl, PortfolioBudget,
-    RiskAssessment,
-};
+use alfars_risk::legacy::book_compat::{Exposure, RiskAssessment};
 use alfars_risk::{
     CovarianceMatrix, CovarianceRef, DailyStyleDeclaration, ExposurePreprocessDeclaration,
     LedoitWolfDeclaration, MaskedCovarianceEstimate, MaskedCovarianceMethod, RiskModelId,
@@ -564,27 +561,6 @@ fn configurable_styles_and_dynamic_k_pure_portfolios_contract() {
 #[test]
 fn legacy_book_compat_dto_compile_contract() {
     let at = Timestamp::from_civil_utc(2025, 4, 2, 1, 0, 0, 0).unwrap();
-    let decl = ConstraintDecl {
-        id: ConstraintDeclId::new(1),
-        name: "max_pos".into(),
-        kind: ConstraintKind::MaxPosition,
-        target: 0.05,
-        tolerance: Some(0.001),
-        version: "v1".into(),
-        source: "contract".into(),
-        group: Some(GroupDecl {
-            members: vec![InstrumentId::new(10)],
-            min_weight: Some(0.0),
-            max_weight: Some(0.05),
-        }),
-    };
-    let budget = PortfolioBudget {
-        total: 1.0,
-        allocations: vec![("eq".into(), 1.0)],
-        leverage_limit: Some(1.0),
-        turnover_limit: Some(0.2),
-        version: "v1".into(),
-    };
     let exposure = Exposure {
         model: RiskModelId::new(42),
         dimension: "size".into(),
@@ -601,7 +577,5 @@ fn legacy_book_compat_dto_compile_contract() {
         factor_contributions: vec![("size".into(), 0.01)],
         r_squared: 0.64,
     };
-    assert_eq!(decl.id, ConstraintDeclId::new(1));
-    assert_eq!(budget.total, 1.0);
     assert_eq!(assessment.exposures.len(), 1);
 }
