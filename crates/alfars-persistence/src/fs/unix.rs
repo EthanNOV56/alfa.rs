@@ -534,20 +534,27 @@ pub(crate) fn validate_single_component(name: &str) -> Result<(), PersistenceErr
 }
 
 /// Verifies that `fd` resides on a local durable filesystem (rejecting remote,
-/// userspace, overlay, and kernel pseudo filesystems on Linux) and that
-/// `fsync(fd)` succeeds.
-pub(crate) fn validate_local_filesystem<Fd: AsFd>(fd: Fd) -> Result<(), PersistenceError> {
+/// distributed cluster, userspace, overlay, and kernel pseudo filesystems on Linux)
+/// and that `fsync(fd)` succeeds.
+pub fn validate_local_filesystem<Fd: AsFd>(fd: Fd) -> Result<(), PersistenceError> {
     #[cfg(target_os = "linux")]
     {
         let stats = fstatfs_fd(&fd).map_err(|error| {
             PersistenceError::UnsupportedFilesystem(format!("fstatfs failed: {error}"))
         })?;
-        // Linux magic constants for remote, userspace, overlay, and virtual/pseudo filesystems.
-        const REJECTED_MAGIC: [u64; 12] = [
-            0x0000_6969, // NFS
-            0x0000_517b, // SMB
-            0xff53_4d42, // CIFS
-            0x6573_5546, // FUSE
+        // Linux magic constants for remote, cluster, userspace, overlay, and virtual/pseudo filesystems.
+        const REJECTED_MAGIC: [u64; 19] = [
+            0x0000_6969, // NFS (NFS_SUPER_MAGIC)
+            0x0000_517b, // SMB (SMB_SUPER_MAGIC)
+            0xff53_4d42, // CIFS (CIFS_SUPER_MAGIC)
+            0xfe53_4d42, // SMB2 / SMB3 (SMB2_SUPER_MAGIC)
+            0x6e66_7364, // NFSD (NFSD_MAGIC)
+            0x00c3_6400, // CephFS (CEPH_SUPER_MAGIC)
+            0x4750_4653, // IBM GPFS / Spectrum Scale
+            0x0bd0_0bd0, // Lustre (LL_SUPER_MAGIC)
+            0xaad7_aaea, // PanFS (PANFS_SUPER_MAGIC)
+            0xbeef_dead, // StorNext / SNFS cluster sentinel
+            0x6573_5546, // FUSE (incl. sshfs, glusterfs)
             0x794c_7630, // overlayfs
             0x0000_9fa0, // proc
             0x6265_6572, // sysfs
@@ -1673,5 +1680,15 @@ mod tests {
         drop(sub_dup);
         drop(sub);
         unlinkat_fd(&root, "sub", true).unwrap();
+        validate_local_filesystem(&root).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(proc_fd) = open_dir_nofollow("/proc") {
+                assert!(matches!(
+                    validate_local_filesystem(&proc_fd),
+                    Err(PersistenceError::UnsupportedFilesystem(_))
+                ));
+            }
+        }
     }
 }

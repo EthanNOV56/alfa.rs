@@ -15,9 +15,10 @@ use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_persistence::PersistenceError;
 #[cfg(target_os = "linux")]
 use alfars_persistence::fs::unix::{
-    UnixLockMode, UnixOpenFlags, flock_fd, fstat_fd, fstatfs_fd, fsync_fd, mkdirat_cstr,
-    open_dir_nofollow_cstr, openat_cstr, renameat_cstr, scan_dir_raw_cstr, statat_nofollow_cstr,
-    unix_stat_size_bytes, unix_statfs_size_bytes, unlinkat_cstr,
+    UnixLockMode, UnixOpenFlags, flock_fd, fstat_fd, fsync_fd, mkdirat_cstr,
+    open_dir_nofollow_cstr, openat_cstr, renameat_noreplace_fd, scan_dir_raw_cstr,
+    statat_nofollow_cstr, unix_stat_size_bytes, unix_statfs_size_bytes, unlinkat_cstr,
+    validate_local_filesystem as validate_unix_local_filesystem,
 };
 #[cfg(windows)]
 use alfars_persistence::fs::windows::{
@@ -27,9 +28,14 @@ use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 
 use crate::checkpoint::{WarehouseCheckpoint, WarehouseCheckpointLease};
+#[cfg(target_os = "linux")]
+use crate::fs_adapter::unix::write_atomic_head_at_fd;
 #[cfg(windows)]
 use crate::fs_adapter::windows;
-use crate::fs_adapter::{LOCAL_STORE_FORMAT, PreparedObject, WarehouseFile};
+use crate::fs_adapter::{
+    LOCAL_STORE_FORMAT, PreparedObject, WarehouseFile, cleanup_empty_staging_attempt, remove_file,
+    try_acquire_local_writer_mutex,
+};
 use crate::parquet_io::{
     ARTIFACT_PARQUET_SCHEMA, BoundedChunkFile, WarehouseArtifactReader, open_artifact_reader,
     read_bounded_artifact_group, read_bounded_first_writer, validate_artifact_storage,
@@ -2092,30 +2098,13 @@ fn execution_linux_reconcile_temp(
 #[cfg(target_os = "linux")]
 fn execution_linux_write_head(
     directory: &Path,
-    temporary: &std::ffi::CStr,
-    target: &std::ffi::CStr,
+    temporary: &str,
+    target: &str,
     bytes: &[u8],
 ) -> Result<(), PersistenceError> {
     let guards = execution_linux_directory(directory, false)?.ok_or(PersistenceError::NotFound)?;
     let parent = guards.last().ok_or_else(execution_limit)?;
-    execution_linux_reconcile_temp(parent, temporary)?;
-    let fd = openat_cstr(
-        parent,
-        temporary,
-        UnixOpenFlags::WRONLY
-            | UnixOpenFlags::CREATE
-            | UnixOpenFlags::EXCL
-            | UnixOpenFlags::NOFOLLOW
-            | UnixOpenFlags::CLOEXEC,
-        0o600,
-    )
-    .map_err(fs_error)?;
-    let mut file = File::from(fd);
-    file.write_all(bytes).map_err(fs_error)?;
-    file.sync_all().map_err(fs_error)?;
-    drop(file);
-    renameat_cstr(parent, temporary, parent, target).map_err(fs_error)?;
-    fsync_fd(parent).map_err(fs_error)
+    write_atomic_head_at_fd(parent, temporary, target, bytes)
 }
 
 #[cfg(target_os = "linux")]
@@ -2123,7 +2112,7 @@ fn execution_native_write_checkpoint_head(
     directory: &Path,
     bytes: &[u8],
 ) -> Result<(), PersistenceError> {
-    execution_linux_write_head(directory, c".head.tmp", c"head", bytes)
+    execution_linux_write_head(directory, ".head.tmp", "head", bytes)
 }
 
 #[cfg(target_os = "linux")]
@@ -2151,6 +2140,10 @@ fn execution_native_promote_immutable(object: &PreparedObject) -> Result<(), Per
                 "content-addressed path contains different bytes".into(),
             ));
         }
+        if object.staged_path != object.final_path {
+            let _ = remove_file(&object.staged_path);
+            cleanup_empty_staging_attempt(&object.staged_path);
+        }
         return Ok(());
     }
     {
@@ -2165,34 +2158,41 @@ fn execution_native_promote_immutable(object: &PreparedObject) -> Result<(), Per
         .ok_or_else(|| integrity("staged object has no parent"))?;
     let source_guards =
         execution_linux_directory(source_parent, false)?.ok_or(PersistenceError::NotFound)?;
-    let source_name = execution_linux_name(
-        object
-            .staged_path
-            .file_name()
-            .ok_or_else(|| integrity("staged object has no name"))?,
-    )?;
-    let target_name = execution_linux_name(
-        object
-            .final_path
-            .file_name()
-            .ok_or_else(|| integrity("final object has no name"))?,
-    )?;
-    let source = std::ffi::CStr::from_bytes_with_nul(&source_name)
+    let source_os = object
+        .staged_path
+        .file_name()
+        .ok_or_else(|| integrity("staged object has no name"))?;
+    let target_os = object
+        .final_path
+        .file_name()
+        .ok_or_else(|| integrity("final object has no name"))?;
+    let source_name = execution_linux_name(source_os)?;
+    let source_cstr = std::ffi::CStr::from_bytes_with_nul(&source_name)
         .map_err(|_| integrity("invalid staged object name"))?;
-    let target = std::ffi::CStr::from_bytes_with_nul(&target_name)
-        .map_err(|_| integrity("invalid final object name"))?;
-    renameat_cstr(
-        source_guards.last().ok_or_else(execution_limit)?,
-        source,
-        final_guards.last().ok_or_else(execution_limit)?,
-        target,
-    )
-    .map_err(fs_error)?;
-    let mut published = execution_native_open_file(&object.final_path)?;
-    if !execution_linux_matches_object(&mut published, object)? {
-        return Err(PersistenceError::FingerprintMismatch);
+    let source_dir = source_guards.last().ok_or_else(execution_limit)?;
+    let final_dir = final_guards.last().ok_or_else(execution_limit)?;
+    match renameat_noreplace_fd(source_dir, source_os, final_dir, target_os) {
+        Ok(()) => {
+            let mut published = execution_native_open_file(&object.final_path)?;
+            if !execution_linux_matches_object(&mut published, object)? {
+                return Err(PersistenceError::FingerprintMismatch);
+            }
+            cleanup_empty_staging_attempt(&object.staged_path);
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let mut existing = execution_native_open_file(&object.final_path)?;
+            if !execution_linux_matches_object(&mut existing, object)? {
+                return Err(PersistenceError::Collision(
+                    "content-addressed path contains different bytes".into(),
+                ));
+            }
+            let _ = unlinkat_cstr(source_dir, source_cstr, false);
+            cleanup_empty_staging_attempt(&object.staged_path);
+            Ok(())
+        }
+        Err(error) => Err(fs_error(error)),
     }
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -2283,7 +2283,6 @@ trait ExecutionStorePrivate {
     fn execution_read_publication_generation(&self) -> Result<u64, PersistenceError>;
     fn advance_execution_publication_generation(&self) -> Result<(), PersistenceError>;
     fn execution_verify_initialized(&self) -> Result<(), PersistenceError>;
-    #[cfg(target_os = "linux")]
     fn with_execution_writer_lock<T>(
         &self,
         operation: impl FnOnce() -> Result<T, PersistenceError>,
@@ -2742,8 +2741,8 @@ impl ExecutionStorePrivate for FactorWarehouseStore {
         let heads = execution_native_path(&self.inner.canonical_root, &["heads"])?;
         execution_linux_write_head(
             &heads,
-            c".publication-generation.tmp",
-            c"publication-generation.meta",
+            ".publication-generation.tmp",
+            "publication-generation.meta",
             &output[..position],
         )
     }
@@ -2793,7 +2792,6 @@ impl ExecutionStorePrivate for FactorWarehouseStore {
     }
 
     #[cfg(windows)]
-    #[cfg(target_os = "linux")]
     fn advance_execution_publication_generation(&self) -> Result<(), PersistenceError> {
         let next = self
             .execution_read_publication_generation()?
@@ -2842,24 +2840,7 @@ impl ExecutionStorePrivate for FactorWarehouseStore {
     fn execution_verify_initialized(&self) -> Result<(), PersistenceError> {
         let root = execution_linux_directory(&self.inner.canonical_root, false)?
             .ok_or(PersistenceError::NotFound)?;
-        let stat = fstatfs_fd(root.last().ok_or_else(execution_limit)?).map_err(fs_error)?;
-        if matches!(
-            stat.fs_type,
-            0x00C36400
-                | 0xFF534D42
-                | 0x47504653
-                | 0x0BD00BD0
-                | 0x6969
-                | 0x6E667364
-                | 0xAAD7AAEA
-                | 0x517B
-                | 0xFE534D42
-                | 0xBEEFDEAD
-        ) {
-            return Err(PersistenceError::UnsupportedFilesystem(
-                "filesystem is outside the one-host local-filesystem contract".into(),
-            ));
-        }
+        validate_unix_local_filesystem(root.last().ok_or_else(execution_limit)?)?;
         {
             let path = execution_native_path(&self.inner.canonical_root, &["format"])?;
             let mut file = execution_native_open_file(&path)?;
@@ -2880,8 +2861,9 @@ impl ExecutionStorePrivate for FactorWarehouseStore {
             "distributed-authority.lock",
         ] {
             let path = execution_native_path(&self.inner.canonical_root, &["locks", name])?;
-            let file = execution_native_open_lock(&path, false)?;
-            file.sync_all().map_err(fs_error)?;
+            // Open strictly O_RDONLY | O_NOFOLLOW | O_CLOEXEC and verify unique regular file
+            // without O_RDWR or write-side sync_all() so read-only mounts succeed.
+            let _file = execution_native_open_file(&path)?;
         }
         self.execution_read_publication_generation()?;
         Ok(())
@@ -2892,6 +2874,7 @@ impl ExecutionStorePrivate for FactorWarehouseStore {
         &self,
         operation: impl FnOnce() -> Result<T, PersistenceError>,
     ) -> Result<T, PersistenceError> {
+        let _process_guard = try_acquire_local_writer_mutex(self.inner.canonical_root.clone())?;
         let root = execution_linux_directory(&self.inner.canonical_root, false)?
             .ok_or(PersistenceError::NotFound)?;
         let authority_state = self
@@ -2983,8 +2966,12 @@ impl ExecutionStorePrivate for FactorWarehouseStore {
             "distributed-authority.lock",
         ] {
             let path = windows::execution_path(&self.inner.canonical_root, &["locks", name])?;
-            let file = windows::execution_open_lock(&path, false)?;
-            file.sync_parent_execution()?;
+            if self.mode().is_read_only() {
+                let _file = windows::execution_open_checkpoint_head(&path)?;
+            } else {
+                let file = windows::execution_open_lock(&path, false)?;
+                file.sync_parent_execution()?;
+            }
         }
         self.execution_read_publication_generation()?;
         root.revalidate_execution()
@@ -2993,7 +2980,6 @@ impl ExecutionStorePrivate for FactorWarehouseStore {
     }
 
     #[cfg(windows)]
-    #[cfg(target_os = "linux")]
     fn with_execution_writer_lock<T>(
         &self,
         operation: impl FnOnce() -> Result<T, PersistenceError>,
@@ -3015,6 +3001,12 @@ impl ExecutionStorePrivate for FactorWarehouseStore {
                     .map_err(windows::execution_directory_error)?;
             }
         }
+        let identity = root.identity();
+        let key = PathBuf::from(format!(
+            "{}:{}",
+            identity.volume_serial, identity.file_index
+        ));
+        let _process_guard = try_acquire_local_writer_mutex(key)?;
         let authority_path = windows::execution_path(
             &self.inner.canonical_root,
             &["locks", "distributed-authority.lock"],
@@ -3095,15 +3087,21 @@ impl ExecutionStorePrivate for FactorWarehouseStore {
         checkpoint: &WarehouseCheckpoint,
         directory: &ExecutionCheckpointDirectory,
     ) -> Result<(), PersistenceError> {
+        let read_only = self.mode().is_read_only();
         for manifest in std::iter::once(&checkpoint.state).chain(&checkpoint.artifacts) {
             let path = self.execution_artifact_path(&manifest.id, &manifest.artifact_kind)?;
             let _file = execution_native_open_file(&path)?;
-            self.sync_execution_checkpoint_ancestors(
-                path.parent()
-                    .ok_or_else(|| integrity("artifact parent absent"))?,
-            )?;
+            if !read_only {
+                self.sync_execution_checkpoint_ancestors(
+                    path.parent()
+                        .ok_or_else(|| integrity("artifact parent absent"))?,
+                )?;
+            }
         }
-        directory.sync_execution()
+        if !read_only {
+            directory.sync_execution()?;
+        }
+        Ok(())
     }
 }
 
@@ -3115,6 +3113,7 @@ impl LegacyExecutionStorageExt for FactorWarehouseStore {
         source_fingerprint: &'a str,
         additional_bytes: usize,
     ) -> Result<WarehouseExecutionArtifactPlan<'a>, PersistenceError> {
+        self.require_writable("plan_execution_artifact")?;
         context.validate()?;
         validate_sha256_hex(source_fingerprint, "execution plan source")?;
         if context.code_git_hash.len() > ARTIFACT_CHUNK_BYTES {
@@ -3192,22 +3191,32 @@ impl LegacyExecutionStorageExt for FactorWarehouseStore {
         let attempt = execution_attempt(&manifest.id, plan.context)?;
         let attempt_dir =
             execution_native_path(&self.inner.canonical_root, &["staging", &attempt])?;
-        execution_native_create_dirs(&attempt_dir)?;
         let staged_path = execution_native_path(&attempt_dir, &["artifact.parquet"])?;
         let (mut strong, staged) = match execution_native_open_file_optional(&final_path)? {
             Some(file) => (file, false),
             None => {
-                let file = execution_native_create_file(&staged_path)?;
-                let file = write_execution_artifact_file(
-                    file,
-                    &manifest,
-                    plan.context,
-                    encoded,
-                    available,
-                )?;
-                execution_native_sync_file(&file)?;
-                drop(file);
-                (execution_native_open_file(&staged_path)?, true)
+                execution_native_create_dirs(&attempt_dir)?;
+                let write_res = (|| {
+                    let file = execution_native_create_file(&staged_path)?;
+                    let file = write_execution_artifact_file(
+                        file,
+                        &manifest,
+                        plan.context,
+                        encoded,
+                        available,
+                    )?;
+                    execution_native_sync_file(&file)?;
+                    drop(file);
+                    execution_native_open_file(&staged_path)
+                })();
+                match write_res {
+                    Ok(file) => (file, true),
+                    Err(error) => {
+                        let _ = remove_file(&staged_path);
+                        cleanup_empty_staging_attempt(&staged_path);
+                        return Err(error);
+                    }
+                }
             }
         };
         #[cfg(windows)]
@@ -3260,6 +3269,7 @@ impl LegacyExecutionStorageExt for FactorWarehouseStore {
         key: &WarehouseForeignId,
         additional_bytes: usize,
     ) -> Result<WarehouseCheckpointLease, PersistenceError> {
+        self.require_writable("execution_checkpoint_lease")?;
         if additional_bytes < std::mem::size_of::<WarehouseCheckpointLease>() {
             return Err(execution_limit());
         }
@@ -3306,6 +3316,7 @@ impl LegacyExecutionStorageExt for FactorWarehouseStore {
         artifacts: &[PreparedArtifact],
         additional_bytes: usize,
     ) -> Result<WarehouseCheckpoint, PersistenceError> {
+        self.require_writable("save_execution_checkpoint")?;
         if additional_bytes < std::mem::size_of::<WarehouseCheckpoint>() {
             return Err(execution_limit());
         }
@@ -3439,6 +3450,7 @@ impl LegacyExecutionStorageExt for FactorWarehouseStore {
         _source_fingerprint: &'a str,
         _additional_bytes: usize,
     ) -> Result<WarehouseExecutionArtifactPlan<'a>, PersistenceError> {
+        self.require_writable("plan_execution_artifact")?;
         Err(PersistenceError::ResearchUnsupportedFilesystem(
             "execution warehouse artifact requires Linux or Windows".into(),
         ))
@@ -3461,6 +3473,7 @@ impl LegacyExecutionStorageExt for FactorWarehouseStore {
         _key: &WarehouseForeignId,
         _additional_bytes: usize,
     ) -> Result<WarehouseCheckpointLease, PersistenceError> {
+        self.require_writable("execution_checkpoint_lease")?;
         Err(PersistenceError::ResearchUnsupportedFilesystem(
             "execution warehouse checkpoint requires Linux or Windows".into(),
         ))
@@ -3484,6 +3497,7 @@ impl LegacyExecutionStorageExt for FactorWarehouseStore {
         _artifacts: &[PreparedArtifact],
         _additional_bytes: usize,
     ) -> Result<WarehouseCheckpoint, PersistenceError> {
+        self.require_writable("save_execution_checkpoint")?;
         Err(PersistenceError::ResearchUnsupportedFilesystem(
             "execution warehouse checkpoint requires Linux or Windows".into(),
         ))
@@ -3877,7 +3891,7 @@ mod tests {
                 break;
             }
             let end = offset.checked_add(count).unwrap();
-            assert_eq!(expected.get(offset..end).unwrap(), &scratch[..count]);
+            assert_eq!(&expected[offset..end], &scratch[..count]);
             offset = end;
         }
         assert_eq!(offset, expected.len());
@@ -3925,7 +3939,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(plan.encoded_capacity >= fixture.bytes.capacity());
-            drop(plan);
+            let _ = plan;
             match store.plan_execution_artifact(
                 &fixture.entry.first_writer,
                 &fixture.entry.source_fingerprint,
@@ -4846,9 +4860,111 @@ mod tests {
         directory.close().unwrap();
         alias_directory.close().unwrap();
     }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn stage1b_execution_production_ro_rejects_mutations_and_reads_readonly_locks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cfg = config(directory.path(), "stage1b-exec-ro");
+        let rw = FactorWarehouseStore::open_research_rw(&cfg).unwrap();
+        rw.initialize().unwrap();
+        let ro = FactorWarehouseStore::open_production_ro(&cfg).unwrap();
+
+        let key = WarehouseForeignId::parse(hex_digest(sha256_digest(b"exec-ro-key"))).unwrap();
+        let ctx = ArtifactWriteContext {
+            attempted_at_micros: 42,
+            code_git_hash: "stage1b-commit".into(),
+        };
+        let fp = hex_digest(sha256_digest(b"exec-ro-source"));
+
+        // Defect #1: ProductionRo MUST fail closed with ReadOnlyViolation before checking bounds or touching disk.
+        assert!(matches!(
+            ro.plan_execution_artifact(&ctx, &fp, 0),
+            Err(PersistenceError::ReadOnlyViolation(_))
+        ));
+        assert!(matches!(
+            ro.execution_checkpoint_lease(&key, 0),
+            Err(PersistenceError::ReadOnlyViolation(_))
+        ));
+        // Create a dummy PreparedArtifact via ordinary RW put_artifact so we can verify
+        // `save_execution_checkpoint` also rejects ProductionRo unconditionally.
+        struct DummyEnc;
+        impl CanonicalArtifactEncoder for DummyEnc {
+            fn artifact_kind(&self) -> &str {
+                "owner-record"
+            }
+            fn semantic_version(&self) -> &str {
+                "owner-record-1"
+            }
+            fn source_fingerprint(&self) -> &str {
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+            fn encode_canonical(&self, sink: &mut dyn Write) -> Result<(), PersistenceError> {
+                sink.write_all(b"dummy").map_err(fs_error)
+            }
+        }
+        let dummy_prepared = rw.put_artifact(&DummyEnc, &ctx).unwrap();
+        assert!(matches!(
+            ro.save_execution_checkpoint(&key, None, &dummy_prepared, &[], 0),
+            Err(PersistenceError::ReadOnlyViolation(_))
+        ));
+
+        // Defect #2: Chmod all lock files to 0o444 (read-only) and verify ProductionRo
+        // `execution_verify_initialized` and `execution_checkpoint` succeed without O_RDWR or sync_all.
+        let lock_paths = [
+            directory.path().join("locks/writer.lock"),
+            directory.path().join("locks/maintenance.lock"),
+            directory.path().join("locks/distributed-authority.lock"),
+        ];
+        struct RestorePerms(Vec<PathBuf>);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        let _restore = RestorePerms(lock_paths.to_vec());
+        for p in &lock_paths {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        ro.execution_verify_initialized().unwrap();
+        assert!(
+            ro.execution_checkpoint(&key, 1024 * 1024)
+                .unwrap()
+                .is_none()
+        );
+        drop(_restore);
+
+        // Defect #6: Symmetric in-process writer mutex exclusion between ordinary and execution locks.
+        let other = FactorWarehouseStore::open_research_rw(&cfg).unwrap();
+        rw.with_writer_lock(|| {
+            assert!(matches!(
+                other.with_execution_writer_lock(|| Ok(())),
+                Err(PersistenceError::WriterBusy)
+            ));
+            Ok(())
+        })
+        .unwrap();
+        rw.with_execution_writer_lock(|| {
+            assert!(matches!(
+                other.with_writer_lock(|| Ok(())),
+                Err(PersistenceError::WriterBusy)
+            ));
+            assert!(matches!(
+                other.with_execution_writer_lock(|| Ok(())),
+                Err(PersistenceError::WriterBusy)
+            ));
+            Ok(())
+        })
+        .unwrap();
+    }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 mod windows_tests {
     use super::*;
     use crate::fs_adapter::open_lock;
@@ -5011,7 +5127,7 @@ mod windows_tests {
     fn execution_windows_native_gate_cross_process_drop_release() {
         use std::os::windows::process::CommandExt;
         const ROOT: &str = "ALFARS_EXECUTION_WINDOWS_GATE_ROOT";
-        const TEST: &str = "persistence::factor_warehouse::windows::tests::execution_windows_native_gate_cross_process_drop_release";
+        const TEST: &str = "legacy::execution_storage::windows_tests::execution_windows_native_gate_cross_process_drop_release";
         if let Some(root) = std::env::var_os(ROOT) {
             let root = PathBuf::from(root);
             let store =

@@ -456,6 +456,7 @@ crates = [
     "crates/alfars-executor/src/lib.rs",
     "crates/alfars-diag/src/lib.rs",
     "crates/alfars-audit/src/lib.rs",
+    "crates/alfars-warehouse/src/lib.rs",
 ]
 
 [diff_guard]

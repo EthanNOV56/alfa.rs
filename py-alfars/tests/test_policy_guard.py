@@ -843,6 +843,7 @@ def test_repo_strict_lint_ratchet_and_diff_guard_config() -> None:
         "crates/alfars-executor/src/lib.rs",
         "crates/alfars-diag/src/lib.rs",
         "crates/alfars-audit/src/lib.rs",
+        "crates/alfars-warehouse/src/lib.rs",
     ]
     assert set(slr["required_lints"]) == {
         "unreachable_pub",

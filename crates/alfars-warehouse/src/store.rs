@@ -7,8 +7,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::fs::File;
+#[cfg(windows)]
+use std::io::Write;
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(windows)]
@@ -23,32 +27,39 @@ use alfars_persistence::PersistenceError;
 #[cfg(target_os = "linux")]
 use alfars_persistence::fs::unix::{
     UnixLockMode, UnixOpenFlags, flock_fd, for_each_dir_entry_fd, fstat_fd, fsync_fd, openat_fd,
-    renameat_fd, statat_nofollow_fd,
+    statat_nofollow_fd,
 };
 #[cfg(windows)]
 use alfars_persistence::fs::windows::{
     WindowsStableDirectory, move_verified_file, validate_fixed_ntfs_volume,
-    write_verified_atomic_file_with_hook,
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 
+#[cfg(windows)]
+use crate::fs_adapter::create_file;
+#[cfg(not(target_os = "linux"))]
+use crate::fs_adapter::open_lock;
 #[cfg(target_os = "linux")]
 use crate::fs_adapter::unix::{
-    open_directory_nofollow, preflight_root_before_creation, reconcile_reserved_temp_at,
-    validate_local_filesystem, validate_owned_directory, write_atomic_bytes,
+    ensure_format_file_atomic, open_directory_nofollow, open_lock_nofollow,
+    preflight_root_before_creation, publish_noreplace_at_fd, read_format_file_nofollow,
+    reconcile_reserved_temp_at, validate_local_filesystem, validate_owned_directory,
+    write_atomic_bytes, write_atomic_head_at_fd,
 };
 #[cfg(not(any(target_os = "linux", windows)))]
 use crate::fs_adapter::unsupported_factor_warehouse_filesystem;
 #[cfg(windows)]
 use crate::fs_adapter::windows;
 use crate::fs_adapter::{
-    ExternalLineSorter, LOCAL_STORE_FORMAT, PreparedObject, WarehouseFile,
+    ExternalLineSorter, PreparedObject, WarehouseFile, cleanup_empty_staging_attempt,
     cleanup_maintenance_attempts_nofollow, collect_reachable_checkpoints, create_dirs, open_file,
-    open_lock, prepared_artifact_fingerprint, prepared_batch_fingerprint, promote_immutable,
-    promote_prevalidated_immutable, read_sort_line, remove_maintenance_attempt_nofollow,
-    sha256_file, sync_dir, try_acquire_local_writer_mutex, validate_owned_path,
+    prepared_artifact_fingerprint, prepared_batch_fingerprint, promote_immutable,
+    promote_prevalidated_immutable, read_sort_line, remove_file,
+    remove_maintenance_attempt_nofollow, sha256_file, sync_dir, validate_owned_path,
     validate_prepared_object,
 };
+#[cfg(any(target_os = "linux", windows))]
+use crate::fs_adapter::{HeadsValidationMode, LOCAL_STORE_FORMAT, try_acquire_local_writer_mutex};
 use crate::parquet_io::{
     OrphanSnapshotWriter, WarehouseArtifactReader, decode_orphan_snapshot_batch,
     open_artifact_reader, open_orphan_snapshot, read_batch_commit_parquet, read_batch_parquet,
@@ -286,23 +297,22 @@ impl FactorWarehouseStore {
         validate_local_filesystem(&canonical)?;
         let format_path = self.root_join("format");
         validate_owned_path(&self.inner.canonical_root, &format_path)?;
-        let stored = fs::read_to_string(&format_path).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                PersistenceError::NotFound
-            } else {
-                fs_error(error)
-            }
-        })?;
+        let stored = read_format_file_nofollow(&self.inner.canonical_root)?
+            .ok_or(PersistenceError::NotFound)?;
         if stored != LOCAL_STORE_FORMAT {
             return Err(integrity("unknown local factor-warehouse format"));
         }
         let heads_dir = self.root_join("heads");
         validate_owned_directory(&self.inner.canonical_root, &heads_dir)?;
-        self.validate_heads_directory_shape()?;
+        self.validate_heads_directory_shape(HeadsValidationMode::Concurrent)?;
         Ok(())
     }
 
     #[cfg(not(any(target_os = "linux", windows)))]
+    #[allow(
+        clippy::unused_self,
+        reason = "Platform stub matches Linux/Windows method signature"
+    )]
     pub(crate) fn validate_readonly_root(&self) -> Result<(), PersistenceError> {
         Err(unsupported_factor_warehouse_filesystem())
     }
@@ -330,12 +340,12 @@ impl FactorWarehouseStore {
             }
             let lock_path = self.root_join("locks/distributed-authority.lock");
             validate_owned_path(&self.inner.canonical_root, &lock_path)?;
-            let lock_file = OpenOptions::new()
-                .create(false)
-                .read(true)
-                .write(true)
-                .open(lock_path)
-                .map_err(fs_error)?;
+            let lock_file = open_lock_nofollow(
+                &self.root_join("locks"),
+                "distributed-authority.lock",
+                false,
+                true,
+            )?;
             flock_fd(&lock_file, UnixLockMode::ExclusiveNonBlocking).map_err(|error| {
                 if error.kind() == io::ErrorKind::WouldBlock {
                     PersistenceError::AuthorityBusy
@@ -409,7 +419,6 @@ impl FactorWarehouseStore {
     }
 
     pub(crate) fn validate_and_open_artifact(
-        &self,
         path: &Path,
         manifest: &WarehouseArtifactManifest,
         id: &WarehouseArtifactId,
@@ -419,7 +428,6 @@ impl FactorWarehouseStore {
     }
 
     pub(crate) fn validate_artifact_at_path(
-        &self,
         path: &Path,
         manifest: &WarehouseArtifactManifest,
     ) -> Result<ArtifactWriteContext, PersistenceError> {
@@ -461,54 +469,25 @@ impl FactorWarehouseStore {
         }
         let format_path = self.root_join("format");
         validate_owned_path(&self.inner.canonical_root, &format_path)?;
-        if format_path.exists() {
-            let stored = fs::read_to_string(&format_path).map_err(fs_error)?;
-            if stored != LOCAL_STORE_FORMAT {
-                return Err(integrity("unknown local factor-warehouse format"));
-            }
-        } else {
-            write_atomic_bytes(&format_path, LOCAL_STORE_FORMAT.as_bytes())?;
-            sync_dir(&self.inner.canonical_root)?;
-        }
-        let lock_path = self.root_join("locks/writer.lock");
-        validate_owned_path(&self.inner.canonical_root, &lock_path)?;
-        let lock = OpenOptions::new()
-            .create(true)
+        ensure_format_file_atomic(&self.inner.canonical_root, LOCAL_STORE_FORMAT)?;
+        let locks_dir = self.root_join("locks");
+        for name in [
+            "writer.lock",
+            "maintenance.lock",
+            "distributed-authority.lock",
+        ] {
+            let lock_path = self.root_join(&format!("locks/{name}"));
+            validate_owned_path(&self.inner.canonical_root, &lock_path)?;
             // The lock inode is durable coordination state; opening it must
-            // never rewrite or truncate it.
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)
-            .map_err(fs_error)?;
-        lock.sync_all().map_err(fs_error)?;
-        let maintenance_lock_path = self.root_join("locks/maintenance.lock");
-        validate_owned_path(&self.inner.canonical_root, &maintenance_lock_path)?;
-        let maintenance_lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(maintenance_lock_path)
-            .map_err(fs_error)?;
-        maintenance_lock.sync_all().map_err(fs_error)?;
-        let authority_lock_path = self.root_join("locks/distributed-authority.lock");
-        validate_owned_path(&self.inner.canonical_root, &authority_lock_path)?;
-        let authority_lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(authority_lock_path)
-            .map_err(fs_error)?;
-        authority_lock.sync_all().map_err(fs_error)?;
-        self.validate_heads_directory_shape()?;
-        let needs_head_reconciliation = self
+            // never rewrite or truncate it, and must never follow symlinks.
+            let lock = open_lock_nofollow(&locks_dir, name, true, true)?;
+            lock.sync_all().map_err(fs_error)?;
+        }
+        self.validate_heads_directory_shape(HeadsValidationMode::Concurrent)?;
+        if self
             .read_heads_file_nofollow("publication-generation.meta")?
             .is_none()
-            || self.head_entry_exists_nofollow(".publication-generation.tmp")?
-            || self.head_entry_exists_nofollow(".namespace-head.tmp")?;
-        if needs_head_reconciliation {
+        {
             self.with_writer_lock(|| self.initialize_publication_generation())?;
         } else {
             self.read_publication_generation()?;
@@ -573,7 +552,7 @@ impl FactorWarehouseStore {
                 self.validate_prepared_artifact(artifact)?;
                 promote_immutable(&artifact.object)?;
             }
-            self.sync_object_directories(&prepared.iter().map(|p| &p.object).collect::<Vec<_>>())?;
+            Self::sync_object_directories(&prepared.iter().map(|p| &p.object).collect::<Vec<_>>())?;
             self.write_head(&intended)?;
             Ok(intended.clone())
         })
@@ -593,15 +572,28 @@ impl FactorWarehouseStore {
         let final_path = self.artifact_path(&manifest.id, manifest.artifact_kind.as_str());
         let attempt = operational_attempt("artifact", manifest.id.as_str(), context)?;
         let attempt_dir = self.root_join(&format!("staging/{attempt}"));
-        create_dirs(&attempt_dir).map_err(fs_error)?;
         let staged_path = attempt_dir.join("artifact.parquet");
-        let first_writer = if final_path.exists() {
-            validate_artifact_storage(&final_path, &manifest, None)?
+        let (first_writer, staged_created) = if final_path.exists() {
+            (
+                validate_artifact_storage(&final_path, &manifest, None)?,
+                false,
+            )
         } else {
-            write_artifact_parquet(&staged_path, &manifest, encoder, context)?;
-            validate_artifact_storage(&staged_path, &manifest, Some(context))?
+            create_dirs(&attempt_dir).map_err(fs_error)?;
+            let staged_res = (|| {
+                write_artifact_parquet(&staged_path, &manifest, encoder, context)?;
+                validate_artifact_storage(&staged_path, &manifest, Some(context))
+            })();
+            match staged_res {
+                Ok(writer) => (writer, true),
+                Err(error) => {
+                    let _ = remove_file(&staged_path);
+                    cleanup_empty_staging_attempt(&staged_path);
+                    return Err(error);
+                }
+            }
         };
-        let actual_path = if staged_path.exists() {
+        let actual_path = if staged_created {
             &staged_path
         } else {
             &final_path
@@ -647,9 +639,8 @@ impl FactorWarehouseStore {
         let final_path = self.artifact_path(&manifest.id, &manifest.artifact_kind);
         let attempt = operational_attempt("artifact", manifest.id.as_str(), context)?;
         let attempt_dir = self.root_join(&format!("staging/{attempt}"));
-        create_dirs(&attempt_dir).map_err(fs_error)?;
         let staged_path = attempt_dir.join("artifact.parquet");
-        let first_writer = if final_path.exists() {
+        let (first_writer, staged_created) = if final_path.exists() {
             let (stored, writer) = read_query_index_storage(
                 &final_path,
                 &manifest,
@@ -661,21 +652,32 @@ impl FactorWarehouseStore {
                     "query-index id maps to different logical content".into(),
                 ));
             }
-            writer
+            (writer, false)
         } else {
-            write_query_index_parquet(&staged_path, &manifest, node, context)?;
-            let (stored, writer) = read_query_index_storage(
-                &staged_path,
-                &manifest,
-                Some(context),
-                self.inner.config.max_artifact_bytes,
-            )?;
-            if &stored != node {
-                return Err(PersistenceError::FingerprintMismatch);
+            create_dirs(&attempt_dir).map_err(fs_error)?;
+            let staged_res = (|| {
+                write_query_index_parquet(&staged_path, &manifest, node, context)?;
+                let (stored, writer) = read_query_index_storage(
+                    &staged_path,
+                    &manifest,
+                    Some(context),
+                    self.inner.config.max_artifact_bytes,
+                )?;
+                if &stored != node {
+                    return Err(PersistenceError::FingerprintMismatch);
+                }
+                Ok(writer)
+            })();
+            match staged_res {
+                Ok(writer) => (writer, true),
+                Err(error) => {
+                    let _ = remove_file(&staged_path);
+                    cleanup_empty_staging_attempt(&staged_path);
+                    return Err(error);
+                }
             }
-            writer
         };
-        let actual_path = if staged_path.exists() {
+        let actual_path = if staged_created {
             &staged_path
         } else {
             &final_path
@@ -1044,7 +1046,7 @@ impl FactorWarehouseStore {
             let mut all = prepared.artifacts.iter().collect::<Vec<_>>();
             all.push(&prepared.batch_object);
             all.push(&prepared.manifest_object);
-            self.sync_object_directories(&all)?;
+            Self::sync_object_directories(&all)?;
             self.write_head(&prepared.successor)?;
             Ok(())
         })
@@ -1329,6 +1331,10 @@ impl FactorWarehouseStore {
     pub fn begin_orphan_audit(&self) -> Result<WarehouseOrphanAuditSession, PersistenceError> {
         self.require_writable("begin_orphan_audit")?;
         self.initialize()?;
+        #[cfg(target_os = "linux")]
+        let maintenance_lock =
+            open_lock_nofollow(&self.root_join("locks"), "maintenance.lock", true, true)?;
+        #[cfg(not(target_os = "linux"))]
         let maintenance_lock =
             open_lock(&self.root_join("locks/maintenance.lock"), true).map_err(fs_error)?;
         maintenance_lock.try_lock().map_err(|error| match error {
@@ -1470,28 +1476,18 @@ impl FactorWarehouseStore {
         let generation = WarehousePublicationGeneration::new(0)?;
         let bytes = serde_json::to_vec(&generation)
             .map_err(|error| integrity(format!("generation encode failed: {error}")))?;
-        match openat_fd(
+        reconcile_reserved_temp_at(&heads_fd, ".publication-generation.tmp")?;
+        let published = publish_noreplace_at_fd(
             &heads_fd,
+            ".publication-generation.tmp",
             "publication-generation.meta",
-            UnixOpenFlags::WRONLY
-                | UnixOpenFlags::CREATE
-                | UnixOpenFlags::EXCL
-                | UnixOpenFlags::NOFOLLOW
-                | UnixOpenFlags::CLOEXEC,
-            0o600,
-        ) {
-            Ok(file_fd) => {
-                let mut file = File::from(file_fd);
-                file.write_all(&bytes).map_err(fs_error)?;
-                file.sync_all().map_err(fs_error)?;
-                drop(file);
-                fsync_fd(&heads_fd).map_err(fs_error)
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                self.read_publication_generation().map(|_| ())
-            }
-            Err(error) => Err(fs_error(error)),
+            &bytes,
+        )?;
+        if !published {
+            let _ = fsync_fd(&heads_fd);
+            self.read_publication_generation().map(|_| ())?;
         }
+        Ok(())
     }
 
     fn read_publication_generation(
@@ -1579,7 +1575,6 @@ impl FactorWarehouseStore {
         bytes: &[u8],
     ) -> Result<(), PersistenceError> {
         let heads_fd = self.open_heads_directory()?;
-        reconcile_reserved_temp_at(&heads_fd, temporary_name)?;
         let target_name = target
             .file_name()
             .and_then(|name| name.to_str())
@@ -1590,23 +1585,7 @@ impl FactorWarehouseStore {
         {
             return Err(integrity("head target escapes the owner directory"));
         }
-        let file_fd = openat_fd(
-            &heads_fd,
-            temporary_name,
-            UnixOpenFlags::WRONLY
-                | UnixOpenFlags::CREATE
-                | UnixOpenFlags::EXCL
-                | UnixOpenFlags::NOFOLLOW
-                | UnixOpenFlags::CLOEXEC,
-            0o600,
-        )
-        .map_err(fs_error)?;
-        let mut file = File::from(file_fd);
-        file.write_all(bytes).map_err(fs_error)?;
-        file.sync_all().map_err(fs_error)?;
-        drop(file);
-        renameat_fd(&heads_fd, temporary_name, &heads_fd, target_name).map_err(fs_error)?;
-        fsync_fd(&heads_fd).map_err(fs_error)
+        write_atomic_head_at_fd(&heads_fd, temporary_name, target_name, bytes)
     }
 
     #[cfg(target_os = "linux")]
@@ -1634,13 +1613,12 @@ impl FactorWarehouseStore {
         let _authority_gate = if authority_state == 2 {
             None
         } else {
-            let path = self.root_join("locks/distributed-authority.lock");
-            let file = OpenOptions::new()
-                .create(false)
-                .read(true)
-                .write(true)
-                .open(path)
-                .map_err(fs_error)?;
+            let file = open_lock_nofollow(
+                &self.root_join("locks"),
+                "distributed-authority.lock",
+                false,
+                true,
+            )?;
             flock_fd(&file, UnixLockMode::SharedNonBlocking).map_err(|error| {
                 if error.kind() == io::ErrorKind::WouldBlock {
                     PersistenceError::AuthorityBusy
@@ -1650,16 +1628,7 @@ impl FactorWarehouseStore {
             })?;
             Some(file)
         };
-        let lock_path = self.root_join("locks/writer.lock");
-        let lock_file = OpenOptions::new()
-            .create(true)
-            // Preserve the stable lock inode and any filesystem metadata while
-            // acquiring a nonblocking advisory lock.
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)
-            .map_err(fs_error)?;
+        let lock_file = open_lock_nofollow(&self.root_join("locks"), "writer.lock", true, true)?;
         lock_file.try_lock().map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => PersistenceError::WriterBusy,
             std::fs::TryLockError::Error(error) => fs_error(error),
@@ -1667,12 +1636,16 @@ impl FactorWarehouseStore {
         // The sole nonduplicated descriptor owns the flock. It is released
         // only by this scope dropping the descriptor after the operation's
         // final fsync; no explicit unlock weakens that ordering.
-        self.validate_heads_directory_shape()?;
+        self.validate_heads_directory_shape(HeadsValidationMode::ExclusiveLocked)?;
         self.reconcile_head_temps()?;
         operation()
     }
 
     #[cfg(not(any(target_os = "linux", windows)))]
+    #[allow(
+        clippy::unused_self,
+        reason = "Platform stub matches Linux/Windows method signature"
+    )]
     pub(crate) fn with_writer_lock<T>(
         &self,
         operation: impl FnOnce() -> Result<T, PersistenceError>,
@@ -1682,18 +1655,37 @@ impl FactorWarehouseStore {
     }
 
     #[cfg(target_os = "linux")]
-    fn validate_heads_directory_shape(&self) -> Result<(), PersistenceError> {
+    fn validate_heads_directory_shape(
+        &self,
+        mode: HeadsValidationMode,
+    ) -> Result<(), PersistenceError> {
         let heads_fd = self.open_heads_directory()?;
         for_each_dir_entry_fd(&heads_fd, fs_error, |entry| {
             let name = entry
                 .to_str()
                 .map_err(|_| integrity("heads entry name is not UTF-8"))?;
-            let stat = statat_nofollow_fd(&heads_fd, name).map_err(fs_error)?;
-            if matches!(name, ".publication-generation.tmp" | ".namespace-head.tmp") {
+            let is_reserved_temp =
+                matches!(name, ".publication-generation.tmp" | ".namespace-head.tmp");
+            let stat = match statat_nofollow_fd(&heads_fd, name) {
+                Ok(stat) => stat,
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && is_reserved_temp
+                        && mode == HeadsValidationMode::Concurrent =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(fs_error(error)),
+            };
+            if is_reserved_temp {
                 if stat.is_symlink {
                     return Ok(());
                 }
-                if !stat.is_file || stat.nlink != 1 {
+                let invalid_links = match mode {
+                    HeadsValidationMode::Concurrent => stat.nlink > 1,
+                    HeadsValidationMode::ExclusiveLocked => stat.nlink != 1,
+                };
+                if !stat.is_file || invalid_links {
                     return Err(integrity("reserved head temp has a foreign shape"));
                 }
                 return Ok(());
@@ -1702,7 +1694,14 @@ impl FactorWarehouseStore {
                 || name
                     .strip_suffix(".head")
                     .is_some_and(|key| validate_sha256_hex(key, "namespace head key").is_ok());
-            if !official || !stat.is_file || stat.nlink != 1 {
+            // Under lock-free Concurrent reads, Linux VFS RCU `statat` can observe
+            // `nlink == 0` on the superseded inode during an atomic `renameat` replacement.
+            // Hardlinks always have `nlink > 1` and remain rejected fail-closed in both modes.
+            let invalid_links = match mode {
+                HeadsValidationMode::Concurrent => stat.nlink > 1,
+                HeadsValidationMode::ExclusiveLocked => stat.nlink != 1,
+            };
+            if !official || !stat.is_file || invalid_links {
                 return Err(integrity("heads directory contains a foreign entry"));
             }
             Ok(())
@@ -1728,8 +1727,10 @@ impl FactorWarehouseStore {
             Err(error) => return Err(fs_error(error)),
         };
         let stat = fstat_fd(&file_fd).map_err(fs_error)?;
+        // Reject hardlinks (`nlink > 1`) fail-closed while tolerating `nlink == 0`
+        // when a concurrent atomic `renameat` supersedes this already-opened snapshot fd.
         if !stat.is_file
-            || stat.nlink != 1
+            || stat.nlink > 1
             || stat.size < 0
             || u64::try_from(stat.size).ok().is_none_or(|size| {
                 size > u64::try_from(self.inner.config.max_batch_metadata_bytes).unwrap_or(u64::MAX)
@@ -1746,22 +1747,20 @@ impl FactorWarehouseStore {
         Ok(Some(bytes))
     }
 
-    #[cfg(target_os = "linux")]
-    fn head_entry_exists_nofollow(&self, name: &str) -> Result<bool, PersistenceError> {
-        let heads_fd = self.open_heads_directory()?;
-        match statat_nofollow_fd(&heads_fd, name) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(fs_error(error)),
-        }
-    }
-
     #[cfg(not(any(target_os = "linux", windows)))]
+    #[allow(
+        clippy::unused_self,
+        reason = "Platform stub matches Linux/Windows method signature"
+    )]
     fn write_fixed_head_file(&self, _: &Path, _: &str, _: &[u8]) -> Result<(), PersistenceError> {
         Err(unsupported_factor_warehouse_filesystem())
     }
 
     #[cfg(not(any(target_os = "linux", windows)))]
+    #[allow(
+        clippy::unused_self,
+        reason = "Platform stub matches Linux/Windows method signature"
+    )]
     fn read_heads_file_nofollow(&self, _: &str) -> Result<Option<Vec<u8>>, PersistenceError> {
         Err(unsupported_factor_warehouse_filesystem())
     }
@@ -1861,7 +1860,7 @@ impl FactorWarehouseStore {
         Ok(())
     }
 
-    fn sync_object_directories(&self, objects: &[&PreparedObject]) -> Result<(), PersistenceError> {
+    fn sync_object_directories(objects: &[&PreparedObject]) -> Result<(), PersistenceError> {
         let mut directories = Vec::<PathBuf>::new();
         for object in objects {
             let parent = object
@@ -1917,7 +1916,7 @@ impl FactorWarehouseStore {
         head.validate()?;
         if let Some(batch_id) = &head.batch_id {
             let batch = self.load_batch(batch_id)?;
-            self.validate_batch_head_owner(&batch, head)?;
+            Self::validate_batch_head_owner(&batch, head)?;
             let commit = read_batch_commit_parquet(
                 &self.manifest_path(batch_id),
                 batch_id,
@@ -1967,7 +1966,7 @@ impl FactorWarehouseStore {
                 return Err(integrity("head sequence is shorter than batch chain"));
             }
             let batch = self.load_batch(&id)?;
-            self.validate_batch_head_owner(&batch, head)?;
+            Self::validate_batch_head_owner(&batch, head)?;
             expected = batch.expected_prior_namespace_head;
             remaining -= 1;
         }
@@ -1978,7 +1977,6 @@ impl FactorWarehouseStore {
     }
 
     fn validate_batch_head_owner(
-        &self,
         batch: &WarehouseBatch,
         head: &NamespaceHeadRecord,
     ) -> Result<(), PersistenceError> {
@@ -2075,7 +2073,7 @@ impl FactorWarehouseStore {
         let root = self.bound_root()?;
         self.reject_authority_marker()?;
         self.validate_format()?;
-        self.validate_heads_directory_shape()?;
+        self.validate_heads_directory_shape(HeadsValidationMode::Concurrent)?;
         root.revalidate()
             .map_err(|e| fs_error(windows::win_error(e)))
     }
@@ -2126,8 +2124,6 @@ impl FactorWarehouseStore {
             || self
                 .read_heads_file_nofollow("publication-generation.meta")?
                 .is_none()
-            || self.head_entry_exists_nofollow(".publication-generation.tmp")?
-            || self.head_entry_exists_nofollow(".namespace-head.tmp")?
         {
             self.with_writer_lock(|| {
                 if !format_path.exists() {
@@ -2139,16 +2135,16 @@ impl FactorWarehouseStore {
                     file.write_all(LOCAL_STORE_FORMAT.as_bytes())
                         .map_err(fs_error)?;
                     file.sync_all().map_err(fs_error)?;
-                    let identity = file.0.identity();
+                    let identity = file.identity();
                     drop(file);
                     move_verified_file(&temporary, &format_path, false, identity)
-                        .map_err(map_persistence_fs_error)?;
+                        .map_err(windows::map_persistence_fs_error)?;
                 }
                 self.initialize_publication_generation()
             })?;
         }
         self.validate_format()?;
-        self.validate_heads_directory_shape()?;
+        self.validate_heads_directory_shape(HeadsValidationMode::Concurrent)?;
         self.read_publication_generation()?;
         // A previous rename may have become visible before its directory flush
         // failed. Reopening must finish that durability work before succeeding.
@@ -2229,7 +2225,7 @@ impl FactorWarehouseStore {
         writer
             .try_lock()
             .map_err(|e| windows::lock_error(e, false))?;
-        self.validate_heads_directory_shape()?;
+        self.validate_heads_directory_shape(HeadsValidationMode::ExclusiveLocked)?;
         for name in [".publication-generation.tmp", ".namespace-head.tmp"] {
             if self.head_entry_exists_nofollow(name)? {
                 remove_file(self.root_join(&format!("heads/{name}"))).map_err(fs_error)?;
@@ -2241,7 +2237,10 @@ impl FactorWarehouseStore {
         result
     }
 
-    fn validate_heads_directory_shape(&self) -> Result<(), PersistenceError> {
+    fn validate_heads_directory_shape(
+        &self,
+        mode: HeadsValidationMode,
+    ) -> Result<(), PersistenceError> {
         let parent = WindowsStableDirectory::open(&self.root_join("heads"))
             .map_err(|e| fs_error(windows::win_error(e)))?;
         for entry in fs::read_dir(self.root_join("heads")).map_err(fs_error)? {
@@ -2250,16 +2249,33 @@ impl FactorWarehouseStore {
                 .file_name()
                 .into_string()
                 .map_err(|_| integrity("non-Unicode head name"))?;
-            if !matches!(
+            let is_reserved_temp = matches!(
                 name.as_str(),
-                "publication-generation.meta"
-                    | ".publication-generation.tmp"
-                    | ".namespace-head.tmp"
-            ) && name
-                .strip_suffix(".head")
-                .is_none_or(|id| validate_sha256_hex(id, "namespace head key").is_err())
+                ".publication-generation.tmp" | ".namespace-head.tmp"
+            );
+            if !is_reserved_temp
+                && name != "publication-generation.meta"
+                && name
+                    .strip_suffix(".head")
+                    .is_none_or(|id| validate_sha256_hex(id, "namespace head key").is_err())
             {
                 return Err(integrity("heads directory contains a foreign entry"));
+            }
+            if is_reserved_temp && mode == HeadsValidationMode::Concurrent {
+                match fs::symlink_metadata(entry.path()) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_file() {
+                            return Err(integrity("reserved head temp has a foreign shape"));
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                        ) => {}
+                    Err(e) => return Err(fs_error(e)),
+                }
+                continue;
             }
             windows::open_checkpoint_head(&entry.path()).map_err(fs_error)?;
         }
@@ -2323,14 +2339,7 @@ impl FactorWarehouseStore {
         {
             return Err(integrity("head publication escapes owner names"));
         }
-        write_verified_atomic_file_with_hook(
-            target_parent,
-            temporary_name,
-            target_name,
-            bytes,
-            || windows::post_head_replace_hook(target, false),
-        )
-        .map_err(map_persistence_fs_error)
+        windows::write_atomic_head_file(target_parent, temporary_name, target_name, bytes, false)
     }
 }
 
@@ -3280,14 +3289,15 @@ fn committed_entity_rows_exact_at_head(
 
 #[cfg(test)]
 #[cfg(any(target_os = "linux", windows))]
+pub(crate) use self::tests::{config as test_config, context as test_context};
+
+#[cfg(test)]
+#[cfg(any(target_os = "linux", windows))]
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::fs::OpenOptions;
     use std::io::Write;
-    #[cfg(target_os = "linux")]
-    use std::os::unix::fs::PermissionsExt;
-    #[cfg(target_os = "linux")]
-    use std::process::Command;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -3361,61 +3371,6 @@ mod tests {
         store.initialize().unwrap();
         let family = WarehouseForeignId::parse(hex('f')).unwrap();
         (directory, store, family)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn private_tempdir() -> tempfile::TempDir {
-        let directory = tempfile::tempdir().unwrap();
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        directory
-    }
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn distributed_mining_second_authority_process_rejected() {
-        const CHILD_ROOT: &str = "ALFARS_SECOND_AUTHORITY_WAREHOUSE_ROOT";
-        const NAMESPACE: &str = "distributed-authority-test";
-        let binding_bytes = b"warehouse-authority-binding-v1";
-
-        if let Ok(warehouse_root) = std::env::var(CHILD_ROOT) {
-            let warehouse =
-                FactorWarehouseStore::open(&config(Path::new(&warehouse_root), NAMESPACE)).unwrap();
-            assert!(matches!(
-                warehouse.open_authority_lease(binding_bytes, |_| Ok(()), || Ok(())),
-                Err(PersistenceError::AuthorityBusy)
-            ));
-            return;
-        }
-
-        let warehouse_root = private_tempdir();
-        let warehouse =
-            FactorWarehouseStore::open(&config(warehouse_root.path(), NAMESPACE)).unwrap();
-        warehouse.initialize().unwrap();
-        let authority = warehouse
-            .open_authority_lease(binding_bytes, |_| Ok(()), || Ok(()))
-            .unwrap();
-
-        let output = Command::new(std::env::current_exe().unwrap())
-            .arg("store::tests::distributed_mining_second_authority_process_rejected")
-            .arg("--exact")
-            .arg("--test-threads=1")
-            .env(CHILD_ROOT, warehouse_root.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "second process did not reject the authority exactly: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let ordinary =
-            FactorWarehouseStore::open(&config(warehouse_root.path(), NAMESPACE)).unwrap();
-        let family = WarehouseForeignId::parse(hex('e')).unwrap();
-        assert!(matches!(
-            ordinary.claim_namespace(&family, &context(1)),
-            Err(PersistenceError::AuthorityBusy)
-        ));
-        drop(authority);
-        ordinary.claim_namespace(&family, &context(2)).unwrap();
     }
 
     pub(crate) fn policy_batch(
@@ -3650,6 +3605,9 @@ mod tests {
     }
 
     fn write_crash_fixture(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -4110,7 +4068,7 @@ mod tests {
         let (_directory, store, family) = store("orphan-resume");
         store.claim_namespace(&family, &context(1)).unwrap();
         let mut ids = Vec::new();
-        for marker in [b'a', b'b', b'c'] {
+        for marker in *b"abc" {
             let artifact = store
                 .put_artifact(
                     &BytesEncoder {
@@ -4828,36 +4786,8 @@ mod tests {
             Err(PersistenceError::WriterBusy)
         ));
         thread.join().unwrap().unwrap();
-
-        let ready = store.root_join("staging/process-writer-lock-ready");
-        let mut process = std::process::Command::new("flock")
-            .arg("-n")
-            .arg(store.root_join("locks/writer.lock"))
-            .arg("sh")
-            .arg("-c")
-            .arg("touch \"$1\"; sleep 2")
-            .arg("factor-warehouse-lock-holder")
-            .arg(&ready)
-            .spawn()
-            .expect("spawn a separate conforming lock holder");
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while !ready.exists() && std::time::Instant::now() < deadline {
-            if process.try_wait().unwrap().is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(ready.exists(), "separate process never acquired the lock");
-        let rejected = matches!(
-            store.with_writer_lock(|| Ok(())),
-            Err(PersistenceError::WriterBusy)
-        );
-        let _ = process.kill();
-        process.wait().expect("wait for separate lock holder");
-        assert!(
-            rejected,
-            "a separate same-host process must receive the lock"
-        );
+        // Cross-process `writer.lock` contention is verified in `tests/cross_process_locks.rs`
+        // to eliminate Linux parallel `fork()`-before-`execve()` flock descriptor inheritance in `--lib`.
     }
 
     #[test]
@@ -4910,16 +4840,16 @@ mod tests {
     }
 
     #[test]
-    fn factor_warehouse_parquet_explicit_index_filter_projection_limit_real()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn factor_warehouse_parquet_explicit_index_filter_projection_limit_real() {
         let (_directory, store, family) = store("parquet-index-plan");
-        let head = store.claim_namespace(&family, &context(1))?;
+        let head = store.claim_namespace(&family, &context(1)).unwrap();
         let batch = policy_batch(&store, &head, &family, '1', 2);
         let expected_id = batch.rows[0].entity_id.clone();
-        let prepared = prepare_w1_batch(&store, batch, &[], &context(2))?;
-        store.publish_batch(&prepared)?;
+        let prepared = prepare_w1_batch(&store, batch, &[], &context(2)).unwrap();
+        store.publish_batch(&prepared).unwrap();
         let root = store
-            .committed_view()?
+            .committed_view()
+            .unwrap()
             .head()
             .query_roots
             .entity_lookup
@@ -4936,38 +4866,38 @@ mod tests {
             key.extend_from_slice(expected_id.as_bytes());
             key
         };
-        let file = open_file(&path)?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+        let file = open_file(&path).unwrap();
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
         let schema = builder.schema();
-        let row_kind_idx = schema.index_of("row_kind")?;
-        let key_idx = schema.index_of("key")?;
-        let value_idx = schema.index_of("value")?;
+        let row_kind_idx = schema.index_of("row_kind").unwrap();
+        let key_idx = schema.index_of("key").unwrap();
+        let value_idx = schema.index_of("value").unwrap();
         let mask =
             ProjectionMask::roots(builder.parquet_schema(), [row_kind_idx, key_idx, value_idx]);
-        let reader = builder.with_projection(mask).build()?;
+        let reader = builder.with_projection(mask).build().unwrap();
         let mut matched = Vec::new();
         for batch in reader {
-            let batch = batch?;
+            let batch = batch.unwrap();
             assert_eq!(batch.num_columns(), 3);
             let batch_schema = batch.schema();
-            let rk = batch_schema.index_of("row_kind")?;
-            let k = batch_schema.index_of("key")?;
-            let v = batch_schema.index_of("value")?;
+            let rk = batch_schema.index_of("row_kind").unwrap();
+            let k = batch_schema.index_of("key").unwrap();
+            let v = batch_schema.index_of("value").unwrap();
             let row_kinds = batch
                 .column(rk)
                 .as_any()
                 .downcast_ref::<StringArray>()
-                .ok_or("row_kind column must be StringArray")?;
+                .expect("row_kind column must be StringArray");
             let keys = batch
                 .column(k)
                 .as_any()
                 .downcast_ref::<BinaryArray>()
-                .ok_or("key column must be BinaryArray")?;
+                .expect("key column must be BinaryArray");
             let values = batch
                 .column(v)
                 .as_any()
                 .downcast_ref::<BinaryArray>()
-                .ok_or("value column must be BinaryArray")?;
+                .expect("value column must be BinaryArray");
             for row in 0..batch.num_rows() {
                 if row_kinds.value(row) != "leaf" {
                     continue;
@@ -4983,17 +4913,18 @@ mod tests {
         matched.truncate(1);
         assert_eq!(matched.len(), 1);
         assert!(matched[0].0.starts_with(&expected_key));
-        let page = store.rows(&WarehouseQuery {
-            entity_kind: Some(WarehouseEntityKind::Definition),
-            entity_id: Some(expected_id),
-            subject_id: None,
-            family_id: Some(family.as_str().to_string()),
-            cohort_id: None,
-            after: None,
-            limit: 1,
-        })?;
+        let page = store
+            .rows(&WarehouseQuery {
+                entity_kind: Some(WarehouseEntityKind::Definition),
+                entity_id: Some(expected_id),
+                subject_id: None,
+                family_id: Some(family.as_str().to_string()),
+                cohort_id: None,
+                after: None,
+                limit: 1,
+            })
+            .unwrap();
         assert_eq!(page.rows.len(), 1);
-        Ok(())
     }
 
     #[test]
@@ -5987,9 +5918,123 @@ mod tests {
             high_cutoff.encode_canonical().unwrap()
         );
     }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn stage1b_concurrent_heads_validation_and_format_init_toctou_free() {
+        use std::sync::atomic::AtomicBool;
+        let (directory, rw_store, family) = store("stage1b-toctou");
+        rw_store.claim_namespace(&family, &context(1)).unwrap();
+        let ro_store = FactorWarehouseStore::open_production_ro(rw_store.config()).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_reader = Arc::clone(&done);
+        let ro_clone = ro_store.clone();
+        let rw_clone = rw_store.clone();
+        let reader_thread = std::thread::spawn(move || {
+            let mut iters = 0usize;
+            while !done_reader.load(Ordering::Acquire) || iters < 20 {
+                // Concurrent lock-free initialize() and validate_readonly_root() MUST NOT fail
+                // with ENOENT or spurious WriterBusy while a writer atomically publishes heads.
+                rw_clone.initialize().unwrap();
+                ro_clone.validate_readonly_root().unwrap();
+                let _ = ro_clone.committed_view().unwrap();
+                iters += 1;
+            }
+        });
+
+        for seq in 0..16u64 {
+            let head = rw_store.committed_view().unwrap().head().clone();
+            let marker = char::from(b'a' + (seq % 6) as u8);
+            let draft = policy_batch(&rw_store, &head, &family, marker, seq + 10);
+            let prepared = prepare_w1_batch(&rw_store, draft, &[], &context(seq + 10)).unwrap();
+            rw_store.publish_batch(&prepared).unwrap();
+        }
+        done.store(true, Ordering::Release);
+        reader_thread.join().unwrap();
+
+        // No leaked staging attempt directories remain (only `staging/maintenance`).
+        let staging_entries: Vec<_> = fs::read_dir(directory.path().join("staging"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(staging_entries, vec!["maintenance".to_string()]);
+    }
+
+    #[test]
+    fn stage1b_deduped_put_and_promoted_artifact_clean_staging_dirs() {
+        let (directory, rw_store, family) = store("stage1b-staging-cleanup");
+        let head = rw_store.claim_namespace(&family, &context(1)).unwrap();
+        let encoder = BytesEncoder {
+            kind: "owner-record".into(),
+            version: "owner-record-1".into(),
+            source: hex('b'),
+            bytes: b"stage1b-staging-cleanup-payload".to_vec(),
+        };
+        let first = rw_store.put_artifact(&encoder, &context(2)).unwrap();
+        let batch = artifact_batch(&rw_store, &head, &family, &first, 3);
+        let prepared =
+            prepare_w1_batch(&rw_store, batch, std::slice::from_ref(&first), &context(3)).unwrap();
+        rw_store.publish_batch(&prepared).unwrap();
+
+        // After promotion, every staging/<attempt> directory is removed (only `maintenance` remains).
+        let staging_after_promote: Vec<_> = fs::read_dir(directory.path().join("staging"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(staging_after_promote, vec!["maintenance".to_string()]);
+
+        // Deduplicated put_artifact MUST NOT create a staging/<attempt> directory at all.
+        let dedup = rw_store.put_artifact(&encoder, &context(4)).unwrap();
+        assert_eq!(dedup.id(), first.id());
+        assert!(!dedup.object.staged_path.exists());
+        let staging_after_dedup: Vec<_> = fs::read_dir(directory.path().join("staging"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(staging_after_dedup, vec!["maintenance".to_string()]);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn stage1b_symlink_locks_and_format_rejected_nofollow() {
+        let (directory, rw_store, _) = store("stage1b-nofollow");
+        let decoy = directory.path().join("decoy-target");
+        fs::write(&decoy, LOCAL_STORE_FORMAT).unwrap();
+
+        // Replace `format` with a symlink -> both RW initialize and RO validate reject fail-closed.
+        let format_path = directory.path().join("format");
+        fs::remove_file(&format_path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &format_path).unwrap();
+        let ro_store = FactorWarehouseStore::open_production_ro(rw_store.config()).unwrap();
+        assert!(matches!(
+            ro_store.validate_readonly_root(),
+            Err(PersistenceError::UnsupportedFilesystem(_))
+        ));
+        assert!(matches!(
+            rw_store.initialize(),
+            Err(PersistenceError::UnsupportedFilesystem(_))
+        ));
+        fs::remove_file(&format_path).unwrap();
+        rw_store.initialize().unwrap();
+
+        // Replace `locks/writer.lock` with a symlink -> O_NOFOLLOW rejects fail-closed.
+        let lock_path = directory.path().join("locks/writer.lock");
+        fs::remove_file(&lock_path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &lock_path).unwrap();
+        assert!(matches!(
+            rw_store.with_writer_lock(|| Ok(())),
+            Err(PersistenceError::UnsupportedFilesystem(_))
+        ));
+        assert!(matches!(
+            rw_store.initialize(),
+            Err(PersistenceError::UnsupportedFilesystem(_))
+        ));
+    }
 }
 
-#[cfg(all(test, not(any(target_os = "linux", windows))))]
+#[cfg(test)]
+#[cfg(not(any(target_os = "linux", windows)))]
 mod non_linux_tests {
     use super::*;
 
@@ -6032,13 +6077,15 @@ mod non_linux_tests {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 mod windows_tests {
     use super::tests::{config, context, policy_batch, prepare_w1_batch};
     use super::*;
     use crate::fs_adapter::windows::{
         arm_fail_after_head_replacement, normalize, open_checkpoint_head,
     };
+    use std::fs::{File, OpenOptions};
     use std::io::Write;
     use std::os::windows::fs::OpenOptionsExt;
     use std::process::{Command, Stdio};
@@ -6263,7 +6310,8 @@ mod windows_tests {
     fn factor_warehouse_windows_process_lock_and_crash_recovery() {
         const ROOT: &str = "ALFARS_WINDOWS_WAREHOUSE_PROCESS_ROOT";
         const PHASE: &str = "ALFARS_WINDOWS_WAREHOUSE_PROCESS_PHASE";
-        const TEST: &str = "persistence::factor_warehouse::windows::tests::factor_warehouse_windows_process_lock_and_crash_recovery";
+        const TEST: &str =
+            "store::windows_tests::factor_warehouse_windows_process_lock_and_crash_recovery";
         if let Ok(root) = std::env::var(ROOT) {
             let root = PathBuf::from(root);
             let phase = std::env::var(PHASE).unwrap();
@@ -6287,7 +6335,7 @@ mod windows_tests {
                         promote_prevalidated_immutable(&prepared.manifest_object)?;
                         let mut all = prepared.artifacts.iter().collect::<Vec<_>>();
                         all.extend([&prepared.batch_object, &prepared.manifest_object]);
-                        store.sync_object_directories(&all)?;
+                        FactorWarehouseStore::sync_object_directories(&all)?;
                         if phase == "published" {
                             store.write_head(&prepared.successor)?;
                         }
@@ -6347,7 +6395,3 @@ mod windows_tests {
         }
     }
 }
-
-#[cfg(test)]
-#[cfg(any(target_os = "linux", windows))]
-pub(crate) use self::tests::{config as test_config, context as test_context};

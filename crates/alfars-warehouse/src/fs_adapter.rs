@@ -15,7 +15,6 @@ use alfars_persistence::PersistenceError;
 #[cfg(target_os = "linux")]
 use alfars_persistence::fs::unix::{
     UnixOpenFlags, dup_fd, for_each_dir_entry_fd, fstat_fd, fsync_fd, mkdirat_fd, openat_fd,
-    renameat_fd,
 };
 
 use crate::types::{
@@ -39,6 +38,16 @@ pub(crate) type WarehouseFile = File;
 
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) const LOCAL_STORE_FORMAT: &str = "alfars-factor-warehouse-local-parquet-2";
+
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadsValidationMode {
+    /// Lock-free inspection (e.g. `initialize` preflight or `validate_readonly_root`):
+    /// tolerates concurrent writers renaming/unlinking reserved `.tmp` files.
+    Concurrent,
+    /// Strict validation under exclusive `writer.lock` + `LocalWriterMutexGuard`.
+    ExclusiveLocked,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -314,7 +323,32 @@ pub(crate) fn prepared_batch_fingerprint(
     Ok(hex_digest(canonical.finish()))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub(crate) fn cleanup_empty_staging_attempt(staged_path: &Path) {
+    unix::cleanup_empty_staging_attempt(staged_path);
+}
+
+#[cfg(windows)]
+pub(crate) fn cleanup_empty_staging_attempt(staged_path: &Path) {
+    windows::cleanup_empty_staging_attempt(staged_path);
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub(crate) fn cleanup_empty_staging_attempt(staged_path: &Path) {
+    if let Some(attempt_dir) = staged_path.parent()
+        && attempt_dir.parent().and_then(|parent| parent.file_name())
+            == Some(std::ffi::OsStr::new("staging"))
+    {
+        let _ = fs::remove_dir(attempt_dir);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn promote_immutable(object: &PreparedObject) -> Result<(), PersistenceError> {
+    unix::promote_immutable_noreplace(object, true)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn promote_immutable(object: &PreparedObject) -> Result<(), PersistenceError> {
     let parent = object
         .final_path
@@ -329,6 +363,10 @@ pub(crate) fn promote_immutable(object: &PreparedObject) -> Result<(), Persisten
                 "content-addressed path contains different bytes".to_string(),
             ));
         }
+        if object.staged_path != object.final_path {
+            let _ = remove_file(&object.staged_path);
+            cleanup_empty_staging_attempt(&object.staged_path);
+        }
         return Ok(());
     }
     validate_prepared_object(object)?;
@@ -337,14 +375,23 @@ pub(crate) fn promote_immutable(object: &PreparedObject) -> Result<(), Persisten
     if metadata.len() != object.byte_len || sha256_file(&object.final_path)? != object.file_sha256 {
         return Err(PersistenceError::FingerprintMismatch);
     }
+    cleanup_empty_staging_attempt(&object.staged_path);
     Ok(())
 }
 
 /// Promote an object whose complete bytes and SHA-256 were verified by
 /// `validate_prepared_batch` immediately before acquiring the sole writer
-/// lock. The critical section performs only bounded metadata checks, rename,
-/// directory fsync, and head CAS; it never rereads a large artifact body.
-#[cfg(not(windows))]
+/// lock. The critical section performs only bounded metadata checks, atomic
+/// non-replacing rename (`RENAME_NOREPLACE`), directory fsync, and head CAS;
+/// it never rereads a large artifact body.
+#[cfg(target_os = "linux")]
+pub(crate) fn promote_prevalidated_immutable(
+    object: &PreparedObject,
+) -> Result<(), PersistenceError> {
+    unix::promote_immutable_noreplace(object, false)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn promote_prevalidated_immutable(
     object: &PreparedObject,
 ) -> Result<(), PersistenceError> {
@@ -359,6 +406,10 @@ pub(crate) fn promote_prevalidated_immutable(
                 "content-addressed path changed after prevalidation".to_string(),
             ));
         }
+        if object.staged_path != object.final_path {
+            let _ = remove_file(&object.staged_path);
+            cleanup_empty_staging_attempt(&object.staged_path);
+        }
         return Ok(());
     }
     let staged = fs::metadata(&object.staged_path).map_err(fs_error)?;
@@ -369,6 +420,7 @@ pub(crate) fn promote_prevalidated_immutable(
     if fs::metadata(&object.final_path).map_err(fs_error)?.len() != object.byte_len {
         return Err(PersistenceError::FingerprintMismatch);
     }
+    cleanup_empty_staging_attempt(&object.staged_path);
     Ok(())
 }
 
@@ -552,7 +604,7 @@ pub(crate) fn create_dirs(path: &Path) -> io::Result<()> {
 pub(crate) fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
     fs::remove_file(path)
 }
-#[cfg(not(windows))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn open_lock(path: &Path, create: bool) -> io::Result<WarehouseFile> {
     OpenOptions::new()
         .create(create)
@@ -655,7 +707,9 @@ impl CheckpointDirectory {
                 Err(e) => return Err(fs_error(e)),
             };
             let stat = fstat_fd(&fd).map_err(fs_error)?;
-            if stat.nlink != 1 || !stat.is_file {
+            // Reject hardlinks (`nlink > 1`) while tolerating `nlink == 0` when a concurrent
+            // atomic `renameat` replaces `head` immediately after `openat`.
+            if stat.nlink > 1 || !stat.is_file {
                 return Err(integrity("checkpoint head is not a unique regular file"));
             }
             File::from(fd)
@@ -715,23 +769,7 @@ impl CheckpointDirectory {
         #[cfg(target_os = "linux")]
         {
             let directory = self.leaf_guard()?;
-            unix::reconcile_reserved_temp_at(directory, ".head.tmp")?;
-            let fd = openat_fd(
-                directory,
-                ".head.tmp",
-                UnixOpenFlags::WRONLY
-                    | UnixOpenFlags::CREATE
-                    | UnixOpenFlags::EXCL
-                    | UnixOpenFlags::NOFOLLOW
-                    | UnixOpenFlags::CLOEXEC,
-                0o600,
-            )
-            .map_err(fs_error)?;
-            let mut file = File::from(fd);
-            file.write_all(bytes).map_err(fs_error)?;
-            file.sync_all().map_err(fs_error)?;
-            drop(file);
-            renameat_fd(directory, ".head.tmp", directory, "head").map_err(fs_error)?;
+            unix::write_atomic_head_at_fd(directory, ".head.tmp", "head", bytes)?;
             self.sync()
         }
         #[cfg(windows)]
@@ -806,6 +844,7 @@ pub(crate) fn finish_checkpoint_recovery_at(
     canonical_root: &Path,
     checkpoint: &WarehouseCheckpoint,
     directory: &CheckpointDirectory,
+    read_only: bool,
 ) -> Result<(), PersistenceError> {
     for artifact in std::iter::once(&checkpoint.state).chain(&checkpoint.artifacts) {
         let path = artifact_path_for_root(canonical_root, &artifact.id, &artifact.artifact_kind);
@@ -823,8 +862,10 @@ pub(crate) fn finish_checkpoint_recovery_at(
                 .ok_or_else(|| integrity("checkpoint ancestry is empty"))?;
             unix::checkpoint_regular_file(parent_guard, file_name)?
                 .ok_or(PersistenceError::NotFound)?;
-            for guard in guards.iter().rev() {
-                fsync_fd(guard).map_err(fs_error)?;
+            if !read_only {
+                for guard in guards.iter().rev() {
+                    fsync_fd(guard).map_err(fs_error)?;
+                }
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -833,10 +874,14 @@ pub(crate) fn finish_checkpoint_recovery_at(
             if !file.metadata().map_err(fs_error)?.is_file() {
                 return Err(integrity("checkpoint artifact is not a file"));
             }
-            sync_checkpoint_ancestors_at(canonical_root, parent)?;
+            if !read_only {
+                sync_checkpoint_ancestors_at(canonical_root, parent)?;
+            }
         }
     }
-    directory.sync()?;
+    if !read_only {
+        directory.sync()?;
+    }
     Ok(())
 }
 
@@ -845,6 +890,7 @@ pub(crate) fn read_checkpoint_at_root(
     max_batch_metadata_bytes: usize,
     namespace: &str,
     key: &WarehouseForeignId,
+    read_only: bool,
 ) -> Result<Option<WarehouseCheckpoint>, PersistenceError> {
     let Some(directory) = CheckpointDirectory::open_at(canonical_root, namespace, key, false)?
     else {
@@ -863,7 +909,7 @@ pub(crate) fn read_checkpoint_at_root(
     {
         return Err(PersistenceError::FingerprintMismatch);
     }
-    finish_checkpoint_recovery_at(canonical_root, &checkpoint, &directory)?;
+    finish_checkpoint_recovery_at(canonical_root, &checkpoint, &directory, read_only)?;
     Ok(Some(checkpoint))
 }
 
@@ -931,6 +977,7 @@ pub(crate) fn collect_reachable_checkpoints(
                 max_batch_metadata_bytes,
                 &decoded.namespace,
                 &key_id,
+                false,
             )?
             .ok_or(PersistenceError::NotFound)?;
             ordered_heads.push(format!(
@@ -1005,7 +1052,7 @@ pub(crate) fn collect_reachable_checkpoints(
             {
                 return Err(PersistenceError::FingerprintMismatch);
             }
-            finish_checkpoint_recovery_at(canonical_root, &checkpoint, &directory)?;
+            finish_checkpoint_recovery_at(canonical_root, &checkpoint, &directory, false)?;
             ordered_heads.push(format!(
                 "{}:{}:{}",
                 namespace_name, key_id, checkpoint.deterministic_fingerprint

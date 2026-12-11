@@ -9,13 +9,11 @@ use std::sync::{Arc, Mutex};
 use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_persistence::PersistenceError;
 use alfars_persistence::fs::windows::{
-    WindowsExecutionError, WindowsExecutionPathShape, WindowsStableDirectory, WindowsStableFile,
-    create_ntfs_directories, execution_create_directories, execution_join_path,
-    execution_move_verified_file, execution_path_exists_nofollow,
-    execution_remove_verified_file_optional, execution_sync_directory,
+    WindowsExecutionError, WindowsExecutionPathShape, WindowsFileIdentity, WindowsStableDirectory,
+    WindowsStableFile, create_ntfs_directories, execution_create_directories, execution_join_path,
+    execution_move_verified_file, execution_sync_directory,
     execution_write_verified_atomic_file_with_hook, move_verified_file,
-    normalize_absolute_fixed_path, remove_verified_file, validate_fixed_ntfs_volume,
-    write_verified_atomic_file_with_hook,
+    normalize_absolute_fixed_path, remove_verified_file, write_verified_atomic_file_with_hook,
 };
 use parquet::file::reader::{ChunkReader, Length};
 
@@ -114,6 +112,10 @@ pub(crate) fn create_dirs(path: &Path) -> io::Result<()> {
 pub(crate) struct WarehouseFile(WindowsStableFile);
 
 impl WarehouseFile {
+    pub(crate) fn identity(&self) -> WindowsFileIdentity {
+        self.0.identity()
+    }
+
     pub(crate) fn metadata(&self) -> io::Result<fs::Metadata> {
         self.0.metadata()
     }
@@ -216,12 +218,53 @@ pub(crate) fn open_checkpoint_head(path: &Path) -> io::Result<WarehouseFile> {
     WindowsStableFile::open_deletable_reader(path).map(WarehouseFile)
 }
 
+pub(crate) fn write_atomic_head_file(
+    directory: &Path,
+    temporary_name: &str,
+    target_name: &str,
+    bytes: &[u8],
+    include_bare_head_hook: bool,
+) -> Result<(), PersistenceError> {
+    if !matches!(
+        temporary_name,
+        ".publication-generation.tmp" | ".namespace-head.tmp" | ".head.tmp"
+    ) {
+        return Err(integrity("unknown reserved head temp name"));
+    }
+    if target_name.is_empty()
+        || target_name == "."
+        || target_name == ".."
+        || target_name.contains(['/', '\\', '\0'])
+    {
+        return Err(integrity(
+            "head target name must be a single path component",
+        ));
+    }
+    let target = directory.join(target_name);
+    write_verified_atomic_file_with_hook(directory, temporary_name, target_name, bytes, || {
+        post_head_replace_hook(&target, include_bare_head_hook)
+    })
+    .map_err(map_persistence_fs_error)
+}
+
 pub(crate) fn write_checkpoint_head(
     directory: &Path,
     bytes: &[u8],
 ) -> Result<(), PersistenceError> {
-    write_verified_atomic_file_with_hook(directory, ".head.tmp", "head", bytes, || Ok(()))
-        .map_err(map_persistence_fs_error)
+    write_atomic_head_file(directory, ".head.tmp", "head", bytes, false)
+}
+
+pub(crate) fn cleanup_empty_staging_attempt(staged_path: &Path) {
+    let Some(attempt_dir) = staged_path.parent() else {
+        return;
+    };
+    let Some(staging_dir) = attempt_dir.parent() else {
+        return;
+    };
+    if staging_dir.file_name() != Some(std::ffi::OsStr::new("staging")) {
+        return;
+    }
+    let _ = fs::remove_dir(attempt_dir);
 }
 
 pub(crate) fn create_file(path: impl AsRef<Path>) -> io::Result<WarehouseFile> {
@@ -361,6 +404,10 @@ pub(crate) fn promote_prevalidated_immutable(
         if file.metadata().map_err(fs_error)?.len() != object.byte_len {
             return Err(PersistenceError::FingerprintMismatch);
         }
+        if object.staged_path != object.final_path {
+            let _ = remove_file(&object.staged_path);
+            cleanup_empty_staging_attempt(&object.staged_path);
+        }
         return Ok(());
     }
     object.binding.check_source(&object.staged_path)?;
@@ -371,7 +418,9 @@ pub(crate) fn promote_prevalidated_immutable(
         object.binding.source.0.identity(),
     )
     .map_err(map_persistence_fs_error)?;
-    object.binding.check_source(&object.final_path)
+    object.binding.check_source(&object.final_path)?;
+    cleanup_empty_staging_attempt(&object.staged_path);
+    Ok(())
 }
 
 pub(crate) fn promote_immutable(object: &PreparedObject) -> Result<(), PersistenceError> {
@@ -545,20 +594,20 @@ fn execution_hash_matches(
         return Ok(false);
     }
     let mut buffer = [0u8; 4096];
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Sink::new();
     let mut offset = 0u64;
     while offset < expected_length {
         let count = usize::try_from((expected_length - offset).min(buffer.len() as u64))
             .map_err(|_| execution_limit())?;
         file.execution_read_exact_at(&mut buffer[..count], offset)
             .map_err(fs_error)?;
-        hasher.update(&buffer[..count]);
+        hasher.write_all(&buffer[..count]).map_err(fs_error)?;
         offset = offset
             .checked_add(count as u64)
             .ok_or_else(execution_limit)?;
     }
     Ok(execution_hex_matches(
-        &hasher.finalize().into(),
+        &hasher.finish().1,
         expected.as_bytes(),
     ))
 }
@@ -584,6 +633,7 @@ pub(crate) fn execution_validate_binding(
         .binding
         .collision
         .lock()
+        .map_err(|_| integrity("windows binding mutex poisoned"))?
         .as_ref()
         .is_some_and(|held| held.0.identity() == file.0.identity())
     {
@@ -644,6 +694,7 @@ pub(crate) fn execution_promote_immutable(object: &PreparedObject) -> Result<(),
     if final_file.0.identity() != object.binding.source.0.identity() {
         return Err(PersistenceError::FingerprintMismatch);
     }
+    cleanup_empty_staging_attempt(&object.staged_path);
     Ok(())
 }
 

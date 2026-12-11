@@ -44,6 +44,7 @@ impl FactorWarehouseStore {
             self.inner.config.max_batch_metadata_bytes,
             &self.inner.config.research_namespace,
             key,
+            self.mode().is_read_only(),
         )
     }
 
@@ -88,6 +89,7 @@ impl FactorWarehouseStore {
                 self.inner.config.max_batch_metadata_bytes,
                 &self.inner.config.research_namespace,
                 key,
+                false,
             )?;
             let is_successor = previous
                 .as_ref()
@@ -198,7 +200,7 @@ impl FactorWarehouseStore {
     ) -> Result<WarehouseArtifactReader, PersistenceError> {
         let manifest = self.checkpoint_manifest(checkpoint, id)?;
         let path = self.artifact_path(id, &manifest.artifact_kind);
-        self.validate_and_open_artifact(&path, manifest, id)
+        FactorWarehouseStore::validate_and_open_artifact(&path, manifest, id)
     }
 
     pub fn reopen_checkpoint_artifact(
@@ -208,7 +210,7 @@ impl FactorWarehouseStore {
     ) -> Result<PreparedArtifact, PersistenceError> {
         let manifest = self.checkpoint_manifest(checkpoint, id)?.clone();
         let path = self.artifact_path(id, &manifest.artifact_kind);
-        let first_writer = self.validate_artifact_at_path(&path, &manifest)?;
+        let first_writer = FactorWarehouseStore::validate_artifact_at_path(&path, &manifest)?;
         let attempt = operational_attempt("checkpoint-reopen", id.as_str(), &first_writer)?;
         let object = PreparedObject {
             #[cfg(windows)]

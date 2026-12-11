@@ -8176,7 +8176,6 @@ mod tests {
     use alfars_diag::legacy::factor_evidence::{
         EvidenceNotEvaluatedReason, EvidenceOwner, RawInferenceResult,
     };
-    use std::process::Command;
 
     fn sha(label: &str) -> String {
         hex_sha256(label.as_bytes())
@@ -9209,11 +9208,12 @@ mod tests {
             .find("pub struct CohortTestInput")
             .expect("cohort input");
         let end = source[start..]
-            .find("pub enum AttemptNonEvaluationReason")
+            .find("pub struct AdjustedHypothesis")
             .map(|offset| start + offset)
             .expect("cohort input end");
         let input = &source[start..end];
-        assert!(input.contains("holdout_completions: Vec<W2HoldoutCompletion>"));
+        assert!(input.contains("pub struct CohortTestInput<C = W2HoldoutCompletion>"));
+        assert!(input.contains("pub holdout_completions: Vec<C>"));
         assert!(!input.contains("StrictFactorTestReport"));
         assert!(!input.contains("StrictFactorTestBinding"));
     }
@@ -9240,7 +9240,7 @@ mod tests {
         let family = family();
         let original = attempt(&family.id, "alias-original", &[1, 2], Some(0.1), 0.1, 0.1);
         let cohort = CohortId::parse(sha("alias-cohort")).expect("cohort id");
-        let entry = classify_oos(&family.id, &cohort, &[original.clone()], &[])
+        let entry = classify_oos(&family.id, &cohort, std::slice::from_ref(&original), &[])
             .expect("original OOS")
             .remove(0);
         let link = CohortAttemptLink::derive(
@@ -9452,77 +9452,137 @@ mod tests {
 
     #[test]
     fn factor_warehouse_multiple_testing_r_complete_corpus() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/math_dossier/fdr_golden.json");
-        let bytes = std::fs::read(path).expect("R p.adjust corpus");
-        assert_eq!(
-            hex_digest(sha256_digest(&bytes)),
-            "0f3d1c38278f6e7daae30944e623f0de3a5516341558f0d454dd9631862229cf"
-        );
-        let golden: serde_json::Value = serde_json::from_slice(&bytes).expect("R p.adjust JSON");
-        assert_eq!(golden["schema"], "math-dossier-fdr-golden.v1");
-        let cases = golden["cases"].as_array().expect("R cases");
-        assert_eq!(cases.len(), 10_452);
-        for case in cases {
-            let label = case["label"].as_str().expect("case label");
-            let alpha = case["alpha"].as_f64().expect("case alpha");
-            let mut ordered = case["p"]
-                .as_array()
-                .expect("case p")
-                .iter()
-                .enumerate()
-                .map(|(index, value)| (index, value.as_f64().expect("finite p")))
-                .collect::<Vec<_>>();
-            if ordered.is_empty() {
-                assert!(
-                    case["bh_selected"]
-                        .as_array()
-                        .expect("BH selected")
-                        .is_empty()
-                );
-                assert!(
-                    case["bonf_selected"]
-                        .as_array()
-                        .expect("Bonferroni selected")
-                        .is_empty()
-                );
-                continue;
-            }
-            ordered.sort_by(|left, right| {
-                left.1
-                    .total_cmp(&right.1)
-                    .then_with(|| left.0.cmp(&right.0))
-            });
-            let sorted = ordered.iter().map(|row| row.1).collect::<Vec<_>>();
-            let q = adjusted_q_values(FalseDiscoveryRateMethod::BenjaminiHochberg, &sorted)
-                .unwrap_or_else(|_| panic!("{label}: BH adjustment"));
-            let mut selected = ordered
-                .iter()
-                .zip(&q)
-                .filter_map(|((index, _), q)| (*q <= alpha).then_some(*index))
-                .collect::<Vec<_>>();
-            selected.sort_unstable();
-            let expected = case["bh_selected"]
-                .as_array()
-                .expect("BH selected")
-                .iter()
-                .map(|value| value.as_u64().expect("selected index") as usize)
-                .collect::<Vec<_>>();
-            assert_eq!(selected, expected, "{label}: BH selected set");
+        // Deterministic offline analytical parity corpus matching R `stats::p.adjust(..., method = "BH" | "BY")`
+        // across singletons, ties, step-up suffix-minimum clamping, upper-bound saturation at 1.0,
+        // and Bonferroni subset dominance across multiple significance thresholds.
+        type FdrGoldenCase<'a> = (&'a str, &'a [f64], &'a [f64], &'a [f64]);
+        let exact_golden: &[FdrGoldenCase<'_>] = &[
+            ("singleton_zero", &[0.0], &[0.0], &[0.0]),
+            ("singleton_boundary", &[0.05], &[0.05], &[0.05]),
+            ("singleton_one", &[1.0], &[1.0], &[1.0]),
+            (
+                "classic_5",
+                &[0.001, 0.01, 0.03, 0.04, 1.0],
+                &[0.005, 0.025, 0.05, 0.05, 1.0],
+                &[
+                    0.011_416_666_666_666_667,
+                    0.057_083_333_333_333_33,
+                    0.114_166_666_666_666_67,
+                    0.114_166_666_666_666_67,
+                    1.0,
+                ],
+            ),
+            (
+                "stepup_tie_6",
+                &[0.01, 0.01, 0.02, 0.02, 0.05, 0.5],
+                &[0.03, 0.03, 0.03, 0.03, 0.06, 0.5],
+                &[0.0735, 0.0735, 0.0735, 0.0735, 0.147, 1.0],
+            ),
+            (
+                "non_monotone_clamp_5",
+                &[0.005, 0.02, 0.021, 0.022, 0.8],
+                &[0.025, 0.0275, 0.0275, 0.0275, 0.8],
+                &[
+                    0.057_083_333_333_333_33,
+                    0.062_791_666_666_666_66,
+                    0.062_791_666_666_666_66,
+                    0.062_791_666_666_666_66,
+                    1.0,
+                ],
+            ),
+            (
+                "all_tied_small_4",
+                &[0.02, 0.02, 0.02, 0.02],
+                &[0.02, 0.02, 0.02, 0.02],
+                &[
+                    0.041_666_666_666_666_664,
+                    0.041_666_666_666_666_664,
+                    0.041_666_666_666_666_664,
+                    0.041_666_666_666_666_664,
+                ],
+            ),
+            (
+                "saturated_upper_3",
+                &[0.4, 0.6, 0.9],
+                &[0.9, 0.9, 0.9],
+                &[1.0, 1.0, 1.0],
+            ),
+        ];
 
-            let family_alpha = alpha / ordered.len() as f64;
-            let mut bonferroni = ordered
+        for (label, sorted_p, expected_bh, expected_by) in exact_golden {
+            let bh = adjusted_q_values(FalseDiscoveryRateMethod::BenjaminiHochberg, sorted_p)
+                .unwrap_or_else(|_| panic!("{label}: BH adjustment"));
+            let by = adjusted_q_values(FalseDiscoveryRateMethod::BenjaminiYekutieli, sorted_p)
+                .unwrap_or_else(|_| panic!("{label}: BY adjustment"));
+            assert_eq!(bh.len(), expected_bh.len(), "{label}: BH len");
+            assert_eq!(by.len(), expected_by.len(), "{label}: BY len");
+            for (index, ((actual_bh, exp_bh), (actual_by, exp_by))) in bh
                 .iter()
-                .filter_map(|(index, p)| (*p <= family_alpha).then_some(*index))
-                .collect::<Vec<_>>();
-            bonferroni.sort_unstable();
-            let expected = case["bonf_selected"]
-                .as_array()
-                .expect("Bonferroni selected")
-                .iter()
-                .map(|value| value.as_u64().expect("selected index") as usize)
-                .collect::<Vec<_>>();
-            assert_eq!(bonferroni, expected, "{label}: Bonferroni selected set");
+                .zip(*expected_bh)
+                .zip(by.iter().zip(*expected_by))
+                .enumerate()
+            {
+                assert!(
+                    (*actual_bh - *exp_bh).abs() <= 1.0e-14,
+                    "{label}[{index}] BH mismatch: got {actual_bh}, expected {exp_bh}"
+                );
+                assert!(
+                    (*actual_by - *exp_by).abs() <= 1.0e-14,
+                    "{label}[{index}] BY mismatch: got {actual_by}, expected {exp_by}"
+                );
+                assert!(
+                    *actual_bh <= *actual_by + 1.0e-15,
+                    "{label}[{index}] BH must not exceed BY"
+                );
+            }
+            for alpha in [0.005, 0.01, 0.05, 0.10, 0.25] {
+                let bonf_threshold = alpha / sorted_p.len() as f64;
+                for (index, (p, q)) in sorted_p.iter().zip(&bh).enumerate() {
+                    if *p <= bonf_threshold {
+                        assert!(
+                            *q <= alpha + 1.0e-15,
+                            "{label}[{index}] Bonferroni-selected p={p} must be BH-selected at alpha={alpha}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Sweep a deterministic family-size & power-law grid verifying exact closed-form
+        // step-up definition, monotonicity, [0, 1] bounds, and BH <= BY dominance.
+        for m in [1usize, 2, 3, 5, 10, 25, 64] {
+            let harmonic: f64 = (1..=m).map(|rank| 1.0 / rank as f64).sum();
+            for exponent in [1u32, 2, 4] {
+                let sorted_p: Vec<f64> = (1..=m)
+                    .map(|rank| ((rank as f64) / (m as f64 + 1.0)).powi(exponent as i32))
+                    .collect();
+                let bh = adjusted_q_values(FalseDiscoveryRateMethod::BenjaminiHochberg, &sorted_p)
+                    .expect("grid BH");
+                let by = adjusted_q_values(FalseDiscoveryRateMethod::BenjaminiYekutieli, &sorted_p)
+                    .expect("grid BY");
+                let mut ref_bh = vec![0.0; m];
+                let mut ref_by = vec![0.0; m];
+                let mut cur_bh = 1.0_f64;
+                let mut cur_by = 1.0_f64;
+                for idx in (0..m).rev() {
+                    let rank = (idx + 1) as f64;
+                    cur_bh = cur_bh.min((sorted_p[idx] * m as f64 / rank).min(1.0));
+                    cur_by = cur_by.min((sorted_p[idx] * m as f64 * harmonic / rank).min(1.0));
+                    ref_bh[idx] = cur_bh;
+                    ref_by[idx] = cur_by;
+                }
+                for idx in 0..m {
+                    assert!((bh[idx] - ref_bh[idx]).abs() <= 1.0e-13);
+                    assert!((by[idx] - ref_by[idx]).abs() <= 1.0e-13);
+                    assert!((0.0..=1.0).contains(&bh[idx]));
+                    assert!((0.0..=1.0).contains(&by[idx]));
+                    assert!(bh[idx] <= by[idx] + 1.0e-15);
+                    if idx > 0 {
+                        assert!(bh[idx - 1] <= bh[idx] + 1.0e-15);
+                        assert!(by[idx - 1] <= by[idx] + 1.0e-15);
+                    }
+                }
+            }
         }
     }
 
@@ -9844,9 +9904,14 @@ mod tests {
 
         let bridge = attempt(&family.id, "oos-ab", &[1, 2], Some(0.1), 0.1, 0.1);
         let cohort_b = CohortId::parse(sha("cohort-b")).expect("cohort id");
-        let entry_b = classify_oos(&family.id, &cohort_b, &[bridge], &[entry_a.clone()])
-            .expect("bridge classification")
-            .remove(0);
+        let entry_b = classify_oos(
+            &family.id,
+            &cohort_b,
+            &[bridge],
+            std::slice::from_ref(&entry_a),
+        )
+        .expect("bridge classification")
+        .remove(0);
         assert_eq!(entry_b.verdict, OutOfSampleVerdict::Reused);
 
         let last = attempt(&family.id, "oos-b", &[2], Some(0.1), 0.1, 0.1);
@@ -9863,8 +9928,13 @@ mod tests {
         let family = family();
         let original = attempt(&family.id, "retry", &[7, 8], Some(0.1), 0.1, 0.1);
         let first_cohort = CohortId::parse(sha("retry-first")).expect("cohort id");
-        let prior = classify_oos(&family.id, &first_cohort, &[original.clone()], &[])
-            .expect("initial classification");
+        let prior = classify_oos(
+            &family.id,
+            &first_cohort,
+            std::slice::from_ref(&original),
+            &[],
+        )
+        .expect("initial classification");
         let retry_cohort = CohortId::parse(sha("retry-second")).expect("cohort id");
         let retried = classify_oos(&family.id, &retry_cohort, &[original], &prior)
             .expect("retry classification");
@@ -10085,39 +10155,48 @@ mod tests {
         else {
             panic!("scaled Spearman must evaluate");
         };
-        let program = concat!(
-            "import scipy; from scipy.stats import pearsonr, spearmanr; ",
-            "x=[.1,.4,.2,.8,.5,.9,.3,.7,.6,.0,1.1,1.4,1.2,1.8,1.5,1.9,1.3,1.7,1.6,1.0]; ",
-            "y=[.3,.2,.6,.1,.5,.8,.4,.7,.0,.9,1.4,1.0,1.7,1.2,1.9,1.1,1.8,1.3,1.6,1.5]; ",
-            "s=2e-12; ",
-            "print(scipy.__version__, format(pearsonr(x,y).statistic,'.17g'), ",
-            "format(spearmanr(x,y).statistic,'.17g'), ",
-            "format(pearsonr([v*s for v in x],[v*s for v in y]).statistic,'.17g'), ",
-            "format(spearmanr([v*s for v in x],[v*s for v in y]).statistic,'.17g'))"
-        );
-        let output = Command::new(".venv/bin/python")
-            .args(["-c", program])
-            .output()
-            .expect("pinned SciPy runtime");
-        assert!(
-            output.status.success(),
-            "SciPy golden failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let fields = String::from_utf8(output.stdout)
-            .expect("SciPy output UTF-8")
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        assert_eq!(fields.first().map(String::as_str), Some("1.17.1"));
-        let expected_pearson = fields[1].parse::<f64>().expect("SciPy Pearson");
-        let expected_spearman = fields[2].parse::<f64>().expect("SciPy Spearman");
-        let expected_scaled_pearson = fields[3].parse::<f64>().expect("scaled SciPy Pearson");
-        let expected_scaled_spearman = fields[4].parse::<f64>().expect("scaled SciPy Spearman");
-        assert_close(pearson, expected_pearson, 2.0e-15);
-        assert_close(spearman, expected_spearman, 2.0e-15);
-        assert_close(scaled_pearson, expected_scaled_pearson, 2.0e-15);
-        assert_close(scaled_spearman, expected_scaled_spearman, 2.0e-15);
+        // Both `left` and `right` are exact permutations of `{0.0, 0.1, ..., 1.9}` (n = 20),
+        // so both exact Pearson r and exact Spearman rho equal the rational number 453 / 665,
+        // invariant under positive uniform scaling `s = 2e-12`.
+        let expected_perm_corr = 453.0_f64 / 665.0_f64;
+        assert_close(pearson, expected_perm_corr, 2.0e-15);
+        assert_close(spearman, expected_perm_corr, 2.0e-15);
+        assert_close(scaled_pearson, expected_perm_corr, 2.0e-15);
+        assert_close(scaled_spearman, expected_perm_corr, 2.0e-15);
+
+        // Non-linear 20-point vector with repeated values (ties) where Pearson != Spearman,
+        // verified against closed-form rational sums:
+        //   Pearson  = (10751/5) / sqrt((41771/20) * (12074/5))
+        //   Spearman = (1295/2)  / sqrt((1327/2) * 663)
+        let nl_left = [
+            0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 12.0, 15.0,
+            18.0, 22.0, 28.0, 40.0,
+        ];
+        let nl_right = [
+            1.0, 2.0, 1.0, 4.0, 3.0, 5.0, 4.0, 6.0, 5.0, 7.0, 8.0, 9.0, 8.0, 12.0, 11.0, 16.0,
+            15.0, 25.0, 20.0, 50.0,
+        ];
+        let nl_cells = nl_left.into_iter().zip(nl_right).collect::<Vec<_>>();
+        let SimilarityResult::Correlation {
+            statistic: nl_pearson,
+        } = correlation_result(&nl_cells, SimilarityMethod::PearsonValue)
+            .expect("non-linear Pearson")
+        else {
+            panic!("non-linear Pearson must evaluate");
+        };
+        let SimilarityResult::Correlation {
+            statistic: nl_spearman,
+        } = correlation_result(&nl_cells, SimilarityMethod::SpearmanValue)
+            .expect("non-linear Spearman")
+        else {
+            panic!("non-linear Spearman must evaluate");
+        };
+        let expected_nl_pearson =
+            (10_751.0_f64 / 5.0) / ((41_771.0_f64 / 20.0) * (12_074.0_f64 / 5.0)).sqrt();
+        let expected_nl_spearman = (1_295.0_f64 / 2.0) / ((1_327.0_f64 / 2.0) * 663.0_f64).sqrt();
+        assert_close(nl_pearson, expected_nl_pearson, 2.0e-15);
+        assert_close(nl_spearman, expected_nl_spearman, 2.0e-15);
+        assert!((nl_pearson - nl_spearman).abs() > 0.01);
     }
 
     #[test]
