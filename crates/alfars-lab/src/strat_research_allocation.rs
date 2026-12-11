@@ -2,7 +2,7 @@
 use super::{FittedScores, LabError, PREDICTION_ROWS, resource};
 use alfars_contracts::market::missing::MissingReason;
 use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
-use alfars_diag::LabelMissingReason;
+use alfars_diag::legacy::factor_evidence::LabelMissingReason;
 
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct ResearchAllocation {

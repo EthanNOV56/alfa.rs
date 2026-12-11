@@ -1185,7 +1185,7 @@ impl FactorBacktestRecord {
     }
 }
 
-impl alfars_diag::BacktestEvidence for FactorBacktestRecord {
+impl alfars_diag::legacy::factor_evidence::BacktestEvidence for FactorBacktestRecord {
     fn verify_owner_integrity(&self) -> Result<(), alfars_diag::DiagError> {
         FactorBacktestRecord::verify_owner_integrity(self)
             .map_err(|_| alfars_diag::DiagError::InvalidInput)
@@ -1236,8 +1236,14 @@ impl alfars_diag::BacktestEvidence for FactorBacktestRecord {
         &self.long_short_weights.payload_fingerprint
     }
 
-    fn qcut_labels(&self) -> &QcutLabels {
-        &self.qcut_labels
+    fn qcut_labels(&self) -> alfars_diag::legacy::factor_evidence::QcutLabelsView<'_> {
+        alfars_diag::legacy::factor_evidence::QcutLabelsView {
+            dates: &self.qcut_labels.dates,
+            instruments: &self.qcut_labels.instruments,
+            labels: &self.qcut_labels.labels,
+            bins: self.qcut_labels.rule.bins,
+            payload_fingerprint: &self.qcut_labels.payload_fingerprint,
+        }
     }
 
     fn state(&self) -> &alfars_data::legacy::research::DailyTradableState {
@@ -1248,9 +1254,11 @@ impl alfars_diag::BacktestEvidence for FactorBacktestRecord {
         &self.result
     }
 
-    fn chronology(&self) -> alfars_diag::ChronologyEvidence<'_> {
-        fn range(value: &RangeEvidence) -> alfars_diag::ChronologyRange<'_> {
-            alfars_diag::ChronologyRange {
+    fn chronology(&self) -> alfars_diag::legacy::factor_evidence::ChronologyEvidence<'_> {
+        fn range(
+            value: &RangeEvidence,
+        ) -> alfars_diag::legacy::factor_evidence::ChronologyRange<'_> {
+            alfars_diag::legacy::factor_evidence::ChronologyRange {
                 factor_start: value.factor_range.start,
                 factor_end: value.factor_range.end,
                 economic_start: value.economic_range.start,
@@ -1260,15 +1268,17 @@ impl alfars_diag::BacktestEvidence for FactorBacktestRecord {
                 performance: &value.economic,
             }
         }
-        alfars_diag::ChronologyEvidence {
+        alfars_diag::legacy::factor_evidence::ChronologyEvidence {
             folds: self
                 .evaluation
                 .folds
                 .iter()
-                .map(|fold| alfars_diag::ChronologyFold {
-                    train: range(&fold.train),
-                    validation: range(&fold.validation),
-                })
+                .map(
+                    |fold| alfars_diag::legacy::factor_evidence::ChronologyFold {
+                        train: range(&fold.train),
+                        validation: range(&fold.validation),
+                    },
+                )
                 .collect(),
             final_holdout: range(&self.evaluation.final_holdout),
             within_run_non_overlap: self.evaluation.within_run_non_overlap,
@@ -2892,7 +2902,7 @@ impl MatrixScreenRecord {
     }
 }
 
-impl alfars_diag::PrefilterEvidence for MatrixScreenRecord {
+impl alfars_diag::legacy::factor_evidence::PrefilterEvidence for MatrixScreenRecord {
     fn verify_owner_integrity(&self) -> Result<(), alfars_diag::DiagError> {
         if self
             .computed_fingerprint()

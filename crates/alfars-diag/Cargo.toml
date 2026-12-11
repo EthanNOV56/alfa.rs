@@ -8,26 +8,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-alfars-book.workspace = true
 alfars-contracts.workspace = true
 alfars-core.workspace = true
 alfars-data.workspace = true
 alfars-executor.workspace = true
-alfars-expr.workspace = true
 alfars-finmath.workspace = true
-alfars-risk.workspace = true
-alfars-strat.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-statrs.workspace = true
-
-[dev-dependencies]
-alfars-data = { workspace = true, features = ["test-support"] }
-approx.workspace = true
-proptest.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

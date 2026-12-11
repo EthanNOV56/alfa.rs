@@ -44,7 +44,9 @@ use alfars_contracts::domain_ids::expr::{
 };
 use alfars_contracts::market::missing::MissingReason;
 use alfars_data::DatasetRegistry;
-use alfars_diag::{StrictFactorTestBinding, StrictFactorTestReport};
+use alfars_diag::legacy::factor_evidence::{
+    StrictFactorTestBinding, StrictFactorTestOutput, StrictFactorTestReport,
+};
 use alfars_expr::legacy::factor_warehouse::{
     CheckedFactorReleaseInput, FactorAliasProjection, FactorCandidate, FactorRelease,
     FactorReleaseInput, project_candidate_aliases,
@@ -7566,7 +7568,7 @@ pub fn prepare_phase_one_task_artifacts(
             remaining_bytes,
         )?;
     }
-    let strict = alfars_diag::StrictFactorTestOutput::decode(strict_output_json)
+    let strict = StrictFactorTestOutput::decode(strict_output_json)
         .map_err(|e| owner_error("strict factor output", format!("{e:?}")))?;
     let report_json = strict
         .report

@@ -2482,7 +2482,7 @@ impl AlfarsLab {
         let family = FactorFamily::derive(
             store.config().research_namespace.clone(),
             scope,
-            alfars_diag::LabelCaliber::SameDateCloseOverExRightPrevClose,
+            alfars_diag::legacy::factor_evidence::LabelCaliber::SameDateCloseOverExRightPrevClose,
             alfars_warehouse::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
         )
         .map_err(|e| invalid(format!("family: {e:?}")))?;

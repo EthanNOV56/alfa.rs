@@ -14,7 +14,9 @@ use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::DateRange;
 use alfars_data::legacy::research::{LegacyResearchEnvExt, StablePanelVersion};
 use alfars_data::{FieldName, PanelPriceBasis};
-use alfars_diag::{LabelCaliber, build_factor_label_evidence};
+use alfars_diag::legacy::factor_evidence::{
+    FactorLabelEvidence, LabelCaliber, build_factor_label_evidence,
+};
 use alfars_expr::eval::{EvalEngine, ExprInput, PreparedEvalRequest, ScalarPartition};
 use alfars_expr::kernels::cs::{CsStandardizeMode, standardize_row_in_place};
 use alfars_expr::{OperatorRegistry, parse_checked_program};
@@ -445,7 +447,7 @@ pub(crate) fn library_labels(
     calculation_window: DateRange,
     remaining: u64,
     context: alfars_core::time::ResearchCtx,
-) -> Result<alfars_diag::FactorLabelEvidence, LabError> {
+) -> Result<FactorLabelEvidence, LabError> {
     env.onboarding_inputs = Some(Arc::clone(inputs));
     env.onboarding_execution_window = Some(calculation_window);
     let source =

@@ -8,7 +8,7 @@ use rayon::prelude::*;
 
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::{DateRange, TradingDate};
-use alfars_diag::FactorLabelEvidence;
+use alfars_diag::legacy::factor_evidence::FactorLabelEvidence;
 use alfars_strat::{
     FeatureTransformKind, FitMode, GramStats, ImputePolicy, LinearModelKind, LinearWfConfig,
     LiveRefitMode, PrefixGrams, PreviewMethod, StratError, WalkForwardBounds, WalkForwardWindow,

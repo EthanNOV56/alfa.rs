@@ -9,6 +9,8 @@ use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+use crate::stats::{linear_quantile_sorted, pearson_corr, return_moments};
+
 /// Aligned daily backtest time-series inputs for tearsheet diagnostics.
 #[derive(Debug, Clone)]
 pub struct BacktestSeriesInput<'a> {
@@ -28,7 +30,7 @@ pub enum PeriodicFreq {
 }
 
 /// One aggregated calendar period row in `compute_periodic_table`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeriodicRow {
     pub period: String,
     pub n_days: usize,
@@ -43,7 +45,7 @@ pub struct PeriodicRow {
 }
 
 /// One calendar year row in `compute_monthly_matrix` (`months[0]` = Jan .. `months[11]` = Dec).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MonthlyMatrixRow {
     pub year: i32,
     pub months: [f64; 12],
@@ -51,7 +53,7 @@ pub struct MonthlyMatrixRow {
 }
 
 /// One session row in `compute_rolling_metrics`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RollingMetricsRow {
     pub date: String,
     pub ret: f64,
@@ -64,7 +66,7 @@ pub struct RollingMetricsRow {
 }
 
 /// One distinct peak-to-recovery (or unrecovered tail) drawdown episode.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DrawdownEpisode {
     pub peak_date: String,
     pub trough_date: String,
@@ -74,7 +76,7 @@ pub struct DrawdownEpisode {
 }
 
 /// Annualized active return broken down by strictly causal benchmark volatility terciles.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VolRegimeActiveRet {
     pub low: f64,
     pub mid: f64,
@@ -85,7 +87,7 @@ pub struct VolRegimeActiveRet {
 }
 
 /// 4-layer Portfolio Manager diagnostic tearsheet (AF-061).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PmTearsheet {
     // Layer 1 — Temporal Stability & Underwater Anatomy
     pub monthly_win_rate: f64,
@@ -244,30 +246,13 @@ fn max_drawdown_from_returns(rets: &[f64]) -> f64 {
     mdd
 }
 
-/// Linear-interpolation quantile on an already-sorted slice of finite values
-/// (matching NumPy/Pandas `method="linear"`).
-fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
-    let n = sorted.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    if n == 1 {
-        return sorted[0];
-    }
-    let pos = q.clamp(0.0, 1.0) * ((n - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    let frac = pos - (lo as f64);
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-}
-
 fn quantile_unsorted(vals: &[f64], q: f64) -> f64 {
     let mut clean: Vec<f64> = vals.iter().copied().filter(|v| v.is_finite()).collect();
     if clean.is_empty() {
         return f64::NAN;
     }
     clean.sort_by(f64::total_cmp);
-    quantile_sorted(&clean, q)
+    linear_quantile_sorted(&clean, q)
 }
 
 fn slice_group_mean(opt_slice: Option<&[f64]>, idxs: &[usize]) -> f64 {
@@ -577,32 +562,6 @@ fn compute_beta(r: &[f64], bm: &[f64]) -> f64 {
     }
 }
 
-fn compute_corr(r: &[f64], bm: &[f64]) -> f64 {
-    let n = r.len().min(bm.len());
-    if n < 2 {
-        return f64::NAN;
-    }
-    let mr = mean_slice(&r[..n]);
-    let mb = mean_slice(&bm[..n]);
-    let mut cov_ss = 0.0_f64;
-    let mut r_ss = 0.0_f64;
-    let mut b_ss = 0.0_f64;
-    for i in 0..n {
-        let dr = r[i] - mr;
-        let db = bm[i] - mb;
-        cov_ss += dr * db;
-        r_ss += dr * dr;
-        b_ss += db * db;
-    }
-    let r_std = (r_ss / ((n - 1) as f64)).max(0.0).sqrt();
-    let b_std = (b_ss / ((n - 1) as f64)).max(0.0).sqrt();
-    if r_std > 1e-15 && b_std > 1e-15 {
-        (cov_ss / (r_ss * b_ss).sqrt()).clamp(-1.0, 1.0)
-    } else {
-        f64::NAN
-    }
-}
-
 /// Strictly causal benchmark volatility regime classifier (PIT-safe):
 /// - Computes trailing 20-session realized vol `rv20[t]` strictly from `bm[t-19..=t]` (`<= t`).
 /// - Classifies day `t` into `Low`/`Mid`/`High` strictly using expanding 1/3 and 2/3
@@ -635,8 +594,8 @@ pub fn classify_vol_regimes_causal(bm: &[f64]) -> Vec<Option<VolRegime>> {
         let pos = seen_rv_sorted.partition_point(|&x| x < rv);
         seen_rv_sorted.insert(pos, rv);
 
-        let q33 = quantile_sorted(&seen_rv_sorted, 1.0 / 3.0);
-        let q67 = quantile_sorted(&seen_rv_sorted, 2.0 / 3.0);
+        let q33 = linear_quantile_sorted(&seen_rv_sorted, 1.0 / 3.0);
+        let q67 = linear_quantile_sorted(&seen_rv_sorted, 2.0 / 3.0);
         let regime = if rv <= q33 {
             VolRegime::Low
         } else if rv <= q67 {
@@ -885,9 +844,9 @@ pub fn compute_pm_tearsheet(
         .filter(|v| v.is_finite())
         .collect();
     roll_sharpes.sort_by(f64::total_cmp);
-    let rolling_sharpe_p10 = quantile_sorted(&roll_sharpes, 0.10);
-    let rolling_sharpe_p25 = quantile_sorted(&roll_sharpes, 0.25);
-    let rolling_sharpe_median = quantile_sorted(&roll_sharpes, 0.50);
+    let rolling_sharpe_p10 = linear_quantile_sorted(&roll_sharpes, 0.10);
+    let rolling_sharpe_p25 = linear_quantile_sorted(&roll_sharpes, 0.25);
+    let rolling_sharpe_median = linear_quantile_sorted(&roll_sharpes, 0.50);
 
     let roll_active: Vec<f64> = rolling
         .iter()
@@ -968,38 +927,15 @@ pub fn compute_pm_tearsheet(
         f64::NAN
     };
 
-    // Population central moments (consistent with multiple_testing.rs).
-    let (skew, excess_kurtosis) = if clean_rets.len() >= 3 {
-        let t_f = clean_rets.len() as f64;
-        let m = mean_slice(&clean_rets);
-        let mut s2 = 0.0_f64;
-        let mut s3 = 0.0_f64;
-        let mut s4 = 0.0_f64;
-        for &r in &clean_rets {
-            let d = r - m;
-            let d2 = d * d;
-            s2 += d2;
-            s3 += d2 * d;
-            s4 += d2 * d2;
-        }
-        let m2 = s2 / t_f;
-        if m2 > 1e-30 {
-            let g3 = (s3 / t_f) / m2.powf(1.5);
-            let k = (s4 / t_f) / (m2 * m2);
-            (g3, k - 3.0)
-        } else {
-            (f64::NAN, f64::NAN)
-        }
-    } else {
-        (f64::NAN, f64::NAN)
-    };
+    // Population central moments (delegated to core `stats::return_moments`).
+    let (skew, excess_kurtosis) = return_moments(&clean_rets);
 
     let mut sorted_rets = clean_rets.clone();
     sorted_rets.sort_by(f64::total_cmp);
 
-    let p01 = quantile_sorted(&sorted_rets, 0.01);
-    let p05 = quantile_sorted(&sorted_rets, 0.05);
-    let p95 = quantile_sorted(&sorted_rets, 0.95);
+    let p01 = linear_quantile_sorted(&sorted_rets, 0.01);
+    let p05 = linear_quantile_sorted(&sorted_rets, 0.05);
+    let p95 = linear_quantile_sorted(&sorted_rets, 0.95);
 
     let cvar_95 = if p05.is_finite() {
         let tail: Vec<f64> = sorted_rets.iter().copied().filter(|&r| r <= p05).collect();
@@ -1086,7 +1022,7 @@ pub fn compute_pm_tearsheet(
             }
         }
 
-        let corr_val = compute_corr(&r_al, &b_al);
+        let corr_val = pearson_corr(&r_al, &b_al).unwrap_or(f64::NAN);
         let beta_val = compute_beta(&r_ex_al, &b_ex_al);
         let alpha_val = if valid_ppy && beta_val.is_finite() && !r_ex_al.is_empty() {
             (mean_slice(&r_ex_al) - beta_val * mean_slice(&b_ex_al)) * periods_per_year
@@ -1218,9 +1154,9 @@ pub fn compute_pm_tearsheet(
             } else {
                 clean.sort_by(f64::total_cmp);
                 let mean = mean_slice(&clean);
-                let med = quantile_sorted(&clean, 0.50);
-                let p90 = quantile_sorted(&clean, 0.90);
-                let max = *clean.last().expect("non-empty");
+                let med = linear_quantile_sorted(&clean, 0.50);
+                let p90 = linear_quantile_sorted(&clean, 0.90);
+                let max = clean.last().copied().unwrap_or(f64::NAN);
                 let pct_gt_20 =
                     clean.iter().filter(|&&c| c > 0.20).count() as f64 / (clean.len() as f64);
                 (mean, med, p90, max, pct_gt_20)

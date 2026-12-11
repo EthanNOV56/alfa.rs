@@ -2,6 +2,12 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use alfars_core::time::{Duration, TradingDate};
+use alfars_diag::legacy::factor_evidence::{
+    DatedRankIcState, EvidenceState, FactorEvidenceCompletion, MetricState,
+};
+use alfars_diag::legacy::screen::{
+    LayerSummary, LegProjection, LegSeries, LongShortSection, ScreenSection,
+};
 use alfars_lab::{DiagReport, RetryPolicy};
 
 use super::factor::{
@@ -128,10 +134,10 @@ impl PyFactorTestReport {
             .strict
             .as_ref()
             .and_then(|report| {
-                let alfars_diag::EvidenceState::Evaluated { value } = &report.rank_ic else {
+                let EvidenceState::Evaluated { value } = &report.rank_ic else {
                     return None;
                 };
-                let alfars_diag::MetricState::Evaluated { value } = value.mean else {
+                let MetricState::Evaluated { value } = value.mean else {
                     return None;
                 };
                 Some(value)
@@ -145,10 +151,10 @@ impl PyFactorTestReport {
             .strict
             .as_ref()
             .and_then(|report| {
-                let alfars_diag::EvidenceState::Evaluated { value } = &report.rank_ic else {
+                let EvidenceState::Evaluated { value } = &report.rank_ic else {
                     return None;
                 };
-                let alfars_diag::MetricState::Evaluated { value } = value.icir else {
+                let MetricState::Evaluated { value } = value.icir else {
                     return None;
                 };
                 Some(value)
@@ -162,16 +168,16 @@ impl PyFactorTestReport {
     #[getter]
     fn ic_series(&self) -> Vec<(String, f64)> {
         if let Some(report) = &self.inner.strict
-            && let alfars_diag::EvidenceState::Evaluated { value } = &report.rank_ic
+            && let EvidenceState::Evaluated { value } = &report.rank_ic
         {
             return value
                 .series
                 .iter()
                 .filter_map(|row| match row.state {
-                    alfars_diag::DatedRankIcState::Measured { value } => {
+                    DatedRankIcState::Measured { value } => {
                         Some((fmt_trading_day(&row.date), value))
                     }
-                    alfars_diag::DatedRankIcState::Unmeasured { .. } => None,
+                    DatedRankIcState::Unmeasured { .. } => None,
                 })
                 .collect();
         }
@@ -191,7 +197,7 @@ impl PyFactorTestReport {
             .strict
             .as_ref()
             .and_then(|report| {
-                let alfars_diag::EvidenceState::Evaluated { value } = &report.rank_ic else {
+                let EvidenceState::Evaluated { value } = &report.rank_ic else {
                     return None;
                 };
                 Some(
@@ -212,10 +218,10 @@ impl PyFactorTestReport {
             .strict
             .as_ref()
             .and_then(|report| {
-                let alfars_diag::EvidenceState::Evaluated { value } = &report.rank_ic else {
+                let EvidenceState::Evaluated { value } = &report.rank_ic else {
                     return None;
                 };
-                let alfars_diag::MetricState::Evaluated { value } = value.positive_ratio else {
+                let MetricState::Evaluated { value } = value.positive_ratio else {
                     return None;
                 };
                 Some(value)
@@ -234,7 +240,7 @@ impl PyFactorTestReport {
             .strict
             .as_ref()
             .and_then(|report| {
-                let alfars_diag::EvidenceState::Evaluated { value } = &report.rank_ic else {
+                let EvidenceState::Evaluated { value } = &report.rank_ic else {
                     return None;
                 };
                 Some(value.observation_count)
@@ -271,15 +277,15 @@ impl PyFactorTestReport {
             .strict
             .as_ref()
             .map(|report| match report.completion {
-                alfars_diag::FactorEvidenceCompletion::Complete => "Complete".into(),
-                alfars_diag::FactorEvidenceCompletion::Incomplete { .. } => "Incomplete".into(),
+                FactorEvidenceCompletion::Complete => "Complete".into(),
+                FactorEvidenceCompletion::Incomplete { .. } => "Incomplete".into(),
             })
     }
 
     #[getter]
     fn incomplete_reasons(&self) -> Vec<String> {
         match self.inner.strict.as_ref().map(|report| &report.completion) {
-            Some(alfars_diag::FactorEvidenceCompletion::Incomplete { reasons }) => {
+            Some(FactorEvidenceCompletion::Incomplete { reasons }) => {
                 reasons.iter().map(|reason| format!("{reason:?}")).collect()
             }
             _ => Vec::new(),
@@ -543,7 +549,7 @@ pub(super) fn py_nav_series(series: &[(TradingDate, f64)]) -> Vec<(String, f64)>
         .collect()
 }
 
-pub(super) fn py_layer_summary(layer: &alfars_diag::LayerSummary) -> PyLayerReport {
+pub(super) fn py_layer_summary(layer: &LayerSummary) -> PyLayerReport {
     PyLayerReport {
         bin: layer.bin,
         nav: py_nav_series(&layer.nav),
@@ -554,7 +560,7 @@ pub(super) fn py_layer_summary(layer: &alfars_diag::LayerSummary) -> PyLayerRepo
     }
 }
 
-pub(super) fn py_leg_series(leg: &alfars_diag::LegSeries) -> PyLegReport {
+pub(super) fn py_leg_series(leg: &LegSeries) -> PyLegReport {
     PyLegReport {
         nav: py_nav_series(&leg.nav),
         returns: leg.returns.clone(),
@@ -564,7 +570,7 @@ pub(super) fn py_leg_series(leg: &alfars_diag::LegSeries) -> PyLegReport {
     }
 }
 
-pub(super) fn py_long_short_section(section: &alfars_diag::LongShortSection) -> PyLongShortReport {
+pub(super) fn py_long_short_section(section: &LongShortSection) -> PyLongShortReport {
     PyLongShortReport {
         nav: py_nav_series(&section.nav),
         returns: section.returns.clone(),
@@ -578,7 +584,7 @@ pub(super) fn py_long_short_section(section: &alfars_diag::LongShortSection) -> 
     }
 }
 
-pub(super) fn py_leg_projection(projection: &alfars_diag::LegProjection) -> PyLegProjectionView {
+pub(super) fn py_leg_projection(projection: &LegProjection) -> PyLegProjectionView {
     PyLegProjectionView {
         nav: py_nav_series(&projection.nav),
         returns: projection.returns.clone(),
@@ -655,7 +661,7 @@ impl PyLayerExcessView {
 #[pyclass(name = "ScreenSectionView", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyScreenSectionView {
-    pub(super) inner: alfars_diag::ScreenSection,
+    pub(super) inner: ScreenSection,
 }
 
 #[pymethods]

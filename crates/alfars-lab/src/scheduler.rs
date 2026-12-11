@@ -19,10 +19,13 @@ use alfars_data::{
     AssembledDataEnv, ColumnSlice, DataError, FieldName, PanelInput, PanelPriceBasis, PanelSpec,
     PanelWire, Permission, PoolBase, PoolContract, SyncMode, SyncReceipt,
 };
-use alfars_diag::{
-    DiagEngine, FactorEvidenceInput, FactorLabelSource, FactorPanelEvidence, LabelCaliber,
-    MeasurementInput, SensitivityDeclaration, build_factor_label_evidence,
-    strict_factor_test_bound,
+use alfars_diag::legacy::factor_evidence::{
+    FactorEvidenceInput, FactorLabelSource, FactorPanelEvidence, LabelCaliber, PrefilterEvidence,
+    SensitivityDeclaration, build_factor_label_evidence, strict_factor_test_bound,
+};
+use alfars_diag::legacy::screen::{
+    FactorPanelInput, LayerSummary, LegSeries, LongShortSection, MarketPanelRef, ScreenFreezeEvent,
+    ScreenMeasurementInput, ScreenProduct, ScreenResultInput, factor_test, screen_section_to_wire,
 };
 use alfars_executor::cost::CostConfig;
 use alfars_executor::legacy::matching::MatchingDecl;
@@ -1418,7 +1421,7 @@ pub fn run_diag(
             backtest: &backtest,
             prefilter: screen_record
                 .as_ref()
-                .map(|record| record as &dyn alfars_diag::PrefilterEvidence),
+                .map(|record| record as &dyn PrefilterEvidence),
             inference_lag: inputs
                 .get(1)
                 .map(|value| value.parse::<usize>())
@@ -1439,7 +1442,7 @@ pub fn run_diag(
         Some(record) => market_ref_from_screen(record)?,
         None => assemble_market_ref(env, factor_record.market(), wire, research_ctx)?,
     };
-    let panel = alfars_diag::FactorPanelInput {
+    let panel = FactorPanelInput {
         dates: wire.dates.clone(),
         instruments: wire.instruments.clone(),
         values: wire.values.clone(),
@@ -1448,17 +1451,16 @@ pub fn run_diag(
         market,
     };
     let input = match &screen_record {
-        Some(record) => MeasurementInput::ScreenResult(alfars_diag::ScreenResultInput {
+        Some(record) => ScreenMeasurementInput::ScreenResult(ScreenResultInput {
             panel,
             screen: screen_product_of(record),
         }),
-        None => MeasurementInput::FactorPanel(panel),
+        None => ScreenMeasurementInput::FactorPanel(panel),
     };
     let cutoff = research_ctx
         .map(|ctx| ctx.cutoff())
         .unwrap_or(ResearchCutoff::Instant(clock.now()));
-    let engine = DiagEngine::new(clock, cutoff);
-    let report = engine.factor_test(&fid, &input);
+    let report = factor_test(cutoff, &fid, &input);
     let artifact = serde_json::json!({
         "factor": fid,
         "ic": report.ic,
@@ -1474,7 +1476,7 @@ pub fn run_diag(
         // cr-068: full screen section wire (layers/legs/projections/
         // benchmark/excess/monotonicity/freeze_events) — the lab result
         // projection re-materializes it field-faithfully (I-20).
-        "screen": report.screen.as_ref().map(alfars_diag::screen_section_to_wire),
+        "screen": report.screen.as_ref().map(screen_section_to_wire),
     })
     .to_string();
     Ok(format!("diag:{artifact}"))
@@ -1484,9 +1486,7 @@ pub fn run_diag(
 /// T1 kernel consumed) — the vwap channel extraction. Channel order
 /// close/vwap/amount is fixed by the MatrixScreen assembly and validated at
 /// record decode.
-fn market_ref_from_screen(
-    record: &MatrixScreenRecord,
-) -> Result<alfars_diag::MarketPanelRef, LabError> {
+fn market_ref_from_screen(record: &MatrixScreenRecord) -> Result<MarketPanelRef, LabError> {
     let wire = &record.market_panel;
     let cells = wire.dates.len() * wire.instruments.len();
     if wire.channel_count != 3 || wire.values.len() != 3 * cells {
@@ -1494,7 +1494,7 @@ fn market_ref_from_screen(
             "matrix screen market panel must carry close/vwap/amount channels".into(),
         ));
     }
-    Ok(alfars_diag::MarketPanelRef {
+    Ok(MarketPanelRef {
         dates: wire.dates.clone(),
         instruments: wire.instruments.clone(),
         vwap: wire.values[cells..2 * cells].to_vec(),
@@ -1513,7 +1513,7 @@ fn assemble_market_ref(
     market: &str,
     factor_wire: &PanelWire,
     research_ctx: Option<ResearchCtx>,
-) -> Result<alfars_diag::MarketPanelRef, LabError> {
+) -> Result<MarketPanelRef, LabError> {
     let research_ctx = research_ctx.ok_or_else(|| {
         LabError::Internal("DiagRun market panel assembly requires AlfarsLab.set_cutoff()".into())
     })?;
@@ -1611,7 +1611,7 @@ fn assemble_market_ref(
         .zip(vwap_missing.iter())
         .map(|(value, reason)| if reason.is_none() { Some(*value) } else { None })
         .collect();
-    Ok(alfars_diag::MarketPanelRef {
+    Ok(MarketPanelRef {
         dates: panel.dates().to_vec(),
         instruments: panel.instruments().to_vec(),
         vwap,
@@ -1719,7 +1719,7 @@ pub(super) fn assemble_factor_label_source(
 /// cr-068: lab record -> diag screen product conversion (field-faithful;
 /// the executor report is rebuilt field by field from the record
 /// projection).
-fn screen_product_of(record: &MatrixScreenRecord) -> alfars_diag::ScreenProduct {
+fn screen_product_of(record: &MatrixScreenRecord) -> ScreenProduct {
     let report_of = |r: &BacktestReportRecord| alfars_executor::BacktestReport {
         dates: r.dates.iter().map(|d| TradingDate::from_days(*d)).collect(),
         annualized_return: r.annualized_return,
@@ -1731,23 +1731,23 @@ fn screen_product_of(record: &MatrixScreenRecord) -> alfars_diag::ScreenProduct 
         calmar_ratio: r.calmar_ratio,
         periods_per_year: r.periods_per_year,
     };
-    let leg_of = |leg: &LegScreenRecord| alfars_diag::LegSeries {
+    let leg_of = |leg: &LegScreenRecord| LegSeries {
         nav: leg.nav.clone(),
         returns: leg.returns.clone(),
         report: report_of(&leg.report),
     };
-    alfars_diag::ScreenProduct {
+    ScreenProduct {
         layers: record
             .layers
             .iter()
-            .map(|layer| alfars_diag::LayerSummary {
+            .map(|layer| LayerSummary {
                 bin: layer.bin,
                 nav: layer.nav.clone(),
                 returns: layer.returns.clone(),
                 report: report_of(&layer.report),
             })
             .collect(),
-        long_short: alfars_diag::LongShortSection {
+        long_short: LongShortSection {
             nav: record.long_short.nav.clone(),
             returns: record.long_short.returns.clone(),
             report: report_of(&record.long_short.report),
@@ -1759,7 +1759,19 @@ fn screen_product_of(record: &MatrixScreenRecord) -> alfars_diag::ScreenProduct 
         freeze_events: record
             .diagnostics
             .as_ref()
-            .map(|diagnostics| diagnostics.freeze_events.clone())
+            .map(|diagnostics| {
+                diagnostics
+                    .freeze_events
+                    .iter()
+                    .map(|event| ScreenFreezeEvent {
+                        matrix: event.matrix.clone(),
+                        instrument: event.instrument,
+                        start: event.start,
+                        end: event.end,
+                        days: event.days,
+                    })
+                    .collect()
+            })
             .unwrap_or_default(),
     }
 }

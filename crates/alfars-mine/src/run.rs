@@ -10,7 +10,7 @@ use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_core::time::DateRange;
 use alfars_data::PanelWire;
 use alfars_data::legacy::research::StablePanelVersion;
-use alfars_diag::FactorLabelEvidence;
+use alfars_diag::legacy::factor_evidence::FactorLabelEvidence;
 use alfars_expr::OperatorRegistry;
 
 use super::{PerturbationDecl, ProvenanceLog, SimplifyDecl, SourceProvenance};

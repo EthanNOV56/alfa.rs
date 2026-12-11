@@ -97,25 +97,19 @@ time = ["alfars-cli"]
     "alfars-py",
 ]
 "alfars_expr::legacy::qcut" = [
-    "alfars-diag",
     "alfars-lab",
     "alfars-py",
 ]
 "alfars_strat::legacy::factor_warehouse" = [
     "alfars",
-    "alfars-diag",
     "alfars-lab",
     "alfars-py",
-]
-"alfars_risk::legacy::book_compat" = [
-    "alfars-diag",
 ]
 "alfars_book::legacy::optimizer" = [
     "alfars-lab",
 ]
 "alfars_book::legacy::neutral_qp" = [
     "alfars",
-    "alfars-diag",
     "alfars-lab",
     "alfars-py",
 ]
@@ -125,12 +119,10 @@ time = ["alfars-cli"]
     "alfars-py",
 ]
 "alfars_executor::legacy::matching" = [
-    "alfars-diag",
     "alfars-lab",
     "alfars-py",
 ]
 "alfars_executor::legacy::research" = [
-    "alfars-diag",
     "alfars-lab",
 ]
 "alfars_executor::legacy::serial_matrix" = [
@@ -148,6 +140,16 @@ time = ["alfars-cli"]
 ]
 "alfars_executor::legacy::lob_experiment" = [
     "alfars-cli",
+]
+"alfars_diag::legacy::factor_evidence" = [
+    "alfars-lab",
+    "alfars-mine",
+    "alfars-py",
+    "alfars-warehouse",
+]
+"alfars_diag::legacy::screen" = [
+    "alfars-lab",
+    "alfars-py",
 ]
 
 # Pre-Stage-3 core-to-legacy internal seams inside `alfars-data` (shrink-only; 0 seams for `legacy::execution`).
@@ -214,26 +216,6 @@ time = ["alfars-cli"]
     "ResearchLgbmParams",
     "StratError",
     "StratStage",
-]
-"crates/alfars-risk/src/legacy" = [
-    "CompactCovarianceView",
-    "CovarianceMatrix",
-    "CovarianceRef",
-    "CovarianceView",
-    "DailyStyleDeclaration",
-    "DailyStyleMissingReason",
-    "DailyStyleReport",
-    "ExposurePreprocessDeclaration",
-    "LedoitWolfDeclaration",
-    "MaskedCovarianceEstimate",
-    "MaskedCovarianceMethod",
-    "PureStylePortfolioReport",
-    "RiskError",
-    "RiskModelId",
-    "StyleDescriptorKind",
-    "StyleExposureInput",
-    "StyleExposureView",
-    "StyleModelPreset",
 ]
 "crates/alfars-book/src/legacy" = [
     "AlphaTransform",
@@ -333,6 +315,26 @@ time = ["alfars-cli"]
     "T1FreezeEvent",
     "T1Nav",
 ]
+"crates/alfars-diag/src/legacy" = [
+    "BacktestSeriesInput",
+    "DiagError",
+    "DrawdownEpisode",
+    "DsrResult",
+    "HacFailureReason",
+    "HacInferenceResult",
+    "MonthlyMatrixRow",
+    "OptNeutralityInput",
+    "PboResult",
+    "PeriodicFreq",
+    "PeriodicRow",
+    "PmTearsheet",
+    "RollingMetricsRow",
+    "StratBenchmarkComparison",
+    "StratBenchmarkInput",
+    "StratBenchmarkScore",
+    "VolRegime",
+    "VolRegimeActiveRet",
+]
 
 [unsafe_audit]
 forbid_crates = [
@@ -382,6 +384,7 @@ crates = [
     "crates/alfars-book/src/lib.rs",
     "crates/alfars-portfolio/src/lib.rs",
     "crates/alfars-executor/src/lib.rs",
+    "crates/alfars-diag/src/lib.rs",
 ]
 
 [diff_guard]

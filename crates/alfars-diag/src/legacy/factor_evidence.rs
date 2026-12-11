@@ -1,23 +1,22 @@
 //! Strict single-factor evidence assembled from a FactorRun panel and the
-//! immutable CPU T2 artifact.  This module is measurement-only: it never
-//! reruns qcut, execution, or registration.
+//! immutable CPU T2 artifact (quarantined under `alfars_diag::legacy::factor_evidence`,
+//! ADR-016). Measurement-only: never reruns qcut, execution, or registration.
 
 use std::io::Write;
 
-use sha2::{Digest, Sha256};
-use statrs::distribution::{ContinuousCDF, Normal};
-
 use alfars_contracts::domain_ids::expr::{FactorDirection, FactorId};
-use alfars_core::ids::InstrumentId;
+use alfars_core::codec::canonical_json::Sha256Sink;
+use alfars_core::ids::{InstrumentId, Sha256Hex};
 use alfars_core::time::TradingDate;
 use alfars_data::PanelWire;
 use alfars_data::legacy::research::{DailyTradableState, StablePanelVersion, StablePriceBasis};
 use alfars_executor::legacy::serial_matrix::{
     AdditiveBacktestReport, AdditiveMetric, SerialFactorResult,
 };
-use alfars_expr::legacy::qcut::QcutLabels;
 
-use super::{DiagError, average_ranks, rank_ic};
+use crate::error::DiagError;
+use crate::ic::{HacFailureReason, HacInferenceResult, hac_inference as core_hac_inference};
+use crate::stats::{average_ranks, ols_slope, pearson_corr, rank_ic};
 
 fn diag_vec<T>(capacity: usize) -> Result<Vec<T>, DiagError> {
     let mut values = Vec::new();
@@ -28,22 +27,10 @@ fn diag_vec<T>(capacity: usize) -> Result<Vec<T>, DiagError> {
 }
 
 fn digest<T: serde::Serialize>(value: &T) -> Result<String, DiagError> {
-    let mut sink = alfars_core::codec::canonical_json::Sha256Sink::new();
+    let mut sink = Sha256Sink::new();
     serde_json::to_writer(&mut sink, value).map_err(|_| DiagError::InvalidInput)?;
-    let result: String = sink
-        .finish()
-        .1
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    #[cfg(test)]
-    if std::env::var_os("ALFARS_TEST_LABEL_DIGEST_PARITY").is_some() {
-        // Genuine bounded verification only: the previous full-buffer path is
-        // an identity regression reference, never used by production research.
-        let previous = serde_json::to_vec(value).map_err(|_| DiagError::InvalidInput)?;
-        assert_eq!(result, format!("{:x}", Sha256::digest(previous)));
-    }
-    Ok(result)
+    let (_, hash) = sink.finish();
+    Ok(Sha256Hex::<()>::from_bytes(hash).into_inner())
 }
 
 fn canonical_wire<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, DiagError> {
@@ -71,6 +58,16 @@ pub use alfars_data::legacy::research::{
     FactorLabelEvidence, LabelCaliber, LabelMissingReason, LabelPanel,
 };
 
+/// Zero-`alfars-expr` borrowed carrier for quantile-cut labels on [`BacktestEvidence`].
+#[derive(Debug, Clone, Copy)]
+pub struct QcutLabelsView<'a> {
+    pub dates: &'a [TradingDate],
+    pub instruments: &'a [InstrumentId],
+    pub labels: &'a [Option<u32>],
+    pub bins: usize,
+    pub payload_fingerprint: &'a str,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactorLabelSource {
@@ -86,22 +83,6 @@ pub struct FactorLabelSource {
 }
 
 impl FactorLabelSource {
-    #[cfg(test)]
-    pub fn legacy_payload_fingerprint_for_test(&self) -> Result<String, DiagError> {
-        let bytes = serde_json::to_vec(&(
-            self.schema_version.as_str(),
-            self.market.as_str(),
-            &self.factor_dates,
-            &self.instruments,
-            &self.factor_participation,
-            &self.factor_mask_fingerprint,
-            &self.position_return_panel,
-            &self.input_version,
-        ))
-        .map_err(|_| DiagError::InvalidInput)?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
-    }
-
     pub fn new(
         market: String,
         factor_dates: Vec<TradingDate>,
@@ -263,37 +244,6 @@ pub struct StrictFactorTestBinding {
     pub deterministic_fingerprint: String,
 }
 
-struct CanonicalHashWriter {
-    digest: Sha256,
-    len: u64,
-}
-
-impl CanonicalHashWriter {
-    fn new(prefix: &[u8]) -> Self {
-        let mut digest = Sha256::new();
-        digest.update(prefix);
-        Self { digest, len: 0 }
-    }
-}
-
-impl Write for CanonicalHashWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.len = self
-            .len
-            .checked_add(
-                u64::try_from(bytes.len())
-                    .map_err(|_| std::io::Error::other("canonical owner length overflow"))?,
-            )
-            .ok_or_else(|| std::io::Error::other("canonical owner length overflow"))?;
-        self.digest.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 struct CanonicalCountWriter(u64);
 
 impl Write for CanonicalCountWriter {
@@ -388,9 +338,10 @@ fn write_label_canonical(
 }
 
 fn label_payload_hash_len(label: &FactorLabelEvidence) -> Result<(u64, String), DiagError> {
-    let mut writer = CanonicalHashWriter::new(&[]);
-    write_label_canonical(label, &mut writer)?;
-    Ok((writer.len, format!("{:x}", writer.digest.finalize())))
+    let mut sink = Sha256Sink::new();
+    write_label_canonical(label, &mut sink)?;
+    let (len, hash) = sink.finish();
+    Ok((len, Sha256Hex::<()>::from_bytes(hash).into_inner()))
 }
 
 impl StrictFactorTestBinding {
@@ -436,10 +387,12 @@ impl StrictFactorTestBinding {
     fn computed_fingerprint(&self) -> Result<String, DiagError> {
         let mut count = CanonicalCountWriter(0);
         self.write_fingerprint_payload(&mut count)?;
-        let mut writer = CanonicalHashWriter::new(b"alfars.strict-factor-test-binding-payload\0");
-        writer.digest.update(count.0.to_be_bytes());
-        self.write_fingerprint_payload(&mut writer)?;
-        Ok(format!("{:x}", writer.digest.finalize()))
+        let mut sink = Sha256Sink::new();
+        write_binding_bytes(&mut sink, b"alfars.strict-factor-test-binding-payload\0")?;
+        write_binding_bytes(&mut sink, &count.0.to_be_bytes())?;
+        self.write_fingerprint_payload(&mut sink)?;
+        let (_, hash) = sink.finish();
+        Ok(Sha256Hex::<()>::from_bytes(hash).into_inner())
     }
 
     fn write_fingerprint_payload(&self, sink: &mut dyn Write) -> Result<(), DiagError> {
@@ -621,7 +574,7 @@ pub trait BacktestEvidence {
     fn test_declaration_fingerprint(&self) -> &str;
     fn backtest_fingerprint(&self) -> &str;
     fn long_short_weight_fingerprint(&self) -> &str;
-    fn qcut_labels(&self) -> &QcutLabels;
+    fn qcut_labels(&self) -> QcutLabelsView<'_>;
     fn state(&self) -> &DailyTradableState;
     fn result(&self) -> &SerialFactorResult;
     fn chronology(&self) -> ChronologyEvidence<'_>;
@@ -972,14 +925,6 @@ pub struct StrictFactorTestReport {
 }
 
 impl StrictFactorTestReport {
-    #[cfg(test)]
-    pub fn legacy_fingerprint_for_test(&self) -> Result<String, DiagError> {
-        let mut unsigned = self.clone();
-        unsigned.deterministic_fingerprint.clear();
-        let bytes = serde_json::to_vec(&unsigned).map_err(|_| DiagError::InvalidInput)?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
-    }
-
     pub fn computed_fingerprint(&self) -> Result<String, DiagError> {
         let mut unsigned = self.clone();
         unsigned.deterministic_fingerprint.clear();
@@ -1063,7 +1008,10 @@ impl StrictFactorTestReport {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Evaluates completion across all 9 independent strict factor evidence slots"
+)]
 fn derive_completion(
     coverage: &EvidenceState<FactorCoverage>,
     rank_ic_observations: usize,
@@ -1178,22 +1126,8 @@ fn metric_summary(values: &[f64]) -> (MetricState, MetricState, MetricState, Met
     )
 }
 
-fn normalized_long_run_variance(
-    lrv: f64,
-    tolerance: f64,
-) -> Result<f64, EvidenceNotEvaluatedReason> {
-    if !lrv.is_finite() || !tolerance.is_finite() || tolerance < 0.0 {
-        return Err(EvidenceNotEvaluatedReason::InvalidInferenceInput);
-    }
-    if lrv < -tolerance {
-        return Err(EvidenceNotEvaluatedReason::MaterialNegativeLongRunVariance);
-    }
-    Ok(if lrv < 0.0 { 0.0 } else { lrv })
-}
-
-/// The sole Newey-West/Bartlett owner used by Phase One and the warehouse
-/// holdout-only projection.  Callers provide already-measured observations;
-/// this function never shifts factors, constructs labels, or changes axes.
+/// Evidence-envelope wrapper around core [`crate::ic::hac_inference`] for Phase One and
+/// warehouse holdout-only projections.
 pub fn hac_inference(values: &[f64], lag: usize) -> InferenceEvidence {
     let declaration = InferenceDeclaration {
         method: "NeweyWestBartlettMeasuredObservation".into(),
@@ -1201,65 +1135,65 @@ pub fn hac_inference(values: &[f64], lag: usize) -> InferenceEvidence {
         measured_observation_lag: lag,
         roundoff_policy: "ScaleAware64Epsilon".into(),
     };
-    let not_evaluated = |reason| InferenceEvidence {
-        declaration: declaration.clone(),
-        result: EvidenceState::NotEvaluated {
-            reason,
+    let result = match core_hac_inference(values, lag) {
+        Ok(HacInferenceResult {
+            effect,
+            standard_error,
+            statistic,
+            observation_count,
+            raw_two_sided_p_value,
+        }) => EvidenceState::Evaluated {
+            value: RawInferenceResult {
+                effect,
+                standard_error,
+                statistic,
+                observation_count,
+                raw_two_sided_p_value,
+            },
+        },
+        Err(reason) => EvidenceState::NotEvaluated {
+            reason: match reason {
+                HacFailureReason::InsufficientObservations => {
+                    EvidenceNotEvaluatedReason::InsufficientMeasuredObservations
+                }
+                HacFailureReason::InvalidInput => EvidenceNotEvaluatedReason::InvalidInferenceInput,
+                HacFailureReason::MaterialNegativeLongRunVariance => {
+                    EvidenceNotEvaluatedReason::MaterialNegativeLongRunVariance
+                }
+                HacFailureReason::ZeroStandardError => {
+                    EvidenceNotEvaluatedReason::ZeroStandardError
+                }
+            },
             owner: EvidenceOwner::Diag,
         },
     };
-    if values.len() < 2 || lag >= values.len() || values.iter().any(|value| !value.is_finite()) {
-        return not_evaluated(EvidenceNotEvaluatedReason::InsufficientMeasuredObservations);
-    }
-    let n = values.len();
-    let mean = values.iter().sum::<f64>() / n as f64;
-    let centered = values.iter().map(|value| value - mean).collect::<Vec<_>>();
-    let gamma0 = centered.iter().map(|value| value * value).sum::<f64>() / n as f64;
-    let mut lrv = gamma0;
-    let mut scale = gamma0.abs();
-    for k in 1..=lag {
-        let gamma = (k..n).map(|t| centered[t] * centered[t - k]).sum::<f64>() / n as f64;
-        let weight = 1.0 - k as f64 / (lag + 1) as f64;
-        lrv += 2.0 * weight * gamma;
-        scale += 2.0 * (weight * gamma).abs();
-    }
-    let tolerance = 64.0 * (lag + 1) as f64 * f64::EPSILON * scale;
-    lrv = match normalized_long_run_variance(lrv, tolerance) {
-        Ok(value) => value,
-        Err(reason) => return not_evaluated(reason),
-    };
-    let standard_error = (lrv / n as f64).sqrt();
-    if standard_error == 0.0 {
-        return not_evaluated(EvidenceNotEvaluatedReason::ZeroStandardError);
-    }
-    let statistic = mean / standard_error;
-    let normal = Normal::new(0.0, 1.0).expect("standard Normal is valid");
-    let p = 2.0 * (1.0 - normal.cdf(statistic.abs()));
     InferenceEvidence {
         declaration,
-        result: EvidenceState::Evaluated {
-            value: RawInferenceResult {
-                effect: mean,
-                standard_error,
-                statistic,
-                observation_count: n,
-                raw_two_sided_p_value: p,
-            },
-        },
+        result,
     }
 }
 
 fn layer_measurement(
-    labels: &QcutLabels,
+    labels: QcutLabelsView<'_>,
     outcome: &LabelPanel,
 ) -> Result<LayerMeasurement, DiagError> {
-    if labels.dates != outcome.dates || labels.instruments != outcome.instruments {
+    if labels.bins < 2 || labels.dates != outcome.dates || labels.instruments != outcome.instruments
+    {
         return Err(DiagError::InvalidInput);
     }
     let n = labels.instruments.len();
-    let mut layers = diag_vec(labels.rule.bins)?;
-    let mut evaluated_means = diag_vec(labels.rule.bins)?;
-    for bin in 0..labels.rule.bins {
+    let expected_cells = labels
+        .dates
+        .len()
+        .checked_mul(n)
+        .ok_or(DiagError::InvalidInput)?;
+    if labels.labels.len() != expected_cells || outcome.values.len() != expected_cells {
+        return Err(DiagError::InvalidInput);
+    }
+
+    let mut layers = diag_vec(labels.bins)?;
+    let mut evaluated_means = diag_vec(labels.bins)?;
+    for bin in 0..labels.bins {
         let bin_label = u32::try_from(bin).map_err(|_| DiagError::InvalidInput)?;
         let mut dated = diag_vec(labels.dates.len())?;
         let mut observed_count = 0_usize;
@@ -1291,10 +1225,6 @@ fn layer_measurement(
                 reason: EvidenceNotApplicableReason::NoMeasuredLayerReturns,
             }
         } else {
-            // A layer is a rebalanced portfolio observed once per date.
-            // Aggregate the dated equal-weight portfolio-return series with
-            // equal date weights; pooling instrument-day cells would
-            // unintentionally overweight dates with wider valid breadth.
             let mean = dated.iter().map(|point| point.value).sum::<f64>() / dated.len() as f64;
             evaluated_means.push((bin as f64, mean));
             MetricState::Evaluated { value: mean }
@@ -1325,7 +1255,7 @@ fn layer_measurement(
         }
     };
     Ok(LayerMeasurement {
-        bins: labels.rule.bins,
+        bins: labels.bins,
         layers,
         monotonicity,
         measurement_only: true,
@@ -1485,12 +1415,12 @@ pub fn strict_factor_test(
 ) -> Result<StrictFactorTestReport, DiagError> {
     input.label.validate()?;
     input.backtest.verify_owner_integrity()?;
+    let qcut = input.backtest.qcut_labels();
     if let Some(prefilter) = input.prefilter {
         prefilter.verify_owner_integrity()?;
         if prefilter.factor_instance() != input.factor.factor_instance
             || prefilter.factor_instance() != input.backtest.factor_instance()
-            || prefilter.qcut_label_fingerprint()
-                != input.backtest.qcut_labels().payload_fingerprint
+            || prefilter.qcut_label_fingerprint() != qcut.payload_fingerprint
             || prefilter.long_short_weight_fingerprint()
                 != input.backtest.long_short_weight_fingerprint()
             || prefilter.dates() != input.factor.panel.dates
@@ -1509,8 +1439,8 @@ pub fn strict_factor_test(
         || input.factor.universe != input.backtest.universe()
         || input.factor.panel.dates != input.label.panel.dates
         || input.factor.panel.instruments != input.label.panel.instruments
-        || input.backtest.qcut_labels().dates != input.factor.panel.dates
-        || input.backtest.qcut_labels().instruments != input.factor.panel.instruments
+        || qcut.dates != input.factor.panel.dates
+        || qcut.instruments != input.factor.panel.instruments
         || input.sensitivity != SensitivityDeclaration::NoDeclaredHyperparameters
     {
         return Err(DiagError::InvalidInput);
@@ -1553,11 +1483,9 @@ pub fn strict_factor_test(
         }
     } else {
         let tail = &measured_values[measured_values.len().saturating_sub(63)..];
-        let x = (0..tail.len())
-            .map(|value| value as f64)
-            .collect::<Vec<_>>();
-        let slope = super::pearson_corr(&x, tail)
-            .and_then(|_| super::ols_slope(tail))
+        let x: Vec<f64> = (0..tail.len()).map(|value| value as f64).collect();
+        let slope = pearson_corr(&x, tail)
+            .and_then(|_| ols_slope(tail))
             .ok_or(DiagError::InvalidInput)?;
         EvidenceState::Evaluated {
             value: IcTimeTrend {
@@ -1568,7 +1496,7 @@ pub fn strict_factor_test(
             },
         }
     };
-    let layers = layer_measurement(input.backtest.qcut_labels(), &input.label.panel)?;
+    let layers = layer_measurement(qcut, &input.label.panel)?;
     let mut factor_missing = std::collections::BTreeMap::<String, usize>::new();
     for reason in input.factor.panel.missing.iter().flatten() {
         *factor_missing.entry(format!("{reason:?}")).or_default() += 1;
@@ -1706,14 +1634,9 @@ pub fn strict_factor_test_bound(
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
-
     use super::*;
 
-    /// Daily RankIC observations from the repository's content-pinned real
-    /// Tushare 2024-06-03..2024-06-21 two-instrument slice.  Keeping the
-    /// observed series here lets the independent R implementation test the
-    /// inference kernel without importing Lab into Diag.
+    /// Daily RankIC reference vector pinned by SHA-256 digest.
     const REAL_RANK_IC: [f64; 14] = [
         1.0, 1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0,
     ];
@@ -1762,66 +1685,35 @@ mod tests {
     }
 
     #[test]
-    fn factor_test_p5_negative_lrv_not_evaluated() {
-        let tolerance = 1.0e-12;
+    fn factor_evidence_hac_inference_matches_closed_form_analytical_bartlett() {
         assert_eq!(
-            normalized_long_run_variance(-2.0 * tolerance, tolerance),
-            Err(EvidenceNotEvaluatedReason::MaterialNegativeLongRunVariance)
-        );
-        assert_eq!(
-            normalized_long_run_variance(-0.5 * tolerance, tolerance),
-            Ok(0.0)
-        );
-    }
-
-    #[test]
-    fn factor_test_hac_inference_external_golden() {
-        assert_eq!(
-            digest(&REAL_RANK_IC).expect("real RankIC hash"),
+            digest(&REAL_RANK_IC).expect("pinned RankIC hash"),
             REAL_RANK_IC_SHA256
         );
-        let internal = hac_inference(&REAL_RANK_IC, 1);
-        let EvidenceState::Evaluated { value: internal } = internal.result else {
-            panic!("real RankIC HAC must be evaluated")
+        let evidence = hac_inference(&REAL_RANK_IC, 1);
+        assert_eq!(
+            evidence.declaration.method_version,
+            "newey-west-centered.v1"
+        );
+        let EvidenceState::Evaluated { value } = evidence.result else {
+            panic!("pinned RankIC HAC must be evaluated");
         };
-
-        // CRAN sandwich is an independent, published implementation of the
-        // Newey-West/Bartlett estimator.  Explicit arguments disable its
-        // prewhitening, automatic lag, and finite-sample adjustment so its
-        // statistical convention exactly matches this V1 declaration.
-        let program = concat!(
-            "x <- c(1,1,-1,1,1,1,-1,1,1,1,1,-1,1,-1); ",
-            "fit <- lm(x ~ 1); ",
-            "v <- sandwich::NeweyWest(fit, lag=1, prewhite=FALSE, adjust=FALSE); ",
-            "se <- sqrt(v[1,1]); z <- coef(fit)[1]/se; p <- 2*pnorm(-abs(z)); ",
-            "cat(as.character(packageVersion('sandwich')), ",
-            "as.character(packageVersion('lmtest')), ",
-            "sprintf('%.17g %.17g %.17g %.17g', coef(fit)[1], se, z, p))"
-        );
-        let output = Command::new("Rscript")
-            .args(["-e", program])
-            .output()
-            .expect("Rscript is required for the external HAC golden");
-        assert!(
-            output.status.success(),
-            "CRAN HAC golden failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let fields = String::from_utf8(output.stdout)
-            .expect("R output is UTF-8")
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        assert_eq!(&fields[..2], ["3.1.3", "0.9.40"]);
-        let numeric = fields[2..]
-            .iter()
-            .map(|value| value.parse::<f64>().expect("R numeric output"))
-            .collect::<Vec<_>>();
-        assert_eq!(numeric.len(), 4);
+        // Exact closed-form Newey-West/Bartlett (lag=1, prewhite=FALSE, adjust=FALSE):
+        // mean = 3/7, lrv = 188/343, se = sqrt(94)/49, z = 21/sqrt(94).
         let tolerance = 2.0e-12;
-        assert!((internal.effect - numeric[0]).abs() <= tolerance);
-        assert!((internal.standard_error - numeric[1]).abs() <= tolerance);
-        assert!((internal.statistic - numeric[2]).abs() <= tolerance);
-        assert!((internal.raw_two_sided_p_value - numeric[3]).abs() <= tolerance);
+        assert!((value.effect - 3.0 / 7.0).abs() <= tolerance);
+        assert!((value.standard_error - 94.0_f64.sqrt() / 49.0).abs() <= tolerance);
+        assert!((value.statistic - 21.0 / 94.0_f64.sqrt()).abs() <= tolerance);
+        assert!((value.raw_two_sided_p_value - 0.030_312_362_447_326_924).abs() <= tolerance);
+
+        // Zero standard error maps cleanly to EvidenceState::NotEvaluated.
+        let constant = hac_inference(&[0.5, 0.5, 0.5], 1);
+        assert!(matches!(
+            constant.result,
+            EvidenceState::NotEvaluated {
+                reason: EvidenceNotEvaluatedReason::ZeroStandardError,
+                owner: EvidenceOwner::Diag,
+            }
+        ));
     }
 }

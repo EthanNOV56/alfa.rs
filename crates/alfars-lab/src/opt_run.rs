@@ -18,7 +18,7 @@ use alfars_core::time::{ResearchCutoff, VisibilityCtx};
 use alfars_data::legacy::execution::LegacyExecutionEnvExt;
 use alfars_data::legacy::research::LegacyResearchPoolExt;
 use alfars_data::legacy::research::universe::UniverseLake;
-use alfars_diag::{DiagEngine, OptCmpReport};
+use alfars_diag::{OptCmpReport, OptNeutralityInput, verify_opt_neutrality};
 use alfars_persistence::{Checkpoint, CheckpointInsert};
 use alfars_risk::{StyleExposureInput, ledoit_wolf_from_view, style_exposures};
 
@@ -1841,7 +1841,7 @@ impl AlfarsLab {
         problem: &OptProblemArtifact,
         weight: &OptWeightArtifact,
         evidence: &OptSolveEvidence,
-        cutoff: alfars_core::time::Timestamp,
+        _cutoff: alfars_core::time::Timestamp,
     ) -> Result<(OptCmpReport, Book), LabError> {
         weight.validate_owner()?;
         if problem.request_fingerprint() != preparation.request_fingerprint
@@ -1856,20 +1856,25 @@ impl AlfarsLab {
                 "Opt immutable problem/weight/evidence endpoints do not exact-join".into(),
             ));
         }
-        let neutrality = NeutralityInputs {
-            industries: resolved.universe.industries(),
-            benchmark: resolved.universe.benchmark(),
-            styles: &resolved.styles,
-        };
-        let comparison = DiagEngine::new(&*self.clock, ResearchCutoff::at(cutoff))
-            .opt_cmp(
-                &weight.weights,
-                evidence,
-                &neutrality,
-                preparation.request.solver.tolerance,
-                preparation.request.constraints.max_position,
-            )
-            .map_err(|error| LabError::Internal(format!("Opt comparison failed: {error}")))?;
+        if resolved.styles.asset_keys().len() != weight.weights.len() {
+            return Err(LabError::Internal(
+                "Opt comparison failed: Opt comparison owner shapes/tolerance are invalid".into(),
+            ));
+        }
+        let solve_evidence_fp = evidence.deterministic_fingerprint();
+        let comparison = verify_opt_neutrality(&OptNeutralityInput {
+            weights: &weight.weights,
+            benchmark_weights: resolved.universe.benchmark().unit_weights(),
+            industries: resolved.universe.industries().industries(),
+            style_values: resolved.styles.values(),
+            n_styles: resolved.styles.names().len(),
+            solve_status: evidence.status(),
+            solve_evidence_fingerprint: &solve_evidence_fp,
+            weight_artifact_fingerprint: evidence.weight_content_id(),
+            tolerance: preparation.request.solver.tolerance,
+            max_position: preparation.request.constraints.max_position,
+        })
+        .map_err(|error| LabError::Internal(format!("Opt comparison failed: {error}")))?;
         let book = Book::verified_metadata(
             preparation.request.rebalance_at,
             weight
@@ -2496,8 +2501,7 @@ pub mod tests {
         BenchmarkWeightView, DataViewError, IndustryMembershipView,
     };
     use alfars_core::ids::StorageHandle;
-    use alfars_core::time::{FrozenClock, ResearchCutoff};
-    use alfars_diag::DiagEngine;
+    use alfars_core::time::FrozenClock;
     use alfars_persistence::PersistenceStore;
 
     use super::*;
@@ -2819,9 +2823,20 @@ pub mod tests {
         let output = optimize_neutral(&input, None, &covariance, &neutrality, &resource_plan)
             .expect("synthetic PIT owner solve");
         let at = covariance.at;
-        let comparison = DiagEngine::new(&FrozenClock::new(at), ResearchCutoff::at(at))
-            .opt_cmp(output.weights(), output.evidence(), &neutrality, 1e-8, None)
-            .expect("real owner comparison");
+        let solve_evidence_fp = output.evidence().deterministic_fingerprint();
+        let comparison = verify_opt_neutrality(&OptNeutralityInput {
+            weights: output.weights(),
+            benchmark_weights: neutrality.benchmark.unit_weights(),
+            industries: neutrality.industries.industries(),
+            style_values: neutrality.styles.values(),
+            n_styles: neutrality.styles.names().len(),
+            solve_status: output.evidence().status(),
+            solve_evidence_fingerprint: &solve_evidence_fp,
+            weight_artifact_fingerprint: output.evidence().weight_content_id(),
+            tolerance: 1e-8,
+            max_position: None,
+        })
+        .expect("real owner comparison");
         let weight_id = WeightArtifactId::parse(output.evidence().weight_content_id()).unwrap();
         let book = Book::verified_metadata(
             at,

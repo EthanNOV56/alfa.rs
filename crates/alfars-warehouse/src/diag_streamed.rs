@@ -19,9 +19,7 @@ fn binding_physical_bytes(binding: &StrictFactorTestBinding) -> Result<u64, Diag
         bytes_for::<Option<f64>>(binding.label.panel.values.capacity())?,
         bytes_for::<TradingDate>(binding.label.panel.dates.capacity())?,
         bytes_for::<InstrumentId>(binding.label.panel.instruments.capacity())?,
-        bytes_for::<Option<alfars_diag::LabelMissingReason>>(
-            binding.label.panel.missing.capacity(),
-        )?,
+        bytes_for::<Option<LabelMissingReason>>(binding.label.panel.missing.capacity())?,
     ])
 }
 
@@ -361,8 +359,7 @@ fn incomplete_owner_statistics<F: W2FactorValueView, D: W2BacktestDeclarationVie
     {
         return Err(DiagError::InvalidInput);
     }
-    let measured =
-        alfars_diag::factor_rank_ic_measurements(input.factor.panel_wire(), &input.label.panel)?;
+    let measured = factor_rank_ic_measurements(input.factor.panel_wire(), &input.label.panel)?;
     let (holdout_start, holdout_end) = input.declaration.final_holdout();
     let first = measured
         .series

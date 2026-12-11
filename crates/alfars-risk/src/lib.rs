@@ -2,9 +2,8 @@
 //!
 //! Stateless ex-ante covariance estimation, symmetric spectral conditioning, ex-ante portfolio
 //! risk attribution, and configurable cross-sectional style-factor modeling. Strictly acyclic
-//! Rust 2024 layout (`error` <- `{spectral, attribution, styles}`; `{error, spectral}` <- `cov`;
-//! `legacy::book_compat -> cov`), `#![forbid(unsafe_code)]`, 7/7 strict lint ratchet, zero L1
-//! dependencies, and zero crate-root legacy re-exports.
+//! Rust 2024 layout (`error` <- `{spectral, attribution, styles}`; `{error, spectral}` <- `cov`),
+//! `#![forbid(unsafe_code)]`, 7/7 strict lint ratchet, zero L1 dependencies, and 100% legacy-free.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -24,7 +23,6 @@
 pub mod attribution;
 pub mod cov;
 pub mod error;
-pub mod legacy;
 pub mod spectral;
 pub mod styles;
 

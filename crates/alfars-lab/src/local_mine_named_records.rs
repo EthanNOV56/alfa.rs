@@ -7,7 +7,7 @@ use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, TradingDate};
 use alfars_data::legacy::research::{CalendarAnnualization, StablePanelVersion};
-use alfars_diag::StrictFactorTestReport;
+use alfars_diag::legacy::factor_evidence::StrictFactorTestReport;
 use alfars_executor::legacy::serial_matrix::{
     AdditiveBacktestReport, FixedBooksizeAdditive, MeasurementMask,
 };

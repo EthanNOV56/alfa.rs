@@ -16,7 +16,6 @@ use alfars_contracts::market::missing::MissingReason;
 use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_core::ids::{InstrumentId, Sha256Hex};
 use alfars_core::time::{MarketTz, Timestamp, TradingDate};
-use alfars_risk::legacy::book_compat::{Exposure, RiskAssessment};
 use alfars_risk::{
     CovarianceMatrix, CovarianceRef, DailyStyleDeclaration, ExposurePreprocessDeclaration,
     LedoitWolfDeclaration, MaskedCovarianceEstimate, MaskedCovarianceMethod, RiskModelId,
@@ -406,6 +405,7 @@ fn covariance_public_api_contract() {
     assert!(dense_lw_workspace_bytes(usize::MAX, t).is_err());
     assert!(compact_lw_workspace_bytes(usize::MAX, t).is_err());
 
+    assert_eq!(RiskModelId::new(42).0, 42);
     let mat = CovarianceMatrix::try_new(2, vec![1.0, 0.2, 0.2, 2.0]).unwrap();
     assert_eq!(mat.get(0, 1), Some(0.2));
     assert_eq!(mat.as_slice().len(), 4);
@@ -556,26 +556,4 @@ fn configurable_styles_and_dynamic_k_pure_portfolios_contract() {
     .unwrap();
     let exp_view = style_exposures(exp_in, at, MarketTz::Utc).unwrap();
     assert_eq!(exp_view.values().len(), 4);
-}
-
-#[test]
-fn legacy_book_compat_dto_compile_contract() {
-    let at = Timestamp::from_civil_utc(2025, 4, 2, 1, 0, 0, 0).unwrap();
-    let exposure = Exposure {
-        model: RiskModelId::new(42),
-        dimension: "size".into(),
-        value: 0.0,
-        at,
-    };
-    let assessment = RiskAssessment {
-        at,
-        model: RiskModelId::new(42),
-        total_risk: 0.15,
-        systematic_risk: 0.12,
-        specific_risk: 0.09,
-        exposures: vec![exposure],
-        factor_contributions: vec![("size".into(), 0.01)],
-        r_squared: 0.64,
-    };
-    assert_eq!(assessment.exposures.len(), 1);
 }

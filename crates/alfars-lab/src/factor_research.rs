@@ -1390,8 +1390,8 @@ pub fn checkpoint_factor_batch_tasks(
 pub(super) struct PhaseOneProduct {
     pub release: alfars_expr::legacy::factor_warehouse::FactorReleaseInput,
     pub candidate: alfars_expr::legacy::factor_warehouse::FactorCandidate,
-    pub report: Arc<alfars_diag::StrictFactorTestReport>,
-    pub binding: Arc<alfars_diag::StrictFactorTestBinding>,
+    pub report: Arc<alfars_diag::legacy::factor_evidence::StrictFactorTestReport>,
+    pub binding: Arc<alfars_diag::legacy::factor_evidence::StrictFactorTestBinding>,
     pub phase_one: super::factor_warehouse::PreparedPhaseOneArtifacts,
     pub value: Arc<alfars_warehouse::SimilarityValuePanel>,
 }
@@ -2019,7 +2019,7 @@ impl super::AlfarsLab {
         let family = alfars_warehouse::FactorFamily::derive(
             store.config().research_namespace.clone(),
             scope.ok_or_else(|| profile_error("empty frozen roster"))?,
-            alfars_diag::LabelCaliber::SameDateCloseOverExRightPrevClose,
+            alfars_diag::legacy::factor_evidence::LabelCaliber::SameDateCloseOverExRightPrevClose,
             alfars_warehouse::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
         )
         .map_err(|e| profile_error(format!("family: {e:?}")))?;
@@ -2175,7 +2175,7 @@ impl super::AlfarsLab {
                 let family = alfars_warehouse::FactorFamily::derive(
                     store.config().research_namespace.clone(),
                     scope,
-                    alfars_diag::LabelCaliber::SameDateCloseOverExRightPrevClose,
+                    alfars_diag::legacy::factor_evidence::LabelCaliber::SameDateCloseOverExRightPrevClose,
                     alfars_warehouse::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
                 )
                 .map_err(|error| profile_error(format!("factor family invalid: {error:?}")))?;

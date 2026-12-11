@@ -578,7 +578,7 @@ pub struct ResearchMode {
 /// BacktestReport metrics from a NAV series and the weight schedule
 /// (algo research-cv v5 A-10; cr-058 v6: `dates` filled — W-3 fix, the
 /// report axis is no longer empty).
-pub fn compute_report(
+pub(super) fn compute_report(
     nav: &[f64],
     returns: &[f64],
     weights: &[Vec<f64>],

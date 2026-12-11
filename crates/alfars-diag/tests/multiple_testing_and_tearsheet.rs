@@ -7,7 +7,6 @@ use alfars_diag::tearsheet_metrics::{
     compute_monthly_matrix, compute_periodic_table, compute_pm_tearsheet, compute_rolling_metrics,
 };
 use chrono::{Datelike, Duration, NaiveDate};
-use statrs::distribution::{ContinuousCDF, Normal};
 use std::f64::consts::{E, EULER_GAMMA};
 
 use alfars_finmath::norm_cdf;
@@ -45,18 +44,18 @@ fn business_dates(start: NaiveDate, n: usize) -> Vec<NaiveDate> {
 }
 
 #[test]
-fn two_sided_normal_p_exact_identities_and_statrs_oracle() {
-    let norm = Normal::new(0.0, 1.0).expect("valid standard normal");
+fn two_sided_normal_p_exact_identities_and_symmetry() {
     // Exact high-precision mathematical references (16 digits):
     assert!((two_sided_normal_p(0.0) - 1.0).abs() < 1e-15);
     assert!((two_sided_normal_p(1.0) - 0.317_310_507_862_914_1).abs() < 1e-15);
     assert!((two_sided_normal_p(1.959_963_984_540_054) - 0.05).abs() < 1e-14);
     assert!((two_sided_normal_p(2.575_829_303_548_900_4) - 0.01).abs() < 1e-14);
-    // Cross-check against statrs oracle (statrs erf approximation is ~1e-10).
-    for &t in &[0.0, 0.5, 1.0, 1.96, 2.5758293035489004, 5.0, -3.2] {
+    assert!((two_sided_normal_p(3.290_526_731_491_925_5) - 0.001).abs() < 1e-14);
+    // Cross-check exact tail identity `2 * Phi(-|t|)` and bitwise even symmetry.
+    for &t in &[0.0, 0.5, 1.0, 1.96, 2.575_829_303_548_900_4, 5.0, -3.2] {
         let p = two_sided_normal_p(t);
-        let oracle = 2.0 * (1.0 - norm.cdf(t.abs()));
-        assert!((p - oracle).abs() < 1e-9, "t={t}: p={p}, oracle={oracle}");
+        let oracle = 2.0 * norm_cdf(-t.abs());
+        assert!((p - oracle).abs() < 1e-15, "t={t}: p={p}, oracle={oracle}");
         assert_eq!(
             two_sided_normal_p(t).to_bits(),
             two_sided_normal_p(-t).to_bits()
@@ -69,7 +68,6 @@ fn two_sided_normal_p_exact_identities_and_statrs_oracle() {
 
 #[test]
 fn inv_norm_cdf_precision_under_1e_14_across_tail_domain() {
-    let norm = Normal::new(0.0, 1.0).expect("valid standard normal");
     let grid = [
         1e-15,
         1e-13,
@@ -107,13 +105,26 @@ fn inv_norm_cdf_precision_under_1e_14_across_tail_domain() {
             "p={p}: relative tail err={}",
             abs_err / tail
         );
-        if (1e-12..=1.0 - 1e-12).contains(&p) {
-            let ref_z = norm.inverse_cdf(p);
-            assert!(
-                (z - ref_z).abs() < 1e-12,
-                "statrs mismatch at p={p}: z={z}, ref={ref_z}"
-            );
-        }
+    }
+    // Cross-check against 16-digit NIST standard normal quantiles.
+    let nist_refs = [
+        (0.001, -3.090_232_306_167_813_6),
+        (0.01, -2.326_347_874_040_840_8),
+        (0.025, -1.959_963_984_540_054),
+        (0.05, -1.644_853_626_951_472_2),
+        (0.10, -1.281_551_565_544_600_4),
+        (0.90, 1.281_551_565_544_600_4),
+        (0.95, 1.644_853_626_951_472_2),
+        (0.975, 1.959_963_984_540_054),
+        (0.99, 2.326_347_874_040_840_8),
+        (0.999, 3.090_232_306_167_813_6),
+    ];
+    for &(p, ref_z) in &nist_refs {
+        let z = inv_norm_cdf(p);
+        assert!(
+            (z - ref_z).abs() < 1e-14,
+            "NIST quantile mismatch at p={p}: z={z}, ref={ref_z}"
+        );
     }
     assert_eq!(inv_norm_cdf(0.0), f64::NEG_INFINITY);
     assert_eq!(inv_norm_cdf(1.0), f64::INFINITY);

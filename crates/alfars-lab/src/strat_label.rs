@@ -13,7 +13,7 @@ use alfars_data::{
     FieldName, Panel, PanelCore, PanelInput, PanelInputLineage, PanelPriceBasis, PanelSpec,
     PanelVersion, Pool, Usage,
 };
-use alfars_diag::{
+use alfars_diag::legacy::factor_evidence::{
     FactorLabelEvidence, LabelCaliber, LabelMissingReason, LabelPanel, build_factor_label_evidence,
 };
 use alfars_expr::eval::{EvalEngine, ExprInput, Participation, PreparedEvalRequest};

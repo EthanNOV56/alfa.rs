@@ -2,7 +2,9 @@
 use super::*;
 use crate::records::FactorBacktestSpec;
 use alfars_core::time::TradingDate;
-use alfars_diag::{FactorLabelEvidence, FactorLabelSource, LabelCaliber};
+use alfars_diag::legacy::factor_evidence::{
+    FactorLabelEvidence, FactorLabelSource, LabelCaliber, build_factor_label_evidence,
+};
 use alfars_expr::FactorError;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -383,11 +385,9 @@ fn validate_incomplete_inputs(
         &source.input_version,
         factor.stable_input_version(),
     )?;
-    let label = alfars_diag::build_factor_label_evidence(
-        &source,
-        LabelCaliber::SameDateCloseOverExRightPrevClose,
-    )
-    .map_err(|e| diag_error("incomplete genuine label", e))?;
+    let label =
+        build_factor_label_evidence(&source, LabelCaliber::SameDateCloseOverExRightPrevClose)
+            .map_err(|e| diag_error("incomplete genuine label", e))?;
     Ok((factor, source, record, label))
 }
 

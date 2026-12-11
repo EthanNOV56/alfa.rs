@@ -150,7 +150,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-warehouse",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::qcut"] == [
-        "alfars-diag",
         "alfars-lab",
         "alfars-py",
     ]
@@ -158,7 +157,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars_strat::legacy::factor_warehouse"
     ] == [
         "alfars",
-        "alfars-diag",
         "alfars-lab",
         "alfars-py",
     ]
@@ -180,15 +178,17 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "StratError",
         "StratStage",
     }
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_risk::legacy::book_compat"] == [
-        "alfars-diag",
-    ]
+    # Historic ADR-016 milestone: alfars-risk is the first 100% legacy-free L2 crate.
+    assert "alfars_risk::legacy::book_compat" not in cfg["architecture"]["legacy_quarantine"]
+    assert "crates/alfars-risk/src/legacy" not in cfg["architecture"]["legacy_forbid_inherent_impls"]
+    assert not any(
+        k.startswith("alfars_risk::legacy") for k in cfg["architecture"]["legacy_quarantine"]
+    )
     assert cfg["architecture"]["legacy_quarantine"]["alfars_book::legacy::optimizer"] == [
         "alfars-lab",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_book::legacy::neutral_qp"] == [
         "alfars",
-        "alfars-diag",
         "alfars-lab",
         "alfars-py",
     ]
@@ -198,12 +198,10 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::matching"] == [
-        "alfars-diag",
         "alfars-lab",
         "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::research"] == [
-        "alfars-diag",
         "alfars-lab",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::serial_matrix"] == [
@@ -222,8 +220,17 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::lob_experiment"] == [
         "alfars-cli",
     ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_diag::legacy::factor_evidence"] == [
+        "alfars-lab",
+        "alfars-mine",
+        "alfars-py",
+        "alfars-warehouse",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_diag::legacy::screen"] == [
+        "alfars-lab",
+        "alfars-py",
+    ]
     for prefix in (
-        "alfars_risk::legacy::book_compat",
         "alfars_book::legacy::optimizer",
         "alfars_book::legacy::neutral_qp",
         "alfars_portfolio::legacy::t4",
@@ -233,6 +240,8 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars_executor::legacy::account_matrix",
         "alfars_executor::legacy::portfolio_t4",
         "alfars_executor::legacy::lob_experiment",
+        "alfars_diag::legacy::factor_evidence",
+        "alfars_diag::legacy::screen",
     ):
         assert prefix not in cfg["architecture"].get("legacy_internal_seams", {})
     assert set(
@@ -340,26 +349,26 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "SolveStatus",
     }
     assert set(
-        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-risk/src/legacy"]
+        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-diag/src/legacy"]
     ) == {
-        "CompactCovarianceView",
-        "CovarianceMatrix",
-        "CovarianceRef",
-        "CovarianceView",
-        "DailyStyleDeclaration",
-        "DailyStyleMissingReason",
-        "DailyStyleReport",
-        "ExposurePreprocessDeclaration",
-        "LedoitWolfDeclaration",
-        "MaskedCovarianceEstimate",
-        "MaskedCovarianceMethod",
-        "PureStylePortfolioReport",
-        "RiskError",
-        "RiskModelId",
-        "StyleDescriptorKind",
-        "StyleExposureInput",
-        "StyleExposureView",
-        "StyleModelPreset",
+        "BacktestSeriesInput",
+        "DiagError",
+        "DrawdownEpisode",
+        "DsrResult",
+        "HacFailureReason",
+        "HacInferenceResult",
+        "MonthlyMatrixRow",
+        "OptNeutralityInput",
+        "PboResult",
+        "PeriodicFreq",
+        "PeriodicRow",
+        "PmTearsheet",
+        "RollingMetricsRow",
+        "StratBenchmarkComparison",
+        "StratBenchmarkInput",
+        "StratBenchmarkScore",
+        "VolRegime",
+        "VolRegimeActiveRet",
     }
     assert "crates/alfars-strat/src/lgbm/ffi.rs" in cfg["unsafe_audit"]["allowed_files"]
     assert "crates/alfars-strat/src/model/gbdt_blocks.rs" not in cfg["unsafe_audit"]["allowed_files"]
@@ -753,6 +762,7 @@ def test_repo_strict_lint_ratchet_and_diff_guard_config() -> None:
         "crates/alfars-book/src/lib.rs",
         "crates/alfars-portfolio/src/lib.rs",
         "crates/alfars-executor/src/lib.rs",
+        "crates/alfars-diag/src/lib.rs",
     ]
     assert set(slr["required_lints"]) == {
         "unreachable_pub",

@@ -13,7 +13,6 @@ use std::sync::Arc;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use statrs::distribution::{ContinuousCDF, Normal};
 
 use crate::storage::{
     FactorValueContentId, FactorValueId, PerformanceSnapshotId, PreparedArtifact,
@@ -27,10 +26,12 @@ use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, TradingDate};
 use alfars_expr::legacy::factor_warehouse::{FactorCandidate, FactorReleaseInput};
 
-use alfars_diag::{
-    ChronologicalValidation, DatedRankIc, DatedRankIcState, DiagError, EvidenceState,
-    FactorLabelEvidence, InferenceDeclaration, InferenceEvidence, LabelCaliber,
-    StrictFactorTestBinding, StrictFactorTestReport, hac_inference,
+use alfars_diag::DiagError;
+use alfars_diag::legacy::factor_evidence::{
+    ChronologicalValidation, DatedRankIc, DatedRankIcState, EvidenceNotApplicableReason,
+    EvidenceState, FactorLabelEvidence, InferenceDeclaration, InferenceEvidence, LabelCaliber,
+    LabelMissingReason, StrictFactorTestBinding, StrictFactorTestReport,
+    factor_rank_ic_measurements, hac_inference,
 };
 
 const FORMAT_VERSION: u16 = 1;
@@ -6502,7 +6503,7 @@ fn holdout_inference_from_states(
         InferenceEvidence {
             declaration: hac_inference(&[], lag).declaration,
             result: EvidenceState::NotApplicable {
-                reason: alfars_diag::EvidenceNotApplicableReason::PhaseOneIncomplete,
+                reason: EvidenceNotApplicableReason::PhaseOneIncomplete,
             },
         }
     } else {
@@ -6541,13 +6542,12 @@ fn measured_rank_ic_points(series: &[DatedRankIc]) -> Result<Vec<DatedRankIc>, D
 #[cfg(test)]
 pub fn verify_genuine_unmeasured_holdout(
     factor: &alfars_data::PanelWire,
-    label: &alfars_diag::LabelPanel,
+    label: &alfars_diag::legacy::factor_evidence::LabelPanel,
     calendar: &str,
     start: TradingDate,
     end: TradingDate,
 ) {
-    let actual =
-        alfars_diag::factor_rank_ic_measurements(factor, label).expect("rank ic measurements"); // policy: allow-expect
+    let actual = factor_rank_ic_measurements(factor, label).expect("rank ic measurements"); // policy: allow-expect
     let first = actual.series.partition_point(|p| p.date < start);
     let last = actual.series.partition_point(|p| p.date <= end);
     let states = &actual.series[first..last];
@@ -7071,7 +7071,7 @@ fn multiple_testing_snapshot(
         } else if matches!(
             &attempt.holdout_inference.inference.result,
             EvidenceState::NotApplicable {
-                reason: alfars_diag::EvidenceNotApplicableReason::PhaseOneIncomplete
+                reason: EvidenceNotApplicableReason::PhaseOneIncomplete
             }
         ) {
             (
@@ -7126,10 +7126,12 @@ fn multiple_testing_snapshot(
         .map_err(|_| DiagError::ResourceLimit)?;
     effective_p_values.extend(raw.iter().map(|row| row.2));
     let q_values = adjusted_q_values(policy.method, &effective_p_values)?;
-    let normal = Normal::new(0.0, 1.0).map_err(|_| DiagError::InvalidInput)?;
     let family_alpha = policy.alpha / m as f64;
-    let critical =
-        normal.inverse_cdf(1.0 - family_alpha / 2.0) + normal.inverse_cdf(policy.desired_power);
+    let critical = alfars_diag::multiple_testing::inv_norm_cdf(1.0 - family_alpha / 2.0)
+        + alfars_diag::multiple_testing::inv_norm_cdf(policy.desired_power);
+    if !critical.is_finite() {
+        return Err(DiagError::InvalidInput);
+    }
     let mut hypotheses = Vec::new();
     hypotheses
         .try_reserve_exact(m)
@@ -8321,8 +8323,8 @@ impl CanonicalDigest {
 mod tests {
     use super::*;
     use alfars_core::time::Date;
-    use alfars_diag::{
-        EvidenceNotEvaluatedReason, EvidenceOwner, LabelMissingReason, RawInferenceResult,
+    use alfars_diag::legacy::factor_evidence::{
+        EvidenceNotEvaluatedReason, EvidenceOwner, RawInferenceResult,
     };
     use std::process::Command;
 
@@ -9458,7 +9460,7 @@ mod tests {
         use alfars_data::legacy::research::{
             StableCalendarVersion, StablePanelVersion, StablePriceBasis,
         };
-        use alfars_diag::LabelPanel;
+        use alfars_diag::legacy::factor_evidence::LabelPanel;
 
         let scope = family().research_scope_id;
         let left = SimilarityValuePanel {
@@ -9821,7 +9823,7 @@ mod tests {
     #[test]
     fn factor_warehouse_holdout_inference_uses_recorded_subset_r_golden() {
         // R/Newey-West Bartlett lag-1 result for c(.01, .02, -.01, .03).
-        let result = alfars_diag::hac_inference(&[0.01, 0.02, -0.01, 0.03], 1);
+        let result = hac_inference(&[0.01, 0.02, -0.01, 0.03], 1);
         let EvidenceState::Evaluated { value } = result.result else {
             panic!("HAC fixture must evaluate");
         };
@@ -9995,7 +9997,7 @@ mod tests {
                 date: TradingDate::from_days(2),
                 pair_count: 3,
                 state: DatedRankIcState::Unmeasured {
-                    reason: alfars_diag::RankIcUnmeasuredReason::InsufficientPairs,
+                    reason: alfars_diag::legacy::factor_evidence::RankIcUnmeasuredReason::InsufficientPairs,
                 },
             },
             DatedRankIc {

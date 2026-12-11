@@ -76,7 +76,7 @@ pub(super) fn caller_envelope(
         * (size_of::<f64>()
             + size_of::<Option<alfars_contracts::market::missing::MissingReason>>())
         + size_of::<Option<f64>>()
-        + size_of::<Option<alfars_diag::LabelMissingReason>>();
+        + size_of::<Option<alfars_diag::legacy::factor_evidence::LabelMissingReason>>();
     let planes = sum(&[
         mul(cells, cell_bytes).unwrap(),
         mul(3 * dates, size_of::<TradingDate>()).unwrap(),

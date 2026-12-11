@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use alfars_contracts::alpha::signal::SignalValues;
 use alfars_core::codec::canonical_json::canonical_json_exact_len;
 use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
-use alfars_core::time::{DateRange, ResearchCutoff, Timestamp, TradingDate};
+use alfars_core::time::{DateRange, TradingDate};
 use alfars_data::legacy::research::LabelMissingReason;
-use alfars_diag::{DiagEngine, StratBenchmarkComparison, StratBenchmarkComparisonInput};
+use alfars_diag::{StratBenchmarkComparison, StratBenchmarkInput, compare_strat_benchmarks};
 use alfars_persistence::{Checkpoint, CheckpointInsert, PersistenceError};
 use alfars_strat::legacy::factor_warehouse::{
     BuiltinMethod, LgbmArtifactSeries, ModelHyperparams, ModelId, ModelParams, ModelSnapshot,
@@ -815,28 +815,35 @@ impl AlfarsLab {
                 }));
             }
         };
-        let cutoff = ResearchCutoff::at(
-            self.cutoff
-                .unwrap_or_else(|| Timestamp::from_micros(u64::MAX)),
-        );
-        let diag = DiagEngine::new(self.clock.as_ref(), cutoff);
+        expected.validate().map_err(|error| {
+            LabError::Internal(format!("Strat preparation validation failed: {error:?}"))
+        })?;
+        replay.common_label.validate().map_err(|error| {
+            LabError::Internal(format!("Strat common label validation failed: {error:?}"))
+        })?;
+        expected.request.benchmark.validate().map_err(|error| {
+            LabError::Internal(format!("Strat benchmark declaration failed: {error:?}"))
+        })?;
         let model_build_ref = model_build
             .as_ref()
             .map(|(seed, package)| (*seed, package.as_str()));
-        let comparison = diag
-            .strat_benchmark_compare(&StratBenchmarkComparisonInput {
-                preparation: &expected,
-                common_label: &replay.common_label,
-                subject: &subject,
-                equal_weight: &equal_signal,
-                ic_weighted: &ic_signal,
-                inverse_volatility: &inverse_signal,
-                declaration: &expected.request.benchmark,
-                model_build: model_build_ref,
-            })
-            .map_err(|error| {
-                LabError::Internal(format!("Strat Diag comparison failed: {error:?}"))
-            })?;
+        let comparison = compare_strat_benchmarks(&StratBenchmarkInput {
+            preparation_id: &expected.deterministic_fingerprint,
+            research_scope_id: &expected.research_scope_id,
+            inference_window: expected.request.inference_window,
+            preparation_common_label_fingerprint: &expected.common_label_fingerprint,
+            common_label_fingerprint: &replay.common_label.deterministic_fingerprint,
+            label_dates: &replay.common_label.dates,
+            label_instruments: &replay.common_label.instruments,
+            label_values: &replay.common_label.values,
+            subject: &subject,
+            equal_weight: &equal_signal,
+            ic_weighted: &ic_signal,
+            inverse_volatility: &inverse_signal,
+            minimum_pairs_per_date: expected.request.benchmark.minimum_pairs_per_date,
+            model_build: model_build_ref,
+        })
+        .map_err(|error| LabError::Internal(format!("Strat Diag comparison failed: {error:?}")))?;
         put_exact(
             self,
             format!("lab.strat.diag.{}", comparison.deterministic_fingerprint),
@@ -1119,28 +1126,43 @@ impl AlfarsLab {
         comparison.validate().map_err(|error| {
             LabError::Internal(format!("Strat comparison replay failed: {error:?}"))
         })?;
-        let cutoff = ResearchCutoff::at(
-            self.cutoff
-                .unwrap_or_else(|| Timestamp::from_micros(u64::MAX)),
-        );
-        let diag = DiagEngine::new(self.clock.as_ref(), cutoff);
+        expected.validate().map_err(|error| {
+            LabError::Internal(format!(
+                "Strat preparation replay validation failed: {error:?}"
+            ))
+        })?;
+        replay.common_label.validate().map_err(|error| {
+            LabError::Internal(format!(
+                "Strat common label replay validation failed: {error:?}"
+            ))
+        })?;
+        expected.request.benchmark.validate().map_err(|error| {
+            LabError::Internal(format!(
+                "Strat benchmark replay validation failed: {error:?}"
+            ))
+        })?;
         let model_build_ref = model_build
             .as_ref()
             .map(|(seed, package)| (*seed, package.as_str()));
-        let recomputed = diag
-            .strat_benchmark_compare(&StratBenchmarkComparisonInput {
-                preparation: &expected,
-                common_label: &replay.common_label,
-                subject: &subject,
-                equal_weight: &builtins.equal_signal,
-                ic_weighted: &builtins.ic_signal,
-                inverse_volatility: &builtins.inverse_signal,
-                declaration: &expected.request.benchmark,
-                model_build: model_build_ref,
-            })
-            .map_err(|error| {
-                LabError::Internal(format!("Strat comparison recompute failed: {error:?}"))
-            })?;
+        let recomputed = compare_strat_benchmarks(&StratBenchmarkInput {
+            preparation_id: &expected.deterministic_fingerprint,
+            research_scope_id: &expected.research_scope_id,
+            inference_window: expected.request.inference_window,
+            preparation_common_label_fingerprint: &expected.common_label_fingerprint,
+            common_label_fingerprint: &replay.common_label.deterministic_fingerprint,
+            label_dates: &replay.common_label.dates,
+            label_instruments: &replay.common_label.instruments,
+            label_values: &replay.common_label.values,
+            subject: &subject,
+            equal_weight: &builtins.equal_signal,
+            ic_weighted: &builtins.ic_signal,
+            inverse_volatility: &builtins.inverse_signal,
+            minimum_pairs_per_date: expected.request.benchmark.minimum_pairs_per_date,
+            model_build: model_build_ref,
+        })
+        .map_err(|error| {
+            LabError::Internal(format!("Strat comparison recompute failed: {error:?}"))
+        })?;
         if recomputed != comparison {
             return Err(strat_error(alfars_strat::StratError::OwnerMismatch {
                 detail: "Strat comparison changed on restart".into(),

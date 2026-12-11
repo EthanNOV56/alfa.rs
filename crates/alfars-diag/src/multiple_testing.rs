@@ -6,10 +6,12 @@
 //! - Bailey et al. (2015) CSCV Probability of Backtest Overfitting
 //!   (`probability_of_backtest_overfitting`)
 
-use alfars_finmath::norm_cdf;
+use alfars_finmath::{norm_cdf, norm_inv_scalar};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::f64::consts::{E, EULER_GAMMA, PI};
+use std::f64::consts::{E, EULER_GAMMA};
+
+use crate::stats::return_moments;
 
 /// Two-sided normal p-value `2 * (1 - Phi(|t_stat|)) = erfc(|t_stat| / sqrt(2))`.
 ///
@@ -57,9 +59,14 @@ pub fn bh_fdr_nan_safe(pvalues: &[f64]) -> Vec<f64> {
 
 /// High-precision inverse standard normal CDF `Phi^{-1}(p)`.
 ///
-/// Uses Peter Acklam's rational approximation followed by one Halley refinement
-/// step backed by `alfars_finmath::norm_cdf`, achieving `< 1e-14` absolute error across
-/// `(1e-15, 1 - 1e-15)`.
+/// Exact boundary contract:
+/// - non-finite or `p < 0.0` or `p > 1.0` => `f64::NAN`
+/// - `p == 0.0` => `f64::NEG_INFINITY`
+/// - `p == 1.0` => `f64::INFINITY`
+/// - `p == 0.5` => `0.0`
+/// - `p in (0.0, 1.0)` => delegates directly to L0 [`alfars_finmath::norm_inv_scalar`]
+///   (`< 1e-14` absolute error across `(1e-15, 1 - 1e-15)`).
+#[must_use]
 pub fn inv_norm_cdf(p: f64) -> f64 {
     if !p.is_finite() || !(0.0..=1.0).contains(&p) {
         return f64::NAN;
@@ -73,75 +80,11 @@ pub fn inv_norm_cdf(p: f64) -> f64 {
     if p == 0.5 {
         return 0.0;
     }
-
-    // Acklam rational approximation coefficients.
-    const A: [f64; 6] = [
-        -3.969_683_028_665_376e1,
-        2.209_460_984_245_205e2,
-        -2.759_285_104_469_687e2,
-        1.383_577_518_672_69e2,
-        -3.066_479_806_614_716e1,
-        2.506_628_277_459_239e0,
-    ];
-    const B: [f64; 5] = [
-        -5.447_609_879_822_406e1,
-        1.615_858_368_580_409e2,
-        -1.556_989_798_598_866e2,
-        6.680_131_188_771_972e1,
-        -1.328_068_155_288_572e1,
-    ];
-    const C: [f64; 6] = [
-        -7.784_894_002_430_293e-3,
-        -3.223_964_580_411_365e-1,
-        -2.400_758_277_161_838e0,
-        -2.549_732_539_343_734e0,
-        4.374_664_141_464_968e0,
-        2.938_163_982_698_783e0,
-    ];
-    const D: [f64; 4] = [
-        7.784_695_709_041_462e-3,
-        3.224_671_290_700_398e-1,
-        2.445_134_137_142_996e0,
-        3.754_408_661_907_416e0,
-    ];
-
-    const P_LOW: f64 = 0.02425;
-    const P_HIGH: f64 = 1.0 - P_LOW;
-
-    let mut x = if p < P_LOW {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if p <= P_HIGH {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    };
-
-    // One Halley refinement step using tail-accurate residual Phi(x) - p:
-    // - For p <= 0.5: Phi(x) - p = norm_cdf(x) - p
-    // - For p >  0.5: Phi(x) - p = (1 - p) - norm_cdf(-x)
-    let err = if p <= 0.5 {
-        norm_cdf(x) - p
-    } else {
-        (1.0 - p) - norm_cdf(-x)
-    };
-    let sqrt_2pi = (2.0 * PI).sqrt();
-    let u = err * sqrt_2pi * (0.5 * x * x).exp();
-    let denom = 1.0 + 0.5 * x * u;
-    if u.is_finite() && denom.is_finite() && denom.abs() > 1e-15 {
-        x -= u / denom;
-    }
-    x
+    norm_inv_scalar(p)
 }
 
 /// Output of Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio (DSR).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DsrResult {
     pub dsr: f64,
     pub sr_ann: f64,
@@ -226,17 +169,7 @@ pub fn deflated_sharpe_ratio(
     let t_f = t_len as f64;
     let mean = ex.iter().sum::<f64>() / t_f;
 
-    let mut s2 = 0.0_f64;
-    let mut s3 = 0.0_f64;
-    let mut s4 = 0.0_f64;
-    for &x in &ex {
-        let d = x - mean;
-        let d2 = d * d;
-        s2 += d2;
-        s3 += d2 * d;
-        s4 += d2 * d2;
-    }
-
+    let s2: f64 = ex.iter().map(|&x| (x - mean) * (x - mean)).sum();
     let sample_var = s2 / ((t_len - 1) as f64);
     let sample_std = sample_var.sqrt();
     if !sample_std.is_finite() || sample_std <= 1e-15 {
@@ -247,13 +180,11 @@ pub fn deflated_sharpe_ratio(
     let sr = mean / sample_std;
     let sr_ann = sr * sqrt_p;
 
-    // Population central moments.
-    let m2 = s2 / t_f;
-    let m3 = s3 / t_f;
-    let m4 = s4 / t_f;
-    let g3 = m3 / m2.powf(1.5);
-    let k = m4 / (m2 * m2);
-    let excess_kurtosis = k - 3.0;
+    let (g3, excess_kurtosis) = return_moments(&ex);
+    if !g3.is_finite() || !excess_kurtosis.is_finite() {
+        return nan_dsr(t_len, eff_trials);
+    }
+    let k = excess_kurtosis + 3.0;
 
     let sr_star = if eff_trials <= 1 {
         0.0
@@ -282,7 +213,7 @@ pub fn deflated_sharpe_ratio(
 }
 
 /// Output of Bailey et al. (2015) CSCV Probability of Backtest Overfitting (PBO).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PboResult {
     pub pbo: f64,
     pub logit_median: f64,
@@ -583,7 +514,6 @@ pub fn probability_of_backtest_overfitting(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use statrs::distribution::{ContinuousCDF, Normal};
 
     #[test]
     fn two_sided_normal_p_matches_known_quantiles_and_handles_non_finite() {
@@ -597,8 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn inv_norm_cdf_matches_erfc_roundtrip_and_statrs_across_full_domain() {
-        let std_norm = Normal::new(0.0, 1.0).expect("valid standard normal");
+    fn inv_norm_cdf_matches_erfc_roundtrip_and_nist_quantiles_across_full_domain() {
         let grid = [
             1e-15,
             1e-12,
@@ -638,18 +567,39 @@ mod tests {
                 rel_err < 1e-13,
                 "round-trip tail error too large for p={p}: z={z}, p_rt={p_rt}, rel_err={rel_err}"
             );
-            // Cross-check against statrs inverse_cdf in its well-conditioned interior.
-            if (1e-12..=1.0 - 1e-12).contains(&p) {
-                let z_ref = std_norm.inverse_cdf(p);
-                assert!(
-                    (z - z_ref).abs() < 1e-12,
-                    "statrs mismatch for p={p}: got {z}, ref {z_ref}"
-                );
-            }
         }
-        // Symmetry: inv_norm_cdf(p) == -inv_norm_cdf(1 - p).
+        // High-precision analytical / NIST standard-normal quantile anchors.
+        let nist_refs = [
+            (0.001, -3.090_232_306_167_813_6),
+            (0.01, -2.326_347_874_040_840_8),
+            (0.025, -1.959_963_984_540_054),
+            (0.05, -1.644_853_626_951_472_2),
+            (0.10, -1.281_551_565_544_600_4),
+            (0.25, -0.674_489_750_196_081_7),
+            (0.75, 0.674_489_750_196_081_7),
+            (0.90, 1.281_551_565_544_600_4),
+            (0.95, 1.644_853_626_951_472_2),
+            (0.975, 1.959_963_984_540_054),
+            (0.99, 2.326_347_874_040_840_8),
+            (0.999, 3.090_232_306_167_813_6),
+        ];
+        for &(p, z_ref) in &nist_refs {
+            let z = inv_norm_cdf(p);
+            assert!(
+                (z - z_ref).abs() < 1e-14,
+                "NIST quantile mismatch for p={p}: got {z}, ref {z_ref}"
+            );
+        }
+        // Symmetry: inv_norm_cdf(p_exact) == -inv_norm_cdf(1 - p_exact) for exact
+        // IEEE-754 complementary pairs `(p_exact, q)` satisfying `p_exact + q == 1.0`.
         for &p in &[1e-12, 1e-6, 0.01, 0.1, 0.3] {
-            assert!((inv_norm_cdf(p) + inv_norm_cdf(1.0 - p)).abs() < 1e-14);
+            let q = 1.0 - p;
+            let p_exact = 1.0 - q;
+            assert!(
+                (inv_norm_cdf(p_exact) + inv_norm_cdf(q)).abs() < 1e-14,
+                "symmetry mismatch for p_exact={p_exact}, q={q}: sum={}",
+                inv_norm_cdf(p_exact) + inv_norm_cdf(q)
+            );
         }
         // Boundary cases.
         assert_eq!(inv_norm_cdf(0.5), 0.0);
@@ -658,6 +608,46 @@ mod tests {
         assert!(inv_norm_cdf(-0.1).is_nan());
         assert!(inv_norm_cdf(1.1).is_nan());
         assert!(inv_norm_cdf(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn bh_fdr_nan_safe_permutation_invariance_and_step_up_equivalence() {
+        let mut rng = SplitMix64(0x0123_4567_89ab_cdef);
+        for _ in 0..500 {
+            let m = (rng.next_u64() % 10) as usize;
+            let p: Vec<f64> = (0..m)
+                .map(|_| (rng.next_u64() >> 11) as f64 / ((1u64 << 53) as f64))
+                .collect();
+            let q = bh_fdr_nan_safe(&p);
+            assert_eq!(q.len(), m);
+
+            // Reverse permutation must match reversed q-values bitwise.
+            let p_rev: Vec<f64> = p.iter().copied().rev().collect();
+            let q_rev = bh_fdr_nan_safe(&p_rev);
+            for i in 0..m {
+                assert_eq!(q[i].to_bits(), q_rev[m - 1 - i].to_bits());
+            }
+
+            // Step-up rejection equivalence at alpha = 0.05 and 0.25:
+            // q_i <= alpha iff i belongs to the BH step-up rejection set {p_(1..=k_max)}.
+            for &alpha in &[0.05, 0.25] {
+                let mut sorted: Vec<(usize, f64)> = p.iter().copied().enumerate().collect();
+                sorted.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                let mut k_max = 0_usize;
+                for (rank, &(_, pv)) in sorted.iter().enumerate() {
+                    if pv <= alpha * ((rank + 1) as f64) / (m as f64) {
+                        k_max = rank + 1;
+                    }
+                }
+                let expected: HashSet<usize> =
+                    sorted.iter().take(k_max).map(|(idx, _)| *idx).collect();
+                for (i, &qi) in q.iter().enumerate() {
+                    assert!((0.0..=1.0).contains(&qi));
+                    assert!(qi + 1e-15 >= p[i]);
+                    assert_eq!(qi <= alpha + 1e-15, expected.contains(&i));
+                }
+            }
+        }
     }
 
     #[test]

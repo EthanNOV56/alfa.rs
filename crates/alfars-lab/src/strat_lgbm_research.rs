@@ -13,7 +13,7 @@ use super::strat_label::{
 use super::{AlfarsLab, LabError, StratPreview};
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::{DateRange, TradingDate};
-use alfars_diag::FactorLabelEvidence;
+use alfars_diag::legacy::factor_evidence::{FactorLabelEvidence, LabelMissingReason};
 use alfars_strat::{
     FeatureTransformKind, FitMode, ImputePolicy, LgbmTrainingDecl, LiveRefitMode, PreviewMethod,
     ResearchLgbmParams, StratError, WalkForwardBounds, WalkForwardWindow,
@@ -381,7 +381,7 @@ fn factor_benchmark_pair_owner_bytes(
         (label.panel.values.capacity(), size_of::<Option<f64>>()),
         (
             label.panel.missing.capacity(),
-            size_of::<Option<alfars_diag::LabelMissingReason>>(),
+            size_of::<Option<LabelMissingReason>>(),
         ),
         (
             label.panel.dates.capacity(),

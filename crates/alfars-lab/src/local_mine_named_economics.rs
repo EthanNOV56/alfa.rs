@@ -11,9 +11,9 @@ use crate::{
 };
 use alfars_core::time::{DateRange, Duration};
 use alfars_data::legacy::research::factor_inputs::DailyFactorInputs;
-use alfars_diag::{
-    FactorEvidenceInput, FactorPanelEvidence, LabelCaliber, SensitivityDeclaration,
-    build_factor_label_evidence, strict_factor_test,
+use alfars_diag::legacy::factor_evidence::{
+    EvidenceState, FactorEvidenceInput, FactorPanelEvidence, LabelCaliber, SensitivityDeclaration,
+    StrictFactorTestReport, build_factor_label_evidence, strict_factor_test,
 };
 
 fn invalid(detail: impl Into<String>) -> LabError {
@@ -512,7 +512,7 @@ fn projection_from_validated(
     backtest: &FactorBacktestRecord,
     factor_fingerprint: &str,
     label_fingerprint: String,
-    report: alfars_diag::StrictFactorTestReport,
+    report: StrictFactorTestReport,
 ) -> Result<NamedMineEconomicProjectionV1, LabError> {
     let result = &backtest.result;
     let projection = NamedMineEconomicProjectionV1 {
@@ -756,7 +756,7 @@ impl NamedMineEconomicRecordV1 {
                 return Err(invalid("compact chronology endpoints changed"));
             }
         }
-        let alfars_diag::EvidenceState::Evaluated { value: chronology } = &report.chronology else {
+        let EvidenceState::Evaluated { value: chronology } = &report.chronology else {
             return Err(invalid("compact strict chronology is unavailable"));
         };
         let mut reported = chronology
@@ -802,7 +802,7 @@ impl NamedMineEconomicRecordV1 {
         {
             return Err(invalid("compact performance measurement join differs"));
         }
-        let alfars_diag::EvidenceState::Evaluated { value: summary } = &report.economics else {
+        let EvidenceState::Evaluated { value: summary } = &report.economics else {
             return Err(invalid("compact strict economics is unavailable"));
         };
         let measured =

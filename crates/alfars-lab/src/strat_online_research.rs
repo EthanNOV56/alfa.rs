@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, TradingDate};
-use alfars_diag::FactorLabelEvidence;
+use alfars_diag::legacy::factor_evidence::FactorLabelEvidence;
 use alfars_strat::{
     FeatureTransformKind, LiveOnlineExpertOutcome, MissingPolicy, OnlineExpertConfig,
     OnlineExpertMethod, OnlineExpertSummary, OnlineLossKind, PreviewMethod, StratError,

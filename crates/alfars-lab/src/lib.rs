@@ -248,10 +248,10 @@ pub struct DiagReport {
     pub sample_size: usize,
     /// cr-068: the T1 screen consumption section, re-materialized from the
     /// artifact wire (None = IC-family-only report, the screen=None form).
-    pub screen: Option<alfars_diag::ScreenSection>,
+    pub screen: Option<alfars_diag::legacy::screen::ScreenSection>,
     /// CR-072a strict report. Legacy fields above remain populated only for
     /// the pre-CR-072 compatibility artifact.
-    pub strict: Option<alfars_diag::StrictFactorTestReport>,
+    pub strict: Option<alfars_diag::legacy::factor_evidence::StrictFactorTestReport>,
 }
 
 use records::FactorTagStore;
@@ -2362,7 +2362,10 @@ impl AlfarsLab {
                         .map_err(|e| LabError::Internal(format!("diag artifact invalid: {e}")))?;
                     if v.get("report").is_some() && v.get("binding").is_some() {
                         let output =
-                            alfars_diag::StrictFactorTestOutput::decode(json).map_err(|error| {
+                            alfars_diag::legacy::factor_evidence::StrictFactorTestOutput::decode(
+                                json,
+                            )
+                            .map_err(|error| {
                                 LabError::Internal(format!("strict diag output invalid: {error:?}"))
                             })?;
                         let strict = output.report;
@@ -2383,7 +2386,10 @@ impl AlfarsLab {
                             == Some("strict-signed-factor-test")
                     {
                         let strict =
-                            alfars_diag::StrictFactorTestReport::decode(json).map_err(|error| {
+                            alfars_diag::legacy::factor_evidence::StrictFactorTestReport::decode(
+                                json,
+                            )
+                            .map_err(|error| {
                                 LabError::Internal(format!(
                                     "strict diag artifact invalid: {error:?}"
                                 ))
@@ -2404,11 +2410,12 @@ impl AlfarsLab {
                     // wire payload (absent/null = the IC-family-only form).
                     let screen = match v.get("screen") {
                         Some(section) if !section.is_null() => Some(
-                            alfars_diag::screen_section_from_wire(section).map_err(|reason| {
-                                LabError::Internal(format!(
-                                    "diag artifact screen section invalid: {reason}"
-                                ))
-                            })?,
+                            alfars_diag::legacy::screen::screen_section_from_wire(section)
+                                .map_err(|reason| {
+                                    LabError::Internal(format!(
+                                        "diag artifact screen section invalid: {reason}"
+                                    ))
+                                })?,
                         ),
                         _ => None,
                     };
@@ -2716,9 +2723,10 @@ impl AlfarsLab {
                 .map_err(|e| LabError::Internal(format!("diag artifact invalid: {e}")))?;
             if value.get("report").is_some() && value.get("binding").is_some() {
                 let output =
-                    alfars_diag::StrictFactorTestOutput::decode(json).map_err(|error| {
-                        LabError::Internal(format!("strict diag output invalid: {error:?}"))
-                    })?;
+                    alfars_diag::legacy::factor_evidence::StrictFactorTestOutput::decode(json)
+                        .map_err(|error| {
+                            LabError::Internal(format!("strict diag output invalid: {error:?}"))
+                        })?;
                 let strict = output.report;
                 return Ok(Some(Report::Diag(DiagReport {
                     factor_id: strict.factor_id.as_u64().to_string(),
@@ -2738,9 +2746,10 @@ impl AlfarsLab {
                 == Some(1)
             {
                 let strict =
-                    alfars_diag::StrictFactorTestReport::decode(json).map_err(|error| {
-                        LabError::Internal(format!("strict diag artifact invalid: {error:?}"))
-                    })?;
+                    alfars_diag::legacy::factor_evidence::StrictFactorTestReport::decode(json)
+                        .map_err(|error| {
+                            LabError::Internal(format!("strict diag artifact invalid: {error:?}"))
+                        })?;
                 return Ok(Some(Report::Diag(DiagReport {
                     factor_id: strict.factor_id.as_u64().to_string(),
                     ic: None,
@@ -2755,9 +2764,11 @@ impl AlfarsLab {
             }
             let screen = match value.get("screen") {
                 Some(section) if !section.is_null() => Some(
-                    alfars_diag::screen_section_from_wire(section).map_err(|reason| {
-                        LabError::Internal(format!("diag artifact screen invalid: {reason}"))
-                    })?,
+                    alfars_diag::legacy::screen::screen_section_from_wire(section).map_err(
+                        |reason| {
+                            LabError::Internal(format!("diag artifact screen invalid: {reason}"))
+                        },
+                    )?,
                 ),
                 _ => None,
             };
