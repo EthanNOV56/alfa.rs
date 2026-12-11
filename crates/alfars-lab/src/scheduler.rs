@@ -8700,7 +8700,7 @@ mod tests {
         })
         .to_string();
         let signals = serde_json::json!({"rows":[1],"instruments":[1],"values":[0.5]}).to_string();
-        let mut config = ResearchConfig::raw();
+        let mut config = ResearchConfig::raw().unwrap();
         config.bar_form = if faithful {
             alfars_executor::legacy::research::BarComputeForm::Faithful
         } else {

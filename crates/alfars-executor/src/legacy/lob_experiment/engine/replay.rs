@@ -37,7 +37,7 @@ impl<'a> OrderBookReplay<'a> {
             cursor,
             quote_cursor: 0,
             frontier: None,
-            source_end: source_watermark(case),
+            source_end: source_watermark(case)?,
             failure: None,
         })
     }
@@ -82,7 +82,9 @@ impl<'a> OrderBookReplay<'a> {
         }
         loop {
             let head = self.cursor.head(self.case, &self.state, Variant::Default);
-            let next_at = head.map(|event| self.cursor.at(self.case, event));
+            let next_at = head
+                .map(|event| self.cursor.at(self.case, event))
+                .transpose()?;
             if let Some(quote) = self.case.quotes.get(self.quote_cursor)
                 && quote.meta.at <= at
                 && next_at.is_none_or(|event_at| event_at > quote.meta.at)
@@ -94,8 +96,8 @@ impl<'a> OrderBookReplay<'a> {
                 self.quote_cursor += 1;
                 continue;
             }
-            match head {
-                Some(event) if self.cursor.at(self.case, event) <= at => {
+            match (head, next_at) {
+                (Some(event), Some(event_at)) if event_at <= at => {
                     self.cursor
                         .advance(self.case, &mut self.state, Variant::Default, event)?;
                 }

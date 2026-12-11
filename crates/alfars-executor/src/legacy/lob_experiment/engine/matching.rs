@@ -53,7 +53,7 @@ impl<'a> SnapshotMatchEngine<'a> {
             limits,
             provenance,
             assumptions: assumptions(),
-            source_watermark: source_watermark(case),
+            source_watermark: source_watermark(case)?,
             closed_watermark: None,
             next_quote: 0,
             admitted: BTreeMap::new(),

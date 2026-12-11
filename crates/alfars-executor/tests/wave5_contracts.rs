@@ -266,9 +266,9 @@ fn wave5_executor_account_to_tiered_snapshot_and_portfolio_rebalance_loop() {
     };
     let targets = vec![
         // Want to reduce inst_a from effective 450 -> 100 (raw -350), T+1 caps to -150!
-        TargetPosition::new(inst_a, 100.0, sem.clone(), as_of, 100.0 * 20.0),
+        TargetPosition::new(inst_a, 100.0, sem, as_of, 100.0 * 20.0),
         // Liquidate inst_b completely to 0 (needs price map!).
-        TargetPosition::new(inst_b, 0.0, sem.clone(), as_of, 0.0),
+        TargetPosition::new(inst_b, 0.0, sem, as_of, 0.0),
         // Buy inst_c from effective 100 -> 500 (delta = +400 @ 50 = 20_000 <= cash_available + proceeds).
         TargetPosition::new(inst_c, 500.0, sem, as_of, 500.0 * 50.0),
     ];

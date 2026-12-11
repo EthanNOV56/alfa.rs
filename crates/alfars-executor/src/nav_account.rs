@@ -188,7 +188,10 @@ impl NavFeeParams {
 ///
 /// Mirrors `infra.portfolio.kkt_optimizer.settle_continuous_rebalance` to machine precision:
 /// `sum(new_vals) + new_cash + total_fee == sum(old_vals) + cash`, `new_cash >= 0`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "public settlement kernel preserves flat slice-based ABI for direct PyO3/L3 callers"
+)]
 pub fn settle_continuous_rebalance(
     old_vals: &[f64],
     target_vals: &[f64],
@@ -212,7 +215,10 @@ pub fn settle_continuous_rebalance(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal settlement kernel threads flat price/mask slices without extra wrapper allocation"
+)]
 fn settle_continuous_rebalance_with_fees(
     old_vals: &[f64],
     target_vals: &[f64],
@@ -435,7 +441,10 @@ fn settle_continuous_rebalance_with_fees(
 /// Signed continuous rebalance supporting long/short positions, limit-lock symmetry,
 /// brokerage-only minimum commission, contract multipliers (via `unit_px = exec_px * mult`),
 /// and square-root market impact on `|delta_notional|`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal signed settlement kernel threads flat price/mask/position slices directly"
+)]
 fn settle_signed_continuous_rebalance(
     shares: &mut [f64],
     unit_px: &[f64],
@@ -516,7 +525,10 @@ fn settle_signed_continuous_rebalance(
 /// Signed integer-lot rebalance supporting long/short positions, limit-lock symmetry,
 /// toward-zero floor (`trunc`) / nearest rounding, contract multipliers (`unit_px = exec_px * mult`),
 /// brokerage-only minimum commission, and square-root impact on `|delta_notional|`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal signed lot-settlement kernel threads flat position/price/mask slices and rounding parameters"
+)]
 fn settle_signed_lot_rebalance_step(
     shares: &mut [f64],
     unit_px: &[f64],
@@ -600,7 +612,10 @@ pub struct LotSettlement {
 ///
 /// Mutates `shares` in place and preserves strict non-negative post-fee cash conservation:
 /// `sum(shares[i] * exec_px[i]) + new_cash + total_fee == initial_equity` and `new_cash >= 0`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "public integer-lot settlement kernel preserves flat slice-based ABI for direct PyO3/L3 callers"
+)]
 pub fn settle_lot_rebalance_step(
     shares: &mut [f64],
     exec_px: &[f64],
@@ -632,7 +647,10 @@ pub fn settle_lot_rebalance_step(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal lot-settlement kernel threads flat slices, fee params, and optional caps directly"
+)]
 fn settle_lot_rebalance_step_with_fees(
     shares: &mut [f64],
     exec_px: &[f64],
@@ -923,7 +941,10 @@ fn settle_lot_rebalance_step_with_fees(
 
 /// Replay an explicit `(n_dates, n_assets)` weight matrix (long-only or signed when
 /// `config.allow_short == true`) under compounding NAV sizing.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "public NAV weight-replay entrypoint exposes explicit flat matrix slices and cost/config parameters"
+)]
 pub fn run_nav_account_weights(
     w: &[f64],
     close: &[f64],
@@ -1003,7 +1024,11 @@ pub fn run_nav_account_weights(
 /// Supports both long-only (`allow_short == false`) and signed long/short (`allow_short == true`)
 /// accounts, integer lots, contract multipliers (AF-119), cadence skip masks (AF-118),
 /// square-root impact slippage, and brokerage-only minimum commission floors (AF-134).
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "public closed-loop NAV kernel accepts flat market slices, optional daily costs, and generic rebalance callback"
+)]
 pub fn run_nav_account_closed_loop<F>(
     close: &[f64],
     execution_price: &[f64],
@@ -1421,12 +1446,14 @@ mod tests {
     #[test]
     fn nav_sizing_liquidates_all_zero_row_to_cash() {
         let close = [100.0, 100.0, 100.0, 100.0, 110.0, 110.0];
+        let exec = [100.0; 6];
         let w = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
         let states = vec![TradableState::Normal; 6];
+        // Liquidate at open=100 before close jumps to 110 -> avoids the +10% move and sits 100% in cash.
         let out = run_nav_account_weights(
             &w,
             &close,
-            &close,
+            &exec,
             &states,
             None,
             3,
@@ -1440,6 +1467,27 @@ mod tests {
         assert!((out.turnover[2] - 1.0).abs() < 1e-12);
         assert!((out.nav[2] - 1.0).abs() < 1e-12);
         assert!((out.cash_ratio[2] - 1.0).abs() < 1e-12);
+        assert_eq!(out.n_holdings[2], 0);
+
+        // Liquidate at close=110 -> realizes the +10% gain before moving 100% to cash.
+        let out_close = run_nav_account_weights(
+            &w,
+            &close,
+            &close,
+            &states,
+            None,
+            3,
+            2,
+            &zero_cost(),
+            None,
+            &NavAccountConfig::default(),
+        )
+        .unwrap();
+        assert!((out_close.turnover[1] - 1.0).abs() < 1e-12);
+        assert!((out_close.turnover[2] - 1.1).abs() < 1e-12);
+        assert!((out_close.nav[2] - 1.1).abs() < 1e-12);
+        assert!((out_close.cash_ratio[2] - 1.0).abs() < 1e-12);
+        assert_eq!(out_close.n_holdings[2], 0);
     }
 
     #[test]

@@ -125,7 +125,10 @@ impl ControlledMatrixSession {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "quarantined controlled session constructor mirrors share-exchange axis and budget parameters"
+    )]
     pub fn with_share_exchange(
         asset_keys: &[u64],
         calendar: &[TradingDate],
@@ -244,8 +247,8 @@ impl ControlledMatrixSession {
                 budget.available_bytes
             )));
         }
-        if let (Some(state), Some(events)) = (&self.exchange, input.share_exchange) {
-            state.validate_source(events)?;
+        if let (Some(_state), Some(events)) = (&self.exchange, input.share_exchange) {
+            ControlledExchangeState::validate_source(events)?;
         }
         let mut staged = self.carry.clone();
         let mut staged_exchange = self.exchange.clone();

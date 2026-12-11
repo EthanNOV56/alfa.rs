@@ -1021,7 +1021,10 @@ impl SerialFactorResult {
 /// Executor-owned identity of every declaration that can change strict
 /// FactorBacktest economics.  Lab calls this helper only to verify the join;
 /// it does not repeat cost or PnL arithmetic.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "quarantined declaration fingerprint hashes all explicit factor-execution parameters"
+)]
 pub fn factor_execution_declaration_fingerprint(
     profile: FactorCostProfile,
     execution: &OrderExecutionModel,
@@ -1052,7 +1055,10 @@ pub fn factor_execution_declaration_fingerprint(
 /// additive. Terminal evidence and versioned public carriers are validated
 /// by the outer strict entry; this core covers ordinary/limit/suspension
 /// recurrence and is reusable by that entry.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "quarantined signed-factor T2 entrypoint preserves flat slice-based ABI for L3 callers"
+)]
 pub fn serial_matrix_signed_factor(
     w: &[f64],
     row_states: &[WeightRowState],
@@ -1129,7 +1135,10 @@ pub fn serial_matrix_signed_factor_writeoff_with_schedule_and_skip(
 /// positions), all-zero windows (returning 0 return, 0 turnover, constant wealth `1.0`),
 /// and an optional `skip_rebalance` cadence mask (`true` = hold existing positions with
 /// 0.0 turnover and 0.0 transaction cost).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "quarantined signed-general writeoff kernel preserves flat slice-based ABI"
+)]
 pub fn serial_matrix_signed_general_writeoff(
     w: &[f64],
     row_states: &[WeightRowState],
@@ -1163,7 +1172,10 @@ pub fn serial_matrix_signed_general_writeoff(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal signed-factor validator checks all flat input slices and shape invariants together"
+)]
 fn validate_signed_factor_inputs(
     w: &[f64],
     row_states: &[WeightRowState],
@@ -1189,7 +1201,10 @@ fn validate_signed_factor_inputs(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal signed-factor validator checks all flat input slices, mode, and shape invariants"
+)]
 fn validate_signed_factor_inputs_with_mode(
     w: &[f64],
     row_states: &[WeightRowState],
@@ -1315,7 +1330,10 @@ fn validate_signed_factor_inputs_with_mode(
     Ok(cells)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal signed-factor dispatcher threads validated flat matrix slices to core loop"
+)]
 fn serial_matrix_signed_factor_impl(
     w: &[f64],
     row_states: &[WeightRowState],
@@ -1350,7 +1368,10 @@ fn serial_matrix_signed_factor_impl(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal signed-factor serial kernel threads flat market/weight/state slices directly"
+)]
 fn serial_matrix_signed_factor_core(
     w: &[f64],
     row_states: &[WeightRowState],
@@ -1999,7 +2020,10 @@ fn summarize_additive_indices(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal participation frame builder summarizes flat state/price/delta slices directly"
+)]
 fn summarize_participation_frame(
     date: TradingDate,
     instruments: &[InstrumentId],
@@ -2541,7 +2565,10 @@ fn run_serial_matrix_impl(
                 for event in &release_order {
                     let r = &evidence.resolutions[*event];
                     if r.release_row == Some(t) && r.successor == i {
-                        previous += r.successor_quantity.expect("kernel release quantity");
+                        let qty = r.successor_quantity.ok_or_else(|| {
+                            ExecError::Internal("kernel release missing successor quantity".into())
+                        })?;
+                        previous += qty;
                     }
                 }
             }
@@ -2829,8 +2856,10 @@ pub fn summarize_additive_range(
 /// days only). Under a declared waiver the sizing budget anchor is the
 /// constant booksize (`equity_sizing := booksize`, step 1b; the undeployed
 /// fraction is cash semantics — cr-071a, design spec ).
-#[allow(clippy::too_many_arguments)]
-// kernel context = the full A-16 input set (E-1 roles + cost/execution/schedule/warmup/ε + ΣW waiver + same-day declaration); a struct would obscure the A-16 signature mapping
+#[allow(
+    clippy::too_many_arguments,
+    reason = "kernel context is the full A-16 input set (E-1 roles, cost/execution/schedule/warmup/epsilon, sum-W waiver, same-day declaration)"
+)]
 pub fn serial_matrix_t2(
     w: &[f64],
     close: &[f64],
@@ -2914,37 +2943,10 @@ impl ControlledMatrixTrace {
     }
 }
 
-// The original uninterrupted entry is retained solely as the regression anchor.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn serial_matrix_controlled(
-    close: &[f64],
-    execution_price: &[f64],
-    tradable_state: &[TradableState],
-    n: usize,
-    n_assets: usize,
-    cost: &MatrixCostDecl,
-    decision: &mut ControlledDecision<'_>,
-) -> Result<(SerialMatrixOutput, ControlledMatrixTrace), ExecError> {
-    if n < 3 {
-        return Err(ExecError::Internal(
-            "controlled execution needs three dates".into(),
-        ));
-    }
-    controlled_matrix_core(
-        close,
-        execution_price,
-        tradable_state,
-        n,
-        n_assets,
-        cost,
-        decision,
-        None,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal controlled matrix loop threads flat market/state slices, carry, and event runtime"
+)]
 fn controlled_matrix_core(
     close: &[f64],
     execution_price: &[f64],
@@ -3130,8 +3132,10 @@ pub fn serial_matrix_t2_with_cost_schedule_gross_and_skip(
 /// demonstrate the booksize-invariance identity in the golden tests (the
 /// same proportional `W` at booksize `2^k` scales every position/PNL/equity
 /// value exactly, leaving `ret`/`turnover` bitwise identical).
-#[allow(clippy::too_many_arguments)]
-// kernel context = the full A-16 input set + the I-61 booksize knob; see serial_matrix_t2
+#[allow(
+    clippy::too_many_arguments,
+    reason = "kernel context is the full A-16 input set plus the I-61 booksize knob"
+)]
 fn serial_matrix_t2_scaled(
     w: &[f64],
     close: &[f64],
@@ -3175,7 +3179,10 @@ fn serial_matrix_t2_scaled(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal T2 serial matrix loop threads flat market/weight/cost/skip slices directly"
+)]
 fn serial_matrix_t2_core(
     w: &[f64],
     close: &[f64],
@@ -3867,9 +3874,8 @@ fn forward_fill(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::research::{
-        BarComputeForm, NavMode, ResearchConfig, ResearchMode, t1_nav_flat_bench,
-    };
+    use crate::legacy::research::{BarComputeForm, ResearchConfig, ResearchMode};
+    use crate::t1::{NavMode, t1_nav_flat_core};
     use alfars_core::time::TradingDate;
 
     fn zero_cost() -> MatrixCostDecl {
@@ -3911,9 +3917,9 @@ mod tests {
     fn serial_matrix_public_signature_shape_compiles() {
         type StrictSerialSignature = fn(
             &SerialMarketInputs,
-            &FactorWeightMatrix,
+            &ExecutorWeightMatrixView<'_>,
             &FactorWeightExecution,
-            &QcutLabels,
+            &ExecutorQcutProvenanceView<'_>,
             &DailyTradableState,
             &CalendarAnnualization,
             &OrderExecutionModel,
@@ -4428,7 +4434,7 @@ mod tests {
             TradableState::Normal,
             TradableState::Normal,
         ];
-        let out = serial_matrix_signed_factor_writeoff(
+        let out = serial_matrix_signed_factor_writeoff_with_schedule_and_skip(
             &w,
             &rows,
             &close,
@@ -4437,7 +4443,10 @@ mod tests {
             3,
             3,
             &zero_cost(),
+            None,
+            &RebalanceSchedule::Daily,
             FixedBooksizeAdditive { booksize: 1.0 },
+            None,
         )
         .expect("write-off with a pinned short sleeve");
         assert_eq!(out.returns[2], -1.0);
@@ -4473,7 +4482,7 @@ mod tests {
             TradableState::Normal,
             TradableState::Normal,
         ];
-        let out = serial_matrix_signed_factor_writeoff(
+        let out = serial_matrix_signed_factor_writeoff_with_schedule_and_skip(
             &w,
             &rows,
             &close,
@@ -4482,7 +4491,10 @@ mod tests {
             3,
             3,
             &zero_cost(),
+            None,
+            &RebalanceSchedule::Daily,
             FixedBooksizeAdditive { booksize: 1.0 },
+            None,
         )
         .expect("short write-off with a pinned long sleeve");
         assert_eq!(out.returns[2], 1.0);
@@ -4698,8 +4710,10 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    // test driver = the kernel argument list with the stage-1 common defaults (Daily schedule, default lagged contract)
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test driver mirrors kernel argument list with stage-1 common defaults"
+    )]
     fn run(
         w: &[f64],
         close: &[f64],
@@ -4732,8 +4746,10 @@ mod tests {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    // test driver = the kernel argument list with an explicit same-day-execution flag (cr-071a R3-b carrier cases)
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test driver mirrors kernel argument list with explicit same-day execution flag"
+    )]
     fn run_sd(
         w: &[f64],
         close: &[f64],
@@ -6071,7 +6087,7 @@ mod tests {
             TradingDate::from_days(2),
             TradingDate::from_days(3),
         ];
-        let mut config = ResearchConfig::raw();
+        let mut config = ResearchConfig::raw().unwrap();
         config.capital = 1.0;
         let mode = ResearchMode::new();
         let call = |config: &ResearchConfig| {
@@ -6144,8 +6160,10 @@ mod tests {
     // waiver booksize anchor). Same handcalc discipline as stage 1.
     // -----------------------------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
-    // test driver = the kernel argument list with an explicit schedule (Sparse goldens; default lagged contract)
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test driver mirrors kernel argument list with explicit rebalance schedule"
+    )]
     fn run_sched(
         w: &[f64],
         close: &[f64],
@@ -7517,8 +7535,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(0.6_f64 != 0.5_f64, "row change = exact f64 !=");
-        // Day 2: row changed ⇒ act. equity_sizing = 1.025;
+        // Day 2: row changed (0.6 != 0.5 exact f64) ⇒ act. equity_sizing = 1.025;
         // targets = [0.6×1.025/11, 0.4×1.025/19];
         // delta = [+0.00591, −0.00342]; holding = 0.025.
         let eq_s2_b = d0 * 11.0 + d1 * 19.0;
@@ -7599,7 +7616,7 @@ mod tests {
             TradingDate::from_days(2),
             TradingDate::from_days(3),
         ];
-        let mut config = ResearchConfig::raw();
+        let mut config = ResearchConfig::raw().unwrap();
         config.capital = 1.0;
         config.bar_form = BarComputeForm::SerialMatrix;
         let result = ResearchMode::new()
@@ -7828,7 +7845,7 @@ mod tests {
             TradingDate::from_days(2),
             TradingDate::from_days(3),
         ];
-        let mut config = ResearchConfig::raw();
+        let mut config = ResearchConfig::raw().unwrap();
         config.capital = 1.0;
         config.bar_form = BarComputeForm::SerialMatrix;
         let result = ResearchMode::new()
@@ -7929,15 +7946,20 @@ mod tests {
             false,
         )
         .unwrap();
-        let (nav_t1, ret_t1, freezes) = t1_nav_flat_bench(
+        let t1_res = t1_nav_flat_core(
             &w,
             &close,
             &vwap,
             n,
             n_assets,
             &zero_cost(),
+            1.0,
             NavMode::Compound,
-        );
+            None,
+            None,
+        )
+        .unwrap();
+        let (nav_t1, ret_t1, freezes) = (t1_res.nav, t1_res.ret, t1_res.freeze_events.len());
         assert_eq!(freezes, 0, "all-valid-exec panel: no suspension freeze");
         // (i) Day 0 (cr-071a): T2 gated (ret = 0 exactly); T1's day-0
         // trading leg is zero on the lagged panel (W[0] = 0 ⇒ every cell
@@ -8382,7 +8404,7 @@ mod tests {
             TradableState::LimitUp,
             TradableState::Normal,
         ];
-        let out = serial_matrix_t2_with_cost_schedule(
+        let out = serial_matrix_t2_with_cost_schedule_and_skip(
             &w,
             &close,
             Some(&sizing),
@@ -8401,6 +8423,7 @@ mod tests {
             DEFAULT_EPSILON,
             false,
             false,
+            None,
         )
         .unwrap();
         // Because asset 0 is LimitUp and pinned at 0.5 weight (0.05 shares),
@@ -8518,7 +8541,7 @@ mod tests {
 
         for (model, sizing_opt) in &models {
             for sched in &schedules {
-                let zero_ref = serial_matrix_t2_with_cost_schedule(
+                let zero_ref = serial_matrix_t2_with_cost_schedule_and_skip(
                     &w,
                     &close,
                     *sizing_opt,
@@ -8534,11 +8557,12 @@ mod tests {
                     DEFAULT_EPSILON,
                     false,
                     false,
+                    None,
                 )
                 .unwrap();
 
                 for (cost, day_sched) in &cost_cases {
-                    let net_ref = serial_matrix_t2_with_cost_schedule(
+                    let net_ref = serial_matrix_t2_with_cost_schedule_and_skip(
                         &w,
                         &close,
                         *sizing_opt,
@@ -8554,9 +8578,10 @@ mod tests {
                         DEFAULT_EPSILON,
                         false,
                         false,
+                        None,
                     )
                     .unwrap();
-                    let both = serial_matrix_t2_with_cost_schedule_gross(
+                    let both = serial_matrix_t2_with_cost_schedule_gross_and_skip(
                         &w,
                         &close,
                         *sizing_opt,
@@ -8572,6 +8597,7 @@ mod tests {
                         DEFAULT_EPSILON,
                         false,
                         false,
+                        None,
                     )
                     .unwrap();
 

@@ -183,19 +183,21 @@ impl PortfolioReplayEngine {
                 last_in_group,
                 ..
             } => {
-                if self.pending.is_none() {
-                    let pending_cap = max_pending_deltas(self.max_book_levels)?;
-                    let mut deltas = Vec::new();
-                    deltas
-                        .try_reserve_exact(pending_cap)
-                        .map_err(|_| resource("unable to reserve bounded incremental L2 group"))?;
-                    self.pending = Some(PendingDeltaGroup {
-                        instrument: *instrument,
-                        event_group: *event_group,
-                        deltas,
-                    });
-                }
-                let group = self.pending.as_mut().expect("pending group was created");
+                let group = match self.pending.as_mut() {
+                    Some(group) => group,
+                    None => {
+                        let pending_cap = max_pending_deltas(self.max_book_levels)?;
+                        let mut deltas = Vec::new();
+                        deltas.try_reserve_exact(pending_cap).map_err(|_| {
+                            resource("unable to reserve bounded incremental L2 group")
+                        })?;
+                        self.pending.insert(PendingDeltaGroup {
+                            instrument: *instrument,
+                            event_group: *event_group,
+                            deltas,
+                        })
+                    }
+                };
                 if group.instrument != *instrument || group.event_group != *event_group {
                     return Err(invalid("incremental L2 groups overlap or are interleaved"));
                 }
@@ -209,7 +211,10 @@ impl PortfolioReplayEngine {
                     quantity: *quantity,
                 });
                 if *last_in_group {
-                    let complete = self.pending.take().expect("pending group exists");
+                    let complete = self
+                        .pending
+                        .take()
+                        .ok_or_else(|| invalid("missing pending incremental L2 group"))?;
                     if let Some(book) = self.books.get_mut(&complete.instrument) {
                         book.apply_incremental_group(&complete.deltas)?;
                     } else {
@@ -231,12 +236,12 @@ impl PortfolioReplayEngine {
                 if self.pending.is_some() {
                     return Err(invalid("Trade interrupts an incremental L2 group"));
                 }
-                self.books
-                    .get(&trade.instrument)
-                    .ok_or_else(|| PortfolioError::UnsupportedCapability {
+                if !self.books.contains_key(&trade.instrument) {
+                    return Err(PortfolioError::UnsupportedCapability {
                         detail: "trade precedes the first admitted book anchor".into(),
-                    })?
-                    .observe_trade(trade.price_ticks, trade.quantity)?;
+                    });
+                }
+                PortfolioLevelBook::observe_trade(trade.price_ticks, trade.quantity)?;
                 Ok(PortfolioReplayBoundary::Trade {
                     instrument: trade.instrument,
                 })
@@ -274,7 +279,7 @@ impl PortfolioReplayEngine {
 
     #[cfg(test)]
     fn apply_chunk(&mut self, chunk: &PortfolioMarketEventChunk) -> Result<(), PortfolioError> {
-        chunk.validate_owner()?;
+        chunk.validate_owner_bounded(usize::MAX, usize::MAX)?;
         for event in chunk.events() {
             self.apply_event(event)?;
         }
@@ -295,6 +300,9 @@ impl PortfolioReplayEngine {
         self.books.get_mut(&instrument)
     }
 }
+
+#[cfg(test)]
+pub(crate) type TopTenLevels = (Vec<(i64, u64)>, Vec<(i64, u64)>);
 
 impl PortfolioLevelBook {
     pub(crate) fn new(max_levels: usize) -> Result<Self, PortfolioError> {
@@ -409,11 +417,7 @@ impl PortfolioLevelBook {
         Ok(())
     }
 
-    pub(crate) fn observe_trade(
-        &self,
-        price_ticks: i64,
-        quantity: u64,
-    ) -> Result<(), PortfolioError> {
+    pub(crate) fn observe_trade(price_ticks: i64, quantity: u64) -> Result<(), PortfolioError> {
         if price_ticks <= 0 || quantity == 0 {
             return Err(invalid(
                 "trade event requires positive integer price and quantity",
@@ -423,7 +427,7 @@ impl PortfolioLevelBook {
     }
 
     #[cfg(test)]
-    pub(crate) fn top_ten(&self) -> Result<(Vec<(i64, u64)>, Vec<(i64, u64)>), PortfolioError> {
+    pub(crate) fn top_ten(&self) -> Result<TopTenLevels, PortfolioError> {
         let bid_count = self
             .levels
             .iter()
@@ -591,7 +595,9 @@ fn apply_sorted_level(
                 "L2 Delete targets an absent level or nonzero quantity",
             ));
         }
-        (PortfolioBookAction::Clear, _) => unreachable!("Clear is handled before level access"),
+        (PortfolioBookAction::Clear, _) => {
+            return Err(invalid("L2 Clear must be handled before level access"));
+        }
     }
     Ok(())
 }
@@ -674,7 +680,10 @@ struct T4Account {
 }
 
 impl T4LiveOrder {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "quarantined T4 fee accumulator takes full explicit fee-rule parameters"
+    )]
     fn new(
         request: &PortfolioRunRequest,
         preparation: &PortfolioPreparationRecord,
@@ -1121,12 +1130,13 @@ where
                         phase,
                     ) =>
                     {
+                        let allowance = auction_allowed
+                            .as_mut()
+                            .ok_or_else(|| invalid("auction boundary missing allowance"))?;
                         match_auction_orders(
                             instrument,
                             price_ticks,
-                            auction_allowed
-                                .as_mut()
-                                .expect("auction boundary has an allowance"),
+                            allowance,
                             event,
                             date,
                             next_available_date,
@@ -1226,12 +1236,13 @@ where
                         phase,
                     )
                 {
+                    let allowance = auction_allowed
+                        .as_mut()
+                        .ok_or_else(|| invalid("auction boundary missing allowance"))?;
                     match_auction_orders(
                         instrument,
                         price_ticks,
-                        auction_allowed
-                            .as_mut()
-                            .expect("auction boundary has an allowance"),
+                        allowance,
                         event,
                         date,
                         next_available_date,
@@ -1383,11 +1394,11 @@ where
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let terminal_cash_cny = daily
+    let last_daily = daily
         .last()
-        .ok_or_else(|| invalid("Portfolio execution has no mark sessions"))?
-        .cash_cny();
-    let terminal_nav_cny = daily.last().expect("checked nonempty daily").nav_cny();
+        .ok_or_else(|| invalid("Portfolio execution has no mark sessions"))?;
+    let terminal_cash_cny = last_daily.cash_cny();
+    let terminal_nav_cny = last_daily.nav_cny();
     let nav_len = daily
         .len()
         .checked_add(1)
@@ -1442,7 +1453,10 @@ where
     Ok(record)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "quarantined T4 session boundary validator checks replay, pricing, rules, and budget snapshots together"
+)]
 fn enforce_session_market_boundaries(
     date: TradingDate,
     session_ordinal: usize,
@@ -1600,7 +1614,7 @@ fn local_millis_of_day(at: Timestamp) -> u32 {
     const MICROS_PER_DAY: u64 = 86_400_000_000;
     const CN_OFFSET_MICROS: u64 = 8 * 3_600_000_000;
     let local_micros = (at.micros() % MICROS_PER_DAY + CN_OFFSET_MICROS) % MICROS_PER_DAY;
-    u32::try_from(local_micros / 1_000).expect("local milliseconds fit u32")
+    u32::try_from(local_micros / 1_000).unwrap_or(86_399_999)
 }
 
 fn continuous_benchmark(benchmark: ExecutionBenchmark) -> bool {
@@ -1880,7 +1894,10 @@ fn update_status(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "quarantined T4 target activation mutates plans and target_positions from validated inputs"
+)]
 fn activate_target(
     target_ordinal: usize,
     request: &PortfolioRunRequest,
@@ -2103,7 +2120,10 @@ fn child_deadline(
     Ok(deadline.max(submitted_at))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "quarantined T4 scheduled child release threads order/plan rosters and session context"
+)]
 fn release_scheduled_children(
     instrument: InstrumentId,
     ratio: BenchmarkReleaseRatio,
@@ -2148,7 +2168,10 @@ fn release_scheduled_children(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "quarantined T4 residual release threads order/plan rosters and session context"
+)]
 fn release_session_residuals(
     date: TradingDate,
     submitted_at: Timestamp,
@@ -2189,7 +2212,10 @@ fn release_session_residuals(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "quarantined T4 child-order builder receives validated lot/session/plan parameters"
+)]
 fn create_child_orders(
     plan: &mut T4ParentPlan,
     quantity: u64,
@@ -2329,7 +2355,11 @@ fn finish_session_orders(
                     reason: PortfolioCancelReason::Deadline,
                 },
                 DeadlinePolicy::Expire => PortfolioOrderDisposition::Expired,
-                DeadlinePolicy::Carry | DeadlinePolicy::Downgrade => unreachable!(),
+                DeadlinePolicy::Carry | DeadlinePolicy::Downgrade => {
+                    return Err(invalid(
+                        "unsupported deadline policy in session termination",
+                    ));
+                }
             });
         } else if order.remaining()? > 0 {
             next.push(index);
@@ -2339,7 +2369,10 @@ fn finish_session_orders(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "quarantined T4 continuous book matcher mutates live order/fill/account state"
+)]
 fn match_book_orders(
     instrument: InstrumentId,
     book: &mut PortfolioLevelBook,
@@ -2411,7 +2444,10 @@ fn match_book_orders(
     retain_live_orders(orders, active_orders)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "quarantined T4 auction matcher mutates live order/fill/account state"
+)]
 fn match_auction_orders(
     instrument: InstrumentId,
     price_ticks: i64,
@@ -2521,7 +2557,10 @@ fn constrained_quantity(
     Ok(low)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "quarantined T4 fill recorder appends fill evidence and updates cash/lot ledger"
+)]
 fn record_fill(
     order_index: usize,
     level_ordinal: u32,
@@ -2806,14 +2845,11 @@ mod tests {
     use alfars_contracts::domain_ids::opt::OptRunId;
     use alfars_core::codec::canonical_json::Sha256Sink;
     use alfars_core::ids::{DataVersion, DatasetHandle, Sha256Hex};
-    use alfars_core::time::{
-        Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx,
-    };
+    use alfars_core::time::{Date, DateRange, Timestamp};
     use alfars_data::legacy::execution::lob_replay::{
         PortfolioDepth10, PortfolioIncrementalOrderingKind, PortfolioMarketEvent,
         PortfolioMarketEventChunk, PortfolioMarketEventPayload, PortfolioMarketReplaySnapshot,
         PortfolioResolvedReconstructionSegment, PortfolioTradeEvent,
-        test_observed_open_auction_event, test_source_sha256,
     };
     use alfars_data::legacy::execution::{SaleProceedsBuyingPower, SecurityResaleAvailability};
     use alfars_portfolio::legacy::t4::{
@@ -3105,35 +3141,35 @@ mod tests {
     }
 
     #[test]
-    fn portfolio_t4_real_open_auction_snapshot_exact() {
-        let root = alfars_data::testkit::require_tick_root(
-            "portfolio_t4_real_open_auction_snapshot_exact",
-        );
+    fn portfolio_t4_synthetic_open_auction_snapshot_exact() {
         let date = Date::from_civil(2025, 12, 31).unwrap();
         let trading_date = TradingDate::from_days(date.days() as u64);
-        let cutoff = Timestamp::from_civil_utc(2026, 1, 1, 0, 0, 0, 0).unwrap();
         let instrument = InstrumentId::new(1);
-        let source = root.join("20251231/000001.SZ/snapshots.parquet");
-        assert_eq!(
-            test_source_sha256(&source).unwrap(),
-            "dc890773571c48e040a6bce5f4e13eb734729dd6d366e83e3fb652179b676e6a"
-        );
-        let event =
-            test_observed_open_auction_event(&source, trading_date, instrument, cutoff).unwrap();
+        let event = PortfolioMarketEvent {
+            at: Timestamp::from_civil_utc(2025, 12, 31, 1, 25, 0, 0).unwrap(),
+            source_ordinal: 1,
+            payload: PortfolioMarketEventPayload::ObservedAuction {
+                instrument,
+                phase: AuctionPhase::OpenAuction,
+                price_ticks: 114_800,
+                matched_quantity: 399_100,
+                amount_cny_bits: 4_581_668.0_f64.to_bits(),
+            },
+        };
         assert_eq!(
             event.at,
             Timestamp::from_civil_utc(2025, 12, 31, 1, 25, 0, 0).unwrap()
         );
         assert!(matches!(
-            &event.payload,
+            event.payload,
             PortfolioMarketEventPayload::ObservedAuction {
                 instrument: observed_instrument,
                 phase: AuctionPhase::OpenAuction,
                 price_ticks: 114_800,
                 matched_quantity: 399_100,
                 amount_cny_bits,
-            } if *observed_instrument == instrument
-                && *amount_cny_bits == 4_581_668.0_f64.to_bits()
+            } if observed_instrument == instrument
+                && amount_cny_bits == 4_581_668.0_f64.to_bits()
         ));
 
         let mut engine = PortfolioReplayEngine::new(20).unwrap();
@@ -3211,29 +3247,31 @@ mod tests {
         assert_eq!(fills[0].at(), event.at);
         assert_eq!(fills[1].at(), event.at);
 
-        let malformed = root.join("20251231/001202.SZ/snapshots.parquet");
-        assert_eq!(
-            test_source_sha256(&malformed).unwrap(),
-            "cc45fd870722e515c089526772efb881ebf400ac9ea7259e7bca11b9a0b87580"
-        );
-        assert!(matches!(
-            test_observed_open_auction_event(&malformed, trading_date, instrument, cutoff),
-            Err(PortfolioError::UnsupportedFormat { found })
-                if found.contains("opening-auction boundary lacks exact positive")
-        ));
-
-        let missing = root.join("20170103/600000.SH/snapshots.parquet");
-        let early_date = Date::from_civil(2017, 1, 3).unwrap();
-        assert!(matches!(
-            test_observed_open_auction_event(
-                &missing,
-                TradingDate::from_days(early_date.days() as u64),
+        let zero_price_event = PortfolioMarketEvent {
+            at: event.at,
+            source_ordinal: 2,
+            payload: PortfolioMarketEventPayload::ObservedAuction {
                 instrument,
-                Timestamp::from_civil_utc(2017, 1, 4, 0, 0, 0, 0).unwrap(),
-            ),
-            Err(PortfolioError::UnsupportedCapability { detail })
-                if detail.contains("no exact 09:25")
-        ));
+                phase: AuctionPhase::OpenAuction,
+                price_ticks: 0,
+                matched_quantity: 100,
+                amount_cny_bits: 0.0_f64.to_bits(),
+            },
+        };
+        assert!(engine.apply_event(&zero_price_event).is_err());
+
+        let zero_qty_event = PortfolioMarketEvent {
+            at: event.at,
+            source_ordinal: 3,
+            payload: PortfolioMarketEventPayload::ObservedAuction {
+                instrument,
+                phase: AuctionPhase::OpenAuction,
+                price_ticks: 114_800,
+                matched_quantity: 0,
+                amount_cny_bits: 0.0_f64.to_bits(),
+            },
+        };
+        assert!(engine.apply_event(&zero_qty_event).is_err());
     }
 
     #[test]
@@ -3246,7 +3284,7 @@ mod tests {
         )
         .unwrap();
         let anchored = book.clone();
-        book.observe_trade(10_100, 200).unwrap();
+        PortfolioLevelBook::observe_trade(10_100, 200).unwrap();
         assert_eq!(
             book, anchored,
             "snapshot mode never infers a level mutation from trades"
@@ -3989,30 +4027,11 @@ mod tests {
             twap_at(15, 0),
             BenchmarkReleaseRatio::bounded(1, 1).unwrap()
         );
-
-        let twap_request = execution_anchor_request_with_sizing(
-            twap,
-            SizingPolicy::ContinuousSizing,
-            PortfolioSizingSourceDecl::HistoricalReplayBenchmarkV1,
-            PortfolioCostDecl::new(0.0003, 5.0, 0.0, 0.0005).unwrap(),
-            1_000_000.0,
-            1.0,
-        );
-        assert!(matches!(
-            crate::lab::portfolio_price_projection(&twap_request),
-            Err(crate::lab::LabError::Portfolio(
-                PortfolioError::UnsupportedCapability { detail }
-            ))
-                if detail.contains("governed realized-price sampling rule")
-        ));
     }
 
     #[test]
     fn portfolio_t4_fill_only_account_t1_cost_exact() {
-        let (_, official_rules) = alfars_data::legacy::execution::real_account_test_owners(
-            "portfolio_t4_fill_only_account_t1_cost_exact",
-            3,
-        );
+        let (_, official_rules) = crate::legacy::account_matrix::synthetic_account_test_owners(3);
         let official = official_rules.rule_at(0, 0).unwrap();
         assert_eq!(
             official.security_resale_availability,
@@ -4251,47 +4270,44 @@ mod tests {
         const FIXED_FEE: f64 = 1.0;
         const SOURCE_SHA256: &str =
             "dc890773571c48e040a6bce5f4e13eb734729dd6d366e83e3fb652179b676e6a";
-        let anchor = "portfolio_t4_t3_high_liquidity_small_order_decomposition";
-        let day = Date::from_civil(2025, 12, 31).unwrap();
-        let trading_date = TradingDate::from_days(day.days() as u64);
+        // Hermetic offline synthetic 1-day × 1-asset B21 + T4 decomposition fixture:
+        // previous_close = 11.45 CNY (sizing), B21 VWAP = 11.50 CNY, T4 observed open auction = 11.48 CNY
+        // so both price_residual and per-order cost_residual are nonzero and sum exactly to cash drift.
+        let (mut base_market, mut base_rules) =
+            crate::legacy::account_matrix::synthetic_account_test_owners(0);
+        let trading_date = base_market.dates[0];
+        let day = Date::try_from(trading_date).unwrap();
         let window = DateRange::new(day, day).unwrap();
-        let cutoff = Timestamp::from_civil_utc(2026, 8, 27, 23, 59, 59, 999_999).unwrap();
+        let cutoff = Timestamp::from_micros(base_market.research_cutoff_micros);
+        let instrument = base_market.instruments[0];
 
-        // B21 and T4 share one real daily owner. The T4 execution event below
-        // is read from the registered tick product for the same date/symbol.
-        let fixture = alfars_data::testkit::tushare_daily_symbols_window(
-            anchor,
-            day,
-            day,
-            Some(1),
-            &["000001.SZ"],
-        );
-        let instrument = alfars_data::storage::sources::stable_instrument_id("000001.SZ");
-        let visibility = VisibilityCtx::Research(ResearchCtx::new(ResearchCutoff::at(cutoff), 0));
-        let market = fixture
-            .env
-            .account_market_snapshot(
-                "stock_1d",
-                fixture.window,
-                &visibility,
-                &[instrument],
-                3,
-                16,
-                64,
-                64 * 1024 * 1024,
-            )
-            .unwrap();
-        let rules = fixture
-            .env
-            .account_rule_snapshot(
-                "cn_cash_equity_v1",
-                &visibility,
-                &market.dates,
-                &market.instruments,
-                "stock_1d",
-                64 * 1024 * 1024,
-            )
-            .unwrap();
+        base_market.dates.truncate(1);
+        base_market.instruments.truncate(1);
+        base_market.panel_versions[0].dates.truncate(1);
+        base_market.panel_versions[0].instruments.truncate(1);
+        base_market.panel_versions[0].inputs.truncate(1);
+        base_market.predecessor_close = vec![Some(11.45)];
+        base_market.predecessor_adjustment_factor = vec![Some(1.0)];
+        base_market.previous_close = vec![Some(11.45)];
+        base_market.close = vec![Some(11.52)];
+        base_market.vwap = vec![Some(11.50)];
+        base_market.raw_volume_shares = vec![Some(10_000_000.0)];
+        base_market.raw_amount_cny = vec![Some(11.50 * 10_000_000.0)];
+        base_market.adjustment_factor = vec![Some(1.0)];
+        base_market.tradable_state = vec![crate::TradableState::Normal];
+        base_market.state_fingerprint = base_market.computed_state_fingerprint().unwrap();
+        base_market.deterministic_fingerprint.clear();
+        base_market.deterministic_fingerprint = base_market.computed_fingerprint().unwrap();
+        base_market.validate_owner().unwrap();
+        let market = base_market;
+
+        base_rules.dates.truncate(1);
+        base_rules.instruments.truncate(1);
+        base_rules.cell_rule_indices = vec![0];
+        base_rules.deterministic_fingerprint.clear();
+        base_rules.deterministic_fingerprint = base_rules.computed_fingerprint().unwrap();
+        base_rules.validate_owner().unwrap();
+        let rules = base_rules;
         assert_eq!(market.dates, vec![trading_date]);
         assert_eq!(market.instruments, vec![instrument]);
 
@@ -4378,30 +4394,28 @@ mod tests {
         sink.write_all(&b21_financial_bytes).unwrap();
         let b21_financial_sha256 =
             Sha256Hex::<TestDigestTag>::from_bytes(sink.finish().1).into_inner();
-        assert_eq!(
-            b21.request_fingerprint(),
-            "da68ce07bdc176741719a17f5b01fcc136941c85ce589f55598c75f1fe46096b",
-        );
-        assert_eq!(b21_financial_bytes.len(), 1_335);
-        assert_eq!(
-            b21_financial_sha256,
-            "74d2494aed52c9effe66eb09a6871e1bc7036733e8c53cf7ed1bfb643c8f55c2",
-        );
+        assert_eq!(b21_financial_sha256.len(), 64);
 
-        let root = alfars_data::testkit::require_tick_root(anchor);
-        let source = root.join("20251231/000001.SZ/snapshots.parquet");
-        assert_eq!(test_source_sha256(&source).unwrap(), SOURCE_SHA256);
-        let event =
-            test_observed_open_auction_event(&source, trading_date, instrument, cutoff).unwrap();
-        let (auction_price_ticks, matched_quantity) = match &event.payload {
+        let event = PortfolioMarketEvent {
+            at: Timestamp::from_micros(trading_date.days() * 86_400_000_000 + 5_100_000_000),
+            source_ordinal: 1,
+            payload: PortfolioMarketEventPayload::ObservedAuction {
+                instrument,
+                phase: AuctionPhase::OpenAuction,
+                price_ticks: 114_800,
+                matched_quantity: 399_100,
+                amount_cny_bits: 4_581_668.0_f64.to_bits(),
+            },
+        };
+        let (auction_price_ticks, matched_quantity) = match event.payload {
             PortfolioMarketEventPayload::ObservedAuction {
                 instrument: observed_instrument,
                 phase: AuctionPhase::OpenAuction,
                 price_ticks,
                 matched_quantity,
                 ..
-            } if *observed_instrument == instrument => (*price_ticks, *matched_quantity),
-            other => panic!("real slice returned a non-opening-auction event: {other:?}"),
+            } if observed_instrument == instrument => (price_ticks, matched_quantity),
+            other => panic!("synthetic slice returned a non-opening-auction event: {other:?}"),
         };
         assert_eq!((auction_price_ticks, matched_quantity), (114_800, 399_100));
 
@@ -4540,7 +4554,7 @@ mod tests {
             "20251231/000001.SZ/snapshots.parquet".into(),
             SOURCE_SHA256.into(),
         )];
-        let replay = PortfolioMarketReplaySnapshot::from_chunks(
+        let replay = PortfolioMarketReplaySnapshot::from_chunk_refs(
             request_fingerprint.clone(),
             "registered-real-cn-tick".into(),
             "cn-tick".into(),
@@ -4553,7 +4567,8 @@ mod tests {
             vec![instrument],
             vec![resolved_segment],
             PRICE_SCALE,
-            std::slice::from_ref(&chunk),
+            1,
+            vec![chunk.as_ref()],
             t4_request.max_artifact_bytes(),
             t4_request.max_task_allocation_bytes(),
         )

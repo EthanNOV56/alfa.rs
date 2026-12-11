@@ -1,8 +1,20 @@
 //! Execution simulator: target positions -> orders -> matching -> T+1 account
 //! settlement, date-serial matrix screening, and intraday snapshot/LOB replay.
 
-#![deny(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![deny(unsafe_code, unreachable_pub)]
+#![cfg_attr(
+    not(test),
+    deny(
+        unused_crate_dependencies,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::unused_self,
+        clippy::allow_attributes_without_reason,
+    )
+)]
 
 pub mod account;
 pub mod cost;

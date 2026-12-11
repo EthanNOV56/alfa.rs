@@ -362,6 +362,7 @@ crates = [
     "crates/alfars-risk/src/lib.rs",
     "crates/alfars-book/src/lib.rs",
     "crates/alfars-portfolio/src/lib.rs",
+    "crates/alfars-executor/src/lib.rs",
 ]
 
 [diff_guard]

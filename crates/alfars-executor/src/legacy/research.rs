@@ -48,19 +48,20 @@ pub struct ResearchConfig {
 }
 
 impl ResearchConfig {
-    pub fn raw() -> Self {
-        Self {
+    pub fn raw() -> Result<Self, ExecError> {
+        let range = DateRange::new(
+            alfars_core::time::Date::from_days(1),
+            alfars_core::time::Date::from_days(2),
+        )
+        .ok_or_else(|| ExecError::Internal("constant DateRange(1..=2) is invalid".into()))?;
+        Ok(Self {
             matching: MatchingDecl::default_bar(),
             cost: CostConfig::default(),
             capital: 1_000_000.0,
-            range: DateRange::new(
-                alfars_core::time::Date::from_days(1),
-                alfars_core::time::Date::from_days(2),
-            )
-            .expect("constant DateRange(1..=2) is valid"), // policy: allow-expect
+            range,
             sampling: SamplingSemantics::FixedPointLatest,
             bar_form: BarComputeForm::MatrixScreen,
-        }
+        })
     }
 }
 
@@ -131,14 +132,18 @@ impl MatrixMarketInput {
             .iter()
             .find(|field| field.as_str() == "amount")
             .cloned();
-        if close.is_none() || vwap.is_none() || amount.is_none() || panel.fields().len() != 3 {
+        let (Some(valuation_field), Some(execution_field), Some(participation_notional_field)) =
+            (close, vwap, amount)
+        else {
+            return Err(ExecError::Internal(
+                "MatrixMarketInput fields must be exactly close, vwap, and amount".into(),
+            ));
+        };
+        if panel.fields().len() != 3 {
             return Err(ExecError::Internal(
                 "MatrixMarketInput fields must be exactly close, vwap, and amount".into(),
             ));
         }
-        let valuation_field = close.expect("checked above");
-        let execution_field = vwap.expect("checked above");
-        let participation_notional_field = amount.expect("checked above");
         validate_market_channel(&panel, &valuation_field, "close", true)?;
         validate_market_channel(&panel, &execution_field, "vwap", true)?;
         validate_market_channel(&panel, &participation_notional_field, "amount", true)?;
@@ -158,22 +163,22 @@ impl MatrixMarketInput {
         self.panel.instruments()
     }
 
-    pub fn close(&self) -> &[f64] {
+    pub fn close(&self) -> Result<&[f64], ExecError> {
         self.panel
             .field_values(&self.valuation_field)
-            .expect("MatrixMarketInput constructor binds close")
+            .map_err(|error| ExecError::Internal(format!("MatrixMarketInput close: {error}")))
     }
 
-    pub fn exec_price(&self) -> &[f64] {
+    pub fn exec_price(&self) -> Result<&[f64], ExecError> {
         self.panel
             .field_values(&self.execution_field)
-            .expect("MatrixMarketInput constructor binds vwap")
+            .map_err(|error| ExecError::Internal(format!("MatrixMarketInput vwap: {error}")))
     }
 
-    pub fn participation_notional(&self) -> &[f64] {
+    pub fn participation_notional(&self) -> Result<&[f64], ExecError> {
         self.panel
             .field_values(&self.participation_notional_field)
-            .expect("MatrixMarketInput constructor binds amount")
+            .map_err(|error| ExecError::Internal(format!("MatrixMarketInput amount: {error}")))
     }
 
     pub fn version(&self) -> &PanelVersion {
@@ -316,10 +321,10 @@ impl WeightMatrix {
         self.panel.instruments()
     }
 
-    pub fn weights(&self) -> &[f64] {
+    pub fn weights(&self) -> Result<&[f64], ExecError> {
         self.panel
             .channel_values(0)
-            .expect("WeightMatrix constructor enforces one channel")
+            .map_err(|error| ExecError::Internal(format!("WeightMatrix weights: {error}")))
     }
 }
 
@@ -424,7 +429,7 @@ impl LayerWeightSet {
 
 fn reject_empty_weight_rows(matrix: &WeightMatrix, role: &str) -> Result<(), ExecError> {
     let instruments = matrix.instruments().len();
-    for (date, row) in matrix.weights().chunks_exact(instruments).enumerate() {
+    for (date, row) in matrix.weights()?.chunks_exact(instruments).enumerate() {
         if date > 0 && row.iter().all(|weight| weight.abs() < f64::EPSILON) {
             return Err(ExecError::Internal(format!(
                 "empty layer/single-layer cross-section in {role} at t={date}"
@@ -963,8 +968,10 @@ impl ResearchMode {
     /// cross-sections are a construction-time Err upstream; the defensive
     /// re-check here guards the JSON direct path (station contract bypasses
     /// the binding) with the same semantics.
-    #[allow(clippy::too_many_arguments)]
-    // kernel context = the full T1 input set (config/market/weights/cost/nav_mode/cap); a struct would obscure the I-43 signature mapping
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel context is the full T1 input set (config, market, weights, cost, nav_mode, participation_cap)"
+    )]
     pub fn run_matrix(
         &self,
         config: &ResearchConfig,
@@ -1033,7 +1040,7 @@ impl ResearchMode {
             .chain(weights.layers().iter())
             .enumerate()
         {
-            for (t, row) in matrix.weights().chunks_exact(n_assets).enumerate() {
+            for (t, row) in matrix.weights()?.chunks_exact(n_assets).enumerate() {
                 if t > 0 && row.iter().all(|w| w.abs() < f64::EPSILON) {
                     let which = if idx == 0 {
                         "long_short".to_string()
@@ -1062,12 +1069,13 @@ impl ResearchMode {
                     "run_matrix: {which} axes must match market axes (order-sensitive)"
                 )));
             }
-            if matrix.weights().len() != n * n_assets {
+            let matrix_weights = matrix.weights()?;
+            if matrix_weights.len() != n * n_assets {
                 return Err(ExecError::Internal(format!(
                     "run_matrix: {which} must be n_dates × n_instruments"
                 )));
             }
-            for (t, row) in matrix.weights().chunks_exact(n_assets).enumerate() {
+            for (t, row) in matrix_weights.chunks_exact(n_assets).enumerate() {
                 for (i, w) in row.iter().enumerate() {
                     if !w.is_finite() {
                         return Err(ExecError::Internal(format!(
@@ -1088,7 +1096,7 @@ impl ResearchMode {
         // pays 0 (cash) inside the kernel.
         if matches!(nav_mode, NavMode::Compound) {
             for (idx, layer) in weights.layers().iter().enumerate() {
-                for (t, row) in layer.weights().chunks_exact(n_assets).enumerate() {
+                for (t, row) in layer.weights()?.chunks_exact(n_assets).enumerate() {
                     let mut sum = 0.0;
                     for (i, w) in row.iter().enumerate() {
                         if *w < 0.0 {
@@ -1106,12 +1114,8 @@ impl ResearchMode {
                 }
             }
         }
-        for (t, row) in weights
-            .long_short()
-            .weights()
-            .chunks_exact(n_assets)
-            .enumerate()
-        {
+        let w_ls = weights.long_short().weights()?;
+        for (t, row) in w_ls.chunks_exact(n_assets).enumerate() {
             let sum: f64 = row.iter().sum();
             if sum.abs() > 1e-12 {
                 return Err(ExecError::Internal(format!(
@@ -1119,6 +1123,8 @@ impl ResearchMode {
                 )));
             }
         }
+        let market_close = market.close()?;
+        let market_exec_price = market.exec_price()?;
         // Layers: each runs the existing kernel with the user nav_mode.
         // cr-068 (E-2④): freeze spans surface in the screen diagnostics,
         // tagged with the matrix they came from (same convention as the
@@ -1135,10 +1141,11 @@ impl ResearchMode {
         };
         let mut layers = Vec::with_capacity(weights.layers().len());
         for (bin, layer) in weights.layers().iter().enumerate() {
+            let layer_weights = layer.weights()?;
             let k = t1_nav_flat_core(
-                layer.weights(),
-                market.close(),
-                market.exec_price(),
+                layer_weights,
+                market_close,
+                market_exec_price,
                 n,
                 n_assets,
                 cost,
@@ -1151,7 +1158,7 @@ impl ResearchMode {
             let report = compute_report_flat(
                 &k.nav,
                 &k.ret,
-                layer.weights(),
+                layer_weights,
                 n_assets,
                 POINTS_PER_YEAR as f64,
                 matches!(nav_mode, NavMode::Additive),
@@ -1167,13 +1174,12 @@ impl ResearchMode {
                 report,
             });
         }
-        let w_ls = weights.long_short().weights();
         let w_ll: Vec<f64> = w_ls.iter().map(|weight| weight.max(0.0)).collect();
         let w_sl: Vec<f64> = w_ls.iter().map(|weight| weight.min(0.0)).collect();
         let k_ls = t1_nav_flat_core(
             w_ls,
-            market.close(),
-            market.exec_price(),
+            market_close,
+            market_exec_price,
             n,
             n_assets,
             cost,
@@ -1185,8 +1191,8 @@ impl ResearchMode {
         collect_freezes("long_short", &k_ls);
         let k_ll = t1_nav_flat_core(
             &w_ll,
-            market.close(),
-            market.exec_price(),
+            market_close,
+            market_exec_price,
             n,
             n_assets,
             cost,
@@ -1198,8 +1204,8 @@ impl ResearchMode {
         collect_freezes("long_leg", &k_ll);
         let k_sl = t1_nav_flat_core(
             &w_sl,
-            market.close(),
-            market.exec_price(),
+            market_close,
+            market_exec_price,
             n,
             n_assets,
             cost,
@@ -1247,7 +1253,7 @@ impl ResearchMode {
         };
         // Diagnostic-only participation (cr-060 A-07):
         // |ΔW| × capital / raw amount. It never alters the NAV kernel.
-        let amount = market.participation_notional();
+        let amount = market.participation_notional()?;
         let mut violations = Vec::new();
         let mut check = |tag: &str, matrix: &[f64]| {
             let mut prev = vec![0.0f64; n_assets];
@@ -1268,7 +1274,7 @@ impl ResearchMode {
             }
         };
         for (bin, layer) in weights.layers().iter().enumerate() {
-            check(&format!("layer:{bin}"), layer.weights());
+            check(&format!("layer:{bin}"), layer.weights()?);
         }
         check("long_short", w_ls);
         check("long_leg", &w_ll);
@@ -1301,8 +1307,10 @@ impl ResearchMode {
     /// report stage (I-67: no account semantics), fills empty, report via
     /// the `run_matrix` `compute_report_flat` path (A-15 single-sided /2/n
     /// weight caliber on the declared W).
-    #[allow(clippy::too_many_arguments)]
-    // entry context = the full E-10 input set (config + date axis + E-1 roles + cost/execution/constraints/schedule/warmup/ε + ΣW waiver + same-day declaration); a struct would obscure the E-10 signature mapping
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "entry context is the full E-10 input set (config, date axis, E-1 roles, cost/execution/constraints/schedule/warmup/epsilon, sum-W waiver, same-day declaration)"
+    )]
     pub fn run_serial_matrix(
         &self,
         config: &ResearchConfig,
@@ -1515,9 +1523,50 @@ mod lane4_tests {
     use alfars_core::time::{CalendarDay, CalendarFacts, CalendarKind, CalendarVersion};
     use alfars_core::time::{Date, Frequency, Timestamp};
     use alfars_data::{
-        AssetClass, BoundCalendar, CaliberDecl, DatasetDescriptor, DatasetRegistry, DisclosureDecl,
-        PanelInput, PanelInputLineage, PanelSpec, PitRule, SyncMode,
+        AssetClass, BarCompositionRule, BarEndpoint, BoundCalendar, CaliberDecl, CoverageDecl,
+        DataContract, DatasetDescriptor, DatasetRegistry, DayPriceKind, DisclosureDecl,
+        FrequencySource, LimitBenchmark, MissingDecl, PanelInputLineage, PitRule, Precision,
+        PriceBasisDecl, RoundMethod, RoundingRule, SupplyStatus, TimestampSemantics, TradePhase,
+        ZoneBasis,
     };
+
+    fn test_data_contract() -> DataContract {
+        DataContract {
+            fields: Vec::new(),
+            timestamp: TimestampSemantics {
+                zone: ZoneBasis::Utc,
+                bar_endpoint: BarEndpoint::Close,
+                precision: Precision::Micro,
+            },
+            missing: MissingDecl {
+                three_state: true,
+                max_consecutive_missing: 3,
+                min_coverage: 0.9,
+            },
+            cross_rules: Vec::new(),
+            bar_composition: BarCompositionRule {
+                default_components: vec![TradePhase::Continuous],
+                allow_auction: false,
+                allow_after_hours: false,
+                block_isolated: true,
+            },
+            frequency_source: FrequencySource::Direct,
+            coverage: CoverageDecl {
+                start: None,
+                end: None,
+                gaps: Vec::new(),
+            },
+            rounding: RoundingRule {
+                method: RoundMethod::HalfUp,
+                digits: 2,
+            },
+            supply: SupplyStatus::Active,
+            price_basis: PriceBasisDecl {
+                day_price: DayPriceKind::Close,
+                limit_benchmark: LimitBenchmark::PrevClose,
+            },
+        }
+    }
 
     const REGRESSION_FACTOR_INSTANCE: &str = "research-regression-factor-instance-v1";
 
@@ -1643,113 +1692,103 @@ mod lane4_tests {
     }
 
     fn real_research_fixture(anchor: &str) -> RealResearchFixture {
-        let alfars_data::testkit::TushareDailyFixture {
-            mut env,
-            source,
-            table,
-            factor_table: _,
-            symbols,
-            window,
-            calendar,
-            as_of,
-        } = alfars_data::testkit::tushare_daily_two_symbols_three_days(anchor);
-        let master = alfars_data::Master::new(&env.archive, &env.registry);
-        let pool = env.pool(&master);
-        {
-            let (name, dataset) = &table;
-            env.feed
-                .sync(
-                    &pool,
-                    &source,
-                    dataset,
-                    SyncMode::FullBaseline,
-                    Some(window),
-                )
-                .unwrap_or_else(|error| panic!("{anchor}: sync {name:?} failed: {error:?}"));
-        }
-        // cr-064: one mixed market table — every fixture symbol reads it
-        // through its own rows (stable ids).
-        let instruments_and_datasets = symbols
-            .iter()
-            .map(|symbol| {
-                (
-                    alfars_data::storage::sources::stable_instrument_id(symbol),
-                    table.1,
-                )
-            })
-            .collect::<Vec<_>>();
-        let make_inputs = |fields: &[&str]| {
-            instruments_and_datasets
-                .iter()
-                .map(|(instrument, dataset)| {
-                    PanelInput::new(
-                        *dataset,
-                        *instrument,
-                        fields.iter().map(|field| FieldName::new(*field)).collect(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        let make_spec = |inputs, outputs: &[&str], price_basis| {
-            PanelSpec::try_new(
-                &env.registry,
-                &env.symbol_ids,
-                "CN".to_string(),
-                inputs,
-                outputs.iter().map(|field| FieldName::new(*field)).collect(),
-                window,
-                as_of,
-                Frequency::D1,
-                None,
-                alfars_data::Usage::Research,
-                price_basis,
-            )
-            .unwrap_or_else(|error| panic!("{anchor}: PanelSpec failed: {error:?}"))
-        };
-        let ctx = alfars_core::time::VisibilityCtx::Research(alfars_core::time::ResearchCtx::new(
-            alfars_core::time::ResearchCutoff::Instant(Timestamp::from_micros(
-                as_of
-                    .micros()
-                    .checked_add(1)
-                    .expect("real fixture as_of admits a successor instant"),
-            )),
-            0,
-        ));
-        let raw_factor = pool
-            .panel(
-                &ctx,
-                &calendar,
-                &make_spec(make_inputs(&["close"]), &["close"], PanelPriceBasis::Raw),
-            )
-            .unwrap_or_else(|error| panic!("{anchor}: raw factor Panel failed: {error:?}"));
-        let market_panel = pool
-            .panel(
-                &ctx,
-                &calendar,
-                &make_spec(
-                    make_inputs(&["close", "vwap", "amount", "adj_factor"]),
-                    &["close", "vwap", "amount"],
-                    PanelPriceBasis::BackwardAdjusted {
-                        anchor: AdjustmentAnchor::FirstValid,
+        // Hermetic offline synthetic 3-day × 2-instrument research panel fixture (zero disk I/O).
+        let d0 = Date::from_civil(2024, 6, 12).expect("valid start date");
+        let d1 = Date::from_civil(2024, 6, 13).expect("valid mid date");
+        let d2 = Date::from_civil(2024, 6, 14).expect("valid end date");
+        let window = DateRange::new(d0, d2).expect("valid synthetic window");
+        let dates = vec![
+            TradingDate::from(d0),
+            TradingDate::from(d1),
+            TradingDate::from(d2),
+        ];
+        let instruments = vec![InstrumentId::new(1), InstrumentId::new(2)];
+        let close_rows = vec![vec![10.0, 20.0], vec![10.4, 19.6], vec![10.8, 20.2]];
+        let vwap_rows = vec![vec![10.05, 19.95], vec![10.35, 19.70], vec![10.75, 20.10]];
+        let amount_rows = vec![
+            vec![50_000_000.0, 80_000_000.0],
+            vec![55_000_000.0, 75_000_000.0],
+            vec![60_000_000.0, 82_000_000.0],
+        ];
+        let cells = dates.len() * instruments.len();
+        let market_panel = try_regression_panel(
+            &dates,
+            &instruments,
+            close_rows.clone(),
+            vwap_rows,
+            amount_rows,
+            vec![None; cells],
+            vec![None; cells],
+            vec![None; cells],
+        )
+        .expect("synthetic market panel");
+        // Build a matching 1-channel raw factor Panel sharing the exact same dataset/fingerprint lineage.
+        let raw_core = PanelCore::try_new(
+            1,
+            dates.clone(),
+            instruments.clone(),
+            flatten(close_rows),
+            vec![None; cells],
+        )
+        .expect("synthetic raw factor core");
+        let mut registry = DatasetRegistry::new();
+        let mut raw_lineages = Vec::with_capacity(instruments.len());
+        for (offset, instrument) in instruments.iter().enumerate() {
+            let dataset = registry
+                .register(DatasetDescriptor {
+                    name: format!("executor-regression-{}", offset + 1),
+                    market: "CN".to_string(),
+                    asset_class: AssetClass::Equity,
+                    contract: test_data_contract(),
+                    caliber: CaliberDecl {
+                        entries: Vec::new(),
                     },
-                ),
-            )
-            .unwrap_or_else(|error| panic!("{anchor}: market Panel failed: {error:?}"));
-        // Executor consumes the already-lagged FactorRun contract.  This
-        // lower-owner fixture cannot depend on Lab, so it constructs that
-        // input shape once before invoking the same-date qcut adapter.
+                    disclosure: DisclosureDecl {
+                        ready_by: "18:00".to_string(),
+                        pit_rule: PitRule::EarliestKnowable,
+                    },
+                    frequency: Frequency::D1,
+                    source: SourceId(1),
+                    storage: StorageHandle::new(1),
+                })
+                .expect("synthetic raw dataset");
+            raw_lineages.push(PanelInputLineage::new(
+                *instrument,
+                vec![FieldName::new("close")],
+                DataVersion {
+                    dataset,
+                    schema: SchemaVersion { major: 1, minor: 0 },
+                    fingerprint: format!("executor-regression-version-{}", offset + 1),
+                    created_at: Timestamp::from_micros(1),
+                    supersedes: None,
+                },
+            ));
+        }
+        let raw_version = PanelVersion::try_new(
+            &registry,
+            vec![FieldName::new("close")],
+            raw_lineages,
+            Timestamp::from_micros(2),
+            market_panel.version().calendar().clone(),
+            None,
+            PanelPriceBasis::Raw,
+            &raw_core,
+        )
+        .expect("synthetic raw factor version");
+        let raw_factor =
+            Panel::try_new(raw_core, Vec::new(), raw_version).expect("synthetic raw factor panel");
         let mut lagged_factor = raw_factor.core().to_wire();
         let source_factor = lagged_factor.clone();
-        let instruments = lagged_factor.instruments.len();
+        let n_inst = lagged_factor.instruments.len();
         lagged_factor.values.fill(None);
         lagged_factor.missing.fill(Some(MissingReason::Missing));
         for t in 1..lagged_factor.dates.len() {
-            let source = (t - 1) * instruments;
-            let target = t * instruments;
-            lagged_factor.values[target..target + instruments]
-                .clone_from_slice(&source_factor.values[source..source + instruments]);
-            lagged_factor.missing[target..target + instruments]
-                .clone_from_slice(&source_factor.missing[source..source + instruments]);
+            let source = (t - 1) * n_inst;
+            let target = t * n_inst;
+            lagged_factor.values[target..target + n_inst]
+                .clone_from_slice(&source_factor.values[source..source + n_inst]);
+            lagged_factor.missing[target..target + n_inst]
+                .clone_from_slice(&source_factor.missing[source..source + n_inst]);
         }
         let lagged_factor = lagged_factor
             .try_into_core()
@@ -1760,16 +1799,17 @@ mod lane4_tests {
             .into_iter()
             .map(|panel| {
                 WeightMatrix::try_from_factor_instance(panel, fingerprint.clone())
-                    .expect("real layer weight")
+                    .expect("synthetic layer weight")
             })
             .collect();
         let long_short = WeightMatrix::try_from_factor_instance(ls_panel, fingerprint)
-            .expect("real long-short weight");
-        let weights = LayerWeightSet::try_new(layers, long_short).expect("real weight family");
-        let market = MatrixMarketInput::try_from_panel(market_panel).expect("real matrix market");
+            .expect("synthetic long-short weight");
+        let weights = LayerWeightSet::try_new(layers, long_short).expect("synthetic weight family");
+        let market =
+            MatrixMarketInput::try_from_panel(market_panel).expect("synthetic matrix market");
         market
             .validate_factor_input_version(raw_factor.version())
-            .expect("real factor/market versions are compatible");
+            .expect("synthetic factor/market versions are compatible");
         RealResearchFixture {
             raw_factor,
             market,
@@ -1778,7 +1818,7 @@ mod lane4_tests {
                 bar_form: BarComputeForm::MatrixScreen,
                 capital: 1_000_000.0,
                 range: window,
-                ..ResearchConfig::raw()
+                ..ResearchConfig::raw().unwrap()
             },
             cost: T1CostDecl {
                 buy_fee: 0.0,
@@ -1833,7 +1873,7 @@ mod lane4_tests {
             .iter()
             .find(|hit| hit.matrix == "layer:0" && hit.t == 1)
             .expect("tiny cap flags first executable layer trade after upstream lag");
-        let layer = fixture.weights.layers()[0].weights();
+        let layer = fixture.weights.layers()[0].weights().unwrap();
         let instruments = fixture.market.instruments().len();
         let expected = layer
             .iter()
@@ -1843,6 +1883,7 @@ mod lane4_tests {
                 fixture
                     .market
                     .participation_notional()
+                    .unwrap()
                     .iter()
                     .skip(instruments),
             )
@@ -1895,6 +1936,10 @@ mod lane4_tests {
         );
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test helper compares kernel NAV/return/report parity against baseline"
+    )]
     fn assert_kernel_parity(
         weights: &[f64],
         market: &MatrixMarketInput,
@@ -1909,8 +1954,8 @@ mod lane4_tests {
         let nested_weights = nested_rows(weights, instruments);
         let baseline = t1_nav(
             &nested_weights,
-            &nested_rows(market.close(), instruments),
-            &nested_rows(market.exec_price(), instruments),
+            &nested_rows(market.close().unwrap(), instruments),
+            &nested_rows(market.exec_price().unwrap(), instruments),
             cost,
             capital,
             nav_mode,
@@ -1968,7 +2013,7 @@ mod lane4_tests {
             .expect("real matrix run");
         for (layer, result) in fixture.weights.layers().iter().zip(&outcome.layers) {
             assert_kernel_parity(
-                layer.weights(),
+                layer.weights().unwrap(),
                 &fixture.market,
                 &fixture.cost,
                 fixture.config.capital,
@@ -1978,7 +2023,7 @@ mod lane4_tests {
                 &result.report,
             );
         }
-        let long_short = fixture.weights.long_short().weights();
+        let long_short = fixture.weights.long_short().weights().unwrap();
         assert_kernel_parity(
             long_short,
             &fixture.market,
@@ -2040,10 +2085,6 @@ mod lane4_tests {
         assert!(DateSeries::try_new(duplicate, vec![1.0; fixture.market.dates().len()]).is_err());
     }
 
-    fn dates(n: usize) -> Vec<TradingDate> {
-        (0..n as u64).map(TradingDate).collect()
-    }
-
     fn flatten(rows: Vec<Vec<f64>>) -> Vec<f64> {
         rows.into_iter().flatten().collect()
     }
@@ -2075,7 +2116,10 @@ mod lane4_tests {
     /// missing planes are flat dates×instruments (row-major) per channel;
     /// values at missing cells must be NaN (PanelCore invariant), matching
     /// the data layer's materialization.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test fixture builder accepts explicit close/exec/amount matrices and per-channel missing masks"
+    )]
     fn try_regression_market_masked(
         dates: &[TradingDate],
         instruments: &[InstrumentId],
@@ -2099,7 +2143,10 @@ mod lane4_tests {
         MatrixMarketInput::try_from_panel(panel)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test fixture builder accepts explicit close/exec/amount matrices and per-channel missing masks"
+    )]
     fn try_regression_panel(
         dates: &[TradingDate],
         instruments: &[InstrumentId],
@@ -2137,7 +2184,7 @@ mod lane4_tests {
                     name: format!("executor-regression-{}", offset + 1),
                     market: "CN".to_string(),
                     asset_class: AssetClass::Equity,
-                    contract: alfars_data::testkit::tick_contract(),
+                    contract: test_data_contract(),
                     caliber: CaliberDecl {
                         entries: Vec::new(),
                     },
@@ -2333,7 +2380,7 @@ mod lane4_tests {
             Some(&close[1]),
         );
         let first_prop: Vec<f64> = first_a.nav.iter().map(|v| v / 10.0).collect();
-        let second_prop: Vec<f64> = second_a.nav.iter().copied().collect();
+        let second_prop: Vec<f64> = second_a.nav.to_vec();
         let shift = first_prop[first_prop.len() - 1] - 1.0;
         let second_adj: Vec<f64> = second_prop.iter().map(|v| v + shift).collect();
         let joined_prop: Vec<f64> = first_prop[..first_prop.len() - 1]
@@ -2399,7 +2446,9 @@ mod lane4_tests {
         assert_eq!(b.nav[2], whole.nav[3]);
     }
 
-    fn msm_inputs() -> (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<Vec<f64>>, T1CostDecl) {
+    type MsmInputs = (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<Vec<f64>>, T1CostDecl);
+
+    fn msm_inputs() -> MsmInputs {
         // 2 assets × 4 days: weights / close / exec (vwap) / bilateral cost
         // decl (buy_fee 0.001, sell_fee 0.0015, slippage 0).
         let weights = vec![
@@ -2653,7 +2702,7 @@ mod lane4_tests {
         );
         let config = ResearchConfig {
             bar_form: BarComputeForm::MatrixScreen,
-            ..ResearchConfig::raw()
+            ..ResearchConfig::raw().unwrap()
         };
         let wm = |w: Vec<Vec<f64>>| regression_weights(&dates, &instruments, w);
         let long_short = || wm(vec![vec![0.5, -0.5]; dates.len()]);
@@ -2715,7 +2764,7 @@ mod lane4_tests {
         let instruments = vec![InstrumentId::new(1), InstrumentId::new(2)];
         let config = ResearchConfig {
             bar_form: BarComputeForm::MatrixScreen,
-            ..ResearchConfig::raw()
+            ..ResearchConfig::raw().unwrap()
         };
         let market_vwap = regression_market(
             &dates,
@@ -2766,7 +2815,7 @@ mod lane4_tests {
         // bar_form must be MatrixScreen.
         let bad = ResearchConfig {
             bar_form: BarComputeForm::Faithful,
-            ..ResearchConfig::raw()
+            ..ResearchConfig::raw().unwrap()
         };
         assert!(run_family(&bad, &market_vwap, &family, &cost, NavMode::Compound, 0.05).is_err());
     }
@@ -2775,7 +2824,7 @@ mod lane4_tests {
         ResearchConfig {
             bar_form: BarComputeForm::MatrixScreen,
             capital: 1.0,
-            ..ResearchConfig::raw()
+            ..ResearchConfig::raw().unwrap()
         }
     }
 
@@ -3085,7 +3134,7 @@ mod lane4_tests {
         let instruments = vec![InstrumentId::new(1), InstrumentId::new(2)];
         let config = ResearchConfig {
             bar_form: BarComputeForm::MatrixScreen,
-            ..ResearchConfig::raw()
+            ..ResearchConfig::raw().unwrap()
         };
         let mk = |close: Vec<Vec<f64>>, exec_price: Vec<Vec<f64>>| {
             try_regression_market(
@@ -3210,7 +3259,7 @@ mod lane4_tests {
         // NotTradable at (t=0, i=1) — a data-driven reason that must NOT
         // overlay onto the market panel.
         let mut mask = vec![None; cells];
-        mask[1 * instruments.len() + 1] = Some(MissingReason::NotInUniverse);
+        mask[instruments.len() + 1] = Some(MissingReason::NotInUniverse);
         mask[2 * instruments.len()] = Some(MissingReason::NotInUniverse);
         mask[1] = Some(MissingReason::NotTradable);
         let mut panel = build_panel();
@@ -3400,10 +3449,10 @@ mod lane4_tests {
         let expected_ls = [l0, 0.0, 0.0, 0.0, l4];
         assert_eq!(out.long_short.returns.values(), &expected_ls);
         // Linear decomposition keeps holding bitwise under the new kernel.
-        for t in 0..5 {
+        for (t, &expected) in expected_ls.iter().enumerate() {
             let ll = out.long_short.long_leg.returns.values()[t];
             let sl = out.long_short.short_leg.returns.values()[t];
-            assert_eq!(ll + sl, expected_ls[t], "leg decomposition at t={t}");
+            assert_eq!(ll + sl, expected, "leg decomposition at t={t}");
         }
         let mut cum = 0.0;
         for (t, r) in expected_ls.iter().enumerate() {
@@ -3531,9 +3580,9 @@ mod lane4_tests {
         let mut close_missing2 = vec![None; cells3];
         let mut exec_missing2 = vec![None; cells3];
         let mut amount_missing2 = vec![None; cells3];
-        close_missing2[1 * 3 + 1] = Some(MissingReason::NotTradable);
-        exec_missing2[1 * 3 + 1] = Some(MissingReason::NotTradable);
-        amount_missing2[1 * 3 + 1] = Some(MissingReason::NotTradable);
+        close_missing2[3 + 1] = Some(MissingReason::NotTradable);
+        exec_missing2[3 + 1] = Some(MissingReason::NotTradable);
+        amount_missing2[3 + 1] = Some(MissingReason::NotTradable);
         let market2 = try_regression_market_masked(
             &dates,
             &instruments3,
@@ -3637,7 +3686,7 @@ mod lane4_tests {
             regression_amount(&dates, &instruments),
             {
                 let mut missing = vec![None; cells];
-                missing[1 * 2 + 1] = Some(MissingReason::NotTradable);
+                missing[2 + 1] = Some(MissingReason::NotTradable);
                 missing
             },
             vec![None; cells],
@@ -3691,7 +3740,7 @@ mod lane4_tests {
         let instruments = vec![InstrumentId::new(1), InstrumentId::new(2)];
         let config = ResearchConfig {
             bar_form: BarComputeForm::MatrixScreen,
-            ..ResearchConfig::raw()
+            ..ResearchConfig::raw().unwrap()
         };
         let market = regression_market(
             &dates,
@@ -3729,7 +3778,7 @@ mod lane4_tests {
         let config = ResearchConfig {
             bar_form: BarComputeForm::MatrixScreen,
             capital: 1.0,
-            ..ResearchConfig::raw()
+            ..ResearchConfig::raw().unwrap()
         };
         let base = regression_market(
             &dates,
@@ -3758,7 +3807,7 @@ mod lane4_tests {
         )
         .unwrap();
         let diag = r1.diagnostics.as_ref().expect("amount diagnostics");
-        let expected = vec![(1usize, 0.1 / 0.1), (1, 0.1 / 0.1)];
+        let expected = [(1usize, 0.1 / 0.1), (1, 0.1 / 0.1)];
         assert_eq!(diag.violations.len(), expected.len());
         for (hit, (et, ep)) in diag.violations.iter().zip(expected.iter()) {
             assert_eq!(hit.t, *et);
@@ -3841,7 +3890,7 @@ mod lane4_tests {
         // A positive annualized case: calmar = ann / |mdd|.
         let up_returns = vec![0.1, -0.09090909090909091, 0.1];
         let up = compute_report(
-            &vec![1.0, 1.1, 1.0, 1.1],
+            &[1.0, 1.1, 1.0, 1.1],
             &up_returns,
             &weights,
             252.0,
@@ -3849,7 +3898,7 @@ mod lane4_tests {
             &[],
         );
         assert!(up.calmar_ratio > 0.0, "positive ann / positive dd");
-        let flat = compute_report(&vec![1.0, 1.0, 1.0], &[0.0, 0.0], &weights, ppy, false, &[]);
+        let flat = compute_report(&[1.0, 1.0, 1.0], &[0.0, 0.0], &weights, ppy, false, &[]);
         assert_eq!(flat.calmar_ratio, 0.0, "dd=0 -> calmar 0");
         // Win rate: returns [0.05, -0.095238..., 0.052631...] -> 2 wins.
         assert!((report.win_rate - 2.0 / 3.0).abs() < 1e-12);
@@ -3858,14 +3907,7 @@ mod lane4_tests {
         // Annualized: (1.0)^(252/3) - 1 = 0.
         assert!(report.annualized_return.abs() < 1e-12);
         // Additive annualization (cr-058 A-10): arithmetic mean × ppy.
-        let ar = compute_report(
-            &vec![1.0, 1.01, 1.04],
-            &[0.01, 0.03],
-            &weights,
-            ppy,
-            true,
-            &[],
-        );
+        let ar = compute_report(&[1.0, 1.01, 1.04], &[0.01, 0.03], &weights, ppy, true, &[]);
         assert!((ar.annualized_return - 0.02 * ppy).abs() < 1e-12);
         // Zero boundaries.
         let empty = compute_report(&[1.0], &[], &[], ppy, false, &[]);

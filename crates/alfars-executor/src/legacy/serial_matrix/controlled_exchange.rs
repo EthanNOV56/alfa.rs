@@ -218,10 +218,7 @@ impl ControlledExchangeState {
         }
         Ok(())
     }
-    pub(super) fn validate_source(
-        &self,
-        input: &ShareExchangeKernelInputs<'_>,
-    ) -> Result<(), ExecError> {
+    pub(super) fn validate_source(input: &ShareExchangeKernelInputs<'_>) -> Result<(), ExecError> {
         input
             .source
             .terms_at(
@@ -315,9 +312,10 @@ impl<'a> ControlledExchangeRuntime<'a> {
         Ok(())
     }
     fn recognize(&mut self, e: usize, row: usize, position: &mut [f64]) -> Result<(), ExecError> {
-        let term = self.state.source.terms()
-            [self.state.events[e].selected.expect("selected event")]
-        .clone();
+        let selected = self.state.events[e]
+            .selected
+            .ok_or_else(|| invalid("missing selected event"))?;
+        let term = self.state.source.terms()[selected].clone();
         let old = self.state.events[e].predecessor;
         self.state.events[e].converted = true;
         self.state.retired[old] = true;
@@ -506,9 +504,10 @@ impl<'a> ControlledExchangeRuntime<'a> {
                 let Some(claim) = self.state.events[e].claim.clone() else {
                     continue;
                 };
-                let term = self.state.source.terms()
-                    [self.state.events[e].selected.expect("claim has terms")]
-                .clone();
+                let selected = self.state.events[e]
+                    .selected
+                    .ok_or_else(|| invalid("claim missing selected terms"))?;
+                let term = self.state.source.terms()[selected].clone();
                 let state = states[claim.successor];
                 if state == TradableState::Delisted
                     || (term.available_from.is_some_and(|d| date >= d)
@@ -617,8 +616,10 @@ impl<'a> ControlledExchangeRuntime<'a> {
                 self.recognize(e, row, position)?;
             }
             if let Some(mut claim) = self.state.events[e].claim.clone() {
-                let term =
-                    &self.state.source.terms()[self.state.events[e].selected.expect("claim terms")];
+                let selected = self.state.events[e]
+                    .selected
+                    .ok_or_else(|| invalid("claim missing selected terms"))?;
+                let term = &self.state.source.terms()[selected];
                 let state = states[claim.successor];
                 if state == TradableState::Delisted
                     || (term.available_from.is_some_and(|d| date >= d)

@@ -468,7 +468,9 @@ impl<'a> ShareExchangeState<'a> {
         last_mark: &[Option<f64>],
         before_trading: bool,
     ) -> Result<(), ExecError> {
-        let term = self.events[e].selected.expect("selected recognition");
+        let term = self.events[e]
+            .selected
+            .ok_or_else(|| invalid("missing selected recognition"))?;
         let old = self.events[e].predecessor;
         let assets = self.input.symbols.len();
         self.events[e].converted = true;
@@ -597,7 +599,10 @@ impl<'a> ShareExchangeState<'a> {
 
 /// A whole empty-start T2 numeric replay, never a fold continuation or v1
 /// warehouse result. Data-owner authentication remains the strict adapter's job.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "quarantined share-exchange T2 kernel mirrors serial_matrix_signed_factor flat-slice ABI"
+)]
 pub fn serial_matrix_signed_factor_share_exchange(
     w: &[f64],
     row_states: &[WeightRowState],
@@ -649,7 +654,7 @@ pub fn serial_matrix_signed_factor_share_exchange(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 pub use tests::hongyuan_carry_fixture;

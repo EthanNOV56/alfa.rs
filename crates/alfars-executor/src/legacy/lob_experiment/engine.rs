@@ -157,14 +157,14 @@ pub(super) fn assumptions() -> EngineAssumptions {
     }
 }
 
-pub(super) fn source_watermark(case: &CorpusCase) -> Timestamp {
+pub(super) fn source_watermark(case: &CorpusCase) -> Result<Timestamp, EngineError> {
     case.quotes
         .iter()
         .map(|r| r.meta.at)
         .chain(case.orders.iter().flatten().map(|r| r.meta.at))
         .chain(case.trades.iter().map(|r| r.meta.at))
         .max()
-        .expect("admission requires a nonempty quote product")
+        .ok_or_else(|| error("admission requires a nonempty quote product"))
 }
 
 pub(super) fn admit(
@@ -222,7 +222,7 @@ fn validate_admission(
         .map_err(|e| error(format!("selection date out of range: {e}")))?;
     let midnight = date
         .and_hms_opt(0, 0, 0)
-        .expect("validated date midnight")
+        .ok_or_else(|| error("validated date midnight unavailable"))?
         .and_utc()
         .timestamp_micros();
     let local_midnight = u64::try_from(
@@ -256,10 +256,12 @@ fn validate_admission(
         if !kinds.insert(member.kind) {
             return Err(error("duplicate source member kind"));
         }
-        let (_, count, filename) = products
-            .iter()
-            .find(|(kind, _, _)| *kind == member.kind)
-            .expect("closed member kind");
+        let (count, filename) = match member.kind {
+            MemberKind::Quote => (Some(counts[0]), "行情.csv"),
+            MemberKind::Order => (case.orders.as_ref().map(Vec::len), "逐笔委托.csv"),
+            MemberKind::Trade => (Some(counts[2]), "逐笔成交.csv"),
+            MemberKind::Queue => (case.queues.as_ref().map(Vec::len), "委托队列.csv"),
+        };
         let expected_path = format!("{date_text}/{}/{filename}", case.selection.symbol);
         if member.path != expected_path
             || member.bytes == 0
@@ -271,7 +273,7 @@ fn validate_admission(
         {
             return Err(error("invalid original member provenance shape"));
         }
-        if full && *count != Some(member.rows) {
+        if full && count != Some(member.rows) {
             return Err(error(
                 "member evidence and retained product row counts disagree",
             ));

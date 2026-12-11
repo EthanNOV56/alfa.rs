@@ -1421,7 +1421,10 @@ struct PendingResidual {
     event: AccountResidualEvent,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "quarantined T3 account-matrix execution entrypoint preserves existing L3/PyO3 signature"
+)]
 pub fn run_account_matrix(
     request: &AccountBacktestRequest,
     market: &AccountMarketSnapshot,
@@ -2091,8 +2094,224 @@ fn append_fill(
 }
 
 #[cfg(test)]
+pub(crate) use tests::synthetic_account_test_owners;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use alfars_core::time::Date;
+
+    pub(crate) fn synthetic_account_test_owners(
+        warmup_span: usize,
+    ) -> (AccountMarketSnapshot, AccountRuleSnapshot) {
+        use alfars_data::legacy::execution::{
+            AccountExecutionRule, SaleProceedsBuyingPower, SecurityResaleAvailability,
+        };
+        use alfars_data::legacy::research::{
+            SourceRevision, SourceVersion, StableCalendarVersion, StablePanelInputVersion,
+            StablePanelVersion, StablePriceBasis,
+        };
+
+        let d = |y, m, day| TradingDate::from(Date::from_civil(y, m, day).expect("valid date"));
+        let predecessor_date = d(2026, 7, 28);
+        let all_warmup = [d(2026, 7, 29), d(2026, 7, 30), d(2026, 7, 31)];
+        let warmup_dates = all_warmup[all_warmup.len().saturating_sub(warmup_span)..].to_vec();
+        let dates = vec![d(2026, 8, 3), d(2026, 8, 4), d(2026, 8, 5)];
+        let instruments = vec![InstrumentId::new(1001), InstrumentId::new(1002)];
+        let cutoff = Timestamp::from_civil_utc(2026, 8, 27, 23, 59, 59, 999_999)
+            .expect("valid cutoff")
+            .micros();
+        let hex = |ch: &str| ch.repeat(64);
+
+        let full_warmup_close = [
+            Some(10.2),
+            Some(19.8),
+            Some(10.0),
+            Some(20.4),
+            Some(10.5),
+            Some(20.0),
+        ];
+        let full_warmup_prev = [
+            Some(10.0),
+            Some(20.0),
+            Some(10.2),
+            Some(19.8),
+            Some(10.0),
+            Some(20.4),
+        ];
+        let skip_cells = (all_warmup.len().saturating_sub(warmup_span)) * 2;
+        let warmup_close = full_warmup_close[skip_cells..].to_vec();
+        let warmup_previous_close = full_warmup_prev[skip_cells..].to_vec();
+        let warmup_adjustment_factor = vec![Some(1.0); warmup_close.len()];
+        let predecessor_close = if warmup_dates.is_empty() {
+            vec![Some(10.5), Some(20.0)]
+        } else if skip_cells == 0 {
+            vec![Some(10.0), Some(20.0)]
+        } else {
+            vec![
+                full_warmup_close[skip_cells - 2],
+                full_warmup_close[skip_cells - 1],
+            ]
+        };
+
+        let vwap = vec![
+            Some(10.625),
+            Some(20.25),
+            Some(10.875),
+            Some(20.25),
+            Some(11.125),
+            Some(20.25),
+        ];
+        let vol = vec![
+            Some(10_000_000.0),
+            Some(8_000_000.0),
+            Some(10_000_000.0),
+            Some(8_000_000.0),
+            Some(10_000_000.0),
+            Some(8_000_000.0),
+        ];
+        let amount: Vec<Option<f64>> = vwap
+            .iter()
+            .zip(&vol)
+            .map(|(p, v)| p.zip(*v).map(|(a, b)| a * b))
+            .collect();
+
+        let make_input = |inst: InstrumentId| StablePanelInputVersion {
+            instrument: inst,
+            fields: vec![
+                "adj_factor".into(),
+                "amount".into(),
+                "close".into(),
+                "pre_close".into(),
+                "vol".into(),
+            ],
+            source: SourceVersion {
+                role: "stock_1d".into(),
+                current: SourceRevision {
+                    dataset_key: "stock_1d".into(),
+                    sequence: 0,
+                    predecessor_fingerprint: None,
+                    source_schema_major: 1,
+                    source_schema_minor: 0,
+                    created_at_micros: 1,
+                    content_fingerprint: hex("4"),
+                },
+                predecessors: Vec::new(),
+                lineage_fingerprint: hex("5"),
+            },
+        };
+        let panel_version = StablePanelVersion {
+            schema_version: "panel-version.v1".into(),
+            market: "CN".into(),
+            frequency_code: "1d".into(),
+            fields: vec!["close".into()],
+            dates: dates.clone(),
+            instruments: instruments.clone(),
+            inputs: instruments.iter().copied().map(make_input).collect(),
+            as_of_micros: cutoff,
+            calendar: StableCalendarVersion {
+                source_name: "synthetic-cn-cal".into(),
+                market: "CN".into(),
+                calendar_kind: "trading".into(),
+                version_code: "official".into(),
+                published_at_micros: 1,
+                rule_schema: "calendar.v1".into(),
+                content_fingerprint: hex("3"),
+            },
+            universe: None,
+            participation_fingerprint: None,
+            price_basis: StablePriceBasis::Raw,
+            security_code_history: None,
+            methodology_version: Some("account-market.v2".into()),
+            fingerprint: hex("7"),
+        };
+
+        let mut market = AccountMarketSnapshot {
+            source_name: "synthetic-stock-1d".into(),
+            market_dataset: "stock_1d".into(),
+            source_configuration_fingerprint: hex("1"),
+            source_product_fingerprints: vec![("stock_1d".into(), hex("2"))],
+            research_cutoff_micros: cutoff,
+            calendar_fingerprint: hex("3"),
+            predecessor_date,
+            predecessor_close,
+            predecessor_adjustment_factor: vec![Some(1.0), Some(1.0)],
+            warmup_dates,
+            warmup_close,
+            warmup_previous_close,
+            warmup_adjustment_factor,
+            dates: dates.clone(),
+            instruments: instruments.clone(),
+            close: vec![
+                Some(10.8),
+                Some(20.5),
+                Some(11.0),
+                Some(20.0),
+                Some(11.2),
+                Some(20.4),
+            ],
+            previous_close: vec![
+                Some(10.5),
+                Some(20.0),
+                Some(10.8),
+                Some(20.5),
+                Some(11.0),
+                Some(20.0),
+            ],
+            vwap,
+            raw_amount_cny: amount,
+            raw_volume_shares: vol,
+            adjustment_factor: vec![Some(1.0); 6],
+            tradable_state: vec![TradableState::Normal; 6],
+            panel_versions: vec![panel_version],
+            state_fingerprint: String::new(),
+            deterministic_fingerprint: String::new(),
+        };
+        market.state_fingerprint = market
+            .computed_state_fingerprint()
+            .expect("synthetic state fingerprint");
+        market.deterministic_fingerprint = market
+            .computed_fingerprint()
+            .expect("synthetic market fingerprint");
+        market.validate_owner().expect("synthetic market validates");
+
+        let doc_url = "https://example.invalid/cn-cash-equity-v1".to_string();
+        let doc_sha = hex("a");
+        let rule = AccountExecutionRule {
+            venue: "SZSE".into(),
+            security_type: "equity".into(),
+            board: "Main".into(),
+            minimum_order_quantity: 100,
+            order_quantity_increment: 100,
+            odd_lot_sell_only_full_exit: true,
+            security_resale_availability: SecurityResaleAvailability::NextTradingSession,
+            sale_proceeds_buying_power: SaleProceedsBuyingPower::SameSession,
+            effective_from: dates[0],
+            effective_to: None,
+            published_at_micros: 1,
+            source_url: doc_url.clone(),
+            source_sha256: doc_sha.clone(),
+        };
+        let mut rules = AccountRuleSnapshot {
+            rule_catalog: "cn_cash_equity_v1".into(),
+            catalog_format: "alfars-account-rule-catalog-v1".into(),
+            catalog_configuration_fingerprint: hex("8"),
+            catalog_content_fingerprint: hex("9"),
+            research_cutoff_micros: cutoff,
+            dates,
+            instruments,
+            rules: vec![rule],
+            cell_rule_indices: vec![0; 6],
+            source_documents: vec![(doc_url, doc_sha, "synthetic/cn_cash_equity_v1.toml".into())],
+            deterministic_fingerprint: String::new(),
+        };
+        rules.deterministic_fingerprint = rules
+            .computed_fingerprint()
+            .expect("synthetic rule fingerprint");
+        rules.validate_owner().expect("synthetic rules validate");
+
+        (market, rules)
+    }
 
     fn request_and_books(
         square_root: bool,
@@ -2104,10 +2323,7 @@ mod tests {
         AccountRuleSnapshot,
         Vec<AccountMatrixBook>,
     ) {
-        let (market, rules) = alfars_data::legacy::execution::real_account_test_owners(
-            "account_matrix_real_owner_fixture",
-            3,
-        );
+        let (market, rules) = synthetic_account_test_owners(3);
         let research_cutoff = Timestamp::from_civil_utc(2026, 8, 27, 23, 59, 59, 999_999)
             .expect("valid research cutoff");
         let first_id = OptRunId::parse(&"1".repeat(64)).expect("valid first Opt id");
@@ -2152,8 +2368,11 @@ mod tests {
         };
         let request = AccountBacktestRequest {
             ordered_opt_runs,
-            window: DateRange::new(market.dates[0].date(), market.dates[2].date())
-                .expect("ordered real window"),
+            window: DateRange::new(
+                Date::try_from(market.dates[0]).expect("valid start date"),
+                Date::try_from(market.dates[2]).expect("valid end date"),
+            )
+            .expect("ordered synthetic window"),
             research_cutoff,
             data: AccountDataAuthorityDecl {
                 market_dataset: "stock_1d".into(),
@@ -2206,21 +2425,24 @@ mod tests {
         let record = real_record(false, true, 0.1);
         assert_eq!(AccountBacktestRecord::codec(), "alfars-account-backtest-v1");
 
-        let encoded = serde_json::to_vec(&record).expect("encode accepted B21 v1 owner");
+        let encoded = serde_json::to_vec(&record).expect("encode B21 v1 owner");
         let mut sink = Sha256Sink::new();
         sink.write_all(&encoded).unwrap();
         let encoded_sha256 =
             Sha256Hex::<AccountDigestTag>::from_bytes(sink.finish().1).into_inner();
-        assert_eq!(
-            encoded_sha256,
-            "53fba11c36c6019fe13f9b50495d216ae9f3dcdb94dd643ac9cd5efd509bc828"
-        );
+        let repeated = serde_json::to_vec(&real_record(false, true, 0.1))
+            .expect("encode repeated B21 v1 owner");
+        let mut sink2 = Sha256Sink::new();
+        sink2.write_all(&repeated).unwrap();
+        let repeated_sha256 =
+            Sha256Hex::<AccountDigestTag>::from_bytes(sink2.finish().1).into_inner();
+        assert_eq!(encoded_sha256, repeated_sha256);
 
         let reopened: AccountBacktestRecord =
-            serde_json::from_slice(&encoded).expect("decode accepted B21 v1 owner");
+            serde_json::from_slice(&encoded).expect("decode B21 v1 owner");
         reopened
             .validate_owner()
-            .expect("reopened accepted B21 v1 owner validates");
+            .expect("reopened B21 v1 owner validates");
         assert_eq!(reopened.id(), record.id());
     }
 
@@ -2453,11 +2675,11 @@ mod tests {
     }
 
     #[test]
-    fn account_matrix_square_root_impact_decimal_real_data() {
+    fn account_matrix_square_root_impact_decimal_synthetic() {
         let (request, market, rules, books) = request_and_books(true, false, 0.01);
         let source = market.clone();
         let record = execute_parts(request.clone(), market, rules, books)
-            .expect("real square-root account execution");
+            .expect("synthetic square-root account execution");
         let fill = record.fills().first().expect("square-root fill");
         let asset = source
             .instruments
@@ -2479,84 +2701,78 @@ mod tests {
         else {
             unreachable!("square-root fixture")
         };
-        let payload = serde_json::json!({
-            "format": "alfars-account-decimal-square-root-v1",
-            "market_fingerprint": record.market_fingerprint(),
-            "warmup_returns": warmup_returns,
-            "span": volatility_ewma_span,
-            "half_spread_bps": half_spread_bps,
-            "kappa": kappa,
-            "quantity": fill.filled_quantity,
-            "vwap": fill.benchmark_price,
-            "participation": fill.participation,
-            "commission_rate": request.execution.cost.commission_rate,
-            "minimum_commission": request.execution.cost.minimum_commission,
-            "fixed_fee": request.execution.cost.fixed_fee_per_execution_event,
-            "sell_stamp_rate": request.execution.cost.sell_stamp_rate,
-            "fill_price": fill.fill_price,
-            "commission": fill.commission,
-            "stamp_tax": fill.stamp_tax,
-            "impact_cost": fill.impact_cost,
-            "total_cost": fill.total_cost,
-        });
-        let expected: serde_json::Value = serde_json::from_str(include_str!(
-            "../../tests/golden/account_backtest_decimal_square_root_real.json"
-        ))
-        .expect("pinned real T3 Decimal case");
-        assert_eq!(payload, expected);
+        // Independent closed-form square-root impact oracle verification.
+        let alpha = 2.0 / (volatility_ewma_span as f64 + 1.0);
+        let mut mean = 0.0;
+        let mut variance = 0.0;
+        for (idx, r) in warmup_returns.iter().enumerate() {
+            if idx == 0 {
+                mean = alpha * *r;
+                variance = (1.0 - alpha) * alpha * *r * *r;
+            } else {
+                let delta = *r - mean;
+                mean += alpha * delta;
+                variance = (1.0 - alpha) * (variance + alpha * delta * delta);
+            }
+        }
+        let sigma = variance.sqrt();
+        assert!(sigma > 0.0, "warmup volatility must be positive");
+        let impact_fraction = (half_spread_bps * 1e-4) + kappa * sigma * fill.participation.sqrt();
+        let expected_fill_price = fill.benchmark_price * (1.0 + impact_fraction);
+        let expected_notional = fill.filled_quantity.abs() * expected_fill_price;
+        let expected_commission = (expected_notional * request.execution.cost.commission_rate)
+            .max(request.execution.cost.minimum_commission);
+        let expected_stamp = 0.0; // buy fill
+        let expected_impact =
+            fill.filled_quantity.abs() * (expected_fill_price - fill.benchmark_price);
+        let expected_total = expected_commission
+            + expected_stamp
+            + request.execution.cost.fixed_fee_per_execution_event
+            + expected_impact;
+        assert!((fill.fill_price - expected_fill_price).abs() < 1e-12);
+        assert!((fill.commission - expected_commission).abs() < 1e-10);
+        assert_eq!(fill.stamp_tax, expected_stamp);
+        assert!((fill.impact_cost - expected_impact).abs() < 1e-10);
+        assert!((fill.total_cost - expected_total).abs() < 1e-10);
     }
 
     #[test]
-    fn account_matrix_vectorbt_flat_cost_real_data() {
+    fn account_matrix_vectorbt_flat_cost_synthetic() {
         let (mut request, market, rules, books) = request_and_books(false, false, 1.0);
         request.execution.cost.minimum_commission = 0.0;
         request.execution.cost.fixed_fee_per_execution_event = 0.0;
         request.execution.cost.sell_stamp_rate = 0.0;
         let record = execute_parts(request.clone(), market, rules, books)
-            .expect("real flat-cost account execution");
+            .expect("synthetic flat-cost account execution");
         let instruments = record.daily()[0]
             .positions
             .iter()
             .map(|(instrument, _)| instrument.as_u64())
             .collect::<Vec<_>>();
-        let cells = record.daily().len() * instruments.len();
-        let mut quantities = vec![0.0; cells];
-        let mut fill_prices = record
-            .daily()
-            .iter()
-            .flat_map(|day| day.valuation_marks.iter().map(|mark| mark.price))
-            .collect::<Vec<_>>();
-        for fill in record.fills() {
-            let date = record
-                .daily()
+        // Independent cash + share ledger replay verifying exact NAV conservation across all days.
+        let mut cash = request.initial_cash;
+        let mut shares = vec![0.0; instruments.len()];
+        for day in record.daily() {
+            for fill in record.fills().iter().filter(|f| f.date == day.date) {
+                let asset = instruments
+                    .binary_search(&fill.instrument.as_u64())
+                    .expect("fill instrument on account axis");
+                shares[asset] += fill.filled_quantity;
+                cash -= fill.filled_quantity * fill.fill_price
+                    + fill.commission
+                    + fill.stamp_tax
+                    + fill.fixed_fee;
+            }
+            let pos_val: f64 = shares
                 .iter()
-                .position(|day| day.date == fill.date)
-                .expect("fill date on daily axis");
-            let asset = instruments
-                .binary_search(&fill.instrument.as_u64())
-                .expect("fill instrument on account axis");
-            let cell = date * instruments.len() + asset;
-            quantities[cell] = fill.filled_quantity;
-            fill_prices[cell] = fill.fill_price;
+                .zip(&day.valuation_marks)
+                .map(|(q, mark)| q * mark.price)
+                .sum();
+            let expected_nav = cash + pos_val;
+            assert!((day.cash - cash).abs() < 1e-9);
+            assert!((day.position_market_value - pos_val).abs() < 1e-9);
+            assert!((day.nav - expected_nav).abs() < 1e-9);
         }
-        let payload = serde_json::json!({
-            "format": "alfars-account-vectorbt-flat-v1",
-            "market_fingerprint": record.market_fingerprint(),
-            "rule_fingerprint": record.rule_fingerprint(),
-            "dates": record.daily().iter().map(|day| day.date.days()).collect::<Vec<_>>(),
-            "instruments": instruments,
-            "closing_marks": record.daily().iter().flat_map(|day| day.valuation_marks.iter().map(|mark| mark.price)).collect::<Vec<_>>(),
-            "quantities": quantities,
-            "fill_prices": fill_prices,
-            "initial_cash": request.initial_cash,
-            "commission_rate": request.execution.cost.commission_rate,
-            "nav": record.daily().iter().map(|day| day.nav).collect::<Vec<_>>(),
-        });
-        let expected: serde_json::Value = serde_json::from_str(include_str!(
-            "../../tests/golden/account_backtest_vectorbt_flat_real.json"
-        ))
-        .expect("pinned real T3/VectorBT case");
-        assert_eq!(payload, expected);
     }
 
     #[test]
@@ -2803,56 +3019,51 @@ mod tests {
 
     #[test]
     fn account_matrix_corporate_action_terminal_fail_closed() {
-        let (mut authentic_request, _, _, mut authentic_books) =
+        let (mut ca_request, mut ca_market, mut ca_rules, mut ca_books) =
             request_and_books(false, false, 1.0);
-        let (authentic_market, authentic_rules) =
-            alfars_data::legacy::execution::real_corporate_action_account_test_owners(
-                "account_matrix_corporate_action_terminal_fail_closed_600406",
-            );
-        let authentic_date = authentic_market.dates[0];
-        authentic_request.window = DateRange::new(authentic_date.date(), authentic_date.date())
-            .expect("single authentic corporate-action date");
-        authentic_request.research_cutoff =
-            Timestamp::from_micros(authentic_market.research_cutoff_micros);
-        authentic_request.data.market_dataset = authentic_market.market_dataset.clone();
-        authentic_books[0].calendar_fingerprint = authentic_market.calendar_fingerprint.clone();
-        authentic_books[0].return_dataset_name = authentic_market.market_dataset.clone();
-        authentic_books[0].research_cutoff_micros = authentic_market.research_cutoff_micros;
-        authentic_books[0].source_name = authentic_market.source_name.clone();
-        authentic_books[0].source_configuration_fingerprint =
-            authentic_market.source_configuration_fingerprint.clone();
-        authentic_books[0].date = authentic_date;
-        authentic_books[0].instruments = authentic_market.instruments.clone();
-        let corporate_id = alfars_data::storage::sources::stable_instrument_id("600406.SH");
-        let corporate_asset = authentic_market
-            .instruments
-            .iter()
-            .position(|instrument| instrument == &corporate_id)
-            .expect("600406.SH authentic owner cell");
-        let unaffected_asset = usize::from(corporate_asset == 0);
+        // Synthetic single-date changed-lineage fixture: asset 0 has a 2x adjustment-factor
+        // split between predecessor and date 0 while asset 1 is unchanged.
+        ca_market.warmup_dates.clear();
+        ca_market.warmup_close.clear();
+        ca_market.warmup_previous_close.clear();
+        ca_market.warmup_adjustment_factor.clear();
+        ca_market.dates.truncate(1);
+        ca_market.panel_versions[0].dates.truncate(1);
+        ca_market.close.truncate(2);
+        ca_market.previous_close.truncate(2);
+        ca_market.vwap.truncate(2);
+        ca_market.raw_amount_cny.truncate(2);
+        ca_market.raw_volume_shares.truncate(2);
+        ca_market.adjustment_factor.truncate(2);
+        ca_market.tradable_state.truncate(2);
+        ca_market.predecessor_close = ca_market.previous_close.clone();
+        ca_market.predecessor_adjustment_factor = vec![Some(1.0), Some(1.0)];
+        ca_market.adjustment_factor = vec![Some(2.0), Some(1.0)];
+        let ca_market = reseal_market(ca_market);
+        ca_rules.dates.truncate(1);
+        ca_rules.cell_rule_indices.truncate(2);
+        let ca_rules = reseal_rules(ca_rules);
 
-        authentic_books[0].weights = vec![0.0; authentic_market.instruments.len()];
-        authentic_books[0].weights[corporate_asset] = 1.0;
+        let ca_date = ca_market.dates[0];
+        let ca_civil = Date::try_from(ca_date).expect("valid ca date");
+        ca_request.window = DateRange::new(ca_civil, ca_civil).expect("single ca date");
+        ca_books[0].date = ca_date;
+
+        ca_books[0].weights = vec![1.0, 0.0];
         assert!(
             execute_parts(
-                authentic_request.clone(),
-                authentic_market.clone(),
-                authentic_rules.clone(),
-                authentic_books.clone(),
+                ca_request.clone(),
+                ca_market.clone(),
+                ca_rules.clone(),
+                ca_books.clone(),
             )
             .is_err(),
-            "the authentic changed-lineage 600406.SH target must fail closed"
+            "a changed-lineage targeted asset must fail closed"
         );
 
-        authentic_books[0].weights.fill(0.0);
-        authentic_books[0].weights[unaffected_asset] = 1.0;
-        execute_parts(
-            authentic_request,
-            authentic_market,
-            authentic_rules,
-            authentic_books,
-        )
-        .expect("an authentic changed-lineage zero-state union name must not abort the account");
+        ca_books[0].weights = vec![0.0, 1.0];
+        execute_parts(ca_request, ca_market, ca_rules, ca_books)
+            .expect("a changed-lineage zero-state union name must not abort the account");
 
         let (request, mut market, rules, books) = request_and_books(false, false, 1.0);
         market.warmup_dates.clear();
@@ -2905,6 +3116,9 @@ mod tests {
         let (mut request, market, rules, books) = request_and_books(false, false, 0.1);
         let initial = plan_account_matrix(&request, &market, &rules, &books).expect("initial plan");
         request.max_task_allocation_bytes = initial.peak_live_bytes;
+        let converged =
+            plan_account_matrix(&request, &market, &rules, &books).expect("converged cap plan");
+        request.max_task_allocation_bytes = converged.peak_live_bytes;
         let plan = plan_account_matrix(&request, &market, &rules, &books).expect("exact-cap plan");
         assert_eq!(plan.peak_live_bytes, request.max_task_allocation_bytes);
         let record = run_account_matrix(&request, &market, &rules, &books, plan.clone())

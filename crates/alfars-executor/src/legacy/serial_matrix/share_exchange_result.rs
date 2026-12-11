@@ -284,11 +284,9 @@ impl ShareExchangeEvidence {
                 (Some(t), Some(quantity), Some(s), Some(reference))
                     if t > r.conversion_row && t < d && quantity != 0.0 =>
                 {
+                    let release_cutoff = share_exchange::close_cutoff(result.dates[t])?;
                     let selected = self.source.terms().iter().rev().find(|term| {
-                        term.event_id == r.terms.event_id
-                            && term.visible_from
-                                <= share_exchange::close_cutoff(result.dates[t])
-                                    .expect("validated date")
+                        term.event_id == r.terms.event_id && term.visible_from <= release_cutoff
                     });
                     let release_terms = r.release_terms.as_ref().unwrap_or(&r.terms);
                     if selected != Some(release_terms)
@@ -369,12 +367,10 @@ impl ShareExchangeEvidence {
                  -> Result<(), ExecError> {
                     for (asset, _, _, selected, done) in events {
                         if !*done
-                            && selected.is_some_and(|term| {
-                                TradingDate::from(term.recognition_date()) == result.dates[t]
-                                    && term.rights_from.is_some() == before_trading
-                            })
+                            && let Some(term) = *selected
+                            && TradingDate::from(term.recognition_date()) == result.dates[t]
+                            && term.rights_from.is_some() == before_trading
                         {
-                            let term = selected.expect("selected conversion");
                             let resolution = self
                                 .resolutions
                                 .iter()
@@ -419,10 +415,12 @@ impl ShareExchangeEvidence {
                     let (value, prior_quote, first_scale) = claims[event]
                         .take()
                         .ok_or_else(|| invalid("release has no pending claim"))?;
-                    let quantity = r.successor_quantity.expect("checked release");
+                    let quantity = r
+                        .successor_quantity
+                        .ok_or_else(|| invalid("release missing successor quantity"))?;
                     let reference = self.release_references[event]
                         .as_ref()
-                        .expect("checked reference");
+                        .ok_or_else(|| invalid("release missing reference quote"))?;
                     if prior_quote.instrument == r.successor && reference.row < prior_quote.row {
                         return Err(invalid("release reference predates known successor quote"));
                     }

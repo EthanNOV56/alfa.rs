@@ -236,7 +236,7 @@ fn e2e_full_flow_real_data() {
         "weights": weights,
     })
     .to_string();
-    let mut config = alfars::executor::legacy::research::ResearchConfig::raw();
+    let mut config = alfars::executor::legacy::research::ResearchConfig::raw().unwrap();
     config.bar_form = alfars::executor::legacy::research::BarComputeForm::Faithful;
     config.capital = 1_000_000_000.0;
     //    payload"; fee-position reserve belongs to the later capital-constraint wiring).

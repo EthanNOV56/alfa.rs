@@ -444,10 +444,7 @@ mod tests {
 
     #[test]
     fn portfolio_t4_rule_snapshot_extends_owner_valid_account_rules() {
-        let (_, account) = alfars_data::legacy::execution::real_account_test_owners(
-            "portfolio_t4_rule_snapshot_extends_owner_valid_account_rules",
-            3,
-        );
+        let (_, account) = crate::legacy::account_matrix::synthetic_account_test_owners(3);
         let maxima = vec![(1_000_000, 1_000_000); account.rules.len()];
         let owner = PortfolioRuleSnapshot::from_account(
             "q".repeat(64),

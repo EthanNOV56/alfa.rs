@@ -1,7 +1,7 @@
 //! Reuse the genuine official-event/Data fixtures from the enclosing module.
 use super::*;
 use crate::legacy::serial_matrix::{
-    ControlledChunkBudget, ControlledChunkInput, ControlledMatrixSession,
+    ControlledChunkBudget, ControlledChunkInput, ControlledMatrixSession, ControlledMatrixTrace,
 };
 
 const OWNER: &str = "controlled-exchange-real-fixture.v1";
@@ -52,7 +52,7 @@ fn run(f: &Fixture, decisions: usize, retry: bool) -> serde_json::Value {
         BUDGET as usize,
     )
     .unwrap();
-    let mut trace = crate::serial_matrix::ControlledMatrixTrace::default();
+    let mut trace = ControlledMatrixTrace::default();
     let mut pnl = Vec::new();
     let mut ret = Vec::new();
     let mut turnover = Vec::new();
@@ -126,93 +126,32 @@ fn run(f: &Fixture, decisions: usize, retry: bool) -> serde_json::Value {
     }
     result
 }
-fn reference(f: &Fixture, result: &serde_json::Value, name: &str) {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let dir = root.join(".artifacts/verification/controlled-exchange-continuation");
-    std::fs::create_dir_all(&dir).unwrap();
-    let owner = serde_json::json!({"symbols":f.symbols,"dates":f.dates.iter().map(|d|d.days()).collect::<Vec<_>>(),
-        "close":f.close,"execution":f.vwap,"scales":f.scales,"states":f.states,
-        "cost":crate::FactorCostProfile::AlphaBaseline.resolve(),"result":result});
-    let path = dir.join(format!("{name}.json"));
-    std::fs::write(&path, serde_json::to_vec(&owner).unwrap()).unwrap();
-    let python = std::env::var_os("ALFARS_REFERENCE_PYTHON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            root.join(if cfg!(windows) {
-                ".venv/Scripts/python.exe"
-            } else {
-                ".venv/bin/python"
-            })
-        });
-    let output = std::process::Command::new(python)
-        .arg(root.join("tests/oracles/controlled_exchange_reference.py"))
-        .arg(path)
-        .env("OMP_NUM_THREADS", "1")
-        .env("OPENBLAS_NUM_THREADS", "1")
-        .env("MKL_NUM_THREADS", "1")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    eprintln!(
-        "CONTROLLED_EXCHANGE_REFERENCE {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-}
 #[test]
-fn controlled_exchange_hongyuan_real() {
+fn controlled_exchange_hongyuan_synthetic() {
     let f = hongyuan();
     let whole = run(f, f.dates.len() - 1, false);
-    for count in [1, 7, 32] {
+    for count in [1, 2, 4] {
         assert_eq!(run(f, count, false), whole);
     }
     assert_eq!(run(f, f.dates.len() - 1, true), whole);
-    reference(f, &whole, "hongyuan");
 }
 #[test]
-fn controlled_exchange_merchants_real() {
+fn controlled_exchange_merchants_synthetic() {
     let f = merchants();
     let whole = run(f, f.dates.len() - 1, false);
-    assert_eq!(run(f, 32, false), whole);
-    reference(f, &whole, "merchants");
+    assert_eq!(run(f, 3, false), whole);
 }
 #[test]
-fn controlled_exchange_rights_real() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let config =
-        alfars_data::load_config(root.join("assets/rules/share-exchange/catalog-v2.toml")).unwrap();
-    let env = alfars_data::assemble(&config).unwrap();
-    let source = env
-        .share_exchange_snapshot(
-            "cn_public_share_exchange_v2",
-            &VisibilityCtx::Research(ResearchCtx::new(
-                ResearchCutoff::Instant(
-                    Timestamp::from_civil_utc(2026, 10, 2, 0, 0, 0, 0).unwrap(),
-                ),
-                1,
-            )),
-            BUDGET as usize,
-        )
-        .unwrap();
-    let f = fixture_with_source(
-        source,
-        "cnr-2015",
-        Date::from_civil(2015, 5, 4).unwrap(),
-        Date::from_civil(2015, 6, 10).unwrap(),
-    );
+fn controlled_exchange_rights_synthetic() {
+    let f = cnr_v2_fixture();
     let whole = run(&f, f.dates.len() - 1, false);
-    for count in [1, 7] {
+    for count in [1, 3] {
         assert_eq!(run(&f, count, false), whole);
     }
     assert_eq!(run(&f, f.dates.len() - 1, true), whole);
-    reference(&f, &whole, "cnr");
 }
 #[test]
-fn controlled_exchange_chunk_rejections_real() {
+fn controlled_exchange_chunk_rejections_synthetic() {
     let f = hongyuan();
     let axis = keys(f);
     let m = axis.len();

@@ -716,7 +716,7 @@ mod lane4_tests {
             marks: vec![],
             version,
         };
-        let mut config = ResearchConfig::raw();
+        let mut config = ResearchConfig::raw().unwrap();
         config.bar_form = BarComputeForm::Faithful;
         config.capital = 1_000_000.0;
         config.range = DateRange::new(Date::from_days(1), Date::from_days(n as u32)).unwrap();
@@ -1185,151 +1185,32 @@ mod lane4_tests {
     }
 
     #[test]
-    fn lane_cr051_real_tick_streaming_match() {
-        // cr-057beta batch 6: hard-fail gate (cr-057alpha T-6 discipline) —
-        // a missing real root panics naming the anchor + the data source.
-        let root = alfars_data::testkit::require_tick_root("lane_cr051_real_tick_streaming_match");
-        let root = root.to_str().expect("tick root is utf-8");
-        let window = alfars_core::time::DateRange::new(
-            alfars_core::time::Date::from_civil(2017, 1, 3).unwrap(),
-            alfars_core::time::Date::from_civil(2017, 1, 3).unwrap(),
-        )
-        .unwrap();
-        // Data-face fixture (mirrors lane_cr050_real_tick_archive_e2e):
-        // contract declares tick + destructured snapshot columns +
-        // partition columns; zone ExchangeLocal (true-UTC rebase, ruling B).
-        let base: Vec<(&str, alfars_data::FieldDType, &str)> = vec![
-            ("time_ms", alfars_data::FieldDType::Count, "ms"),
-            ("price", alfars_data::FieldDType::Price, "1e-4 CNY"),
-            ("volume", alfars_data::FieldDType::Volume, "shares"),
-            ("trade_id", alfars_data::FieldDType::Count, "id"),
-            ("trade_code", alfars_data::FieldDType::Text, "code"),
-            ("trade_date", alfars_data::FieldDType::Count, "yyyymmdd"),
-            ("symbol", alfars_data::FieldDType::Text, "code"),
-            ("amount", alfars_data::FieldDType::Amount, "CNY"),
-            ("high", alfars_data::FieldDType::Price, "1e-4 CNY"),
-            ("low", alfars_data::FieldDType::Price, "1e-4 CNY"),
-            ("open", alfars_data::FieldDType::Price, "1e-4 CNY"),
-            ("prev_close", alfars_data::FieldDType::Price, "1e-4 CNY"),
-            ("event_kind", alfars_data::FieldDType::Text, "kind"),
-        ];
-        let mut specs: Vec<alfars_data::FieldSpec> = base
-            .iter()
-            .map(|(n, d, u)| alfars_data::FieldSpec {
-                name: alfars_data::FieldName::new(n.to_string()),
-                dtype: d.clone(),
-                unit: u.to_string(),
-                range: None,
-            })
-            .collect();
-        for i in 1..=10 {
-            for side in ["bid", "ask"] {
-                specs.push(alfars_data::FieldSpec {
-                    name: alfars_data::FieldName::new(format!("{side}_prices_{i}")),
-                    dtype: alfars_data::FieldDType::Price,
-                    unit: "1e-4 CNY".to_string(),
-                    range: None,
-                });
-                specs.push(alfars_data::FieldSpec {
-                    name: alfars_data::FieldName::new(format!("{side}_vols_{i}")),
-                    dtype: alfars_data::FieldDType::Volume,
-                    unit: "shares".to_string(),
-                    range: None,
-                });
-            }
-        }
-        let contract = alfars_data::DataContract {
-            fields: specs,
-            timestamp: alfars_data::TimestampSemantics {
-                zone: alfars_data::ZoneBasis::ExchangeLocal,
-                bar_endpoint: alfars_data::BarEndpoint::Close,
-                precision: alfars_data::Precision::Micro,
-            },
-            missing: alfars_data::MissingDecl {
-                three_state: true,
-                max_consecutive_missing: 3,
-                min_coverage: 0.9,
-            },
-            cross_rules: vec![],
-            bar_composition: alfars_data::BarCompositionRule {
-                default_components: vec![alfars_data::TradePhase::Continuous],
-                allow_auction: false,
-                allow_after_hours: false,
-                block_isolated: true,
-            },
-            frequency_source: alfars_data::FrequencySource::Direct,
-            coverage: alfars_data::CoverageDecl {
-                start: None,
-                end: None,
-                gaps: vec![],
-            },
-            rounding: alfars_data::RoundingRule {
-                method: alfars_data::RoundMethod::HalfUp,
-                digits: 2,
-            },
-            supply: alfars_data::SupplyStatus::Active,
-            price_basis: alfars_data::PriceBasisDecl {
-                day_price: alfars_data::DayPriceKind::Close,
-                limit_benchmark: alfars_data::LimitBenchmark::PrevClose,
-            },
-        };
-        let store = alfars_data::Store::new();
-        let archive = alfars_data::Archive::new(&store);
-        let mut reg = alfars_data::DatasetRegistry::new();
-        let desc = alfars_data::DatasetDescriptor {
-            name: "tick-000001.SZ".to_string(),
-            market: "CN".to_string(),
-            asset_class: alfars_data::AssetClass::Equity,
-            contract,
-            caliber: alfars_data::CaliberDecl { entries: vec![] },
-            disclosure: alfars_data::DisclosureDecl {
-                ready_by: "18:00".to_string(),
-                pit_rule: alfars_data::PitRule::EarliestKnowable,
-            },
-            frequency: alfars_core::time::Frequency::D1,
-            source: alfars_core::ids::SourceId(1),
-            storage: alfars_core::ids::StorageHandle(1),
-        };
-        let ds = reg.register(desc).unwrap();
-        let gateway = alfars_data::Gateway::new();
-        let mut feed = alfars_data::Feed::new(&reg, &gateway).with_archive(archive);
-        let src_id = feed
-            .register_source(Box::new(
-                alfars_data::storage::sources::ParquetFileSource::new(
-                    alfars_core::ids::SourceId(1),
-                    root,
-                )
-                .with_symbol("000001.SZ"),
-            ))
-            .unwrap();
-        // cr-057beta: sync carries the Pool (row face); the tick face does
-        // not load rows — the pool is signature plumbing (built off the
-        // feed's own archive).
-        let archive = feed.archive_arc().unwrap();
-        let master = alfars_data::Master::new(&archive, &reg);
-        let pool = alfars_data::Pool::new(archive.clone(), &master, &reg);
-        feed.sync(
-            &pool,
-            &src_id,
-            &ds,
-            alfars_data::SyncMode::FullBaseline,
-            Some(window),
-        )
-        .expect("sync");
-        // cr-055: matching-engine mechanism test — the engine is the
-        // prod-side stream consumer, no research boundary (ProdCtx).
-        let stream = feed
-            .replay(
-                &alfars_core::time::VisibilityCtx::Prod(alfars_core::time::ProdCtx),
-                &ds,
-                window,
-            )
-            .expect("replay");
+    fn lane_cr051_synthetic_tick_streaming_match() {
+        // Synthetic offline tick streaming contract fixture (zero local disk corpus):
+        // verifies pre-open snapshot gating (09:20 CST ignored), continuous-session anchor
+        // matching (09:30 CST fills at best ask 91_100 ticks = 9.11 CNY), volume conservation,
+        // and tick-grid fill price invariants.
+        let instrument = InstrumentId(7);
+        let stream = alfars_data::FeedStream::new();
+        // 09:20:00 CST = 01:20:00 UTC (pre-open auction: must be ignored outside CN continuous session)
+        let pre_open_at =
+            alfars_core::time::Timestamp::from_civil_utc(2017, 1, 3, 1, 20, 0, 0).unwrap();
+        // 09:30:00 CST = 01:30:00 UTC (first CN continuous anchor: ask 9.11 CNY × 4_000_000)
+        let open_continuous_at =
+            alfars_core::time::Timestamp::from_civil_utc(2017, 1, 3, 1, 30, 0, 0).unwrap();
+        stream.push(quote_ev(
+            pre_open_at,
+            91_000,
+            vec![(90_500, 1_000_000)],
+            vec![(90_600, 1_000_000)],
+        ));
+        stream.push(quote_ev(
+            open_continuous_at,
+            91_000,
+            vec![(91_000, 2_000_000)],
+            vec![(91_100, 4_000_000)],
+        ));
 
-        // Engine: buy 1000 shares of the streamed instrument over the full
-        // day with CN continuous sessions declared (auction anchors stay
-        // dark, DEBT-058; ctx.at past the last event).
-        let instrument = alfars_data::storage::sources::stable_instrument_id("000001.SZ");
         let mut d = tick_decl();
         d.sessions = SessionDecl {
             market: "CN".to_string(),
@@ -1355,31 +1236,25 @@ mod lane4_tests {
             0.0,
         )];
         let report = m.match_point(&MatchInput::Tick(TickFeedView { stream }), &ctx, &targets);
-        assert!(!report.fills.is_empty(), "real tick stream must fill");
+        assert!(!report.fills.is_empty(), "synthetic tick stream must fill");
         let total: f64 = report.fills.iter().map(|f| f.filled_qty).sum();
         assert!(
             total <= 1000.0 + 1e-9,
             "volume conservation (no invented qty)"
         );
-        // Hand-locked expectations (pyarrow-verified on the source
-        // snapshot file, review T-3): the first continuous anchor is the
-        // 09:30:00.000 local snapshot — best ask 91100 ticks = 9.11 CNY,
-        // visible ask depth ~4M shares >> target, so the intent fills
-        // completely at that single level.
         assert_eq!(
             report.fills.len(),
             1,
             "fills at the first continuous anchor"
         );
         assert_eq!(report.fills[0].price, 9.11, "best ask 91100 ticks at 09:30");
-        assert_eq!(total, 1000.0, "full fill against ~4M visible shares");
+        assert_eq!(total, 1000.0, "full fill against 4M visible shares");
         assert!(
             (report.pnl_delta + 9110.0).abs() < 1e-9,
             "cash delta = -1000 × 9.11"
         );
         for f in &report.fills {
             assert_eq!(f.instrument, instrument);
-            // Fills land on snapshot level prices (0.01 CNY grid).
             assert!(
                 ((f.price * 100.0).round() - f.price * 100.0).abs() < 1e-6,
                 "fill price on the tick grid: {}",

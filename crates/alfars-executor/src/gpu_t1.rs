@@ -165,12 +165,7 @@ impl GpuT1 {
     /// Shape check shared by every entry point: three flat panels, each
     /// exactly `n × n_assets`; axes non-zero; indices fit the kernel's
     /// `int`/`long` mix (per-day `int` asset loops, `long` flat offsets).
-    fn check_shape(
-        &self,
-        cells: usize,
-        n: usize,
-        n_assets: usize,
-    ) -> Result<(i32, i32), GpuT1Error> {
+    fn check_shape(cells: usize, n: usize, n_assets: usize) -> Result<(i32, i32), GpuT1Error> {
         if n == 0 || n_assets == 0 {
             return Err(GpuT1Error::Shape("empty panel axes (n/n_assets)".into()));
         }
@@ -200,9 +195,9 @@ impl GpuT1 {
         n: usize,
         n_assets: usize,
     ) -> Result<GpuT1Panels, GpuT1Error> {
-        self.check_shape(weights.len(), n, n_assets)?;
-        self.check_shape(closes.len(), n, n_assets)?;
-        self.check_shape(execs.len(), n, n_assets)?;
+        Self::check_shape(weights.len(), n, n_assets)?;
+        Self::check_shape(closes.len(), n, n_assets)?;
+        Self::check_shape(execs.len(), n, n_assets)?;
         let weights = self
             .stream
             .clone_htod(weights)
@@ -229,7 +224,7 @@ impl GpuT1 {
         n: usize,
         n_assets: usize,
     ) -> Result<CudaSlice<f64>, GpuT1Error> {
-        self.check_shape(weights.len(), n, n_assets)?;
+        Self::check_shape(weights.len(), n, n_assets)?;
         self.stream
             .clone_htod(weights)
             .map_err(|e| GpuT1Error::Driver(format!("weights H2D failed: {e:?}")))
@@ -258,9 +253,9 @@ impl GpuT1 {
         n_assets: usize,
         cost: &T1CostDecl,
     ) -> Result<Vec<f64>, GpuT1Error> {
-        let (n_days, n_assets_i) = self.check_shape(weights.len(), n, n_assets)?;
-        self.check_shape(panels.closes.len(), n, n_assets)?;
-        self.check_shape(panels.execs.len(), n, n_assets)?;
+        let (n_days, n_assets_i) = Self::check_shape(weights.len(), n, n_assets)?;
+        Self::check_shape(panels.closes.len(), n, n_assets)?;
+        Self::check_shape(panels.execs.len(), n, n_assets)?;
         let mut ret_dev = self
             .stream
             .alloc_zeros::<f64>(n)
@@ -282,15 +277,15 @@ impl GpuT1 {
             .arg(&n_assets_i)
             .arg(&buy_rate)
             .arg(&sell_rate);
+        #[allow(
+            unsafe_code,
+            reason = "cudarc kernel launch FFI; argument types match KERNEL_SRC signature 1:1 and device slices outlive the stream launch"
+        )]
         // SAFETY: cudarc marks `launch` unsafe because kernel-argument types are not
         // checked against the device signature; the argument list above is a
         // 1:1 mapping of `KERNEL_SRC` t1_orig_day (4 pointers, 2 ints, 2
         // doubles) and the slices outlive the launch via cudarc's event
         // tracking.
-        #[allow(
-            unsafe_code,
-            reason = "cudarc kernel launch FFI; argument types match KERNEL_SRC signature 1:1 and device slices outlive the stream launch"
-        )]
         unsafe { builder.launch(cfg) }
             .map_err(|e| GpuT1Error::Driver(format!("t1_orig_day launch failed: {e:?}")))?;
         self.stream
@@ -325,13 +320,13 @@ impl GpuT1 {
         };
         let mut builder = self.stream.launch_builder(&self.scale);
         builder.arg(weights).arg(&mut out).arg(&factor).arg(&n_i64);
-        // SAFETY: Same justification as the day-kernel launch: arguments map 1:1 to
-        // `KERNEL_SRC` scale_f64 (2 pointers, 1 double, 1 long), and device buffers
-        // outlive the launch via cudarc stream tracking.
         #[allow(
             unsafe_code,
             reason = "cudarc kernel launch FFI; argument types match KERNEL_SRC signature 1:1 and device slices outlive the stream launch"
         )]
+        // SAFETY: Same justification as the day-kernel launch: arguments map 1:1 to
+        // `KERNEL_SRC` scale_f64 (2 pointers, 1 double, 1 long), and device buffers
+        // outlive the launch via cudarc stream tracking.
         unsafe { builder.launch(cfg) }
             .map_err(|e| GpuT1Error::Driver(format!("scale_f64 launch failed: {e:?}")))?;
         Ok(out)

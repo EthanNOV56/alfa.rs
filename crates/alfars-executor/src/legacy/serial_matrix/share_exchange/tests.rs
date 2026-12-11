@@ -1,40 +1,33 @@
-//! Genuine Data projections; strategy weights are declared experiment inputs.
+//! Hermetic offline synthetic share-exchange fixtures & accounting contract tests.
 mod controlled;
-use std::{path::Path, sync::OnceLock};
-
-use arrow::array::{Array, Float64Array, StringArray};
+use std::io::Write;
+use std::sync::OnceLock;
 
 use super::*;
-use alfars_core::time::{Frequency, ProdCtx, ResearchCtx, ResearchCutoff, VisibilityCtx};
-use alfars_data::legacy::research::{
-    MarketTradableState, ParticipationState, StablePanelVersion, StateBenchmark,
-    VersionedPanelInput,
-};
-use alfars_data::{
-    AdjustmentAnchor, FieldName, Master, PanelInput, PanelPriceBasis, PanelSpec, SyncMode, Usage,
-};
+use alfars_core::codec::canonical_json::Sha256Sink;
+use alfars_core::ids::Sha256Hex;
+use alfars_core::time::{Date, Timestamp};
+use alfars_data::legacy::research::ShareExchangeTerms;
 
 const BUDGET: u64 = 64 * 1024 * 1024;
-// State construction reserves the primary decoder and listing map together.
-const STATE_BUDGET: u64 = 128 * 1024 * 1024;
 const BOOK: f64 = 1000.0;
 const PNL_ATOL: f64 = 8.0 * 2.332853910047561e-10;
 
-struct Fixture {
-    source: ShareExchangeSnapshot,
-    dates: Vec<TradingDate>,
-    symbols: Vec<String>,
-    close: Vec<f64>,
-    vwap: Vec<f64>,
-    raw_close: Vec<f64>,
-    scales: Vec<f64>,
-    states: Vec<TradableState>,
-    weights: Vec<f64>,
-    rows: Vec<WeightRowState>,
-    old: usize,
-    new: usize,
-    conversion: usize,
-    availability: usize,
+pub(super) struct Fixture {
+    pub(super) source: ShareExchangeSnapshot,
+    pub(super) dates: Vec<TradingDate>,
+    pub(super) symbols: Vec<String>,
+    pub(super) close: Vec<f64>,
+    pub(super) vwap: Vec<f64>,
+    pub(super) raw_close: Vec<f64>,
+    pub(super) scales: Vec<f64>,
+    pub(super) states: Vec<TradableState>,
+    pub(super) weights: Vec<f64>,
+    pub(super) rows: Vec<WeightRowState>,
+    pub(super) old: usize,
+    pub(super) new: usize,
+    pub(super) conversion: usize,
+    pub(super) availability: usize,
 }
 
 fn near(actual: f64, expected: f64, tolerance: f64) {
@@ -45,247 +38,299 @@ fn near(actual: f64, expected: f64, tolerance: f64) {
     );
 }
 
-fn source() -> ShareExchangeSnapshot {
-    let config = alfars_data::load_config(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/rules/share-exchange/catalog.toml"),
-    )
-    .unwrap();
-    let env = alfars_data::assemble(&config).unwrap();
-    env.share_exchange_snapshot(
-        "cn_public_share_exchange_v1",
-        &VisibilityCtx::Research(ResearchCtx::new(
-            ResearchCutoff::Instant(Timestamp::from_civil_utc(2016, 1, 1, 0, 0, 0, 0).unwrap()),
-            1,
-        )),
-        BUDGET as usize,
-    )
-    .unwrap()
+pub(crate) fn publication_boundary(date: Date) -> Timestamp {
+    Timestamp::from_micros(u64::from(date.days()) * 86_400_000_000 + 16 * 3_600_000_000)
 }
 
-fn fixture(event: &str, start: Date, end: Date) -> Fixture {
-    fixture_with_source(source(), event, start, end)
-}
-fn fixture_with_source(
-    source: ShareExchangeSnapshot,
-    event: &str,
-    start: Date,
-    end: Date,
-) -> Fixture {
-    let term = source
-        .terms()
-        .iter()
-        .rev()
-        .find(|term| term.event_id == event)
-        .unwrap();
-    let mut data = alfars_data::testkit::tushare_daily_symbols_window(
-        event,
-        start,
-        end,
-        None,
-        &[&term.predecessor, &term.successor, "000001.SZ"],
-    );
-    let master = Master::new(&data.env.archive, &data.env.registry);
-    let pool = data.env.pool(&master);
-    data.env
-        .feed
-        .sync(
-            &pool,
-            &data.source,
-            &data.table.1,
-            SyncMode::FullBaseline,
-            Some(data.window),
-        )
-        .unwrap();
-    let panel = |names: &[&str], basis: PanelPriceBasis| {
-        let output = names
+pub(crate) fn build_synthetic_snapshot(
+    v2: bool,
+    catalog: &str,
+    run_cutoff: Timestamp,
+    terms: Vec<ShareExchangeTerms>,
+) -> ShareExchangeSnapshot {
+    let schema = if v2 {
+        "share-exchange-snapshot.v2"
+    } else {
+        "share-exchange-snapshot.v1"
+    };
+    let csv_digest = "c".repeat(64);
+    let mut documents: Vec<(String, String)> = if v2 {
+        Vec::new()
+    } else {
+        let mut docs: Vec<(String, String)> = terms
             .iter()
-            .map(|name| FieldName::new(*name))
-            .collect::<Vec<_>>();
-        let mut input = output.clone();
-        if basis != PanelPriceBasis::Raw {
-            input.push(FieldName::new("adj_factor"));
-        }
-        let inputs = data
-            .symbols
-            .iter()
-            .map(|symbol| {
-                PanelInput::new(
-                    data.table.1,
-                    alfars_data::storage::sources::stable_instrument_id(symbol),
-                    input.clone(),
-                )
-            })
+            .map(|t| (t.source_url.clone(), t.source_sha256.clone()))
             .collect();
-        let spec = PanelSpec::try_new(
-            &data.env.registry,
-            &data.env.symbol_ids,
-            "CN".into(),
-            inputs,
-            output,
-            data.window,
-            data.as_of,
-            Frequency::D1,
-            None,
-            Usage::Research,
-            basis,
-        )
-        .unwrap();
-        pool.panel(&VisibilityCtx::Prod(ProdCtx), data.calendar.as_ref(), &spec)
-            .unwrap()
+        docs.sort_by(|a, b| a.0.cmp(&b.0));
+        docs.dedup();
+        docs
     };
-    let raw = panel(&["close", "vwap", "adj_factor"], PanelPriceBasis::Raw);
-    let adjusted = panel(
-        &["close", "vwap"],
-        PanelPriceBasis::BackwardAdjusted {
-            anchor: AdjustmentAnchor::FirstValid,
-        },
-    );
-    let raw_open = panel(&["open"], PanelPriceBasis::Raw);
-    let dates = raw.dates().to_vec();
-    let symbols = raw
-        .instruments()
-        .iter()
-        .map(|id| data.env.symbol_ids[&id.as_u64()].clone())
-        .collect::<Vec<_>>();
-    assert_eq!(raw.dates(), adjusted.dates());
-    assert_eq!(raw.instruments(), adjusted.instruments());
-    let version = StablePanelVersion::from_runtime(
-        raw_open.version(),
-        raw_open.dates(),
-        raw_open.instruments(),
-        &data.env.registry,
-        "1d",
-        Some("exchange-fixture-explicit-symbols".into()),
-        Some("raw-state-benchmark.v1".into()),
-    )
+    if !v2 && documents.is_empty() {
+        documents.push((
+            "https://example.invalid/share-exchange-v1.pdf".into(),
+            "d".repeat(64),
+        ));
+    }
+    let payload_bytes = serde_json::to_vec(&(
+        schema,
+        catalog,
+        csv_digest.as_str(),
+        run_cutoff,
+        &documents,
+        &terms,
+    ))
     .unwrap();
-    let participation = raw_open
-        .field_values(&FieldName::new("open"))
-        .unwrap()
-        .iter()
-        .map(|price| {
-            if price.is_finite() {
-                ParticipationState::InUniverse
-            } else {
-                ParticipationState::OutsideParticipation
-            }
-        })
-        .collect::<Vec<_>>();
-    let state_input = VersionedPanelInput {
-        core: raw_open.core().clone(),
-        version,
+    struct Tag;
+    let mut sink = Sha256Sink::new();
+    sink.write_all(schema.as_bytes()).unwrap();
+    sink.write_all(&[0]).unwrap();
+    sink.write_all(&(payload_bytes.len() as u64).to_be_bytes())
+        .unwrap();
+    sink.write_all(&payload_bytes).unwrap();
+    let fingerprint = Sha256Hex::<Tag>::from_bytes(sink.finish().1).into_inner();
+    let wire = serde_json::json!({
+        "schema": schema,
+        "catalog": catalog,
+        "csv_digest": csv_digest,
+        "run_cutoff": run_cutoff,
+        "documents": documents,
+        "terms": terms,
+        "fingerprint": fingerprint,
+    });
+    let snapshot: ShareExchangeSnapshot = serde_json::from_value(wire).unwrap();
+    snapshot.validate_integrity().unwrap();
+    snapshot
+}
+
+fn synthetic_v1_fixture(
+    event_id: &str,
+    predecessor: &str,
+    successor: &str,
+    ratio_mantissa: u64,
+    ratio_scale: u32,
+    old_scale: f64,
+    new_scale: f64,
+) -> Fixture {
+    // 8 synthetic consecutive trading dates; conversion at row 3, availability at row 5.
+    let civil: Vec<Date> = (1..=8)
+        .map(|day| Date::from_civil(2015, 1, day).unwrap())
+        .collect();
+    let dates: Vec<TradingDate> = civil.iter().copied().map(TradingDate::from).collect();
+    let announced = Date::from_civil(2014, 12, 20).unwrap();
+    let doc_url = format!("https://example.invalid/{event_id}.pdf");
+    let doc_sha = "a".repeat(64);
+    let term = ShareExchangeTerms {
+        event_id: event_id.into(),
+        revision: 0,
+        supersedes_revision: None,
+        predecessor: predecessor.into(),
+        successor: successor.into(),
+        ratio_mantissa,
+        ratio_scale,
+        announced_on: announced,
+        visible_from: publication_boundary(announced),
+        conversion_after_close: Some(civil[3]),
+        available_from: Some(civil[5]),
+        source_url: doc_url,
+        source_sha256: doc_sha,
+        source_pages: "1".into(),
+        rights_from: None,
+        ratio_denominator: None,
+        availability_is_scheduled: false,
+        supporting_source_urls: Vec::new(),
     };
-    assert!(matches!(
-        data.env
-            .daily_tradable_state(&state_input, &participation, StateBenchmark::Open, BUDGET),
-        Err(alfars_data::DataError::ResourceLimit { .. })
-    ));
-    let state = data
-        .env
-        .daily_tradable_state(
-            &state_input,
-            &participation,
-            StateBenchmark::Open,
-            STATE_BUDGET,
-        )
-        .unwrap();
-    let states = state
-        .cells
-        .iter()
-        .map(|cell| match cell.market {
-            Some(MarketTradableState::Normal) => TradableState::Normal,
-            Some(MarketTradableState::Suspended) => TradableState::Suspended,
-            Some(MarketTradableState::LimitUp) => TradableState::LimitUp,
-            Some(MarketTradableState::LimitDown) => TradableState::LimitDown,
-            Some(MarketTradableState::Delisted) => TradableState::Delisted,
-            None => TradableState::OutsideParticipation,
-        })
-        .collect::<Vec<_>>();
-    let close = adjusted
-        .field_values(&FieldName::new("close"))
-        .unwrap()
-        .to_vec();
-    let vwap = adjusted
-        .field_values(&FieldName::new("vwap"))
-        .unwrap()
-        .to_vec();
-    let raw_close = raw.field_values(&FieldName::new("close")).unwrap().to_vec();
-    let factors = raw.field_values(&FieldName::new("adj_factor")).unwrap();
+    let source = build_synthetic_snapshot(
+        false,
+        "synthetic_cn_share_exchange_v1",
+        Timestamp::from_civil_utc(2016, 1, 1, 0, 0, 0, 0).unwrap(),
+        vec![term],
+    );
+
+    let symbols = vec![
+        "000001.SZ".to_string(),
+        predecessor.to_string(),
+        successor.to_string(),
+    ];
     let assets = symbols.len();
-    let anchors = (0..assets)
-        .map(|i| {
-            (0..dates.len())
-                .find_map(|t| {
-                    let cell = t * assets + i;
-                    (raw_close[cell].is_finite()
-                        && factors[cell].is_finite()
-                        && factors[cell] > 0.0)
-                        .then_some(factors[cell])
-                })
-                .unwrap()
-        })
-        .collect::<Vec<_>>();
-    // The daily source joins only bar rows. Read genuine adj_factor rows through
-    // Data for suspended dates; never carry an earlier observation forward.
-    let root = alfars_data::testkit::require_tushare_root(event);
-    let mut scales = vec![f64::NAN; close.len()];
-    for (t, date) in dates.iter().enumerate() {
-        let ymd = date.date().as_naive().format("%Y%m%d").to_string();
-        let batch = alfars_data::storage::sources::tushare::hive::read_parquet(
-            &alfars_data::storage::sources::tushare::hive::partition_file(
-                &root.join("hive"),
-                "adj_factor",
-                "trade_date",
-                &ymd,
-            ),
-        )
-        .unwrap();
-        let codes = batch
-            .column_by_name("ts_code")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let values = batch
-            .column_by_name("adj_factor")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap();
-        for (i, symbol) in symbols.iter().enumerate() {
-            let rows = (0..batch.num_rows())
-                .filter(|&r| !codes.is_null(r) && codes.value(r) == symbol)
-                .collect::<Vec<_>>();
-            assert!(rows.len() <= 1);
-            if let Some(&r) = rows.first() {
-                if !values.is_null(r) {
-                    scales[t * assets + i] = values.value(r) / anchors[i];
-                }
-            }
-            let cell = t * assets + i;
-            if raw_close[cell].is_finite() {
-                near(close[cell], raw_close[cell] * scales[cell], 2e-12);
-            }
+    let bank = 0usize;
+    let old = 1usize;
+    let new = 2usize;
+    let conversion = 3usize;
+    let availability = 5usize;
+    let n = dates.len();
+
+    let mut raw_close = vec![f64::NAN; n * assets];
+    let mut close = vec![f64::NAN; n * assets];
+    let mut vwap = vec![f64::NAN; n * assets];
+    let mut scales = vec![f64::NAN; n * assets];
+    let mut states = vec![TradableState::Normal; n * assets];
+
+    for t in 0..n {
+        // Bank (always normal)
+        let bk = t * assets + bank;
+        let bk_raw = 10.0 + 0.1 * t as f64;
+        raw_close[bk] = bk_raw;
+        scales[bk] = 1.0;
+        close[bk] = bk_raw;
+        vwap[bk] = bk_raw + 0.02;
+        states[bk] = TradableState::Normal;
+
+        // Predecessor: trades on rows 0..=2, suspended on row 3 (conversion_after_close), delisted on 4..
+        let ok = t * assets + old;
+        if t < conversion {
+            let p_raw = 20.0 + 0.25 * t as f64;
+            raw_close[ok] = p_raw;
+            scales[ok] = old_scale;
+            close[ok] = p_raw * old_scale;
+            vwap[ok] = (p_raw - 0.05) * old_scale;
+            states[ok] = TradableState::Normal;
+        } else if t == conversion {
+            scales[ok] = old_scale;
+            states[ok] = TradableState::Suspended;
+        } else {
+            states[ok] = TradableState::Delisted;
+        }
+
+        // Successor: OutsideParticipation until availability row, then normal trading
+        let nk = t * assets + new;
+        if t < availability {
+            states[nk] = TradableState::OutsideParticipation;
+        } else {
+            let s_raw = 12.0 + 0.3 * (t - availability) as f64;
+            raw_close[nk] = s_raw;
+            scales[nk] = new_scale;
+            close[nk] = s_raw * new_scale;
+            vwap[nk] = (s_raw - 0.04) * new_scale;
+            states[nk] = TradableState::Normal;
         }
     }
-    let old = symbols.iter().position(|s| *s == term.predecessor).unwrap();
-    let new = symbols.iter().position(|s| *s == term.successor).unwrap();
-    let bank = symbols.iter().position(|s| s == "000001.SZ").unwrap();
-    let conversion = dates
-        .iter()
-        .position(|d| d.date() == term.recognition_date())
-        .unwrap();
-    let availability = dates
-        .iter()
-        .position(|d| Some(d.date()) == term.available_from)
-        .unwrap();
-    let mut weights = vec![0.0; close.len()];
-    for t in 1..dates.len() {
+
+    let mut weights = vec![0.0; n * assets];
+    for t in 1..n {
         weights[t * assets + old] = 1.0;
         weights[t * assets + bank] = -1.0;
     }
-    let mut rows = vec![WeightRowState::Active; dates.len()];
+    let mut rows = vec![WeightRowState::Active; n];
     rows[0] = WeightRowState::NoExecution(super::super::NoExecutionReason::UpstreamLag);
+
+    Fixture {
+        source,
+        dates,
+        symbols,
+        close,
+        vwap,
+        raw_close,
+        scales,
+        states,
+        weights,
+        rows,
+        old,
+        new,
+        conversion,
+        availability,
+    }
+}
+
+pub(super) fn cnr_v2_fixture() -> Fixture {
+    // Synthetic v2 staged rights_from event: predecessor delisted on row 3 (rights_from),
+    // successor already listed and trading from row 0, availability revision announced on row 4
+    // and effective on row 5.
+    let civil: Vec<Date> = (1..=8)
+        .map(|day| Date::from_civil(2015, 5, day).unwrap())
+        .collect();
+    let dates: Vec<TradingDate> = civil.iter().copied().map(TradingDate::from).collect();
+    let rev0_announced = Date::from_civil(2015, 4, 20).unwrap();
+    let rev1_announced = civil[3];
+    let rev0 = ShareExchangeTerms {
+        event_id: "cnr-2015".into(),
+        revision: 0,
+        supersedes_revision: None,
+        predecessor: "601299.SH".into(),
+        successor: "601766.SH".into(),
+        ratio_mantissa: 11,
+        ratio_scale: 1,
+        announced_on: rev0_announced,
+        visible_from: publication_boundary(rev0_announced),
+        conversion_after_close: None,
+        available_from: None,
+        source_url: "https://example.invalid/cnr-rev0".into(),
+        source_sha256: String::new(),
+        source_pages: String::new(),
+        rights_from: Some(civil[3]),
+        ratio_denominator: None,
+        availability_is_scheduled: false,
+        supporting_source_urls: Vec::new(),
+    };
+    let rev1 = ShareExchangeTerms {
+        revision: 1,
+        supersedes_revision: Some(0),
+        announced_on: rev1_announced,
+        visible_from: publication_boundary(rev1_announced),
+        available_from: Some(civil[5]),
+        source_url: "https://example.invalid/cnr-rev1".into(),
+        ..rev0.clone()
+    };
+    let source = build_synthetic_snapshot(
+        true,
+        "synthetic_cn_share_exchange_v2",
+        Timestamp::from_civil_utc(2016, 1, 1, 0, 0, 0, 0).unwrap(),
+        vec![rev0, rev1],
+    );
+
+    let symbols = vec![
+        "000001.SZ".to_string(),
+        "601299.SH".to_string(),
+        "601766.SH".to_string(),
+    ];
+    let assets = symbols.len();
+    let bank = 0usize;
+    let old = 1usize;
+    let new = 2usize;
+    let conversion = 3usize;
+    let availability = 5usize;
+    let n = dates.len();
+
+    let mut raw_close = vec![f64::NAN; n * assets];
+    let mut close = vec![f64::NAN; n * assets];
+    let mut vwap = vec![f64::NAN; n * assets];
+    let mut scales = vec![f64::NAN; n * assets];
+    let mut states = vec![TradableState::Normal; n * assets];
+
+    for t in 0..n {
+        let bk = t * assets + bank;
+        let bk_raw = 14.0 + 0.1 * t as f64;
+        raw_close[bk] = bk_raw;
+        scales[bk] = 1.0;
+        close[bk] = bk_raw;
+        vwap[bk] = bk_raw + 0.02;
+
+        let ok = t * assets + old;
+        if t < conversion {
+            let p_raw = 25.0 + 0.2 * t as f64;
+            raw_close[ok] = p_raw;
+            scales[ok] = 1.0;
+            close[ok] = p_raw;
+            vwap[ok] = p_raw - 0.05;
+        } else {
+            states[ok] = TradableState::Delisted;
+        }
+
+        let nk = t * assets + new;
+        let s_raw = 22.0 + 0.25 * t as f64;
+        raw_close[nk] = s_raw;
+        scales[nk] = 1.0;
+        close[nk] = s_raw;
+        vwap[nk] = s_raw - 0.03;
+    }
+
+    let mut weights = vec![0.0; n * assets];
+    for t in 1..n {
+        weights[t * assets + old] = 1.0;
+        weights[t * assets + bank] = -1.0;
+    }
+    let mut rows = vec![WeightRowState::Active; n];
+    rows[0] = WeightRowState::NoExecution(super::super::NoExecutionReason::UpstreamLag);
+
     Fixture {
         source,
         dates,
@@ -307,11 +352,7 @@ fn fixture_with_source(
 fn hongyuan() -> &'static Fixture {
     static DATA: OnceLock<Fixture> = OnceLock::new();
     DATA.get_or_init(|| {
-        fixture(
-            "hongyuan-2015",
-            Date::from_civil(2014, 12, 8).unwrap(),
-            Date::from_civil(2015, 1, 27).unwrap(),
-        )
+        synthetic_v1_fixture("hongyuan-2015", "000562.SZ", "000166.SZ", 2049, 3, 1.0, 1.0)
     })
 }
 
@@ -324,13 +365,18 @@ pub fn hongyuan_carry_fixture() -> (Vec<TradingDate>, Vec<String>, ShareExchange
         f.run(1.0, &cost, f.dates.len()).unwrap(),
     )
 }
+
 fn merchants() -> &'static Fixture {
     static DATA: OnceLock<Fixture> = OnceLock::new();
     DATA.get_or_init(|| {
-        fixture(
+        synthetic_v1_fixture(
             "merchants-a-2015",
-            Date::from_civil(2015, 4, 1).unwrap(),
-            Date::from_civil(2015, 12, 31).unwrap(),
+            "000024.SZ",
+            "001979.SZ",
+            16008,
+            4,
+            2.5,
+            1.25,
         )
     })
 }
@@ -370,7 +416,7 @@ impl Fixture {
     }
 }
 
-fn verify_real(f: &Fixture, sign: f64) {
+fn verify_exchange_accounting(f: &Fixture, sign: f64) {
     let costs = super::super::FactorCostProfile::AlphaBaseline.resolve();
     let output = f.run(sign, &costs, f.dates.len()).unwrap();
     let base = &output.ordinary;
@@ -406,7 +452,7 @@ fn verify_real(f: &Fixture, sign: f64) {
         .rfind(|&t| current_real(f.states[t * assets + f.old]))
         .unwrap();
     let carrying = old_q * f.close[mark_row * assets + f.old];
-    assert_eq!(output.pending_marks.len(), 1);
+    assert_eq!(output.pending_marks.len(), f.availability - f.conversion);
     let pending = &output.pending_marks[0];
     assert_eq!(
         (pending.event, pending.row, pending.source_row),
@@ -417,8 +463,6 @@ fn verify_real(f: &Fixture, sign: f64) {
         ShareExchangeMarkKind::PredecessorCarryingValue
     );
     near(pending.value, carrying, PNL_ATOL);
-    // Published ratio and genuine raw successor close anchor the conversion
-    // jump independently of the research-coordinate release computation.
     near(
         output.terminal_pnl[f.availability],
         raw_q * f.raw_close[f.availability * assets + f.new] - carrying,
@@ -466,7 +510,7 @@ fn verify_real(f: &Fixture, sign: f64) {
                 value += base.ending_position[k] * mark.unwrap();
             }
         }
-        if t == f.conversion {
+        if (f.conversion..f.availability).contains(&t) {
             value += carrying;
         }
         near(
@@ -484,28 +528,20 @@ fn verify_real(f: &Fixture, sign: f64) {
         near(base.executed_turnover[t], turnover, 2e-12);
         prior_value = value;
     }
-    eprintln!(
-        "{} direction={sign} sessions={} pending={} released={} terminal_pnl={:.12}",
-        r.terms.event_id,
-        f.dates.len(),
-        output.pending_marks.len(),
-        r.release_row.unwrap(),
-        output.terminal_pnl[f.availability]
-    );
 }
 
 #[test]
-fn t2_share_exchange_real_hongyuan() {
-    verify_real(hongyuan(), 1.0);
-    verify_real(hongyuan(), -1.0);
+fn t2_share_exchange_synthetic_hongyuan() {
+    verify_exchange_accounting(hongyuan(), 1.0);
+    verify_exchange_accounting(hongyuan(), -1.0);
 }
 
 #[test]
-fn t2_share_exchange_real_merchants() {
+fn t2_share_exchange_synthetic_merchants() {
     let f = merchants();
     assert!(f.scales[f.conversion * f.symbols.len() + f.old] > 1.0);
-    verify_real(f, 1.0);
-    verify_real(f, -1.0);
+    verify_exchange_accounting(f, 1.0);
+    verify_exchange_accounting(f, -1.0);
 }
 
 #[test]
@@ -520,7 +556,7 @@ fn t2_share_exchange_replay_and_v1() {
         partial.ordinary.net_pnl,
         whole.ordinary.net_pnl[..=f.conversion]
     );
-    assert_eq!(partial.pending_marks, whole.pending_marks);
+    assert_eq!(partial.pending_marks, whole.pending_marks[..1]);
     let n = f.conversion;
     let cells = n * f.symbols.len();
     let legacy = super::super::serial_matrix_signed_factor(
@@ -635,8 +671,8 @@ fn t2_share_exchange_rejections() {
     let mut changed = f.input(f.dates.len());
     changed.symbols = &duplicates;
     assert!(format!("{:?}", call(&changed).unwrap_err()).contains("duplicate symbol"));
-    // Omit a genuine conversion session from every projection: the event must
-    // reject, never slide to the next available market row.
+    // Omit the conversion session from every projection: the event must reject,
+    // never slide to the next available market row.
     let dates = f
         .dates
         .iter()

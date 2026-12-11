@@ -331,7 +331,7 @@ fn is_sz(case: &CorpusCase) -> bool {
     matches!(case.venue, LobVenue::Szse)
 }
 fn old_sh(case: &CorpusCase) -> bool {
-    !is_sz(case) && case.selection.date == Date::from_civil(2017, 1, 6).expect("fixed valid date")
+    !is_sz(case) && Some(case.selection.date) == Date::from_civil(2017, 1, 6)
 }
 pub(super) fn continuous(case: &CorpusCase, ms: u32) -> bool {
     (34_200_000..41_400_000).contains(&ms)
@@ -788,7 +788,10 @@ impl NativeState {
                 .checked_sub(applied)
                 .ok_or_else(|| error("negative native unpriced quantity"))?;
         }
-        let order = self.orders.get_mut(&id).expect("checked order exists");
+        let order = self
+            .orders
+            .get_mut(&id)
+            .ok_or_else(|| error("order vanished during consumption"))?;
         order.remaining -= applied;
         if cancel {
             order.cancellations = plus(order.cancellations, applied)?;
@@ -813,7 +816,7 @@ impl NativeState {
                     "O" => "opening_auction_complete",
                     "J" => "closing_auction_entry",
                     "C" => "closed",
-                    _ => unreachable!("validated status"),
+                    other => return Err(error(format!("unexpected SSE status code {other:?}"))),
                 }
                 .into(),
             );
@@ -1121,32 +1124,44 @@ impl NativeReplayCursor {
             dependency,
         })
     }
-    pub(super) fn at(&self, case: &CorpusCase, head: EventHead) -> Timestamp {
+    pub(super) fn at(&self, case: &CorpusCase, head: EventHead) -> Result<Timestamp> {
         if head.order {
-            case.orders.as_ref().expect("available orders")[self.orders]
-                .meta
-                .at
+            case.orders
+                .as_deref()
+                .and_then(|rows| rows.get(self.orders))
+                .map(|r| r.meta.at)
+                .ok_or_else(|| error("order cursor out of range"))
         } else {
-            case.trades[self.trades].meta.at
+            case.trades
+                .get(self.trades)
+                .map(|r| r.meta.at)
+                .ok_or_else(|| error("trade cursor out of range"))
         }
     }
-    pub(super) fn endpoint(&self, case: &CorpusCase, head: EventHead) -> SourceEndpoint {
+    pub(super) fn endpoint(&self, case: &CorpusCase, head: EventHead) -> Result<SourceEndpoint> {
         if head.order {
-            let row = &case.orders.as_ref().expect("available orders")[self.orders];
-            SourceEndpoint {
+            let row = case
+                .orders
+                .as_deref()
+                .and_then(|rows| rows.get(self.orders))
+                .ok_or_else(|| error("order cursor out of range"))?;
+            Ok(SourceEndpoint {
                 stream: "order",
                 row: row.meta.row,
                 time_ms: row.meta.time_ms,
                 identifier: row.exchange_id,
-            }
+            })
         } else {
-            let row = &case.trades[self.trades];
-            SourceEndpoint {
+            let row = case
+                .trades
+                .get(self.trades)
+                .ok_or_else(|| error("trade cursor out of range"))?;
+            Ok(SourceEndpoint {
                 stream: "trade",
                 row: row.meta.row,
                 time_ms: row.meta.time_ms,
                 identifier: row.trade_id,
-            }
+            })
         }
     }
     fn prefix(&self, next: Option<SourceEndpoint>) -> LogicalPrefix {
@@ -1164,7 +1179,7 @@ impl NativeReplayCursor {
         variant: Variant,
         head: EventHead,
     ) -> Result<()> {
-        let endpoint = self.endpoint(case, head);
+        let endpoint = self.endpoint(case, head)?;
         if is_sz(case) && variant == Variant::Default && self.is_tie(endpoint.time_ms) {
             if self
                 .last_numeric
@@ -1173,7 +1188,12 @@ impl NativeReplayCursor {
                 state.report.numeric_ordering_conflicts =
                     plus(state.report.numeric_ordering_conflicts, 1)?;
                 let mut example = if head.order {
-                    order_example(&case.orders.as_ref().expect("available orders")[self.orders])
+                    let row = case
+                        .orders
+                        .as_deref()
+                        .and_then(|rows| rows.get(self.orders))
+                        .ok_or_else(|| error("order cursor out of range"))?;
+                    order_example(row)
                 } else {
                     trade_example(&case.trades[self.trades])
                 };
@@ -1195,11 +1215,12 @@ impl NativeReplayCursor {
             }
         }
         if head.order {
-            state.order(
-                &case.orders.as_ref().expect("available orders")[self.orders],
-                case,
-                variant,
-            )?;
+            let row = case
+                .orders
+                .as_deref()
+                .and_then(|rows| rows.get(self.orders))
+                .ok_or_else(|| error("order cursor out of range"))?;
+            state.order(row, case, variant)?;
             self.orders += 1;
         } else {
             let row = &case.trades[self.trades];
@@ -1241,7 +1262,7 @@ pub(super) fn reconstruct(
     let (mut exact_counter_quotes, mut exact_joint_quotes) = (0, 0);
     loop {
         let head = cursor.head(case, &state, variant);
-        let next = head.map(|h| cursor.endpoint(case, h));
+        let next = head.map(|h| cursor.endpoint(case, h)).transpose()?;
         // This visit occurs once per source head pair, never once per quote.
         if let Some(audit) = audit.as_deref_mut() {
             audit.observe(case, &state, &cursor, next.clone())?;
@@ -1393,7 +1414,7 @@ impl PrefixAudit {
                 .ok_or_else(|| error("quote labeled-second endpoint overflow"))?;
             let prefix = execution_prefixes
                 .get(&quote.cumulative_trade_count)
-                .expect("all genuine quote counters were indexed");
+                .ok_or_else(|| error("unindexed quote cumulative trade counter"))?;
             let expected = prefix.volume;
             let valid = expected == Some(quote.cumulative_volume);
             if valid {
