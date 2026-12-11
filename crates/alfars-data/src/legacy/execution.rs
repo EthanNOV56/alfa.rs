@@ -5,9 +5,6 @@
 //! under `[architecture.legacy_quarantine]."alfars_data::legacy::execution"`.
 
 pub mod account_market;
-pub mod execution_rules;
-/// CR-187: bounded real-corpus reader for the opt-in LOB assumption experiment.
-pub mod lob_experiment;
 pub mod lob_replay;
 pub mod portfolio_pricing;
 
@@ -22,9 +19,9 @@ use crate::{AssembledDataEnv, DataError, InstrumentId};
 pub use account_market::real_account_test_owners;
 pub use account_market::{
     AccountDailySourceIdentity, AccountExecutionRule, AccountMarketAxes, AccountMarketSnapshot,
-    AccountRuleSnapshot, LegacyExecutionMasterExt, PortfolioMarketBoundaryCell,
-    SaleProceedsBuyingPower, SecurityResaleAvailability, TradableState, compact_cutoff,
-    full_pit_snapshot, observed_at_micros, pit_config,
+    AccountRuleSnapshot, PortfolioMarketBoundaryCell, SaleProceedsBuyingPower,
+    SecurityResaleAvailability, TradableState, compact_cutoff, full_pit_snapshot,
+    observed_at_micros, pit_config,
 };
 
 /// Quarantined execution extension trait on [`AssembledDataEnv`] (ADR-008 Stage 3).

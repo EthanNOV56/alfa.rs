@@ -12,7 +12,7 @@ use crate::opt_run::tests::{complete_real_research_bundle_roots, real_opt_fixtur
 use alfars_audit::{AuditEngine, SignerHandle};
 use alfars_core::ids::StorageHandle;
 use alfars_core::time::{FrozenClock, Timestamp};
-use alfars_executor::AccountBacktestRecord;
+use alfars_executor::legacy::account_matrix::AccountBacktestRecord;
 use alfars_persistence::{PersistenceLimits, ResearchLocalPersistenceConfig};
 use alfars_strat::legacy::factor_warehouse::StratRecord;
 

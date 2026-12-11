@@ -1,46 +1,5 @@
 //! Shared execution declaration DTOs (matching & serial-matrix models).
 
-use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExecError {
-    InvalidTarget,
-    UnknownOrder,
-    UnknownAccount,
-    CutoffViolation,
-    IdempotencyConflict,
-    Venue,
-    InsufficientFunds,
-    InsufficientPosition,
-    ResourceLimit(String),
-    UnsupportedFormat(String),
-    OwnerMismatch(String),
-    InvalidCost(String),
-    Internal(String),
-}
-
-impl fmt::Display for ExecError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ExecError::InvalidTarget => write!(f, "invalid target"),
-            ExecError::UnknownOrder => write!(f, "unknown order"),
-            ExecError::UnknownAccount => write!(f, "unknown account"),
-            ExecError::CutoffViolation => write!(f, "cutoff violation"),
-            ExecError::IdempotencyConflict => write!(f, "idempotency conflict"),
-            ExecError::Venue => write!(f, "venue error"),
-            ExecError::InsufficientFunds => write!(f, "insufficient funds"),
-            ExecError::InsufficientPosition => write!(f, "insufficient position"),
-            ExecError::ResourceLimit(msg) => write!(f, "executor resource limit: {msg}"),
-            ExecError::UnsupportedFormat(msg) => write!(f, "unsupported executor format: {msg}"),
-            ExecError::OwnerMismatch(msg) => write!(f, "executor owner mismatch: {msg}"),
-            ExecError::InvalidCost(msg) => write!(f, "invalid execution cost: {msg}"),
-            ExecError::Internal(msg) => write!(f, "internal executor error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for ExecError {}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MatchMode {
     Bar,
@@ -232,22 +191,22 @@ pub struct OrderExecutionModel {
 }
 
 impl OrderExecutionModel {
-    pub fn validate(&self) -> Result<(), ExecError> {
+    pub fn validate(&self) -> Result<(), String> {
         if let ExecutionBenchmark::Vwap { start, end } | ExecutionBenchmark::Twap { start, end } =
             self.benchmark
         {
             for (name, v) in [("start", start.0), ("end", end.0)] {
                 if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-                    return Err(ExecError::Internal(format!(
+                    return Err(format!(
                         "serial_matrix: Vwap/Twap window {name} must be a finite day fraction in [0, 1] (got {v})"
-                    )));
+                    ));
                 }
             }
             if start.0 >= end.0 {
-                return Err(ExecError::Internal(format!(
+                return Err(format!(
                     "serial_matrix: Vwap/Twap window requires start < end (got {} >= {})",
                     start.0, end.0
-                )));
+                ));
             }
         }
         if matches!(self.sizing, SizingPolicy::ContinuousSizing)
@@ -256,24 +215,10 @@ impl OrderExecutionModel {
                 ExecutionBenchmark::Open | ExecutionBenchmark::Close
             )
         {
-            return Err(ExecError::Internal(
+            return Err(
                 "serial_matrix: ContinuousSizing combines only with Vwap/Twap; Open/Close are point-in-time auction events and their realized price is forbidden as sizing price (E-2/E-12)".into(),
-            ));
+            );
         }
         Ok(())
     }
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BacktestReport {
-    pub dates: Vec<alfars_core::time::TradingDate>,
-    pub annualized_return: f64,
-    pub sharpe_ratio: f64,
-    pub max_drawdown: f64,
-    pub turnover: f64,
-    pub weight_turnover: f64,
-    pub win_rate: f64,
-    pub calmar_ratio: f64,
-    pub periods_per_year: f64,
 }

@@ -151,7 +151,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::qcut"] == [
         "alfars-diag",
-        "alfars-executor",
         "alfars-lab",
         "alfars-py",
     ]
@@ -198,13 +197,66 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-lab",
         "alfars-py",
     ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::matching"] == [
+        "alfars-diag",
+        "alfars-lab",
+        "alfars-py",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::research"] == [
+        "alfars-diag",
+        "alfars-lab",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::serial_matrix"] == [
+        "alfars",
+        "alfars-diag",
+        "alfars-lab",
+        "alfars-py",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::account_matrix"] == [
+        "alfars-lab",
+        "alfars-py",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::portfolio_t4"] == [
+        "alfars-lab",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::lob_experiment"] == [
+        "alfars-cli",
+    ]
     for prefix in (
         "alfars_risk::legacy::book_compat",
         "alfars_book::legacy::optimizer",
         "alfars_book::legacy::neutral_qp",
         "alfars_portfolio::legacy::t4",
+        "alfars_executor::legacy::matching",
+        "alfars_executor::legacy::research",
+        "alfars_executor::legacy::serial_matrix",
+        "alfars_executor::legacy::account_matrix",
+        "alfars_executor::legacy::portfolio_t4",
+        "alfars_executor::legacy::lob_experiment",
     ):
         assert prefix not in cfg["architecture"].get("legacy_internal_seams", {})
+    assert set(
+        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-executor/src/legacy"]
+    ) == {
+        "Account",
+        "ContinuousSettlement",
+        "CostConfig",
+        "CostModelId",
+        "ExecError",
+        "FactorCostProfile",
+        "GpuT1",
+        "GpuT1Error",
+        "GpuT1Panels",
+        "LotSettlement",
+        "NavAccountConfig",
+        "NavAccountOutput",
+        "NavMode",
+        "NavSlippageModel",
+        "RebalanceSchedule",
+        "T1CostDecl",
+        "T1FreezeEvent",
+        "T1Nav",
+    }
     assert set(
         cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-portfolio/src/legacy"]
     ) == {

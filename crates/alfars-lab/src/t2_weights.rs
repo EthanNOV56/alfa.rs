@@ -26,14 +26,15 @@ use alfars_data::legacy::research::{
     LegacyResearchEnvExt, MarketTradableState, ParticipationState, StateBenchmark,
 };
 use alfars_data::storage::sources::tushare::source::TushareProduct;
-use alfars_executor::research::{NavMode, T1CostDecl, t1_nav};
-use alfars_executor::{
-    ExecutionBenchmark, FixedBooksizeAdditive, LotRoundingPolicy, MatrixCostDecl, NavAccountConfig,
-    NavSlippageModel, NoExecutionReason, OrderExecutionModel, RebalanceSchedule, SizingPolicy,
-    TradableState, WeightRowState, run_nav_account_weights,
-    serial_matrix_signed_factor_writeoff_with_schedule_and_skip,
+use alfars_executor::legacy::serial_matrix::{
+    ExecutionBenchmark, FixedBooksizeAdditive, NoExecutionReason, OrderExecutionModel,
+    SizingPolicy, WeightRowState, serial_matrix_signed_factor_writeoff_with_schedule_and_skip,
     serial_matrix_signed_general_writeoff, serial_matrix_t2_with_cost_schedule_and_skip,
     serial_matrix_t2_with_cost_schedule_gross_and_skip,
+};
+use alfars_executor::{
+    LotRoundingPolicy, MatrixCostDecl, NavAccountConfig, NavMode, NavSlippageModel,
+    RebalanceSchedule, T1CostDecl, TradableState, run_nav_account_weights, t1_nav,
 };
 
 use super::AlfarsLab;

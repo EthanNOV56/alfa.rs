@@ -6,34 +6,93 @@
 //! a fixed asset summation order for bitwise determinism. Continuous shares
 //! (lot/cash accounting lives in `account_matrix.rs`); emits `ret`/`pnl`/`turnover`.
 
-use sha2::{Digest, Sha256};
-
+use crate::cost::{FactorCostProfile, MatrixCostDecl};
 use crate::error::ExecError;
-use crate::research::T1CostDecl;
+use crate::nav_account::RebalanceSchedule;
+use crate::tradability::TradableState;
 use alfars_contracts::domain_ids::expr::FactorDirection;
-use alfars_core::ids::InstrumentId;
+use alfars_core::codec::canonical_json::Sha256Sink;
+use alfars_core::ids::{InstrumentId, Sha256Hex};
 use alfars_core::time::{DateRange, TradingDate};
 use alfars_data::legacy::research::{
     CalendarAnnualization, DailyShareScale, DailyTradableState, MarketTradableState,
     ParticipationState, ShareExchangeSnapshot, StablePanelVersion, StablePriceBasis,
     VersionedPanelInput,
 };
-use alfars_expr::legacy::qcut::{
-    FactorFormationPolicy, FactorWeightMatrix, FactorWeightSubject, QcutLabelId, QcutLabels,
-};
 
-#[path = "controlled_session.rs"]
+struct SerialDigestTag;
+
+/// Wire-identical mirror of `alfars_expr::legacy::qcut::QcutRankMethod`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ExecutorQcutRankMethod {
+    AverageRankAlpha,
+}
+
+/// Wire-identical mirror of `alfars_expr::legacy::qcut::QcutRule`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorQcutRule {
+    pub bins: usize,
+    pub rank_method: ExecutorQcutRankMethod,
+    pub rule_version: String,
+}
+
+/// Wire-identical mirror of `alfars_expr::legacy::qcut::FactorFormationPolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ExecutorFormationPolicy {
+    LeadingUnavailablePrefixThenFail,
+}
+
+/// Wire-identical mirror of `alfars_expr::legacy::qcut::QcutLabelId`.
+/// Preserves bit-exact JSON bytes and SHA-256 fingerprints in `SignedFactorWeightProvenance`
+/// and `SerialFactorResult`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorQcutLabelId {
+    pub carrier_schema_version: String,
+    pub rule: ExecutorQcutRule,
+    pub payload_fingerprint: String,
+}
+
+/// Mirror of `alfars_expr::legacy::qcut::FactorWeightSubject`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ExecutorWeightSubject {
+    Layer { bin: u32 },
+    LongShort,
+}
+
+/// Borrowed carrier replacing `&alfars_expr::legacy::qcut::FactorWeightMatrix`.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecutorWeightMatrixView<'a> {
+    pub dates: &'a [TradingDate],
+    pub instruments: &'a [InstrumentId],
+    pub weights: &'a [f64],
+    pub subject: ExecutorWeightSubject,
+    pub factor_fingerprint: &'a str,
+    pub qcut_label_fingerprint: &'a str,
+    pub payload_fingerprint: &'a str,
+}
+
+/// Borrowed provenance carrier replacing `&alfars_expr::legacy::qcut::QcutLabels`.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecutorQcutProvenanceView<'a> {
+    pub qcut_label_ref: &'a ExecutorQcutLabelId,
+    pub direction: FactorDirection,
+    pub factor_instance: &'a str,
+    pub factor_value_version_seq: usize,
+    pub factor_value_panel_fingerprint: &'a str,
+    pub factor_input_panel_version: &'a StablePanelVersion,
+}
+
 mod controlled_session;
 use controlled_session::ControlledCarry;
 pub use controlled_session::{
     ControlledChunkBudget, ControlledChunkInput, ControlledMatrixSession,
 };
 
-#[path = "controlled_exchange.rs"]
 mod controlled_exchange;
 use controlled_exchange::ControlledExchangeRuntime;
 
-#[path = "share_exchange.rs"]
 mod share_exchange;
 pub use share_exchange::allocation_required as share_exchange_allocation_required;
 #[cfg(test)]
@@ -44,12 +103,10 @@ pub use share_exchange::{
     validate_corporate_action_visibility,
 };
 
-#[path = "share_exchange_result.rs"]
 mod share_exchange_result;
 pub use share_exchange_result::{ShareExchangeEvidence, ShareExchangePriceObservation};
 
 #[cfg(test)]
-#[path = "share_exchange_result_tests.rs"]
 mod share_exchange_result_tests;
 
 /// ε denominator floor (design spec (cr-071-accept)): absolute
@@ -61,33 +118,6 @@ pub const DEFAULT_EPSILON: f64 = 1e-8;
 /// ΣW = 1 assembly tolerance (design spec (cr-071-accept)):
 /// relative 1e-6 against the target 1 (E-8/I-65).
 pub const SIGMA_W_REL_TOL: f64 = 1e-6;
-
-/// `MatrixCostDecl` is NOT a new type — an alias of the landed `T1CostDecl`
-/// (design spec (cr-071-accept), E-7): proportional rates on
-/// executed notional, bilateral, additively merged, always ≥ 0, deducted
-/// from PnL in the rebalance period.
-pub type MatrixCostDecl = T1CostDecl;
-
-/// Closed cost identity for the standardized single-factor backtest.  The
-/// general `MatrixCostDecl` remains available to internal stress/strategy
-/// callers; only this token is accepted by the strict FactorBacktest route.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum FactorCostProfile {
-    AlphaBaseline,
-}
-
-impl FactorCostProfile {
-    pub fn resolve(self) -> MatrixCostDecl {
-        match self {
-            Self::AlphaBaseline => MatrixCostDecl {
-                buy_fee: 0.0005,
-                sell_fee: 0.0015,
-                buy_slippage: 0.001,
-                sell_slippage: 0.001,
-            },
-        }
-    }
-}
 
 pub use alfars_contracts::legacy::exec_decls::{
     ExecutionBenchmark, OrderExecutionModel, SerialLocalTimeOfDay as LocalTimeOfDay, SizingPolicy,
@@ -124,46 +154,6 @@ impl TradingConstraints {
             delisting: DelistingPolicy::FailClosedLivePosition,
         }
     }
-}
-
-/// Discrete tradable state supplied directly by the data layer (E-4/I-53):
-/// missing = Err, never filled, never defaults to `Normal`. The executor
-/// is FORBIDDEN from any price-equality comparison against limit prices
-/// — `LimitUp`/`LimitDown` are judged by the data layer at
-/// execution-event-synchronous prices. States serve execution determination
-/// only (W was decided at T−1), never decision lookahead (E-12/I-63).
-/// Phase One carries `Delisted` only as a fail-closed terminal state: exact
-/// zero position and target may continue as zero; any live position or
-/// nonzero target errors. Settlement remains deferred under DEBT-084.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum TradableState {
-    Normal,
-    Suspended,
-    LimitUp,
-    LimitDown,
-    OutsideParticipation,
-    Delisted,
-}
-
-/// Weight-matrix reading declaration (E-5), shared by T2/T3:
-/// - `Daily` (default): every row is a rebalance day, INCLUDING day 0;
-///   repeated rows = daily full rebalance to target including drift-return
-///   trades with costs charged (a deliberate alignment with the T1
-///   weight-space approximation).
-/// - `Sparse { threshold }`: intermittent holding — act only on days where
-///   the weight row changes or the estimated one-sided turnover
-///   `est[t] = Σ_i |W[t][i] − holding_w[t][i]| / 2 ≥ threshold` (holdings
-///   re-marked at sizing_price, algo:research-cv#A-16; design spec
-///   2026-08-19 (cr-071-accept)); the first day has no previous row and
-///   always executes. Positions drift naturally between action days.
-///   Enabling `Sparse` must be declared (tiers §2).
-#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
-pub enum RebalanceSchedule {
-    #[default]
-    Daily,
-    Sparse {
-        threshold: f64,
-    },
 }
 
 /// T2 kernel output (I-67): three series of length n. `ret` = daily return
@@ -264,10 +254,10 @@ pub struct SignedFactorWeightProvenance {
     pub factor_value_panel_fingerprint: String,
     pub factor_input_panel_version: StablePanelVersion,
     pub direction: FactorDirection,
-    pub qcut_label_ref: QcutLabelId,
+    pub qcut_label_ref: ExecutorQcutLabelId,
     pub signed_panel_fingerprint: String,
     pub lag: FactorLag,
-    pub formation_policy: FactorFormationPolicy,
+    pub formation_policy: ExecutorFormationPolicy,
     pub row_state_fingerprint: String,
     pub execution_weight_axes_fingerprint: String,
     pub execution_weight_payload_fingerprint: String,
@@ -585,7 +575,7 @@ pub struct SerialFactorResult {
     pub measurement: MeasurementMask,
     pub annualization: CalendarAnnualization,
     pub input_versions: SerialInputVersions,
-    pub qcut_label_ref: QcutLabelId,
+    pub qcut_label_ref: ExecutorQcutLabelId,
     pub execution_declaration_fingerprint: String,
     pub max_task_allocation_bytes: u64,
     pub normalized_wealth: Vec<f64>,
@@ -1092,106 +1082,12 @@ pub fn serial_matrix_signed_factor(
 }
 
 /// Explicit-weights research route: a held position on a Delisted cell is
-/// written off to zero at its last real mark (no cash, no fill, no fees).
-/// Strict T2 retains FailClosedLivePosition.
-#[allow(clippy::too_many_arguments)]
-pub fn serial_matrix_signed_factor_writeoff(
-    w: &[f64],
-    row_states: &[WeightRowState],
-    close: &[f64],
-    execution_price: &[f64],
-    tradable_state: &[TradableState],
-    n: usize,
-    n_assets: usize,
-    cost: &MatrixCostDecl,
-    caliber: FixedBooksizeAdditive,
-) -> Result<SignedFactorKernelOutput, ExecError> {
-    serial_matrix_signed_factor_impl(
-        w,
-        row_states,
-        close,
-        execution_price,
-        tradable_state,
-        n,
-        n_assets,
-        cost,
-        None,
-        &RebalanceSchedule::Daily,
-        caliber,
-        None,
-        true,
-    )
-}
-
-/// Explicit-weights signed factor route with an optional per-day PIT cost schedule.
-#[allow(clippy::too_many_arguments)]
-pub fn serial_matrix_signed_factor_writeoff_with_cost_schedule(
-    w: &[f64],
-    row_states: &[WeightRowState],
-    close: &[f64],
-    execution_price: &[f64],
-    tradable_state: &[TradableState],
-    n: usize,
-    n_assets: usize,
-    cost: &MatrixCostDecl,
-    daily_costs: Option<&[MatrixCostDecl]>,
-    caliber: FixedBooksizeAdditive,
-) -> Result<SignedFactorKernelOutput, ExecError> {
-    serial_matrix_signed_factor_impl(
-        w,
-        row_states,
-        close,
-        execution_price,
-        tradable_state,
-        n,
-        n_assets,
-        cost,
-        daily_costs,
-        &RebalanceSchedule::Daily,
-        caliber,
-        None,
-        true,
-    )
-}
-
-/// Explicit-weights signed factor route with an optional per-day PIT cost schedule
-/// and an explicit `RebalanceSchedule` (`Daily` or `Sparse { threshold }`).
-#[allow(clippy::too_many_arguments)]
-pub fn serial_matrix_signed_factor_writeoff_with_schedule(
-    w: &[f64],
-    row_states: &[WeightRowState],
-    close: &[f64],
-    execution_price: &[f64],
-    tradable_state: &[TradableState],
-    n: usize,
-    n_assets: usize,
-    cost: &MatrixCostDecl,
-    daily_costs: Option<&[MatrixCostDecl]>,
-    schedule: &RebalanceSchedule,
-    caliber: FixedBooksizeAdditive,
-) -> Result<SignedFactorKernelOutput, ExecError> {
-    serial_matrix_signed_factor_core(
-        w,
-        row_states,
-        close,
-        execution_price,
-        tradable_state,
-        n,
-        n_assets,
-        cost,
-        daily_costs,
-        schedule,
-        caliber,
-        None,
-        true,
-        true,
-        None,
-    )
-}
-
 /// Explicit-weights strict signed factor route with optional per-day PIT cost schedule,
 /// `RebalanceSchedule`, and `skip_rebalance` cadence mask (AF-118).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy T2 signed-factor writeoff kernel signature"
+)]
 pub fn serial_matrix_signed_factor_writeoff_with_schedule_and_skip(
     w: &[f64],
     row_states: &[WeightRowState],
@@ -1879,20 +1775,11 @@ fn serial_matrix_signed_factor_core(
 }
 
 fn exec_hash<T: serde::Serialize>(value: &T) -> Result<String, ExecError> {
-    struct Writer(Sha256);
-    impl std::io::Write for Writer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = Writer(Sha256::new());
-    serde_json::to_writer(&mut writer, value)
+    let mut sink = Sha256Sink::new();
+    serde_json::to_writer(&mut sink, value)
         .map_err(|error| ExecError::Internal(format!("serial factor serialization: {error}")))?;
-    Ok(format!("{:x}", writer.0.finalize()))
+    let (_, digest) = sink.finish();
+    Ok(Sha256Hex::<SerialDigestTag>::from_bytes(digest).into_inner())
 }
 
 fn exec_vec<T>(capacity: usize, name: &str) -> Result<Vec<T>, ExecError> {
@@ -2200,12 +2087,15 @@ fn summarize_participation_frame(
 
 /// Strict CPU T2 factor route. The accepted B13 serial recurrence is reused;
 /// this wrapper supplies the versioned, signed-factor and evidence contract.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy strict T2 factor runner entrypoint"
+)]
 pub fn run_serial_matrix(
     market: &SerialMarketInputs,
-    weights: &FactorWeightMatrix,
+    weights: &ExecutorWeightMatrixView<'_>,
     weight_execution: &FactorWeightExecution,
-    qcut_labels: &QcutLabels,
+    qcut_provenance: &ExecutorQcutProvenanceView<'_>,
     tradable: &DailyTradableState,
     annualization: &CalendarAnnualization,
     execution: &OrderExecutionModel,
@@ -2221,7 +2111,7 @@ pub fn run_serial_matrix(
         market,
         weights,
         weight_execution,
-        qcut_labels,
+        qcut_provenance,
         tradable,
         annualization,
         execution,
@@ -2237,12 +2127,15 @@ pub fn run_serial_matrix(
 }
 
 /// Explicit whole-run T2 conversion route. T1 and the v1 entry are unchanged.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy strict T2 share-exchange runner entrypoint"
+)]
 pub fn run_serial_matrix_share_exchange(
     market: &SerialMarketInputs,
-    weights: &FactorWeightMatrix,
+    weights: &ExecutorWeightMatrixView<'_>,
     weight_execution: &FactorWeightExecution,
-    qcut_labels: &QcutLabels,
+    qcut_provenance: &ExecutorQcutProvenanceView<'_>,
     tradable: &DailyTradableState,
     annualization: &CalendarAnnualization,
     execution: &OrderExecutionModel,
@@ -2260,7 +2153,7 @@ pub fn run_serial_matrix_share_exchange(
         market,
         weights,
         weight_execution,
-        qcut_labels,
+        qcut_provenance,
         tradable,
         annualization,
         execution,
@@ -2275,12 +2168,15 @@ pub fn run_serial_matrix_share_exchange(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy strict T2 runner implementation"
+)]
 fn run_serial_matrix_impl(
     market: &SerialMarketInputs,
-    weights: &FactorWeightMatrix,
+    weights: &ExecutorWeightMatrixView<'_>,
     weight_execution: &FactorWeightExecution,
-    qcut_labels: &QcutLabels,
+    qcut_provenance: &ExecutorQcutProvenanceView<'_>,
     tradable: &DailyTradableState,
     annualization: &CalendarAnnualization,
     execution: &OrderExecutionModel,
@@ -2310,7 +2206,7 @@ fn run_serial_matrix_impl(
             "serial factor V1 requires canonical daily VWAP, continuous sizing, strict constraints, and Daily schedule".into(),
         ));
     }
-    execution.validate()?;
+    execution.validate().map_err(ExecError::Internal)?;
     let (caliber, participation_caliber) = match exposure {
         SerialExposureDecl::SignedFactor {
             caliber,
@@ -2326,10 +2222,7 @@ fn run_serial_matrix_impl(
             "serial factor capacity booksize and participation cap must be finite positive".into(),
         ));
     }
-    weights
-        .validate_integrity()
-        .map_err(|error| ExecError::Internal(format!("factor weight matrix invalid: {error:?}")))?;
-    if weights.subject != FactorWeightSubject::LongShort
+    if weights.subject != ExecutorWeightSubject::LongShort
         || weights.payload_fingerprint != weight_execution.provenance.signed_panel_fingerprint
         || weights.factor_fingerprint != weight_execution.provenance.factor_instance
         || weights.qcut_label_fingerprint
@@ -2355,7 +2248,7 @@ fn run_serial_matrix_impl(
     weight_execution.validate_integrity()?;
     if weight_execution.provenance.lag != FactorLag::OneSession
         || weight_execution.provenance.formation_policy
-            != FactorFormationPolicy::LeadingUnavailablePrefixThenFail
+            != ExecutorFormationPolicy::LeadingUnavailablePrefixThenFail
         || weight_execution.provenance.weight_rule_version
             != "signed-top-bottom-from-lagged-factor.v1"
     {
@@ -2363,23 +2256,23 @@ fn run_serial_matrix_impl(
             "unsupported signed-factor weight declaration".into(),
         ));
     }
-    let expected_qcut_ref = qcut_labels.as_id();
+    let expected_qcut_ref = qcut_provenance.qcut_label_ref.clone();
     if weight_execution.provenance.qcut_label_ref != expected_qcut_ref
-        || weight_execution.provenance.direction != qcut_labels.direction
-        || weight_execution.provenance.factor_instance != qcut_labels.factor_instance
+        || weight_execution.provenance.direction != qcut_provenance.direction
+        || weight_execution.provenance.factor_instance != qcut_provenance.factor_instance
         || weight_execution.provenance.factor_value_version_seq
-            != qcut_labels.factor_value_version_seq
+            != qcut_provenance.factor_value_version_seq
         || weight_execution.provenance.factor_value_panel_fingerprint
-            != qcut_labels.factor_value_panel_fingerprint
+            != qcut_provenance.factor_value_panel_fingerprint
         || weight_execution.provenance.factor_input_panel_version
-            != qcut_labels.factor_input_panel_version
+            != *qcut_provenance.factor_input_panel_version
     {
         return Err(ExecError::Internal(
             "signed weights do not match the supplied qcut/factor provenance".into(),
         ));
     }
-    let dates = weights.dates.as_slice();
-    let instruments = weights.instruments.as_slice();
+    let dates = weights.dates;
+    let instruments = weights.instruments;
     let cells = dates
         .len()
         .checked_mul(instruments.len())
@@ -2510,7 +2403,7 @@ fn run_serial_matrix_impl(
                 }
             }
             let output = serial_matrix_signed_factor_share_exchange(
-                &weights.weights,
+                weights.weights,
                 &weight_execution.row_states,
                 close,
                 execution_price,
@@ -2537,7 +2430,7 @@ fn run_serial_matrix_impl(
             )
         } else {
             let kernel = serial_matrix_signed_factor(
-                &weights.weights,
+                weights.weights,
                 &weight_execution.row_states,
                 close,
                 execution_price,
@@ -3024,7 +2917,7 @@ impl ControlledMatrixTrace {
 // The original uninterrupted entry is retained solely as the regression anchor.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn serial_matrix_controlled(
+fn serial_matrix_controlled(
     close: &[f64],
     execution_price: &[f64],
     tradable_state: &[TradableState],
@@ -3126,53 +3019,11 @@ fn controlled_matrix_core(
     Ok((out, trace))
 }
 
-/// Long-only T2 kernel with an optional per-day PIT cost schedule.
-#[allow(clippy::too_many_arguments)]
-pub fn serial_matrix_t2_with_cost_schedule(
-    w: &[f64],
-    close: &[f64],
-    sizing_price: Option<&[f64]>,
-    execution_price: &[f64],
-    tradable_state: &[TradableState],
-    n: usize,
-    n_assets: usize,
-    cost: &MatrixCostDecl,
-    daily_costs: Option<&[MatrixCostDecl]>,
-    execution: &OrderExecutionModel,
-    schedule: &RebalanceSchedule,
-    warmup_days: usize,
-    epsilon: f64,
-    sigma_w_waiver: bool,
-    same_day_execution_declared: bool,
-) -> Result<SerialMatrixOutput, ExecError> {
-    serial_matrix_t2_core(
-        w,
-        close,
-        sizing_price,
-        execution_price,
-        tradable_state,
-        n,
-        n_assets,
-        cost,
-        daily_costs,
-        execution,
-        schedule,
-        warmup_days,
-        epsilon,
-        sigma_w_waiver,
-        same_day_execution_declared,
-        1.0,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-}
-
 /// Long-only T2 kernel with optional per-day PIT cost schedule and `skip_rebalance` mask (AF-118).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy T2 long-only kernel signature"
+)]
 pub fn serial_matrix_t2_with_cost_schedule_and_skip(
     w: &[f64],
     close: &[f64],
@@ -3217,49 +3068,12 @@ pub fn serial_matrix_t2_with_cost_schedule_and_skip(
     )
 }
 
-/// Single-pass long-only T2 kernel emitting exact gross and net series
-/// simultaneously (CR-206 `D-4`, `pub` internal seam).
-#[allow(clippy::too_many_arguments)]
-pub fn serial_matrix_t2_with_cost_schedule_gross(
-    w: &[f64],
-    close: &[f64],
-    sizing_price: Option<&[f64]>,
-    execution_price: &[f64],
-    tradable_state: &[TradableState],
-    n: usize,
-    n_assets: usize,
-    cost: &MatrixCostDecl,
-    daily_costs: Option<&[MatrixCostDecl]>,
-    execution: &OrderExecutionModel,
-    schedule: &RebalanceSchedule,
-    warmup_days: usize,
-    epsilon: f64,
-    sigma_w_waiver: bool,
-    same_day_execution_declared: bool,
-) -> Result<SerialMatrixGrossNetOutput, ExecError> {
-    serial_matrix_t2_with_cost_schedule_gross_and_skip(
-        w,
-        close,
-        sizing_price,
-        execution_price,
-        tradable_state,
-        n,
-        n_assets,
-        cost,
-        daily_costs,
-        execution,
-        schedule,
-        warmup_days,
-        epsilon,
-        sigma_w_waiver,
-        same_day_execution_declared,
-        None,
-    )
-}
-
 /// Single-pass long-only T2 kernel emitting exact gross and net series simultaneously,
 /// with optional `skip_rebalance` cadence mask (AF-118).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy T2 gross+net kernel signature"
+)]
 pub fn serial_matrix_t2_with_cost_schedule_gross_and_skip(
     w: &[f64],
     close: &[f64],
@@ -3424,7 +3238,7 @@ fn serial_matrix_t2_core(
             tradable_state.len()
         )));
     }
-    execution.validate()?;
+    execution.validate().map_err(ExecError::Internal)?;
     let continuous = matches!(execution.sizing, SizingPolicy::ContinuousSizing);
     let sizing_price = match (continuous, sizing_price) {
         (false, Some(s)) => {

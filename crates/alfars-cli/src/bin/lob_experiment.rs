@@ -1,10 +1,9 @@
 //! Opt-in real-corpus experiment governed by CR-187/188 and algo/lob-experiment.
 
+use alfars_cli::lob_archive::{ReadLimits, inventory_archive, read_case};
 use alfars_core::time::Date;
-use alfars_data::legacy::execution::lob_experiment::{
-    CaseSelection, MemberEvidence, ReadLimits, inventory_archive, read_case,
-};
-use alfars_executor::lob_experiment::{
+use alfars_executor::legacy::lob_experiment::corpus::{CaseSelection, MemberEvidence};
+use alfars_executor::legacy::lob_experiment::{
     COMMAND_SELECTION, CaseReport, ExperimentLimits, PROFILE_ID, run_case,
 };
 use serde::Serialize;

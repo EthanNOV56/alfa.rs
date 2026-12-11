@@ -832,19 +832,19 @@ mod tests {
             expected_direction: FactorDirection::Long,
             bins: 5,
             engine: FactorBacktestEngine::CpuSerialT2,
-            exposure: alfars_executor::SerialExposureDecl::SignedFactor {
-                caliber: alfars_executor::FixedBooksizeAdditive {
+            exposure: alfars_executor::legacy::serial_matrix::SerialExposureDecl::SignedFactor {
+                caliber: alfars_executor::legacy::serial_matrix::FixedBooksizeAdditive {
                     booksize: 1_000_000.0,
                 },
                 participation_caliber:
-                    alfars_executor::ParticipationCaliber::ResearchAdjustedNotionalOverRawCnyAmount,
+                    alfars_executor::legacy::serial_matrix::ParticipationCaliber::ResearchAdjustedNotionalOverRawCnyAmount,
             },
-            lag: alfars_executor::FactorLag::OneSession,
-            order_execution_model: alfars_executor::OrderExecutionModel {
-                benchmark: alfars_executor::ExecutionBenchmark::CanonicalDailyVwap,
-                sizing: alfars_executor::SizingPolicy::ContinuousSizing,
+            lag: alfars_executor::legacy::serial_matrix::FactorLag::OneSession,
+            order_execution_model: alfars_executor::legacy::serial_matrix::OrderExecutionModel {
+                benchmark: alfars_executor::legacy::serial_matrix::ExecutionBenchmark::CanonicalDailyVwap,
+                sizing: alfars_executor::legacy::serial_matrix::SizingPolicy::ContinuousSizing,
             },
-            trading_constraints: alfars_executor::TradingConstraints::strict_factor(),
+            trading_constraints: alfars_executor::legacy::serial_matrix::TradingConstraints::strict_factor(),
             schedule: alfars_executor::RebalanceSchedule::Daily,
             formation_policy:
                 alfars_expr::legacy::qcut::FactorFormationPolicy::LeadingUnavailablePrefixThenFail,

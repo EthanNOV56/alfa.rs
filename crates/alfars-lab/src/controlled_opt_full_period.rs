@@ -1217,7 +1217,7 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
             opening.push(chunk.trace.opening_value[local]);
             out.nav
                 .push(out.nav[t - 1] * (1.0 + chunk.output.ret[local]));
-            let gross = if opening[t] < alfars_executor::serial_matrix::DEFAULT_EPSILON {
+            let gross = if opening[t] < alfars_executor::legacy::serial_matrix::DEFAULT_EPSILON {
                 0.0
             } else {
                 out.gross_pnl[t] / opening[t]

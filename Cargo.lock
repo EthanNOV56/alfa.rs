@@ -105,7 +105,9 @@ dependencies = [
  "anyhow",
  "arrow",
  "chrono",
+ "csv",
  "dotenv",
+ "encoding_rs",
  "parquet",
  "reqwest",
  "serde",
@@ -231,26 +233,14 @@ dependencies = [
 name = "alfars-executor"
 version = "0.5.0"
 dependencies = [
- "ahash",
  "alfars-contracts",
  "alfars-core",
  "alfars-data",
- "alfars-expr",
  "alfars-portfolio",
- "approx",
  "chrono",
  "cudarc",
- "ndarray",
- "num-bigint",
- "num-integer",
- "num-traits",
- "parquet",
- "proptest",
- "rand 0.8.7",
- "rayon",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
 ]
 

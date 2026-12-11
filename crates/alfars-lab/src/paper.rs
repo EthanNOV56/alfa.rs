@@ -10,10 +10,10 @@ use alfars_core::ids::{DataVersion, InstrumentId};
 use alfars_core::time::{DateRange, FrozenClock, Timestamp};
 use alfars_executor::account::AccountId;
 use alfars_executor::cost::CostModelId;
-use alfars_executor::matching::MatchingDecl;
-use alfars_executor::{
-    ExecCtx, ExecSession, ExecSessionId, Fill, FillStatus, IdempotencyKey, MarketBar,
+use alfars_executor::legacy::matching::{
+    ExecCtx, ExecSession, ExecSessionId, IdempotencyKey, MarketBar, MatchingDecl,
 };
+use alfars_executor::{Fill, FillStatus};
 use alfars_portfolio::{PositionSemantics, PriceTiming, SemanticsKind, TargetPosition};
 
 /// Plan artifact reference (opaque; frozen seam type, lab-surface §1.8).
@@ -72,7 +72,6 @@ impl PaperSession {
             MatchingDecl::default_bar(),
             CostModelId(0),
             &FrozenClock::new(at),
-            None,
         );
         exec.account.seed_cash(capital);
         Self {
@@ -223,7 +222,7 @@ impl PaperSession {
                 let decl = self.tick_decl.clone().ok_or_else(|| {
                     LabError::Internal("tick matching decl missing after injection".into())
                 })?;
-                let mut engine = alfars_executor::matching::MatchEngine::new(decl);
+                let mut engine = alfars_executor::legacy::matching::MatchEngine::new(decl);
                 // Execution watermark = end of the plan window (the plan's
                 // decision instant is window start; the session executes
                 // over the whole window, cr-052 I-42).
@@ -237,8 +236,8 @@ impl PaperSession {
                     zone: ctx.zone.clone(),
                 };
                 let report = engine.match_point(
-                    &alfars_executor::matching::MatchInput::Tick(
-                        alfars_executor::matching::TickFeedView { stream },
+                    &alfars_executor::legacy::matching::MatchInput::Tick(
+                        alfars_executor::legacy::matching::TickFeedView { stream },
                     ),
                     &tick_ctx,
                     &targets,
@@ -746,17 +745,17 @@ mod lane5_tests {
             )
             .expect("replay");
         let mut decl = MatchingDecl::default_bar();
-        decl.mode = alfars_executor::matching::MatchMode::TickLob;
-        decl.sessions = alfars_executor::matching::SessionDecl {
+        decl.mode = alfars_executor::legacy::matching::MatchMode::TickLob;
+        decl.sessions = alfars_executor::legacy::matching::SessionDecl {
             market: "CN".to_string(),
             continuous: vec![
                 (
-                    alfars_executor::matching::LocalTimeOfDay::from_hms(9, 30, 0),
-                    alfars_executor::matching::LocalTimeOfDay::from_hms(11, 30, 0),
+                    alfars_executor::legacy::matching::LocalTimeOfDay::from_hms(9, 30, 0),
+                    alfars_executor::legacy::matching::LocalTimeOfDay::from_hms(11, 30, 0),
                 ),
                 (
-                    alfars_executor::matching::LocalTimeOfDay::from_hms(13, 0, 0),
-                    alfars_executor::matching::LocalTimeOfDay::from_hms(14, 57, 0),
+                    alfars_executor::legacy::matching::LocalTimeOfDay::from_hms(13, 0, 0),
+                    alfars_executor::legacy::matching::LocalTimeOfDay::from_hms(14, 57, 0),
                 ),
             ],
         };
@@ -869,7 +868,7 @@ mod lane5_tests {
 
     fn tick_decl() -> MatchingDecl {
         let mut d = MatchingDecl::default_bar();
-        d.mode = alfars_executor::matching::MatchMode::TickLob;
+        d.mode = alfars_executor::legacy::matching::MatchMode::TickLob;
         d
     }
 
@@ -945,7 +944,7 @@ mod lane5_tests {
             panic!("trade filter yields trades only");
         };
         assert_eq!(
-            tick.price / alfars_executor::matching::TICK_SCALE as f64,
+            tick.price / alfars_executor::legacy::matching::TICK_SCALE as f64,
             6.74,
             "event face: last print <= water still yields the 11:00 print"
         );

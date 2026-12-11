@@ -2,7 +2,7 @@
 use super::*;
 use alfars_book::{ClarabelSolverDeclaration, LongOnlyControls};
 use alfars_core::time::{ResearchCtx, Timestamp, VisibilityCtx};
-use alfars_executor::serial_matrix::{
+use alfars_executor::legacy::serial_matrix::{
     ControlledChunkBudget, ControlledChunkInput, ControlledMatrixSession,
 };
 use alfars_risk::{DailyStyleDeclaration, LedoitWolfDeclaration};

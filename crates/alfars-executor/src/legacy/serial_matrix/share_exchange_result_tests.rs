@@ -2,11 +2,57 @@
 use super::*;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::Date;
-use alfars_data::PanelCore;
 use alfars_data::legacy::research::share_scale_testkit::{BUDGET, Fixture, fixture};
-use alfars_expr::legacy::qcut::{factor_qcut_labels_from_panel, signed_top_bottom_weights};
 
-fn weights(f: &Fixture, reverse: bool) -> (FactorWeightMatrix, FactorWeightExecution, QcutLabels) {
+struct OwnedTestWeights {
+    dates: Vec<TradingDate>,
+    instruments: Vec<InstrumentId>,
+    weights: Vec<f64>,
+    factor_fingerprint: String,
+    qcut_label_fingerprint: String,
+    payload_fingerprint: String,
+}
+
+impl OwnedTestWeights {
+    fn view(&self) -> ExecutorWeightMatrixView<'_> {
+        ExecutorWeightMatrixView {
+            dates: &self.dates,
+            instruments: &self.instruments,
+            weights: &self.weights,
+            subject: ExecutorWeightSubject::LongShort,
+            factor_fingerprint: &self.factor_fingerprint,
+            qcut_label_fingerprint: &self.qcut_label_fingerprint,
+            payload_fingerprint: &self.payload_fingerprint,
+        }
+    }
+}
+
+struct OwnedTestProvenance {
+    qcut_label_ref: ExecutorQcutLabelId,
+    direction: FactorDirection,
+    factor_instance: String,
+    factor_value_version_seq: usize,
+    factor_value_panel_fingerprint: String,
+    factor_input_panel_version: StablePanelVersion,
+}
+
+impl OwnedTestProvenance {
+    fn view(&self) -> ExecutorQcutProvenanceView<'_> {
+        ExecutorQcutProvenanceView {
+            qcut_label_ref: &self.qcut_label_ref,
+            direction: self.direction,
+            factor_instance: &self.factor_instance,
+            factor_value_version_seq: self.factor_value_version_seq,
+            factor_value_panel_fingerprint: &self.factor_value_panel_fingerprint,
+            factor_input_panel_version: &self.factor_input_panel_version,
+        }
+    }
+}
+
+fn weights(
+    f: &Fixture,
+    reverse: bool,
+) -> (OwnedTestWeights, FactorWeightExecution, OwnedTestProvenance) {
     let n = f.scale.instruments().len();
     let dates = f.scale.dates();
     let raw = f.raw_close.core.channel_values(0).unwrap();
@@ -20,39 +66,53 @@ fn weights(f: &Fixture, reverse: bool) -> (FactorWeightMatrix, FactorWeightExecu
         }
     }
     missing[n..].clone_from_slice(&gaps[..gaps.len() - n]);
-    let factor = PanelCore::try_new(
-        1,
-        dates.to_vec(),
-        f.scale.instruments().to_vec(),
-        values,
-        missing,
-    )
-    .unwrap();
     let direction = if reverse {
         FactorDirection::Reverse
     } else {
         FactorDirection::Long
     };
-    let labels = factor_qcut_labels_from_panel(
-        &factor,
-        f.raw_close.version.clone(),
-        exec_hash(&(
-            if reverse {
-                "-lag(close,1)"
-            } else {
-                "lag(close,1)"
-            },
-            &f.raw_close.version,
-        ))
-        .unwrap(),
-        1,
-        f.raw_close.version.fingerprint.clone(),
-        direction,
-        2,
-        BUDGET as u64,
-    )
+    let factor_instance = exec_hash(&(
+        if reverse {
+            "-lag(close,1)"
+        } else {
+            "lag(close,1)"
+        },
+        &f.raw_close.version,
+    ))
     .unwrap();
-    let signed = signed_top_bottom_weights(&labels, BUDGET as u64).unwrap();
+    let mut signed_weights = vec![0.0; dates.len() * n];
+    for t in 1..dates.len() {
+        let row_start = t * n;
+        let mut valid: Vec<(usize, f64)> = (0..n)
+            .filter_map(|i| {
+                (missing[row_start + i].is_none() && values[row_start + i].is_finite())
+                    .then_some((i, values[row_start + i]))
+            })
+            .collect();
+        valid.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        if valid.len() >= 2 {
+            let mid = valid.len() / 2;
+            let low_w = -0.5 / mid as f64;
+            let high_w = 0.5 / (valid.len() - mid) as f64;
+            for &(i, _) in &valid[..mid] {
+                signed_weights[row_start + i] = low_w;
+            }
+            for &(i, _) in &valid[mid..] {
+                signed_weights[row_start + i] = high_w;
+            }
+        }
+    }
+    let qcut_payload_fp = exec_hash(&("test-qcut-v1", &factor_instance, direction)).unwrap();
+    let qcut_label_ref = ExecutorQcutLabelId {
+        carrier_schema_version: "qcut-labels.v1".into(),
+        rule: ExecutorQcutRule {
+            bins: 2,
+            rank_method: ExecutorQcutRankMethod::AverageRankAlpha,
+            rule_version: "average-rank-alpha.v1".into(),
+        },
+        payload_fingerprint: qcut_payload_fp.clone(),
+    };
+    let signed_payload_fp = exec_hash(&signed_weights).unwrap();
     let row_states = (0..dates.len())
         .map(|t| {
             if t == 0 {
@@ -63,18 +123,18 @@ fn weights(f: &Fixture, reverse: bool) -> (FactorWeightMatrix, FactorWeightExecu
         })
         .collect::<Vec<_>>();
     let mut provenance = SignedFactorWeightProvenance {
-        factor_instance: labels.factor_instance.clone(),
+        factor_instance: factor_instance.clone(),
         factor_value_version_seq: 1,
-        factor_value_panel_fingerprint: labels.factor_value_panel_fingerprint.clone(),
-        factor_input_panel_version: labels.factor_input_panel_version.clone(),
+        factor_value_panel_fingerprint: f.raw_close.version.fingerprint.clone(),
+        factor_input_panel_version: f.raw_close.version.clone(),
         direction,
-        qcut_label_ref: labels.as_id(),
-        signed_panel_fingerprint: signed.payload_fingerprint.clone(),
+        qcut_label_ref: qcut_label_ref.clone(),
+        signed_panel_fingerprint: signed_payload_fp.clone(),
         lag: FactorLag::OneSession,
-        formation_policy: labels.formation_policy,
+        formation_policy: ExecutorFormationPolicy::LeadingUnavailablePrefixThenFail,
         row_state_fingerprint: exec_hash(&row_states).unwrap(),
         execution_weight_axes_fingerprint: exec_hash(&(dates, f.scale.instruments())).unwrap(),
-        execution_weight_payload_fingerprint: exec_hash(&signed.weights).unwrap(),
+        execution_weight_payload_fingerprint: signed_payload_fp.clone(),
         weight_rule_version: "signed-top-bottom-from-lagged-factor.v1".into(),
         payload_fingerprint: String::new(),
     };
@@ -101,7 +161,23 @@ fn weights(f: &Fixture, reverse: bool) -> (FactorWeightMatrix, FactorWeightExecu
         payload_fingerprint: String::new(),
     };
     execution.payload_fingerprint = execution.computed_payload_fingerprint().unwrap();
-    (signed, execution, labels)
+    let owned_weights = OwnedTestWeights {
+        dates: dates.to_vec(),
+        instruments: f.scale.instruments().to_vec(),
+        weights: signed_weights,
+        factor_fingerprint: factor_instance.clone(),
+        qcut_label_fingerprint: qcut_payload_fp,
+        payload_fingerprint: signed_payload_fp,
+    };
+    let owned_prov = OwnedTestProvenance {
+        qcut_label_ref,
+        direction,
+        factor_instance,
+        factor_value_version_seq: 1,
+        factor_value_panel_fingerprint: f.raw_close.version.fingerprint.clone(),
+        factor_input_panel_version: f.raw_close.version.clone(),
+    };
+    (owned_weights, execution, owned_prov)
 }
 
 fn run(
@@ -111,6 +187,8 @@ fn run(
     budget: u64,
 ) -> Result<SerialFactorResult, ExecError> {
     let (weights, carrier, labels) = weights(f, reverse);
+    let weights_view = weights.view();
+    let labels_view = labels.view();
     let market = SerialMarketInputs {
         close: f.close.clone(),
         execution_price: f.execution.clone(),
@@ -120,9 +198,9 @@ fn run(
     if exchange {
         run_serial_matrix_share_exchange(
             &market,
-            &weights,
+            &weights_view,
             &carrier,
-            &labels,
+            &labels_view,
             &f.state,
             &f.annualization,
             &OrderExecutionModel {
@@ -146,9 +224,9 @@ fn run(
     } else {
         run_serial_matrix(
             &market,
-            &weights,
+            &weights_view,
             &carrier,
-            &labels,
+            &labels_view,
             &f.state,
             &f.annualization,
             &OrderExecutionModel {
@@ -431,18 +509,12 @@ fn t2_share_exchange_owner_reopen() {
     unhashed.payload_fingerprint.clear();
     assert_eq!(
         v1.computed_payload_fingerprint().unwrap(),
-        format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&unhashed).unwrap())
-        )
+        exec_hash(&unhashed).unwrap()
     );
     assert_eq!(v2.computed_payload_fingerprint().unwrap(), {
         let mut unhashed = v2.clone();
         unhashed.payload_fingerprint.clear();
-        format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&unhashed).unwrap())
-        )
+        exec_hash(&unhashed).unwrap()
     });
 }
 

@@ -51,7 +51,7 @@
 //! The setup asserts all three forms agree BITWISE on the fixture before
 //! timing anything.
 
-use alfars::executor::research::{NavMode, T1CostDecl, t1_nav_flat_bench};
+use alfars::executor::{NavMode, T1CostDecl, t1_nav_flat_core};
 use criterion::{Criterion, criterion_group, criterion_main};
 
 const N_ASSETS: usize = 4000;
@@ -557,15 +557,20 @@ fn check_parity(weights: &[f64], closes: &[f64], execs: &[f64], cost: &T1CostDec
         None,
     )
     .expect("reference kernel completes on the fixture");
-    let (nav, ret, n_events) = t1_nav_flat_bench(
+    let out = t1_nav_flat_core(
         weights,
         closes,
         execs,
         N_DAYS,
         N_ASSETS,
         cost,
+        1.0,
         NavMode::Compound,
-    );
+        None,
+        None,
+    )
+    .expect("t1_nav_flat_core completes on the fixture");
+    let (nav, ret, n_events) = (out.nav, out.ret, out.freeze_events.len());
     assert_eq!(
         ret, reference.ret,
         "kernel returns drifted from the scalar reference"
@@ -618,15 +623,19 @@ fn bench(c: &mut Criterion) {
             for bin in 0..N_BINS {
                 let scale = 1.0 + bin as f64 * 0.001;
                 let w: Vec<f64> = weights.iter().map(|x| x * scale).collect();
-                let out = t1_nav_flat_bench(
+                let out = t1_nav_flat_core(
                     std::hint::black_box(&w),
                     std::hint::black_box(&closes),
                     std::hint::black_box(&execs),
                     N_DAYS,
                     N_ASSETS,
                     &cost,
+                    1.0,
                     NavMode::Compound,
-                );
+                    None,
+                    None,
+                )
+                .expect("bench fixture valid");
                 let _ = std::hint::black_box(out);
             }
         })

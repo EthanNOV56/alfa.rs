@@ -24,9 +24,9 @@ pub struct ShareExchangeEvidence {
 
 type EvidenceEvent<'a> = (
     usize,
-    &'a [alfars_data::legacy::research::ShareExchangeTerms],
+    &'a [alfars_contracts::market::corporate_actions::ShareExchangeTerms],
     usize,
-    Option<&'a alfars_data::legacy::research::ShareExchangeTerms>,
+    Option<&'a alfars_contracts::market::corporate_actions::ShareExchangeTerms>,
     bool,
 );
 

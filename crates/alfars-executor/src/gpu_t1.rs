@@ -25,7 +25,7 @@ use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
 
-use crate::research::T1CostDecl;
+use crate::cost::T1CostDecl;
 
 /// Block width of the day kernel — matches the probe (256 threads) and the
 /// kernel's statically-sized `__shared__ double partial[256]`.
@@ -174,7 +174,10 @@ impl GpuT1 {
         if n == 0 || n_assets == 0 {
             return Err(GpuT1Error::Shape("empty panel axes (n/n_assets)".into()));
         }
-        if cells != n * n_assets {
+        let expected = n.checked_mul(n_assets).ok_or_else(|| {
+            GpuT1Error::Shape(format!("panel axes overflow (n={n}, n_assets={n_assets})"))
+        })?;
+        if cells != expected {
             return Err(GpuT1Error::Shape(format!(
                 "panel len {cells} != n × n_assets ({n} × {n_assets})"
             )));
@@ -284,7 +287,10 @@ impl GpuT1 {
         // 1:1 mapping of `KERNEL_SRC` t1_orig_day (4 pointers, 2 ints, 2
         // doubles) and the slices outlive the launch via cudarc's event
         // tracking.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "cudarc kernel launch FFI; argument types match KERNEL_SRC signature 1:1 and device slices outlive the stream launch"
+        )]
         unsafe { builder.launch(cfg) }
             .map_err(|e| GpuT1Error::Driver(format!("t1_orig_day launch failed: {e:?}")))?;
         self.stream
@@ -322,17 +328,13 @@ impl GpuT1 {
         // SAFETY: Same justification as the day-kernel launch: arguments map 1:1 to
         // `KERNEL_SRC` scale_f64 (2 pointers, 1 double, 1 long), and device buffers
         // outlive the launch via cudarc stream tracking.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "cudarc kernel launch FFI; argument types match KERNEL_SRC signature 1:1 and device slices outlive the stream launch"
+        )]
         unsafe { builder.launch(cfg) }
             .map_err(|e| GpuT1Error::Driver(format!("scale_f64 launch failed: {e:?}")))?;
         Ok(out)
-    }
-
-    /// Stream synchronization for bench timing points.
-    pub fn synchronize(&self) -> Result<(), GpuT1Error> {
-        self.stream
-            .synchronize()
-            .map_err(|e| GpuT1Error::Driver(format!("stream synchronize failed: {e:?}")))
     }
 }
 
@@ -345,23 +347,4 @@ pub fn compound_nav(ret: &[f64]) -> Vec<f64> {
         nav[t + 1] = nav[t] * (1.0 + r);
     }
     nav
-}
-
-/// One-shot original-T1 on GPU: context, upload, kernel, download; NAV
-/// compounded host-side from the return series. Mirrors the existing bench
-/// hook shape (`t1_nav_flat_bench` returns `(nav, ret, _)`); bench rows that
-/// time sub-steps use the granular API instead.
-pub fn gpu_t1_original(
-    weights: &[f64],
-    closes: &[f64],
-    execs: &[f64],
-    n: usize,
-    n_assets: usize,
-    cost: &T1CostDecl,
-) -> Result<(Vec<f64>, Vec<f64>), GpuT1Error> {
-    let gpu = GpuT1::new()?;
-    let panels = gpu.upload(weights, closes, execs, n, n_assets)?;
-    let ret = gpu.run_day_kernel(&panels, n, n_assets, cost)?;
-    let nav = compound_nav(&ret);
-    Ok((nav, ret))
 }

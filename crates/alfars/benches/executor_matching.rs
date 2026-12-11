@@ -1,6 +1,6 @@
 //! Executor matching surface micro-benchmark (`MatchingDecl` / `BarPathDecl`).
 
-use alfars::executor::matching::{BarPathDecl, BarSegment, MatchingDecl};
+use alfars::executor::legacy::matching::{BarPathDecl, BarSegment, MatchingDecl};
 use criterion::{Criterion, criterion_group, criterion_main};
 
 fn bench(c: &mut Criterion) {

@@ -1,84 +1,40 @@
-//! Research mode (executor-surface §1.7; algo research-cv).
+//! Quarantined research mode & T1/T2 slice harnesses (ADR-015 Stage 1a).
 
-use crate::account::{Account, AccountId};
-use crate::cost::CostConfig;
-use crate::matching::{MatchingDecl, ParticipationDecl};
-use crate::serial_matrix::{
-    OrderExecutionModel, RebalanceSchedule, TradableState, TradingConstraints, serial_matrix_t2,
-};
-use crate::{ExecError, Fill, IdempotencyKey, MarketBar, execute_targets_against_bars};
+use std::collections::{BTreeMap, HashMap};
+
 use alfars_contracts::domain_ids::strat_risk::SamplingSemantics;
 use alfars_core::ids::InstrumentId;
-use alfars_core::time::{DateRange, ResearchCutoff, Timestamp, TradingDate};
+use alfars_core::time::{DateRange, Timestamp, TradingDate};
 use alfars_data::{
     AdjustmentAnchor, ColumnSlice, FeedStream, FieldName, Panel, PanelCore, PanelPriceBasis,
     PanelVersion,
 };
-use alfars_expr::legacy::qcut::{FactorWeightMatrix, FactorWeightSubject};
 use alfars_portfolio::{RebalancePlan, TargetPosition};
-use std::collections::{BTreeMap, HashMap};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct Checkpoint {
-    _private: (),
-}
+use crate::account::{Account, AccountId};
+use crate::cost::{CostConfig, T1CostDecl};
+use crate::error::ExecError;
+use crate::nav_account::RebalanceSchedule;
+use crate::t1::{NavMode, T1Nav, t1_nav, t1_nav_flat_core};
+use crate::tradability::TradableState;
+use crate::{BacktestReport, Fill};
+
+use super::matching::{
+    IdempotencyKey, MarketBar, MatchingDecl, ParticipationDecl, TICK_SCALE,
+    execute_targets_against_bars,
+};
+use super::serial_matrix::{
+    ExecutorWeightMatrixView, ExecutorWeightSubject, OrderExecutionModel, TradingConstraints,
+    serial_matrix_t2,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BarComputeForm {
     MatrixScreen,
     Faithful,
     /// cr-069 (E-10): SerialMatrix T2 serial-matrix tier; dispatches to
-    /// `ResearchMode::run_serial_matrix`. Closed vocabulary — variant
-    /// addition via CR (executor-surface.md:180).
+    /// `ResearchMode::run_serial_matrix`.
     SerialMatrix,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CapitalShortfallPolicy {
-    Reduce,
-    Skip,
-    Reject,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum DeterminismDecl {
-    Deterministic,
-    Seeded { seed: u64 },
-    Stochastic { seed: u64, n_runs: usize },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FutureFunctionDecl {
-    Error,
-    Warn,
-    Off,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RegimeSegment {
-    pub name: String,
-    pub range: DateRange,
-    pub rules: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForwardFillPolicy {
-    Fill,
-    Halt,
-    Explicit,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct MarketPairingDecl {
-    pub base_calendar: String,
-    pub forward_fill: ForwardFillPolicy,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct UncertaintyDecl {
-    pub seeds: Vec<u64>,
-    pub distributions: Vec<String>,
-    pub summary: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -88,7 +44,6 @@ pub struct ResearchConfig {
     pub capital: f64,
     pub range: DateRange,
     pub sampling: SamplingSemantics,
-    pub checkpoint: Option<Checkpoint>,
     pub bar_form: BarComputeForm,
 }
 
@@ -104,7 +59,6 @@ impl ResearchConfig {
             )
             .expect("constant DateRange(1..=2) is valid"), // policy: allow-expect
             sampling: SamplingSemantics::FixedPointLatest,
-            checkpoint: None,
             bar_form: BarComputeForm::MatrixScreen,
         }
     }
@@ -377,44 +331,44 @@ pub struct LayerWeightSet {
 }
 
 impl LayerWeightSet {
-    pub fn try_from_factor_weight_matrices(
-        layers: &[FactorWeightMatrix],
-        long_short: &FactorWeightMatrix,
+    pub fn try_from_weight_inputs(
+        layers: &[ExecutorWeightMatrixView<'_>],
+        long_short: &ExecutorWeightMatrixView<'_>,
     ) -> Result<Self, ExecError> {
-        if long_short.subject != FactorWeightSubject::LongShort {
+        if long_short.subject != ExecutorWeightSubject::LongShort {
             return Err(ExecError::Internal(
                 "T1 long-short input must use the LongShort subject".into(),
             ));
         }
-        long_short
-            .validate_integrity()
-            .map_err(|error| ExecError::Internal(format!("T1 long-short carrier: {error:?}")))?;
-        let factor_instance = long_short.factor_fingerprint.clone();
-        let make_weight = |matrix: &FactorWeightMatrix| -> Result<WeightMatrix, ExecError> {
-            matrix.validate_integrity().map_err(|error| {
-                ExecError::Internal(format!("T1 factor-weight carrier: {error:?}"))
-            })?;
-            if matrix.dates != long_short.dates
-                || matrix.instruments != long_short.instruments
-                || matrix.factor_fingerprint != factor_instance
-                || matrix.qcut_label_fingerprint != long_short.qcut_label_fingerprint
-            {
-                return Err(ExecError::Internal(
-                    "T1 factor-weight family identity/axes mismatch".into(),
-                ));
-            }
-            WeightMatrix::try_from_factor_instance(
-                matrix.to_panel_core().map_err(|error| {
+        let factor_instance = long_short.factor_fingerprint.to_owned();
+        let make_weight =
+            |matrix: &ExecutorWeightMatrixView<'_>| -> Result<WeightMatrix, ExecError> {
+                if matrix.dates != long_short.dates
+                    || matrix.instruments != long_short.instruments
+                    || matrix.factor_fingerprint != factor_instance
+                    || matrix.qcut_label_fingerprint != long_short.qcut_label_fingerprint
+                {
+                    return Err(ExecError::Internal(
+                        "T1 factor-weight family identity/axes mismatch".into(),
+                    ));
+                }
+                let panel = PanelCore::try_new(
+                    1,
+                    matrix.dates.to_vec(),
+                    matrix.instruments.to_vec(),
+                    matrix.weights.to_vec(),
+                    vec![None; matrix.weights.len()],
+                )
+                .map_err(|error| {
                     ExecError::Internal(format!("T1 factor-weight panel: {error:?}"))
-                })?,
-                factor_instance.clone(),
-            )
-        };
+                })?;
+                WeightMatrix::try_from_factor_instance(panel, factor_instance.clone())
+            };
         let layers = layers
             .iter()
             .enumerate()
             .map(|(bin, matrix)| {
-                if matrix.subject != (FactorWeightSubject::Layer { bin: bin as u32 }) {
+                if matrix.subject != (ExecutorWeightSubject::Layer { bin: bin as u32 }) {
                     return Err(ExecError::Internal(format!(
                         "T1 layer {bin} has the wrong FactorWeightSubject"
                     )));
@@ -557,37 +511,6 @@ pub struct MatrixScreenOutcome {
     pub diagnostics: Option<MatrixScreenDiagnostics>,
 }
 
-/// T1 NAV synthesis mode (executor-surface §1.7, cr-058): explicit
-/// declaration, never inferred from `W`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NavMode {
-    Compound,
-    Additive,
-}
-
-/// T1 bilateral cost declaration (cr-058 v5): proportional rates on traded
-/// notional, buy/sell separated (sell side carries the stamp-duty-shaped
-/// structure). Defaults = alpha.py fee/slippage family (non-zero; a zero
-/// cost screen requires ALL four rates explicitly 0).
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct T1CostDecl {
-    pub buy_fee: f64,
-    pub sell_fee: f64,
-    pub buy_slippage: f64,
-    pub sell_slippage: f64,
-}
-
-impl T1CostDecl {
-    pub fn defaults() -> Self {
-        Self {
-            buy_fee: 0.0005,
-            sell_fee: 0.0015,
-            buy_slippage: 0.001,
-            sell_slippage: 0.001,
-        }
-    }
-}
-
 /// T1 diagnostic metadata (cr-058 A-14): statistic-only, never filters or
 /// alters the algorithm. Participation = |ΔW| × capital / raw amount,
 /// flagged when it exceeds `participation_cap` (cr-058 v6 parameter). Each
@@ -632,7 +555,6 @@ pub struct ResearchResult {
     pub returns: Vec<f64>,
     pub fills: Vec<Fill>,
     pub report: BacktestReport,
-    pub checkpoint: Option<Checkpoint>,
     /// cr-058: T1 diagnostic metadata (volume participation flags).
     pub diagnostics: Option<MatrixScreenDiagnostics>,
     /// cr-069 (E-10 output carrier, cr-069-accept item 7): T2 sidecar
@@ -644,311 +566,8 @@ pub struct ResearchResult {
     pub turnover: Option<Vec<f64>>,
 }
 
-// cr-068: PartialEq added — diag's ScreenSection (I-20 bitwise passthrough
-// lock) embeds the report inside PartialEq report structs.
-pub use alfars_contracts::legacy::exec_decls::BacktestReport;
-
 pub struct ResearchMode {
     _private: (),
-}
-
-// ---------------------------------------------------------------------------
-// MatrixScreen T1 kernel (algo research-cv v6 / A-01, cr-058): two-leg
-// decomposition (holding + trading) with same-period cost charging. The old
-// lagged-cost kernel is retired (cost timing conflicted with A-01).
-// ---------------------------------------------------------------------------
-
-/// T1 kernel output: NAV series (length n+1, nav[0] = capital) and the daily
-/// return series (length n).
-pub struct T1Nav {
-    pub nav: Vec<f64>,
-    pub ret: Vec<f64>,
-    /// cr-068 (E-2): freeze spans observed during the recurrence, in
-    /// (instrument-index, day-index) coordinates; `run_matrix` maps them to
-    /// the diagnostics record. Empty for kernels that never froze.
-    pub freeze_events: Vec<T1FreezeEvent>,
-}
-
-/// Kernel-internal freeze span (cr-068 E-2): axis indices, mapped to
-/// `FreezeEvent` (InstrumentId/TradingDate) by `run_matrix`.
-/// `end = None` = frozen through the window end (unclosed).
-#[derive(Debug, Clone, PartialEq)]
-pub struct T1FreezeEvent {
-    pub instrument: usize,
-    pub start: usize,
-    pub end: Option<usize>,
-    pub days: usize,
-}
-
-#[allow(clippy::too_many_arguments)]
-// kernel context = the full algorithm input set (weights/close/exec/cost/capital/nav_mode + slice continuation state); a struct would obscure the A-01 signature mapping
-/// T1 two-leg NAV recurrence (algo research-cv A-01):
-/// holding leg = W[t−1] × (close[t]/close[t−1] − 1),
-/// trading leg = ΔW[t] × (close[t]/exec_price[t] − 1),
-/// cost = Σ_i [ΔW⁺×(buy_fee+buy_slippage) + ΔW⁻×(sell_fee+sell_slippage)]
-/// (bilateral four rates, cr-058 v5) charged in the same period.
-/// `nav_mode = Compound`: nav[t+1] = nav[t] × (1 + ret[t]);
-/// `nav_mode = Additive`: nav[t+1] = capital × (1 + Σ_{s≤t} ret[s]) (report
-/// scale only; wealth is proportional, capital ≡ 1 convention).
-pub fn t1_nav(
-    weights: &[Vec<f64>],
-    closes: &[Vec<f64>],
-    exec_prices: &[Vec<f64>],
-    cost: &T1CostDecl,
-    capital: f64,
-    nav_mode: NavMode,
-    prev_weights: Option<&[f64]>,
-    prev_closes: Option<&[f64]>,
-) -> T1Nav {
-    let n = weights.len();
-    let n_assets = weights.first().map(|w| w.len()).unwrap_or(0);
-    let mut ret = vec![0.0; n];
-    let mut nav = vec![capital; n + 1];
-    let mut cum_ret = 0.0;
-    for t in 0..n {
-        let w = &weights[t];
-        let dw: Vec<f64> = if t == 0 {
-            match prev_weights {
-                Some(prev) => w.iter().zip(prev.iter()).map(|(a, b)| a - b).collect(),
-                None => w.clone(),
-            }
-        } else {
-            w.iter()
-                .zip(weights[t - 1].iter())
-                .map(|(a, b)| a - b)
-                .collect()
-        };
-        let mut r = 0.0;
-        for i in 0..n_assets {
-            let holding = if t == 0 {
-                prev_weights.map(|p| p[i]).unwrap_or(0.0)
-            } else {
-                weights[t - 1][i]
-            };
-            let close_ret = if t == 0 {
-                match prev_closes {
-                    Some(prev) => closes[t][i] / prev[i] - 1.0,
-                    None => 0.0,
-                }
-            } else {
-                closes[t][i] / closes[t - 1][i] - 1.0
-            };
-            // cr-064 (I-47): an absent instrument (participation-masked —
-            // zero weight and zero delta) contributes nothing and touches
-            // no price, even when its price cell is mask-NaN.
-            if holding == 0.0 && dw[i] == 0.0 {
-                continue;
-            }
-            r += holding * close_ret;
-            r += dw[i] * (closes[t][i] / exec_prices[t][i] - 1.0);
-            // Bilateral cost (cr-058 v5): buys pay buy_fee+buy_slippage,
-            // sells pay sell_fee+sell_slippage, on traded notional.
-            let buy_rate = cost.buy_fee + cost.buy_slippage;
-            let sell_rate = cost.sell_fee + cost.sell_slippage;
-            r -= dw[i].max(0.0) * buy_rate + (-dw[i]).max(0.0) * sell_rate;
-        }
-        ret[t] = r;
-        match nav_mode {
-            NavMode::Compound => nav[t + 1] = nav[t] * (1.0 + r),
-            NavMode::Additive => {
-                cum_ret += r;
-                nav[t + 1] = capital * (1.0 + cum_ret);
-            }
-        }
-    }
-    T1Nav {
-        nav,
-        ret,
-        freeze_events: Vec::new(),
-    }
-}
-
-/// Fallible MatrixScreen kernel (cr-068 E-2/I-51): identical recurrence to
-/// `t1_nav` on fully-valid panels, plus the suspension-freeze caliber
-/// (algo factor-test A-06). Freeze judgment per (t, i): a trade is required
-/// (target ≠ effective held weight) AND the exec price is unavailable
-/// (missing/masked ⇒ NaN, non-finite, or non-positive) ⇒ ΔW := 0 — no
-/// trade, no cost, and the held leg accrues 0 that day (price frozen at
-/// the last valid close; nothing is fabricated). A buy-in failure (positive
-/// target under the judgment) leaves the instrument at weight 0 and the
-/// shortfall in cash (E-3: zero return, zero cost). On the first day with a
-/// valid exec price the instrument trades to that day's normal target; the
-/// resume-day holding return uses the LAST VALID close as denominator, so
-/// the suspension gap is realized from real prices only. Any other
-/// invalid-price form at a touched cell (held position with an invalid
-/// close outside a freeze, a trade with valid exec but invalid close)
-/// stays an explicit Err — fail-closed is preserved (E-2⑤).
-///
-/// Benchmark verdict: the full-plane single-core SIMD
-/// form of this kernel was implemented, measured, and REJECTED — at
-/// 4000 assets × 250 days × 10 bins (Intel Core Ultra 9 285H, single
-/// thread) the plane form ran 121–171 ms vs 51 ms for this serial kernel
-/// (the kernel is memory-bound: state-plane materialization traffic
-/// outweighs SIMD lane gains). The serial form below is kept; the plane
-/// form is preserved with the full measurement write-up as a bench-local
-/// reference in `benches/executor_matrix_screen.rs`.
-#[allow(clippy::too_many_arguments)]
-// kernel context = the full algorithm input set (weights/close/exec/cost/capital/nav_mode + slice continuation state); a struct would obscure the A-01 signature mapping
-fn t1_nav_flat(
-    weights: &[f64],
-    closes: &[f64],
-    exec_prices: &[f64],
-    n: usize,
-    n_assets: usize,
-    cost: &T1CostDecl,
-    capital: f64,
-    nav_mode: NavMode,
-    prev_weights: Option<&[f64]>,
-    prev_closes: Option<&[f64]>,
-) -> Result<T1Nav, ExecError> {
-    let mut ret = vec![0.0; n];
-    let mut nav = vec![capital; n + 1];
-    let mut cum_ret = 0.0;
-    // Effective held weight per asset: a frozen day forces ΔW := 0, so the
-    // position stays at its last achieved weight rather than the declared
-    // one. Identical to the declared W[t−1] whenever nothing froze.
-    let mut effective: Vec<f64> = match prev_weights {
-        Some(prev) => prev.to_vec(),
-        None => vec![0.0; n_assets],
-    };
-    // Last valid close per asset — the resume-day return denominator
-    // (A-06). Equals closes[t−1] on an uninterrupted valid run, so the
-    // freeze-free path is bitwise identical to the pre-cr-068 kernel.
-    let mut last_close: Vec<Option<f64>> = match prev_closes {
-        Some(prev) => prev
-            .iter()
-            .map(|value| (value.is_finite() && *value > 0.0).then_some(*value))
-            .collect(),
-        None => vec![None; n_assets],
-    };
-    let mut freeze_start: Vec<Option<usize>> = vec![None; n_assets];
-    let mut freeze_events = Vec::new();
-    let buy_rate = cost.buy_fee + cost.buy_slippage;
-    let sell_rate = cost.sell_fee + cost.sell_slippage;
-    for t in 0..n {
-        let row_start = t * n_assets;
-        let row_end = row_start + n_assets;
-        let row = &weights[row_start..row_end];
-        let mut r = 0.0;
-        for i in 0..n_assets {
-            let offset = row_start + i;
-            let target = row[i];
-            let holding = effective[i];
-            let dw = target - holding;
-            let exec = exec_prices[offset];
-            let exec_ok = exec.is_finite() && exec > 0.0;
-            if dw != 0.0 && !exec_ok {
-                // Freeze judgment (A-06): ΔW := 0, no cost, held leg 0;
-                // position and last valid close stay untouched. First-day
-                // suspension lands here with holding == 0 (buy-in failure —
-                // no position is ever opened).
-                if freeze_start[i].is_none() {
-                    freeze_start[i] = Some(t);
-                }
-                continue;
-            }
-            // Any non-frozen day closes an open freeze span; the span's
-            // resume day is this day (end + 1).
-            if let Some(start) = freeze_start[i].take() {
-                freeze_events.push(T1FreezeEvent {
-                    instrument: i,
-                    start,
-                    end: Some(t - 1),
-                    days: t - start,
-                });
-            }
-            let close = closes[offset];
-            let close_ok = close.is_finite() && close > 0.0;
-            if holding != 0.0 {
-                // Touched by the holding leg outside the freeze judgment:
-                // the valuation price must be valid (fail-closed, E-2⑤).
-                if !close_ok {
-                    return Err(ExecError::Internal(format!(
-                        "t1 kernel: close must be finite positive when held (t={t}, i={i}, got {close})"
-                    )));
-                }
-                // No last valid close (slice continuation without previous
-                // closes): no baseline, zero contribution — the pre-cr-068
-                // semantics.
-                if let Some(denominator) = last_close[i] {
-                    r += holding * (close / denominator - 1.0);
-                }
-            }
-            if dw != 0.0 {
-                // Trading leg: exec is valid here (the cell is not frozen);
-                // the close must be valid too (fail-closed, E-2⑤).
-                if !close_ok {
-                    return Err(ExecError::Internal(format!(
-                        "t1 kernel: close must be finite positive when traded (t={t}, i={i}, got {close})"
-                    )));
-                }
-                r += dw * (close / exec - 1.0);
-                // Bilateral cost (cr-058 v5): buys pay buy_fee+buy_slippage,
-                // sells pay sell_fee+sell_slippage, on traded notional.
-                r -= dw.max(0.0) * buy_rate + (-dw).max(0.0) * sell_rate;
-            }
-            if close_ok {
-                last_close[i] = Some(close);
-            }
-            effective[i] = target;
-        }
-        ret[t] = r;
-        match nav_mode {
-            NavMode::Compound => nav[t + 1] = nav[t] * (1.0 + r),
-            NavMode::Additive => {
-                cum_ret += r;
-                nav[t + 1] = capital * (1.0 + cum_ret);
-            }
-        }
-    }
-    for (i, start) in freeze_start.iter().enumerate() {
-        if let Some(start) = start {
-            // Frozen through the window end: unclosed event (A-06 boundary).
-            freeze_events.push(T1FreezeEvent {
-                instrument: i,
-                start: *start,
-                end: None,
-                days: n - start,
-            });
-        }
-    }
-    Ok(T1Nav {
-        nav,
-        ret,
-        freeze_events,
-    })
-}
-
-/// Criterion bench hook (B12 stage 4, cr-068): exposes the MatrixScreen T1
-/// kernel to `benches/executor_matrix_screen.rs` without widening the
-/// algorithm surface. Not part of the public contract; no slice-continuation
-/// state (bench measures the full-window kernel only).
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-// kernel context = the full algorithm input set (weights/close/exec/cost/capital/nav_mode + slice continuation state); a struct would obscure the A-01 signature mapping
-pub fn t1_nav_flat_bench(
-    weights: &[f64],
-    closes: &[f64],
-    exec_prices: &[f64],
-    n: usize,
-    n_assets: usize,
-    cost: &T1CostDecl,
-    nav_mode: NavMode,
-) -> (Vec<f64>, Vec<f64>, usize) {
-    let out = t1_nav_flat(
-        weights,
-        closes,
-        exec_prices,
-        n,
-        n_assets,
-        cost,
-        1.0,
-        nav_mode,
-        None,
-        None,
-    )
-    .expect("bench fixture must satisfy the kernel's fail-closed forms");
-    (out.nav, out.ret, out.freeze_events.len())
 }
 
 /// BacktestReport metrics from a NAV series and the weight schedule
@@ -1273,7 +892,6 @@ impl ResearchMode {
                 period_weights.push(prev_weights.clone());
             }
         }
-        let checkpoint = config.checkpoint.clone();
         if !faithful {
             // MatrixScreen never produces fills (I-36); NAV from the T1
             // kernel (cr-058 A-01). Legacy BacktestRun matrix path =
@@ -1308,7 +926,6 @@ impl ResearchMode {
                 returns: kernel.ret,
                 fills: vec![],
                 report,
-                checkpoint,
                 diagnostics: None,
                 pnl: None,
                 turnover: None,
@@ -1333,7 +950,6 @@ impl ResearchMode {
             returns: returns_series,
             fills,
             report,
-            checkpoint,
             diagnostics: None,
             pnl: None,
             turnover: None,
@@ -1519,7 +1135,7 @@ impl ResearchMode {
         };
         let mut layers = Vec::with_capacity(weights.layers().len());
         for (bin, layer) in weights.layers().iter().enumerate() {
-            let k = t1_nav_flat(
+            let k = t1_nav_flat_core(
                 layer.weights(),
                 market.close(),
                 market.exec_price(),
@@ -1551,16 +1167,10 @@ impl ResearchMode {
                 report,
             });
         }
-        // Long-short family (cr-058 v6/v9): composite + two legs, all in
-        // proportional-return compounding (negative NAV never clamped).
-        // Legs derive inside the executor: W_ll = max(W_ls, 0),
-        // W_sl = min(W_ls, 0). The linear decomposition invariant
-        // ret_ls[t] == ret_ll[t] + ret_sl[t] holds bitwise (t1_nav is linear
-        // in ΔW and the split cost terms are sign-disjoint).
         let w_ls = weights.long_short().weights();
         let w_ll: Vec<f64> = w_ls.iter().map(|weight| weight.max(0.0)).collect();
         let w_sl: Vec<f64> = w_ls.iter().map(|weight| weight.min(0.0)).collect();
-        let k_ls = t1_nav_flat(
+        let k_ls = t1_nav_flat_core(
             w_ls,
             market.close(),
             market.exec_price(),
@@ -1573,7 +1183,7 @@ impl ResearchMode {
             None,
         )?;
         collect_freezes("long_short", &k_ls);
-        let k_ll = t1_nav_flat(
+        let k_ll = t1_nav_flat_core(
             &w_ll,
             market.close(),
             market.exec_price(),
@@ -1586,7 +1196,7 @@ impl ResearchMode {
             None,
         )?;
         collect_freezes("long_leg", &k_ll);
-        let k_sl = t1_nav_flat(
+        let k_sl = t1_nav_flat_core(
             &w_sl,
             market.close(),
             market.exec_price(),
@@ -1769,7 +1379,6 @@ impl ResearchMode {
             returns: out.ret,
             fills: vec![],
             report,
-            checkpoint: config.checkpoint.clone(),
             diagnostics: None,
             pnl: Some(out.pnl),
             turnover: Some(out.turnover),
@@ -1804,7 +1413,7 @@ fn tick_stream_bars(stream: &FeedStream) -> Result<SliceBars, ExecError> {
         let alfars_data::FeedEvent::Trade { tick, .. } = ev else {
             continue;
         };
-        let price = tick.price / crate::matching::TICK_SCALE as f64;
+        let price = tick.price / TICK_SCALE as f64;
         let td = tick
             .at
             .trading_date_in(alfars_core::time::MarketTz::Utc)
@@ -1880,26 +1489,6 @@ impl Default for ResearchMode {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct FoldSpec {
-    pub train_start: TradingDate,
-    pub train_end: TradingDate,
-    pub valid_start: TradingDate,
-    pub valid_end: TradingDate,
-}
-
-#[derive(Debug, Clone)]
-pub struct FoldResult {
-    pub spec: FoldSpec,
-    pub train_sharpe: f64,
-    pub valid_sharpe: f64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CVReport {
-    _private: (),
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub enum CvScheme {
     RollingWindow {
         train_years: usize,
@@ -1917,132 +1506,6 @@ pub enum CvScheme {
 
 const POINTS_PER_YEAR: usize = 252;
 
-impl CvScheme {
-    /// Fold construction: each `*_years` unit maps to 252 trading points
-    /// (initial-layer convention; `periods_per_year` authority is temporal).
-    pub fn folds(&self, research_dates: &[TradingDate]) -> Vec<FoldSpec> {
-        let n = research_dates.len();
-        match self {
-            CvScheme::RollingWindow {
-                train_years,
-                valid_years,
-                step_years,
-                min_train_years,
-            } => {
-                let train = train_years * POINTS_PER_YEAR;
-                let valid = valid_years * POINTS_PER_YEAR;
-                let step = (*step_years * POINTS_PER_YEAR).max(1);
-                let min_train = min_train_years * POINTS_PER_YEAR;
-                let mut out = Vec::new();
-                let mut start = 0usize;
-                while start + train + valid <= n {
-                    if train >= min_train {
-                        out.push(FoldSpec {
-                            train_start: research_dates[start],
-                            train_end: research_dates[start + train - 1],
-                            valid_start: research_dates[start + train],
-                            valid_end: research_dates[start + train + valid - 1],
-                        });
-                    }
-                    start += step;
-                }
-                out
-            }
-            CvScheme::ExpandingWindow {
-                min_train_years,
-                valid_years,
-                step_years,
-            } => {
-                let valid = valid_years * POINTS_PER_YEAR;
-                let step = (*step_years * POINTS_PER_YEAR).max(1);
-                let min_train = min_train_years * POINTS_PER_YEAR;
-                let mut out = Vec::new();
-                let mut train_end = min_train;
-                while train_end + valid <= n {
-                    out.push(FoldSpec {
-                        train_start: research_dates[0],
-                        train_end: research_dates[train_end - 1],
-                        valid_start: research_dates[train_end],
-                        valid_end: research_dates[train_end + valid - 1],
-                    });
-                    train_end += step;
-                }
-                out
-            }
-            CvScheme::SingleSplit => {
-                if n < 2 {
-                    Vec::new()
-                } else {
-                    vec![FoldSpec {
-                        train_start: research_dates[0],
-                        train_end: research_dates[n / 2 - 1],
-                        valid_start: research_dates[n / 2],
-                        valid_end: research_dates[n - 1],
-                    }]
-                }
-            }
-        }
-    }
-}
-
-fn cutoff_covers(cutoff: &ResearchCutoff, td: TradingDate) -> bool {
-    // cr-053: day-granularity cutoff judgment has a single semantic home.
-    cutoff.admits_research_date(td)
-}
-
-#[allow(dead_code)] // DEBT-040: executor contract surface pending wiring (B5)
-pub fn run_cv(
-    scheme: &CvScheme,
-    research_dates: &[TradingDate],
-    prod_dates: &[TradingDate],
-    cutoff: &ResearchCutoff,
-    mut eval: impl FnMut(&FoldSpec) -> Result<FoldResult, ExecError>,
-) -> Result<CVReport, ExecError> {
-    let folds = scheme.folds(research_dates);
-    let mut results = Vec::new();
-    for fold in &folds {
-        // I-17: hard leakage gate before any evaluation.
-        if !cutoff_covers(cutoff, fold.valid_end) {
-            return Err(ExecError::CutoffViolation);
-        }
-        results.push(eval(fold)?);
-    }
-    let _ = results;
-    if prod_dates.is_empty() {
-        return Err(ExecError::InvalidTarget);
-    }
-    // Prod segment is evaluated exactly once (I-17).
-    let prod_spec = FoldSpec {
-        train_start: prod_dates[0],
-        train_end: prod_dates[prod_dates.len() - 1],
-        valid_start: prod_dates[0],
-        valid_end: prod_dates[prod_dates.len() - 1],
-    };
-    let _ = eval(&prod_spec)?;
-    Ok(CVReport { _private: () })
-}
-
-/// MatrixScreen never produces fills (I-36).
-#[allow(dead_code)] // DEBT-040: executor contract surface pending wiring (B5)
-pub fn screen_forms_no_fills(form: &BarComputeForm) -> bool {
-    matches!(form, BarComputeForm::MatrixScreen)
-}
-
-/// Warmup dates are excluded from tradeable research points (I-31).
-#[allow(dead_code)] // DEBT-040: executor contract surface pending wiring (B5)
-pub fn warmup_filter(dates: &[TradingDate], warmup: Option<&DateRange>) -> Vec<TradingDate> {
-    match warmup {
-        None => dates.to_vec(),
-        Some(range) => dates
-            .iter()
-            .copied()
-            .filter(|d| {
-                d.0 < u64::from(range.start().days()) || d.0 > u64::from(range.end().days())
-            })
-            .collect(),
-    }
-}
-
 #[cfg(test)]
 mod lane4_tests {
     use super::*;
@@ -2058,10 +1521,39 @@ mod lane4_tests {
 
     const REGRESSION_FACTOR_INSTANCE: &str = "research-regression-factor-instance-v1";
 
+    fn test_average_rank_qcut(day: &[Option<f64>], bins: usize) -> Vec<Option<u64>> {
+        let mut valid: Vec<(usize, f64)> = day
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.filter(|x| x.is_finite()).map(|x| (i, x)))
+            .collect();
+        valid.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let m = valid.len();
+        let mut out = vec![None; day.len()];
+        if m == 0 || bins == 0 {
+            return out;
+        }
+        let mut idx = 0;
+        while idx < m {
+            let mut end = idx + 1;
+            while end < m && valid[end].1 == valid[idx].1 {
+                end += 1;
+            }
+            let avg_rank = 0.5 * ((idx + 1 + end) as f64);
+            let q = (((avg_rank - 1.0) * bins as f64) / m as f64).floor() as usize;
+            let bin = q.min(bins - 1) as u64;
+            for &(orig_i, _) in &valid[idx..end] {
+                out[orig_i] = Some(bin);
+            }
+            idx = end;
+        }
+        out
+    }
+
     fn test_factor_panel_weights(
         panel: &PanelCore,
         bins: usize,
-        anchor: &str,
+        _anchor: &str,
     ) -> (Vec<PanelCore>, PanelCore) {
         let (_, rows, instruments) = panel.shape();
         let values = panel.channel_values(0).expect("factor values");
@@ -2073,8 +1565,7 @@ mod lane4_tests {
             let day: Vec<Option<f64>> = (0..instruments)
                 .map(|i| missing[start + i].is_none().then_some(values[start + i]))
                 .collect();
-            let labels = alfars_expr::kernels::cs::cs_qcut(&day, bins)
-                .unwrap_or_else(|error| panic!("{anchor}: cs_qcut failed: {error:?}"));
+            let labels = test_average_rank_qcut(&day, bins);
             let mut occupied = vec![false; bins];
             for label in labels.iter().flatten() {
                 occupied[*label as usize] = true;
@@ -2762,113 +2253,6 @@ mod lane4_tests {
         participation_cap: f64,
     ) -> Result<MatrixScreenOutcome, ExecError> {
         ResearchMode::new().run_matrix(config, market, weights, cost, nav, participation_cap)
-    }
-
-    #[test]
-    fn cv_leakage_hard_gate() {
-        let d = dates(600);
-        let scheme = CvScheme::RollingWindow {
-            train_years: 1,
-            valid_years: 1,
-            step_years: 1,
-            min_train_years: 1,
-        };
-        let cutoff = ResearchCutoff::Date(TradingDate(300));
-        let mut evaluated = 0usize;
-        let res = run_cv(&scheme, &d, &d, &cutoff, |_| {
-            evaluated += 1;
-            Ok(FoldResult {
-                spec: FoldSpec {
-                    train_start: TradingDate(0),
-                    train_end: TradingDate(0),
-                    valid_start: TradingDate(0),
-                    valid_end: TradingDate(0),
-                },
-                train_sharpe: 0.0,
-                valid_sharpe: 0.0,
-            })
-        });
-        assert_eq!(res, Err(ExecError::CutoffViolation));
-        assert_eq!(
-            evaluated, 0,
-            "leakage fold must be rejected before evaluation"
-        );
-    }
-
-    #[test]
-    fn cv_leakage_hard_gate_instant_cutoff() {
-        // cr-053: an Instant cutoff must gate folds too (unit-mix fix).
-        // Cutoff at day-301 00:00 admits td <= 300 only; the first rolling
-        // fold already ends at day 503 -> violation before any evaluation.
-        let d = dates(600);
-        let scheme = CvScheme::RollingWindow {
-            train_years: 1,
-            valid_years: 1,
-            step_years: 1,
-            min_train_years: 1,
-        };
-        let cutoff = ResearchCutoff::at(Timestamp(301 * 86_400_000_000));
-        let mut evaluated = 0usize;
-        let res = run_cv(&scheme, &d, &d, &cutoff, |_| {
-            evaluated += 1;
-            Ok(FoldResult {
-                spec: FoldSpec {
-                    train_start: TradingDate(0),
-                    train_end: TradingDate(0),
-                    valid_start: TradingDate(0),
-                    valid_end: TradingDate(0),
-                },
-                train_sharpe: 0.0,
-                valid_sharpe: 0.0,
-            })
-        });
-        assert_eq!(res, Err(ExecError::CutoffViolation));
-        assert_eq!(
-            evaluated, 0,
-            "Instant-cutoff leakage fold must be rejected before evaluation"
-        );
-    }
-
-    #[test]
-    fn cv_prod_evaluated_once() {
-        let d = dates(600);
-        let scheme = CvScheme::SingleSplit;
-        let cutoff = ResearchCutoff::Date(TradingDate(u64::MAX));
-        let mut prod_calls = 0usize;
-        run_cv(&scheme, &d, &d, &cutoff, |f| {
-            if f.train_start == f.valid_start {
-                prod_calls += 1;
-            }
-            Ok(FoldResult {
-                spec: f.clone(),
-                train_sharpe: 1.0,
-                valid_sharpe: 1.0,
-            })
-        })
-        .unwrap();
-        assert_eq!(prod_calls, 1);
-    }
-
-    #[test]
-    fn research_screen_explicit_and_not_faithful() {
-        let raw = ResearchConfig::raw();
-        assert_eq!(raw.bar_form, BarComputeForm::MatrixScreen);
-        assert!(screen_forms_no_fills(&BarComputeForm::MatrixScreen));
-        assert!(!screen_forms_no_fills(&BarComputeForm::Faithful));
-    }
-
-    #[test]
-    fn research_determinism_reproducible() {
-        let d = dates(600);
-        let scheme = CvScheme::RollingWindow {
-            train_years: 1,
-            valid_years: 1,
-            step_years: 1,
-            min_train_years: 1,
-        };
-        let a = scheme.folds(&d);
-        let b = scheme.folds(&d);
-        assert_eq!(a, b, "same input must reproduce identical folds");
     }
 
     #[test]
@@ -4489,17 +3873,5 @@ mod lane4_tests {
         let flat = compute_report(&[1.0, 1.0, 1.0], &[0.0, 0.0], &weights, ppy, false, &[]);
         assert_eq!(flat.sharpe_ratio, 0.0);
         assert_eq!(flat.max_drawdown, 0.0);
-    }
-
-    #[test]
-    fn research_warmup_not_counted_as_pnl() {
-        let d = dates(600);
-        let range = DateRange {
-            start: alfars_core::time::Date(100),
-            end: alfars_core::time::Date(200),
-        };
-        let kept = warmup_filter(&d, Some(&range));
-        assert!(kept.iter().all(|x| x.0 < 100 || x.0 > 200));
-        assert_eq!(kept.len(), 499); // 0..99 + 201..599
     }
 }

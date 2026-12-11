@@ -118,15 +118,7 @@ pub(crate) fn hash_owner<T: serde::Serialize>(
     Ok(format!("{:x}", hash.finalize()))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum TradableState {
-    Normal,
-    Suspended,
-    LimitUp,
-    LimitDown,
-    OutsideParticipation,
-    Delisted,
-}
+pub use alfars_contracts::trading::exec::TradableState;
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2921,39 +2913,6 @@ pub fn real_corporate_action_account_test_owners(
     owners.clone()
 }
 
-/// Quarantined execution extension trait on [`crate::Master`] (ADR-008 Stage 3).
-pub trait LegacyExecutionMasterExt {
-    fn account_execution_rule_at<'a>(
-        id: &InstrumentId,
-        at: alfars_core::time::Timestamp,
-        rules: &'a AccountRuleSnapshot,
-    ) -> Result<&'a AccountExecutionRule, DataError>;
-}
-
-impl LegacyExecutionMasterExt for crate::Master {
-    fn account_execution_rule_at<'a>(
-        id: &InstrumentId,
-        at: alfars_core::time::Timestamp,
-        rules: &'a AccountRuleSnapshot,
-    ) -> Result<&'a AccountExecutionRule, DataError> {
-        const DAY_MICROS: u64 = 86_400_000_000;
-        let date = TradingDate::from_days(at.micros() / DAY_MICROS);
-        let date_index = rules
-            .dates
-            .binary_search(&date)
-            .map_err(|_| DataError::Internal {
-                reason: "account rule query date is absent from the frozen owner".into(),
-            })?;
-        let asset_index = rules
-            .instruments
-            .binary_search(id)
-            .map_err(|_| DataError::Internal {
-                reason: "account rule query instrument is absent from the frozen owner".into(),
-            })?;
-        rules.rule_at(date_index, asset_index)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3421,160 +3380,6 @@ mod tests {
             assert_eq!(new.effective_from, boundary);
             assert_ne!(old.source_sha256, new.source_sha256);
         }
-    }
-
-    #[test]
-    fn portfolio_t4_corporate_action_terminal_fail_closed() {
-        fn validate_then_publish(
-            publications: &std::cell::Cell<usize>,
-            instrument: InstrumentId,
-            boundary: PortfolioMarketBoundaryCell,
-            held: bool,
-            pending: bool,
-            targeted: bool,
-        ) -> Result<(), alfars_contracts::legacy::portfolio_t4_dto::PortfolioError> {
-            crate::executor::portfolio_t4::validate_market_boundary_effect(
-                instrument, boundary, held, pending, targeted,
-            )?;
-            publications.set(publications.get() + 1);
-            Ok(())
-        }
-
-        let (market, rules) = real_corporate_action_account_test_owners(
-            "portfolio_t4_corporate_action_terminal_fail_closed_600406",
-        );
-        market
-            .validate_owner()
-            .expect("authentic corporate-action market owner validates");
-        rules
-            .validate_owner()
-            .expect("authentic corporate-action rule owner validates");
-        let tick_root =
-            crate::testkit::require_tick_root("portfolio_t4_corporate_action_terminal_fail_closed");
-        assert!(
-            !tick_root.join("20240614").exists(),
-            "the authentic 2024-06-14 boundary has no same-date registered tick partition"
-        );
-        let boundaries = market
-            .portfolio_market_boundary_cells()
-            .expect("authentic corporate-action boundary projection");
-        let corporate_id = crate::storage::sources::stable_instrument_id("600406.SH");
-        let corporate_asset = market
-            .instruments
-            .iter()
-            .position(|instrument| *instrument == corporate_id)
-            .expect("600406.SH is retained on the authentic owner axis");
-        let unaffected_id = crate::storage::sources::stable_instrument_id("000002.SZ");
-        let unaffected_asset = market
-            .instruments
-            .iter()
-            .position(|instrument| *instrument == unaffected_id)
-            .expect("000002.SZ is retained on the authentic owner axis");
-        let corporate_boundary = boundaries[corporate_asset];
-        let unaffected_boundary = boundaries[unaffected_asset];
-
-        // Correctness anchor: the adjustment-lineage discontinuity comes from
-        // the authentic 2024-06-13 -> 2024-06-14 Tushare owner, not a mutation.
-        assert_eq!(corporate_boundary.previous_adjustment_factor, Some(49.38));
-        assert_eq!(corporate_boundary.current_adjustment_factor, Some(50.5099));
-        assert!(corporate_boundary.has_corporate_action_lineage_change());
-        assert!(!corporate_boundary.has_unknown_lineage());
-        assert!(!unaffected_boundary.has_corporate_action_lineage_change());
-        assert!(!unaffected_boundary.has_unknown_lineage());
-
-        let affected_routes = [
-            ("held", true, false, false),
-            ("pending", false, true, false),
-            ("targeted", false, false, true),
-        ];
-        let publications = std::cell::Cell::new(0);
-        for (route, held, pending, targeted) in affected_routes {
-            assert_eq!(
-                validate_then_publish(
-                    &publications,
-                    corporate_id,
-                    corporate_boundary,
-                    held,
-                    pending,
-                    targeted,
-                ),
-                Err(
-                    alfars_contracts::legacy::portfolio_t4_dto::PortfolioError::SemanticsUndefined {
-                        instrument: corporate_id,
-                    }
-                ),
-                "authentic changed lineage must reject the {route} route"
-            );
-            assert_eq!(
-                publications.get(),
-                0,
-                "the {route} rejection must precede successor publication"
-            );
-        }
-
-        validate_then_publish(
-            &publications,
-            corporate_id,
-            corporate_boundary,
-            false,
-            false,
-            false,
-        )
-        .expect("an authentic changed-lineage zero-state union name remains admissible");
-        assert_eq!(publications.get(), 1);
-
-        for (route, held, pending, targeted) in affected_routes {
-            validate_then_publish(
-                &publications,
-                unaffected_id,
-                unaffected_boundary,
-                held,
-                pending,
-                targeted,
-            )
-            .unwrap_or_else(|error| {
-                panic!("the authentic unaffected {route} route must continue: {error:?}")
-            });
-        }
-        assert_eq!(publications.get(), 4);
-
-        // Internal regression/lower-bound anchor: there is no authentic
-        // terminal row in this two-name window.  Preserve every authentic
-        // 000002.SZ boundary field and change only its tradable state so the
-        // terminal-only branch is pinned without fabricating market rows or fills.
-        let terminal_boundary = PortfolioMarketBoundaryCell {
-            tradable_state: TradableState::Delisted,
-            ..unaffected_boundary
-        };
-        assert_eq!(
-            terminal_boundary.previous_adjustment_factor,
-            unaffected_boundary.previous_adjustment_factor
-        );
-        assert_eq!(
-            terminal_boundary.current_adjustment_factor,
-            unaffected_boundary.current_adjustment_factor
-        );
-        assert!(terminal_boundary.is_terminal());
-        assert_eq!(
-            validate_then_publish(
-                &publications,
-                unaffected_id,
-                terminal_boundary,
-                true,
-                false,
-                false,
-            ),
-            Err(
-                alfars_contracts::legacy::portfolio_t4_dto::PortfolioError::SemanticsUndefined {
-                    instrument: unaffected_id,
-                }
-            )
-        );
-        assert_eq!(
-            publications.get(),
-            4,
-            "terminal rejection must precede successor publication"
-        );
     }
 
     #[test]

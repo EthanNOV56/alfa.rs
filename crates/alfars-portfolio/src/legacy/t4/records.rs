@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
-use alfars_contracts::legacy::exec_decls::{BacktestReport, OrderExecutionModel};
+use alfars_contracts::legacy::exec_decls::OrderExecutionModel;
+use alfars_contracts::trading::exec::BacktestReport;
 use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_core::ids::{InstrumentId, Sha256Hex};
 use alfars_core::time::{Timestamp, TradingDate};

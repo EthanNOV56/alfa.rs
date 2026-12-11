@@ -17,8 +17,9 @@ use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Clock, DateRange, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::ColumnSlice;
-use alfars_executor::research::{BacktestReport, FreezeEvent};
-use alfars_executor::{ExecSessionId, Fill, FillStatus};
+use alfars_executor::legacy::matching::ExecSessionId;
+use alfars_executor::legacy::research::FreezeEvent;
+use alfars_executor::{BacktestReport, Fill, FillStatus};
 use std::collections::HashMap;
 
 pub use alfars_contracts::domain_ids::diag::{
@@ -155,7 +156,7 @@ impl DiagEngine {
             },
             overlap_cleansed: true,
             cv: CvSummary {
-                scheme: alfars_executor::CvScheme::SingleSplit,
+                scheme: alfars_executor::legacy::research::CvScheme::SingleSplit,
                 folds: 1,
                 // F-7: compliance flags are structural placeholders until P10
                 // wires real executor-research CV (bool has no None form);
@@ -729,7 +730,7 @@ pub enum MeasurementInput {
     Signal(alfars_contracts::alpha::signal::SignalHealth),
     Book(alfars_book::BookId),
     Portfolio(alfars_contracts::domain_ids::strat_risk::NetPositionView),
-    Exec(alfars_executor::ExecReport),
+    Exec(alfars_executor::legacy::matching::ExecReport),
     Risk(alfars_risk::legacy::book_compat::RiskAssessment),
     Data(alfars_data::ColumnSlice),
     /// cr-068 (spec diag-surface §1.1): research factor-test input — the
@@ -1534,7 +1535,7 @@ pub struct SamplingDecl {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CvSummary {
-    pub scheme: alfars_executor::CvScheme,
+    pub scheme: alfars_executor::legacy::research::CvScheme,
     pub folds: usize,
     pub oos_present: bool,
     pub leakage_gate: bool,
@@ -2006,7 +2007,7 @@ fn leg_projection(
         nav_full.push(value);
         nav.push((dates[i], value));
     }
-    let mut report = alfars_executor::research::compute_report(
+    let mut report = alfars_executor::legacy::research::compute_report(
         &nav_full,
         returns,
         &[],
@@ -2443,7 +2444,7 @@ pub fn layer_metrics_of(factor: &[f64], fwd: &[f64], quantiles: usize) -> LayerM
 mod lane4_tests {
     use super::*;
     use alfars_core::time::{Date, FrozenClock, Timestamp};
-    use alfars_executor::ExecSessionId;
+    use alfars_executor::legacy::matching::ExecSessionId;
     use alfars_risk::RiskModelId;
 
     fn engine() -> DiagEngine {
@@ -3311,7 +3312,7 @@ mod lane4_tests {
         let session = ExecSessionId(7);
         let fills = vec![
             alfars_executor::Fill {
-                order_id: alfars_executor::order::OrderId(0),
+                order_id: alfars_executor::OrderId(0),
                 instrument: alfars_core::ids::InstrumentId::new(1),
                 filled_qty: 60.0,
                 price: 10.0,
@@ -3321,7 +3322,7 @@ mod lane4_tests {
                 event_id: None,
             },
             alfars_executor::Fill {
-                order_id: alfars_executor::order::OrderId(0),
+                order_id: alfars_executor::OrderId(0),
                 instrument: alfars_core::ids::InstrumentId::new(1),
                 filled_qty: 40.0,
                 price: 10.0,

@@ -19,10 +19,11 @@ use alfars_data::legacy::research::{
     StateBenchmark, VersionedPanelInput,
 };
 use alfars_data::{AdjustmentAnchor, FieldName, PanelPriceBasis};
-use alfars_executor::{
-    FactorCostProfile, FixedBooksizeAdditive, NoExecutionReason, ShareExchangeKernelInputs,
-    TradableState, WeightRowState, serial_matrix_signed_factor_share_exchange,
+use alfars_executor::legacy::serial_matrix::{
+    FixedBooksizeAdditive, NoExecutionReason, ShareExchangeKernelInputs, WeightRowState,
+    serial_matrix_signed_factor_share_exchange,
 };
+use alfars_executor::{FactorCostProfile, TradableState};
 
 // Score availability consumes each score row's preceding state; replay consumes
 // its own preceding row. Price normalization can require a much earlier prefix,
@@ -1416,7 +1417,7 @@ impl AlfarsLab {
             allocation_budget_bytes: budget.grant("raw_kernel") as u64,
         };
         budget.observe(
-            alfars_executor::serial_matrix::share_exchange_allocation_required(
+            alfars_executor::legacy::serial_matrix::share_exchange_allocation_required(
                 &kernel_inputs,
                 n,
                 assets,
@@ -1558,7 +1559,7 @@ impl AlfarsLab {
 #[allow(clippy::too_many_arguments)]
 fn research_periods(
     dates: &[TradingDate],
-    kernel: &alfars_executor::ShareExchangeKernelOutput,
+    kernel: &alfars_executor::legacy::serial_matrix::ShareExchangeKernelOutput,
     index_close: &[f64],
     symbols: &[String],
     booksize: f64,
@@ -1601,7 +1602,7 @@ fn research_periods(
 
 fn research_carry(
     dates: &[TradingDate],
-    kernel: &alfars_executor::ShareExchangeKernelOutput,
+    kernel: &alfars_executor::legacy::serial_matrix::ShareExchangeKernelOutput,
     symbols: &[String],
     split: usize,
 ) -> serde_json::Value {
@@ -1659,7 +1660,8 @@ mod suspended_positions_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_executor::{MatrixCostDecl, ShareExchangeKernelOutput};
+    use alfars_executor::MatrixCostDecl;
+    use alfars_executor::legacy::serial_matrix::ShareExchangeKernelOutput;
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn audit_real_backtest(
@@ -1788,11 +1790,11 @@ mod tests {
             for claim in output.pending_marks.iter().filter(|claim| claim.row == t) {
                 let resolution = &output.resolutions[claim.event];
                 let expected = match claim.kind {
-                    alfars_executor::ShareExchangeMarkKind::PredecessorCarryingValue => {
+                    alfars_executor::legacy::serial_matrix::ShareExchangeMarkKind::PredecessorCarryingValue => {
                         resolution.predecessor_quantity
                             * close[claim.source_row * assets + resolution.predecessor]
                     }
-                    alfars_executor::ShareExchangeMarkKind::SuccessorClose => {
+                    alfars_executor::legacy::serial_matrix::ShareExchangeMarkKind::SuccessorClose => {
                         resolution.raw_entitlement
                             * close[claim.source_row * assets + resolution.successor]
                             / scales[claim.source_row * assets + resolution.successor]

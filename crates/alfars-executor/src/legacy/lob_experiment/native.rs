@@ -1,12 +1,10 @@
 //! Opt-in, assumption-labelled CN L2 audit; see algo:lob-experiment A-01..A-06.
 //! Native reconstruction never borrows liquidity from the independent snapshots.
 
-use crate::order::OrderSide;
-use crate::portfolio_t4::PortfolioLevelBook;
+use super::corpus::{CaseSelection, CorpusCase, LobVenue, OrderRow, QuoteRow, TradeRow};
+use crate::OrderSide;
+use crate::legacy::portfolio_t4::PortfolioLevelBook;
 use alfars_core::time::{Date, Timestamp};
-use alfars_data::legacy::execution::lob_experiment::{
-    CaseSelection, CorpusCase, LobVenue, OrderRow, QuoteRow, TradeRow,
-};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -319,7 +317,7 @@ pub struct MatchingReport {
     pub fills: Vec<MatchingFill>,
 }
 
-fn limits_valid(limits: ExperimentLimits) -> Result<()> {
+pub(super) fn limits_valid(limits: ExperimentLimits) -> Result<()> {
     if limits.examples_per_category == 0
         || limits.command_budget == 0
         || limits.max_prefix_comparisons == 0
@@ -461,51 +459,6 @@ pub(super) fn quote_depth(quote: &QuoteRow) -> Result<Depth> {
         .replace_depth10(&bids, &asks, quote.previous_close)
         .map_err(|e| error(e.to_string()))?;
     Ok((bids, asks))
-}
-
-pub fn run_case(case: &CorpusCase) -> Result<CaseReport> {
-    run_case_with_limits(case, ExperimentLimits::default())
-}
-pub fn run_case_with_limits(case: &CorpusCase, limits: ExperimentLimits) -> Result<CaseReport> {
-    limits_valid(limits)?;
-    validate_case(case)?;
-    let mut audit = PrefixAudit::new(case, limits)?;
-    let mut variants =
-        vec![reconstruct(case, Variant::Default, limits, 0, Some(&mut audit))?.report];
-    for variant in [
-        Variant::OrdersFirst,
-        Variant::TradesFirst,
-        Variant::CancelRemaining,
-    ] {
-        variants.push(reconstruct(case, variant, limits, 0, None)?.report);
-    }
-    if let Some(offset) = audit.report.fixed_offset.selected_offset_ms {
-        let replay = reconstruct(case, Variant::Default, limits, offset, None)?;
-        let fixed = &mut audit.report.fixed_offset;
-        fixed.eligible_quotes = replay.report.eligible_quotes;
-        fixed.invalid_depth_quotes = replay.report.invalid_quotes;
-        fixed.compared_quotes = replay.report.compared_quotes;
-        fixed.exact_depth_quotes = replay.report.exact_quotes;
-        fixed.exact_counter_quotes = replay.exact_counter_quotes;
-        fixed.exact_joint_quotes = replay.exact_joint_quotes;
-        fixed.consistent =
-            fixed.compared_quotes > 0 && fixed.exact_joint_quotes == fixed.compared_quotes;
-        fixed.first_differences = replay.report.first_differences;
-    }
-    let timing = audit.finish(case)?;
-    let commands = diagnostic_commands(case, limits.command_budget)?;
-    let mut matching = run_matching(case, &commands, limits)?;
-    matching.command_basis = "diagnostic absolute targets derived from genuine source orders; no cash account, fees, T+1 or returns";
-    Ok(CaseReport {
-        profile_id: PROFILE_ID,
-        selection: case.selection.clone(),
-        availability: variants[0].availability,
-        invariants_ok: variants.iter().all(|r| r.invariants_ok) && matching.invariants_ok,
-        reconstruction_consistent: variants[0].reconstruction_consistent,
-        variants,
-        timing,
-        matching,
-    })
 }
 
 pub fn diagnostic_commands(case: &CorpusCase, budget: usize) -> Result<Vec<TargetCommand>> {
@@ -1262,13 +1215,13 @@ impl NativeReplayCursor {
     }
 }
 
-struct ReplayResult {
-    report: ReconstructionReport,
-    exact_counter_quotes: u64,
-    exact_joint_quotes: u64,
+pub(super) struct ReplayResult {
+    pub(super) report: ReconstructionReport,
+    pub(super) exact_counter_quotes: u64,
+    pub(super) exact_joint_quotes: u64,
 }
 
-fn reconstruct(
+pub(super) fn reconstruct(
     case: &CorpusCase,
     variant: Variant,
     limits: ExperimentLimits,
@@ -1342,8 +1295,8 @@ struct PrefixMatches {
     last: Option<LogicalPrefix>,
 }
 
-struct PrefixAudit {
-    report: TimingDiagnostics,
+pub(super) struct PrefixAudit {
+    pub(super) report: TimingDiagnostics,
     by_count: BTreeMap<u64, Vec<IndexedQuote>>,
     matches: Vec<PrefixMatches>,
     example_cap: usize,
@@ -1357,7 +1310,7 @@ struct ExecutionPrefix {
 }
 
 impl PrefixAudit {
-    fn new(case: &CorpusCase, limits: ExperimentLimits) -> Result<Self> {
+    pub(super) fn new(case: &CorpusCase, limits: ExperimentLimits) -> Result<Self> {
         let availability = if case.orders.is_some() {
             ReconstructionAvailability::Available
         } else {
@@ -1554,7 +1507,7 @@ impl PrefixAudit {
         }
         Ok(())
     }
-    fn finish(mut self, case: &CorpusCase) -> Result<TimingDiagnostics> {
+    pub(super) fn finish(mut self, case: &CorpusCase) -> Result<TimingDiagnostics> {
         for entry in self.by_count.values().flatten() {
             let matches = &self.matches[entry.index];
             let prefix = &mut self.report.prefix;
@@ -1588,584 +1541,5 @@ impl PrefixAudit {
         self.report.prefix.all_compatible = self.report.prefix.compared_quotes > 0
             && self.report.prefix.compatible_quotes == self.report.prefix.compared_quotes;
         Ok(self.report)
-    }
-}
-
-pub fn run_matching(
-    case: &CorpusCase,
-    commands: &[TargetCommand],
-    limits: ExperimentLimits,
-) -> Result<MatchingReport> {
-    limits_valid(limits)?;
-    validate_case(case)?;
-    if commands.len() > limits.command_budget {
-        return Err(error("command input exceeds explicit budget"));
-    }
-    let max_source_rows = [
-        case.quotes.len(),
-        case.orders.as_ref().map_or(0, Vec::len),
-        case.trades.len(),
-        case.queues.as_ref().map_or(0, Vec::len),
-    ]
-    .into_iter()
-    .try_fold(0usize, |sum, rows| {
-        sum.checked_add(rows)
-            .ok_or_else(|| error("source row bound overflow"))
-    })?;
-    let max_fills = case
-        .quotes
-        .len()
-        .checked_add(commands.len())
-        .and_then(|bound| bound.checked_mul(20))
-        .ok_or_else(|| error("matching fill bound overflow"))?;
-    let mut engine = crate::lob_engine::SnapshotMatchEngine::try_new_diagnostic(
-        case,
-        crate::lob_engine::EngineLimits {
-            max_source_rows,
-            command_budget: limits.command_budget,
-            examples_per_category: limits.examples_per_category,
-            max_fills,
-        },
-    )?;
-    // All commands are admitted before any replay mutation, retaining the
-    // legacy whole-input rejection boundary and stable equal-time order.
-    for command in commands {
-        engine.try_submit(command.clone())?;
-    }
-    engine.try_finish()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alfars_data::legacy::execution::lob_experiment::{
-        ReadLimits, inventory_archive, read_case,
-    };
-    use std::path::PathBuf;
-
-    fn real_case(year: i32, month: u8, day: u8, symbol: &str) -> CorpusCase {
-        let root = PathBuf::from(
-            std::env::var_os("ALFARS_LOB_DATA_ROOT")
-                .expect("set ALFARS_LOB_DATA_ROOT to the authentic stock_l2 archive directory"),
-        );
-        let date = Date::from_civil(year, month, day).expect("reviewed corpus date");
-        let inventory = inventory_archive(&root, date, ReadLimits::default())
-            .expect("read real archive inventory");
-        read_case(
-            &inventory,
-            CaseSelection {
-                date,
-                symbol: symbol.into(),
-            },
-            ReadLimits::default(),
-        )
-        .expect("decode real selected members")
-    }
-
-    #[test]
-    #[ignore = "requires authentic archives and ALFARS_LOB_DATA_ROOT; run explicitly"]
-    fn lob_reconstruction_v2_real_causal_anchors() {
-        let golden: serde_json::Value = serde_json::from_str(include_str!(
-            "../../tests/golden/lob_reconstruction_v2.json"
-        ))
-        .unwrap();
-        let baseline_path = std::env::var("ALFARS_LOB_ASSUMPTIONS_JSON")
-            .expect("set ALFARS_LOB_ASSUMPTIONS_JSON to run real causal anchors");
-        let baseline: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(baseline_path).unwrap()).unwrap();
-        for expected in golden["cases"].as_array().unwrap() {
-            let date = expected["date"].as_str().unwrap();
-            let symbol = expected["symbol"].as_str().unwrap();
-            let case = real_case(
-                date[..4].parse().unwrap(),
-                date[4..6].parse().unwrap(),
-                date[6..].parse().unwrap(),
-                symbol,
-            );
-            let old = baseline["cases"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|old| old["date"] == date && old["symbol"] == symbol)
-                .unwrap();
-            assert_eq!(
-                serde_json::to_value(&case.members).unwrap(),
-                old["members"],
-                "unchanged authentic member identities {date} {symbol}"
-            );
-            let report = run_case(&case).unwrap();
-            assert!(report.invariants_ok);
-            assert_eq!(report.profile_id, golden["profile_id"].as_str().unwrap());
-            assert_eq!(
-                serde_json::to_value(&report.matching).unwrap(),
-                old["outcome"]["matching"],
-                "all matching facts remain identical {date} {symbol}"
-            );
-            let native = &report.variants[0];
-            let available = expected["available"].as_bool().unwrap();
-            assert_eq!(
-                native.availability == ReconstructionAvailability::Available,
-                available
-            );
-            assert_eq!(
-                native.exact_quotes,
-                expected["literal_exact"].as_u64().unwrap()
-            );
-            assert_eq!(
-                native.compared_quotes,
-                expected["compared"].as_u64().unwrap()
-            );
-            let timing = &report.timing;
-            assert_eq!(timing.invalid_counter_quotes, 0);
-            assert_eq!(timing.valid_counter_quotes, case.quotes.len() as u64);
-            if let Some(interval) = expected["offset_interval_ms"].as_array() {
-                let lower = u32::try_from(interval[0].as_u64().unwrap()).unwrap();
-                let upper = u32::try_from(interval[1].as_u64().unwrap()).unwrap();
-                assert_eq!(
-                    timing.fixed_offset.feasible_offset_ms,
-                    Some(OffsetInterval {
-                        lower_inclusive: lower,
-                        upper_exclusive: upper
-                    })
-                );
-                assert_eq!(timing.fixed_offset.selected_offset_ms, Some(lower));
-                assert_eq!(
-                    timing.fixed_offset.exact_counter_quotes,
-                    native.compared_quotes
-                );
-            } else if symbol.ends_with("SH") && available {
-                assert_eq!(
-                    timing.fixed_offset.calibration,
-                    CalibrationStatus::EmptyIntersection
-                );
-            }
-            assert_eq!(
-                timing.fixed_offset.exact_depth_quotes,
-                expected["fixed_exact"].as_u64().unwrap()
-            );
-            if let Some(compatible) = expected["prefix_compatible"].as_u64() {
-                assert_eq!(timing.prefix.compatible_quotes, compatible);
-            }
-            assert_eq!(
-                timing.prefix.compatible_quotes + timing.prefix.unmatched_quotes,
-                timing.prefix.compared_quotes
-            );
-            assert!(timing.prefix.ambiguous_quotes <= timing.prefix.compatible_quotes);
-            assert!(timing.prefix.candidate_comparisons <= timing.prefix.comparison_limit);
-            assert_eq!(timing.prefix.availability, native.availability);
-            let coverage = &native.missing_add_coverage;
-            assert_eq!(
-                coverage
-                    .executions
-                    .get("absent_from_member")
-                    .map_or(0, |group| group.occurrences),
-                expected["absent_execution_occurrences"].as_u64().unwrap()
-            );
-            assert_eq!(
-                coverage
-                    .cancellations
-                    .get("absent_from_member")
-                    .map_or(0, |group| group.occurrences),
-                expected["absent_cancel_occurrences"].as_u64().unwrap()
-            );
-            assert_eq!(
-                coverage.absent_distinct_ids_union,
-                expected["absent_distinct_union"].as_u64().unwrap()
-            );
-            assert_eq!(coverage.availability, native.availability);
-            if available {
-                assert!(!coverage.executions.contains_key("later_same_timestamp"));
-            }
-            for anchor in golden["own_best"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|anchor| anchor["date"] == date && anchor["symbol"] == symbol)
-            {
-                let row = anchor["order_row"].as_u64().unwrap();
-                let id = anchor["order_id"].as_u64().unwrap();
-                let derived = native
-                    .derived_prices
-                    .iter()
-                    .find(|derived| derived.order_row == row)
-                    .unwrap();
-                assert_eq!(derived.order_id, id);
-                assert_eq!(
-                    derived.raw_price_ticks,
-                    anchor["raw_price_ticks"].as_i64().unwrap()
-                );
-                assert_eq!(derived.price_ticks, anchor["derived_price_ticks"].as_i64());
-                let mut quantity = 0u64;
-                for trade_row in anchor["execution_rows"].as_array().unwrap() {
-                    let trade = case
-                        .trades
-                        .iter()
-                        .find(|trade| Some(trade.meta.row) == trade_row.as_u64())
-                        .unwrap();
-                    assert!(trade.ask_order_id == id || trade.bid_order_id == id);
-                    assert_eq!(Some(trade.price), derived.price_ticks);
-                    quantity = quantity.checked_add(trade.quantity).unwrap();
-                }
-                assert_eq!(quantity, anchor["executed_quantity"].as_u64().unwrap());
-            }
-            assert_eq!(native.derived_prices.len() as u64, native.own_best_orders);
-            if date == "20251231" && symbol == "600000.SH" {
-                assert!(native.dependency_deferrals > 0);
-                assert!(
-                    report.variants[2]
-                        .missing_add_coverage
-                        .executions
-                        .contains_key("later_same_timestamp")
-                );
-                let anchor = &golden["sh_same_timestamp_dependency"];
-                let order = case
-                    .orders
-                    .as_ref()
-                    .unwrap()
-                    .iter()
-                    .find(|row| Some(row.meta.row) == anchor["order_row"].as_u64())
-                    .unwrap();
-                let trade = case
-                    .trades
-                    .iter()
-                    .find(|row| Some(row.meta.row) == anchor["trade_row"].as_u64())
-                    .unwrap();
-                assert_eq!(order.meta.time_ms, trade.meta.time_ms);
-                assert_eq!(order.exchange_id, trade.ask_order_id);
-                assert_eq!(order.quantity, 500);
-                assert_eq!(trade.quantity, 200);
-                let quote = case.quotes.iter().find(|row| row.meta.row == 182).unwrap();
-                assert_eq!(
-                    (quote.cumulative_trade_count, quote.cumulative_volume),
-                    (149, 216200)
-                );
-                assert!(case.trades[148].meta.time_ms > quote.meta.time_ms);
-            }
-            // Full replay determinism includes head-pair certificates and coverage sets.
-            assert_eq!(
-                serde_json::to_vec(&report).unwrap(),
-                serde_json::to_vec(&run_case(&case).unwrap()).unwrap()
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "requires authentic archives and ALFARS_LOB_DATA_ROOT; run explicitly"]
-    fn lob_reconstruction_v2_real_bounds_and_counter_rejection() {
-        let case = real_case(2017, 1, 6, "000001.SZ");
-        let error = run_case_with_limits(
-            &case,
-            ExperimentLimits {
-                max_prefix_comparisons: 1,
-                ..ExperimentLimits::default()
-            },
-        )
-        .unwrap_err();
-        assert!(error.0.contains("comparison budget exhausted"));
-        // An authentic trade-file prefix cannot substantiate full-day counters.
-        // No source row's fields are fabricated or changed.
-        let mut truncated = case.clone();
-        truncated.trades.truncate(1);
-        let audit = PrefixAudit::new(&truncated, ExperimentLimits::default()).unwrap();
-        assert_eq!(
-            audit.report.fixed_offset.calibration,
-            CalibrationStatus::InvalidMetadata
-        );
-        assert!(audit.report.invalid_counter_quotes > 0);
-        assert_eq!(audit.report.fixed_offset.selected_offset_ms, None);
-        assert!(!audit.report.prefix.all_compatible);
-        // Counter calibration depends on genuine trade prefixes and quote
-        // counters, independently of whether a native order product is present.
-        let mut absent_orders = case;
-        absent_orders.orders = None;
-        let absent = run_case(&absent_orders).unwrap();
-        assert_eq!(absent.timing.fixed_offset.selected_offset_ms, Some(10));
-        assert_eq!(
-            absent.timing.fixed_offset.availability,
-            ReconstructionAvailability::Unavailable
-        );
-        assert_eq!(absent.timing.prefix.compared_quotes, 0);
-        assert!(!absent.timing.prefix.all_compatible);
-    }
-
-    #[test]
-    #[ignore = "requires authentic archives and ALFARS_LOB_DATA_ROOT; run explicitly"]
-    fn lob_experiment_real_reconstruction_audit() {
-        for (y, m, d, sz_orders, sz_trades, sh_orders, sh_trades) in [
-            (2017, 1, 6, 23222, 18108, None, 10489),
-            (2025, 12, 31, 78039, 68336, Some(63852), 49298),
-            (2026, 7, 24, 122592, 114926, Some(67401), 50647),
-        ] {
-            for (symbol, orders, trades) in [
-                ("000001.SZ", Some(sz_orders), sz_trades),
-                ("600000.SH", sh_orders, sh_trades),
-            ] {
-                let case = real_case(y, m, d, symbol);
-                assert_eq!(case.orders.as_ref().map(Vec::len), orders);
-                assert_eq!(case.trades.len(), trades);
-                let report = run_case(&case).expect("real replay");
-                assert!(report.invariants_ok);
-                assert_eq!(
-                    report.availability,
-                    if orders.is_some() {
-                        ReconstructionAvailability::Available
-                    } else {
-                        ReconstructionAvailability::Unavailable
-                    }
-                );
-                assert_eq!(
-                    serde_json::to_vec(&report).unwrap(),
-                    serde_json::to_vec(&run_case(&case).unwrap()).unwrap()
-                );
-                for variant in report
-                    .variants
-                    .iter()
-                    .filter(|r| r.availability == ReconstructionAvailability::Available)
-                {
-                    assert_eq!(variant.processed_order_rows, variant.order_rows);
-                    assert_eq!(variant.processed_trade_rows, variant.trade_rows);
-                    assert_eq!(
-                        variant.added_quantity,
-                        variant.executed_quantity
-                            + variant.cancelled_quantity
-                            + variant.remaining_quantity
-                    );
-                    assert!(variant.compared_quotes > 0);
-                }
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "requires authentic archives and ALFARS_LOB_DATA_ROOT; run explicitly"]
-    fn lob_experiment_real_matching_conservation() {
-        let case = real_case(2017, 1, 6, "000001.SZ");
-        let golden: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/golden/lob_assumptions_v1.json"
-        ))
-        .unwrap();
-        for field in ["quote_member_sha256", "order_member_sha256"] {
-            assert!(
-                case.members
-                    .iter()
-                    .any(|member| Some(member.sha256.as_str()) == golden[field].as_str()),
-                "fixed source fingerprint {field}"
-            );
-        }
-        let row = case
-            .orders
-            .as_ref()
-            .unwrap()
-            .iter()
-            .find(|row| row.meta.row == 2519)
-            .expect("fixed genuine order row");
-        assert_eq!(
-            (row.exchange_id, row.quantity, row.side_code.as_str()),
-            (197885, 400, "S")
-        );
-        let command = TargetCommand {
-            idempotency_key: "golden-source-row-2519".into(),
-            at: row.meta.at,
-            target: -400,
-        };
-        let report = run_matching(
-            &case,
-            std::slice::from_ref(&command),
-            ExperimentLimits::default(),
-        )
-        .unwrap();
-        assert!(report.invariants_ok);
-        assert_eq!(report.fills.len(), 1);
-        let fill = &report.fills[0];
-        assert!(fill.at > command.at);
-        assert_eq!(fill.quote_row, golden["quote_data_row"].as_u64().unwrap());
-        assert_eq!(fill.price_ticks, golden["price_ticks"].as_i64().unwrap());
-        assert_eq!(
-            fill.signed_quantity,
-            golden["signed_quantity"].as_i64().unwrap()
-        );
-        assert_eq!(
-            fill.visible_level_after,
-            golden["best_bid_remaining"].as_u64().unwrap()
-        );
-        assert_eq!(
-            report.signed_position,
-            golden["signed_position"].as_i64().unwrap()
-        );
-        assert_eq!(
-            report.signed_notional_ticks,
-            i128::from(golden["signed_notional_ticks"].as_i64().unwrap())
-        );
-        assert_eq!(report.outcomes[0].residual_quantity, 0);
-        let repeated = run_matching(
-            &case,
-            &[command.clone(), command.clone()],
-            ExperimentLimits::default(),
-        )
-        .unwrap();
-        assert_eq!(repeated.duplicate_commands, 1);
-        assert_eq!(
-            serde_json::to_vec(&report.fills).unwrap(),
-            serde_json::to_vec(&repeated.fills).unwrap()
-        );
-        let mut conflict = diagnostic_commands(&case, 2).unwrap().pop().unwrap();
-        conflict.idempotency_key = command.idempotency_key.clone();
-        assert!(run_matching(&case, &[command, conflict], ExperimentLimits::default()).is_err());
-        let commands = diagnostic_commands(&case, 256).unwrap();
-        let lifecycle = run_matching(&case, &commands, ExperimentLimits::default()).unwrap();
-        assert!(lifecycle.invariants_ok);
-        assert!(lifecycle.fills.iter().any(|f| f.signed_quantity > 0));
-        assert!(lifecycle.fills.iter().any(|f| f.signed_quantity < 0));
-        assert_eq!(
-            serde_json::to_vec(&lifecycle).unwrap(),
-            serde_json::to_vec(
-                &run_matching(&case, &commands, ExperimentLimits::default()).unwrap()
-            )
-            .unwrap()
-        );
-        let empty = run_matching(&case, &[], ExperimentLimits::default()).unwrap();
-        assert_eq!(empty.signed_position, 0);
-
-        // A genuine quote prefix closes before either genuine command can fill.
-        // This tests lifecycle controls without inventing a market observation.
-        let mut prefix = case.clone();
-        prefix.quotes.retain(|quote| quote.meta.at < commands[0].at);
-        let unfinished =
-            run_matching(&prefix, &commands[..2], ExperimentLimits::default()).unwrap();
-        assert!(unfinished.fills.is_empty());
-        assert_eq!(
-            unfinished.outcomes[0].disposition,
-            TargetDisposition::Superseded
-        );
-        assert_eq!(
-            unfinished.outcomes[1].disposition,
-            TargetDisposition::SessionEnded
-        );
-        assert_eq!(unfinished.signed_superseded_residual, commands[0].target);
-        assert_eq!(unfinished.signed_terminal_residual, commands[1].target);
-    }
-
-    #[test]
-    #[ignore = "requires authentic archives and ALFARS_LOB_DATA_ROOT; run explicitly"]
-    fn lob_experiment_real_multi_quote_carry() {
-        let case = real_case(2025, 12, 31, "600000.SH");
-        let golden: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/golden/lob_assumptions_v1.json"
-        ))
-        .unwrap();
-        let golden = &golden["carry"];
-        for field in ["quote_member_sha256", "order_member_sha256"] {
-            assert!(
-                case.members
-                    .iter()
-                    .any(|member| Some(member.sha256.as_str()) == golden[field].as_str())
-            );
-        }
-        let orders = case.orders.as_ref().unwrap();
-        let buy = orders.iter().find(|row| row.meta.row == 5390).unwrap();
-        let sell = orders.iter().find(|row| row.meta.row == 8358).unwrap();
-        assert_eq!(
-            (
-                buy.exchange_id,
-                buy.quantity,
-                buy.side_code.as_str(),
-                buy.meta.time_ms
-            ),
-            (993681, 200000, "B", 34_276_310)
-        );
-        assert_eq!(
-            (
-                sell.exchange_id,
-                sell.quantity,
-                sell.side_code.as_str(),
-                sell.meta.time_ms
-            ),
-            (2393796, 462500, "S", 34_670_260)
-        );
-        let commands = [
-            TargetCommand {
-                idempotency_key: "carry-source-order-5390".into(),
-                at: buy.meta.at,
-                target: i64::try_from(buy.quantity).unwrap(),
-            },
-            TargetCommand {
-                idempotency_key: "carry-source-order-8358".into(),
-                at: sell.meta.at,
-                target: -i64::try_from(sell.quantity).unwrap(),
-            },
-        ];
-        let report = run_matching(&case, &commands, ExperimentLimits::default()).unwrap();
-        assert!(report.invariants_ok);
-        assert_eq!(
-            report.signed_position,
-            golden["signed_position"].as_i64().unwrap()
-        );
-        assert_eq!(
-            report.signed_notional_ticks,
-            i128::from(golden["signed_notional_ticks"].as_i64().unwrap())
-        );
-        assert_eq!(
-            report.outcomes[1].requested_delta,
-            golden["sell_requested_delta"].as_i64().unwrap()
-        );
-        assert_eq!(report.outcomes[1].residual_quantity, 0);
-        assert_eq!(report.carried_quote_boundaries, 1);
-        assert_eq!(
-            report
-                .fills
-                .iter()
-                .filter(|fill| fill.quote_row == 339)
-                .map(|fill| fill.signed_quantity)
-                .sum::<i64>(),
-            -629000
-        );
-        let last = report.fills.last().unwrap();
-        assert_eq!(
-            (
-                last.quote_row,
-                last.price_ticks,
-                last.signed_quantity,
-                last.visible_level_before,
-                last.visible_level_after
-            ),
-            (340, 122200, -33500, 37300, 3800)
-        );
-        assert!(
-            report
-                .fills
-                .iter()
-                .filter(|fill| fill.signed_quantity > 0)
-                .all(|fill| fill.quote_row == 208)
-        );
-
-        // Re-deliver the unchanged genuine source quote: this is a duplicate
-        // transport event, never a fabricated price/quantity observation.
-        let mut redelivered = case.clone();
-        let index = redelivered
-            .quotes
-            .iter()
-            .position(|quote| quote.meta.row == 339)
-            .unwrap();
-        redelivered
-            .quotes
-            .insert(index + 1, redelivered.quotes[index].clone());
-        let duplicate = run_matching(&redelivered, &commands, ExperimentLimits::default()).unwrap();
-        assert_eq!(duplicate.duplicate_quotes, report.duplicate_quotes + 1);
-        assert_eq!(
-            serde_json::to_vec(&duplicate.fills).unwrap(),
-            serde_json::to_vec(&report.fills).unwrap()
-        );
-
-        // Close the authentic quote prefix after the first partial sweep.
-        let mut prefix = case.clone();
-        prefix.quotes.retain(|quote| quote.meta.row <= 339);
-        let unfinished = run_matching(&prefix, &commands, ExperimentLimits::default()).unwrap();
-        assert_eq!(unfinished.signed_position, -429000);
-        assert_eq!(unfinished.signed_terminal_residual, -33500);
-        assert_eq!(unfinished.signed_superseded_residual, 0);
-        assert_eq!(
-            unfinished.outcomes[1].disposition,
-            TargetDisposition::SessionEnded
-        );
     }
 }

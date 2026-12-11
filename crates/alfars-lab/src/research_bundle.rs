@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use alfars_contracts::domain_ids::opt::OptRunId;
 use alfars_core::codec::canonical_json::{CanonicalJsonError, canonical_json_to_vec_bounded};
 use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
-use alfars_executor::{AccountBacktestId, AccountBacktestRecord};
+use alfars_executor::legacy::account_matrix::{AccountBacktestId, AccountBacktestRecord};
 use alfars_persistence::checkpoint::CheckpointBatchEntry;
 use alfars_persistence::{Checkpoint, PersistenceError};
 use alfars_strat::legacy::factor_warehouse::StratRecord;
@@ -1773,7 +1773,7 @@ where
         ACCOUNT_RUN_KEY_PREFIX,
     };
     use super::opt_run::{OPT_BOOK_KEY_PREFIX, OPT_RUN_KEY_PREFIX, OPT_WEIGHT_KEY_PREFIX};
-    use alfars_executor::account_matrix::AccountBacktestDependencyKind;
+    use alfars_executor::legacy::account_matrix::AccountBacktestDependencyKind;
     let run_id = projection.run.id().as_str();
     let fixed_edges = [
         (

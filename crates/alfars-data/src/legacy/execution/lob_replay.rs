@@ -4,8 +4,8 @@ use crate::schema::types::TradingStatusEvent;
 use crate::{DataVersion, DirectionCaliber, InstrumentId};
 use alfars_contracts::legacy::exec_decls::{AuctionDecl, AuctionPhase};
 use alfars_contracts::legacy::portfolio_t4_dto::{
-    PortfolioBookAction, PortfolioBookReconstructionDecl, PortfolioError, PortfolioMarketChunkId,
-    PortfolioMarketReplayId, PortfolioReconstructionSegmentDecl, PortfolioTargetSnapshot,
+    PortfolioBookAction, PortfolioBookReconstructionDecl, PortfolioError, PortfolioMarketReplayId,
+    PortfolioReconstructionSegmentDecl, PortfolioTargetSnapshot,
 };
 use alfars_contracts::trading::exec::OrderSide;
 use alfars_core::time::{DateRange, Timestamp, TradingDate};
@@ -18,6 +18,21 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PortfolioMarketChunkId(String);
+
+impl PortfolioMarketChunkId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn from_digest(value: String) -> Self {
+        debug_assert!(value.len() == 64);
+        Self(value)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -5171,7 +5186,6 @@ fn invalid(detail: impl Into<String>) -> PortfolioError {
 mod tests {
     use super::*;
     use crate::DatasetHandle;
-    use crate::executor::portfolio_t4::PortfolioReplayEngine;
     use alfars_contracts::legacy::exec_decls::MatchingLocalTimeOfDay;
     use alfars_core::time::Date;
 
@@ -5466,209 +5480,6 @@ mod tests {
         }
         assert_eq!(boundaries.len(), 6_986);
         boundaries
-    }
-
-    #[test]
-    fn portfolio_t4_real_continuous_lob_partial_fifo_exact() {
-        let root = crate::testkit::require_tick_root(
-            "portfolio_t4_real_continuous_lob_partial_fifo_exact",
-        );
-        let base = root.join("20170103/600000.SH");
-        let snapshot_path = base.join("snapshots.parquet");
-        let trade_path = base.join("trades.parquet");
-        assert!(!base.join("orders.parquet").exists());
-        assert_eq!(
-            sha256_file(&snapshot_path).unwrap(),
-            "f865e396d46077fcdf4aac41559fae7d7f67fe8ef4dd6a253020aa396175b46e"
-        );
-        assert_eq!(
-            sha256_file(&trade_path).unwrap(),
-            "aacfdfb750333de44cb5e792fdea6fcf41c8363bdd88cbfc906d6983fdec078c"
-        );
-        let snapshot_reader =
-            SerializedFileReader::new(std::fs::File::open(&snapshot_path).unwrap()).unwrap();
-        let trade_reader =
-            SerializedFileReader::new(std::fs::File::open(&trade_path).unwrap()).unwrap();
-        assert_eq!(snapshot_reader.metadata().file_metadata().num_rows(), 4_575);
-        assert_eq!(trade_reader.metadata().file_metadata().num_rows(), 11_348);
-
-        let date = TradingDate::from_days(Date::from_civil(2017, 1, 3).unwrap().days() as u64);
-        let instrument = InstrumentId::new(1);
-        let sessions = vec![
-            (
-                LocalTimeOfDay::from_hms(9, 30, 0),
-                LocalTimeOfDay::from_hms(11, 30, 0),
-            ),
-            (
-                LocalTimeOfDay::from_hms(13, 0, 0),
-                LocalTimeOfDay::from_hms(15, 0, 0),
-            ),
-        ];
-        let cutoff = Timestamp::from_civil_utc(2017, 1, 4, 0, 0, 0, 0).unwrap();
-        let mut events = Vec::new();
-        read_snapshot_events(
-            &snapshot_path,
-            date,
-            instrument,
-            &sessions,
-            cutoff,
-            20_000,
-            &mut events,
-        )
-        .unwrap();
-        let snapshot_count = events.len();
-        assert!(
-            snapshot_count > 1_000,
-            "real continuous snapshot rows required"
-        );
-        read_trade_events(
-            &trade_path,
-            date,
-            instrument,
-            &sessions,
-            cutoff,
-            20_000,
-            &mut events,
-        )
-        .unwrap();
-        assert!(events.len() > snapshot_count);
-        assert!(events.iter().all(|event| event.at <= cutoff));
-        events.sort_unstable_by(|left, right| left.ordering_key().cmp(&right.ordering_key()));
-
-        let first_at = local_ms_to_utc(date, 34_201_000).unwrap();
-        let trade_at = local_ms_to_utc(date, 34_201_230).unwrap();
-        let second_at = local_ms_to_utc(date, 34_204_000).unwrap();
-        let event_at = |at, is_snapshot: bool| {
-            let (offset, pending) = events
-                .iter()
-                .enumerate()
-                .find(|(_, pending)| {
-                    pending.at == at
-                        && (matches!(
-                            &pending.payload,
-                            PortfolioMarketEventPayload::DepthSnapshot(_)
-                        ) == is_snapshot)
-                })
-                .unwrap();
-            PortfolioMarketEvent {
-                at: pending.at,
-                source_ordinal: u64::try_from(offset + 1).unwrap(),
-                payload: pending.payload.clone(),
-            }
-        };
-        let first = event_at(first_at, true);
-        let observed_trade = event_at(trade_at, false);
-        let second = event_at(second_at, true);
-        let first_bids = vec![
-            (162_100, 33_485),
-            (162_000, 100),
-            (161_800, 500),
-            (161_600, 100),
-            (161_500, 1_800),
-            (161_400, 7_500),
-            (161_300, 300),
-            (161_200, 18_000),
-            (161_100, 23_100),
-            (161_000, 32_100),
-        ];
-        let first_asks = vec![
-            (162_200, 20_020),
-            (162_300, 600),
-            (162_400, 17_800),
-            (162_500, 8_200),
-            (162_600, 22_000),
-            (162_700, 11_500),
-            (162_800, 84_170),
-            (162_900, 31_600),
-            (163_000, 18_300),
-            (163_100, 49_800),
-        ];
-        let mut engine = PortfolioReplayEngine::new(20).unwrap();
-        assert_eq!(
-            engine.apply_event(&first).unwrap(),
-            crate::executor::portfolio_t4::PortfolioReplayBoundary::DepthSnapshot { instrument }
-        );
-        assert_eq!(
-            engine.book(instrument).unwrap().top_ten().unwrap(),
-            (first_bids.clone(), first_asks.clone())
-        );
-
-        let mut displayed = engine
-            .book(instrument)
-            .unwrap()
-            .participation_view(1.0)
-            .unwrap();
-        assert_eq!(
-            displayed
-                .take_marketable(OrderSide::Buy, 20_050, None)
-                .unwrap(),
-            vec![(162_200, 20_020), (162_300, 30)],
-            "the earlier FIFO child receives displayed depth first"
-        );
-        assert_eq!(
-            displayed
-                .take_marketable(OrderSide::Buy, 1_000, None)
-                .unwrap(),
-            vec![(162_300, 570), (162_400, 430)],
-            "the later FIFO child sees only the earlier child's residual"
-        );
-        assert_eq!(displayed.top_ten().unwrap().1[0], (162_400, 17_370));
-
-        let total_displayed_asks = first_asks
-            .iter()
-            .try_fold(0_u64, |sum, (_, quantity)| sum.checked_add(*quantity))
-            .unwrap();
-        let mut overfill_probe = engine
-            .book(instrument)
-            .unwrap()
-            .participation_view(1.0)
-            .unwrap();
-        let swept = overfill_probe
-            .take_marketable(OrderSide::Buy, u64::MAX, None)
-            .unwrap();
-        assert_eq!(
-            swept.iter().map(|(_, quantity)| *quantity).sum::<u64>(),
-            total_displayed_asks
-        );
-        assert!(overfill_probe.top_ten().unwrap().1.is_empty());
-
-        engine.apply_event(&observed_trade).unwrap();
-        assert_eq!(
-            engine.book(instrument).unwrap().top_ten().unwrap(),
-            (first_bids, first_asks),
-            "a real trade between snapshots never invents a source-book mutation"
-        );
-        engine.apply_event(&second).unwrap();
-        assert_eq!(
-            engine.book(instrument).unwrap().top_ten().unwrap(),
-            (
-                vec![
-                    (162_300, 4_360),
-                    (162_200, 8_800),
-                    (162_100, 35_685),
-                    (162_000, 1_500),
-                    (161_800, 1_100),
-                    (161_600, 900),
-                    (161_500, 21_900),
-                    (161_400, 28_700),
-                    (161_300, 5_300),
-                    (161_200, 18_000),
-                ],
-                vec![
-                    (162_400, 17_800),
-                    (162_500, 10_700),
-                    (162_600, 24_000),
-                    (162_700, 21_500),
-                    (162_800, 89_370),
-                    (162_900, 44_400),
-                    (163_000, 18_400),
-                    (163_100, 24_000),
-                    (163_200, 14_100),
-                    (163_300, 15_800),
-                ],
-            ),
-            "the next real snapshot atomically replaces the prior boundary"
-        );
     }
 
     #[test]

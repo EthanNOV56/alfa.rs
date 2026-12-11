@@ -1,5 +1,4 @@
 //! Genuine Data projections; strategy weights are declared experiment inputs.
-#[path = "controlled_exchange_tests.rs"]
 mod controlled;
 use std::{path::Path, sync::OnceLock};
 

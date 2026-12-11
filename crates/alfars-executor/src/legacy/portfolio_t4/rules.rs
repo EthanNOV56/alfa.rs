@@ -1,13 +1,18 @@
-//! Immutable exchange-rule evidence for portfolio execution.
+//! Immutable exchange-rule evidence for portfolio execution (drained from L1 `alfars-data` in ADR-015 Stage 1a).
 
-use super::{
+use std::io::Write;
+
+use alfars_contracts::legacy::portfolio_t4_dto::PortfolioError;
+use alfars_core::codec::canonical_json::Sha256Sink;
+use alfars_core::ids::{InstrumentId, Sha256Hex};
+use alfars_core::time::TradingDate;
+use alfars_data::legacy::execution::{
     AccountExecutionRule, AccountRuleSnapshot, SaleProceedsBuyingPower, SecurityResaleAvailability,
 };
-use crate::InstrumentId;
-use alfars_contracts::legacy::portfolio_t4_dto::{PortfolioError, PortfolioRuleSnapshotId};
-use alfars_core::time::TradingDate;
+use alfars_portfolio::legacy::t4::PortfolioRuleSnapshotId;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+
+struct RuleDigestTag;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,7 +136,7 @@ impl PortfolioRuleSnapshot {
         )
     }
 
-    pub fn from_account_bounded(
+    pub(super) fn from_account_bounded(
         request_fingerprint: String,
         account: &AccountRuleSnapshot,
         maxima: &[(u32, u32)],
@@ -371,11 +376,15 @@ fn fingerprint_payload(domain: &[u8], payload: &[u8]) -> Result<String, Portfoli
     let payload_len = u64::try_from(payload.len()).map_err(|_| PortfolioError::ResourceLimit {
         detail: "Portfolio rule identity length exceeds u64".into(),
     })?;
-    let mut hash = Sha256::new();
-    hash.update(domain);
-    hash.update(payload_len.to_be_bytes());
-    hash.update(payload);
-    Ok(format!("{:x}", hash.finalize()))
+    let mut sink = Sha256Sink::new();
+    let map_io = |error: std::io::Error| PortfolioError::ResourceLimit {
+        detail: format!("Portfolio rule identity hashing overflow: {error}"),
+    };
+    sink.write_all(domain).map_err(map_io)?;
+    sink.write_all(&payload_len.to_be_bytes()).map_err(map_io)?;
+    sink.write_all(payload).map_err(map_io)?;
+    let (_, digest) = sink.finish();
+    Ok(Sha256Hex::<RuleDigestTag>::from_bytes(digest).into_inner())
 }
 
 fn bounded_owner_wire<T: Serialize + ?Sized>(
@@ -435,7 +444,7 @@ mod tests {
 
     #[test]
     fn portfolio_t4_rule_snapshot_extends_owner_valid_account_rules() {
-        let (_, account) = super::super::real_account_test_owners(
+        let (_, account) = alfars_data::legacy::execution::real_account_test_owners(
             "portfolio_t4_rule_snapshot_extends_owner_valid_account_rules",
             3,
         );

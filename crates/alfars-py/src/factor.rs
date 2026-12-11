@@ -215,17 +215,17 @@ impl PyFactorBacktestConfig {
             expected_direction: direction,
             bins,
             engine: alfars_lab::records::FactorBacktestEngine::CpuSerialT2,
-            exposure: alfars_executor::SerialExposureDecl::SignedFactor {
-                caliber: alfars_executor::FixedBooksizeAdditive { booksize },
+            exposure: alfars_executor::legacy::serial_matrix::SerialExposureDecl::SignedFactor {
+                caliber: alfars_executor::legacy::serial_matrix::FixedBooksizeAdditive { booksize },
                 participation_caliber:
-                    alfars_executor::ParticipationCaliber::ResearchAdjustedNotionalOverRawCnyAmount,
+                    alfars_executor::legacy::serial_matrix::ParticipationCaliber::ResearchAdjustedNotionalOverRawCnyAmount,
             },
-            lag: alfars_executor::FactorLag::OneSession,
-            order_execution_model: alfars_executor::OrderExecutionModel {
-                benchmark: alfars_executor::ExecutionBenchmark::CanonicalDailyVwap,
-                sizing: alfars_executor::SizingPolicy::ContinuousSizing,
+            lag: alfars_executor::legacy::serial_matrix::FactorLag::OneSession,
+            order_execution_model: alfars_executor::legacy::serial_matrix::OrderExecutionModel {
+                benchmark: alfars_executor::legacy::serial_matrix::ExecutionBenchmark::CanonicalDailyVwap,
+                sizing: alfars_executor::legacy::serial_matrix::SizingPolicy::ContinuousSizing,
             },
-            trading_constraints: alfars_executor::TradingConstraints::strict_factor(),
+            trading_constraints: alfars_executor::legacy::serial_matrix::TradingConstraints::strict_factor(),
             schedule: alfars_executor::RebalanceSchedule::Daily,
             formation_policy:
                 alfars_expr::legacy::qcut::FactorFormationPolicy::LeadingUnavailablePrefixThenFail,
@@ -318,7 +318,10 @@ impl PyFactorBacktestConfig {
     }
     #[getter]
     fn booksize(&self) -> f64 {
-        let alfars_executor::SerialExposureDecl::SignedFactor { caliber, .. } = self.spec.exposure;
+        let alfars_executor::legacy::serial_matrix::SerialExposureDecl::SignedFactor {
+            caliber,
+            ..
+        } = self.spec.exposure;
         caliber.booksize
     }
     #[getter]
@@ -723,7 +726,7 @@ impl PyFactorScreenReport {
                     .collect(),
                 returns: l.returns.clone(),
                 report: PyBacktestReport {
-                    inner: alfars_executor::research::BacktestReport {
+                    inner: alfars_executor::BacktestReport {
                         dates: l
                             .report
                             .dates
@@ -755,7 +758,7 @@ impl PyFactorScreenReport {
                 .collect(),
             returns: ls.returns.clone(),
             report: PyBacktestReport {
-                inner: alfars_executor::research::BacktestReport {
+                inner: alfars_executor::BacktestReport {
                     dates: ls
                         .report
                         .dates
@@ -782,7 +785,7 @@ impl PyFactorScreenReport {
                     .collect(),
                 returns: ls.long_leg.returns.clone(),
                 report: PyBacktestReport {
-                    inner: alfars_executor::research::BacktestReport {
+                    inner: alfars_executor::BacktestReport {
                         dates: ls
                             .long_leg
                             .report
@@ -810,7 +813,7 @@ impl PyFactorScreenReport {
                     .collect(),
                 returns: ls.short_leg.returns.clone(),
                 report: PyBacktestReport {
-                    inner: alfars_executor::research::BacktestReport {
+                    inner: alfars_executor::BacktestReport {
                         dates: ls
                             .short_leg
                             .report
@@ -1251,7 +1254,7 @@ impl PyFactor {
 #[pyclass(name = "BacktestReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyBacktestReport {
-    pub inner: alfars_executor::research::BacktestReport,
+    pub inner: alfars_executor::BacktestReport,
 }
 
 #[pymethods]

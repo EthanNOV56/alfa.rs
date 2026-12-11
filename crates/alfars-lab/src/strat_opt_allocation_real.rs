@@ -5,7 +5,7 @@ use alfars_core::time::{Date, Timestamp, VisibilityCtx};
 use alfars_data::legacy::research::ShareExchangeSnapshot;
 use alfars_data::legacy::research::universe::UniverseDefinition;
 use alfars_data::{AssembledDataEnv, Master};
-use alfars_executor::serial_matrix::ControlledMatrixSession;
+use alfars_executor::legacy::serial_matrix::ControlledMatrixSession;
 use alfars_risk::{
     DailyStyleDeclaration, LedoitWolfDeclaration, compact_ledoit_wolf_from_view,
     projected_daily_styles, projected_pure_style_portfolios,

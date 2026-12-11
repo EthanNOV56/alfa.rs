@@ -11,7 +11,10 @@
 
 use std::collections::BTreeMap;
 
-use alfars_contracts::governance::risk_exec_facts::{LockStatus, LotSource, PositionLot};
+use alfars_contracts::governance::risk_exec_facts::{
+    LockStatus, LotSource, OrderInit, OrderStatus, OrderType, OvernightDisposition, PositionEffect,
+    PositionLot, TimeInForce,
+};
 use alfars_contracts::market::corporate_actions::{
     CorporateActionEvent, CorporateActionKind, ShareExchangeTerms,
 };
@@ -26,11 +29,10 @@ use alfars_data::{
     Auction, Bar, DatasetRegistry, DirectionCaliber, Feed, FeedEvent, FeedEventKind, FeedStream,
     Gateway, MarketFeed, TradePhase, TradeTick, assemble, load_config,
 };
-use alfars_executor::{
-    Account, AccountId, DecisionId, ExecError, Order, OrderId, OrderSide, OrderStatus, OrderType,
-    OvernightDisposition, PositionEffect, ShareExchangeResolution, TimeInForce,
-    validate_corporate_action_visibility,
+use alfars_executor::legacy::serial_matrix::{
+    ShareExchangeResolution, validate_corporate_action_visibility,
 };
+use alfars_executor::{Account, AccountId, DecisionId, ExecError, Order, OrderId, OrderSide};
 use alfars_portfolio::{
     PortfolioError, PositionSemantics, PriceTiming, SemanticsKind, TargetPosition,
     plan_rebalance_from_snapshot,
@@ -213,7 +215,7 @@ fn wave5_executor_account_to_tiered_snapshot_and_portfolio_rebalance_loop() {
     // - Pending buy of 100 on inst_c => effective = 100
     // - Filled order on inst_b => ignored
     let make_order = |id, inst, side, qty, status| {
-        let mut o = Order::new(alfars_executor::order::OrderInit {
+        let mut o = Order::new(OrderInit {
             id: OrderId(id),
             account: acct_id,
             instrument: inst,

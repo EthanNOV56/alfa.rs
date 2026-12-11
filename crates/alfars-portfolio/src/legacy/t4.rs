@@ -11,8 +11,8 @@ pub use alfars_contracts::legacy::portfolio_t4_dto::{
     PortfolioBookReconstructionDecl, PortfolioCommittedBookSource, PortfolioCostDecl,
     PortfolioError as T4PortfolioError, PortfolioMarkPolicy, PortfolioMarketDataDecl,
     PortfolioMarketReplayId, PortfolioPriceSnapshotId, PortfolioReconstructionSegmentDecl,
-    PortfolioRuleSnapshotId, PortfolioRunLimits, PortfolioRunRequest, PortfolioSizingSourceDecl,
-    PortfolioSleeveInput, PortfolioT4Decl, PortfolioTargetId, PortfolioTargetSnapshot,
+    PortfolioRunLimits, PortfolioRunRequest, PortfolioSizingSourceDecl, PortfolioSleeveInput,
+    PortfolioT4Decl, PortfolioTargetId, PortfolioTargetSnapshot,
 };
 
 pub mod records;
@@ -48,12 +48,13 @@ macro_rules! portfolio_id {
     };
 }
 
-// Six zero-`alfars-data` types drained immediately out of `alfars_contracts::legacy::portfolio_t4_dto`.
+// Seven zero-`alfars-data` types drained out of `alfars_contracts::legacy::portfolio_t4_dto`.
 portfolio_id!(PortfolioPreparationId);
 portfolio_id!(PortfolioExecutionId);
 portfolio_id!(PortfolioRunId);
 portfolio_id!(PortfolioOrderId);
 portfolio_id!(PortfolioFillId);
+portfolio_id!(PortfolioRuleSnapshotId);
 
 /// Resolved committed single-sleeve optimization book ready for T4 target construction.
 #[derive(Debug, Clone)]

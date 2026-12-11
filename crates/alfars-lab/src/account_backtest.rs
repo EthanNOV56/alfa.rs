@@ -12,12 +12,11 @@ use alfars_data::DataError;
 use alfars_data::legacy::execution::{
     AccountMarketSnapshot, AccountRuleSnapshot, LegacyExecutionEnvExt,
 };
-use alfars_executor::account_matrix::{
-    AccountMatrixBook, plan_account_matrix, preflight_account_matrix_dimensions, run_account_matrix,
-};
-use alfars_executor::{
+use alfars_executor::ExecError;
+use alfars_executor::legacy::account_matrix::{
     AccountBacktestId, AccountBacktestRecord, AccountBacktestRequest, AccountBacktestResourcePlan,
-    AccountImpactDecl, AccountPreparationId, ExecError,
+    AccountImpactDecl, AccountMatrixBook, AccountPreparationId, plan_account_matrix,
+    preflight_account_matrix_dimensions, run_account_matrix,
 };
 use alfars_persistence::{Checkpoint, CheckpointInsert};
 

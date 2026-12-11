@@ -1,11 +1,11 @@
 //! Verification tests for PIT CN A-share statutory fee schedule and time-varying T2 cost kernels.
 
-use alfars::executor::{
-    ExecutionBenchmark, FixedBooksizeAdditive, MatrixCostDecl, NoExecutionReason,
-    OrderExecutionModel, RebalanceSchedule, SizingPolicy, TradableState, WeightRowState,
-    serial_matrix_signed_factor_writeoff_with_cost_schedule,
-    serial_matrix_signed_factor_writeoff_with_schedule, serial_matrix_t2_with_cost_schedule,
+use alfars::executor::legacy::serial_matrix::{
+    ExecutionBenchmark, FixedBooksizeAdditive, NoExecutionReason, OrderExecutionModel,
+    SizingPolicy, WeightRowState, serial_matrix_signed_factor_writeoff_with_schedule_and_skip,
+    serial_matrix_t2_with_cost_schedule_and_skip,
 };
+use alfars::executor::{MatrixCostDecl, RebalanceSchedule, TradableState};
 use alfars::lab::{cn_ashare_pit_cost, cn_cb_pit_cost};
 use alfars::time::Date;
 
@@ -89,7 +89,7 @@ fn t2_long_only_and_signed_apply_pit_daily_fee_schedule_exactly() {
         benchmark: ExecutionBenchmark::CanonicalDailyVwap,
         sizing: SizingPolicy::ContinuousSizing,
     };
-    let out_lo = serial_matrix_t2_with_cost_schedule(
+    let out_lo = serial_matrix_t2_with_cost_schedule_and_skip(
         &weights_lo,
         &close,
         None,
@@ -105,6 +105,7 @@ fn t2_long_only_and_signed_apply_pit_daily_fee_schedule_exactly() {
         1e-12,
         false,
         false,
+        None,
     )
     .expect("long-only PIT T2 succeeds");
 
@@ -135,7 +136,7 @@ fn t2_long_only_and_signed_apply_pit_daily_fee_schedule_exactly() {
         WeightRowState::Active,
         WeightRowState::Active,
     ];
-    let out_s = serial_matrix_signed_factor_writeoff_with_cost_schedule(
+    let out_s = serial_matrix_signed_factor_writeoff_with_schedule_and_skip(
         &weights_signed,
         &row_states,
         &close,
@@ -145,7 +146,9 @@ fn t2_long_only_and_signed_apply_pit_daily_fee_schedule_exactly() {
         2,
         &base_cost,
         Some(&daily_costs),
+        &RebalanceSchedule::Daily,
         FixedBooksizeAdditive { booksize: 1.0 },
+        None,
     )
     .expect("signed PIT T2 succeeds");
 
@@ -203,7 +206,7 @@ fn cn_cb_pit_cost_zero_stamp_duty_and_signed_sparse_rebalance() {
         buy_slippage: 0.0,
         sell_slippage: 0.0,
     };
-    let daily = serial_matrix_signed_factor_writeoff_with_schedule(
+    let daily = serial_matrix_signed_factor_writeoff_with_schedule_and_skip(
         &weights_signed,
         &row_states,
         &close,
@@ -215,9 +218,10 @@ fn cn_cb_pit_cost_zero_stamp_duty_and_signed_sparse_rebalance() {
         None,
         &RebalanceSchedule::Daily,
         FixedBooksizeAdditive { booksize: 1.0 },
+        None,
     )
     .unwrap();
-    let sparse = serial_matrix_signed_factor_writeoff_with_schedule(
+    let sparse = serial_matrix_signed_factor_writeoff_with_schedule_and_skip(
         &weights_signed,
         &row_states,
         &close,
@@ -229,6 +233,7 @@ fn cn_cb_pit_cost_zero_stamp_duty_and_signed_sparse_rebalance() {
         None,
         &RebalanceSchedule::Sparse { threshold: 1.0 },
         FixedBooksizeAdditive { booksize: 1.0 },
+        None,
     )
     .unwrap();
     assert!(daily.executed_turnover[2] > 0.0, "daily rebalances drift");

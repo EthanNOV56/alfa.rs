@@ -1330,7 +1330,7 @@ fn market_allocation(
             mul(suspended, 4 * size_of::<serde_json::Value>()).unwrap(),
         ])
         .unwrap();
-        let kernel = alfars_executor::serial_matrix::share_exchange_allocation_required(
+        let kernel = alfars_executor::legacy::serial_matrix::share_exchange_allocation_required(
             &ShareExchangeKernelInputs {
                 dates: &dates,
                 symbols: &symbols,
@@ -1390,7 +1390,7 @@ fn market_allocation(
         .unwrap();
     // This accessor uses only genuine geometry/source metadata. No fabricated
     // numerical scales or scores are sent to an execution kernel.
-    let kernel_bytes = alfars_executor::serial_matrix::share_exchange_allocation_required(
+    let kernel_bytes = alfars_executor::legacy::serial_matrix::share_exchange_allocation_required(
         &ShareExchangeKernelInputs {
             dates: &dates,
             symbols: &symbols,

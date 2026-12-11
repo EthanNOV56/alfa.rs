@@ -7,17 +7,19 @@
 use std::io::{self, Write};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use alfars_contracts::domain_ids::opt::OptRunId;
-use alfars_core::ids::InstrumentId;
+use alfars_core::codec::canonical_json::Sha256Sink;
+use alfars_core::ids::{InstrumentId, Sha256Hex};
 use alfars_core::time::{DateRange, Timestamp, TradingDate};
 use alfars_data::legacy::execution::{
-    AccountExecutionRule, AccountMarketSnapshot, AccountRuleSnapshot, LegacyExecutionMasterExt,
-    TradableState,
+    AccountExecutionRule, AccountMarketSnapshot, AccountRuleSnapshot,
 };
 
-use super::{BacktestReport, ExecError};
+use crate::tradability::TradableState;
+use crate::{BacktestReport, ExecError};
+
+struct AccountDigestTag;
 
 const REQUEST_CODEC: &str = "alfars-account-backtest-request-v1";
 const RESULT_CODEC: &str = "alfars-account-backtest-v1";
@@ -38,19 +40,6 @@ impl Write for JsonLength {
     }
 }
 
-struct DigestWriter<'a>(&'a mut Sha256);
-
-impl Write for DigestWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn json_len<T: Serialize + ?Sized>(value: &T) -> Result<usize, ExecError> {
     let mut length = JsonLength(0);
     serde_json::to_writer(&mut length, value)
@@ -60,17 +49,20 @@ fn json_len<T: Serialize + ?Sized>(value: &T) -> Result<usize, ExecError> {
 
 fn hash_payload<T: Serialize + ?Sized>(domain: &str, value: &T) -> Result<String, ExecError> {
     let payload_len = json_len(value)?;
-    let mut hash = Sha256::new();
-    hash.update(domain.as_bytes());
-    hash.update([0]);
-    hash.update(
-        u64::try_from(payload_len)
+    let mut sink = Sha256Sink::new();
+    let map_io = |error: io::Error| ExecError::ResourceLimit(format!("account hashing: {error}"));
+    sink.write_all(domain.as_bytes()).map_err(map_io)?;
+    sink.write_all(&[0]).map_err(map_io)?;
+    sink.write_all(
+        &u64::try_from(payload_len)
             .map_err(|_| ExecError::ResourceLimit("account payload length exceeds u64".into()))?
             .to_be_bytes(),
-    );
-    serde_json::to_writer(DigestWriter(&mut hash), value)
+    )
+    .map_err(map_io)?;
+    serde_json::to_writer(&mut sink, value)
         .map_err(|error| ExecError::Internal(format!("account identity encoding: {error}")))?;
-    Ok(format!("{:x}", hash.finalize()))
+    let (_, digest) = sink.finish();
+    Ok(Sha256Hex::<AccountDigestTag>::from_bytes(digest).into_inner())
 }
 
 fn is_hash(value: &str) -> bool {
@@ -578,11 +570,12 @@ fn derive_record_id(record: &AccountBacktestRecord) -> Result<AccountBacktestId,
 }
 
 fn producer_code_hash() -> String {
-    let mut hash = Sha256::new();
-    hash.update(b"alfars.account-matrix-producer\0");
-    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hash.update(alfars_core::provenance::git_hash().as_bytes());
-    format!("{:x}", hash.finalize())
+    let mut sink = Sha256Sink::new();
+    let _ = sink.write_all(b"alfars.account-matrix-producer\0");
+    let _ = sink.write_all(env!("CARGO_PKG_VERSION").as_bytes());
+    let _ = sink.write_all(alfars_core::provenance::git_hash().as_bytes());
+    let (_, digest) = sink.finish();
+    Sha256Hex::<AccountDigestTag>::from_bytes(digest).into_inner()
 }
 
 fn logical_bytes<T: Serialize + ?Sized>(value: &T) -> Result<usize, ExecError> {
@@ -1404,12 +1397,14 @@ fn execution_rule_at(
     date: TradingDate,
     instrument: InstrumentId,
 ) -> Result<&AccountExecutionRule, ExecError> {
-    let at = alfars_core::time::Timestamp::from_micros(
-        date.days()
-            .checked_mul(86_400_000_000)
-            .ok_or_else(|| invalid("account rule timestamp overflow"))?,
-    );
-    alfars_data::Master::account_execution_rule_at(&instrument, at, rules)
+    let date_index = rules.dates.binary_search(&date).map_err(|_| {
+        invalid("rule lookup: account rule query date is absent from the frozen owner")
+    })?;
+    let asset_index = rules.instruments.binary_search(&instrument).map_err(|_| {
+        invalid("rule lookup: account rule query instrument is absent from the frozen owner")
+    })?;
+    rules
+        .rule_at(date_index, asset_index)
         .map_err(|error| invalid(format!("rule lookup: {error:?}")))
 }
 
@@ -2212,7 +2207,10 @@ mod tests {
         assert_eq!(AccountBacktestRecord::codec(), "alfars-account-backtest-v1");
 
         let encoded = serde_json::to_vec(&record).expect("encode accepted B21 v1 owner");
-        let encoded_sha256 = format!("{:x}", Sha256::digest(&encoded));
+        let mut sink = Sha256Sink::new();
+        sink.write_all(&encoded).unwrap();
+        let encoded_sha256 =
+            Sha256Hex::<AccountDigestTag>::from_bytes(sink.finish().1).into_inner();
         assert_eq!(
             encoded_sha256,
             "53fba11c36c6019fe13f9b50495d216ae9f3dcdb94dd643ac9cd5efd509bc828"

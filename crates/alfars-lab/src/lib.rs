@@ -138,7 +138,7 @@ use alfars_core::time::{
 use alfars_data::DataPool;
 use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::universe::{UniverseDefinition, UniverseError, UniverseLake};
-use alfars_executor::ExecSessionId;
+use alfars_executor::legacy::matching::ExecSessionId;
 use alfars_expr::OperatorRegistry;
 use alfars_expr::legacy::registry::{
     CoverageDecl, DependencyGraph, FactorContract, FactorRegistry, MarketParams, MarketParamsDecl,
@@ -221,7 +221,7 @@ pub enum Report {
     Portfolio(alfars_portfolio::legacy::t4::PortfolioRunRecord),
     FactorRun(crate::records::FactorValueRecord),
     Backtest(crate::records::BacktestRunRecord),
-    AccountBacktest(alfars_executor::AccountBacktestRecord),
+    AccountBacktest(alfars_executor::legacy::account_matrix::AccountBacktestRecord),
     MatrixScreen(crate::records::MatrixScreenRecord),
     FactorBacktest(crate::records::FactorBacktestRecord),
     Reconcile(crate::records::ExecutionReconcileReport),
@@ -2452,9 +2452,13 @@ impl AlfarsLab {
                     return Ok(Report::Backtest(rec));
                 }
                 if let Some(value) = artifact.strip_prefix("account-backtest:") {
-                    let id = alfars_executor::AccountBacktestId::parse(value).map_err(|error| {
-                        LabError::Internal(format!("account backtest artifact id invalid: {error}"))
-                    })?;
+                    let id =
+                        alfars_executor::legacy::account_matrix::AccountBacktestId::parse(value)
+                            .map_err(|error| {
+                                LabError::Internal(format!(
+                                    "account backtest artifact id invalid: {error}"
+                                ))
+                            })?;
                     return self.get_account_backtest(&id).map(Report::AccountBacktest);
                 }
                 if let Some(json) = artifact.strip_prefix("matrixscreen:") {
@@ -2669,9 +2673,10 @@ impl AlfarsLab {
                 .map_err(|e| LabError::Internal(format!("backtest artifact invalid: {e}")));
         }
         if let Some(value) = artifact.strip_prefix("account-backtest:") {
-            let id = alfars_executor::AccountBacktestId::parse(value).map_err(|error| {
-                LabError::Internal(format!("account backtest artifact id invalid: {error}"))
-            })?;
+            let id = alfars_executor::legacy::account_matrix::AccountBacktestId::parse(value)
+                .map_err(|error| {
+                    LabError::Internal(format!("account backtest artifact id invalid: {error}"))
+                })?;
             return self
                 .get_account_backtest(&id)
                 .map(Report::AccountBacktest)
@@ -2854,7 +2859,7 @@ impl AlfarsLab {
             pool.insert(
                 tick.instrument,
                 day,
-                tick.price / alfars_executor::matching::TICK_SCALE as f64,
+                tick.price / alfars_executor::legacy::matching::TICK_SCALE as f64,
             )
             .map_err(|e| LabError::Internal(format!("data pool insert failed: {e:?}")))?;
             any = true;

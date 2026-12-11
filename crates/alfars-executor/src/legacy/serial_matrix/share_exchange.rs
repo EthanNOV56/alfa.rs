@@ -632,7 +632,7 @@ pub fn serial_matrix_signed_factor_share_exchange(
         n_assets,
         cost,
         None,
-        &crate::serial_matrix::RebalanceSchedule::Daily,
+        &crate::nav_account::RebalanceSchedule::Daily,
         caliber,
         Some(&mut state),
         false,
@@ -649,7 +649,6 @@ pub fn serial_matrix_signed_factor_share_exchange(
 }
 
 #[cfg(test)]
-#[path = "share_exchange_tests.rs"]
 mod tests;
 
 #[cfg(test)]

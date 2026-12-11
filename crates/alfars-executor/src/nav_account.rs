@@ -10,20 +10,23 @@ use alfars_portfolio::{
     max_lots_for_cap, round_target_shares,
 };
 
+use crate::cost::{MatrixCostDecl, NavSlippageModel, compute_fill_cost};
 use crate::error::ExecError;
-use crate::serial_matrix::{MatrixCostDecl, RebalanceSchedule, TradableState};
+use crate::tradability::TradableState;
 
 pub use alfars_portfolio::LotRoundingPolicy;
 
-/// Optional liquidity-tiered slippage model on top of base `buy_slippage` / `sell_slippage`.
+/// Weight-matrix reading schedule shared by compounding NAV and date-serial kernels:
+/// - `Daily` (default): every row is a rebalance day, including day 0.
+/// - `Sparse { threshold }`: rebalance only when the target weight row changes or the
+///   estimated one-sided turnover reaches `threshold`; positions drift naturally in between.
 #[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NavSlippageModel {
-    /// Constant base slippage from `MatrixCostDecl`.
+pub enum RebalanceSchedule {
     #[default]
-    Flat,
-    /// Square-root market impact: `base_rate + impact_bps * 1e-4 * sqrt(clip(notional / max(adv, adv_floor), 0, 1))`.
-    SqrtImpact { impact_bps: f64, adv_floor: f64 },
+    Daily,
+    Sparse {
+        threshold: f64,
+    },
 }
 
 /// Configuration for the compounding NAV account kernel.
@@ -103,32 +106,6 @@ pub struct ContinuousSettlement {
     pub buy_vals: Vec<f64>,
 }
 
-/// Compute single-order fill transaction cost with brokerage-only minimum commission floor (AF-134).
-///
-/// For any non-zero fill (`notional > 0.0`):
-/// `cost = (notional * comm_rate).max(min_commission) + notional * extra_rate`.
-///
-/// The minimum commission floor applies strictly to brokerage commission (`comm_rate`),
-/// never swallowing stamp duty, transfer fees, or slippage (`extra_rate`).
-/// When `notional <= 0.0`, returns `0.0`.
-pub fn compute_fill_cost(
-    notional: f64,
-    _is_buy: bool,
-    comm_rate: f64,
-    extra_rate: f64,
-    min_commission: f64,
-) -> f64 {
-    if !notional.is_finite() || notional <= 0.0 {
-        return 0.0;
-    }
-    let floor = if min_commission.is_finite() && min_commission > 0.0 {
-        min_commission
-    } else {
-        0.0
-    };
-    (notional * comm_rate).max(floor) + notional * extra_rate
-}
-
 #[derive(Debug, Clone, Copy)]
 struct NavFeeParams {
     buy_base_rate: f64,
@@ -188,9 +165,9 @@ impl NavFeeParams {
             } else {
                 self.sell_base_rate
             };
-            notional * effective_rate(base, notional, adv, self.slippage_model)
+            notional * self.slippage_model.effective_rate(base, notional, adv)
         } else {
-            let impact_rate = effective_rate(0.0, notional, adv, self.slippage_model);
+            let impact_rate = self.slippage_model.impact_rate(notional, adv);
             let (comm_rate, extra_base) = if is_buy {
                 (self.buy_comm_rate, self.buy_extra_base)
             } else {
@@ -203,31 +180,6 @@ impl NavFeeParams {
                 extra_base + impact_rate,
                 self.min_commission,
             )
-        }
-    }
-}
-
-fn effective_rate(
-    base_rate: f64,
-    trade_notional: f64,
-    adv: Option<f64>,
-    model: NavSlippageModel,
-) -> f64 {
-    match model {
-        NavSlippageModel::Flat => base_rate,
-        NavSlippageModel::SqrtImpact {
-            impact_bps,
-            adv_floor,
-        } => {
-            if trade_notional <= 0.0 || impact_bps <= 0.0 {
-                return base_rate;
-            }
-            let denom = adv
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(adv_floor)
-                .max(adv_floor.max(1e-12));
-            let part = (trade_notional / denom).clamp(0.0, 1.0);
-            base_rate + impact_bps * 1e-4 * part.sqrt()
         }
     }
 }
@@ -326,7 +278,7 @@ fn settle_continuous_rebalance_with_fees(
             if cl > old_v {
                 let bv = cl - old_v;
                 let adv_i = adv_row.and_then(|r| r.get(i).copied());
-                let r_b = effective_rate(buy_rate, bv, adv_i, slippage_model);
+                let r_b = slippage_model.effective_rate(buy_rate, bv, adv_i);
                 *bv_slot = bv;
                 *br_slot = r_b;
                 need_cash += bv * (1.0 + r_b);
@@ -339,7 +291,7 @@ fn settle_continuous_rebalance_with_fees(
                     *bv_slot *= buy_scale;
                     if matches!(slippage_model, NavSlippageModel::SqrtImpact { .. }) {
                         let adv_i = adv_row.and_then(|r| r.get(i).copied());
-                        *br_slot = effective_rate(buy_rate, *bv_slot, adv_i, slippage_model);
+                        *br_slot = slippage_model.effective_rate(buy_rate, *bv_slot, adv_i);
                     }
                 }
             }
@@ -410,7 +362,7 @@ fn settle_continuous_rebalance_with_fees(
                     sum_need += bv + fee_i;
                     if bv * fee_params.buy_comm_rate < fee_params.min_commission {
                         sum_fixed_min += fee_params.min_commission;
-                        let impact_r = effective_rate(0.0, bv, adv_i, fee_params.slippage_model);
+                        let impact_r = fee_params.slippage_model.impact_rate(bv, adv_i);
                         sum_var_need += bv * (1.0 + fee_params.buy_extra_base + impact_r);
                     } else {
                         sum_var_need += bv + fee_i;
@@ -788,7 +740,7 @@ fn settle_lot_rebalance_step_with_fees(
         }
         let want_val = tgt_val - cur_val;
         let adv_i = adv_row.and_then(|r| r.get(i).copied());
-        let r_b = effective_rate(buy_rate, want_val, adv_i, slippage_model);
+        let r_b = slippage_model.effective_rate(buy_rate, want_val, adv_i);
         let want_fee = fee_params.fill_cost(want_val, true, adv_i);
         gross_need += want_val + want_fee;
         buy_intents.push((i, want_val, r_b));
@@ -812,7 +764,7 @@ fn settle_lot_rebalance_step_with_fees(
         };
         let scaled_val = want_val * scale;
         let adv_i = adv_row.and_then(|r| r.get(i).copied());
-        let r_b = effective_rate(buy_rate, scaled_val, adv_i, slippage_model);
+        let r_b = slippage_model.effective_rate(buy_rate, scaled_val, adv_i);
 
         let mut target_lots = match lot_rounding {
             LotRoundingPolicy::Floor | LotRoundingPolicy::GreedyTopup => {
@@ -839,7 +791,7 @@ fn settle_lot_rebalance_step_with_fees(
             // Preserve bit-exact legacy Floor behavior.
             let buy_shares = lots * lot;
             let bv = buy_shares * px;
-            let r_actual = effective_rate(buy_rate, bv, adv_i, slippage_model);
+            let r_actual = slippage_model.effective_rate(buy_rate, bv, adv_i);
             let fee = bv * r_actual;
             if bv + fee > avail_cash + 1e-10 {
                 continue;
@@ -1919,7 +1871,7 @@ mod tests {
         let expected_fee: f64 = (0..n)
             .map(|i| {
                 let bv = shares[i] * px[i];
-                bv * effective_rate(buy_rate, bv, Some(adv[i]), slippage)
+                bv * slippage.effective_rate(buy_rate, bv, Some(adv[i]))
             })
             .sum();
         assert!(

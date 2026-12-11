@@ -14,14 +14,15 @@ use alfars_data::{
     AdjustmentAnchor, DataError, DatasetRegistry, FieldName, PanelCalendarLineage,
     PanelInputLineage, PanelPriceBasis, PanelVersion, PanelWire, PoolSnapshotVersion,
 };
-use alfars_executor::research::BacktestReport;
-use alfars_executor::{
-    AdditiveBacktestReport, ExecutionBenchmark, FactorCostProfile, FactorLag,
-    FactorWeightExecution, FixedBooksizeAdditive, NoExecutionReason, OrderExecutionModel,
-    ParticipationCaliber, RebalanceSchedule, SerialExposureDecl, SerialFactorResult,
-    SignedFactorWeightProvenance, SizingPolicy, TradingConstraints, WeightRowState,
-    factor_execution_declaration_fingerprint, summarize_additive_range,
+use alfars_executor::legacy::serial_matrix::{
+    AdditiveBacktestReport, ExecutionBenchmark, ExecutorFormationPolicy, ExecutorQcutLabelId,
+    ExecutorQcutProvenanceView, ExecutorQcutRankMethod, ExecutorQcutRule, ExecutorWeightMatrixView,
+    ExecutorWeightSubject, FactorLag, FactorWeightExecution, FixedBooksizeAdditive,
+    NoExecutionReason, OrderExecutionModel, ParticipationCaliber, SerialExposureDecl,
+    SerialFactorResult, SignedFactorWeightProvenance, SizingPolicy, TradingConstraints,
+    WeightRowState, factor_execution_declaration_fingerprint, summarize_additive_range,
 };
+use alfars_executor::{BacktestReport, FactorCostProfile, RebalanceSchedule};
 use alfars_expr::eval::FactorValue;
 use alfars_expr::legacy::factor_warehouse::FactorRevisionChain;
 use alfars_expr::legacy::qcut::{
@@ -270,6 +271,71 @@ fn lag_panel_core_to_wire(panel: &alfars_data::PanelCore) -> Result<PanelWire, D
     })
 }
 
+pub(crate) fn to_executor_qcut_label_id(
+    id: &alfars_expr::legacy::qcut::QcutLabelId,
+) -> ExecutorQcutLabelId {
+    ExecutorQcutLabelId {
+        carrier_schema_version: id.carrier_schema_version.clone(),
+        rule: ExecutorQcutRule {
+            bins: id.rule.bins,
+            rank_method: match id.rule.rank_method {
+                alfars_expr::legacy::qcut::QcutRankMethod::AverageRankAlpha => {
+                    ExecutorQcutRankMethod::AverageRankAlpha
+                }
+            },
+            rule_version: id.rule.rule_version.clone(),
+        },
+        payload_fingerprint: id.payload_fingerprint.clone(),
+    }
+}
+
+pub(crate) fn to_executor_formation_policy(
+    policy: FactorFormationPolicy,
+) -> ExecutorFormationPolicy {
+    match policy {
+        FactorFormationPolicy::LeadingUnavailablePrefixThenFail => {
+            ExecutorFormationPolicy::LeadingUnavailablePrefixThenFail
+        }
+    }
+}
+
+pub(crate) fn to_executor_weight_view(
+    matrix: &FactorWeightMatrix,
+) -> Result<ExecutorWeightMatrixView<'_>, crate::error::LabError> {
+    matrix.validate_integrity().map_err(|error| {
+        crate::error::LabError::Internal(format!("factor weight matrix invalid: {error:?}"))
+    })?;
+    Ok(ExecutorWeightMatrixView {
+        dates: &matrix.dates,
+        instruments: &matrix.instruments,
+        weights: &matrix.weights,
+        subject: match matrix.subject {
+            FactorWeightSubject::Layer { bin } => ExecutorWeightSubject::Layer { bin },
+            FactorWeightSubject::LongShort => ExecutorWeightSubject::LongShort,
+        },
+        factor_fingerprint: &matrix.factor_fingerprint,
+        qcut_label_fingerprint: &matrix.qcut_label_fingerprint,
+        payload_fingerprint: &matrix.payload_fingerprint,
+    })
+}
+
+pub(crate) fn to_executor_qcut_provenance<'a>(
+    labels: &'a QcutLabels,
+    qcut_label_ref: &'a ExecutorQcutLabelId,
+) -> Result<ExecutorQcutProvenanceView<'a>, crate::error::LabError> {
+    labels.validate_integrity().map_err(|error| {
+        crate::error::LabError::Internal(format!("qcut labels invalid: {error:?}"))
+    })?;
+    Ok(ExecutorQcutProvenanceView {
+        qcut_label_ref,
+        direction: labels.direction,
+        factor_instance: &labels.factor_instance,
+        factor_value_version_seq: labels.factor_value_version_seq,
+        factor_value_panel_fingerprint: &labels.factor_value_panel_fingerprint,
+        factor_input_panel_version: &labels.factor_input_panel_version,
+    })
+}
+
 pub fn assemble_factor_weight_execution(
     factor: &FactorValueRecord,
     labels: &QcutLabels,
@@ -333,7 +399,7 @@ pub fn assemble_factor_weight_execution(
     let row_state_fingerprint = record_hash(&row_states)?;
     let execution_weight_axes_fingerprint = record_hash(&(dates, instruments))?;
     let execution_weight_payload_fingerprint = record_hash(&signed.weights)?;
-    let qcut_label_ref = labels.as_id();
+    let qcut_label_ref = to_executor_qcut_label_id(&labels.as_id());
     let mut provenance = SignedFactorWeightProvenance {
         factor_instance: labels.factor_instance.clone(),
         factor_value_version_seq: labels.factor_value_version_seq,
@@ -343,7 +409,7 @@ pub fn assemble_factor_weight_execution(
         qcut_label_ref,
         signed_panel_fingerprint: signed.payload_fingerprint.clone(),
         lag: FactorLag::OneSession,
-        formation_policy: labels.formation_policy,
+        formation_policy: to_executor_formation_policy(labels.formation_policy),
         row_state_fingerprint,
         execution_weight_axes_fingerprint,
         execution_weight_payload_fingerprint,
@@ -880,8 +946,9 @@ impl FactorBacktestRecord {
             || self.instruments != self.long_short_weights.instruments
             || self.instruments != self.state.instruments
             || self.instruments != self.result.instruments
-            || self.qcut_labels.as_id() != self.weight_execution.provenance.qcut_label_ref
-            || self.qcut_labels.as_id() != self.result.qcut_label_ref
+            || to_executor_qcut_label_id(&self.qcut_labels.as_id())
+                != self.weight_execution.provenance.qcut_label_ref
+            || to_executor_qcut_label_id(&self.qcut_labels.as_id()) != self.result.qcut_label_ref
             || self.long_short_weights.subject != FactorWeightSubject::LongShort
             || self.long_short_weights.factor_fingerprint != self.factor_instance
             || self.long_short_weights.qcut_label_fingerprint
@@ -968,7 +1035,8 @@ impl FactorBacktestRecord {
         }
         if self.config.bins != self.qcut_labels.rule.bins
             || self.config.expected_direction != self.qcut_labels.direction
-            || self.config.formation_policy != self.weight_execution.provenance.formation_policy
+            || to_executor_formation_policy(self.config.formation_policy)
+                != self.weight_execution.provenance.formation_policy
             || self.config.lag != FactorLag::OneSession
             || self.result.caliber != self.return_caliber
             || self.result.participation_caliber
@@ -1042,7 +1110,7 @@ impl FactorBacktestRecord {
                 != self.qcut_labels.factor_value_panel_fingerprint
             || provenance.factor_input_panel_version != self.factor_input_version
             || provenance.direction != self.direction
-            || provenance.qcut_label_ref != self.qcut_labels.as_id()
+            || provenance.qcut_label_ref != to_executor_qcut_label_id(&self.qcut_labels.as_id())
             || provenance.lag != FactorLag::OneSession
             || row_state_fingerprint != provenance.row_state_fingerprint
             || axes_fingerprint != provenance.execution_weight_axes_fingerprint
@@ -2661,7 +2729,7 @@ pub struct MarketRoleBindings {
 pub struct MatrixScreenRecord {
     pub layers: Vec<LayerScreenRecord>,
     pub long_short: LongShortRecord,
-    pub diagnostics: Option<alfars_executor::research::MatrixScreenDiagnostics>,
+    pub diagnostics: Option<alfars_executor::legacy::research::MatrixScreenDiagnostics>,
     pub deterministic_fingerprint: String,
     pub at: u64,
     pub weight_provenance: WeightProvenanceWire,

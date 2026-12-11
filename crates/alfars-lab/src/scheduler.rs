@@ -25,14 +25,14 @@ use alfars_diag::{
     strict_factor_test_bound,
 };
 use alfars_executor::cost::CostConfig;
-use alfars_executor::matching::MatchingDecl;
-use alfars_executor::research::{
-    BarComputeForm, LayerWeightSet, MarketInput, MatrixMarketInput, NavMode, ResearchConfig,
-    ResearchMode, T1CostDecl,
+use alfars_executor::legacy::matching::MatchingDecl;
+use alfars_executor::legacy::research::{
+    BarComputeForm, LayerWeightSet, MarketInput, MatrixMarketInput, ResearchConfig, ResearchMode,
 };
-use alfars_executor::{
+use alfars_executor::legacy::serial_matrix::{
     SerialMarketInputs, run_serial_matrix as run_strict_serial_matrix, summarize_additive_range,
 };
+use alfars_executor::{NavMode, T1CostDecl};
 use alfars_expr::OperatorRegistry;
 use alfars_expr::eval::{EvalEngine, ExprInput, PreparedEvalRequest};
 use alfars_expr::legacy::qcut::{factor_qcut_labels_from_panel, signed_top_bottom_weights};
@@ -51,6 +51,7 @@ use super::records::{
     FactorValueRecord, LayerScreenRecord, LegScreenRecord, LegacyStratRecord, LongShortRecord,
     MarketRoleBindings, MatrixScreenRecord, PortfolioRecord, RangeEvidence, StablePanelVersion,
     StoredPlanJson, WeightProvenanceWire, assemble_factor_weight_execution,
+    to_executor_qcut_label_id, to_executor_qcut_provenance, to_executor_weight_view,
 };
 use alfars_contracts::alpha::signal::SignalMapping;
 use alfars_portfolio::{PositionSemantics, RebalancePlan};
@@ -1719,7 +1720,7 @@ pub(super) fn assemble_factor_label_source(
 /// the executor report is rebuilt field by field from the record
 /// projection).
 fn screen_product_of(record: &MatrixScreenRecord) -> alfars_diag::ScreenProduct {
-    let report_of = |r: &BacktestReportRecord| alfars_executor::research::BacktestReport {
+    let report_of = |r: &BacktestReportRecord| alfars_executor::BacktestReport {
         dates: r.dates.iter().map(|d| TradingDate::from_days(*d)).collect(),
         annualized_return: r.annualized_return,
         sharpe_ratio: r.sharpe_ratio,
@@ -4878,17 +4879,17 @@ pub fn validate_task_windows(
         let range = match task.kind {
             TaskKind::BacktestRun => {
                 if task.id.as_str().starts_with("account-backtest-") {
-                    let request: alfars_executor::AccountBacktestRequest = task
-                        .inputs
-                        .first()
-                        .ok_or_else(|| LabError::Internal("account task omits request".into()))
-                        .and_then(|value| {
-                            serde_json::from_str(value).map_err(|error| {
-                                LabError::Internal(format!(
-                                    "account task request decode failed: {error}"
-                                ))
-                            })
-                        })?;
+                    let request: alfars_executor::legacy::account_matrix::AccountBacktestRequest =
+                        task.inputs
+                            .first()
+                            .ok_or_else(|| LabError::Internal("account task omits request".into()))
+                            .and_then(|value| {
+                                serde_json::from_str(value).map_err(|error| {
+                                    LabError::Internal(format!(
+                                        "account task request decode failed: {error}"
+                                    ))
+                                })
+                            })?;
                     Some(request.window)
                 } else {
                     let cfg: serde_json::Value = task
@@ -5396,7 +5397,9 @@ struct RawCostDecl {
     sell_slippage: f64,
 }
 
-fn date_series_pairs(series: &alfars_executor::research::DateSeries) -> Vec<(TradingDate, f64)> {
+fn date_series_pairs(
+    series: &alfars_executor::legacy::research::DateSeries,
+) -> Vec<(TradingDate, f64)> {
     series
         .dates()
         .iter()
@@ -5534,9 +5537,13 @@ fn run_matrix_screen_t1(
             .map_err(|error| factor_resource_error("matrix layer failed", error))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let weights =
-        LayerWeightSet::try_from_factor_weight_matrices(&weight_layers, &long_short_matrix)
-            .map_err(|error| LabError::Internal(format!("weight family invalid: {error:?}")))?;
+    let weight_layer_views = weight_layers
+        .iter()
+        .map(to_executor_weight_view)
+        .collect::<Result<Vec<_>, _>>()?;
+    let long_short_view = to_executor_weight_view(&long_short_matrix)?;
+    let weights = LayerWeightSet::try_from_weight_inputs(&weight_layer_views, &long_short_view)
+        .map_err(|error| LabError::Internal(format!("weight family invalid: {error:?}")))?;
     let calendar = env.env.bound_calendar().map_err(|error| {
         LabError::Internal(format!(
             "MatrixScreenRun requires the config-assembled BoundCalendar: {error:?}"
@@ -5696,7 +5703,6 @@ fn run_matrix_screen_t1(
         capital,
         range: window,
         sampling: alfars_contracts::domain_ids::strat_risk::SamplingSemantics::FixedPointLatest,
-        checkpoint: None,
         bar_form: BarComputeForm::MatrixScreen,
     };
     let outcome = ResearchMode::new()
@@ -6414,7 +6420,7 @@ pub fn factor_market_role(
 }
 
 fn range_evidence(
-    result: &alfars_executor::SerialFactorResult,
+    result: &alfars_executor::legacy::serial_matrix::SerialFactorResult,
     factor_range: &FactorDateRange,
 ) -> Result<RangeEvidence, LabError> {
     let factor_start = result
@@ -6802,12 +6808,15 @@ pub(super) fn assemble_factor_backtest_record(
     } else {
         None
     };
+    let signed_view = to_executor_weight_view(&signed)?;
+    let qcut_label_ref = to_executor_qcut_label_id(&labels.as_id());
+    let qcut_provenance = to_executor_qcut_provenance(&labels, &qcut_label_ref)?;
     let result = if let (Some(source), Some(scales)) = (&spec.share_exchange, &scales) {
-        alfars_executor::run_serial_matrix_share_exchange(
+        alfars_executor::legacy::serial_matrix::run_serial_matrix_share_exchange(
             &market,
-            &signed,
+            &signed_view,
             &weight_execution,
-            &labels,
+            &qcut_provenance,
             &state,
             &annualization,
             &spec.order_execution_model,
@@ -6824,9 +6833,9 @@ pub(super) fn assemble_factor_backtest_record(
     } else {
         run_strict_serial_matrix(
             &market,
-            &signed,
+            &signed_view,
             &weight_execution,
-            &labels,
+            &qcut_provenance,
             &state,
             &annualization,
             &spec.order_execution_model,
@@ -7119,7 +7128,7 @@ mod tests {
     use alfars_contracts::alpha::signal::{MappingShape, SignConvention, SignalMapping};
     use alfars_core::ids::StorageHandle;
     use alfars_core::time::FrozenClock;
-    use alfars_executor::FactorLag;
+    use alfars_executor::legacy::serial_matrix::FactorLag;
     use alfars_expr::legacy::registry::{DependencyGraph, FactorRegistry};
     use alfars_mine::MineScoreEvidence;
     use alfars_strat::legacy::factor_warehouse::{BuiltinMethod, SynthesisMethod};
@@ -7155,11 +7164,13 @@ mod tests {
     }
 
     fn portfolio_transport_request(seed: u8) -> alfars_portfolio::legacy::t4::PortfolioRunRequest {
-        use alfars_executor::matching::{LocalTimeOfDay, SessionDecl, TriggerSemanticsDecl};
-        use alfars_executor::{
+        use alfars_executor::legacy::matching::{
             AuctionDecl, BarPathDecl, BlockBasketDecl, CrossBookDecl, DeadlinePolicy,
-            ExecutionBenchmark, LimitMoveDecl, MatchMode, MatchingDecl, OrderExecutionModel,
-            ParticipationDecl, QueueingDecl, ReopeningDecl, SizingPolicy, ZeroSharePolicy,
+            LimitMoveDecl, LocalTimeOfDay, MatchMode, MatchingDecl, ParticipationDecl,
+            QueueingDecl, ReopeningDecl, SessionDecl, TriggerSemanticsDecl, ZeroSharePolicy,
+        };
+        use alfars_executor::legacy::serial_matrix::{
+            ExecutionBenchmark, OrderExecutionModel, SizingPolicy,
         };
         use alfars_portfolio::legacy::t4::{
             PortfolioAllocationDecl, PortfolioBookReconstructionDecl, PortfolioCostDecl,
@@ -8691,9 +8702,9 @@ mod tests {
         let signals = serde_json::json!({"rows":[1],"instruments":[1],"values":[0.5]}).to_string();
         let mut config = ResearchConfig::raw();
         config.bar_form = if faithful {
-            alfars_executor::research::BarComputeForm::Faithful
+            alfars_executor::legacy::research::BarComputeForm::Faithful
         } else {
-            alfars_executor::research::BarComputeForm::MatrixScreen
+            alfars_executor::legacy::research::BarComputeForm::MatrixScreen
         };
         config.capital = 1_000_000.0;
         config.range = DateRange::new(Date::from_days(1), Date::from_days(1)).unwrap();
@@ -8741,7 +8752,7 @@ mod tests {
         };
         let fills = vec![
             alfars_executor::Fill {
-                order_id: alfars_executor::order::OrderId(0),
+                order_id: alfars_executor::OrderId(0),
                 instrument: alfars_core::ids::InstrumentId::new(1),
                 filled_qty: 80.0,
                 price: 10.0,
@@ -8751,7 +8762,7 @@ mod tests {
                 event_id: None,
             },
             alfars_executor::Fill {
-                order_id: alfars_executor::order::OrderId(0),
+                order_id: alfars_executor::OrderId(0),
                 instrument: alfars_core::ids::InstrumentId::new(2),
                 filled_qty: -50.0,
                 price: 20.0,
@@ -10533,19 +10544,19 @@ mod tests {
             expected_direction: FactorDirection::Long,
             bins: 2,
             engine: super::super::records::FactorBacktestEngine::CpuSerialT2,
-            exposure: alfars_executor::SerialExposureDecl::SignedFactor {
-                caliber: alfars_executor::FixedBooksizeAdditive {
+            exposure: alfars_executor::legacy::serial_matrix::SerialExposureDecl::SignedFactor {
+                caliber: alfars_executor::legacy::serial_matrix::FixedBooksizeAdditive {
                     booksize: 1_000_000.0,
                 },
                 participation_caliber:
-                    alfars_executor::ParticipationCaliber::ResearchAdjustedNotionalOverRawCnyAmount,
+                    alfars_executor::legacy::serial_matrix::ParticipationCaliber::ResearchAdjustedNotionalOverRawCnyAmount,
             },
-            lag: alfars_executor::FactorLag::OneSession,
-            order_execution_model: alfars_executor::OrderExecutionModel {
-                benchmark: alfars_executor::ExecutionBenchmark::CanonicalDailyVwap,
-                sizing: alfars_executor::SizingPolicy::ContinuousSizing,
+            lag: alfars_executor::legacy::serial_matrix::FactorLag::OneSession,
+            order_execution_model: alfars_executor::legacy::serial_matrix::OrderExecutionModel {
+                benchmark: alfars_executor::legacy::serial_matrix::ExecutionBenchmark::CanonicalDailyVwap,
+                sizing: alfars_executor::legacy::serial_matrix::SizingPolicy::ContinuousSizing,
             },
-            trading_constraints: alfars_executor::TradingConstraints::strict_factor(),
+            trading_constraints: alfars_executor::legacy::serial_matrix::TradingConstraints::strict_factor(),
             schedule: alfars_executor::RebalanceSchedule::Daily,
             formation_policy:
                 alfars_expr::legacy::qcut::FactorFormationPolicy::LeadingUnavailablePrefixThenFail,
@@ -11088,11 +11099,15 @@ mod tests {
                 raw_amount: f.amount,
             };
             let config = &record.config;
-            let direct = alfars_executor::run_serial_matrix_share_exchange(
+            let signed_view = to_executor_weight_view(&record.long_short_weights).unwrap();
+            let qcut_label_ref = to_executor_qcut_label_id(&record.qcut_labels.as_id());
+            let qcut_provenance =
+                to_executor_qcut_provenance(&record.qcut_labels, &qcut_label_ref).unwrap();
+            let direct = alfars_executor::legacy::serial_matrix::run_serial_matrix_share_exchange(
                 &market,
-                &record.long_short_weights,
+                &signed_view,
                 &record.weight_execution,
-                &record.qcut_labels,
+                &qcut_provenance,
                 &f.state,
                 &f.annualization,
                 &config.order_execution_model,
@@ -13182,12 +13197,12 @@ mod tests {
         let (record, _) = strict_factor_products_real_data();
         assert_eq!(
             record.weight_execution.provenance.lag,
-            alfars_executor::FactorLag::OneSession
+            alfars_executor::legacy::serial_matrix::FactorLag::OneSession
         );
         assert_eq!(
             record.weight_execution.row_states[0],
-            alfars_executor::WeightRowState::NoExecution(
-                alfars_executor::NoExecutionReason::UpstreamLag
+            alfars_executor::legacy::serial_matrix::WeightRowState::NoExecution(
+                alfars_executor::legacy::serial_matrix::NoExecutionReason::UpstreamLag
             )
         );
         assert!(
@@ -13419,7 +13434,7 @@ mod tests {
         );
         assert_eq!(
             config.order_execution_model.benchmark,
-            alfars_executor::ExecutionBenchmark::CanonicalDailyVwap
+            alfars_executor::legacy::serial_matrix::ExecutionBenchmark::CanonicalDailyVwap
         );
         config.validate().expect("closed strict declaration");
 
@@ -13476,7 +13491,7 @@ mod tests {
                 .all(|pair| pair[0].last_series_index < pair[1].first_series_index)
         );
         for range in ranges {
-            let replay = alfars_executor::summarize_additive_range(
+            let replay = alfars_executor::legacy::serial_matrix::summarize_additive_range(
                 &record.result,
                 DateRange::new(
                     range.factor_range.start.date(),
@@ -13522,7 +13537,10 @@ mod tests {
             .expect("Executor carrier validates");
         assert_eq!(record.result.dates, record.dates);
         assert_eq!(record.result.instruments, record.instruments);
-        assert_eq!(record.result.qcut_label_ref, record.qcut_labels.as_id());
+        assert_eq!(
+            record.result.qcut_label_ref,
+            to_executor_qcut_label_id(&record.qcut_labels.as_id())
+        );
     }
 
     #[test]
@@ -13605,7 +13623,7 @@ mod tests {
     #[test]
     fn factor_backtest_qcut_labels_and_signed_provenance_lossless() {
         let (record, _) = strict_factor_products_real_data();
-        let label_ref = record.qcut_labels.as_id();
+        let label_ref = to_executor_qcut_label_id(&record.qcut_labels.as_id());
         assert_eq!(label_ref, record.weight_execution.provenance.qcut_label_ref);
         assert_eq!(label_ref, record.result.qcut_label_ref);
         assert_eq!(
@@ -13621,18 +13639,31 @@ mod tests {
             .weight_execution
             .row_states
             .iter()
-            .position(|state| matches!(state, alfars_executor::WeightRowState::Active))
+            .position(|state| {
+                matches!(
+                    state,
+                    alfars_executor::legacy::serial_matrix::WeightRowState::Active
+                )
+            })
             .expect("active row");
         assert!(first_active >= 1);
         assert!(
             record.weight_execution.row_states[..first_active]
                 .iter()
-                .all(|state| { matches!(state, alfars_executor::WeightRowState::NoExecution(_)) })
+                .all(|state| {
+                    matches!(
+                        state,
+                        alfars_executor::legacy::serial_matrix::WeightRowState::NoExecution(_)
+                    )
+                })
         );
         assert!(
             record.weight_execution.row_states[first_active..]
                 .iter()
-                .all(|state| matches!(state, alfars_executor::WeightRowState::Active))
+                .all(|state| matches!(
+                    state,
+                    alfars_executor::legacy::serial_matrix::WeightRowState::Active
+                ))
         );
     }
 
@@ -13653,7 +13684,7 @@ mod tests {
         ));
         assert_eq!(
             record.config.trading_constraints.delisting,
-            alfars_executor::DelistingPolicy::FailClosedLivePosition
+            alfars_executor::legacy::serial_matrix::DelistingPolicy::FailClosedLivePosition
         );
         assert!(record.state.delisting_evidence.is_empty());
         assert!(record.result.terminal_pnl.iter().all(|value| *value == 0.0));
@@ -13670,15 +13701,16 @@ mod tests {
             cell.market != Some(alfars_data::legacy::research::MarketTradableState::Delisted)
         }));
 
-        let assert_fixed_unavailable_reject = |result: &alfars_executor::SerialFactorResult| {
-            let error = result
-                .validate_integrity()
-                .expect_err("fixed-unavailable terminal tamper must reject");
-            assert!(
-                format!("{error:?}").contains("fixed-unavailable terminal carriers"),
-                "unexpected error: {error:?}"
-            );
-        };
+        let assert_fixed_unavailable_reject =
+            |result: &alfars_executor::legacy::serial_matrix::SerialFactorResult| {
+                let error = result
+                    .validate_integrity()
+                    .expect_err("fixed-unavailable terminal tamper must reject");
+                assert!(
+                    format!("{error:?}").contains("fixed-unavailable terminal carriers"),
+                    "unexpected error: {error:?}"
+                );
+            };
 
         let mut pnl_tamper = record.result.clone();
         pnl_tamper.terminal_pnl[0] = 1.0;
@@ -13703,11 +13735,11 @@ mod tests {
         let mut resolution_tamper = record.result.clone();
         resolution_tamper
             .delisting_resolutions
-            .push(alfars_executor::DelistingResolution {
+            .push(alfars_executor::legacy::serial_matrix::DelistingResolution {
                 date: resolution_tamper.dates[0],
                 instrument: resolution_tamper.instruments[0],
                 evidence_fingerprint: "forged-terminal-evidence".into(),
-                kind: alfars_executor::DelistingResolutionKind::ExecutedMandatoryExit {
+                kind: alfars_executor::legacy::serial_matrix::DelistingResolutionKind::ExecutedMandatoryExit {
                     prior_position: 1.0,
                     liquidation_delta: -1.0,
                     raw_execution_price: 1.0,
@@ -13805,15 +13837,15 @@ mod tests {
 
     #[test]
     fn factor_backtest_suspension_mark_resume_gap_once() {
-        let result = alfars_executor::serial_matrix_signed_factor(
+        let result = alfars_executor::legacy::serial_matrix::serial_matrix_signed_factor(
             &[0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0],
             &[
-                alfars_executor::WeightRowState::NoExecution(
-                    alfars_executor::NoExecutionReason::UpstreamLag,
+                alfars_executor::legacy::serial_matrix::WeightRowState::NoExecution(
+                    alfars_executor::legacy::serial_matrix::NoExecutionReason::UpstreamLag,
                 ),
-                alfars_executor::WeightRowState::Active,
-                alfars_executor::WeightRowState::Active,
-                alfars_executor::WeightRowState::Active,
+                alfars_executor::legacy::serial_matrix::WeightRowState::Active,
+                alfars_executor::legacy::serial_matrix::WeightRowState::Active,
+                alfars_executor::legacy::serial_matrix::WeightRowState::Active,
             ],
             &[10.0, 10.0, 10.0, 10.0, f64::NAN, 10.0, 12.0, 10.0],
             &[10.0, 10.0, 10.0, 10.0, f64::NAN, 10.0, 12.0, 10.0],
@@ -13835,7 +13867,7 @@ mod tests {
                 buy_slippage: 0.0,
                 sell_slippage: 0.0,
             },
-            alfars_executor::FixedBooksizeAdditive { booksize: 1.0 },
+            alfars_executor::legacy::serial_matrix::FixedBooksizeAdditive { booksize: 1.0 },
         )
         .expect("suspension/resumption recurrence");
         assert_eq!(result.holding_pnl[2], 0.0);
@@ -13914,7 +13946,7 @@ mod tests {
             .iter()
             .map(|index| record.result.returns[*index])
             .sum::<f64>();
-        let alfars_executor::AdditiveMetric::Measured {
+        let alfars_executor::legacy::serial_matrix::AdditiveMetric::Measured {
             value,
             observation_count,
         } = record.result.performance.cumulative_return
@@ -13963,9 +13995,10 @@ mod tests {
         let (record, _) = strict_factor_products_real_data();
         assert_eq!(
             record.config.order_execution_model,
-            alfars_executor::OrderExecutionModel {
-                benchmark: alfars_executor::ExecutionBenchmark::CanonicalDailyVwap,
-                sizing: alfars_executor::SizingPolicy::ContinuousSizing,
+            alfars_executor::legacy::serial_matrix::OrderExecutionModel {
+                benchmark:
+                    alfars_executor::legacy::serial_matrix::ExecutionBenchmark::CanonicalDailyVwap,
+                sizing: alfars_executor::legacy::serial_matrix::SizingPolicy::ContinuousSizing,
             }
         );
         let encoded = serde_json::to_value(&record.config).expect("config value");
@@ -13979,10 +14012,11 @@ mod tests {
         let (record, _) = strict_factor_products_real_data();
         assert_eq!(
             record.config.order_execution_model.benchmark,
-            alfars_executor::ExecutionBenchmark::CanonicalDailyVwap
+            alfars_executor::legacy::serial_matrix::ExecutionBenchmark::CanonicalDailyVwap
         );
         let mut invalid = record.config.clone();
-        invalid.order_execution_model.benchmark = alfars_executor::ExecutionBenchmark::Close;
+        invalid.order_execution_model.benchmark =
+            alfars_executor::legacy::serial_matrix::ExecutionBenchmark::Close;
         assert!(invalid.validate().is_err());
     }
 
@@ -13996,7 +14030,7 @@ mod tests {
         );
         assert_eq!(
             record.result.denominator_flag,
-            alfars_executor::DenominatorFlag::FixedBooksizeValidated
+            alfars_executor::legacy::serial_matrix::DenominatorFlag::FixedBooksizeValidated
         );
         assert_eq!(record.result.semantics_version, "serial-signed-factor.v1");
     }
@@ -14193,12 +14227,12 @@ mod tests {
     fn serial_matrix_qcut_weight_provenance_roundtrip() {
         let (record, _) = strict_factor_products_real_data();
         let encoded = serde_json::to_string(&record.weight_execution).expect("weights encode");
-        let decoded: alfars_executor::FactorWeightExecution =
+        let decoded: alfars_executor::legacy::serial_matrix::FactorWeightExecution =
             serde_json::from_str(&encoded).expect("weights decode");
         assert_eq!(decoded, record.weight_execution);
         assert_eq!(
             decoded.provenance.qcut_label_ref,
-            record.qcut_labels.as_id()
+            to_executor_qcut_label_id(&record.qcut_labels.as_id())
         );
     }
 

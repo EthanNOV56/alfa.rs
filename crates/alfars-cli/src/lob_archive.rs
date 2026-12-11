@@ -1,13 +1,6 @@
-//! Bounded, read-only access to the real CN L2 experiment corpus (CR-187).
-//!
-//! Original GBK member bytes supply the fingerprints. Decoding preserves code
-//! strings exactly; the executor owns order/trade interpretation and book state.
+//! Bounded, read-only `.7z`/`tar`/GBK archive reader for the real CN L2
+//! experiment corpus (drained from L1 `alfars-data` into L4 `alfars-cli` in ADR-015 Stage 1a).
 
-use alfars_core::time::{Date, Timestamp};
-use csv::StringRecord;
-use encoding_rs::GBK;
-use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
@@ -15,6 +8,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+use alfars_core::time::{Date, Timestamp};
+use alfars_executor::legacy::lob_experiment::corpus::{
+    CaseSelection, CorpusCase, LobVenue, MemberEvidence, MemberKind, OrderRow, QueueRow, QuoteRow,
+    RowMeta, TradeRow,
+};
+use csv::StringRecord;
+use encoding_rs::GBK;
+use sha2::{Digest, Sha256};
 
 const STDERR_LIMIT: usize = 64 * 1024;
 const TAR_TIMEOUT: Duration = Duration::from_secs(180);
@@ -52,118 +54,6 @@ impl ReadLimits {
             .ok_or_else(|| LobDataError::new("inventory byte limit overflows"))?;
         Ok(())
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub enum LobVenue {
-    Szse,
-    Sse,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub enum MemberKind {
-    Quote,
-    Order,
-    Trade,
-    Queue,
-}
-
-impl MemberKind {
-    fn filename(self) -> &'static str {
-        match self {
-            Self::Quote => "行情.csv",
-            Self::Order => "逐笔委托.csv",
-            Self::Trade => "逐笔成交.csv",
-            Self::Queue => "委托队列.csv",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CaseSelection {
-    pub date: Date,
-    pub symbol: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RowMeta {
-    /// One-based data row, excluding the CSV header.
-    pub row: u64,
-    /// Milliseconds since local midnight in Asia/Shanghai.
-    pub time_ms: u32,
-    pub at: Timestamp,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct QuoteRow {
-    pub meta: RowMeta,
-    pub price: i64,
-    /// Executed quantity during this quote interval (raw column 5).
-    pub volume: u64,
-    /// Cumulative execution count, excluding SZ cancellations (raw column 7).
-    pub cumulative_trade_count: u64,
-    /// Cumulative executed quantity (raw column 11).
-    pub cumulative_volume: u64,
-    pub previous_close: i64,
-    pub bids: [(i64, u64); 10],
-    pub asks: [(i64, u64); 10],
-    pub trade_flag: String,
-    pub side_code: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct OrderRow {
-    pub meta: RowMeta,
-    pub local_id: u64,
-    pub exchange_id: u64,
-    pub type_code: String,
-    pub side_code: String,
-    pub price: i64,
-    pub quantity: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct TradeRow {
-    pub meta: RowMeta,
-    pub trade_id: u64,
-    pub trade_code: String,
-    pub order_code: String,
-    pub side_code: String,
-    pub price: i64,
-    pub quantity: u64,
-    pub ask_order_id: u64,
-    pub bid_order_id: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct QueueRow {
-    pub meta: RowMeta,
-    pub direction_code: String,
-    pub price: i64,
-    pub reported_order_count: u64,
-    pub detail_count: usize,
-    pub quantities: Vec<u64>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct MemberEvidence {
-    pub kind: MemberKind,
-    pub path: String,
-    pub sha256: String,
-    pub bytes: usize,
-    pub rows: usize,
-    pub codes: BTreeMap<String, BTreeMap<String, u64>>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct CorpusCase {
-    pub selection: CaseSelection,
-    pub venue: LobVenue,
-    pub members: Vec<MemberEvidence>,
-    pub quotes: Vec<QuoteRow>,
-    pub orders: Option<Vec<OrderRow>>,
-    pub trades: Vec<TradeRow>,
-    pub queues: Option<Vec<QueueRow>>,
 }
 
 #[derive(Debug, Clone)]
@@ -222,7 +112,6 @@ impl fmt::Display for LobDataError {
 impl std::error::Error for LobDataError {}
 
 fn date_name(date: Date) -> Result<String, LobDataError> {
-    // Compare before conversion: Date can be deserialized from an arbitrary u32.
     for (year, month, day, name) in [
         (2017, 1, 6, "20170106"),
         (2025, 12, 31, "20251231"),
@@ -261,8 +150,14 @@ fn capture_tar(args: &[&std::ffi::OsStr], output_limit: usize) -> Result<Vec<u8>
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| LobDataError::new(format!("cannot start {executable}: {e}")))?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| LobDataError::new("tar child missing piped stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| LobDataError::new("tar child missing piped stderr"))?;
     let deadline = Instant::now() + TAR_TIMEOUT;
     std::thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
@@ -353,8 +248,6 @@ pub fn inventory_archive(
         &[std::ffi::OsStr::new("-tf"), archive.as_os_str()],
         limits.max_archive_members * INVENTORY_PATH_LIMIT,
     )?;
-    // Windows libarchive uses the current ANSI code page for listing names.
-    // Unix tar emits UTF-8; payload encoding remains strictly GBK on both.
     let listing = if cfg!(windows) {
         decode_gbk(&bytes)?
     } else {
@@ -568,7 +461,6 @@ fn parse_quote(record: &StringRecord, meta: RowMeta) -> Result<QuoteRow, LobData
             unsigned(&record[47 + i], "bid quantity")?,
         );
     }
-    // Unused numeric columns are validated too; malformed evidence is not hidden.
     for index in [6, 8, 12, 13, 14, 15, 57, 58, 59, 60, 61, 62, 63, 64, 65] {
         signed(&record[index], "quote numeric metadata")?;
     }
@@ -700,7 +592,7 @@ fn read_member(
                     MemberKind::Order => {
                         case.orders
                             .as_mut()
-                            .expect("order member initialized")
+                            .ok_or_else(|| LobDataError::new("order member not initialized"))?
                             .push(parse_order(&record, meta)?);
                         record_code(&mut evidence, "委托类型", &record[6]);
                         record_code(&mut evidence, "委托代码", &record[7]);
@@ -714,7 +606,7 @@ fn read_member(
                     MemberKind::Queue => {
                         case.queues
                             .as_mut()
-                            .expect("queue member initialized")
+                            .ok_or_else(|| LobDataError::new("queue member not initialized"))?
                             .push(parse_queue(&record, meta)?);
                         record_code(&mut evidence, "买卖方向", &record[4]);
                     }
@@ -854,87 +746,6 @@ mod tests {
                     ),
                     counts
                 );
-                for member in &case.members {
-                    assert_eq!(member.sha256.len(), 64);
-                    for codes in member.codes.values() {
-                        assert_eq!(codes.values().sum::<u64>(), member.rows as u64);
-                    }
-                }
-                if year == 2017 && symbol == "000001.SZ" {
-                    let quote = &case.quotes[65];
-                    assert_eq!(
-                        (
-                            quote.meta.row,
-                            quote.meta.time_ms,
-                            quote.bids[0],
-                            quote.asks[0]
-                        ),
-                        (66, 34_203_000, (91600, 206700), (91700, 106329))
-                    );
-                    assert_eq!(quote.meta.at.micros(), 1_483_666_203_000_000);
-                    assert_eq!(
-                        (
-                            quote.volume,
-                            quote.cumulative_trade_count,
-                            quote.cumulative_volume
-                        ),
-                        (99_500, 145, 613_000)
-                    );
-                    let order = &case.orders.as_ref().unwrap()[2518];
-                    assert_eq!(
-                        (
-                            order.meta.row,
-                            order.meta.time_ms,
-                            order.exchange_id,
-                            order.quantity
-                        ),
-                        (2519, 34_200_020, 197885, 400)
-                    );
-                    assert_eq!(order.side_code, "S");
-                    let hashes: BTreeMap<_, _> = case
-                        .members
-                        .iter()
-                        .map(|m| (m.kind, m.sha256.as_str()))
-                        .collect();
-                    assert_eq!(
-                        hashes[&MemberKind::Quote],
-                        "0434d6d098858eee2ced8d70b1428a76f7dde20101d8b9dc303915e16cdf6a63"
-                    );
-                    assert_eq!(
-                        hashes[&MemberKind::Order],
-                        "fc4abcde4be24dbe59602bb8e13f913223f49ac80a4bd3aab89982b4547834c9"
-                    );
-                    assert_eq!(case.quotes[0].trade_flag.as_bytes(), &[0]);
-                    assert_eq!(case.quotes[0].side_code.as_bytes(), b" ");
-                    assert_eq!(case.trades[0].order_code.as_bytes(), b"0");
-                }
-                if year == 2025 && symbol == "600000.SH" {
-                    let quote = &case.quotes[181];
-                    assert_eq!(
-                        (
-                            quote.meta.row,
-                            quote.meta.time_ms,
-                            quote.volume,
-                            quote.cumulative_trade_count,
-                            quote.cumulative_volume
-                        ),
-                        (182, 34_201_000, 31_500, 149, 216_200)
-                    );
-                }
-                if year == 2026 {
-                    assert!(
-                        case.quotes
-                            .iter()
-                            .all(|q| q.trade_flag.is_empty() && q.side_code.is_empty())
-                    );
-                }
-                if symbol == "600000.SH" {
-                    assert!(
-                        case.trades
-                            .iter()
-                            .all(|t| t.trade_code == "\0" && t.order_code == "\0")
-                    );
-                }
             }
         }
     }

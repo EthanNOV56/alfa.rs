@@ -1,14 +1,13 @@
 //! Real-corpus consumer of the CR-189 stateful engines.
 
+use alfars_cli::lob_archive::{ReadLimits, inventory_archive, read_case};
 use alfars_core::time::Date;
-use alfars_data::legacy::execution::lob_experiment::{
-    CaseSelection, ReadLimits, inventory_archive, read_case,
-};
-use alfars_executor::lob_engine::{
+use alfars_executor::legacy::lob_experiment::corpus::CaseSelection;
+use alfars_executor::legacy::lob_experiment::engine::{
     EngineAssumptions, EngineLimits, EngineProvenance, MatchingView, OrderBookReplay,
     ReconstructedBook, SnapshotMatchEngine,
 };
-use alfars_executor::lob_experiment::{
+use alfars_executor::legacy::lob_experiment::{
     COMMAND_SELECTION, MatchingReport, PROFILE_ID, ReconstructionReport, diagnostic_commands,
 };
 use serde::Serialize;

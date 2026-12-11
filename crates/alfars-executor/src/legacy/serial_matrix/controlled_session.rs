@@ -51,7 +51,7 @@ pub struct ControlledMatrixChunk {
     pub share_exchange: Option<ControlledShareExchangeTrace>,
 }
 
-pub type ControlledChunkDecision<'a> =
+pub(super) type ControlledChunkDecision<'a> =
     dyn FnMut(usize, &[f64], usize) -> Result<Vec<f64>, ExecError> + 'a;
 
 fn invalid(message: &str) -> ExecError {

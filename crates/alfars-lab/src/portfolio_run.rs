@@ -8,7 +8,7 @@ use super::{AlfarsLab, GateKind, GateRequest, GateVerdict, LabError, PlanId};
 use alfars_core::time::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
 use alfars_data::legacy::execution::LegacyExecutionEnvExt;
 use alfars_data::legacy::execution::portfolio_pricing::PortfolioSizingPriceProjection;
-use alfars_executor::ExecutionBenchmark;
+use alfars_executor::legacy::serial_matrix::ExecutionBenchmark;
 use alfars_persistence::{Checkpoint, CheckpointInsert, PersistenceError};
 use alfars_portfolio::legacy::t4::{
     PortfolioBookBinding, PortfolioBookBindingInit, PortfolioCommittedBookSource,
@@ -461,7 +461,7 @@ pub struct ResolvedPortfolioPreparationInputs {
     pub target: PortfolioTargetSnapshot,
     pub market: alfars_data::legacy::execution::lob_replay::CapturedPortfolioMarketReplay,
     pub price: alfars_data::legacy::execution::portfolio_pricing::PortfolioPriceSnapshot,
-    pub rules: alfars_data::legacy::execution::execution_rules::PortfolioRuleSnapshot,
+    pub rules: alfars_executor::legacy::portfolio_t4::PortfolioRuleSnapshot,
 }
 
 pub struct ReopenedPortfolioPreparation {
@@ -1043,7 +1043,7 @@ impl AlfarsLab {
 
             let reopened = self.reopen_portfolio_preparation(preparation, 0)?;
             let artifact_cap = reopened.request.max_artifact_bytes();
-            let execution = alfars_executor::portfolio_t4::execute_portfolio_t4(
+            let execution = alfars_executor::legacy::portfolio_t4::execute_portfolio_t4(
                 &reopened.request,
                 &reopened.preparation,
                 &reopened.resolved.target,
@@ -1178,7 +1178,7 @@ impl AlfarsLab {
                 &[execution_join_bytes, endpoint_bytes],
                 task_cap,
             )?;
-            let recomputed_execution = alfars_executor::portfolio_t4::execute_portfolio_t4(
+            let recomputed_execution = alfars_executor::legacy::portfolio_t4::execute_portfolio_t4(
                 &request,
                 &preparation,
                 &target,
@@ -1662,7 +1662,7 @@ impl AlfarsLab {
             &price,
         )?;
 
-        let rules: alfars_data::legacy::execution::execution_rules::PortfolioRuleSnapshot =
+        let rules: alfars_executor::legacy::portfolio_t4::PortfolioRuleSnapshot =
             load_portfolio_owner(
                 self,
                 format!(
@@ -1863,16 +1863,15 @@ impl AlfarsLab {
             .iter()
             .map(portfolio_rule_maxima)
             .collect::<Result<Vec<_>, _>>()?;
-        let rules =
-            alfars_data::legacy::execution::execution_rules::PortfolioRuleSnapshot::from_account(
-                request
-                    .deterministic_fingerprint()
-                    .map_err(LabError::Portfolio)?,
-                &account_rules,
-                &maxima,
-                request.max_artifact_bytes(),
-            )
-            .map_err(LabError::Portfolio)?;
+        let rules = alfars_executor::legacy::portfolio_t4::PortfolioRuleSnapshot::from_account(
+            request
+                .deterministic_fingerprint()
+                .map_err(LabError::Portfolio)?,
+            &account_rules,
+            &maxima,
+            request.max_artifact_bytes(),
+        )
+        .map_err(LabError::Portfolio)?;
         let rule_build_live_bytes = portfolio_live_bytes(
             "Portfolio rule construction carriers",
             &(
@@ -2034,11 +2033,13 @@ fn portfolio_rule_maxima(
 mod tests {
     use crate::opt_run::CommittedOptAccountProjection;
     use alfars_core::time::{DateRange, Timestamp};
-    use alfars_executor::matching::{LocalTimeOfDay, SessionDecl, TriggerSemanticsDecl};
-    use alfars_executor::{
-        AuctionDecl, BarPathDecl, BlockBasketDecl, CrossBookDecl, DeadlinePolicy,
-        ExecutionBenchmark, LimitMoveDecl, MatchMode, MatchingDecl, OrderExecutionModel,
-        ParticipationDecl, QueueingDecl, ReopeningDecl, SizingPolicy, ZeroSharePolicy,
+    use alfars_executor::legacy::matching::{
+        AuctionDecl, BarPathDecl, BlockBasketDecl, CrossBookDecl, DeadlinePolicy, LimitMoveDecl,
+        LocalTimeOfDay, MatchMode, MatchingDecl, ParticipationDecl, QueueingDecl, ReopeningDecl,
+        SessionDecl, TriggerSemanticsDecl, ZeroSharePolicy,
+    };
+    use alfars_executor::legacy::serial_matrix::{
+        ExecutionBenchmark, OrderExecutionModel, SizingPolicy,
     };
     use alfars_portfolio::legacy::t4::{
         PortfolioAllocationDecl, PortfolioBookBinding, PortfolioBookBindingInit,

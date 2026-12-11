@@ -805,10 +805,15 @@ impl NamedMineEconomicRecordV1 {
         let alfars_diag::EvidenceState::Evaluated { value: summary } = &report.economics else {
             return Err(invalid("compact strict economics is unavailable"));
         };
-        let measured = |metric: &alfars_executor::AdditiveMetric| match metric {
-            alfars_executor::AdditiveMetric::Measured { value, .. } => Some(*value),
-            alfars_executor::AdditiveMetric::NotApplicable { .. } => None,
-        };
+        let measured =
+            |metric: &alfars_executor::legacy::serial_matrix::AdditiveMetric| match metric {
+                alfars_executor::legacy::serial_matrix::AdditiveMetric::Measured {
+                    value, ..
+                } => Some(*value),
+                alfars_executor::legacy::serial_matrix::AdditiveMetric::NotApplicable {
+                    ..
+                } => None,
+            };
         if summary.booksize.to_bits() != projection.caliber.booksize.to_bits()
             || summary.cumulative_return != measured(&projection.performance.cumulative_return)
             || summary.annualized_arithmetic_return
@@ -829,7 +834,9 @@ impl NamedMineEconomicRecordV1 {
     }
 }
 
-fn validate_metrics(report: &alfars_executor::AdditiveBacktestReport) -> Result<(), LabError> {
+fn validate_metrics(
+    report: &alfars_executor::legacy::serial_matrix::AdditiveBacktestReport,
+) -> Result<(), LabError> {
     if report.schema_version != "additive-backtest-report.v1"
         || !report.periods_per_year.is_finite()
         || report.periods_per_year <= 0.0
@@ -848,7 +855,7 @@ fn validate_metrics(report: &alfars_executor::AdditiveBacktestReport) -> Result<
         &report.compound_cagr,
         &report.calmar_ratio,
     ] {
-        if let alfars_executor::AdditiveMetric::Measured {
+        if let alfars_executor::legacy::serial_matrix::AdditiveMetric::Measured {
             value,
             observation_count,
         } = metric

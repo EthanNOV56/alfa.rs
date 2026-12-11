@@ -1,8 +1,13 @@
 //! Integer market-by-price reconstruction shared by snapshot and incremental T4 replay.
 
-use crate::matching::LocalTimeOfDay as SessionTimeOfDay;
-use crate::order::OrderSide;
-use crate::{AuctionPhase, DeadlinePolicy, ExecutionBenchmark, ParticipationDecl, SizingPolicy};
+pub mod rules;
+pub use rules::{PortfolioExecutionRule, PortfolioRuleSnapshot};
+
+use super::matching::{
+    AuctionPhase, DeadlinePolicy, LocalTimeOfDay as SessionTimeOfDay, ParticipationDecl,
+};
+use super::serial_matrix::{ExecutionBenchmark, SizingPolicy};
+use crate::OrderSide;
 use alfars_core::time::{Timestamp, TradingDate};
 use alfars_portfolio::legacy::t4::{
     PortfolioBookAction, PortfolioBookReconstructionDecl, PortfolioCancelReason, PortfolioCostDecl,
@@ -21,7 +26,6 @@ use std::collections::{BTreeMap, HashMap};
 use alfars_core::ids::InstrumentId;
 use alfars_data::StatusKind;
 use alfars_data::legacy::execution::PortfolioMarketBoundaryCell;
-use alfars_data::legacy::execution::execution_rules::PortfolioRuleSnapshot;
 use alfars_data::legacy::execution::lob_replay::{
     CapturedPortfolioMarketReplay, PortfolioMarketChunkRef, PortfolioMarketEvent,
     PortfolioMarketEventChunk, PortfolioMarketEventPayload,
@@ -29,7 +33,7 @@ use alfars_data::legacy::execution::lob_replay::{
 use alfars_data::legacy::execution::portfolio_pricing::PortfolioPriceSnapshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PortfolioReplayBoundary {
+enum PortfolioReplayBoundary {
     None,
     DepthSnapshot {
         instrument: InstrumentId,
@@ -50,11 +54,11 @@ pub enum PortfolioReplayBoundary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PortfolioLevelDelta {
-    pub action: PortfolioBookAction,
-    pub side: OrderSide,
-    pub price_ticks: i64,
-    pub quantity: u64,
+struct PortfolioLevelDelta {
+    action: PortfolioBookAction,
+    side: OrderSide,
+    price_ticks: i64,
+    quantity: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,14 +69,14 @@ struct PortfolioBookLevel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PortfolioLevelBook {
+pub(crate) struct PortfolioLevelBook {
     levels: Vec<PortfolioBookLevel>,
     max_levels: usize,
     previous_close_ticks: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct PortfolioFeeAccumulator {
+struct PortfolioFeeAccumulator {
     cumulative_notional_cny: f64,
     charged_cny: f64,
 }
@@ -87,7 +91,7 @@ impl Default for PortfolioFeeAccumulator {
 }
 
 impl PortfolioFeeAccumulator {
-    pub fn charge_fill(
+    fn charge_fill(
         &mut self,
         declaration: PortfolioCostDecl,
         side: OrderSide,
@@ -127,14 +131,14 @@ struct PendingDeltaGroup {
 }
 
 #[derive(Debug)]
-pub struct PortfolioReplayEngine {
+struct PortfolioReplayEngine {
     books: HashMap<InstrumentId, PortfolioLevelBook>,
     pending: Option<PendingDeltaGroup>,
     max_book_levels: usize,
 }
 
 impl PortfolioReplayEngine {
-    pub fn new(max_book_levels: usize) -> Result<Self, PortfolioError> {
+    fn new(max_book_levels: usize) -> Result<Self, PortfolioError> {
         if max_book_levels == 0 {
             return Err(resource("Portfolio book-level cap must be positive"));
         }
@@ -146,7 +150,7 @@ impl PortfolioReplayEngine {
         })
     }
 
-    pub fn apply_event(
+    fn apply_event(
         &mut self,
         event: &PortfolioMarketEvent,
     ) -> Result<PortfolioReplayBoundary, PortfolioError> {
@@ -269,7 +273,7 @@ impl PortfolioReplayEngine {
     }
 
     #[cfg(test)]
-    pub fn apply_chunk(&mut self, chunk: &PortfolioMarketEventChunk) -> Result<(), PortfolioError> {
+    fn apply_chunk(&mut self, chunk: &PortfolioMarketEventChunk) -> Result<(), PortfolioError> {
         chunk.validate_owner()?;
         for event in chunk.events() {
             self.apply_event(event)?;
@@ -282,18 +286,18 @@ impl PortfolioReplayEngine {
         Ok(())
     }
 
-    pub fn book(&self, instrument: InstrumentId) -> Option<&PortfolioLevelBook> {
+    fn book(&self, instrument: InstrumentId) -> Option<&PortfolioLevelBook> {
         self.books.get(&instrument)
     }
 
     #[cfg(test)]
-    pub fn book_mut(&mut self, instrument: InstrumentId) -> Option<&mut PortfolioLevelBook> {
+    fn book_mut(&mut self, instrument: InstrumentId) -> Option<&mut PortfolioLevelBook> {
         self.books.get_mut(&instrument)
     }
 }
 
 impl PortfolioLevelBook {
-    pub fn new(max_levels: usize) -> Result<Self, PortfolioError> {
+    pub(crate) fn new(max_levels: usize) -> Result<Self, PortfolioError> {
         if max_levels == 0 {
             return Err(resource("Portfolio book-level cap must be positive"));
         }
@@ -304,7 +308,7 @@ impl PortfolioLevelBook {
         })
     }
 
-    pub fn participation_view(&self, ratio: f64) -> Result<Self, PortfolioError> {
+    pub(crate) fn participation_view(&self, ratio: f64) -> Result<Self, PortfolioError> {
         if !ratio.is_finite() || !(0.0 < ratio && ratio <= 1.0) {
             return Err(invalid(
                 "Portfolio participation ratio must be finite in (0, 1]",
@@ -325,7 +329,7 @@ impl PortfolioLevelBook {
         Ok(view)
     }
 
-    pub fn replace_depth10(
+    pub(crate) fn replace_depth10(
         &mut self,
         bids: &[(i64, u64)],
         asks: &[(i64, u64)],
@@ -361,7 +365,7 @@ impl PortfolioLevelBook {
         Ok(())
     }
 
-    pub fn apply_incremental_group(
+    fn apply_incremental_group(
         &mut self,
         deltas: &[PortfolioLevelDelta],
     ) -> Result<(), PortfolioError> {
@@ -405,7 +409,11 @@ impl PortfolioLevelBook {
         Ok(())
     }
 
-    pub fn observe_trade(&self, price_ticks: i64, quantity: u64) -> Result<(), PortfolioError> {
+    pub(crate) fn observe_trade(
+        &self,
+        price_ticks: i64,
+        quantity: u64,
+    ) -> Result<(), PortfolioError> {
         if price_ticks <= 0 || quantity == 0 {
             return Err(invalid(
                 "trade event requires positive integer price and quantity",
@@ -415,7 +423,7 @@ impl PortfolioLevelBook {
     }
 
     #[cfg(test)]
-    pub fn top_ten(&self) -> Result<(Vec<(i64, u64)>, Vec<(i64, u64)>), PortfolioError> {
+    pub(crate) fn top_ten(&self) -> Result<(Vec<(i64, u64)>, Vec<(i64, u64)>), PortfolioError> {
         let bid_count = self
             .levels
             .iter()
@@ -448,7 +456,7 @@ impl PortfolioLevelBook {
     }
 
     #[cfg(test)]
-    pub fn reconcile_depth10(
+    pub(crate) fn reconcile_depth10(
         &self,
         bids: &[(i64, u64)],
         asks: &[(i64, u64)],
@@ -468,7 +476,7 @@ impl PortfolioLevelBook {
         Ok(())
     }
 
-    pub fn take_marketable(
+    pub(crate) fn take_marketable(
         &mut self,
         side: OrderSide,
         quantity: u64,
@@ -1393,7 +1401,7 @@ where
         .windows(2)
         .map(|pair| pair[1] / pair[0] - 1.0)
         .collect::<Vec<_>>();
-    let report = crate::research::compute_report(
+    let report = super::research::compute_report(
         &nav,
         &returns,
         &report_weights,
@@ -1484,7 +1492,7 @@ fn enforce_session_market_boundaries(
     Ok(())
 }
 
-pub fn validate_market_boundary_effect(
+fn validate_market_boundary_effect(
     instrument: InstrumentId,
     boundary: PortfolioMarketBoundaryCell,
     held: bool,
@@ -2784,19 +2792,20 @@ fn invalid(detail: impl Into<String>) -> PortfolioError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account_matrix::{
+    use crate::legacy::account_matrix::{
         AccountBacktestRecord, AccountBacktestRequest, AccountBarBenchmark, AccountCostDecl,
         AccountDataAuthorityDecl, AccountExecutionDecl, AccountImpactDecl, AccountMatrixBook,
         plan_account_matrix, run_account_matrix,
     };
-    use crate::matching::{
+    use crate::legacy::matching::{
         AuctionDecl, BarPathDecl, BlockBasketDecl, CrossBookDecl, LimitMoveDecl, MatchMode,
         MatchingDecl, QueueingDecl, ReopeningDecl, SessionDecl, TriggerSemanticsDecl,
         ZeroSharePolicy,
     };
-    use crate::{LocalTimeOfDay as BenchmarkTimeOfDay, OrderExecutionModel};
+    use crate::legacy::serial_matrix::{LocalTimeOfDay as BenchmarkTimeOfDay, OrderExecutionModel};
     use alfars_contracts::domain_ids::opt::OptRunId;
-    use alfars_core::ids::{DataVersion, DatasetHandle};
+    use alfars_core::codec::canonical_json::Sha256Sink;
+    use alfars_core::ids::{DataVersion, DatasetHandle, Sha256Hex};
     use alfars_core::time::{
         Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx,
     };
@@ -2813,7 +2822,7 @@ mod tests {
         PortfolioReconstructionSegmentDecl, PortfolioRunLimits, PortfolioSizingSourceDecl,
         PortfolioSleeveInput, PortfolioT4Decl, ResolvedPortfolioBook, build_portfolio_target,
     };
-    use sha2::{Digest, Sha256};
+    use std::io::Write;
 
     fn execution_anchor_hash(seed: u8) -> String {
         format!("{seed:02x}").repeat(32)
@@ -4364,7 +4373,11 @@ mod tests {
             b21.report(),
         ))
         .unwrap();
-        let b21_financial_sha256 = format!("{:x}", Sha256::digest(&b21_financial_bytes));
+        struct TestDigestTag;
+        let mut sink = Sha256Sink::new();
+        sink.write_all(&b21_financial_bytes).unwrap();
+        let b21_financial_sha256 =
+            Sha256Hex::<TestDigestTag>::from_bytes(sink.finish().1).into_inner();
         assert_eq!(
             b21.request_fingerprint(),
             "da68ce07bdc176741719a17f5b01fcc136941c85ce589f55598c75f1fe46096b",

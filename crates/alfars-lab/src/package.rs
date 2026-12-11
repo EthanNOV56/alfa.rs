@@ -1118,7 +1118,7 @@ mod lane6_tests {
             dv,
             std::collections::HashMap::from([(
                 alfars_core::ids::InstrumentId::new(1),
-                alfars_executor::MarketBar {
+                alfars_executor::legacy::matching::MarketBar {
                     price: close,
                     volume: 1e9,
                 },

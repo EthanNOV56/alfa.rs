@@ -2994,7 +2994,7 @@ pub mod tests {
 
     #[cfg(target_os = "linux")]
     pub struct RealResearchBundleRoots {
-        pub account: alfars_executor::AccountBacktestRecord,
+        pub account: alfars_executor::legacy::account_matrix::AccountBacktestRecord,
         pub recursive_opt: OptRunRecord,
         pub strat_fingerprint: String,
         pub account_exact_cap: usize,
@@ -3080,7 +3080,7 @@ pub mod tests {
             )
             .expect("move the Lab session beyond the request-owned cutoff");
         let rebalance_date = fixture.run.book().rebalance_dates()[0].date();
-        let request = alfars_executor::AccountBacktestRequest {
+        let request = alfars_executor::legacy::account_matrix::AccountBacktestRequest {
             ordered_opt_runs: vec![fixture.run.id().clone()],
             window: alfars_core::time::DateRange::new(rebalance_date, rebalance_date)
                 .expect("single-session account window"),
@@ -3088,19 +3088,22 @@ pub mod tests {
                 2026, 8, 27, 23, 59, 59, 999_999,
             )
             .expect("account research cutoff"),
-            data: alfars_executor::AccountDataAuthorityDecl {
+            data: alfars_executor::legacy::account_matrix::AccountDataAuthorityDecl {
                 market_dataset: "stock_1d".into(),
                 rule_catalog: "cn_cash_equity_v1".into(),
             },
             initial_cash: 10_000_000.0,
-            execution: alfars_executor::AccountExecutionDecl {
-                benchmark: alfars_executor::AccountBarBenchmark::CanonicalDailyVwap,
-                cost: alfars_executor::AccountCostDecl {
+            execution: alfars_executor::legacy::account_matrix::AccountExecutionDecl {
+                benchmark:
+                    alfars_executor::legacy::account_matrix::AccountBarBenchmark::CanonicalDailyVwap,
+                cost: alfars_executor::legacy::account_matrix::AccountCostDecl {
                     commission_rate: 0.0003,
                     minimum_commission: 5.0,
                     fixed_fee_per_execution_event: 0.0,
                     sell_stamp_rate: 0.0005,
-                    impact: alfars_executor::AccountImpactDecl::FlatBps { adverse_bps: 2.0 },
+                    impact: alfars_executor::legacy::account_matrix::AccountImpactDecl::FlatBps {
+                        adverse_bps: 2.0,
+                    },
                 },
                 minimum_rebalance_notional: 0.0,
                 maximum_participation: 0.1,

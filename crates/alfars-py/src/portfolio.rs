@@ -187,7 +187,7 @@ impl PyPortfolioReconstructionSegment {
 #[pyclass(name = "PortfolioMatchingConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyPortfolioMatchingConfig {
-    pub(super) inner: alfars_executor::MatchingDecl,
+    pub(super) inner: alfars_executor::legacy::matching::MatchingDecl,
 }
 
 #[pymethods]
@@ -208,9 +208,9 @@ impl PyPortfolioMatchingConfig {
             ));
         }
         let deadline_policy = match deadline_policy.as_str() {
-            "carry" => alfars_executor::DeadlinePolicy::Carry,
-            "cancel" => alfars_executor::DeadlinePolicy::Cancel,
-            "expire" => alfars_executor::DeadlinePolicy::Expire,
+            "carry" => alfars_executor::legacy::matching::DeadlinePolicy::Carry,
+            "cancel" => alfars_executor::legacy::matching::DeadlinePolicy::Cancel,
+            "expire" => alfars_executor::legacy::matching::DeadlinePolicy::Expire,
             _ => {
                 return Err(PyValueError::new_err(
                     "deadline_policy must be 'carry', 'cancel', or 'expire'",
@@ -225,11 +225,11 @@ impl PyPortfolioMatchingConfig {
             match phase.as_str() {
                 "open" if !saw_open => {
                     saw_open = true;
-                    phases.push(alfars_executor::AuctionPhase::OpenAuction);
+                    phases.push(alfars_executor::legacy::matching::AuctionPhase::OpenAuction);
                 }
                 "close" if !saw_close => {
                     saw_close = true;
-                    phases.push(alfars_executor::AuctionPhase::CloseAuction);
+                    phases.push(alfars_executor::legacy::matching::AuctionPhase::CloseAuction);
                 }
                 "open" | "close" => {
                     return Err(PyValueError::new_err(
@@ -244,9 +244,9 @@ impl PyPortfolioMatchingConfig {
             }
         }
         let auction_inclusion = if phases.is_empty() {
-            alfars_executor::AuctionDecl::Exclude
+            alfars_executor::legacy::matching::AuctionDecl::Exclude
         } else {
-            alfars_executor::AuctionDecl::Include { phases }
+            alfars_executor::legacy::matching::AuctionDecl::Include { phases }
         };
 
         if continuous_sessions.is_empty() {
@@ -256,8 +256,8 @@ impl PyPortfolioMatchingConfig {
         }
         let mut continuous = Vec::with_capacity(continuous_sessions.len());
         for (index, (start, end)) in continuous_sessions.into_iter().enumerate() {
-            if start > alfars_executor::matching::LocalTimeOfDay::MAX_MS_OF_DAY
-                || end > alfars_executor::matching::LocalTimeOfDay::MAX_MS_OF_DAY
+            if start > alfars_executor::legacy::matching::LocalTimeOfDay::MAX_MS_OF_DAY
+                || end > alfars_executor::legacy::matching::LocalTimeOfDay::MAX_MS_OF_DAY
                 || start >= end
             {
                 return Err(PyValueError::new_err(format!(
@@ -266,8 +266,8 @@ impl PyPortfolioMatchingConfig {
             }
             if continuous.last().is_some_and(
                 |(_, previous_end): &(
-                    alfars_executor::matching::LocalTimeOfDay,
-                    alfars_executor::matching::LocalTimeOfDay,
+                    alfars_executor::legacy::matching::LocalTimeOfDay,
+                    alfars_executor::legacy::matching::LocalTimeOfDay,
                 )| previous_end.0 >= start,
             ) {
                 return Err(PyValueError::new_err(
@@ -275,30 +275,32 @@ impl PyPortfolioMatchingConfig {
                 ));
             }
             continuous.push((
-                alfars_executor::matching::LocalTimeOfDay(start),
-                alfars_executor::matching::LocalTimeOfDay(end),
+                alfars_executor::legacy::matching::LocalTimeOfDay(start),
+                alfars_executor::legacy::matching::LocalTimeOfDay(end),
             ));
         }
 
         Ok(Self {
-            inner: alfars_executor::MatchingDecl {
-                mode: alfars_executor::MatchMode::TickLob,
-                participation: alfars_executor::ParticipationDecl::Clamp {
+            inner: alfars_executor::legacy::matching::MatchingDecl {
+                mode: alfars_executor::legacy::matching::MatchMode::TickLob,
+                participation: alfars_executor::legacy::matching::ParticipationDecl::Clamp {
                     max_ratio: participation_ratio,
                 },
-                limit_move: alfars_executor::LimitMoveDecl::Enabled,
+                limit_move: alfars_executor::legacy::matching::LimitMoveDecl::Enabled,
                 auction_inclusion,
-                reopening_assumption: alfars_executor::ReopeningDecl::ContinuousFromFirstTrade,
-                zero_share_policy: alfars_executor::ZeroSharePolicy::RoundToBoardLot,
-                trigger_semantics: alfars_executor::TriggerSemanticsDecl {
+                reopening_assumption:
+                    alfars_executor::legacy::matching::ReopeningDecl::ContinuousFromFirstTrade,
+                zero_share_policy:
+                    alfars_executor::legacy::matching::ZeroSharePolicy::RoundToBoardLot,
+                trigger_semantics: alfars_executor::legacy::matching::TriggerSemanticsDecl {
                     trigger_separate_from_fill: true,
                 },
                 deadline_policy,
-                queueing: alfars_executor::QueueingDecl::Fifo,
-                cross_book: alfars_executor::CrossBookDecl::SelfCrossGuard,
-                bar_path: alfars_executor::BarPathDecl::BarClose,
-                block_basket: alfars_executor::BlockBasketDecl::Exclude,
-                sessions: alfars_executor::matching::SessionDecl {
+                queueing: alfars_executor::legacy::matching::QueueingDecl::Fifo,
+                cross_book: alfars_executor::legacy::matching::CrossBookDecl::SelfCrossGuard,
+                bar_path: alfars_executor::legacy::matching::BarPathDecl::BarClose,
+                block_basket: alfars_executor::legacy::matching::BlockBasketDecl::Exclude,
+                sessions: alfars_executor::legacy::matching::SessionDecl {
                     market: "CN".to_string(),
                     continuous,
                 },
@@ -308,14 +310,14 @@ impl PyPortfolioMatchingConfig {
 
     fn __repr__(&self) -> String {
         let ratio = match self.inner.participation {
-            alfars_executor::ParticipationDecl::Clamp { max_ratio } => max_ratio,
-            alfars_executor::ParticipationDecl::Unlimited => f64::INFINITY,
+            alfars_executor::legacy::matching::ParticipationDecl::Clamp { max_ratio } => max_ratio,
+            alfars_executor::legacy::matching::ParticipationDecl::Unlimited => f64::INFINITY,
         };
         let deadline = match self.inner.deadline_policy {
-            alfars_executor::DeadlinePolicy::Carry => "carry",
-            alfars_executor::DeadlinePolicy::Cancel => "cancel",
-            alfars_executor::DeadlinePolicy::Expire => "expire",
-            alfars_executor::DeadlinePolicy::Downgrade => "downgrade",
+            alfars_executor::legacy::matching::DeadlinePolicy::Carry => "carry",
+            alfars_executor::legacy::matching::DeadlinePolicy::Cancel => "cancel",
+            alfars_executor::legacy::matching::DeadlinePolicy::Expire => "expire",
+            alfars_executor::legacy::matching::DeadlinePolicy::Downgrade => "downgrade",
         };
         format!(
             "PortfolioMatchingConfig(participation_ratio={ratio}, deadline_policy='{deadline}', n_sessions={})",
@@ -328,16 +330,16 @@ pub(super) fn portfolio_execution_model(
     execution_benchmark: &str,
     sizing_policy: &str,
     benchmark_window: Option<(u32, u32)>,
-) -> PyResult<alfars_executor::OrderExecutionModel> {
+) -> PyResult<alfars_executor::legacy::serial_matrix::OrderExecutionModel> {
     let window = |name: &str| -> PyResult<(
-        alfars_executor::LocalTimeOfDay,
-        alfars_executor::LocalTimeOfDay,
+        alfars_executor::legacy::serial_matrix::LocalTimeOfDay,
+        alfars_executor::legacy::serial_matrix::LocalTimeOfDay,
     )> {
         let (start, end) = benchmark_window.ok_or_else(|| {
             PyValueError::new_err(format!("benchmark_window is required for {name}"))
         })?;
-        if start > alfars_executor::matching::LocalTimeOfDay::MAX_MS_OF_DAY
-            || end > alfars_executor::matching::LocalTimeOfDay::MAX_MS_OF_DAY
+        if start > alfars_executor::legacy::matching::LocalTimeOfDay::MAX_MS_OF_DAY
+            || end > alfars_executor::legacy::matching::LocalTimeOfDay::MAX_MS_OF_DAY
             || start >= end
         {
             return Err(PyValueError::new_err(
@@ -346,8 +348,10 @@ pub(super) fn portfolio_execution_model(
         }
         const MILLIS_PER_DAY: f64 = 86_400_000.0;
         Ok((
-            alfars_executor::LocalTimeOfDay(f64::from(start) / MILLIS_PER_DAY),
-            alfars_executor::LocalTimeOfDay(f64::from(end) / MILLIS_PER_DAY),
+            alfars_executor::legacy::serial_matrix::LocalTimeOfDay(
+                f64::from(start) / MILLIS_PER_DAY,
+            ),
+            alfars_executor::legacy::serial_matrix::LocalTimeOfDay(f64::from(end) / MILLIS_PER_DAY),
         ))
     };
     let benchmark = match execution_benchmark {
@@ -357,7 +361,7 @@ pub(super) fn portfolio_execution_model(
                     "benchmark_window must be None for canonical_daily_vwap",
                 ));
             }
-            alfars_executor::ExecutionBenchmark::CanonicalDailyVwap
+            alfars_executor::legacy::serial_matrix::ExecutionBenchmark::CanonicalDailyVwap
         }
         "open" => {
             if benchmark_window.is_some() {
@@ -365,7 +369,7 @@ pub(super) fn portfolio_execution_model(
                     "benchmark_window must be None for open",
                 ));
             }
-            alfars_executor::ExecutionBenchmark::Open
+            alfars_executor::legacy::serial_matrix::ExecutionBenchmark::Open
         }
         "close" => {
             if benchmark_window.is_some() {
@@ -373,15 +377,15 @@ pub(super) fn portfolio_execution_model(
                     "benchmark_window must be None for close",
                 ));
             }
-            alfars_executor::ExecutionBenchmark::Close
+            alfars_executor::legacy::serial_matrix::ExecutionBenchmark::Close
         }
         "vwap" => {
             let (start, end) = window("vwap")?;
-            alfars_executor::ExecutionBenchmark::Vwap { start, end }
+            alfars_executor::legacy::serial_matrix::ExecutionBenchmark::Vwap { start, end }
         }
         "twap" => {
             let (start, end) = window("twap")?;
-            alfars_executor::ExecutionBenchmark::Twap { start, end }
+            alfars_executor::legacy::serial_matrix::ExecutionBenchmark::Twap { start, end }
         }
         _ => {
             return Err(PyValueError::new_err(
@@ -390,15 +394,19 @@ pub(super) fn portfolio_execution_model(
         }
     };
     let sizing = match sizing_policy {
-        "fixed_at_decision" => alfars_executor::SizingPolicy::FixedAtDecision,
-        "continuous_sizing" => alfars_executor::SizingPolicy::ContinuousSizing,
+        "fixed_at_decision" => {
+            alfars_executor::legacy::serial_matrix::SizingPolicy::FixedAtDecision
+        }
+        "continuous_sizing" => {
+            alfars_executor::legacy::serial_matrix::SizingPolicy::ContinuousSizing
+        }
         _ => {
             return Err(PyValueError::new_err(
                 "sizing_policy must be 'fixed_at_decision' or 'continuous_sizing'",
             ));
         }
     };
-    let model = alfars_executor::OrderExecutionModel { benchmark, sizing };
+    let model = alfars_executor::legacy::serial_matrix::OrderExecutionModel { benchmark, sizing };
     model
         .validate()
         .map_err(|error| PyValueError::new_err(error.to_string()))?;

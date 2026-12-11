@@ -8,3 +8,4 @@
 //! `alfars-cli` rather than L1 `alfars-data`.
 
 pub mod ingest;
+pub mod lob_archive;

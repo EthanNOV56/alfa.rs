@@ -37,7 +37,10 @@ pub struct RealOptFixture {
     #[cfg(test)]
     pub(crate) recursive_run: Option<OptRunRecord>,
     #[cfg(test)]
-    pub(crate) account_run: Option<(alfars_executor::AccountBacktestRecord, usize)>,
+    pub(crate) account_run: Option<(
+        alfars_executor::legacy::account_matrix::AccountBacktestRecord,
+        usize,
+    )>,
     _directory: FixtureTempDir,
 }
 

@@ -236,8 +236,8 @@ fn e2e_full_flow_real_data() {
         "weights": weights,
     })
     .to_string();
-    let mut config = alfars::executor::research::ResearchConfig::raw();
-    config.bar_form = alfars::executor::research::BarComputeForm::Faithful;
+    let mut config = alfars::executor::legacy::research::ResearchConfig::raw();
+    config.bar_form = alfars::executor::legacy::research::BarComputeForm::Faithful;
     config.capital = 1_000_000_000.0;
     //    payload"; fee-position reserve belongs to the later capital-constraint wiring).
     // Data rows = days 1..n since 1970-01-02 (TradingDate day-count basis); the range is

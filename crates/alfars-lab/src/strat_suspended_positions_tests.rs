@@ -4,7 +4,8 @@ use super::*;
 #[test]
 #[ignore = "requires retained genuine CR167 three-method replay packets"]
 fn strat_suspended_positions_real() {
-    use alfars_executor::{MatrixCostDecl, serial_matrix_signed_factor};
+    use alfars_executor::MatrixCostDecl;
+    use alfars_executor::legacy::serial_matrix::serial_matrix_signed_factor;
     use std::process::Command;
     let root = std::path::PathBuf::from(std::env::var_os("ALFARS_TEST_FULL_REPLAY_DIR").unwrap());
     let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

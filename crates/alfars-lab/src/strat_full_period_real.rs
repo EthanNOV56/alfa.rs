@@ -230,7 +230,7 @@ fn strat_research_full_period_boundaries(model: &StratLgbmResearch) {
 
 #[test]
 fn strat_research_full_period_pending_claim_real() {
-    let (dates, symbols, kernel) = alfars_executor::serial_matrix::hongyuan_carry_fixture();
+    let (dates, symbols, kernel) = alfars_executor::legacy::serial_matrix::hongyuan_carry_fixture();
     assert_eq!(kernel.resolutions.len(), 1);
     let resolution = &kernel.resolutions[0];
     assert_eq!(resolution.terms.event_id, "hongyuan-2015");
@@ -320,7 +320,7 @@ pub(super) fn capture(
     close: &[f64],
     vwap: &[f64],
     states: &[TradableState],
-    kernel: &alfars_executor::ShareExchangeKernelOutput,
+    kernel: &alfars_executor::legacy::serial_matrix::ShareExchangeKernelOutput,
     cost: &alfars_executor::MatrixCostDecl,
     book: f64,
     symbols: &[String],

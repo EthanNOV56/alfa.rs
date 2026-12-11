@@ -1,6 +1,8 @@
 //! Reuse the genuine official-event/Data fixtures from the enclosing module.
 use super::*;
-use crate::serial_matrix::{ControlledChunkBudget, ControlledChunkInput, ControlledMatrixSession};
+use crate::legacy::serial_matrix::{
+    ControlledChunkBudget, ControlledChunkInput, ControlledMatrixSession,
+};
 
 const OWNER: &str = "controlled-exchange-real-fixture.v1";
 

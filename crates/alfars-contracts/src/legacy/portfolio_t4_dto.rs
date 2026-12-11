@@ -91,10 +91,8 @@ macro_rules! portfolio_id {
 }
 
 portfolio_id!(PortfolioTargetId);
-portfolio_id!(PortfolioMarketChunkId);
 portfolio_id!(PortfolioMarketReplayId);
 portfolio_id!(PortfolioPriceSnapshotId);
-portfolio_id!(PortfolioRuleSnapshotId);
 
 fn invalid(detail: impl Into<String>) -> PortfolioError {
     PortfolioError::InvalidRequest {
@@ -456,9 +454,7 @@ impl PortfolioT4Decl {
             return Err(invalid("initial_cash must be finite and strictly positive"));
         }
         validate_matching(&matching)?;
-        order_execution_model
-            .validate()
-            .map_err(|error| invalid(error.to_string()))?;
+        order_execution_model.validate().map_err(invalid)?;
         let required_auction = match order_execution_model.benchmark {
             ExecutionBenchmark::Open => Some(AuctionPhase::OpenAuction),
             ExecutionBenchmark::Close => Some(AuctionPhase::CloseAuction),

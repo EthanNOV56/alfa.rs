@@ -20,7 +20,7 @@ pub struct PyBacktestRunRecord {
 #[derive(Clone)]
 pub(super) enum PyBacktestRunRecordInner {
     Legacy(Box<alfars_lab::records::BacktestRunRecord>),
-    Account(Box<alfars_executor::AccountBacktestRecord>),
+    Account(Box<alfars_executor::legacy::account_matrix::AccountBacktestRecord>),
 }
 
 impl From<alfars_lab::records::BacktestRunRecord> for PyBacktestRunRecordInner {
@@ -226,7 +226,7 @@ type PyResidualDisposition = (String, Option<Py<PyDate>>, Option<String>, Option
 #[pyclass(name = "BacktestFill", from_py_object)]
 #[derive(Clone)]
 pub struct PyBacktestFill {
-    pub(super) inner: alfars_executor::AccountFillRecord,
+    pub(super) inner: alfars_executor::legacy::account_matrix::AccountFillRecord,
 }
 
 #[pymethods]
@@ -288,7 +288,7 @@ impl PyBacktestFill {
 #[pyclass(name = "BacktestDailySnapshot", from_py_object)]
 #[derive(Clone)]
 pub struct PyBacktestDailySnapshot {
-    pub(super) inner: alfars_executor::AccountDailySnapshot,
+    pub(super) inner: alfars_executor::legacy::account_matrix::AccountDailySnapshot,
 }
 
 #[pymethods]
@@ -355,7 +355,7 @@ impl PyBacktestDailySnapshot {
 #[pyclass(name = "BacktestResidual", from_py_object)]
 #[derive(Clone)]
 pub struct PyBacktestResidual {
-    pub(super) inner: alfars_executor::AccountResidualEvent,
+    pub(super) inner: alfars_executor::legacy::account_matrix::AccountResidualEvent,
 }
 
 #[pymethods]
@@ -387,13 +387,15 @@ impl PyBacktestResidual {
     #[getter]
     fn disposition<'py>(&self, py: Python<'py>) -> PyResult<PyResidualDisposition> {
         match &self.inner.disposition {
-            alfars_executor::AccountResidualDisposition::RetryAt(date) => Ok((
-                "retry".into(),
-                Some(trading_date_to_py(py, *date)?.unbind()),
-                None,
-                None,
-            )),
-            alfars_executor::AccountResidualDisposition::ReplacedAt {
+            alfars_executor::legacy::account_matrix::AccountResidualDisposition::RetryAt(date) => {
+                Ok((
+                    "retry".into(),
+                    Some(trading_date_to_py(py, *date)?.unbind()),
+                    None,
+                    None,
+                ))
+            }
+            alfars_executor::legacy::account_matrix::AccountResidualDisposition::ReplacedAt {
                 replacement_date,
                 replacement_opt_run,
                 replacement_requested_quantity,
@@ -403,7 +405,7 @@ impl PyBacktestResidual {
                 Some(replacement_opt_run.as_str().into()),
                 Some(*replacement_requested_quantity),
             )),
-            alfars_executor::AccountResidualDisposition::Ending => {
+            alfars_executor::legacy::account_matrix::AccountResidualDisposition::Ending => {
                 Ok(("ending".into(), None, None, None))
             }
         }
@@ -440,7 +442,7 @@ impl PyExecConfig {
 #[pyclass(name = "BacktestConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyBacktestConfig {
-    pub(super) inner: alfars_executor::AccountBacktestRequest,
+    pub(super) inner: alfars_executor::legacy::account_matrix::AccountBacktestRequest,
 }
 
 #[pymethods]
@@ -507,30 +509,35 @@ impl PyBacktestConfig {
             }
         }
         let impact = match impact.as_str() {
-            "flat_bps" => alfars_executor::AccountImpactDecl::FlatBps { adverse_bps },
-            "square_root" => alfars_executor::AccountImpactDecl::SquareRoot {
-                half_spread_bps,
-                kappa,
-                volatility_ewma_span,
-            },
+            "flat_bps" => {
+                alfars_executor::legacy::account_matrix::AccountImpactDecl::FlatBps { adverse_bps }
+            }
+            "square_root" => {
+                alfars_executor::legacy::account_matrix::AccountImpactDecl::SquareRoot {
+                    half_spread_bps,
+                    kappa,
+                    volatility_ewma_span,
+                }
+            }
             _ => {
                 return Err(PyValueError::new_err(
                     "impact must be 'flat_bps' or 'square_root'",
                 ));
             }
         };
-        let inner = alfars_executor::AccountBacktestRequest {
+        let inner = alfars_executor::legacy::account_matrix::AccountBacktestRequest {
             ordered_opt_runs,
             window: date_range,
             research_cutoff,
-            data: alfars_executor::AccountDataAuthorityDecl {
+            data: alfars_executor::legacy::account_matrix::AccountDataAuthorityDecl {
                 market_dataset,
                 rule_catalog,
             },
             initial_cash,
-            execution: alfars_executor::AccountExecutionDecl {
-                benchmark: alfars_executor::AccountBarBenchmark::CanonicalDailyVwap,
-                cost: alfars_executor::AccountCostDecl {
+            execution: alfars_executor::legacy::account_matrix::AccountExecutionDecl {
+                benchmark:
+                    alfars_executor::legacy::account_matrix::AccountBarBenchmark::CanonicalDailyVwap,
+                cost: alfars_executor::legacy::account_matrix::AccountCostDecl {
                     commission_rate,
                     minimum_commission,
                     fixed_fee_per_execution_event,

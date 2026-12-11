@@ -3,20 +3,16 @@
 //! Public constructors accept full Data-owned selections. Observed depth is
 //! always accompanied by quality; these engines confer no production admission.
 
-use crate::lob_experiment::{
+use super::corpus::{CaseSelection, CorpusCase, LobVenue, MemberEvidence, MemberKind, RowMeta};
+use super::native::{
     ExperimentError, PROFILE_ID, SourceEndpoint, TargetCommand, error, validate_case,
 };
 use alfars_core::time::Timestamp;
-use alfars_data::legacy::execution::lob_experiment::{
-    CaseSelection, CorpusCase, LobVenue, MemberEvidence, MemberKind, RowMeta,
-};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
 mod matching;
 mod replay;
-#[cfg(test)]
-mod tests;
 
 pub use matching::SnapshotMatchEngine;
 pub use replay::OrderBookReplay;

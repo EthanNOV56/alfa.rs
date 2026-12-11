@@ -49,8 +49,8 @@
 //! exits successfully without benchmarking — CI and GPU-less hosts stay
 //! green.
 
+use alfars::executor::T1CostDecl;
 use alfars::executor::gpu_t1::{GpuT1, compound_nav};
-use alfars::executor::research::T1CostDecl;
 use criterion::{Criterion, criterion_group, criterion_main};
 
 const N_BINS: usize = 10;

@@ -12,7 +12,9 @@ use alfars_core::ids::InstrumentId;
 use alfars_core::time::TradingDate;
 use alfars_data::PanelWire;
 use alfars_data::legacy::research::{DailyTradableState, StablePanelVersion, StablePriceBasis};
-use alfars_executor::{AdditiveBacktestReport, AdditiveMetric, SerialFactorResult};
+use alfars_executor::legacy::serial_matrix::{
+    AdditiveBacktestReport, AdditiveMetric, SerialFactorResult,
+};
 use alfars_expr::legacy::qcut::QcutLabels;
 
 use super::{DiagError, average_ranks, rank_ic};

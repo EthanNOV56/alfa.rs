@@ -98,7 +98,6 @@ time = ["alfars-cli"]
 ]
 "alfars_expr::legacy::qcut" = [
     "alfars-diag",
-    "alfars-executor",
     "alfars-lab",
     "alfars-py",
 ]
@@ -124,6 +123,31 @@ time = ["alfars-cli"]
     "alfars-executor",
     "alfars-lab",
     "alfars-py",
+]
+"alfars_executor::legacy::matching" = [
+    "alfars-diag",
+    "alfars-lab",
+    "alfars-py",
+]
+"alfars_executor::legacy::research" = [
+    "alfars-diag",
+    "alfars-lab",
+]
+"alfars_executor::legacy::serial_matrix" = [
+    "alfars",
+    "alfars-diag",
+    "alfars-lab",
+    "alfars-py",
+]
+"alfars_executor::legacy::account_matrix" = [
+    "alfars-lab",
+    "alfars-py",
+]
+"alfars_executor::legacy::portfolio_t4" = [
+    "alfars-lab",
+]
+"alfars_executor::legacy::lob_experiment" = [
+    "alfars-cli",
 ]
 
 # Pre-Stage-3 core-to-legacy internal seams inside `alfars-data` (shrink-only; 0 seams for `legacy::execution`).
@@ -269,6 +293,26 @@ time = ["alfars-cli"]
     "SleeveBookSlice",
     "TargetPosition",
     "ValuationSummary",
+]
+"crates/alfars-executor/src/legacy" = [
+    "Account",
+    "ContinuousSettlement",
+    "CostConfig",
+    "CostModelId",
+    "ExecError",
+    "FactorCostProfile",
+    "GpuT1",
+    "GpuT1Error",
+    "GpuT1Panels",
+    "LotSettlement",
+    "NavAccountConfig",
+    "NavAccountOutput",
+    "NavMode",
+    "NavSlippageModel",
+    "RebalanceSchedule",
+    "T1CostDecl",
+    "T1FreezeEvent",
+    "T1Nav",
 ]
 
 [unsafe_audit]
