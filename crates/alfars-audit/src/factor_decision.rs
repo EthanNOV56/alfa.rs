@@ -1,16 +1,14 @@
-//! Append-only Phase Two factor decision events and exact replay.
+//! Append-only Phase Two factor and hypothesis-family decision ledger and exact replay (ADR-017).
 //!
-//! Audit owns event identity and transition validation. It consumes stable
-//! Expr/Diag/Persistence carriers but does not recompute statistics, mutate
-//! Expr's registry, or publish storage rows.
+//! `alfars-audit` owns canonical event identity, cryptographic content-addressing,
+//! transition validation, canonical JSON serialization, and deterministic replay.
+//! It consumes stable L0a/L0b primitives (`Sha256Sink`, bounded JSON codecs, domain IDs)
+//! with zero `sha2`, `serde_json`, warehouse storage, L1, or L2 dependencies.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
-use alfars_audit::AuditError;
-pub use alfars_contracts::domain_ids::audit::DecisionEventId;
+use alfars_contracts::domain_ids::audit::DecisionEventId;
 use alfars_contracts::domain_ids::diag::{
     CohortId, FamilyAliasId, FamilyPolicyId, HypothesisAttemptId, HypothesisFamilyId,
 };
@@ -18,8 +16,15 @@ use alfars_contracts::domain_ids::expr::{
     FactorAdmissionRejection, FactorFreshness, FactorLifecycle, FactorReleaseId,
 };
 use alfars_contracts::domain_ids::warehouse::{FactorValueId, PerformanceSnapshotId};
+use alfars_core::codec::canonical_json::{Sha256Sink, canonical_json_to_vec_bounded};
+use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
+use alfars_core::ids::{Sha256Hex, is_valid_sha256_hex};
+use serde::{Deserialize, Serialize};
+
+use crate::error::AuditError;
 
 const FORMAT_VERSION: u16 = 1;
+const MAX_DECISION_JSON_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FactorDecisionKind {
@@ -88,6 +93,9 @@ pub struct FactorDecisionInput {
 }
 
 impl FactorDecisionEvent {
+    /// Derives `format_version` (`2` if `phase_one_incomplete_fingerprint.is_some()`, else `1`),
+    /// computes content-addressed `id` and `deterministic_fingerprint` via L0a [`Sha256Sink`],
+    /// validates all structural/transition invariants, and returns the sealed event.
     pub fn issue(input: FactorDecisionInput) -> Result<Self, AuditError> {
         let mut event = Self {
             format_version: if input.phase_one_incomplete_fingerprint.is_some() {
@@ -95,7 +103,7 @@ impl FactorDecisionEvent {
             } else {
                 FORMAT_VERSION
             },
-            id: DecisionEventId::parse(sha256_hex(b"uninitialized-factor-decision"))?,
+            id: placeholder_event_id()?,
             release_id: input.release_id,
             sequence: input.sequence,
             predecessor_event_id: input.predecessor_event_id,
@@ -119,11 +127,14 @@ impl FactorDecisionEvent {
             deterministic_fingerprint: String::new(),
         };
         event.id = event.computed_id()?;
-        event.deterministic_fingerprint = event.computed_fingerprint();
+        event.deterministic_fingerprint = event.computed_fingerprint()?;
         event.validate()?;
         Ok(event)
     }
 
+    /// Re-verifies `format_version` (v1 vs v2), text fields, rejection ordering, evidence
+    /// fingerprint cardinality/hex/uniqueness, transition state-machine shape, `id`, and
+    /// `deterministic_fingerprint`.
     pub fn validate(&self) -> Result<(), AuditError> {
         if !matches!(self.format_version, 1 | 2)
             || self.sequence == 0
@@ -142,20 +153,27 @@ impl FactorDecisionEvent {
         )?;
         validate_event_shape(self)?;
         if self.id != self.computed_id()?
-            || self.deterministic_fingerprint != self.computed_fingerprint()
+            || self.deterministic_fingerprint != self.computed_fingerprint()?
         {
             return Err(AuditError::ValidationFailed);
         }
         Ok(())
     }
 
+    /// Validates `self` and serializes to compact canonical JSON via L0a
+    /// `canonical_json_to_vec_bounded`.
     pub fn encode_canonical(&self) -> Result<Vec<u8>, AuditError> {
         self.validate()?;
-        serde_json::to_vec(self).map_err(|error| AuditError::Internal(error.to_string()))
+        canonical_json_to_vec_bounded(self, MAX_DECISION_JSON_BYTES)
+            .map_err(|error| AuditError::Internal(error.to_string()))
     }
 
+    /// Bounded-decodes `payload` via L0a `deserialize_json_bounded` (enforcing `1 MiB` byte cap,
+    /// `64` nesting depth, strict duplicate-key rejection, and `#[serde(deny_unknown_fields)]`),
+    /// runs `validate()`, and requires exact byte parity `event.encode_canonical()? == payload`.
     pub fn decode_canonical(payload: &[u8]) -> Result<Self, AuditError> {
-        let event: Self = serde_json::from_slice(payload)
+        let limits = JsonLimits::new(MAX_DECISION_JSON_BYTES, JsonLimits::DEFAULT_MAX_DEPTH);
+        let event: Self = deserialize_json_bounded(payload, limits)
             .map_err(|error| AuditError::Internal(error.to_string()))?;
         event.validate()?;
         if event.encode_canonical()?.as_slice() != payload {
@@ -167,10 +185,10 @@ impl FactorDecisionEvent {
     fn computed_id(&self) -> Result<DecisionEventId, AuditError> {
         let mut out = Canonical::domain(b"alfars.factor-decision-event\0");
         encode_factor_event(self, &mut out);
-        Ok(DecisionEventId::parse(out.finish())?)
+        Ok(DecisionEventId::parse(out.finish()?)?)
     }
 
-    fn computed_fingerprint(&self) -> String {
+    fn computed_fingerprint(&self) -> Result<String, AuditError> {
         let mut out = Canonical::domain(b"alfars.factor-decision-event-payload\0");
         out.string(self.id.as_str());
         encode_factor_event(self, &mut out);
@@ -218,10 +236,12 @@ pub struct FamilyDecisionInput {
 }
 
 impl FamilyDecisionEvent {
+    /// Issues a `format_version = 1` sealed family decision event with L0a [`Sha256Sink`]
+    /// `id` and `deterministic_fingerprint` after validating all transition invariants.
     pub fn issue(input: FamilyDecisionInput) -> Result<Self, AuditError> {
         let mut event = Self {
             format_version: FORMAT_VERSION,
-            id: DecisionEventId::parse(sha256_hex(b"uninitialized-family-decision"))?,
+            id: placeholder_event_id()?,
             family_id: input.family_id,
             sequence: input.sequence,
             predecessor_event_id: input.predecessor_event_id,
@@ -235,11 +255,13 @@ impl FamilyDecisionEvent {
             deterministic_fingerprint: String::new(),
         };
         event.id = event.computed_id()?;
-        event.deterministic_fingerprint = event.computed_fingerprint();
+        event.deterministic_fingerprint = event.computed_fingerprint()?;
         event.validate()?;
         Ok(event)
     }
 
+    /// Re-verifies `format_version == 1`, text fields, transition shape, `id`, and
+    /// `deterministic_fingerprint`.
     pub fn validate(&self) -> Result<(), AuditError> {
         if self.format_version != FORMAT_VERSION || self.sequence == 0 || self.at_micros == 0 {
             return Err(AuditError::ValidationFailed);
@@ -277,20 +299,26 @@ impl FamilyDecisionEvent {
             }
         }
         if self.id != self.computed_id()?
-            || self.deterministic_fingerprint != self.computed_fingerprint()
+            || self.deterministic_fingerprint != self.computed_fingerprint()?
         {
             return Err(AuditError::ValidationFailed);
         }
         Ok(())
     }
 
+    /// Validates `self` and serializes to compact canonical JSON via L0a
+    /// `canonical_json_to_vec_bounded`.
     pub fn encode_canonical(&self) -> Result<Vec<u8>, AuditError> {
         self.validate()?;
-        serde_json::to_vec(self).map_err(|error| AuditError::Internal(error.to_string()))
+        canonical_json_to_vec_bounded(self, MAX_DECISION_JSON_BYTES)
+            .map_err(|error| AuditError::Internal(error.to_string()))
     }
 
+    /// Bounded-decodes `payload` via L0a `deserialize_json_bounded`, runs `validate()`,
+    /// and requires exact byte parity `event.encode_canonical()? == payload`.
     pub fn decode_canonical(payload: &[u8]) -> Result<Self, AuditError> {
-        let event: Self = serde_json::from_slice(payload)
+        let limits = JsonLimits::new(MAX_DECISION_JSON_BYTES, JsonLimits::DEFAULT_MAX_DEPTH);
+        let event: Self = deserialize_json_bounded(payload, limits)
             .map_err(|error| AuditError::Internal(error.to_string()))?;
         event.validate()?;
         if event.encode_canonical()?.as_slice() != payload {
@@ -302,10 +330,10 @@ impl FamilyDecisionEvent {
     fn computed_id(&self) -> Result<DecisionEventId, AuditError> {
         let mut out = Canonical::domain(b"alfars.family-decision-event\0");
         encode_family_event(self, &mut out);
-        Ok(DecisionEventId::parse(out.finish())?)
+        Ok(DecisionEventId::parse(out.finish()?)?)
     }
 
-    fn computed_fingerprint(&self) -> String {
+    fn computed_fingerprint(&self) -> Result<String, AuditError> {
         let mut out = Canonical::domain(b"alfars.family-decision-event-payload\0");
         out.string(self.id.as_str());
         encode_family_event(self, &mut out);
@@ -323,6 +351,9 @@ pub struct FactorCurrentState {
     pub last_event_id: DecisionEventId,
 }
 
+/// Deterministically replays factor decision events per [`FactorReleaseId`] (deduplicating
+/// exact-identical event IDs, rejecting conflicting IDs, sequence gaps, forks, non-monotonic
+/// timestamps, or state discontinuities) and returns current states sorted by `release_id`.
 pub fn replay_factor_decisions(
     events: &[FactorDecisionEvent],
 ) -> Result<Vec<FactorCurrentState>, AuditError> {
@@ -379,6 +410,8 @@ pub fn replay_factor_decisions(
     Ok(states)
 }
 
+/// Deterministically replays family decision events per [`HypothesisFamilyId`] and returns
+/// `(family_id, active_policy_id)` pairs sorted by `family_id`.
 pub fn replay_family_decisions(
     events: &[FamilyDecisionEvent],
 ) -> Result<Vec<(HypothesisFamilyId, FamilyPolicyId)>, AuditError> {
@@ -455,6 +488,12 @@ pub fn replay_family_decisions(
         ));
     }
     Ok(result)
+}
+
+fn placeholder_event_id() -> Result<DecisionEventId, AuditError> {
+    Ok(DecisionEventId::parse(
+        Sha256Hex::<()>::from_bytes([0u8; 32]).into_inner(),
+    )?)
 }
 
 fn apply_factor_transition(
@@ -662,7 +701,7 @@ fn encode_factor_event(event: &FactorDecisionEvent, out: &mut Canonical) {
     out.option_u16(event.from_freshness.map(freshness_tag));
     out.u16(freshness_tag(event.to_freshness));
     out.u16(decision_tag(event.decision));
-    out.u64(u64::try_from(event.admission_rejections.len()).unwrap_or(u64::MAX));
+    out.len(event.admission_rejections.len());
     for rejection in &event.admission_rejections {
         out.u16(rejection_rank(*rejection));
     }
@@ -694,7 +733,7 @@ fn encode_family_event(event: &FamilyDecisionEvent, out: &mut Canonical) {
     out.u64(event.at_micros);
 }
 
-fn lifecycle_tag(value: FactorLifecycle) -> u16 {
+const fn lifecycle_tag(value: FactorLifecycle) -> u16 {
     match value {
         FactorLifecycle::Sandbox => 0,
         FactorLifecycle::Candidate => 1,
@@ -705,7 +744,7 @@ fn lifecycle_tag(value: FactorLifecycle) -> u16 {
     }
 }
 
-fn freshness_tag(value: FactorFreshness) -> u16 {
+const fn freshness_tag(value: FactorFreshness) -> u16 {
     match value {
         FactorFreshness::Valid => 1,
         FactorFreshness::Due => 2,
@@ -713,7 +752,7 @@ fn freshness_tag(value: FactorFreshness) -> u16 {
     }
 }
 
-fn decision_tag(value: FactorDecisionKind) -> u16 {
+const fn decision_tag(value: FactorDecisionKind) -> u16 {
     match value {
         FactorDecisionKind::Reserve => 1,
         FactorDecisionKind::Register => 2,
@@ -727,7 +766,7 @@ fn decision_tag(value: FactorDecisionKind) -> u16 {
     }
 }
 
-fn family_decision_tag(value: FamilyDecisionKind) -> u16 {
+const fn family_decision_tag(value: FamilyDecisionKind) -> u16 {
     match value {
         FamilyDecisionKind::Create => 1,
         FamilyDecisionKind::AddAlias => 2,
@@ -735,7 +774,7 @@ fn family_decision_tag(value: FamilyDecisionKind) -> u16 {
     }
 }
 
-fn rejection_rank(value: FactorAdmissionRejection) -> u16 {
+const fn rejection_rank(value: FactorAdmissionRejection) -> u16 {
     match value {
         FactorAdmissionRejection::MultipleTestingNotSelected => 1,
         FactorAdmissionRejection::HoldoutNotFresh => 2,
@@ -753,44 +792,60 @@ fn validate_text(value: &str) -> Result<(), AuditError> {
 }
 
 fn validate_sha256(value: &str) -> Result<(), AuditError> {
-    if value.len() == 64
-        && value
-            .as_bytes()
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-    {
+    if is_valid_sha256_hex(value) {
         Ok(())
     } else {
         Err(AuditError::ValidationFailed)
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+struct Canonical {
+    sink: Sha256Sink,
+    overflowed: bool,
 }
-
-struct Canonical(Vec<u8>);
 
 impl Canonical {
     fn domain(domain: &[u8]) -> Self {
-        Self(domain.to_vec())
+        let mut out = Self {
+            sink: Sha256Sink::new(),
+            overflowed: false,
+        };
+        out.bytes(domain);
+        out
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        if !self.overflowed && self.sink.write_all(bytes).is_err() {
+            self.overflowed = true;
+        }
+    }
+
+    fn u8(&mut self, value: u8) {
+        self.bytes(&[value]);
     }
 
     fn u16(&mut self, value: u16) {
-        self.0.extend_from_slice(&value.to_be_bytes());
+        self.bytes(&value.to_be_bytes());
     }
 
     fn u64(&mut self, value: u64) {
-        self.0.extend_from_slice(&value.to_be_bytes());
+        self.bytes(&value.to_be_bytes());
+    }
+
+    fn len(&mut self, value: usize) {
+        match u64::try_from(value) {
+            Ok(len) => self.u64(len),
+            Err(_) => self.overflowed = true,
+        }
     }
 
     fn string(&mut self, value: &str) {
-        self.u64(u64::try_from(value.len()).unwrap_or(u64::MAX));
-        self.0.extend_from_slice(value.as_bytes());
+        self.len(value.len());
+        self.bytes(value.as_bytes());
     }
 
     fn strings(&mut self, values: &[String]) {
-        self.u64(u64::try_from(values.len()).unwrap_or(u64::MAX));
+        self.len(values.len());
         for value in values {
             self.string(value);
         }
@@ -799,25 +854,31 @@ impl Canonical {
     fn option_string(&mut self, value: Option<&str>) {
         match value {
             Some(value) => {
-                self.0.push(1);
+                self.u8(1);
                 self.string(value);
             }
-            None => self.0.push(0),
+            None => self.u8(0),
         }
     }
 
     fn option_u16(&mut self, value: Option<u16>) {
         match value {
             Some(value) => {
-                self.0.push(1);
+                self.u8(1);
                 self.u16(value);
             }
-            None => self.0.push(0),
+            None => self.u8(0),
         }
     }
 
-    fn finish(self) -> String {
-        sha256_hex(&self.0)
+    fn finish(self) -> Result<String, AuditError> {
+        if self.overflowed {
+            return Err(AuditError::Internal(
+                "canonical decision hash stream length overflow".into(),
+            ));
+        }
+        let (_, digest) = self.sink.finish();
+        Ok(Sha256Hex::<()>::from_bytes(digest).into_inner())
     }
 }
 
@@ -825,8 +886,15 @@ impl Canonical {
 mod tests {
     use super::*;
 
+    fn sha256_hex_bytes(bytes: &[u8]) -> String {
+        let mut sink = Sha256Sink::new();
+        sink.write_all(bytes).expect("sha256 write");
+        let (_, digest) = sink.finish();
+        Sha256Hex::<()>::from_bytes(digest).into_inner()
+    }
+
     fn hex(label: &str) -> String {
-        sha256_hex(label.as_bytes())
+        sha256_hex_bytes(label.as_bytes())
     }
 
     fn release(label: &str) -> FactorReleaseId {
@@ -861,7 +929,10 @@ mod tests {
         FamilyAliasId::parse(hex(label)).expect("alias")
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "compact test fixture builder mirroring FactorDecisionInput fields"
+    )]
     fn factor_event(
         release_id: FactorReleaseId,
         sequence: u64,
@@ -902,6 +973,141 @@ mod tests {
             at_micros,
         })
         .expect("factor event")
+    }
+
+    #[test]
+    fn golden_sha256_vectors_match_independent_fips_digests_v1_v2_and_family() {
+        // Independent FIPS 180-4 SHA-256 golden vectors proving L0a Sha256Sink bit-exact identity
+        // against direct sha2::Sha256 / Python hashlib.sha256 across v1, v2, and family events.
+        let reserve = FactorDecisionEvent::issue(FactorDecisionInput {
+            release_id: release("golden-release"),
+            sequence: 1,
+            predecessor_event_id: None,
+            value_id: None,
+            performance_id: None,
+            phase_one_incomplete_fingerprint: None,
+            family_id: None,
+            policy_id: None,
+            cohort_id: None,
+            attempt_id: None,
+            from_lifecycle: None,
+            to_lifecycle: FactorLifecycle::Candidate,
+            from_freshness: None,
+            to_freshness: FactorFreshness::Valid,
+            decision: FactorDecisionKind::Reserve,
+            admission_rejections: vec![],
+            evidence_fingerprints: vec![],
+            actor: "researcher".into(),
+            reason: "golden reserve".into(),
+            at_micros: 100,
+        })
+        .expect("golden v1 reserve");
+        assert_eq!(reserve.format_version, 1);
+        assert_eq!(
+            reserve.id.as_str(),
+            "a585dae2eabc0540056f7fda5834420c5c7ab827cd7219ad086f54f87f47073f"
+        );
+        assert_eq!(
+            reserve.deterministic_fingerprint,
+            "bc37cbba5bbbcea21d8b3fed7f0d220406342db9332160e24e9b2de6b5366405"
+        );
+
+        let inc_fp = hex("golden-incomplete");
+        let v2_reject = FactorDecisionEvent::issue(FactorDecisionInput {
+            release_id: release("golden-release"),
+            sequence: 2,
+            predecessor_event_id: Some(reserve.id.clone()),
+            value_id: Some(value("golden-value")),
+            performance_id: None,
+            phase_one_incomplete_fingerprint: Some(inc_fp.clone()),
+            family_id: Some(family("golden-family")),
+            policy_id: Some(policy("golden-policy")),
+            cohort_id: Some(cohort("golden-cohort")),
+            attempt_id: Some(attempt("golden-attempt")),
+            from_lifecycle: Some(FactorLifecycle::Candidate),
+            to_lifecycle: FactorLifecycle::Rejected,
+            from_freshness: Some(FactorFreshness::Valid),
+            to_freshness: FactorFreshness::Valid,
+            decision: FactorDecisionKind::Reject,
+            admission_rejections: vec![
+                FactorAdmissionRejection::MultipleTestingNotSelected,
+                FactorAdmissionRejection::PowerNotAdequate,
+            ],
+            evidence_fingerprints: vec![hex("golden-ev-1"), inc_fp],
+            actor: "researcher".into(),
+            reason: "golden incomplete reject".into(),
+            at_micros: 200,
+        })
+        .expect("golden v2 reject");
+        assert_eq!(v2_reject.format_version, 2);
+        assert_eq!(
+            v2_reject.id.as_str(),
+            "38a7bcf8ed61ca5ff5fee4c1bacc09b54d7095f3cce34657d1cfc11c12685230"
+        );
+        assert_eq!(
+            v2_reject.deterministic_fingerprint,
+            "1b83b82c26279e2acf76e9b292d48fa99b91657a9e5260debb323e3007c63e3d"
+        );
+
+        let fam_create = FamilyDecisionEvent::issue(FamilyDecisionInput {
+            family_id: family("golden-family"),
+            sequence: 1,
+            predecessor_event_id: None,
+            alias_id: None,
+            prior_policy_id: None,
+            policy_id: policy("golden-policy"),
+            decision: FamilyDecisionKind::Create,
+            actor: "researcher".into(),
+            reason: "golden family create".into(),
+            at_micros: 300,
+        })
+        .expect("golden family create");
+        assert_eq!(fam_create.format_version, 1);
+        assert_eq!(
+            fam_create.id.as_str(),
+            "40f8c3ff17c19c0dac33d563d52717175a1eaf58bf37bcb6650da9e42d245e8c"
+        );
+        assert_eq!(
+            fam_create.deterministic_fingerprint,
+            "8194a1d34a78197b28d4092f979c1b5dd4e51a74667196b596eb1a3f34602735"
+        );
+
+        // Canonical JSON wire parity: v1 omits `phase_one_incomplete_fingerprint`, v2 includes it.
+        let v1_bytes = reserve.encode_canonical().expect("encode v1");
+        assert!(
+            !std::str::from_utf8(&v1_bytes)
+                .expect("utf8")
+                .contains("phase_one_incomplete_fingerprint")
+        );
+        assert_eq!(
+            FactorDecisionEvent::decode_canonical(&v1_bytes).expect("decode v1"),
+            reserve
+        );
+
+        let v2_bytes = v2_reject.encode_canonical().expect("encode v2");
+        assert!(
+            std::str::from_utf8(&v2_bytes)
+                .expect("utf8")
+                .contains("phase_one_incomplete_fingerprint")
+        );
+        assert_eq!(
+            FactorDecisionEvent::decode_canonical(&v2_bytes).expect("decode v2"),
+            v2_reject
+        );
+
+        // Non-canonical whitespace fails closed on decode_canonical.
+        let mut padded = vec![b' '];
+        padded.extend_from_slice(&v1_bytes);
+        assert_eq!(
+            FactorDecisionEvent::decode_canonical(&padded),
+            Err(AuditError::ValidationFailed)
+        );
+
+        let fam_bytes = fam_create.encode_canonical().expect("encode family");
+        assert_eq!(
+            FamilyDecisionEvent::decode_canonical(&fam_bytes).expect("decode family"),
+            fam_create
+        );
     }
 
     #[test]
@@ -961,7 +1167,7 @@ mod tests {
         let mut fork = confirm;
         fork.predecessor_event_id = Some(reserve.id);
         fork.id = fork.computed_id().expect("fork id");
-        fork.deterministic_fingerprint = fork.computed_fingerprint();
+        fork.deterministic_fingerprint = fork.computed_fingerprint().expect("fork fp");
         assert!(replay_factor_decisions(&[fork]).is_err());
     }
 

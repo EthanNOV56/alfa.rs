@@ -48,13 +48,13 @@ use alfars_expr::parse_checked_program;
 use super::error::LabError;
 use super::records::{
     BacktestReportRecord, BacktestRunRecord, ChronologicalEvaluationRecord,
-    ChronologicalFoldRecord, CrossRunReuseRecord, EconomicResultRange, ExecutionReconcileReport,
-    ExpectedFill, FactorAllocationBudget, FactorAllocationStage, FactorBacktestRecord,
-    FactorBacktestResourcePlan, FactorBacktestSpec, FactorDateRange, FactorSet, FactorTagStore,
-    FactorValueRecord, LayerScreenRecord, LegScreenRecord, LegacyStratRecord, LongShortRecord,
-    MarketRoleBindings, MatrixScreenRecord, PortfolioRecord, RangeEvidence, StablePanelVersion,
-    StoredPlanJson, WeightProvenanceWire, assemble_factor_weight_execution,
-    to_executor_qcut_label_id, to_executor_qcut_provenance, to_executor_weight_view,
+    ChronologicalFoldRecord, CrossRunReuseRecord, EconomicResultRange, FactorAllocationBudget,
+    FactorAllocationStage, FactorBacktestRecord, FactorBacktestResourcePlan, FactorBacktestSpec,
+    FactorDateRange, FactorSet, FactorTagStore, FactorValueRecord, LayerScreenRecord,
+    LegScreenRecord, LegacyStratRecord, LongShortRecord, MarketRoleBindings, MatrixScreenRecord,
+    PortfolioRecord, RangeEvidence, StablePanelVersion, StoredPlanJson, WeightProvenanceWire,
+    assemble_factor_weight_execution, to_executor_qcut_label_id, to_executor_qcut_provenance,
+    to_executor_weight_view,
 };
 use alfars_contracts::alpha::signal::SignalMapping;
 use alfars_portfolio::{PositionSemantics, RebalancePlan};
@@ -4784,95 +4784,25 @@ pub fn run_reconcile(inputs: &[String]) -> Result<String, LabError> {
     }
     let plan: StoredPlanJson = serde_json::from_str(&inputs[0])
         .map_err(|e| LabError::Internal(format!("plan artifact json invalid: {e}")))?;
-    let fills: Vec<alfars_executor::Fill> = serde_json::from_str(&inputs[1])
+    let fills: Vec<alfars_contracts::trading::exec::Fill> = serde_json::from_str(&inputs[1])
         .map_err(|e| LabError::Internal(format!("fills json invalid: {e}")))?;
-    let expected: Vec<ExpectedFill> = plan
+    let targets: Vec<alfars_audit::recon::PlanTargetRef> = plan
         .targets
         .iter()
-        .map(|t| ExpectedFill {
+        .map(|t| alfars_audit::recon::PlanTargetRef {
             instrument: t.instrument,
-            qty: t.quantity,
+            quantity: t.quantity,
+            value: t.value,
         })
         .collect();
-    // Gross aggregation (A-06): expected/actual by |q|; deviation as the per-instrument absolute side difference.
-    let expected_qty: f64 = expected.iter().map(|e| e.qty.abs()).sum();
-    let actual_fills: Vec<&alfars_executor::Fill> = fills
-        .iter()
-        .filter(|f| {
-            matches!(
-                f.status,
-                alfars_executor::FillStatus::Filled | alfars_executor::FillStatus::Partial { .. }
-            )
-        })
-        .collect();
-    let actual_qty: f64 = actual_fills.iter().map(|f| f.filled_qty.abs()).sum();
-    let fill_rate = if expected_qty > 0.0 {
-        actual_qty / expected_qty
-    } else {
-        f64::NAN
-    };
-    let mut exp_map: HashMap<u64, f64> = HashMap::new();
-    for e in &expected {
-        *exp_map.entry(e.instrument).or_insert(0.0) += e.qty;
-    }
-    let mut act_map: HashMap<u64, f64> = HashMap::new();
-    for f in &actual_fills {
-        *act_map.entry(f.instrument.as_u64()).or_insert(0.0) += f.filled_qty;
-    }
-    let mut keys: Vec<u64> = exp_map.keys().chain(act_map.keys()).copied().collect();
-    keys.sort_unstable();
-    keys.dedup();
-    let deviation: f64 = keys
-        .iter()
-        .map(|k| {
-            (act_map.get(k).copied().unwrap_or(0.0) - exp_map.get(k).copied().unwrap_or(0.0)).abs()
-        })
-        .sum();
-    // slippage: ref_price = value/qty; qty==0 or non-finite value -> fail-closed (I-31).
-    let mut slip_num = 0.0;
-    let mut slip_den = 0.0;
-    for f in &actual_fills {
-        let target = plan
-            .targets
-            .iter()
-            .find(|t| t.instrument == f.instrument.as_u64())
-            .ok_or_else(|| {
-                LabError::Internal(format!(
-                    "fill instrument {} not in plan",
-                    f.instrument.as_u64()
-                ))
-            })?;
-        if target.quantity == 0.0 || !target.value.is_finite() {
-            return Err(LabError::Internal(
-                "slippage reference price unavailable (fail-closed, lab I-31)".into(),
-            ));
-        }
-        let ref_price = target.value / target.quantity;
-        if !ref_price.is_finite() || ref_price <= 0.0 {
-            return Err(LabError::Internal(
-                "slippage reference price non-positive (fail-closed, lab I-31)".into(),
-            ));
-        }
-        slip_num += f.filled_qty.abs() * (f.price - ref_price);
-        slip_den += f.filled_qty.abs() * ref_price;
-    }
-    let slippage_bps = if slip_den > 0.0 {
-        slip_num / slip_den * 10000.0
-    } else {
-        f64::NAN
-    };
-    let report = ExecutionReconcileReport {
-        plan_id: plan.plan_id,
-        expected,
+    let report = alfars_audit::recon::reconcile_plan_fills(
+        plan.plan_id,
+        &targets,
         fills,
-        expected_qty,
-        actual_qty,
-        fill_rate,
-        slippage_bps,
-        deviation,
-        format_version: plan.format_version,
-        at: plan.at,
-    };
+        plan.format_version,
+        plan.at,
+    )
+    .map_err(|e| LabError::Internal(format!("reconcile failed (fail-closed, lab I-31): {e}")))?;
     let artifact = serde_json::to_string(&report)
         .map_err(|e| LabError::Internal(format!("reconcile artifact json invalid: {e}")))?;
     Ok(format!("reconcile:{artifact}"))
@@ -8790,7 +8720,7 @@ mod tests {
         let plan_json = serde_json::to_string(&plan).unwrap();
         let fills_json = serde_json::to_string(&fills).unwrap();
         let out = run_reconcile(&[plan_json, fills_json.clone()]).unwrap();
-        let rec: ExecutionReconcileReport =
+        let rec: crate::records::ExecutionReconcileReport =
             serde_json::from_str(&out["reconcile:".len()..]).unwrap();
         assert!((rec.expected_qty - 150.0).abs() < 1e-9);
         assert!((rec.actual_qty - 130.0).abs() < 1e-9);

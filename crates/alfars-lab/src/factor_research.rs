@@ -1,5 +1,7 @@
 //! Typed Phase Two factor research runtime and query projections.
 
+use alfars_audit::FactorDecisionKind;
+use alfars_contracts::domain_ids::audit::DecisionEventId;
 use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_contracts::domain_ids::expr::{
     FactorAdmissionRejection, FactorCandidateId, FactorDefinitionId, FactorDirection,
@@ -8,10 +10,9 @@ use alfars_contracts::domain_ids::expr::{
 use alfars_core::time::DateRange;
 use alfars_expr::legacy::registry::GateEvidence;
 use alfars_warehouse::{
-    AttemptPValue, CohortId, DecisionEventId, ExactDuplicateBasis, FactorDecisionKind,
-    FactorValueId, FalseDiscoveryRateMethod, FamilyPolicyId, HypothesisAttemptId,
-    HypothesisFamilyId, MultipleTestingTrigger, OutOfSampleVerdict, PerformanceSnapshotId,
-    PowerStatus, WarehouseBatchId,
+    AttemptPValue, CohortId, ExactDuplicateBasis, FactorValueId, FalseDiscoveryRateMethod,
+    FamilyPolicyId, HypothesisAttemptId, HypothesisFamilyId, MultipleTestingTrigger,
+    OutOfSampleVerdict, PerformanceSnapshotId, PowerStatus, WarehouseBatchId,
 };
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};

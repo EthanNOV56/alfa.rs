@@ -1,9 +1,10 @@
 //! L3 Depth-0 Governance & Audit Plane (`alfars-audit`, ADR-017).
 //!
-//! Strictly acyclic, 100% legacy-free Rust 2024 governance & audit plane:
+//! Strictly acyclic, 100% legacy-free 9-module Rust 2024 governance & audit plane:
 //! - Pure leaves (`0` internal deps): `error`, `exchange`
 //! - Core DAG: `event` → `error`; `wal_log` → `event`; `state` → `{error, event}`;
-//!   `query` → `{event, state}`; `engine` → `{error, event, state, query}`
+//!   `query` → `{event, state}`; `engine` → `{error, event, state, query}`;
+//!   `factor_decision` → `error`; `recon` → `error`
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -25,7 +26,9 @@ pub mod engine;
 pub mod error;
 pub mod event;
 pub mod exchange;
+pub mod factor_decision;
 pub mod query;
+pub mod recon;
 pub mod state;
 pub mod wal_log;
 
@@ -35,7 +38,13 @@ pub use event::{
     AuditEventKind, AuditPayload, AuditSink, EventId, SignatureId, SignedAuditEvent, SignerHandle,
 };
 pub use exchange::{ExchangeAuditEntry, ExchangeKind};
+pub use factor_decision::{
+    FactorCurrentState, FactorDecisionEvent, FactorDecisionInput, FactorDecisionKind,
+    FamilyDecisionEvent, FamilyDecisionInput, FamilyDecisionKind, replay_factor_decisions,
+    replay_family_decisions,
+};
 pub use query::{AuditQuery, AuditResult};
+pub use recon::{ExecutionReconcileReport, ExpectedFill, PlanTargetRef, reconcile_plan_fills};
 pub use state::{RetentionKind, RetentionPolicy};
 pub use wal_log::{
     AUDIT_WAL_FORMAT_VERSION, AuditWalConfig, AuditWalError, AuditWalLog, AuditWalRecord,

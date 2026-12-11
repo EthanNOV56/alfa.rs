@@ -2973,26 +2973,8 @@ pub struct LongShortRecord {
     pub direction: String,
 }
 
-/// Reconciliation-run projection (cr-045 lab I-31; single-source type — cr-046 lib bindings reuse it directly).
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ExpectedFill {
-    pub instrument: u64,
-    pub qty: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ExecutionReconcileReport {
-    pub plan_id: String,
-    pub expected: Vec<ExpectedFill>,
-    pub fills: Vec<alfars_executor::Fill>,
-    pub expected_qty: f64,
-    pub actual_qty: f64,
-    pub fill_rate: f64,
-    pub slippage_bps: f64,
-    pub deviation: f64,
-    pub format_version: String,
-    pub at: u64,
-}
+/// Reconciliation-run projection (cr-045 lab I-31; single-source type owned by L3 `alfars-audit::recon`, ADR-017).
+pub use alfars_audit::recon::{ExecutionReconcileReport, ExpectedFill};
 
 /// Plan artifact storage JSON (cr-045; format_version + data_version + reference price travel with the plan).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

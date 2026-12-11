@@ -37,6 +37,10 @@ fn json_encoded_len<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize, La
 
 use sha2::{Digest, Sha256};
 
+use alfars_audit::{
+    FactorDecisionEvent, FactorDecisionInput, FactorDecisionKind, FamilyDecisionEvent,
+    FamilyDecisionInput, FamilyDecisionKind,
+};
 use alfars_contracts::domain_ids::expr::{
     FactorAdmissionDisposition, FactorAdmissionRejection, FactorAdmissionVerdict,
     FactorCandidateId, FactorDirection, FactorEvaluationId, FactorFreshness,
@@ -62,23 +66,22 @@ use alfars_warehouse::storage::ARTIFACT_CHUNK_BYTES;
 use alfars_warehouse::{
     AdjustedHypothesis, ArtifactWriteContext, CanonicalArtifactEncoder, CanonicalFactorValueInput,
     CanonicalMissingReason, CohortAttemptLink, CohortTestInput, CohortTestOutput, FactorCohort,
-    FactorDecisionEvent, FactorDecisionInput, FactorDecisionKind, FactorFamily, FactorFamilyAlias,
-    FactorFamilyPolicy, FactorValueContentId, FactorValueId, FactorValueManifest,
-    FactorWarehouseStore, FamilyDecisionEvent, FamilyDecisionInput, FamilyDecisionKind,
-    FamilyQueryIndexEntry, FamilyQueryIndexKind, FamilyQueryIndexValue, HoldoutAttemptInput,
-    HypothesisAttempt, HypothesisFamilyId, MultipleTestingSnapshot, NamespaceHeadRecord,
-    OutOfSampleLedgerEntry, OutOfSampleVerdict, PeerSimilarityInput, PerformanceSnapshot,
-    PerformanceSnapshotId, PolicyRevisionTestInput, PowerEvidence, PowerStatus, PreparedArtifact,
-    PreparedFamilyProjectionDelta, SimilarityInput, SimilarityMeasurementSet, SimilarityValuePanel,
-    StablePanelVersion, W2CandidateResourceBound, W2CohortResourcePlanInput, W2EvidenceArtifactRef,
-    W2OwnerEncodingInput, W2PeerResourceBound, W2PolicyResourcePlanInput, W2PreparedOwnerEncoding,
-    W2ResourceExecution, W2StageOutcomeEvidence, W2StageReceipt, W2StageSkipReason,
-    W2StatisticalResourcePlan, W2StatisticalRunInput, W2StatisticalRunRecord,
-    W2StatisticalRunTrigger, W2StatisticalStage, WarehouseArtifactId, WarehouseArtifactManifest,
-    WarehouseBatchDraft, WarehouseBatchId, WarehouseBatchTrigger, WarehouseDependencyEdge,
-    WarehouseEntityKind, WarehouseForeignId, WarehousePayloadRef, WarehouseQuery, WarehouseRow,
-    derive_holdout_attempt, measure_factor_similarity, plan_w2_cohort_resources,
-    plan_w2_policy_resources, prepare_final_w2_statistical_run, prepare_next_w2_owner_encoding,
+    FactorFamily, FactorFamilyAlias, FactorFamilyPolicy, FactorValueContentId, FactorValueId,
+    FactorValueManifest, FactorWarehouseStore, FamilyQueryIndexEntry, FamilyQueryIndexKind,
+    FamilyQueryIndexValue, HoldoutAttemptInput, HypothesisAttempt, HypothesisFamilyId,
+    MultipleTestingSnapshot, NamespaceHeadRecord, OutOfSampleLedgerEntry, OutOfSampleVerdict,
+    PeerSimilarityInput, PerformanceSnapshot, PerformanceSnapshotId, PolicyRevisionTestInput,
+    PowerEvidence, PowerStatus, PreparedArtifact, PreparedFamilyProjectionDelta, SimilarityInput,
+    SimilarityMeasurementSet, SimilarityValuePanel, StablePanelVersion, W2CandidateResourceBound,
+    W2CohortResourcePlanInput, W2EvidenceArtifactRef, W2OwnerEncodingInput, W2PeerResourceBound,
+    W2PolicyResourcePlanInput, W2PreparedOwnerEncoding, W2ResourceExecution,
+    W2StageOutcomeEvidence, W2StageReceipt, W2StageSkipReason, W2StatisticalResourcePlan,
+    W2StatisticalRunInput, W2StatisticalRunRecord, W2StatisticalRunTrigger, W2StatisticalStage,
+    WarehouseArtifactId, WarehouseArtifactManifest, WarehouseBatchDraft, WarehouseBatchId,
+    WarehouseBatchTrigger, WarehouseDependencyEdge, WarehouseEntityKind, WarehouseForeignId,
+    WarehousePayloadRef, WarehouseQuery, WarehouseRow, derive_holdout_attempt,
+    measure_factor_similarity, plan_w2_cohort_resources, plan_w2_policy_resources,
+    prepare_final_w2_statistical_run, prepare_next_w2_owner_encoding,
     replay_holdout_from_committed_bound, stage_actual_fingerprint, test_factor_cohort,
     test_factor_policy_revision,
 };
@@ -323,7 +326,7 @@ fn prepare_w3_cohort_decisions_inner(
             .map_err(|error| owner_error("family create decision", error.to_string()))?,
         );
     }
-    let family_state = alfars_warehouse::replay_family_decisions(&family_events)
+    let family_state = alfars_audit::replay_family_decisions(&family_events)
         .map_err(|error| owner_error("family decision replay", error.to_string()))?;
     if family_state.as_slice() != [(input.family.id.clone(), input.policy.id.clone())] {
         return Err(owner_error(
@@ -358,7 +361,7 @@ fn prepare_w3_cohort_decisions_inner(
         );
     }
 
-    let prior_states = alfars_warehouse::replay_factor_decisions(&factor_events)
+    let prior_states = alfars_audit::replay_factor_decisions(&factor_events)
         .map_err(|error| owner_error("prior factor decision replay", error.to_string()))?;
 
     let mut processed = BTreeSet::new();
@@ -431,7 +434,7 @@ fn prepare_w3_cohort_decisions_inner(
             )?);
         }
         if link.exact_alias_basis.is_none() {
-            let state = alfars_warehouse::replay_factor_decisions(&chain)
+            let state = alfars_audit::replay_factor_decisions(&chain)
                 .map_err(|error| owner_error("factor proposal replay", error.to_string()))?
                 .into_iter()
                 .next()
@@ -601,7 +604,7 @@ fn prepare_w3_cohort_decisions_inner(
     });
     candidate_aliases.dedup_by(|left, right| left.1.id == right.1.id);
 
-    let states = alfars_warehouse::replay_factor_decisions(&factor_events)
+    let states = alfars_audit::replay_factor_decisions(&factor_events)
         .map_err(|error| owner_error("factor decision proposal replay", error.to_string()))?;
     let mut current = Vec::new();
     current
@@ -743,10 +746,10 @@ pub fn prepare_w3_policy_decisions(
         })
         .map_err(|error| owner_error("W3 policy family decision", error.to_string()))?,
     );
-    alfars_warehouse::replay_family_decisions(&family_events)
+    alfars_audit::replay_family_decisions(&family_events)
         .map_err(|error| owner_error("W3 policy family replay", error.to_string()))?;
 
-    let prior_states = alfars_warehouse::replay_factor_decisions(&history.factor_events)
+    let prior_states = alfars_audit::replay_factor_decisions(&history.factor_events)
         .map_err(|error| owner_error("W3 policy factor replay", error.to_string()))?;
     let mut factor_events = history.factor_events.clone();
     for state in prior_states
@@ -885,7 +888,7 @@ pub fn prepare_w3_policy_decisions(
             .cmp(&right.release_id)
             .then_with(|| left.sequence.cmp(&right.sequence))
     });
-    let states = alfars_warehouse::replay_factor_decisions(&factor_events)
+    let states = alfars_audit::replay_factor_decisions(&factor_events)
         .map_err(|error| owner_error("W3 policy factor replay", error.to_string()))?;
     let mut current = Vec::new();
     current
@@ -949,7 +952,7 @@ fn proposed_transition(
     registry: &FactorRegistry,
     release: &FactorRelease,
     evidence: &ProposedAdmissionEvidence,
-    state: &alfars_warehouse::FactorCurrentState,
+    state: &alfars_audit::FactorCurrentState,
     verdict: FactorAdmissionVerdict,
 ) -> Result<
     (
@@ -1229,9 +1232,9 @@ pub fn replay_w3_decision_history(
             .cmp(&right.0)
             .then_with(|| left.1.id.cmp(&right.1.id))
     });
-    alfars_warehouse::replay_factor_decisions(&factor_events)
+    alfars_audit::replay_factor_decisions(&factor_events)
         .map_err(|error| owner_error("factor decision replay", error.to_string()))?;
-    alfars_warehouse::replay_family_decisions(&family_events)
+    alfars_audit::replay_family_decisions(&family_events)
         .map_err(|error| owner_error("family decision replay", error.to_string()))?;
     Ok(ReplayedW3DecisionHistory {
         factor_events,
@@ -1304,7 +1307,7 @@ pub fn replay_w3_family_context(
     if history.family_events.is_empty() {
         return Ok(None);
     }
-    let current = alfars_warehouse::replay_family_decisions(&history.family_events)
+    let current = alfars_audit::replay_family_decisions(&history.family_events)
         .map_err(|error| owner_error("factor family replay", error.to_string()))?;
     let [(current_family, current_policy)] = current.as_slice() else {
         return Err(owner_error(
@@ -1673,12 +1676,10 @@ fn append_w3_decision_rows(
     store: &FactorWarehouseStore,
     context: &ArtifactWriteContext,
 ) -> Result<(), LabError> {
-    let factor_current =
-        alfars_warehouse::replay_factor_decisions(&decision_batch.factor_events)
-            .map_err(|error| owner_error("factor decision proposal replay", error.to_string()))?;
-    let family_current =
-        alfars_warehouse::replay_family_decisions(&decision_batch.family_events)
-            .map_err(|error| owner_error("family decision proposal replay", error.to_string()))?;
+    let factor_current = alfars_audit::replay_factor_decisions(&decision_batch.factor_events)
+        .map_err(|error| owner_error("factor decision proposal replay", error.to_string()))?;
+    let family_current = alfars_audit::replay_family_decisions(&decision_batch.family_events)
+        .map_err(|error| owner_error("family decision proposal replay", error.to_string()))?;
     if factor_current.len() != decision_batch.current.len()
         || family_current
             .iter()

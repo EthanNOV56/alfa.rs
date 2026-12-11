@@ -572,17 +572,17 @@ pub(super) fn freshness_token(
     }
 }
 
-pub(super) fn decision_token(value: alfars_warehouse::FactorDecisionKind) -> &'static str {
+pub(super) fn decision_token(value: alfars_audit::FactorDecisionKind) -> &'static str {
     match value {
-        alfars_warehouse::FactorDecisionKind::Reserve => "reserve",
-        alfars_warehouse::FactorDecisionKind::Register => "register",
-        alfars_warehouse::FactorDecisionKind::Reject => "reject",
-        alfars_warehouse::FactorDecisionKind::MarkDue => "mark_due",
-        alfars_warehouse::FactorDecisionKind::Revalidate => "revalidate",
-        alfars_warehouse::FactorDecisionKind::ConfirmValid => "confirm_valid",
-        alfars_warehouse::FactorDecisionKind::ConfirmDue => "confirm_due",
-        alfars_warehouse::FactorDecisionKind::Invalidate => "invalidate",
-        alfars_warehouse::FactorDecisionKind::Retire => "retire",
+        alfars_audit::FactorDecisionKind::Reserve => "reserve",
+        alfars_audit::FactorDecisionKind::Register => "register",
+        alfars_audit::FactorDecisionKind::Reject => "reject",
+        alfars_audit::FactorDecisionKind::MarkDue => "mark_due",
+        alfars_audit::FactorDecisionKind::Revalidate => "revalidate",
+        alfars_audit::FactorDecisionKind::ConfirmValid => "confirm_valid",
+        alfars_audit::FactorDecisionKind::ConfirmDue => "confirm_due",
+        alfars_audit::FactorDecisionKind::Invalidate => "invalidate",
+        alfars_audit::FactorDecisionKind::Retire => "retire",
     }
 }
 

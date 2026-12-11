@@ -719,7 +719,7 @@ impl PyReconcileConfig {
 #[pyclass(name = "ExecutionReconcileReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyExecutionReconcileReport {
-    pub inner: alfars_lab::records::ExecutionReconcileReport,
+    pub inner: alfars_audit::recon::ExecutionReconcileReport,
 }
 
 #[pymethods]

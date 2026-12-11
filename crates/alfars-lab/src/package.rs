@@ -5,10 +5,11 @@ use sha2::{Digest, Sha256};
 
 use crate::error::LabError;
 use crate::records::PortfolioRecord;
+use alfars_contracts::domain_ids::audit::DecisionEventId;
 use alfars_contracts::domain_ids::expr::FactorReleaseId;
 use alfars_expr::OperatorRegistry;
 use alfars_warehouse::{
-    DecisionEventId, FactorValueId, FamilyPolicyId, HypothesisAttemptId, HypothesisFamilyId,
+    FactorValueId, FamilyPolicyId, HypothesisAttemptId, HypothesisFamilyId,
     MultipleTestingSnapshotId, OutOfSampleLedgerEntryId, PerformanceSnapshotId, WarehouseBatchId,
 };
 

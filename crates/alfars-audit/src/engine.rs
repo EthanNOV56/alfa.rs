@@ -3,12 +3,16 @@
 use std::sync::{Arc, Mutex};
 
 use alfars_contracts::domain_ids::audit::ArchiveId;
-use alfars_contracts::governance::artifact_closure::PromotionBinding;
+use alfars_contracts::governance::artifact_closure::{
+    ArtifactClosure, ClosureError, PromotionBinding, PromotionReceipt,
+};
 use alfars_core::ids::StorageHandle;
 use alfars_core::time::{Clock, DateRange};
 
 use crate::error::AuditError;
-use crate::event::{AuditEventKind, AuditPayload, AuditSink, SignedAuditEvent, SignerHandle};
+use crate::event::{
+    AuditEventKind, AuditPayload, AuditSink, EventId, SignatureId, SignedAuditEvent, SignerHandle,
+};
 use crate::query::{AuditQuery, AuditResult, run_query};
 use crate::state::{AuditState, RetentionPolicy, covers, lock_state};
 
@@ -77,6 +81,62 @@ impl AuditEngine {
         )
     }
 
+    /// Verify that `self` contains a signed [`AuditEventKind::ArtifactPromotion`] event
+    /// whose event ID, signature, timestamp, actor, and full [`PromotionBinding`] match
+    /// `(receipt, closure)` exactly.
+    ///
+    /// Fails closed on poisoned audit state locks or any binding mismatch.
+    pub fn verify_artifact_promotion(
+        &self,
+        receipt: &PromotionReceipt,
+        closure: &ArtifactClosure,
+    ) -> Result<(), ClosureError> {
+        let st =
+            lock_state(&self.state).map_err(|err| ClosureError::AuditError(err.to_string()))?;
+        let expected_event_id = EventId(receipt.audit_event_id);
+        let expected_signature = SignatureId(receipt.audit_signature_id);
+        let event = usize::try_from(receipt.audit_event_id)
+            .ok()
+            .and_then(|idx| st.events.get(idx))
+            .filter(|ev| {
+                ev.event_id == expected_event_id && ev.kind == AuditEventKind::ArtifactPromotion
+            })
+            .ok_or_else(|| {
+                ClosureError::AuditBindingMismatch(format!(
+                    "signed audit event {} for closure {} not found",
+                    receipt.audit_event_id, closure.id
+                ))
+            })?;
+        if event.signature != expected_signature {
+            return Err(ClosureError::AuditBindingMismatch(format!(
+                "audit signature mismatch for event {}: expected {}, found {}",
+                receipt.audit_event_id, expected_signature.0, event.signature.0
+            )));
+        }
+        if event.at.0 != receipt.audit_timestamp || event.actor != receipt.actor {
+            return Err(ClosureError::AuditBindingMismatch(
+                "audit event actor or timestamp does not match promotion receipt".to_string(),
+            ));
+        }
+        let AuditPayload::ArtifactPromotion(binding) = &event.payload else {
+            return Err(ClosureError::AuditBindingMismatch(
+                "audit event payload is not ArtifactPromotion".to_string(),
+            ));
+        };
+        if binding.closure_id != closure.id
+            || binding.kind != closure.kind
+            || binding.payload_sha256 != closure.payload_sha256
+            || binding.source_namespace != closure.source_namespace
+            || binding.target_namespace != receipt.target_namespace
+            || binding.approval != receipt.approval
+        {
+            return Err(ClosureError::AuditBindingMismatch(
+                "audit promotion binding does not match closure and receipt".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Execute a read-only filtered query over live or archived events.
     #[must_use]
     pub fn query(&self, query: &AuditQuery) -> AuditResult {
@@ -115,7 +175,7 @@ mod tests {
     use super::*;
     use alfars_contracts::domain_ids::audit::ApprovalId;
     use alfars_contracts::governance::artifact_closure::{
-        ArtifactClosureId, ArtifactKind, PromotionBinding,
+        ArtifactClosureId, ArtifactClosureInput, ArtifactKind, PromotionBinding,
     };
     use alfars_core::time::{FrozenClock, Timestamp};
 
@@ -256,5 +316,107 @@ mod tests {
         });
         assert_eq!(res.total, 1);
         assert_eq!(res.events[0].event_id, ev.event_id);
+    }
+
+    #[test]
+    fn audit_verify_artifact_promotion_checks_all_binding_invariants() {
+        let closure = ArtifactClosure::seal(ArtifactClosureInput {
+            kind: ArtifactKind::Model,
+            source_namespace: "research-ns".into(),
+            source_artifact_id: "ridge-v1".into(),
+            source_batch_id: None,
+            dependency_ids: vec![],
+            recipe_canonical_json: r#"{"model":"ridge"}"#.into(),
+            preprocessing_params_json: r#"{"zscore":true}"#.into(),
+            code_git_hash: "deadbeef".into(),
+            created_at_micros: 1_700_000_000_000_000,
+            payload: b"weights".to_vec(),
+        })
+        .expect("seal closure");
+        let binding = PromotionBinding {
+            closure_id: closure.id.clone(),
+            kind: closure.kind,
+            payload_sha256: closure.payload_sha256.clone(),
+            source_namespace: closure.source_namespace.clone(),
+            target_namespace: "prod-ns".into(),
+            approval: Some(ApprovalId::new(19)),
+        };
+
+        let mut e = engine();
+        // Append a non-promotion event at index 0 first so the promotion sits at index 1.
+        e.append(
+            &AuditEventKind::ParamChange,
+            "ops",
+            &AuditPayload::Other("warmup".into()),
+        )
+        .expect("warmup");
+        let ev = e
+            .record_artifact_promotion("release-bot", &binding)
+            .expect("record promotion");
+        let receipt = PromotionReceipt::derive(
+            &binding,
+            "release-bot",
+            ev.event_id.0,
+            ev.signature.0,
+            ev.at.0,
+            format!("artifact-closure/v1/{}", closure.id),
+        )
+        .expect("derive receipt");
+
+        assert!(e.verify_artifact_promotion(&receipt, &closure).is_ok());
+
+        // Missing event ID fails closed.
+        let mut missing = receipt.clone();
+        missing.audit_event_id = 99;
+        assert!(matches!(
+            e.verify_artifact_promotion(&missing, &closure),
+            Err(ClosureError::AuditBindingMismatch(_))
+        ));
+
+        // Non-promotion event at referenced index fails closed.
+        let mut wrong_kind = receipt.clone();
+        wrong_kind.audit_event_id = 0;
+        assert!(matches!(
+            e.verify_artifact_promotion(&wrong_kind, &closure),
+            Err(ClosureError::AuditBindingMismatch(_))
+        ));
+
+        // Signature mismatch fails closed.
+        let mut wrong_sig = receipt.clone();
+        wrong_sig.audit_signature_id = ev.signature.0 + 1;
+        assert!(matches!(
+            e.verify_artifact_promotion(&wrong_sig, &closure),
+            Err(ClosureError::AuditBindingMismatch(_))
+        ));
+
+        // Actor / timestamp mismatch fails closed.
+        let mut wrong_actor = receipt.clone();
+        wrong_actor.actor = "impostor".into();
+        assert!(matches!(
+            e.verify_artifact_promotion(&wrong_actor, &closure),
+            Err(ClosureError::AuditBindingMismatch(_))
+        ));
+        let mut wrong_ts = receipt.clone();
+        wrong_ts.audit_timestamp = ev.at.0 + 1;
+        assert!(matches!(
+            e.verify_artifact_promotion(&wrong_ts, &closure),
+            Err(ClosureError::AuditBindingMismatch(_))
+        ));
+
+        // Binding target_namespace mismatch fails closed.
+        let mut wrong_target = receipt.clone();
+        wrong_target.target_namespace = "prod-alt".into();
+        assert!(matches!(
+            e.verify_artifact_promotion(&wrong_target, &closure),
+            Err(ClosureError::AuditBindingMismatch(_))
+        ));
+
+        // Closure payload_sha256 mismatch fails closed.
+        let mut wrong_closure = closure.clone();
+        wrong_closure.payload_sha256 = "f".repeat(64);
+        assert!(matches!(
+            e.verify_artifact_promotion(&receipt, &wrong_closure),
+            Err(ClosureError::AuditBindingMismatch(_))
+        ));
     }
 }

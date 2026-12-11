@@ -2,9 +2,7 @@
 //! bridging physically isolated Research (`ResearchRw`) and Production
 //! (`ProductionRo`) `FactorWarehouseStore` deployments (ADR-006 Wave 3b).
 
-use alfars_audit::{
-    AuditEngine, AuditError, AuditEventKind, AuditPayload, AuditQuery, EventId, SignatureId,
-};
+use alfars_audit::{AuditEngine, AuditError};
 use alfars_contracts::domain_ids::audit::ApprovalId;
 use alfars_contracts::governance::artifact_closure::{
     ArtifactClosure, ArtifactClosureId, ClosureError, PromotionBinding, PromotionReceipt,
@@ -49,67 +47,11 @@ fn map_persistence_error(err: PersistenceError) -> ClosureError {
     }
 }
 
-fn verify_audit_binding(
-    audit: &AuditEngine,
-    receipt: &PromotionReceipt,
-    closure: &ArtifactClosure,
-) -> Result<(), ClosureError> {
-    let query = AuditQuery {
-        period: None,
-        kinds: vec![AuditEventKind::ArtifactPromotion],
-        actor: Some(receipt.actor.clone()),
-        subject: Some(closure.id.as_str().to_string()),
-        archive_id: None,
-        limit: None,
-    };
-    let result = audit.query(&query);
-    let expected_event_id = EventId(receipt.audit_event_id);
-    let expected_signature = SignatureId(receipt.audit_signature_id);
-    let event = result
-        .events
-        .iter()
-        .find(|ev| ev.event_id == expected_event_id)
-        .ok_or_else(|| {
-            ClosureError::AuditBindingMismatch(format!(
-                "signed audit event {} for closure {} not found",
-                receipt.audit_event_id, closure.id
-            ))
-        })?;
-    if event.signature != expected_signature {
-        return Err(ClosureError::AuditBindingMismatch(format!(
-            "audit signature mismatch for event {}: expected {}, found {}",
-            receipt.audit_event_id, expected_signature.0, event.signature.0
-        )));
-    }
-    if event.at.0 != receipt.audit_timestamp || event.actor != receipt.actor {
-        return Err(ClosureError::AuditBindingMismatch(
-            "audit event actor or timestamp does not match promotion receipt".to_string(),
-        ));
-    }
-    let AuditPayload::ArtifactPromotion(binding) = &event.payload else {
-        return Err(ClosureError::AuditBindingMismatch(
-            "audit event payload is not ArtifactPromotion".to_string(),
-        ));
-    };
-    if binding.closure_id != closure.id
-        || binding.kind != closure.kind
-        || binding.payload_sha256 != closure.payload_sha256
-        || binding.source_namespace != closure.source_namespace
-        || binding.target_namespace != receipt.target_namespace
-        || binding.approval != receipt.approval
-    {
-        return Err(ClosureError::AuditBindingMismatch(
-            "audit promotion binding does not match closure and receipt".to_string(),
-        ));
-    }
-    Ok(())
-}
-
 /// Promote a sealed [`ArtifactClosure`] out of a `ResearchRw` warehouse.
 ///
 /// 1. Enforces `source.mode() == WarehouseMode::ResearchRw`.
 /// 2. Verifies `closure.verify_integrity()?`.
-/// 3. Signs and appends an [`AuditEventKind::ArtifactPromotion`] event via `audit`
+/// 3. Signs and appends an `AuditEventKind::ArtifactPromotion` event via `audit`
 ///    (failing closed with [`ClosureError::UnsignedPromotion`] when disabled).
 /// 4. Persists the canonical `(closure, receipt)` bundle to L1 `CheckpointStore`
 ///    via `insert_if_absent_exact` (idempotent on exact replay of an already
@@ -162,7 +104,7 @@ pub fn promote_closure(
                     "conflicting artifact closure already persisted at {persistence_key}"
                 )));
             }
-            verify_audit_binding(audit, &existing.receipt, &existing.closure)?;
+            audit.verify_artifact_promotion(&existing.receipt, &existing.closure)?;
             persistence
                 .insert_if_absent_exact(&checkpoint, &existing_bytes)
                 .map_err(map_persistence_error)?;
@@ -245,6 +187,6 @@ pub fn admit_promoted_closure(
             "presented promotion receipt does not match persisted receipt".to_string(),
         ));
     }
-    verify_audit_binding(audit, receipt, &bundle.closure)?;
+    audit.verify_artifact_promotion(receipt, &bundle.closure)?;
     Ok(bundle.closure)
 }
