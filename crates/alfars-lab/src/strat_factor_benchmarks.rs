@@ -55,36 +55,6 @@ fn zscores(values: &[Option<f64>], output: &mut [f64]) -> Result<(), LabError> {
     Ok(())
 }
 
-fn pearson(values: &[Option<f64>], labels: &[Option<f64>]) -> Option<f64> {
-    let pairs = || {
-        values.iter().zip(labels).filter_map(|(x, y)| {
-            let (x, y) = ((*x)?, (*y)?);
-            (x.is_finite() && y.is_finite()).then_some((x, y))
-        })
-    };
-    let (mut n, mut sx, mut sy) = (0usize, 0.0, 0.0);
-    for (x, y) in pairs() {
-        n += 1;
-        sx += x;
-        sy += y;
-    }
-    if n < 2 {
-        return None;
-    }
-    let (mx, my) = (sx / n as f64, sy / n as f64);
-    let (mut cross, mut xx, mut yy) = (0.0, 0.0, 0.0);
-    for (x, y) in pairs() {
-        let (dx, dy) = (x - mx, y - my);
-        cross += dx * dy;
-        xx += dx * dx;
-        yy += dy * dy;
-    }
-    let scale = xx.sqrt() * yy.sqrt();
-    (xx > 0.0 && yy > 0.0 && scale.is_finite())
-        .then(|| (cross / scale).clamp(-1.0, 1.0))
-        .filter(|value| value.is_finite())
-}
-
 impl AlfarsLab {
     #[allow(clippy::too_many_arguments)]
     pub fn research_factor_benchmarks(
@@ -448,7 +418,9 @@ impl AlfarsLab {
                             }
                         }
                     }
-                    if let Some(ic) = pearson(values, &evidence.panel.values[range]) {
+                    if let Some(ic) =
+                        alfars_diag::pearson_corr_opt(values, &evidence.panel.values[range])
+                    {
                         ic_sum += ic;
                         ic_count += 1;
                     }

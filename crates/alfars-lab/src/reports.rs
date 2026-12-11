@@ -10,9 +10,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::t2_weights::{BacktestSummary, summarize_backtest_series};
-
-const TRADING_DAYS_PER_YEAR: f64 = 252.0;
+pub use alfars_diag::performance::compute_drawdown;
+use alfars_diag::performance::{
+    BacktestSummary, ExcessReturnSummary, TRADING_DAYS_PER_YEAR, summarize_backtest_series,
+    summarize_excess_returns,
+};
 
 fn default_lot_rounding() -> String {
     "floor".to_string()
@@ -237,19 +239,6 @@ pub fn resolve_contract_multipliers(
     }
 }
 
-/// Compute underwater drawdown (`nav / running_peak - 1.0`) from a NAV vector.
-pub fn compute_drawdown(nav: &[f64]) -> Vec<f64> {
-    let mut dd = Vec::with_capacity(nav.len());
-    let mut peak = f64::NEG_INFINITY;
-    for &v in nav {
-        if v > peak {
-            peak = v;
-        }
-        dd.push(if peak > 0.0 { v / peak - 1.0 } else { 0.0 });
-    }
-    dd
-}
-
 /// Output of slicing a backtest result onto `[start_iso, end_iso]`.
 #[derive(Debug, Clone)]
 pub struct BacktestSliceOutput {
@@ -418,22 +407,6 @@ fn sanitize_opt_f64(v: Option<f64>) -> Option<f64> {
     v.filter(|x| x.is_finite())
 }
 
-fn normal_p_value(t_stat: f64, alternative: &str) -> f64 {
-    if !t_stat.is_finite() {
-        return f64::NAN;
-    }
-    let two_sided = alfars_diag::multiple_testing::two_sided_normal_p(t_stat);
-    if alternative == "greater" {
-        if t_stat >= 0.0 {
-            0.5 * two_sided
-        } else {
-            1.0 - 0.5 * two_sided
-        }
-    } else {
-        two_sided
-    }
-}
-
 /// Build and sort the `QuantileReportCollection` scoreboard table (`alternative = "two-sided"`).
 pub fn build_quantile_scoreboard(
     inputs: &[QuantileFactorInput],
@@ -516,7 +489,7 @@ pub fn build_quantile_scoreboard_ext(
         .iter()
         .map(|it| {
             sanitize_opt_f64(it.hac_t)
-                .map(|t| normal_p_value(t, alternative))
+                .map(|t| alfars_diag::multiple_testing::normal_p_value(t, alternative))
                 .unwrap_or(f64::NAN)
         })
         .collect();
@@ -898,17 +871,18 @@ pub fn build_backtest_comparison_table_ext(
                         ex_rets.push(item.returns[i] - br);
                     }
                 }
-                if ex_rets.len() > 1 {
-                    let n = ex_rets.len() as f64;
-                    let mean_ex = ex_rets.iter().sum::<f64>() / n;
-                    let var_ex = ex_rets.iter().map(|&x| (x - mean_ex).powi(2)).sum::<f64>()
-                        / ((ex_rets.len() - 1) as f64);
-                    let te = var_ex.max(0.0).sqrt() * TRADING_DAYS_PER_YEAR.sqrt();
-                    let ex_ann = mean_ex * TRADING_DAYS_PER_YEAR;
-                    let ir = if te > 1e-12 { ex_ann / te } else { 0.0 };
-                    (Some(ex_ann), Some(te), Some(ir))
-                } else {
-                    (None, None, None)
+                match summarize_excess_returns(&ex_rets, TRADING_DAYS_PER_YEAR) {
+                    Some(ExcessReturnSummary {
+                        excess_ann_return,
+                        tracking_error,
+                        info_ratio,
+                        ..
+                    }) => (
+                        Some(excess_ann_return),
+                        Some(tracking_error),
+                        Some(info_ratio),
+                    ),
+                    None => (None, None, None),
                 }
             };
 

@@ -80,87 +80,13 @@ fn has_nondegenerate_dispersion(vals: &[f64]) -> bool {
     sd.is_finite() && sd > 1e-12 * scale
 }
 
-/// Compute Pearson correlation with scale-relative variance floor.
-fn pearson_corr(xs: &[f64], ys: &[f64]) -> Option<f64> {
-    let m = xs.len();
-    if m < 2 || ys.len() != m {
-        return None;
-    }
-    let x_scale = xs.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    let y_scale = ys.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    if !x_scale.is_finite() || !y_scale.is_finite() || x_scale == 0.0 || y_scale == 0.0 {
-        return None;
-    }
-    let m_f = m as f64;
-    let mean_x = xs.iter().sum::<f64>() / m_f;
-    let mean_y = ys.iter().sum::<f64>() / m_f;
-
-    let mut sxx = 0.0_f64;
-    let mut syy = 0.0_f64;
-    let mut sxy = 0.0_f64;
-    for (&x, &y) in xs.iter().zip(ys.iter()) {
-        let dx = x - mean_x;
-        let dy = y - mean_y;
-        sxx += dx * dx;
-        syy += dy * dy;
-        sxy += dx * dy;
-    }
-    let sd_x = (sxx / m_f).sqrt();
-    let sd_y = (syy / m_f).sqrt();
-    if !sd_x.is_finite() || !sd_y.is_finite() || sd_x <= 1e-12 * x_scale || sd_y <= 1e-12 * y_scale
-    {
-        return None;
-    }
-    let denom = (sxx * syy).sqrt();
-    if !denom.is_finite() || denom <= 0.0 {
-        return None;
-    }
-    let r = (sxy / denom).clamp(-1.0, 1.0);
-    if r.is_finite() { Some(r) } else { None }
-}
-
-/// Average-rank transformation canonicalizing `-0.0 -> +0.0` before sorting.
-fn average_ranks(vals: &[f64]) -> Vec<f64> {
-    let m = vals.len();
-    let mut order: Vec<(f64, usize)> = vals
-        .iter()
-        .enumerate()
-        .map(|(k, &v)| (if v == 0.0 { 0.0 } else { v }, k))
-        .collect();
-    order.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut ranks = vec![0.0_f64; m];
-    let mut i = 0usize;
-    while let Some(&(val_i, _)) = order.get(i) {
-        let bits_i = val_i.to_bits();
-        let mut j = i + 1;
-        while let Some(&(val_j, _)) = order.get(j) {
-            if val_j.to_bits() != bits_i {
-                break;
-            }
-            j += 1;
-        }
-        let avg = 0.5 * ((i + j - 1) as f64);
-        if let Some(group) = order.get(i..j) {
-            for &(_, orig_idx) in group {
-                if let Some(slot) = ranks.get_mut(orig_idx) {
-                    *slot = avg;
-                }
-            }
-        }
-        i = j;
-    }
-    ranks
-}
-
 /// Compute Spearman rank correlation with exact average-rank tie handling and
 /// scale-relative pre-rank dispersion guard.
 fn spearman_corr(xs: &[f64], ys: &[f64]) -> Option<f64> {
     if !has_nondegenerate_dispersion(xs) || !has_nondegenerate_dispersion(ys) {
         return None;
     }
-    let rx = average_ranks(xs);
-    let ry = average_ranks(ys);
-    pearson_corr(&rx, &ry)
+    alfars_diag::rank_ic(xs, ys)
 }
 
 /// Pre-aligned index mapping for a single factor onto the common `(dates, instruments)` grid.
@@ -429,7 +355,7 @@ pub fn compute_factor_corr_matrix(
                     {
                         *slot = match method {
                             FactorCorrMethod::Spearman => spearman_corr(&xs, &ys),
-                            FactorCorrMethod::Pearson => pearson_corr(&xs, &ys),
+                            FactorCorrMethod::Pearson => alfars_diag::pearson_corr(&xs, &ys),
                         };
                     }
                     p_idx += 1;

@@ -508,38 +508,6 @@ pub fn resolve_canonical_model_features(
     }
 }
 
-/// Compute `(skewness, excess_kurtosis)` of a finite return series (returns `(0.0, 0.0)` when `< 4` obs).
-pub fn compute_return_moments(rets: &[f64]) -> (f64, f64) {
-    let finite: Vec<f64> = rets.iter().copied().filter(|v| v.is_finite()).collect();
-    let n = finite.len();
-    if n < 4 {
-        return (0.0, 0.0);
-    }
-    let nf = n as f64;
-    let mean = finite.iter().sum::<f64>() / nf;
-    let mut m2 = 0.0_f64;
-    let mut m3 = 0.0_f64;
-    let mut m4 = 0.0_f64;
-    for &x in &finite {
-        let d = x - mean;
-        let d2 = d * d;
-        m2 += d2;
-        m3 += d2 * d;
-        m4 += d2 * d2;
-    }
-    let var = m2 / nf;
-    if !var.is_finite() || var <= 1e-24 {
-        return (0.0, 0.0);
-    }
-    let sd = var.sqrt();
-    let skew = (m3 / nf) / (sd * sd * sd);
-    let ex_kurt = (m4 / nf) / (var * var) - 3.0;
-    (
-        if skew.is_finite() { skew } else { 0.0 },
-        if ex_kurt.is_finite() { ex_kurt } else { 0.0 },
-    )
-}
-
 pub fn default_fee_for_schedule(fee_schedule: Option<&str>) -> f64 {
     match fee_schedule {
         Some("cn_ashare_pit") => 0.0001,
@@ -6161,8 +6129,16 @@ impl PipelineRunner {
                             let last = dates_vec.last().cloned().unwrap_or_default();
                             (first, last)
                         });
-                    let (skewness, excess_kurtosis) = compute_return_moments(&rets_vec);
                     let n_obs = rets_vec.iter().filter(|v| v.is_finite()).count();
+                    let (skewness, excess_kurtosis) = if n_obs < 4 {
+                        (0.0, 0.0)
+                    } else {
+                        let (sk, kt) = alfars_diag::return_moments(&rets_vec);
+                        (
+                            if sk.is_finite() { sk } else { 0.0 },
+                            if kt.is_finite() { kt } else { 0.0 },
+                        )
+                    };
                     let record = StrategyTrialRecord {
                         dataset_fingerprint: "default".to_string(),
                         eval_window: scope_win,

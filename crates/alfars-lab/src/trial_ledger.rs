@@ -23,14 +23,12 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use alfars_finmath::{norm_cdf, norm_inv_scalar};
 use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
 use alfars_risk::effective_rank_eigen;
 
 use super::error::LabError;
 
 const LEDGER_SCHEMA_VERSION: u32 = 1;
-const EULER_GAMMA: f64 = std::f64::consts::EULER_GAMMA;
 const PERIODS_PER_YEAR: f64 = 252.0;
 
 const FACTOR_LEDGER_FILE: &str = "factor_ledger.json";
@@ -427,49 +425,35 @@ fn matches_window(record_window: &(String, String), scope: &TrialScopeKey) -> bo
 }
 
 /// Compute cumulative Benjamini-Hochberg (`bh_q`) and Benjamini-Yekutieli (`by_q`)
-/// step-up adjusted q-values across `records`.
+/// step-up adjusted q-values across `records`, conservatively mapping non-finite
+/// p-values to `1.0` so cumulative family size `m == records.len()` before masking
+/// original non-finite slots back to `f64::NAN`.
 fn compute_fdr_adjustments(records: &[FactorTrialRecord]) -> (Vec<f64>, Vec<f64>) {
-    let m = records.len();
-    if m == 0 {
+    if records.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let mut order: Vec<(usize, f64, bool)> = records
+    let conservative_p: Vec<f64> = records
         .iter()
-        .enumerate()
-        .map(|(i, r)| {
+        .map(|r| {
             if r.p_value.is_finite() {
-                (i, r.p_value.clamp(0.0, 1.0), true)
+                r.p_value.clamp(0.0, 1.0)
             } else {
-                (i, 1.0, false)
+                1.0
             }
         })
         .collect();
-    order.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-
-    let m_f = m as f64;
-    let c_m: f64 = (1..=m).map(|k| 1.0 / (k as f64)).sum();
-
-    let mut bh_q = vec![f64::NAN; m];
-    let mut by_q = vec![f64::NAN; m];
-
-    let mut running_bh = 1.0_f64;
-    let mut running_by = 1.0_f64;
-    for (rank_0, &(orig_idx, p, is_finite)) in order.iter().enumerate().rev() {
-        let rank_1 = (rank_0 + 1) as f64;
-        let raw_bh = (m_f / rank_1) * p;
-        running_bh = running_bh.min(raw_bh).clamp(0.0, 1.0);
-        let raw_by = (m_f * c_m / rank_1) * p;
-        running_by = running_by.min(raw_by).clamp(0.0, 1.0);
-        if is_finite {
-            if let Some(slot) = bh_q.get_mut(orig_idx) {
-                *slot = running_bh;
+    let mut bh_q = alfars_diag::bh_fdr_nan_safe(&conservative_p);
+    let mut by_q = alfars_diag::by_fdr_nan_safe(&conservative_p);
+    for (i, r) in records.iter().enumerate() {
+        if !r.p_value.is_finite() {
+            if let Some(slot) = bh_q.get_mut(i) {
+                *slot = f64::NAN;
             }
-            if let Some(slot) = by_q.get_mut(orig_idx) {
-                *slot = running_by;
+            if let Some(slot) = by_q.get_mut(i) {
+                *slot = f64::NAN;
             }
         }
     }
-
     (bh_q, by_q)
 }
 
@@ -490,39 +474,7 @@ fn aligned_return_corr(
             ys.push(vb);
         }
     }
-    let n = xs.len();
-    if n < 2 {
-        return 0.0;
-    }
-    let x_scale = xs.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    let y_scale = ys.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    if !x_scale.is_finite() || !y_scale.is_finite() || x_scale == 0.0 || y_scale == 0.0 {
-        return 0.0;
-    }
-    let n_f = n as f64;
-    let mx = xs.iter().sum::<f64>() / n_f;
-    let my = ys.iter().sum::<f64>() / n_f;
-    let mut sxx = 0.0_f64;
-    let mut syy = 0.0_f64;
-    let mut sxy = 0.0_f64;
-    for (&x, &y) in xs.iter().zip(ys.iter()) {
-        let dx = x - mx;
-        let dy = y - my;
-        sxx += dx * dx;
-        syy += dy * dy;
-        sxy += dx * dy;
-    }
-    let sd_x = (sxx / n_f).sqrt();
-    let sd_y = (syy / n_f).sqrt();
-    if !sd_x.is_finite() || !sd_y.is_finite() || sd_x <= 1e-12 * x_scale || sd_y <= 1e-12 * y_scale
-    {
-        return 0.0;
-    }
-    let denom = (sxx * syy).sqrt();
-    if !denom.is_finite() || denom <= 0.0 {
-        return 0.0;
-    }
-    (sxy / denom).clamp(-1.0, 1.0)
+    alfars_diag::pearson_corr(&xs, &ys).unwrap_or(0.0)
 }
 
 /// Compute Bailey & Lopez de Prado (2014) cumulative Deflated Sharpe Ratio from
@@ -532,34 +484,19 @@ fn compute_strategy_dsr(
     n_trials: usize,
     sr_trials_std_ann: f64,
 ) -> (f64, f64) {
-    if rec.n_obs < 3
-        || !rec.sharpe_ann.is_finite()
-        || !rec.skewness.is_finite()
-        || !rec.excess_kurtosis.is_finite()
-        || !sr_trials_std_ann.is_finite()
-    {
+    if !sr_trials_std_ann.is_finite() {
         return (f64::NAN, f64::NAN);
     }
-    let sqrt_p = PERIODS_PER_YEAR.sqrt();
-    let sr = rec.sharpe_ann / sqrt_p;
-    let sr_star = if n_trials <= 1 {
-        0.0
-    } else {
-        let n_f = n_trials as f64;
-        let z1 = norm_inv_scalar(1.0 - 1.0 / n_f);
-        let z2 = norm_inv_scalar(1.0 - 1.0 / (n_f * std::f64::consts::E));
-        if !z1.is_finite() || !z2.is_finite() {
-            return (f64::NAN, f64::NAN);
-        }
-        let std_sr_per_period = sr_trials_std_ann.max(0.0) / sqrt_p;
-        std_sr_per_period * ((1.0 - EULER_GAMMA) * z1 + EULER_GAMMA * z2)
-    };
-    let sr_benchmark_ann = sr_star * sqrt_p;
-    let total_kurtosis = rec.excess_kurtosis + 3.0;
-    let denom_sq = (1.0 - rec.skewness * sr + ((total_kurtosis - 1.0) / 4.0) * sr * sr).max(1e-12);
-    let z = (sr - sr_star) * ((rec.n_obs - 1) as f64).sqrt() / denom_sq.sqrt();
-    let dsr = norm_cdf(z).clamp(0.0, 1.0);
-    (dsr, sr_benchmark_ann)
+    let res = alfars_diag::deflated_sharpe_from_moments(
+        rec.sharpe_ann,
+        rec.skewness,
+        rec.excess_kurtosis,
+        rec.n_obs,
+        n_trials,
+        PERIODS_PER_YEAR,
+        Some(sr_trials_std_ann.max(0.0)),
+    );
+    (res.dsr, res.sr_benchmark_ann)
 }
 
 /// Persistent asset-scoped 3-ledger trial governance handle (`AF-062`).

@@ -441,27 +441,6 @@ pub(super) fn compute_window_rank_autocorr(
     }
 }
 
-fn percentile_sorted(sorted: &[f64], q: f64) -> Option<f64> {
-    if sorted.is_empty() {
-        return None;
-    }
-    if sorted.len() == 1 {
-        return sorted.first().copied().filter(|v| v.is_finite());
-    }
-    let pos = q.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(sorted.len() - 1);
-    let frac = pos - (lo as f64);
-    let v_lo = *sorted.get(lo)?;
-    let v_hi = *sorted.get(hi)?;
-    let interp = v_lo + frac * (v_hi - v_lo);
-    if interp.is_finite() {
-        Some(interp)
-    } else {
-        None
-    }
-}
-
 /// Compute pooled Train-only distribution summary & calendar-year coverage for `role = "context"`.
 pub(super) fn compute_distribution_summary(
     rec: &FactorValueRecord,
@@ -531,48 +510,14 @@ pub(super) fn compute_distribution_summary(
     let (p05, p25, p50, p75, p95, skew, kurtosis) = if n == 0 {
         (None, None, None, None, None, None, None)
     } else {
-        let n_f = n as f64;
-        let mean = all_vals.iter().sum::<f64>() / n_f;
-        let mut m2 = 0.0_f64;
-        let mut m3 = 0.0_f64;
-        let mut m4 = 0.0_f64;
-        for &v in &all_vals {
-            let diff = v - mean;
-            let d2 = diff * diff;
-            m2 += d2;
-            m3 += d2 * diff;
-            m4 += d2 * d2;
-        }
-        m2 /= n_f;
-        m3 /= n_f;
-        m4 /= n_f;
-        let sd = m2.sqrt();
-        let (sk, kt) = if sd.is_finite() && sd > 1e-12 {
-            let s = if n >= 3 {
-                let raw = m3 / (sd * sd * sd);
-                if raw.is_finite() { Some(raw) } else { None }
-            } else {
-                None
-            };
-            let k = if n >= 4 {
-                let raw = m4 / (m2 * m2) - 3.0;
-                if raw.is_finite() { Some(raw) } else { None }
-            } else {
-                None
-            };
-            (s, k)
-        } else {
-            (None, None)
+        let (raw_sk, raw_kt) = alfars_diag::return_moments(&all_vals);
+        let sk = (n >= 3 && raw_sk.is_finite()).then_some(raw_sk);
+        let kt = (n >= 4 && raw_kt.is_finite()).then_some(raw_kt);
+        let q = |prob: f64| {
+            let v = alfars_diag::linear_quantile_sorted(&all_vals, prob);
+            v.is_finite().then_some(v)
         };
-        (
-            percentile_sorted(&all_vals, 0.05),
-            percentile_sorted(&all_vals, 0.25),
-            percentile_sorted(&all_vals, 0.50),
-            percentile_sorted(&all_vals, 0.75),
-            percentile_sorted(&all_vals, 0.95),
-            sk,
-            kt,
-        )
+        (q(0.05), q(0.25), q(0.50), q(0.75), q(0.95), sk, kt)
     };
 
     Some(DistributionSummaryPayload {

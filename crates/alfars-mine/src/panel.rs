@@ -413,34 +413,7 @@ impl PanelFitnessEvaluator {
 }
 
 pub fn correlation(left: &[Option<f64>], right: &[Option<f64>]) -> Option<f64> {
-    let pairs = left
-        .iter()
-        .zip(right.iter())
-        .filter_map(|(left, right)| match (left, right) {
-            (Some(left), Some(right)) if left.is_finite() && right.is_finite() => {
-                Some((*left, *right))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if pairs.len() < 2 {
-        return None;
-    }
-    let mean_left = pairs.iter().map(|pair| pair.0).sum::<f64>() / pairs.len() as f64;
-    let mean_right = pairs.iter().map(|pair| pair.1).sum::<f64>() / pairs.len() as f64;
-    let mut covariance = 0.0;
-    let mut variance_left = 0.0;
-    let mut variance_right = 0.0;
-    for (left, right) in pairs {
-        let left = left - mean_left;
-        let right = right - mean_right;
-        covariance += left * right;
-        variance_left += left * left;
-        variance_right += right * right;
-    }
-    (variance_left > 0.0 && variance_right > 0.0)
-        .then(|| covariance / (variance_left.sqrt() * variance_right.sqrt()))
-        .filter(|value| value.is_finite())
+    alfars_diag::pearson_corr_opt(left, right)
 }
 
 #[allow(deprecated)]

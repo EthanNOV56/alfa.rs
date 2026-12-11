@@ -131,6 +131,99 @@ pub fn pearson_corr(x: &[f64], y: &[f64]) -> Option<f64> {
     corr.is_finite().then_some(corr.clamp(-1.0, 1.0))
 }
 
+/// Zero-allocation pairwise-finite Pearson correlation over optional slices
+/// `(&[Option<f64>], &[Option<f64>])`.
+///
+/// Shares the exact scale-invariant dispersion guard (`sd <= 1e-12 * max(|v|)`) and
+/// overflow-safe normalization of [`pearson_corr`] without materializing intermediate
+/// `Vec<f64>` buffers.
+#[must_use]
+pub fn pearson_corr_opt(x: &[Option<f64>], y: &[Option<f64>]) -> Option<f64> {
+    let n = x.len().min(y.len());
+    if n < 2 {
+        return None;
+    }
+
+    let mut cnt = 0_usize;
+    let mut max_abs_x = 0.0_f64;
+    let mut max_abs_y = 0.0_f64;
+    for i in 0..n {
+        if let (Some(xi), Some(yi)) = (x[i], y[i])
+            && xi.is_finite()
+            && yi.is_finite()
+        {
+            cnt += 1;
+            max_abs_x = max_abs_x.max(xi.abs());
+            max_abs_y = max_abs_y.max(yi.abs());
+        }
+    }
+    if cnt < 2 || max_abs_x == 0.0 || max_abs_y == 0.0 {
+        return None;
+    }
+
+    let scale_x = if (1e-50..=1e50).contains(&max_abs_x) {
+        1.0
+    } else {
+        max_abs_x
+    };
+    let scale_y = if (1e-50..=1e50).contains(&max_abs_y) {
+        1.0
+    } else {
+        max_abs_y
+    };
+
+    let cnt_f = cnt as f64;
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+    for i in 0..n {
+        if let (Some(xi), Some(yi)) = (x[i], y[i])
+            && xi.is_finite()
+            && yi.is_finite()
+        {
+            sum_x += xi / scale_x;
+            sum_y += yi / scale_y;
+        }
+    }
+    let mx = sum_x / cnt_f;
+    let my = sum_y / cnt_f;
+
+    let mut cov = 0.0_f64;
+    let mut sxx = 0.0_f64;
+    let mut syy = 0.0_f64;
+    for i in 0..n {
+        if let (Some(xi), Some(yi)) = (x[i], y[i])
+            && xi.is_finite()
+            && yi.is_finite()
+        {
+            let dx = xi / scale_x - mx;
+            let dy = yi / scale_y - my;
+            cov += dx * dy;
+            sxx += dx * dx;
+            syy += dy * dy;
+        }
+    }
+
+    let sd_x = (sxx / cnt_f).sqrt();
+    let sd_y = (syy / cnt_f).sqrt();
+    let guard_x = 1e-12 * (max_abs_x / scale_x);
+    let guard_y = 1e-12 * (max_abs_y / scale_y);
+    if !sd_x.is_finite() || !sd_y.is_finite() || sd_x <= guard_x || sd_y <= guard_y {
+        return None;
+    }
+
+    let prod = sxx * syy;
+    let denom = if prod.is_finite() && prod > 1e-250 {
+        prod.sqrt()
+    } else {
+        sxx.sqrt() * syy.sqrt()
+    };
+    if !denom.is_finite() || denom <= 0.0 {
+        return None;
+    }
+    let corr = cov / denom;
+    corr.is_finite().then_some(corr.clamp(-1.0, 1.0))
+}
+
 /// Cross-sectional Spearman rank correlation (Rank IC) with pairwise-complete finite
 /// filtering and exact 1-based average-rank tie handling via [`average_ranks`] and
 /// [`pearson_corr`].
@@ -308,6 +401,41 @@ mod tests {
         // Constant series rejected cleanly.
         assert_eq!(pearson_corr(&[5.0, 5.0, 5.0], &[1.0, 2.0, 3.0]), None);
         assert_eq!(pearson_corr(&[0.0, 0.0], &[1.0, 2.0]), None);
+
+        // pearson_corr_opt: zero-alloc Option<f64> parity with pearson_corr + extreme scales.
+        let ox = [
+            Some(1.0),
+            None,
+            Some(f64::NAN),
+            Some(2.0),
+            Some(4.0),
+            Some(8.0),
+        ];
+        let oy = [
+            Some(1.0),
+            Some(9.0),
+            Some(5.0),
+            Some(3.0),
+            Some(2.0),
+            Some(5.0),
+        ];
+        let ro = pearson_corr_opt(&ox, &oy).expect("opt pearson");
+        assert_eq!(ro.to_bits(), r_base.to_bits());
+        let ox_tiny: Vec<Option<f64>> = ox.iter().map(|v| v.map(|z| z * 1e-100)).collect();
+        let oy_huge: Vec<Option<f64>> = oy.iter().map(|v| v.map(|z| z * 1e100)).collect();
+        let ro_scaled = pearson_corr_opt(&ox_tiny, &oy_huge).expect("scaled opt pearson");
+        assert!((ro - ro_scaled).abs() < 1e-14);
+        assert_eq!(
+            pearson_corr_opt(&[Some(1.0), None], &[Some(2.0), Some(3.0)]),
+            None
+        );
+        assert_eq!(
+            pearson_corr_opt(
+                &[Some(5.0), Some(5.0), Some(5.0)],
+                &[Some(1.0), Some(2.0), Some(3.0)]
+            ),
+            None
+        );
     }
 
     #[test]

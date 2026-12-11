@@ -19,8 +19,6 @@ use chrono::NaiveDate;
 
 use super::error::LabError;
 
-const TRADING_DAYS_PER_YEAR: f64 = 252.0;
-
 /// Rendering parameters for `render_quantile_tearsheet_*`.
 #[derive(Debug, Clone)]
 pub struct TearsheetOptions {
@@ -301,21 +299,17 @@ fn prepare_series(
         ));
     }
 
-    let n = daily_ic.len();
-    let mean_ic = daily_ic.iter().sum::<f64>() / (n as f64);
+    let ic_slice = alfars_diag::ic::summarize_ic_slice(&daily_ic, data.horizon);
+    let n = ic_slice.days;
+    let mean_ic = ic_slice.mean_rank_ic;
+    let ann_icir = ic_slice.ann_icir;
+    let pos_ratio = ic_slice.win_rate;
     let std_ic = if n > 1 {
         let var = daily_ic.iter().map(|&x| (x - mean_ic).powi(2)).sum::<f64>() / ((n - 1) as f64);
         var.sqrt()
     } else {
         0.0
     };
-    let h = data.horizon.max(1);
-    let ann_icir = if std_ic > 1e-12 {
-        mean_ic / std_ic * (TRADING_DAYS_PER_YEAR / (h as f64)).sqrt()
-    } else {
-        0.0
-    };
-    let pos_ratio = (daily_ic.iter().filter(|&&x| x > 0.0).count() as f64) / (n as f64);
 
     let mut peak_idx = 0usize;
     let mut trough_idx = 0usize;

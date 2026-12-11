@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use alfars_book::heuristic::{
-    HeuristicWeights, SignalAllocation, SignalMatrixView, signal_to_weights, tie_break_hash,
+    HeuristicWeights, SignalAllocation, SignalMatrixView, signal_to_weights,
 };
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{
@@ -39,6 +39,20 @@ use alfars_executor::{
     resolve_limit_rule_for_schedule, run_nav_account_weights, t1_nav,
 };
 
+pub use alfars_diag::ic::{RankAutocorrSummary, RankIcSummary, YearlyRankIc};
+use alfars_diag::ic::{summarize_rank_autocorr, summarize_rank_ic_streaming};
+pub use alfars_diag::performance::{
+    BacktestSummary, TRADING_DAYS_PER_YEAR, summarize_backtest_series,
+};
+pub use alfars_diag::quantile::{
+    DecileGeometryBlock, DecileGeometrySummary, DecileRole, LongOnlyExcessSummary,
+    MrBootstrapInput, QuantileCoverage, QuantileMinObsPolicy, QuantileSliceSummary, RoleThresholds,
+    classify_decile_role, compute_decile_geometry, compute_mr_stationary_bootstrap,
+};
+use alfars_diag::quantile::{
+    MR_SLICE_TAG_FULL, MR_SLICE_TAG_IS, MR_SLICE_TAG_OOS, QuantileAssignment,
+    build_long_only_excess, build_quantile_assignment,
+};
 pub use alfars_executor::{
     CommissionAndExtraRates, FeeSchedule, LimitRule, cn_ashare_pit_cost, cn_ashare_pit_cost_sided,
     cn_ashare_pit_statutory_rates, cn_cb_pit_cost, cn_cb_pit_cost_sided,
@@ -172,7 +186,6 @@ pub struct ExplicitWeightsRequest {
 const RESULT_SCHEMA: &str = "explicit-weights-result-v6";
 const MARKET_SCHEMA: &str = "explicit-weights-market-v6";
 const SIGMA_W_TOL: f64 = 1e-6;
-const TRADING_DAYS_PER_YEAR: f64 = 252.0;
 
 fn default_turnover_convention() -> String {
     "two_sided".to_string()
@@ -251,20 +264,6 @@ pub(crate) fn enrich_executor_coords(
         exec_field
     };
     format!("{err_msg} [date={date_str}, symbol={sym_str}, field={inferred_field}]")
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BacktestSummary {
-    pub active_days: usize,
-    pub total_return: f64,
-    pub ann_return: f64,
-    pub ann_vol: f64,
-    pub sharpe: f64,
-    pub max_drawdown: f64,
-    pub calmar: f64,
-    pub avg_daily_turnover: f64,
-    pub ann_turnover: f64,
-    pub holding_share: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1728,116 +1727,6 @@ fn additive_nav(returns: &[f64], booksize: f64) -> Vec<f64> {
     nav
 }
 
-/// Summarize a backtest return/NAV/turnover trajectory into KPIs (single source of truth).
-pub fn summarize_backtest_series(
-    booksize: f64,
-    warmup_days: usize,
-    returns: &[f64],
-    nav: &[f64],
-    turnover: &[f64],
-    compound: bool,
-) -> BacktestSummary {
-    let n_dates = returns.len();
-    let active_start = warmup_days.min(n_dates);
-    let active_ret = &returns[active_start..];
-    let active_nav = &nav[active_start..];
-    let active_tv = &turnover[active_start..];
-    let n = active_ret.len();
-    if n == 0 {
-        return BacktestSummary {
-            active_days: 0,
-            total_return: 0.0,
-            ann_return: 0.0,
-            ann_vol: 0.0,
-            sharpe: 0.0,
-            max_drawdown: 0.0,
-            calmar: 0.0,
-            avg_daily_turnover: 0.0,
-            ann_turnover: 0.0,
-            holding_share: BTreeMap::new(),
-        };
-    }
-
-    let start_nav = if active_start > 0 {
-        nav[active_start - 1]
-    } else {
-        booksize
-    };
-    let end_nav = *active_nav.last().unwrap_or(&start_nav);
-    let mean_ret = active_ret.iter().sum::<f64>() / (n as f64);
-    let (total_return, ann_return) = if compound {
-        let total = if start_nav > 0.0 {
-            end_nav / start_nav - 1.0
-        } else {
-            0.0
-        };
-        let ann = if total > -1.0 {
-            (1.0 + total).powf(TRADING_DAYS_PER_YEAR / (n as f64)) - 1.0
-        } else {
-            -1.0
-        };
-        (total, ann)
-    } else {
-        // Additive fixed-booksize mode (`ExplicitMode::Signed` / `allow_cash`):
-        // arithmetic sum and linear annualization matching `sharpe` (CR-205 #7 / F4).
-        let total = active_ret.iter().sum::<f64>();
-        let ann = mean_ret * TRADING_DAYS_PER_YEAR;
-        (total, ann)
-    };
-    let ann_vol = if n > 1 {
-        let var = active_ret
-            .iter()
-            .map(|r| (r - mean_ret).powi(2))
-            .sum::<f64>()
-            / ((n - 1) as f64);
-        var.max(0.0).sqrt() * TRADING_DAYS_PER_YEAR.sqrt()
-    } else {
-        0.0
-    };
-    let sharpe = if ann_vol > 1e-12 {
-        mean_ret * TRADING_DAYS_PER_YEAR / ann_vol
-    } else {
-        0.0
-    };
-    let mut peak = start_nav;
-    let mut max_drawdown = 0.0_f64;
-    for &level in active_nav {
-        if level > peak {
-            peak = level;
-        }
-        let dd = if compound {
-            if peak > 0.0 { level / peak - 1.0 } else { 0.0 }
-        } else if booksize > 0.0 {
-            (level - peak) / booksize
-        } else {
-            0.0
-        };
-        if dd < max_drawdown {
-            max_drawdown = dd;
-        }
-    }
-    let calmar = if max_drawdown.abs() > 1e-12 {
-        ann_return / max_drawdown.abs()
-    } else {
-        0.0
-    };
-    let avg_daily_turnover = active_tv.iter().sum::<f64>() / (n as f64);
-    let ann_turnover = avg_daily_turnover * TRADING_DAYS_PER_YEAR;
-
-    BacktestSummary {
-        active_days: n,
-        total_return,
-        ann_return,
-        ann_vol,
-        sharpe,
-        max_drawdown,
-        calmar,
-        avg_daily_turnover,
-        ann_turnover,
-        holding_share: BTreeMap::new(),
-    }
-}
-
 pub fn summarize_backtest(
     req: &ExplicitWeightsRequest,
     warmup_days: usize,
@@ -2519,133 +2408,6 @@ pub fn run_signal_backtest(
     run_explicit_weights(lab, &base_req)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct RoleThresholds {
-    pub min_daily_icir: f64,
-    pub min_mono: f64,
-    pub min_long_share: f64,
-    pub max_short_share: f64,
-}
-
-impl Default for RoleThresholds {
-    fn default() -> Self {
-        Self {
-            min_daily_icir: 0.15,
-            min_mono: 0.70,
-            min_long_share: 0.48,
-            max_short_share: 0.35,
-        }
-    }
-}
-
-impl RoleThresholds {
-    pub fn validate(&self) -> Result<(), LabError> {
-        for (name, val) in [
-            ("min_daily_icir", self.min_daily_icir),
-            ("min_mono", self.min_mono),
-            ("min_long_share", self.min_long_share),
-            ("max_short_share", self.max_short_share),
-        ] {
-            if !val.is_finite() {
-                return Err(LabError::Internal(format!(
-                    "role_thresholds.{name} must be finite (got {val})"
-                )));
-            }
-        }
-        if self.min_daily_icir < 0.0 {
-            return Err(LabError::Internal(format!(
-                "role_thresholds.min_daily_icir must be >= 0.0 (got {})",
-                self.min_daily_icir
-            )));
-        }
-        if !(self.min_mono > -1.0 && self.min_mono <= 1.0) {
-            return Err(LabError::Internal(format!(
-                "role_thresholds.min_mono must be in (-1.0, 1.0] (got {})",
-                self.min_mono
-            )));
-        }
-        if !(0.0 <= self.max_short_share
-            && self.max_short_share < self.min_long_share
-            && self.min_long_share <= 1.0)
-        {
-            return Err(LabError::Internal(format!(
-                "role_thresholds requires 0.0 <= max_short_share < min_long_share <= 1.0 (got max_short_share={}, min_long_share={})",
-                self.max_short_share, self.min_long_share
-            )));
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DecileRole {
-    Inverted,
-    Weak,
-    HeadCollapse,
-    Nonlinear,
-    ShortScreen,
-    Balanced,
-    LongAlpha,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecileGeometrySummary {
-    pub groups: usize,
-    pub spearman_mono: f64,
-    pub linearity_r2: f64,
-    pub step_pos_rate: f64,
-    pub spread_gross_ann: f64,
-    pub top_step_gross_ann: f64,
-    pub ew_decile_mean_gross_ann: f64,
-    pub long_share: Option<f64>,
-    pub top_gap: Option<f64>,
-    pub mr_pvalue: Option<f64>,
-    pub mr_studentized_pvalue: Option<f64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecileGeometryBlock {
-    pub full: DecileGeometrySummary,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_summary: Option<DecileGeometrySummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub oos_summary: Option<DecileGeometrySummary>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LongOnlyExcessSummary {
-    pub top_leg: String,
-    pub active_days: usize,
-    pub top_net_ann: f64,
-    pub top_gross_ann: f64,
-    pub top_net_sharpe: f64,
-    pub top_gross_sharpe: f64,
-    pub top_avg_daily_turnover: f64,
-    pub bot_net_ann: f64,
-    pub bot_gross_ann: f64,
-    pub ew_gross_ann: f64,
-    pub excess_gross_ann: f64,
-    pub excess_net_ann: f64,
-    pub active_gross_ann: f64,
-    pub active_gross_te: f64,
-    pub active_gross_ir: f64,
-    pub active_gross_max_drawdown: f64,
-    pub active_net_ann: f64,
-    pub active_net_te: f64,
-    pub active_net_ir: f64,
-    pub active_net_max_drawdown: f64,
-}
-
-/// Policy when a quantile rebalance day has fewer than `groups` valid instruments (`AF-097`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QuantileMinObsPolicy {
-    #[default]
-    Raise,
-    SkipDay,
-}
-
 #[derive(Debug, Clone)]
 pub struct QuantileBacktestRequest {
     pub dates: Vec<TradingDate>,
@@ -2695,63 +2457,6 @@ pub struct QuantileBudgetTelemetry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuantileCoverage {
-    pub active_days: usize,
-    pub valid_min: usize,
-    pub valid_median: f64,
-    pub valid_max: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct YearlyRankIc {
-    pub days: usize,
-    pub mean_rank_ic: f64,
-    pub ann_icir: f64,
-    pub win_rate: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RankIcSummary {
-    pub horizon: usize,
-    pub scored_days: usize,
-    pub mean_rank_ic: f64,
-    pub std_rank_ic: f64,
-    pub ann_icir: f64,
-    pub t_stat: f64,
-    pub t_stat_hac: f64,
-    pub p_value: f64,
-    pub positive_ic_rate: f64,
-    pub by_year: BTreeMap<String, YearlyRankIc>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_summary: Option<YearlyRankIc>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub oos_summary: Option<YearlyRankIc>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dates: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub daily_ic: Option<Vec<f64>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cum_ic: Option<Vec<f64>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RankAutocorrSummary {
-    pub lag: usize,
-    pub mean: f64,
-    pub lag_1_mean: f64,
-    pub scored_days: usize,
-    pub lag_1_scored_days: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_mean: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub oos_mean: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_lag_1_mean: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub oos_lag_1_mean: Option<f64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IcDecayHorizonSummary {
     pub horizon: usize,
     pub open: RankIcSummary,
@@ -2781,19 +2486,6 @@ pub struct CausalOosSummary {
     pub oos_long_only: LongOnlyExcessSummary,
     pub is_decile_geometry: DecileGeometrySummary,
     pub oos_decile_geometry: DecileGeometrySummary,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuantileSliceSummary {
-    pub active_days: usize,
-    pub total_return: f64,
-    pub ann_return: f64,
-    pub ann_vol: f64,
-    pub sharpe: f64,
-    pub max_drawdown: f64,
-    pub calmar: f64,
-    pub avg_daily_turnover: f64,
-    pub ann_turnover: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2868,668 +2560,8 @@ pub struct QuantileBacktestReport {
     pub series_dates: Option<Vec<String>>,
 }
 
-const MR_SLICE_TAG_FULL: u64 = 0x243f_6a88_85a3_08d3;
-const MR_SLICE_TAG_IS: u64 = 0x1319_8a2e_0370_7344;
-const MR_SLICE_TAG_OOS: u64 = 0xa409_3822_299f_31d0;
-
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-fn pearson_safe(xs: &[f64], ys: &[f64]) -> f64 {
-    let n = xs.len().min(ys.len());
-    if n < 2 {
-        return 0.0;
-    }
-    let nf = n as f64;
-    let mx = xs[..n].iter().sum::<f64>() / nf;
-    let my = ys[..n].iter().sum::<f64>() / nf;
-    let mut cov = 0.0_f64;
-    let mut vx = 0.0_f64;
-    let mut vy = 0.0_f64;
-    for i in 0..n {
-        let dx = xs[i] - mx;
-        let dy = ys[i] - my;
-        cov += dx * dy;
-        vx += dx * dx;
-        vy += dy * dy;
-    }
-    let sx = vx.sqrt();
-    let sy = vy.sqrt();
-    if sx <= 1e-15 || sy <= 1e-15 {
-        return 0.0;
-    }
-    (cov / (sx * sy)).clamp(-1.0, 1.0)
-}
-
-/// Patton & Timmermann (2010) Monotonicity Relationship (MR) test via
-/// Politis & Romano (1994) circular stationary bootstrap over oriented daily
-/// gross decile return slices `oriented_daily[0..G][0..T]`.
-pub fn compute_mr_stationary_bootstrap(
-    oriented_daily: &[&[f64]],
-    reps: usize,
-    block_len: f64,
-    seed: u64,
-    slice_tag: u64,
-) -> Result<(Option<f64>, Option<f64>), LabError> {
-    if !block_len.is_finite() || block_len <= 0.0 {
-        return Err(LabError::Internal(format!(
-            "mr_block_len must be finite positive (got {block_len})"
-        )));
-    }
-    let g = oriented_daily.len();
-    if g < 2 {
-        return Err(LabError::Internal(
-            "MR bootstrap requires at least 2 decile groups".into(),
-        ));
-    }
-    let t_len = oriented_daily[0].len();
-    if oriented_daily.iter().any(|s| s.len() != t_len) {
-        return Err(LabError::Internal(
-            "MR bootstrap decile daily return slices must have equal length".into(),
-        ));
-    }
-    if reps == 0 || t_len < 2 {
-        return Ok((None, None));
-    }
-
-    let n_spreads = g - 1;
-    let mut spreads = vec![0.0_f64; t_len * n_spreads];
-    let mut obs = vec![0.0_f64; n_spreads];
-    let inv_t = 1.0 / (t_len as f64);
-    for t in 0..t_len {
-        let row_off = t * n_spreads;
-        for j in 0..n_spreads {
-            let d = oriented_daily[j + 1][t] - oriented_daily[j][t];
-            if !d.is_finite() {
-                return Err(LabError::Internal(format!(
-                    "MR bootstrap encountered non-finite daily spread (t={t}, j={j})"
-                )));
-            }
-            spreads[row_off + j] = d;
-            obs[j] += d;
-        }
-    }
-    for v in &mut obs {
-        *v *= inv_t;
-    }
-
-    let q = (1.0 / block_len).min(1.0);
-    let mut state = splitmix64(seed ^ slice_tag);
-    if state == 0 {
-        state = 0x9e37_79b9_7f4a_7c15;
-    }
-    let scale_u53 = 1.0 / ((1u64 << 53) as f64);
-
-    let mut centered = vec![0.0_f64; reps * n_spreads];
-    let mut acc = vec![0.0_f64; n_spreads];
-    for b in 0..reps {
-        acc.fill(0.0);
-        let mut idx = (alfars_mine::gp::xorshift64(&mut state) as usize) % t_len;
-        let first_row = &spreads[idx * n_spreads..(idx + 1) * n_spreads];
-        for j in 0..n_spreads {
-            acc[j] += first_row[j];
-        }
-        for _ in 1..t_len {
-            let u = ((alfars_mine::gp::xorshift64(&mut state) >> 11) as f64) * scale_u53;
-            if u < q {
-                idx = (alfars_mine::gp::xorshift64(&mut state) as usize) % t_len;
-            } else {
-                idx += 1;
-                if idx == t_len {
-                    idx = 0;
-                }
-            }
-            let row = &spreads[idx * n_spreads..(idx + 1) * n_spreads];
-            for j in 0..n_spreads {
-                acc[j] += row[j];
-            }
-        }
-        let dst = &mut centered[b * n_spreads..(b + 1) * n_spreads];
-        for j in 0..n_spreads {
-            dst[j] = acc[j] * inv_t - obs[j];
-        }
-    }
-
-    let j_obs = obs.iter().copied().fold(f64::INFINITY, f64::min);
-    let mut raw_hits = 0usize;
-    for b in 0..reps {
-        let row = &centered[b * n_spreads..(b + 1) * n_spreads];
-        let j_star = row.iter().copied().fold(f64::INFINITY, f64::min);
-        if j_star > j_obs {
-            raw_hits += 1;
-        }
-    }
-    let mr_pvalue = (raw_hits as f64) / (reps as f64);
-
-    let mr_studentized_pvalue = if reps < 2 {
-        None
-    } else {
-        let mut mean_c = vec![0.0_f64; n_spreads];
-        for b in 0..reps {
-            let row = &centered[b * n_spreads..(b + 1) * n_spreads];
-            for j in 0..n_spreads {
-                mean_c[j] += row[j];
-            }
-        }
-        let inv_b = 1.0 / (reps as f64);
-        for v in &mut mean_c {
-            *v *= inv_b;
-        }
-        let mut sd_c = vec![0.0_f64; n_spreads];
-        for b in 0..reps {
-            let row = &centered[b * n_spreads..(b + 1) * n_spreads];
-            for j in 0..n_spreads {
-                let diff = row[j] - mean_c[j];
-                sd_c[j] += diff * diff;
-            }
-        }
-        let denom = (reps - 1) as f64;
-        let mut valid_sd = true;
-        for v in &mut sd_c {
-            *v = (*v / denom).sqrt();
-            if !v.is_finite() || *v <= 1e-15 {
-                valid_sd = false;
-            }
-        }
-        if !valid_sd {
-            None
-        } else {
-            let j_obs_s = (0..n_spreads)
-                .map(|j| obs[j] / sd_c[j])
-                .fold(f64::INFINITY, f64::min);
-            let mut stud_hits = 0usize;
-            for b in 0..reps {
-                let row = &centered[b * n_spreads..(b + 1) * n_spreads];
-                let j_star_s = (0..n_spreads)
-                    .map(|j| row[j] / sd_c[j])
-                    .fold(f64::INFINITY, f64::min);
-                if j_star_s > j_obs_s {
-                    stud_hits += 1;
-                }
-            }
-            Some((stud_hits as f64) / (reps as f64))
-        }
-    };
-
-    Ok((Some(mr_pvalue), mr_studentized_pvalue))
-}
-
-pub struct MrBootstrapInput<'a> {
-    pub daily: &'a [&'a [f64]],
-    pub reps: usize,
-    pub block_len: f64,
-    pub seed: u64,
-    pub slice_tag: u64,
-}
-
-pub fn compute_decile_geometry(
-    gross_ann: &[f64],
-    mr_inputs: Option<MrBootstrapInput<'_>>,
-) -> Result<DecileGeometrySummary, LabError> {
-    let g = gross_ann.len();
-    if g < 2 {
-        return Err(LabError::Internal(
-            "decile geometry requires at least 2 groups".into(),
-        ));
-    }
-    for (idx, &v) in gross_ann.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(LabError::Internal(format!(
-                "decile geometry input must be finite (index={idx}, got {v})"
-            )));
-        }
-    }
-    let xs: Vec<f64> = (1..=g).map(|k| k as f64).collect();
-    let rx = alfars_diag::average_ranks(&xs);
-    let ry = alfars_diag::average_ranks(gross_ann);
-    let spearman_mono = pearson_safe(&rx, &ry);
-    let r_lin = pearson_safe(&xs, gross_ann);
-    let linearity_r2 = (if r_lin >= 0.0 { 1.0 } else { -1.0 }) * r_lin * r_lin;
-    let step_pos = (0..g - 1)
-        .filter(|&k| gross_ann[k + 1] > gross_ann[k])
-        .count();
-    let step_pos_rate = (step_pos as f64) / ((g - 1) as f64);
-    let ew_decile_mean_gross_ann = gross_ann.iter().sum::<f64>() / (g as f64);
-    let spread_gross_ann = gross_ann[g - 1] - gross_ann[0];
-    let top_step_gross_ann = gross_ann[g - 1] - gross_ann[g - 2];
-    let (long_share, top_gap) = if spread_gross_ann > 1e-9 {
-        let ls = (gross_ann[g - 1] - ew_decile_mean_gross_ann) / spread_gross_ann;
-        let avg_step = spread_gross_ann / ((g - 1) as f64);
-        let tg = top_step_gross_ann / avg_step;
-        (Some(ls), Some(tg))
-    } else {
-        (None, None)
-    };
-    let (mr_pvalue, mr_studentized_pvalue) = match mr_inputs {
-        Some(mr) => {
-            compute_mr_stationary_bootstrap(mr.daily, mr.reps, mr.block_len, mr.seed, mr.slice_tag)?
-        }
-        None => (None, None),
-    };
-    Ok(DecileGeometrySummary {
-        groups: g,
-        spearman_mono,
-        linearity_r2,
-        step_pos_rate,
-        spread_gross_ann,
-        top_step_gross_ann,
-        ew_decile_mean_gross_ann,
-        long_share,
-        top_gap,
-        mr_pvalue,
-        mr_studentized_pvalue,
-    })
-}
-
-/// 7-variant mutually-exclusive decile role taxonomy (CR-206 `D-1`):
-/// expects causally oriented `daily_icir` and `DecileGeometrySummary`.
-pub fn classify_decile_role(
-    daily_icir: f64,
-    geom: &DecileGeometrySummary,
-    thresholds: &RoleThresholds,
-) -> DecileRole {
-    if !daily_icir.is_finite() || daily_icir < 0.0 || geom.spread_gross_ann <= 1e-9 {
-        return DecileRole::Inverted;
-    }
-    if daily_icir < thresholds.min_daily_icir {
-        return DecileRole::Weak;
-    }
-    if geom.top_gap.unwrap_or(-1.0) < 0.0 {
-        return DecileRole::HeadCollapse;
-    }
-    if geom.spearman_mono < thresholds.min_mono {
-        return DecileRole::Nonlinear;
-    }
-    let ls = geom.long_share.unwrap_or(0.0);
-    if ls <= thresholds.max_short_share {
-        return DecileRole::ShortScreen;
-    }
-    if ls >= thresholds.min_long_share {
-        return DecileRole::LongAlpha;
-    }
-    DecileRole::Balanced
-}
-
-fn summarize_active_excess(top_ret: &[f64], ew_ret: &[f64]) -> (f64, f64, f64, f64) {
-    let n = top_ret.len().min(ew_ret.len());
-    if n == 0 {
-        return (0.0, 0.0, 0.0, 0.0);
-    }
-    let nf = n as f64;
-    let mut sum = 0.0_f64;
-    let mut cum = 0.0_f64;
-    let mut peak = 0.0_f64;
-    let mut max_dd = 0.0_f64;
-    for i in 0..n {
-        let e = top_ret[i] - ew_ret[i];
-        sum += e;
-        cum += e;
-        if cum > peak {
-            peak = cum;
-        }
-        let dd = cum - peak;
-        if dd < max_dd {
-            max_dd = dd;
-        }
-    }
-    let mean = sum / nf;
-    let ann = mean * TRADING_DAYS_PER_YEAR;
-    let te = if n > 1 {
-        let mut var = 0.0_f64;
-        for i in 0..n {
-            let e = top_ret[i] - ew_ret[i];
-            let d = e - mean;
-            var += d * d;
-        }
-        (var / ((n - 1) as f64)).sqrt() * TRADING_DAYS_PER_YEAR.sqrt()
-    } else {
-        0.0
-    };
-    let ir = if te > 1e-12 { ann / te } else { 0.0 };
-    (ann, te, ir, max_dd)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_long_only_excess(
-    top_leg: String,
-    top_net_slice: &QuantileSliceSummary,
-    top_gross_slice: &QuantileSliceSummary,
-    bot_net_slice: &QuantileSliceSummary,
-    bot_gross_slice: &QuantileSliceSummary,
-    ew_gross_slice: &QuantileSliceSummary,
-    top_net_daily: &[f64],
-    top_gross_daily: &[f64],
-    ew_gross_daily: &[f64],
-) -> LongOnlyExcessSummary {
-    let (active_gross_ann, active_gross_te, active_gross_ir, active_gross_max_drawdown) =
-        summarize_active_excess(top_gross_daily, ew_gross_daily);
-    let (active_net_ann, active_net_te, active_net_ir, active_net_max_drawdown) =
-        summarize_active_excess(top_net_daily, ew_gross_daily);
-    LongOnlyExcessSummary {
-        top_leg,
-        active_days: top_net_slice.active_days,
-        top_net_ann: top_net_slice.ann_return,
-        top_gross_ann: top_gross_slice.ann_return,
-        top_net_sharpe: top_net_slice.sharpe,
-        top_gross_sharpe: top_gross_slice.sharpe,
-        top_avg_daily_turnover: top_net_slice.avg_daily_turnover,
-        bot_net_ann: bot_net_slice.ann_return,
-        bot_gross_ann: bot_gross_slice.ann_return,
-        ew_gross_ann: ew_gross_slice.ann_return,
-        excess_gross_ann: top_gross_slice.ann_return - ew_gross_slice.ann_return,
-        excess_net_ann: top_net_slice.ann_return - ew_gross_slice.ann_return,
-        active_gross_ann,
-        active_gross_te,
-        active_gross_ir,
-        active_gross_max_drawdown,
-        active_net_ann,
-        active_net_te,
-        active_net_ir,
-        active_net_max_drawdown,
-    }
-}
-
 fn round_secs(elapsed: std::time::Duration) -> f64 {
     (elapsed.as_secs_f64() * 1000.0).round() / 1000.0
-}
-
-/// Compact per-cell quantile assignment: stores 1 byte per `(date, asset)` cell
-/// (`0` = unassigned/warmup/NaN, `1..=groups` = 1-based quantile bucket) plus
-/// `1.0 / sz` per `(date, group)`. Replaces `groups + 1` dense `f64` weight
-/// matrices (~90x smaller), allowing each parallel T2 worker to materialize
-/// only its own weight matrix on demand and drop it immediately after T2.
-struct QuantileAssignment {
-    n_dates: usize,
-    n_assets: usize,
-    groups: usize,
-    start_t: usize,
-    group_of: Vec<u8>,
-    group_inv_size: Vec<f64>,
-    skip_rebalance: Vec<bool>,
-}
-
-impl QuantileAssignment {
-    fn bytes(&self) -> u64 {
-        (self.group_of.capacity() as u64)
-            .saturating_add((self.group_inv_size.capacity() as u64).saturating_mul(8))
-    }
-
-    fn materialize_group(&self, g: usize) -> Vec<f64> {
-        let cells = self.n_dates * self.n_assets;
-        let mut out = vec![0.0_f64; cells];
-        let tag = (g + 1) as u8;
-        for t in self.start_t..self.n_dates {
-            let w_val = self.group_inv_size[t * self.groups + g];
-            if w_val == 0.0 {
-                continue;
-            }
-            let row_off = t * self.n_assets;
-            let row_tags = &self.group_of[row_off..row_off + self.n_assets];
-            let row_out = &mut out[row_off..row_off + self.n_assets];
-            for (dst, &cell_tag) in row_out.iter_mut().zip(row_tags.iter()) {
-                if cell_tag == tag {
-                    *dst = w_val;
-                }
-            }
-        }
-        out
-    }
-
-    fn materialize_ls(&self) -> Vec<f64> {
-        let cells = self.n_dates * self.n_assets;
-        let mut out = vec![0.0_f64; cells];
-        let low_tag = 1u8;
-        let high_tag = self.groups as u8;
-        let last_g = self.groups - 1;
-        for t in self.start_t..self.n_dates {
-            let w_low = self.group_inv_size[t * self.groups];
-            let w_high = self.group_inv_size[t * self.groups + last_g];
-            let row_off = t * self.n_assets;
-            let row_tags = &self.group_of[row_off..row_off + self.n_assets];
-            let row_out = &mut out[row_off..row_off + self.n_assets];
-            for (dst, &cell_tag) in row_out.iter_mut().zip(row_tags.iter()) {
-                if cell_tag == low_tag {
-                    *dst = -w_low;
-                } else if cell_tag == high_tag {
-                    *dst = w_high;
-                }
-            }
-        }
-        out
-    }
-
-    fn materialize_ls_reverse(&self) -> Vec<f64> {
-        let cells = self.n_dates * self.n_assets;
-        let mut out = vec![0.0_f64; cells];
-        let low_tag = 1u8;
-        let high_tag = self.groups as u8;
-        let last_g = self.groups - 1;
-        for t in self.start_t..self.n_dates {
-            let w_low = self.group_inv_size[t * self.groups];
-            let w_high = self.group_inv_size[t * self.groups + last_g];
-            let row_off = t * self.n_assets;
-            let row_tags = &self.group_of[row_off..row_off + self.n_assets];
-            let row_out = &mut out[row_off..row_off + self.n_assets];
-            for (dst, &cell_tag) in row_out.iter_mut().zip(row_tags.iter()) {
-                if cell_tag == low_tag {
-                    *dst = w_low;
-                } else if cell_tag == high_tag {
-                    *dst = -w_high;
-                }
-            }
-        }
-        out
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_quantile_assignment(
-    dates: &[TradingDate],
-    values: &[f64],
-    valid_mask: &[bool],
-    symbols: &[String],
-    n_dates: usize,
-    n_assets: usize,
-    groups: usize,
-    rebalance_every: usize,
-    warmup: usize,
-    auto_warmup: bool,
-    price_filter: Option<(&[f64], &[f64])>,
-    factor_name: Option<&str>,
-    min_obs_policy: QuantileMinObsPolicy,
-) -> Result<(QuantileAssignment, QuantileCoverage), LabError> {
-    let f_prefix = factor_name
-        .map(|n| format!("factor {n:?}: "))
-        .unwrap_or_default();
-    if !(2..=255).contains(&groups) {
-        return Err(LabError::Internal(format!(
-            "{f_prefix}quantile backtest requires groups in 2..=255"
-        )));
-    }
-    if rebalance_every == 0 {
-        return Err(LabError::Internal(format!(
-            "{f_prefix}rebalance_every must be >= 1"
-        )));
-    }
-    let cells = n_dates
-        .checked_mul(n_assets)
-        .ok_or_else(|| LabError::Internal(format!("{f_prefix}quantile weights D*N overflow")))?;
-    if n_dates < 2 || n_assets == 0 || values.len() != cells || valid_mask.len() != cells {
-        return Err(LabError::Internal(format!(
-            "{f_prefix}quantile backtest requires >= 2 dates and matching D*N values"
-        )));
-    }
-    let min_start_t = warmup.max(1);
-    if min_start_t >= n_dates {
-        return Err(LabError::Internal(format!(
-            "{f_prefix}quantile warmup/active_start ({min_start_t}) leaves no active dates (n_dates={n_dates})"
-        )));
-    }
-
-    let price_ok = |idx: usize| -> bool {
-        match price_filter {
-            Some((close, exec)) => {
-                close[idx].is_finite()
-                    && close[idx] > 0.0
-                    && exec[idx].is_finite()
-                    && exec[idx] > 0.0
-            }
-            None => true,
-        }
-    };
-
-    let start_t = if auto_warmup {
-        let mut found = None;
-        for t in min_start_t..n_dates {
-            let row_off = t * n_assets;
-            let count = (0..n_assets)
-                .filter(|&i| {
-                    let idx = row_off + i;
-                    valid_mask[idx] && values[idx].is_finite() && price_ok(idx)
-                })
-                .count();
-            if count >= groups {
-                found = Some(t);
-                break;
-            }
-        }
-        found.ok_or_else(|| {
-            let start_date_str = format_trading_ymd(dates[min_start_t]);
-            LabError::Internal(format!(
-                "{f_prefix}quantile backtest found no session >= trade_date={start_date_str} with at least groups={groups} valid priceable instruments"
-            ))
-        })?
-    } else {
-        min_start_t
-    };
-
-    let mut group_of = vec![0u8; cells];
-    let mut group_inv_size = vec![0.0_f64; n_dates * groups];
-    let mut skip_rebalance = vec![false; n_dates];
-    let mut prev_rebal_t: Option<usize> = None;
-    let mut active_day = 0usize;
-    let mut valid_counts: Vec<usize> = Vec::with_capacity(n_dates - start_t);
-    let mut candidates: Vec<(f64, usize)> = Vec::with_capacity(n_assets);
-
-    for t in start_t..n_dates {
-        let row_off = t * n_assets;
-        candidates.clear();
-        for i in 0..n_assets {
-            let idx = row_off + i;
-            let v = values[idx];
-            if valid_mask[idx] && v.is_finite() && price_ok(idx) {
-                // Canonicalize IEEE signed zero (-0.0 == +0.0) before total_cmp (F5).
-                let canon = if v == 0.0 { 0.0 } else { v };
-                candidates.push((canon, i));
-            }
-        }
-        let m = candidates.len();
-        valid_counts.push(m);
-
-        if let Some(prev_t) = prev_rebal_t
-            && !active_day.is_multiple_of(rebalance_every)
-        {
-            let prev_off = prev_t * n_assets;
-            group_of.copy_within(prev_off..prev_off + n_assets, row_off);
-            let prev_g_off = prev_t * groups;
-            group_inv_size.copy_within(prev_g_off..prev_g_off + groups, t * groups);
-            skip_rebalance[t] = true;
-            active_day += 1;
-            continue;
-        }
-
-        if m < groups {
-            match min_obs_policy {
-                QuantileMinObsPolicy::Raise => {
-                    let trade_date = format_trading_ymd(dates[t]);
-                    return Err(LabError::Internal(format!(
-                        "{f_prefix}quantile backtest on trade_date={trade_date} has only {m} valid instruments (< groups={groups})"
-                    )));
-                }
-                QuantileMinObsPolicy::SkipDay => {
-                    // Carry forward the last valid rebalance assignment when already invested,
-                    // avoiding artificial full liquidation and keeping Q1..Qn & L/S sleeves valid.
-                    if let Some(prev_t) = prev_rebal_t {
-                        let prev_off = prev_t * n_assets;
-                        group_of.copy_within(prev_off..prev_off + n_assets, row_off);
-                        let prev_g_off = prev_t * groups;
-                        group_inv_size.copy_within(prev_g_off..prev_g_off + groups, t * groups);
-                        skip_rebalance[t] = true;
-                    }
-                    active_day += 1;
-                    continue;
-                }
-            }
-        }
-
-        // Ascending order: Q1 (index 0) = lowest score, Q{groups} = highest.
-        // Deterministic hash tie-breaking over (date, symbol) avoids systematic
-        // SZ-vs-SH ticker-prefix bias on binary or discrete factors (CR-205).
-        let day_days = Date::try_from(dates[t])
-            .map_err(|_| {
-                LabError::Internal("quantile backtest date out of civil Date range".into())
-            })?
-            .days();
-        candidates.sort_by(|a, b| {
-            a.0.total_cmp(&b.0).then_with(|| {
-                tie_break_hash(day_days, &symbols[a.1])
-                    .cmp(&tie_break_hash(day_days, &symbols[b.1]))
-                    .then_with(|| symbols[a.1].cmp(&symbols[b.1]))
-            })
-        });
-
-        let base = m / groups;
-        let rem = m % groups;
-        let mut cursor = 0usize;
-        for g in 0..groups {
-            let sz = base + usize::from(g < rem);
-            let tag = (g + 1) as u8;
-            group_inv_size[t * groups + g] = 1.0 / (sz as f64);
-            for &(_, idx) in &candidates[cursor..cursor + sz] {
-                group_of[row_off + idx] = tag;
-            }
-            cursor += sz;
-        }
-        prev_rebal_t = Some(t);
-        active_day += 1;
-    }
-
-    if prev_rebal_t.is_none() {
-        let start_date_str = format_trading_ymd(dates[start_t]);
-        return Err(LabError::Internal(format!(
-            "{f_prefix}quantile backtest found no rebalance session >= trade_date={start_date_str} with at least groups={groups} valid priceable instruments"
-        )));
-    }
-
-    valid_counts.sort_unstable();
-    let n_active = valid_counts.len();
-    let median = if n_active % 2 == 1 {
-        valid_counts[n_active / 2] as f64
-    } else {
-        0.5 * ((valid_counts[n_active / 2 - 1] + valid_counts[n_active / 2]) as f64)
-    };
-    let coverage = QuantileCoverage {
-        active_days: n_active,
-        valid_min: valid_counts[0],
-        valid_median: median,
-        valid_max: valid_counts[n_active - 1],
-    };
-    Ok((
-        QuantileAssignment {
-            n_dates,
-            n_assets,
-            groups,
-            start_t,
-            group_of,
-            group_inv_size,
-            skip_rebalance,
-        },
-        coverage,
-    ))
 }
 
 /// Partition a 1-session-lagged cross-sectional signal into `groups` equal-weight
@@ -3562,7 +2594,8 @@ pub fn build_quantile_weights(
         None,
         None,
         QuantileMinObsPolicy::Raise,
-    )?;
+    )
+    .map_err(|e| LabError::Internal(e.to_string()))?;
     let group_w = (0..groups).map(|g| assign.materialize_group(g)).collect();
     let ls_w = assign.materialize_ls();
     Ok((group_w, ls_w, coverage))
@@ -3656,8 +2689,7 @@ fn summarize_period_slice(
     turnover: &[f64],
     compound: bool,
 ) -> QuantileSliceSummary {
-    let n = returns.len();
-    if n == 0 {
+    if returns.is_empty() {
         return QuantileSliceSummary {
             active_days: 0,
             total_return: 0.0,
@@ -3675,74 +2707,17 @@ fn summarize_period_slice(
     } else {
         additive_nav(returns, booksize)
     };
-    let start_nav = booksize;
-    let end_nav = *nav.last().unwrap_or(&start_nav);
-    let mean_ret = returns.iter().sum::<f64>() / (n as f64);
-    let (total_return, ann_return) = if compound {
-        let tr = if start_nav > 0.0 {
-            end_nav / start_nav - 1.0
-        } else {
-            0.0
-        };
-        let ar = if tr > -1.0 {
-            (1.0 + tr).powf(TRADING_DAYS_PER_YEAR / (n as f64)) - 1.0
-        } else {
-            -1.0
-        };
-        (tr, ar)
-    } else {
-        // Fixed-booksize additive book (CR-205): cumulative additive return and
-        // arithmetic annualized return (consistent with zero-rate Sharpe and
-        // `AdditiveNotApplicableReason::CompoundMetricUndefinedForFixedBooksizeAdditive`).
-        let tr = returns.iter().sum::<f64>();
-        let ar = mean_ret * TRADING_DAYS_PER_YEAR;
-        (tr, ar)
-    };
-    let ann_vol = if n > 1 {
-        let var = returns.iter().map(|r| (r - mean_ret).powi(2)).sum::<f64>() / ((n - 1) as f64);
-        var.sqrt() * TRADING_DAYS_PER_YEAR.sqrt()
-    } else {
-        0.0
-    };
-    let sharpe = if ann_vol > 1e-12 {
-        mean_ret * TRADING_DAYS_PER_YEAR / ann_vol
-    } else {
-        0.0
-    };
-    let mut peak = start_nav;
-    let mut max_drawdown = 0.0_f64;
-    for &level in &nav {
-        if level > peak {
-            peak = level;
-        }
-        let dd = if compound {
-            if peak > 0.0 { level / peak - 1.0 } else { 0.0 }
-        } else if booksize > 0.0 {
-            (level - peak) / booksize
-        } else {
-            0.0
-        };
-        if dd < max_drawdown {
-            max_drawdown = dd;
-        }
-    }
-    let calmar = if max_drawdown.abs() > 1e-12 {
-        ann_return / max_drawdown.abs()
-    } else {
-        0.0
-    };
-    let avg_daily_turnover = turnover.iter().sum::<f64>() / (n as f64);
-    let ann_turnover = avg_daily_turnover * TRADING_DAYS_PER_YEAR;
+    let s = summarize_backtest_series(booksize, 0, returns, &nav, turnover, compound);
     QuantileSliceSummary {
-        active_days: n,
-        total_return,
-        ann_return,
-        ann_vol,
-        sharpe,
-        max_drawdown,
-        calmar,
-        avg_daily_turnover,
-        ann_turnover,
+        active_days: s.active_days,
+        total_return: s.total_return,
+        ann_return: s.ann_return,
+        ann_vol: s.ann_vol,
+        sharpe: s.sharpe,
+        max_drawdown: s.max_drawdown,
+        calmar: s.calmar,
+        avg_daily_turnover: s.avg_daily_turnover,
+        ann_turnover: s.ann_turnover,
     }
 }
 
@@ -3760,9 +2735,7 @@ fn summarize_compact_group(
 ) -> QuantileGroupSummary {
     let n_dates = returns.len();
     let active_start = warmup_days.min(n_dates);
-    let active_ret = &returns[active_start..];
     let active_nav = &nav[active_start..];
-    let active_tv = &turnover[active_start..];
     let (is_summary, oos_summary) = if let Some(split_t) = oos_t {
         let split = split_t.clamp(active_start, n_dates);
         (
@@ -3782,501 +2755,52 @@ fn summarize_compact_group(
     } else {
         (None, None)
     };
-    let n = active_ret.len();
-    if n == 0 {
-        return QuantileGroupSummary {
-            active_days: 0,
-            total_return: 0.0,
-            ann_return: 0.0,
-            ann_vol: 0.0,
-            sharpe: 0.0,
-            max_drawdown: 0.0,
-            calmar: 0.0,
-            avg_daily_turnover: 0.0,
-            ann_turnover: 0.0,
-            wall_s,
-            is_summary,
-            oos_summary,
-            nav: if return_series {
-                Some(Vec::new())
-            } else {
-                None
-            },
-        };
-    }
-    let start_nav = if active_start > 0 {
-        nav[active_start - 1]
-    } else {
-        booksize
-    };
+    let s = summarize_backtest_series(booksize, warmup_days, returns, nav, turnover, compound);
     let normalized_nav = if return_series {
-        let series: Vec<f64> = if compound {
-            active_nav
-                .iter()
-                .map(|&v| if start_nav > 0.0 { v / start_nav } else { 1.0 })
-                .collect()
+        if s.active_days == 0 {
+            Some(Vec::new())
         } else {
-            active_nav
-                .iter()
-                .map(|&v| {
-                    if booksize > 0.0 {
-                        1.0 + (v - start_nav) / booksize
-                    } else {
-                        1.0
-                    }
-                })
-                .collect()
-        };
-        Some(series)
+            let start_nav = if active_start > 0 {
+                nav[active_start - 1]
+            } else {
+                booksize
+            };
+            let series: Vec<f64> = if compound {
+                active_nav
+                    .iter()
+                    .map(|&v| if start_nav > 0.0 { v / start_nav } else { 1.0 })
+                    .collect()
+            } else {
+                active_nav
+                    .iter()
+                    .map(|&v| {
+                        if booksize > 0.0 {
+                            1.0 + (v - start_nav) / booksize
+                        } else {
+                            1.0
+                        }
+                    })
+                    .collect()
+            };
+            Some(series)
+        }
     } else {
         None
     };
-    let end_nav = *active_nav.last().unwrap_or(&start_nav);
-    let mean_ret = active_ret.iter().sum::<f64>() / (n as f64);
-    let (total_return, ann_return) = if compound {
-        let tr = if start_nav > 0.0 {
-            end_nav / start_nav - 1.0
-        } else {
-            0.0
-        };
-        let ar = if tr > -1.0 {
-            (1.0 + tr).powf(TRADING_DAYS_PER_YEAR / (n as f64)) - 1.0
-        } else {
-            -1.0
-        };
-        (tr, ar)
-    } else {
-        let tr = active_ret.iter().sum::<f64>();
-        let ar = mean_ret * TRADING_DAYS_PER_YEAR;
-        (tr, ar)
-    };
-    let ann_vol = if n > 1 {
-        let var = active_ret
-            .iter()
-            .map(|r| (r - mean_ret).powi(2))
-            .sum::<f64>()
-            / ((n - 1) as f64);
-        var.sqrt() * TRADING_DAYS_PER_YEAR.sqrt()
-    } else {
-        0.0
-    };
-    let sharpe = if ann_vol > 1e-12 {
-        mean_ret * TRADING_DAYS_PER_YEAR / ann_vol
-    } else {
-        0.0
-    };
-    let mut peak = start_nav;
-    let mut max_drawdown = 0.0_f64;
-    for &level in active_nav {
-        if level > peak {
-            peak = level;
-        }
-        let dd = if compound {
-            if peak > 0.0 { level / peak - 1.0 } else { 0.0 }
-        } else if booksize > 0.0 {
-            (level - peak) / booksize
-        } else {
-            0.0
-        };
-        if dd < max_drawdown {
-            max_drawdown = dd;
-        }
-    }
-    let calmar = if max_drawdown.abs() > 1e-12 {
-        ann_return / max_drawdown.abs()
-    } else {
-        0.0
-    };
-    let avg_daily_turnover = active_tv.iter().sum::<f64>() / (n as f64);
-    let ann_turnover = avg_daily_turnover * TRADING_DAYS_PER_YEAR;
     QuantileGroupSummary {
-        active_days: n,
-        total_return,
-        ann_return,
-        ann_vol,
-        sharpe,
-        max_drawdown,
-        calmar,
-        avg_daily_turnover,
-        ann_turnover,
+        active_days: s.active_days,
+        total_return: s.total_return,
+        ann_return: s.ann_return,
+        ann_vol: s.ann_vol,
+        sharpe: s.sharpe,
+        max_drawdown: s.max_drawdown,
+        calmar: s.calmar,
+        avg_daily_turnover: s.avg_daily_turnover,
+        ann_turnover: s.ann_turnover,
         wall_s,
         is_summary,
         oos_summary,
         nav: normalized_nav,
-    }
-}
-
-fn compute_t_stats(ics: &[f64], mean_ic: f64, std_ic: f64, horizon: usize) -> (f64, f64) {
-    let n = ics.len();
-    if n < 2 {
-        return (0.0, 0.0);
-    }
-    let nf = n as f64;
-    let t_stat = if std_ic > 1e-12 {
-        mean_ic / (std_ic / nf.sqrt())
-    } else {
-        0.0
-    };
-    let max_lag = horizon.saturating_sub(1).min(n - 1);
-    if max_lag == 0 {
-        return (t_stat, t_stat);
-    }
-    let gamma0: f64 = ics.iter().map(|&x| (x - mean_ic).powi(2)).sum::<f64>() / nf;
-    let mut lrv = gamma0;
-    for lag in 1..=max_lag {
-        let w = 1.0 - (lag as f64) / ((max_lag + 1) as f64);
-        let mut cov = 0.0_f64;
-        for t in lag..n {
-            cov += (ics[t] - mean_ic) * (ics[t - lag] - mean_ic);
-        }
-        lrv += 2.0 * w * (cov / nf);
-    }
-    // Small-sample degrees-of-freedom factor n / (n - 1) so lag == 0 matches IID exactly.
-    let lrv_dof = (lrv * (nf / (nf - 1.0))).max(0.0);
-    let se_hac = (lrv_dof / nf).sqrt();
-    let t_stat_hac = if se_hac > 1e-12 {
-        mean_ic / se_hac
-    } else {
-        0.0
-    };
-    (t_stat, t_stat_hac)
-}
-
-fn summarize_ic_slice(vals: &[f64], horizon: usize) -> YearlyRankIc {
-    let k = vals.len();
-    if k == 0 {
-        return YearlyRankIc {
-            days: 0,
-            mean_rank_ic: 0.0,
-            ann_icir: 0.0,
-            win_rate: 0.0,
-        };
-    }
-    let m = vals.iter().sum::<f64>() / (k as f64);
-    let sd = if k > 1 {
-        (vals.iter().map(|x| (x - m).powi(2)).sum::<f64>() / ((k - 1) as f64)).sqrt()
-    } else {
-        0.0
-    };
-    let ann_scale = (TRADING_DAYS_PER_YEAR / (horizon.max(1) as f64)).sqrt();
-    let ir = if sd > 1e-12 { m / sd * ann_scale } else { 0.0 };
-    let wr = (vals.iter().filter(|&&x| x > 0.0).count() as f64) / (k as f64);
-    YearlyRankIc {
-        days: k,
-        mean_rank_ic: m,
-        ann_icir: ir,
-        win_rate: wr,
-    }
-}
-
-/// On-the-fly cross-sectional RankIC using `O(N)` row buffers instead of
-/// materializing full `D * N` forward-return matrices (~256 MiB saved).
-///
-/// Supports arbitrary holding horizons `horizon >= 1`:
-/// - Forward VWAP (`forward_step = true`): `vwap[t + h] / vwap[t] - 1`,
-///   settled on `dates[t + h]`.
-/// - Close (`forward_step = false`): `close[t + h - 1] / close[t - 1] - 1`,
-///   settled on `dates[t + h - 1]`.
-///
-/// Each daily observation is attributed to its **return settlement date** so
-/// `is_summary` (`settle < oos_start`) never leaks a cross-boundary OOS session.
-/// Multi-day overlapping horizons scale `ann_icir` by `sqrt(252 / horizon)` and
-/// report both IID `t_stat` and Newey-West Bartlett HAC `t_stat_hac` (`maxlags = horizon - 1`).
-#[allow(clippy::too_many_arguments)]
-fn summarize_rank_ic_streaming(
-    dates: &[TradingDate],
-    values: &[f64],
-    valid_mask: &[bool],
-    prices: &[f64],
-    forward_step: bool,
-    horizon: usize,
-    n_dates: usize,
-    n_assets: usize,
-    start_t: usize,
-    oos_start: Option<Date>,
-    return_series: bool,
-) -> RankIcSummary {
-    let h = horizon.max(1);
-    let min_ic_obs = if n_assets >= 20 { 20 } else { 2 };
-    let cap = n_dates.saturating_sub(start_t);
-    let mut ics = Vec::with_capacity(cap);
-    let mut ic_dates: Vec<String> = if return_series {
-        Vec::with_capacity(cap)
-    } else {
-        Vec::new()
-    };
-    let mut by_year_raw: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    let mut is_ics: Vec<f64> = Vec::new();
-    let mut oos_ics: Vec<f64> = Vec::new();
-    let mut f_buf = Vec::with_capacity(n_assets);
-    let mut r_buf = Vec::with_capacity(n_assets);
-
-    for t in start_t..n_dates {
-        let (p0_row, p1_row, settle_date) = if forward_step {
-            let end_t = t.saturating_add(h);
-            if end_t >= n_dates {
-                continue;
-            }
-            (t * n_assets, end_t * n_assets, dates[end_t])
-        } else {
-            let end_t = t.saturating_add(h - 1);
-            if t == 0 || end_t >= n_dates {
-                continue;
-            }
-            ((t - 1) * n_assets, end_t * n_assets, dates[end_t])
-        };
-        let row_off = t * n_assets;
-        f_buf.clear();
-        r_buf.clear();
-        for i in 0..n_assets {
-            if !valid_mask[row_off + i] {
-                continue;
-            }
-            let v = values[row_off + i];
-            if !v.is_finite() {
-                continue;
-            }
-            let p0 = prices[p0_row + i];
-            let p1 = prices[p1_row + i];
-            if p0.is_finite() && p0 > 0.0 && p1.is_finite() && p1 > 0.0 {
-                let r = p1 / p0 - 1.0;
-                if r.is_finite() {
-                    f_buf.push(v);
-                    r_buf.push(r);
-                }
-            }
-        }
-        if f_buf.len() < min_ic_obs {
-            continue;
-        }
-        if let Some(ic) = alfars_diag::rank_ic(&f_buf, &r_buf) {
-            ics.push(ic);
-            if return_series {
-                ic_dates.push(format_trading_ymd(settle_date));
-            }
-            let yr = Date::try_from(settle_date)
-                .ok()
-                .and_then(|d| chrono::NaiveDate::try_from(d).ok())
-                .map(|nd| format!("{:04}", nd.year()))
-                .unwrap_or_else(|| "0000".to_string());
-            by_year_raw.entry(yr).or_default().push(ic);
-            if let Some(split) = oos_start {
-                if settle_date < TradingDate::from(split) {
-                    is_ics.push(ic);
-                } else {
-                    oos_ics.push(ic);
-                }
-            }
-        }
-    }
-
-    let n = ics.len();
-    let mean_ic = if n > 0 {
-        ics.iter().sum::<f64>() / (n as f64)
-    } else {
-        0.0
-    };
-    let std_ic = if n > 1 {
-        let var = ics.iter().map(|x| (x - mean_ic).powi(2)).sum::<f64>() / ((n - 1) as f64);
-        var.sqrt()
-    } else {
-        0.0
-    };
-    let ann_scale = (TRADING_DAYS_PER_YEAR / (h as f64)).sqrt();
-    let ann_icir = if std_ic > 1e-12 {
-        mean_ic / std_ic * ann_scale
-    } else {
-        0.0
-    };
-    let (t_stat, t_stat_hac) = compute_t_stats(&ics, mean_ic, std_ic, h);
-    let p_value = if n > 1 && t_stat_hac.is_finite() {
-        alfars_diag::multiple_testing::two_sided_normal_p(t_stat_hac)
-    } else {
-        1.0
-    };
-    let positive_ic_rate = if n > 0 {
-        (ics.iter().filter(|&&x| x > 0.0).count() as f64) / (n as f64)
-    } else {
-        0.0
-    };
-
-    let mut by_year = BTreeMap::new();
-    for (yr, vals) in by_year_raw {
-        let s = summarize_ic_slice(&vals, h);
-        by_year.insert(
-            yr,
-            YearlyRankIc {
-                days: s.days,
-                mean_rank_ic: (s.mean_rank_ic * 100_000.0).round() / 100_000.0,
-                ann_icir: (s.ann_icir * 1000.0).round() / 1000.0,
-                win_rate: (s.win_rate * 10_000.0).round() / 10_000.0,
-            },
-        );
-    }
-    let (is_summary, oos_summary) = if oos_start.is_some() {
-        (
-            Some(summarize_ic_slice(&is_ics, h)),
-            Some(summarize_ic_slice(&oos_ics, h)),
-        )
-    } else {
-        (None, None)
-    };
-
-    let (dates_opt, daily_opt, cum_opt) = if return_series {
-        let mut cum = Vec::with_capacity(ics.len());
-        let mut acc = 0.0_f64;
-        for &v in &ics {
-            acc += v;
-            cum.push(acc);
-        }
-        (Some(ic_dates), Some(ics), Some(cum))
-    } else {
-        (None, None, None)
-    };
-
-    RankIcSummary {
-        horizon: h,
-        scored_days: n,
-        mean_rank_ic: mean_ic,
-        std_rank_ic: std_ic,
-        ann_icir,
-        t_stat,
-        t_stat_hac,
-        p_value,
-        positive_ic_rate,
-        by_year,
-        is_summary,
-        oos_summary,
-        dates: dates_opt,
-        daily_ic: daily_opt,
-        cum_ic: cum_opt,
-    }
-}
-
-fn summarize_rank_autocorr_lag(
-    dates: &[TradingDate],
-    values: &[f64],
-    valid_mask: &[bool],
-    (n_dates, n_assets): (usize, usize),
-    start_t: usize,
-    lag: usize,
-    oos_start: Option<Date>,
-) -> (f64, usize, Option<f64>, Option<f64>) {
-    let lag = lag.max(1);
-    let mut prev_buf = Vec::with_capacity(n_assets);
-    let mut curr_buf = Vec::with_capacity(n_assets);
-    let mut sum_all = 0.0_f64;
-    let mut n_all = 0usize;
-    let mut sum_is = 0.0_f64;
-    let mut n_is = 0usize;
-    let mut sum_oos = 0.0_f64;
-    let mut n_oos = 0usize;
-
-    for (t, date) in dates
-        .iter()
-        .enumerate()
-        .take(n_dates)
-        .skip(start_t.saturating_add(lag))
-    {
-        let prev_off = (t - lag) * n_assets;
-        let curr_off = t * n_assets;
-        prev_buf.clear();
-        curr_buf.clear();
-        for i in 0..n_assets {
-            if valid_mask[prev_off + i] && valid_mask[curr_off + i] {
-                let vp = values[prev_off + i];
-                let vc = values[curr_off + i];
-                if vp.is_finite() && vc.is_finite() {
-                    prev_buf.push(vp);
-                    curr_buf.push(vc);
-                }
-            }
-        }
-        if prev_buf.len() < 2 {
-            continue;
-        }
-        if let Some(rho) = alfars_diag::rank_ic(&prev_buf, &curr_buf) {
-            sum_all += rho;
-            n_all += 1;
-            if let Some(split) = oos_start {
-                if *date < TradingDate::from(split) {
-                    sum_is += rho;
-                    n_is += 1;
-                } else {
-                    sum_oos += rho;
-                    n_oos += 1;
-                }
-            }
-        }
-    }
-    let mean = if n_all > 0 {
-        sum_all / (n_all as f64)
-    } else {
-        0.0
-    };
-    let (is_mean, oos_mean) = if oos_start.is_some() {
-        (
-            Some(if n_is > 0 {
-                sum_is / (n_is as f64)
-            } else {
-                0.0
-            }),
-            Some(if n_oos > 0 {
-                sum_oos / (n_oos as f64)
-            } else {
-                0.0
-            }),
-        )
-    } else {
-        (None, None)
-    };
-    (mean, n_all, is_mean, oos_mean)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn summarize_rank_autocorr(
-    dates: &[TradingDate],
-    values: &[f64],
-    valid_mask: &[bool],
-    n_dates: usize,
-    n_assets: usize,
-    start_t: usize,
-    rebalance_every: usize,
-    oos_start: Option<Date>,
-) -> RankAutocorrSummary {
-    let lag = rebalance_every.max(1);
-    let (mean, scored_days, is_mean, oos_mean) = summarize_rank_autocorr_lag(
-        dates,
-        values,
-        valid_mask,
-        (n_dates, n_assets),
-        start_t,
-        lag,
-        oos_start,
-    );
-    let (lag_1_mean, lag_1_scored_days, is_lag_1_mean, oos_lag_1_mean) = if lag == 1 {
-        (mean, scored_days, is_mean, oos_mean)
-    } else {
-        summarize_rank_autocorr_lag(
-            dates,
-            values,
-            valid_mask,
-            (n_dates, n_assets),
-            start_t,
-            1,
-            oos_start,
-        )
-    };
-    RankAutocorrSummary {
-        lag,
-        mean,
-        lag_1_mean,
-        scored_days,
-        lag_1_scored_days,
-        is_mean,
-        oos_mean,
-        is_lag_1_mean,
-        oos_lag_1_mean,
     }
 }
 
@@ -4382,7 +2906,9 @@ fn validate_quantile_request(
             return Err(LabError::Internal("ic_horizons values must be >= 1".into()));
         }
     }
-    req.role_thresholds.validate()?;
+    req.role_thresholds
+        .validate()
+        .map_err(|e| LabError::Internal(e.to_string()))?;
     if !req.mr_block_len.is_finite() || req.mr_block_len <= 0.0 {
         return Err(LabError::Internal(format!(
             "mr_block_len must be finite positive (got {})",
@@ -4729,7 +3255,8 @@ fn run_quantile_backtest_with_market(
         Some((&market.close, exec_prices)),
         req.factor_name.as_deref(),
         req.min_obs_policy,
-    )?;
+    )
+    .map_err(|e| LabError::Internal(e.to_string()))?;
     let start_t = assign.start_t;
     let weights_s = round_secs(t_w.elapsed());
 
@@ -5119,7 +3646,8 @@ fn run_quantile_backtest_with_market(
             seed: req.mr_seed,
             slice_tag: MR_SLICE_TAG_FULL,
         }),
-    )?;
+    )
+    .map_err(|e| LabError::Internal(e.to_string()))?;
     let (geom_is, geom_oos) = if let Some(split) = split_clamped {
         let is_gross_ann: Vec<f64> = deciles_gross
             .iter()
@@ -5138,26 +3666,32 @@ fn run_quantile_backtest_with_market(
             .map(|v| &v[split..n_dates])
             .collect();
         (
-            Some(compute_decile_geometry(
-                &is_gross_ann,
-                Some(MrBootstrapInput {
-                    daily: &is_gross_slices,
-                    reps: req.mr_bootstrap_reps,
-                    block_len: req.mr_block_len,
-                    seed: req.mr_seed,
-                    slice_tag: MR_SLICE_TAG_IS,
-                }),
-            )?),
-            Some(compute_decile_geometry(
-                &oos_gross_ann,
-                Some(MrBootstrapInput {
-                    daily: &oos_gross_slices,
-                    reps: req.mr_bootstrap_reps,
-                    block_len: req.mr_block_len,
-                    seed: req.mr_seed,
-                    slice_tag: MR_SLICE_TAG_OOS,
-                }),
-            )?),
+            Some(
+                compute_decile_geometry(
+                    &is_gross_ann,
+                    Some(MrBootstrapInput {
+                        daily: &is_gross_slices,
+                        reps: req.mr_bootstrap_reps,
+                        block_len: req.mr_block_len,
+                        seed: req.mr_seed,
+                        slice_tag: MR_SLICE_TAG_IS,
+                    }),
+                )
+                .map_err(|e| LabError::Internal(e.to_string()))?,
+            ),
+            Some(
+                compute_decile_geometry(
+                    &oos_gross_ann,
+                    Some(MrBootstrapInput {
+                        daily: &oos_gross_slices,
+                        reps: req.mr_bootstrap_reps,
+                        block_len: req.mr_block_len,
+                        seed: req.mr_seed,
+                        slice_tag: MR_SLICE_TAG_OOS,
+                    }),
+                )
+                .map_err(|e| LabError::Internal(e.to_string()))?,
+            ),
         )
     } else {
         (None, None)
@@ -5385,7 +3919,8 @@ fn run_quantile_backtest_with_market(
                             seed: req.mr_seed,
                             slice_tag: MR_SLICE_TAG_IS,
                         }),
-                    )?,
+                    )
+                    .map_err(|e| LabError::Internal(e.to_string()))?,
                     compute_decile_geometry(
                         &oos_rev_ann,
                         Some(MrBootstrapInput {
@@ -5395,7 +3930,8 @@ fn run_quantile_backtest_with_market(
                             seed: req.mr_seed,
                             slice_tag: MR_SLICE_TAG_OOS,
                         }),
-                    )?,
+                    )
+                    .map_err(|e| LabError::Internal(e.to_string()))?,
                 )
             };
 
@@ -6371,233 +4907,7 @@ mod tests {
     }
 
     #[test]
-    fn cr206_decile_geometry_role_and_scipy_parity() {
-        let defaults = RoleThresholds::default();
-        assert!(defaults.validate().is_ok());
-
-        // Invalid RoleThresholds must fail closed.
-        for bad in [
-            RoleThresholds {
-                min_daily_icir: -0.01,
-                ..defaults
-            },
-            RoleThresholds {
-                min_mono: -1.0,
-                ..defaults
-            },
-            RoleThresholds {
-                min_mono: 1.01,
-                ..defaults
-            },
-            RoleThresholds {
-                max_short_share: 0.48,
-                min_long_share: 0.48,
-                ..defaults
-            },
-            RoleThresholds {
-                max_short_share: -0.1,
-                ..defaults
-            },
-            RoleThresholds {
-                min_long_share: 1.05,
-                ..defaults
-            },
-            RoleThresholds {
-                min_daily_icir: f64::NAN,
-                ..defaults
-            },
-        ] {
-            assert!(bad.validate().is_err(), "expected invalid: {bad:?}");
-        }
-
-        // Exact increasing linear staircase (G = 10): fixed point (+1, +1, 1, Some(0.5), Some(1.0)).
-        let linear: Vec<f64> = (1..=10).map(|k| -0.05 + 0.02 * (k as f64)).collect();
-        let g_lin = compute_decile_geometry(&linear, None).unwrap();
-        assert!((g_lin.spearman_mono - 1.0).abs() < 1e-12);
-        assert!((g_lin.linearity_r2 - 1.0).abs() < 1e-12);
-        assert!((g_lin.step_pos_rate - 1.0).abs() < 1e-12);
-        assert!((g_lin.long_share.unwrap() - 0.5).abs() < 1e-12);
-        assert!((g_lin.top_gap.unwrap() - 1.0).abs() < 1e-12);
-        assert_eq!(
-            classify_decile_role(0.30, &g_lin, &defaults),
-            DecileRole::LongAlpha
-        );
-
-        // Reversed linear staircase (b < 0): (-1, -1, 0, None, None) -> Inverted.
-        let rev: Vec<f64> = linear.iter().rev().copied().collect();
-        let g_rev = compute_decile_geometry(&rev, None).unwrap();
-        assert!((g_rev.spearman_mono + 1.0).abs() < 1e-12);
-        assert!((g_rev.linearity_r2 + 1.0).abs() < 1e-12);
-        assert!((g_rev.step_pos_rate - 0.0).abs() < 1e-12);
-        assert!(g_rev.long_share.is_none());
-        assert!(g_rev.top_gap.is_none());
-        assert_eq!(
-            classify_decile_role(0.30, &g_rev, &defaults),
-            DecileRole::Inverted
-        );
-
-        // Minimum groups = 2.
-        let g2 = compute_decile_geometry(&[0.01, 0.11], None).unwrap();
-        assert!((g2.spearman_mono - 1.0).abs() < 1e-12);
-        assert!((g2.linearity_r2 - 1.0).abs() < 1e-12);
-        assert!((g2.long_share.unwrap() - 0.5).abs() < 1e-12);
-        assert!((g2.top_gap.unwrap() - 1.0).abs() < 1e-12);
-
-        // Constant curve & IEEE -0.0 canonicalization.
-        let g_const = compute_decile_geometry(&[-0.0, 0.0, 0.0, 0.0], None).unwrap();
-        assert_eq!(g_const.spearman_mono, 0.0);
-        assert_eq!(g_const.linearity_r2, 0.0);
-        assert!(g_const.long_share.is_none());
-        assert!(g_const.top_gap.is_none());
-        assert_eq!(
-            classify_decile_role(0.30, &g_const, &defaults),
-            DecileRole::Inverted
-        );
-
-        // Severe head collapse (dICIR >= 0.15, mono < 0.70, top_gap < 0) must be HeadCollapse, NEVER Weak.
-        let collapse = [-0.20, -0.05, 0.05, 0.10, 0.14, 0.16, 0.15, 0.12, 0.08, 0.02];
-        let g_col = compute_decile_geometry(&collapse, None).unwrap();
-        assert!(g_col.spread_gross_ann > 1e-9);
-        assert!(g_col.spearman_mono < defaults.min_mono);
-        assert!(g_col.top_gap.unwrap() < 0.0);
-        assert_eq!(
-            classify_decile_role(0.40, &g_col, &defaults),
-            DecileRole::HeadCollapse
-        );
-        // Low ICIR still hits Weak before HeadCollapse.
-        assert_eq!(
-            classify_decile_role(0.10, &g_col, &defaults),
-            DecileRole::Weak
-        );
-        // Negative ICIR hits Inverted first.
-        assert_eq!(
-            classify_decile_role(-0.01, &g_lin, &defaults),
-            DecileRole::Inverted
-        );
-
-        // Nonlinear (top_gap >= 0, mono < 0.70).
-        let nonlin = [-0.10, 0.08, 0.06, 0.04, 0.02, 0.00, 0.01, 0.03, 0.05, 0.12];
-        let g_nl = compute_decile_geometry(&nonlin, None).unwrap();
-        assert!(g_nl.top_gap.unwrap() > 0.0);
-        assert!(g_nl.spearman_mono < defaults.min_mono);
-        assert_eq!(
-            classify_decile_role(0.30, &g_nl, &defaults),
-            DecileRole::Nonlinear
-        );
-
-        // ShortScreen (concave curve: Q1 crashes, Q2..Q10 tightly clustered -> long_share <= 0.35).
-        let short_sc = [-0.30, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.10];
-        let g_ss = compute_decile_geometry(&short_sc, None).unwrap();
-        assert!(g_ss.long_share.unwrap() <= defaults.max_short_share);
-        assert_eq!(
-            classify_decile_role(0.30, &g_ss, &defaults),
-            DecileRole::ShortScreen
-        );
-
-        // Balanced (0.35 < long_share < 0.48).
-        let balanced = [-0.14, -0.02, 0.00, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.15];
-        let g_bal = compute_decile_geometry(&balanced, None).unwrap();
-        let ls = g_bal.long_share.unwrap();
-        assert!(ls > defaults.max_short_share && ls < defaults.min_long_share);
-        assert_eq!(
-            classify_decile_role(0.30, &g_bal, &defaults),
-            DecileRole::Balanced
-        );
-
-        // Non-finite input fails closed.
-        assert!(compute_decile_geometry(&[0.01, f64::NAN, 0.05], None).is_err());
-        assert!(compute_decile_geometry(&[0.01, f64::INFINITY], None).is_err());
-        assert!(compute_decile_geometry(&[0.01], None).is_err());
-    }
-
-    #[test]
-    fn cr206_mr_stationary_bootstrap_deterministic_and_null_vs_monotone() {
-        let t = 400usize;
-        let mut s = 12345u64;
-        let mut noise = |scale: f64| -> Vec<f64> {
-            (0..t)
-                .map(|_| {
-                    let u = ((alfars_mine::gp::xorshift64(&mut s) >> 11) as f64)
-                        / ((1u64 << 53) as f64)
-                        - 0.5;
-                    u * scale
-                })
-                .collect()
-        };
-        let n0 = noise(0.01);
-        let n1 = noise(0.01);
-        let n2 = noise(0.01);
-        let n3 = noise(0.01);
-
-        // Strictly increasing positive spreads -> p < 0.01.
-        let mono_vecs: Vec<Vec<f64>> = [n0.clone(), n1.clone(), n2.clone(), n3.clone()]
-            .into_iter()
-            .enumerate()
-            .map(|(g, v)| v.into_iter().map(|x| x + 0.002 * (g as f64)).collect())
-            .collect();
-        let mono_slices: Vec<&[f64]> = mono_vecs.iter().map(Vec::as_slice).collect();
-        let (p1, ps1) =
-            compute_mr_stationary_bootstrap(&mono_slices, 500, 10.0, 42, MR_SLICE_TAG_OOS).unwrap();
-        let (p2, ps2) =
-            compute_mr_stationary_bootstrap(&mono_slices, 500, 10.0, 42, MR_SLICE_TAG_OOS).unwrap();
-        assert_eq!(p1.unwrap().to_bits(), p2.unwrap().to_bits());
-        assert_eq!(ps1.unwrap().to_bits(), ps2.unwrap().to_bits());
-        assert!(p1.unwrap() < 0.01, "monotone p={p1:?}");
-        assert!(ps1.unwrap() < 0.01, "monotone studentized p={ps1:?}");
-
-        // Inverted spreads -> p > 0.95.
-        let rev_slices: Vec<&[f64]> = mono_vecs.iter().rev().map(Vec::as_slice).collect();
-        let (p_inv, ps_inv) =
-            compute_mr_stationary_bootstrap(&rev_slices, 500, 10.0, 42, MR_SLICE_TAG_OOS).unwrap();
-        assert!(p_inv.unwrap() > 0.95, "inverted p={p_inv:?}");
-        assert!(ps_inv.unwrap() > 0.95, "inverted studentized p={ps_inv:?}");
-
-        // Disabled (reps=0), single rep (reps=1), constant zero-variance spread, invalid block_len.
-        assert_eq!(
-            compute_mr_stationary_bootstrap(&mono_slices, 0, 10.0, 42, MR_SLICE_TAG_OOS).unwrap(),
-            (None, None)
-        );
-        let (p_one, ps_one) =
-            compute_mr_stationary_bootstrap(&mono_slices, 1, 10.0, 42, MR_SLICE_TAG_OOS).unwrap();
-        assert!(p_one.is_some());
-        assert!(ps_one.is_none());
-
-        let flat = vec![0.001_f64; 20];
-        let flat_slices = [flat.as_slice(), flat.as_slice()];
-        let (p_flat, ps_flat) =
-            compute_mr_stationary_bootstrap(&flat_slices, 50, 5.0, 42, MR_SLICE_TAG_FULL).unwrap();
-        assert!(p_flat.is_some());
-        assert!(ps_flat.is_none());
-
-        assert!(
-            compute_mr_stationary_bootstrap(&mono_slices, 10, 0.0, 42, MR_SLICE_TAG_FULL).is_err()
-        );
-        assert!(
-            compute_mr_stationary_bootstrap(&mono_slices, 10, f64::NAN, 42, MR_SLICE_TAG_FULL)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn cr206_empty_is_and_clamped_split_fail_closed() {
-        // Active excess summary on empty, 1-day, and multi-day slices.
-        assert_eq!(summarize_active_excess(&[], &[]), (0.0, 0.0, 0.0, 0.0));
-        let (ann1, te1, ir1, mdd1) = summarize_active_excess(&[0.02], &[0.01]);
-        assert!((ann1 - 0.01 * 252.0).abs() < 1e-12);
-        assert_eq!(te1, 0.0);
-        assert_eq!(ir1, 0.0);
-        assert_eq!(mdd1, 0.0);
-
-        // Additive active drawdown: e = [+0.05, -0.03, -0.04, +0.02] -> cum = [0.05, 0.02, -0.02, 0.00]
-        // peak = [0.05, 0.05, 0.05, 0.05] -> dd = [0.0, -0.03, -0.07, -0.05] -> mdd = -0.07.
-        let top = [0.06, -0.02, -0.03, 0.03];
-        let ew = [0.01, 0.01, 0.01, 0.01];
-        let (ann, te, ir, mdd) = summarize_active_excess(&top, &ew);
-        assert!(ann.abs() < 1e-12);
-        assert!(te > 0.0);
-        assert!(ir.abs() < 1e-12);
-        assert!((mdd + 0.07).abs() < 1e-12);
-
+    fn cr206_clamped_split_fail_closed() {
         // Verify clamped split when oos_t < active_start never panics and yields empty IS slice.
         let returns = [0.0, 0.0, 0.0, 0.01, 0.02, -0.01];
         let nav = compound_nav(&returns, 1.0);

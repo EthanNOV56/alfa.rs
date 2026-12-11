@@ -13,11 +13,12 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyModule, PyString, PyTuple, PyType};
 
+use alfars_diag::compute_drawdown;
 use alfars_lab::reports::{
     BacktestComparisonTable, BacktestCurveMetricsInput, ExecutionSpec, QuantileFactorInput,
     QuantileScoreboardTable, build_backtest_comparison_table_ext, build_quantile_scoreboard_ext,
-    compute_backtest_comparison_pbo, compute_drawdown, parse_ymd_dates,
-    render_backtest_comparison_html, render_quantile_scoreboard_html, slice_backtest,
+    compute_backtest_comparison_pbo, parse_ymd_dates, render_backtest_comparison_html,
+    render_quantile_scoreboard_html, slice_backtest,
 };
 use alfars_lab::tearsheet::{
     BacktestComparisonOptions, BacktestCurve, TearsheetOptions,

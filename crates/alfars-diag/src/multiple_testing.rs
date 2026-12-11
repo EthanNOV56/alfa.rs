@@ -1,10 +1,13 @@
-//! Multiple-testing governance primitives (AF-048):
-//! - Two-sided normal p-value from t-statistic (`two_sided_normal_p`)
-//! - NaN-safe Benjamini-Hochberg step-up FDR q-values (`bh_fdr_nan_safe`)
+//! Multiple-testing governance primitives (AF-048 / ADR-016):
+//! - Two-sided & directional normal p-values (`two_sided_normal_p`, `normal_p_value`)
+//! - NaN-safe Benjamini-Hochberg & Benjamini-Yekutieli step-up FDR q-values
+//!   (`bh_fdr_nan_safe`, `by_fdr_nan_safe`)
 //! - High-precision inverse standard normal CDF (`inv_norm_cdf`)
-//! - Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio (`deflated_sharpe_ratio`)
+//! - Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio
+//!   (`deflated_sharpe_from_moments`, `deflated_sharpe_ratio`)
 //! - Bailey et al. (2015) CSCV Probability of Backtest Overfitting
 //!   (`probability_of_backtest_overfitting`)
+//! - Two-sided normal statistical power (`statistical_power`)
 
 use alfars_finmath::{norm_cdf, norm_inv_scalar};
 use serde::{Deserialize, Serialize};
@@ -16,6 +19,7 @@ use crate::stats::return_moments;
 /// Two-sided normal p-value `2 * (1 - Phi(|t_stat|)) = erfc(|t_stat| / sqrt(2))`.
 ///
 /// Returns `f64::NAN` if `t_stat` is non-finite.
+#[must_use]
 pub fn two_sided_normal_p(t_stat: f64) -> f64 {
     if !t_stat.is_finite() {
         return f64::NAN;
@@ -23,13 +27,36 @@ pub fn two_sided_normal_p(t_stat: f64) -> f64 {
     2.0 * norm_cdf(-t_stat.abs())
 }
 
-/// NaN-safe Benjamini-Hochberg step-up FDR adjusted q-values.
+/// Upper-tail one-sided standard normal p-value for `H1: mu > 0`: `Phi(-t_stat)`.
 ///
-/// Non-finite (`NaN` / `±Inf`) entries are excluded from the family size `m` and
-/// remain `f64::NAN` at their original indices. Valid entries are sorted ascending,
-/// scaled by `m / rank`, adjusted via backward cumulative minimum to guarantee
-/// monotonicity in sorted p-values, and clamped to `[0.0, 1.0]`.
-pub fn bh_fdr_nan_safe(pvalues: &[f64]) -> Vec<f64> {
+/// Uses the direct tail complement `norm_cdf(-t_stat)` to avoid cancellation near `1.0`
+/// for large positive `t_stat`. Returns `f64::NAN` if `t_stat` is non-finite.
+fn one_sided_normal_p(t_stat: f64) -> f64 {
+    if !t_stat.is_finite() {
+        return f64::NAN;
+    }
+    norm_cdf(-t_stat)
+}
+
+/// Directional standard normal p-value dispatching on `alternative`:
+/// - `"two-sided"` => [`two_sided_normal_p`]`(t_stat)`
+/// - `"greater"`   => `Phi(-t_stat)`
+/// - `"less"`      => `Phi(t_stat)`
+/// - any other string or non-finite `t_stat` => `f64::NAN` (fail-closed).
+#[must_use]
+pub fn normal_p_value(t_stat: f64, alternative: &str) -> f64 {
+    if !t_stat.is_finite() {
+        return f64::NAN;
+    }
+    match alternative {
+        "two-sided" => two_sided_normal_p(t_stat),
+        "greater" => one_sided_normal_p(t_stat),
+        "less" => one_sided_normal_p(-t_stat),
+        _ => f64::NAN,
+    }
+}
+
+fn step_up_fdr_nan_safe(pvalues: &[f64], benjamini_yekutieli: bool) -> Vec<f64> {
     let n = pvalues.len();
     let mut out = vec![f64::NAN; n];
     let mut valid: Vec<(usize, f64)> = pvalues
@@ -45,16 +72,43 @@ pub fn bh_fdr_nan_safe(pvalues: &[f64]) -> Vec<f64> {
     valid.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
     let m_f = m as f64;
+    let c_m: f64 = if benjamini_yekutieli {
+        (1..=m).map(|k| 1.0 / (k as f64)).sum()
+    } else {
+        1.0
+    };
     let mut running_min = f64::INFINITY;
     for k in (0..m).rev() {
         let rank = (k + 1) as f64;
-        let q_raw = valid[k].1 * m_f / rank;
+        let q_raw = valid[k].1 * m_f * c_m / rank;
         if q_raw < running_min {
             running_min = q_raw;
         }
         out[valid[k].0] = running_min.clamp(0.0, 1.0);
     }
     out
+}
+
+/// NaN-safe Benjamini-Hochberg (1995) step-up FDR adjusted q-values.
+///
+/// Non-finite (`NaN` / `±Inf`) entries are excluded from the family size `m` and
+/// remain `f64::NAN` at their original indices. Valid entries are sorted ascending,
+/// scaled by `m / rank`, adjusted via backward cumulative minimum to guarantee
+/// monotonicity in sorted p-values, and clamped to `[0.0, 1.0]`.
+#[must_use]
+pub fn bh_fdr_nan_safe(pvalues: &[f64]) -> Vec<f64> {
+    step_up_fdr_nan_safe(pvalues, false)
+}
+
+/// NaN-safe Benjamini-Yekutieli (2001) step-up FDR adjusted q-values valid under
+/// arbitrary dependence across hypotheses.
+///
+/// Identical to [`bh_fdr_nan_safe`] except each rank-scaled p-value is multiplied by
+/// the harmonic factor `c(m) = sum_{k=1..=m} (1 / k)`: `q_raw = p_(k) * m * c(m) / k`,
+/// followed by backward cumulative minimum and clamping to `[0.0, 1.0]`.
+#[must_use]
+pub fn by_fdr_nan_safe(pvalues: &[f64]) -> Vec<f64> {
+    step_up_fdr_nan_safe(pvalues, true)
 }
 
 /// High-precision inverse standard normal CDF `Phi^{-1}(p)`.
@@ -139,10 +193,78 @@ fn collect_excess_returns(returns: &[f64], rf_per_period: &[f64]) -> Vec<f64> {
     }
 }
 
+/// Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio computed directly from precomputed
+/// summary moments `(sr_ann, skew, excess_kurtosis, n_obs)` without raw return series.
+///
+/// Returns an all-`NaN` [`DsrResult`] (preserving `n_obs` and `n_trials.max(1)`) when
+/// `n_obs < 3`, any moment or `sr_ann` is non-finite, `periods_per_year` is non-finite or
+/// `<= 0.0`, or `sr_trials_std_ann` is `Some(s)` with `!s.is_finite() || s < 0.0`.
+#[must_use]
+pub fn deflated_sharpe_from_moments(
+    sr_ann: f64,
+    skew: f64,
+    excess_kurtosis: f64,
+    n_obs: usize,
+    n_trials: usize,
+    periods_per_year: f64,
+    sr_trials_std_ann: Option<f64>,
+) -> DsrResult {
+    let eff_trials = n_trials.max(1);
+    if n_obs < 3
+        || !sr_ann.is_finite()
+        || !skew.is_finite()
+        || !excess_kurtosis.is_finite()
+        || !periods_per_year.is_finite()
+        || periods_per_year <= 0.0
+    {
+        return nan_dsr(n_obs, eff_trials);
+    }
+    if let Some(std_ann) = sr_trials_std_ann
+        && (!std_ann.is_finite() || std_ann < 0.0)
+    {
+        return nan_dsr(n_obs, eff_trials);
+    }
+
+    let sqrt_p = periods_per_year.sqrt();
+    let sr = sr_ann / sqrt_p;
+    let k = excess_kurtosis + 3.0;
+
+    let sr_star = if eff_trials <= 1 {
+        0.0
+    } else {
+        let std_sr_per_period = sr_trials_std_ann.unwrap_or(1.0) / sqrt_p;
+        let n_f = eff_trials as f64;
+        let z1 = inv_norm_cdf(1.0 - 1.0 / n_f);
+        let z2 = inv_norm_cdf(1.0 - 1.0 / (n_f * E));
+        if !z1.is_finite() || !z2.is_finite() {
+            return nan_dsr(n_obs, eff_trials);
+        }
+        std_sr_per_period * ((1.0 - EULER_GAMMA) * z1 + EULER_GAMMA * z2)
+    };
+    let sr_benchmark_ann = sr_star * sqrt_p;
+
+    let denom_sq = (1.0 - skew * sr + ((k - 1.0) / 4.0) * sr * sr).max(1e-12);
+    let z = (sr - sr_star) * ((n_obs - 1) as f64).sqrt() / denom_sq.sqrt();
+    let dsr = norm_cdf(z).clamp(0.0, 1.0);
+
+    DsrResult {
+        dsr,
+        sr_ann,
+        sr_benchmark_ann,
+        skew,
+        excess_kurtosis,
+        n_obs,
+        n_trials: eff_trials,
+    }
+}
+
 /// Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio (DSR).
 ///
 /// Adjusts the observed Sharpe ratio for non-normal skewness/kurtosis and for
-/// multiple-testing selection bias across `n_trials` strategy trials.
+/// multiple-testing selection bias across `n_trials` strategy trials. Delegates
+/// moment estimation to [`crate::stats::return_moments`] and final scoring to
+/// [`deflated_sharpe_from_moments`].
+#[must_use]
 pub fn deflated_sharpe_ratio(
     returns: &[f64],
     n_trials: usize,
@@ -176,40 +298,17 @@ pub fn deflated_sharpe_ratio(
         return nan_dsr(t_len, eff_trials);
     }
 
-    let sqrt_p = periods_per_year.sqrt();
-    let sr = mean / sample_std;
-    let sr_ann = sr * sqrt_p;
-
+    let sr_ann = (mean / sample_std) * periods_per_year.sqrt();
     let (g3, excess_kurtosis) = return_moments(&ex);
-    if !g3.is_finite() || !excess_kurtosis.is_finite() {
-        return nan_dsr(t_len, eff_trials);
-    }
-    let k = excess_kurtosis + 3.0;
-
-    let sr_star = if eff_trials <= 1 {
-        0.0
-    } else {
-        let std_sr_per_period = sr_trials_std_ann.unwrap_or(1.0) / sqrt_p;
-        let n_f = eff_trials as f64;
-        let z1 = inv_norm_cdf(1.0 - 1.0 / n_f);
-        let z2 = inv_norm_cdf(1.0 - 1.0 / (n_f * E));
-        std_sr_per_period * ((1.0 - EULER_GAMMA) * z1 + EULER_GAMMA * z2)
-    };
-    let sr_benchmark_ann = sr_star * sqrt_p;
-
-    let denom_sq = (1.0 - g3 * sr + ((k - 1.0) / 4.0) * sr * sr).max(1e-12);
-    let z = (sr - sr_star) * ((t_len - 1) as f64).sqrt() / denom_sq.sqrt();
-    let dsr = norm_cdf(z).clamp(0.0, 1.0);
-
-    DsrResult {
-        dsr,
+    deflated_sharpe_from_moments(
         sr_ann,
-        sr_benchmark_ann,
-        skew: g3,
+        g3,
         excess_kurtosis,
-        n_obs: t_len,
-        n_trials: eff_trials,
-    }
+        t_len,
+        eff_trials,
+        periods_per_year,
+        sr_trials_std_ann,
+    )
 }
 
 /// Output of Bailey et al. (2015) CSCV Probability of Backtest Overfitting (PBO).
@@ -509,6 +608,29 @@ pub fn probability_of_backtest_overfitting(
         n_subperiods: s,
         n_strategies,
     }
+}
+
+/// Two-sided normal-approximation statistical power at significance level `alpha`:
+/// `Phi(|effect| / standard_error - Phi^{-1}(1 - alpha / 2))`.
+///
+/// Returns `f64::NAN` if `effect` is non-finite, `standard_error` is non-finite or
+/// `<= 0.0`, or `alpha` is non-finite or not in `(0.0, 1.0)`.
+#[must_use]
+pub fn statistical_power(effect: f64, standard_error: f64, alpha: f64) -> f64 {
+    if !effect.is_finite()
+        || !standard_error.is_finite()
+        || standard_error <= 0.0
+        || !alpha.is_finite()
+        || alpha <= 0.0
+        || alpha >= 1.0
+    {
+        return f64::NAN;
+    }
+    let z_crit = inv_norm_cdf(1.0 - alpha / 2.0);
+    if !z_crit.is_finite() {
+        return f64::NAN;
+    }
+    norm_cdf(effect.abs() / standard_error - z_crit)
 }
 
 #[cfg(test)]
@@ -825,5 +947,78 @@ mod tests {
             252.0,
         );
         assert!(bad_short.pbo.is_nan() && bad_short.n_combos == 0);
+    }
+
+    #[test]
+    fn directional_p_values_by_fdr_moment_dsr_and_statistical_power() {
+        // Directional p-values: exact symmetry and fail-closed unknown alternative.
+        let z = 1.959_963_984_540_054;
+        assert!((normal_p_value(z, "two-sided") - 0.05).abs() < 1e-14);
+        assert!((normal_p_value(z, "greater") - 0.025).abs() < 1e-14);
+        assert!((normal_p_value(-z, "greater") - 0.975).abs() < 1e-14);
+        assert!((normal_p_value(-z, "less") - 0.025).abs() < 1e-14);
+        assert!((normal_p_value(z, "less") - 0.975).abs() < 1e-14);
+        assert!(normal_p_value(z, "invalid").is_nan());
+        assert!(normal_p_value(f64::NAN, "greater").is_nan());
+        // Tail-cancellation free far out in the right tail.
+        assert!(one_sided_normal_p(8.5) > 0.0 && one_sided_normal_p(8.5) < 1e-16);
+
+        // BY-FDR dominates BH-FDR by harmonic sum H_m = sum_{k=1..=m} 1/k and preserves NaN.
+        let p = [0.001, f64::NAN, 0.04, 0.03, 0.5, f64::INFINITY];
+        let q_bh = bh_fdr_nan_safe(&p);
+        let q_by = by_fdr_nan_safe(&p);
+        let h4 = 1.0 + 0.5 + 1.0 / 3.0 + 0.25;
+        assert!(q_by[1].is_nan() && q_by[5].is_nan());
+        assert!((q_by[0] - (0.001 * 4.0 * h4)).abs() < 1e-15);
+        assert!((q_by[2] - (0.04 * 4.0 * h4 / 3.0)).abs() < 1e-15);
+        assert!((q_by[3] - (0.04 * 4.0 * h4 / 3.0)).abs() < 1e-15);
+        assert!((q_by[4] - 1.0).abs() < 1e-15);
+        for (&bh, &by) in q_bh.iter().zip(&q_by) {
+            if bh.is_finite() {
+                assert!(by + 1e-15 >= bh);
+            }
+        }
+        assert!(by_fdr_nan_safe(&[f64::NAN]).iter().all(|v| v.is_nan()));
+
+        // Moment DSR parity with raw-return DSR.
+        let rets: Vec<f64> = (0..120)
+            .map(|i| 0.0015 + 0.005 * if i % 3 == 0 { 1.0 } else { -0.4 })
+            .collect();
+        let raw = deflated_sharpe_ratio(&rets, 12, &[], 252.0, Some(0.6));
+        let from_mom = deflated_sharpe_from_moments(
+            raw.sr_ann,
+            raw.skew,
+            raw.excess_kurtosis,
+            raw.n_obs,
+            12,
+            252.0,
+            Some(0.6),
+        );
+        assert_eq!(raw.dsr.to_bits(), from_mom.dsr.to_bits());
+        assert_eq!(
+            raw.sr_benchmark_ann.to_bits(),
+            from_mom.sr_benchmark_ann.to_bits()
+        );
+        assert!(
+            deflated_sharpe_from_moments(1.0, 0.0, 0.0, 2, 5, 252.0, None)
+                .dsr
+                .is_nan()
+        );
+        assert!(
+            deflated_sharpe_from_moments(1.0, 0.0, 0.0, 100, 5, 252.0, Some(-0.1))
+                .dsr
+                .is_nan()
+        );
+
+        // Statistical power matches MDE algebraic inverse: at effect = (z_{1-alpha/2} + z_{0.8}) * se -> 0.80.
+        let alpha = 0.05;
+        let se = 0.01;
+        let mde_80 = (inv_norm_cdf(1.0 - alpha / 2.0) + inv_norm_cdf(0.80)) * se;
+        assert!((statistical_power(mde_80, se, alpha) - 0.80).abs() < 1e-14);
+        assert!((statistical_power(-mde_80, se, alpha) - 0.80).abs() < 1e-14);
+        assert!(statistical_power(0.05, 0.0, alpha).is_nan());
+        assert!(statistical_power(0.05, se, 0.0).is_nan());
+        assert!(statistical_power(0.05, se, 1.0).is_nan());
+        assert!(statistical_power(f64::NAN, se, alpha).is_nan());
     }
 }

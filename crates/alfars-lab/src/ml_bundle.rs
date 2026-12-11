@@ -223,60 +223,8 @@ fn ensure_key_outside_bundle_dir(bundle_dir: &Path, key_path: &Path) -> Result<(
 }
 
 // ---------------------------------------------------------------------------
-// Causal cross-sectional transforms (Acklam rational inverse normal CDF)
+// Causal cross-sectional transforms (L0 alfars-finmath inverse normal CDF)
 // ---------------------------------------------------------------------------
-
-/// Peter Acklam's rational approximation for the inverse standard normal CDF `Phi^{-1}(p)`
-/// (max relative error < 1.15e-9 across `(0, 1)`).
-fn acklam_norm_inv(p: f64) -> f64 {
-    const A: [f64; 6] = [
-        -3.969_683_028_665_376e+01,
-        2.209_460_984_245_205e+02,
-        -2.759_285_104_469_687e+02,
-        1.383_577_518_672_69e+02,
-        -3.066_479_806_614_716e+01,
-        2.506_628_277_459_239e+00,
-    ];
-    const B: [f64; 5] = [
-        -5.447_609_879_822_406e+01,
-        1.615_858_368_580_409e+02,
-        -1.556_989_798_598_866e+02,
-        6.680_131_188_771_972e+01,
-        -1.328_068_155_288_572e+01,
-    ];
-    const C: [f64; 6] = [
-        -7.784_894_002_430_293e-03,
-        -3.223_964_580_411_365e-01,
-        -2.400_758_277_161_838e+00,
-        -2.549_732_539_343_734e+00,
-        4.374_664_141_464_968e+00,
-        2.938_163_982_698_783e+00,
-    ];
-    const D: [f64; 4] = [
-        7.784_695_709_041_462e-03,
-        3.224_671_290_700_398e-01,
-        2.445_134_137_142_996e+00,
-        3.754_408_661_907_416e+00,
-    ];
-    const P_LOW: f64 = 0.02425;
-    const P_HIGH: f64 = 1.0 - P_LOW;
-
-    let p = p.clamp(1e-12, 1.0 - 1e-12);
-    if p < P_LOW {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if p <= P_HIGH {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    }
-}
 
 /// Apply causal cross-sectional transform in place over finite entries of `slice`.
 fn transform_cs_slice(slice: &mut [f64], transform: BundleTransform) {
@@ -313,7 +261,7 @@ fn transform_cs_slice(slice: &mut [f64], transform: BundleTransform) {
                     // Van der Waerden probability p = avg_rank_1based / (k + 1) in (0, 1).
                     let avg_rank1 = 0.5 * ((i + 1 + j) as f64);
                     let p = avg_rank1 / ((k + 1) as f64);
-                    acklam_norm_inv(p)
+                    alfars_finmath::norm_inv_scalar(p.clamp(1e-12, 1.0 - 1e-12))
                 };
                 for &(_, idx) in order.get(i..j).unwrap_or_default() {
                     if let Some(slot) = slice.get_mut(idx) {
@@ -1360,12 +1308,13 @@ mod tests {
     }
 
     #[test]
-    fn acklam_norm_inv_symmetry_and_accuracy() {
-        assert!(acklam_norm_inv(0.5).abs() < 1e-12);
-        assert!((acklam_norm_inv(0.8413447460685429) - 1.0).abs() < 1e-8);
-        assert!((acklam_norm_inv(0.15865525393145707) + 1.0).abs() < 1e-8);
-        assert!((acklam_norm_inv(0.9772498680518208) - 2.0).abs() < 1e-8);
-        assert!((acklam_norm_inv(0.0013498980316300933) + 3.0).abs() < 1e-7);
+    fn cs_rank_gauss_uses_l0_norm_inv_symmetrically() {
+        let mut slice = [1.0, 2.0, 3.0, 4.0, 5.0];
+        transform_cs_slice(&mut slice, BundleTransform::CsRankGauss);
+        assert!(slice[2].abs() < 1e-14);
+        assert!((slice[0] + slice[4]).abs() < 1e-14);
+        assert!((slice[1] + slice[3]).abs() < 1e-14);
+        assert!((slice[4] - alfars_finmath::norm_inv_scalar(5.0 / 6.0)).abs() < 1e-14);
     }
 
     #[test]

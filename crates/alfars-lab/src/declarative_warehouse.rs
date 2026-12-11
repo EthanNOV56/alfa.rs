@@ -27,7 +27,6 @@ use sha2::{Digest, Sha256};
 use alfars_core::time::{Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate};
 use alfars_executor::FeeSchedule;
 use alfars_expr::OperatorRegistry;
-use alfars_finmath::{norm_cdf, norm_inv_scalar};
 use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
 
 use super::AlfarsLab;
@@ -2701,7 +2700,7 @@ pub fn run_declarative_test_batch(
                 let mean_ic = ic_summary.mean_rank_ic;
                 let hac_t = ic_summary.t_stat_hac;
                 let raw_p = if hac_t.is_finite() {
-                    Some((2.0 * (1.0 - norm_cdf(hac_t.abs()))).clamp(0.0, 1.0))
+                    Some(alfars_diag::two_sided_normal_p(hac_t).clamp(0.0, 1.0))
                 } else {
                     None
                 };
@@ -3847,14 +3846,10 @@ fn estimate_power_status(
         return DeclarativePowerStatus::NotEvaluated;
     }
     let se = std_ic / (scored_days as f64).sqrt();
-    if !se.is_finite() || se <= 0.0 {
+    let power = alfars_diag::statistical_power(mean_ic, se, fdr_alpha);
+    if !power.is_finite() {
         return DeclarativePowerStatus::NotEvaluated;
     }
-    let z_crit = norm_inv_scalar(1.0 - fdr_alpha / 2.0);
-    if !z_crit.is_finite() {
-        return DeclarativePowerStatus::NotEvaluated;
-    }
-    let power = norm_cdf(mean_ic.abs() / se - z_crit);
     if power >= desired_power {
         DeclarativePowerStatus::Adequate
     } else {
@@ -4008,36 +4003,13 @@ fn compute_fdr_map(
         return (0, HashMap::new());
     }
 
-    let mut pairs: Vec<(String, f64)> = p_by_key.into_iter().collect();
-    pairs.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-
-    let c_m: f64 = if fdr_method == "by" {
-        (1..=m).map(|k| 1.0 / (k as f64)).sum()
+    let (keys, pvals): (Vec<String>, Vec<f64>) = p_by_key.into_iter().unzip();
+    let adj = if fdr_method == "by" {
+        alfars_diag::by_fdr_nan_safe(&pvals)
     } else {
-        1.0
+        alfars_diag::bh_fdr_nan_safe(&pvals)
     };
-    let m_f = m as f64;
-    let mut adj: Vec<f64> = pairs
-        .iter()
-        .enumerate()
-        .map(|(idx, (_, p))| {
-            let rank = (idx + 1) as f64;
-            ((m_f * c_m / rank) * (*p)).clamp(0.0, 1.0)
-        })
-        .collect();
-    let mut running_min = 1.0_f64;
-    for q in adj.iter_mut().rev() {
-        if *q > running_min {
-            *q = running_min;
-        } else {
-            running_min = *q;
-        }
-    }
-
-    let mut out = HashMap::with_capacity(m);
-    for ((key, _), q) in pairs.into_iter().zip(adj) {
-        out.insert(key, q);
-    }
+    let out = keys.into_iter().zip(adj).collect();
     (m, out)
 }
 

@@ -7258,26 +7258,14 @@ fn adjusted_q_values(
     {
         return Err(DiagError::InvalidInput);
     }
-    let m = sorted_effective_p_values.len();
-    let harmonic = match method {
-        FalseDiscoveryRateMethod::BenjaminiHochberg => 1.0,
-        FalseDiscoveryRateMethod::BenjaminiYekutieli => {
-            (1..=m).map(|value| 1.0 / value as f64).sum()
+    Ok(match method {
+        FalseDiscoveryRateMethod::BenjaminiHochberg => {
+            alfars_diag::bh_fdr_nan_safe(sorted_effective_p_values)
         }
-    };
-    let mut q_values = Vec::new();
-    q_values
-        .try_reserve_exact(m)
-        .map_err(|_| DiagError::ResourceLimit)?;
-    q_values.resize(m, 1.0);
-    let mut running = 1.0_f64;
-    for index in (0..m).rev() {
-        let rank = index + 1;
-        let value = (sorted_effective_p_values[index] * m as f64 * harmonic / rank as f64).min(1.0);
-        running = running.min(value);
-        q_values[index] = running;
-    }
-    Ok(q_values)
+        FalseDiscoveryRateMethod::BenjaminiYekutieli => {
+            alfars_diag::by_fdr_nan_safe(sorted_effective_p_values)
+        }
+    })
 }
 
 impl MultipleTestingSnapshot {
