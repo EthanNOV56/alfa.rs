@@ -1,11 +1,11 @@
 # `alfars-warehouse` Architecture
 
-> Layer: **L3 Business / Passive Research Artifact Registry Plane (`alfars-warehouse`, Depth-1 L3 Crate · Second L3 Crate)** · Governing ADR: [ADR-018](../../../decisions/ADR-018-l3-research-artifact-registry-warehouse-decomposition.md) (**Accepted — Phase 0A Architecture Ratified**)
-> Scope: **Target architecture & boundaries (ADR-018 Phase 0A)** contrasted against the verified pre-ADR-018 baseline (`5aaf633`). Behavioral specifications and algorithm design notes will follow in `specifications/` and `algorithms/` (see [`specifications/README.md`](../../../specifications/README.md) and [`algorithms/README.md`](../../../algorithms/README.md)).
+> Layer: **L3 Business / Passive Research Artifact Registry Plane (`alfars-warehouse`, Depth-1 L3 Crate · Second L3 Crate)** · Governing ADR: [ADR-018](../../../decisions/ADR-018-l3-research-artifact-registry-warehouse-decomposition.md) (**Accepted / Implemented — Stages 1a–3 Complete**)
+> Scope: **Implemented architecture & boundaries (ADR-018 Stages 1a–3 Complete)** contrasted against the verified pre-ADR-018 baseline (`5aaf633`). Behavioral specifications live in [`specifications/l3/alfars-warehouse/`](../../../specifications/l3/alfars-warehouse/core-storage-isolation-and-promotion.md) and algorithm design notes live in [`algorithms/l3/alfars-warehouse/`](../../../algorithms/l3/alfars-warehouse/isolation-locking-mark-sweep-and-declarative.md).
 
 ## Purpose & Responsibility Boundaries
 
-- **Owns (Target — ADR-018)**:
+- **Owns (Implemented — ADR-018 Stages 1a–3)**:
   - **Passive research artifact registry, physical research/production mode isolation, signed closure promotion & admission, L3 Mark-phase blob retention, synchronous Parquet leaf indexing, and passive declarative factor-catalog persistence** at L3 Depth 1:
     - **Pure warehouse contracts & measurement enums (`types`)**: Pure leaf owning warehouse configuration, artifact/batch/head manifests and rows, consolidated `BytesArtifactEncoder`, `WarehouseQuery`, and the `5` lightweight measurement enums (`FalseDiscoveryRateMethod`, `PowerStatus`, `OutOfSampleVerdict`, `AttemptPValue`, `MultipleTestingTrigger`) kept in clean core so L4 `alfars-py` and L3 `alfars-distributed` need zero `alfars_warehouse::legacy` allowlists.
     - **Cross-platform L1 persistence adapter (`fs_adapter`)**: Single authoritative Unix + Windows bridge over clean core L1 [`alfars-persistence`](../l1/alfars-persistence.md) — `Weak`-pruned `std::sync::Mutex` writer locks, `O_NOFOLLOW` lock opens, single unified atomic head writer, atomic `publication-generation.meta`, `renameat_noreplace` immutable promotion, synchronized `format` initialization + empty `staging/<attempt>` cleanup, and L1 `fstatfs_fd`-backed `validate_local_filesystem` (replacing `Command::new("stat")`).
@@ -27,18 +27,18 @@
   - **Compute scheduling, declarative test batch execution, `LabWindowGuard`, `trial_ledger`, workspace TOML, static libraries & HTML/Markdown factor boards (`run_declarative_test_batch`, `revise_policy`, `factor_board.rs`, `factor_research.rs`, `factor_library.rs`)** → owned strictly by sibling L3 `alfars-lab`.
   - **Mining admission/caches, L2 compute kernels (`alfars-risk`, etc.), async/HTTP runtimes (`tokio`, `reqwest`) & L4 surfaces (`alfars-py`, `alfars-server`, `alfars-cli`)** → permanently outside `alfars-warehouse`.
 
-## Pre-ADR-018 Baseline vs. Target Architecture (ADR-018 Phase 0A)
+## Pre-ADR-018 Baseline vs. Implemented Architecture (ADR-018 Stages 1a–3 Complete)
 
-> **Status**: `ADR-018` is **Accepted (Phase 0A — Architecture Ratified)**. The left column records the verified baseline (`crates/alfars-warehouse` at commit `5aaf633`); the right column records the ratified target state across planned Stages `1a → 1b → 2 → 3`.
+> **Status**: `ADR-018` is **Accepted / Implemented (Stages 1a–3 Complete)**. The left column records the verified baseline (`crates/alfars-warehouse` at commit `5aaf633`); the right column records the verified final implemented state across completed Stages `1a → 1b → 2 → 3`.
 
-| Dimension | Pre-ADR-018 Baseline (Verified, `5aaf633`) | Target Architecture (ADR-018 Stages 1a–3) |
+| Dimension | Pre-ADR-018 Baseline (Verified, `5aaf633`) | Implemented Architecture (Verified, ADR-018 Stages 1a–3) |
 |---|---|---|
-| **Crate Footprint & Monoliths** | `9` `src/` files / **`31,257` LOC** (`23,498` prod + `7,759` unit-test) + `2` `tests/` (`1,037` LOC) = **`32,294` Rust LOC**; `5` giant monoliths (`storage.rs` `15,524`, `diag.rs` `10,304`, `checkpoint` `1,749`, `windows` `1,669`, `diag_streamed` `1,316`); dead shells (`freeze_factor_cohort`, `with_promotion_receipt`, `4` test-only `pub fn`, `local_mine_tests.rs`). | **9 acyclic core domains** (`types`, `fs_adapter`, `parquet_io`, `query_index`, `store`, `checkpoint`, `promotion`, `retention`, `declarative`) + **`2` quarantined `legacy/` subtrees** (`execution_storage`, `w2_diag`) + thin `lib.rs` + `3` external suites (`public_api_contract`, `blob_retention_sweep`, `promotion_and_isolation`); `~2,930+` prod LOC absorbed from `alfars-lab` (`Replace-Don't-Append`). |
-| **Internal Module Graph** | **2 hidden SCCs** `{storage ↔ checkpoint ↔ windows}` and `{diag ↔ diag_streamed}` via `4` `#[path]`, `3` `pub use *`, and split inherent `impl FactorWarehouseStore`. | **Strict acyclic 9-module Rust 2024 core DAG** (`0` cycles, `0` `mod.rs`, `0` `#[path]`, `0` `pub use *`, `0` core→legacy back-edges, `0` crate-root legacy re-exports, `LegacyExecutionStorageExt` + `legacy_forbid_inherent_impls` locked). |
-| **Cargo Dependency Profile** | **`15` prod deps** (incl. `sha2`, `parking_lot`) + **`3` dev deps** (incl. unused `alfars-data[test-support]`, `toml`). | **`13` prod deps** (`sha2` → L0a `Sha256Sink`, `parking_lot` → `std::sync::Mutex`) + **`1` dev dep** (`tempfile`); clean core `alfars-persistence` only; `alfars-data` (`PanelWire`) confined strictly to `legacy::w2_diag`. |
+| **Crate Footprint & Monoliths** | `9` `src/` files / **`31,257` LOC** (`23,498` prod + `7,759` unit-test) + `2` `tests/` (`1,037` LOC) = **`32,294` Rust LOC**; `5` giant monoliths (`storage.rs` `15,524`, `diag.rs` `10,304`, `checkpoint` `1,749`, `windows` `1,669`, `diag_streamed` `1,316`); dead shells (`freeze_factor_cohort`, `with_promotion_receipt`, `4` test-only `pub fn`, `local_mine_tests.rs`). | **`17` `src/` files (`35,654` LOC)** across **9 acyclic core domains** (`types`, `fs_adapter/{unix,windows}`, `parquet_io`, `query_index`, `store`, `checkpoint`, `promotion`, `retention`, `declarative`) + **`2` quarantined `legacy/` subtrees** (`execution_storage`, `w2_diag/{streamed,replay}`) + thin `lib.rs` (`85` LOC) + **`4` external suites (`1,988` LOC**: `public_api_contract`, `cross_process_locks`, `blob_retention_sweep`, `promotion_and_isolation`) = **`37,642` Rust LOC**; **`-3,147 LOC` (`-3,030 prod / -117 test`)** net reduction in `alfars-lab` (`Replace-Don't-Append`). |
+| **Internal Module Graph** | **2 hidden SCCs** `{storage ↔ checkpoint ↔ windows}` and `{diag ↔ diag_streamed}` via `4` `#[path]`, `3` `pub use *`, and split inherent `impl FactorWarehouseStore`. | **Strict acyclic 9-module Rust 2024 core DAG** (`0` cycles, `0` `mod.rs`, `0` `#[path]`, `0` `pub use *`, `0` core→legacy back-edges, `0` crate-root legacy re-exports, `LegacyExecutionStorageExt` + **`80`** core nominal types locked in `legacy_forbid_inherent_impls`). |
+| **Cargo Dependency Profile** | **`15` prod deps** (incl. `sha2`, `parking_lot`) + **`3` dev deps** (incl. unused `alfars-data[test-support]`, `toml`). | **`13` prod deps** (`sha2` → L0a `Sha256Sink`, `parking_lot` → `std::sync::Mutex`, zero `chrono`) + **`1` dev dep** (`tempfile`); clean core `alfars-persistence` only; `alfars-data` (`PanelWire`) confined strictly to `legacy::w2_diag`. |
 | **Legacy Quarantine Hygiene** | Consumes **`4` legacy allowlists** (`research_transfer`, `alfars_data::legacy::research`, `alfars_expr::legacy::factor_warehouse`, `alfars_diag::legacy::factor_evidence`); hosts `FactorWarehouseCoordinatorAuthority` for `alfars-distributed`. | **Double crate-wide exit** (`research_transfer` `2 → 1`; `alfars_data::legacy::research` `9 → 8`); **`0/4` legacy allowlists in core**; `expr`/`diag` legacy strictly inside `legacy::w2_diag`; both `alfars_warehouse::legacy::*` allowlists restricted strictly to `["alfars-lab"]` (`0` allowlists required by `alfars-py` or `alfars-distributed`). |
-| **Concurrency, Isolation & Safety Ratchet** | **`10` verified concurrency/TOCTOU/isolation/subprocess defects** (incl. `ProductionRo` bypass, `O_RDWR` read-path open, `Command::new("stat")`, split-brain `Drop`, TOCTOU head race, stale cross-process lock tests); `1` prod `.expect()`, `3` `unreachable!`, `16` bare `#[allow]`, `10` `unused_self`; NOT in `[strict_lint_ratchet]`; **`147` `--lib` unit tests unrun in CI**. | All **`10` defects closed** with regression & real cross-process lock tests; `#![forbid(unsafe_code)]` + locked as **`13th / 21` `[strict_lint_ratchet]` crate (7/7 lints — 2nd L3 crate)**; offline `--lib` + `public_api_contract.rs` wired into `Makefile` & CI. |
-| **Python Surface & Independent Oracle** | `0` standalone core warehouse Python functions (`promotion`/`retention` lack direct L4 Python callers); audited defects in `crates/alfars-py/src/{factor_warehouse.rs, cluster_warehouse.rs, declarative_warehouse.rs}`; `0` independent oracle. | 3-place synced **`alfars.verify_artifact_closure`**, **`alfars.promote_warehouse_closure`**, and **`alfars.sweep_warehouse_blobs`**; repaired PyO3 warehouse bindings (`__repr__`, docstrings, getters, `8` reasoned `#[allow]`, error-mapping/zero-clone fixes); stdlib-only **`py-alfars/tests/oracles/warehouse_registry_oracle.py`** + CI-gated **`test_warehouse_core.py`**. |
+| **Concurrency, Isolation & Safety Ratchet** | **`10` verified concurrency/TOCTOU/isolation/subprocess defects** (incl. `ProductionRo` bypass, `O_RDWR` read-path open, `Command::new("stat")`, split-brain `Drop`, TOCTOU head race, stale cross-process lock tests); `1` prod `.expect()`, `3` `unreachable!`, `16` bare `#[allow]`, `10` `unused_self`; NOT in `[strict_lint_ratchet]`; `--lib` unit tests unrun in CI. | All **`10/10` defects closed** with regression & real cross-process lock tests (plus Linux VFS RCU `st_nlink == 0` concurrent-replace fix & 6 Windows fixes); `#![forbid(unsafe_code)]` + locked as **`13th / 21` `[strict_lint_ratchet]` crate (7/7 lints — 2nd L3 crate)**; **`138` offline `--lib` tests + `17` integration tests** wired into `Makefile` & CI. |
+| **Python Surface & Independent Oracle** | `0` standalone core warehouse Python functions (`promotion`/`retention` lack direct L4 Python callers); audited defects in `crates/alfars-py/src/{factor_warehouse.rs, cluster_warehouse.rs, declarative_warehouse.rs}`; `0` independent oracle. | 3-place synced **`alfars.verify_artifact_closure`**, **`alfars.promote_warehouse_closure`**, and **`alfars.sweep_warehouse_blobs`** (`155` classes, `13` functions, `170` exports, `179` `.pyi` decls); all `17` audited `factor_warehouse.rs`/`cluster_warehouse.rs` classes + `declarative_warehouse.rs` repaired (`__repr__`, docstrings, getters, `8` reasoned `#[allow]`, structural error mapping, zero-clone `__repr__`); stdlib-only **`py-alfars/tests/oracles/warehouse_registry_oracle.py`** + CI-gated **`test_warehouse_core.py`**. |
 
 ## Cross-Layer Seam: L3 Depth-1 Passive Registry (`alfars-warehouse` ↔ L0/L1/L2/L3/L4)
 
@@ -72,7 +72,7 @@
   factor_decision     (Zero legacy::*)  Clean expr + diag     factor_evidence
 ```
 
-## Target Core & Quarantine Topology (Rust 2024 Edition — ADR-018)
+## Implemented Core & Quarantine Topology (Rust 2024 Edition — ADR-018)
 
 ```mermaid
 flowchart TB
@@ -119,10 +119,13 @@ flowchart TB
 ```
 
 ```text
-crates/alfars-warehouse/src/         # Target Rust 2024 Layout (0 mod.rs · 0 pub use * · 0 #[path] · 0 SCCs)
+crates/alfars-warehouse/src/         # Implemented Rust 2024 Layout (17 files · 0 mod.rs · 0 pub use * · 0 #[path] · 0 SCCs)
 ├── lib.rs                           # `#![forbid(unsafe_code)]`, 7/7 strict lint ratchet (13/21 — 2nd L3 crate!), thin caller-backed core facade, zero legacy root re-exports
-├── types.rs                         # [Pure Leaf · 0 internal deps] Config, manifests, rows, batches, heads, `BytesArtifactEncoder` (Stage 2), `WarehouseQuery`, 5 measurement enums
-├── fs_adapter.rs                    # [→ types, L1 alfars-persistence] Unix + Windows L1 bridge, `Weak`-pruned `std::sync::Mutex` locks, `O_NOFOLLOW`, unified atomic head writer, atomic `publication-generation.meta`, `renameat_noreplace`, synchronized `format` + staging cleanup, L1 `fstatfs_fd`
+├── types.rs                         # [Pure Leaf · 0 internal deps] Config, manifests, rows, batches, heads, `BytesArtifactEncoder`, `WarehouseQuery`, 5 measurement enums
+├── fs_adapter.rs                    # [→ types, L1 alfars-persistence] Cross-platform L1 bridge, `std::sync::Mutex<HashSet<PathBuf>>` local writer lock guard, unified atomic head/staging helpers
+├── fs_adapter/
+│   ├── unix.rs                      #   Linux `O_NOFOLLOW`, `openat`/`renameat_noreplace_fd`, unified atomic head writer, L1 19-magic `validate_local_filesystem`
+│   └── windows.rs                   #   Windows stable directory handles, NTFS verification, unified atomic head writer
 ├── parquet_io.rs                    # [→ {types, fs_adapter}] Synchronous Arrow/Parquet codecs for artifacts, query-index nodes, batches, commits
 ├── query_index.rs                   # [→ {types, parquet_io}] Path-copy B-tree query index, cursor codec, sync Parquet leaf reader
 ├── store.rs                         # [→ {types, fs_adapter, parquet_io, query_index}] `FactorWarehouseStore`, `FactorWarehouseView`, `WarehouseAuthorityLease` (fail-closed `Drop`), `WarehouseMode` enforcement, orphan audit
@@ -130,14 +133,18 @@ crates/alfars-warehouse/src/         # Target Rust 2024 Layout (0 mod.rs · 0 pu
 ├── promotion.rs                     # [→ store, L3 alfars-audit, L1 CheckpointStore] Signed `ArtifactClosure` promotion & admission via `AuditEngine::verify_artifact_promotion`
 ├── retention.rs                     # [→ store, L1 BlobStore] L3 Mark-phase `BlobRetentionPolicy`, `ResearchBlobPin`, `WarehouseBlobSweepOutcome` → L1 `BlobStore::sweep_unreferenced`
 ├── declarative.rs                   # [→ types, L0a Sha256Sink, L1 write_bytes_atomic, clean L2 expr/diag] Stage 2 absorbed passive `DeclarativeFactorWarehouse` JSON registry
-├── legacy.rs                        # [Quarantine] Policy-guarded sink; zero core back-edges; core nominal types locked in `legacy_forbid_inherent_impls`
+├── legacy.rs                        # [Quarantine] Policy-guarded sink; zero core back-edges; 80 core nominal types locked in `legacy_forbid_inherent_impls`
 └── legacy/
     ├── execution_storage.rs         #   Allowlist: ["alfars-lab"]; CR-183a bounded-memory `execution_*` Parquet/checkpoint stack via explicit `LegacyExecutionStorageExt` trait (`ProductionRo` & `O_RDWR` fixed)
-    └── w2_diag.rs                   #   Allowlist: ["alfars-lab"]; CR-074 W2 statistical registry + Stage 2 absorbed W3 replay/alias pagination; confines `alfars_expr::legacy::factor_warehouse`, `alfars_diag::legacy::factor_evidence`, and `alfars_data::PanelWire`
-crates/alfars-warehouse/tests/       # Offline external suites wired into Makefile & CI alongside `--lib`
-├── public_api_contract.rs           # New offline external public-API contract suite (Stage 1b)
-├── blob_retention_sweep.rs          # Existing L3 Mark → L1 Sweep integration suite
-└── promotion_and_isolation.rs       # Existing signed closure promotion & ResearchRw/ProductionRo isolation suite
+    ├── w2_diag.rs                   #   Allowlist: ["alfars-lab"]; CR-074 W2 statistical registry; confines `alfars_expr::legacy::factor_warehouse`, `alfars_diag::legacy::factor_evidence`, and `alfars_data::PanelWire`
+    └── w2_diag/
+        ├── streamed.rs              #   Streamed W2 evaluation & calendar-check `W2FactorValueView` (zero `alfars_data::legacy::research`)
+        └── replay.rs                #   Stage 2 absorbed W3 decision/family replay & alias pagination
+crates/alfars-warehouse/tests/       # Offline external suites wired into Makefile & CI alongside `--lib` (`17` tests total)
+├── public_api_contract.rs           # Offline external public-API contract suite (`7` tests)
+├── cross_process_locks.rs           # Live cross-process OS `flock` contention & release verification (`3` tests)
+├── blob_retention_sweep.rs          # L3 Mark → L1 Sweep integration suite (`3` tests)
+└── promotion_and_isolation.rs       # Signed closure promotion & ResearchRw/ProductionRo isolation suite (`4` tests)
 ```
 
 ### Internal Acyclic Dependency Rules
@@ -223,9 +230,9 @@ Every verified baseline defect (`5aaf633`) maps to a concrete Stage 1b structura
 | **Reserved (Future L3 ADRs)** | `trial_ledger.rs` (blocked by L2 `alfars-risk::effective_rank_eigen`); `alfars-lab/src/{factor_warehouse*.rs, factor_onboarding.rs, factor_cache.rs, research_stage_cache.rs, package.rs, strat_library.rs, strat_catalog_source.rs, controlled_opt_full_period.rs}`; `alfars-expr::legacy::{factor_warehouse, registry}`; `alfars-strat::legacy::factor_warehouse` | `alfars-lab`, L2 legacy modules | Deferred to later L3 ADRs to preserve Depth-1 isolation and avoid pulling `alfars-risk` or `AlfarsLab` session state |
 | **Rejected (Wrong Plane / Crate)** | `run_declarative_test_batch`, `revise_policy`, `LabWindowGuard`, `factor_board.rs`, HTML/Markdown renderers, `factor_research.rs` workspace TOML, `factor_library.rs` static assets (`alfars-lab`); `alfars-mine` admission/cache; `FactorWarehouseCoordinatorAuthority` (moves *out* to `alfars-distributed`); L4 surfaces; L1/L2 engines | Respective owning crates | Permanently outside `alfars-warehouse` |
 
-## Planned 4-Stage Vertical Implementation Roadmap (`1a → 1b → 2 → 3`)
+## Completed 4-Stage Vertical Implementation (`1a → 1b → 2 → 3`)
 
-Full rationale and exit criteria live in [ADR-018](../../../decisions/ADR-018-l3-research-artifact-registry-warehouse-decomposition.md#staged-vertical-implementation-roadmap-planned):
+Full rationale and verified exit criteria live in [ADR-018](../../../decisions/ADR-018-l3-research-artifact-registry-warehouse-decomposition.md#staged-vertical-implementation-roadmap-completed):
 
 1. **Stage 1a (Dead-Code Pruning, Double Legacy Exit, Manifest Slimming & SCC Dissolution)**: Prune dead symbols/files (`freeze_factor_cohort`, `with_promotion_receipt`, `4` orphaned `#[cfg(test)] pub fn`, `factor_warehouse_local_mine_tests.rs`, unused L0b re-exports); drop `sha2`, `parking_lot`, `alfars-data[test-support]`, and `toml` (`15/3 → 13/1`); exit `alfars_persistence::legacy::research_transfer` (introduce `WarehouseAuthorityLease` & relocate `FactorWarehouseCoordinatorAuthority` to `alfars-distributed`) and `alfars_data::legacy::research`; dissolve both SCCs into acyclic core (`types`, `fs_adapter`, `parquet_io`, `query_index`, `store`, `checkpoint`, `promotion`, `retention`) + policy-quarantined `legacy::{execution_storage, w2_diag}` (`LegacyExecutionStorageExt`, `["alfars-lab"]` allowlist, `0` `#[path]`, `0` `pub use *`, `legacy_forbid_inherent_impls` locked).
 2. **Stage 1b (Concurrency/TOCTOU/Isolation/Subprocess Fixes, Test Repairs, 13th Strict Lint Ratchet & CI `--lib`)**: Close all `10` verified concurrency/TOCTOU/isolation/subprocess defects (`ProductionRo` guard on `execution_checkpoint*`, `O_RDWR` read-path fix, `validate_heads_directory_shape()` TOCTOU fix, atomic `publication-generation.meta`, fail-closed authority `Drop`, L1 `fstatfs_fd` deleting `Command::new("stat")`, unified atomic head writer + `renameat_noreplace`, `Weak`-pruned `LOCAL_WRITER_MUTEXES` + `O_NOFOLLOW`, synchronized `format` + staging cleanup); fix `storage.rs:1320`, `3` broken `current_exe()` cross-process lock tests, and `2` offline-broken `diag.rs` tests; lock **13th / 21** 7/7 `[strict_lint_ratchet]` crate (**2nd L3 crate**); add `tests/public_api_contract.rs`; wire `alfars-warehouse --lib` into `Makefile` & `.github/workflows/ci.yml`.

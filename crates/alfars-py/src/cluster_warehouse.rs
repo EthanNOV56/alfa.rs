@@ -16,12 +16,14 @@ use super::mine::PyMineConfig;
 
 use super::conversions::*;
 
+/// Bound research-session handle for factor library onboarding, reservation, and governed batch testing.
 #[pyclass(name = "FactorResearch", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorResearch {
     pub(crate) lab: Arc<Mutex<AlfarsLab>>,
 }
 
+/// Frozen research-family policy, walk-forward fold, and capacity profile for factor evaluation.
 #[pyclass(name = "FactorResearchProfile", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorResearchProfile {
@@ -120,8 +122,20 @@ impl PyFactorResearchProfile {
     fn deterministic_fingerprint(&self) -> String {
         self.inner.deterministic_fingerprint.clone()
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorResearchProfile(family_alias={:?}, market={:?}, universe={:?}, fdr_method={:?}, bins={})",
+            self.inner.family_alias,
+            self.inner.market,
+            self.inner.universe,
+            self.fdr_method(),
+            self.inner.bins,
+        )
+    }
 }
 
+/// Explicit memory, payload, worker, and batch resource ceilings for distributed research waves.
 #[pyclass(name = "DistributedTaskLimits", from_py_object)]
 #[derive(Clone)]
 pub struct PyDistributedTaskLimits {
@@ -131,7 +145,10 @@ pub struct PyDistributedTaskLimits {
 #[pymethods]
 impl PyDistributedTaskLimits {
     #[new]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches public Python DistributedTaskLimits 15-bound constructor signature"
+    )]
     fn new(
         max_manifest_members: usize,
         max_manifest_bytes: u64,
@@ -229,8 +246,16 @@ impl PyDistributedTaskLimits {
     fn max_task_allocation_bytes(&self) -> usize {
         self.inner.max_task_allocation_bytes
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "DistributedTaskLimits(max_workers={}, max_wave_tasks={}, max_task_allocation_bytes={})",
+            self.inner.max_workers, self.inner.max_wave_tasks, self.inner.max_task_allocation_bytes,
+        )
+    }
 }
 
+/// Content-addressed specification for a distributed factor-mining wave.
 #[pyclass(name = "MiningWaveSpec", from_py_object)]
 #[derive(Clone)]
 pub struct PyMiningWaveSpec {
@@ -312,8 +337,18 @@ impl PyMiningWaveSpec {
             inner: self.inner.limits.clone(),
         }
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MiningWaveSpec(spec_id={:?}, research_namespace={:?}, discovery_requests={})",
+            self.inner.spec_id.as_str(),
+            self.inner.research_namespace,
+            self.inner.discovery_requests.len(),
+        )
+    }
 }
 
+/// Live or completed distributed factor-mining wave state snapshot.
 #[pyclass(name = "MiningWave", from_py_object)]
 #[derive(Clone)]
 pub struct PyMiningWave {
@@ -402,8 +437,20 @@ impl PyMiningWave {
     fn updated_at<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDateTime>> {
         timestamp_to_py(py, self.inner.updated_at)
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MiningWave(id={:?}, sequence={}, state={:?}, completed_tasks={}/{})",
+            self.inner.id.as_str(),
+            self.inner.sequence,
+            wave_state(self.inner.state),
+            self.inner.discovery_completed_task_count,
+            self.inner.discovery_task_count,
+        )
+    }
 }
 
+/// Registered distributed research worker session and build-provenance record.
 #[pyclass(name = "ResearchWorkerSession", from_py_object)]
 #[derive(Clone)]
 pub struct PyResearchWorkerSession {
@@ -495,8 +542,19 @@ impl PyResearchWorkerSession {
     fn registered_at<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDateTime>> {
         timestamp_to_py(py, self.inner.registered_at)
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ResearchWorkerSession(worker_id={:?}, node_name={:?}, state={:?}, coordinator_generation={})",
+            self.inner.worker_id.as_str(),
+            self.inner.node_name,
+            worker_state(self.inner.state),
+            self.inner.coordinator_generation,
+        )
+    }
 }
 
+/// Receipt confirming graceful task drain and state transition for a research worker session.
 #[pyclass(name = "ResearchWorkerDrainReceipt", from_py_object)]
 #[derive(Clone)]
 pub struct PyResearchWorkerDrainReceipt {
@@ -532,6 +590,16 @@ impl PyResearchWorkerDrainReceipt {
     #[getter]
     fn at<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDateTime>> {
         timestamp_to_py(py, self.inner.at)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ResearchWorkerDrainReceipt(worker_id={:?}, state={:?}, active_tasks={}, released_tasks={})",
+            self.inner.worker_id.as_str(),
+            worker_state(self.inner.state),
+            self.inner.active_task_count,
+            self.inner.released_task_count,
+        )
     }
 }
 
@@ -733,7 +801,10 @@ impl PyFactorResearch {
         reason,
         max_task_allocation_bytes
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches public Python FactorResearch.revise_policy keyword-argument signature"
+    )]
     pub(crate) fn revise_policy(
         &self,
         family_id: String,
@@ -903,5 +974,9 @@ impl PyFactorResearch {
                 )
                 .map_err(lab_err)?,
         })
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "FactorResearch(bound=True)"
     }
 }

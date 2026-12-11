@@ -891,6 +891,7 @@ class AlfarsLab:
     def results(self, graph_id: str) -> dict[str, object]: ...
 
 class GateEvidence:
+    """Governance gate evidence bundle required for factor candidate admission."""
     def __init__(
         self,
         definition_doc: str,
@@ -900,8 +901,21 @@ class GateEvidence:
         version: str,
         author: str,
     ) -> None: ...
+    @property
+    def definition_doc(self) -> str: ...
+    @property
+    def inspection_report(self) -> str: ...
+    @property
+    def code_id(self) -> str: ...
+    @property
+    def dependency_data(self) -> list[int]: ...
+    @property
+    def version(self) -> str: ...
+    @property
+    def author(self) -> str: ...
 
 class FactorCandidate:
+    """Declarative or governed factor expression candidate with provenance metadata."""
     def __init__(
         self,
         name: str,
@@ -944,10 +958,14 @@ class FactorCandidate:
     def hypothesis(self) -> str | None: ...
 
 class FactorReserveConfig:
+    """Task configuration wrapper for reserving a FactorCandidate in the research warehouse."""
     def __init__(self, candidate: FactorCandidate) -> None: ...
+    @property
+    def candidate(self) -> FactorCandidate: ...
     def to_spec(self) -> TaskSpec: ...
 
 class FactorReservation:
+    """Deterministic identity reservation receipt returned after reserving a FactorCandidate."""
     @property
     def candidate_id(self) -> str: ...
     @property
@@ -960,6 +978,7 @@ class FactorReservation:
     def existing_definition_alias(self) -> bool: ...
 
 class FactorBatchTestConfig:
+    """Governed walk-forward factor cohort evaluation and multiple-testing task configuration."""
     def __init__(
         self,
         candidates: list[FactorCandidate],
@@ -1015,6 +1034,7 @@ class FactorBatchTestConfig:
     def to_spec(self) -> TaskSpec: ...
 
 class FactorBatchEntry:
+    """Per-candidate evaluation and multiple-testing admission outcome within a FactorBatchReport."""
     @property
     def candidate_id(self) -> str: ...
     @property
@@ -1067,6 +1087,7 @@ class FactorBatchEntry:
     def out_of_sample_verdict(self) -> Literal["fresh", "reused"]: ...
 
 class FactorWarehouseRecord:
+    """Persisted lifecycle and governance decision record for a warehouse factor release."""
     @property
     def release_id(self) -> str: ...
     @property
@@ -1146,6 +1167,7 @@ class FactorWarehouseRecord:
     def is_current(self) -> bool: ...
 
 class FactorWarehousePage:
+    """Paginated query result of FactorWarehouseRecord entries."""
     @property
     def records(self) -> list[FactorWarehouseRecord]: ...
     @property
@@ -1154,6 +1176,7 @@ class FactorWarehousePage:
     def summary_table(self, *, as_polars: bool = True) -> object: ...
 
 class FactorHistory:
+    """Chronological governance decision history for a single factor release."""
     @property
     def release_id(self) -> str: ...
     @property
@@ -1164,6 +1187,7 @@ class FactorHistory:
     def next_event_id(self) -> str | None: ...
 
 class FactorBatchReport:
+    """Auditable cohort evaluation or policy-revision batch report from the factor warehouse."""
     @property
     def family_id(self) -> str: ...
     @property
@@ -1204,6 +1228,7 @@ class FactorBatchReport:
     def source_batch_digest(self) -> str: ...
 
 class FactorResearchProfile:
+    """Frozen research-family policy, walk-forward fold, and capacity profile for factor evaluation."""
     @property
     def family_alias(self) -> str: ...
     @property
@@ -1242,6 +1267,7 @@ class FactorResearchProfile:
     def deterministic_fingerprint(self) -> str: ...
 
 class DistributedTaskLimits:
+    """Explicit memory, payload, worker, and batch resource ceilings for distributed research waves."""
     def __init__(
         self,
         max_manifest_members: int,
@@ -1292,6 +1318,7 @@ class DistributedTaskLimits:
     def max_task_allocation_bytes(self) -> int: ...
 
 class MiningWaveSpec:
+    """Content-addressed specification for a distributed factor-mining wave."""
     def __init__(
         self,
         research_namespace: str,
@@ -1319,6 +1346,7 @@ class MiningWaveSpec:
     def limits(self) -> DistributedTaskLimits: ...
 
 class MiningWave:
+    """Live or completed distributed factor-mining wave state snapshot."""
     @property
     def format_version(self) -> int: ...
     @property
@@ -1353,6 +1381,7 @@ class MiningWave:
     def updated_at(self) -> datetime: ...
 
 class ResearchWorkerSession:
+    """Registered distributed research worker session and build-provenance record."""
     @property
     def format_version(self) -> int: ...
     @property
@@ -1389,6 +1418,7 @@ class ResearchWorkerSession:
     def registered_at(self) -> datetime: ...
 
 class ResearchWorkerDrainReceipt:
+    """Receipt confirming graceful task drain and state transition for a research worker session."""
     @property
     def format_version(self) -> int: ...
     @property
@@ -1405,6 +1435,7 @@ class ResearchWorkerDrainReceipt:
     def at(self) -> datetime: ...
 
 class FactorResearch:
+    """Bound research-session handle for factor library onboarding, reservation, and governed batch testing."""
     def catalog(self, *, readiness: str | None = None) -> dict[str, object]: ...
     def definition(self, id: str) -> dict[str, object]: ...
     def candidate(self, id: str, *, universe: str, direction: str) -> FactorCandidate: ...
@@ -5975,6 +6006,59 @@ def verify_audit_wal(
     torn tail, or logical chain discontinuity.
     """
 
+def verify_artifact_closure(
+    closure: str | bytes | Mapping[str, Any],
+) -> dict[str, Any]:
+    """Seal (when unsealed) and verify canonical ``ArtifactClosure`` integrity.
+
+    Accepts strict JSON ``str``/``bytes`` or a Python ``Mapping`` matching ``ArtifactClosure``
+    (or unsealed ``ArtifactClosureInput``). Explicitly excludes ``materialized_cache_hint`` from
+    canonical closure identity and fails closed with ``ValueError`` on any tamper, unknown field,
+    or invalid dependency ordering.
+    """
+
+def promote_warehouse_closure(
+    source_root: str | PathLike[str],
+    checkpoint_root: str | PathLike[str],
+    audit_wal_path: str | PathLike[str] | None,
+    closure: str | bytes | Mapping[str, Any],
+    target_namespace: str,
+    actor: str,
+    *,
+    source_namespace: str | None = None,
+    source_mode: Literal["research_rw", "production_ro"] = "research_rw",
+    approval_id: int | str | None = None,
+    production_root: str | PathLike[str] | None = None,
+    max_admit_bytes: int = 16_777_216,
+    signer_enabled: bool = True,
+) -> dict[str, Any]:
+    """Promote an ``ArtifactClosure`` from ``ResearchRw`` through signed ``AuditEngine`` and L1 ``CheckpointStore``.
+
+    Uses WAL-backed ``AuditEngine::with_wal`` when ``audit_wal_path`` is provided (enabling durable
+    idempotent replay across calls) or an in-memory ``AuditEngine`` when ``None``. When
+    ``production_root`` is supplied, verifies zero-write admission into a ``ProductionRo`` store.
+    """
+
+def sweep_warehouse_blobs(
+    warehouse_root: str | PathLike[str],
+    blob_root: str | PathLike[str],
+    *,
+    mode: Literal["research_rw", "production_ro"] = "research_rw",
+    research_namespace: str = "default",
+    production_closures: Sequence[str | bytes | Mapping[str, Any]] | None = None,
+    research_pins: Sequence[tuple[str, str] | Mapping[str, str]] | None = None,
+    explicit_digests: Sequence[str] | None = None,
+    max_blob_bytes: int = 67_108_864,
+    max_total_bytes: int = 1_073_741_824,
+    max_blob_count: int = 65_536,
+) -> dict[str, Any]:
+    """Execute mode-guarded L3 Mark (``BlobRetentionPolicy``) + L1 Sweep (``BlobStore``) reclamation.
+
+    Returns ``{reachable_count, scanned, kept, deleted, reclaimed_bytes, skipped_staging}``.
+    Fails closed with ``PermissionError`` on ``production_ro`` and ``ValueError`` on any tampered
+    closure, invalid digest, or Phase-1 illegal entry inside ``<blob_root>/blobs/sha256/``.
+    """
+
 __all__ = [
     "AlfarsError",
     "AlfarsLab",
@@ -6139,8 +6223,11 @@ __all__ = [
     "evaluate_rank_ic",
     "evaluate_t1_nav",
     "plan_portfolio_rebalance",
+    "promote_warehouse_closure",
     "reconcile_plan_fills",
     "simulate_nav_backtest",
     "solve_kkt",
+    "sweep_warehouse_blobs",
+    "verify_artifact_closure",
     "verify_audit_wal",
 ]

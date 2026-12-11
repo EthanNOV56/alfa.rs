@@ -17,21 +17,25 @@ use std::time::Duration;
 use arrow::array::{ArrayRef, BooleanArray, Float64Array, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use pyo3::exceptions::{PyFileNotFoundError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyFileNotFoundError, PyPermissionError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyType};
 
 use alfars_lab::LabError;
 use alfars_lab::declarative_warehouse::{
+    corr_matrix_report, render_catalog_html, render_catalog_markdown,
+};
+use alfars_lab::factor_board::{FactorBoardConfig, FactorBoardServer};
+use alfars_warehouse::declarative::{
     DeclarativeAliasRecord, DeclarativeCandidateInput, DeclarativeDisposition,
     DeclarativeFactorBatchReport, DeclarativeFactorHistory, DeclarativeFactorPage,
     DeclarativeFactorRecord, DeclarativeFactorWarehouse, DeclarativeFamilyPolicy,
     DeclarativeFreshness, DeclarativeLifecycle, DeclarativeOosVerdict, DeclarativePowerStatus,
-    DeclarativeWarehouseConfig, DistributionSummaryPayload, FactorRole, IcDecayHorizonStats,
-    NearestPeerEntry, QuantileProfilePayload, YearlyIcStats, corr_matrix_report,
-    render_catalog_html, render_catalog_markdown,
+    DeclarativeWarehouseConfig, DeclarativeWarehouseError, DistributionSummaryPayload, FactorRole,
+    IcDecayHorizonStats, NearestPeerEntry, QuantileProfilePayload, YearlyIcStats,
 };
-use alfars_lab::factor_board::{FactorBoardConfig, FactorBoardServer};
 
 use crate::arrow_bridge::{record_batch_to_pandas, record_batch_to_polars};
 use crate::conversions::{expand_tilde, lab_err, normalize_naive_date};
@@ -45,6 +49,16 @@ pub(crate) fn map_warehouse_err(err: impl Into<LabError>) -> PyErr {
     match err.into() {
         LabError::Lookahead { detail } => crate::LookaheadError::new_err(detail),
         other => lab_err(other),
+    }
+}
+
+fn map_declarative_readonly_err(err: DeclarativeWarehouseError) -> PyErr {
+    match err {
+        DeclarativeWarehouseError::NotFound(msg) => PyFileNotFoundError::new_err(msg),
+        DeclarativeWarehouseError::InvalidInput(msg) => PyValueError::new_err(msg),
+        DeclarativeWarehouseError::Lookahead(detail) => crate::LookaheadError::new_err(detail),
+        DeclarativeWarehouseError::ReadOnlyViolation(msg) => PyPermissionError::new_err(msg),
+        DeclarativeWarehouseError::Storage(msg) => crate::AlfarsError::new_err(msg),
     }
 }
 
@@ -201,7 +215,10 @@ impl PyFactorWarehouseConfig {
         ic_horizons=None,
         execution="open"
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches public Python FactorWarehouseConfig declarative configuration kwargs"
+    )]
     fn new(
         store_dir: Option<&Bound<'_, PyAny>>,
         asset_class: &str,
@@ -242,7 +259,8 @@ impl PyFactorWarehouseConfig {
             ic_horizons: ic_horizons.unwrap_or_else(|| vec![1, 5, 10, 20]),
             execution: execution.to_string(),
         };
-        DeclarativeFactorWarehouse::new(inner.clone())
+        inner
+            .validate()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(Self { inner })
     }
@@ -1485,14 +1503,41 @@ impl PyDeclarativeFactorBatchReport {
     }
 
     fn __repr__(&self) -> String {
+        let accepted = self
+            .inner
+            .entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.disposition,
+                    Some(
+                        DeclarativeDisposition::Registered
+                            | DeclarativeDisposition::KeptValid
+                            | DeclarativeDisposition::Revalidated
+                    )
+                )
+            })
+            .count();
+        let rejected = self
+            .inner
+            .entries
+            .iter()
+            .filter(|e| matches!(e.disposition, Some(DeclarativeDisposition::Rejected)))
+            .count();
+        let aliases = self
+            .inner
+            .entries
+            .iter()
+            .filter(|e| matches!(e.disposition, Some(DeclarativeDisposition::ExactAlias)))
+            .count();
         format!(
             "DeclarativeFactorBatchReport(trigger={:?}, entries={}, accepted={}, rejected={}, \
              aliases={}, m_cum={})",
             self.inner.trigger,
             self.inner.entries.len(),
-            self.accepted().len(),
-            self.rejected().len(),
-            self.aliases().len(),
+            accepted,
+            rejected,
+            aliases,
             self.inner.m_cum,
         )
     }
@@ -1712,7 +1757,7 @@ impl PyFactorWarehouse {
             )));
         }
         let inner = DeclarativeFactorWarehouse::open_readonly(dir, asset_class)
-            .map_err(map_readonly_warehouse_err)?;
+            .map_err(map_declarative_readonly_err)?;
         Ok(Self { inner })
     }
 
@@ -1738,7 +1783,7 @@ impl PyFactorWarehouse {
                 dir.display()
             )));
         }
-        DeclarativeFactorWarehouse::list_asset_classes(&dir).map_err(map_readonly_warehouse_err)
+        DeclarativeFactorWarehouse::list_asset_classes(&dir).map_err(map_declarative_readonly_err)
     }
 
     /// Launch the local read-only interactive Factor Board HTTP server (`AF-113`).
@@ -1755,7 +1800,10 @@ impl PyFactorWarehouse {
         open_browser=false,
         background=false
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches public Python FactorWarehouse.serve HTTP launcher kwargs"
+    )]
     fn serve(
         cls: &Bound<'_, PyType>,
         store_dir: Option<&Bound<'_, PyAny>>,
@@ -1839,7 +1887,10 @@ impl PyFactorWarehouse {
         after_release_id=None,
         limit=100
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches public Python FactorWarehouse.list multi-axis filter signature"
+    )]
     fn list(
         &self,
         status: Option<&str>,
@@ -1881,7 +1932,7 @@ impl PyFactorWarehouse {
                 after_release_id.as_deref(),
                 limit,
             )
-            .map_err(map_readonly_warehouse_err)?;
+            .map_err(map_declarative_readonly_err)?;
         Ok(PyDeclarativeFactorPage {
             inner: page,
             config: self.inner.config().clone(),
@@ -1890,7 +1941,10 @@ impl PyFactorWarehouse {
 
     /// Fetch the current persisted record for ``release_id``.
     fn get(&self, release_id: String) -> PyResult<PyDeclarativeFactorRecord> {
-        let rec = self.inner.get(&release_id).map_err(map_warehouse_err)?;
+        let rec = self
+            .inner
+            .get(&release_id)
+            .map_err(map_declarative_readonly_err)?;
         Ok(PyDeclarativeFactorRecord { inner: rec })
     }
 
@@ -1905,7 +1959,7 @@ impl PyFactorWarehouse {
         let hist = self
             .inner
             .history(&release_id, after_event_id.as_deref(), limit)
-            .map_err(map_warehouse_err)?;
+            .map_err(map_declarative_readonly_err)?;
         Ok(PyDeclarativeFactorHistory { inner: hist })
     }
 
@@ -1920,7 +1974,7 @@ impl PyFactorWarehouse {
         let aliases = self
             .inner
             .aliases(&release_id, after_candidate_id.as_deref(), limit)
-            .map_err(map_warehouse_err)?;
+            .map_err(map_declarative_readonly_err)?;
         Ok(aliases
             .into_iter()
             .map(alias_record_to_py_candidate)
@@ -1929,7 +1983,7 @@ impl PyFactorWarehouse {
 
     /// Return a read-only overview summary dict for this asset-class warehouse.
     fn summary(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let s = self.inner.summary().map_err(map_warehouse_err)?;
+        let s = self.inner.summary().map_err(map_declarative_readonly_err)?;
         let out = PyDict::new(py);
         out.set_item("asset_class", &s.asset_class)?;
         out.set_item("is_val_max_date", s.is_val_max_date.as_deref())?;
@@ -1977,7 +2031,10 @@ impl PyFactorWarehouse {
         search=None,
         title=None
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches public Python FactorWarehouse.export_catalog filter and rendering kwargs"
+    )]
     fn export_catalog(
         &self,
         format: &str,
@@ -1992,7 +2049,7 @@ impl PyFactorWarehouse {
     ) -> PyResult<String> {
         if !matches!(format, "markdown" | "md" | "html") {
             return Err(PyValueError::new_err(format!(
-                "export_catalog format must be 'markdown' or 'html' (got {format:?})"
+                "export_catalog format must be 'markdown', 'md', or 'html' (got {format:?})"
             )));
         }
         parse_lifecycle_filter(status)?;
@@ -2022,7 +2079,7 @@ impl PyFactorWarehouse {
                 None,
                 usize::MAX,
             )
-            .map_err(map_readonly_warehouse_err)?;
+            .map_err(map_declarative_readonly_err)?;
         let mut render_cfg = self.inner.config().clone();
         if let Ok(summary) = self.inner.summary() {
             if summary.is_val_max_date.is_some() {
@@ -2060,7 +2117,7 @@ impl PyFactorWarehouse {
     ///
     /// Returns ``True`` when fresh state was loaded from disk, ``False`` if unchanged.
     fn reload(&self) -> PyResult<bool> {
-        self.inner.reload().map_err(map_readonly_warehouse_err)
+        self.inner.reload().map_err(map_declarative_readonly_err)
     }
 
     fn __repr__(&self) -> String {

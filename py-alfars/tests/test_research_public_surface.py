@@ -40,7 +40,7 @@ _FROZEN_PROPERTIES: dict[str, tuple[tuple[str, str], ...]] = {
         ("release_id", "str"),
         ("factor_id", "int"),
         ("value_id", "str"),
-        ("performance_id", "str"),
+        ("performance_id", "str | None"),
         ("attempt_id", "str"),
         ("representative_id", "str"),
         (

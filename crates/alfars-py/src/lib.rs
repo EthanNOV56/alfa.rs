@@ -32,6 +32,7 @@ mod reports;
 mod strat;
 mod tasks;
 mod trial_ledger;
+mod warehouse;
 
 use audit::{reconcile_plan_fills, verify_audit_wal};
 use backtest_records::{
@@ -108,6 +109,7 @@ use tasks::{
     PyTaskSpec, PyTelemetryEvent, PyWatchdogReport,
 };
 use trial_ledger::{PyFactorLedgerReport, PyStrategyLedgerReport, PyTrialLedgerConfig};
+use warehouse::{promote_warehouse_closure, sweep_warehouse_blobs, verify_artifact_closure};
 
 pyo3::create_exception!(alfars, AlfarsError, PyRuntimeError, "alfars error root");
 pyo3::create_exception!(
@@ -288,6 +290,9 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(evaluate_multiple_testing, m)?)?;
     m.add_function(wrap_pyfunction!(reconcile_plan_fills, m)?)?;
     m.add_function(wrap_pyfunction!(verify_audit_wal, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_artifact_closure, m)?)?;
+    m.add_function(wrap_pyfunction!(promote_warehouse_closure, m)?)?;
+    m.add_function(wrap_pyfunction!(sweep_warehouse_blobs, m)?)?;
     Ok(())
 }
 

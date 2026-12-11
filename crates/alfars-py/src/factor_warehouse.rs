@@ -13,6 +13,7 @@ use super::conversions::*;
 // Phase Two: GateEvidence / FactorCandidate / FactorReserveConfig / FactorReservation
 // ---------------------------------------------------------------------------
 
+/// Governance gate evidence bundle required for factor candidate admission.
 #[pyclass(name = "GateEvidence", from_py_object)]
 #[derive(Clone)]
 pub struct PyGateEvidence {
@@ -59,6 +60,41 @@ impl PyGateEvidence {
             },
         })
     }
+
+    #[getter]
+    fn definition_doc(&self) -> &str {
+        &self.inner.definition_doc
+    }
+    #[getter]
+    fn inspection_report(&self) -> &str {
+        &self.inner.inspection_report
+    }
+    #[getter]
+    fn code_id(&self) -> &str {
+        &self.inner.code_id
+    }
+    #[getter]
+    fn dependency_data(&self) -> Vec<u64> {
+        self.inner.dependency_data.iter().map(|h| h.0).collect()
+    }
+    #[getter]
+    fn version(&self) -> &str {
+        &self.inner.version
+    }
+    #[getter]
+    fn author(&self) -> &str {
+        &self.inner.author
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "GateEvidence(version={:?}, author={:?}, code_id={:?}, dependency_data={})",
+            self.inner.version,
+            self.inner.author,
+            self.inner.code_id,
+            self.inner.dependency_data.len(),
+        )
+    }
 }
 
 fn normalize_opt_metadata(raw: Option<String>) -> Option<String> {
@@ -72,6 +108,7 @@ fn normalize_opt_metadata(raw: Option<String>) -> Option<String> {
     })
 }
 
+/// Declarative or governed factor expression candidate with provenance metadata.
 #[pyclass(name = "FactorCandidate", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorCandidate {
@@ -99,7 +136,10 @@ impl PyFactorCandidate {
         pillar=None,
         hypothesis=None
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches public Python FactorCandidate constructor signature with metadata kwargs"
+    )]
     fn new(
         name: String,
         expression: String,
@@ -241,8 +281,20 @@ impl PyFactorCandidate {
     fn hypothesis(&self) -> Option<&str> {
         self.hypothesis.as_deref()
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorCandidate(name={:?}, universe={:?}, direction={:?}, role={:?}, market={:?})",
+            self.inner.name,
+            self.inner.universe,
+            self.direction(),
+            self.role.as_str(),
+            self.inner.market,
+        )
+    }
 }
 
+/// Task configuration wrapper for reserving a FactorCandidate in the research warehouse.
 #[pyclass(name = "FactorReserveConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorReserveConfig {
@@ -254,6 +306,11 @@ impl PyFactorReserveConfig {
     #[new]
     pub(super) fn new(candidate: PyFactorCandidate) -> Self {
         Self { candidate }
+    }
+
+    #[getter]
+    fn candidate(&self) -> PyFactorCandidate {
+        self.candidate.clone()
     }
 
     pub(super) fn to_spec(&self) -> PyResult<PyTaskSpec> {
@@ -275,8 +332,16 @@ impl PyFactorReserveConfig {
             vec![],
         )
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorReserveConfig(candidate={:?}, universe={:?})",
+            self.candidate.inner.name, self.candidate.inner.universe,
+        )
+    }
 }
 
+/// Deterministic identity reservation receipt returned after reserving a FactorCandidate.
 #[pyclass(name = "FactorReservation", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorReservation {
@@ -304,6 +369,15 @@ impl PyFactorReservation {
     #[getter]
     fn existing_definition_alias(&self) -> bool {
         self.inner.existing_definition_alias
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorReservation(factor_id={}, release_id={:?}, existing_definition_alias={})",
+            self.inner.local_factor_id.as_u64(),
+            self.inner.release_id.as_str(),
+            self.inner.existing_definition_alias,
+        )
     }
 }
 
@@ -361,6 +435,7 @@ pub(super) fn factor_batch_task_spec(
     )
 }
 
+/// Governed walk-forward factor cohort evaluation and multiple-testing task configuration.
 #[pyclass(name = "FactorBatchTestConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorBatchTestConfig {
@@ -389,7 +464,10 @@ impl PyFactorBatchTestConfig {
         participation_cap,
         max_task_allocation_bytes
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches frozen public Python FactorBatchTestConfig constructor signature"
+    )]
     fn new(
         candidates: Vec<PyFactorCandidate>,
         family: String,
@@ -547,6 +625,17 @@ impl PyFactorBatchTestConfig {
     fn research_max_task_allocation_bytes(&self) -> u64 {
         self.inner.max_task_allocation_bytes
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorBatchTestConfig(family={:?}, candidates={}, fdr_method={:?}, fdr_alpha={:.4}, bins={})",
+            self.inner.family,
+            self.inner.candidates.len(),
+            self.fdr_method(),
+            self.inner.fdr_alpha,
+            self.inner.bins,
+        )
+    }
 }
 
 pub(super) fn lifecycle_token(
@@ -626,6 +715,7 @@ pub(super) fn admission_rejection_token(
     }
 }
 
+/// Per-candidate evaluation and multiple-testing admission outcome within a FactorBatchReport.
 #[pyclass(name = "FactorBatchEntry", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorBatchEntry {
@@ -715,8 +805,20 @@ impl PyFactorBatchEntry {
     fn out_of_sample_verdict(&self) -> &'static str {
         oos_token(self.inner.out_of_sample_verdict)
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorBatchEntry(factor_id={}, release_id={:?}, disposition={:?}, lifecycle={:?}, adjusted_q_value={:.6})",
+            self.inner.local_factor_id.as_u64(),
+            self.inner.release_id.as_str(),
+            self.disposition(),
+            self.lifecycle(),
+            self.inner.adjusted_q_value,
+        )
+    }
 }
 
+/// Persisted lifecycle and governance decision record for a warehouse factor release.
 #[pyclass(name = "FactorWarehouseRecord", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorWarehouseRecord {
@@ -850,8 +952,21 @@ impl PyFactorWarehouseRecord {
     fn is_current(&self) -> bool {
         self.inner.is_current
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorWarehouseRecord(factor_id={}, display_name={:?}, lifecycle={:?}, freshness={:?}, decision={:?}, is_current={})",
+            self.inner.local_factor_id.as_u64(),
+            self.inner.display_name,
+            self.lifecycle(),
+            self.freshness(),
+            self.decision(),
+            self.inner.is_current,
+        )
+    }
 }
 
+/// Paginated query result of FactorWarehouseRecord entries.
 #[pyclass(name = "FactorWarehousePage", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorWarehousePage {
@@ -895,8 +1010,17 @@ impl PyFactorWarehousePage {
             crate::arrow_bridge::record_batch_to_pandas(py, batch)
         }
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorWarehousePage(records={}, has_next={})",
+            self.inner.records.len(),
+            self.inner.next_after_release_id.is_some(),
+        )
+    }
 }
 
+/// Chronological governance decision history for a single factor release.
 #[pyclass(name = "FactorHistory", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorHistory {
@@ -931,8 +1055,18 @@ impl PyFactorHistory {
             .as_ref()
             .map(|id| id.as_str().to_string())
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorHistory(release_id={:?}, records={}, current_lifecycle={:?})",
+            self.inner.release_id.as_str(),
+            self.inner.records.len(),
+            lifecycle_token(self.inner.current.lifecycle),
+        )
+    }
 }
 
+/// Auditable cohort evaluation or policy-revision batch report from the factor warehouse.
 #[pyclass(name = "FactorBatchReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorBatchReport {
@@ -1083,5 +1217,15 @@ impl PyFactorBatchReport {
     #[getter]
     fn source_batch_digest(&self) -> String {
         self.inner.source_batch_digest.clone()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorBatchReport(trigger={:?}, family_id={:?}, entries={}, lifecycle_updates={})",
+            self.trigger(),
+            self.inner.family_id.as_str(),
+            self.inner.entries.len(),
+            self.inner.lifecycle_updates.len(),
+        )
     }
 }
