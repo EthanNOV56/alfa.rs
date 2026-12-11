@@ -1,6 +1,6 @@
 # L2 Compute & Analytics Engines
 
-> Governing decisions: [ADR-006](../../../decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md), [ADR-007](../../../decisions/ADR-007-l0-core-contracts-decomposition.md), [ADR-008](../../../decisions/ADR-008-l1-data-plane-decomposition.md), [ADR-009](../../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md), [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md) (Implemented, Stages 1–3 Complete), [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md) (Implemented, Stages 1–3 Complete), and [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md) (Phase 0A Approved — Implementation Pending).
+> Governing decisions: [ADR-006](../../../decisions/ADR-006-orthogonal-primitives-and-vertical-workflows.md), [ADR-007](../../../decisions/ADR-007-l0-core-contracts-decomposition.md), [ADR-008](../../../decisions/ADR-008-l1-data-plane-decomposition.md), [ADR-009](../../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md), [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md) (Implemented, Stages 1–3 Complete), [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md) (Implemented, Stages 1–3 Complete), and [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md) (Implemented, Stages 1–3 Complete).
 > Scope: **Living architectural boundaries & topology** — concrete API contracts and algorithm design notes live separately under [`specifications/`](../../../specifications/README.md) and [`algorithms/`](../../../algorithms/README.md).
 
 ## Layer Role & Intra-Layer Dependency Topology
@@ -13,7 +13,7 @@ L2 hosts the workspace's **seven pure, deterministic, value-returning quantitati
 flowchart TB
     subgraph D0["Depth 0 · Zero L2 Intra-Layer Dependencies"]
         expr["alfars-expr (Pure-Compute Expression Plane · 43.2k LOC · 10-crate fan-out)"]
-        risk["alfars-risk (Ex-Ante Covariance, Spectral, Attribution & Style Engine · Zero L1 prod deps · ADR-012 Phase 0A)"]
+        risk["alfars-risk (Ex-Ante Covariance, Spectral, Attribution & Configurable Style Engine · Zero L1 Deps · ADR-012)"]
     end
 
     subgraph D1["Depth 1"]
@@ -49,7 +49,7 @@ flowchart TB
 | Depth | Crate | Intra-Layer L2 Dependencies | L1 Production Dependencies | Isolated Heavy Deps | Architectural Role |
 |---|---|---|---|---|---|
 | **0** | `alfars-expr` | None | `alfars-data` (`eval` public read views only; zero `alfars-persistence` under [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md)) | None (pure Rust, `#![forbid(unsafe_code)]`) | Expression AST/DAG compiler, checked warmup & label-syntax validation, exact/106-bit DD/QR numerics, rolling & stateless CS row kernels, single-panel calendar resampling. |
-| **0** | `alfars-risk` | None | None (decoupled via L0 `data_views`/`prices`; dev `alfars-data` exit planned under [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md)) | None (shared L2 `nalgebra`; `ndarray` removal planned under [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md)) | Ex-ante shrinkage covariance estimation, symmetric spectral regularization, ex-ante risk attribution, and cross-sectional style-factor modeling (target acyclic 6-domain DAG & configurable style engine under [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md), Phase 0A approved; baseline zero-caller control shells pending Stage 1a removal). |
+| **0** | `alfars-risk` | None | None (**zero L1 prod & dev deps**, 4 prod / 0 dev deps, zero legacy allowlists under [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md)) | None (shared L2 `nalgebra`; `ndarray` removed under [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md)) | Pure-compute, stateless ex-ante risk modeling plane (acyclic 6-domain Rust 2024 DAG: `error`, `spectral`, `attribution`, `cov/{dense, compact, masked}`, `styles/{preprocess, descriptors, pure_portfolios}` + policy-quarantined `legacy::book_compat`; configurable `StyleDescriptorKind` + `MarketTz` + `AsiaBarra7` preset + dynamic $K$-factor WLS-SVD; exact $O(TN)$ Ledoit-Wolf; `#![forbid(unsafe_code)]`; 7/7 strict lint ratchet; 15 `src/` files / 7,585 LOC; [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md)). |
 | **1** | `alfars-strat` | `alfars-expr` | None (**zero L1 prod deps** under [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md)) | `lightgbm3`, `lightgbm3-sys` (C++ build) | Pure-compute zero-L1 alpha modeling plane (acyclic 7-domain Rust 2024 DAG: walk-forward linear, strictly causal online experts, stateless blending, and isolated LightGBM C-API; [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md)). |
 | **1** | `alfars-book` | `alfars-risk` | None (decoupled via L0 views) | `clarabel`, `amd` | Single-sleeve portfolio construction via conic QP/SOCP optimization, exact KKT projection, ERC, and constraint relaxation. |
 | **2** | `alfars-portfolio` | `alfars-book` | None (decoupled via L0 views) | None | Multi-sleeve book aggregation, netting, capital conservation, and target-delta rebalance planning. |
@@ -66,7 +66,7 @@ flowchart TB
    - Ex-ante causal computation (`expr`, `risk`, `strat`, `book`, `portfolio`, `executor`) never depends on read-only ex-post analytics (`alfars-diag`).
 3. **Heavy-Dependency Isolation & Clean L0/L1 Seams**:
    - Heavy solvers, C++ ML builds, and optional GPU runtimes stay confined to their owning crate (`lightgbm3`/`lightgbm3-sys` in `strat`, `clarabel`/`amd` in `book`, optional `cudarc` in `executor`, `statrs` in `diag`).
-   - `{alfars-strat, alfars-risk, alfars-book, alfars-portfolio}` are decoupled from L1 `alfars-data` and `alfars-persistence` in production (**Zero L1 Production Dependencies**; `alfars-strat` completed under [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md)).
+   - `{alfars-strat, alfars-risk, alfars-book, alfars-portfolio}` are decoupled from L1 `alfars-data` and `alfars-persistence` in production (**Zero L1 Dependencies**; `alfars-strat` completed under [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md) and `alfars-risk` completed with zero L1 prod/dev deps under [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md)).
 4. **Rust 2024 Edition Layout, `#![forbid(unsafe_code)]` & Policy-Guarded Quarantine**:
    - Decomposed L2 crates adopt acyclic Rust 2024 module trees (`foo.rs` + `foo/*.rs`, zero `mod.rs`, zero `pub use *`), `#![forbid(unsafe_code)]` (outside explicitly audited FFI/GPU files in `tools/policy.toml`), caller-backed public exports, and `tools/policy.toml`-guarded `legacy/` quarantine for misplaced external-caller code.
 
@@ -90,7 +90,7 @@ alfars-expr  ──▶  alfars-strat  ──▶  alfars-risk  ──▶  alfars-
 |---|---|---|---|---|
 | `alfars-expr` | 0 | Implemented (Stages 1–3 Complete) | [ADR-010](../../../decisions/ADR-010-l2-pure-compute-expression-plane-decomposition.md) | [alfars-expr.md](alfars-expr.md) |
 | `alfars-strat` | 1 | Implemented (Stages 1–3 Complete — Route B #2) | [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md) | [alfars-strat.md](alfars-strat.md) |
-| `alfars-risk` | 0 | ADR-012 (Phase 0A Approved — Route B #3; Implementation Pending) | [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md) | [alfars-risk.md](alfars-risk.md) |
+| `alfars-risk` | 0 | Implemented (Stages 1–3 Complete — Route B #3) | [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md) | [alfars-risk.md](alfars-risk.md) |
 | `alfars-book` | 1 | Planned (Route B #4) | TBD | Planned |
 | `alfars-portfolio` | 2 | Planned (Route B #5) | TBD | Planned |
 | `alfars-executor` | 3 | Planned (Route B #6) | TBD | Planned |

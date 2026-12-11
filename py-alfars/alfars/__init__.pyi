@@ -2116,7 +2116,7 @@ class OptNS:
         group: str | Mapping[str, str | int] | None = None,
         group_neutral: bool = False,
         max_group_weight: float | None = None,
-        styles: Sequence[str | Factor] | str | None = None,
+        styles: Sequence[str | Factor] | Mapping[str, str | Factor] | str | None = None,
         style_neutral: bool = False,
         style_bounds: float | Mapping[str, float] | None = None,
         benchmark_weights: str | Factor | Mapping[str, float] | Sequence[float] | None = None,
@@ -2185,6 +2185,8 @@ class DailyStyleDeclaration:
         suspension_warmup_sessions: int = 0,
         estimate_ipo_momentum: bool = False,
         clip_suspended_zero_liquidity: bool = False,
+        descriptors: Sequence[str] | None = None,
+        market_tz: str | None = None,
     ) -> None: ...
     @property
     def beta_lookback_sessions(self) -> int: ...
@@ -2206,6 +2208,10 @@ class DailyStyleDeclaration:
     def estimate_ipo_momentum(self) -> bool: ...
     @property
     def clip_suspended_zero_liquidity(self) -> bool: ...
+    @property
+    def descriptors(self) -> list[str]: ...
+    @property
+    def market_tz(self) -> str: ...
 
 class DailyStyleReport:
     @property
@@ -2533,7 +2539,7 @@ class OptimizeConfig:
     def __init__(
         self,
         strat_fingerprint: str,
-        rebalance_at: date | datetime | int,
+        rebalance_at: date | datetime | int | str,
         previous_run_id: str | None,
         universe_name: str,
         return_dataset_name: str,
@@ -2620,7 +2626,7 @@ class BookSpec:
         group: str | Mapping[str, str | int] | None = None,
         group_neutral: bool = False,
         max_group_weight: float | None = None,
-        styles: Sequence[str | Factor] | str | None = None,
+        styles: Sequence[str | Factor] | Mapping[str, str | Factor] | str | None = None,
         style_neutral: bool = False,
         style_bounds: float | Mapping[str, float] | None = None,
         benchmark_weights: str | Factor | Mapping[str, float] | Sequence[float] | None = None,
@@ -5642,6 +5648,22 @@ class DataSpec:
     def to_dict(self) -> dict[str, object]: ...
     def to_json(self, *, indent: int | None = 2) -> str: ...
 
+def estimate_covariance(
+    returns: object,
+    method: Literal["ledoit_wolf", "diagonal", "sample", "ewma"] = "ledoit_wolf",
+    min_obs: int = 2,
+    halflife: float = 20.0,
+    diag_shrink: float = 0.0,
+) -> NDArray[np.float64]:
+    """Estimate an `(N, N)` symmetric covariance matrix from a 2D `(T, N)` float64 return matrix.
+
+    Supported methods:
+    - ``"ledoit_wolf"``: pairwise-complete Ledoit-Wolf shrinkage toward scaled identity with PSD floor.
+    - ``"ewma"``: causal pairwise-complete EWMA covariance with variance-preserving diagonal shrinkage and PSD floor.
+    - ``"sample"``: complete-case unbiased sample covariance (``ddof=1``).
+    - ``"diagonal"``: masked per-asset unbiased sample variance (``ddof=1``) expanded to a diagonal matrix.
+    """
+
 __all__ = [
     "AlfarsError",
     "AlfarsLab",
@@ -5801,4 +5823,5 @@ __all__ = [
     "UniverseDefinition",
     "UniverseSpec",
     "WatchdogReport",
+    "estimate_covariance",
 ]

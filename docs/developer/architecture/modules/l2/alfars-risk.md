@@ -1,11 +1,11 @@
 # `alfars-risk` Architecture
 
-> Layer: **L2 Pure-Compute Risk Modeling Plane (`alfars-risk`, Depth 0 Allocation Root)** · Governing ADR: [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md) (**Phase 0A Approved — Implementation Pending**)
-> Scope: **Living architecture & target boundaries** — Phase 0B behavioral specifications (`docs/developer/specifications/l2/alfars-risk/`) and algorithm design notes (`docs/developer/algorithms/l2/alfars-risk/`) are scheduled next before Stage 1a implementation begins (see [`specifications/`](../../../specifications/README.md) and [`algorithms/`](../../../algorithms/README.md)).
+> Layer: **L2 Pure-Compute Risk Modeling Plane (`alfars-risk`, Depth 0 Allocation Root)** · Governing ADR: [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md) (**Implemented — Stages 1–3 Complete**)
+> Scope: **Living implemented architecture & boundaries** — behavioral specifications (`docs/developer/specifications/l2/alfars-risk/`) and algorithm design notes (`docs/developer/algorithms/l2/alfars-risk/`) live alongside this architecture document (see [`specifications/`](../../../specifications/README.md) and [`algorithms/`](../../../algorithms/README.md)).
 
 ## Purpose & Responsibility Boundaries
 
-- **Owns (Target Architecture — ADR-012)**:
+- **Owns (Implemented Architecture — ADR-012)**:
   - Minimal pure-compute risk error taxonomy (`error`: pruned `RiskError` with `InvalidInput` and `ComputationFailed`, zero internal dependencies, zero registry/approval/price-feed variants).
   - Symmetric matrix spectral regularization, conditioning, and effective-rank analytics (`spectral`: `project_psd_in_place`, `condition_number`, `shrink_off_diagonal`, `effective_rank_eigen`).
   - Ex-ante portfolio risk attribution (`attribution`: `portfolio_variance`, `portfolio_vol`, `marginal_risk_contribution`, `risk_contributions`).
@@ -27,20 +27,20 @@
     - `alfars-data::legacy::research::{daily_styles*, pit_neutral_snapshots}` drainage.
     - Duplicate `norm_inv` in `alfars-lab` / `alfars-diag` → L0 `alfars-finmath`.
 
-## Current Baseline vs. Target Architecture (ADR-012)
+## Pre-ADR-012 Baseline vs. Implemented Architecture (Stages 1–3 Complete)
 
-> **Status**: `ADR-012` is **Accepted (Phase 0A Architecture — Implementation Pending)**. The left column records the verified pre-ADR-012 baseline (`crates/alfars-risk` at commit `b7bdb1f`); the right column specifies the ratified target architecture across Stages 1a–3.
+> **Status**: `ADR-012` is **Accepted / Implemented (Stages 1–3 Complete)**. The left column records the verified pre-ADR-012 baseline (`crates/alfars-risk` at commit `b7bdb1f`); the right column records the verified final implemented state across Stages 1a–3.
 
-| Dimension | Current Baseline (Verified, `b7bdb1f`) | Target Architecture (ADR-012 — Implementation Pending) |
+| Dimension | Pre-ADR-012 Baseline (Verified, `b7bdb1f`) | Implemented Architecture (ADR-012 — Stages 1–3 Complete) |
 |---|---|---|
-| **Crate Footprint & Layout** | `18` `src/` files / **`6,755 LOC`** (`4,092` prod + `2,663` unit-test) + `2` `tests/*.rs` (`459 LOC`: `cov_estimators.rs`, `decision_facts.rs`) = **`7,214 LOC`**; `2` `#[path]` test attachments; `~910+` prod LOC of zero-caller control shells. | Acyclic Rust 2024 layout (**`0` `mod.rs`**, **`0` `pub use *`**, **`0` `#[path]`**); `~910+` prod LOC of dead shells + `tests/{decision_facts, cov_estimators}.rs` deleted; `~368 LOC` of 6 risk primitives absorbed from `alfars-book`/`alfars-lab`; `tests/public_api_contract.rs` added. |
+| **Crate Footprint & Layout** | `18` `src/` files / **`6,755 LOC`** (`4,092` prod + `2,663` unit-test) + `2` `tests/*.rs` (`459 LOC`: `cov_estimators.rs`, `decision_facts.rs`) = **`7,214 LOC`**; `2` `#[path]` test attachments; `~929` prod LOC of zero-caller control shells. | **`15` `src/` files / `6,978 LOC`** (`4,123` prod + `2,855` unit-test) + **`1` `tests/*.rs`** (`public_api_contract.rs`, **`607 LOC`**) = **`7,585 LOC`** (**`0` `mod.rs`**, **`0` `pub use *`**, **`0` `#[path]`**); `~929` prod LOC of dead shells + `tests/{decision_facts, cov_estimators}.rs` deleted; 6 primitives absorbed (`-85 LOC` in `alfars-book/src`, `-113 LOC` in `alfars-lab/src`). |
 | **Internal Module Graph** | **5-module core SCC** (`{error, model, report, service, style_neutral_risk}`) + crate-root hub cycle (`{lib, breaker, constraints}` via `super::RiskDecision`). | **Strict acyclic 6-domain core DAG (`0` cycles)**: `error` ← `{spectral, attribution, styles}`; `{error, spectral}` ← `cov`; `core` ← `legacy::book_compat`. |
-| **L1 Dependencies & Allowlists** | Zero L1 prod deps, **but** `[dev-dependencies] alfars-data[test-support]` forces `"alfars-risk"` onto `tools/policy.toml`'s `legacy_quarantine."alfars_data::legacy::research"` allowlist. | **Complete Zero-L1 Exit**: `0` `alfars-data` (prod and dev), `0` `alfars-persistence`, **`0` legacy allowlists** (`"alfars-risk"` removed from `alfars_data::legacy::research`). |
-| **Cargo Dependency Profile** | **`8` prod deps** (`alfars-contracts`, `alfars-core`, unused `chrono`, `nalgebra`, `ndarray`, `serde`, `serde_json`, `sha2`) + **`3` dev deps** (`alfars-data[test-support]`, unused `approx`, unused `proptest`). | **`4` prod deps** (`alfars-core`, `alfars-contracts`, `nalgebra`, `serde`) + **`0` dev deps** (`sha2`/`serde_json` converged onto L0a `Sha256Sink`/`canonical_json_to_vec`; `ndarray` replaced by validated `Vec<f64>` in `CovarianceMatrix`; `nalgebra` also removed from `crates/alfars-lab/Cargo.toml`). |
-| **Quarantine & Service Layer** | Downstream DTOs (`ConstraintDecl*`, `PortfolioBudget`, `Exposure`, `RiskAssessment`) exported at crate root; `!Send + !Sync` `RiskService` `RwLock<HashMap>` registry + `9` stateless `impl RiskService` methods (`7+` `unused_self`). | `legacy::book_compat` quarantined in `tools/policy.toml` (allowlist `["alfars", "alfars-book", "alfars-diag", "alfars-lab"]`, `0` root re-exports, `0` core back-edges, `legacy_forbid_inherent_impls`; `RiskModelId` stays in core `cov`); `RiskService` dissolved into pure stateless domain functions. |
-| **Style Engine & LW Numerics** | `daily_styles.rs` & `pure_styles.rs` hardcode `const NAMES: [&str; 7]`, `const K: usize = 7`, and A-share market close; dense `ledoit_wolf_covariance` uses naive $O(TN^2)$ `beta_raw` triple loop. | Configurable `StyleDescriptorKind` (`NonlinearSize => Size` validation), configurable `MarketTz`, built-in **`AsiaBarra7`** preset (`DailyStyleDeclaration::asia_barra7()`, `Default` + `#[serde(default)]`), dynamic $K$-factor WLS-SVD; unified exact $O(TN)$ dense/compact Ledoit-Wolf math. |
-| **Safety, Lints & Test Seams** | `#![forbid(unsafe_code)]`, not in `[strict_lint_ratchet]`; `4` prod `.expect()`, `1` bare `#[allow(dead_code)]`, `7+` `unused_self`, `3` unused deps; `#[cfg(test)] pub use pinning_reference` breaks `cargo test -p alfars-book --lib`. | `#![forbid(unsafe_code)]` + locked in **`[strict_lint_ratchet]` (7/7 lints, `7/21` crates)**; `0` prod `.unwrap()`/`.expect()`/bare `#[allow]`/`unused_self`; broken `alfars-book` `pinning_reference` test seam fixed. |
-| **Offline CI, Oracles & Python Surface** | All `51` `--lib` tests omitted from `Makefile`/CI (`18` depend on private local TuShare lake + broken `.venv/bin/python` paths); `cov_and_neutralize_oracle.py` missing; `test_pure_style_portfolios.py` broken; missing `__repr__` on 5 risk PyO3 classes, missing `LedoitWolfDeclaration` validation, 2 `.pyi` union omissions, bare `#[allow]`. | 100% offline synthetic L0 `data_views` `--lib` suite + `tests/public_api_contract.rs` + offline Risk Python tests + independent pure-NumPy **`py-alfars/tests/oracles/cov_and_neutralize_oracle.py`** gated in `Makefile` & CI; 3-place Python surface cleaned up (incl. lean covariance helper + optional `descriptors`/`market_tz`). |
+| **L1 Dependencies & Allowlists** | Zero L1 prod deps, **but** `[dev-dependencies] alfars-data[test-support]` forced `"alfars-risk"` onto `tools/policy.toml`'s `legacy_quarantine."alfars_data::legacy::research"` allowlist. | **Complete Zero-L1 Exit**: `0` `alfars-data` (prod and dev), `0` `alfars-persistence`, **`0` legacy allowlists** (`"alfars-risk"` removed from `alfars_data::legacy::research`). |
+| **Cargo Dependency Profile** | **`8` prod deps** (`alfars-contracts`, `alfars-core`, unused `chrono`, `nalgebra`, `ndarray`, `serde`, `serde_json`, `sha2`) + **`3` dev deps** (`alfars-data[test-support]`, unused `approx`, unused `proptest`). | **`4` prod deps** (`alfars-core`, `alfars-contracts`, `nalgebra`, `serde`) + **`0` dev deps** (`sha2`/`serde_json` converged onto L0a `Sha256Sink`/`canonical_json_to_vec`; `ndarray` replaced by validated `Vec<f64>` in `CovarianceMatrix`; `nalgebra` removed completely from `crates/alfars-lab/Cargo.toml`). |
+| **Quarantine & Service Layer** | Downstream DTOs (`ConstraintDecl*`, `PortfolioBudget`, `Exposure`, `RiskAssessment`) exported at crate root; `!Send + !Sync` `RiskService` `RwLock<HashMap>` registry + `9` stateless `impl RiskService` methods (`7+` `unused_self`). | `legacy::book_compat` quarantined in `tools/policy.toml` (allowlist `["alfars", "alfars-book", "alfars-diag", "alfars-lab"]`, `0` root re-exports, `0` core back-edges, `legacy_forbid_inherent_impls` across all 18 core nominal types; `RiskModelId` stays in core `cov`); `RiskService` dissolved into pure stateless domain functions. |
+| **Style Engine & LW Numerics** | `daily_styles.rs` & `pure_styles.rs` hardcoded `const NAMES: [&str; 7]`, `const K: usize = 7`, and A-share market close; dense `ledoit_wolf_covariance` used naive $O(TN^2)$ `beta_raw` triple loop. | Configurable `StyleDescriptorKind` (`as_str`/`parse`, `NonlinearSize => Size` validation), configurable `MarketTz`, built-in **`AsiaBarra7`** preset (`DailyStyleDeclaration::asia_barra7()`, `Default` + `#[serde(default)]`), dynamic $K$-factor WLS-SVD; unified exact $O(TN)$ dense/compact Ledoit-Wolf math + `CovarianceRef<'a>`. |
+| **Safety, Lints & Test Seams** | `#![forbid(unsafe_code)]`, not in `[strict_lint_ratchet]`; `4` prod `.expect()`, `1` bare `#[allow(dead_code)]`, `7+` `unused_self`, `3` unused deps; `#[cfg(test)] pub use pinning_reference` broke `cargo test -p alfars-book --lib`. | `#![forbid(unsafe_code)]` + locked in **`[strict_lint_ratchet]` (7/7 lints, `7/21` crates)**; `0` prod `.unwrap()`/`.expect()`/bare `#[allow]`/`unused_self`; broken `alfars-book` `pinning_reference` seam resolved. |
+| **Offline CI, Oracles & Python Surface** | All `51` `--lib` tests omitted from `Makefile`/CI (`18` hit private local TuShare lake + broken `.venv/bin/python` paths); `cov_and_neutralize_oracle.py` missing; `test_pure_style_portfolios.py` broken; missing `__repr__` on 5 risk PyO3 classes, missing `LedoitWolfDeclaration` validation, 2 `.pyi` union omissions, bare `#[allow]`. | **`35` offline `--lib`** + **`4` `public_api_contract`** Rust tests (`0.02s`), **`3` offline `test_pure_style_portfolios.py`**, and independent pure-NumPy **`py-alfars/tests/oracles/cov_and_neutralize_oracle.py`** (`14` oracle tests in `test_human_oracles.py`, verified with `scipy`/`sklearn`/`lightgbm`/`clarabel` blocked) gated in `Makefile` & CI; 3-place Python surface synced (`alfars.estimate_covariance`, configurable `DailyStyleDeclaration`, dynamic-$K$ reports, `LedoitWolfDeclaration` validation, `__repr__` on all 5 risk classes, 2 `.pyi` union fixes). |
 
 ## Cross-Layer Seam: Zero-L1 Boundary (`alfars-risk` ↔ L0/L2/L3)
 
@@ -68,7 +68,7 @@ Under ADR-012, `alfars-risk` sits at **Depth 0 of the L2 allocation pipeline** w
 [L0b alfars-contracts]                                     [L0a alfars-core]
 ```
 
-## Target Core Topology (Rust 2024 Edition — ADR-012)
+## Implemented Core Topology (Rust 2024 Edition — ADR-012)
 
 ```mermaid
 flowchart TB
@@ -94,7 +94,7 @@ flowchart TB
 ```
 
 ```text
-crates/alfars-risk/src/              # Target Rust 2024 Layout (0 mod.rs · 0 pub use * · 0 #[path])
+crates/alfars-risk/src/              # Implemented Rust 2024 Layout (15 files · 0 mod.rs · 0 pub use * · 0 #[path])
 ├── lib.rs                           # `#![forbid(unsafe_code)]`, 7/7 strict lint ratchet, caller-backed exports, zero legacy root re-exports
 ├── error.rs                         # [Leaf · 0 internal deps] Pruned `RiskError` (`InvalidInput`, `ComputationFailed`)
 ├── spectral.rs                      # [→ error] `project_psd_in_place`, `condition_number`, `shrink_off_diagonal`, `effective_rank_eigen`
@@ -107,11 +107,12 @@ crates/alfars-risk/src/              # Target Rust 2024 Layout (0 mod.rs · 0 pu
 ├── styles.rs                        # [→ error] Configurable cross-sectional style-modeling façade & shared L0a hashing helpers
 ├── styles/
 │   ├── preprocess.rs                #   Unified CS winsorize + z-score preprocessing (`ExposurePreprocessDeclaration`, `StyleExposureInput`, `StyleExposureView`)
-│   ├── descriptors.rs               #   `StyleDescriptorKind`, `StyleModelPreset::AsiaBarra7`, configurable `market_tz: MarketTz`, `DailyStyleDeclaration`, `DailyStyleReport`, `DailyStyleMissingReason`
+│   ├── descriptors.rs               #   `StyleDescriptorKind` (`as_str`/`parse`), `StyleModelPreset::AsiaBarra7`, configurable `market_tz: MarketTz`, `DailyStyleDeclaration`, `DailyStyleReport`, `DailyStyleMissingReason`
 │   └── pure_portfolios.rs           #   Dynamic K-factor WLS-SVD `PureStylePortfolioReport` (K = style_names().len())
 ├── legacy.rs                        # [Quarantine] Policy-guarded sink; zero core back-edges; zero inherent impls on core types
-└── legacy/
-    └── book_compat.rs               #   Downstream DTOs (`ConstraintDeclId`, `ConstraintKind`, `GroupDecl`, `ConstraintDecl`, `PortfolioBudget`, `Exposure`, `RiskAssessment`) referencing core `RiskModelId`
+├── legacy/
+│   └── book_compat.rs               #   Downstream DTOs (`ConstraintDeclId`, `ConstraintKind`, `GroupDecl`, `ConstraintDecl`, `PortfolioBudget`, `Exposure`, `RiskAssessment`) referencing core `RiskModelId`
+└── tests.rs                         # [#[cfg(test)] only] Shared deterministic offline synthetic L0 `data_views` fixtures (zero L1 deps)
 ```
 
 ### Internal Acyclic Dependency Rules
@@ -184,11 +185,11 @@ Six pure L2 risk primitives are vertically absorbed or converged in Stage 2, del
 | **Reserved (Future ADRs)** | `resolve_group_risk_budgets`; `DEBT-081` constraint DTO migration (`legacy::book_compat` → `alfars-book`); `alfars-diag` `RiskAssessment`/`RiskModelId` retirement; `alfars-data::legacy::research::{daily_styles*, pit_neutral_snapshots}` drainage; duplicate `norm_inv` in `alfars-lab`/`alfars-diag` | `alfars-book`, `alfars-diag`, L1/L3 legacy drainage, L0 `alfars-finmath` |
 | **Rejected (Out of `alfars-risk`)** | Portfolio weight solvers (ERC, RiskBudget, Black-Litterman, conic QP); ex-post tearsheets & VaR/coverage backtesting; factor expression DSL & panel CS residualization; T3 impact micro-EWMA | `alfars-book`, `alfars-diag` (Invariant I-08), `alfars-expr`, `alfars-executor` |
 
-## Dependency Isolation, Disposition & Safety/CI Target Lockdown
+## Dependency Isolation, Disposition & Safety/CI Lockdown (Implemented)
 
-### Dependency Profile (Current Baseline vs. Target ADR-012)
+### Dependency Profile (Pre-ADR-012 Baseline vs. Implemented ADR-012)
 
-| Dependency Group | Current Baseline (`b7bdb1f`) | Target ADR-012 |
+| Dependency Group | Pre-ADR-012 Baseline (`b7bdb1f`) | Implemented ADR-012 |
 |---|---|---|
 | **L1 Physical Plane Deps** | Dev `alfars-data[test-support]` (forces `"alfars-risk"` onto `alfars_data::legacy::research` allowlist) | **Removed completely (`0` L1 prod/dev deps, `0` legacy allowlists)** |
 | **Unused / Redundant Prod Deps** | `chrono` (unused), `ndarray` (`CovarianceMatrix` only), `sha2` (direct hashing), `serde_json` (4 hashing calls) | **All 4 removed** (`ndarray` → validated `Vec<f64>`; `sha2`/`serde_json` → L0a `Sha256Sink`/`canonical_json_to_vec`) |
@@ -198,20 +199,20 @@ Six pure L2 risk primitives are vertically absorbed or converged in Stage 2, del
 
 ### Module & Item Disposition Summary
 
-| Category | Modules / Items | Planned Action |
+| Category | Modules / Items | Executed Action |
 |---|---|---|
 | **Direct Delete (`~910+` prod LOC + `tests/decision_facts.rs`)** | `breaker.rs`, `capacity.rs`, `governance.rs`, `layered.rs`, `pretrade.rs`, `stress.rs`, `RiskController`, `RiskState`, `InterventionOutcome`, `constraints::{evaluate, view_total, view_quantities, ConstraintStatus/Result/Evaluation/Violation}`, `model::{RiskModel, FixedRiskModel, RiskModelCapability, RiskModelDeclaration}`, `service::RiskService`, `report::PredictedRealizedDiff`, `style_neutral_risk::{ledoit_wolf_dense, diagonal_variance_dense}`, `StyleExposureView::input_fingerprint`, dead `RiskError` variants | Delete directly (zero external production callers); replace `RiskService` methods with pure stateless functions |
 | **Quarantine (`legacy::book_compat`)** | `ConstraintDeclId`, `ConstraintKind`, `GroupDecl`, `ConstraintDecl`, `PortfolioBudget`, `Exposure`, `RiskAssessment` | Policy-guarded allowlist `["alfars", "alfars-book", "alfars-diag", "alfars-lab"]` + `legacy_forbid_inherent_impls`; `0` root re-exports; `0` `core → legacy` back-edges |
 | **Core 6-Domain DAG + 6 Absorptions** | `error`, `spectral`, `attribution`, `cov/{dense, compact, masked}`, `styles/{preprocess, descriptors, pure_portfolios}` | Acyclic Rust 2024 tree (`0` `mod.rs`, `0` `pub use *`, `0` `#[path]`); absorb 6 risk primitives; configurable style engine + `AsiaBarra7` preset; unified $O(TN)$ LW |
 
-### Safety Ratchet, Independent Oracle & Surface Lockdown (Target)
+### Safety Ratchet, Independent Oracle & Surface Lockdown (Verified)
 
-1. **`#![forbid(unsafe_code)]` & 7/7 strict lint ratchet**: Retain `#![forbid(unsafe_code)]`, eliminate all `4` prod `.expect()`, `1` bare `#[allow(dead_code)]`, `7+` `clippy::unused_self`, and `3` `unused_crate_dependencies`, and lock `crates/alfars-risk/src/lib.rs` into `tools/policy.toml [strict_lint_ratchet]` (**7/7 lints**, 7th workspace crate).
-2. **Offline Rust & Python CI coverage**: Replace all 18 private-lake `--lib` tests with deterministic in-memory synthetic L0 `data_views` fixtures, delete redundant `tests/cov_estimators.rs`, add `tests/public_api_contract.rs`, fix the broken `#[cfg(test)] pinning_reference` cross-crate import in `alfars-book`, repair `py-alfars/tests/test_pure_style_portfolios.py`, and wire `cargo test -p alfars-risk --lib` plus offline Risk Python tests into `Makefile` and `.github/workflows/ci.yml`.
-3. **Independent pure-NumPy/stdlib reference oracle**: Author offline `py-alfars/tests/oracles/cov_and_neutralize_oracle.py` (zero `scipy`, zero `sklearn`, zero `alfars` runtime imports) covering dense/compact $O(TN)$ Ledoit-Wolf, masked/pairwise/EWMA/diagonal covariance, PSD projection & effective rank, ex-ante risk attribution, and dynamic $K$-factor WLS-SVD style neutralization, gated in `test_human_oracles.py` and CI.
-4. **Python surface cleanup (three-place sync)**: Add a lean read-only Python covariance estimation helper, expose optional `descriptors` and `market_tz` parameters on `DailyStyleDeclaration`, fix `LedoitWolfDeclaration` validation, add `__repr__` to all 5 risk PyO3 classes, fix the 2 `.pyi` union omissions, and clean bare `#[allow]` attributes in risk PyO3 bindings.
+1. **`#![forbid(unsafe_code)]` & 7/7 strict lint ratchet**: Retains `#![forbid(unsafe_code)]`, eliminates all `4` prod `.expect()`, `1` bare `#[allow(dead_code)]`, `7+` `clippy::unused_self`, and `3` `unused_crate_dependencies`, and locks `crates/alfars-risk/src/lib.rs` into `tools/policy.toml [strict_lint_ratchet]` (**7/7 lints**, **`7/21` workspace crates**).
+2. **Offline Rust & Python CI coverage**: All 18 private-lake `--lib` tests replaced with deterministic in-memory synthetic L0 `data_views` fixtures (**`35` offline `--lib` tests + `4` `tests/public_api_contract.rs`**, `0.02s`), redundant `tests/cov_estimators.rs` deleted, broken `pinning_reference` seam moved to `alfars-book`, `py-alfars/tests/test_pure_style_portfolios.py` repaired (`3` offline tests), and all suites wired into `Makefile` and `.github/workflows/ci.yml`.
+3. **Independent pure-NumPy/stdlib reference oracle**: Offline `py-alfars/tests/oracles/cov_and_neutralize_oracle.py` (zero `scipy`, zero `sklearn`, zero `alfars` runtime imports) cross-checks dense/compact $O(TN)$ Ledoit-Wolf, masked/pairwise/EWMA/diagonal covariance, PSD projection & effective rank, ex-ante risk attribution, discrete winsorization/z-score, and dynamic $K$-factor thin-QR WLS/OLS style neutralization across **`14` risk oracle tests in `test_human_oracles.py`** (verified under an import-blocked minimal-CI harness).
+4. **Python surface cleanup (three-place sync)**: Exposes `alfars.estimate_covariance`, optional `descriptors` and `market_tz` parameters/properties on `DailyStyleDeclaration`, dynamic-$K$ `DailyStyleReport` & `PureStylePortfolioReport` reshaping, `LedoitWolfDeclaration` construction validation, `__repr__` on all 5 risk PyO3 classes, 2 `.pyi` union fixes, and reasoned lint attributes.
 
-## Planned Migration Sequence (Stages 1a–3)
+## Completed Migration Sequence (Stages 1a–3)
 
 Full stage entry/exit criteria live in [ADR-012](../../../decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md#staged-migration-plan):
 

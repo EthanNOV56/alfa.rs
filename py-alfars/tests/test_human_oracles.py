@@ -15,6 +15,7 @@ import pytest
 
 import alfars as al
 from tests.oracles import classic_factors_oracle as oracle
+from tests.oracles import cov_and_neutralize_oracle as risk_oracle
 from tests.oracles import walk_forward_oracle as wf_oracle
 
 
@@ -480,3 +481,332 @@ def test_stage3_python_surface_unification_contracts(tmp_path: Path) -> None:
         purge_gap=2,
     )
     assert np.isfinite(stacked_linear.values).sum() > 0
+
+
+# ---------------------------------------------------------------------------
+# ADR-012: Independent Pure-NumPy Risk Oracle Alignment (`alfars-risk`)
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_return_matrix(
+    t_rows: int, n_assets: int, *, seed: int = 20261211, scale_hetero: bool = False
+) -> np.ndarray:
+    """Explicitly labeled synthetic correlated return matrix for `alfars-risk` oracle tests."""
+    rng = np.random.default_rng(seed)
+    factors = rng.normal(0.0, 0.012, size=(t_rows, 2))
+    loadings = rng.normal(0.6, 0.35, size=(2, n_assets))
+    idio = rng.normal(0.0, 0.015, size=(t_rows, n_assets))
+    rets = factors @ loadings + idio
+    if scale_hetero:
+        # 10x volatility spread (100x variance ratio) mimicking bond vs. equity legs.
+        scales = np.geomspace(0.1, 1.0, n_assets)
+        rets = rets * scales[None, :]
+    return np.ascontiguousarray(rets, dtype=np.float64)
+
+
+@pytest.mark.parametrize(
+    ("method", "kwargs", "oracle_fn", "abs_tol"),
+    [
+        (
+            "ledoit_wolf",
+            {"min_obs": 5},
+            lambda r: risk_oracle.ledoit_wolf_pairwise_psd_oracle(r, min_obs=5),
+            1e-10,
+        ),
+        (
+            "ewma",
+            {"min_obs": 5, "halflife": 15.0, "diag_shrink": 0.15},
+            lambda r: risk_oracle.ewma_covariance_pairwise_psd_oracle(
+                r, min_obs=5, halflife=15.0, diag_shrink=0.15
+            ),
+            1e-10,
+        ),
+        (
+            "sample",
+            {"min_obs": 5},
+            lambda r: risk_oracle.sample_covariance_complete_case_oracle(r, min_obs=5),
+            1e-12,
+        ),
+        (
+            "diagonal",
+            {"min_obs": 5},
+            lambda r: risk_oracle.diagonal_covariance_masked_oracle(r, min_obs=5),
+            1e-12,
+        ),
+    ],
+)
+@pytest.mark.parametrize("shape", [(45, 6), (12, 16)])
+def test_estimate_covariance_matches_independent_pure_numpy_oracle(
+    method: str, kwargs: dict[str, object], oracle_fn, abs_tol: float, shape: tuple[int, int]
+) -> None:
+    t_rows, n_assets = shape
+    rets = _synthetic_return_matrix(t_rows, n_assets, seed=1000 + t_rows * 17 + n_assets)
+
+    actual = al.estimate_covariance(rets, method=method, **kwargs)
+    expected = oracle_fn(rets)
+
+    assert actual.shape == (n_assets, n_assets)
+    assert actual.dtype == np.float64
+    np.testing.assert_array_equal(actual, actual.T)
+    _assert_panel_matches(actual, expected, abs_tol=abs_tol)
+
+    if method in ("ledoit_wolf", "ewma"):
+        min_eig = float(np.min(np.linalg.eigvalsh(actual)))
+        assert min_eig > 0.0, f"{method} returned non-PD matrix: min_eig={min_eig:.3e}"
+
+
+def test_estimate_covariance_staggered_nan_masks_psd_and_error_rejection() -> None:
+    # 1. Staggered IPO listing NaN mask across all 4 methods
+    rets = _synthetic_return_matrix(40, 5, seed=202607, scale_hetero=True)
+    rets[:14, 3] = np.nan  # asset 3 listed late (26 finite rows)
+    rets[:20, 4] = np.nan  # asset 4 listed later (20 finite rows)
+    rets[25, 1] = np.nan  # interior missing return on mature asset 1
+
+    for method, kwargs, expected, tol in [
+        (
+            "ledoit_wolf",
+            {"min_obs": 10},
+            risk_oracle.ledoit_wolf_pairwise_psd_oracle(rets, min_obs=10),
+            1e-10,
+        ),
+        (
+            "ewma",
+            {"min_obs": 10, "halflife": 18.0, "diag_shrink": 0.25},
+            risk_oracle.ewma_covariance_pairwise_psd_oracle(
+                rets, min_obs=10, halflife=18.0, diag_shrink=0.25
+            ),
+            1e-10,
+        ),
+        (
+            "sample",
+            {"min_obs": 10},
+            risk_oracle.sample_covariance_complete_case_oracle(rets, min_obs=10),
+            1e-12,
+        ),
+        (
+            "diagonal",
+            {"min_obs": 10},
+            risk_oracle.diagonal_covariance_masked_oracle(rets, min_obs=10),
+            1e-12,
+        ),
+    ]:
+        actual = al.estimate_covariance(rets, method=method, **kwargs)
+        np.testing.assert_array_equal(actual, actual.T)
+        _assert_panel_matches(actual, expected, abs_tol=tol)
+
+    # 2. Variance-preserving EWMA diagonal shrinkage under 100x bond/equity variance ratio
+    ewma_0 = al.estimate_covariance(rets, method="ewma", min_obs=10, halflife=20.0, diag_shrink=0.0)
+    ewma_half = al.estimate_covariance(
+        rets, method="ewma", min_obs=10, halflife=20.0, diag_shrink=0.5
+    )
+    ewma_diag = al.estimate_covariance(
+        rets, method="ewma", min_obs=10, halflife=20.0, diag_shrink=1.0
+    )
+    np.testing.assert_allclose(np.diag(ewma_0), np.diag(ewma_diag), atol=1e-14, rtol=0.0)
+    np.testing.assert_allclose(np.diag(ewma_half), np.diag(ewma_diag), atol=1e-14, rtol=0.0)
+    off_mask = ~np.eye(5, dtype=bool)
+    np.testing.assert_allclose(ewma_diag[off_mask], 0.0, atol=1e-15)
+
+    # 3. Non-PSD staggered (+1, +1, -1) overlap block must be projected strictly PD
+    t_block = 30
+    wave = np.sin(np.linspace(0.0, 4.0 * np.pi, 10)) * 0.02
+    staggered = np.full((t_block, 3), np.nan, dtype=np.float64)
+    staggered[0:10, 0] = wave
+    staggered[0:10, 1] = wave
+    staggered[10:20, 1] = wave
+    staggered[10:20, 2] = wave
+    staggered[20:30, 0] = wave
+    staggered[20:30, 2] = -wave
+
+    for method, kwargs, expected in [
+        (
+            "ledoit_wolf",
+            {"min_obs": 10},
+            risk_oracle.ledoit_wolf_pairwise_psd_oracle(staggered, min_obs=10),
+        ),
+        (
+            "ewma",
+            {"min_obs": 10, "halflife": 15.0, "diag_shrink": 0.0},
+            risk_oracle.ewma_covariance_pairwise_psd_oracle(
+                staggered, min_obs=10, halflife=15.0, diag_shrink=0.0
+            ),
+        ),
+    ]:
+        actual = al.estimate_covariance(staggered, method=method, **kwargs)
+        np.testing.assert_array_equal(actual, actual.T)
+        assert float(np.min(np.linalg.eigvalsh(actual))) >= 1e-12 - 1e-15
+        _assert_panel_matches(actual, expected, abs_tol=1e-10)
+
+    # 4. Fail-closed error paths
+    with pytest.raises(ValueError, match="unknown covariance method"):
+        al.estimate_covariance(rets, method="bogus")
+    with pytest.raises(ValueError, match="2D"):
+        al.estimate_covariance(np.array([0.01, -0.01, 0.02]))
+    with pytest.raises(ValueError):
+        al.estimate_covariance(rets, method="ledoit_wolf", min_obs=100)
+    with pytest.raises(ValueError):
+        al.estimate_covariance(rets, method="ewma", halflife=-5.0)
+    with pytest.raises(ValueError):
+        al.estimate_covariance(rets, method="ewma", diag_shrink=1.5)
+
+
+@pytest.mark.parametrize(
+    ("cov_method", "cov_kwargs", "oracle_fn"),
+    [
+        (
+            "ledoit_wolf",
+            {},
+            lambda r: risk_oracle.ledoit_wolf_pairwise_psd_oracle(r, min_obs=12),
+        ),
+        (
+            "ewma",
+            {"cov_halflife": 20.0, "cov_diag_shrink": 0.15},
+            lambda r: risk_oracle.ewma_covariance_pairwise_psd_oracle(
+                r, min_obs=12, halflife=20.0, diag_shrink=0.15
+            ),
+        ),
+        (
+            "sample",
+            {},
+            lambda r: risk_oracle.sample_covariance_complete_case_oracle(r, min_obs=12),
+        ),
+        (
+            "diagonal",
+            {},
+            lambda r: risk_oracle.diagonal_covariance_masked_oracle(r, min_obs=12),
+        ),
+    ],
+)
+def test_book_spec_erc_and_risk_budget_match_risk_oracle(
+    tmp_path: Path, cov_method: str, cov_kwargs: dict[str, float], oracle_fn
+) -> None:
+    """Cross-check `BookSpec(solver='erc' | 'risk_budget')` ex-ante risk parity against pure-NumPy oracle."""
+    n_days, n_assets = 45, 6
+    parquet_path, start_date, end_date, close, _volume = _build_deterministic_panel(
+        tmp_path, n_days=n_days, n_assets=n_assets
+    )
+    lab = al.AlfarsLab.from_data_spec(
+        al.DataSpec(primary=al.TableSource(parquet_path)),
+        cutoff=end_date,
+        data_range=(start_date, end_date),
+    )
+    sig = lab.factor.eval("cs_zscore(close)")
+
+    lookback = 25
+    min_obs = 12
+
+    # 1. Equal Risk Contribution (ERC): every asset must hold 1/N ex-ante risk share under oracle Sigma
+    erc_spec = al.BookSpec(
+        solver="erc",
+        mode="long_only",
+        covariance=cov_method,
+        cov_lookback=lookback,
+        cov_min_obs=min_obs,
+        max_weight=1.0,
+        **cov_kwargs,
+    )
+    erc_res = lab.opt.optimize(sig, spec=erc_spec)
+    t_last = n_days - 1
+    assert erc_res.diagnostics["solver_status"][t_last] in ("solved", "almost_solved")
+
+    # Reconstruct exact strictly causal trailing simple returns [t_last - lookback : t_last]
+    # aligned in `erc_res.symbols` order.
+    sym_order = [int(s.split(".")[0]) - 600000 for s in erc_res.symbols]
+    close_ordered = close[:, sym_order]
+    simple_rets = np.full_like(close_ordered, np.nan)
+    simple_rets[1:] = close_ordered[1:] / close_ordered[:-1] - 1.0
+    prior_window = simple_rets[max(1, t_last - lookback) : t_last]
+
+    sigma_oracle = oracle_fn(prior_window)
+    sigma_rust = al.estimate_covariance(
+        prior_window,
+        method=cov_method,
+        min_obs=min_obs,
+        halflife=float(cov_kwargs.get("cov_halflife", 20.0)),
+        diag_shrink=float(cov_kwargs.get("cov_diag_shrink", 0.0)),
+    )
+    _assert_panel_matches(sigma_rust, sigma_oracle, abs_tol=1e-10)
+
+    w_erc = np.asarray(erc_res.values[t_last], dtype=np.float64)
+    assert abs(float(np.sum(w_erc)) - 1.0) <= 1e-6
+    assert np.all(w_erc > 0.0)
+    rc_erc = risk_oracle.risk_contributions_oracle(sigma_oracle, w_erc)
+    mrc_erc = risk_oracle.marginal_risk_contribution_oracle(sigma_oracle, w_erc)
+    vol_erc = risk_oracle.portfolio_vol_oracle(sigma_oracle, w_erc)
+    assert abs(float(np.dot(w_erc, mrc_erc)) - vol_erc) <= 1e-12
+    assert abs(float(np.sum(rc_erc)) - 1.0) <= 1e-12
+    np.testing.assert_allclose(rc_erc, np.full(n_assets, 1.0 / n_assets), atol=1e-4)
+
+    # 2. Custom Risk Budgets on EWMA / Ledoit-Wolf
+    if cov_method in ("ledoit_wolf", "ewma"):
+        target_budgets = np.array([0.30, 0.25, 0.15, 0.12, 0.10, 0.08], dtype=np.float64)
+        rb_spec = al.BookSpec(
+            solver="risk_budget",
+            mode="long_only",
+            covariance=cov_method,
+            cov_lookback=lookback,
+            cov_min_obs=min_obs,
+            max_weight=1.0,
+            risk_budgets=target_budgets.tolist(),
+            **cov_kwargs,
+        )
+        rb_res = lab.opt.optimize(sig, spec=rb_spec)
+        assert rb_res.diagnostics["solver_status"][t_last] in ("solved", "almost_solved")
+        w_rb = np.asarray(rb_res.values[t_last], dtype=np.float64)
+        rc_rb = risk_oracle.risk_contributions_oracle(sigma_oracle, w_rb)
+        np.testing.assert_allclose(rc_rb, target_budgets, atol=1e-4)
+
+
+def test_pure_numpy_risk_oracle_spectral_winsorize_and_dynamic_k_neutralize() -> None:
+    """Verify pure-NumPy risk oracle spectral, winsorization, dense LW, and thin-QR neutralization anchors."""
+    # 1. Dense LW outer-product oracle matches closed-form shrinkage invariants
+    rets = _synthetic_return_matrix(40, 6, seed=9090)
+    sigma_lw, alpha_lw = risk_oracle.ledoit_wolf_dense_oracle(rets)
+    assert 0.0 <= alpha_lw <= 1.0
+    np.testing.assert_array_equal(sigma_lw, sigma_lw.T)
+    assert float(np.min(np.linalg.eigvalsh(sigma_lw))) > 0.0
+
+    # 2. Equicorrelated effective rank exact closed form: k / (1 + (k - 1) * rho^2)
+    k = 6
+    for rho in (0.0, 0.35, 0.8, 1.0):
+        c = np.full((k, k), rho, dtype=np.float64)
+        np.fill_diagonal(c, 1.0)
+        expected_neff = k / (1.0 + (k - 1) * rho * rho)
+        assert abs(risk_oracle.effective_rank_eigen_oracle(c) - expected_neff) <= 1e-12
+
+    # 3. Spectral PSD projection, condition number, and variance-preserving off-diagonal shrink
+    indef = np.array([[1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]], dtype=np.float64)
+    psd = risk_oracle.project_psd_oracle(indef, abs_floor=1e-4, rel_floor=0.0)
+    assert float(np.min(np.linalg.eigvalsh(psd))) >= 1e-4 - 1e-12
+    assert risk_oracle.condition_number_oracle(np.diag([10.0, 0.5])) == pytest.approx(20.0, abs=1e-12)
+    assert risk_oracle.condition_number_oracle(np.diag([1.0, 0.0, 0.0])) is None
+    assert risk_oracle.condition_number_oracle(np.zeros((3, 3))) is None
+    shrunk = risk_oracle.shrink_off_diagonal_oracle(sigma_lw, 0.4)
+    np.testing.assert_array_equal(np.diag(shrunk), np.diag(sigma_lw))
+
+    # 4. Discrete lower/higher order-statistic winsorization + ddof=1 z-score
+    raw = np.array([-100.0, 1.0, 2.0, 3.0, 100.0], dtype=np.float64)
+    assert risk_oracle.winsorize_bounds_oracle(raw, 0.25) == (1.0, 3.0)
+    z = risk_oracle.winsorize_and_standardize_oracle(raw, winsorize_quantile=0.25, standardize=True)
+    assert abs(float(np.mean(z))) <= 1e-12
+    assert abs(float(np.std(z, ddof=1)) - 1.0) <= 1e-12
+    assert abs(z[0] - z[1]) <= 1e-14 and abs(z[4] - z[3]) <= 1e-14
+
+    # 5. Dynamic K-factor thin-QR pure-style neutralization (Barra WLS + uniform OLS for K in {2, 4, 7})
+    rng = np.random.default_rng(4242)
+    n_assets = 28
+    industries = [f"IND_{i % 4}" for i in range(n_assets)]
+    raw_log_cap = rng.normal(22.0, 1.2, size=n_assets)
+    for k_styles in (2, 4, 7):
+        styles = rng.normal(0.0, 1.0, size=(n_assets, k_styles))
+        for cap_arg in (raw_log_cap, None):
+            res = risk_oracle.pure_style_portfolios_oracle(
+                styles, industries, raw_log_cap=cap_arg
+            )
+            assert res.weights.shape == (n_assets, k_styles)
+            np.testing.assert_allclose(res.style_exposures, np.eye(k_styles), atol=1e-10)
+            np.testing.assert_allclose(res.industry_exposures, 0.0, atol=1e-10)
+            np.testing.assert_allclose(res.net_weights, 0.0, atol=1e-10)
+            assert abs(float(np.sum(res.regression_weights)) - 1.0) <= 1e-14
+            if cap_arg is None:
+                np.testing.assert_allclose(res.regression_weights, 1.0 / n_assets, atol=1e-14)

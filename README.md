@@ -151,7 +151,7 @@ See [`py-alfars/benches/README.md`](py-alfars/benches/README.md) to reproduce al
 
 ## Architecture
 
-`alfa.rs` is structured as a pure virtual **21-crate Cargo workspace** (`crates/*`, `L0` → `L4`) paired with a dedicated `py-alfars/` Python subproject (see [ADR-005](docs/developer/decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md) through [ADR-011](docs/developer/decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md)), isolating heavy dependencies (`lightgbm3`, `clarabel`, `pyo3`, `axum`, `cudarc`) to their owning crates and enforcing layer boundaries mechanically via [`tools/check_policy.py`](tools/check_policy.py).
+`alfa.rs` is structured as a pure virtual **21-crate Cargo workspace** (`crates/*`, `L0` → `L4`) paired with a dedicated `py-alfars/` Python subproject (see [ADR-005](docs/developer/decisions/ADR-005-virtual-workspace-and-py-alfars-layout.md) through [ADR-012](docs/developer/decisions/ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md)), isolating heavy dependencies (`lightgbm3`, `clarabel`, `pyo3`, `axum`, `cudarc`) to their owning crates and enforcing layer boundaries mechanically via [`tools/check_policy.py`](tools/check_policy.py).
 
 <details>
 <summary><b>Workspace DAG &amp; repository layout</b></summary>
@@ -161,7 +161,7 @@ flowchart TB
     L4["L4 Surfaces<br/>alfars · alfars-py (PyO3/NumPy) · alfars-server (Axum) · alfars-cli"]
     L3["L3 Vertical Workflows & Governance<br/>alfars-lab (AlfarsLab · Epoch Guard · Pure-Rust PipelineRunner · Scheduler) · alfars-warehouse (Passive Registry) · alfars-distributed · alfars-audit · alfars-mine (GPU sim)"]
     L2A["L2 Compute & Models (Zero Audit Deps)<br/>alfars-expr (AST/DAG · Exact Kernels) · alfars-strat (Zero-L1 Linear WF · Online Experts · Isolated LightGBM) · alfars-diag"]
-    L2B["L2 Allocation & Execution (Zero Audit Deps)<br/>alfars-risk → alfars-book (Clarabel · KKT · ERC) → alfars-portfolio → alfars-executor (T+1 · LOB · GPU)"]
+    L2B["L2 Allocation & Execution (Zero Audit Deps)<br/>alfars-risk (Zero-L1 O(TN) LW · Spectral · Attribution · Styles) → alfars-book (Clarabel · KKT · ERC) → alfars-portfolio → alfars-executor (T+1 · LOB · GPU)"]
     L1["L1 Physical IO & Data (2 Independent Siblings)<br/>alfars-data (Native Arrow/Parquet/PIT · Zero DataFusion) · alfars-persistence (OS Atomic FS · Exclusive LZ4 · CAS Sweep · WAL)"]
     L0["L0 Foundation (3 Strict Crates · Zero Heavy Deps)<br/>alfars-core (Calendars · Codec · IDs · Provenance) · alfars-contracts (Domain DTOs & Views) · alfars-finmath (Scalar Pricing · Exclusive libm)"]
 
@@ -237,8 +237,8 @@ make bench   # Reproducible Python-vs-Rust benchmark
 `alfa.rs` is built under a transparent **human-in-the-loop (carbon-silicon)** workflow codified in [`AGENTS.md`](AGENTS.md) and [`docs/developer/architecture/engineering-workflow.md`](docs/developer/architecture/engineering-workflow.md): humans define financial invariants, crate boundaries, and independent mathematical oracles; standard toolchains (`rustfmt`, `clippy`, `cargo-deny`, `ruff`, `pytest`) handle formatting, linting, and advisories, while a minimal [`tools/check_policy.py`](tools/check_policy.py) guards crate layering, `unsafe` allowlists, diff regressions, and OSS hygiene.
 
 Active Phase 2 priorities:
-- Expanding human-authored pure-Python reference oracles (`tests/oracles/`) across PIT joins, Ledoit-Wolf + WLS neutralization, CVXPY/SciPy QP solving, and T+1 execution.
-- Architectural decomposition across **21 crates** (`ADR-006`–`ADR-011`) has completed L0 (`alfars-core`, `alfars-contracts`, `alfars-finmath`), L1 (`alfars-data ⊥ alfars-persistence`), and L2 Depth 0–1 (`alfars-expr` and zero-L1 `alfars-strat` with independent `walk_forward_oracle.py`, `6/21` crates locked in `[strict_lint_ratchet]`, and `0` `DEBT` `unsafe`); ongoing work advances Route B across `alfars-risk → alfars-book → alfars-portfolio → alfars-executor → alfars-diag` while profiling `DataSpec` panel-build latency.
+- Expanding human-authored pure-Python reference oracles (`tests/oracles/`) across PIT joins, CVXPY/SciPy QP solving, and T+1 execution (building on active `classic_factors_oracle.py`, `finmath_oracle.py`, `walk_forward_oracle.py`, and pure-NumPy `cov_and_neutralize_oracle.py`).
+- Architectural decomposition across **21 crates** (`ADR-006`–`ADR-012`) has completed L0 (`alfars-core`, `alfars-contracts`, `alfars-finmath`), L1 (`alfars-data ⊥ alfars-persistence`), and L2 Depth 0–1 (`alfars-expr`, zero-L1 `alfars-strat` with `walk_forward_oracle.py`, and zero-L1 `alfars-risk` with `4 prod / 0 dev` deps, configurable style engine, `alfars.estimate_covariance`, and pure-NumPy `cov_and_neutralize_oracle.py`; `7/21` crates locked in `[strict_lint_ratchet]`, `0` `DEBT` `unsafe`); ongoing work advances Route B across `alfars-book → alfars-portfolio → alfars-executor → alfars-diag` while profiling `DataSpec` panel-build latency.
 
 > **Disclaimer**: Provided strictly for quantitative infrastructure engineering, academic research, and educational purposes. Nothing in this repository constitutes investment advice or trading recommendations.
 

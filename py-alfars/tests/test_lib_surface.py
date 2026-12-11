@@ -70,6 +70,30 @@ def _pyi_declared_classes() -> set[str]:
     }
 
 
+def _pyi_declared_functions() -> dict[str, list[tuple[str, str, bool]]]:
+    tree = ast.parse((PY_ROOT / "alfars" / "__init__.pyi").read_text(encoding="utf-8"))
+    out: dict[str, list[tuple[str, str, bool]]] = {}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name.startswith(
+            "_"
+        ):
+            continue
+        args = node.args
+        pos_args = list(args.posonlyargs) + list(args.args)
+        first_default = len(pos_args) - len(args.defaults)
+        params: list[tuple[str, str, bool]] = [
+            (a.arg, "pos", idx >= first_default) for idx, a in enumerate(pos_args)
+        ]
+        if args.vararg:
+            params.append((args.vararg.arg, "vararg", False))
+        for a, d in zip(args.kwonlyargs, args.kw_defaults, strict=True):
+            params.append((a.arg, "kwonly", d is not None))
+        if args.kwarg:
+            params.append((args.kwarg.arg, "kwarg", False))
+        out[node.name] = params
+    return out
+
+
 def _pyi_classes() -> set[str]:
     return _pyi_declared_classes() - _SUGAR_STUB_CLASSES
 
@@ -120,6 +144,15 @@ def _registered_pyclasses() -> set[str]:
     return {public_by_rust[rust_type] for rust_type in rust_types}
 
 
+def _registered_pyfunctions() -> set[str]:
+    source = (REPO_ROOT / "crates" / "alfars-py" / "src" / "lib.rs").read_text(encoding="utf-8")
+    return {
+        name
+        for name in re.findall(r"m\.add_function\(wrap_pyfunction!\((?:\w+::)*(\w+),\s*m\)\?\)\?;", source)
+        if not name.startswith("_")
+    }
+
+
 def _core_classes() -> set[str]:
     import alfars._core as core
 
@@ -144,14 +177,15 @@ def test_three_place_sync():
     import alfars._core as core_module
 
     classes = _registered_pyclasses()
+    functions = _registered_pyfunctions()
     core = _core_classes()
     imported = _direct_core_imports()
     exported = set(al.__all__)
-    pyi = _pyi_declared_classes()
+    pyi = _pyi_declared_classes() | set(_pyi_declared_functions().keys())
     pyi_all_list = _pyi_all_list()
     pyi_all = set(pyi_all_list)
 
-    assert core == classes | _EXTENSION_EXCEPTIONS
+    assert core == classes | functions | _EXTENSION_EXCEPTIONS
     assert not _PYTHON_SUGAR_EXPORTS
     assert imported == core
     assert exported == imported | _PYTHON_SUGAR_EXPORTS
@@ -179,12 +213,13 @@ def test_three_place_sync():
         f"version drift: Cargo.toml={cargo_ver} (PEP440={cargo_pep440}), "
         f"pyproject.toml={pyproject_ver}, alfars.__version__={al.__version__}"
     )
-    assert (len(classes), len(imported), len(exported), len(pyi), len(core)) == (
+    assert (len(classes), len(functions), len(imported), len(exported), len(pyi), len(core)) == (
         156,
-        158,
-        158,
-        167,
-        158,
+        1,
+        159,
+        159,
+        168,
+        159,
     )
     assert _B23_PUBLIC_NAMES <= classes & imported & exported & pyi
     assert _B24_PUBLIC_NAMES <= classes & imported & exported & pyi
@@ -423,6 +458,21 @@ def test_stub_member_and_signature_sync():
             )
             if rt_params != pyi_params:
                 sig_mismatches.append(f"{cls_name}.{name}: pyi={pyi_params} rt={rt_params}")
+
+    # 4. Check top-level public functions in .pyi match compiled _core signatures.
+    for fn_name, pyi_params in sorted(_pyi_declared_functions().items()):
+        if not hasattr(core_module, fn_name):
+            extra_in_pyi.append(fn_name)
+            continue
+        rt_fn = getattr(core_module, fn_name)
+        try:
+            sig = inspect.signature(rt_fn)
+        except (ValueError, TypeError):
+            uninspectable.append(fn_name)
+            continue
+        rt_params = _sig_param_specs(sig, strip_self=False)
+        if rt_params != pyi_params:
+            sig_mismatches.append(f"{fn_name}: pyi={pyi_params} rt={rt_params}")
 
     assert not missing_in_pyi, f"Runtime members missing from __init__.pyi: {missing_in_pyi}"
     assert not extra_in_pyi, f"Stale members in __init__.pyi: {extra_in_pyi}"

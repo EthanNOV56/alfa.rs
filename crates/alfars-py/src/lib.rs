@@ -77,6 +77,7 @@ use opt::{
     PyDailyStyleDeclaration, PyDailyStyleReport, PyExposurePreprocessDeclaration,
     PyLedoitWolfDeclaration, PyNeutralConstraintDeclaration, PyNeutralObjectiveDeclaration,
     PyOptComparison, PyOptPreparation, PyOptRun, PyOptimizeConfig, PyPureStylePortfolioReport,
+    estimate_covariance,
 };
 use opt_spec::{PyBookSpec, PyOptResult};
 use pipeline::{
@@ -274,6 +275,7 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("LookaheadError", py.get_type::<LookaheadError>())?;
     m.add_function(wrap_pyfunction!(_resolve_source_files, m)?)?;
     m.add_function(wrap_pyfunction!(_normalize_date, m)?)?;
+    m.add_function(wrap_pyfunction!(estimate_covariance, m)?)?;
     Ok(())
 }
 

@@ -17,7 +17,7 @@ Append-only timeline of durable records explaining **why** non-trivial trade-off
 | [ADR-009](ADR-009-l1-control-plane-persistence-decomposition.md) | First-Principles L1 Control-Plane Persistence Decomposition (`alfars-persistence`, Physical Sweep, WAL & Exclusive `lz4`), Cross-Workspace OS FS Convergence & Legacy Quarantine | Accepted / Implemented (Stages 1–4 Complete) |
 | [ADR-010](ADR-010-l2-pure-compute-expression-plane-decomposition.md) | First-Principles L2 Pure-Compute Expression Plane (`alfars-expr`) Decomposition, Numerical Engine Convergence & Legacy Quarantine | Accepted / Implemented (Stages 1–3 Complete) |
 | [ADR-011](ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md) | First-Principles L2 Pure-Compute Alpha Modeling Plane (`alfars-strat`) Decomposition, Zero-L1 Decoupling & Legacy Quarantine | Accepted / Implemented (Stages 1–3 Complete) |
-| [ADR-012](ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md) | First-Principles L2 Pure-Compute Risk Modeling Plane (`alfars-risk`) Decomposition, Zero-L1 Exit, Configurable Style Engine & Legacy Quarantine | Accepted (Phase 0A — Implementation Pending) |
+| [ADR-012](ADR-012-l2-pure-compute-risk-modeling-plane-decomposition.md) | First-Principles L2 Pure-Compute Risk Modeling Plane (`alfars-risk`) Decomposition, Zero-L1 Exit, Configurable Style Engine & Legacy Quarantine | Accepted / Implemented (Stages 1–3 Complete) |
 
 ## Format
 

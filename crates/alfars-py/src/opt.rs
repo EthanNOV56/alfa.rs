@@ -1,15 +1,181 @@
 use std::sync::Arc;
 
+use alfars_core::time::MarketTz;
 use ndarray::Array2;
-use numpy::{IntoPyArray, PyArray2};
+use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDate, PyDateTime};
+use pyo3::types::{PyDate, PyDateTime, PyDict, PyModule};
 
 use super::portfolio::{PyBook, PyBookInner};
 use super::tasks::PyTaskSpec;
 
 use super::conversions::*;
+
+fn parse_market_tz(raw: &str) -> PyResult<MarketTz> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "asia/shanghai" | "asia_shanghai" => return Ok(MarketTz::AsiaShanghai),
+        "utc" | "z" => return Ok(MarketTz::Utc),
+        _ => {}
+    }
+    let offset_part = trimmed
+        .strip_prefix("UTC")
+        .or_else(|| trimmed.strip_prefix("utc"))
+        .unwrap_or(trimmed);
+    let (sign, rest) = if let Some(rest) = offset_part.strip_prefix('+') {
+        (1_i32, rest)
+    } else if let Some(rest) = offset_part.strip_prefix('-') {
+        (-1_i32, rest)
+    } else {
+        return Err(PyValueError::new_err(format!(
+            "invalid market_tz {raw:?}: expected 'Asia/Shanghai', 'UTC', or fixed offset '±HH:MM'"
+        )));
+    };
+    let Some((hh_str, mm_str)) = rest.split_once(':') else {
+        return Err(PyValueError::new_err(format!(
+            "invalid market_tz {raw:?}: expected fixed offset '±HH:MM'"
+        )));
+    };
+    if hh_str.len() != 2
+        || mm_str.len() != 2
+        || !hh_str.bytes().all(|b| b.is_ascii_digit())
+        || !mm_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(PyValueError::new_err(format!(
+            "invalid market_tz {raw:?}: expected fixed offset '±HH:MM'"
+        )));
+    }
+    let hours: i32 = hh_str
+        .parse()
+        .map_err(|_| PyValueError::new_err(format!("invalid market_tz hours in {raw:?}")))?;
+    let minutes: i32 = mm_str
+        .parse()
+        .map_err(|_| PyValueError::new_err(format!("invalid market_tz minutes in {raw:?}")))?;
+    if minutes >= 60 {
+        return Err(PyValueError::new_err(format!(
+            "invalid market_tz {raw:?}: minutes must be < 60"
+        )));
+    }
+    let total_minutes = sign * (hours * 60 + minutes);
+    let tz = MarketTz::FixedOffsetMinutes(total_minutes);
+    tz.offset_seconds()
+        .map_err(|e| PyValueError::new_err(format!("invalid market_tz {raw:?}: {e}")))?;
+    Ok(tz)
+}
+
+fn format_market_tz(tz: MarketTz) -> String {
+    match tz {
+        MarketTz::AsiaShanghai => "Asia/Shanghai".to_string(),
+        MarketTz::Utc => "UTC".to_string(),
+        MarketTz::FixedOffsetMinutes(total_minutes) => {
+            let sign = if total_minutes < 0 { '-' } else { '+' };
+            let abs = total_minutes.unsigned_abs();
+            format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
+        }
+    }
+}
+
+fn py_bool(value: bool) -> &'static str {
+    if value { "True" } else { "False" }
+}
+
+fn py_opt_f64(value: Option<f64>) -> String {
+    match value {
+        Some(v) => format!("{v}"),
+        None => "None".to_string(),
+    }
+}
+
+fn risk_err_to_py(err: alfars_risk::RiskError) -> PyErr {
+    match err {
+        alfars_risk::RiskError::InvalidInput(msg) => PyValueError::new_err(msg),
+        alfars_risk::RiskError::ComputationFailed(msg) => PyRuntimeError::new_err(msg),
+    }
+}
+
+/// Estimate an `(N, N)` symmetric covariance matrix from a 2D `(T, N)` float64 return matrix.
+///
+/// Supported methods:
+/// - `"ledoit_wolf"`: pairwise-complete Ledoit-Wolf shrinkage toward scaled identity with PSD floor.
+/// - `"ewma"`: causal pairwise-complete EWMA covariance with variance-preserving diagonal shrinkage and PSD floor.
+/// - `"sample"`: complete-case unbiased sample covariance (`ddof=1`).
+/// - `"diagonal"`: masked per-asset unbiased sample variance (`ddof=1`) expanded to a diagonal matrix.
+#[pyfunction]
+#[pyo3(signature = (returns, method = "ledoit_wolf", min_obs = 2, halflife = 20.0, diag_shrink = 0.0))]
+pub fn estimate_covariance<'py>(
+    py: Python<'py>,
+    returns: &Bound<'py, PyAny>,
+    method: &str,
+    min_obs: usize,
+    halflife: f64,
+    diag_shrink: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let arr: PyReadonlyArray2<f64> = if let Ok(direct) = returns.extract::<PyReadonlyArray2<f64>>()
+    {
+        direct
+    } else {
+        let np = PyModule::import(py, "numpy")?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("dtype", np.getattr("float64")?)?;
+        let converted = np.call_method("asarray", (returns,), Some(&kwargs))?;
+        let ndim: usize = converted.getattr("ndim")?.extract()?;
+        if ndim != 2 {
+            return Err(PyValueError::new_err(format!(
+                "returns must be a 2D (T, N) float64 array, got {ndim}D"
+            )));
+        }
+        converted.extract::<PyReadonlyArray2<f64>>().map_err(|_| {
+            PyValueError::new_err("returns must be convertible to a 2D float64 NumPy array")
+        })?
+    };
+
+    let view = arr.as_array();
+    let (t_rows, n_assets) = view.dim();
+    let mut flat = Vec::with_capacity(t_rows.saturating_mul(n_assets));
+    for row in view.rows() {
+        flat.extend(row.iter().copied());
+    }
+
+    let cov = match method {
+        "ledoit_wolf" => {
+            alfars_risk::cov::dense::ledoit_wolf_pairwise_psd(&flat, t_rows, n_assets, min_obs)
+                .map_err(risk_err_to_py)?
+        }
+        "diagonal" => {
+            let vars =
+                alfars_risk::cov::dense::diagonal_variance_masked(&flat, t_rows, n_assets, min_obs)
+                    .map_err(risk_err_to_py)?;
+            alfars_risk::cov::masked::expand_to_dense(
+                alfars_risk::cov::masked::MaskedCovarianceEstimate::Diagonal(vars),
+                n_assets,
+            )
+            .map_err(risk_err_to_py)?
+        }
+        "sample" => alfars_risk::cov::dense::sample_covariance_complete_case(
+            &flat, t_rows, n_assets, min_obs,
+        )
+        .map_err(risk_err_to_py)?,
+        "ewma" => alfars_risk::cov::dense::ewma_covariance_pairwise_psd(
+            &flat,
+            t_rows,
+            n_assets,
+            min_obs,
+            halflife,
+            diag_shrink,
+        )
+        .map_err(risk_err_to_py)?,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown covariance method {other:?} (expected 'ledoit_wolf', 'diagonal', 'sample', or 'ewma')"
+            )));
+        }
+    };
+
+    Ok(Array2::from_shape_vec((n_assets, n_assets), cov)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+        .into_pyarray(py))
+}
 
 // ---------------------------------------------------------------------------
 // CR-083 typed neutral Opt projection.
@@ -27,19 +193,12 @@ impl PyExposurePreprocessDeclaration {
     #[new]
     #[pyo3(signature = (winsorize_quantile=None, standardize=false))]
     fn new(winsorize_quantile: Option<f64>, standardize: bool) -> PyResult<Self> {
-        if winsorize_quantile
-            .is_some_and(|value| !value.is_finite() || value <= 0.0 || value >= 0.5)
-        {
-            return Err(PyValueError::new_err(
-                "winsorize_quantile must be finite and lie in (0, 0.5)",
-            ));
-        }
-        Ok(Self {
-            inner: alfars_risk::ExposurePreprocessDeclaration {
-                winsorize_quantile,
-                standardize,
-            },
-        })
+        let inner = alfars_risk::ExposurePreprocessDeclaration {
+            winsorize_quantile,
+            standardize,
+        };
+        inner.validate().map_err(risk_err_to_py)?;
+        Ok(Self { inner })
     }
 
     #[getter]
@@ -49,6 +208,13 @@ impl PyExposurePreprocessDeclaration {
     #[getter]
     fn standardize(&self) -> bool {
         self.inner.standardize
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "ExposurePreprocessDeclaration(winsorize_quantile={}, standardize={})",
+            py_opt_f64(self.inner.winsorize_quantile),
+            py_bool(self.inner.standardize),
+        )
     }
 }
 
@@ -133,13 +299,13 @@ pub struct PyLedoitWolfDeclaration {
 #[pymethods]
 impl PyLedoitWolfDeclaration {
     #[new]
-    fn new(lookback_sessions: usize, minimum_observations: usize) -> Self {
-        Self {
-            inner: alfars_risk::LedoitWolfDeclaration {
-                lookback_sessions,
-                minimum_observations,
-            },
-        }
+    fn new(lookback_sessions: usize, minimum_observations: usize) -> PyResult<Self> {
+        let inner = alfars_risk::LedoitWolfDeclaration {
+            lookback_sessions,
+            minimum_observations,
+        };
+        inner.validate().map_err(risk_err_to_py)?;
+        Ok(Self { inner })
     }
     #[getter]
     fn lookback_sessions(&self) -> usize {
@@ -148,6 +314,12 @@ impl PyLedoitWolfDeclaration {
     #[getter]
     fn minimum_observations(&self) -> usize {
         self.inner.minimum_observations
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "LedoitWolfDeclaration(lookback_sessions={}, minimum_observations={})",
+            self.inner.lookback_sessions, self.inner.minimum_observations,
+        )
     }
 }
 
@@ -256,7 +428,10 @@ pub struct PyOptimizeConfig {
 #[pymethods]
 impl PyOptimizeConfig {
     #[new]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor maps directly onto all OptRunRequest fields"
+    )]
     #[pyo3(signature = (strat_fingerprint, rebalance_at, previous_run_id, universe_name, return_dataset_name, style_set, covariance, objective, solver, constraints, max_task_allocation_bytes))]
     fn new(
         strat_fingerprint: String,
@@ -325,7 +500,7 @@ impl PyOptimizeConfig {
     }
 }
 
-/// Seven-factor A-share Barra daily style calculation parameters.
+/// Configurable cross-sectional daily style calculation parameters (defaults to the AsiaBarra7 preset).
 #[pyclass(name = "DailyStyleDeclaration", from_py_object)]
 #[derive(Clone)]
 pub struct PyDailyStyleDeclaration {
@@ -335,12 +510,15 @@ pub struct PyDailyStyleDeclaration {
 #[pymethods]
 impl PyDailyStyleDeclaration {
     #[new]
-    // CR-148 preserves the existing keyword arguments and adds explicit context.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword constructor exposes the full DailyStyleDeclaration configuration surface"
+    )]
     #[pyo3(signature = (*, beta_lookback_sessions=252, beta_minimum_observations=50,
         momentum_lookback_sessions=252, momentum_skip_sessions=21, liquidity_sessions=21,
         winsorize_quantile=Some(0.01), verified_suspensions=false, suspension_warmup_sessions=0,
-        estimate_ipo_momentum=false, clip_suspended_zero_liquidity=false))]
+        estimate_ipo_momentum=false, clip_suspended_zero_liquidity=false,
+        descriptors=None, market_tz=None))]
     fn new(
         beta_lookback_sessions: usize,
         beta_minimum_observations: usize,
@@ -352,7 +530,20 @@ impl PyDailyStyleDeclaration {
         suspension_warmup_sessions: usize,
         estimate_ipo_momentum: bool,
         clip_suspended_zero_liquidity: bool,
+        descriptors: Option<Vec<String>>,
+        market_tz: Option<String>,
     ) -> PyResult<Self> {
+        let parsed_descriptors = match descriptors {
+            None => alfars_risk::StyleModelPreset::AsiaBarra7.descriptors(),
+            Some(names) => names
+                .iter()
+                .map(|raw| alfars_risk::StyleDescriptorKind::parse(raw).map_err(risk_err_to_py))
+                .collect::<PyResult<Vec<_>>>()?,
+        };
+        let parsed_market_tz = match market_tz {
+            None => alfars_risk::StyleModelPreset::AsiaBarra7.market_tz(),
+            Some(raw) => parse_market_tz(&raw)?,
+        };
         let inner = alfars_risk::DailyStyleDeclaration {
             beta_lookback_sessions,
             beta_minimum_observations,
@@ -364,12 +555,11 @@ impl PyDailyStyleDeclaration {
             suspension_warmup_sessions,
             estimate_ipo_momentum,
             clip_suspended_zero_liquidity,
-            descriptors: alfars_risk::StyleModelPreset::AsiaBarra7.descriptors(),
-            market_tz: alfars_risk::StyleModelPreset::AsiaBarra7.market_tz(),
+            descriptors: parsed_descriptors,
+            market_tz: parsed_market_tz,
         };
-        inner
-            .history_sessions()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        inner.validate().map_err(risk_err_to_py)?;
+        inner.history_sessions().map_err(risk_err_to_py)?;
         Ok(Self { inner })
     }
     #[getter]
@@ -412,9 +602,40 @@ impl PyDailyStyleDeclaration {
     fn clip_suspended_zero_liquidity(&self) -> bool {
         self.inner.clip_suspended_zero_liquidity
     }
+    #[getter]
+    fn descriptors(&self) -> Vec<String> {
+        self.inner
+            .descriptors
+            .iter()
+            .map(|d| d.as_str().to_string())
+            .collect()
+    }
+    #[getter]
+    fn market_tz(&self) -> String {
+        format_market_tz(self.inner.market_tz)
+    }
+    fn __repr__(&self) -> String {
+        let names = self
+            .inner
+            .descriptors
+            .iter()
+            .map(|d| format!("'{}'", d.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "DailyStyleDeclaration(descriptors=[{names}], market_tz='{}', beta_lookback_sessions={}, beta_minimum_observations={}, momentum_lookback_sessions={}, momentum_skip_sessions={}, liquidity_sessions={}, winsorize_quantile={})",
+            format_market_tz(self.inner.market_tz),
+            self.inner.beta_lookback_sessions,
+            self.inner.beta_minimum_observations,
+            self.inner.momentum_lookback_sessions,
+            self.inner.momentum_skip_sessions,
+            self.inner.liquidity_sessions,
+            py_opt_f64(self.inner.winsorize_quantile),
+        )
+    }
 }
 
-/// Daily seven-factor A-share style exposure report for a single rebalance date.
+/// Cross-sectional daily style exposure report for a single rebalance date.
 #[pyclass(name = "DailyStyleReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyDailyStyleReport {
@@ -445,6 +666,7 @@ impl PyDailyStyleReport {
     }
     #[getter]
     fn raw_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let k = self.inner.style_names().len();
         let values = self
             .inner
             .raw_values()
@@ -452,13 +674,14 @@ impl PyDailyStyleReport {
             .map(|v| v.unwrap_or(f64::NAN))
             .collect();
         Ok(
-            Array2::from_shape_vec((self.inner.asset_keys().len(), 7), values)
+            Array2::from_shape_vec((self.inner.asset_keys().len(), k), values)
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
                 .into_pyarray(py),
         )
     }
     #[getter]
     fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let k = self.inner.style_names().len();
         let values = self
             .inner
             .values()
@@ -466,25 +689,28 @@ impl PyDailyStyleReport {
             .map(|v| v.unwrap_or(f64::NAN))
             .collect();
         Ok(
-            Array2::from_shape_vec((self.inner.asset_keys().len(), 7), values)
+            Array2::from_shape_vec((self.inner.asset_keys().len(), k), values)
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
                 .into_pyarray(py),
         )
     }
     #[getter]
     fn missing_reasons(&self) -> Vec<Vec<Option<String>>> {
+        let k = self.inner.style_names().len();
+        if k == 0 {
+            return Vec::new();
+        }
         self.inner
             .missing_reasons()
-            .as_chunks::<7>()
-            .0
-            .iter()
+            .chunks_exact(k)
             .map(|r| r.iter().map(|v| v.map(|v| format!("{v:?}"))).collect())
             .collect()
     }
     #[getter]
     fn observation_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<usize>>> {
+        let k = self.inner.style_names().len();
         Ok(Array2::from_shape_vec(
-            (self.inner.asset_keys().len(), 7),
+            (self.inner.asset_keys().len(), k),
             self.inner.observation_counts().to_vec(),
         )
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
@@ -495,8 +721,9 @@ impl PyDailyStyleReport {
         &self,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyArray2<usize>>> {
+        let k = self.inner.style_names().len();
         Ok(Array2::from_shape_vec(
-            (self.inner.asset_keys().len(), 7),
+            (self.inner.asset_keys().len(), k),
             self.inner.suspension_derived_counts().to_vec(),
         )
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
@@ -507,8 +734,9 @@ impl PyDailyStyleReport {
         &self,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyArray2<usize>>> {
+        let k = self.inner.style_names().len();
         Ok(Array2::from_shape_vec(
-            (self.inner.asset_keys().len(), 7),
+            (self.inner.asset_keys().len(), k),
             self.inner.market_estimated_return_counts().to_vec(),
         )
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
@@ -535,6 +763,16 @@ impl PyDailyStyleReport {
     #[getter]
     fn estimated_allocation_bytes(&self) -> usize {
         self.inner.estimated_allocation_bytes()
+    }
+    fn __repr__(&self) -> String {
+        let fp = self.inner.fingerprint();
+        let short_fp = &fp[..fp.len().min(12)];
+        format!(
+            "DailyStyleReport(n_assets={}, n_styles={}, observation_end='{}', fingerprint='{short_fp}')",
+            self.inner.asset_keys().len(),
+            self.inner.style_names().len(),
+            fmt_trading_day(&self.inner.observation_end()),
+        )
     }
 }
 
@@ -567,8 +805,9 @@ impl PyPureStylePortfolioReport {
     }
     #[getter]
     fn weights<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let k = self.inner.styles().style_names().len();
         Ok(Array2::from_shape_vec(
-            (self.inner.styles().asset_keys().len(), 7),
+            (self.inner.styles().asset_keys().len(), k),
             self.inner.weights().to_vec(),
         )
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
@@ -576,16 +815,18 @@ impl PyPureStylePortfolioReport {
     }
     #[getter]
     fn style_exposures<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let k = self.inner.styles().style_names().len();
         Ok(
-            Array2::from_shape_vec((7, 7), self.inner.style_exposures().to_vec())
+            Array2::from_shape_vec((k, k), self.inner.style_exposures().to_vec())
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
                 .into_pyarray(py),
         )
     }
     #[getter]
     fn industry_exposures<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let k = self.inner.styles().style_names().len();
         Ok(Array2::from_shape_vec(
-            (self.inner.industry_names().len(), 7),
+            (self.inner.industry_names().len(), k),
             self.inner.industry_exposures().to_vec(),
         )
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
@@ -614,6 +855,17 @@ impl PyPureStylePortfolioReport {
     #[getter]
     fn estimated_allocation_bytes(&self) -> usize {
         self.inner.estimated_allocation_bytes()
+    }
+    fn __repr__(&self) -> String {
+        let fp = self.inner.fingerprint();
+        let short_fp = &fp[..fp.len().min(12)];
+        format!(
+            "PureStylePortfolioReport(n_assets={}, n_styles={}, n_industries={}, max_exposure_error={:.3e}, fingerprint='{short_fp}')",
+            self.inner.styles().asset_keys().len(),
+            self.inner.styles().style_names().len(),
+            self.inner.industry_names().len(),
+            self.inner.max_exposure_error(),
+        )
     }
 }
 

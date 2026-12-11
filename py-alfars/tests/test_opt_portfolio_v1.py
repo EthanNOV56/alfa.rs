@@ -517,6 +517,7 @@ def test_af024_af025_closed_loop_interop_lot_size_sqrt_impact_and_docstrings(tmp
         "ExposurePreprocessDeclaration",
         "LedoitWolfDeclaration",
         "ClarabelSolverDeclaration",
+        "DailyStyleDeclaration",
         "DailyStyleReport",
         "PureStylePortfolioReport",
     ):

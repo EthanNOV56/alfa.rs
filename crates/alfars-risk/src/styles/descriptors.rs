@@ -44,6 +44,20 @@ impl StyleDescriptorKind {
             Self::BookToPrice => "book_to_price",
         }
     }
+
+    /// Case-insensitive trimmed parse of canonical `snake_case` descriptor names.
+    pub fn parse(raw: &str) -> Result<Self, RiskError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "size" => Ok(Self::Size),
+            "nonlinear_size" => Ok(Self::NonlinearSize),
+            "beta" => Ok(Self::Beta),
+            "momentum" => Ok(Self::Momentum),
+            "residual_volatility" => Ok(Self::ResidualVolatility),
+            "liquidity" => Ok(Self::Liquidity),
+            "book_to_price" => Ok(Self::BookToPrice),
+            _ => Err(invalid(format!("unknown style descriptor {raw:?}"))),
+        }
+    }
 }
 
 /// Built-in market-specific style-model presets.
@@ -1192,6 +1206,26 @@ mod tests {
             momentum_skip_sessions: 2,
             liquidity_sessions: 5,
             ..DailyStyleDeclaration::asia_barra7()
+        }
+    }
+
+    #[test]
+    fn style_descriptor_kind_parse_roundtrips_and_rejects_unknown() {
+        for kind in StyleModelPreset::AsiaBarra7.descriptors() {
+            assert_eq!(StyleDescriptorKind::parse(kind.as_str()), Ok(kind));
+            assert_eq!(
+                StyleDescriptorKind::parse(&format!("  {}  ", kind.as_str().to_ascii_uppercase())),
+                Ok(kind)
+            );
+        }
+        for unknown in ["", "   ", "unknown", "volatility", "market_cap"] {
+            assert!(
+                matches!(
+                    StyleDescriptorKind::parse(unknown),
+                    Err(RiskError::InvalidInput(_))
+                ),
+                "expected InvalidInput for {unknown:?}"
+            );
         }
     }
 
