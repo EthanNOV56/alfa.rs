@@ -21,6 +21,7 @@ Append-only timeline of durable records explaining **why** non-trivial trade-off
 | [ADR-013](ADR-013-l2-pure-compute-book-optimization-plane-decomposition.md) | First-Principles L2 Pure-Compute Book Construction & Optimization Plane (`alfars-book`) Decomposition, Triple Legacy Exit, Cross-Workspace Absorption & Quarantine | Accepted / Implemented (Stages 1–3 Complete) |
 | [ADR-014](ADR-014-l2-pure-compute-portfolio-construction-plane-decomposition.md) | First-Principles L2 Pure-Compute Multi-Book Portfolio Construction & Rebalance Planning Plane (`alfars-portfolio`) Decomposition, Minimal 3-Dep Profile, Cross-Workspace Absorption & T4 Quarantine | Accepted / Implemented (Stages 1–3 Complete) |
 | [ADR-015](ADR-015-l2-pure-compute-execution-simulation-plane-decomposition.md) | First-Principles L2 Pure-Compute Execution Simulation, Settlement & Matching Plane (`alfars-executor`) Decomposition, `alfars-expr` Exit, Cross-Workspace Absorption & Quarantine | Accepted / Implemented (Stages 1a–3 Complete) |
+| [ADR-016](ADR-016-l2-pure-compute-ex-post-diagnostics-plane-decomposition.md) | First-Principles L2 Pure-Compute Ex-Post Diagnostics Plane (`alfars-diag`) Decomposition, 6-of-8 Legacy Domino Exit, `statrs` Elimination & Cross-Workspace Absorption | Accepted (Phase 0A Architecture — Implementation Pending) |
 
 ## Format
 
