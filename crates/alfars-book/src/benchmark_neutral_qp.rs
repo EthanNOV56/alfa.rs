@@ -734,24 +734,16 @@ pub fn preflight_neutral_resource_plan(
                 checked_add(with_name, 64, cap, "Opt style-name identity bytes")
             })?;
     let request_owner = exact_json_bytes(request)?;
-    let covariance_workspace_cells = checked_add(
-        checked_mul(sessions, n, cap, "Opt centered-return cells")?,
-        checked_add(
-            checked_mul(3, covariance_cells, cap, "Opt covariance matrix workspace")?,
-            checked_mul(2, n, cap, "Opt covariance vector workspace")?,
-            cap,
-            "Opt covariance workspace cells",
-        )?,
-        cap,
-        "Opt covariance workspace cells",
-    )?;
+    let covariance_workspace_bytes =
+        alfars_risk::dense_lw_workspace_bytes(n, sessions).map_err(|_| {
+            FeasibilityError::ResourceLimit {
+                requested: usize::MAX,
+                limit: cap,
+                stage: "Opt covariance workspace bytes".into(),
+            }
+        })?;
     let risk_workspace_bytes = [
-        checked_mul(
-            covariance_workspace_cells,
-            f64_bytes,
-            cap,
-            "Opt covariance workspace bytes",
-        )?,
+        covariance_workspace_bytes,
         checked_mul(style_cells, f64_bytes, cap, "Opt style output bytes")?,
         checked_mul(
             n,
@@ -1383,17 +1375,11 @@ impl Optimizer {
             });
         }
         let objective_value = {
-            let mut risk = 0.0;
-            for i in 0..n {
-                for j in 0..n {
-                    let entry = covariance.covariance.get(i, j).ok_or_else(|| {
-                        FeasibilityError::Declaration {
-                            reason: "covariance index out of bounds".into(),
-                        }
+            let risk = 0.5
+                * alfars_risk::portfolio_variance(covariance.covariance.as_slice(), &weights)
+                    .map_err(|e| FeasibilityError::Declaration {
+                        reason: format!("recomputed neutral risk variance failed: {e}"),
                     })?;
-                    risk += 0.5 * weights[i] * entry * weights[j];
-                }
-            }
             let expected = -lambda
                 * weights
                     .iter()

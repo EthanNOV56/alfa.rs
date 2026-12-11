@@ -4,7 +4,10 @@ use alfars_contracts::market::data_views::DailyReturnView;
 use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_core::time::Timestamp;
 
-use super::{LedoitWolfDeclaration, finish_hex, hash_bytes, hash_str, producer_code_hash};
+use super::{
+    LedoitWolfDeclaration, center_and_row_stats, compact_lw_workspace_bytes, compute_lw_shrinkage,
+    finish_hex, hash_bytes, hash_str, producer_code_hash, validate_lw_return_view,
+};
 use crate::error::RiskError;
 
 /// Factorized Ledoit-Wolf covariance representation:
@@ -169,109 +172,42 @@ pub fn compact_ledoit_wolf_from_view(
 ) -> Result<CompactCovarianceView, RiskError> {
     let n = input.asset_keys().len();
     let t = input.dates().len();
-    let cells = n
-        .checked_mul(t)
-        .ok_or_else(|| invalid("compact covariance shape overflow"))?;
-    let numeric_bytes = cells
-        .checked_add(n.checked_mul(3).ok_or_else(|| invalid("axis overflow"))?)
-        .and_then(|v| v.checked_mul(8))
-        .ok_or_else(|| invalid("compact covariance allocation overflow"))?;
+    let workspace_bytes = compact_lw_workspace_bytes(n, t)?;
     let required = add(
         add(
             input
                 .logical_owner_bytes()
                 .map_err(|e| invalid(&e.to_string()))?,
-            numeric_bytes,
+            workspace_bytes,
         )?,
-        add(
-            size_of::<CompactCovarianceView>() + 512,
-            input.fingerprint().len(),
-        )?,
+        input.fingerprint().len(),
     )?;
     if required > max_task_allocation_bytes {
         return Err(invalid(&format!(
             "compact covariance requires {required} bytes, cap {max_task_allocation_bytes}"
         )));
     }
-    input
-        .validate_owner()
-        .map_err(|e| invalid(&e.to_string()))?;
-    if n == 0
-        || declaration.validate().is_err()
-        || declaration.lookback_sessions != input.lookback_sessions()
-        || declaration.minimum_observations != input.minimum_observations()
-        || input.rebalance_at() != as_of
-        || t < declaration.minimum_observations
-        || t > declaration.lookback_sessions
-        || cells != input.values().len()
-        || input.values().iter().any(|v| !v.is_finite())
-    {
-        return Err(invalid(
-            "compact covariance declaration/return owner mismatch",
-        ));
-    }
-    let mut means = vec![0.0; n];
-    for row in input.values().chunks_exact(n) {
-        for (mean, value) in means.iter_mut().zip(row) {
-            *mean += value;
+    let (t, n) = validate_lw_return_view(declaration, input, as_of)?;
+    let stats = center_and_row_stats(input.values(), t, n);
+    let t_f = t as f64;
+    let mut delta_raw = 0.0_f64;
+    for r in 0..t {
+        let row_r = &stats.centered[r * n..(r + 1) * n];
+        for s in r..t {
+            let row_s = &stats.centered[s * n..(s + 1) * n];
+            let dot = row_r.iter().zip(row_s).map(|(a, b)| a * b).sum::<f64>() / t_f;
+            delta_raw += if r == s { dot * dot } else { 2.0 * dot * dot };
         }
     }
-    for mean in &mut means {
-        *mean /= t as f64;
-    }
-    let mut centered = Vec::with_capacity(cells);
-    for row in input.values().chunks_exact(n) {
-        centered.extend(row.iter().zip(&means).map(|(value, mean)| value - mean));
-    }
-    let mut e = vec![0.0; n];
-    for row in centered.chunks_exact(n) {
-        for (diagonal, value) in e.iter_mut().zip(row) {
-            *diagonal += value * value;
-        }
-    }
-    for diagonal in &mut e {
-        *diagonal /= t as f64;
-    }
-    let e_sum: f64 = e.iter().sum();
-    let mu = e_sum / n as f64;
-    let mut beta_raw = 0.0;
-    let mut delta_raw = 0.0;
-    for row in centered.chunks_exact(n) {
-        let norm: f64 = row.iter().map(|v| v * v).sum();
-        beta_raw += norm * norm;
-        for other in centered.chunks_exact(n) {
-            let dot = row.iter().zip(other).map(|(a, b)| a * b).sum::<f64>() / t as f64;
-            delta_raw += dot * dot;
-        }
-    }
-    let delta = (delta_raw - 2.0 * mu * e_sum + n as f64 * mu * mu) / n as f64;
-    let candidate = (beta_raw / t as f64 - delta_raw) / cells as f64;
-    if [e_sum, mu, beta_raw, delta_raw, delta, candidate]
-        .iter()
-        .any(|v| !v.is_finite())
-    {
-        return Err(RiskError::ComputationFailed(
-            "nonfinite Ledoit-Wolf scalar".into(),
-        ));
-    }
-    let beta = candidate.min(delta);
-    let shrinkage = if n == 1 || beta == 0.0 {
-        0.0
-    } else if delta <= 0.0 {
-        return Err(RiskError::ComputationFailed(
-            "nonpositive Ledoit-Wolf delta".into(),
-        ));
-    } else {
-        beta / delta
-    };
+    let shrinkage = compute_lw_shrinkage(&stats, delta_raw)?;
     let mut owner = CompactCovarianceView {
         at: as_of,
         asset_keys: input.asset_keys().to_vec(),
         declaration: declaration.clone(),
-        centered,
+        centered: stats.centered,
         rows: t,
         shrinkage,
-        target: mu,
+        target: stats.mu,
         input_fingerprint: input.fingerprint().to_string(),
         producer: producer_code_hash()?,
         version: String::new(),
@@ -366,5 +302,49 @@ mod tests {
             compact.version.push('x');
             assert!(compact.validate_owner().is_err());
         }
+
+        // Degenerate branches: scaled-identity and all-zero panels match dense LW identically.
+        let ortho_decl = LedoitWolfDeclaration {
+            lookback_sessions: 4,
+            minimum_observations: 4,
+        };
+        let ortho = crate::tests::SyntheticReturnView::new(
+            as_of,
+            vec![100, 200],
+            crate::tests::synthetic_dates(19_000, 4),
+            vec![0.01, 0.01, 0.01, -0.01, -0.01, 0.01, -0.01, -0.01],
+            4,
+            4,
+            "compact-scaled-identity",
+        );
+        let compact_ortho =
+            compact_ledoit_wolf_from_view(&ortho_decl, &ortho, as_of, TEST_CAP).unwrap();
+        let dense_ortho = ledoit_wolf_from_view(&ortho_decl, &ortho, as_of).unwrap();
+        assert_eq!(compact_ortho.shrinkage, 0.0);
+        assert_eq!(dense_ortho.shrinkage, 0.0);
+        assert!(
+            (compact_ortho.quadratic(&[0.6, -0.4]).unwrap()
+                - crate::cov::CovarianceRef::Dense(&dense_ortho)
+                    .quadratic(&[0.6, -0.4])
+                    .unwrap())
+            .abs()
+                <= 1e-15
+        );
+
+        let zero = crate::tests::SyntheticReturnView::new(
+            as_of,
+            vec![100, 200, 300],
+            crate::tests::synthetic_dates(19_000, 4),
+            vec![0.0; 12],
+            4,
+            4,
+            "compact-all-zero",
+        );
+        let compact_zero =
+            compact_ledoit_wolf_from_view(&ortho_decl, &zero, as_of, TEST_CAP).unwrap();
+        let dense_zero = ledoit_wolf_from_view(&ortho_decl, &zero, as_of).unwrap();
+        assert_eq!(compact_zero.shrinkage, 0.0);
+        assert_eq!(dense_zero.shrinkage, 0.0);
+        assert_eq!(compact_zero.quadratic(&[0.5, 0.3, 0.2]).unwrap(), 0.0);
     }
 }

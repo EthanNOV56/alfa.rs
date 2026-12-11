@@ -6,7 +6,10 @@ use crate::constraints::{ConstraintSource, OptimizerConstraints};
 use crate::error::FeasibilityError;
 use crate::numerics::{CovTreatment, SolverDecl, safe_clamp};
 use crate::objective::{ObjectiveForm, ObjectiveFunction, ObjectiveParamKey};
-use alfars_risk::CovarianceView;
+use alfars_risk::{
+    CovarianceView, condition_number, marginal_risk_contribution, portfolio_variance,
+    portfolio_vol, project_psd_in_place, shrink_off_diagonal,
+};
 use ndarray::Array2;
 use std::collections::HashMap;
 
@@ -30,31 +33,6 @@ fn param(params: &[crate::objective::ObjectiveParam], key: ObjectiveParamKey) ->
             ObjectiveParamKey::Delta => 2.5,
             ObjectiveParamKey::ViewConfidence => 1.0,
         })
-}
-
-pub fn condition_number(mat: &Array2<f64>) -> Option<f64> {
-    let n = mat.nrows();
-    if n == 0 {
-        return None;
-    }
-    let (s, _) = mat.clone().into_raw_vec_and_offset();
-    let m = nalgebra::DMatrix::from_vec(n, n, s);
-    let eigen = nalgebra::linalg::SymmetricEigen::new(m);
-    let max_abs = eigen
-        .eigenvalues
-        .iter()
-        .map(|v| v.abs())
-        .fold(0.0_f64, f64::max);
-    let min_abs = eigen
-        .eigenvalues
-        .iter()
-        .map(|v| v.abs())
-        .fold(f64::INFINITY, f64::min);
-    if min_abs < 1e-300 || max_abs <= 0.0 {
-        None
-    } else {
-        Some(max_abs / min_abs)
-    }
 }
 
 /// Exact Euclidean projection onto the box-constrained hyperplane
@@ -381,24 +359,28 @@ fn solve_mv(
 }
 
 fn solve_risk_parity_ccd(
-    sigma: &Array2<f64>,
+    sigma_flat: &[f64],
+    n: usize,
     max_iter: usize,
     tol: f64,
 ) -> Result<Vec<f64>, FeasibilityError> {
-    let n = sigma.nrows();
     if n < 2 {
         return Err(FeasibilityError::InfeasibleSet {
             reason: "RiskParity requires at least 2 assets".into(),
         });
     }
-    let (s, _) = sigma.clone().into_raw_vec_and_offset();
-    let sm = nalgebra::DMatrix::from_vec(n, n, s);
-    let mut w = nalgebra::DVector::from_element(n, 1.0 / n as f64);
+    let mut w = vec![1.0 / n as f64; n];
     for _ in 0..max_iter {
-        let sigma_w = &sm * &w;
-        let port_var = w.dot(&sigma_w);
+        let port_var =
+            portfolio_variance(sigma_flat, &w).map_err(|e| FeasibilityError::Declaration {
+                reason: e.to_string(),
+            })?;
         if port_var.abs() < 1e-12 {
             break;
+        }
+        let mut sigma_w = vec![0.0_f64; n];
+        for (row, dst) in sigma_flat.chunks_exact(n).zip(&mut sigma_w) {
+            *dst = row.iter().zip(&w).map(|(c, wi)| c * wi).sum();
         }
         let target_risk = port_var / n as f64;
         let mut w_new = w.clone();
@@ -412,48 +394,47 @@ fn solve_risk_parity_ccd(
             max_delta = max_delta.max((w_new[i] - w[i]).abs());
         }
         w = w_new;
-        let s_sum: f64 = w.sum();
+        let s_sum: f64 = w.iter().sum();
         if s_sum > 1e-12 {
-            w /= s_sum;
+            for wi in &mut w {
+                *wi /= s_sum;
+            }
         }
         if max_delta < tol {
             break;
         }
     }
-    Ok(w.as_slice().to_vec())
+    Ok(w)
 }
 
 fn solve_max_div(
-    sigma: &Array2<f64>,
+    sigma_flat: &[f64],
+    n: usize,
     cons: &OptimizerConstraints,
     max_iter: usize,
     tol: f64,
-) -> Vec<f64> {
-    let n = sigma.nrows();
-    let vols: Vec<f64> = sigma.diag().iter().map(|v| v.sqrt()).collect();
+) -> Result<Vec<f64>, FeasibilityError> {
+    let vols: Vec<f64> = (0..n).map(|i| sigma_flat[i * n + i].sqrt()).collect();
     let mut w = vec![1.0 / n as f64; n];
     let lr = 0.001;
     for _ in 0..max_iter {
-        let mut sigma_w = vec![0.0; n];
-        for i in 0..n {
-            for j in 0..n {
-                sigma_w[i] += sigma[[i, j]] * w[j];
-            }
-        }
-        let port_vol: f64 = w
-            .iter()
-            .zip(sigma_w.iter())
-            .map(|(a, b)| a * b)
-            .sum::<f64>()
-            .sqrt();
+        let port_vol =
+            portfolio_vol(sigma_flat, &w).map_err(|e| FeasibilityError::Declaration {
+                reason: e.to_string(),
+            })?;
         if port_vol < 1e-12 {
             break;
         }
+        let mrc = marginal_risk_contribution(sigma_flat, &w).map_err(|e| {
+            FeasibilityError::Declaration {
+                reason: e.to_string(),
+            }
+        })?;
         let vol_sum: f64 = w.iter().zip(vols.iter()).map(|(a, b)| a * b).sum();
         let dr = vol_sum / port_vol;
         let mut grad = vec![0.0; n];
         for i in 0..n {
-            grad[i] = vols[i] / port_vol - sigma_w[i] * (dr / (port_vol * port_vol));
+            grad[i] = (vols[i] - mrc[i] * dr) / port_vol;
         }
         for i in 0..n {
             w[i] += lr * grad[i];
@@ -464,7 +445,7 @@ fn solve_max_div(
             break;
         }
     }
-    w
+    Ok(w)
 }
 
 /// BL posterior with explicit views (cr-042 A-12): mu = pi + τΣPᵀ(PτΣPᵀ+Ω)⁻¹(q−Pπ).
@@ -514,48 +495,36 @@ pub fn solve(
     sigma_override: Option<&Array2<f64>>,
 ) -> Result<SolveOutcome, FeasibilityError> {
     let n = mu.len();
-    let mut sigma = match sigma_override {
-        Some(ov) => ov.clone(),
-        None => {
-            let dim = view.covariance.dim();
-            Array2::from_shape_vec((dim, dim), view.covariance.as_slice().to_vec()).map_err(
-                |e| FeasibilityError::Declaration {
-                    reason: format!("invalid covariance shape: {e}"),
-                },
-            )?
-        }
+    let mut sigma_flat: Vec<f64> = match sigma_override {
+        Some(ov) => ov.iter().copied().collect(),
+        None => view.covariance.as_slice().to_vec(),
     };
     // CovTreatment (A-07).
     match decl.covariance_treatment {
         CovTreatment::Shrinkage { intensity } => {
-            let mut s = sigma.clone();
-            for i in 0..n {
-                for j in 0..n {
-                    if i != j {
-                        s[[i, j]] *= 1.0 - intensity;
-                    }
+            shrink_off_diagonal(&mut sigma_flat, n, intensity).map_err(|e| {
+                FeasibilityError::Declaration {
+                    reason: e.to_string(),
                 }
-            }
-            sigma = s;
+            })?;
         }
         CovTreatment::PseudoInverse { floor } => {
-            let (sv, _) = sigma.clone().into_raw_vec_and_offset();
-            let sm = nalgebra::DMatrix::from_vec(n, n, sv);
-            let eigen = nalgebra::linalg::SymmetricEigen::new(sm);
-            let mut vals = eigen.eigenvalues;
-            for v in vals.iter_mut() {
-                if *v < floor {
-                    *v = floor;
+            project_psd_in_place(&mut sigma_flat, n, floor, 0.0).map_err(|e| {
+                FeasibilityError::Declaration {
+                    reason: e.to_string(),
                 }
-            }
-            let ev = eigen.eigenvectors;
-            sigma = Array2::from_shape_fn((n, n), |(i, j)| {
-                (0..n).map(|k| ev[(i, k)] * vals[k] * ev[(j, k)]).sum()
-            });
+            })?;
         }
         CovTreatment::Shared | CovTreatment::Window { .. } => {}
     }
-    let cond = condition_number(&sigma);
+    let cond = condition_number(&sigma_flat, n).map_err(|e| FeasibilityError::Declaration {
+        reason: e.to_string(),
+    })?;
+    let sigma = Array2::from_shape_vec((n, n), sigma_flat.clone()).map_err(|e| {
+        FeasibilityError::Declaration {
+            reason: format!("invalid covariance shape: {e}"),
+        }
+    })?;
     let params_map: HashMap<ObjectiveParamKey, f64> =
         objective.params.iter().map(|p| (p.key, p.value)).collect();
     let _ = &params_map;
@@ -594,15 +563,10 @@ pub fn solve(
                         cost_penalty: cp,
                     },
                 );
-                let vol: f64 = {
-                    let mut sv = 0.0;
-                    for i in 0..n {
-                        for j in 0..n {
-                            sv += w[i] * sigma[[i, j]] * w[j];
-                        }
-                    }
-                    sv.sqrt()
-                };
+                let vol =
+                    portfolio_vol(&sigma_flat, &w).map_err(|e| FeasibilityError::Declaration {
+                        reason: e.to_string(),
+                    })?;
                 let mu_w: f64 = w.iter().zip(mu.iter()).map(|(a, b)| a * b).sum();
                 let sharpe = if vol > 1e-12 {
                     mu_w / vol
@@ -615,8 +579,12 @@ pub fn solve(
             }
             best.map(|(_, w)| w).unwrap_or_else(|| vec![0.0; n])
         }
-        ObjectiveForm::RiskParity => solve_risk_parity_ccd(&sigma, decl.max_iterations, 1e-9)?,
-        ObjectiveForm::MaxDiversification => solve_max_div(&sigma, cons, decl.max_iterations, 1e-8),
+        ObjectiveForm::RiskParity => {
+            solve_risk_parity_ccd(&sigma_flat, n, decl.max_iterations, 1e-9)?
+        }
+        ObjectiveForm::MaxDiversification => {
+            solve_max_div(&sigma_flat, n, cons, decl.max_iterations, 1e-8)?
+        }
         ObjectiveForm::BlackLitterman => {
             // cr-042 A-12: views are required and dimension-validated at
             // declare_objective; the posterior uses the views (P/q/Ω).

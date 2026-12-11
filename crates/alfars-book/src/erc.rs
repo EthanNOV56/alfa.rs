@@ -11,6 +11,7 @@
 //! The optimal normalized portfolio weights `w_i = target_sum * y_i / sum(y)` satisfy
 //! exact relative risk contributions `RC_i / sigma_p = w_i (Sigma w)_i / (w^T Sigma w) = b_i`.
 
+use alfars_risk::{portfolio_variance, portfolio_vol, risk_contributions};
 use nalgebra::{DMatrix, DVector};
 
 use crate::error::FeasibilityError;
@@ -225,9 +226,9 @@ pub fn solve_risk_budget(
             (bi / diag).sqrt()
         })
         .collect();
+    let init_quad = portfolio_variance(&s, &y).unwrap_or(0.0);
     let mut sy = vec![0.0_f64; m];
     matvec(&s, m, &y, &mut sy);
-    let init_quad: f64 = y.iter().zip(&sy).map(|(yi, syi)| yi * syi).sum();
     if init_quad.is_finite() && init_quad > 0.0 {
         let inv_vol = 1.0 / init_quad.sqrt();
         for yi in &mut y {
@@ -421,19 +422,26 @@ pub fn solve_risk_budget(
         w_active.push(w);
     }
 
-    let mut sw = vec![0.0_f64; m];
-    matvec(&s, m, &w_active, &mut sw);
-    let port_var: f64 = w_active.iter().zip(&sw).map(|(wi, swi)| wi * swi).sum();
+    let port_var =
+        portfolio_variance(&s, &w_active).map_err(|e| FeasibilityError::InfeasibleSet {
+            reason: format!("ERC portfolio variance failed: {e}"),
+        })?;
     if !port_var.is_finite() || port_var <= 0.0 {
         return Err(FeasibilityError::InfeasibleSet {
             reason: format!("ERC portfolio variance is non-positive ({port_var})"),
         });
     }
-    let portfolio_vol = port_var.sqrt();
+    let portfolio_vol =
+        portfolio_vol(&s, &w_active).map_err(|e| FeasibilityError::InfeasibleSet {
+            reason: format!("ERC portfolio volatility failed: {e}"),
+        })?;
+    let active_rc =
+        risk_contributions(&s, &w_active).map_err(|e| FeasibilityError::InfeasibleSet {
+            reason: format!("ERC risk contributions failed: {e}"),
+        })?;
     let mut risk_contributions = vec![0.0_f64; n];
     let mut max_budget_error = 0.0_f64;
-    for (((&(orig_idx, _), &wk), &swk), &bk) in active.iter().zip(&w_active).zip(&sw).zip(&b) {
-        let rc_share = (wk * swk) / port_var;
+    for ((&(orig_idx, _), &rc_share), &bk) in active.iter().zip(&active_rc).zip(&b) {
         if let Some(rc_slot) = risk_contributions.get_mut(orig_idx) {
             *rc_slot = rc_share;
         }

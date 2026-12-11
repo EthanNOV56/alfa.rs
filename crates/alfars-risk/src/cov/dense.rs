@@ -5,10 +5,12 @@ use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_core::time::Timestamp;
 
 use super::{
-    COVARIANCE_DOMAIN, CovarianceMatrix, CovarianceView, LedoitWolfDeclaration, digest_to_hex,
-    finish_digest, hash_bytes, hash_str, model_id_from_digest, producer_code_hash,
+    COVARIANCE_DOMAIN, CovarianceMatrix, CovarianceView, LedoitWolfDeclaration,
+    center_and_row_stats, compute_lw_shrinkage, digest_to_hex, finish_digest, hash_bytes, hash_str,
+    model_id_from_digest, producer_code_hash, validate_lw_return_view,
 };
 use crate::error::RiskError;
+use crate::spectral::project_psd_in_place;
 
 /// Dense Ledoit-Wolf shrinkage covariance over a sealed L0b `DailyReturnView`.
 pub fn ledoit_wolf_from_view(
@@ -16,105 +18,35 @@ pub fn ledoit_wolf_from_view(
     input: &dyn DailyReturnView,
     as_of: Timestamp,
 ) -> Result<CovarianceView, RiskError> {
-    input
-        .validate_owner()
-        .map_err(|error| RiskError::InvalidInput(error.to_string()))?;
-    declaration.validate()?;
-    if declaration.lookback_sessions != input.lookback_sessions()
-        || declaration.minimum_observations != input.minimum_observations()
-    {
-        return Err(RiskError::InvalidInput(
-            "lookback_sessions >= minimum_observations >= 2 required".into(),
-        ));
-    }
-    if input.rebalance_at() != as_of {
-        return Err(RiskError::InvalidInput(
-            "covariance timestamp differs from Data return owner".into(),
-        ));
-    }
-    let n = input.asset_keys().len();
-    let t = input.dates().len();
-    if n == 0
-        || t < declaration.minimum_observations
-        || t > declaration.lookback_sessions
-        || input.values().len() != n.saturating_mul(t)
-        || input.values().iter().any(|value| !value.is_finite())
-    {
-        return Err(RiskError::InvalidInput(
-            "return owner does not satisfy the closed Ledoit-Wolf matrix".into(),
-        ));
-    }
-    let mut means = vec![0.0; n];
-    for row in input.values().chunks_exact(n) {
-        for (mean, value) in means.iter_mut().zip(row) {
-            *mean += *value;
-        }
-    }
-    for mean in &mut means {
-        *mean /= t as f64;
-    }
-    let mut centered = Vec::with_capacity(t * n);
-    for row in input.values().chunks_exact(n) {
-        for (value, mean) in row.iter().zip(&means) {
-            centered.push(*value - *mean);
-        }
-    }
-    let mut empirical = vec![0.0; n * n];
+    let (t, n) = validate_lw_return_view(declaration, input, as_of)?;
+    let stats = center_and_row_stats(input.values(), t, n);
+    let t_f = t as f64;
+    let mut empirical = vec![0.0_f64; n * n];
+    let mut delta_raw = 0.0_f64;
     for i in 0..n {
-        for j in 0..n {
-            let mut cross = 0.0;
-            for row in centered.chunks_exact(n) {
+        for j in i..n {
+            let mut cross = 0.0_f64;
+            for row in stats.centered.chunks_exact(n) {
                 cross += row[i] * row[j];
             }
-            empirical[i * n + j] = cross / t as f64;
+            let s_ij = cross / t_f;
+            empirical[i * n + j] = s_ij;
+            empirical[j * n + i] = s_ij;
+            delta_raw += if i == j {
+                s_ij * s_ij
+            } else {
+                2.0 * s_ij * s_ij
+            };
         }
     }
-    let mut e = vec![0.0; n];
-    for (j, diag_slot) in e.iter_mut().enumerate() {
-        let mut value = 0.0;
-        for row in centered.chunks_exact(n) {
-            value += row[j] * row[j];
-        }
-        *diag_slot = value / t as f64;
-    }
-    let e_sum = e.iter().sum::<f64>();
-    let mu = e_sum / n as f64;
-    let mut beta_raw = 0.0;
+    let shrinkage = compute_lw_shrinkage(&stats, delta_raw)?;
+    let mut covariance = vec![0.0_f64; n * n];
     for i in 0..n {
-        for j in 0..n {
-            for row in centered.chunks_exact(n) {
-                beta_raw += row[i] * row[i] * row[j] * row[j];
-            }
-        }
-    }
-    let mut delta_raw = 0.0;
-    for value in &empirical {
-        delta_raw += value * value;
-    }
-    let delta = (delta_raw - 2.0 * mu * e_sum + n as f64 * mu * mu) / n as f64;
-    let beta_candidate = (beta_raw / t as f64 - delta_raw) / (n * t) as f64;
-    let beta = beta_candidate.min(delta);
-    let shrinkage = if n == 1 || beta == 0.0 {
-        0.0
-    } else {
-        if !delta.is_finite() || delta <= 0.0 {
-            return Err(RiskError::ComputationFailed(
-                "Ledoit-Wolf delta is not positive finite".into(),
-            ));
-        }
-        let value = beta / delta;
-        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-            return Err(RiskError::ComputationFailed(format!(
-                "Ledoit-Wolf shrinkage {value} is outside [0,1]"
-            )));
-        }
-        value
-    };
-    let mut covariance = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            let target = if i == j { mu } else { 0.0 };
-            covariance[i * n + j] = (1.0 - shrinkage) * empirical[i * n + j] + shrinkage * target;
+        for j in i..n {
+            let target = if i == j { stats.mu } else { 0.0 };
+            let val = (1.0 - shrinkage) * empirical[i * n + j] + shrinkage * target;
+            covariance[i * n + j] = val;
+            covariance[j * n + i] = val;
         }
     }
     if covariance.iter().any(|value| !value.is_finite()) {
@@ -396,49 +328,8 @@ pub fn ledoit_wolf_pairwise_psd(
         }
     }
 
-    // Enforce strict symmetric positive-definiteness via eigendecomposition floor.
-    let eig_floor = (1e-10 * mu).max(1e-12);
-    if n == 1 {
-        if let Some(c0) = covariance.first_mut() {
-            *c0 = c0.max(eig_floor);
-        }
-    } else {
-        let mat = nalgebra::DMatrix::from_row_slice(n, n, &covariance);
-        let eig = mat.symmetric_eigen();
-        let min_eig = eig
-            .eigenvalues
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
-        if min_eig < eig_floor {
-            let clamped: Vec<f64> = eig
-                .eigenvalues
-                .iter()
-                .map(|&lam| lam.max(eig_floor))
-                .collect();
-            let vecs = &eig.eigenvectors;
-            for i in 0..n {
-                for j in i..n {
-                    let mut sum = 0.0_f64;
-                    for (k, &lam) in clamped.iter().enumerate() {
-                        sum += vecs[(i, k)] * lam * vecs[(j, k)];
-                    }
-                    if let Some(slot) = covariance.get_mut(i * n + j) {
-                        *slot = sum;
-                    }
-                    if let Some(slot) = covariance.get_mut(j * n + i) {
-                        *slot = sum;
-                    }
-                }
-            }
-        }
-    }
-
-    if covariance.iter().any(|v| !v.is_finite()) {
-        return Err(RiskError::ComputationFailed(
-            "ledoit_wolf_pairwise_psd produced non-finite covariance".into(),
-        ));
-    }
+    // Enforce strict symmetric positive-definiteness via shared spectral PSD projection.
+    project_psd_in_place(&mut covariance, n, (1e-10 * mu).max(1e-12), 0.0)?;
     Ok(covariance)
 }
 
@@ -713,57 +604,7 @@ pub fn ewma_covariance_pairwise_psd(
         }
     }
 
-    if n == 1 {
-        if let Some(c0) = covariance.first_mut() {
-            *c0 = c0.max(1e-12);
-        }
-    } else {
-        let mat = nalgebra::DMatrix::from_row_slice(n, n, &covariance);
-        let eig = mat.symmetric_eigen();
-        let mut min_eig = f64::INFINITY;
-        let mut max_eig = f64::NEG_INFINITY;
-        for &lam in eig.eigenvalues.iter() {
-            if !lam.is_finite() {
-                return Err(RiskError::ComputationFailed(
-                    "ewma_covariance_pairwise_psd eigendecomposition produced non-finite eigenvalue"
-                        .into(),
-                ));
-            }
-            min_eig = min_eig.min(lam);
-            max_eig = max_eig.max(lam);
-        }
-        let eig_floor = (max_eig * 1e-12).max(1e-12);
-        if min_eig < eig_floor {
-            let clamped: Vec<f64> = eig
-                .eigenvalues
-                .iter()
-                .map(|&lam| lam.max(eig_floor))
-                .collect();
-            let vecs = &eig.eigenvectors;
-            for i in 0..n {
-                for j in i..n {
-                    let mut sum = 0.0_f64;
-                    for (k, &lam) in clamped.iter().enumerate() {
-                        let vik = vecs.get((i, k)).copied().unwrap_or(0.0);
-                        let vjk = vecs.get((j, k)).copied().unwrap_or(0.0);
-                        sum += vik * lam * vjk;
-                    }
-                    if let Some(slot) = covariance.get_mut(i * n + j) {
-                        *slot = sum;
-                    }
-                    if let Some(slot) = covariance.get_mut(j * n + i) {
-                        *slot = sum;
-                    }
-                }
-            }
-        }
-    }
-
-    if covariance.iter().any(|v| !v.is_finite()) {
-        return Err(RiskError::ComputationFailed(
-            "ewma_covariance_pairwise_psd produced non-finite covariance".into(),
-        ));
-    }
+    project_psd_in_place(&mut covariance, n, 1e-12, 1e-12)?;
     Ok(covariance)
 }
 

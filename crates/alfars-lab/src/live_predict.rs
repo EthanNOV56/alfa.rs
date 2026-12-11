@@ -12,13 +12,16 @@ use alfars_book::{
     solve_research_qp, solve_risk_budget,
 };
 use alfars_core::time::{Date, Timestamp, TradingDate};
+use alfars_risk::cov::masked::{
+    MaskedCovarianceEstimate, count_finite_returns_in_window, estimate_masked_covariance,
+    expand_to_dense,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::LabError;
 use crate::research_opt::{
-    DisqualifiedPolicy, MaskedCovOutcome, ResearchCovModel, ResearchOptMode, ResearchOptSolver,
-    ResearchOptSpec, RiskBudgetsSpec, compute_masked_covariance, count_finite_returns_in_window,
-    expand_cov_to_dense, group_labels_row_from_ids, is_rebalance_day, pinned_disqualified_weight,
+    DisqualifiedPolicy, ResearchCovModel, ResearchOptMode, ResearchOptSolver, ResearchOptSpec,
+    RiskBudgetsSpec, group_labels_row_from_ids, is_rebalance_day, pinned_disqualified_weight,
     remap_canonical_1d, resolve_group_risk_budgets, resolve_rebalance_anchor_from_dates,
     safe_clamp, transform_alpha,
 };
@@ -289,7 +292,7 @@ pub fn solve_live_opt_step_with_extras(
             let n_hist = rets.len().checked_div(n).unwrap_or(0);
             let win_end = (as_of_idx + 1).min(n_hist);
             let win_start = win_end.saturating_sub(spec.cov_lookback);
-            let counts = count_finite_returns_in_window(rets, n, win_start, win_end);
+            let counts = count_finite_returns_in_window(rets, n, win_start..win_end);
             for (e, &cnt) in elig.iter_mut().zip(&counts) {
                 if cnt < eff_min_obs {
                     *e = false;
@@ -389,20 +392,23 @@ pub fn solve_live_opt_step_with_extras(
                 eligible_mask: elig,
             });
         };
-        let cov_out = compute_masked_covariance(
-            spec.covariance,
-            rets,
-            n,
-            cov_win_start,
-            cov_win_end,
-            &elig_idx,
-            eff_min_obs,
-            spec.cov_halflife,
-            spec.cov_diag_shrink,
-        )?;
-        let cov_dense = match expand_cov_to_dense(cov_out, n_elig) {
-            Ok(d) => d,
-            Err(_) => {
+        let cov_out = match spec
+            .covariance
+            .to_masked_method(spec.cov_halflife, spec.cov_diag_shrink)
+        {
+            None => MaskedCovarianceEstimate::Warmup("covariance model is none".into()),
+            Some(method) => estimate_masked_covariance(
+                method,
+                rets,
+                n,
+                cov_win_start..cov_win_end,
+                &elig_idx,
+                eff_min_obs,
+            )
+            .map_err(|e| LabError::Internal(format!("live ERC/RiskBudget cov: {e}")))?,
+        };
+        let cov_dense = match cov_out {
+            MaskedCovarianceEstimate::Warmup(_) => {
                 return Ok(LiveOptOutcome {
                     weights: h_prev,
                     solver_status: "warmup_cov".to_string(),
@@ -410,6 +416,8 @@ pub fn solve_live_opt_step_with_extras(
                     eligible_mask: elig,
                 });
             }
+            est => expand_to_dense(est, n_elig)
+                .map_err(|e| LabError::Internal(format!("live ERC/RiskBudget cov expand: {e}")))?,
         };
         let budgets: Vec<f64> = if spec.solver == ResearchOptSolver::Erc {
             vec![1.0 / (n_elig as f64); n_elig]
@@ -708,12 +716,12 @@ pub fn solve_live_opt_step_with_extras(
             (w, "solved".to_string())
         }
         ResearchOptSolver::Qp => {
-            let (cov_diag, cov_dense) = match spec.covariance {
-                ResearchCovModel::None => (None, None),
-                ResearchCovModel::Diagonal
-                | ResearchCovModel::LedoitWolf
-                | ResearchCovModel::Sample
-                | ResearchCovModel::Ewma => {
+            let (cov_diag, cov_dense) = match spec
+                .covariance
+                .to_masked_method(spec.cov_halflife, spec.cov_diag_shrink)
+            {
+                None => (None, None),
+                Some(method) => {
                     let Some(rets) = returns_history else {
                         return Ok(LiveOptOutcome {
                             weights: h_prev,
@@ -722,18 +730,17 @@ pub fn solve_live_opt_step_with_extras(
                             eligible_mask: elig,
                         });
                     };
-                    match compute_masked_covariance(
-                        spec.covariance,
+                    match estimate_masked_covariance(
+                        method,
                         rets,
                         n,
-                        cov_win_start,
-                        cov_win_end,
+                        cov_win_start..cov_win_end,
                         &act_idx,
                         eff_min_obs,
-                        spec.cov_halflife,
-                        spec.cov_diag_shrink,
-                    )? {
-                        MaskedCovOutcome::WarmupCov(_) => {
+                    )
+                    .map_err(|e| LabError::Internal(format!("live QP cov: {e}")))?
+                    {
+                        MaskedCovarianceEstimate::Warmup(_) => {
                             return Ok(LiveOptOutcome {
                                 weights: h_prev,
                                 solver_status: "warmup_cov".to_string(),
@@ -741,8 +748,8 @@ pub fn solve_live_opt_step_with_extras(
                                 eligible_mask: elig,
                             });
                         }
-                        MaskedCovOutcome::Diagonal(vars) => (Some(vars), None),
-                        MaskedCovOutcome::Dense(sigma) => (None, Some(sigma)),
+                        MaskedCovarianceEstimate::Diagonal(vars) => (Some(vars), None),
+                        MaskedCovarianceEstimate::Dense(sigma) => (None, Some(sigma)),
                     }
                 }
             };

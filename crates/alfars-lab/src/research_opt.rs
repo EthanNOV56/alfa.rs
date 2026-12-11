@@ -24,9 +24,9 @@ use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::PanelPriceBasis;
 use alfars_executor::{NavAccountConfig, RebalanceSchedule, run_nav_account_closed_loop};
-use alfars_risk::{
-    diagonal_variance_masked, ewma_covariance_pairwise_psd, ledoit_wolf_pairwise_psd,
-    sample_covariance_complete_case,
+use alfars_risk::cov::masked::{
+    MaskedCovarianceEstimate, MaskedCovarianceMethod, count_finite_returns_in_window,
+    estimate_masked_covariance, expand_to_dense,
 };
 
 use super::AlfarsLab;
@@ -168,6 +168,23 @@ impl ResearchCovModel {
             Self::LedoitWolf => "ledoit_wolf",
             Self::Sample => "sample",
             Self::Ewma => "ewma",
+        }
+    }
+
+    pub(crate) fn to_masked_method(
+        self,
+        halflife: f64,
+        diag_shrink: f64,
+    ) -> Option<MaskedCovarianceMethod> {
+        match self {
+            Self::None => None,
+            Self::Diagonal => Some(MaskedCovarianceMethod::Diagonal),
+            Self::LedoitWolf => Some(MaskedCovarianceMethod::LedoitWolf),
+            Self::Sample => Some(MaskedCovarianceMethod::Sample),
+            Self::Ewma => Some(MaskedCovarianceMethod::Ewma {
+                halflife,
+                diag_shrink,
+            }),
         }
     }
 }
@@ -1708,114 +1725,6 @@ pub(crate) fn remap_canonical_1d(vals: &[f64], symbols: &[String]) -> Vec<f64> {
     }
 }
 
-/// Outcome of NaN-preserving trailing covariance estimation (AF-115 / AF-144).
-pub(crate) enum MaskedCovOutcome {
-    WarmupCov(String),
-    Diagonal(Vec<f64>),
-    Dense(Vec<f64>),
-}
-
-/// Count finite trailing returns per asset over rows `[win_start..win_end)`.
-pub(crate) fn count_finite_returns_in_window(
-    rets: &[f64],
-    n_assets: usize,
-    win_start: usize,
-    win_end: usize,
-) -> Vec<usize> {
-    let mut counts = vec![0usize; n_assets];
-    if n_assets == 0 || win_start >= win_end {
-        return counts;
-    }
-    let max_rows = rets.len() / n_assets;
-    let hi = win_end.min(max_rows);
-    for s in win_start..hi {
-        let s_off = s * n_assets;
-        for (i, cnt) in counts.iter_mut().enumerate().take(n_assets) {
-            if rets[s_off + i].is_finite() {
-                *cnt += 1;
-            }
-        }
-    }
-    counts
-}
-
-/// Build NaN-preserving row-major `(win_len, act_idx.len())` return matrix over
-/// `[win_start..win_end)` and invoke the matching `alfars_risk` estimator (AF-115 / AF-144 / AF-153).
-///
-/// Precondition: every asset in `act_idx` has `obs_i >= cov_min_obs.max(2)`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_masked_covariance(
-    cov_model: ResearchCovModel,
-    rets: &[f64],
-    n_assets: usize,
-    win_start: usize,
-    win_end: usize,
-    act_idx: &[usize],
-    cov_min_obs: usize,
-    cov_halflife: f64,
-    cov_diag_shrink: f64,
-) -> Result<MaskedCovOutcome, LabError> {
-    let eff_min = cov_min_obs.max(2);
-    let m = act_idx.len();
-    let max_rows = rets.len().checked_div(n_assets).unwrap_or(0);
-    let hi = win_end.min(max_rows);
-    let win_len = hi.saturating_sub(win_start);
-    if m == 0 || win_len < eff_min {
-        return Ok(MaskedCovOutcome::WarmupCov(format!(
-            "only {win_len} prior return rows available (< cov_min_obs={eff_min})"
-        )));
-    }
-    let mut obs_mat = Vec::with_capacity(win_len * m);
-    for s in win_start..hi {
-        let s_off = s * n_assets;
-        for &i in act_idx {
-            let r = rets.get(s_off + i).copied().unwrap_or(f64::NAN);
-            obs_mat.push(if r.is_finite() { r } else { f64::NAN });
-        }
-    }
-    match cov_model {
-        ResearchCovModel::None => Ok(MaskedCovOutcome::WarmupCov(
-            "covariance model is none".into(),
-        )),
-        ResearchCovModel::Diagonal => {
-            let vars = diagonal_variance_masked(&obs_mat, win_len, m, eff_min)
-                .map_err(|e| LabError::Internal(format!("diagonal cov: {e}")))?;
-            Ok(MaskedCovOutcome::Diagonal(vars))
-        }
-        ResearchCovModel::LedoitWolf => {
-            let sigma = ledoit_wolf_pairwise_psd(&obs_mat, win_len, m, eff_min)
-                .map_err(|e| LabError::Internal(format!("Ledoit-Wolf cov: {e}")))?;
-            Ok(MaskedCovOutcome::Dense(sigma))
-        }
-        ResearchCovModel::Sample => {
-            let complete_rows = obs_mat
-                .chunks_exact(m)
-                .filter(|row| row.iter().all(|v| v.is_finite()))
-                .count();
-            if complete_rows < eff_min {
-                return Ok(MaskedCovOutcome::WarmupCov(format!(
-                    "only {complete_rows} complete-case return dates across {m} eligible assets (< cov_min_obs={eff_min})"
-                )));
-            }
-            let sigma = sample_covariance_complete_case(&obs_mat, win_len, m, eff_min)
-                .map_err(|e| LabError::Internal(format!("sample cov: {e}")))?;
-            Ok(MaskedCovOutcome::Dense(sigma))
-        }
-        ResearchCovModel::Ewma => {
-            let sigma = ewma_covariance_pairwise_psd(
-                &obs_mat,
-                win_len,
-                m,
-                eff_min,
-                cov_halflife,
-                cov_diag_shrink,
-            )
-            .map_err(|e| LabError::Internal(format!("EWMA cov: {e}")))?;
-            Ok(MaskedCovOutcome::Dense(sigma))
-        }
-    }
-}
-
 fn normalize_group_key(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Ok(v) = trimmed.parse::<f64>()
@@ -1948,21 +1857,6 @@ pub(crate) fn resolve_group_risk_budgets(
     }
 }
 
-/// Expand a `MaskedCovOutcome` (Diagonal or Dense) into a dense `m x m` row-major covariance matrix.
-pub(crate) fn expand_cov_to_dense(cov: MaskedCovOutcome, m: usize) -> Result<Vec<f64>, String> {
-    match cov {
-        MaskedCovOutcome::WarmupCov(msg) => Err(msg),
-        MaskedCovOutcome::Dense(d) => Ok(d),
-        MaskedCovOutcome::Diagonal(vars) => {
-            let mut dense = vec![0.0_f64; m * m];
-            for (k, &v) in vars.iter().enumerate().take(m) {
-                dense[k * m + k] = v;
-            }
-            Ok(dense)
-        }
-    }
-}
-
 /// Compute pinned weight for a disqualified already-held asset (outside covariance or ERC active set),
 /// respecting `disqualified_policy` (`ForceExit` vs `Hold`), `can_sell`, `can_buy`, and `vol_ub`.
 #[allow(clippy::too_many_arguments)]
@@ -2089,7 +1983,7 @@ fn solve_single_date(
                 "covariance estimation requires returns plane".into(),
             ));
         };
-        let counts = count_finite_returns_in_window(rets, n, cov_win_start, cov_win_end);
+        let counts = count_finite_returns_in_window(rets, n, cov_win_start..cov_win_end);
         for (e, &cnt) in elig.iter_mut().zip(&counts) {
             if cnt < eff_min_obs {
                 *e = false;
@@ -2218,20 +2112,23 @@ fn solve_single_date(
         let rets = ctx.returns_plane.as_ref().ok_or_else(|| {
             LabError::Internal("ERC/RiskBudget covariance requires returns plane".into())
         })?;
-        let cov_out = compute_masked_covariance(
-            spec.covariance,
-            rets,
-            n,
-            cov_win_start,
-            cov_win_end,
-            &elig_idx,
-            eff_min_obs,
-            spec.cov_halflife,
-            spec.cov_diag_shrink,
-        )?;
-        let cov_dense = match expand_cov_to_dense(cov_out, n_elig) {
-            Ok(d) => d,
-            Err(msg) => {
+        let cov_out = match spec
+            .covariance
+            .to_masked_method(spec.cov_halflife, spec.cov_diag_shrink)
+        {
+            None => MaskedCovarianceEstimate::Warmup("covariance model is none".into()),
+            Some(method) => estimate_masked_covariance(
+                method,
+                rets,
+                n,
+                cov_win_start..cov_win_end,
+                &elig_idx,
+                eff_min_obs,
+            )
+            .map_err(|e| LabError::Internal(format!("ERC/RiskBudget cov: {e}")))?,
+        };
+        let cov_dense = match cov_out {
+            MaskedCovarianceEstimate::Warmup(msg) => {
                 if allow_cov_warmup {
                     return Ok(SingleDateSolveOutput {
                         weights: h_prev.to_vec(),
@@ -2244,6 +2141,8 @@ fn solve_single_date(
                     "ERC/RiskBudget covariance on {date_label}: {msg}"
                 )));
             }
+            est => expand_to_dense(est, n_elig)
+                .map_err(|e| LabError::Internal(format!("ERC/RiskBudget cov expand: {e}")))?,
         };
         let budgets: Vec<f64> = if spec.solver == ResearchOptSolver::Erc {
             vec![1.0 / (n_elig as f64); n_elig]
@@ -2522,27 +2421,26 @@ fn solve_single_date(
         }
         ResearchOptSolver::Qp => {
             // Assemble strictly prior trailing return matrix (rows < t, i.e., <= dates[t - 1])
-            let (cov_diag, cov_dense) = match spec.covariance {
-                ResearchCovModel::None => (None, None),
-                ResearchCovModel::Diagonal
-                | ResearchCovModel::LedoitWolf
-                | ResearchCovModel::Sample
-                | ResearchCovModel::Ewma => {
+            let (cov_diag, cov_dense) = match spec
+                .covariance
+                .to_masked_method(spec.cov_halflife, spec.cov_diag_shrink)
+            {
+                None => (None, None),
+                Some(method) => {
                     let rets = ctx.returns_plane.as_ref().ok_or_else(|| {
                         LabError::Internal("QP covariance requires returns plane".into())
                     })?;
-                    match compute_masked_covariance(
-                        spec.covariance,
+                    match estimate_masked_covariance(
+                        method,
                         rets,
                         n,
-                        cov_win_start,
-                        cov_win_end,
+                        cov_win_start..cov_win_end,
                         &act_idx,
                         eff_min_obs,
-                        spec.cov_halflife,
-                        spec.cov_diag_shrink,
-                    )? {
-                        MaskedCovOutcome::WarmupCov(msg) => {
+                    )
+                    .map_err(|e| LabError::Internal(format!("QP cov: {e}")))?
+                    {
+                        MaskedCovarianceEstimate::Warmup(msg) => {
                             if allow_cov_warmup {
                                 return Ok(SingleDateSolveOutput {
                                     weights: h_prev.to_vec(),
@@ -2555,8 +2453,8 @@ fn solve_single_date(
                                 "QP covariance on {date_label}: {msg}"
                             )));
                         }
-                        MaskedCovOutcome::Diagonal(vars) => (Some(vars), None),
-                        MaskedCovOutcome::Dense(sigma) => (None, Some(sigma)),
+                        MaskedCovarianceEstimate::Diagonal(vars) => (Some(vars), None),
+                        MaskedCovarianceEstimate::Dense(sigma) => (None, Some(sigma)),
                     }
                 }
             };
@@ -3788,7 +3686,8 @@ mod af153_154_156_tests {
         assert!((outcome.weights.iter().sum::<f64>() - 1.0).abs() < 1e-8);
 
         // Verify exact group risk contributions under EWMA covariance: 50% eq, 50% bond!
-        let cov = ewma_covariance_pairwise_psd(&rets, t_rows, n, 20, 30.0, 0.10).unwrap();
+        let cov =
+            alfars_risk::ewma_covariance_pairwise_psd(&rets, t_rows, n, 20, 30.0, 0.10).unwrap();
         let mut sw = vec![0.0; n];
         for i in 0..n {
             for j in 0..n {

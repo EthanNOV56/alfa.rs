@@ -21,11 +21,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use nalgebra::{DMatrix, SymmetricEigen};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use alfars_finmath::{norm_cdf, norm_inv_scalar};
 use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
+use alfars_risk::effective_rank_eigen;
 
 use super::error::LabError;
 
@@ -890,24 +890,8 @@ impl TrialLedger {
             (1.0 + (k_f - 1.0) * (1.0 - mean_pos)).clamp(1.0, k_f)
         };
 
-        let n_eff_eigen = if k <= 1 {
-            1.0
-        } else {
-            let mat = DMatrix::from_row_slice(k, k, &corr_matrix);
-            let eig = SymmetricEigen::new(mat);
-            let mut sum_l = 0.0_f64;
-            let mut sum_l2 = 0.0_f64;
-            for &lam in eig.eigenvalues.iter() {
-                let lp = lam.max(0.0);
-                sum_l += lp;
-                sum_l2 += lp * lp;
-            }
-            if sum_l2 > 0.0 && sum_l.is_finite() && sum_l2.is_finite() {
-                ((sum_l * sum_l) / sum_l2).clamp(1.0, k_f)
-            } else {
-                1.0
-            }
-        };
+        let n_eff_eigen = effective_rank_eigen(&corr_matrix, k)
+            .map_err(|e| LabError::Internal(format!("trial ledger effective rank: {e}")))?;
 
         let n_eff = n_eff_eigen;
 

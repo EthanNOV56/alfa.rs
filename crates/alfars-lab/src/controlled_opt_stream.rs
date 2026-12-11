@@ -1,8 +1,9 @@
 //! CR-155: one Risk date at a time; reports commit with the execution chunk.
 use super::*;
 use alfars_risk::{
-    CompactCovarianceView, compact_ledoit_wolf_from_view, ledoit_wolf_from_view,
-    pure_style_portfolios, pure_style_portfolios_with_pins,
+    CompactCovarianceView, compact_ledoit_wolf_from_view, compact_lw_workspace_bytes,
+    dense_lw_workspace_bytes, ledoit_wolf_from_view, pure_style_portfolios,
+    pure_style_portfolios_with_pins,
 };
 
 pub(super) struct SolveInputs<'a> {
@@ -125,10 +126,12 @@ impl StreamCovariance for CompactCovarianceView {
 }
 
 pub(super) fn compact_covariance_workspace(assets: usize) -> Result<usize, LabError> {
-    // Centered 60-session returns, column scratch, axis and provenance/hash
-    // metadata; the borrowed Data return owner is charged separately.
+    // Risk-owned compact 60-session LW workspace plus streaming axis and provenance/hash
+    // headroom; the borrowed Data return owner is charged separately.
+    let base = compact_lw_workspace_bytes(assets, 60).map_err(|e| resource(e.to_string()))?;
     assets
-        .checked_mul(60 * 16 + 4096)
+        .checked_mul(4096)
+        .and_then(|v| base.checked_add(v))
         .and_then(|v| v.checked_add(1024 * 1024))
         .ok_or_else(|| resource("Opt compact covariance workspace overflow"))
 }
@@ -196,16 +199,10 @@ pub(super) fn check_stage_metadata(industries: &[String], text: &[&str]) -> Resu
 }
 
 pub(super) fn covariance_workspace(assets: usize) -> Result<usize, LabError> {
-    // LW simultaneously owns centered returns, empirical/covariance matrices,
-    // construction copies, axis metadata and validation/hash workspaces.
-    assets
-        .checked_mul(assets)
-        .and_then(|v| v.checked_mul(64))
-        .and_then(|v| {
-            assets
-                .checked_mul(60 * 64 + 4096)
-                .and_then(|x| v.checked_add(x))
-        })
+    // Risk-owned dense 60-session LW workspace plus streaming construction/hash reserve.
+    let base = dense_lw_workspace_bytes(assets, 60).map_err(|e| resource(e.to_string()))?;
+    base.checked_mul(3)
+        .and_then(|v| assets.checked_mul(4096).and_then(|x| v.checked_add(x)))
         .and_then(|v| v.checked_add(1024 * 1024))
         .ok_or_else(|| resource("Opt covariance workspace overflow"))
 }

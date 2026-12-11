@@ -33,7 +33,6 @@ arrow.workspace = true
 chrono.workspace = true
 crc32fast.workspace = true
 csv.workspace = true
-nalgebra.workspace = true
 ndarray.workspace = true
 parking_lot.workspace = true
 parquet.workspace = true

@@ -317,7 +317,6 @@ dependencies = [
  "chrono",
  "crc32fast",
  "csv",
- "nalgebra 0.34.2",
  "ndarray",
  "parking_lot",
  "parquet",

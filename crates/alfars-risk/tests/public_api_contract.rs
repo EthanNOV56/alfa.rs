@@ -21,13 +21,16 @@ use alfars_risk::legacy::book_compat::{
     RiskAssessment,
 };
 use alfars_risk::{
-    CovarianceMatrix, DailyStyleDeclaration, ExposurePreprocessDeclaration, LedoitWolfDeclaration,
-    RiskModelId, StyleDescriptorKind, StyleExposureInput, StyleModelPreset,
-    compact_ledoit_wolf_from_view, daily_styles, daily_styles_from_observations,
-    diagonal_variance_masked, ewma_covariance_pairwise_psd, ledoit_wolf_from_view,
-    ledoit_wolf_pairwise_psd, projected_daily_styles, projected_pure_style_portfolios,
-    pure_style_portfolios, pure_style_portfolios_with_pins, sample_covariance_complete_case,
-    style_exposures,
+    CovarianceMatrix, CovarianceRef, DailyStyleDeclaration, ExposurePreprocessDeclaration,
+    LedoitWolfDeclaration, MaskedCovarianceEstimate, MaskedCovarianceMethod, RiskModelId,
+    StyleDescriptorKind, StyleExposureInput, StyleModelPreset, compact_ledoit_wolf_from_view,
+    compact_lw_workspace_bytes, condition_number, count_finite_returns_in_window, daily_styles,
+    daily_styles_from_observations, dense_lw_workspace_bytes, diagonal_variance_masked,
+    effective_rank_eigen, estimate_masked_covariance, ewma_covariance_pairwise_psd,
+    expand_to_dense, ledoit_wolf_from_view, ledoit_wolf_pairwise_psd, marginal_risk_contribution,
+    portfolio_variance, portfolio_vol, project_psd_in_place, projected_daily_styles,
+    projected_pure_style_portfolios, pure_style_portfolios, pure_style_portfolios_with_pins,
+    risk_contributions, sample_covariance_complete_case, shrink_off_diagonal, style_exposures,
 };
 
 const CAP: usize = 64 * 1024 * 1024;
@@ -390,19 +393,27 @@ fn covariance_public_api_contract() {
     compact.validate_owner().unwrap();
 
     let w = [0.4, -0.2, 0.5, 0.3];
-    let mut dense_q = 0.0;
-    for i in 0..n {
-        for j in 0..n {
-            dense_q += w[i] * dense.covariance.get(i, j).unwrap() * w[j];
-        }
-    }
-    assert!((compact.quadratic(&w).unwrap() - dense_q).abs() <= 1e-12);
+    let ref_dense = CovarianceRef::Dense(&dense);
+    let ref_compact = CovarianceRef::Compact(&compact);
+    assert_eq!(ref_dense.asset_keys(), ref_compact.asset_keys());
+    assert_eq!(ref_dense.at(), ref_compact.at());
+    ref_dense.validate_owner().unwrap();
+    ref_compact.validate_owner().unwrap();
+    let dense_q = ref_dense.quadratic(&w).unwrap();
+    let compact_q = ref_compact.quadratic(&w).unwrap();
+    assert!((compact_q - dense_q).abs() <= 1e-12);
+
+    // Risk-owned workspace sizing helpers.
+    assert!(dense_lw_workspace_bytes(n, t).unwrap() > 0);
+    assert!(compact_lw_workspace_bytes(n, t).unwrap() > 0);
+    assert!(dense_lw_workspace_bytes(usize::MAX, t).is_err());
+    assert!(compact_lw_workspace_bytes(usize::MAX, t).is_err());
 
     let mat = CovarianceMatrix::try_new(2, vec![1.0, 0.2, 0.2, 2.0]).unwrap();
     assert_eq!(mat.get(0, 1), Some(0.2));
     assert_eq!(mat.as_slice().len(), 4);
 
-    // Slice covariance estimators.
+    // Slice covariance estimators & masked window dispatch.
     let diag = diagonal_variance_masked(&values, t, n, 10).unwrap();
     let pw = ledoit_wolf_pairwise_psd(&values, t, n, 10).unwrap();
     let sample = sample_covariance_complete_case(&values, t, n, 10).unwrap();
@@ -411,6 +422,59 @@ fn covariance_public_api_contract() {
     assert_eq!(pw.len(), n * n);
     assert_eq!(sample.len(), n * n);
     assert_eq!(ewma.len(), n * n);
+
+    let counts = count_finite_returns_in_window(&values, n, 0..t);
+    assert_eq!(counts, vec![t; n]);
+    let masked_diag = estimate_masked_covariance(
+        MaskedCovarianceMethod::Diagonal,
+        &values,
+        n,
+        0..t,
+        &[0, 2],
+        10,
+    )
+    .unwrap();
+    assert!(matches!(masked_diag, MaskedCovarianceEstimate::Diagonal(_)));
+    assert_eq!(expand_to_dense(masked_diag, 2).unwrap().len(), 4);
+    let masked_ewma = estimate_masked_covariance(
+        MaskedCovarianceMethod::Ewma {
+            halflife: 15.0,
+            diag_shrink: 0.1,
+        },
+        &values,
+        n,
+        0..t,
+        &[0, 1, 2, 3],
+        10,
+    )
+    .unwrap();
+    assert_eq!(expand_to_dense(masked_ewma, n).unwrap(), ewma);
+}
+
+#[test]
+fn spectral_and_attribution_public_api_contract() {
+    let mut indef = vec![1.0, 1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0];
+    project_psd_in_place(&mut indef, 3, 1e-4, 0.0).unwrap();
+    let kappa = condition_number(&indef, 3).unwrap().unwrap();
+    assert!(kappa >= 1.0 && kappa.is_finite());
+
+    let mut shrunk = indef.clone();
+    shrink_off_diagonal(&mut shrunk, 3, 0.5).unwrap();
+    assert_eq!(shrunk[0], indef[0]);
+    assert!((shrunk[1] - 0.5 * indef[1]).abs() <= 1e-15);
+
+    let eye3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    assert!((effective_rank_eigen(&eye3, 3).unwrap() - 3.0).abs() <= 1e-12);
+
+    let w = [0.5, 0.3, 0.2];
+    let var = portfolio_variance(&indef, &w).unwrap();
+    let vol = portfolio_vol(&indef, &w).unwrap();
+    let mrc = marginal_risk_contribution(&indef, &w).unwrap();
+    let rc = risk_contributions(&indef, &w).unwrap();
+    assert!((vol * vol - var).abs() <= 1e-13);
+    assert!((rc.iter().sum::<f64>() - 1.0).abs() <= 1e-13);
+    let euler: f64 = w.iter().zip(&mrc).map(|(wi, mi)| wi * mi).sum();
+    assert!((euler - vol).abs() <= 1e-13);
 }
 
 #[test]

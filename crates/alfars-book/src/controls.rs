@@ -7,7 +7,7 @@ use clarabel::solver::{
 };
 
 use super::{ClarabelSolverDeclaration, FeasibilityError, NeutralityInputs};
-use alfars_risk::{CompactCovarianceView, CovarianceView, PureStylePortfolioReport};
+use alfars_risk::{CompactCovarianceView, CovarianceRef, CovarianceView, PureStylePortfolioReport};
 
 #[path = "controls_compact.rs"]
 mod compact;
@@ -50,40 +50,11 @@ pub struct CompactLongOnlyControlInput<'a> {
     pub max_task_allocation_bytes: usize,
 }
 
-#[derive(Clone, Copy)]
-enum ControlCovariance<'a> {
-    Dense(&'a CovarianceView),
-    Compact(&'a CompactCovarianceView),
-}
-
-impl ControlCovariance<'_> {
-    fn asset_keys(&self) -> &[u64] {
-        match self {
-            Self::Dense(value) => &value.asset_keys,
-            Self::Compact(value) => value.asset_keys(),
-        }
-    }
-
-    fn at(&self) -> alfars_core::time::Timestamp {
-        match self {
-            Self::Dense(value) => value.at,
-            Self::Compact(value) => value.at(),
-        }
-    }
-
-    fn validate_owner(&self) -> Result<(), alfars_risk::RiskError> {
-        match self {
-            Self::Dense(value) => value.validate_owner(),
-            Self::Compact(value) => value.validate_owner(),
-        }
-    }
-}
-
 struct ControlInput<'a> {
     asset_keys: &'a [u64],
     target_positions: &'a [f64],
     previous_weights: Option<&'a [f64]>,
-    covariance: ControlCovariance<'a>,
+    covariance: CovarianceRef<'a>,
     neutrality: NeutralityInputs<'a>,
     controls: &'a LongOnlyControls,
     max_task_allocation_bytes: usize,
@@ -95,7 +66,7 @@ impl<'a> From<&LongOnlyControlInput<'a>> for ControlInput<'a> {
             asset_keys: input.asset_keys,
             target_positions: input.target_positions,
             previous_weights: input.previous_weights,
-            covariance: ControlCovariance::Dense(input.covariance),
+            covariance: CovarianceRef::Dense(input.covariance),
             neutrality: NeutralityInputs {
                 industries: input.neutrality.industries,
                 benchmark: input.neutrality.benchmark,
@@ -183,7 +154,7 @@ fn validate(input: &ControlInput<'_>, supported: &[usize]) -> Result<(), Feasibi
         return Err(invalid("controlled Opt Data/Risk observation dates differ"));
     }
     validate_controls(c, n, input.previous_weights)?;
-    if let ControlCovariance::Dense(covariance) = input.covariance {
+    if let CovarianceRef::Dense(covariance) = input.covariance {
         for i in 0..supported.len() {
             let diag = covariance
                 .covariance
@@ -350,7 +321,7 @@ pub fn solve_compact_long_only_controls(
             asset_keys: input.asset_keys,
             target_positions: input.target_positions,
             previous_weights: input.previous_weights,
-            covariance: ControlCovariance::Compact(input.covariance),
+            covariance: CovarianceRef::Compact(input.covariance),
             neutrality: NeutralityInputs {
                 industries: input.neutrality.industries,
                 benchmark: input.neutrality.benchmark,
@@ -403,8 +374,8 @@ fn solve_controls(
         return Err(invalid("controlled Opt supports at most 512 industries"));
     }
     let compact_owner = match input.covariance {
-        ControlCovariance::Compact(value) => Some(value),
-        ControlCovariance::Dense(_) => None,
+        CovarianceRef::Compact(value) => Some(value),
+        CovarianceRef::Dense(_) => None,
     };
     let compact_plan = compact_owner
         .map(|owner| {
@@ -508,7 +479,7 @@ fn solve_controls(
                 });
             }
         } else if column < n {
-            let ControlCovariance::Dense(covariance) = input.covariance else {
+            let CovarianceRef::Dense(covariance) = input.covariance else {
                 unreachable!()
             };
             for row in 0..=column {
@@ -533,7 +504,7 @@ fn solve_controls(
     q[ordinary_variables..].fill(0.0);
     for i in 0..n {
         let product = match input.covariance {
-            ControlCovariance::Dense(covariance) => {
+            CovarianceRef::Dense(covariance) => {
                 let mut acc = 0.0;
                 for j in 0..n {
                     let entry = covariance
@@ -544,7 +515,7 @@ fn solve_controls(
                 }
                 acc
             }
-            ControlCovariance::Compact(owner) => owner.diagonal() * benchmark[supported[i]],
+            CovarianceRef::Compact(owner) => owner.diagonal() * benchmark[supported[i]],
         };
         q[i] = -c.risk_aversion * product
             - c.position_tracking_penalty * input.target_positions[supported[i]];
@@ -889,29 +860,11 @@ fn weight_report(
             "controlled Opt {stage} independently recomputed violation {violation}"
         )));
     }
-    let variance: f64 = match input.covariance {
-        ControlCovariance::Compact(owner) => {
-            let compact_active: Vec<_> = supported.iter().map(|&i| active[i]).collect();
-            owner
-                .quadratic(&compact_active)
-                .map_err(|e| invalid(e.to_string()))?
-        }
-        ControlCovariance::Dense(covariance) => {
-            let mut acc = 0.0;
-            for (row, &i) in supported.iter().enumerate() {
-                let mut inner = 0.0;
-                for (column, &j) in supported.iter().enumerate() {
-                    let entry = covariance
-                        .covariance
-                        .get(row, column)
-                        .ok_or_else(|| invalid("covariance index out of bounds"))?;
-                    inner += entry * active[j];
-                }
-                acc += active[i] * inner;
-            }
-            acc
-        }
-    };
+    let supported_active: Vec<f64> = supported.iter().map(|&i| active[i]).collect();
+    let variance = input
+        .covariance
+        .quadratic(&supported_active)
+        .map_err(|e| invalid(e.to_string()))?;
     let objective = 0.5 * c.risk_aversion * variance
         + 0.5
             * c.position_tracking_penalty
