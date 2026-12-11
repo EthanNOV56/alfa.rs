@@ -22,7 +22,6 @@ This specification defines the temporary quarantine boundary for misplaced L2/L3
 "alfars_contracts::legacy" = ["alfars-data", "alfars-executor", "alfars-portfolio"]
 "alfars_data::legacy::execution" = ["alfars-cli", "alfars-executor", "alfars-lab"]
 "alfars_data::legacy::research" = [
-    "alfars-book",
     "alfars-cli",
     "alfars-diag",
     "alfars-distributed",
@@ -31,8 +30,6 @@ This specification defines the temporary quarantine boundary for misplaced L2/L3
     "alfars-lab",
     "alfars-mine",
     "alfars-py",
-    "alfars-risk",
-    "alfars-strat",
     "alfars-warehouse",
 ]
 
@@ -40,10 +37,10 @@ This specification defines the temporary quarantine boundary for misplaced L2/L3
 # 0 internal seams for `legacy::execution`; 4 pre-Stage-3 seams for `legacy::research`
 # (`security_code_history` on `AssembledDataEnv`/`PanelVersion`/`TushareHiveSource` and `lake_lock::FetchState` on `TushareHiveSource`).
 "alfars_data::legacy::research" = [
-    "crates/alfars-data/src/config.rs",
-    "crates/alfars-data/src/panel.rs",
-    "crates/alfars-data/src/tushare/source.rs",
-    "crates/alfars-data/src/types.rs",
+    "crates/alfars-data/src/panel/core.rs",
+    "crates/alfars-data/src/schema/types.rs",
+    "crates/alfars-data/src/storage/config.rs",
+    "crates/alfars-data/src/storage/sources/tushare/source.rs",
 ]
 ```
 

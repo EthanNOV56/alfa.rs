@@ -38,23 +38,6 @@ pub struct ValuationSummary {
     pub cash_ratio: f64,
 }
 
-/// Owned mark-to-market valuation output returned by [`mark_to_market`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct PortfolioValuation {
-    /// Net asset value: `cash + holdings_value`.
-    pub nav: f64,
-    /// Sum of marked position values.
-    pub holdings_value: f64,
-    /// Per-asset marked position values (length `n`).
-    pub position_values: Vec<f64>,
-    /// Per-asset drifted weights `position_values[i] / nav` (`0.0` when `nav <= 1e-12`).
-    pub drifted_weights: Vec<f64>,
-    /// Count of active non-dust held assets with positive finite mark prices.
-    pub active_holdings: usize,
-    /// Cash share of NAV (`cash / nav` if `nav > 1e-12`, else `0.0`).
-    pub cash_ratio: f64,
-}
-
 /// Resolve the effective positive finite mark price (`primary`, else `fallback`, else `0.0`).
 #[inline]
 pub(crate) fn resolve_mark_price(primary: f64, fallback: f64) -> f64;
@@ -63,7 +46,7 @@ pub(crate) fn resolve_mark_price(primary: f64, fallback: f64) -> f64;
 ///
 /// Writes marked position values into `out_values` and drifted weights into `out_weights`.
 /// Serves the hot daily/intraday replay loops in `nav_account.rs`, `pipeline_runner.rs`,
-/// and `pseudo_prod_intraday.rs`.
+/// `pseudo_prod_intraday.rs`, and `planning::plan_portfolio_rebalance`.
 #[allow(clippy::too_many_arguments, reason = "zero-allocation hot-path valuation kernel with explicit caller-owned output buffers")]
 pub fn mark_to_market_into(
     cash: f64,
@@ -75,20 +58,6 @@ pub fn mark_to_market_into(
     out_values: &mut [f64],
     out_weights: &mut [f64],
 ) -> Result<ValuationSummary, PortfolioError>;
-
-/// Allocating convenience wrapper around [`mark_to_market_into`] returning an owned
-/// [`PortfolioValuation`].
-///
-/// Consumed by `planning::plan_portfolio_rebalance` and Stage 3 Python
-/// `alfars.plan_portfolio_rebalance`.
-pub fn mark_to_market(
-    cash: f64,
-    shares: &[f64],
-    prices: &[f64],
-    fallback_prices: Option<&[f64]>,
-    contract_multipliers: Option<&[f64]>,
-    allow_short: bool,
-) -> Result<PortfolioValuation, PortfolioError>;
 
 /// Strict fail-closed scalar mark-to-market NAV over explicit `(quantity, unit_price)` slices.
 ///
@@ -102,9 +71,11 @@ pub fn strict_marked_nav(
 ) -> Result<f64, PortfolioError>;
 ```
 
+> **Caller-First Note**: Speculative allocating wrappers (`mark_to_market` / `PortfolioValuation`) are intentionally omitted because `planning::plan_portfolio_rebalance` composes `mark_to_market_into` directly into `PortfolioRebalanceOutput::{valuation, position_values, drifted_weights}` with zero redundant wrapper symbols.
+
 ### 1.2 Preconditions, Edge Cases & Truth Table
 
-| Condition | `mark_to_market_into` / `mark_to_market` | `strict_marked_nav` |
+| Condition | `mark_to_market_into` | `strict_marked_nav` |
 |---|---|---|
 | `!cash.is_finite()` | `Err(PortfolioError::InvalidInput)` | `Err(PortfolioError::InvalidInput)` |
 | Length mismatch (`shares`, `prices`, `fallback_prices`, `contract_multipliers`, `out_values`, `out_weights`) | `Err(PortfolioError::InvalidInput)` | `Err(PortfolioError::InvalidInput)` (`quantities.len() != unit_prices.len()`) |
@@ -119,8 +90,7 @@ pub fn strict_marked_nav(
 
 | Symbol | Replaced Live Sites (`crate/file:line`) |
 |---|---|
-| `ValuationSummary`, `mark_to_market_into` | `crates/alfars-executor/src/nav_account.rs:1271-1306` (pre-trade valuation & drifted weights), `crates/alfars-executor/src/nav_account.rs:1437-1487` (EOD valuation, active count, cash ratio, realized weights), `crates/alfars-lab/src/pipeline_runner.rs:4910-4938,4969-4978,5250-5287` (pre-decision, pre-execution & EOD MTM), `crates/alfars-lab/src/pseudo_prod_intraday.rs:4140-4189,4253-4298` (pre-rebalance & EOD intraday MTM) |
-| `PortfolioValuation`, `mark_to_market` | `planning::plan_portfolio_rebalance`, Stage 3 `crates/alfars-py/src/portfolio.rs::plan_portfolio_rebalance` |
+| `ValuationSummary`, `mark_to_market_into` | `crates/alfars-executor/src/nav_account.rs:1271-1306` (pre-trade valuation & drifted weights), `crates/alfars-executor/src/nav_account.rs:1437-1487` (EOD valuation, active count, cash ratio, realized weights), `crates/alfars-lab/src/pipeline_runner.rs:4910-4938,4969-4978,5250-5287` (pre-decision, pre-execution & EOD MTM), `crates/alfars-lab/src/pseudo_prod_intraday.rs:4140-4189,4253-4298` (pre-rebalance & EOD intraday MTM), `planning::plan_portfolio_rebalance` |
 | `strict_marked_nav` | `crates/alfars-executor/src/portfolio_t4.rs:1891-1906` (`activate_target` target-time NAV) and `crates/alfars-executor/src/portfolio_t4.rs:2657-2684` (`marked_nav`) |
 
 ---
@@ -150,7 +120,7 @@ use crate::error::PortfolioError;
 /// and zero-deadzone dust suppression across daily and intraday runners.
 pub const FULL_EXIT_WEIGHT_EPS: f64 = 1e-12;
 
-/// Summary counts returned by [`apply_weight_deadzone_into`] and [`apply_weight_deadzone`].
+/// Summary counts returned by [`apply_weight_deadzone_into`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeadzoneSummary {
     /// `true` if at least one asset passed the deadzone or triggered mandatory full exit.
@@ -165,7 +135,8 @@ pub struct DeadzoneSummary {
 /// per-asset target notionals into `out_target_values` (zero inner-loop allocation).
 ///
 /// Replaces `nav_account.rs:1317-1348`, `pipeline_runner.rs:5274-5301`, and
-/// `pseudo_prod_intraday.rs:4169-4206`.
+/// `pseudo_prod_intraday.rs:4169-4206`, and backs `planning::plan_portfolio_rebalance` via
+/// crate-internal `apply_weight_deadzone_with_mask`.
 #[allow(clippy::too_many_arguments, reason = "zero-allocation hot-path deadzone kernel writing directly into caller buffer")]
 pub fn apply_weight_deadzone_into(
     nav: f64,
@@ -177,21 +148,9 @@ pub fn apply_weight_deadzone_into(
     exec_prices: Option<&[f64]>,
     out_target_values: &mut [f64],
 ) -> Result<DeadzoneSummary, PortfolioError>;
-
-/// Allocating convenience wrapper around [`apply_weight_deadzone_into`].
-///
-/// Consumed by `planning::plan_portfolio_rebalance` and Stage 3 Python
-/// `alfars.plan_portfolio_rebalance`.
-pub fn apply_weight_deadzone(
-    nav: f64,
-    current_values: &[f64],
-    current_weights: &[f64],
-    target_weights: &[f64],
-    min_trade_delta: f64,
-    allow_short: bool,
-    exec_prices: Option<&[f64]>,
-) -> Result<(Vec<f64>, DeadzoneSummary), PortfolioError>;
 ```
+
+> **Caller-First Note**: A speculative allocating `apply_weight_deadzone` wrapper is intentionally omitted because `planning::plan_portfolio_rebalance` calls the shared zero-allocation kernel directly with an internal per-asset trade mask (`apply_weight_deadzone_with_mask`).
 
 ### 2.3 Per-Asset Decision Truth Table
 
@@ -223,8 +182,7 @@ For each asset `i`:
 
 | Symbol | Replaced Live Sites (`crate/file:line`) |
 |---|---|
-| `FULL_EXIT_WEIGHT_EPS`, `DeadzoneSummary`, `apply_weight_deadzone_into` | `crates/alfars-executor/src/nav_account.rs:1317-1348`, `crates/alfars-lab/src/pipeline_runner.rs:5274-5301`, `crates/alfars-lab/src/pseudo_prod_intraday.rs:4169-4206` |
-| `apply_weight_deadzone` | `planning::plan_portfolio_rebalance`, Stage 3 `crates/alfars-py/src/portfolio.rs::plan_portfolio_rebalance` |
+| `FULL_EXIT_WEIGHT_EPS`, `DeadzoneSummary`, `apply_weight_deadzone_into` | `crates/alfars-executor/src/nav_account.rs:1317-1348`, `crates/alfars-lab/src/pipeline_runner.rs:5274-5301`, `crates/alfars-lab/src/pseudo_prod_intraday.rs:4169-4206`, `planning::plan_portfolio_rebalance` |
 
 ---
 
@@ -379,7 +337,7 @@ use crate::error::PortfolioError;
 use crate::rounding::LotRoundingPolicy;
 use crate::semantics::PositionSemantics;
 use crate::target::{RebalancePlan, TargetPosition};
-use crate::valuation::PortfolioValuation;
+use crate::valuation::ValuationSummary;
 
 /// Inputs for planning one asset's parent buy/sell order intent from a target notional.
 ///
@@ -440,39 +398,43 @@ pub fn plan_order_intent(input: &OrderIntentInput) -> Result<Option<PlannedOrder
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PortfolioRebalanceConfig {
     pub min_trade_delta: f64,
-    pub min_trade_notional: f64,
-    pub allow_short: bool,
     pub lot_size: Option<f64>,
     pub lot_rounding: LotRoundingPolicy,
+    pub min_trade_notional: f64,
+    pub allow_short: bool,
+    pub allow_odd_lot_full_exit: bool,
 }
 
 /// Complete output of [`plan_portfolio_rebalance`], consumed by Stage 3 Python
 /// `alfars.plan_portfolio_rebalance` and cross-checked by `portfolio_rebalance_oracle.py`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PortfolioRebalanceOutput {
-    pub valuation: PortfolioValuation,
+    pub valuation: ValuationSummary,
+    pub position_values: Vec<f64>,
+    pub drifted_weights: Vec<f64>,
     pub target_values: Vec<f64>,
     pub deadzone: DeadzoneSummary,
     /// Planned parent order intents ordered deterministically sells-first, then buys,
     /// ascending `asset_index` within each side.
-    pub orders: Vec<PlannedOrderIntent>,
+    pub intents: Vec<PlannedOrderIntent>,
 }
 
-/// Run the full stateless Depth-2 rebalance planning pipeline (`mark_to_market` →
-/// `apply_weight_deadzone` → per-asset `plan_order_intent`, ordered sells-first then buys).
+/// Run the full stateless Depth-2 rebalance planning pipeline (`mark_to_market_into` →
+/// `apply_weight_deadzone_into` → per-asset `plan_order_intent`, ordered sells-first then buys).
 ///
 /// Consumed directly by Stage 3 `crates/alfars-py/src/portfolio.rs::plan_portfolio_rebalance`.
 #[allow(clippy::too_many_arguments, reason = "stateless portfolio rebalance planner accepting explicit borrowed dense market slices")]
 pub fn plan_portfolio_rebalance(
     cash: f64,
-    shares: &[f64],
-    prices: &[f64],
+    current_shares: &[f64],
     target_weights: &[f64],
+    valuation_prices: &[f64],
+    exec_prices: Option<&[f64]>,
     fallback_prices: Option<&[f64]>,
     contract_multipliers: Option<&[f64]>,
+    max_position_values: Option<&[f64]>,
     can_buy: Option<&[bool]>,
     can_sell: Option<&[bool]>,
-    max_values: Option<&[f64]>,
     config: &PortfolioRebalanceConfig,
 ) -> Result<PortfolioRebalanceOutput, PortfolioError>;
 ```
@@ -668,24 +630,24 @@ All Python surface changes MUST stay synchronized across all three locations:
 ```python
 def plan_portfolio_rebalance(
     cash: float,
-    shares: object,
-    prices: object,
+    current_shares: object,
     target_weights: object,
+    valuation_prices: object,
     *,
+    exec_prices: object | None = None,
     fallback_prices: object | None = None,
     contract_multipliers: object | None = None,
-    can_buy: object | None = None,
-    can_sell: object | None = None,
-    max_values: object | None = None,
     min_trade_delta: float = 0.0,
-    min_trade_notional: float = 1e-9,
-    allow_short: bool = False,
     lot_size: float | None = None,
     lot_rounding: Literal["floor", "nearest", "greedy_topup"] = "floor",
-) -> dict[str, object]: ...
+    max_position_values: object | None = None,
+    min_trade_notional: float = 0.0,
+    allow_short: bool = False,
+    allow_odd_lot_full_exit: bool = True,
+) -> dict[str, Any]: ...
 ```
 
-- **Input Extraction**: Accepts 1D Python sequences or NumPy arrays for `shares`, `prices`, `target_weights`, and optional `fallback_prices`, `contract_multipliers`, `can_buy`, `can_sell`, `max_values`; parses `lot_rounding` (`"floor"` / `"nearest"` / `"greedy_topup"`, `ValueError` otherwise).
+- **Input Extraction**: Accepts 1D Python sequences or NumPy arrays for `current_shares`, `target_weights`, `valuation_prices`, and optional `exec_prices`, `fallback_prices`, `contract_multipliers`, `max_position_values`; parses `lot_rounding` (`"floor"` / `"nearest"` / `"greedy_topup"`, `ValueError` otherwise).
 - **Direct Delegation**: Calls `alfars_portfolio::plan_portfolio_rebalance` without requiring an `AlfarsLab` instance, mapping core `PortfolioError` deterministically (`ValueError` / `MemoryError` / `RuntimeError`).
 - **Return Dictionary**:
   - `"nav"`: `float`
@@ -698,7 +660,7 @@ def plan_portfolio_rebalance(
   - `"any_trade"`: `bool`
   - `"suppressed_count"`: `int`
   - `"full_exit_count"`: `int`
-  - `"orders"`: `list[dict[str, object]]` (sells-first, then buys, ascending `asset_index`), each entry containing `{"asset_index": int, "side": "buy" | "sell", "quantity": float, "effective_target_value": float, "current_value": float, "is_full_close": bool}`.
+  - `"intents"`: `list[dict[str, Any]]` (sells-first, then buys, ascending `asset_index`), each entry containing `{"asset_index": int, "side": "buy" | "sell", "quantity": float, "effective_target_value": float, "current_value": float, "is_full_close": bool}`.
 
 ### 5.2 Repair Contract for All 8 Existing `Portfolio*` Python Classes
 
@@ -737,7 +699,7 @@ Stage 3 unifies civil-date cutoff handling as follows:
 | **1** | **Multi-Sleeve Temporal Carry-Forward Blending & Long-Only Projection Oracle**: independent union-axis assembly, `MarketTz` offset window filtering, step-hold cursor indexing, fixed-order weighted accumulation, and `1e-12` negative-dust bridge | `alfars.blend_sleeves(...)` | `atol = 1e-14` weights & allocations; exact integer match on `instruments`, `dates`, `active_book_indices` |
 | **2** | **Mark-to-Market Valuation & Drifted Weights Oracle**: independent `cash + sum(shares * eff_px * mult)` with fallback price resolution, position-dust gating, and zero/bankrupt NAV guards | `alfars.plan_portfolio_rebalance(...)` (`nav`, `holdings_value`, `cash_ratio`, `active_holdings`, `position_values`, `drifted_weights`) | `atol = 1e-12` (relative `rtol = 1e-12`) |
 | **3** | **Weight-Level Deadzone & Unified `1e-12` Mandatory Full-Exit Oracle**: verifies dust suppression for `|w_t - cur_w| < min_trade_delta`, mandatory full-exit bypass when `|w_t| <= 1e-12` & `|cur_w| > 1e-12` (both long-only and signed short), and non-finite target sanitization | `alfars.plan_portfolio_rebalance(...)` (`target_values`, `any_trade`, `suppressed_count`, `full_exit_count`) | `atol = 1e-12` notionals; exact match on counts & `any_trade` |
-| **4** | **Integer-Lot Quantization, Cap Headroom & Parent Trade-Intent Oracle**: verifies `Floor` / `Nearest` / `GreedyTopup` rounding, odd-lot full-exit liquidation, single-asset cap clamping (`cap + 1e-9`), buy/sell tradability masks, and deterministic sell-first ascending-index ordering | `alfars.plan_portfolio_rebalance(...)` (`orders`) | `atol = 1e-12` quantities & target notionals; exact match on `asset_index`, `side`, `is_full_close`, and order sequence |
+| **4** | **Integer-Lot Quantization, Cap Headroom & Parent Trade-Intent Oracle**: verifies `Floor` / `Nearest` / `GreedyTopup` rounding, odd-lot full-exit liquidation, single-asset cap clamping (`cap + 1e-9`), and deterministic sell-first ascending-index ordering | `alfars.plan_portfolio_rebalance(...)` (`intents`) | `atol = 1e-12` quantities & target notionals; exact match on `asset_index`, `side`, `is_full_close`, and order sequence |
 | **5** | **T+1 `TieredAccountSnapshot` Netting & Cash-Budget Invariant Oracle**: independent reference checking `net_effective_qty`, `remaining_sellable_qty` clamping, explicit liquidation price requirement, and spendable `cash_available` conservation (ignoring `cash_reserved`) | Golden contract fixtures mirroring `crates/alfars-portfolio/tests/public_api_contract.rs` & `wave5_contracts.rs` | `atol = 1e-12` deltas & cash-chain proceeds |
 
 ---

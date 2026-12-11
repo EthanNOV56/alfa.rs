@@ -12,15 +12,16 @@ use alfars_contracts::trading::account_snapshot::TieredAccountSnapshot;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::Timestamp;
 
+use crate::deadzone::{DeadzoneSummary, apply_weight_deadzone_with_mask};
 use crate::error::PortfolioError;
 use crate::rounding::{
-    LotRoundingPolicy, floor_integer_lots, round_order_qty, round_target_shares,
+    LotRoundingPolicy, floor_integer_lots, max_lots_for_cap, round_order_qty, round_target_shares,
 };
 use crate::semantics::{PositionSemantics, SemanticsKind};
 use crate::target::{
     CashEvent, ExecutionStep, OrderSide, RebalancePlan, SettlementTiming, TargetPosition,
 };
-use crate::valuation::POSITION_EPS;
+use crate::valuation::{POSITION_EPS, ValuationSummary, mark_to_market_into};
 
 const EPS: f64 = POSITION_EPS;
 const NOTIONAL_EPS: f64 = 1e-9;
@@ -83,6 +84,13 @@ pub struct PlannedOrderIntent {
 pub fn plan_order_intent(
     input: &OrderIntentInput,
 ) -> Result<Option<PlannedOrderIntent>, PortfolioError> {
+    plan_order_intent_inner(input, true)
+}
+
+fn plan_order_intent_inner(
+    input: &OrderIntentInput,
+    allow_odd_lot_full_exit: bool,
+) -> Result<Option<PlannedOrderIntent>, PortfolioError> {
     if !input.current_shares.is_finite() {
         return Err(invalid(format!(
             "order intent current_shares must be finite: {}",
@@ -128,7 +136,15 @@ pub fn plan_order_intent(
         }
         let (qty, is_full_close) = if input.allow_short {
             if input.target_value.abs() <= NOTIONAL_EPS {
-                (input.current_shares.max(0.0), true)
+                let max_close = input.current_shares.max(0.0);
+                let qty = round_order_qty(
+                    max_close,
+                    input.lot_size,
+                    input.lot_rounding,
+                    max_close,
+                    allow_odd_lot_full_exit,
+                );
+                (qty, (max_close - qty).abs() <= EPS)
             } else if input.lot_size.is_some_and(|l| l.is_finite() && l > EPS) {
                 let tgt_shares = round_target_shares(
                     input.target_value,
@@ -136,24 +152,35 @@ pub fn plan_order_intent(
                     input.lot_size,
                     input.lot_rounding,
                 );
-                (
-                    (input.current_shares - tgt_shares).max(0.0),
-                    tgt_shares.abs() <= EPS,
-                )
+                if !allow_odd_lot_full_exit && tgt_shares.abs() <= EPS && input.current_shares > EPS
+                {
+                    let max_close = input.current_shares;
+                    let qty = round_order_qty(
+                        max_close,
+                        input.lot_size,
+                        input.lot_rounding,
+                        max_close,
+                        false,
+                    );
+                    (qty, (max_close - qty).abs() <= EPS)
+                } else {
+                    (
+                        (input.current_shares - tgt_shares).max(0.0),
+                        tgt_shares.abs() <= EPS,
+                    )
+                }
             } else {
                 (-delta_val / unit_px, false)
             }
         } else if input.target_value <= NOTIONAL_EPS {
-            (
-                round_order_qty(
-                    input.current_shares,
-                    input.lot_size,
-                    input.lot_rounding,
-                    input.current_shares,
-                    true,
-                ),
-                true,
-            )
+            let qty = round_order_qty(
+                input.current_shares,
+                input.lot_size,
+                input.lot_rounding,
+                input.current_shares,
+                allow_odd_lot_full_exit,
+            );
+            (qty, (input.current_shares - qty).abs() <= EPS)
         } else {
             let raw_qty = (-delta_val / unit_px).min(input.current_shares);
             (
@@ -199,25 +226,64 @@ pub fn plan_order_intent(
         }
         let (qty, is_full_close) = if input.allow_short {
             if eff_tgt_val.abs() <= NOTIONAL_EPS && input.current_shares < -EPS {
-                (-input.current_shares, true)
+                let max_cover = -input.current_shares;
+                let qty = round_order_qty(
+                    max_cover,
+                    input.lot_size,
+                    input.lot_rounding,
+                    max_cover,
+                    allow_odd_lot_full_exit,
+                );
+                (qty, (max_cover - qty).abs() <= EPS)
             } else if input.lot_size.is_some_and(|l| l.is_finite() && l > EPS) {
                 let tgt_shares =
                     round_target_shares(eff_tgt_val, unit_px, input.lot_size, input.lot_rounding);
-                (
-                    (tgt_shares - input.current_shares).max(0.0),
-                    tgt_shares.abs() <= EPS,
-                )
+                if !allow_odd_lot_full_exit
+                    && tgt_shares.abs() <= EPS
+                    && input.current_shares < -EPS
+                {
+                    let max_cover = -input.current_shares;
+                    let qty = round_order_qty(
+                        max_cover,
+                        input.lot_size,
+                        input.lot_rounding,
+                        max_cover,
+                        false,
+                    );
+                    (qty, (max_cover - qty).abs() <= EPS)
+                } else {
+                    (
+                        (tgt_shares - input.current_shares).max(0.0),
+                        tgt_shares.abs() <= EPS,
+                    )
+                }
             } else {
                 (eff_delta_val / unit_px, false)
             }
         } else {
-            let max_buy_qty = match input.cap_value {
-                Some(cap) => ((cap.max(0.0) + NOTIONAL_EPS - cur_val).max(0.0)) / unit_px,
-                None => f64::INFINITY,
+            let valid_lot = input.lot_size.filter(|l| l.is_finite() && *l > EPS);
+            let (raw_buy_qty, max_buy_qty) = match (input.cap_value, valid_lot) {
+                (Some(cap), Some(lot)) => {
+                    let cap_nonneg = cap.max(0.0);
+                    let max_qty =
+                        max_lots_for_cap(input.current_shares, unit_px, lot, Some(cap_nonneg))
+                            .map_or(f64::INFINITY, |lots| lots * lot);
+                    let raw = if input.target_value > cap_nonneg {
+                        (input.target_value - cur_val) / unit_px
+                    } else {
+                        eff_delta_val / unit_px
+                    };
+                    (raw, max_qty)
+                }
+                (Some(cap), None) => (
+                    eff_delta_val / unit_px,
+                    ((cap.max(0.0) + NOTIONAL_EPS - cur_val).max(0.0)) / unit_px,
+                ),
+                (None, _) => (eff_delta_val / unit_px, f64::INFINITY),
             };
             (
                 round_order_qty(
-                    eff_delta_val / unit_px,
+                    raw_buy_qty,
                     input.lot_size,
                     input.lot_rounding,
                     max_buy_qty,
@@ -239,6 +305,227 @@ pub fn plan_order_intent(
             Ok(None)
         }
     }
+}
+
+/// Configuration for end-to-end stateless dense portfolio rebalance planning
+/// ([`plan_portfolio_rebalance`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PortfolioRebalanceConfig {
+    /// Minimum absolute weight delta `|w_target - w_current|` required to trade.
+    /// Mandatory full liquidations (`|w_target| <= FULL_EXIT_WEIGHT_EPS`) always bypass this band.
+    pub min_trade_delta: f64,
+    /// Optional positive lot size (`None` = continuous share quantities).
+    pub lot_size: Option<f64>,
+    /// Integer-lot rounding policy (`Floor`, `Nearest`, `GreedyTopup`).
+    pub lot_rounding: LotRoundingPolicy,
+    /// Minimum absolute notional delta required to emit an order (floored internally at `1e-9`).
+    pub min_trade_notional: f64,
+    /// Whether negative target/current share positions are permitted.
+    pub allow_short: bool,
+    /// Whether full liquidations bypass `lot_size` to clear odd-lot residuals cleanly.
+    pub allow_odd_lot_full_exit: bool,
+}
+
+/// Complete output of [`plan_portfolio_rebalance`], combining mark-to-market valuation,
+/// weight-level deadzone filtering, and sells-first parent order intents.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PortfolioRebalanceOutput {
+    pub valuation: ValuationSummary,
+    pub position_values: Vec<f64>,
+    pub drifted_weights: Vec<f64>,
+    pub target_values: Vec<f64>,
+    pub deadzone: DeadzoneSummary,
+    /// Planned parent order intents ordered deterministically sells-first, then buys,
+    /// ascending `asset_index` within each side.
+    pub intents: Vec<PlannedOrderIntent>,
+}
+
+/// Run the full stateless Depth-2 portfolio rebalance planning pipeline
+/// (`mark_to_market_into` → `apply_weight_deadzone_into` → per-asset `plan_order_intent`,
+/// emitting sells before buys and ascending `asset_index` within each side).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "stateless portfolio rebalance planner accepting explicit borrowed dense market slices"
+)]
+pub fn plan_portfolio_rebalance(
+    cash: f64,
+    current_shares: &[f64],
+    target_weights: &[f64],
+    valuation_prices: &[f64],
+    exec_prices: Option<&[f64]>,
+    fallback_prices: Option<&[f64]>,
+    contract_multipliers: Option<&[f64]>,
+    max_position_values: Option<&[f64]>,
+    can_buy: Option<&[bool]>,
+    can_sell: Option<&[bool]>,
+    config: &PortfolioRebalanceConfig,
+) -> Result<PortfolioRebalanceOutput, PortfolioError> {
+    let n = current_shares.len();
+    if target_weights.len() != n || valuation_prices.len() != n {
+        return Err(invalid(format!(
+            "portfolio rebalance slice length mismatch: current_shares={n}, target_weights={}, valuation_prices={}",
+            target_weights.len(),
+            valuation_prices.len()
+        )));
+    }
+    if let Some(ep) = exec_prices
+        && ep.len() != n
+    {
+        return Err(invalid(format!(
+            "portfolio rebalance exec_prices length {} does not match current_shares length {n}",
+            ep.len()
+        )));
+    }
+    if let Some(fb) = fallback_prices
+        && fb.len() != n
+    {
+        return Err(invalid(format!(
+            "portfolio rebalance fallback_prices length {} does not match current_shares length {n}",
+            fb.len()
+        )));
+    }
+    if let Some(mults) = contract_multipliers
+        && mults.len() != n
+    {
+        return Err(invalid(format!(
+            "portfolio rebalance contract_multipliers length {} does not match current_shares length {n}",
+            mults.len()
+        )));
+    }
+    if let Some(caps) = max_position_values {
+        if caps.len() != n {
+            return Err(invalid(format!(
+                "portfolio rebalance max_position_values length {} does not match current_shares length {n}",
+                caps.len()
+            )));
+        }
+        if let Some((idx, _)) = caps.iter().enumerate().find(|(_, c)| c.is_nan()) {
+            return Err(invalid(format!(
+                "portfolio rebalance max_position_values[{idx}] must not be NaN"
+            )));
+        }
+    }
+    if let Some(cb) = can_buy
+        && cb.len() != n
+    {
+        return Err(invalid(format!(
+            "portfolio rebalance can_buy length {} does not match current_shares length {n}",
+            cb.len()
+        )));
+    }
+    if let Some(cs) = can_sell
+        && cs.len() != n
+    {
+        return Err(invalid(format!(
+            "portfolio rebalance can_sell length {} does not match current_shares length {n}",
+            cs.len()
+        )));
+    }
+    if !config.min_trade_delta.is_finite() || config.min_trade_delta < 0.0 {
+        return Err(invalid(format!(
+            "portfolio rebalance min_trade_delta must be finite non-negative: {}",
+            config.min_trade_delta
+        )));
+    }
+    if !config.min_trade_notional.is_finite() || config.min_trade_notional < 0.0 {
+        return Err(invalid(format!(
+            "portfolio rebalance min_trade_notional must be finite non-negative: {}",
+            config.min_trade_notional
+        )));
+    }
+    if let Some(lot) = config.lot_size
+        && (!lot.is_finite() || lot <= 0.0)
+    {
+        return Err(invalid(format!(
+            "portfolio rebalance lot_size must be finite positive when provided: {lot}"
+        )));
+    }
+
+    let mut position_values = vec![0.0_f64; n];
+    let mut drifted_weights = vec![0.0_f64; n];
+    let valuation = mark_to_market_into(
+        cash,
+        current_shares,
+        valuation_prices,
+        fallback_prices,
+        contract_multipliers,
+        config.allow_short,
+        &mut position_values,
+        &mut drifted_weights,
+    )?;
+
+    if valuation.nav <= EPS {
+        return Ok(PortfolioRebalanceOutput {
+            valuation,
+            position_values,
+            drifted_weights,
+            target_values: vec![0.0_f64; n],
+            deadzone: DeadzoneSummary {
+                any_trade: false,
+                suppressed_count: 0,
+                full_exit_count: 0,
+            },
+            intents: Vec::new(),
+        });
+    }
+
+    let active_exec_prices = exec_prices.unwrap_or(valuation_prices);
+    let mut target_values = vec![0.0_f64; n];
+    let mut traded_mask = vec![false; n];
+    let deadzone = apply_weight_deadzone_with_mask(
+        valuation.nav,
+        &position_values,
+        &drifted_weights,
+        target_weights,
+        config.min_trade_delta,
+        config.allow_short,
+        Some(active_exec_prices),
+        &mut target_values,
+        Some(&mut traded_mask),
+    )?;
+
+    let mut intents = Vec::new();
+    for i in 0..n {
+        if !traded_mask[i] {
+            continue;
+        }
+        let mult = contract_multipliers
+            .and_then(|s| s.get(i).copied())
+            .unwrap_or(1.0);
+        let cap_value = max_position_values.and_then(|s| s.get(i).copied());
+        let buy_ok = can_buy.and_then(|s| s.get(i).copied()).unwrap_or(true);
+        let sell_ok = can_sell.and_then(|s| s.get(i).copied()).unwrap_or(true);
+        if let Some(mut intent) = plan_order_intent_inner(
+            &OrderIntentInput {
+                reference_price: active_exec_prices[i],
+                contract_multiplier: mult,
+                current_shares: current_shares[i],
+                target_value: target_values[i],
+                cap_value,
+                can_buy: buy_ok,
+                can_sell: sell_ok,
+                allow_short: config.allow_short,
+                lot_size: config.lot_size,
+                lot_rounding: config.lot_rounding,
+                min_trade_notional: config.min_trade_notional,
+            },
+            config.allow_odd_lot_full_exit,
+        )? {
+            intent.asset_index = i;
+            intents.push(intent);
+        }
+    }
+
+    intents.sort_by_key(|intent| (intent.side == OrderSide::Buy, intent.asset_index));
+
+    Ok(PortfolioRebalanceOutput {
+        valuation,
+        position_values,
+        drifted_weights,
+        target_values,
+        deadzone,
+        intents,
+    })
 }
 
 /// Integer-share parent trade intent produced by [`plan_integer_parent_intents`].

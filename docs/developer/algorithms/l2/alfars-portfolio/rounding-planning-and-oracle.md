@@ -91,9 +91,9 @@ Given `(cur_shares, unit_price, lot_size, cap: Option<f64>) -> Option<f64>` (whe
 
 ```mermaid
 flowchart LR
-    I["Inputs: Weights, Shares, Cash, Prices, Multipliers, Caps, Rules"] --> V["1. valuation::mark_to_market"]
-    V --> D["2. deadzone::apply_weight_deadzone (FULL_EXIT_WEIGHT_EPS = 1e-12)"]
-    D --> P["3. Per-Asset plan_order_intent (Cap, Tradability, rounding, Odd-Lot Full Close)"]
+    I["Inputs: Weights, Shares, Cash, Valuation/Exec/Fallback Prices, Multipliers, Caps, Rules"] --> V["1. valuation::mark_to_market_into"]
+    V --> D["2. deadzone::apply_weight_deadzone_into (FULL_EXIT_WEIGHT_EPS = 1e-12)"]
+    D --> P["3. Per-Asset plan_order_intent (Cap via max_lots_for_cap, Tradability, rounding, Odd-Lot Full Close)"]
     P --> O["4. Deterministic Sells-Before-Buys Sort (ascending asset_index)"]
     O --> E["PortfolioRebalanceOutput (Hands Off to ADR-015 Executor)"]
 ```
@@ -126,11 +126,11 @@ Replaces the 15-argument `alfars-lab/src/pseudo_prod_intraday.rs:3324-3461` (`pl
    - Emit `Ok(Some(PlannedOrderIntent { side: OrderSide::Buy, effective_target_value: eff_tgt_val, .. }))` iff `qty > 1e-12`.
 
 #### Stateless Dense Rebalance Pipeline (`plan_portfolio_rebalance`)
-Accepts `(cash, shares, prices, target_weights, fallback_prices, contract_multipliers, can_buy, can_sell, max_values, &PortfolioRebalanceConfig)` and returns `Result<PortfolioRebalanceOutput, PortfolioError>`:
-1. Run `valuation::mark_to_market` $\to$ `PortfolioValuation`.
-2. Run `deadzone::apply_weight_deadzone` with `config.min_trade_delta`, `config.allow_short`, and `Some(prices)` $\to$ `(target_values, DeadzoneSummary)`.
-3. For each asset `i`, invoke `plan_order_intent` (setting `asset_index = i`, `reference_price = resolve_mark_price(prices[i], fallback[i])`, default `can_buy = true`, `can_sell = true`).
-4. Partition/sort `orders: Vec<PlannedOrderIntent>` deterministically **sells-first (`OrderSide::Sell`), then buys (`OrderSide::Buy`), ascending `asset_index` within each side**.
+Accepts `(cash, current_shares, target_weights, valuation_prices, exec_prices, fallback_prices, contract_multipliers, max_position_values, can_buy, can_sell, &PortfolioRebalanceConfig)` and returns `Result<PortfolioRebalanceOutput, PortfolioError>`:
+1. Run `valuation::mark_to_market_into` $\to$ `(ValuationSummary, position_values, drifted_weights)`. If `valuation.nav <= 1e-12`, return empty `intents` and zero `target_values` cleanly without dividing by non-positive equity.
+2. Run `deadzone::apply_weight_deadzone_with_mask` (backing `apply_weight_deadzone_into`) with `config.min_trade_delta`, `config.allow_short`, and `Some(exec_prices.unwrap_or(valuation_prices))` $\to$ `(target_values, traded_mask, DeadzoneSummary)`.
+3. For each asset `i` where `traded_mask[i] == true`, invoke `plan_order_intent` (setting `asset_index = i`, `reference_price = active_exec_prices[i]`, `allow_odd_lot_full_exit = config.allow_odd_lot_full_exit`, `max_lots_for_cap` buy-side cap headroom, default `can_buy = true`, `can_sell = true`). Suppressed or unpriced assets never emit spurious orders even when `exec_prices[i] != valuation_prices[i]`.
+4. Sort `intents: Vec<PlannedOrderIntent>` deterministically **sells-first (`OrderSide::Sell`), then buys (`OrderSide::Buy`), ascending `asset_index` within each side**.
 
 ### 2.2 Integer-Parent Target Activation & Weight-to-Target Conversion
 
@@ -211,12 +211,12 @@ flowchart LR
 - Cross-checks `SleeveAllocation::{Equal, Fixed}` (including repeating fractions like $S = 3$), staggered rebalance cadences, pre-window carryover books, UTC vs. `AsiaShanghai` (`+480 min`) vs. negative `FixedOffsetMinutes` midnight boundary windowing, sorted union instrument alignment, `active_book_indices`, and post-blend weight conservation (`|sum - 1.0| <= 1e-12`).
 
 #### Component 2 — Mark-to-Market Valuation & Drifted Weights (`mtm_valuation_oracle`)
-- Vectorized NumPy evaluation matching `mark_to_market` / `mark_to_market_into` and an independent strict scalar sum matching `strict_marked_nav`.
+- Vectorized NumPy evaluation matching `mark_to_market_into` and an independent strict scalar sum matching `strict_marked_nav`.
 - Resolves `eff_px = np.where(valid(px), px, np.where(valid(fb), fb, 0.0))`, masks active holdings (`np.abs(q) > 1e-12` if `allow_short` else `q > 1e-12`), computes `pos_val = np.where(active & (eff_px > 0), q * eff_px * mult, 0.0)`, `nav = cash + float(np.sum(pos_val))`, `drifted_w = np.where(nav > 1e-12, pos_val / nav, 0.0)`, and `cash_ratio = cash / nav if nav > 1e-12 else 0.0`.
 - Cross-checks unit and futures-style contract multipliers ($m_i \in \{1, 10, 300\}$), suspended fallback prices vs. strict `strict_marked_nav` rejection, signed short positions, zero/negative NAV insolvency, and exact partition identity `cash_ratio + sum(drifted_w) == 1.0`.
 
 #### Component 3 — Weight-Level Deadzone & Unified Full-Exit Bypass (`deadzone_filter_oracle`)
-- Independent vectorized NumPy boolean masking matching `apply_weight_deadzone` / `apply_weight_deadzone_into` and `DeadzoneSummary`:
+- Independent vectorized NumPy boolean masking matching `apply_weight_deadzone_into` and `DeadzoneSummary`:
   - `w_t = np.where(np.isfinite(target_w), target_w if allow_short else np.maximum(target_w, 0.0), 0.0)`
   - `must_exit = (np.abs(w_t) <= 1e-12) & (np.abs(cur_w) > 1e-12)`
   - `trade = has_exec & (must_exit | (np.abs(w_t - cur_w) >= min_trade_delta))` when `min_trade_delta > 0`, else `has_exec & (must_exit | (np.abs(w_t - cur_w) > 1e-12))`.
@@ -227,7 +227,7 @@ flowchart LR
 - Implements explicit half-away-from-zero nearest rounding (`math.copysign(math.floor(abs(r) + 0.5), r)`) for `LotRoundingPolicy::Nearest` alongside `Floor` / `GreedyTopup` (`math.trunc` / `math.floor`), side-aware `round_to_board_lot` (`Buy => floor`, `Sell => ceil`), `round_order_qty` (including `odd_lot_full_exit = True`), and `round_target_shares`.
 
 #### Component 5 — End-to-End Rebalance Planning & T+1 Snapshot Netting (`plan_portfolio_rebalance_oracle`)
-- Composes Components 2–4 end-to-end (`mark_to_market` $\to$ `apply_weight_deadzone` $\to$ `plan_order_intent` $\to$ sells-before-buys sort) matching `plan_portfolio_rebalance` across long-only, signed short, continuous, integer-lot (`Floor`, `Nearest`, `GreedyTopup`), odd-lot full-close, single-asset cap, and `min_trade_notional` scenarios, plus `plan_integer_parent_intents` and `weights_to_target_positions`.
+- Composes Components 2–4 end-to-end (`mark_to_market_into` $\to$ `apply_weight_deadzone_into` $\to$ `plan_order_intent` $\to$ sells-before-buys sort) matching `plan_portfolio_rebalance` across long-only, signed short, continuous, integer-lot (`Floor`, `Nearest`, `GreedyTopup`), odd-lot full-close, single-asset cap, and `min_trade_notional` scenarios, plus `plan_integer_parent_intents` and `weights_to_target_positions`.
 - Independently implements `plan_rebalance_from_snapshot_oracle`: three-tier netting (`effective = settled + pending_buy - pending_sell`), `remaining_sellable = max(sellable - pending_sell, 0)` clamping and `sell_capped_by_t1` flagging, zero-target liquidation reference-price enforcement, duplicate-instrument rejection, sells-before-buys `RebalancePlan.sequence` ordering, and strict `cash_available`-only budget verification (`buy_total <= cash_available + sell_total + 1e-8`, ignoring `cash_reserved`).
 
 ### 3.3 Exact Verification Matrix & Tolerance Table
@@ -235,10 +235,10 @@ flowchart LR
 | # | Oracle Component | Target Rust / Python Entry Points | Required Test Scenarios | Acceptance Tolerances |
 |---|---|---|---|---|
 | **1** | **`project_long_only_weights_oracle` & `blend_sleeves_oracle`** | `blend::{project_long_only_weights, blend_sleeves}`, `alfars.blend_sleeves` | Numerical-zero bridge `[-1e-12, 0]`, aggregate negative mass `> 1e-12` reject, `NaN`/non-unit reject, `SleeveAllocation::{Equal, Fixed}` ($S = 3$), staggered cadences, pre-window carryover, `MarketTz::{Utc, AsiaShanghai, FixedOffsetMinutes}` midnight boundaries | Weights **`atol = 1e-12`**, row sum **`\|sum - 1.0\| <= 1e-12`**, exact `dates`, `instruments`, and `active_book_indices` equality |
-| **2** | **`mtm_valuation_oracle`** | `valuation::{mark_to_market_into, mark_to_market, strict_marked_nav}` | Unit & non-unit contract multipliers, primary vs. fallback prices, `strict_marked_nav` missing-price reject, signed short positions, zero/negative NAV insolvency, equity partition | `nav`, `holdings_value`, `position_values`, `drifted_weights`, `cash_ratio`: **`atol = 1e-12`**, exact `active_holdings` equality |
-| **3** | **`deadzone_filter_oracle`** | `deadzone::{apply_weight_deadzone_into, apply_weight_deadzone}` | Zero-trade fixed point, mandatory full-exit bypass on $0 < \|\text{cur\_w}\| < \text{min\_trade\_delta}$ (long & short), $(10^{-12}, 10^{-9})$ threshold unification (`FULL_EXIT_WEIGHT_EPS = 1e-12`), `NaN` target sanitization, bit-exact `current_values` retention on suppressed entries | `target_values`: **`atol = 1e-12`** (`0.0` exact diff on suppressed entries), exact `DeadzoneSummary` (`any_trade`, `suppressed_count`, `full_exit_count`) match |
+| **2** | **`mtm_valuation_oracle`** | `valuation::{mark_to_market_into, strict_marked_nav}` | Unit & non-unit contract multipliers, primary vs. fallback prices, `strict_marked_nav` missing-price reject, signed short positions, zero/negative NAV insolvency, equity partition | `nav`, `holdings_value`, `position_values`, `drifted_weights`, `cash_ratio`: **`atol = 1e-12`**, exact `active_holdings` equality |
+| **3** | **`deadzone_filter_oracle`** | `deadzone::apply_weight_deadzone_into` | Zero-trade fixed point, mandatory full-exit bypass on $0 < \|\text{cur\_w}\| < \text{min\_trade\_delta}$ (long & short), $(10^{-12}, 10^{-9})$ threshold unification (`FULL_EXIT_WEIGHT_EPS = 1e-12`), `NaN` target sanitization, bit-exact `current_values` retention on suppressed entries | `target_values`: **`atol = 1e-12`** (`0.0` exact diff on suppressed entries), exact `DeadzoneSummary` (`any_trade`, `suppressed_count`, `full_exit_count`) match |
 | **4** | **`lot_rounding_and_cap_oracle`** | `rounding::{max_lots_for_cap, round_order_qty, round_target_shares, floor_quantity, floor_integer_lots, round_to_board_lot}` | `LotRoundingPolicy::{Floor, Nearest, GreedyTopup}` (half-away-from-zero ties $\pm 2.5$), side-aware `round_to_board_lot` (`Buy => floor`, `Sell => ceil`), STAR `M=200/I=1` & Main `M=100/I=100` `floor_quantity`, `floor_integer_lots`, `odd_lot_full_exit`, exact-multiple `max_lots_for_cap` (`100.0 * 10.0`, `0.3 * 100.0`, `10.1 * 100.0`, `NaN`/`±∞` caps) | **Exact integer lot equality (`0` off-by-1 mismatch)**; exact odd-lot full-exit share equality (`atol = 1e-12`) |
-| **5** | **`plan_portfolio_rebalance_oracle`** | `planning::{plan_order_intent, plan_portfolio_rebalance, plan_integer_parent_intents, weights_to_target_positions, plan_rebalance_from_snapshot}`, `alfars.plan_portfolio_rebalance` | End-to-end `mark_to_market -> apply_weight_deadzone -> plan_order_intent -> sells-first sort`; T4 integer parent intents; `weights_to_target_positions`; T+1 `TieredAccountSnapshot` pending buy/sell netting, `sell_capped_by_t1`, zero-target liquidation price check, `cash_available`-only budget vs. `cash_reserved` | Exact integer lot delta match (`0` mismatch) / continuous delta & notional **`atol = 1e-12`**; exact `OrderSide`, `asset_index` / `InstrumentId` ordering, `is_full_close` & `sell_capped_by_t1` match; cash budget boundary **`1e-8`** |
+| **5** | **`plan_portfolio_rebalance_oracle`** | `planning::{plan_order_intent, plan_portfolio_rebalance, plan_integer_parent_intents, weights_to_target_positions, plan_rebalance_from_snapshot}`, `alfars.plan_portfolio_rebalance` | End-to-end `mark_to_market_into -> apply_weight_deadzone_into -> plan_order_intent -> sells-first sort`; T4 integer parent intents; `weights_to_target_positions`; T+1 `TieredAccountSnapshot` pending buy/sell netting, `sell_capped_by_t1`, zero-target liquidation price check, `cash_available`-only budget vs. `cash_reserved` | Exact integer lot delta match (`0` mismatch) / continuous delta & notional **`atol = 1e-12`**; exact `OrderSide`, `asset_index` / `InstrumentId` ordering, `is_full_close` & `sell_capped_by_t1` match; cash budget boundary **`1e-8`** |
 
 ### 3.4 Complexity Summary (`rounding` & `planning`)
 

@@ -2,7 +2,7 @@
 
 > Layer: **L2 Pure-Compute Multi-Book Portfolio Construction & Rebalance Planning Plane (`alfars-portfolio`, Depth 2 Allocation Pipeline)** · Governing ADR: [ADR-014](../../../decisions/ADR-014-l2-pure-compute-portfolio-construction-plane-decomposition.md) · Architecture: [alfars-portfolio.md](../../../architecture/modules/l2/alfars-portfolio.md)
 
-This document specifies the data structures, numerical tolerances, causal traversal mechanics, and complexity bounds for the first three computational modules of `alfars-portfolio`: (1) the numerical-zero long-only simplex bridge and market-agnostic multi-sleeve temporal blending kernel (`blend`: `LONG_ONLY_ZERO_TOL`, `SleeveAllocation`, `SleeveBookSlice`, `SleeveBlendConfig`, `BlendedPortfolioTarget`, `project_long_only_weights`, `blend_sleeves`); (2) mark-to-market NAV and drifted-weight valuation with contract multipliers (`valuation`: `ValuationSummary`, `PortfolioValuation`, `mark_to_market_into`, `mark_to_market`, `strict_marked_nav`, absorbed vertically from 4 scattered sites across `alfars-executor` and `alfars-lab`); and (3) the weight-level rebalance deadzone filter with unified mandatory full-exit bypass (`deadzone`: `FULL_EXIT_WEIGHT_EPS`, `DeadzoneSummary`, `apply_weight_deadzone_into`, `apply_weight_deadzone`, unifying drifted `1e-9` vs. `1e-12` exit thresholds across 3 scattered sites). Companion rounding, parent trade-intent planning, T+1 snapshot netting, and the pure-NumPy oracle contract live in [rounding-planning-and-oracle.md](rounding-planning-and-oracle.md).
+This document specifies the data structures, numerical tolerances, causal traversal mechanics, and complexity bounds for the first three computational modules of `alfars-portfolio`: (1) the numerical-zero long-only simplex bridge and market-agnostic multi-sleeve temporal blending kernel (`blend`: `LONG_ONLY_ZERO_TOL`, `SleeveAllocation`, `SleeveBookSlice`, `SleeveBlendConfig`, `BlendedPortfolioTarget`, `project_long_only_weights`, `blend_sleeves`); (2) mark-to-market NAV and drifted-weight valuation with contract multipliers (`valuation`: `ValuationSummary`, `mark_to_market_into`, `strict_marked_nav`, absorbed vertically from 4 scattered sites across `alfars-executor` and `alfars-lab`); and (3) the weight-level rebalance deadzone filter with unified mandatory full-exit bypass (`deadzone`: `FULL_EXIT_WEIGHT_EPS`, `DeadzoneSummary`, `apply_weight_deadzone_into`, unifying drifted `1e-9` vs. `1e-12` exit thresholds across 3 scattered sites). Companion rounding, parent trade-intent planning, T+1 snapshot netting, and the pure-NumPy oracle contract live in [rounding-planning-and-oracle.md](rounding-planning-and-oracle.md).
 
 ---
 
@@ -134,12 +134,12 @@ Let $S$ be the number of sleeves, $B = \max_s B_s$ the max books per sleeve, $T 
 
 Under ADR-014 Stage 2, four duplicated mark-to-market valuation loops (~138 LOC across `alfars-executor/src/{nav_account.rs, portfolio_t4.rs}` and `alfars-lab/src/{pipeline_runner.rs, pseudo_prod_intraday.rs}`) converge into a single authoritative `valuation` module exposing two complementary paths:
 
-- **Zero-allocation & owned dense MTM (`mark_to_market_into` $\to$ `ValuationSummary`, `mark_to_market` $\to$ `PortfolioValuation`)**: Serves hot daily/intraday replay loops (`nav_account.rs`, `pipeline_runner.rs`, `pseudo_prod_intraday.rs`) and `planning::plan_portfolio_rebalance` using `pub(crate) resolve_mark_price(primary, fallback)` (primary $\to$ fallback $\to$ `0.0`).
+- **Zero-allocation dense MTM (`mark_to_market_into` $\to$ `ValuationSummary`)**: Serves hot daily/intraday replay loops (`nav_account.rs`, `pipeline_runner.rs`, `pseudo_prod_intraday.rs`) and `planning::plan_portfolio_rebalance` using `pub(crate) resolve_mark_price(primary, fallback)` (primary $\to$ fallback $\to$ `0.0`).
 - **Strict fail-closed scalar NAV (`strict_marked_nav`)**: Replaces `alfars-executor/src/portfolio_t4.rs::{marked_nav, activate_target NAV sum}`, rejecting any missing, non-finite, or non-positive unit price with `PortfolioError::PriceUnavailable` and any non-finite/non-positive final NAV with `PortfolioError::InvalidInput`.
 
 ### 3.1 Exact Mathematical Formula
 
-#### Dense Valuation (`mark_to_market_into` / `mark_to_market`)
+#### Dense Valuation (`mark_to_market_into`)
 Given `cash: f64`, `shares: &[f64]`, `prices: &[f64]`, `fallback_prices: Option<&[f64]>`, `contract_multipliers: Option<&[f64]>` (defaulting to $m_i = 1.0$ when `None`), and `allow_short: bool`:
 
 1. **Input validation**:
@@ -158,7 +158,7 @@ Given `cash: f64`, `shares: &[f64]`, `prices: &[f64]`, `fallback_prices: Option<
        $$\text{out\_weights}[i] = \frac{\text{out\_values}[i]}{\text{nav}}, \qquad \text{cash\_ratio} = \frac{c}{\text{nav}}$$
        Satisfies exact equity partition $\text{cash\_ratio} + \sum_{i=0}^{N-1} \text{out\_weights}[i] = 1.0$ up to $O(N \epsilon_{\text{mach}})$.
      - When `nav <= 1e-12` (including signed bankruptcy `nav <= 0.0`):
-       Returns raw `nav = c + holdings_value` intact in `ValuationSummary` / `PortfolioValuation` (so callers detect bankruptcy directly via `summary.nav <= 0.0`), while setting all `out_weights[i] = 0.0` and `cash_ratio = 0.0` (never dividing by zero or negative equity).
+       Returns raw `nav = c + holdings_value` intact in `ValuationSummary` (so callers detect bankruptcy directly via `summary.nav <= 0.0`), while setting all `out_weights[i] = 0.0` and `cash_ratio = 0.0` (never dividing by zero or negative equity).
    - **Short-position sign semantics**: When `allow_short == true`, a short holding $q_i < 0$ contributes negative market value `out_values[i] < 0` (offsetting the short-sale cash proceeds credited to $c$), producing negative drifted weight `out_weights[i] < 0` while preserving exact $\text{nav} = c + \sum_i \text{out\_values}[i]$ and exact partition $\text{cash\_ratio} + \sum_i \text{out\_weights}[i] = 1.0$.
 
 #### Strict Scalar Valuation (`strict_marked_nav`)
@@ -175,7 +175,7 @@ Given `cash: f64`, `quantities: &[f64]`, and `unit_prices: &[f64]` (where `unit_
 | `alfars-lab/src/pseudo_prod_intraday.rs` (`L4140–4189`, `L4254–4299`) | `mark_to_market_into` | Optional `contract_multipliers`; `allow_short` | `resolve_mark_price` (`fb_row`/`close` $\to$ `last_px` $\to$ `0.0`) | Caller checks `summary.nav <= 0.0` for bankruptcy; weights zeroed if `nav <= 1e-12` | Exact parity, zero per-day alloc |
 | `alfars-executor/src/portfolio_t4.rs` (`L1891–1906`, `L2657–2684`) | `strict_marked_nav` | Unit prices (`ticks / price_scale`); long-only (`u64` shares) | Fail-closed `PriceUnavailable` if any held position lacks positive finite mark | Fail-closed `InvalidInput` (mapped to `OwnerConflict` in T4) if `!nav.is_finite() \|\| nav <= 0.0` | Unified fail-closed T4 valuation |
 
-**Complexity**: $O(N)$ time, $O(1)$ auxiliary scratch (`mark_to_market_into` writes into caller-owned slices with zero heap allocation; `mark_to_market` allocates $O(N)$ output vectors; `strict_marked_nav` uses $O(1)$ space).
+**Complexity**: $O(N)$ time, $O(1)$ auxiliary scratch (`mark_to_market_into` writes into caller-owned slices with zero heap allocation; `strict_marked_nav` uses $O(1)$ space).
 
 ---
 
@@ -195,7 +195,7 @@ Direct inspection of the three pre-ADR-014 copies revealed semantic drift across
 
 ### 4.2 Unified Canonical Rule & Threshold Selection (`FULL_EXIT_WEIGHT_EPS = 1e-12`)
 
-`alfars-portfolio::deadzone` unifies all three sites onto **`pub const FULL_EXIT_WEIGHT_EPS: f64 = 1e-12;`** via zero-allocation `apply_weight_deadzone_into` and allocating wrapper `apply_weight_deadzone`, returning `DeadzoneSummary { any_trade, suppressed_count, full_exit_count }`:
+`alfars-portfolio::deadzone` unifies all three sites onto **`pub const FULL_EXIT_WEIGHT_EPS: f64 = 1e-12;`** via zero-allocation `apply_weight_deadzone_into` (and crate-internal `apply_weight_deadzone_with_mask` consumed by `planning::plan_portfolio_rebalance`), returning `DeadzoneSummary { any_trade, suppressed_count, full_exit_count }`:
 
 - **Rationale for `1e-12` over `1e-9`**:
   1. Aligns identically with `blend::LONG_ONLY_ZERO_TOL` (`1e-12`), `valuation::POSITION_EPS` (`1e-12`), `planning` / `delta.rs` (`1e-12`), `pipeline_runner.rs`, `pseudo_prod_intraday.rs`, `nav_account.rs:1340` (`dw > 1e-12`), and `alfars-book::prep::apply_off_rebalance_hard_exits` (`1e-12`).
@@ -237,7 +237,5 @@ Direct inspection of the three pre-ADR-014 copies revealed semantic drift across
 | Kernel | Time Complexity | Auxiliary Space |
 |---|---|---|
 | `valuation::mark_to_market_into` | $O(N)$ | $O(1)$ scratch (writes caller-owned slices) |
-| `valuation::mark_to_market` | $O(N)$ | $O(N)$ output (`PortfolioValuation`) |
 | `valuation::strict_marked_nav` | $O(N)$ | $O(1)$ |
 | `deadzone::apply_weight_deadzone_into` | $O(N)$ | $O(1)$ scratch (writes caller-owned slice) |
-| `deadzone::apply_weight_deadzone` | $O(N)$ | $O(N)$ output |

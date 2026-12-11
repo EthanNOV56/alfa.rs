@@ -239,7 +239,13 @@ def test_portfolio_t4_python_error_mapping(portfolio_inputs: _PortfolioInputs) -
     with pytest.raises(ValueError, match="fixed-order sum"):
         _portfolio_config(portfolio_inputs, allocation=[0.4, 0.4])
 
-    _portfolio_config(portfolio_inputs, research_cutoff=_PORTFOLIO_DAY)
+    cfg_date = _portfolio_config(portfolio_inputs, research_cutoff=_PORTFOLIO_DAY)
+    cfg_int = _portfolio_config(portfolio_inputs, research_cutoff=20240520)
+    cfg_str = _portfolio_config(portfolio_inputs, research_cutoff="2024-05-20")  # type: ignore[arg-type]
+    assert cfg_date.to_spec().id == cfg_int.to_spec().id == cfg_str.to_spec().id
+    assert "PortfolioConfig(n_sleeves=2" in repr(cfg_date)
+    sleeve_repr = repr(al.PortfolioSleeve("alpha", [portfolio_inputs.books[0]]))
+    assert "PortfolioSleeve(name=" in sleeve_repr and "n_books=1" in sleeve_repr
     _portfolio_config(
         portfolio_inputs,
         research_cutoff=datetime(2024, 5, 20, 23, 59, 59, 999_999, tzinfo=UTC),

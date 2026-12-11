@@ -7,6 +7,7 @@ tolerances between the Rust engine and human-readable mathematical specification
 
 from __future__ import annotations
 
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ import pytest
 import alfars as al
 from tests.oracles import classic_factors_oracle as oracle
 from tests.oracles import cov_and_neutralize_oracle as risk_oracle
+from tests.oracles import portfolio_rebalance_oracle as port_oracle
 from tests.oracles import qp_optimizer_oracle as qp_oracle
 from tests.oracles import walk_forward_oracle as wf_oracle
 
@@ -1604,3 +1606,239 @@ def test_adr013_stage3_python_surface_validation_repr_and_cleanup() -> None:
     lab = al.AlfarsLab.from_env()
     assert repr(lab.opt) == "OptNS()"
     lab.close()
+
+
+# ---------------------------------------------------------------------------
+# ADR-014: Independent Pure-NumPy Portfolio Oracle Alignment (`alfars-portfolio`)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("n_sleeves", [2, 3, 5])
+@pytest.mark.parametrize(
+    ("market_tz", "window"),
+    [
+        ("UTC", None),
+        ("UTC", (date(2025, 4, 3), date(2025, 4, 9))),
+        ("Asia/Shanghai", ("2025-04-03", "2025-04-09")),
+        ("+09:00", (20250403, 20250409)),
+        ("-05:00", ("2025-04-03", "2025-04-09")),
+    ],
+)
+def test_blend_sleeves_matches_independent_pure_numpy_oracle(
+    n_sleeves: int,
+    market_tz: str,
+    window: tuple[date | int | str, date | int | str] | None,
+) -> None:
+    """Cross-check `alfars.blend_sleeves` against vectorized `np.searchsorted` + `datetime.timezone` oracle."""
+    rng = np.random.default_rng(20261214 + n_sleeves * 31 + len(market_tz))
+    universe = np.array([101, 202, 303, 404, 505, 606, 707, 808], dtype=np.uint64)
+    base_dt = datetime(2025, 4, 1, 22, 0, tzinfo=UTC)
+
+    sleeves = []
+    for s in range(n_sleeves):
+        n_books = int(rng.integers(3, 6))
+        # Common first timestamp `base_dt`, then staggered strictly increasing offsets.
+        day_steps = np.cumsum(rng.integers(1, 3, size=n_books - 1))
+        hour_jitters = rng.choice([0, 4, 14, 22], size=n_books - 1)
+        stamps = [base_dt] + [
+            datetime(2025, 4, 1, int(h), 0, tzinfo=UTC) + timedelta(days=int(d))
+            for d, h in zip(day_steps, hour_jitters, strict=True)
+        ]
+        books = []
+        for ts in stamps:
+            k = int(rng.integers(2, len(universe) + 1))
+            inst = np.sort(rng.choice(universe, size=k, replace=False))
+            raw = rng.dirichlet(np.ones(k))
+            # Inject harmless numerical-zero dust on the first slot occasionally.
+            if rng.random() < 0.25 and k >= 3:
+                w = raw.copy()
+                w[0] = -1e-13
+                w[1] = w[1] + raw[0]
+            else:
+                w = raw
+            books.append((ts, inst.tolist(), w.tolist()))
+        sleeves.append(books)
+
+    for alloc in ("equal", rng.dirichlet(np.ones(n_sleeves)).tolist()):
+        got = al.blend_sleeves(sleeves, allocation=alloc, market_tz=market_tz, window=window)
+        exp = port_oracle.blend_sleeves_oracle(
+            sleeves, allocation=alloc, market_tz=market_tz, window=window
+        )
+        assert got["dates"] == exp.dates
+        np.testing.assert_array_equal(got["instruments"], exp.instruments)
+        np.testing.assert_array_equal(got["active_book_indices"], exp.active_book_indices)
+        np.testing.assert_allclose(got["allocation_weights"], exp.allocation_weights, atol=1e-14)
+        np.testing.assert_allclose(got["weights"], exp.weights, atol=1e-12)
+        np.testing.assert_allclose(np.sum(got["weights"], axis=1), 1.0, atol=1e-12)
+
+
+@pytest.mark.parametrize("lot_rounding", ["floor", "nearest", "greedy_topup"])
+@pytest.mark.parametrize("allow_short", [False, True])
+@pytest.mark.parametrize("allow_odd_lot_full_exit", [True, False])
+def test_plan_portfolio_rebalance_matches_independent_pure_numpy_oracle(
+    lot_rounding: str,
+    allow_short: bool,
+    allow_odd_lot_full_exit: bool,
+) -> None:
+    """Cross-check randomized multi-asset MTM -> deadzone -> rounding -> planning against oracle."""
+    rng = np.random.default_rng(
+        20261215
+        + {"floor": 1, "nearest": 2, "greedy_topup": 3}[lot_rounding] * 100
+        + int(allow_short) * 10
+        + int(allow_odd_lot_full_exit)
+    )
+    for trial in range(12):
+        n = int(rng.integers(5, 14))
+        cash = float(rng.uniform(20_000.0, 250_000.0))
+        val_px = rng.uniform(5.0, 120.0, size=n)
+        exec_px = val_px * rng.uniform(0.98, 1.02, size=n) if trial % 2 == 0 else None
+        fallback_px = val_px * rng.uniform(0.97, 1.03, size=n)
+        # Inject a suspended asset with missing valuation price (and missing exec price when provided).
+        val_px[0] = np.nan
+        if exec_px is not None:
+            exec_px[0] = np.nan
+
+        mults = rng.choice([1.0, 1.0, 10.0, 100.0], size=n) if trial % 3 == 0 else None
+        if allow_short:
+            shares = rng.choice([-137.0, -200.0, 0.0, 137.0, 300.0, 500.0], size=n)
+            tw = rng.uniform(-0.25, 0.30, size=n)
+        else:
+            shares = rng.choice([0.0, 37.0, 137.0, 200.0, 500.0, 800.0], size=n)
+            tw = rng.uniform(0.0, 0.25, size=n)
+        # Force explicit full-exit and NaN target slots every trial.
+        tw[1] = 0.0
+        tw[2] = np.nan
+        # Inject boundary target weight in (1e-12, 1e-9) to verify unified 1e-12 exit rule.
+        if n > 4:
+            tw[3] = 5e-10
+
+        lot_size = None if trial % 4 == 0 else float(rng.choice([1.0, 10.0, 100.0]))
+        min_trade_delta = float(rng.choice([0.0, 0.01, 0.03, 0.06]))
+        min_trade_notional = float(rng.choice([0.0, 50.0, 500.0]))
+        caps = (
+            rng.choice([15_000.0, 35_000.0, np.inf], size=n)
+            if trial % 2 == 1
+            else None
+        )
+
+        got = al.plan_portfolio_rebalance(
+            cash,
+            shares,
+            tw,
+            val_px,
+            exec_prices=exec_px,
+            fallback_prices=fallback_px,
+            contract_multipliers=mults,
+            min_trade_delta=min_trade_delta,
+            lot_size=lot_size,
+            lot_rounding=lot_rounding,  # type: ignore[arg-type]
+            max_position_values=caps,
+            min_trade_notional=min_trade_notional,
+            allow_short=allow_short,
+            allow_odd_lot_full_exit=allow_odd_lot_full_exit,
+        )
+        exp = port_oracle.plan_portfolio_rebalance_oracle(
+            cash,
+            shares,
+            tw,
+            val_px,
+            exec_prices=exec_px,
+            fallback_prices=fallback_px,
+            contract_multipliers=mults,
+            min_trade_delta=min_trade_delta,
+            lot_size=lot_size,
+            lot_rounding=lot_rounding,  # type: ignore[arg-type]
+            max_position_values=caps,
+            min_trade_notional=min_trade_notional,
+            allow_short=allow_short,
+            allow_odd_lot_full_exit=allow_odd_lot_full_exit,
+        )
+
+        assert got["nav"] == pytest.approx(exp["nav"], abs=1e-12, rel=1e-12)
+        assert got["holdings_value"] == pytest.approx(exp["holdings_value"], abs=1e-12, rel=1e-12)
+        assert got["cash_ratio"] == pytest.approx(exp["cash_ratio"], abs=1e-12, rel=1e-12)
+        assert got["active_holdings"] == exp["active_holdings"]
+        np.testing.assert_allclose(got["position_values"], exp["position_values"], atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(got["drifted_weights"], exp["drifted_weights"], atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(got["target_values"], exp["target_values"], atol=1e-12, rtol=1e-12)
+        assert got["any_trade"] == exp["any_trade"]
+        assert got["suppressed_count"] == exp["suppressed_count"]
+        assert got["full_exit_count"] == exp["full_exit_count"]
+
+        assert len(got["intents"]) == len(exp["intents"])
+        for g_ord, e_ord in zip(got["intents"], exp["intents"], strict=True):
+            assert g_ord["asset_index"] == e_ord["asset_index"]
+            assert g_ord["side"] == e_ord["side"]
+            assert g_ord["is_full_close"] == e_ord["is_full_close"]
+            assert g_ord["quantity"] == pytest.approx(e_ord["quantity"], abs=1e-12, rel=1e-12)
+            assert g_ord["effective_target_value"] == pytest.approx(
+                e_ord["effective_target_value"], abs=1e-12, rel=1e-12
+            )
+            assert g_ord["current_value"] == pytest.approx(
+                e_ord["current_value"], abs=1e-12, rel=1e-12
+            )
+
+
+def test_portfolio_rebalance_oracle_exact_rational_caps_and_t1_snapshot_invariants() -> None:
+    """Verify exact-rational Fraction cap/rounding boundaries and T+1 snapshot netting oracle."""
+    # Exact-rational cap headroom & floor_quantity / board-lot ground truth.
+    assert port_oracle.max_lots_for_cap_exact_rational(0.0, 0.3, 100.0, 0.03 * 100_000.0) == 100.0
+    assert port_oracle.max_lots_for_cap_exact_rational(100.0, 10.1, 100.0, 3_030.0) == 2.0
+    assert port_oracle.max_lots_for_cap_exact_rational(0.0, 0.1 + 0.2, 100.0, 30.0) == 1.0
+    assert port_oracle.floor_quantity_exact_rational(237.5, 200.0, 1.0) == 237.0
+    assert port_oracle.floor_quantity_exact_rational(199.0, 200.0, 1.0) == 0.0
+    assert port_oracle.floor_integer_lots_oracle(257, 100) == 200
+    assert port_oracle.round_to_board_lot_exact_rational(150.0, 100.0, "buy") == 100.0
+    assert port_oracle.round_to_board_lot_exact_rational(150.0, 100.0, "sell") == 200.0
+    assert port_oracle.round_half_away_from_zero(2.5) == 3.0
+    assert port_oracle.round_half_away_from_zero(-2.5) == -3.0
+
+    # Cross-check exact-multiple cap through live Rust `alfars.plan_portfolio_rebalance`.
+    for cur_sh, px, lot, cap, expected_buy_lots in [
+        (0.0, 0.3, 100.0, 0.03 * 100_000.0, 100.0),
+        (100.0, 10.1, 100.0, 3_030.0, 2.0),
+        (100.0, 10.0, 100.0, 10_000.0, 9.0),
+        (0.0, 0.1 + 0.2, 100.0, 30.0, 1.0),
+    ]:
+        expected_lots = port_oracle.max_lots_for_cap_exact_rational(cur_sh, px, lot, cap)
+        assert expected_lots == expected_buy_lots
+        out = al.plan_portfolio_rebalance(
+            500_000.0,
+            [cur_sh],
+            [0.8],
+            [px],
+            lot_size=lot,
+            lot_rounding="floor",
+            max_position_values=[cap],
+        )
+        assert len(out["intents"]) == 1
+        assert out["intents"][0]["quantity"] == expected_buy_lots * lot
+
+    # Golden T+1 TieredAccountSnapshot netting & cash_available conservation fixture
+    # mirroring `crates/alfars-portfolio/tests/public_api_contract.rs`.
+    snap_out = port_oracle.plan_rebalance_from_snapshot_oracle(
+        targets=[(11, 0.0, 0.0), (22, 300.0, 4_500.0)],
+        cash_available=1_000.0,
+        cash_reserved=20_000.0,
+        positions={11: port_oracle.SnapshotPositionTier(settled_qty=500.0, sellable_qty=300.0)},
+        prices={11: 20.0, 22: 15.0},
+        enforce_t1_sell_cap=True,
+    )
+    assert snap_out["deltas"][0]["sell_capped_by_t1"] is True
+    assert snap_out["deltas"][0]["executable_delta"] == -300.0
+    assert snap_out["deltas"][1]["executable_delta"] == 300.0
+    assert snap_out["sequence"] == [
+        {"instrument": 11, "side": "sell", "quantity": 300.0},
+        {"instrument": 22, "side": "buy", "quantity": 300.0},
+    ]
+    assert snap_out["sell_proceeds"] == pytest.approx(6_000.0, abs=1e-12)
+
+    # Verify frozen `cash_reserved` is never spent.
+    with pytest.raises(ValueError, match="budget mismatch"):
+        port_oracle.plan_rebalance_from_snapshot_oracle(
+            targets=[(22, 300.0, 4_500.0)],
+            cash_available=1_000.0,
+            cash_reserved=20_000.0,
+            positions={},
+            prices={22: 15.0},
+        )

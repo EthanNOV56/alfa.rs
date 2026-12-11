@@ -3,7 +3,7 @@
 //!
 //! Strictly acyclic Rust 2024 core DAG (`error` & `semantics` pure leaves;
 //! `target` -> `{error, semantics}`; `blend`, `valuation`, `deadzone`, `rounding` -> `error`;
-//! `planning` -> `{error, semantics, target, rounding, valuation}`;
+//! `planning` -> `{error, semantics, target, rounding, valuation, deadzone}`;
 //! plus one-way policy-quarantined `legacy::t4 -> {blend, target, error}`),
 //! `#![forbid(unsafe_code)]`, 7/7 strict lint ratchet (`9/21` locked crates),
 //! minimal 3-prod / 0-dev Cargo dependency profile (zero `alfars-book`, zero L1 deps),
@@ -42,7 +42,8 @@ pub use deadzone::{DeadzoneSummary, FULL_EXIT_WEIGHT_EPS, apply_weight_deadzone_
 pub use error::PortfolioError;
 pub use planning::{
     IntegerParentIntent, IntegerTargetPlan, OrderIntentInput, ParentTargetDelta,
-    PlannedOrderIntent, plan_integer_parent_intents, plan_order_intent,
+    PlannedOrderIntent, PortfolioRebalanceConfig, PortfolioRebalanceOutput,
+    plan_integer_parent_intents, plan_order_intent, plan_portfolio_rebalance,
     plan_rebalance_from_snapshot, weights_to_target_positions,
 };
 pub use rounding::{

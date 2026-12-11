@@ -403,7 +403,7 @@ def blend_sleeves(
     max_rebalance_dates: int | None = None,
     max_assets: int | None = None,
     max_target_cells: int | None = None,
-) -> dict[str, object]: ...
+) -> dict[str, Any]: ...
 ```
 
 ### 5.1 Input & Output Semantics

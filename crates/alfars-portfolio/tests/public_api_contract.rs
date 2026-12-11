@@ -1,4 +1,4 @@
-//! External public-API contract tests for `alfars-portfolio` (ADR-014 Stages 1–2).
+//! External public-API contract tests for `alfars-portfolio` (ADR-014 Stages 1–3).
 //!
 //! Pure in-memory synthetic contract fixtures only (zero `std::fs`, zero `Command::new`).
 
@@ -11,11 +11,12 @@ use alfars_core::time::{Date, DateRange, MarketTz, Timestamp};
 use alfars_portfolio::{
     BlendedPortfolioTarget, DeadzoneSummary, FULL_EXIT_WEIGHT_EPS, IntegerParentIntent,
     IntegerTargetPlan, LONG_ONLY_ZERO_TOL, LotRoundingPolicy, OrderIntentInput, OrderSide,
-    ParentTargetDelta, PlannedOrderIntent, PortfolioError, PositionSemantics, PriceTiming,
-    RebalancePlan, SemanticsKind, SettlementTiming, SleeveAllocation, SleeveBlendConfig,
-    SleeveBookSlice, TargetPosition, ValuationSummary, apply_weight_deadzone_into, blend_sleeves,
-    floor_integer_lots, floor_quantity, mark_to_market_into, max_lots_for_cap,
-    plan_integer_parent_intents, plan_order_intent, plan_rebalance_from_snapshot,
+    ParentTargetDelta, PlannedOrderIntent, PortfolioError, PortfolioRebalanceConfig,
+    PortfolioRebalanceOutput, PositionSemantics, PriceTiming, RebalancePlan, SemanticsKind,
+    SettlementTiming, SleeveAllocation, SleeveBlendConfig, SleeveBookSlice, TargetPosition,
+    ValuationSummary, apply_weight_deadzone_into, blend_sleeves, floor_integer_lots,
+    floor_quantity, mark_to_market_into, max_lots_for_cap, plan_integer_parent_intents,
+    plan_order_intent, plan_portfolio_rebalance, plan_rebalance_from_snapshot,
     project_long_only_weights, round_order_qty, round_target_shares, round_to_board_lot,
     strict_marked_nav, weights_to_target_positions,
 };
@@ -257,4 +258,48 @@ fn public_valuation_deadzone_rounding_and_planning_stage2_contract() {
     assert_eq!(targets[0].value, 0.6);
     assert_eq!(targets[1].quantity(), 200.0);
     assert_eq!(targets[1].value, 0.4);
+}
+
+#[test]
+fn public_plan_portfolio_rebalance_stage3_contract() {
+    let cfg = PortfolioRebalanceConfig {
+        min_trade_delta: 0.02,
+        lot_size: Some(100.0),
+        lot_rounding: LotRoundingPolicy::Nearest,
+        min_trade_notional: 500.0,
+        allow_short: false,
+        allow_odd_lot_full_exit: true,
+    };
+    let out: PortfolioRebalanceOutput = plan_portfolio_rebalance(
+        4_630.0,
+        &[0.0, 137.0, 400.0],
+        &[0.50, 0.0, 0.405],
+        &[10.0, 10.0, 10.0],
+        None,
+        None,
+        None,
+        Some(&[3_000.0, f64::INFINITY, f64::INFINITY]),
+        None,
+        None,
+        &cfg,
+    )
+    .unwrap();
+
+    // NAV = 4_630 + 1_370 + 4_000 = 10_000.
+    // Asset 0: buy capped at 3_000 -> 300 shares
+    // Asset 1: odd-lot full exit 137 shares (cur_w = 0.137) -> Sell 137, is_full_close = true
+    // Asset 2: |0.405 - 0.40| = 0.005 < 0.02 -> deadzone suppressed
+    assert_eq!(out.valuation.nav, 10_000.0);
+    assert_eq!(out.valuation.active_holdings, 2);
+    assert_eq!(out.deadzone.suppressed_count, 1);
+    assert_eq!(out.deadzone.full_exit_count, 1);
+    assert_eq!(out.intents.len(), 2);
+    assert_eq!(out.intents[0].asset_index, 1);
+    assert_eq!(out.intents[0].side, OrderSide::Sell);
+    assert_eq!(out.intents[0].quantity, 137.0);
+    assert!(out.intents[0].is_full_close);
+    assert_eq!(out.intents[1].asset_index, 0);
+    assert_eq!(out.intents[1].side, OrderSide::Buy);
+    assert_eq!(out.intents[1].quantity, 300.0);
+    assert_eq!(out.intents[1].effective_target_value, 3_000.0);
 }

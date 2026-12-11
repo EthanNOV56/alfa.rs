@@ -212,10 +212,7 @@ unidirectional_pipelines = [
 ]
 
 [architecture.legacy_forbid_inherent_impls]
-# Stage 1 locks the 13 Stage-1 core nominal types (`BlendedPortfolioTarget`, `CashEvent`,
-# `ExecutionStep`, `PortfolioError`, `PositionSemantics`, `PriceTiming`, `RebalancePlan`,
-# `SemanticsKind`, `SettlementTiming`, `SleeveAllocation`, `SleeveBlendConfig`,
-# `SleeveBookSlice`, `TargetPosition`). Stage 2 expands to lock all 24 core nominal types:
+# Stage 1 locked the 14 Stage-1 core nominal types; Stage 2 expanded to 21; Stage 3 locks all 23 core nominal types:
 "crates/alfars-portfolio/src/legacy" = [
     "BlendedPortfolioTarget",
     "CashEvent",
@@ -230,7 +227,6 @@ unidirectional_pipelines = [
     "PortfolioError",
     "PortfolioRebalanceConfig",
     "PortfolioRebalanceOutput",
-    "PortfolioValuation",
     "PositionSemantics",
     "PriceTiming",
     "RebalancePlan",

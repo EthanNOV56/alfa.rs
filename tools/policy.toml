@@ -257,6 +257,8 @@ time = ["alfars-cli"]
     "ParentTargetDelta",
     "PlannedOrderIntent",
     "PortfolioError",
+    "PortfolioRebalanceConfig",
+    "PortfolioRebalanceOutput",
     "PositionSemantics",
     "PriceTiming",
     "RebalancePlan",

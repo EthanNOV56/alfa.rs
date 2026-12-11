@@ -352,6 +352,29 @@ pub(super) fn portfolio_err(error: alfars_portfolio::legacy::t4::T4PortfolioErro
     lab_err(LabError::Portfolio(error))
 }
 
+pub(super) fn core_portfolio_err(error: alfars_portfolio::PortfolioError) -> PyErr {
+    match error {
+        alfars_portfolio::PortfolioError::InvalidInput { detail }
+        | alfars_portfolio::PortfolioError::ScheduleMismatch { detail }
+        | alfars_portfolio::PortfolioError::BudgetMismatch { detail } => {
+            PyValueError::new_err(detail)
+        }
+        alfars_portfolio::PortfolioError::DuplicateInstrument { instrument } => {
+            PyValueError::new_err(format!(
+                "duplicate instrument in portfolio input: {}",
+                instrument.as_u64()
+            ))
+        }
+        alfars_portfolio::PortfolioError::PriceUnavailable { reason } => {
+            PyValueError::new_err(reason)
+        }
+        alfars_portfolio::PortfolioError::ResourceLimit { detail } => {
+            PyMemoryError::new_err(detail)
+        }
+        alfars_portfolio::PortfolioError::Internal { reason } => PyRuntimeError::new_err(reason),
+    }
+}
+
 pub(super) fn report_to_py<'py>(py: Python<'py>, report: Report) -> PyResult<Bound<'py, PyAny>> {
     match report {
         Report::Reservation(inner) => Ok(Bound::new(py, PyFactorReservation { inner })?.into_any()),
@@ -616,6 +639,12 @@ pub(super) fn verdict_str(v: &GateVerdict) -> String {
 pub(crate) fn fmt_trading_day(d: &TradingDate) -> String {
     Date::try_from(*d)
         .and_then(chrono::NaiveDate::try_from)
+        .map(|nd| nd.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|_| format!("day-{}", d.days()))
+}
+
+pub(super) fn fmt_date(d: Date) -> String {
+    chrono::NaiveDate::try_from(d)
         .map(|nd| nd.format("%Y-%m-%d").to_string())
         .unwrap_or_else(|_| format!("day-{}", d.days()))
 }
@@ -1748,15 +1777,88 @@ pub(super) fn parse_py_date_like(obj: &Bound<'_, PyAny>, arg: &str) -> PyResult<
 }
 
 pub(super) fn extract_1d_f64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
-    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray1<f64>>() {
-        Ok(arr.as_slice()?.to_vec())
-    } else if let Ok(v) = obj.extract::<Vec<f64>>() {
-        Ok(v)
-    } else {
-        Err(PyTypeError::new_err(format!(
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(format!(
             "{name} must be a 1D float array or sequence"
-        )))
+        )));
     }
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray1<f64>>() {
+        return Ok(arr.as_array().iter().copied().collect());
+    }
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray1<f32>>() {
+        return Ok(arr.as_array().iter().map(|&v| f64::from(v)).collect());
+    }
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray1<i64>>() {
+        return Ok(arr.as_array().iter().map(|&v| v as f64).collect());
+    }
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray1<i32>>() {
+        return Ok(arr.as_array().iter().map(|&v| f64::from(v)).collect());
+    }
+    if let Ok(v) = obj.extract::<Vec<f64>>() {
+        return Ok(v);
+    }
+    Err(PyTypeError::new_err(format!(
+        "{name} must be a 1D float array or sequence"
+    )))
+}
+
+pub(super) fn extract_1d_u64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<u64>> {
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a 1D non-negative integer array or sequence"
+        )));
+    }
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray1<u64>>() {
+        return Ok(arr.as_array().iter().copied().collect());
+    }
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray1<u32>>() {
+        return Ok(arr.as_array().iter().map(|&v| u64::from(v)).collect());
+    }
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray1<i64>>() {
+        let view = arr.as_array();
+        let mut out = Vec::with_capacity(view.len());
+        for &v in view.iter() {
+            if v < 0 {
+                return Err(PyValueError::new_err(format!(
+                    "{name} entries must be non-negative integers, got {v}"
+                )));
+            }
+            out.push(v as u64);
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray1<i32>>() {
+        let view = arr.as_array();
+        let mut out = Vec::with_capacity(view.len());
+        for &v in view.iter() {
+            if v < 0 {
+                return Err(PyValueError::new_err(format!(
+                    "{name} entries must be non-negative integers, got {v}"
+                )));
+            }
+            out.push(v as u64);
+        }
+        return Ok(out);
+    }
+    if let Ok(iter) = obj.try_iter() {
+        let mut out = Vec::new();
+        for item in iter {
+            let item = item?;
+            if item.is_instance_of::<PyBool>() || item.cast::<PyInt>().is_err() {
+                return Err(PyTypeError::new_err(format!(
+                    "{name} entries must be non-negative integers"
+                )));
+            }
+            let val: u64 = item.extract().map_err(|_| {
+                PyValueError::new_err(format!("{name} entries must be non-negative u64 integers"))
+            })?;
+            out.push(val);
+        }
+        return Ok(out);
+    }
+    Err(PyTypeError::new_err(format!(
+        "{name} must be a 1D non-negative integer array or sequence"
+    )))
 }
 
 pub(super) fn extract_1d_i64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<i64>> {

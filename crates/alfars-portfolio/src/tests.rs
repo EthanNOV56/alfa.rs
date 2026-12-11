@@ -31,9 +31,9 @@ use crate::legacy::t4::{
     build_portfolio_target, project_long_only_weights as t4_project_long_only_weights,
 };
 use crate::planning::{
-    OrderIntentInput, build_rebalance_plan, compute_parent_target_deltas,
-    plan_integer_parent_intents, plan_order_intent, plan_rebalance_from_snapshot,
-    weights_to_target_positions,
+    OrderIntentInput, PortfolioRebalanceConfig, PortfolioRebalanceOutput, build_rebalance_plan,
+    compute_parent_target_deltas, plan_integer_parent_intents, plan_order_intent,
+    plan_portfolio_rebalance, plan_rebalance_from_snapshot, weights_to_target_positions,
 };
 use crate::rounding::{
     LotRoundingPolicy, floor_integer_lots, floor_quantity, max_lots_for_cap, round_order_qty,
@@ -1385,5 +1385,197 @@ fn planning_integer_parent_intents_and_weights_to_target_positions() {
     assert!(matches!(
         weights_to_target_positions(&[i1], &[0.5], &[0.0], 100_000.0, at, semantics_shares()),
         Err(PortfolioError::PriceUnavailable { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// End-to-End Dense Rebalance Pipeline (`plan_portfolio_rebalance`, Stage 3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn planning_portfolio_rebalance_composes_mtm_deadzone_caps_odd_lot_and_sells_first() {
+    // 5 assets, NAV = 100_000:
+    // 0: buy from 0 -> target 0.30 (30_000), capped at 15_000 -> price 10.0, lot 100 -> Buy 1500
+    // 1: odd-lot full exit 137 shares at price 10.0 (cur_w = 0.0137 < deadzone 0.03), target 0.0 -> Sell 137 (full close)
+    // 2: suppressed within deadzone (cur_val = 20_000, cur_w = 0.20, target_w = 0.21, dz = 0.03) -> Hold even if exec_price differs
+    // 3: suspended in valuation (NaN -> fallback 25.0 for MTM, 200 shares = 5_000), no exec price -> Hold
+    // 4: partial trim 500 shares at price 100.0 (cur_val = 50_000, cur_w = 0.50) -> target 0.20 (20_000) -> Sell 300
+    let cash = 23_630.0;
+    let shares = [0.0, 137.0, 2_000.0, 200.0, 500.0];
+    let target_weights = [0.30, 0.0, 0.21, 0.15, 0.20];
+    let val_prices = [10.0, 10.0, 10.0, f64::NAN, 100.0];
+    let exec_prices = [10.0, 10.0, 11.0, f64::NAN, 100.0];
+    let fallback_prices = [10.0, 10.0, 10.0, 25.0, 100.0];
+    let max_values = [
+        15_000.0,
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::INFINITY,
+    ];
+
+    let cfg = PortfolioRebalanceConfig {
+        min_trade_delta: 0.03,
+        lot_size: Some(100.0),
+        lot_rounding: LotRoundingPolicy::Floor,
+        min_trade_notional: 0.0,
+        allow_short: false,
+        allow_odd_lot_full_exit: true,
+    };
+    let out: PortfolioRebalanceOutput = plan_portfolio_rebalance(
+        cash,
+        &shares,
+        &target_weights,
+        &val_prices,
+        Some(&exec_prices),
+        Some(&fallback_prices),
+        None,
+        Some(&max_values),
+        None,
+        None,
+        &cfg,
+    )
+    .unwrap();
+
+    assert_eq!(out.valuation.nav, 100_000.0);
+    assert_eq!(out.valuation.holdings_value, 76_370.0);
+    assert_eq!(out.valuation.active_holdings, 4);
+    assert!((out.valuation.cash_ratio - 0.2363).abs() <= 1e-12);
+    assert_eq!(
+        out.deadzone,
+        DeadzoneSummary {
+            any_trade: true,
+            suppressed_count: 1, // asset 2
+            full_exit_count: 1,  // asset 1
+        }
+    );
+    // Suppressed asset 2 and suspended asset 3 retain exact position_values.
+    assert_eq!(
+        out.target_values[2].to_bits(),
+        out.position_values[2].to_bits()
+    );
+    assert_eq!(
+        out.target_values[3].to_bits(),
+        out.position_values[3].to_bits()
+    );
+
+    // Deterministic ordering: sells before buys, ascending asset_index within each side.
+    assert_eq!(out.intents.len(), 3);
+    assert_eq!(out.intents[0].asset_index, 1);
+    assert_eq!(out.intents[0].side, OrderSide::Sell);
+    assert_eq!(out.intents[0].quantity, 137.0);
+    assert!(out.intents[0].is_full_close);
+
+    assert_eq!(out.intents[1].asset_index, 4);
+    assert_eq!(out.intents[1].side, OrderSide::Sell);
+    assert_eq!(out.intents[1].quantity, 300.0);
+    assert!(!out.intents[1].is_full_close);
+
+    assert_eq!(out.intents[2].asset_index, 0);
+    assert_eq!(out.intents[2].side, OrderSide::Buy);
+    assert_eq!(out.intents[2].quantity, 1_500.0);
+    assert_eq!(out.intents[2].effective_target_value, 15_000.0);
+    assert!(!out.intents[2].is_full_close);
+
+    // Disabling odd-lot full exit floors asset 1's sell to 100 shares (not a full close).
+    let no_odd_cfg = PortfolioRebalanceConfig {
+        allow_odd_lot_full_exit: false,
+        ..cfg
+    };
+    let out_no_odd = plan_portfolio_rebalance(
+        cash,
+        &shares,
+        &target_weights,
+        &val_prices,
+        Some(&exec_prices),
+        Some(&fallback_prices),
+        None,
+        Some(&max_values),
+        None,
+        None,
+        &no_odd_cfg,
+    )
+    .unwrap();
+    assert_eq!(out_no_odd.intents[0].asset_index, 1);
+    assert_eq!(out_no_odd.intents[0].quantity, 100.0);
+    assert!(!out_no_odd.intents[0].is_full_close);
+
+    // Insolvent account (negative NAV under shorting) returns empty intents safely.
+    let bankrupt = plan_portfolio_rebalance(
+        500.0,
+        &[-10.0],
+        &[0.5],
+        &[100.0],
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &PortfolioRebalanceConfig {
+            min_trade_delta: 0.0,
+            lot_size: None,
+            lot_rounding: LotRoundingPolicy::Floor,
+            min_trade_notional: 0.0,
+            allow_short: true,
+            allow_odd_lot_full_exit: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(bankrupt.valuation.nav, -500.0);
+    assert!(!bankrupt.deadzone.any_trade);
+    assert!(bankrupt.intents.is_empty());
+
+    // Fail-closed validation on invalid lot_size, NaN cap, and slice mismatches.
+    assert!(matches!(
+        plan_portfolio_rebalance(
+            1_000.0,
+            &[0.0],
+            &[0.5],
+            &[10.0],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &PortfolioRebalanceConfig {
+                lot_size: Some(0.0),
+                ..cfg
+            },
+        ),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        plan_portfolio_rebalance(
+            1_000.0,
+            &[0.0],
+            &[0.5],
+            &[10.0],
+            None,
+            None,
+            None,
+            Some(&[f64::NAN]),
+            None,
+            None,
+            &cfg,
+        ),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        plan_portfolio_rebalance(
+            1_000.0,
+            &[0.0, 0.0],
+            &[0.5],
+            &[10.0, 10.0],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &cfg,
+        ),
+        Err(PortfolioError::InvalidInput { .. })
     ));
 }

@@ -12,7 +12,7 @@ use super::tasks::PyTaskSpec;
 
 use super::conversions::*;
 
-fn parse_market_tz(raw: &str) -> PyResult<MarketTz> {
+pub(super) fn parse_market_tz(raw: &str) -> PyResult<MarketTz> {
     let trimmed = raw.trim();
     match trimmed.to_ascii_lowercase().as_str() {
         "asia/shanghai" | "asia_shanghai" => return Ok(MarketTz::AsiaShanghai),

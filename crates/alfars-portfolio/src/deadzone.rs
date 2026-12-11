@@ -45,6 +45,34 @@ pub fn apply_weight_deadzone_into(
     exec_prices: Option<&[f64]>,
     out_target_values: &mut [f64],
 ) -> Result<DeadzoneSummary, PortfolioError> {
+    apply_weight_deadzone_with_mask(
+        nav,
+        current_values,
+        current_weights,
+        target_weights,
+        min_trade_delta,
+        allow_short,
+        exec_prices,
+        out_target_values,
+        None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-allocation deadzone kernel optionally recording per-asset trade mask for plan_portfolio_rebalance"
+)]
+pub(crate) fn apply_weight_deadzone_with_mask(
+    nav: f64,
+    current_values: &[f64],
+    current_weights: &[f64],
+    target_weights: &[f64],
+    min_trade_delta: f64,
+    allow_short: bool,
+    exec_prices: Option<&[f64]>,
+    out_target_values: &mut [f64],
+    mut out_traded: Option<&mut [bool]>,
+) -> Result<DeadzoneSummary, PortfolioError> {
     if !nav.is_finite() || nav < 0.0 {
         return Err(invalid(format!(
             "deadzone nav must be finite non-negative: {nav}"
@@ -72,6 +100,14 @@ pub fn apply_weight_deadzone_into(
             px.len()
         )));
     }
+    if let Some(mask) = out_traded.as_deref()
+        && mask.len() != n
+    {
+        return Err(invalid(format!(
+            "deadzone out_traded length {} does not match current_values length {n}",
+            mask.len()
+        )));
+    }
 
     let mut any_trade = false;
     let mut suppressed_count = 0usize;
@@ -96,6 +132,11 @@ pub fn apply_weight_deadzone_into(
             .is_none_or(|p| p.is_finite() && p > 0.0);
         if !has_exec {
             *out_tv = cur_val;
+            if let Some(mask) = out_traded.as_deref_mut()
+                && let Some(slot) = mask.get_mut(i)
+            {
+                *slot = false;
+            }
             continue;
         }
 
@@ -107,19 +148,22 @@ pub fn apply_weight_deadzone_into(
         let dw = (w_t - cur_w).abs();
         let must_exit = w_t.abs() <= FULL_EXIT_WEIGHT_EPS && cur_w.abs() > FULL_EXIT_WEIGHT_EPS;
 
-        if min_trade_delta > 0.0 {
+        let traded = if min_trade_delta > 0.0 {
             if must_exit {
                 *out_tv = w_t * nav;
                 any_trade = true;
                 full_exit_count += 1;
+                true
             } else if dw >= min_trade_delta {
                 *out_tv = w_t * nav;
                 any_trade = true;
+                true
             } else {
                 *out_tv = cur_val;
                 if dw > FULL_EXIT_WEIGHT_EPS {
                     suppressed_count += 1;
                 }
+                false
             }
         } else if dw > FULL_EXIT_WEIGHT_EPS || must_exit {
             *out_tv = w_t * nav;
@@ -127,8 +171,15 @@ pub fn apply_weight_deadzone_into(
             if must_exit {
                 full_exit_count += 1;
             }
+            true
         } else {
             *out_tv = cur_val;
+            false
+        };
+        if let Some(mask) = out_traded.as_deref_mut()
+            && let Some(slot) = mask.get_mut(i)
+        {
+            *slot = traded;
         }
     }
 

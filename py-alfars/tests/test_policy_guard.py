@@ -219,6 +219,8 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "ParentTargetDelta",
         "PlannedOrderIntent",
         "PortfolioError",
+        "PortfolioRebalanceConfig",
+        "PortfolioRebalanceOutput",
         "PositionSemantics",
         "PriceTiming",
         "RebalancePlan",

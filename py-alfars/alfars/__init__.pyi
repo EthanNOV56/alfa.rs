@@ -2787,16 +2787,22 @@ class Book:
     def opt_run_id(self) -> str: ...
 
 class PortfolioSleeve:
+    """Owner-backed multi-book sleeve binding for T4 portfolio runs."""
+
     def __init__(self, name: str, books: Sequence[Book]) -> None: ...
 
 class PortfolioReconstructionSegment:
+    """Date-window order-book reconstruction mode segment for T4 tick replay."""
+
     def __init__(
         self,
-        window: tuple[date | datetime | int, date | datetime | int],
+        window: tuple[date | datetime | int | str, date | datetime | int | str],
         mode: Literal["depth_snapshot_10", "incremental_l2"],
     ) -> None: ...
 
 class PortfolioMatchingConfig:
+    """Tick-LOB matching, participation, auction, and continuous-session configuration for T4 runs."""
+
     def __init__(
         self,
         *,
@@ -2807,13 +2813,15 @@ class PortfolioMatchingConfig:
     ) -> None: ...
 
 class PortfolioConfig:
+    """Owner-backed multi-sleeve T4 portfolio execution request configuration."""
+
     def __init__(
         self,
         sleeves: Sequence[PortfolioSleeve],
         *,
         allocation: Literal["equal"] | Sequence[float],
-        window: tuple[date | datetime | int, date | datetime | int],
-        research_cutoff: date | datetime | int,
+        window: tuple[date | datetime | int | str, date | datetime | int | str],
+        research_cutoff: date | datetime | int | str,
         market_dataset: str,
         tick_dataset: str,
         rule_catalog: str,
@@ -2851,6 +2859,8 @@ class PortfolioConfig:
     def to_spec(self) -> TaskSpec: ...
 
 class PortfolioOrder:
+    """Immutable child/parent order audit record emitted by a T4 portfolio run."""
+
     @property
     def id(self) -> str: ...
     @property
@@ -2864,9 +2874,19 @@ class PortfolioOrder:
     @property
     def instrument(self) -> int: ...
     @property
-    def side(self) -> str: ...
+    def side(self) -> Literal["buy", "sell"]: ...
     @property
-    def disposition(self) -> str: ...
+    def disposition(
+        self,
+    ) -> Literal[
+        "pending",
+        "filled",
+        "partially_filled",
+        "canceled",
+        "expired",
+        "replaced",
+        "rejected",
+    ]: ...
     @property
     def requested_quantity(self) -> int: ...
     @property
@@ -2883,6 +2903,8 @@ class PortfolioOrder:
     def deterministic_fingerprint(self) -> str: ...
 
 class PortfolioFill:
+    """Immutable fill audit record emitted by a T4 portfolio run."""
+
     @property
     def id(self) -> str: ...
     @property
@@ -2892,7 +2914,7 @@ class PortfolioFill:
     @property
     def instrument(self) -> int: ...
     @property
-    def side(self) -> str: ...
+    def side(self) -> Literal["buy", "sell"]: ...
     @property
     def quantity(self) -> int: ...
     @property
@@ -2905,6 +2927,8 @@ class PortfolioFill:
     def deterministic_fingerprint(self) -> str: ...
 
 class PortfolioDailySnapshot:
+    """Immutable end-of-day account and position snapshot emitted by a T4 portfolio run."""
+
     @property
     def date(self) -> datetime: ...
     @property
@@ -2921,6 +2945,8 @@ class PortfolioDailySnapshot:
     def deterministic_fingerprint(self) -> str: ...
 
 class Portfolio:
+    """Immutable completed T4 portfolio execution result with orders, fills, and daily snapshots."""
+
     @property
     def id(self) -> str: ...
     @property
@@ -5674,6 +5700,39 @@ def solve_kkt(
 ) -> NDArray[np.float64]:
     """Solve a single cross-section exact KKT L1-turnover capped-simplex portfolio problem."""
 
+def blend_sleeves(
+    sleeves: Sequence[
+        Sequence[tuple[date | datetime | int | str, Sequence[int], Sequence[float]]]
+    ],
+    *,
+    allocation: Literal["equal"] | Sequence[float] = "equal",
+    market_tz: str = "UTC",
+    window: tuple[date | datetime | int | str, date | datetime | int | str] | None = None,
+    max_rebalance_dates: int | None = None,
+    max_assets: int | None = None,
+    max_target_cells: int | None = None,
+) -> dict[str, Any]:
+    """Blend multiple chronological long-only sleeve books onto their sorted union instrument axis."""
+
+def plan_portfolio_rebalance(
+    cash: float,
+    current_shares: object,
+    target_weights: object,
+    valuation_prices: object,
+    *,
+    exec_prices: object | None = None,
+    fallback_prices: object | None = None,
+    contract_multipliers: object | None = None,
+    min_trade_delta: float = 0.0,
+    lot_size: float | None = None,
+    lot_rounding: Literal["floor", "nearest", "greedy_topup"] = "floor",
+    max_position_values: object | None = None,
+    min_trade_notional: float = 0.0,
+    allow_short: bool = False,
+    allow_odd_lot_full_exit: bool = True,
+) -> dict[str, Any]:
+    """Plan a stateless dense portfolio rebalance (MTM -> deadzone -> sells-first order intents)."""
+
 __all__ = [
     "AlfarsError",
     "AlfarsLab",
@@ -5832,6 +5891,8 @@ __all__ = [
     "UniverseDefinition",
     "UniverseSpec",
     "WatchdogReport",
+    "blend_sleeves",
     "estimate_covariance",
+    "plan_portfolio_rebalance",
     "solve_kkt",
 ]

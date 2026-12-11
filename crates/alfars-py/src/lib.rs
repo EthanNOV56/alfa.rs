@@ -87,7 +87,7 @@ use pipeline::{
 use portfolio::{
     PyBook, PyPortfolio, PyPortfolioConfig, PyPortfolioDailySnapshot, PyPortfolioFill,
     PyPortfolioMatchingConfig, PyPortfolioOrder, PyPortfolioReconstructionSegment,
-    PyPortfolioSleeve,
+    PyPortfolioSleeve, blend_sleeves, plan_portfolio_rebalance,
 };
 use reports::{
     PyBacktestComparison, PyBacktestResult, PyBacktestSpec, PyEpochView, PyExecutionSpec,
@@ -276,6 +276,8 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_normalize_date, m)?)?;
     m.add_function(wrap_pyfunction!(estimate_covariance, m)?)?;
     m.add_function(wrap_pyfunction!(solve_kkt, m)?)?;
+    m.add_function(wrap_pyfunction!(blend_sleeves, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_portfolio_rebalance, m)?)?;
     Ok(())
 }
 
