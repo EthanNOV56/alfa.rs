@@ -74,14 +74,12 @@ time = ["alfars-cli"]
 "alfars_persistence::legacy::research_transfer" = [
     "alfars-distributed",
     "alfars-warehouse",
-    "alfars-audit",
 ]
 "alfars_persistence::legacy::worker_protocol" = [
     "alfars-distributed",
 ]
 "alfars_persistence::legacy::lab_compat" = [
     "alfars-lab",
-    "alfars-audit",
 ]
 "alfars_expr::legacy::factor_warehouse" = [
     "alfars-distributed",
@@ -400,6 +398,7 @@ crates = [
     "crates/alfars-portfolio/src/lib.rs",
     "crates/alfars-executor/src/lib.rs",
     "crates/alfars-diag/src/lib.rs",
+    "crates/alfars-audit/src/lib.rs",
 ]
 
 [diff_guard]

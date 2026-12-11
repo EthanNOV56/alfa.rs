@@ -1,7 +1,7 @@
 //! Release/rollback rituals and deployment records (lab-surface §1.3;
 //! algo lab-orchestration A-06).
 
-use alfars_audit::ApprovalId;
+use alfars_contracts::domain_ids::audit::{ApprovalId, ArchiveId};
 use alfars_core::time::{DateRange, Timestamp};
 
 /// Release plan. B4 finalizes `version`/`config_version` as required inputs:
@@ -60,5 +60,5 @@ pub struct DeploymentRecord {
     pub config_version: String,
     pub env_diff: Option<String>,
     pub at: Timestamp,
-    pub audit_id: alfars_audit::ArchiveId,
+    pub audit_id: ArchiveId,
 }

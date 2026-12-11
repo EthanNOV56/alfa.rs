@@ -680,7 +680,6 @@ mod lane6_tests {
             kinds: vec![alfars_audit::AuditEventKind::IncidentReview],
             actor: Some("lab".into()),
             subject: None,
-            consumer: None,
             archive_id: None,
             limit: None,
         };

@@ -45,7 +45,7 @@ pub struct IncidentProtocol {
     pub trigger: String,
     pub disposition: ErrorDisposition,
     pub steps: Vec<String>,
-    pub audit_id: alfars_audit::ArchiveId,
+    pub audit_id: alfars_contracts::domain_ids::audit::ArchiveId,
 }
 
 /// Structured logging declaration (logs = troubleshooting; event stream =

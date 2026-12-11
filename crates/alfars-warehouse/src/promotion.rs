@@ -59,7 +59,6 @@ fn verify_audit_binding(
         kinds: vec![AuditEventKind::ArtifactPromotion],
         actor: Some(receipt.actor.clone()),
         subject: Some(closure.id.as_str().to_string()),
-        consumer: None,
         archive_id: None,
         limit: None,
     };

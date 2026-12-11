@@ -436,7 +436,7 @@ pub struct RunReport {
     pub started_at: Timestamp,
     pub finished_at: Option<Timestamp>,
     pub artifacts: Vec<String>,
-    pub audit_ids: Vec<alfars_audit::ArchiveId>,
+    pub audit_ids: Vec<alfars_contracts::domain_ids::audit::ArchiveId>,
 }
 
 // ---------------------------------------------------------------------------
@@ -7090,7 +7090,10 @@ pub fn run_node(
             let end = parse_date(&inputs[1])?;
             let range = DateRange::new(start, end)
                 .ok_or_else(|| LabError::Internal("report range start > end".into()))?;
-            let _report = audit.generate_report(&range);
+            let _report = audit.query(&alfars_audit::AuditQuery {
+                period: Some(range),
+                ..alfars_audit::AuditQuery::default()
+            });
             Ok(TaskOutcome {
                 artifacts: vec![format!("audit-report:{}:{}", inputs[0], inputs[1])],
                 audit_ids: vec![],

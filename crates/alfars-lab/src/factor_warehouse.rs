@@ -5330,7 +5330,7 @@ fn projected_record(
     history: &ReplayedW3DecisionHistory,
     event: &FactorDecisionEvent,
     publication_id: &WarehouseBatchId,
-    current_event_id: &alfars_audit::DecisionEventId,
+    current_event_id: &alfars_contracts::domain_ids::audit::DecisionEventId,
     hypothesis: Option<&AdjustedHypothesis>,
     power: Option<&PowerEvidence>,
     oos: Option<&OutOfSampleLedgerEntry>,
@@ -5731,7 +5731,7 @@ fn reconstruct_factor_policy_report(
         .iter()
         .filter(|row| row.entity_kind == WarehouseEntityKind::DecisionEvent)
         .map(|row| {
-            alfars_audit::DecisionEventId::parse(row.entity_id.clone())
+            alfars_contracts::domain_ids::audit::DecisionEventId::parse(row.entity_id.clone())
                 .map_err(|error| owner_error("factor policy event id", error.to_string()))
         })
         .collect::<Result<Vec<_>, LabError>>()?;
@@ -5755,7 +5755,7 @@ fn reconstruct_factor_policy_report(
 
 fn factor_event_row(
     store: &FactorWarehouseStore,
-    event_id: &alfars_audit::DecisionEventId,
+    event_id: &alfars_contracts::domain_ids::audit::DecisionEventId,
 ) -> Result<WarehouseRow, LabError> {
     let rows = committed_rows_for_identity(
         store,
@@ -6202,8 +6202,9 @@ pub fn factor_warehouse_get(
             "current index value has the wrong kind",
         ));
     };
-    let decision_id = alfars_audit::DecisionEventId::parse(decision_event_id)
-        .map_err(|error| owner_error("factor current decision", error.to_string()))?;
+    let decision_id =
+        alfars_contracts::domain_ids::audit::DecisionEventId::parse(decision_event_id)
+            .map_err(|error| owner_error("factor current decision", error.to_string()))?;
     let row = factor_event_row(store, &decision_id)?;
     let event = decode_factor_decision_row(&row)
         .map_err(|error| owner_error("factor current decision", error.to_string()))?;
@@ -6301,7 +6302,7 @@ pub fn factor_warehouse_history(
     store: &FactorWarehouseStore,
     registry: &FactorRegistry,
     release_id: &FactorReleaseId,
-    after_event_id: Option<&alfars_audit::DecisionEventId>,
+    after_event_id: Option<&alfars_contracts::domain_ids::audit::DecisionEventId>,
     limit: usize,
 ) -> Result<FactorHistory, LabError> {
     if limit == 0 || limit > store.config().max_query_rows {
@@ -6360,7 +6361,7 @@ pub fn factor_warehouse_history(
                 "wrong index value kind",
             ));
         };
-        let id = alfars_audit::DecisionEventId::parse(entity_id)
+        let id = alfars_contracts::domain_ids::audit::DecisionEventId::parse(entity_id)
             .map_err(|error| owner_error("factor history decision", error.to_string()))?;
         let row = factor_event_row(store, &id)?;
         let event = decode_factor_decision_row(&row)
@@ -7127,7 +7128,7 @@ pub struct ReplayedStratFactor {
     pub binding: StrictFactorTestBinding,
     pub research_scope_id: FactorResearchScopeId,
     pub calendar_fingerprint: String,
-    pub decision_event_id: alfars_audit::DecisionEventId,
+    pub decision_event_id: alfars_contracts::domain_ids::audit::DecisionEventId,
 }
 
 /// CR-082 owner-complete Phase-One replay for Strat. This deliberately uses

@@ -1,41 +1,43 @@
-//! Audit query surface (audit-surface §1.3; algo A-03).
+//! Read-only audit query surface (ADR-017).
 
-use alfars_core::time::Timestamp;
 use std::sync::{Arc, Mutex};
 
-use super::AuditState;
-use super::event::{AuditEventKind, EventId, SignedAuditEvent};
+use alfars_contracts::domain_ids::audit::ArchiveId;
+use alfars_core::time::{DateRange, Timestamp};
 
-#[derive(Debug, Clone, PartialEq)]
+use crate::event::{AuditEventKind, AuditPayload, SignedAuditEvent};
+use crate::state::{AuditState, covers, lock_state_recover};
+
+/// Read-only filter over live or archived signed audit events.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AuditQuery {
-    pub period: Option<alfars_core::time::DateRange>,
+    pub period: Option<DateRange>,
     pub kinds: Vec<AuditEventKind>,
     pub actor: Option<String>,
     pub subject: Option<String>,
-    pub consumer: Option<String>,
-    pub archive_id: Option<super::archive::ArchiveId>,
+    pub archive_id: Option<ArchiveId>,
     pub limit: Option<usize>,
 }
 
+/// Read-only query result carrying real logical clock timestamp `query_at` and explicit
+/// degradation reporting.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditResult {
     pub events: Vec<SignedAuditEvent>,
+    /// Total matching events prior to applying `AuditQuery::limit`.
     pub total: usize,
+    /// Engine's current/latest logical clock timestamp (`Timestamp(st.now.max(1))`,
+    /// guaranteed unconditionally non-zero `>= 1`).
     pub query_at: Timestamp,
-    pub consumer_progress: Option<ConsumerProgress>,
+    /// Explicit degradation notice whenever `index_degraded` or a recovered poisoned lock
+    /// occurred; `None` under healthy operation.
     pub degraded: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConsumerProgress {
-    pub consumer: String,
-    pub last_processed: Option<EventId>,
-    pub lag: Option<usize>,
-    pub at: Timestamp,
-}
-
-pub fn run_query(state: &Arc<Mutex<AuditState>>, query: &AuditQuery) -> AuditResult {
-    let (st, lock_poisoned) = super::lock_state_recover(state);
+/// Crate-internal query executor invoked exclusively by `AuditEngine::query`.
+pub(crate) fn run_query(state: &Arc<Mutex<AuditState>>, query: &AuditQuery) -> AuditResult {
+    let (st, lock_poisoned) = lock_state_recover(state);
+    let query_at = Timestamp(st.now.max(1));
     let source: Vec<SignedAuditEvent> = match query.archive_id {
         Some(id) => st
             .archives
@@ -44,49 +46,6 @@ pub fn run_query(state: &Arc<Mutex<AuditState>>, query: &AuditQuery) -> AuditRes
             .unwrap_or_default(),
         None => st.events.clone(),
     };
-    let mut filtered: Vec<SignedAuditEvent> = source
-        .into_iter()
-        .filter(|e| {
-            if !query.kinds.is_empty() && !query.kinds.contains(&e.kind) {
-                return false;
-            }
-            match &query.actor {
-                Some(actor) if &e.actor != actor => return false,
-                _ => {}
-            }
-            match &query.period {
-                Some(period) if !super::covers(period, e.at) => return false,
-                _ => {}
-            }
-            match &query.subject {
-                Some(subject)
-                    if !payload_subject(&e.payload).contains(subject)
-                        && !e.actor.contains(subject) =>
-                {
-                    return false;
-                }
-                _ => {}
-            }
-            true
-        })
-        .collect();
-    let total = filtered.len();
-    if let Some(limit) = query.limit {
-        filtered.truncate(limit);
-    }
-    let consumer_progress = query.consumer.as_ref().map(|c| {
-        let last = st.consumers.get(c).copied();
-        let lag = last.map(|id| {
-            let idx = st.events.iter().position(|e| e.event_id == id).unwrap_or(0) + 1;
-            st.events.len().saturating_sub(idx)
-        });
-        ConsumerProgress {
-            consumer: c.clone(),
-            last_processed: last,
-            lag,
-            at: Timestamp(0),
-        }
-    });
     let degraded = match (st.index_degraded, lock_poisoned) {
         (true, true) => {
             Some("index lag detected and audit state lock poisoned; results recovered".to_string())
@@ -95,48 +54,67 @@ pub fn run_query(state: &Arc<Mutex<AuditState>>, query: &AuditQuery) -> AuditRes
         (false, true) => Some("audit state lock poisoned; results recovered".to_string()),
         (false, false) => None,
     };
+    drop(st);
+
+    let mut filtered: Vec<SignedAuditEvent> = source
+        .into_iter()
+        .filter(|e| {
+            if !query.kinds.is_empty() && !query.kinds.contains(&e.kind) {
+                return false;
+            }
+            if let Some(actor) = &query.actor
+                && &e.actor != actor
+            {
+                return false;
+            }
+            if let Some(period) = &query.period
+                && !covers(period, e.at)
+            {
+                return false;
+            }
+            if let Some(subject) = &query.subject
+                && !payload_subject(&e.payload).contains(subject)
+                && !e.actor.contains(subject)
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+    let total = filtered.len();
+    if let Some(limit) = query.limit {
+        filtered.truncate(limit);
+    }
     AuditResult {
         events: filtered,
         total,
-        query_at: Timestamp(0),
-        consumer_progress,
+        query_at,
         degraded,
     }
 }
 
-fn payload_subject(payload: &super::event::AuditPayload) -> String {
+fn payload_subject(payload: &AuditPayload) -> String {
     match payload {
-        super::event::AuditPayload::Human(d) => format!("{} {}", d.decision_id, d.subject),
-        super::event::AuditPayload::Data(d) => d.dataset.0.to_string(),
-        super::event::AuditPayload::DecisionFact(f) => match f {
-            alfars_contracts::governance::decision_facts::DecisionFact::RiskIntervention(v) => {
-                format!("risk-intervention {}", v.actor)
-            }
-            alfars_contracts::governance::decision_facts::DecisionFact::RelaxDecision(v) => {
-                format!("relax-decision {} {}", v.level, v.reason)
-            }
-            alfars_contracts::governance::decision_facts::DecisionFact::BreakerVerdict(v) => {
-                format!("breaker-verdict {}->{}", v.from_state, v.to_state)
-            }
-        },
-        super::event::AuditPayload::Other(s) => s.clone(),
-        super::event::AuditPayload::Recon(r) => r.entry_id.clone(),
-        super::event::AuditPayload::Security(s) => format!("{:?}", s.kind),
-        super::event::AuditPayload::ArtifactPromotion(b) => format!(
+        AuditPayload::Other(s) => s.clone(),
+        AuditPayload::ArtifactPromotion(b) => format!(
             "artifact-promotion {} {} {}->{}",
             b.kind.as_str(),
             b.closure_id,
             b.source_namespace,
             b.target_namespace
         ),
-        _ => String::new(),
+        AuditPayload::Structured {
+            schema,
+            payload_json,
+        } => format!("{schema} {payload_json}"),
     }
 }
 
 #[cfg(test)]
-mod lane4_tests {
+mod tests {
     use super::*;
-    use crate::{AuditEngine, AuditEventKind, AuditPayload, AuditQuery, SignerHandle};
+    use crate::engine::AuditEngine;
+    use crate::event::{AuditEventKind, AuditPayload, SignerHandle};
     use alfars_core::ids::StorageHandle;
     use alfars_core::time::FrozenClock;
 
@@ -152,88 +130,86 @@ mod lane4_tests {
     fn audit_index_degradation_explicit() {
         let mut e = engine();
         e.append(
-            &AuditEventKind::OrderSubmitted,
+            &AuditEventKind::ParamChange,
             "algo",
             &AuditPayload::Other("o1".into()),
         )
         .unwrap();
         e.state.lock().unwrap().index_degraded = true;
-        let q = AuditQuery {
-            period: None,
-            kinds: vec![],
-            actor: None,
-            subject: None,
-            consumer: None,
-            archive_id: None,
-            limit: None,
-        };
-        let res = e.query(&q);
+        let res = e.query(&AuditQuery::default());
         assert!(res.degraded.is_some(), "degradation must be explicit");
         assert_eq!(res.total, 1, "results must not be silently dropped");
+        assert!(res.query_at.0 >= res.events[0].at.0);
     }
 
     #[test]
     fn audit_multi_instance_indexed() {
         let mut e = engine();
         e.append(
-            &AuditEventKind::OrderSubmitted,
+            &AuditEventKind::ParamChange,
             "market-a",
             &AuditPayload::Other("a1".into()),
         )
         .unwrap();
         e.append(
-            &AuditEventKind::OrderSubmitted,
+            &AuditEventKind::ParamChange,
             "market-b",
             &AuditPayload::Other("b1".into()),
         )
         .unwrap();
-        let q = AuditQuery {
-            period: None,
-            kinds: vec![],
+        let res = e.query(&AuditQuery {
             actor: Some("market-a".into()),
-            subject: None,
-            consumer: None,
-            archive_id: None,
-            limit: None,
-        };
-        let res = e.query(&q);
+            ..AuditQuery::default()
+        });
         assert_eq!(res.total, 1);
         assert_eq!(res.events[0].actor, "market-a");
     }
 
     #[test]
-    fn consumer_progress_queryable() {
-        let mut e = engine();
-        e.append(
-            &AuditEventKind::Fill,
-            "algo",
-            &AuditPayload::Other("f1".into()),
-        )
-        .unwrap();
-        e.append(
-            &AuditEventKind::Fill,
-            "algo",
-            &AuditPayload::Other("f2".into()),
-        )
-        .unwrap();
-        let last = e.state.lock().unwrap().events.last().unwrap().event_id;
-        e.state
-            .lock()
-            .unwrap()
-            .consumers
-            .insert("diag".into(), last);
-        let q = AuditQuery {
-            period: None,
-            kinds: vec![],
-            actor: None,
-            subject: None,
-            consumer: Some("diag".into()),
-            archive_id: None,
-            limit: None,
-        };
-        let res = e.query(&q);
-        let progress = res.consumer_progress.expect("consumer progress");
-        assert_eq!(progress.last_processed, Some(last));
-        assert_eq!(progress.lag, Some(0));
+    fn audit_query_at_nonzero_and_structured_subject_matches() {
+        let mut e = AuditEngine::new(
+            &FrozenClock::new(Timestamp(0)),
+            SignerHandle::new(),
+            StorageHandle(1),
+        );
+        let empty = e.query(&AuditQuery::default());
+        assert_eq!(empty.query_at, Timestamp(1));
+
+        let ev = e
+            .append(
+                &AuditEventKind::ResearchCoordination,
+                "distributed-coordinator",
+                &AuditPayload::Structured {
+                    schema: "alfars.distributed.research_coordination.v1".into(),
+                    payload_json: r#"{"wave":"w-42"}"#.into(),
+                },
+            )
+            .unwrap();
+        let res = e.query(&AuditQuery {
+            kinds: vec![AuditEventKind::ResearchCoordination],
+            subject: Some("w-42".into()),
+            ..AuditQuery::default()
+        });
+        assert_eq!(res.total, 1);
+        assert_eq!(res.events[0].event_id, ev.event_id);
+        assert!(res.query_at >= ev.at);
+    }
+
+    #[test]
+    fn audit_poisoned_lock_reports_degraded() {
+        let e = engine();
+        let state_ref = Arc::clone(&e.state);
+        let _ = std::thread::spawn(move || {
+            let _guard = state_ref.lock().unwrap();
+            panic!("intentional poison for query recovery test");
+        })
+        .join();
+        let res = e.query(&AuditQuery::default());
+        assert!(
+            res.degraded
+                .as_deref()
+                .is_some_and(|msg| msg.contains("poisoned")),
+            "poisoned lock must surface in AuditResult::degraded"
+        );
     }
 }

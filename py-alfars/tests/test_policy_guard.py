@@ -392,13 +392,13 @@ def test_repo_policy_covers_all_21_crates() -> None:
     )
     assert cfg["architecture"]["legacy_quarantine"][
         "alfars_persistence::legacy::research_transfer"
-    ] == ["alfars-distributed", "alfars-warehouse", "alfars-audit"]
+    ] == ["alfars-distributed", "alfars-warehouse"]
     assert cfg["architecture"]["legacy_quarantine"][
         "alfars_persistence::legacy::worker_protocol"
     ] == ["alfars-distributed"]
     assert cfg["architecture"]["legacy_quarantine"][
         "alfars_persistence::legacy::lab_compat"
-    ] == ["alfars-lab", "alfars-audit"]
+    ] == ["alfars-lab"]
     for prefix in (
         "alfars_persistence::legacy::research_transfer",
         "alfars_persistence::legacy::worker_protocol",
@@ -778,6 +778,7 @@ def test_repo_strict_lint_ratchet_and_diff_guard_config() -> None:
         "crates/alfars-portfolio/src/lib.rs",
         "crates/alfars-executor/src/lib.rs",
         "crates/alfars-diag/src/lib.rs",
+        "crates/alfars-audit/src/lib.rs",
     ]
     assert set(slr["required_lints"]) == {
         "unreachable_pub",

@@ -1,20 +1,18 @@
 //! End-to-end durability, crash tail-recovery, tamper fail-closed, and lock
 //! contention contract tests for L3 `alfars-audit::wal_log::AuditWalLog`
-//! backed by L1 `alfars-persistence::wal::WalStore` (ADR-009 Stage 3b).
+//! backed by L1 `alfars-persistence::wal::WalStore` (ADR-009 Stage 3b, ADR-017).
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use alfars_audit::{
-    AuditEngine, AuditEventKind, AuditPayload, AuditWalConfig, AuditWalError, AuditWalLog,
-    DecisionStatement, DecisionType, EventId, SecurityEvent, SecurityEventKind, SignerHandle,
+    AuditEngine, AuditError, AuditEventKind, AuditPayload, AuditWalConfig, AuditWalError,
+    AuditWalLog, EventId, SignatureId, SignedAuditEvent, SignerHandle,
 };
 use alfars_contracts::domain_ids::audit::ApprovalId;
 use alfars_contracts::governance::artifact_closure::{
     ArtifactClosureId, ArtifactKind, PromotionBinding,
 };
-use alfars_contracts::governance::decision_facts::{DecisionFact, RiskInterventionFact};
-use alfars_contracts::governance::risk_exec_facts::{InterventionMode, RiskDecision};
 use alfars_core::ids::StorageHandle;
 use alfars_core::time::{FrozenClock, Timestamp};
 use alfars_persistence::PersistenceError;
@@ -36,8 +34,22 @@ fn audit_wal_durable_append_reopen_replay_and_verify_chain() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let wal_path = tmp.path().join("audit_chain.wal");
 
-    // Mint signed events via existing AuditEngine (preserving 100% existing API)
-    // and durably persist them through AuditWalLog.
+    // Disabled signer rejects unsigned events fail-closed.
+    let mut disabled_engine = AuditEngine::new(
+        &FrozenClock::new(Timestamp(1_000)),
+        SignerHandle::disabled(),
+        StorageHandle(1),
+    );
+    assert_eq!(
+        disabled_engine.append(
+            &AuditEventKind::ParamChange,
+            "kms",
+            &AuditPayload::Other("forbidden".into()),
+        ),
+        Err(AuditError::UnsignedEvent)
+    );
+
+    // Mint signed events via AuditEngine and durably persist them through AuditWalLog.
     let mut engine = AuditEngine::new(
         &FrozenClock::new(Timestamp(1_000)),
         SignerHandle::new(),
@@ -45,25 +57,31 @@ fn audit_wal_durable_append_reopen_replay_and_verify_chain() {
     );
     let ev0 = engine
         .append(
-            &AuditEventKind::OrderSubmitted,
+            &AuditEventKind::ParamChange,
             "exec-router",
             &AuditPayload::Other("order-001".into()),
         )
         .expect("append ev0");
     let ev1 = engine
-        .record_decision_fact(&DecisionFact::RiskIntervention(RiskInterventionFact {
-            actor: "risk-guard".into(),
-            at: Timestamp(1_002),
-            mode: InterventionMode::Intraday,
-            action: RiskDecision::Block {
-                reason: "max-drawdown".into(),
+        .append(
+            &AuditEventKind::ResearchCoordination,
+            "distributed-coordinator",
+            &AuditPayload::Structured {
+                schema: "alfars.distributed.research_coordination.v1".into(),
+                payload_json: r#"{"format_version":1,"kind":"AuthorityOpened"}"#.into(),
             },
-            approval: None,
-        }))
+        )
         .expect("append ev1");
     let ev2 = engine
         .record_artifact_promotion("release-bot", &sample_promotion_binding())
         .expect("append ev2");
+    let ev3 = engine
+        .append(
+            &AuditEventKind::IncidentReview,
+            "kms-rotator",
+            &AuditPayload::Other("rotate-signing-key-v2".into()),
+        )
+        .expect("append ev3");
 
     let (mut log, open_report) = AuditWalLog::open(AuditWalConfig::for_path(
         wal_path.clone(),
@@ -74,50 +92,22 @@ fn audit_wal_durable_append_reopen_replay_and_verify_chain() {
     assert_eq!(open_report.truncated_tail_bytes, 0);
 
     let r0 = log.append_signed(&ev0).expect("persist ev0");
-    let batch = log
-        .append_batch_signed(&[ev1.clone(), ev2.clone()])
-        .expect("persist ev1+ev2 batch");
-    assert_eq!(r0.seq, WalSeq(0));
-    assert_eq!(batch.len(), 2);
-    assert_eq!(batch[0].seq, WalSeq(1));
-    assert_eq!(batch[0].prev_hash, r0.frame_hash);
-    assert_eq!(batch[1].seq, WalSeq(2));
-    assert_eq!(batch[1].prev_hash, batch[0].frame_hash);
+    let r1 = log.append_signed(&ev1).expect("persist ev1");
+    let r2 = log.append_signed(&ev2).expect("persist ev2");
+    let r3 = log.append_signed(&ev3).expect("persist ev3");
 
-    // Standalone signed record via record_event (also verify disabled signer fails closed).
-    let disabled = SignerHandle::disabled();
-    assert!(matches!(
-        log.record_event(
-            &disabled,
-            Timestamp(1_004),
-            AuditEventKind::SecurityEvent,
-            "kms",
-            AuditPayload::Other("forbidden".into()),
-        ),
-        Err(AuditWalError::AuditInvariant(_))
-    ));
-    let r3 = log
-        .record_event(
-            &SignerHandle::new(),
-            Timestamp(1_005),
-            AuditEventKind::SecurityEvent,
-            "kms-rotator",
-            AuditPayload::Security(SecurityEvent {
-                kind: SecurityEventKind::KeyOperation,
-                at: Timestamp(1_005),
-                actor: "kms-rotator".into(),
-                detail: "rotate-signing-key-v2".into(),
-                version: Some("v2".into()),
-            }),
-        )
-        .expect("record ev3");
+    assert_eq!(r0.seq, WalSeq(0));
+    assert_eq!(r1.seq, WalSeq(1));
+    assert_eq!(r1.prev_hash, r0.frame_hash);
+    assert_eq!(r2.seq, WalSeq(2));
+    assert_eq!(r2.prev_hash, r1.frame_hash);
     assert_eq!(r3.seq, WalSeq(3));
-    assert_eq!(r3.prev_hash, batch[1].frame_hash);
+    assert_eq!(r3.prev_hash, r2.frame_hash);
 
     let verified_live = log.verify_chain().expect("verify live chain");
     assert_eq!(verified_live.valid_frames, 4);
     assert_eq!(verified_live.head_hash, r3.frame_hash);
-    let expected_events = vec![ev0, ev1, ev2, r3.event.clone()];
+    let expected_events = vec![ev0, ev1, ev2, ev3];
     let expected_head_hash = r3.frame_hash;
     drop(log);
 
@@ -136,26 +126,21 @@ fn audit_wal_durable_append_reopen_replay_and_verify_chain() {
     for (rec, expected) in replayed.iter().zip(expected_events.iter()) {
         assert_eq!(&rec.event, expected);
     }
-    let slice = ro_log
-        .replay(WalSeq(2), 10, 64 * 1024)
-        .expect("replay from seq 2");
-    assert_eq!(slice.len(), 2);
-    assert_eq!(slice[0].event, expected_events[2]);
-    assert_eq!(slice[1].event, expected_events[3]);
 
     let verified_ro = ro_log.verify_chain().expect("verify chain after reopen");
     assert_eq!(verified_ro.valid_frames, 4);
     assert_eq!(verified_ro.head_hash, expected_head_hash);
 
     // ReadOnlyStrict rejects writes fail-closed.
-    assert!(matches!(
-        ro_log.record_event(
-            &SignerHandle::new(),
-            Timestamp(1_006),
-            AuditEventKind::OrderSubmitted,
+    let ev4 = engine
+        .append(
+            &AuditEventKind::DataConfigChange,
             "exec",
-            AuditPayload::Other("denied".into()),
-        ),
+            &AuditPayload::Other("denied".into()),
+        )
+        .expect("mint ev4");
+    assert!(matches!(
+        ro_log.append_signed(&ev4),
         Err(AuditWalError::Persistence(
             PersistenceError::ReadOnlyViolation(_)
         ))
@@ -166,7 +151,11 @@ fn audit_wal_durable_append_reopen_replay_and_verify_chain() {
 fn audit_wal_torn_tail_crash_recovery_and_strict_rejection() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let wal_path = tmp.path().join("audit_torn_tail.wal");
-    let signer = SignerHandle::new();
+    let mut engine = AuditEngine::new(
+        &FrozenClock::new(Timestamp(10)),
+        SignerHandle::new(),
+        StorageHandle(1),
+    );
 
     let (mut log, _) = AuditWalLog::open(AuditWalConfig::for_path(
         wal_path.clone(),
@@ -174,43 +163,32 @@ fn audit_wal_torn_tail_crash_recovery_and_strict_rejection() {
     ))
     .expect("open writable WAL");
 
-    let r0 = log
-        .record_event(
-            &signer,
-            Timestamp(10),
-            AuditEventKind::ParamChange,
+    let ev0 = engine
+        .append(
+            &AuditEventKind::ParamChange,
             "quant-ops",
-            AuditPayload::Human(DecisionStatement {
-                decision_id: "dec-01".into(),
-                subject: "momentum-v3".into(),
-                at: Timestamp(10),
-                user: "quant-ops".into(),
-                decision_type: DecisionType::DeployToProduction,
-                rationale: "Validated out-of-sample sharpe and turnover limits".into(),
-                risk_acknowledgment: "approved".into(),
-                mitigation_plan: Some("circuit-breaker".into()),
-            }),
+            &AuditPayload::Other("deploy-momentum-v3".into()),
         )
-        .expect("record 0");
-    let r1 = log
-        .record_event(
-            &signer,
-            Timestamp(20),
-            AuditEventKind::Fill,
+        .expect("mint 0");
+    let ev1 = engine
+        .append(
+            &AuditEventKind::DataConfigChange,
             "exec-sim",
-            AuditPayload::Other("fill-100".into()),
+            &AuditPayload::Other("fill-100".into()),
         )
-        .expect("record 1");
+        .expect("mint 1");
+    let ev2 = engine
+        .append(
+            &AuditEventKind::DataConfigChange,
+            "exec-sim",
+            &AuditPayload::Other("torn-inflight-fill-200".into()),
+        )
+        .expect("mint 2");
+
+    let r0 = log.append_signed(&ev0).expect("record 0");
+    let r1 = log.append_signed(&ev1).expect("record 1");
     let valid_end_after_r1 = log.stats().file_bytes;
-    let r2 = log
-        .record_event(
-            &signer,
-            Timestamp(30),
-            AuditEventKind::Fill,
-            "exec-sim",
-            AuditPayload::Other("torn-inflight-fill-200".into()),
-        )
-        .expect("record 2");
+    let r2 = log.append_signed(&ev2).expect("record 2");
     let full_len = log.stats().file_bytes;
     assert_eq!(r2.offset.0, valid_end_after_r1);
     drop(log);
@@ -270,14 +248,17 @@ fn audit_wal_torn_tail_crash_recovery_and_strict_rejection() {
     assert_eq!(replayed[1].event, r1.event);
 
     // Continue appending new committed audit event after recovery.
+    let resumed_ev = SignedAuditEvent {
+        event_id: EventId(2),
+        kind: AuditEventKind::DataConfigChange,
+        at: Timestamp(31),
+        actor: "exec-sim".into(),
+        payload: AuditPayload::Other("resumed-fill-201".into()),
+        signature: SignatureId(2),
+        prev: Some(EventId(1)),
+    };
     let r2_resumed = recovered
-        .record_event(
-            &signer,
-            Timestamp(31),
-            AuditEventKind::Fill,
-            "exec-sim",
-            AuditPayload::Other("resumed-fill-201".into()),
-        )
+        .append_signed(&resumed_ev)
         .expect("append after recovery");
     assert_eq!(r2_resumed.seq, WalSeq(2));
     assert_eq!(r2_resumed.event.event_id, EventId(2));
@@ -296,7 +277,11 @@ fn audit_wal_torn_tail_crash_recovery_and_strict_rejection() {
 fn audit_wal_interior_single_byte_tamper_fails_closed_in_all_modes() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let wal_path = tmp.path().join("audit_tamper.wal");
-    let signer = SignerHandle::new();
+    let mut engine = AuditEngine::new(
+        &FrozenClock::new(Timestamp(100)),
+        SignerHandle::new(),
+        StorageHandle(1),
+    );
 
     let (mut log, _) = AuditWalLog::open(AuditWalConfig::for_path(
         wal_path.clone(),
@@ -304,33 +289,31 @@ fn audit_wal_interior_single_byte_tamper_fails_closed_in_all_modes() {
     ))
     .expect("open WAL");
 
-    let r0 = log
-        .record_event(
-            &signer,
-            Timestamp(100),
-            AuditEventKind::OrderSubmitted,
+    let ev0 = engine
+        .append(
+            &AuditEventKind::ParamChange,
             "trader-a",
-            AuditPayload::Other("alpha-order-immutable".into()),
+            &AuditPayload::Other("alpha-order-immutable".into()),
         )
-        .expect("record 0");
-    let _r1 = log
-        .record_event(
-            &signer,
-            Timestamp(101),
-            AuditEventKind::Fill,
+        .expect("mint 0");
+    let ev1 = engine
+        .append(
+            &AuditEventKind::ParamChange,
             "trader-a",
-            AuditPayload::Other("beta-fill-immutable".into()),
+            &AuditPayload::Other("beta-fill-immutable".into()),
         )
-        .expect("record 1");
-    let _r2 = log
-        .record_event(
-            &signer,
-            Timestamp(102),
-            AuditEventKind::Fill,
+        .expect("mint 1");
+    let ev2 = engine
+        .append(
+            &AuditEventKind::ParamChange,
             "trader-a",
-            AuditPayload::Other("gamma-fill-immutable".into()),
+            &AuditPayload::Other("gamma-fill-immutable".into()),
         )
-        .expect("record 2");
+        .expect("mint 2");
+
+    let r0 = log.append_signed(&ev0).expect("record 0");
+    let _r1 = log.append_signed(&ev1).expect("record 1");
+    let _r2 = log.append_signed(&ev2).expect("record 2");
     let orig_len = log.stats().file_bytes;
     drop(log);
 
@@ -385,21 +368,25 @@ fn audit_wal_interior_single_byte_tamper_fails_closed_in_all_modes() {
 fn audit_wal_concurrent_dual_writer_contention_returns_busy() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let wal_path = tmp.path().join("audit_locked.wal");
+    let mut engine = AuditEngine::new(
+        &FrozenClock::new(Timestamp(1)),
+        SignerHandle::new(),
+        StorageHandle(1),
+    );
+    let ev0 = engine
+        .append(
+            &AuditEventKind::ParamChange,
+            "writer-1",
+            &AuditPayload::Other("held-lock".into()),
+        )
+        .expect("mint ev0");
 
     let (mut writer1, _) = AuditWalLog::open(AuditWalConfig::for_path(
         wal_path.clone(),
         WalOpenMode::ReadWriteStrict,
     ))
     .expect("open writer 1");
-    writer1
-        .record_event(
-            &SignerHandle::new(),
-            Timestamp(1),
-            AuditEventKind::OrderSubmitted,
-            "writer-1",
-            AuditPayload::Other("held-lock".into()),
-        )
-        .expect("writer 1 append");
+    writer1.append_signed(&ev0).expect("writer 1 append");
 
     // Second concurrent writer MUST fail immediately with PersistenceError::Busy.
     for contending_mode in [
@@ -434,5 +421,6 @@ fn audit_wal_concurrent_dual_writer_contention_returns_busy() {
     ))
     .expect("writer 2 acquires lock after writer 1 drops");
     assert_eq!(report2.valid_frames, 1);
-    assert_eq!(writer2.next_event_id(), EventId(1));
+    assert_eq!(writer2.stats().next_seq, WalSeq(1));
+    assert_eq!(writer2.replay_all().expect("writer 2 replay").len(), 1);
 }

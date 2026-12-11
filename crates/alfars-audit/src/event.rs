@@ -1,129 +1,82 @@
-//! Signed audit event chain and sink surface (audit-surface §1.1; algo A-01/A-02).
+//! Signed audit event chain, structured payload validation, and sink trait (ADR-017).
 
-use std::collections::BTreeSet;
-
-use alfars_contracts::domain_ids::distributed::{
-    DistributedResearchErrorCode, MiningWaveId, ResearchTaskId, ResearchWorkerId,
-    ResearchWorkerSessionId,
-};
-use alfars_core::ids::DatasetHandle;
+use alfars_contracts::governance::artifact_closure::PromotionBinding;
+use alfars_core::codec::json::{JsonLimits, parse_json_bounded};
 use alfars_core::time::Timestamp;
-use alfars_persistence::legacy::research_transfer::ResearchCoordinatorAuthorityId;
+use serde::{Deserialize, Serialize};
 
-use super::error::AuditError;
+use crate::error::AuditError;
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
+/// Internal cap on `AuditPayload::Structured::schema` byte length.
+const MAX_STRUCTURED_SCHEMA_BYTES: usize = 256;
+/// Internal cap on `AuditPayload::Structured::payload_json` byte length (1 MiB).
+const MAX_STRUCTURED_PAYLOAD_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct EventId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SignatureId(pub u64);
 
-/// Signer handle: opaque signature source (signature structure finalized in
-/// the implementation phase; `enabled` models the unsigned-rejection path).
+/// Opaque signing capability handle controlling whether an [`crate::AuditEngine`]
+/// signs appended events or rejects them fail-closed with [`AuditError::UnsignedEvent`].
 #[derive(Debug, Clone)]
 pub struct SignerHandle {
     enabled: bool,
 }
 
 impl SignerHandle {
+    /// Creates an enabled signer handle.
+    #[allow(
+        clippy::new_without_default,
+        reason = "callers must explicitly choose SignerHandle::new() or SignerHandle::disabled()"
+    )]
+    #[must_use]
     pub fn new() -> Self {
         Self { enabled: true }
     }
 
+    /// Creates a disabled signer handle that causes all appends to fail closed with
+    /// [`AuditError::UnsignedEvent`].
+    #[must_use]
     pub fn disabled() -> Self {
         Self { enabled: false }
     }
 
-    pub fn enabled(&self) -> bool {
+    /// Crate-internal check used by `engine` during construction.
+    #[must_use]
+    pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct DataChangeDecl {
-    pub dataset: DatasetHandle,
-    pub old_version: String,
-    pub new_version: String,
-    pub at: Timestamp,
-    pub actor: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Authoritative L3 audit event categories (5 live variants).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuditEventKind {
-    OrderSubmitted,
-    OrderUpdated,
-    Fill,
-    Reject,
-    AccountChanged,
-    RiskDecision,
-    Intervention,
     ParamChange,
-    DiagReport,
-    DataConfigChange,
-    ManualOverride,
-    Reconcile,
     IncidentReview,
-    SecurityEvent,
+    DataConfigChange,
     ResearchCoordination,
     ArtifactPromotion,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
-pub enum ResearchCoordinationAuditKind {
-    AuthorityOpened,
-    AuthorityRejected,
-    WaveTransition,
-    WorkerRegistered,
-    WorkerDraining,
-    WorkerOffline,
-    LeaseGranted,
-    LeaseRenewed,
-    LeaseExpired,
-    LeaseReassigned,
-    CheckpointCommitted,
-    ResultCommitted,
-    ResultReplay,
-    ResultNondeterministic,
-    ResultInvalid,
-    AdmissionCommitted,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ResearchCoordinationAudit {
-    pub format_version: u16,
-    pub kind: ResearchCoordinationAuditKind,
-    pub authority_id: ResearchCoordinatorAuthorityId,
-    pub coordinator_generation: u64,
-    pub wave_id: Option<MiningWaveId>,
-    pub worker_id: Option<ResearchWorkerId>,
-    pub session_id: Option<ResearchWorkerSessionId>,
-    pub task_id: Option<ResearchTaskId>,
-    pub fencing_epoch: Option<u64>,
-    pub owner_ids: Vec<String>,
-    pub error: Option<DistributedResearchErrorCode>,
-}
-
-// DEBT-081: audit<->domain cycle — ids/emit trait sink (facade); domain payloads float up to the composition root.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+/// Authoritative L3 audit event payloads (3 live variants).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AuditPayload {
-    Exec(alfars_contracts::governance::risk_exec_facts::ExecFact),
-    Risk(alfars_contracts::governance::risk_exec_facts::InterventionRecord),
-    DecisionFact(alfars_contracts::governance::decision_facts::DecisionFact),
-    Diag(alfars_contracts::domain_ids::diag::DiagReportId),
-    Data(DataChangeDecl),
-    Human(super::decisions::DecisionStatement),
-    Recon(super::recon::ReconLedgerEntry),
-    Security(super::security::SecurityEvent),
-    Research(ResearchCoordinationAudit),
-    ArtifactPromotion(alfars_contracts::governance::artifact_closure::PromotionBinding),
+    /// Free-form operational/ritual event label (e.g. `"paper:run:..."`, `"release:..."`).
     Other(String),
+    /// Immutable L0b closure promotion binding validated by `PromotionBinding::validate`.
+    ArtifactPromotion(PromotionBinding),
+    /// Domain-neutral structured JSON event carrying a versioned schema identifier
+    /// and canonical bounded JSON text (e.g. distributed research coordination).
+    Structured {
+        schema: String,
+        payload_json: String,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+/// Immutable signed entry in the append-only audit chain.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignedAuditEvent {
     pub event_id: EventId,
     pub kind: AuditEventKind,
@@ -134,8 +87,7 @@ pub struct SignedAuditEvent {
     pub prev: Option<EventId>,
 }
 
-/// Minimal fact-writing surface shared by module consumers (audit-surface
-/// §1.1; CR-030b amendment 4).
+/// Minimal fact-writing sink shared by module consumers (e.g. `alfars-lab::paper`).
 pub trait AuditSink {
     fn append(
         &mut self,
@@ -143,137 +95,119 @@ pub trait AuditSink {
         actor: &str,
         payload: &AuditPayload,
     ) -> Result<SignedAuditEvent, AuditError>;
-
-    /// Persist a strongly-typed L2 `DecisionFact` as a signed `RiskDecision` audit event.
-    fn record_decision_fact(
-        &mut self,
-        fact: &alfars_contracts::governance::decision_facts::DecisionFact,
-    ) -> Result<SignedAuditEvent, AuditError> {
-        self.append(
-            &AuditEventKind::RiskDecision,
-            fact.actor(),
-            &AuditPayload::DecisionFact(fact.clone()),
-        )
-    }
-
-    /// Persist a strongly-typed L0 `PromotionBinding` as a signed `ArtifactPromotion` audit event.
-    fn record_artifact_promotion(
-        &mut self,
-        actor: &str,
-        binding: &alfars_contracts::governance::artifact_closure::PromotionBinding,
-    ) -> Result<SignedAuditEvent, AuditError> {
-        self.append(
-            &AuditEventKind::ArtifactPromotion,
-            actor,
-            &AuditPayload::ArtifactPromotion(binding.clone()),
-        )
-    }
 }
 
-pub fn replay_research_coordination(
-    events: &[SignedAuditEvent],
-) -> Result<Vec<ResearchCoordinationAudit>, AuditError> {
-    let mut prior_event = None;
-    let mut event_ids = BTreeSet::new();
-    let mut transition_ids = BTreeSet::new();
-    let mut authority = None;
-    let mut generation = 0u64;
-    let mut replay = Vec::new();
-    replay
-        .try_reserve_exact(events.len())
-        .map_err(|_| AuditError::Internal("research audit replay reservation failed".into()))?;
-    for event in events {
-        if event.prev != prior_event || !event_ids.insert(event.event_id) {
-            return Err(AuditError::ValidationFailed);
+/// Validate canonical non-empty UTF-8 actor identity (no leading/trailing whitespace, no NUL).
+pub(crate) fn validate_actor(actor: &str) -> Result<(), AuditError> {
+    if actor.is_empty() || actor.trim() != actor || actor.contains('\0') {
+        return Err(AuditError::ValidationFailed);
+    }
+    Ok(())
+}
+
+/// Validate payload domain invariants prior to signing or WAL serialization/deserialization.
+pub(crate) fn validate_payload(payload: &AuditPayload) -> Result<(), AuditError> {
+    match payload {
+        AuditPayload::Other(_) => Ok(()),
+        AuditPayload::ArtifactPromotion(binding) => {
+            binding.validate().map_err(|_| AuditError::ValidationFailed)
         }
-        prior_event = Some(event.event_id);
-        match (&event.kind, &event.payload) {
-            (AuditEventKind::ResearchCoordination, AuditPayload::Research(payload)) => {
-                if payload.format_version != 1
-                    || payload.owner_ids.windows(2).any(|pair| pair[0] >= pair[1])
-                    || authority
-                        .as_ref()
-                        .is_some_and(|expected| expected != &payload.authority_id)
-                    || payload.coordinator_generation < generation
-                {
-                    return Err(AuditError::ValidationFailed);
-                }
-                authority.get_or_insert_with(|| payload.authority_id.clone());
-                generation = payload.coordinator_generation;
-                let exact_shape = match payload.kind {
-                    ResearchCoordinationAuditKind::AuthorityOpened
-                    | ResearchCoordinationAuditKind::AuthorityRejected => {
-                        payload.wave_id.is_none()
-                            && payload.worker_id.is_none()
-                            && payload.session_id.is_none()
-                            && payload.task_id.is_none()
-                            && payload.fencing_epoch.is_none()
-                    }
-                    ResearchCoordinationAuditKind::WaveTransition
-                    | ResearchCoordinationAuditKind::AdmissionCommitted => {
-                        payload.wave_id.is_some()
-                    }
-                    ResearchCoordinationAuditKind::WorkerRegistered
-                    | ResearchCoordinationAuditKind::WorkerDraining
-                    | ResearchCoordinationAuditKind::WorkerOffline => {
-                        payload.worker_id.is_some() && payload.session_id.is_some()
-                    }
-                    ResearchCoordinationAuditKind::LeaseGranted
-                    | ResearchCoordinationAuditKind::LeaseRenewed
-                    | ResearchCoordinationAuditKind::LeaseExpired
-                    | ResearchCoordinationAuditKind::LeaseReassigned
-                    | ResearchCoordinationAuditKind::CheckpointCommitted
-                    | ResearchCoordinationAuditKind::ResultCommitted
-                    | ResearchCoordinationAuditKind::ResultReplay
-                    | ResearchCoordinationAuditKind::ResultNondeterministic
-                    | ResearchCoordinationAuditKind::ResultInvalid => {
-                        payload.session_id.is_some()
-                            && payload.task_id.is_some()
-                            && payload.fencing_epoch.is_some()
-                    }
-                };
-                let unique_transition = matches!(
-                    payload.kind,
-                    ResearchCoordinationAuditKind::AuthorityOpened
-                        | ResearchCoordinationAuditKind::AuthorityRejected
-                        | ResearchCoordinationAuditKind::WorkerRegistered
-                        | ResearchCoordinationAuditKind::LeaseGranted
-                        | ResearchCoordinationAuditKind::LeaseExpired
-                        | ResearchCoordinationAuditKind::LeaseReassigned
-                        | ResearchCoordinationAuditKind::ResultCommitted
-                        | ResearchCoordinationAuditKind::ResultNondeterministic
-                        | ResearchCoordinationAuditKind::ResultInvalid
-                        | ResearchCoordinationAuditKind::AdmissionCommitted
-                );
-                let identity = unique_transition.then(|| {
-                    format!(
-                        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
-                        payload.kind,
-                        payload.coordinator_generation,
-                        payload.wave_id,
-                        payload.worker_id,
-                        payload.session_id,
-                        payload.task_id,
-                        payload.fencing_epoch
-                    )
-                });
-                if !exact_shape || identity.is_some_and(|identity| !transition_ids.insert(identity))
-                {
-                    return Err(AuditError::ValidationFailed);
-                }
-                replay.push(payload.clone());
-            }
-            (AuditEventKind::ResearchCoordination, _) | (_, AuditPayload::Research(_)) => {
+        AuditPayload::Structured {
+            schema,
+            payload_json,
+        } => {
+            if schema.is_empty()
+                || schema.trim() != schema
+                || schema.len() > MAX_STRUCTURED_SCHEMA_BYTES
+                || schema.contains('\0')
+                || schema.chars().any(char::is_control)
+            {
                 return Err(AuditError::ValidationFailed);
             }
-            _ => {}
+            if payload_json.is_empty()
+                || payload_json.trim() != payload_json
+                || payload_json.len() > MAX_STRUCTURED_PAYLOAD_BYTES
+            {
+                return Err(AuditError::ValidationFailed);
+            }
+            let limits =
+                JsonLimits::new(MAX_STRUCTURED_PAYLOAD_BYTES, JsonLimits::DEFAULT_MAX_DEPTH);
+            parse_json_bounded(payload_json.as_bytes(), limits)
+                .map(|_| ())
+                .map_err(|_| AuditError::ValidationFailed)
         }
     }
-    Ok(replay)
 }
 
-impl Default for SignerHandle {
-    fn default() -> Self {
-        Self::new()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_actor_enforces_canonical_nonempty_utf8() {
+        assert!(validate_actor("lab").is_ok());
+        assert!(validate_actor("distributed-coordinator").is_ok());
+        assert_eq!(validate_actor(""), Err(AuditError::ValidationFailed));
+        assert_eq!(validate_actor("  "), Err(AuditError::ValidationFailed));
+        assert_eq!(validate_actor(" lab"), Err(AuditError::ValidationFailed));
+        assert_eq!(validate_actor("lab "), Err(AuditError::ValidationFailed));
+        assert_eq!(
+            validate_actor("lab\0bad"),
+            Err(AuditError::ValidationFailed)
+        );
+    }
+
+    #[test]
+    fn validate_structured_payload_enforces_schema_and_bounded_json() {
+        let valid = AuditPayload::Structured {
+            schema: "alfars.test.v1".into(),
+            payload_json: r#"{"k":"v","n":1}"#.into(),
+        };
+        assert!(validate_payload(&valid).is_ok());
+
+        for bad in [
+            AuditPayload::Structured {
+                schema: String::new(),
+                payload_json: "{}".into(),
+            },
+            AuditPayload::Structured {
+                schema: " alfars.test.v1".into(),
+                payload_json: "{}".into(),
+            },
+            AuditPayload::Structured {
+                schema: "a".repeat(MAX_STRUCTURED_SCHEMA_BYTES + 1),
+                payload_json: "{}".into(),
+            },
+            AuditPayload::Structured {
+                schema: "alfars.test\0v1".into(),
+                payload_json: "{}".into(),
+            },
+            AuditPayload::Structured {
+                schema: "alfars.test\nv1".into(),
+                payload_json: "{}".into(),
+            },
+            AuditPayload::Structured {
+                schema: "alfars.test.v1".into(),
+                payload_json: String::new(),
+            },
+            AuditPayload::Structured {
+                schema: "alfars.test.v1".into(),
+                payload_json: " {} ".into(),
+            },
+            AuditPayload::Structured {
+                schema: "alfars.test.v1".into(),
+                payload_json: "{not-json".into(),
+            },
+            AuditPayload::Structured {
+                schema: "alfars.test.v1".into(),
+                payload_json: r#"{"dup":1,"dup":2}"#.into(),
+            },
+        ] {
+            assert_eq!(
+                validate_payload(&bad),
+                Err(AuditError::ValidationFailed),
+                "expected ValidationFailed for {bad:?}"
+            );
+        }
     }
 }

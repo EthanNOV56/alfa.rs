@@ -129,7 +129,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use alfars_audit::exchange::{ExchangeAuditEntry, ExchangeKind};
-use alfars_audit::{ArchiveId, AuditEngine, AuditEventKind, AuditPayload};
+use alfars_audit::{AuditEngine, AuditEventKind, AuditPayload};
+use alfars_contracts::domain_ids::audit::ArchiveId;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{
     Clock, Date, DateRange, ProdCtx, PseudoProdCtx, ResearchCtx, ResearchCutoff, Timestamp,
@@ -4800,7 +4801,6 @@ mod lane4_tests {
             kinds: vec![AuditEventKind::ParamChange],
             actor: Some("lab".into()),
             subject: None,
-            consumer: None,
             archive_id: None,
             limit: None,
         };
@@ -4824,7 +4824,6 @@ mod lane4_tests {
             kinds: vec![AuditEventKind::ParamChange],
             actor: Some("lab".into()),
             subject: None,
-            consumer: None,
             archive_id: None,
             limit: None,
         };

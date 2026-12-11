@@ -763,7 +763,6 @@ fn materialization_labels(audit: &alfars_audit::AuditEngine) -> Vec<String> {
             kinds: vec![alfars_audit::AuditEventKind::DataConfigChange],
             actor: None,
             subject: None,
-            consumer: None,
             archive_id: None,
             limit: None,
         })

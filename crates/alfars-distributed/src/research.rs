@@ -2207,7 +2207,7 @@ impl DistributedResearchCoordinator {
     pub(crate) fn append_research_audit(
         &self,
         lab: &mut AlfarsLab,
-        kind: alfars_audit::ResearchCoordinationAuditKind,
+        kind: crate::coordination_audit::ResearchCoordinationAuditKind,
         wave_id: Option<MiningWaveId>,
         worker_id: Option<ResearchWorkerId>,
         session_id: Option<ResearchWorkerSessionId>,
@@ -2219,7 +2219,7 @@ impl DistributedResearchCoordinator {
         owner_ids.sort_unstable();
         owner_ids.dedup();
         let coordinator = self;
-        let payload = alfars_audit::ResearchCoordinationAudit {
+        let payload = crate::coordination_audit::ResearchCoordinationAudit {
             format_version: FORMAT_VERSION,
             kind,
             authority_id: coordinator.authority.binding().authority_id.clone(),
@@ -2232,11 +2232,31 @@ impl DistributedResearchCoordinator {
             owner_ids,
             error,
         };
+        let payload_bytes = alfars_core::codec::canonical_json::canonical_json_to_vec_bounded(
+            &payload,
+            crate::coordination_audit::MAX_RESEARCH_AUDIT_BYTES,
+        )
+        .map_err(|codec_error| {
+            distributed_error(
+                DistributedResearchErrorCode::Internal,
+                format!("distributed coordination audit encode failed: {codec_error}"),
+            )
+        })?;
+        let payload_json = String::from_utf8(payload_bytes).map_err(|utf8_error| {
+            distributed_error(
+                DistributedResearchErrorCode::Internal,
+                format!("distributed coordination audit utf8 failed: {utf8_error}"),
+            )
+        })?;
         lab.audit_engine_mut()
             .append(
                 &alfars_audit::AuditEventKind::ResearchCoordination,
                 "distributed-coordinator",
-                &alfars_audit::AuditPayload::Research(payload),
+                &alfars_audit::AuditPayload::Structured {
+                    schema: crate::coordination_audit::RESEARCH_COORDINATION_AUDIT_SCHEMA
+                        .to_string(),
+                    payload_json,
+                },
             )
             .map(|_| ())
             .map_err(|audit_error| {
@@ -2287,7 +2307,7 @@ impl DistributedResearchCoordinator {
         if opened {
             self.append_research_audit(
                 lab,
-                alfars_audit::ResearchCoordinationAuditKind::AuthorityOpened,
+                crate::coordination_audit::ResearchCoordinationAuditKind::AuthorityOpened,
                 None,
                 None,
                 None,
@@ -2796,7 +2816,7 @@ impl DistributedResearchCoordinator {
         coordinator.persist()?;
         self.append_research_audit(
             lab,
-            alfars_audit::ResearchCoordinationAuditKind::WaveTransition,
+            crate::coordination_audit::ResearchCoordinationAuditKind::WaveTransition,
             Some(wave.id.clone()),
             None,
             None,
@@ -3377,7 +3397,7 @@ impl DistributedResearchCoordinator {
         coordinator.journal = next;
         self.append_research_audit(
             lab,
-            alfars_audit::ResearchCoordinationAuditKind::WaveTransition,
+            crate::coordination_audit::ResearchCoordinationAuditKind::WaveTransition,
             Some(published.id.clone()),
             None,
             None,
@@ -3841,7 +3861,7 @@ impl DistributedResearchCoordinator {
         coordinator.journal = next;
         self.append_research_audit(
             lab,
-            alfars_audit::ResearchCoordinationAuditKind::WaveTransition,
+            crate::coordination_audit::ResearchCoordinationAuditKind::WaveTransition,
             Some(published.id.clone()),
             None,
             None,
@@ -4189,7 +4209,7 @@ impl DistributedResearchCoordinator {
         coordinator.journal = next;
         self.append_research_audit(
             lab,
-            alfars_audit::ResearchCoordinationAuditKind::AdmissionCommitted,
+            crate::coordination_audit::ResearchCoordinationAuditKind::AdmissionCommitted,
             Some(id.clone()),
             None,
             None,
@@ -4343,7 +4363,7 @@ impl DistributedResearchCoordinator {
         if let Some(previous) = previous {
             self.append_research_audit(
                 lab,
-                alfars_audit::ResearchCoordinationAuditKind::WorkerOffline,
+                crate::coordination_audit::ResearchCoordinationAuditKind::WorkerOffline,
                 None,
                 Some(worker_id.clone()),
                 Some(previous.session_id),
@@ -4355,7 +4375,7 @@ impl DistributedResearchCoordinator {
         }
         self.append_research_audit(
             lab,
-            alfars_audit::ResearchCoordinationAuditKind::WorkerRegistered,
+            crate::coordination_audit::ResearchCoordinationAuditKind::WorkerRegistered,
             None,
             Some(session.worker_id.clone()),
             Some(session.session_id.clone()),
@@ -4502,7 +4522,7 @@ impl DistributedResearchCoordinator {
             if let Some(receipt) = receipt.as_ref() {
                 self.append_research_audit(
                     lab,
-                    alfars_audit::ResearchCoordinationAuditKind::WorkerOffline,
+                    crate::coordination_audit::ResearchCoordinationAuditKind::WorkerOffline,
                     None,
                     Some(worker_id.clone()),
                     Some(receipt.session_id.clone()),
@@ -4635,7 +4655,7 @@ impl DistributedResearchCoordinator {
         for (wave_id, worker_id, session_id, task_id, fence, fingerprint) in expired_audits {
             self.append_research_audit(
                 lab,
-                alfars_audit::ResearchCoordinationAuditKind::LeaseExpired,
+                crate::coordination_audit::ResearchCoordinationAuditKind::LeaseExpired,
                 Some(wave_id),
                 worker_id,
                 Some(session_id),
@@ -4647,9 +4667,9 @@ impl DistributedResearchCoordinator {
         }
         for lease in &leases {
             let kind = if lease.fencing_epoch > 1 {
-                alfars_audit::ResearchCoordinationAuditKind::LeaseReassigned
+                crate::coordination_audit::ResearchCoordinationAuditKind::LeaseReassigned
             } else {
-                alfars_audit::ResearchCoordinationAuditKind::LeaseGranted
+                crate::coordination_audit::ResearchCoordinationAuditKind::LeaseGranted
             };
             self.append_research_audit(
                 lab,
@@ -4708,7 +4728,7 @@ impl DistributedResearchCoordinator {
             });
         self.append_research_audit(
             lab,
-            alfars_audit::ResearchCoordinationAuditKind::LeaseRenewed,
+            crate::coordination_audit::ResearchCoordinationAuditKind::LeaseRenewed,
             Some(lease.envelope.wave_id.clone()),
             worker_id,
             Some(lease.worker_session_id.clone()),
@@ -4836,7 +4856,7 @@ impl DistributedResearchCoordinator {
             });
         self.append_research_audit(
             lab,
-            alfars_audit::ResearchCoordinationAuditKind::CheckpointCommitted,
+            crate::coordination_audit::ResearchCoordinationAuditKind::CheckpointCommitted,
             Some(lease.envelope.wave_id.clone()),
             worker_id,
             Some(lease.worker_session_id.clone()),
@@ -4956,7 +4976,7 @@ impl DistributedResearchCoordinator {
                         });
                 self.append_research_audit(
                     lab,
-                    alfars_audit::ResearchCoordinationAuditKind::ResultReplay,
+                    crate::coordination_audit::ResearchCoordinationAuditKind::ResultReplay,
                     Some(lease.envelope.wave_id.clone()),
                     worker_id,
                     Some(lease.worker_session_id.clone()),
@@ -4993,7 +5013,7 @@ impl DistributedResearchCoordinator {
                 });
             self.append_research_audit(
                 lab,
-                alfars_audit::ResearchCoordinationAuditKind::ResultNondeterministic,
+                crate::coordination_audit::ResearchCoordinationAuditKind::ResultNondeterministic,
                 Some(lease.envelope.wave_id.clone()),
                 worker_id,
                 Some(lease.worker_session_id.clone()),
@@ -5103,7 +5123,7 @@ impl DistributedResearchCoordinator {
                 });
             self.append_research_audit(
                 lab,
-                alfars_audit::ResearchCoordinationAuditKind::ResultInvalid,
+                crate::coordination_audit::ResearchCoordinationAuditKind::ResultInvalid,
                 Some(lease.envelope.wave_id.clone()),
                 worker_id,
                 Some(lease.worker_session_id.clone()),
@@ -5211,7 +5231,7 @@ impl DistributedResearchCoordinator {
             });
         self.append_research_audit(
             lab,
-            alfars_audit::ResearchCoordinationAuditKind::ResultCommitted,
+            crate::coordination_audit::ResearchCoordinationAuditKind::ResultCommitted,
             Some(lease.envelope.wave_id.clone()),
             worker_id,
             Some(lease.worker_session_id.clone()),
@@ -5326,9 +5346,9 @@ impl DistributedResearchCoordinator {
         coordinator.persist_journal(&next)?;
         coordinator.journal = next;
         let kind = if state == ResearchWorkerState::Offline {
-            alfars_audit::ResearchCoordinationAuditKind::WorkerOffline
+            crate::coordination_audit::ResearchCoordinationAuditKind::WorkerOffline
         } else {
-            alfars_audit::ResearchCoordinationAuditKind::WorkerDraining
+            crate::coordination_audit::ResearchCoordinationAuditKind::WorkerDraining
         };
         self.append_research_audit(
             lab,
@@ -5686,7 +5706,7 @@ impl DistributedLab {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn append_research_audit(
         &mut self,
-        kind: alfars_audit::ResearchCoordinationAuditKind,
+        kind: crate::coordination_audit::ResearchCoordinationAuditKind,
         wave_id: Option<MiningWaveId>,
         worker_id: Option<ResearchWorkerId>,
         session_id: Option<ResearchWorkerSessionId>,
@@ -6461,7 +6481,7 @@ mod tests {
         );
         lab.distributed_research = Some(coordinator);
         lab.append_research_audit(
-            alfars_audit::ResearchCoordinationAuditKind::AuthorityOpened,
+            crate::coordination_audit::ResearchCoordinationAuditKind::AuthorityOpened,
             None,
             None,
             None,
@@ -6514,7 +6534,9 @@ mod tests {
             )
         });
         lab.renew_research_task(resumed).unwrap();
-        lab.audit_engine().state.lock().unwrap().events.clone()
+        lab.audit_engine()
+            .query(&alfars_audit::AuditQuery::default())
+            .events
     }
 
     fn assert_code(error: LabError, expected: DistributedResearchErrorCode) {
@@ -7091,25 +7113,27 @@ mod tests {
     #[test]
     fn distributed_mining_worker_drain_resume_bitwise() {
         let events = audit_path();
-        let research = alfars_audit::replay_research_coordination(&events).unwrap();
+        let research = crate::coordination_audit::replay_research_coordination(&events).unwrap();
         assert!(research.iter().any(|event| {
-            event.kind == alfars_audit::ResearchCoordinationAuditKind::CheckpointCommitted
+            event.kind
+                == crate::coordination_audit::ResearchCoordinationAuditKind::CheckpointCommitted
         }));
         assert!(research.iter().any(|event| {
-            event.kind == alfars_audit::ResearchCoordinationAuditKind::WorkerDraining
+            event.kind == crate::coordination_audit::ResearchCoordinationAuditKind::WorkerDraining
         }));
         let reassigned = research
             .iter()
             .find(|event| {
-                event.kind == alfars_audit::ResearchCoordinationAuditKind::LeaseReassigned
+                event.kind
+                    == crate::coordination_audit::ResearchCoordinationAuditKind::LeaseReassigned
             })
             .unwrap();
         assert_eq!(reassigned.fencing_epoch, Some(2));
         assert!(research.iter().any(|event| {
-            event.kind == alfars_audit::ResearchCoordinationAuditKind::WorkerOffline
+            event.kind == crate::coordination_audit::ResearchCoordinationAuditKind::WorkerOffline
         }));
         assert!(research.iter().any(|event| {
-            event.kind == alfars_audit::ResearchCoordinationAuditKind::LeaseRenewed
+            event.kind == crate::coordination_audit::ResearchCoordinationAuditKind::LeaseRenewed
                 && event.task_id == reassigned.task_id
                 && event.fencing_epoch == reassigned.fencing_epoch
         }));
@@ -7118,20 +7142,20 @@ mod tests {
     #[test]
     fn distributed_mining_audit_transition_complete() {
         let events = audit_path();
-        let replay = alfars_audit::replay_research_coordination(&events).unwrap();
+        let replay = crate::coordination_audit::replay_research_coordination(&events).unwrap();
         let kinds = replay
             .iter()
             .map(|event| event.kind)
             .collect::<BTreeSet<_>>();
         for expected in [
-            alfars_audit::ResearchCoordinationAuditKind::AuthorityOpened,
-            alfars_audit::ResearchCoordinationAuditKind::CheckpointCommitted,
-            alfars_audit::ResearchCoordinationAuditKind::WorkerDraining,
-            alfars_audit::ResearchCoordinationAuditKind::WorkerOffline,
-            alfars_audit::ResearchCoordinationAuditKind::WorkerRegistered,
-            alfars_audit::ResearchCoordinationAuditKind::LeaseGranted,
-            alfars_audit::ResearchCoordinationAuditKind::LeaseReassigned,
-            alfars_audit::ResearchCoordinationAuditKind::LeaseRenewed,
+            crate::coordination_audit::ResearchCoordinationAuditKind::AuthorityOpened,
+            crate::coordination_audit::ResearchCoordinationAuditKind::CheckpointCommitted,
+            crate::coordination_audit::ResearchCoordinationAuditKind::WorkerDraining,
+            crate::coordination_audit::ResearchCoordinationAuditKind::WorkerOffline,
+            crate::coordination_audit::ResearchCoordinationAuditKind::WorkerRegistered,
+            crate::coordination_audit::ResearchCoordinationAuditKind::LeaseGranted,
+            crate::coordination_audit::ResearchCoordinationAuditKind::LeaseReassigned,
+            crate::coordination_audit::ResearchCoordinationAuditKind::LeaseRenewed,
         ] {
             assert!(
                 kinds.contains(&expected),
@@ -7148,25 +7172,25 @@ mod tests {
     #[test]
     fn distributed_mining_audit_replay_exact() {
         let events = audit_path();
-        let replay = alfars_audit::replay_research_coordination(&events).unwrap();
+        let replay = crate::coordination_audit::replay_research_coordination(&events).unwrap();
         assert_eq!(replay.len(), events.len());
 
         let mut missing = events.clone();
         missing.remove(1);
-        assert!(alfars_audit::replay_research_coordination(&missing).is_err());
+        assert!(crate::coordination_audit::replay_research_coordination(&missing).is_err());
 
         let mut duplicated = events.clone();
         duplicated.insert(1, events[0].clone());
-        assert!(alfars_audit::replay_research_coordination(&duplicated).is_err());
+        assert!(crate::coordination_audit::replay_research_coordination(&duplicated).is_err());
 
         let mut reordered = events.clone();
         reordered.swap(1, 2);
-        assert!(alfars_audit::replay_research_coordination(&reordered).is_err());
+        assert!(crate::coordination_audit::replay_research_coordination(&reordered).is_err());
 
         let mut conflicting = events.clone();
         let last = conflicting.last().unwrap().clone();
         conflicting.push(last);
-        assert!(alfars_audit::replay_research_coordination(&conflicting).is_err());
+        assert!(crate::coordination_audit::replay_research_coordination(&conflicting).is_err());
     }
 
     #[test]

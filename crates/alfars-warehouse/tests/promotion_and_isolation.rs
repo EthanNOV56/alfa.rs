@@ -393,7 +393,6 @@ fn end_to_end_promotion_happy_path_and_idempotent_replay() {
         kinds: vec![AuditEventKind::ArtifactPromotion],
         actor: Some("release-manager".to_string()),
         subject: Some(closure.id.as_str().to_string()),
-        consumer: None,
         archive_id: None,
         limit: None,
     });

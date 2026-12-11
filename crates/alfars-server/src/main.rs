@@ -413,7 +413,7 @@ async fn incident(
         steps: req.steps,
         // cr-047: new incidents have no prior archive reference (0 = none sentinel, explicit, not silent).
         // revocation: injected by the real source after B5 wiring.
-        audit_id: alfars_audit::ArchiveId::new(0),
+        audit_id: alfars_contracts::domain_ids::audit::ArchiveId::new(0),
     };
     let archive_id = lock_lab(&lab)?
         .incident(&protocol)

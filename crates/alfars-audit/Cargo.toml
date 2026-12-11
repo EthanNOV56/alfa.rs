@@ -11,11 +11,7 @@ repository.workspace = true
 alfars-contracts.workspace = true
 alfars-core.workspace = true
 alfars-persistence.workspace = true
-chrono.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

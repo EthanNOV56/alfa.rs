@@ -1,11 +1,11 @@
-//! Durable physical WAL-backed audit trail (ADR-009 Stage 3b).
+//! Durable physical WAL-backed audit trail (ADR-009 Stage 3b, ADR-017).
 //!
 //! Strict Three-Plane Separation:
 //! - **L3 Business (`alfars-audit::wal_log`)**: Encodes and decodes versioned
 //!   [`SignedAuditEvent`] envelopes via L0a `alfars_core::codec::canonical_json`
 //!   and `alfars_core::codec::json`, enforcing business audit invariants
 //!   (non-empty canonical actor, contiguous `EventId` / `prev` chain linkage,
-//!   signed-event enforcement, and promotion-binding validation).
+//!   signed-event enforcement, and payload validation).
 //! - **L1 Physical (`alfars_persistence::wal::WalStore`)**: Owns 100% of disk
 //!   durability, exclusive file locking, binary framing, SHA-256 hash chaining,
 //!   torn-tail crash recovery, and fail-closed interior tamper detection.
@@ -16,7 +16,6 @@ use std::path::PathBuf;
 
 use alfars_core::codec::canonical_json::canonical_json_to_vec_bounded;
 use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
-use alfars_core::time::Timestamp;
 use alfars_persistence::PersistenceError;
 use alfars_persistence::wal::{
     WalConfig, WalOffset, WalOpenMode, WalRecord, WalRecoveryReport, WalSeq, WalStats, WalStore,
@@ -24,9 +23,7 @@ use alfars_persistence::wal::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::event::{
-    AuditEventKind, AuditPayload, EventId, SignatureId, SignedAuditEvent, SignerHandle,
-};
+use crate::event::{EventId, SignedAuditEvent, validate_actor, validate_payload};
 
 /// Wire format version for canonical JSON audit WAL envelopes.
 pub const AUDIT_WAL_FORMAT_VERSION: u16 = 1;
@@ -85,7 +82,7 @@ pub enum AuditWalError {
     Persistence(PersistenceError),
     /// Canonical JSON encoding or bounded decoding error.
     Codec(String),
-    /// Business audit invariant violation (e.g. broken `prev` link, disabled signer, bad version).
+    /// Business audit invariant violation (e.g. broken `prev` link, invalid payload, bad version).
     AuditInvariant(String),
 }
 
@@ -141,11 +138,9 @@ fn validate_event_invariants(
     expected_seq: u64,
     expected_prev: Option<EventId>,
 ) -> Result<(), AuditWalError> {
-    if event.actor.is_empty() || event.actor.trim() != event.actor || event.actor.contains('\0') {
-        return Err(AuditWalError::AuditInvariant(
-            "audit event actor must be non-empty canonical UTF-8".into(),
-        ));
-    }
+    validate_actor(&event.actor).map_err(|_| {
+        AuditWalError::AuditInvariant("audit event actor must be non-empty canonical UTF-8".into())
+    })?;
     let expected_id = EventId(expected_seq);
     if event.event_id != expected_id {
         return Err(AuditWalError::AuditInvariant(format!(
@@ -159,11 +154,8 @@ fn validate_event_invariants(
             event.event_id.0, expected_prev, event.prev
         )));
     }
-    if let AuditPayload::ArtifactPromotion(binding) = &event.payload {
-        binding.validate().map_err(|err| {
-            AuditWalError::AuditInvariant(format!("invalid ArtifactPromotion binding: {err}"))
-        })?;
-    }
+    validate_payload(&event.payload)
+        .map_err(|_| AuditWalError::AuditInvariant("invalid audit event payload".into()))?;
     Ok(())
 }
 
@@ -247,7 +239,7 @@ impl AuditWalLog {
     }
 
     /// Appends a pre-signed [`SignedAuditEvent`] to the durable WAL after
-    /// verifying actor, `event_id` contiguity, and `prev` chain linkage.
+    /// verifying actor, payload invariants, `event_id` contiguity, and `prev` chain linkage.
     pub fn append_signed(
         &mut self,
         event: &SignedAuditEvent,
@@ -269,109 +261,6 @@ impl AuditWalLog {
         })
     }
 
-    /// Appends multiple pre-signed events atomically via a single L1
-    /// [`WalStore::append_batch`] call (amortizing `fsync` under `EveryWrite`).
-    /// Fails closed before writing any bytes if any event violates invariants.
-    pub fn append_batch_signed(
-        &mut self,
-        events: &[SignedAuditEvent],
-    ) -> Result<Vec<AuditWalRecord>, AuditWalError> {
-        if events.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut expected_seq = self.next_event_id;
-        let mut expected_prev = self.last_event_id;
-        let mut encoded_frames = Vec::new();
-        encoded_frames
-            .try_reserve_exact(events.len())
-            .map_err(|_| {
-                AuditWalError::Codec("failed to allocate encoded audit batch buffer".into())
-            })?;
-
-        for event in events {
-            validate_event_invariants(event, expected_seq, expected_prev)?;
-            encoded_frames.push(encode_event(event, self.max_frame_payload_bytes)?);
-            expected_prev = Some(event.event_id);
-            expected_seq = expected_seq
-                .checked_add(1)
-                .ok_or_else(|| AuditWalError::AuditInvariant("audit event_id overflow".into()))?;
-        }
-
-        let payload_slices: Vec<&[u8]> = encoded_frames.iter().map(Vec::as_slice).collect();
-        let wal_records = self.wal.append_batch(&payload_slices)?;
-        if wal_records.len() != events.len() {
-            return Err(AuditWalError::AuditInvariant(
-                "WAL append_batch record count mismatch".into(),
-            ));
-        }
-
-        self.last_event_id = expected_prev;
-        self.next_event_id = expected_seq;
-
-        let mut out = Vec::new();
-        out.try_reserve_exact(events.len())
-            .map_err(|_| AuditWalError::Codec("failed to allocate audit batch records".into()))?;
-        for (wal_rec, event) in wal_records.into_iter().zip(events.iter()) {
-            out.push(AuditWalRecord {
-                seq: wal_rec.seq,
-                offset: wal_rec.offset,
-                prev_hash: wal_rec.prev_hash,
-                frame_hash: wal_rec.frame_hash,
-                event: event.clone(),
-            });
-        }
-        Ok(out)
-    }
-
-    /// Signs and durably appends a new audit event directly using `signer`.
-    /// Fails closed with [`AuditWalError::AuditInvariant`] when `signer` is disabled.
-    pub fn record_event(
-        &mut self,
-        signer: &SignerHandle,
-        at: Timestamp,
-        kind: AuditEventKind,
-        actor: impl Into<String>,
-        payload: AuditPayload,
-    ) -> Result<AuditWalRecord, AuditWalError> {
-        if !signer.enabled() {
-            return Err(AuditWalError::AuditInvariant(
-                "unsigned event rejected".into(),
-            ));
-        }
-        let event = SignedAuditEvent {
-            event_id: EventId(self.next_event_id),
-            kind,
-            at,
-            actor: actor.into(),
-            payload,
-            signature: SignatureId(self.next_event_id),
-            prev: self.last_event_id,
-        };
-        self.append_signed(&event)
-    }
-
-    /// Replays up to `max_records` verified audit events starting at `from_seq`,
-    /// bounded by `max_total_payload_bytes`.
-    pub fn replay(
-        &self,
-        from_seq: WalSeq,
-        max_records: usize,
-        max_total_payload_bytes: usize,
-    ) -> Result<Vec<AuditWalRecord>, AuditWalError> {
-        let raw_records = self
-            .wal
-            .replay_from(from_seq, max_records, max_total_payload_bytes)?;
-        let limits = self.json_limits();
-        let mut out = Vec::new();
-        out.try_reserve_exact(raw_records.len())
-            .map_err(|_| AuditWalError::Codec("failed to allocate audit replay vector".into()))?;
-        for rec in raw_records {
-            let expected_prev = rec.seq.0.checked_sub(1).map(EventId);
-            out.push(decode_frame(rec, limits, expected_prev)?);
-        }
-        Ok(out)
-    }
-
     /// Replays every committed audit event from genesis (`WalSeq(0)`), verifying
     /// both L1 cryptographic framing and L3 audit chain invariants.
     pub fn replay_all(&self) -> Result<Vec<AuditWalRecord>, AuditWalError> {
@@ -387,28 +276,10 @@ impl AuditWalLog {
         Ok(report)
     }
 
-    /// Explicitly flushes OS buffers via L1 [`WalStore::sync`].
-    pub fn sync(&mut self) -> Result<(), AuditWalError> {
-        self.wal.sync()?;
-        Ok(())
-    }
-
     /// Returns current physical WAL telemetry.
     #[must_use]
     pub fn stats(&self) -> WalStats {
         self.wal.stats()
-    }
-
-    /// Returns the most recently committed [`EventId`], or `None` for an empty log.
-    #[must_use]
-    pub const fn last_event_id(&self) -> Option<EventId> {
-        self.last_event_id
-    }
-
-    /// Returns the next [`EventId`] expected by [`Self::append_signed`].
-    #[must_use]
-    pub const fn next_event_id(&self) -> EventId {
-        EventId(self.next_event_id)
     }
 
     fn json_limits(&self) -> JsonLimits {

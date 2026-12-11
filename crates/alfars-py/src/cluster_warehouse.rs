@@ -802,7 +802,7 @@ impl PyFactorResearch {
         let release_id = alfars_contracts::domain_ids::expr::FactorReleaseId::parse(release_id)
             .map_err(|error| PyValueError::new_err(format!("invalid release_id: {error:?}")))?;
         let after_event_id = after_event_id
-            .map(alfars_audit::DecisionEventId::parse)
+            .map(alfars_contracts::domain_ids::audit::DecisionEventId::parse)
             .transpose()
             .map_err(|error| PyValueError::new_err(format!("invalid event cursor: {error}")))?;
         let lab = checked_lab(&self.lab)?;

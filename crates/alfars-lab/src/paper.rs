@@ -5,7 +5,8 @@ use std::collections::HashMap;
 
 use crate::error::LabError;
 use crate::records::StoredPlanJson;
-use alfars_audit::{ArchiveId, AuditEventKind, AuditPayload, AuditSink, AuditSinkHandle};
+use alfars_audit::{AuditEventKind, AuditPayload, AuditSink, AuditSinkHandle};
+use alfars_contracts::domain_ids::audit::ArchiveId;
 use alfars_core::ids::{DataVersion, InstrumentId};
 use alfars_core::time::{DateRange, FrozenClock, Timestamp};
 use alfars_executor::account::AccountId;
@@ -582,7 +583,6 @@ mod lane5_tests {
             kinds: vec![alfars_audit::AuditEventKind::ParamChange],
             actor: Some("lab".into()),
             subject: None,
-            consumer: None,
             archive_id: None,
             limit: None,
         };
@@ -617,7 +617,6 @@ mod lane5_tests {
             kinds: vec![alfars_audit::AuditEventKind::ParamChange],
             actor: Some("lab".into()),
             subject: None,
-            consumer: None,
             archive_id: None,
             limit: None,
         };

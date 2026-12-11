@@ -70,12 +70,8 @@ dependencies = [
  "alfars-contracts",
  "alfars-core",
  "alfars-persistence",
- "chrono",
  "serde",
- "serde_json",
- "sha2",
  "tempfile",
- "uuid",
 ]
 
 [[package]]
@@ -95,7 +91,6 @@ dependencies = [
 name = "alfars-cli"
 version = "0.5.0"
 dependencies = [
- "alfars-audit",
  "alfars-core",
  "alfars-data",
  "alfars-distributed",
@@ -410,6 +405,7 @@ name = "alfars-server"
 version = "0.5.0"
 dependencies = [
  "alfars-audit",
+ "alfars-contracts",
  "alfars-core",
  "alfars-lab",
  "alfars-persistence",

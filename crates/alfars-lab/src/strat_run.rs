@@ -40,7 +40,7 @@ struct ReplayedStratRequest {
     snapshot: StratInputSnapshot,
     common_label: StratCommonLabel,
     panels: Vec<OwnerFactorPanel>,
-    decisions: Vec<alfars_audit::DecisionEventId>,
+    decisions: Vec<alfars_contracts::domain_ids::audit::DecisionEventId>,
 }
 
 struct ReplayedBuiltinStrat {

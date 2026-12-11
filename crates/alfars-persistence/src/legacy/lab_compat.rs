@@ -1,6 +1,6 @@
-//! Quarantined compatibility shims for `alfars-lab` and `alfars-audit` (ADR-009 Stage 1).
+//! Quarantined compatibility shims for `alfars-lab` (ADR-009 Stage 1).
 //!
-//! Consolidates the minimal active surfaces from retired `exchange` (staging/production/audit
+//! Consolidates the minimal active surfaces from retired `exchange` (staging/production
 //! prefix helpers over `CheckpointStore`) and read-only `event_log` (`Offset` and read-only
 //! `EventLogStore::{new, read}`) until Stage 3 `wal` migration removes this module.
 
@@ -14,7 +14,6 @@ pub mod exchange {
 
     pub const STAGING_PREFIX: &str = "lab.exchange.staging.";
     pub const PRODUCTION_PREFIX: &str = "lab.exchange.production.";
-    pub const AUDIT_PREFIX: &str = "lab.exchange.audit.";
 
     /// Staging versions must strictly exceed `"0"`. Monotonic tracking across
     /// published versions is owned by `alfars-lab`.
