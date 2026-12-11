@@ -2038,7 +2038,7 @@ class OptNS:
         cache_dir: str | PathLike[str] | None = None,
         lot_rounding: Literal["floor", "nearest", "greedy_topup"] | None = ...,
         extra_lag_sessions: int = ...,
-    ) -> StratResearchBacktest | dict[str, object]: ...
+    ) -> StratResearchBacktest | BacktestResult: ...
     def daily_styles(
         self,
         universe: str,
@@ -2119,7 +2119,7 @@ class OptNS:
         styles: Sequence[str | Factor] | Mapping[str, str | Factor] | str | None = None,
         style_neutral: bool = False,
         style_bounds: float | Mapping[str, float] | None = None,
-        benchmark_weights: str | Factor | Mapping[str, float] | Sequence[float] | None = None,
+        benchmark_weights: str | Factor | Sequence[float] | None = None,
         active_risk: bool | None = None,
         max_active_weight: float | None = None,
         net_bounds: tuple[float, float] | Sequence[float] | None = None,
@@ -2554,12 +2554,6 @@ class OptimizeConfig:
     @property
     def request_fingerprint(self) -> str: ...
 
-class OptPreparation:
-    @property
-    def preparation_id(self) -> str: ...
-    @property
-    def request_fingerprint(self) -> str: ...
-
 class OptComparison:
     @property
     def fingerprint(self) -> str: ...
@@ -2629,7 +2623,7 @@ class BookSpec:
         styles: Sequence[str | Factor] | Mapping[str, str | Factor] | str | None = None,
         style_neutral: bool = False,
         style_bounds: float | Mapping[str, float] | None = None,
-        benchmark_weights: str | Factor | Mapping[str, float] | Sequence[float] | None = None,
+        benchmark_weights: str | Factor | Sequence[float] | None = None,
         active_risk: bool | None = None,
         max_active_weight: float | None = None,
         net_bounds: tuple[float, float] | Sequence[float] | None = None,
@@ -2728,7 +2722,7 @@ class BookSpec:
     def with_mask(self, mask: str | Factor | None) -> BookSpec: ...
     def to_dict(self) -> dict[str, object]: ...
     @classmethod
-    def from_dict(cls, data: Mapping[str, object]) -> BookSpec: ...
+    def from_dict(cls, data: dict[str, object]) -> BookSpec: ...
 
 class OptResult:
     @property
@@ -5664,6 +5658,22 @@ def estimate_covariance(
     - ``"diagonal"``: masked per-asset unbiased sample variance (``ddof=1``) expanded to a diagonal matrix.
     """
 
+def solve_kkt(
+    alpha: object,
+    h_prev: object,
+    lb: object,
+    ub: object,
+    *,
+    gamma: float = 10.0,
+    turnover_l1: float = 0.45,
+    group_ids: object | None = None,
+    max_group_weight: float | None = None,
+    max_turnover_1way: float | None = None,
+    min_pos_weight: float = 0.0,
+    target_sum: float = 1.0,
+) -> NDArray[np.float64]:
+    """Solve a single cross-section exact KKT L1-turnover capped-simplex portfolio problem."""
+
 __all__ = [
     "AlfarsError",
     "AlfarsLab",
@@ -5761,7 +5771,6 @@ __all__ = [
     "OnlineExpertResult",
     "OnlineExpertSpec",
     "OptComparison",
-    "OptPreparation",
     "OptResult",
     "OptRun",
     "OptimizeConfig",
@@ -5824,4 +5833,5 @@ __all__ = [
     "UniverseSpec",
     "WatchdogReport",
     "estimate_covariance",
+    "solve_kkt",
 ]

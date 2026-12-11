@@ -96,7 +96,10 @@ impl PyBookSpec {
         solver_tol=1e-9,
         solver_max_iter=200,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword constructor exposes the full BookSpec configuration surface"
+    )]
     pub(crate) fn new(
         solver: &str,
         mode: &str,

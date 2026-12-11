@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use alfars_core::time::MarketTz;
 use ndarray::Array2;
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDateTime, PyDict, PyModule};
@@ -177,6 +177,105 @@ pub fn estimate_covariance<'py>(
         .into_pyarray(py))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Shared PyO3 helper mirrors the exact keyword-only signature of alfars.solve_kkt and OptNS.solve_kkt"
+)]
+pub(crate) fn solve_kkt_py_impl<'py>(
+    py: Python<'py>,
+    alpha: &Bound<'_, PyAny>,
+    h_prev: &Bound<'_, PyAny>,
+    lb: &Bound<'_, PyAny>,
+    ub: &Bound<'_, PyAny>,
+    gamma: f64,
+    turnover_l1: f64,
+    group_ids: Option<&Bound<'_, PyAny>>,
+    max_group_weight: Option<f64>,
+    max_turnover_1way: Option<f64>,
+    min_pos_weight: f64,
+    target_sum: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let a_v = extract_1d_f64(alpha, "alpha")?;
+    let hp_v = extract_1d_f64(h_prev, "h_prev")?;
+    let lb_v = extract_1d_f64(lb, "lb")?;
+    let ub_v = extract_1d_f64(ub, "ub")?;
+    let g_v: Option<Vec<i64>> = match group_ids {
+        Some(obj) if !obj.is_none() => Some(extract_1d_i64(obj, "group_ids")?),
+        _ => None,
+    };
+    let sol = alfars_book::solve_kkt_section(
+        &a_v,
+        &hp_v,
+        &lb_v,
+        &ub_v,
+        g_v.as_deref(),
+        &alfars_book::KktSolveParams {
+            gamma,
+            lam_tc: turnover_l1,
+            max_group_weight,
+            max_turnover_1way,
+            min_pos_weight,
+            target_sum,
+        },
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(sol.into_pyarray(py))
+}
+
+/// Solve a single cross-section exact KKT L1-turnover capped-simplex portfolio problem.
+///
+/// Minimizes `(gamma / 2) * ||w||_2^2 - alpha^T w + turnover_l1 * ||w - h_prev||_1`
+/// subject to `lb <= w <= ub`, `sum(w) == target_sum`, optional per-group weight cap,
+/// optional hard 1-way turnover cap, and optional minimum non-zero position weight.
+#[pyfunction]
+#[pyo3(signature = (
+    alpha,
+    h_prev,
+    lb,
+    ub,
+    *,
+    gamma=10.0,
+    turnover_l1=0.45,
+    group_ids=None,
+    max_group_weight=None,
+    max_turnover_1way=None,
+    min_pos_weight=0.0,
+    target_sum=1.0,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Top-level stateless PyO3 entry point mirrors OptNS.solve_kkt keyword parameters"
+)]
+pub fn solve_kkt<'py>(
+    py: Python<'py>,
+    alpha: &Bound<'_, PyAny>,
+    h_prev: &Bound<'_, PyAny>,
+    lb: &Bound<'_, PyAny>,
+    ub: &Bound<'_, PyAny>,
+    gamma: f64,
+    turnover_l1: f64,
+    group_ids: Option<&Bound<'_, PyAny>>,
+    max_group_weight: Option<f64>,
+    max_turnover_1way: Option<f64>,
+    min_pos_weight: f64,
+    target_sum: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    solve_kkt_py_impl(
+        py,
+        alpha,
+        h_prev,
+        lb,
+        ub,
+        gamma,
+        turnover_l1,
+        group_ids,
+        max_group_weight,
+        max_turnover_1way,
+        min_pos_weight,
+        target_sum,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // CR-083 typed neutral Opt projection.
 // ---------------------------------------------------------------------------
@@ -235,13 +334,15 @@ impl PyChinaStyleExposureDimension {
     ) -> PyResult<Self> {
         let release_id = alfars_contracts::domain_ids::expr::FactorReleaseId::parse(&release_id)
             .map_err(|error| PyValueError::new_err(format!("release id invalid: {error:?}")))?;
-        Ok(Self {
-            inner: alfars_book::legacy::neutral_qp::ChinaStyleExposureDimension {
-                name,
-                release_id,
-                preprocess: preprocess.inner,
-            },
-        })
+        let inner = alfars_book::legacy::neutral_qp::ChinaStyleExposureDimension {
+            name,
+            release_id,
+            preprocess: preprocess.inner,
+        };
+        inner
+            .validate()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self { inner })
     }
 
     #[getter]
@@ -258,6 +359,17 @@ impl PyChinaStyleExposureDimension {
             inner: self.inner.preprocess.clone(),
         }
     }
+    fn __repr__(&self) -> String {
+        let pre = PyExposurePreprocessDeclaration {
+            inner: self.inner.preprocess.clone(),
+        }
+        .__repr__();
+        format!(
+            "ChinaStyleExposureDimension(name={:?}, release_id='{}', preprocess={pre})",
+            self.inner.name,
+            self.inner.release_id.as_str(),
+        )
+    }
 }
 
 /// Ordered collection of style exposure dimensions for warehouse neutral optimization.
@@ -270,12 +382,14 @@ pub struct PyChinaStyleExposureSet {
 #[pymethods]
 impl PyChinaStyleExposureSet {
     #[new]
-    fn new(dimensions: Vec<PyChinaStyleExposureDimension>) -> Self {
-        Self {
-            inner: alfars_book::legacy::neutral_qp::ChinaStyleExposureSet {
-                dimensions: dimensions.into_iter().map(|value| value.inner).collect(),
-            },
-        }
+    fn new(dimensions: Vec<PyChinaStyleExposureDimension>) -> PyResult<Self> {
+        let inner = alfars_book::legacy::neutral_qp::ChinaStyleExposureSet {
+            dimensions: dimensions.into_iter().map(|value| value.inner).collect(),
+        };
+        inner
+            .validate()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self { inner })
     }
 
     #[getter]
@@ -286,6 +400,19 @@ impl PyChinaStyleExposureSet {
             .cloned()
             .map(|inner| PyChinaStyleExposureDimension { inner })
             .collect()
+    }
+    fn __repr__(&self) -> String {
+        let names = self
+            .inner
+            .dimensions
+            .iter()
+            .map(|d| format!("{:?}", d.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "ChinaStyleExposureSet(n_dimensions={}, names=[{names}])",
+            self.inner.dimensions.len(),
+        )
     }
 }
 
@@ -333,14 +460,16 @@ pub struct PyNeutralObjectiveDeclaration {
 #[pymethods]
 impl PyNeutralObjectiveDeclaration {
     #[new]
-    fn new(risk_aversion: f64, turnover_l2: f64, regularization_l2: f64) -> Self {
-        Self {
-            inner: alfars_book::legacy::neutral_qp::NeutralObjectiveDeclaration {
-                risk_aversion,
-                turnover_l2,
-                regularization_l2,
-            },
-        }
+    fn new(risk_aversion: f64, turnover_l2: f64, regularization_l2: f64) -> PyResult<Self> {
+        let inner = alfars_book::legacy::neutral_qp::NeutralObjectiveDeclaration {
+            risk_aversion,
+            turnover_l2,
+            regularization_l2,
+        };
+        inner
+            .validate()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self { inner })
     }
     #[getter]
     fn risk_aversion(&self) -> f64 {
@@ -354,9 +483,15 @@ impl PyNeutralObjectiveDeclaration {
     fn regularization_l2(&self) -> f64 {
         self.inner.regularization_l2
     }
+    fn __repr__(&self) -> String {
+        format!(
+            "NeutralObjectiveDeclaration(risk_aversion={}, turnover_l2={}, regularization_l2={})",
+            self.inner.risk_aversion, self.inner.turnover_l2, self.inner.regularization_l2,
+        )
+    }
 }
 
-/// Clarabel interior-point conic/QP solver tolerance and maximum iteration declaration.
+/// Clarabel interior-point linearly constrained convex QP solver tolerance and maximum iteration declaration.
 #[pyclass(name = "ClarabelSolverDeclaration", from_py_object)]
 #[derive(Clone)]
 pub struct PyClarabelSolverDeclaration {
@@ -366,13 +501,15 @@ pub struct PyClarabelSolverDeclaration {
 #[pymethods]
 impl PyClarabelSolverDeclaration {
     #[new]
-    fn new(tolerance: f64, max_iterations: usize) -> Self {
-        Self {
-            inner: alfars_book::ClarabelSolverDeclaration {
-                tolerance,
-                max_iterations,
-            },
-        }
+    fn new(tolerance: f64, max_iterations: usize) -> PyResult<Self> {
+        let inner = alfars_book::ClarabelSolverDeclaration {
+            tolerance,
+            max_iterations,
+        };
+        inner
+            .validate()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self { inner })
     }
     #[getter]
     fn tolerance(&self) -> f64 {
@@ -381,6 +518,12 @@ impl PyClarabelSolverDeclaration {
     #[getter]
     fn max_iterations(&self) -> usize {
         self.inner.max_iterations
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "ClarabelSolverDeclaration(tolerance={}, max_iterations={})",
+            self.inner.tolerance, self.inner.max_iterations,
+        )
     }
 }
 
@@ -395,14 +538,20 @@ pub struct PyNeutralConstraintDeclaration {
 impl PyNeutralConstraintDeclaration {
     #[new]
     #[pyo3(signature = (max_position=None, industry_neutral=true, style_neutral=true))]
-    fn new(max_position: Option<f64>, industry_neutral: bool, style_neutral: bool) -> Self {
-        Self {
-            inner: alfars_book::legacy::neutral_qp::NeutralConstraintDeclaration {
-                max_position,
-                industry_neutral,
-                style_neutral,
-            },
-        }
+    fn new(
+        max_position: Option<f64>,
+        industry_neutral: bool,
+        style_neutral: bool,
+    ) -> PyResult<Self> {
+        let inner = alfars_book::legacy::neutral_qp::NeutralConstraintDeclaration {
+            max_position,
+            industry_neutral,
+            style_neutral,
+        };
+        inner
+            .validate()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self { inner })
     }
     #[getter]
     fn max_position(&self) -> Option<f64> {
@@ -415,6 +564,14 @@ impl PyNeutralConstraintDeclaration {
     #[getter]
     fn style_neutral(&self) -> bool {
         self.inner.style_neutral
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "NeutralConstraintDeclaration(max_position={}, industry_neutral={}, style_neutral={})",
+            py_opt_f64(self.inner.max_position),
+            py_bool(self.inner.industry_neutral),
+            py_bool(self.inner.style_neutral),
+        )
     }
 }
 
@@ -497,6 +654,16 @@ impl PyOptimizeConfig {
         self.inner
             .deterministic_fingerprint()
             .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "OptimizeConfig(universe={:?}, return_dataset={:?}, n_styles={}, max_bytes={})",
+            self.inner.universe_name,
+            self.inner.return_dataset_name,
+            self.inner.style_set.dimensions.len(),
+            self.inner.max_task_allocation_bytes,
+        )
     }
 }
 
@@ -869,25 +1036,6 @@ impl PyPureStylePortfolioReport {
     }
 }
 
-/// Prepared warehouse optimization handle ready for completion via `complete_opt`.
-#[pyclass(name = "OptPreparation", from_py_object)]
-#[derive(Clone)]
-pub struct PyOptPreparation {
-    pub(super) inner: alfars_lab::OptPreparation,
-}
-
-#[pymethods]
-impl PyOptPreparation {
-    #[getter]
-    fn preparation_id(&self) -> String {
-        self.inner.id().to_string()
-    }
-    #[getter]
-    fn request_fingerprint(&self) -> String {
-        self.inner.request_fingerprint().to_string()
-    }
-}
-
 /// Independent constraint residual verification report for a committed OptRun.
 #[pyclass(name = "OptComparison", from_py_object)]
 #[derive(Clone)]
@@ -924,6 +1072,14 @@ impl PyOptComparison {
     #[getter]
     fn tolerance(&self) -> f64 {
         self.inner.tolerance()
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "OptComparison(status={:?}, weight_sum_residual={:.3e}, max_bound_residual={:.3e})",
+            self.inner.status(),
+            self.inner.weight_sum_residual(),
+            self.inner.max_bound_residual(),
+        )
     }
 }
 
@@ -966,5 +1122,14 @@ impl PyOptRun {
                 opt_run_id: self.inner.id().clone(),
             },
         }
+    }
+    fn __repr__(&self) -> String {
+        let id = self.inner.id().as_str();
+        let short_id = &id[..id.len().min(12)];
+        format!(
+            "OptRun(id='{short_id}', n_assets={}, status={:?})",
+            self.inner.weights().len(),
+            self.inner.comparison().status(),
+        )
     }
 }

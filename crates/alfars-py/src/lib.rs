@@ -76,8 +76,8 @@ use opt::{
     PyChinaStyleExposureDimension, PyChinaStyleExposureSet, PyClarabelSolverDeclaration,
     PyDailyStyleDeclaration, PyDailyStyleReport, PyExposurePreprocessDeclaration,
     PyLedoitWolfDeclaration, PyNeutralConstraintDeclaration, PyNeutralObjectiveDeclaration,
-    PyOptComparison, PyOptPreparation, PyOptRun, PyOptimizeConfig, PyPureStylePortfolioReport,
-    estimate_covariance,
+    PyOptComparison, PyOptRun, PyOptimizeConfig, PyPureStylePortfolioReport, estimate_covariance,
+    solve_kkt,
 };
 use opt_spec::{PyBookSpec, PyOptResult};
 use pipeline::{
@@ -171,7 +171,6 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyClarabelSolverDeclaration>()?;
     m.add_class::<PyNeutralConstraintDeclaration>()?;
     m.add_class::<PyOptimizeConfig>()?;
-    m.add_class::<PyOptPreparation>()?;
     m.add_class::<PyOptComparison>()?;
     m.add_class::<PyOptRun>()?;
     m.add_class::<PyBookSpec>()?;
@@ -276,6 +275,7 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_resolve_source_files, m)?)?;
     m.add_function(wrap_pyfunction!(_normalize_date, m)?)?;
     m.add_function(wrap_pyfunction!(estimate_covariance, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_kkt, m)?)?;
     Ok(())
 }
 

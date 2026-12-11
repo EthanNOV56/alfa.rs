@@ -22,7 +22,7 @@
   - **Out-of-scope domain engines (explicitly rejected scope creep)**:
     - GP evolution, crossover/mutation, LLM mining, and CUDA similarity (`alfars-mine`).
     - Barra covariance and ex-ante factor risk models (`alfars-risk`).
-    - Conic QP/SOCP optimization and KKT projection (`alfars-book`).
+    - Linearly constrained convex QP optimization, exact KKT projection, ERC risk budgeting, and single-book heuristic allocation (`alfars-book`).
     - Ex-post Rank IC, HAC, BH-FDR/DSR/PBO, and attribution (`alfars-diag`).
     - ML models (`alfars-strat`).
     - Rebalance/execution simulation and `t2_weights` (`alfars-executor`).

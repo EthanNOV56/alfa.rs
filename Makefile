@@ -54,7 +54,8 @@ test-py:
 		tests/test_live_predict_and_hysteresis.py \
 		tests/test_pipeline_replay_and_lgbm_contracts.py \
 		tests/test_pure_style_portfolios.py \
-		tests/test_qp_cov_and_futures_contracts.py -q
+		tests/test_qp_cov_and_futures_contracts.py \
+		tests/test_research_ergonomics.py -q
 	cd py-alfars && uv run --no-sync pytest tests/test_lib_surface.py \
 		-k "test_three_place_sync or test_stub_member_and_signature_sync" -q
 

@@ -4,7 +4,7 @@ Allocation flows unidirectionally through ex-ante risk modeling, single-sleeve b
 
 `alfars-risk` → `alfars-book` → `alfars-portfolio` → `alfars-executor`
 
-> **Ex-Ante Purity (Invariant I-08)**: `alfars-risk` produces strictly **ex-ante** risk estimates, spectral conditioning, ex-ante portfolio risk attribution, and cross-sectional style exposures/pure portfolios. Ex-post performance analytics and VaR/coverage backtesting belong strictly to `alfars-diag`, and portfolio weight optimization belongs strictly to `alfars-book`.
+> **Ex-Ante Purity (Invariant I-08)**: `alfars-risk` produces strictly **ex-ante** risk estimates, spectral conditioning, ex-ante portfolio risk attribution, and cross-sectional style exposures/pure portfolios. Ex-post performance analytics and VaR/coverage backtesting belong strictly to `alfars-diag`, single-book target weight construction belongs strictly to `alfars-book`, and multi-sleeve netting belongs strictly to `alfars-portfolio`.
 
 ## Ex-Ante Risk Modeling, Spectral Conditioning & Style Factors (`alfars-risk`)
 
@@ -23,19 +23,41 @@ Allocation flows unidirectionally through ex-ante risk modeling, single-sleeve b
   - **Configurable Descriptors & Market Timezone (`styles::descriptors`)**: `DailyStyleDeclaration` accepts any valid non-empty ordered subset of `StyleDescriptorKind` (`Size`, `NonlinearSize` [requires `Size`], `Beta`, `Momentum`, `ResidualVolatility`, `Liquidity`, `BookToPrice`) and any L0a `MarketTz` (`Asia/Shanghai`, `UTC`, or fixed offset `±HH:MM`), shipping the 7-factor A-share Barra slate as the explicit default preset `StyleModelPreset::AsiaBarra7` (`DailyStyleDeclaration::asia_barra7()`, `#[serde(default)]` backwards compatible).
   - **Dynamic $K$-Factor WLS-SVD Pure Portfolios (`styles::pure_portfolios`)**: `PureStylePortfolioReport` solves minimum-variance, industry-neutral, unit-exposure diagnostic portfolios dynamically for $K = \text{style\_names().len()}$ descriptors using thin SVD — applying overflow-safe Barra root-cap WLS weights when `Size` is present and uniform OLS weights ($q_r = 1/n_s$) on non-`Size` factor slates.
 
-## Single-Sleeve Book Construction & Conic Optimization (`alfars-book`)
+## Single-Sleeve Book Construction & Convex Optimization (`alfars-book`)
 
-`alfars-book` (exposed as `alfars::book` in Rust and configured via `BookSpec` in Python) builds single-sleeve `Book` allocations via rules, constraint projection, Equal Risk Contribution (ERC) / Risk Budget parity, exact KKT dual bisection, or native **Clarabel** conic QP/SOCP optimization (`benchmark_neutral_qp.rs`, `research_qp.rs`; pure Rust, Apache-2.0):
+`alfars-book` (exposed as `alfars::book` in Rust, configured via `BookSpec` in `lab.opt.optimize(...)`, and accessible directly via `alfars.solve_kkt(...)` in Python) is the pure-compute, zero-L1-dependency single-book weight construction plane (`clarabel` and `amd` isolated exclusively here). It unifies **zero-solver heuristic allocation** and **constrained linearly constrained convex QP / exact KKT / ERC risk-budgeting optimization** across an acyclic Rust 2024 module DAG (`error`, `numerics`, `book`, `heuristic`, `prep`, `kkt`, `qp`, `controls`, `erc`):
 
-$$\min_{w, t} \; -\alpha^\top w + \frac{\lambda}{2} w^\top \Sigma w + \frac{\gamma_2}{2} \|w\|_2^2 + \gamma_1 \sum_i t_i$$
+- **Lightweight Heuristic Single-Book Allocation (`heuristic`)**:
+  - `SignalAllocation`, `SignalMatrixView`, `HeuristicWeights`, `signal_to_weights`, and deterministic FNV-1a + SplitMix64 `tie_break_hash` construct weights with **zero Clarabel and zero risk-model overhead**.
+  - Supports **Long-Only Top-$K$ Equal-Weight** (with `top_hold` retention hysteresis, strict `min_score` floor, and optional defensive `fallback` sleeve receiving unfilled mass) and **Cross-Sectional Rank-Centered $+1/-1$ Dollar-Neutral** allocation (with an explicit zero-dispersion guard emitting flat zero weights on constant cross-sections).
+  - Enforces a minimum 1-session causality lag (`warmup.max(1)`) and optional `(close, exec)` priceability filtering.
 
-subject to:
-- Long-only (`0 <= w_i <= max_weight`, $\sum w_i \le 1$) or dollar-neutral (`sum(w) = 0`, gross exposure bound)
-- Linear turnover epigraph: $-t_i \le w_i - w_i^{\text{prev}} \le t_i$, $t_i \ge 0$
-- Optional factor/sector exposure tolerances, liquidity/ADV participation caps, and hard 1-way turnover caps
-- **Rebalance Hysteresis & Dust Filtering**: Suppresses microscopic non-economic rebalances and zero/negative-alpha dust allocations.
+- **Pre-Solve Alpha Transformation, Constraint Preparation & Weight Transitions (`prep`)**:
+  - **Cross-Sectional Alpha Transformation (`AlphaTransform`, `transform_alpha`)**: `None`, `Zscore`, `ZscoreClip` (clamped to $[-3, +3]$ with ineligible default fill `-3.0`), and average-tie `Rank` mapped to $[-0.5, +0.5]$.
+  - **Liquidity Caps, Pinning & Active/Pinned Partitioning (`effective_max_weights`, `pinned_disqualified_weight`, `prepare_section`)**: Combines per-asset bounds with ADV participation caps ($\text{adv\_cap\_frac} \cdot \text{adv}_i / \max(\text{aum}, 1)$), enforces `can_buy`/`can_sell` trading-ability gating and `DisqualifiedPolicy::{ForceExit, Hold}` (trim/cover-only bands on disqualified incumbents), and partitions assets lacking covariance history into pinned weights with exact residual target-sum, gross-leverage, and turnover budgets.
+  - **Minimum-Feasible Turnover Floor (`min_feasible_turnover`, `adjust_turnover_cap_for_feasibility`)**: Analytically computes the exact box-clamp + net-shift lower bound $\tau_{\min} = \frac{1}{2}(\|c - h_{\text{prev}}\|_1 + \Delta_{\text{net}})$ and lifts cold-start or unavoidable infeasibility caps before calling a solver.
+  - **Causal Weight Drift, Hard Exits & Hysteresis (`drift_weights_causal`, `apply_off_rebalance_hard_exits`, `should_rebalance_hysteresis`)**: Shared single-section transition primitives reused identically across research backtesting (`alfars-lab::research_opt`) and live prediction (`alfars-lab::live_predict`); multi-date rebalance cadence schedules (`rebalance_every`, `rebalance_anchor`) are orchestrated by L3 `alfars-lab`.
 
-## Exact KKT Dual Solver & Relax Ladder (`kkt.rs`, `relax.rs`)
+- **Exact KKT Dual-Bisection / Active-Set Solver (`kkt`, `alfars.solve_kkt`)**:
+  - `solve_l1_capped_simplex` and `solve_kkt_section` (`KktSolveParams`) solve the strictly convex box-constrained L1-turnover simplex QP without Clarabel:
+    $$\min_{l \le w \le u,\; \mathbf{1}^\top w = S} \; \frac{\gamma}{2}\|w\|_2^2 - \alpha^\top w + \lambda_{\text{tc}}\|w - h_{\text{prev}}\|_1$$
+    via zero-allocation safeguarded piecewise-linear Newton/bisection over the exact proximal soft-thresholding map, supporting optional per-group concentration caps (projected dual ascent + glidepath), hard 1-way turnover caps (1D dual bisection), and iterative active-set minimum-position dust elimination (`min_pos_weight`).
+  - Exposed directly in Python as stateless `alfars.solve_kkt(alpha, h_prev, lb, ub, *, gamma=10.0, turnover_l1=0.45, group_ids=None, max_group_weight=None, max_turnover_1way=None, min_pos_weight=0.0, target_sum=1.0)` (and `lab.opt.solve_kkt(...)`).
 
-- **Exact KKT Dual-Bisection Solver (`kkt.rs`)**: Zero-allocation safeguarded piecewise-linear Newton/bisection solver for diagonal/L2-regularized capped-simplex L1-turnover problems (`solve_kkt_section`), supporting warm-starting, group caps, and glidepath relaxation. Cross-checked directly against the Clarabel conic QP solver (`research_qp.rs`) on shared convex programs.
-- **Structured Relax Ladder (`relax.rs`)**: When hard constraints are temporarily infeasible (e.g., severe suspension lockups combined with tight turnover caps), an explicit **relax ladder** loosens declared soft bounds in deterministic priority order and returns structured `DecisionFact` relaxation steps for L3 `alfars-audit` persistence.
+- **Linearly Constrained Convex QP via Clarabel (`qp`)**:
+  - Every Clarabel formulation in `alfars-book` (`qp`, `controls`, and quarantined `legacy::neutral_qp`) routes through one shared deterministic single-threaded QDLDL runner (`ClarabelSolverDeclaration`) using strictly **`ZeroConeT`** (equalities) and **`NonnegativeConeT`** (inequalities) — **zero `SecondOrderConeT` (SOCP) cones**.
+  - `solve_research_qp` (`ResearchQpProblem`, `ResearchQpMode::{LongOnly, MarketNeutral}`, `ResearchQpCovariance::{None, Diagonal, Dense}`) solves:
+    $$\min_{w, u, v} \; \frac{\gamma_{\text{risk}}}{2}(w - \tilde{w}_b)^\top \Sigma (w - \tilde{w}_b) + \frac{\rho_2}{2}\|w - \tilde{w}_b\|_2^2 + \frac{\tau_2}{2}\|w - h_{\text{prev}}\|_2^2 - \alpha^\top w + \tau_1 \sum_i u_i$$
+    subject to box bounds `[lb, ub]` (tightened by `max_active_weight` around `benchmark_weights` when active), L1 turnover epigraph ($-u_i \le w_i - h^{\text{prev}}_i \le u_i$, $u_i \ge 0$, optional $\frac{1}{2}\sum u_i \le \tau_{\max}$), full-investment / neutral equality or directional `signed` `net_bounds` ($\text{lo} \le \sum w_i \le \text{hi}$), gross leverage epigraph ($|w_i| \le v_i$, $\sum v_i \le L_{\text{gross}}$), and optional group or style neutrality / active tolerance bands — plus active-set minimum-position dust cleanup and unified box-simplex cleanup (`numerics::project_box_simplex`).
+
+- **Convex Risk Budgeting & Equal Risk Contribution (`erc`)**:
+  - `solve_risk_budget` solves Spinu's (2013) strictly convex log-barrier formulation $\min_{y > 0} \frac{1}{2} y^\top \Sigma y - \sum_i \tilde{b}_i \ln y_i$ via damped Newton with Cholesky Hessian solves and Armijo backtracking, automatically falling back to Roncalli's (2013) Cyclical Coordinate Descent (CCD) on ill-conditioned matrices.
+  - Excludes non-positive or non-finite budgets cleanly, normalizes active weights to `target_sum`, and co-locates hierarchical group budget resolution (`GroupRiskBudgetSpec::{EqualGroup, GroupMap}`, `group_labels_row_from_ids`, `resolve_group_risk_budgets`) for `BookSpec(solver="erc" | "risk_budget")`.
+
+- **Generalized Projected Long-Only Controls & `amd` Fill-Bound Preflight (`controls`)**:
+  - `solve_projected_long_only_controls` (`LongOnlyControls`, `ProjectedLongOnlyControlInput`, `LongOnlyControlOutput`) operates over arbitrary dynamic style dimensions $1 \le K = \text{styles.style\_names().len()} \le 128$ and explicit market timezones `styles.declaration().market_tz` (aligning with `alfars-risk`'s configurable `StyleDescriptorKind` slate and `MarketTz`).
+  - Exploit low-rank `CompactCovarianceView` factorizations paired with pre-allocation `amd` symbolic QDLDL KKT factorization fill bounds (`max_task_allocation_bytes`) and two-pass post-solve residual / numerical-zero cleanup.
+
+- **Single-Book Metadata & Policy-Quarantined Legacy Shells (`book`, `legacy::{optimizer, neutral_qp}`)**:
+  - `Book` carries deterministic L0a canonical-JSON fingerprints, explicit `MarketTz` metadata validation (`Book::verified_metadata`), `ConstraintDeclId`, `NumericalQualityMarkers`, and `RelaxStep`/`RelaxEvent` audit records for L3 `alfars-audit` persistence.
+  - Legacy stateful `Optimizer` + `RelaxLadder` (`legacy::optimizer`) and warehouse CR-083 benchmark-neutral `OptRun` memory preflight (`legacy::neutral_qp`, delegating Clarabel solving to core `qp`) remain isolated behind `tools/policy.toml` quarantine allowlists with zero core back-edges.

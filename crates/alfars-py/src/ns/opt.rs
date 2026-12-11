@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use numpy::IntoPyArray;
 use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule, PyString, PyTuple};
@@ -12,9 +11,8 @@ use alfars_core::time::{DateRange, Timestamp};
 use alfars_lab::LabError;
 
 use crate::conversions::{
-    OptArg, extract_1d_f64, extract_1d_i64, extract_initial_weights, extract_signal_matrix,
-    lab_err, naive_date_to_temporal, normalize_at_timestamp, normalize_naive_date,
-    parse_window_pair,
+    OptArg, extract_initial_weights, extract_signal_matrix, lab_err, naive_date_to_temporal,
+    normalize_at_timestamp, normalize_naive_date, parse_window_pair,
 };
 use crate::factor::PyFactor;
 use crate::lab::{PyLab, checked_lab};
@@ -152,7 +150,10 @@ impl PyOptNS {
         min_pos_weight=0.0,
         target_sum=1.0,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors top-level alfars.solve_kkt and KktSolveParams"
+    )]
     fn solve_kkt<'py>(
         &self,
         py: Python<'py>,
@@ -169,31 +170,20 @@ impl PyOptNS {
         target_sum: f64,
     ) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
         drop(checked_lab(&self.lab.borrow(py).inner)?);
-        let a_v = extract_1d_f64(alpha, "alpha")?;
-        let hp_v = extract_1d_f64(h_prev, "h_prev")?;
-        let lb_v = extract_1d_f64(lb, "lb")?;
-        let ub_v = extract_1d_f64(ub, "ub")?;
-        let g_v: Option<Vec<i64>> = match group_ids {
-            Some(obj) if !obj.is_none() => Some(extract_1d_i64(obj, "group_ids")?),
-            _ => None,
-        };
-        let sol = alfars_book::solve_kkt_section(
-            &a_v,
-            &hp_v,
-            &lb_v,
-            &ub_v,
-            g_v.as_deref(),
-            &alfars_book::KktSolveParams {
-                gamma,
-                lam_tc: turnover_l1,
-                max_group_weight,
-                max_turnover_1way,
-                min_pos_weight,
-                target_sum,
-            },
+        crate::opt::solve_kkt_py_impl(
+            py,
+            alpha,
+            h_prev,
+            lb,
+            ub,
+            gamma,
+            turnover_l1,
+            group_ids,
+            max_group_weight,
+            max_turnover_1way,
+            min_pos_weight,
+            target_sum,
         )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok(sol.into_pyarray(py))
     }
 
     #[pyo3(signature = (
@@ -252,7 +242,10 @@ impl PyOptNS {
         max_threads=None,
         max_task_allocation_bytes=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors the full BookSpec and research_opt execution surface"
+    )]
     fn optimize(
         &self,
         py: Python<'_>,
@@ -342,53 +335,8 @@ impl PyOptNS {
             let lab_ref = self.lab.borrow(py);
             lab_ref.resolve_mask_any(py, &mask)?
         };
-        let eff_spec: PyBookSpec = match eff_spec_arg {
+        let eff_spec: PyBookSpec = match eff_spec_arg.filter(|s| !s.is_none()) {
             None => PyBookSpec::new(
-                solver,
-                mode,
-                eff_mask.as_ref().map(|m| m.bind(py)),
-                alpha_transform,
-                gamma,
-                covariance,
-                cov_lookback,
-                cov_min_obs,
-                cov_halflife,
-                cov_diag_shrink,
-                risk_aversion,
-                regularization_l2,
-                turnover_l1,
-                turnover_l2,
-                max_weight,
-                min_weight,
-                gross_limit,
-                adv,
-                aum,
-                adv_cap_frac,
-                group,
-                group_neutral,
-                max_group_weight,
-                styles,
-                style_neutral,
-                style_bounds,
-                benchmark_weights,
-                active_risk,
-                max_active_weight,
-                net_bounds,
-                risk_budgets,
-                group_risk_budgets,
-                max_turnover_1way,
-                min_pos_weight,
-                target_sum,
-                rebalance_every,
-                rebalance_anchor,
-                drift_band,
-                max_hold_days,
-                ramp_daily_deploy,
-                disqualified_policy,
-                solver_tol,
-                solver_max_iter,
-            )?,
-            Some(s_obj) if s_obj.is_none() => PyBookSpec::new(
                 solver,
                 mode,
                 eff_mask.as_ref().map(|m| m.bind(py)),
@@ -603,7 +551,10 @@ impl PyOptNS {
         lot_rounding=OptArg::Unset,
         extra_lag_sessions=OptArg::Unset,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method exposes closed-loop backtest and controlled replay parameters"
+    )]
     fn backtest(
         &self,
         py: Python<'_>,
@@ -914,5 +865,9 @@ impl PyOptNS {
         Ok(PyOptComparison {
             inner: lab.get_opt_comparison(&fingerprint).map_err(lab_err)?,
         })
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "OptNS()"
     }
 }

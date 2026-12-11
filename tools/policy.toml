@@ -112,7 +112,6 @@ time = ["alfars-cli"]
     "alfars-diag",
 ]
 "alfars_book::legacy::optimizer" = [
-    "alfars",
     "alfars-lab",
 ]
 "alfars_book::legacy::neutral_qp" = [

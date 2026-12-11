@@ -214,8 +214,8 @@ def test_three_place_sync():
         f"pyproject.toml={pyproject_ver}, alfars.__version__={al.__version__}"
     )
     assert (len(classes), len(functions), len(imported), len(exported), len(pyi), len(core)) == (
-        156,
-        1,
+        155,
+        2,
         159,
         159,
         168,
@@ -285,7 +285,7 @@ def test_three_place_sync():
                 "DeclarativeFactorBatchReport",
             }
         )
-        == 93
+        == 92
     )
 
 

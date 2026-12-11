@@ -185,7 +185,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-diag",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_book::legacy::optimizer"] == [
-        "alfars",
         "alfars-lab",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_book::legacy::neutral_qp"] == [

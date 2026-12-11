@@ -16,6 +16,7 @@ import pytest
 import alfars as al
 from tests.oracles import classic_factors_oracle as oracle
 from tests.oracles import cov_and_neutralize_oracle as risk_oracle
+from tests.oracles import qp_optimizer_oracle as qp_oracle
 from tests.oracles import walk_forward_oracle as wf_oracle
 
 
@@ -810,3 +811,796 @@ def test_pure_numpy_risk_oracle_spectral_winsorize_and_dynamic_k_neutralize() ->
             assert abs(float(np.sum(res.regression_weights)) - 1.0) <= 1e-14
             if cap_arg is None:
                 np.testing.assert_allclose(res.regression_weights, 1.0 / n_assets, atol=1e-14)
+
+
+# ---------------------------------------------------------------------------
+# ADR-013: Independent Pure-NumPy Book / QP / KKT / ERC Oracle Alignment
+# ---------------------------------------------------------------------------
+
+
+def _build_synthetic_book_panel(tmp_path: Path, n_days: int = 45, n_assets: int = 8):
+    """Explicitly labeled synthetic deterministic panel for `alfars-book` oracle tests."""
+    rng = np.random.default_rng(20261213)
+    dates = pd.bdate_range("2024-01-02", periods=n_days)
+    symbols = [f"{600000 + i:06d}.SH" for i in range(n_assets)]
+
+    # Correlated synthetic returns so sample / Ledoit-Wolf / EWMA covariance is well-conditioned PD
+    factors = rng.normal(0.0, 0.010, size=(n_days, 2))
+    loadings = rng.normal(0.5, 0.35, size=(2, n_assets))
+    idio = rng.normal(0.0, 0.015, size=(n_days, n_assets))
+    log_rets = factors @ loadings + idio
+    close = 10.0 * np.exp(np.cumsum(log_rets, axis=0))
+
+    sig = rng.normal(0.0, 0.15, size=(n_days, n_assets))
+    sty1 = rng.normal(0.0, 1.0, size=(n_days, n_assets))
+    sty2 = rng.normal(0.0, 1.0, size=(n_days, n_assets))
+    # Demean styles cross-sectionally so neutrality / narrow bands are always well-conditioned
+    sty1 -= np.mean(sty1, axis=1, keepdims=True)
+    sty2 -= np.mean(sty2, axis=1, keepdims=True)
+
+    rows = []
+    for t, d in enumerate(dates):
+        ds = d.strftime("%Y-%m-%d")
+        for j, sym in enumerate(symbols):
+            c = float(close[t, j])
+            rows.append(
+                {
+                    "trade_date": ds,
+                    "ts_code": sym,
+                    "open": c * 0.999,
+                    "high": c * 1.01,
+                    "low": c * 0.99,
+                    "close": c,
+                    "vwap": c * 1.001,
+                    "volume": 500_000.0,
+                    "amount": 500_000.0 * c,
+                    "sig": float(sig[t, j]),
+                    "zero_sig": 0.0,
+                    "sty1": float(sty1[t, j]),
+                    "sty2": float(sty2[t, j]),
+                }
+            )
+
+    parquet_path = tmp_path / "book_oracle_panel.parquet"
+    pd.DataFrame(rows).to_parquet(parquet_path, index=False)
+    date_strs = [d.strftime("%Y-%m-%d") for d in dates]
+    return parquet_path, date_strs, symbols, close
+
+
+def test_solve_kkt_matches_independent_breakpoint_oracle_and_errors() -> None:
+    """Cross-check top-level `alfars.solve_kkt` against sorted-breakpoint oracle (`atol=1e-10`)."""
+    rng = np.random.default_rng(20260301)
+    n = 24
+    alpha = rng.normal(0.0, 1.2, size=n)
+    h_prev = rng.dirichlet(np.ones(n))
+    lb = np.zeros(n, dtype=np.float64)
+    ub = np.full(n, 0.12, dtype=np.float64)
+
+    # 1. Active L1 no-trade dead-zone + box caps
+    w_rust = al.solve_kkt(alpha, h_prev, lb, ub, gamma=8.0, turnover_l1=0.35, target_sum=1.0)
+    ora = qp_oracle.solve_kkt_l1_capped_simplex(
+        alpha, h_prev, lb, ub, gamma=8.0, lam_tc=0.35, target_sum=1.0
+    )
+    np.testing.assert_allclose(w_rust, ora.weights, atol=1e-10, rtol=0.0)
+    assert abs(float(np.sum(w_rust)) - 1.0) <= 1e-12
+    cert = qp_oracle.verify_qp_kkt_certificate(
+        w_rust,
+        alpha,
+        h_prev,
+        lb,
+        ub,
+        risk_aversion=0.0,
+        regularization_l2=8.0,
+        turnover_l1=0.35,
+        a_eq=np.ones((1, n)),
+        b_eq=np.array([1.0]),
+    )
+    assert cert.primal_res <= 1e-12
+    assert cert.stationarity_res <= 1e-10
+
+    # Bit-exact parity between top-level `alfars.solve_kkt` and `lab.opt.solve_kkt`
+    lab = al.AlfarsLab.from_env()
+    w_ns = lab.opt.solve_kkt(alpha, h_prev, lb, ub, gamma=8.0, turnover_l1=0.35, target_sum=1.0)
+    np.testing.assert_array_equal(w_rust, w_ns)
+    lab.close()
+
+    # 2. Hard 1-way turnover cap (`max_turnover_1way`)
+    w_to = al.solve_kkt(
+        alpha,
+        h_prev,
+        lb,
+        np.maximum(ub, h_prev),
+        gamma=8.0,
+        turnover_l1=0.10,
+        max_turnover_1way=0.12,
+        target_sum=1.0,
+    )
+    ora_to = qp_oracle.solve_kkt_section_oracle(
+        alpha,
+        h_prev,
+        lb,
+        np.maximum(ub, h_prev),
+        gamma=8.0,
+        lam_tc=0.10,
+        max_turnover_1way=0.12,
+        target_sum=1.0,
+    )
+    # Rust's outer turnover-cap bisection runs 20 halvings (2^-20 / gamma ~= 1e-7 weight resolution)
+    np.testing.assert_allclose(w_to, ora_to.weights, atol=1e-6, rtol=0.0)
+    assert 0.5 * float(np.sum(np.abs(w_to - h_prev))) <= 0.12 + 1e-7
+
+    # 3. Market-neutral (`target_sum=0.0`, `lb < 0`) must NOT short-circuit to zeros
+    lb_mn = np.full(n, -0.10, dtype=np.float64)
+    ub_mn = np.full(n, 0.10, dtype=np.float64)
+    h_prev_mn = np.zeros(n, dtype=np.float64)
+    w_mn = al.solve_kkt(
+        alpha, h_prev_mn, lb_mn, ub_mn, gamma=6.0, turnover_l1=0.20, target_sum=0.0
+    )
+    ora_mn = qp_oracle.solve_kkt_l1_capped_simplex(
+        alpha, h_prev_mn, lb_mn, ub_mn, gamma=6.0, lam_tc=0.20, target_sum=0.0
+    )
+    assert float(np.sum(np.abs(w_mn))) > 0.5
+    np.testing.assert_allclose(w_mn, ora_mn.weights, atol=1e-10, rtol=0.0)
+
+    # 4. All-cash short-circuit (`target_sum=0.0`, `lb=0.0`)
+    w_cash = al.solve_kkt(alpha, h_prev, lb, ub, gamma=8.0, turnover_l1=0.2, target_sum=0.0)
+    np.testing.assert_array_equal(w_cash, np.zeros(n, dtype=np.float64))
+
+    # 5. Fail-closed error paths
+    with pytest.raises(ValueError):
+        al.solve_kkt(alpha[:-1], h_prev, lb, ub)
+    with pytest.raises(ValueError):
+        al.solve_kkt(alpha, h_prev, lb, ub, gamma=0.0)
+    with pytest.raises(ValueError):
+        al.solve_kkt(alpha, h_prev, lb, ub, gamma=float("nan"))
+    with pytest.raises(ValueError):
+        al.solve_kkt(alpha, h_prev, lb, ub, turnover_l1=-0.1)
+    with pytest.raises(ValueError):
+        al.solve_kkt(alpha, h_prev, ub + 0.05, ub)
+    with pytest.raises(ValueError):
+        al.solve_kkt(alpha, h_prev, lb, ub, max_turnover_1way=-0.01)
+
+
+def test_book_spec_kkt_vs_qp_parity_and_analytical_markowitz_oracle(tmp_path: Path) -> None:
+    """Cross-check KKT vs Clarabel QP parity (`atol=1e-6`) & analytical Markowitz KKT (`atol=1e-6`)."""
+    n_days, n_assets = 45, 8
+    parquet_path, date_strs, _symbols, close = _build_synthetic_book_panel(
+        tmp_path, n_days=n_days, n_assets=n_assets
+    )
+    lab = al.AlfarsLab.from_data_spec(
+        al.DataSpec(primary=al.TableSource(parquet_path)),
+        cutoff=date_strs[-1],
+        data_range=(date_strs[0], date_strs[-1]),
+    )
+    sig = lab.factor.eval("sig")
+    zero_sig = lab.factor.eval("zero_sig")
+    sty1 = lab.factor.eval("sty1")
+    sty2 = lab.factor.eval("sty2")
+
+    t_last = n_days - 1
+    at_date = date_strs[t_last]
+    alpha_vec = np.asarray(sig.values[t_last], dtype=np.float64)
+    styles_mat = np.column_stack(
+        [
+            np.asarray(sty1.values[t_last], dtype=np.float64),
+            np.asarray(sty2.values[t_last], dtype=np.float64),
+        ]
+    )
+    # Causal trailing covariance matching `BookSpec(covariance="ledoit_wolf", cov_lookback=25, cov_min_obs=12)`
+    sym_order = [int(s.split(".")[0]) - 600000 for s in sig.symbols]
+    close_ordered = close[:, sym_order]
+    simple_rets = np.full_like(close_ordered, np.nan)
+    simple_rets[1:] = close_ordered[1:] / close_ordered[:-1] - 1.0
+    sigma_oracle = risk_oracle.ledoit_wolf_pairwise_psd_oracle(
+        simple_rets[max(1, t_last - 25) : t_last], min_obs=12
+    )
+
+    h_prev = np.full(n_assets, 1.0 / n_assets, dtype=np.float64)
+    lb_lo = np.zeros(n_assets, dtype=np.float64)
+    ub_lo = np.full(n_assets, 0.25, dtype=np.float64)
+
+    # 1. Cross-solver parity: `BookSpec(solver="kkt")` vs `BookSpec(solver="qp", covariance="none")`
+    kkt_res = lab.opt.optimize(
+        sig,
+        at=at_date,
+        initial_weights=h_prev,
+        spec=al.BookSpec(
+            solver="kkt",
+            mode="long_only",
+            gamma=6.0,
+            turnover_l1=0.03,
+            max_weight=0.25,
+        ),
+    )
+    qp_match_res = lab.opt.optimize(
+        sig,
+        at=at_date,
+        initial_weights=h_prev,
+        spec=al.BookSpec(
+            solver="qp",
+            mode="long_only",
+            covariance="none",
+            regularization_l2=6.0,
+            turnover_l1=0.03,
+            max_weight=0.25,
+            solver_tol=1e-10,
+        ),
+    )
+    w_kkt = np.asarray(kkt_res.values[0], dtype=np.float64)
+    w_qp = np.asarray(qp_match_res.values[0], dtype=np.float64)
+    ora_kkt = qp_oracle.solve_kkt_l1_capped_simplex(
+        alpha_vec, h_prev, lb_lo, ub_lo, gamma=6.0, lam_tc=0.03, target_sum=1.0
+    )
+    np.testing.assert_allclose(w_kkt, ora_kkt.weights, atol=1e-10, rtol=0.0)
+    np.testing.assert_allclose(w_qp, w_kkt, atol=1e-6, rtol=0.0)
+    cert_match = qp_oracle.verify_qp_kkt_certificate(
+        w_qp,
+        alpha_vec,
+        h_prev,
+        lb_lo,
+        ub_lo,
+        risk_aversion=0.0,
+        regularization_l2=6.0,
+        turnover_l1=0.03,
+        a_eq=np.ones((1, n_assets)),
+        b_eq=np.array([1.0]),
+    )
+    assert cert_match.primal_res <= 1e-7
+    assert cert_match.stationarity_res <= 1e-6
+
+    # 2. Analytical equality-constrained Markowitz KKT (strictly interior LongOnly optimum)
+    qp_int_res = lab.opt.optimize(
+        sig,
+        at=at_date,
+        initial_weights=h_prev,
+        spec=al.BookSpec(
+            solver="qp",
+            mode="long_only",
+            covariance="ledoit_wolf",
+            cov_lookback=25,
+            cov_min_obs=12,
+            risk_aversion=50.0,
+            regularization_l2=3.0,
+            turnover_l2=0.5,
+            max_weight=1.0,
+            solver_tol=1e-10,
+        ),
+    )
+    w_int = np.asarray(qp_int_res.values[0], dtype=np.float64)
+    ora_int = qp_oracle.solve_markowitz_equality_kkt(
+        alpha_vec,
+        covariance=sigma_oracle,
+        risk_aversion=50.0,
+        regularization_l2=3.0,
+        turnover_l2=0.5,
+        h_prev=h_prev,
+        target_sum=1.0,
+    )
+    assert np.all((ora_int.weights > 1e-3) & (ora_int.weights < 0.999)), "expected interior optimum"
+    np.testing.assert_allclose(w_int, ora_int.weights, atol=1e-6, rtol=0.0)
+
+    # 3. Active-risk Markowitz KKT parity (`alpha = 0 => w* = w_b`, plus non-zero alpha parity)
+    w_b = np.array([0.18, 0.16, 0.14, 0.12, 0.11, 0.10, 0.10, 0.09], dtype=np.float64)
+    qp_active_zero = lab.opt.optimize(
+        zero_sig,
+        at=at_date,
+        spec=al.BookSpec(
+            solver="qp",
+            mode="long_only",
+            covariance="ledoit_wolf",
+            cov_lookback=25,
+            cov_min_obs=12,
+            risk_aversion=50.0,
+            regularization_l2=2.0,
+            benchmark_weights=w_b.tolist(),
+            active_risk=True,
+            max_weight=1.0,
+            solver_tol=1e-10,
+        ),
+    )
+    np.testing.assert_allclose(np.asarray(qp_active_zero.values[0]), w_b, atol=1e-7, rtol=0.0)
+
+    qp_active = lab.opt.optimize(
+        sig,
+        at=at_date,
+        spec=al.BookSpec(
+            solver="qp",
+            mode="long_only",
+            covariance="ledoit_wolf",
+            cov_lookback=25,
+            cov_min_obs=12,
+            risk_aversion=50.0,
+            regularization_l2=4.0,
+            benchmark_weights=w_b.tolist(),
+            active_risk=True,
+            max_weight=1.0,
+            solver_tol=1e-10,
+        ),
+    )
+    ora_active = qp_oracle.solve_markowitz_equality_kkt(
+        alpha_vec,
+        covariance=sigma_oracle,
+        risk_aversion=50.0,
+        regularization_l2=4.0,
+        benchmark_weights=w_b,
+        active_risk=True,
+        target_sum=1.0,
+    )
+    assert np.all((ora_active.weights > 1e-3) & (ora_active.weights < 0.999))
+    np.testing.assert_allclose(np.asarray(qp_active.values[0]), ora_active.weights, atol=1e-6)
+
+    # 4. Market-neutral group- & style-neutral analytical Markowitz KKT parity
+    grp_map = {s: ("G0" if i < 4 else "G1") for i, s in enumerate(sig.symbols)}
+    qp_mn_eq = lab.opt.optimize(
+        sig,
+        at=at_date,
+        spec=al.BookSpec(
+            solver="qp",
+            mode="market_neutral",
+            covariance="ledoit_wolf",
+            cov_lookback=25,
+            cov_min_obs=12,
+            risk_aversion=40.0,
+            regularization_l2=2.5,
+            max_weight=1.0,
+            group=grp_map,
+            group_neutral=True,
+            styles=[sty1, sty2],
+            style_neutral=True,
+            solver_tol=1e-10,
+        ),
+    )
+    # G0 + G1 already span 1^T, so omit redundant sum=0 row from non-singular KKT saddle matrix
+    e_mn = np.vstack(
+        [
+            np.array([1, 1, 1, 1, 0, 0, 0, 0], dtype=np.float64),
+            np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.float64),
+            styles_mat[:, 0],
+            styles_mat[:, 1],
+        ]
+    )
+    ora_mn_eq = qp_oracle.solve_markowitz_equality_kkt(
+        alpha_vec,
+        covariance=sigma_oracle,
+        risk_aversion=40.0,
+        regularization_l2=2.5,
+        eq_matrix=e_mn,
+        eq_rhs=np.zeros(4, dtype=np.float64),
+        target_sum=None,
+    )
+    assert float(np.max(np.abs(ora_mn_eq.weights))) < 0.95
+    np.testing.assert_allclose(np.asarray(qp_mn_eq.values[0]), ora_mn_eq.weights, atol=1e-6)
+
+
+def test_book_spec_qp_box_turnover_group_style_signed_and_kkt_certificates(tmp_path: Path) -> None:
+    """Cross-check constrained QPs (box, L1/L2 turnover, group/style caps, signed) vs FISTA/ADMM + KKT cert."""
+    n_days, n_assets = 45, 8
+    parquet_path, date_strs, _symbols, close = _build_synthetic_book_panel(
+        tmp_path, n_days=n_days, n_assets=n_assets
+    )
+    lab = al.AlfarsLab.from_data_spec(
+        al.DataSpec(primary=al.TableSource(parquet_path)),
+        cutoff=date_strs[-1],
+        data_range=(date_strs[0], date_strs[-1]),
+    )
+    sig = lab.factor.eval("sig")
+    sty1 = lab.factor.eval("sty1")
+    sty2 = lab.factor.eval("sty2")
+
+    t_last = n_days - 1
+    at_date = date_strs[t_last]
+    alpha_vec = np.asarray(sig.values[t_last], dtype=np.float64)
+    styles_mat = np.column_stack(
+        [
+            np.asarray(sty1.values[t_last], dtype=np.float64),
+            np.asarray(sty2.values[t_last], dtype=np.float64),
+        ]
+    )
+    sym_order = [int(s.split(".")[0]) - 600000 for s in sig.symbols]
+    close_ordered = close[:, sym_order]
+    simple_rets = np.full_like(close_ordered, np.nan)
+    simple_rets[1:] = close_ordered[1:] / close_ordered[:-1] - 1.0
+    sigma_oracle = risk_oracle.ledoit_wolf_pairwise_psd_oracle(
+        simple_rets[max(1, t_last - 25) : t_last], min_obs=12
+    )
+
+    h_prev = np.array([0.20, 0.18, 0.15, 0.12, 0.10, 0.10, 0.08, 0.07], dtype=np.float64)
+    lb_lo = np.zeros(n_assets, dtype=np.float64)
+    ub_lo = np.full(n_assets, 0.22, dtype=np.float64)
+
+    # 1. Dense cov + tight box + L1 & L2 turnover -> match BOTH pure-NumPy FISTA and ADMM + KKT cert
+    qp_fista_res = lab.opt.optimize(
+        sig,
+        at=at_date,
+        initial_weights=h_prev,
+        spec=al.BookSpec(
+            solver="qp",
+            mode="long_only",
+            covariance="ledoit_wolf",
+            cov_lookback=25,
+            cov_min_obs=12,
+            risk_aversion=30.0,
+            regularization_l2=1.0,
+            turnover_l1=0.02,
+            turnover_l2=0.5,
+            max_weight=0.22,
+            solver_tol=1e-10,
+        ),
+    )
+    w_rust_1 = np.asarray(qp_fista_res.values[0], dtype=np.float64)
+    ora_fista = qp_oracle.solve_qp_fista(
+        alpha_vec,
+        h_prev,
+        lb_lo,
+        ub_lo,
+        covariance=sigma_oracle,
+        risk_aversion=30.0,
+        regularization_l2=1.0,
+        turnover_l1=0.02,
+        turnover_l2=0.5,
+        target_sum=1.0,
+    )
+    assert ora_fista.converged
+    np.testing.assert_allclose(w_rust_1, ora_fista.weights, atol=1e-6, rtol=0.0)
+    cert_1 = qp_oracle.verify_qp_kkt_certificate(
+        w_rust_1,
+        alpha_vec,
+        h_prev,
+        lb_lo,
+        ub_lo,
+        covariance=sigma_oracle,
+        risk_aversion=30.0,
+        regularization_l2=1.0,
+        turnover_l1=0.02,
+        turnover_l2=0.5,
+        a_eq=np.ones((1, n_assets)),
+        b_eq=np.array([1.0]),
+    )
+    assert cert_1.primal_res <= 1e-7
+    assert cert_1.stationarity_res <= 1e-6
+
+    # 2. Full polyhedral QP: box + L1/L2 turnover + hard turnover cap + group cap + style bounds
+    grp_map = {s: (0 if i < 4 else 1) for i, s in enumerate(sig.symbols)}
+    grp_ids = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.int64)
+    qp_poly_res = lab.opt.optimize(
+        sig,
+        at=at_date,
+        initial_weights=h_prev,
+        spec=al.BookSpec(
+            solver="qp",
+            mode="long_only",
+            covariance="ledoit_wolf",
+            cov_lookback=25,
+            cov_min_obs=12,
+            risk_aversion=25.0,
+            regularization_l2=0.8,
+            turnover_l1=0.015,
+            turnover_l2=0.25,
+            max_turnover_1way=0.20,
+            max_weight=0.22,
+            group=grp_map,
+            max_group_weight=0.55,
+            styles=[sty1, sty2],
+            style_bounds=0.30,
+            solver_tol=1e-10,
+        ),
+    )
+    w_rust_2 = np.asarray(qp_poly_res.values[0], dtype=np.float64)
+    ora_poly, a_eq_2, b_eq_2, a_ineq_2, b_ineq_2, to_dual_2 = qp_oracle.solve_research_qp_oracle(
+        alpha_vec,
+        h_prev,
+        lb_lo,
+        ub_lo,
+        mode="long_only",
+        covariance=sigma_oracle,
+        risk_aversion=25.0,
+        regularization_l2=0.8,
+        turnover_l1=0.015,
+        turnover_l2=0.25,
+        max_turnover_1way=0.20,
+        target_sum=1.0,
+        group_ids=grp_ids,
+        max_group_weight=0.55,
+        styles=styles_mat,
+        style_bounds=0.30,
+    )
+    assert ora_poly.converged
+    np.testing.assert_allclose(w_rust_2, ora_poly.weights, atol=1e-6, rtol=0.0)
+    cert_2 = qp_oracle.verify_qp_kkt_certificate(
+        w_rust_2,
+        alpha_vec,
+        h_prev,
+        lb_lo,
+        ub_lo,
+        covariance=sigma_oracle,
+        risk_aversion=25.0,
+        regularization_l2=0.8,
+        turnover_l1=0.015,
+        turnover_l2=0.25,
+        a_eq=a_eq_2,
+        b_eq=b_eq_2,
+        a_ineq=a_ineq_2,
+        b_ineq=b_ineq_2,
+        eq_duals=ora_poly.eq_duals,
+        ineq_duals=ora_poly.ineq_duals,
+        turnover_cap_dual=to_dual_2,
+    )
+    assert cert_2.primal_res <= 1e-6
+    assert cert_2.stationarity_res <= 1e-5
+    assert cert_2.dual_feas_res <= 1e-6
+    assert cert_2.comp_slack_res <= 1e-6
+
+    # 3. Signed directional mode (`net_bounds=(-0.20, 0.30)`, `gross_limit=1.2`, `max_weight=0.25`)
+    h_prev_signed = np.zeros(n_assets, dtype=np.float64)
+    qp_signed_res = lab.opt.optimize(
+        sig,
+        at=at_date,
+        initial_weights=h_prev_signed,
+        spec=al.BookSpec(
+            solver="qp",
+            mode="signed",
+            covariance="ledoit_wolf",
+            cov_lookback=25,
+            cov_min_obs=12,
+            risk_aversion=20.0,
+            regularization_l2=0.6,
+            turnover_l1=0.01,
+            max_weight=0.25,
+            gross_limit=1.2,
+            net_bounds=(-0.20, 0.30),
+            solver_tol=1e-10,
+        ),
+    )
+    w_rust_3 = np.asarray(qp_signed_res.values[0], dtype=np.float64)
+    ora_signed, a_eq_3, b_eq_3, a_ineq_3, b_ineq_3, to_dual_3 = qp_oracle.solve_research_qp_oracle(
+        alpha_vec,
+        h_prev_signed,
+        np.full(n_assets, -0.25),
+        np.full(n_assets, 0.25),
+        mode="signed",
+        covariance=sigma_oracle,
+        risk_aversion=20.0,
+        regularization_l2=0.6,
+        turnover_l1=0.01,
+        enforce_target_sum=False,
+        net_bounds=(-0.20, 0.30),
+        gross_limit=1.2,
+    )
+    assert ora_signed.converged
+    np.testing.assert_allclose(w_rust_3, ora_signed.weights, atol=1e-6, rtol=0.0)
+    assert -0.20 - 1e-6 <= float(np.sum(w_rust_3)) <= 0.30 + 1e-6
+    assert float(np.sum(np.abs(w_rust_3))) <= 1.2 + 1e-6
+    # Verify net_bounds primal/dual KKT when gross_limit is slack (non-binding)
+    if float(np.sum(np.abs(w_rust_3))) < 1.2 - 1e-4:
+        cert_3 = qp_oracle.verify_qp_kkt_certificate(
+            w_rust_3,
+            alpha_vec,
+            h_prev_signed,
+            np.full(n_assets, -0.25),
+            np.full(n_assets, 0.25),
+            covariance=sigma_oracle,
+            risk_aversion=20.0,
+            regularization_l2=0.6,
+            turnover_l1=0.01,
+            a_eq=a_eq_3,
+            b_eq=b_eq_3,
+            a_ineq=a_ineq_3,
+            b_ineq=b_ineq_3,
+            eq_duals=ora_signed.eq_duals,
+            ineq_duals=ora_signed.ineq_duals,
+            turnover_cap_dual=to_dual_3,
+        )
+        assert cert_3.primal_res <= 1e-6
+        assert cert_3.stationarity_res <= 1e-5
+        assert cert_3.comp_slack_res <= 1e-6
+
+
+def test_erc_and_group_risk_budgets_match_spinu_newton_oracle(tmp_path: Path) -> None:
+    """Cross-check ERC, asymmetric budgets, `equal_group` & `group_risk_budgets` vs Spinu oracle (`atol=1e-7`)."""
+    # 1. Pure oracle invariants: diagonal closed form + zero/NaN/negative exclusion
+    diag_vols = np.array([0.10, 0.20, 0.40, 0.25], dtype=np.float64)
+    diag_cov = np.diag(diag_vols**2)
+    b_diag = np.array([0.4, 0.3, 0.0, 0.3], dtype=np.float64)
+    res_diag = qp_oracle.solve_risk_budget_spinu(diag_cov, b_diag, target_sum=1.0)
+    assert res_diag.converged
+    expected_unnorm = np.array([np.sqrt(0.4) / 0.10, np.sqrt(0.3) / 0.20, 0.0, np.sqrt(0.3) / 0.25])
+    expected_w = expected_unnorm / float(np.sum(expected_unnorm))
+    np.testing.assert_allclose(res_diag.weights, expected_w, atol=1e-12)
+    assert res_diag.weights[2] == 0.0
+
+    # 2. End-to-end BookSpec ERC, custom budgets, `equal_group`, and `group_risk_budgets`
+    n_days, n_assets = 45, 6
+    parquet_path, date_strs, _symbols, close = _build_synthetic_book_panel(
+        tmp_path, n_days=n_days, n_assets=n_assets
+    )
+    lab = al.AlfarsLab.from_data_spec(
+        al.DataSpec(primary=al.TableSource(parquet_path)),
+        cutoff=date_strs[-1],
+        data_range=(date_strs[0], date_strs[-1]),
+    )
+    sig = lab.factor.eval("sig")
+    t_last = n_days - 1
+    at_date = date_strs[t_last]
+
+    sym_order = [int(s.split(".")[0]) - 600000 for s in sig.symbols]
+    close_ordered = close[:, sym_order]
+    simple_rets = np.full_like(close_ordered, np.nan)
+    simple_rets[1:] = close_ordered[1:] / close_ordered[:-1] - 1.0
+    sigma_oracle = risk_oracle.ledoit_wolf_pairwise_psd_oracle(
+        simple_rets[max(1, t_last - 25) : t_last], min_obs=12
+    )
+
+    # 2a. Equal Risk Contribution
+    erc_res = lab.opt.optimize(
+        sig,
+        at=at_date,
+        spec=al.BookSpec(
+            solver="erc",
+            mode="long_only",
+            covariance="ledoit_wolf",
+            cov_lookback=25,
+            cov_min_obs=12,
+            max_weight=1.0,
+            solver_tol=1e-11,
+        ),
+    )
+    ora_erc = qp_oracle.solve_risk_budget_spinu(
+        sigma_oracle, np.ones(n_assets, dtype=np.float64), target_sum=1.0
+    )
+    w_erc = np.asarray(erc_res.values[0], dtype=np.float64)
+    np.testing.assert_allclose(w_erc, ora_erc.weights, atol=1e-7, rtol=0.0)
+    np.testing.assert_allclose(
+        risk_oracle.risk_contributions_oracle(sigma_oracle, w_erc),
+        ora_erc.risk_contributions,
+        atol=1e-7,
+    )
+
+    # 2b. Hierarchical `equal_group` (asymmetric group sizes: 2 + 4 -> 50%/50% across groups)
+    grp_labels = ["TECH", "TECH", "FIN", "FIN", "FIN", "FIN"]
+    grp_map = dict(zip(sig.symbols, grp_labels, strict=True))
+    eq_grp_res = lab.opt.optimize(
+        sig,
+        at=at_date,
+        spec=al.BookSpec(
+            solver="risk_budget",
+            mode="long_only",
+            covariance="ledoit_wolf",
+            cov_lookback=25,
+            cov_min_obs=12,
+            max_weight=1.0,
+            group=grp_map,
+            risk_budgets="equal_group",
+            solver_tol=1e-11,
+        ),
+    )
+    b_eq_grp = qp_oracle.resolve_group_risk_budgets_oracle(grp_labels, equal_group=True)
+    ora_eq_grp = qp_oracle.solve_risk_budget_spinu(sigma_oracle, b_eq_grp, target_sum=1.0)
+    w_eq_grp = np.asarray(eq_grp_res.values[0], dtype=np.float64)
+    np.testing.assert_allclose(w_eq_grp, ora_eq_grp.weights, atol=1e-7, rtol=0.0)
+    rc_eq_grp = risk_oracle.risk_contributions_oracle(sigma_oracle, w_eq_grp)
+    assert abs(float(np.sum(rc_eq_grp[:2])) - 0.5) <= 1e-7
+    assert abs(float(np.sum(rc_eq_grp[2:])) - 0.5) <= 1e-7
+
+    # 2c. Explicit `group_risk_budgets` (`TECH: 0.65`, `FIN: 0.35`)
+    gmap_res = lab.opt.optimize(
+        sig,
+        at=at_date,
+        spec=al.BookSpec(
+            solver="risk_budget",
+            mode="long_only",
+            covariance="ledoit_wolf",
+            cov_lookback=25,
+            cov_min_obs=12,
+            max_weight=1.0,
+            group=grp_map,
+            group_risk_budgets={"TECH": 0.65, "FIN": 0.35},
+            solver_tol=1e-11,
+        ),
+    )
+    b_gmap = qp_oracle.resolve_group_risk_budgets_oracle(
+        grp_labels, group_map={"TECH": 0.65, "FIN": 0.35}
+    )
+    ora_gmap = qp_oracle.solve_risk_budget_spinu(sigma_oracle, b_gmap, target_sum=1.0)
+    w_gmap = np.asarray(gmap_res.values[0], dtype=np.float64)
+    np.testing.assert_allclose(w_gmap, ora_gmap.weights, atol=1e-7, rtol=0.0)
+    rc_gmap = risk_oracle.risk_contributions_oracle(sigma_oracle, w_gmap)
+    assert abs(float(np.sum(rc_gmap[:2])) - 0.65) <= 1e-7
+    assert abs(float(np.sum(rc_gmap[2:])) - 0.35) <= 1e-7
+
+
+def test_adr013_stage3_python_surface_validation_repr_and_cleanup() -> None:
+    """Verify ADR-013 Stage 3 surface cleanup, constructor validation & informative `__repr__`."""
+    # 1. Dead unconstructable OptPreparation shim deleted
+    assert not hasattr(al, "OptPreparation")
+    assert "OptPreparation" not in al.__all__
+    assert "solve_kkt" in al.__all__
+
+    pre = al.ExposurePreprocessDeclaration(0.01, True)
+    rel_a = "a" * 64
+    rel_b = "b" * 64
+
+    # 2. ChinaStyleExposureDimension validation & __repr__
+    dim_a = al.ChinaStyleExposureDimension("size", rel_a, pre)
+    assert "ChinaStyleExposureDimension(" in repr(dim_a)
+    assert "size" in repr(dim_a) and rel_a in repr(dim_a)
+    for bad_name in ("", "   ", "\t\n"):
+        with pytest.raises(ValueError):
+            al.ChinaStyleExposureDimension(bad_name, rel_a, pre)
+    with pytest.raises(ValueError):
+        al.ChinaStyleExposureDimension("size", "not-a-sha256", pre)
+
+    # 3. ChinaStyleExposureSet validation & __repr__
+    dim_b = al.ChinaStyleExposureDimension("beta", rel_b, pre)
+    dim_dup_name = al.ChinaStyleExposureDimension("size", rel_b, pre)
+    dim_dup_rel = al.ChinaStyleExposureDimension("momentum", rel_a, pre)
+    empty_set = al.ChinaStyleExposureSet([])
+    assert "n_dimensions=0" in repr(empty_set)
+    valid_set = al.ChinaStyleExposureSet([dim_a, dim_b])
+    assert "ChinaStyleExposureSet(n_dimensions=2" in repr(valid_set)
+    assert "size" in repr(valid_set) and "beta" in repr(valid_set)
+    with pytest.raises(ValueError):
+        al.ChinaStyleExposureSet([dim_a, dim_dup_name])
+    with pytest.raises(ValueError):
+        al.ChinaStyleExposureSet([dim_a, dim_dup_rel])
+
+    # 4. NeutralObjectiveDeclaration validation & __repr__
+    obj = al.NeutralObjectiveDeclaration(1.5, 0.25, 1e-5)
+    assert "NeutralObjectiveDeclaration(" in repr(obj)
+    assert "risk_aversion=1.5" in repr(obj)
+    for bad_args in (
+        (0.0, 0.0, 0.0),
+        (-1.0, 0.0, 0.0),
+        (float("nan"), 0.0, 0.0),
+        (1.0, -0.01, 0.0),
+        (1.0, float("nan"), 0.0),
+        (1.0, 0.0, -1e-6),
+        (1.0, 0.0, float("inf")),
+    ):
+        with pytest.raises(ValueError):
+            al.NeutralObjectiveDeclaration(*bad_args)
+
+    # 5. ClarabelSolverDeclaration validation & __repr__
+    slv = al.ClarabelSolverDeclaration(1e-8, 500)
+    assert "ClarabelSolverDeclaration(tolerance=" in repr(slv)
+    assert "max_iterations=500" in repr(slv)
+    for bad_args in (
+        (0.0, 500),
+        (-1e-8, 500),
+        (float("nan"), 500),
+        (1e-3, 500),
+        (1e-8, 0),
+        (1e-8, 1_000_001),
+    ):
+        with pytest.raises(ValueError):
+            al.ClarabelSolverDeclaration(*bad_args)
+
+    # 6. NeutralConstraintDeclaration validation & __repr__
+    con_none = al.NeutralConstraintDeclaration(None, True, True)
+    assert "max_position=None" in repr(con_none)
+    con_cap = al.NeutralConstraintDeclaration(0.08, True, False)
+    assert "NeutralConstraintDeclaration(max_position=0.08" in repr(con_cap)
+    assert "style_neutral=False" in repr(con_cap)
+    for bad_cap in (0.0, -0.05, 1.01, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            al.NeutralConstraintDeclaration(bad_cap, True, True)
+
+    # 7. OptimizeConfig & OptNS __repr__
+    cfg = al.OptimizeConfig(
+        "c" * 64,
+        "2024-05-20",
+        None,
+        "hs300",
+        "stock_1d",
+        valid_set,
+        al.LedoitWolfDeclaration(60, 20),
+        obj,
+        slv,
+        con_cap,
+        256 * 1024 * 1024,
+    )
+    assert "OptimizeConfig(" in repr(cfg)
+    assert "hs300" in repr(cfg) and "n_styles=2" in repr(cfg)
+
+    lab = al.AlfarsLab.from_env()
+    assert repr(lab.opt) == "OptNS()"
+    lab.close()

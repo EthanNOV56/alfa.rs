@@ -64,6 +64,19 @@ impl PyBook {
             )),
         }
     }
+    fn __repr__(&self) -> String {
+        let fp = self.fingerprint();
+        let short_fp = &fp[..fp.len().min(12)];
+        let wa = self.weights_artifact();
+        let short_wa = &wa[..wa.len().min(12)];
+        let n_assets = match &self.inner {
+            PyBookInner::Legacy(value) => value.assets.len(),
+            PyBookInner::Neutral { book, .. } => book.assets().len(),
+        };
+        format!(
+            "Book(n_assets={n_assets}, fingerprint='{short_fp}', weights_artifact='{short_wa}')"
+        )
+    }
 }
 
 #[pyclass(name = "PortfolioSleeve", from_py_object)]

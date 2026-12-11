@@ -101,7 +101,6 @@ from ._core import (
     OptComparison,
     OptimizeConfig,
     OptionSurfaceJoin,
-    OptPreparation,
     OptResult,
     OptRun,
     PaperReport,
@@ -162,6 +161,7 @@ from ._core import (
     UniverseSpec,
     WatchdogReport,
     estimate_covariance,
+    solve_kkt,
 )
 from ._core import __version__ as __version__
 
@@ -185,7 +185,7 @@ __all__ = [
     "MineRecommendations", "MineWorkflowDiscoveryRequest", "MineWorkflowPreflight",
     "MineWorkflowRequest", "MineWorkflowStatus", "MiningWave", "MiningWaveSpec",
     "NeutralConstraintDeclaration", "NeutralObjectiveDeclaration", "OnlineExpertResult", "OnlineExpertSpec", "OptComparison",
-    "OptPreparation", "OptResult", "OptRun", "OptimizeConfig", "OptionSurfaceJoin", "PaperReport",
+    "OptResult", "OptRun", "OptimizeConfig", "OptionSurfaceJoin", "PaperReport",
     "PaperSession", "Pipeline", "PipelineComparison", "PipelineRun", "Portfolio", "PortfolioConfig",
     "PortfolioDailySnapshot", "PortfolioFill", "PortfolioMatchingConfig", "PortfolioOrder",
     "PortfolioReconstructionSegment", "PortfolioSleeve", "PreflightCheck", "PreflightReport",
@@ -198,5 +198,5 @@ __all__ = [
     "StratPreparation", "StratPreview", "StratResearchBacktest", "StrategyLedgerReport", "SynthesizeConfig",
     "TableJoin", "TableSource", "TaskGraph", "TaskSpec", "Tearsheet", "TelemetryEvent",
     "TrialLedgerConfig", "TruncationAuditReport", "UniverseDefinition", "UniverseSpec", "WatchdogReport",
-    "estimate_covariance",
+    "estimate_covariance", "solve_kkt",
 ]
