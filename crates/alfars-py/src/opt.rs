@@ -364,6 +364,8 @@ impl PyDailyStyleDeclaration {
             suspension_warmup_sessions,
             estimate_ipo_momentum,
             clip_suspended_zero_liquidity,
+            descriptors: alfars_risk::StyleModelPreset::AsiaBarra7.descriptors(),
+            market_tz: alfars_risk::StyleModelPreset::AsiaBarra7.market_tz(),
         };
         inner
             .history_sessions()

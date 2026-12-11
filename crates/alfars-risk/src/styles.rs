@@ -15,8 +15,8 @@ pub mod preprocess;
 pub mod pure_portfolios;
 
 pub use descriptors::{
-    DailyStyleDeclaration, DailyStyleMissingReason, DailyStyleReport, daily_styles,
-    daily_styles_from_observations, projected_daily_styles,
+    DailyStyleDeclaration, DailyStyleMissingReason, DailyStyleReport, StyleDescriptorKind,
+    StyleModelPreset, daily_styles, daily_styles_from_observations, projected_daily_styles,
 };
 pub use preprocess::{
     ExposurePreprocessDeclaration, StyleExposureInput, StyleExposureView, style_exposures,

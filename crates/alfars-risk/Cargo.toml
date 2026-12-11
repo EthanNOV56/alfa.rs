@@ -13,9 +13,5 @@ alfars-core.workspace = true
 nalgebra.workspace = true
 serde.workspace = true
 
-[dev-dependencies]
-alfars-data = { workspace = true, features = ["test-support"] }
-serde_json.workspace = true
-
 [lints]
 workspace = true

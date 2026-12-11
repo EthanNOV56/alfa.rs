@@ -970,7 +970,7 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
         suspension_warmup_sessions: 252,
         estimate_ipo_momentum: true,
         clip_suspended_zero_liquidity: true,
-        ..Default::default()
+        ..DailyStyleDeclaration::asia_barra7()
     };
     let score_origin = score_origin(research);
     let mut references = Vec::new();

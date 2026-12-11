@@ -70,7 +70,6 @@ time = ["alfars-cli"]
     "alfars-lab",
     "alfars-mine",
     "alfars-py",
-    "alfars-risk",
     "alfars-warehouse",
 ]
 "alfars_persistence::legacy::research_transfer" = [
@@ -195,8 +194,10 @@ time = ["alfars-cli"]
     "PureStylePortfolioReport",
     "RiskError",
     "RiskModelId",
+    "StyleDescriptorKind",
     "StyleExposureInput",
     "StyleExposureView",
+    "StyleModelPreset",
 ]
 
 [unsafe_audit]
@@ -243,6 +244,7 @@ crates = [
     "crates/alfars-persistence/src/lib.rs",
     "crates/alfars-expr/src/lib.rs",
     "crates/alfars-strat/src/lib.rs",
+    "crates/alfars-risk/src/lib.rs",
 ]
 
 [diff_guard]

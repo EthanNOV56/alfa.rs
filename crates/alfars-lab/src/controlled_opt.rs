@@ -70,7 +70,7 @@ fn risk_days(
         .collect();
     let declaration = DailyStyleDeclaration {
         verified_suspensions: true,
-        ..Default::default()
+        ..DailyStyleDeclaration::asia_barra7()
     };
     // Covariance, return masks, pure holdings, cloned universe and serialization
     // reserve coexist with the leased history, one projected input and solver.
@@ -302,7 +302,7 @@ pub(super) fn replay(
         .collect();
     let declaration = DailyStyleDeclaration {
         verified_suspensions: true,
-        ..Default::default()
+        ..DailyStyleDeclaration::asia_barra7()
     };
     let history = env
         .env

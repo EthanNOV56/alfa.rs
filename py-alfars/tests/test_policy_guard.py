@@ -148,7 +148,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-lab",
         "alfars-mine",
         "alfars-py",
-        "alfars-risk",
         "alfars-warehouse",
     ]
     assert cfg["architecture"]["legacy_quarantine"][
@@ -200,8 +199,10 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "PureStylePortfolioReport",
         "RiskError",
         "RiskModelId",
+        "StyleDescriptorKind",
         "StyleExposureInput",
         "StyleExposureView",
+        "StyleModelPreset",
     }
     assert "crates/alfars-strat/src/lgbm/ffi.rs" in cfg["unsafe_audit"]["allowed_files"]
     assert "crates/alfars-strat/src/model/gbdt_blocks.rs" not in cfg["unsafe_audit"]["allowed_files"]
@@ -591,6 +592,7 @@ def test_repo_strict_lint_ratchet_and_diff_guard_config() -> None:
         "crates/alfars-persistence/src/lib.rs",
         "crates/alfars-expr/src/lib.rs",
         "crates/alfars-strat/src/lib.rs",
+        "crates/alfars-risk/src/lib.rs",
     ]
     assert set(slr["required_lints"]) == {
         "unreachable_pub",

@@ -282,4 +282,89 @@ pub fn compact_ledoit_wolf_from_view(
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use crate::cov::ledoit_wolf_from_view;
+    use crate::tests::{TEST_CAP, synthetic_return_panel};
+
+    #[test]
+    fn compact_ledoit_wolf_matches_dense_matrix_and_quadratics_offline() {
+        let as_of = Timestamp::from_civil_utc(2025, 3, 5, 1, 0, 0, 0).unwrap();
+        for (t, n, seed) in [(2, 1, 101), (4, 6, 202), (60, 5, 303)] {
+            let input = synthetic_return_panel(t, n, as_of, seed);
+            let declaration = LedoitWolfDeclaration {
+                lookback_sessions: input.lookback_sessions(),
+                minimum_observations: input.minimum_observations(),
+            };
+            let mut compact =
+                compact_ledoit_wolf_from_view(&declaration, &input, as_of, TEST_CAP).unwrap();
+            let dense = ledoit_wolf_from_view(&declaration, &input, as_of).unwrap();
+
+            assert_eq!(compact.asset_keys(), input.asset_keys());
+            assert_eq!(compact.at(), as_of);
+            assert_eq!(compact.input_fingerprint(), input.fingerprint());
+            assert_eq!(compact.rows(), t);
+            assert_ne!(compact.version(), dense.version);
+            assert!((compact.shrinkage - dense.shrinkage).abs() <= 1e-12);
+            assert!(compact.logical_owner_bytes().unwrap() > 0);
+
+            // Expand compact representation and compare entrywise against dense covariance.
+            for i in 0..n {
+                for j in 0..n {
+                    let dot: f64 = compact
+                        .centered()
+                        .chunks_exact(n)
+                        .map(|r| r[i] * r[j])
+                        .sum();
+                    let expanded =
+                        compact.scale() * dot + if i == j { compact.diagonal() } else { 0.0 };
+                    let dense_ij = dense.covariance.get(i, j).unwrap();
+                    assert!(
+                        (expanded - dense_ij).abs() <= 1e-12,
+                        "compact vs dense mismatch at ({i},{j}): {expanded} != {dense_ij}"
+                    );
+                }
+            }
+
+            // Quadratic form parity on multiple probe vectors.
+            let probes: Vec<Vec<f64>> = vec![
+                input.values()[..n].to_vec(),
+                (0..n)
+                    .map(|i| if i % 2 == 0 { 0.25 } else { -0.15 })
+                    .collect(),
+            ];
+            for w in &probes {
+                let compact_q = compact.quadratic(w).unwrap();
+                let mut dense_q = 0.0;
+                for i in 0..n {
+                    for j in 0..n {
+                        dense_q += w[i] * dense.covariance.get(i, j).unwrap() * w[j];
+                    }
+                }
+                assert!(
+                    (compact_q - dense_q).abs() <= 1e-12,
+                    "quadratic mismatch: compact={compact_q}, dense={dense_q}"
+                );
+            }
+
+            // Cap, timestamp, quadratic input, and owner tamper rejections.
+            assert!(compact_ledoit_wolf_from_view(&declaration, &input, as_of, 1).is_err());
+            let bad_time = Timestamp::from_micros(as_of.micros() + 1);
+            assert!(
+                compact_ledoit_wolf_from_view(&declaration, &input, bad_time, TEST_CAP).is_err()
+            );
+            assert!(compact.quadratic(&vec![f64::NAN; n]).is_err());
+            assert!(compact.quadratic(&vec![0.1; n + 1]).is_err());
+
+            let old = compact.centered[0];
+            compact.centered[0] = f64::NAN;
+            assert!(compact.validate_owner().is_err());
+            compact.centered[0] = old;
+            compact.rows += 1;
+            assert!(compact.validate_owner().is_err());
+            compact.rows -= 1;
+            compact.version.push('x');
+            assert!(compact.validate_owner().is_err());
+        }
+    }
+}

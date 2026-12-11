@@ -349,6 +349,7 @@ pub fn style_exposures(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::synthetic_sha256;
 
     #[test]
     fn exposure_preprocess_validation_and_cs_kernel_offline() {
@@ -376,72 +377,159 @@ mod tests {
             .validate()
             .is_err()
         );
+        assert!(
+            ExposurePreprocessDeclaration {
+                winsorize_quantile: Some(f64::NAN),
+                standardize: true,
+            }
+            .validate()
+            .is_err()
+        );
 
-        let mut col = vec![-100.0, 1.0, 2.0, 3.0, 100.0];
+        // Discrete lower/higher order-statistic quantile bounds on 5 values (last = 4):
+        // q = 0.25 => floor(1.0) = 1 (val 1.0), ceil(3.0) = 3 (val 3.0).
+        let sample = vec![-100.0, 1.0, 2.0, 3.0, 100.0];
+        assert_eq!(winsorize_bounds(&sample, 0.25), Some((1.0, 3.0)));
+        assert_eq!(winsorize_bounds(&[], 0.25), None);
+
+        let mut col = sample.clone();
         winsorize_and_standardize_in_place(&mut col, Some(0.25), true).unwrap();
         let mean = col.iter().sum::<f64>() / col.len() as f64;
         let var = col.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (col.len() - 1) as f64;
         assert!(mean.abs() < 1e-12);
         assert!((var - 1.0).abs() < 1e-12);
+        // Clamped endpoints must match inner winsorized peers identically.
+        assert!((col[0] - col[1]).abs() < 1e-14);
+        assert!((col[4] - col[3]).abs() < 1e-14);
+
+        // Constant cross-section fails when standardize=true and succeeds when standardize=false.
+        let mut constant = vec![5.0, 5.0, 5.0, 5.0];
+        assert!(winsorize_and_standardize_in_place(&mut constant, None, true).is_err());
+        assert!(winsorize_and_standardize_in_place(&mut constant, None, false).is_ok());
+        assert!(fit_winsorize_and_standardize(&constant, Some(0.1)).is_none());
     }
 
     #[test]
-    fn risk_expr_style_exposure_owner_join_real_data() {
-        let returns = alfars_data::testkit::tushare_daily_two_symbols_returns(
-            "risk_expr_style_exposure_owner_join_real_data",
-        );
-        let n = returns.asset_keys().len();
-        let values = returns.values()[returns.values().len() - n..].to_vec();
-        let declaration = ExposurePreprocessDeclaration {
-            winsorize_quantile: None,
+    fn style_exposures_offline_market_tz_and_owner_validation() {
+        // 2025-01-02T20:00:00Z => 2025-01-02 in UTC and UTC-5, 2025-01-03 in Asia/Shanghai.
+        let at = Timestamp::from_civil_utc(2025, 1, 2, 20, 0, 0, 0).unwrap();
+        let keys = vec![10, 20, 30, 40, 50];
+        let values = vec![-50.0, 1.0, 2.0, 3.0, 50.0];
+        let src_fp = synthetic_sha256("expr-style-source");
+        let decl = ExposurePreprocessDeclaration {
+            winsorize_quantile: Some(0.25),
             standardize: true,
         };
-        let at =
-            alfars_data::legacy::research::universe::shanghai_trading_date(returns.rebalance_at())
-                .expect("Asia/Shanghai owner date");
-        let owner = StyleExposureInput::from_owner_values(
-            at,
-            returns.asset_keys().to_vec(),
+
+        for tz in [
+            MarketTz::AsiaShanghai,
+            MarketTz::Utc,
+            MarketTz::FixedOffsetMinutes(-300),
+        ] {
+            let day = at.trading_date_in(tz).unwrap();
+            let input = StyleExposureInput::from_owner_values(
+                day,
+                keys.clone(),
+                vec!["expr_style".into()],
+                values.clone(),
+                vec![true; keys.len()],
+                vec![src_fp.clone()],
+                vec![decl.clone()],
+            )
+            .unwrap();
+            let view = style_exposures(input, at, tz).unwrap();
+            assert_eq!(view.at(), day);
+            assert_eq!(view.asset_keys(), &keys);
+            assert_eq!(view.names(), &["expr_style"]);
+            assert_eq!(view.source_fingerprints(), &[src_fp.as_str()]);
+            assert_eq!(view.preprocessing(), std::slice::from_ref(&decl));
+            assert_eq!(view.fingerprint().len(), 64);
+            let mean: f64 = view.values().iter().sum::<f64>() / keys.len() as f64;
+            let var: f64 = view
+                .values()
+                .iter()
+                .map(|v| (v - mean).powi(2))
+                .sum::<f64>()
+                / (keys.len() - 1) as f64;
+            assert!(mean.abs() < 1e-12);
+            assert!((var - 1.0).abs() < 1e-12);
+        }
+
+        // Date mismatch between input day (UTC) and requested timezone (AsiaShanghai) fails closed.
+        let utc_day = at.trading_date_in(MarketTz::Utc).unwrap();
+        let mismatch_input = StyleExposureInput::from_owner_values(
+            utc_day,
+            keys.clone(),
             vec!["expr_style".into()],
             values.clone(),
-            vec![true; n],
-            vec![returns.fingerprint().to_string()],
-            vec![declaration.clone()],
+            vec![true; keys.len()],
+            vec![src_fp.clone()],
+            vec![decl.clone()],
         )
-        .expect("owner-derived style input");
-        let view = style_exposures(owner, returns.rebalance_at(), MarketTz::AsiaShanghai)
-            .expect("owner-derived style view");
-        assert_eq!(view.asset_keys(), returns.asset_keys());
-        assert_eq!(view.source_fingerprints(), &[returns.fingerprint()]);
-        assert_eq!(view.values().len(), n);
-        assert!(view.values().iter().all(|value| value.is_finite()));
+        .unwrap();
+        assert!(style_exposures(mismatch_input, at, MarketTz::AsiaShanghai).is_err());
 
-        let missing = StyleExposureInput::from_owner_values(
-            at,
-            returns.asset_keys().to_vec(),
-            vec!["expr_style".into()],
-            vec![f64::NAN; n],
-            vec![true; n],
-            vec![returns.fingerprint().to_string()],
-            vec![declaration],
-        );
-        assert!(missing.is_err(), "active missing owner cells must reject");
+        // Constant cross-section rejects when standardize=true.
+        let constant_input = StyleExposureInput::from_owner_values(
+            utc_day,
+            keys.clone(),
+            vec!["flat".into()],
+            vec![2.0; keys.len()],
+            vec![true; keys.len()],
+            vec![src_fp.clone()],
+            vec![decl.clone()],
+        )
+        .unwrap();
+        assert!(style_exposures(constant_input, at, MarketTz::Utc).is_err());
 
-        let shrunk = StyleExposureInput::from_owner_values(
-            at,
-            returns.asset_keys().to_vec(),
-            vec!["expr_style".into()],
-            values,
-            vec![false; n],
-            vec![returns.fingerprint().to_string()],
-            vec![ExposurePreprocessDeclaration {
-                winsorize_quantile: None,
-                standardize: true,
-            }],
+        // Active NaN, false participation mask, unsorted keys, and bad hex fingerprint reject.
+        assert!(
+            StyleExposureInput::from_owner_values(
+                utc_day,
+                keys.clone(),
+                vec!["expr_style".into()],
+                vec![f64::NAN; keys.len()],
+                vec![true; keys.len()],
+                vec![src_fp.clone()],
+                vec![decl.clone()],
+            )
+            .is_err()
         );
         assert!(
-            shrunk.is_err(),
-            "exact benchmark axis cannot be mask-shrunk"
+            StyleExposureInput::from_owner_values(
+                utc_day,
+                keys.clone(),
+                vec!["expr_style".into()],
+                values.clone(),
+                vec![false; keys.len()],
+                vec![src_fp.clone()],
+                vec![decl.clone()],
+            )
+            .is_err()
+        );
+        assert!(
+            StyleExposureInput::from_owner_values(
+                utc_day,
+                vec![20, 10, 30, 40, 50],
+                vec!["expr_style".into()],
+                values.clone(),
+                vec![true; keys.len()],
+                vec![src_fp],
+                vec![decl.clone()],
+            )
+            .is_err()
+        );
+        assert!(
+            StyleExposureInput::from_owner_values(
+                utc_day,
+                keys,
+                vec!["expr_style".into()],
+                values,
+                vec![true; 5],
+                vec!["not-64-hex".into()],
+                vec![decl],
+            )
+            .is_err()
         );
     }
 }

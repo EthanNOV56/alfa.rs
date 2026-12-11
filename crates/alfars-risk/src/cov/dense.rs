@@ -769,11 +769,9 @@ pub fn ewma_covariance_pairwise_psd(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
-
     use super::*;
     use crate::cov::RiskModelId;
+    use crate::tests::{SyntheticReturnView, synthetic_dates, synthetic_return_panel};
 
     #[test]
     fn covariance_matrix_validated_construction_and_checked_indexing() {
@@ -833,148 +831,165 @@ mod tests {
         assert_eq!(model_id_from_digest(digest), parsed);
     }
 
-    #[test]
-    fn risk_ledoit_wolf_sklearn_real_data() {
-        let input = alfars_data::testkit::tushare_daily_two_symbols_returns(
-            "risk_ledoit_wolf_sklearn_real_data",
-        );
-        let declaration = LedoitWolfDeclaration {
-            lookback_sessions: input.dates().len(),
-            minimum_observations: 20,
-        };
-        let actual = ledoit_wolf_from_view(&declaration, &input, input.rebalance_at())
-            .expect("Rust Ledoit-Wolf over real Tushare returns");
-        let request = serde_json::json!({
-            "rows": input.dates().len(),
-            "cols": input.asset_keys().len(),
-            "values": input.values(),
-        });
-        let script = r#"
-import json, sys
-import numpy as np
-from sklearn.covariance import LedoitWolf
-p = json.load(sys.stdin)
-x = np.asarray(p["values"], dtype=np.float64).reshape((p["rows"], p["cols"]))
-fit = LedoitWolf(assume_centered=False).fit(x)
-json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": float(fit.shrinkage_)}, sys.stdout)
-"#;
-        let mut child =
-            Command::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".venv/bin/python"))
-                .args(["-c", script])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("pinned scikit-learn oracle environment");
-        child
-            .stdin
-            .take()
-            .expect("oracle stdin")
-            .write_all(request.to_string().as_bytes())
-            .expect("oracle request write");
-        let output = child.wait_with_output().expect("sklearn oracle exit");
-        assert!(
-            output.status.success(),
-            "sklearn oracle failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let expected: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("sklearn oracle JSON");
-        let expected_covariance: Vec<f64> = expected["covariance"]
-            .as_array()
-            .expect("covariance array")
-            .iter()
-            .map(|value| value.as_f64().expect("finite covariance cell"))
-            .collect();
-        assert_eq!(
-            expected_covariance.len(),
-            actual.covariance.as_slice().len()
-        );
-        for (rust, python) in actual
-            .covariance
-            .as_slice()
-            .iter()
-            .zip(&expected_covariance)
-        {
-            assert!((rust - python).abs() <= 1e-10, "{rust} != {python}");
+    /// Independent explicit outer-product Ledoit-Wolf reference:
+    /// `beta_bar = (1 / (n * t^2)) * sum_t ||x_t x_t^T - S||_F^2`,
+    /// `delta = (1 / n) * ||S - mu * I||_F^2`.
+    fn independent_lw_reference(values: &[f64], t: usize, n: usize) -> (Vec<f64>, f64) {
+        let mut means = vec![0.0; n];
+        for row in values.chunks_exact(n) {
+            for (m, &v) in means.iter_mut().zip(row) {
+                *m += v / t as f64;
+            }
         }
-        let expected_shrinkage = expected["shrinkage"].as_f64().expect("shrinkage");
-        assert!((actual.shrinkage - expected_shrinkage).abs() <= 1e-10);
-        actual
-            .validate_owner()
-            .expect("complete covariance owner identity");
-        let mut changed_declaration = actual.clone();
-        changed_declaration.declaration.minimum_observations += 1;
-        assert!(
-            changed_declaration.validate_owner().is_err(),
-            "a changed Ledoit-Wolf declaration must invalidate the owner"
-        );
-        let mut changed_axis = actual.clone();
-        changed_axis.asset_keys.rotate_left(1);
-        assert!(
-            changed_axis.validate_owner().is_err(),
-            "an ordered-axis substitution must invalidate the covariance owner"
-        );
-        let mut changed_model = actual.clone();
-        changed_model.model = RiskModelId::new(actual.model.0.wrapping_add(1));
-        assert!(
-            changed_model.validate_owner().is_err(),
-            "the model id must be derived from the complete covariance identity"
-        );
+        let centered: Vec<f64> = values
+            .chunks_exact(n)
+            .flat_map(|row| row.iter().zip(&means).map(|(&v, &m)| v - m))
+            .collect();
+        let mut s = vec![0.0; n * n];
+        for row in centered.chunks_exact(n) {
+            for i in 0..n {
+                for j in 0..n {
+                    s[i * n + j] += row[i] * row[j] / t as f64;
+                }
+            }
+        }
+        let mu: f64 = (0..n).map(|i| s[i * n + i]).sum::<f64>() / n as f64;
+        let mut delta_sq = 0.0;
+        for i in 0..n {
+            for j in 0..n {
+                let target = if i == j { mu } else { 0.0 };
+                let diff = s[i * n + j] - target;
+                delta_sq += diff * diff;
+            }
+        }
+        let delta = delta_sq / n as f64;
+        let mut outer_diff_sq = 0.0;
+        for row in centered.chunks_exact(n) {
+            for i in 0..n {
+                for j in 0..n {
+                    let diff = row[i] * row[j] - s[i * n + j];
+                    outer_diff_sq += diff * diff;
+                }
+            }
+        }
+        let beta_bar = outer_diff_sq / ((n * t * t) as f64);
+        let beta = beta_bar.min(delta);
+        let shrinkage = if n == 1 || beta == 0.0 || delta <= 0.0 {
+            0.0
+        } else {
+            beta / delta
+        };
+        let mut cov = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let target = if i == j { mu } else { 0.0 };
+                cov[i * n + j] = (1.0 - shrinkage) * s[i * n + j] + shrinkage * target;
+            }
+        }
+        (cov, shrinkage)
     }
 
     #[test]
-    fn risk_ledoit_wolf_degenerate_coefficient_exact() {
-        let input = alfars_data::testkit::tushare_daily_two_symbols_returns(
-            "risk_ledoit_wolf_degenerate_coefficient_exact",
-        );
-        let declaration = LedoitWolfDeclaration {
-            lookback_sessions: input.dates().len(),
+    fn ledoit_wolf_from_view_matches_outer_product_reference_and_tamper_guards() {
+        let as_of = Timestamp::from_civil_utc(2025, 3, 1, 1, 0, 0, 0).unwrap();
+        for (t, n, seed) in [(60, 5, 11), (6, 8, 22), (2, 3, 33)] {
+            let input = synthetic_return_panel(t, n, as_of, seed);
+            let declaration = LedoitWolfDeclaration {
+                lookback_sessions: input.lookback_sessions(),
+                minimum_observations: input.minimum_observations(),
+            };
+            let actual = ledoit_wolf_from_view(&declaration, &input, as_of).unwrap();
+            let (expected_cov, expected_shrinkage) = independent_lw_reference(input.values(), t, n);
+            assert!((actual.shrinkage - expected_shrinkage).abs() <= 1e-12);
+            for (rust, ref_val) in actual.covariance.as_slice().iter().zip(&expected_cov) {
+                assert!((rust - ref_val).abs() <= 1e-12, "{rust} != {ref_val}");
+            }
+            actual.validate_owner().unwrap();
+
+            // Tamper checks on CovarianceView owner identity.
+            let mut changed_decl = actual.clone();
+            changed_decl.declaration.minimum_observations += 1;
+            assert!(changed_decl.validate_owner().is_err());
+
+            if n > 1 {
+                let mut changed_axis = actual.clone();
+                changed_axis.asset_keys.rotate_left(1);
+                assert!(changed_axis.validate_owner().is_err());
+            }
+
+            let mut changed_model = actual.clone();
+            changed_model.model = RiskModelId::new(actual.model.0.wrapping_add(1));
+            assert!(changed_model.validate_owner().is_err());
+
+            let mut changed_fp = actual.clone();
+            changed_fp.input_fingerprint.push('0');
+            assert!(changed_fp.validate_owner().is_err());
+
+            let bad_time = Timestamp::from_micros(as_of.micros() + 1);
+            assert!(ledoit_wolf_from_view(&declaration, &input, bad_time).is_err());
+        }
+    }
+
+    #[test]
+    fn ledoit_wolf_from_view_degenerate_branches_exact() {
+        let as_of = Timestamp::from_civil_utc(2025, 3, 2, 1, 0, 0, 0).unwrap();
+        let decl = LedoitWolfDeclaration {
+            lookback_sessions: 20,
             minimum_observations: 20,
         };
-        let first_asset_values: Vec<f64> = input
-            .values()
-            .chunks_exact(input.asset_keys().len())
-            .map(|row| row[0])
-            .collect();
-        let one = alfars_data::legacy::research::DailyReturnSnapshot::from_owner_values(
-            input.dates().to_vec(),
-            vec![input.asset_keys()[0]],
-            first_asset_values,
-            input.rebalance_at(),
-            input.available_count(),
-            declaration.lookback_sessions,
-            declaration.minimum_observations,
-            input.fingerprint(),
-        )
-        .expect("one-asset real return owner");
-        let covariance = ledoit_wolf_from_view(&declaration, &one, one.rebalance_at())
-            .expect("defined N=1 covariance");
-        assert_eq!(covariance.shrinkage, 0.0);
-        assert_eq!(covariance.covariance.dim(), 1);
-        assert!(covariance.covariance.get(0, 0).unwrap().is_finite());
 
-        let zero = alfars_data::legacy::research::DailyReturnSnapshot::from_owner_values(
-            input.dates().to_vec(),
-            input.asset_keys().to_vec(),
-            vec![0.0; input.dates().len() * input.asset_keys().len()],
-            input.rebalance_at(),
-            input.available_count(),
-            declaration.lookback_sessions,
-            declaration.minimum_observations,
-            input.fingerprint(),
-        )
-        .expect("all-zero real-axis return owner");
-        let zero_covariance = ledoit_wolf_from_view(&declaration, &zero, zero.rebalance_at())
-            .expect("all-zero covariance has exact shrinkage branch");
-        assert_eq!(zero_covariance.shrinkage, 0.0);
+        // N = 1 -> shrinkage == 0.0 and exact MLE variance.
+        let one = synthetic_return_panel(20, 1, as_of, 701);
+        let cov_one = ledoit_wolf_from_view(&decl, &one, as_of).unwrap();
+        assert_eq!(cov_one.shrinkage, 0.0);
+        assert_eq!(cov_one.covariance.dim(), 1);
+        assert!(cov_one.covariance.get(0, 0).unwrap() > 0.0);
+
+        // All-zero returns -> shrinkage == 0.0 and exact 0.0 matrix.
+        let zero = SyntheticReturnView::new(
+            as_of,
+            vec![100, 200, 300],
+            synthetic_dates(19_000, 20),
+            vec![0.0; 20 * 3],
+            20,
+            20,
+            "all-zero",
+        );
+        let cov_zero = ledoit_wolf_from_view(&decl, &zero, as_of).unwrap();
+        assert_eq!(cov_zero.shrinkage, 0.0);
         assert!(
-            zero_covariance
+            cov_zero
                 .covariance
                 .as_slice()
                 .iter()
-                .all(|value| value.to_bits() == 0.0f64.to_bits())
+                .all(|v| v.to_bits() == 0.0_f64.to_bits())
         );
+
+        // Scaled-identity empirical covariance (delta == 0) -> shrinkage == 0.0.
+        // Orthogonal +/-0.01 rows across 2 assets: S = 0.0001 * I.
+        let ortho_vals = vec![0.01, 0.01, 0.01, -0.01, -0.01, 0.01, -0.01, -0.01];
+        let ortho_decl = LedoitWolfDeclaration {
+            lookback_sessions: 4,
+            minimum_observations: 4,
+        };
+        let ortho = SyntheticReturnView::new(
+            as_of,
+            vec![100, 200],
+            synthetic_dates(19_000, 4),
+            ortho_vals,
+            4,
+            4,
+            "scaled-identity",
+        );
+        let cov_ortho = ledoit_wolf_from_view(&ortho_decl, &ortho, as_of).unwrap();
+        assert_eq!(cov_ortho.shrinkage, 0.0);
+        assert!((cov_ortho.covariance.get(0, 0).unwrap() - 0.0001).abs() < 1e-15);
+        assert!(cov_ortho.covariance.get(0, 1).unwrap().abs() < 1e-15);
+
+        // Invalidated input owner fails closed.
+        let mut bad_owner = one;
+        bad_owner.valid_owner = false;
+        assert!(ledoit_wolf_from_view(&decl, &bad_owner, as_of).is_err());
     }
 
     #[test]
@@ -1326,6 +1341,7 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
         assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 2, 5.0, -0.01).is_err());
         assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 2, 5.0, 1.01).is_err());
         assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 2, 5.0, f64::NAN).is_err());
+        assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 2, 5.0, f64::INFINITY).is_err());
 
         assert!(ewma_covariance_pairwise_psd(&[], 4, 0, 2, 5.0, 0.1).is_err());
         assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 1, 5.0, 0.1).is_err());
