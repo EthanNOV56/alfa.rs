@@ -165,12 +165,15 @@ from ._core import (
     evaluate_multiple_testing,
     evaluate_rank_ic,
     evaluate_t1_nav,
+    plan_mine_allocation,
     plan_portfolio_rebalance,
     promote_warehouse_closure,
     reconcile_plan_fills,
+    run_gp_mine,
     simulate_nav_backtest,
     solve_kkt,
     sweep_warehouse_blobs,
+    validate_mine_grammar,
     verify_artifact_closure,
     verify_audit_wal,
 )
@@ -209,5 +212,5 @@ __all__ = [
     "StratPreparation", "StratPreview", "StratResearchBacktest", "StrategyLedgerReport", "SynthesizeConfig",
     "TableJoin", "TableSource", "TaskGraph", "TaskSpec", "Tearsheet", "TelemetryEvent",
     "TrialLedgerConfig", "TruncationAuditReport", "UniverseDefinition", "UniverseSpec", "WatchdogReport",
-    "blend_sleeves", "estimate_covariance", "evaluate_multiple_testing", "evaluate_rank_ic", "evaluate_t1_nav", "plan_portfolio_rebalance", "promote_warehouse_closure", "reconcile_plan_fills", "simulate_nav_backtest", "solve_kkt", "sweep_warehouse_blobs", "verify_artifact_closure", "verify_audit_wal",
+    "blend_sleeves", "estimate_covariance", "evaluate_multiple_testing", "evaluate_rank_ic", "evaluate_t1_nav", "plan_mine_allocation", "plan_portfolio_rebalance", "promote_warehouse_closure", "reconcile_plan_fills", "run_gp_mine", "simulate_nav_backtest", "solve_kkt", "sweep_warehouse_blobs", "validate_mine_grammar", "verify_artifact_closure", "verify_audit_wal",
 ]

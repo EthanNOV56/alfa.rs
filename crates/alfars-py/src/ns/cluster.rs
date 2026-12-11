@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use alfars_distributed::{
@@ -15,7 +15,7 @@ use crate::cluster_warehouse::{
     PyDistributedTaskLimits, PyFactorResearchProfile, PyMiningWave, PyMiningWaveSpec,
     PyResearchWorkerDrainReceipt, PyResearchWorkerSession,
 };
-use crate::conversions::lab_err;
+use crate::conversions::{lab_err, positive_usize_arg};
 use crate::factor_warehouse::PyFactorBatchReport;
 use crate::lab::{PyLab, ResearchServer, checked_lab};
 
@@ -49,7 +49,7 @@ fn require_coordinator_mut(
     })
 }
 
-/// Single-authority distributed discovery control surface.
+/// Single-authority distributed discovery control surface (`lab.cluster` / `lab.mine.cluster`).
 #[pyclass(name = "ClusterNS")]
 pub struct PyClusterNS {
     pub(crate) lab: Py<PyLab>,
@@ -57,6 +57,7 @@ pub struct PyClusterNS {
 
 #[pymethods]
 impl PyClusterNS {
+    /// Materialize a content-addressed PIT mining snapshot for a dataset and research profile.
     fn snapshot(
         &self,
         py: Python<'_>,
@@ -64,6 +65,9 @@ impl PyClusterNS {
         profile: PyFactorResearchProfile,
         limits: PyDistributedTaskLimits,
     ) -> PyResult<(String, String, Vec<u64>)> {
+        if dataset.trim().is_empty() {
+            return Err(PyValueError::new_err("dataset must be non-empty"));
+        }
         let lab_ref = self.lab.borrow(py);
         let mut lab = checked_lab(&lab_ref.inner)?;
         let mut distributed = lock_distributed(&lab_ref.distributed)?;
@@ -77,6 +81,7 @@ impl PyClusterNS {
         ))
     }
 
+    /// Start the distributed research coordinator HTTP listener and return its bound endpoint.
     fn start(&self, py: Python<'_>) -> PyResult<String> {
         let lab_ref = self.lab.borrow(py);
         let mut server = lab_ref
@@ -116,6 +121,7 @@ impl PyClusterNS {
         Ok(endpoint)
     }
 
+    /// Stop the distributed research coordinator HTTP listener and join its server thread.
     fn stop(&self, py: Python<'_>) -> PyResult<()> {
         let lab_ref = self.lab.borrow(py);
         {
@@ -141,6 +147,7 @@ impl PyClusterNS {
         Ok(())
     }
 
+    /// Register a new content-addressed distributed mining wave from ``spec``.
     fn create(&self, py: Python<'_>, spec: PyMiningWaveSpec) -> PyResult<PyMiningWave> {
         let lab_ref = self.lab.borrow(py);
         let mut lab = checked_lab(&lab_ref.inner)?;
@@ -151,6 +158,7 @@ impl PyClusterNS {
             .map_err(lab_err)
     }
 
+    /// Fetch the current durable state snapshot for ``wave_id``.
     fn wave(&self, py: Python<'_>, wave_id: String) -> PyResult<PyMiningWave> {
         let id = MiningWaveId::parse(wave_id).map_err(lab_err)?;
         let lab_ref = self.lab.borrow(py);
@@ -162,6 +170,7 @@ impl PyClusterNS {
             .map_err(lab_err)
     }
 
+    /// Transition a draft mining wave into active worker discovery.
     fn start_discovery(&self, py: Python<'_>, wave_id: String) -> PyResult<PyMiningWave> {
         let id = MiningWaveId::parse(wave_id).map_err(lab_err)?;
         let lab_ref = self.lab.borrow(py);
@@ -173,8 +182,14 @@ impl PyClusterNS {
             .map_err(lab_err)
     }
 
+    /// List up to ``maximum`` registered distributed research worker sessions.
     #[pyo3(signature = (*, maximum))]
-    fn workers(&self, py: Python<'_>, maximum: usize) -> PyResult<Vec<PyResearchWorkerSession>> {
+    fn workers(
+        &self,
+        py: Python<'_>,
+        maximum: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<PyResearchWorkerSession>> {
+        let maximum = positive_usize_arg("maximum", maximum)?;
         let lab_ref = self.lab.borrow(py);
         let _lab = checked_lab(&lab_ref.inner)?;
         let distributed = lock_distributed(&lab_ref.distributed)?;
@@ -189,6 +204,7 @@ impl PyClusterNS {
             .map_err(lab_err)
     }
 
+    /// Gracefully drain a registered worker and release its active leases.
     fn drain(&self, py: Python<'_>, worker_id: String) -> PyResult<PyResearchWorkerDrainReceipt> {
         let id = ResearchWorkerId::parse(worker_id).map_err(lab_err)?;
         let lab_ref = self.lab.borrow(py);
@@ -200,6 +216,7 @@ impl PyClusterNS {
             .map_err(lab_err)
     }
 
+    /// Close worker discovery for ``wave_id`` and freeze completed candidate records.
     fn close_discovery(&self, py: Python<'_>, wave_id: String) -> PyResult<PyMiningWave> {
         let id = MiningWaveId::parse(wave_id).map_err(lab_err)?;
         let lab_ref = self.lab.borrow(py);
@@ -211,6 +228,7 @@ impl PyClusterNS {
             .map_err(lab_err)
     }
 
+    /// Admit a closed discovery wave through factor-batch evaluation and warehouse governance.
     fn admit(&self, py: Python<'_>, wave_id: String) -> PyResult<PyFactorBatchReport> {
         let id = MiningWaveId::parse(wave_id).map_err(lab_err)?;
         let lab_ref = self.lab.borrow(py);
@@ -220,5 +238,9 @@ impl PyClusterNS {
             .admit_mining_wave(&mut lab, &id)
             .map(|inner| PyFactorBatchReport { inner })
             .map_err(lab_err)
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "ClusterNS()"
     }
 }

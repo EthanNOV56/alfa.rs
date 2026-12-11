@@ -112,6 +112,9 @@ def test_af148_remote_http_backend_roundtrip_hygiene_and_fail_closed(
             np.save(buf, preds)
             out_bytes = buf.getvalue()
 
+            received_log[-1]["zip_names"] = names
+            received_log[-1]["preds"] = preds
+
             resp_bid = "deadbeef" * 4 if mode["behavior"] == "bad_bundle_id" else manifest["bundle_id"]
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -119,9 +122,6 @@ def test_af148_remote_http_backend_roundtrip_hygiene_and_fail_closed(
             self.send_header("Content-Length", str(len(out_bytes)))
             self.end_headers()
             self.wfile.write(out_bytes)
-
-            received_log[-1]["zip_names"] = names
-            received_log[-1]["preds"] = preds
 
     srv = _ThreadedHTTPServer(("127.0.0.1", 0), _MockMLWorker)
     port = srv.server_address[1]

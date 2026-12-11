@@ -74,7 +74,8 @@ use factor_warehouse::{
 use lab::PyLab;
 use mine::{
     PyMineConfig, PyMineProviderSelection, PyMineRecommendations, PyMineWorkflowDiscoveryRequest,
-    PyMineWorkflowPreflight, PyMineWorkflowRequest, PyMineWorkflowStatus,
+    PyMineWorkflowPreflight, PyMineWorkflowRequest, PyMineWorkflowStatus, plan_mine_allocation,
+    run_gp_mine, validate_mine_grammar,
 };
 use ns::{PyFactorCorrMatrix, PyOnlineExpertResult, PyRemoteHttpBackend};
 use opt::{
@@ -293,6 +294,9 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verify_artifact_closure, m)?)?;
     m.add_function(wrap_pyfunction!(promote_warehouse_closure, m)?)?;
     m.add_function(wrap_pyfunction!(sweep_warehouse_blobs, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_mine_grammar, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_mine_allocation, m)?)?;
+    m.add_function(wrap_pyfunction!(run_gp_mine, m)?)?;
     Ok(())
 }
 

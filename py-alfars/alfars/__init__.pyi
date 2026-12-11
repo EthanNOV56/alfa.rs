@@ -432,35 +432,54 @@ class BundleNS:
     ) -> Strat | OptRun | BacktestRunRecord: ...
 
 class ClusterNS:
+    """Single-authority distributed discovery control surface (``lab.cluster`` / ``lab.mine.cluster``)."""
     def snapshot(
         self,
         dataset: str,
         profile: FactorResearchProfile,
         limits: DistributedTaskLimits,
-    ) -> tuple[str, str, list[int]]: ...
-    def start(self) -> str: ...
-    def stop(self) -> None: ...
-    def create(self, spec: MiningWaveSpec) -> MiningWave: ...
-    def wave(self, wave_id: str) -> MiningWave: ...
-    def start_discovery(self, wave_id: str) -> MiningWave: ...
-    def workers(self, *, maximum: int) -> list[ResearchWorkerSession]: ...
-    def drain(self, worker_id: str) -> ResearchWorkerDrainReceipt: ...
-    def close_discovery(self, wave_id: str) -> MiningWave: ...
-    def admit(self, wave_id: str) -> FactorBatchReport: ...
+    ) -> tuple[str, str, list[int]]:
+        """Materialize a content-addressed PIT mining snapshot for a dataset and research profile."""
+    def start(self) -> str:
+        """Start the distributed research coordinator HTTP listener and return its bound endpoint."""
+    def stop(self) -> None:
+        """Stop the distributed research coordinator HTTP listener and join its server thread."""
+    def create(self, spec: MiningWaveSpec) -> MiningWave:
+        """Register a new content-addressed distributed mining wave from ``spec``."""
+    def wave(self, wave_id: str) -> MiningWave:
+        """Fetch the current durable state snapshot for ``wave_id``."""
+    def start_discovery(self, wave_id: str) -> MiningWave:
+        """Transition a draft mining wave into active worker discovery."""
+    def workers(self, *, maximum: int) -> list[ResearchWorkerSession]:
+        """List up to ``maximum`` registered distributed research worker sessions."""
+    def drain(self, worker_id: str) -> ResearchWorkerDrainReceipt:
+        """Gracefully drain a registered worker and release its active leases."""
+    def close_discovery(self, wave_id: str) -> MiningWave:
+        """Close worker discovery for ``wave_id`` and freeze completed candidate records."""
+    def admit(self, wave_id: str) -> FactorBatchReport:
+        """Admit a closed discovery wave through factor-batch evaluation and warehouse governance."""
 
 class MineNS:
+    """Local and distributed expression-mining workflow namespace (``lab.mine``)."""
     @property
-    def cluster(self) -> ClusterNS: ...
-    def preflight(self, request: MineWorkflowRequest) -> MineWorkflowPreflight: ...
-    def plan(self, request: MineWorkflowRequest) -> MineWorkflowStatus: ...
+    def cluster(self) -> ClusterNS:
+        """Return the distributed mining coordinator control surface (``lab.mine.cluster``)."""
+    def preflight(self, request: MineWorkflowRequest) -> MineWorkflowPreflight:
+        """Compute conservative memory, provider-request, and candidate preflight bounds without mutating state."""
+    def plan(self, request: MineWorkflowRequest) -> MineWorkflowStatus:
+        """Persist a new local mining workflow plan and return its initial durable status."""
     def discover(
         self, workflow_id: str, *, env_file: str | PathLike[str] | None = None
-    ) -> MineWorkflowStatus: ...
-    def freeze_and_evaluate(self, workflow_id: str) -> MineWorkflowStatus: ...
+    ) -> MineWorkflowStatus:
+        """Execute GP and optional external-provider discovery requests for a planned workflow."""
+    def freeze_and_evaluate(self, workflow_id: str) -> MineWorkflowStatus:
+        """Freeze discovered candidates and evaluate directed factor batches for publication."""
     def resume(
         self, workflow_id: str, *, env_file: str | PathLike[str] | None = None
-    ) -> MineWorkflowStatus: ...
-    def status(self, workflow_id: str) -> MineWorkflowStatus: ...
+    ) -> MineWorkflowStatus:
+        """Resume an incomplete or checkpointed mining workflow idempotently."""
+    def status(self, workflow_id: str) -> MineWorkflowStatus:
+        """Return the latest persisted workflow status without triggering discovery or evaluation."""
 
 class AlfarsLab:
     def close(self) -> None: ...
@@ -1356,7 +1375,16 @@ class MiningWave:
     @property
     def sequence(self) -> int: ...
     @property
-    def state(self) -> str: ...
+    def state(
+        self,
+    ) -> Literal[
+        "draft",
+        "discovering",
+        "discovery_closed",
+        "admitting",
+        "published",
+        "aborted",
+    ]: ...
     @property
     def coordinator_generation(self) -> int: ...
     @property
@@ -3235,6 +3263,7 @@ class ExecConfig:
     def to_json(self) -> str: ...
 
 class MineProviderSelection:
+    """Selector binding a TOML provider configuration file path to a named v2 provider profile."""
     def __init__(self, config_path: str | PathLike[str], profile_name: str) -> None: ...
     @property
     def config_path(self) -> str: ...
@@ -3242,6 +3271,7 @@ class MineProviderSelection:
     def profile_name(self) -> str: ...
 
 class MineWorkflowDiscoveryRequest:
+    """Single mining discovery request bundled with an optional named external LLM provider selector."""
     def __init__(
         self, request: MineConfig, provider: MineProviderSelection | None = None
     ) -> None: ...
@@ -3251,6 +3281,7 @@ class MineWorkflowDiscoveryRequest:
     def provider(self) -> MineProviderSelection | None: ...
 
 class MineWorkflowRequest:
+    """Validated end-to-end local factor mining workflow request specification."""
     def __init__(
         self,
         profile: FactorResearchProfile,
@@ -3275,9 +3306,10 @@ class MineWorkflowRequest:
     def max_task_allocation_bytes(self) -> int: ...
     @property
     def max_directed_candidates(self) -> int: ...
-    def to_dict(self) -> dict: ...
+    def to_dict(self) -> dict[str, Any]: ...
 
 class MineWorkflowStatus:
+    """Durable stage and progress snapshot for a local factor mining workflow."""
     @property
     def workflow_id(self) -> str: ...
     @property
@@ -3309,9 +3341,10 @@ class MineWorkflowStatus:
     def incomplete(self) -> bool: ...
     @property
     def failure(self) -> str | None: ...
-    def to_dict(self) -> dict: ...
+    def to_dict(self) -> dict[str, Any]: ...
 
 class MineWorkflowPreflight:
+    """Conservative memory and request-count preflight summary for a local mining workflow."""
     @property
     def planned_peak_bytes(self) -> int: ...
     @property
@@ -3322,15 +3355,16 @@ class MineWorkflowPreflight:
     def maximum_provider_requests(self) -> int: ...
     @property
     def maximum_directed_candidates(self) -> int: ...
-    def to_dict(self) -> dict: ...
+    def to_dict(self) -> dict[str, Any]: ...
 
 class MineConfig:
+    """Canonical expression-mining run request (``MineRunRequest``) for GP or external model search."""
     def __init__(
         self,
         objective: str,
-        universe: list[int],
-        operators: list[str],
-        fields: list[str],
+        universe: Sequence[int],
+        operators: Sequence[str],
+        fields: Sequence[str],
         window: tuple[
             tuple[str, str],
             tuple[str, str],
@@ -3338,9 +3372,35 @@ class MineConfig:
         ],
         budget: int,
         max_task_allocation_bytes: int,
-        source: str,
+        source: Literal["gp", "external_model"],
         external: str | None = None,
     ) -> None: ...
+    @property
+    def objective(self) -> str: ...
+    @property
+    def universe(self) -> list[int]: ...
+    @property
+    def operators(self) -> list[str]: ...
+    @property
+    def fields(self) -> list[str]: ...
+    @property
+    def window(
+        self,
+    ) -> tuple[
+        tuple[str, str],
+        tuple[str, str],
+        tuple[str, str] | None,
+    ]: ...
+    @property
+    def budget(self) -> int: ...
+    @property
+    def max_task_allocation_bytes(self) -> int: ...
+    @property
+    def source(self) -> Literal["gp", "external_model"]: ...
+    @property
+    def external(self) -> str | None: ...
+    @property
+    def deterministic_fingerprint(self) -> str: ...
     def to_spec(self) -> TaskSpec: ...
 
 class BacktestConfig:
@@ -3722,12 +3782,13 @@ class FactorScreenReport:
     def at(self) -> int: ...
 
 class MineRecommendations:
+    """Sealed validation-ranked expression recommendations produced by a mining run."""
     @property
     def recommended(self) -> list[str]: ...
     @property
     def scores(self) -> list[float]: ...
     @property
-    def confidence(self) -> str: ...
+    def confidence(self) -> Literal["none", "medium", "high"]: ...
     @property
     def request_fingerprint(self) -> str: ...
     @property
@@ -6059,6 +6120,46 @@ def sweep_warehouse_blobs(
     closure, invalid digest, or Phase-1 illegal entry inside ``<blob_root>/blobs/sha256/``.
     """
 
+def validate_mine_grammar(
+    expression: str,
+    operators: Sequence[str],
+    fields: Sequence[str],
+    *,
+    max_depth: int = 6,
+) -> dict[str, Any]:
+    """Validate a candidate expression string against closed mining operators, fields, and depth bound.
+
+    Returns ``{admitted, canonical_expression, rejection_reason, node_count, depth, operators_used, fields_used}``.
+    """
+
+def plan_mine_allocation(
+    config: MineConfig,
+    *,
+    external_body_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Compute checked conservative peak-byte allocation preflight and canonical fingerprint for ``config``.
+
+    Returns ``{planned_peak_bytes, max_task_allocation_bytes, headroom_bytes, budget, source, request_fingerprint, gp_population_size, gp_max_generations}``.
+    """
+
+def run_gp_mine(
+    train_fields: Mapping[str, Sequence[Sequence[float]]],
+    train_returns: Sequence[Sequence[float]],
+    validation_fields: Mapping[str, Sequence[Sequence[float]]],
+    validation_returns: Sequence[Sequence[float]],
+    operators: Sequence[str],
+    *,
+    budget: int = 20,
+    seed: int = 1,
+    max_cache_bytes: int = 0,
+    max_task_allocation_bytes: int = 67_108_864,
+    task_id: str = "py-gp-mine",
+) -> dict[str, Any]:
+    """Run deterministic in-memory GP expression mining over caller-supplied train/validation panels.
+
+    Returns ``{declaration, candidates, recommendations, resolved_recommendations, confidence, valid, request_fingerprint, derived_seed, train_evaluations, validation_evaluations, validation_cache_stats}``.
+    """
+
 __all__ = [
     "AlfarsError",
     "AlfarsLab",
@@ -6222,12 +6323,15 @@ __all__ = [
     "evaluate_multiple_testing",
     "evaluate_rank_ic",
     "evaluate_t1_nav",
+    "plan_mine_allocation",
     "plan_portfolio_rebalance",
     "promote_warehouse_closure",
     "reconcile_plan_fills",
+    "run_gp_mine",
     "simulate_nav_backtest",
     "solve_kkt",
     "sweep_warehouse_blobs",
+    "validate_mine_grammar",
     "verify_artifact_closure",
     "verify_audit_wal",
 ]

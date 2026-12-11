@@ -56,6 +56,8 @@ test-py:
 		tests/test_opt_portfolio_v1.py \
 		tests/test_execution_and_audit_contracts.py \
 		tests/test_live_predict_and_hysteresis.py \
+		tests/test_local_mining_lifecycle.py \
+		tests/test_mine_core.py \
 		tests/test_pipeline_replay_and_lgbm_contracts.py \
 		tests/test_portfolio_core.py \
 		tests/test_pure_style_portfolios.py \
