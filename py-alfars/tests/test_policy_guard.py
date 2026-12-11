@@ -203,6 +203,8 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert set(
         cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-book/src/legacy"]
     ) == {
+        "AlphaTransform",
+        "AssetBoxInputs",
         "Book",
         "BookId",
         "BookSource",
@@ -210,12 +212,18 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "ConstraintDeclId",
         "ConstraintSource",
         "ConstraintViolation",
+        "DisqualifiedPolicy",
         "FeasibilityError",
+        "GroupRiskBudgetSpec",
+        "HeuristicWeights",
         "KktSolveParams",
         "LongOnlyControlOutput",
         "LongOnlyControls",
         "NumericalQualityMarkers",
+        "PortfolioMode",
+        "PreparedSection",
         "ProjectedLongOnlyControlInput",
+        "RebalanceHysteresisInput",
         "RelaxEvent",
         "RelaxStep",
         "ResearchQpCovariance",
@@ -223,6 +231,9 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "ResearchQpProblem",
         "ResearchQpSolution",
         "RiskBudgetSolution",
+        "SectionPrepInput",
+        "SignalAllocation",
+        "SignalMatrixView",
         "SolveStatus",
     }
     assert set(

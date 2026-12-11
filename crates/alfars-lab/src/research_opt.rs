@@ -16,6 +16,16 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use alfars_book::erc::{
+    GroupRiskBudgetSpec, group_labels_row_from_ids, resolve_group_risk_budgets,
+};
+use alfars_book::prep::{
+    AlphaTransform, AssetBoxInputs, DisqualifiedPolicy, PortfolioMode, PreparedSection,
+    RebalanceHysteresisInput, SectionPrepInput, adjust_turnover_cap_for_feasibility,
+    apply_off_rebalance_hard_exits, drift_weights_causal, effective_max_weights,
+    min_feasible_turnover, pinned_disqualified_weight, prepare_section,
+    should_rebalance_hysteresis, transform_alpha,
+};
 use alfars_book::{
     KktSolveParams, ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, solve_kkt_section,
     solve_research_qp, solve_risk_budget,
@@ -69,69 +79,6 @@ impl ResearchOptSolver {
             Self::Qp => "qp",
             Self::Erc => "erc",
             Self::RiskBudget => "risk_budget",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResearchOptMode {
-    #[default]
-    LongOnly,
-    MarketNeutral,
-    Signed,
-}
-
-impl ResearchOptMode {
-    pub fn parse(s: &str) -> Result<Self, LabError> {
-        match s {
-            "long_only" => Ok(Self::LongOnly),
-            "market_neutral" => Ok(Self::MarketNeutral),
-            "signed" => Ok(Self::Signed),
-            other => Err(LabError::Internal(format!(
-                "unknown optimizer mode {other:?} (expected 'long_only', 'market_neutral', or 'signed')"
-            ))),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::LongOnly => "long_only",
-            Self::MarketNeutral => "market_neutral",
-            Self::Signed => "signed",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResearchAlphaTransform {
-    #[default]
-    None,
-    Zscore,
-    ZscoreClip,
-    Rank,
-}
-
-impl ResearchAlphaTransform {
-    pub fn parse(s: &str) -> Result<Self, LabError> {
-        match s {
-            "none" => Ok(Self::None),
-            "zscore" => Ok(Self::Zscore),
-            "zscore_clip" => Ok(Self::ZscoreClip),
-            "rank" => Ok(Self::Rank),
-            other => Err(LabError::Internal(format!(
-                "unknown alpha_transform {other:?} (expected 'none', 'zscore', 'zscore_clip', or 'rank')"
-            ))),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Zscore => "zscore",
-            Self::ZscoreClip => "zscore_clip",
-            Self::Rank => "rank",
         }
     }
 }
@@ -219,40 +166,13 @@ pub fn normalize_rebalance_anchor(anchor: &str) -> Result<String, LabError> {
     Ok(nd.format("%Y-%m-%d").to_string())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DisqualifiedPolicy {
-    #[default]
-    ForceExit,
-    Hold,
-}
-
-impl DisqualifiedPolicy {
-    pub fn parse(s: &str) -> Result<Self, LabError> {
-        match s {
-            "force_exit" => Ok(Self::ForceExit),
-            "hold" => Ok(Self::Hold),
-            other => Err(LabError::Internal(format!(
-                "unknown disqualified_policy {other:?} (expected 'force_exit' or 'hold')"
-            ))),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ForceExit => "force_exit",
-            Self::Hold => "hold",
-        }
-    }
-}
-
 /// Reusable, solver-agnostic optimizer specification backing `alfars.BookSpec`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResearchOptSpec {
     pub solver: ResearchOptSolver,
-    pub mode: ResearchOptMode,
+    pub mode: PortfolioMode,
     pub mask_expr: Option<String>,
-    pub alpha_transform: ResearchAlphaTransform,
+    pub alpha_transform: AlphaTransform,
     pub gamma: f64,
     pub covariance: ResearchCovModel,
     pub cov_lookback: usize,
@@ -348,9 +268,9 @@ impl Default for ResearchOptSpec {
     fn default() -> Self {
         Self {
             solver: ResearchOptSolver::Kkt,
-            mode: ResearchOptMode::LongOnly,
+            mode: PortfolioMode::LongOnly,
             mask_expr: None,
-            alpha_transform: ResearchAlphaTransform::None,
+            alpha_transform: AlphaTransform::None,
             gamma: 10.0,
             covariance: ResearchCovModel::None,
             cov_lookback: 60,
@@ -460,7 +380,7 @@ impl ResearchOptSpec {
 
         match self.solver {
             ResearchOptSolver::Kkt => {
-                if self.mode != ResearchOptMode::LongOnly {
+                if self.mode != PortfolioMode::LongOnly {
                     return Err(LabError::Internal(format!(
                         "solver='kkt' supports mode='long_only'; use solver='qp' for mode='{}'",
                         self.mode.as_str()
@@ -502,7 +422,7 @@ impl ResearchOptSpec {
                 }
             }
             ResearchOptSolver::Erc | ResearchOptSolver::RiskBudget => {
-                if self.mode != ResearchOptMode::LongOnly {
+                if self.mode != PortfolioMode::LongOnly {
                     return Err(LabError::Internal(format!(
                         "solver='{}' requires mode='long_only' (got mode='{}')",
                         self.solver.as_str(),
@@ -632,7 +552,7 @@ impl ResearchOptSpec {
         }
 
         if let Some((lo, hi)) = self.net_bounds {
-            if self.mode != ResearchOptMode::Signed {
+            if self.mode != PortfolioMode::Signed {
                 return Err(LabError::Internal(format!(
                     "BookSpec.net_bounds is only valid in mode='signed' (got mode='{}')",
                     self.mode.as_str()
@@ -787,8 +707,8 @@ impl ResearchOptSpec {
 
     pub fn effective_target_sum(&self) -> f64 {
         self.target_sum.unwrap_or(match self.mode {
-            ResearchOptMode::LongOnly => 1.0,
-            ResearchOptMode::MarketNeutral | ResearchOptMode::Signed => 0.0,
+            PortfolioMode::LongOnly => 1.0,
+            PortfolioMode::MarketNeutral | PortfolioMode::Signed => 0.0,
         })
     }
 }
@@ -1633,83 +1553,6 @@ fn prepare_opt_context(
 }
 
 #[inline]
-pub(crate) fn safe_clamp(val: f64, lo: f64, hi: f64) -> f64 {
-    if !val.is_finite() {
-        return lo;
-    }
-    if !lo.is_finite() || !hi.is_finite() {
-        return val;
-    }
-    if lo > hi { lo } else { val.clamp(lo, hi) }
-}
-
-pub(crate) fn transform_alpha(
-    raw_sig: &[f64],
-    elig: &[bool],
-    transform: ResearchAlphaTransform,
-) -> Vec<f64> {
-    let n = raw_sig.len();
-    let mut out = match transform {
-        ResearchAlphaTransform::ZscoreClip => vec![-3.0; n],
-        _ => vec![0.0; n],
-    };
-    let elig_idx: Vec<usize> = (0..n)
-        .filter(|&i| elig[i] && raw_sig[i].is_finite())
-        .collect();
-    if elig_idx.is_empty() {
-        return out;
-    }
-    match transform {
-        ResearchAlphaTransform::None => {
-            for &i in &elig_idx {
-                out[i] = raw_sig[i];
-            }
-        }
-        ResearchAlphaTransform::Zscore | ResearchAlphaTransform::ZscoreClip => {
-            let m = elig_idx.len() as f64;
-            let mean: f64 = elig_idx.iter().map(|&i| raw_sig[i]).sum::<f64>() / m;
-            let var: f64 = elig_idx
-                .iter()
-                .map(|&i| {
-                    let d = raw_sig[i] - mean;
-                    d * d
-                })
-                .sum::<f64>()
-                / m;
-            let sd = var.sqrt() + 1e-8;
-            let clip = transform == ResearchAlphaTransform::ZscoreClip;
-            for &i in &elig_idx {
-                let z = (raw_sig[i] - mean) / sd;
-                out[i] = if clip { z.clamp(-3.0, 3.0) } else { z };
-            }
-        }
-        ResearchAlphaTransform::Rank => {
-            let mut pairs: Vec<(f64, usize)> = elig_idx.iter().map(|&i| (raw_sig[i], i)).collect();
-            pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            let k = pairs.len();
-            let mut pos = 0usize;
-            while pos < k {
-                let mut end = pos + 1;
-                while end < k && pairs[end].0 == pairs[pos].0 {
-                    end += 1;
-                }
-                let avg_rank = 0.5 * ((pos + end - 1) as f64);
-                let pct = if k > 1 {
-                    avg_rank / ((k - 1) as f64) - 0.5
-                } else {
-                    0.0
-                };
-                for p in &pairs[pos..end] {
-                    out[p.1] = pct;
-                }
-                pos = end;
-            }
-        }
-    }
-    out
-}
-
-#[inline]
 pub(crate) fn remap_canonical_1d(vals: &[f64], symbols: &[String]) -> Vec<f64> {
     let n = vals.len();
     if symbols.len() == n && symbols.windows(2).any(|w| w[0] > w[1]) {
@@ -1722,187 +1565,6 @@ pub(crate) fn remap_canonical_1d(vals: &[f64], symbols: &[String]) -> Vec<f64> {
         remapped
     } else {
         vals.to_vec()
-    }
-}
-
-fn normalize_group_key(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Ok(v) = trimmed.parse::<f64>()
-        && v.is_finite()
-        && v.fract() == 0.0
-        && v >= (i64::MIN as f64)
-        && v <= (i64::MAX as f64)
-    {
-        return format!("{}", v as i64);
-    }
-    trimmed.to_string()
-}
-
-/// Convert a row of integer group IDs into canonical `Option<String>` group labels,
-/// resolving string-valued `group_labels` when present and treating unmapped `-1`
-/// sentinel values as `None` (AF-156).
-pub(crate) fn group_labels_row_from_ids(
-    group_ids: &[i64],
-    group_labels: Option<&BTreeMap<i64, String>>,
-    group_map: Option<&BTreeMap<String, i64>>,
-) -> Vec<Option<String>> {
-    let has_explicit_neg_one = group_labels.is_some_and(|gl| gl.contains_key(&-1))
-        || group_map.is_some_and(|gm| gm.values().any(|&v| v == -1));
-    group_ids
-        .iter()
-        .map(|&gid| {
-            if let Some(label) = group_labels.and_then(|gl| gl.get(&gid)) {
-                Some(label.clone())
-            } else if gid == -1 && !has_explicit_neg_one {
-                None
-            } else {
-                Some(gid.to_string())
-            }
-        })
-        .collect()
-}
-
-/// Resolve per-asset risk budgets for hierarchical group risk budgeting (`AF-156`)
-/// over the date-`t` active eligible asset indices `act_idx`.
-///
-/// - `RiskBudgetsSpec::EqualGroup`: splits total risk budget equally across the `k_active`
-///   distinct active groups (`1 / k_active` per group), then splits each group's budget
-///   equally across its `n_g` active members (`(1 / k_active) / n_g`).
-/// - `RiskBudgetsSpec::GroupMap(map)`: looks up each active group's budget `w_g` (normalizing
-///   integer-valued numeric strings such as `"1.0"` -> `"1"`), renormalizes across active
-///   groups (`w_g / total_w`), and splits equally across each group's `n_g` active members.
-///   Groups with `w_g == 0` or missing from `map` receive `0.0` (excluded by `solve_risk_budget`).
-pub(crate) fn resolve_group_risk_budgets(
-    rb: &RiskBudgetsSpec,
-    act_idx: &[usize],
-    group_ids_row: &[Option<String>],
-) -> Result<Vec<f64>, LabError> {
-    match rb {
-        RiskBudgetsSpec::EqualGroup => {
-            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-            for &i in act_idx {
-                if let Some(Some(label)) = group_ids_row.get(i) {
-                    *counts.entry(label.as_str()).or_insert(0) += 1;
-                }
-            }
-            let k_active = counts.len();
-            if k_active == 0 {
-                return Err(LabError::Internal(
-                    "risk_budgets='equal_group': no active eligible assets have a valid group assignment"
-                        .into(),
-                ));
-            }
-            let group_share = 1.0 / (k_active as f64);
-            let mut budgets = Vec::with_capacity(act_idx.len());
-            for &i in act_idx {
-                let b = match group_ids_row.get(i).and_then(|opt| opt.as_deref()) {
-                    Some(label) => counts
-                        .get(label)
-                        .copied()
-                        .filter(|&cnt| cnt > 0)
-                        .map_or(0.0, |cnt| group_share / (cnt as f64)),
-                    None => 0.0,
-                };
-                budgets.push(b);
-            }
-            Ok(budgets)
-        }
-        RiskBudgetsSpec::GroupMap(map) => {
-            let mut norm_map: BTreeMap<String, f64> = BTreeMap::new();
-            for (k, &v) in map {
-                norm_map.entry(k.clone()).or_insert(v);
-                let nk = normalize_group_key(k);
-                norm_map.entry(nk).or_insert(v);
-            }
-            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-            for &i in act_idx {
-                if let Some(Some(label)) = group_ids_row.get(i) {
-                    *counts.entry(label.as_str()).or_insert(0) += 1;
-                }
-            }
-            let mut group_weights: BTreeMap<&str, f64> = BTreeMap::new();
-            let mut total_w = 0.0_f64;
-            for &label in counts.keys() {
-                let w_g = norm_map
-                    .get(label)
-                    .copied()
-                    .or_else(|| norm_map.get(&normalize_group_key(label)).copied())
-                    .unwrap_or(0.0);
-                if w_g.is_finite() && w_g > 0.0 {
-                    group_weights.insert(label, w_g);
-                    total_w += w_g;
-                }
-            }
-            if !total_w.is_finite() || total_w <= 0.0 {
-                return Err(LabError::Internal(
-                    "group_risk_budgets: active eligible groups have zero total risk budget".into(),
-                ));
-            }
-            let mut budgets = Vec::with_capacity(act_idx.len());
-            for &i in act_idx {
-                let b = match group_ids_row.get(i).and_then(|opt| opt.as_deref()) {
-                    Some(label) => match (group_weights.get(label), counts.get(label)) {
-                        (Some(&w_g), Some(&cnt)) if cnt > 0 => (w_g / total_w) / (cnt as f64),
-                        _ => 0.0,
-                    },
-                    None => 0.0,
-                };
-                budgets.push(b);
-            }
-            Ok(budgets)
-        }
-        _ => Err(LabError::Internal(
-            "resolve_group_risk_budgets requires EqualGroup or GroupMap".into(),
-        )),
-    }
-}
-
-/// Compute pinned weight for a disqualified already-held asset (outside covariance or ERC active set),
-/// respecting `disqualified_policy` (`ForceExit` vs `Hold`), `can_sell`, `can_buy`, and `vol_ub`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pinned_disqualified_weight(
-    mode: ResearchOptMode,
-    policy: DisqualifiedPolicy,
-    hp: f64,
-    min_w_i: f64,
-    vol_ub: f64,
-    cb: bool,
-    cs: bool,
-) -> f64 {
-    match mode {
-        ResearchOptMode::LongOnly => match policy {
-            DisqualifiedPolicy::ForceExit => {
-                if cs {
-                    0.0
-                } else {
-                    hp
-                }
-            }
-            DisqualifiedPolicy::Hold => {
-                if !cs {
-                    hp
-                } else if vol_ub <= 1e-12 {
-                    0.0
-                } else if !cb {
-                    hp
-                } else {
-                    hp.min(vol_ub).max(0.0)
-                }
-            }
-        },
-        ResearchOptMode::MarketNeutral | ResearchOptMode::Signed => {
-            let target = match policy {
-                DisqualifiedPolicy::ForceExit => 0.0,
-                DisqualifiedPolicy::Hold => safe_clamp(hp, min_w_i, vol_ub),
-            };
-            if !cs && hp > 0.0 {
-                target.max(hp)
-            } else if !cb && hp >= 0.0 {
-                target.min(hp)
-            } else {
-                target
-            }
-        }
     }
 }
 
@@ -2008,42 +1670,36 @@ fn solve_single_date(
     };
 
     let default_min_w = spec.min_weight.unwrap_or(match spec.mode {
-        ResearchOptMode::LongOnly => 0.0,
-        ResearchOptMode::MarketNeutral | ResearchOptMode::Signed => -spec.max_weight,
+        PortfolioMode::LongOnly => 0.0,
+        PortfolioMode::MarketNeutral | PortfolioMode::Signed => -spec.max_weight,
     });
-
-    let asset_bounds_inputs = |i: usize| -> (f64, f64, bool, bool) {
-        let cb = can_buy.is_none_or(|v| v[i]);
-        let cs = can_sell.is_none_or(|v| v[i]);
-        let max_w_i = ctx
-            .max_w_plane
-            .as_ref()
-            .and_then(|p| {
-                let v = p[row_off + i];
-                (v.is_finite() && v >= 0.0).then_some(v)
-            })
-            .unwrap_or(spec.max_weight);
-        let min_w_i = ctx
-            .min_w_plane
-            .as_ref()
-            .and_then(|p| {
-                let v = p[row_off + i];
-                v.is_finite().then_some(v)
-            })
-            .unwrap_or(default_min_w);
-        let vol_ub = if let (Some(adv_p), Some(aum)) = (ctx.adv_plane.as_ref(), spec.aum) {
-            let adv_v = adv_p[row_off + i];
-            let adv_eff = if adv_v.is_finite() && adv_v > 0.0 {
-                adv_v
-            } else {
-                500.0
-            };
-            max_w_i.min((spec.adv_cap_frac * adv_eff) / aum.max(1.0))
-        } else {
-            max_w_i
-        };
-        (min_w_i, vol_ub, cb, cs)
-    };
+    let max_w_row = ctx
+        .max_w_plane
+        .as_deref()
+        .and_then(|p| p.get(row_off..row_off + n));
+    let adv_row = ctx
+        .adv_plane
+        .as_deref()
+        .and_then(|p| p.get(row_off..row_off + n));
+    let vol_ubs = effective_max_weights(
+        n,
+        spec.max_weight,
+        max_w_row,
+        adv_row,
+        spec.aum,
+        spec.adv_cap_frac,
+    );
+    let min_w_row = ctx
+        .min_w_plane
+        .as_deref()
+        .and_then(|p| p.get(row_off..row_off + n));
+    let min_ws: Vec<f64> = (0..n)
+        .map(|i| {
+            min_w_row
+                .and_then(|r| r.get(i).copied().filter(|v| v.is_finite()))
+                .unwrap_or(default_min_w)
+        })
+        .collect();
 
     let target_sum_base = ctx
         .target_sum_by_t
@@ -2057,7 +1713,7 @@ fn solve_single_date(
         .or(spec.gross_limit);
     let cur_invested: f64 = h_prev.iter().sum();
     let (eff_target_sum, mut eff_max_to, eff_min_pos) =
-        if spec.mode == ResearchOptMode::LongOnly && spec.ramp_daily_deploy < target_sum_base {
+        if spec.mode == PortfolioMode::LongOnly && spec.ramp_daily_deploy < target_sum_base {
             let tgt = target_sum_base.min(cur_invested + spec.ramp_daily_deploy);
             let max_to = if cur_invested < target_sum_base - 0.01 {
                 None
@@ -2086,15 +1742,16 @@ fn solve_single_date(
             if elig[i] {
                 elig_idx.push(i);
             } else if h_prev[i].abs() > 1e-9 {
-                let (min_w_i, vol_ub, cb, cs) = asset_bounds_inputs(i);
                 let w_pin = pinned_disqualified_weight(
                     spec.mode,
                     spec.disqualified_policy,
-                    h_prev[i],
-                    min_w_i,
-                    vol_ub,
-                    cb,
-                    cs,
+                    AssetBoxInputs {
+                        h_prev: h_prev[i],
+                        min_weight: min_ws[i],
+                        max_weight: vol_ubs[i],
+                        can_buy: can_buy.is_none_or(|v| v[i]),
+                        can_sell: can_sell.is_none_or(|v| v[i]),
+                    },
                 );
                 pinned_weights[i] = w_pin;
                 pinned_sum += w_pin;
@@ -2174,7 +1831,17 @@ fn solve_single_date(
                 spec.group_labels.as_ref(),
                 spec.group_map.as_ref(),
             );
-            resolve_group_risk_budgets(rb, &elig_idx, &labels_row)?
+            let group_spec = match rb {
+                RiskBudgetsSpec::EqualGroup => GroupRiskBudgetSpec::EqualGroup,
+                RiskBudgetsSpec::GroupMap(map) => GroupRiskBudgetSpec::GroupMap(map),
+                _ => {
+                    return Err(LabError::Internal(
+                        "resolve_group_risk_budgets requires EqualGroup or GroupMap".into(),
+                    ));
+                }
+            };
+            resolve_group_risk_budgets(group_spec, &elig_idx, &labels_row)
+                .map_err(|e| LabError::Internal(e.to_string()))?
         } else {
             vec![1.0 / (n_elig as f64); n_elig]
         };
@@ -2215,38 +1882,32 @@ fn solve_single_date(
     // Separate held assets that lack `cov_min_obs` returns into pinned weights (respecting
     // `disqualified_policy` and `can_sell`) so every asset passed into the covariance matrix
     // satisfies `obs_i >= cov_min_obs`.
-    let mut pinned_weights = vec![0.0_f64; n];
-    let mut pinned_sum = 0.0_f64;
-    let mut pinned_gross = 0.0_f64;
-    let mut pinned_l1_delta = 0.0_f64;
-    let mut act_idx = Vec::new();
-    for i in 0..n {
-        if elig[i] {
-            act_idx.push(i);
-        } else if h_prev[i].abs() > 1e-9 {
-            let has_cov_obs = obs_counts
-                .as_ref()
-                .is_none_or(|counts| counts[i] >= eff_min_obs);
-            if has_cov_obs {
-                act_idx.push(i);
-            } else {
-                let (min_w_i, vol_ub, cb, cs) = asset_bounds_inputs(i);
-                let w_pin = pinned_disqualified_weight(
-                    spec.mode,
-                    spec.disqualified_policy,
-                    h_prev[i],
-                    min_w_i,
-                    vol_ub,
-                    cb,
-                    cs,
-                );
-                pinned_weights[i] = w_pin;
-                pinned_sum += w_pin;
-                pinned_gross += w_pin.abs();
-                pinned_l1_delta += (w_pin - h_prev[i]).abs();
-            }
-        }
-    }
+    let alpha_full = transform_alpha(sig_row, &elig, spec.alpha_transform);
+    let PreparedSection {
+        act_idx,
+        alpha_act,
+        hp_act,
+        lb_act,
+        ub_act,
+        pinned_weights,
+        pinned_sum,
+        pinned_gross,
+        pinned_l1_delta,
+    } = prepare_section(&SectionPrepInput {
+        mode: spec.mode,
+        disqualified_policy: spec.disqualified_policy,
+        alpha: &alpha_full,
+        eligible: &elig,
+        h_prev,
+        min_weights: &min_ws,
+        max_weights: &vol_ubs,
+        can_buy,
+        can_sell,
+        obs_counts: obs_counts.as_deref(),
+        min_cov_obs: eff_min_obs,
+        eligible_only_active: false,
+    })
+    .map_err(|e| LabError::Internal(e.to_string()))?;
     if act_idx.is_empty() {
         return Ok(SingleDateSolveOutput {
             weights: pinned_weights,
@@ -2255,78 +1916,7 @@ fn solve_single_date(
             eligible_mask: elig,
         });
     }
-
-    let alpha_full = transform_alpha(sig_row, &elig, spec.alpha_transform);
     let m = act_idx.len();
-    let mut alpha_act = Vec::with_capacity(m);
-    let mut hp_act = Vec::with_capacity(m);
-    let mut lb_act = Vec::with_capacity(m);
-    let mut ub_act = Vec::with_capacity(m);
-
-    for &i in &act_idx {
-        let hp = h_prev[i];
-        let is_el = elig[i];
-        let (min_w_i, vol_ub, cb, cs) = asset_bounds_inputs(i);
-
-        let (lo, hi) = match spec.mode {
-            ResearchOptMode::LongOnly => {
-                if !is_el {
-                    match spec.disqualified_policy {
-                        DisqualifiedPolicy::ForceExit => {
-                            if cs {
-                                (0.0, 0.0)
-                            } else {
-                                (hp, hp)
-                            }
-                        }
-                        // AF-049 counter-proposal: Hold strictly obeys per-asset vol_ub (max_weight),
-                        // so max_weight == 0.0 (e.g. `where(U_hold, cap, 0.0)`) forces immediate exit
-                        // even if min_weight > 0, while assets inside the hysteresis band stay hold/trim-only.
-                        DisqualifiedPolicy::Hold => {
-                            if !cs {
-                                (hp, hp)
-                            } else if vol_ub <= 1e-12 {
-                                (0.0, 0.0)
-                            } else {
-                                let hi_i = if !cb { hp } else { hp.min(vol_ub).max(0.0) };
-                                let lo_i = min_w_i.max(0.0).min(hi_i);
-                                (lo_i, hi_i)
-                            }
-                        }
-                    }
-                } else {
-                    let lo_i = if !cs { hp } else { min_w_i.max(0.0) };
-                    let hi_i = if !cb { hp } else { vol_ub.max(lo_i) };
-                    (lo_i, hi_i.max(lo_i))
-                }
-            }
-            ResearchOptMode::MarketNeutral | ResearchOptMode::Signed => {
-                let (lo_i, hi_i) = if is_el {
-                    (min_w_i, vol_ub)
-                } else {
-                    match spec.disqualified_policy {
-                        DisqualifiedPolicy::ForceExit => (0.0, 0.0),
-                        DisqualifiedPolicy::Hold => {
-                            let clamped = safe_clamp(hp, min_w_i, vol_ub);
-                            if clamped >= 0.0 {
-                                (0.0_f64.max(min_w_i).min(clamped), clamped)
-                            } else {
-                                (clamped, 0.0_f64.min(vol_ub).max(clamped))
-                            }
-                        }
-                    }
-                };
-                let lo_c = if !cs && hp > 0.0 { lo_i.max(hp) } else { lo_i };
-                let hi_c = if !cb && hp >= 0.0 { hi_i.min(hp) } else { hi_i };
-                (lo_c.min(hi_c), hi_c.max(lo_c))
-            }
-        };
-
-        alpha_act.push(alpha_full[i]);
-        hp_act.push(hp);
-        lb_act.push(lo);
-        ub_act.push(hi);
-    }
 
     let group_act: Option<Vec<i64>> = if let Some(ref gs) = ctx.group_static {
         Some(
@@ -2345,8 +1935,8 @@ fn solve_single_date(
     };
 
     let enforce_target_sum = match spec.mode {
-        ResearchOptMode::LongOnly | ResearchOptMode::MarketNeutral => true,
-        ResearchOptMode::Signed => ctx.target_sum_by_t.is_some() || spec.has_explicit_target_sum(),
+        PortfolioMode::LongOnly | PortfolioMode::MarketNeutral => true,
+        PortfolioMode::Signed => ctx.target_sum_by_t.is_some() || spec.has_explicit_target_sum(),
     };
     let eff_target_sum_sub = eff_target_sum - pinned_sum;
     let eff_gross_limit_sub = eff_gross_limit.map(|g| (g - pinned_gross).max(0.0));
@@ -2364,34 +1954,24 @@ fn solve_single_date(
     // cannot mathematically satisfy a steady-state max_turnover_1way cap strictly smaller than
     // the unavoidable box-clamp + net-exposure change; relax only the unavoidable minimum so
     // Clarabel QP never trips PrimalInfeasible on day 0 or cash re-entry.
-    if spec.mode == ResearchOptMode::LongOnly && cur_invested <= 1e-9 && eff_target_sum > 1e-9 {
-        eff_max_to = None;
-    } else if let Some(cap) = eff_max_to {
-        let mut l1_clamp = 0.0_f64;
-        let mut sum_clamped = 0.0_f64;
-        for k in 0..m {
-            let clamped = safe_clamp(hp_act[k], lb_act[k], ub_act[k]);
-            l1_clamp += (clamped - hp_act[k]).abs();
-            sum_clamped += clamped;
-        }
-        let net_shift = if enforce_target_sum {
-            (eff_target_sum_sub - sum_clamped).abs()
-        } else if let Some((lo, hi)) = eff_net_bounds_sub {
-            if sum_clamped < lo {
-                lo - sum_clamped
-            } else if sum_clamped > hi {
-                sum_clamped - hi
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-        let min_feasible_to = 0.5 * (l1_clamp + net_shift);
-        if min_feasible_to > cap {
-            eff_max_to = Some(min_feasible_to + 1e-4);
-        }
-    }
+    let min_feasible_to = if eff_max_to.is_some() {
+        min_feasible_turnover(
+            &hp_act,
+            &lb_act,
+            &ub_act,
+            enforce_target_sum.then_some(eff_target_sum_sub),
+            eff_net_bounds_sub,
+        )
+    } else {
+        0.0
+    };
+    eff_max_to = adjust_turnover_cap_for_feasibility(
+        spec.mode,
+        cur_invested,
+        eff_target_sum,
+        eff_max_to,
+        min_feasible_to,
+    );
 
     let (w_act, status, max_res) = match spec.solver {
         ResearchOptSolver::Kkt => {
@@ -2507,8 +2087,8 @@ fn solve_single_date(
             let eff_active_risk = spec.active_risk.unwrap_or(bench_act.is_some());
 
             let qp_mode = match spec.mode {
-                ResearchOptMode::LongOnly => ResearchQpMode::LongOnly,
-                ResearchOptMode::MarketNeutral | ResearchOptMode::Signed => {
+                PortfolioMode::LongOnly => ResearchQpMode::LongOnly,
+                PortfolioMode::MarketNeutral | PortfolioMode::Signed => {
                     ResearchQpMode::MarketNeutral
                 }
             };
@@ -2794,43 +2374,25 @@ pub(crate) fn is_rebalance_day(
     t.abs_diff(anchor) % spec.rebalance_every == 0
 }
 
-fn drift_weights_causal(
+fn drift_ctx_weights_causal(
     h_prev: &[f64],
     t: usize,
     n: usize,
     ctx: &PreparedOptContext,
-    mode: ResearchOptMode,
+    mode: PortfolioMode,
 ) -> Vec<f64> {
-    let Some(ref rets) = ctx.returns_plane else {
-        return h_prev.to_vec();
+    let prev_ret_row = if t > 0 {
+        let off = (t - 1) * n;
+        ctx.returns_plane
+            .as_deref()
+            .and_then(|rets| rets.get(off..off + n))
+    } else {
+        None
     };
-    if t == 0 {
-        return h_prev.to_vec();
-    }
-    // Strictly causal prior-session realized return (row t-1)
-    let off = (t - 1) * n;
-    let Some(ret_row) = rets.get(off..off + n) else {
-        return h_prev.to_vec();
-    };
-    let mut drifted = h_prev.to_vec();
-    if mode == ResearchOptMode::LongOnly {
-        let mut port_ret = 0.0;
-        for (&hp, &r) in h_prev.iter().zip(ret_row) {
-            let r_eff = if r.is_finite() { r } else { 0.0 };
-            port_ret += hp * r_eff;
-        }
-        let denom = 1.0 + port_ret;
-        if denom.is_finite() && denom > 1e-6 {
-            for ((dst, &hp), &r) in drifted.iter_mut().zip(h_prev).zip(ret_row) {
-                let r_eff = if r.is_finite() { r } else { 0.0 };
-                *dst = hp * (1.0 + r_eff) / denom;
-            }
-        }
-    }
-    drifted
+    drift_weights_causal(h_prev, prev_ret_row, mode)
 }
 
-fn apply_off_rebalance_hard_exits(
+fn apply_ctx_off_rebalance_hard_exits(
     t: usize,
     n: usize,
     ctx: &PreparedOptContext,
@@ -2839,43 +2401,29 @@ fn apply_off_rebalance_hard_exits(
     can_sell: Option<&[bool]>,
 ) -> (Vec<f64>, bool) {
     let row_off = t * n;
-    let mut out = h_prev.to_vec();
-    let mut changed = false;
-    for i in 0..n {
-        if out[i].abs() <= 1e-12 {
-            continue;
-        }
-        if !can_sell.is_none_or(|v| v[i]) {
-            continue;
-        }
-        let max_w_i = ctx
-            .max_w_plane
-            .as_ref()
-            .and_then(|p| {
-                let v = p[row_off + i];
-                (v.is_finite() && v >= 0.0).then_some(v)
-            })
-            .unwrap_or(spec.max_weight);
-        let vol_ub = if let (Some(adv_p), Some(aum)) = (ctx.adv_plane.as_ref(), spec.aum) {
-            let adv_v = adv_p[row_off + i];
-            let adv_eff = if adv_v.is_finite() && adv_v > 0.0 {
-                adv_v
-            } else {
-                500.0
-            };
-            max_w_i.min((spec.adv_cap_frac * adv_eff) / aum.max(1.0))
-        } else {
-            max_w_i
-        };
-        let mask_ok = ctx.mask.as_ref().is_none_or(|m| m[row_off + i]);
-        let hard_cap_zero = vol_ub <= 1e-12;
-        let force_exit_mask = !mask_ok && spec.disqualified_policy == DisqualifiedPolicy::ForceExit;
-        if hard_cap_zero || force_exit_mask {
-            out[i] = 0.0;
-            changed = true;
-        }
-    }
-    (out, changed)
+    let vol_ubs = effective_max_weights(
+        n,
+        spec.max_weight,
+        ctx.max_w_plane
+            .as_deref()
+            .and_then(|p| p.get(row_off..row_off + n)),
+        ctx.adv_plane
+            .as_deref()
+            .and_then(|p| p.get(row_off..row_off + n)),
+        spec.aum,
+        spec.adv_cap_frac,
+    );
+    let mask_row = ctx
+        .mask
+        .as_deref()
+        .and_then(|m| m.get(row_off..row_off + n));
+    apply_off_rebalance_hard_exits(
+        h_prev,
+        &vol_ubs,
+        mask_row,
+        spec.disqualified_policy,
+        can_sell,
+    )
 }
 
 fn canonicalize_symbol_order_2d(
@@ -2994,12 +2542,12 @@ pub fn run_research_opt(
                 (sol.weights, sol.status, sol.max_residual)
             } else {
                 let drifted = if t > start_idx {
-                    drift_weights_causal(&h_prev, t, n, &ctx, spec.mode)
+                    drift_ctx_weights_causal(&h_prev, t, n, &ctx, spec.mode)
                 } else {
                     h_prev.clone()
                 };
                 let (w_off, changed) =
-                    apply_off_rebalance_hard_exits(t, n, &ctx, spec, &drifted, None);
+                    apply_ctx_off_rebalance_hard_exits(t, n, &ctx, spec, &drifted, None);
                 let st = if changed {
                     "hard_exit_off_cadence".to_string()
                 } else {
@@ -3012,13 +2560,13 @@ pub fn run_research_opt(
                 days_since_rebalance = days_since_rebalance.saturating_add(1);
             }
             let drifted = if t > start_idx {
-                drift_weights_causal(&h_prev, t, n, &ctx, spec.mode)
+                drift_ctx_weights_causal(&h_prev, t, n, &ctx, spec.mode)
             } else {
                 h_prev.clone()
             };
             if !is_rebalance_day(t, anchor_idx, spec) {
                 let (w_off, changed) =
-                    apply_off_rebalance_hard_exits(t, n, &ctx, spec, &drifted, None);
+                    apply_ctx_off_rebalance_hard_exits(t, n, &ctx, spec, &drifted, None);
                 let st = if changed {
                     "hard_exit_off_cadence".to_string()
                 } else {
@@ -3043,20 +2591,16 @@ pub fn run_research_opt(
                 ) {
                     (sol.weights, sol.status, sol.max_residual)
                 } else {
-                    let max_diff = sol
-                        .weights
-                        .iter()
-                        .zip(&drifted)
-                        .map(|(a, b)| (a - b).abs())
-                        .fold(0.0_f64, f64::max);
-                    let eligible_changed = has_rebalanced && prev_eligible != sol.eligible_mask;
-                    let drift_exceeded =
-                        spec.drift_band.is_some_and(|db| db > 0.0 && max_diff >= db);
-                    let hold_cap_hit = spec
-                        .max_hold_days
-                        .is_some_and(|mhd| days_since_rebalance >= mhd);
-                    let should_rebalance =
-                        !has_rebalanced || eligible_changed || drift_exceeded || hold_cap_hit;
+                    let should_rebalance = should_rebalance_hysteresis(&RebalanceHysteresisInput {
+                        candidate_weights: &sol.weights,
+                        reference_weights: &drifted,
+                        has_rebalanced,
+                        prev_eligible: &prev_eligible,
+                        cur_eligible: &sol.eligible_mask,
+                        drift_band: spec.drift_band,
+                        max_hold_days: spec.max_hold_days,
+                        days_since_rebalance,
+                    });
                     if should_rebalance {
                         has_rebalanced = true;
                         days_since_rebalance = 0;
@@ -3064,7 +2608,7 @@ pub fn run_research_opt(
                         (sol.weights, sol.status, sol.max_residual)
                     } else {
                         let (w_off, changed) =
-                            apply_off_rebalance_hard_exits(t, n, &ctx, spec, &drifted, None);
+                            apply_ctx_off_rebalance_hard_exits(t, n, &ctx, spec, &drifted, None);
                         let st = if changed {
                             "hard_exit_off_cadence".to_string()
                         } else {
@@ -3091,8 +2635,8 @@ pub fn run_research_opt(
             }
         }
         let cash_w = match spec.mode {
-            ResearchOptMode::LongOnly => (1.0 - sum_w).max(0.0),
-            ResearchOptMode::MarketNeutral | ResearchOptMode::Signed => 0.0,
+            PortfolioMode::LongOnly => (1.0 - sum_w).max(0.0),
+            PortfolioMode::MarketNeutral | PortfolioMode::Signed => 0.0,
         };
         let max_grp = compute_row_group_max(&w_t, t, n, &ctx);
 
@@ -3151,7 +2695,7 @@ pub fn run_closed_loop_opt_backtest(
 ) -> Result<ClosedLoopBacktestResult, LabError> {
     let t0 = Instant::now();
     spec.validate_with_extras(extras)?;
-    if spec.mode != ResearchOptMode::LongOnly {
+    if spec.mode != PortfolioMode::LongOnly {
         return Err(LabError::Internal(
             "closed-loop account backtest currently supports mode='long_only'; use standalone lab.opt.optimize(..., mode='market_neutral'|'signed') -> lab.backtest(opt_res) for signed portfolios"
                 .into(),
@@ -3235,7 +2779,7 @@ pub fn run_closed_loop_opt_backtest(
         allow_cash: true,
         allow_short: matches!(
             spec.mode,
-            ResearchOptMode::MarketNeutral | ResearchOptMode::Signed
+            PortfolioMode::MarketNeutral | PortfolioMode::Signed
         ),
         lot_size: base_req.lot_size,
         lot_rounding: base_req.lot_rounding,
@@ -3289,8 +2833,14 @@ pub fn run_closed_loop_opt_backtest(
             days_since_rebalance = days_since_rebalance.saturating_add(1);
         }
         if !is_rebalance_day(sig_t, anchor_idx, spec) {
-            let (w_off, changed) =
-                apply_off_rebalance_hard_exits(sig_t, n_assets, &ctx, spec, h_prev, Some(can_sell));
+            let (w_off, changed) = apply_ctx_off_rebalance_hard_exits(
+                sig_t,
+                n_assets,
+                &ctx,
+                spec,
+                h_prev,
+                Some(can_sell),
+            );
             if changed {
                 if let Some(slot) = diag.solver_status.get_mut(local_t) {
                     *slot = "hard_exit_off_cadence".to_string();
@@ -3336,19 +2886,16 @@ pub fn run_closed_loop_opt_backtest(
             return Ok(Some(sol.weights));
         }
 
-        let max_diff = sol
-            .weights
-            .iter()
-            .zip(h_prev)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
-        let eligible_changed = has_rebalanced && prev_eligible != sol.eligible_mask;
-        let drift_exceeded = spec.drift_band.is_some_and(|db| db > 0.0 && max_diff >= db);
-        let hold_cap_hit = spec
-            .max_hold_days
-            .is_some_and(|mhd| days_since_rebalance >= mhd);
-        let should_rebalance =
-            !has_rebalanced || eligible_changed || drift_exceeded || hold_cap_hit;
+        let should_rebalance = should_rebalance_hysteresis(&RebalanceHysteresisInput {
+            candidate_weights: &sol.weights,
+            reference_weights: h_prev,
+            has_rebalanced,
+            prev_eligible: &prev_eligible,
+            cur_eligible: &sol.eligible_mask,
+            drift_band: spec.drift_band,
+            max_hold_days: spec.max_hold_days,
+            days_since_rebalance,
+        });
         if should_rebalance {
             has_rebalanced = true;
             days_since_rebalance = 0;
@@ -3361,8 +2908,14 @@ pub fn run_closed_loop_opt_backtest(
             }
             Ok(Some(sol.weights))
         } else {
-            let (w_off, changed) =
-                apply_off_rebalance_hard_exits(sig_t, n_assets, &ctx, spec, h_prev, Some(can_sell));
+            let (w_off, changed) = apply_ctx_off_rebalance_hard_exits(
+                sig_t,
+                n_assets,
+                &ctx,
+                spec,
+                h_prev,
+                Some(can_sell),
+            );
             if changed {
                 if let Some(slot) = diag.solver_status.get_mut(local_t) {
                     *slot = "hard_exit_off_cadence".to_string();
@@ -3588,7 +3141,7 @@ mod af153_154_156_tests {
             None,
         ];
         let b_eq =
-            resolve_group_risk_budgets(&RiskBudgetsSpec::EqualGroup, &[0, 1, 2, 3, 4], &labels)
+            resolve_group_risk_budgets(GroupRiskBudgetSpec::EqualGroup, &[0, 1, 2, 3, 4], &labels)
                 .unwrap();
         assert!((b_eq[0] - 1.0 / 6.0).abs() < 1e-12);
         assert!((b_eq[1] - 1.0 / 6.0).abs() < 1e-12);
@@ -3597,13 +3150,14 @@ mod af153_154_156_tests {
         assert_eq!(b_eq[4], 0.0);
 
         // Resolution: GroupMap with numeric float key normalization & active group renormalization
-        let gmap = RiskBudgetsSpec::GroupMap(BTreeMap::from([
-            ("1.0".into(), 0.4),
-            ("2".into(), 0.4),
-            ("3".into(), 0.2),
-        ]));
+        let gmap = BTreeMap::from([("1.0".into(), 0.4), ("2".into(), 0.4), ("3".into(), 0.2)]);
         let num_labels = group_labels_row_from_ids(&[1, 1, 2, -1], None, None);
-        let b_gm = resolve_group_risk_budgets(&gmap, &[0, 1, 2, 3], &num_labels).unwrap();
+        let b_gm = resolve_group_risk_budgets(
+            GroupRiskBudgetSpec::GroupMap(&gmap),
+            &[0, 1, 2, 3],
+            &num_labels,
+        )
+        .unwrap();
         // Active groups: "1" (w=0.4) and "2" (w=0.4) -> total_w=0.8 -> 0.5 each -> [0.25, 0.25, 0.5, 0.0]
         assert!((b_gm[0] - 0.25).abs() < 1e-12);
         assert!((b_gm[1] - 0.25).abs() < 1e-12);
@@ -3645,7 +3199,7 @@ mod af153_154_156_tests {
         let group_labels = BTreeMap::from([(0, "bond".to_string()), (1, "eq".to_string())]);
         let spec = ResearchOptSpec {
             solver: ResearchOptSolver::RiskBudget,
-            mode: ResearchOptMode::LongOnly,
+            mode: PortfolioMode::LongOnly,
             covariance: ResearchCovModel::Ewma,
             cov_lookback: 60,
             cov_min_obs: 20,

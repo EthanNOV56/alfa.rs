@@ -20,6 +20,11 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use alfars_book::heuristic::SignalAllocation;
+use alfars_book::prep::{
+    DisqualifiedPolicy, PortfolioMode, RebalanceHysteresisInput, apply_off_rebalance_hard_exits,
+    should_rebalance_hysteresis,
+};
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{CalendarKind, CalendarVersion};
@@ -64,9 +69,9 @@ use crate::pseudo_prod_intraday::{
 use crate::records::FactorValueRecord;
 use crate::reports::{ContractMultiplierSpec, ExecutionSpec, resolve_contract_multipliers};
 use crate::research_opt::{
-    DisqualifiedPolicy, LaggedPlaneInput, ResearchCovModel, ResearchOptExtras, ResearchOptMode,
-    ResearchOptResult, ResearchOptSolver, ResearchOptSpec, ResearchSignalInput, RiskBudgetsSpec,
-    run_closed_loop_opt_backtest, run_research_opt,
+    LaggedPlaneInput, ResearchCovModel, ResearchOptExtras, ResearchOptResult, ResearchOptSolver,
+    ResearchOptSpec, ResearchSignalInput, RiskBudgetsSpec, run_closed_loop_opt_backtest,
+    run_research_opt,
 };
 use crate::strat_label::{reject_label_only_ops, resolve_strat_mask};
 use crate::strat_lgbm_research::{ResearchLgbmOptions, StratLgbmResearch};
@@ -76,9 +81,8 @@ use crate::strat_preview::StratPreview;
 use crate::t2_weights::{
     ExplicitExecution, ExplicitMode, ExplicitRebalance, ExplicitSizing, ExplicitTier,
     ExplicitWeightsReport, ExplicitWeightsRequest, FeeSchedule, LimitRule, MarketPanelRequest,
-    SignalAllocation, format_ymd, load_market_panel, resolve_commission_and_extra_rates,
-    resolve_daily_costs, resolve_symbols, run_explicit_weights, run_signal_backtest,
-    summarize_backtest_series,
+    format_ymd, load_market_panel, resolve_commission_and_extra_rates, resolve_daily_costs,
+    resolve_symbols, run_explicit_weights, run_signal_backtest, summarize_backtest_series,
 };
 use crate::trial_ledger::{StrategyTrialRecord, TrialLedgerMode};
 
@@ -2213,23 +2217,13 @@ pub fn evaluate_live_step_from_hoisted(
                 adv_row.as_deref(),
                 &opt_spec.spec,
             );
-            let mut out_w = cur_w.to_vec();
-            let mut changed = false;
-            for (i, w) in out_w.iter_mut().enumerate() {
-                if w.abs() <= 1e-12 {
-                    continue;
-                }
-                let mask_ok = mask_row
-                    .as_deref()
-                    .is_none_or(|m| m.get(i).copied().unwrap_or(false));
-                let hard_cap_zero = vol_ubs.get(i).copied().unwrap_or(f64::INFINITY) <= 1e-12;
-                let force_exit_mask =
-                    !mask_ok && opt_spec.spec.disqualified_policy == DisqualifiedPolicy::ForceExit;
-                if hard_cap_zero || force_exit_mask {
-                    *w = 0.0;
-                    changed = true;
-                }
-            }
+            let (out_w, changed) = apply_off_rebalance_hard_exits(
+                cur_w,
+                &vol_ubs,
+                mask_row.as_deref(),
+                opt_spec.spec.disqualified_policy,
+                None,
+            );
             let st = if changed {
                 "hard_exit_off_cadence".to_string()
             } else {
@@ -4706,7 +4700,7 @@ pub fn run_pseudo_prod_pure(
     let opt_allows_short = pipe_opt.is_some_and(|o| {
         matches!(
             o.spec.mode,
-            ResearchOptMode::MarketNeutral | ResearchOptMode::Signed
+            PortfolioMode::MarketNeutral | PortfolioMode::Signed
         )
     });
     let drift_band_opt = pipe_opt.and_then(|o| o.spec.drift_band);
@@ -5070,43 +5064,29 @@ pub fn run_pseudo_prod_pure(
                         | "skipped_empty"
                         | "empty"
                 ) {
-                let max_diff = day_target_w
-                    .iter()
-                    .zip(&cur_w_canon)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0_f64, f64::max);
-                let eligible_changed = drift_has_rebalanced && drift_prev_eligible != day_eligible;
-                let drift_exceeded = drift_band_opt.is_some_and(|db| db > 0.0 && max_diff >= db);
-                let hold_cap_hit =
-                    max_hold_days_opt.is_some_and(|mhd| drift_days_since_rebalance >= mhd);
-                let should_rebalance =
-                    !drift_has_rebalanced || eligible_changed || drift_exceeded || hold_cap_hit;
+                let should_rebalance = should_rebalance_hysteresis(&RebalanceHysteresisInput {
+                    candidate_weights: &day_target_w,
+                    reference_weights: &cur_w_canon,
+                    has_rebalanced: drift_has_rebalanced,
+                    prev_eligible: &drift_prev_eligible,
+                    cur_eligible: &day_eligible,
+                    drift_band: drift_band_opt,
+                    max_hold_days: max_hold_days_opt,
+                    days_since_rebalance: drift_days_since_rebalance,
+                });
                 if should_rebalance {
                     drift_has_rebalanced = true;
                     drift_days_since_rebalance = 0;
                     drift_prev_eligible = day_eligible;
                     (day_target_w, day_status)
                 } else {
-                    let mut hold_w = cur_w_canon;
-                    let mut hard_exit = false;
-                    for (i, w) in hold_w.iter_mut().enumerate() {
-                        if w.abs() <= 1e-12 {
-                            continue;
-                        }
-                        let cap_zero = day_caps
-                            .as_ref()
-                            .and_then(|c| c.get(i).copied())
-                            .is_some_and(|c| c <= 1e-12);
-                        let mask_ok = day_eff_mask
-                            .as_ref()
-                            .is_none_or(|m| m.get(i).copied().unwrap_or(false));
-                        let force_exit_mask =
-                            !mask_ok && opt_disq_policy == DisqualifiedPolicy::ForceExit;
-                        if cap_zero || force_exit_mask {
-                            *w = 0.0;
-                            hard_exit = true;
-                        }
-                    }
+                    let (hold_w, hard_exit) = apply_off_rebalance_hard_exits(
+                        &cur_w_canon,
+                        day_caps.as_deref().unwrap_or(&[]),
+                        day_eff_mask.as_deref(),
+                        opt_disq_policy,
+                        None,
+                    );
                     let hold_status = if hard_exit {
                         "hard_exit_off_cadence".to_string()
                     } else {

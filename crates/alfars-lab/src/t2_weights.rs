@@ -14,6 +14,9 @@ use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use alfars_book::heuristic::{
+    HeuristicWeights, SignalAllocation, SignalMatrixView, signal_to_weights, tie_break_hash,
+};
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{
     Date, DateRange, Frequency, ResearchCtx, ResearchCutoff, Timestamp, TradingDate,
@@ -495,23 +498,6 @@ pub struct ExplicitWeightsReport {
     pub n_holdings: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cash_ratio: Option<Vec<f64>>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SignalAllocation {
-    /// `Some(k)` => long-only equal-weight Top-K; `None` => cross-sectional rank-centered +1/-1.
-    pub top_k: Option<usize>,
-    /// Optional hysteresis retention buffer (`top_hold >= top_k`): keep currently
-    /// held eligible names ranked `<= top_hold` before filling remaining slots from top_k.
-    pub top_hold: Option<usize>,
-    /// Periodic rebalance cadence in active sessions (1 = every active session).
-    pub rebalance_every: usize,
-    /// Minimum leading no-execution rows (always >= 1 for the 1-session lag row).
-    pub warmup: usize,
-    /// Optional score floor for Top-K eligibility.
-    pub min_score: Option<f64>,
-    /// Optional defensive instrument receiving unfilled Top-K slots.
-    pub fallback: Option<String>,
 }
 
 pub struct MarketPanelRequest {
@@ -2237,289 +2223,6 @@ pub fn resolve_symbols(
         .collect()
 }
 
-/// Convert a 1-session-lagged cross-sectional signal matrix (`Factor` or
-/// `StratPreview`) into canonical execution weights in Rust.
-pub fn signal_to_weights(
-    dates: &[TradingDate],
-    values: &[f64],
-    valid_mask: &[bool],
-    symbols: &[String],
-    n_dates: usize,
-    n_assets: usize,
-    alloc: &SignalAllocation,
-) -> Result<Vec<f64>, LabError> {
-    signal_to_weights_with_prices(
-        dates, values, valid_mask, symbols, n_dates, n_assets, alloc, None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn signal_to_weights_with_prices(
-    dates: &[TradingDate],
-    values: &[f64],
-    valid_mask: &[bool],
-    symbols: &[String],
-    n_dates: usize,
-    n_assets: usize,
-    alloc: &SignalAllocation,
-    price_filter: Option<(&[f64], &[f64])>,
-) -> Result<Vec<f64>, LabError> {
-    let (weights, _skip) = signal_to_weights_with_prices_and_skip(
-        dates,
-        values,
-        valid_mask,
-        symbols,
-        n_dates,
-        n_assets,
-        alloc,
-        price_filter,
-    )?;
-    Ok(weights)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn signal_to_weights_with_prices_and_skip(
-    dates: &[TradingDate],
-    values: &[f64],
-    valid_mask: &[bool],
-    symbols: &[String],
-    n_dates: usize,
-    n_assets: usize,
-    alloc: &SignalAllocation,
-    price_filter: Option<(&[f64], &[f64])>,
-) -> Result<(Vec<f64>, Vec<bool>), LabError> {
-    if n_dates < 2
-        || dates.len() != n_dates
-        || n_assets == 0
-        || values.len() != n_dates * n_assets
-        || valid_mask.len() != n_dates * n_assets
-    {
-        return Err(LabError::Internal(
-            "signal_to_weights requires >= 2 dates and matching D*N values".into(),
-        ));
-    }
-    if alloc.rebalance_every == 0 {
-        return Err(LabError::Internal("rebalance_every must be >= 1".into()));
-    }
-    if let Some(top_hold) = alloc.top_hold {
-        let Some(top_k) = alloc.top_k else {
-            return Err(LabError::Internal(
-                "top_hold requires top_k to be specified".into(),
-            ));
-        };
-        if top_hold < top_k {
-            return Err(LabError::Internal(format!(
-                "top_hold ({top_hold}) must be >= top_k ({top_k})"
-            )));
-        }
-    }
-    let fallback_idx = match &alloc.fallback {
-        Some(code) => Some(
-            symbols
-                .iter()
-                .position(|s| s == code.trim())
-                .ok_or_else(|| {
-                    LabError::Internal(format!(
-                        "fallback symbol {code:?} not found in signal instruments {symbols:?}"
-                    ))
-                })?,
-        ),
-        None => None,
-    };
-
-    let price_ok = |idx: usize| -> bool {
-        match price_filter {
-            Some((close, exec)) => {
-                close[idx].is_finite()
-                    && close[idx] > 0.0
-                    && exec[idx].is_finite()
-                    && exec[idx] > 0.0
-            }
-            None => true,
-        }
-    };
-
-    let mut out = vec![0.0; n_dates * n_assets];
-    let mut skip_rebalance = vec![false; n_dates];
-    let mut prev_target: Option<Vec<f64>> = None;
-    let mut active_day = 0usize;
-    let start_t = alloc.warmup.max(1);
-
-    // Rows 0..start_t stay exact zero (1-session lag + declared factor warmup).
-    for t in start_t..n_dates {
-        let row_off = t * n_assets;
-        let has_any = (0..n_assets).any(|i| {
-            valid_mask[row_off + i] && values[row_off + i].is_finite() && price_ok(row_off + i)
-        });
-        if !has_any {
-            if let Some(prev) = &prev_target {
-                out[row_off..row_off + n_assets].copy_from_slice(prev);
-                skip_rebalance[t] = true;
-                active_day += 1;
-            }
-            continue;
-        }
-        if let Some(prev) = &prev_target
-            && !active_day.is_multiple_of(alloc.rebalance_every)
-        {
-            out[row_off..row_off + n_assets].copy_from_slice(prev);
-            skip_rebalance[t] = true;
-            active_day += 1;
-            continue;
-        }
-
-        let mut target = vec![0.0; n_assets];
-        let day_days = Date::try_from(dates[t])
-            .map_err(|_| LabError::Internal("backtest date out of civil Date range".into()))?
-            .days();
-        match alloc.top_k {
-            Some(top_k) => {
-                if top_k == 0 {
-                    return Err(LabError::Internal("top_k must be >= 1".into()));
-                }
-                let mut candidates: Vec<(f64, usize)> = (0..n_assets)
-                    .filter(|&i| {
-                        valid_mask[row_off + i]
-                            && values[row_off + i].is_finite()
-                            && price_ok(row_off + i)
-                            && !(alloc.min_score.is_some() && fallback_idx == Some(i))
-                            && alloc
-                                .min_score
-                                .is_none_or(|floor| values[row_off + i] > floor)
-                    })
-                    .map(|i| {
-                        let v = values[row_off + i];
-                        (if v == 0.0 { 0.0 } else { v }, i)
-                    })
-                    .collect();
-                candidates.sort_by(|a, b| {
-                    b.0.total_cmp(&a.0).then_with(|| {
-                        tie_break_hash(day_days, &symbols[a.1])
-                            .cmp(&tie_break_hash(day_days, &symbols[b.1]))
-                            .then_with(|| symbols[a.1].cmp(&symbols[b.1]))
-                    })
-                });
-                let selected: Vec<usize> =
-                    if let (Some(top_hold), Some(prev)) = (alloc.top_hold, prev_target.as_ref()) {
-                        let mut chosen: Vec<usize> = Vec::with_capacity(top_k);
-                        let mut chosen_flag = vec![false; n_assets];
-                        // 1) Retain previously held eligible non-fallback names whose 1-based rank <= top_hold.
-                        for (rank_zero, &(_, idx)) in candidates.iter().enumerate() {
-                            if rank_zero + 1 > top_hold {
-                                break;
-                            }
-                            if Some(idx) == fallback_idx {
-                                continue;
-                            }
-                            if prev[idx] > 0.0 && chosen.len() < top_k {
-                                chosen.push(idx);
-                                chosen_flag[idx] = true;
-                            }
-                        }
-                        // 2) Fill remaining slots up to top_k from highest-ranked eligible names.
-                        for &(_, idx) in &candidates {
-                            if chosen.len() >= top_k {
-                                break;
-                            }
-                            if !chosen_flag[idx] {
-                                chosen.push(idx);
-                                chosen_flag[idx] = true;
-                            }
-                        }
-                        chosen
-                    } else {
-                        let take = top_k.min(candidates.len());
-                        candidates[..take].iter().map(|&(_, idx)| idx).collect()
-                    };
-                let take = selected.len();
-                if take > 0 {
-                    let slot = if fallback_idx.is_some() {
-                        1.0 / (top_k as f64)
-                    } else {
-                        1.0 / (take as f64)
-                    };
-                    for idx in selected {
-                        target[idx] += slot;
-                    }
-                }
-                let rem = 1.0 - target.iter().sum::<f64>();
-                if rem > 1e-12
-                    && let Some(fb) = fallback_idx
-                {
-                    target[fb] += rem;
-                }
-            }
-            None => {
-                // Cross-sectional rank-centered +1/-1 dollar-neutral sleeves.
-                let mut finite: Vec<(f64, usize)> = (0..n_assets)
-                    .filter(|&i| {
-                        valid_mask[row_off + i]
-                            && values[row_off + i].is_finite()
-                            && price_ok(row_off + i)
-                    })
-                    .map(|i| {
-                        let v = values[row_off + i];
-                        (if v == 0.0 { 0.0 } else { v }, i)
-                    })
-                    .collect();
-                let has_dispersion = if finite.len() >= 2 {
-                    let mut min_v = f64::INFINITY;
-                    let mut max_v = f64::NEG_INFINITY;
-                    for &(v, _) in &finite {
-                        if v < min_v {
-                            min_v = v;
-                        }
-                        if v > max_v {
-                            max_v = v;
-                        }
-                    }
-                    max_v > min_v
-                } else {
-                    false
-                };
-                if has_dispersion {
-                    finite.sort_by(|a, b| {
-                        a.0.total_cmp(&b.0).then_with(|| {
-                            tie_break_hash(day_days, &symbols[a.1])
-                                .cmp(&tie_break_hash(day_days, &symbols[b.1]))
-                                .then_with(|| symbols[a.1].cmp(&symbols[b.1]))
-                        })
-                    });
-                    let m = finite.len() as f64;
-                    let mid = (m - 1.0) / 2.0;
-                    let mut raw = vec![0.0; n_assets];
-                    let mut pos_sum = 0.0;
-                    let mut neg_sum = 0.0;
-                    for (rank, &(_, idx)) in finite.iter().enumerate() {
-                        let centered = (rank as f64) - mid;
-                        raw[idx] = centered;
-                        if centered > 0.0 {
-                            pos_sum += centered;
-                        } else if centered < 0.0 {
-                            neg_sum += -centered;
-                        }
-                    }
-                    if pos_sum > 0.0 && neg_sum > 0.0 {
-                        for i in 0..n_assets {
-                            if raw[i] > 0.0 {
-                                target[i] = raw[i] / pos_sum;
-                            } else if raw[i] < 0.0 {
-                                target[i] = raw[i] / neg_sum;
-                            }
-                        }
-                    }
-                }
-                // AF-121: When zero cross-sectional dispersion (`min == max` or `n_finite < 2`),
-                // `target` remains exact 0.0 so `out[row]` is flat and `prev_target` resets to zeros.
-            }
-        }
-        out[row_off..row_off + n_assets].copy_from_slice(&target);
-        prev_target = Some(target);
-        active_day += 1;
-    }
-    Ok((out, skip_rebalance))
-}
-
 fn execute_kernel(
     req: &ExplicitWeightsRequest,
     resolved: ExplicitMode,
@@ -3116,16 +2819,20 @@ pub fn run_signal_backtest(
         ));
     }
     let exec_prices = select_execution_prices(&market, base_req.execution);
-    let (weights, skip_rebalance) = signal_to_weights_with_prices_and_skip(
-        &base_req.dates,
-        values,
-        valid_mask,
-        &base_req.symbols,
-        n_dates,
-        n_assets,
+    let HeuristicWeights {
+        weights,
+        skip_rebalance,
+    } = signal_to_weights(
+        &SignalMatrixView {
+            dates: &base_req.dates,
+            values,
+            valid_mask,
+            symbols: &base_req.symbols,
+        },
         alloc,
         Some((&market.close, exec_prices)),
-    )?;
+    )
+    .map_err(|e| LabError::Internal(e.to_string()))?;
     if base_req.skip_rebalance.is_none() && skip_rebalance.iter().any(|&s| s) {
         base_req.skip_rebalance = Some(skip_rebalance);
     }
@@ -3946,21 +3653,6 @@ impl QuantileAssignment {
         }
         out
     }
-}
-
-/// Deterministic FNV-1a + splitmix64 hash over `(date_days, symbol)` used to
-/// break exact factor value ties without systematic SZ-vs-SH alphabetical bias.
-fn tie_break_hash(date_days: u32, symbol: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(date_days);
-    for &b in symbol.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^ (h >> 31)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6736,7 +6428,18 @@ mod tests {
             min_score: None,
             fallback: None,
         };
-        let w = signal_to_weights(&dates, &values, &valid_mask, &symbols, 4, 3, &alloc).unwrap();
+        let w = signal_to_weights(
+            &SignalMatrixView {
+                dates: &dates,
+                values: &values,
+                valid_mask: &valid_mask,
+                symbols: &symbols,
+            },
+            &alloc,
+            None,
+        )
+        .unwrap()
+        .weights;
         assert!(w[3..6].iter().any(|&v| v > 0.0) && w[3..6].iter().any(|&v| v < 0.0));
         assert!(w[6..9].iter().all(|&v| v == 0.0));
         assert!(w[9..12].iter().all(|&v| v == 0.0));

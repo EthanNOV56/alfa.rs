@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use arrow::array::StringArray;
 use chrono::{Datelike, Duration, NaiveDate};
 
+use alfars_book::PortfolioMode;
 use alfars_data::panel::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
 use alfars_lab::AlfarsLab;
 use alfars_lab::dataspec::{DirectLabOptions, cutoff_date_to_timestamp};
@@ -20,9 +21,7 @@ use alfars_lab::pipeline_runner::{
     RawMatrix, TruncationTableAuditOptions, naive_window_to_date_range,
 };
 use alfars_lab::reports::ExecutionSpec;
-use alfars_lab::research_opt::{
-    ResearchCovModel, ResearchOptMode, ResearchOptSolver, ResearchOptSpec,
-};
+use alfars_lab::research_opt::{ResearchCovModel, ResearchOptSolver, ResearchOptSpec};
 use alfars_lab::t2_weights::format_ymd;
 use alfars_strat::LiveRefitMode;
 
@@ -151,7 +150,7 @@ fn make_demo_pipeline_spec() -> (PipelineSpec, PipelineBookConfig) {
     };
 
     let opt_spec = ResearchOptSpec {
-        mode: ResearchOptMode::LongOnly,
+        mode: PortfolioMode::LongOnly,
         solver: ResearchOptSolver::Kkt,
         covariance: ResearchCovModel::None,
         rebalance_every: 1,

@@ -444,7 +444,7 @@ fn run_signal_backtest_dict(
     }
     let mut lab = checked_lab(&lab_ref.inner)?;
     let symbols = alfars_lab::t2_weights::resolve_symbols(&lab, &instruments).map_err(lab_err)?;
-    let alloc = alfars_lab::t2_weights::SignalAllocation {
+    let alloc = alfars_book::heuristic::SignalAllocation {
         top_k,
         top_hold,
         rebalance_every,

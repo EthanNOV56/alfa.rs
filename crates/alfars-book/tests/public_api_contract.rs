@@ -19,11 +19,17 @@ use alfars_book::legacy::optimizer::{
     SolverDecl, assemble,
 };
 use alfars_book::{
-    Book, BookId, BookSource, ClarabelSolverDeclaration, ConstraintDeclId, FeasibilityError,
-    KktSolveParams, LongOnlyControls, NumericalQualityMarkers, ProjectedLongOnlyControlInput,
-    RelaxCategory, RelaxStep, ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, SolveStatus,
-    solve_kkt_section, solve_l1_capped_simplex, solve_projected_long_only_controls,
-    solve_research_qp, solve_risk_budget,
+    AlphaTransform, AssetBoxInputs, Book, BookId, BookSource, ClarabelSolverDeclaration,
+    ConstraintDeclId, DisqualifiedPolicy, FeasibilityError, GroupRiskBudgetSpec, HeuristicWeights,
+    KktSolveParams, LongOnlyControls, NumericalQualityMarkers, PortfolioMode, PreparedSection,
+    ProjectedLongOnlyControlInput, RebalanceHysteresisInput, RelaxCategory, RelaxStep,
+    ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, SectionPrepInput, SignalAllocation,
+    SignalMatrixView, SolveStatus, adjust_turnover_cap_for_feasibility,
+    apply_off_rebalance_hard_exits, drift_weights_causal, effective_max_weights,
+    group_labels_row_from_ids, min_feasible_turnover, pinned_disqualified_weight, prepare_section,
+    resolve_group_risk_budgets, should_rebalance_hysteresis, signal_to_weights, solve_kkt_section,
+    solve_l1_capped_simplex, solve_projected_long_only_controls, solve_research_qp,
+    solve_risk_budget, tie_break_hash, transform_alpha,
 };
 use alfars_contracts::alpha::signal::{
     InfoSet, MappingShape, SignConvention, Signal, SignalArtifactRef, SignalCtx, SignalError,
@@ -863,4 +869,171 @@ fn legacy_optimizer_and_neutral_qp_smoke_contract() {
     )
     .unwrap();
     assert_eq!(derived.as_str(), out.evidence().weight_content_id());
+}
+
+#[test]
+fn prep_heuristic_and_erc_group_budgets_public_api_contract() {
+    // 1. Hierarchical group risk budgets -> solve_risk_budget end-to-end.
+    let gids = [1, 1, 2, -1];
+    let labels = group_labels_row_from_ids(&gids, None, None);
+    let gmap = BTreeMap::from([("1.0".to_string(), 0.6), ("2".to_string(), 0.4)]);
+    let act_idx = [0, 1, 2, 3];
+    let budgets =
+        resolve_group_risk_budgets(GroupRiskBudgetSpec::GroupMap(&gmap), &act_idx, &labels)
+            .unwrap();
+    assert!((budgets[0] - 0.3).abs() <= 1e-12);
+    assert!((budgets[1] - 0.3).abs() <= 1e-12);
+    assert!((budgets[2] - 0.4).abs() <= 1e-12);
+    assert_eq!(budgets[3], 0.0);
+
+    let cov4 = [
+        0.04, 0.01, 0.002, 0.0, //
+        0.01, 0.05, 0.002, 0.0, //
+        0.002, 0.002, 0.02, 0.0, //
+        0.0, 0.0, 0.0, 0.03,
+    ];
+    let rb_sol = solve_risk_budget(&cov4, 4, &budgets, 1.0, 1e-10, 100).unwrap();
+    assert!(rb_sol.converged);
+    assert_eq!(rb_sol.weights[3], 0.0);
+    assert!((rb_sol.risk_contributions[0] + rb_sol.risk_contributions[1] - 0.6).abs() <= 1e-8);
+    assert!((rb_sol.risk_contributions[2] - 0.4).abs() <= 1e-8);
+
+    // 2. Pre-solve prep pipeline -> KKT solver + drift/hard-exit/hysteresis.
+    assert_eq!(
+        PortfolioMode::parse("long_only").unwrap(),
+        PortfolioMode::LongOnly
+    );
+    assert_eq!(AlphaTransform::parse("rank").unwrap(), AlphaTransform::Rank);
+    assert_eq!(
+        DisqualifiedPolicy::parse("hold").unwrap(),
+        DisqualifiedPolicy::Hold
+    );
+
+    let raw_sig = [0.2, 0.8, 0.5, 0.1];
+    let elig = [true, true, true, false];
+    let alpha = transform_alpha(&raw_sig, &elig, AlphaTransform::Rank);
+    let max_w = effective_max_weights(
+        4,
+        0.50,
+        None,
+        Some(&[800_000.0, 800_000.0, 800_000.0, 200_000.0]),
+        Some(1_000_000.0),
+        0.5,
+    );
+    let pin_check = pinned_disqualified_weight(
+        PortfolioMode::LongOnly,
+        DisqualifiedPolicy::Hold,
+        AssetBoxInputs {
+            h_prev: 0.20,
+            min_weight: 0.0,
+            max_weight: max_w[3],
+            can_buy: true,
+            can_sell: true,
+        },
+    );
+    assert!((pin_check - 0.10).abs() <= 1e-12);
+
+    let PreparedSection {
+        act_idx,
+        alpha_act,
+        hp_act,
+        lb_act,
+        ub_act,
+        pinned_weights,
+        pinned_sum,
+        ..
+    } = prepare_section(&SectionPrepInput {
+        mode: PortfolioMode::LongOnly,
+        disqualified_policy: DisqualifiedPolicy::Hold,
+        alpha: &alpha,
+        eligible: &elig,
+        h_prev: &[0.30, 0.30, 0.20, 0.20],
+        min_weights: &[0.0; 4],
+        max_weights: &max_w,
+        can_buy: None,
+        can_sell: None,
+        obs_counts: Some(&[30, 30, 30, 5]),
+        min_cov_obs: 20,
+        eligible_only_active: false,
+    })
+    .unwrap();
+    assert_eq!(act_idx, vec![0, 1, 2]);
+    assert!((pinned_weights[3] - 0.10).abs() <= 1e-12);
+
+    let min_to = min_feasible_turnover(&hp_act, &lb_act, &ub_act, Some(1.0 - pinned_sum), None);
+    let eff_cap =
+        adjust_turnover_cap_for_feasibility(PortfolioMode::LongOnly, 1.0, 1.0, Some(0.05), min_to);
+    let w_act = solve_kkt_section(
+        &alpha_act,
+        &hp_act,
+        &lb_act,
+        &ub_act,
+        None,
+        &KktSolveParams {
+            gamma: 5.0,
+            lam_tc: 0.01,
+            max_group_weight: None,
+            max_turnover_1way: eff_cap,
+            min_pos_weight: 0.0,
+            target_sum: 1.0 - pinned_sum,
+        },
+    )
+    .unwrap();
+    assert!((w_act.iter().sum::<f64>() + pinned_sum - 1.0).abs() <= 1e-8);
+
+    let drifted = drift_weights_causal(&[0.5, 0.5], Some(&[0.10, -0.10]), PortfolioMode::LongOnly);
+    assert!((drifted.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+    let (exited, changed) = apply_off_rebalance_hard_exits(
+        &drifted,
+        &[0.5, 0.0],
+        None,
+        DisqualifiedPolicy::ForceExit,
+        None,
+    );
+    assert!(changed);
+    assert_eq!(exited[1], 0.0);
+    assert!(should_rebalance_hysteresis(&RebalanceHysteresisInput {
+        candidate_weights: &[0.7, 0.3],
+        reference_weights: &[0.5, 0.5],
+        has_rebalanced: true,
+        prev_eligible: &[true, true],
+        cur_eligible: &[true, true],
+        drift_band: Some(0.10),
+        max_hold_days: None,
+        days_since_rebalance: 1,
+    }));
+
+    // 3. Heuristic single-book allocator contract.
+    let dates = vec![
+        TradingDate::from_days(20_100),
+        TradingDate::from_days(20_101),
+        TradingDate::from_days(20_102),
+    ];
+    let symbols = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+    assert_eq!(tie_break_hash(20_101, "A"), tie_break_hash(20_101, "A"));
+    let HeuristicWeights {
+        weights,
+        skip_rebalance,
+    } = signal_to_weights(
+        &SignalMatrixView {
+            dates: &dates,
+            values: &[0.0, 0.0, 0.0, 1.0, 3.0, 2.0, 2.5, 1.0, 3.0],
+            valid_mask: &[true; 9],
+            symbols: &symbols,
+        },
+        &SignalAllocation {
+            top_k: Some(1),
+            top_hold: Some(2),
+            rebalance_every: 1,
+            warmup: 1,
+            min_score: None,
+            fallback: None,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(skip_rebalance, vec![false, false, false]);
+    assert_eq!(&weights[0..3], &[0.0, 0.0, 0.0]);
+    assert_eq!(&weights[3..6], &[0.0, 1.0, 0.0]);
+    assert_eq!(&weights[6..9], &[0.0, 0.0, 1.0]);
 }

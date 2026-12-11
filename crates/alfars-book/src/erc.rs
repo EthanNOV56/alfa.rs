@@ -11,6 +11,8 @@
 //! The optimal normalized portfolio weights `w_i = target_sum * y_i / sum(y)` satisfy
 //! exact relative risk contributions `RC_i / sigma_p = w_i (Sigma w)_i / (w^T Sigma w) = b_i`.
 
+use std::collections::BTreeMap;
+
 use alfars_risk::{portfolio_variance, portfolio_vol, risk_contributions};
 use nalgebra::{DMatrix, DVector};
 
@@ -462,6 +464,151 @@ pub fn solve_risk_budget(
     })
 }
 
+/// Hierarchical group risk-budget specification (strictly L2-pure; L3 expression-field
+/// variants remain in `alfars-lab::research_opt::RiskBudgetsSpec`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GroupRiskBudgetSpec<'a> {
+    /// Split total risk budget equally across the `K_active` distinct active groups
+    /// (`1 / K_active`), then equally across each group's `n_g` active members.
+    EqualGroup,
+    /// Map group label -> group budget `w_g` (normalizing integer-valued numeric strings
+    /// such as `"1.0"` -> `"1"`), renormalizing over active positive-budget groups and
+    /// splitting equally within each group. Unmapped or zero-budget groups receive `0.0`.
+    GroupMap(&'a BTreeMap<String, f64>),
+}
+
+/// Trim whitespace and canonicalize finite integer-valued float strings (`"1.0"` -> `"1"`).
+pub(crate) fn normalize_group_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(v) = trimmed.parse::<f64>()
+        && v.is_finite()
+        && v.fract() == 0.0
+        && v >= (i64::MIN as f64)
+        && v <= (i64::MAX as f64)
+    {
+        return format!("{}", v as i64);
+    }
+    trimmed.to_string()
+}
+
+/// Convert a row of integer group IDs into canonical `Option<String>` group labels,
+/// resolving string-valued `group_labels` when present and treating unmapped `-1`
+/// sentinel values as `None` (AF-156).
+pub fn group_labels_row_from_ids(
+    group_ids: &[i64],
+    group_labels: Option<&BTreeMap<i64, String>>,
+    group_map: Option<&BTreeMap<String, i64>>,
+) -> Vec<Option<String>> {
+    let has_explicit_neg_one = group_labels.is_some_and(|gl| gl.contains_key(&-1))
+        || group_map.is_some_and(|gm| gm.values().any(|&v| v == -1));
+    group_ids
+        .iter()
+        .map(|&gid| {
+            if let Some(label) = group_labels.and_then(|gl| gl.get(&gid)) {
+                Some(label.clone())
+            } else if gid == -1 && !has_explicit_neg_one {
+                None
+            } else {
+                Some(gid.to_string())
+            }
+        })
+        .collect()
+}
+
+/// Resolve per-asset risk budgets for hierarchical group risk budgeting (AF-156)
+/// over active asset indices `act_idx`.
+///
+/// - `GroupRiskBudgetSpec::EqualGroup`: splits total risk budget equally across the
+///   `K_active` distinct active groups (`1 / K_active` per group), then splits each
+///   group's budget equally across its `n_g` active members (`(1 / K_active) / n_g`).
+/// - `GroupRiskBudgetSpec::GroupMap(map)`: looks up each active group's budget `w_g`
+///   (normalizing integer-valued numeric strings such as `"1.0"` -> `"1"`), renormalizes
+///   across active groups (`w_g / total_w`), and splits equally across each group's `n_g`
+///   active members. Groups with `w_g <= 0`, non-finite, or missing receive `0.0`.
+pub fn resolve_group_risk_budgets(
+    spec: GroupRiskBudgetSpec<'_>,
+    act_idx: &[usize],
+    group_ids_row: &[Option<String>],
+) -> Result<Vec<f64>, FeasibilityError> {
+    match spec {
+        GroupRiskBudgetSpec::EqualGroup => {
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for &i in act_idx {
+                if let Some(Some(label)) = group_ids_row.get(i) {
+                    *counts.entry(label.as_str()).or_insert(0) += 1;
+                }
+            }
+            let k_active = counts.len();
+            if k_active == 0 {
+                return Err(FeasibilityError::Declaration {
+                    reason: "risk_budgets='equal_group': no active eligible assets have a valid group assignment"
+                        .into(),
+                });
+            }
+            let group_share = 1.0 / (k_active as f64);
+            let mut budgets = Vec::with_capacity(act_idx.len());
+            for &i in act_idx {
+                let b = match group_ids_row.get(i).and_then(|opt| opt.as_deref()) {
+                    Some(label) => counts
+                        .get(label)
+                        .copied()
+                        .filter(|&cnt| cnt > 0)
+                        .map_or(0.0, |cnt| group_share / (cnt as f64)),
+                    None => 0.0,
+                };
+                budgets.push(b);
+            }
+            Ok(budgets)
+        }
+        GroupRiskBudgetSpec::GroupMap(map) => {
+            let mut norm_map: BTreeMap<String, f64> = BTreeMap::new();
+            for (k, &v) in map {
+                norm_map.entry(k.clone()).or_insert(v);
+                let nk = normalize_group_key(k);
+                norm_map.entry(nk).or_insert(v);
+            }
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for &i in act_idx {
+                if let Some(Some(label)) = group_ids_row.get(i) {
+                    *counts.entry(label.as_str()).or_insert(0) += 1;
+                }
+            }
+            let mut group_weights: BTreeMap<&str, f64> = BTreeMap::new();
+            let mut total_w = 0.0_f64;
+            for &label in counts.keys() {
+                let w_g = norm_map
+                    .get(label)
+                    .copied()
+                    .or_else(|| norm_map.get(&normalize_group_key(label)).copied())
+                    .unwrap_or(0.0);
+                if w_g.is_finite() && w_g > 0.0 {
+                    group_weights.insert(label, w_g);
+                    total_w += w_g;
+                }
+            }
+            if !total_w.is_finite() || total_w <= 0.0 {
+                return Err(FeasibilityError::Declaration {
+                    reason:
+                        "group_risk_budgets: active eligible groups have zero total risk budget"
+                            .into(),
+                });
+            }
+            let mut budgets = Vec::with_capacity(act_idx.len());
+            for &i in act_idx {
+                let b = match group_ids_row.get(i).and_then(|opt| opt.as_deref()) {
+                    Some(label) => match (group_weights.get(label), counts.get(label)) {
+                        (Some(&w_g), Some(&cnt)) if cnt > 0 => (w_g / total_w) / (cnt as f64),
+                        _ => 0.0,
+                    },
+                    None => 0.0,
+                };
+                budgets.push(b);
+            }
+            Ok(budgets)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,5 +752,88 @@ mod tests {
         assert!(sol.max_budget_error < 1e-7);
         assert!((sol.weights.iter().sum::<f64>() - 1.0).abs() < 1e-12);
         assert!(sol.weights.iter().all(|&w| w >= 0.0));
+    }
+
+    #[test]
+    fn group_risk_budget_normalization_labels_and_resolution() {
+        assert_eq!(normalize_group_key(" 1.0 "), "1");
+        assert_eq!(normalize_group_key("2.00"), "2");
+        assert_eq!(normalize_group_key("-3.0"), "-3");
+        assert_eq!(normalize_group_key(" 1.5 "), "1.5");
+        assert_eq!(normalize_group_key(" Tech "), "Tech");
+
+        // Unmapped -1 sentinel maps to None unless explicitly registered.
+        let unmapped = group_labels_row_from_ids(&[1, -1, 2], None, None);
+        assert_eq!(
+            unmapped,
+            vec![Some("1".to_string()), None, Some("2".to_string())]
+        );
+        let explicit_labels = BTreeMap::from([(-1, "cash".to_string()), (1, "eq".to_string())]);
+        let mapped = group_labels_row_from_ids(&[1, -1, 2], Some(&explicit_labels), None);
+        assert_eq!(
+            mapped,
+            vec![
+                Some("eq".to_string()),
+                Some("cash".to_string()),
+                Some("2".to_string()),
+            ]
+        );
+        let explicit_map = BTreeMap::from([("A".to_string(), -1)]);
+        let mapped_via_map = group_labels_row_from_ids(&[-1, 0], None, Some(&explicit_map));
+        assert_eq!(
+            mapped_via_map,
+            vec![Some("-1".to_string()), Some("0".to_string())]
+        );
+
+        // EqualGroup: 3 in "eq", 1 in "bond", 1 None.
+        let labels = vec![
+            Some("eq".to_string()),
+            Some("eq".to_string()),
+            Some("eq".to_string()),
+            Some("bond".to_string()),
+            None,
+        ];
+        let b_eq =
+            resolve_group_risk_budgets(GroupRiskBudgetSpec::EqualGroup, &[0, 1, 2, 3, 4], &labels)
+                .unwrap();
+        assert!((b_eq[0] - 1.0 / 6.0).abs() < 1e-12);
+        assert!((b_eq[1] - 1.0 / 6.0).abs() < 1e-12);
+        assert!((b_eq[2] - 1.0 / 6.0).abs() < 1e-12);
+        assert!((b_eq[3] - 0.5).abs() < 1e-12);
+        assert_eq!(b_eq[4], 0.0);
+
+        // GroupMap: numeric string normalization ("1.0" -> "1") + dynamic active renormalization.
+        let map = BTreeMap::from([
+            ("1.0".to_string(), 0.4),
+            ("2".to_string(), 0.4),
+            ("3".to_string(), 0.2),
+        ]);
+        let num_labels = group_labels_row_from_ids(&[1, 1, 2, -1], None, None);
+        let b_gm = resolve_group_risk_budgets(
+            GroupRiskBudgetSpec::GroupMap(&map),
+            &[0, 1, 2, 3],
+            &num_labels,
+        )
+        .unwrap();
+        assert!((b_gm[0] - 0.25).abs() < 1e-12);
+        assert!((b_gm[1] - 0.25).abs() < 1e-12);
+        assert!((b_gm[2] - 0.50).abs() < 1e-12);
+        assert_eq!(b_gm[3], 0.0);
+
+        // Fail closed when no valid active group or zero active total budget.
+        let all_none = vec![None, None];
+        assert!(matches!(
+            resolve_group_risk_budgets(GroupRiskBudgetSpec::EqualGroup, &[0, 1], &all_none),
+            Err(FeasibilityError::Declaration { .. })
+        ));
+        let zero_map = BTreeMap::from([("1".to_string(), 0.0), ("2".to_string(), -0.5)]);
+        assert!(matches!(
+            resolve_group_risk_budgets(
+                GroupRiskBudgetSpec::GroupMap(&zero_map),
+                &[0, 1, 2],
+                &num_labels,
+            ),
+            Err(FeasibilityError::Declaration { .. })
+        ));
     }
 }

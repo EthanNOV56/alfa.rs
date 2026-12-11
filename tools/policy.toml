@@ -208,6 +208,8 @@ time = ["alfars-cli"]
     "StyleModelPreset",
 ]
 "crates/alfars-book/src/legacy" = [
+    "AlphaTransform",
+    "AssetBoxInputs",
     "Book",
     "BookId",
     "BookSource",
@@ -215,12 +217,18 @@ time = ["alfars-cli"]
     "ConstraintDeclId",
     "ConstraintSource",
     "ConstraintViolation",
+    "DisqualifiedPolicy",
     "FeasibilityError",
+    "GroupRiskBudgetSpec",
+    "HeuristicWeights",
     "KktSolveParams",
     "LongOnlyControlOutput",
     "LongOnlyControls",
     "NumericalQualityMarkers",
+    "PortfolioMode",
+    "PreparedSection",
     "ProjectedLongOnlyControlInput",
+    "RebalanceHysteresisInput",
     "RelaxEvent",
     "RelaxStep",
     "ResearchQpCovariance",
@@ -228,6 +236,9 @@ time = ["alfars-cli"]
     "ResearchQpProblem",
     "ResearchQpSolution",
     "RiskBudgetSolution",
+    "SectionPrepInput",
+    "SignalAllocation",
+    "SignalMatrixView",
     "SolveStatus",
 ]
 

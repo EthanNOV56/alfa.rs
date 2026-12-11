@@ -145,14 +145,14 @@ impl PyBookSpec {
         let mut extras = alfars_lab::research_opt::ResearchOptExtras::default();
         let solver_val =
             alfars_lab::research_opt::ResearchOptSolver::parse(solver).map_err(opt_spec_err)?;
-        let mode_val =
-            alfars_lab::research_opt::ResearchOptMode::parse(mode).map_err(opt_spec_err)?;
-        let alpha_val = alfars_lab::research_opt::ResearchAlphaTransform::parse(alpha_transform)
-            .map_err(opt_spec_err)?;
+        let mode_val = alfars_book::prep::PortfolioMode::parse(mode)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let alpha_val = alfars_book::prep::AlphaTransform::parse(alpha_transform)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let cov_val =
             alfars_lab::research_opt::ResearchCovModel::parse(covariance).map_err(opt_spec_err)?;
-        let disq_val = alfars_lab::research_opt::DisqualifiedPolicy::parse(disqualified_policy)
-            .map_err(opt_spec_err)?;
+        let disq_val = alfars_book::prep::DisqualifiedPolicy::parse(disqualified_policy)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
         let mask_expr = match mask {
             None => None,
