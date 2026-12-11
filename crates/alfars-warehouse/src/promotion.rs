@@ -11,10 +11,10 @@ use alfars_contracts::governance::artifact_closure::{
 use alfars_persistence::{Checkpoint, CheckpointStore, PersistenceError};
 use serde::{Deserialize, Serialize};
 
-use crate::storage::FactorWarehouseStore;
+use crate::store::FactorWarehouseStore;
 
 /// L1 control-plane checkpoint key prefix for promoted immutable closures.
-pub const PROMOTED_CLOSURE_KEY_PREFIX: &str = "artifact-closure/v1/";
+const PROMOTED_CLOSURE_KEY_PREFIX: &str = "artifact-closure/v1/";
 
 /// Canonical L1 checkpoint key for an immutable promoted [`ArtifactClosure`].
 pub fn closure_persistence_key(closure_id: &ArtifactClosureId) -> String {

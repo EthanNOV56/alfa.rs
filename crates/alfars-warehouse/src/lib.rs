@@ -1,10 +1,11 @@
-//! Durable Factor Warehouse vertical slice (L3):
+//! Durable Factor Warehouse passive research artifact registry plane (L3 Depth-1).
 //!
-//! Consolidates the storage engine (`storage`), Phase Two family/cohort/OOS/
-//! similarity statistics (`diag`), blob retention sweep (`retention`), and
-//! `audit`-signed `ArtifactClosure` promotion (`promotion`) behind a single
-//! cohesive L3 crate with zero direct `datafusion`/`tokio` dependencies and
-//! physical Research (`ResearchRw`) / Production (`ProductionRo`) isolation.
+//! Strictly acyclic core module DAG (`types`, `fs_adapter`, `parquet_io`,
+//! `query_index`, `store`, `checkpoint`, `promotion`, `retention`) plus
+//! policy-quarantined `legacy::{execution_storage, w2_diag}` (`["alfars-lab"]`
+//! allowlist only). Zero direct `datafusion`/`tokio`/`reqwest`, zero `sha2`,
+//! zero `parking_lot`, physical Research (`ResearchRw`) / Production
+//! (`ProductionRo`) isolation.
 //!
 //! Factor and hypothesis-family lifecycle decision ledgers & deterministic replay
 //! are owned by L3 Depth-0 `alfars-audit::factor_decision` (ADR-017).
@@ -12,19 +13,47 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic))]
 
-pub mod diag;
+pub mod checkpoint;
+pub(crate) mod fs_adapter;
+pub mod legacy;
+pub(crate) mod parquet_io;
 pub mod promotion;
+pub(crate) mod query_index;
 pub mod retention;
-pub mod storage;
+pub mod store;
+pub mod types;
 
+pub use alfars_contracts::domain_ids::diag::{
+    CohortId, FamilyPolicyId, HypothesisAttemptId, HypothesisFamilyId, MultipleTestingSnapshotId,
+    OutOfSampleLedgerEntryId,
+};
+pub use alfars_contracts::domain_ids::warehouse::{
+    CanonicalFactorValueInput, CanonicalMissingReason, FactorValueContentId, FactorValueId,
+    PerformanceSnapshotId, WarehouseArtifactId, WarehouseBatchId, WarehouseForeignId,
+};
 pub use alfars_contracts::governance::artifact_closure::{
-    ARTIFACT_CLOSURE_FORMAT_VERSION, ArtifactClosure, ArtifactClosureId, ArtifactClosureIdInputs,
-    ArtifactClosureInput, ArtifactKind, ClosureError, PromotionBinding, PromotionReceipt,
-    WarehouseMode,
+    ArtifactClosure, ArtifactClosureId, ArtifactClosureInput, ArtifactKind, ClosureError,
+    PromotionBinding, PromotionReceipt, WarehouseMode,
 };
-pub use diag::*;
-pub use promotion::{
-    PROMOTED_CLOSURE_KEY_PREFIX, admit_promoted_closure, closure_persistence_key, promote_closure,
-};
+pub use checkpoint::{WarehouseCheckpoint, WarehouseCheckpointLease};
+pub use parquet_io::WarehouseArtifactReader;
+pub use promotion::{admit_promoted_closure, closure_persistence_key, promote_closure};
 pub use retention::{BlobRetentionPolicy, ResearchBlobPin, WarehouseBlobSweepOutcome};
-pub use storage::*;
+pub use store::{
+    FactorWarehouseStore, FactorWarehouseView, PreparedArtifact, PreparedWarehouseBatch,
+    WarehouseAuthorityLease, WarehouseOrphanAuditSession,
+};
+pub use types::{
+    ARTIFACT_CHUNK_BYTES, ARTIFACT_STORAGE_FORMAT, ArtifactWriteContext,
+    AttemptNonEvaluationReason, AttemptPValue, CanonicalArtifactEncoder, FactorValueManifest,
+    FactorWarehouseConfig, FalseDiscoveryRateMethod, FamilyQueryIndexCursor, FamilyQueryIndexEntry,
+    FamilyQueryIndexKind, FamilyQueryIndexNode, FamilyQueryIndexPage, FamilyQueryIndexValue,
+    MultipleTestingTrigger, NamespaceHeadRecord, OutOfSampleVerdict, PerformanceSnapshot,
+    PowerNotEvaluatedReason, PowerStatus, PreparedFamilyProjectionDelta, StablePanelVersion,
+    WAREHOUSE_FORMAT_VERSION, WarehouseArtifactChunk, WarehouseArtifactManifest, WarehouseBatch,
+    WarehouseBatchCommit, WarehouseBatchDraft, WarehouseBatchTrigger, WarehouseCursor,
+    WarehouseDependencyEdge, WarehouseEntityKind, WarehouseOrphanAuditPage,
+    WarehouseOrphanBatchEntry, WarehouseOrphanBatchState, WarehouseOrphanObjectEntry,
+    WarehouseOrphanObjectKind, WarehousePage, WarehousePayloadRef, WarehouseQuery,
+    WarehouseQueryRoots, WarehouseRow, warehouse_id_error,
+};

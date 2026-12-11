@@ -9,10 +9,15 @@ use alfars_contracts::domain_ids::expr::{
 };
 use alfars_core::time::DateRange;
 use alfars_expr::legacy::registry::GateEvidence;
+use alfars_warehouse::legacy::w2_diag::{
+    ExactDuplicateBasis, FactorCohort, FactorEffectCaliber, FactorFamily, FactorFamilyAlias,
+    FactorFamilyPolicy, SimilarityValuePanel, W2CohortResourcePlanInput, W2PolicyResourcePlanInput,
+    W2PotentialCandidateResourceInput,
+};
 use alfars_warehouse::{
-    AttemptPValue, CohortId, ExactDuplicateBasis, FactorValueId, FalseDiscoveryRateMethod,
-    FamilyPolicyId, HypothesisAttemptId, HypothesisFamilyId, MultipleTestingTrigger,
-    OutOfSampleVerdict, PerformanceSnapshotId, PowerStatus, WarehouseBatchId,
+    AttemptPValue, CohortId, FactorValueId, FalseDiscoveryRateMethod, FamilyPolicyId,
+    HypothesisAttemptId, HypothesisFamilyId, MultipleTestingTrigger, OutOfSampleVerdict,
+    PerformanceSnapshotId, PowerStatus, WarehouseBatchId,
 };
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -978,9 +983,9 @@ pub enum FactorBatchOperation {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactorBatchSpec {
-    pub family: alfars_warehouse::FactorFamily,
-    pub family_alias: alfars_warehouse::FactorFamilyAlias,
-    pub policy: alfars_warehouse::FactorFamilyPolicy,
+    pub family: FactorFamily,
+    pub family_alias: FactorFamilyAlias,
+    pub policy: FactorFamilyPolicy,
     pub operation: FactorBatchOperation,
     pub actor: String,
     pub reason: String,
@@ -1394,7 +1399,7 @@ pub(super) struct PhaseOneProduct {
     pub report: Arc<alfars_diag::legacy::factor_evidence::StrictFactorTestReport>,
     pub binding: Arc<alfars_diag::legacy::factor_evidence::StrictFactorTestBinding>,
     pub phase_one: super::factor_warehouse::PreparedPhaseOneArtifacts,
-    pub value: Arc<alfars_warehouse::SimilarityValuePanel>,
+    pub value: Arc<SimilarityValuePanel>,
 }
 
 pub(super) enum PhaseOneOutcome {
@@ -1989,7 +1994,7 @@ impl super::AlfarsLab {
         request: &FactorBatchTestRequest,
         submitted_at: u64,
         submission_id: &str,
-    ) -> Result<alfars_warehouse::FactorCohort, super::LabError> {
+    ) -> Result<FactorCohort, super::LabError> {
         request.validate()?;
         let store = self
             .factor_warehouse
@@ -2017,11 +2022,11 @@ impl super::AlfarsLab {
             }
             scope = Some(current);
         }
-        let family = alfars_warehouse::FactorFamily::derive(
+        let family = FactorFamily::derive(
             store.config().research_namespace.clone(),
             scope.ok_or_else(|| profile_error("empty frozen roster"))?,
             alfars_diag::legacy::factor_evidence::LabelCaliber::SameDateCloseOverExRightPrevClose,
-            alfars_warehouse::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
+            FactorEffectCaliber::PositiveMeanHoldoutRankIc,
         )
         .map_err(|e| profile_error(format!("family: {e:?}")))?;
         let _lease = self.guard_onboarding_family(&family.id)?;
@@ -2052,7 +2057,7 @@ impl super::AlfarsLab {
             )
         } else {
             (
-                alfars_warehouse::FactorFamilyPolicy::initial(
+                FactorFamilyPolicy::initial(
                     family.id.clone(),
                     request.fdr_method,
                     request.fdr_alpha,
@@ -2072,7 +2077,7 @@ impl super::AlfarsLab {
             research.generation()
         ))
         .to_string();
-        alfars_warehouse::FactorCohort::freeze(
+        FactorCohort::freeze(
             &family,
             &policy,
             candidate_ids.into_iter().collect(),
@@ -2099,7 +2104,7 @@ impl super::AlfarsLab {
     pub(super) fn run_factor_batch_with_frozen_cohort(
         &mut self,
         inputs: &[String],
-        frozen: Option<&alfars_warehouse::FactorCohort>,
+        frozen: Option<&FactorCohort>,
     ) -> Result<super::scheduler::TaskOutcome, super::LabError> {
         if inputs.len() != 3 {
             return Err(profile_error(
@@ -2173,11 +2178,11 @@ impl super::AlfarsLab {
                 let scope = release
                     .research_scope_id(&alfars_expr::OperatorRegistry::platform())
                     .map_err(|error| profile_error(format!("research scope invalid: {error:?}")))?;
-                let family = alfars_warehouse::FactorFamily::derive(
+                let family = FactorFamily::derive(
                     store.config().research_namespace.clone(),
                     scope,
                     alfars_diag::legacy::factor_evidence::LabelCaliber::SameDateCloseOverExRightPrevClose,
-                    alfars_warehouse::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
+                    FactorEffectCaliber::PositiveMeanHoldoutRankIc,
                 )
                 .map_err(|error| profile_error(format!("factor family invalid: {error:?}")))?;
                 family_lease = Some(self.guard_onboarding_family(&family.id)?);
@@ -2226,11 +2231,11 @@ impl super::AlfarsLab {
                 "factor batch test-declaration mismatch: first={first_test_declaration}, mismatches={mismatched_test_declarations:?}"
             )));
         }
-        let family = alfars_warehouse::FactorFamily::derive(
+        let family = FactorFamily::derive(
             store.config().research_namespace.clone(),
             research_scope,
             products[0].report.label_caliber,
-            alfars_warehouse::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
+            FactorEffectCaliber::PositiveMeanHoldoutRankIc,
         )
         .map_err(|error| profile_error(format!("factor family invalid: {error:?}")))?;
         let history = super::factor_warehouse::replay_w3_decision_history(&store, &family.id)?;
@@ -2273,7 +2278,7 @@ impl super::AlfarsLab {
                 )
             }
             None => (
-                alfars_warehouse::FactorFamilyAlias::derive(
+                FactorFamilyAlias::derive(
                     family.id.clone(),
                     request.family.clone(),
                     profile.family_description.clone(),
@@ -2283,7 +2288,7 @@ impl super::AlfarsLab {
                 .map_err(|error| {
                     profile_error(format!("factor family alias invalid: {error:?}"))
                 })?,
-                alfars_warehouse::FactorFamilyPolicy::initial(
+                FactorFamilyPolicy::initial(
                     family.id.clone(),
                     request.fdr_method,
                     request.fdr_alpha,
@@ -2297,7 +2302,7 @@ impl super::AlfarsLab {
                 1,
             ),
         };
-        let cohort = alfars_warehouse::FactorCohort::freeze(
+        let cohort = FactorCohort::freeze(
             &family,
             &policy,
             products
@@ -2337,18 +2342,16 @@ impl super::AlfarsLab {
             phase_one.push(product.phase_one);
         }
         let potential = (0..candidates.len())
-            .map(
-                |index| alfars_warehouse::W2PotentialCandidateResourceInput {
-                    candidate: &candidates[index],
-                    release: &releases[index],
-                    value_content_id: &values[index].value_content_id,
-                    report: &reports[index],
-                    binding: &bindings[index],
-                    value: &values[index],
-                },
-            )
+            .map(|index| W2PotentialCandidateResourceInput {
+                candidate: &candidates[index],
+                release: &releases[index],
+                value_content_id: &values[index].value_content_id,
+                report: &reports[index],
+                binding: &bindings[index],
+                value: &values[index],
+            })
             .collect::<Vec<_>>();
-        let w2_input = alfars_warehouse::W2CohortResourcePlanInput {
+        let w2_input = W2CohortResourcePlanInput {
             family: &family,
             family_alias: &family_alias,
             policy: &policy,
@@ -2412,7 +2415,7 @@ impl super::AlfarsLab {
                 "factor policy revision family does not match the committed namespace family",
             ));
         }
-        let revised_policy = alfars_warehouse::FactorFamilyPolicy::revise(
+        let revised_policy = FactorFamilyPolicy::revise(
             &current.policy,
             request.fdr_method,
             request.fdr_alpha,
@@ -2425,7 +2428,7 @@ impl super::AlfarsLab {
             attempted_at_micros: submitted_at_micros,
             code_git_hash: alfars_core::provenance::git_hash().to_string(),
         };
-        let input = alfars_warehouse::W2PolicyResourcePlanInput {
+        let input = W2PolicyResourcePlanInput {
             family: &current.family,
             family_alias: &current.family_alias,
             prior_policy: &current.policy,

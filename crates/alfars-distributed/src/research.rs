@@ -1210,7 +1210,88 @@ pub struct DistributedResearchCoordinator {
     #[cfg(test)]
     pub benchmark_blob_transfers_inflight:
         BTreeMap<(ResearchTaskId, String), (ResearchWorkerId, u64, u64)>,
-    pub authority: alfars_warehouse::FactorWarehouseCoordinatorAuthority,
+    pub authority: FactorWarehouseCoordinatorAuthority,
+}
+
+/// Distributed single-coordinator exclusive authority lease binding a
+/// `ResearchRw` [`alfars_warehouse::FactorWarehouseStore`] to its local journal
+/// and transfer store (relocated from `alfars-warehouse` in ADR-018 Stage 1a).
+pub struct FactorWarehouseCoordinatorAuthority {
+    _lease: alfars_warehouse::WarehouseAuthorityLease,
+    binding: ResearchCoordinatorAuthorityBinding,
+}
+
+impl FactorWarehouseCoordinatorAuthority {
+    #[cfg(target_os = "linux")]
+    pub fn open(
+        warehouse: &alfars_warehouse::FactorWarehouseStore,
+        binding: &ResearchCoordinatorAuthorityBinding,
+        journal: &ResearchLocalPersistenceStore,
+        transfer: &ResearchTransferStore,
+    ) -> Result<Self, PersistenceError> {
+        binding.validate()?;
+        let expected =
+            ResearchCoordinatorAuthorityBinding::new(ResearchCoordinatorAuthorityBindingInput {
+                journal_root: journal.root(),
+                journal_schema: journal.schema(),
+                warehouse_format_version: warehouse.config().format_version,
+                warehouse_research_namespace: &warehouse.config().research_namespace,
+                warehouse_root: &warehouse.config().root,
+                transfer_root: transfer.root(),
+                credential_set_fingerprint: binding.credential_set_fingerprint.clone(),
+                worker_policy_fingerprint: binding.worker_policy_fingerprint.clone(),
+            })?;
+        if &expected != binding {
+            return Err(PersistenceError::AuthorityBindingMismatch(
+                "binding roots or warehouse identity differ".into(),
+            ));
+        }
+        let bytes = serde_json::to_vec(binding).map_err(|error| {
+            PersistenceError::Internal(format!("authority binding encode failed: {error}"))
+        })?;
+        let checkpoints = CheckpointStore::from_research_local(journal);
+        let owner_key = Checkpoint::new("distributed-research.authority-binding.v1");
+        let journal_exists = std::cell::Cell::new(false);
+        let lease = warehouse.open_authority_lease(
+            &bytes,
+            |marker_exists| {
+                let journal_owner = match checkpoints.load(&owner_key) {
+                    Ok(stored) => Some(stored),
+                    Err(PersistenceError::NotFound) => None,
+                    Err(error) => return Err(error),
+                };
+                if journal_owner
+                    .as_ref()
+                    .is_some_and(|stored| stored.as_slice() != bytes.as_slice())
+                {
+                    return Err(PersistenceError::AuthorityBindingMismatch(
+                        "journal authority owner contains a different binding".into(),
+                    ));
+                }
+                journal_exists.set(journal_owner.is_some());
+                if !marker_exists && journal_exists.get() {
+                    return Err(PersistenceError::AuthorityBindingMismatch(
+                        "journal authority owner exists without warehouse marker".into(),
+                    ));
+                }
+                Ok(())
+            },
+            || {
+                if !journal_exists.get() {
+                    checkpoints.insert_if_absent_exact(&owner_key, &bytes)?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Self {
+            _lease: lease,
+            binding: binding.clone(),
+        })
+    }
+
+    pub fn binding(&self) -> &ResearchCoordinatorAuthorityBinding {
+        &self.binding
+    }
 }
 
 #[cfg(test)]
@@ -1548,9 +1629,13 @@ impl DistributedResearchCoordinator {
                 worker_policy_fingerprint: worker_policy.deterministic_fingerprint.clone(),
             })
             .map_err(distributed_persistence_error)?;
-        let authority = warehouse
-            .open_coordinator_authority(&binding, &journal_store, &transfer_store)
-            .map_err(distributed_persistence_error)?;
+        let authority = FactorWarehouseCoordinatorAuthority::open(
+            warehouse,
+            &binding,
+            &journal_store,
+            &transfer_store,
+        )
+        .map_err(distributed_persistence_error)?;
         let checkpoints = CheckpointStore::from_research_local(&journal_store);
         let mut journal =
             match checkpoints.load(&Checkpoint::new("distributed-research.journal.v1")) {
@@ -7842,10 +7927,13 @@ mod tests {
         )
         .unwrap();
         let transfer = ResearchTransferStore::open(&fixture.launch.transfer_config()).unwrap();
-        let reopened = fixture
-            .warehouse
-            .open_coordinator_authority(&binding, &journal, &transfer)
-            .unwrap();
+        let reopened = FactorWarehouseCoordinatorAuthority::open(
+            &fixture.warehouse,
+            &binding,
+            &journal,
+            &transfer,
+        )
+        .unwrap();
         drop(reopened);
         let family =
             alfars_warehouse::WarehouseForeignId::parse("f".repeat(64)).expect("valid family id"); // policy: allow-expect

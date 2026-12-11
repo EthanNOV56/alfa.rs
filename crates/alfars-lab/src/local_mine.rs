@@ -405,7 +405,7 @@ struct FrozenAdmission {
     format_version: u16,
     workflow_id: MineWorkflowId,
     request: FactorBatchTestRequest,
-    cohort: alfars_warehouse::FactorCohort,
+    cohort: alfars_warehouse::legacy::w2_diag::FactorCohort,
 }
 
 /// Each object is bounded, immutable and reached only through a verified

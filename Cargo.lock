@@ -444,13 +444,10 @@ dependencies = [
  "alfars-persistence",
  "arrow",
  "bytes",
- "parking_lot",
  "parquet",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
- "toml",
  "uuid",
 ]
 

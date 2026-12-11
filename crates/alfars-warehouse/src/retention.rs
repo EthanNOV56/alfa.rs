@@ -4,9 +4,9 @@
 //! Strict Policy vs. Mechanism separation:
 //! - **L3 (`alfars-warehouse::retention`) — Mark / Policy**: Computes the exact
 //!   reachable SHA-256 digest set from promoted production [`ArtifactClosure`]s,
-//!   [`PromotionReceipt`]s, named research baseline pins ([`ResearchBlobPin`]),
-//!   and explicit digest pins, validating every closure and digest fail-closed
-//!   before authorizing any reclamation.
+//!   named research baseline pins ([`ResearchBlobPin`]), and explicit digest
+//!   pins, validating every closure and digest fail-closed before authorizing
+//!   any reclamation.
 //! - **L1 (`alfars_persistence::blob::BlobStore::sweep_unreferenced`) — Sweep / Mechanism**:
 //!   Executes descriptor-anchored, two-phase no-follow physical reclamation over
 //!   `<root>/blobs/sha256/` without embedding any retention policy in L1 and
@@ -14,14 +14,12 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use alfars_contracts::governance::artifact_closure::{
-    ArtifactClosure, PromotionReceipt, WarehouseMode,
-};
+use alfars_contracts::governance::artifact_closure::{ArtifactClosure, WarehouseMode};
 use alfars_core::ids::is_valid_sha256_hex;
 use alfars_persistence::PersistenceError;
 use alfars_persistence::blob::{BlobStore, BlobSweepReport};
 
-use crate::storage::FactorWarehouseStore;
+use crate::store::FactorWarehouseStore;
 
 /// Named research-side pin retaining a content-addressed SHA-256 blob across sweeps.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -56,12 +54,11 @@ pub struct WarehouseBlobSweepOutcome {
 }
 
 /// Declarative L3 blob retention policy computing reachable CAS digests from
-/// promoted production closures, promotion receipts, research pins, and explicit
-/// digests before delegating physical deletion to L1 [`BlobStore::sweep_unreferenced`].
+/// promoted production closures, research pins, and explicit digests before
+/// delegating physical deletion to L1 [`BlobStore::sweep_unreferenced`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BlobRetentionPolicy {
     production_closures: Vec<ArtifactClosure>,
-    promotion_receipts: Vec<PromotionReceipt>,
     research_pins: Vec<ResearchBlobPin>,
     explicit_digests: BTreeSet<String>,
 }
@@ -81,13 +78,6 @@ impl BlobRetentionPolicy {
         self
     }
 
-    /// Retains all digests referenced by a [`PromotionReceipt`].
-    #[must_use]
-    pub fn with_promotion_receipt(mut self, receipt: PromotionReceipt) -> Self {
-        self.promotion_receipts.push(receipt);
-        self
-    }
-
     /// Retains a named research baseline pin.
     #[must_use]
     pub fn with_research_pin(mut self, pin: ResearchBlobPin) -> Self {
@@ -102,7 +92,7 @@ impl BlobRetentionPolicy {
         self
     }
 
-    /// Executes the L3 **Mark** phase: validates every retained closure, receipt,
+    /// Executes the L3 **Mark** phase: validates every retained closure,
     /// research pin, and explicit digest fail-closed and returns the complete
     /// reachable SHA-256 digest set.
     pub fn compute_reachable_digests(&self) -> Result<HashSet<String>, PersistenceError> {
@@ -117,17 +107,6 @@ impl BlobRetentionPolicy {
             })?;
             reachable.insert(closure.payload_sha256.clone());
             reachable.insert(closure.id.as_str().to_owned());
-        }
-
-        for receipt in &self.promotion_receipts {
-            receipt.binding().validate().map_err(|err| {
-                PersistenceError::Integrity(format!(
-                    "retention policy rejected invalid promotion receipt {}: {err}",
-                    receipt.closure_id
-                ))
-            })?;
-            reachable.insert(receipt.payload_sha256.clone());
-            reachable.insert(receipt.closure_id.as_str().to_owned());
         }
 
         for pin in &self.research_pins {

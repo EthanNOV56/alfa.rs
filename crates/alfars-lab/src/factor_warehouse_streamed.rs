@@ -1,17 +1,18 @@
 //! CR-115 checkpoint transport for the existing Phase One owner validators.
 use super::*;
-use alfars_warehouse::{
+use alfars_warehouse::WarehouseCheckpoint;
+use alfars_warehouse::legacy::w2_diag::{
     StreamedSimilarityInput, W2CompactCandidate, W2CompactPeer, W2PhaseOneLoader,
-    W2StreamedCohortResourcePlanInput, WarehouseCheckpoint, compact_w2_candidate, compact_w2_peer,
-    derive_streamed_holdout_attempt, measure_streamed_factor_similarity,
+    W2PotentialCandidateResourceInput, W2StreamedCohortResourcePlanInput, compact_w2_candidate,
+    compact_w2_peer, derive_streamed_holdout_attempt, measure_streamed_factor_similarity,
     plan_streamed_w2_cohort_resources, replay_streamed_holdout_from_committed_bound,
-    test_streamed_factor_cohort,
+    replay_streamed_incomplete_holdout, test_streamed_factor_cohort, w2_prior_ledger_live_bytes,
 };
 
 pub(super) struct CohortPublicationCandidate {
     pub(super) candidate: FactorCandidate,
     pub(super) release: FactorReleaseInput,
-    pub(super) value: alfars_warehouse::W2CandidateResourceBound,
+    pub(super) value: W2CandidateResourceBound,
 }
 
 pub(super) struct CohortPublicationInput<'a> {
@@ -926,7 +927,7 @@ pub fn finalization_grants(
     .into_iter()
     .try_fold(0_u64, u64::checked_add)
     .ok_or_else(finalization_limit)?;
-    let w2_prior = alfars_warehouse::w2_prior_ledger_live_bytes(attempts, links, out_of_sample)
+    let w2_prior = w2_prior_ledger_live_bytes(attempts, links, out_of_sample)
         .map_err(|e| diag_error("W2 retained ledger allocation", e))?;
     // W2 already charges logical prior owners. Keep the codec/capacity
     // remainder outside it, rather than losing slack or charging it twice.
@@ -960,8 +961,8 @@ fn factor_library_onboarding_finalization_empty_history() {
     let oos = Vec::new();
     let grant = |total| finalization_grants(total, 0, &history, &attempts, &links, &oos);
     let first = grant(1024).expect("empty prior ledgers fit a small grant");
-    let charged_by_w2 = alfars_warehouse::w2_prior_ledger_live_bytes(&attempts, &links, &oos)
-        .expect("empty ledger bytes"); // policy: allow-expect
+    let charged_by_w2 =
+        w2_prior_ledger_live_bytes(&attempts, &links, &oos).expect("empty ledger bytes"); // policy: allow-expect
     assert_eq!(
         first.statistical_bytes - first.checkpoint_bytes,
         charged_by_w2
@@ -1028,7 +1029,7 @@ pub fn reopen_checkpoint_cohort(
             let compact = compact_w2_candidate(
                 family,
                 ordinal,
-                &alfars_warehouse::W2PotentialCandidateResourceInput {
+                &W2PotentialCandidateResourceInput {
                     candidate: &reopened.candidate,
                     release: &reopened.release,
                     value_content_id: &reopened.owner.value_manifest.content_id,
@@ -1367,13 +1368,9 @@ pub(super) fn recompute_streamed_committed_cohort(
                     .map_err(|e| diag_error("replay incomplete alias", e))?;
             } else {
                 completions.push(
-                    alfars_warehouse::replay_streamed_incomplete_holdout(
-                        execution,
-                        owner,
-                        loader_bytes,
-                    )
-                    .map_err(|e| diag_error("replay incomplete holdout", e))?
-                    .completion,
+                    replay_streamed_incomplete_holdout(execution, owner, loader_bytes)
+                        .map_err(|e| diag_error("replay incomplete holdout", e))?
+                        .completion,
                 );
             }
             continue;
@@ -1455,7 +1452,7 @@ pub(super) fn recompute_streamed_committed_cohort(
             .map_err(|e| diag_error("replay similarity skip", e))?;
         None
     } else {
-        let alfars_warehouse::W2ResourceTrigger::Cohort {
+        let W2ResourceTrigger::Cohort {
             reference_window,
             inference_declaration,
             ..
@@ -2041,7 +2038,7 @@ pub fn factor_library_onboarding_real_checkpoint_restart(
     let compact = compact_w2_candidate(
         input.family,
         0,
-        &alfars_warehouse::W2PotentialCandidateResourceInput {
+        &W2PotentialCandidateResourceInput {
             candidate: &reopened.candidate,
             release: &reopened.release,
             value_content_id: &reopened.owner.value_manifest.content_id,
@@ -2162,7 +2159,7 @@ pub fn factor_library_onboarding_real_checkpoint_restart(
     let prior_bytes = retained_vec_bytes(&previous.attempts).unwrap()
         + retained_vec_bytes(&previous.links).unwrap()
         + retained_vec_bytes(&previous.out_of_sample_entries).unwrap();
-    let w2_prior = alfars_warehouse::w2_prior_ledger_live_bytes(
+    let w2_prior = w2_prior_ledger_live_bytes(
         &previous.attempts,
         &previous.links,
         &previous.out_of_sample_entries,

@@ -3295,15 +3295,24 @@ mod q1_record_tests {
     }
 }
 
-impl alfars_warehouse::W2FactorValueView for FactorValueRecord {
+impl alfars_warehouse::legacy::w2_diag::W2FactorValueView for FactorValueRecord {
     fn stable_release_id(&self) -> Option<&str> {
         FactorValueRecord::stable_release_id(self)
     }
     fn deterministic_fingerprint(&self) -> &str {
         FactorValueRecord::deterministic_fingerprint(self)
     }
-    fn stable_input_version(&self) -> &alfars_data::legacy::research::StablePanelVersion {
-        FactorValueRecord::stable_input_version(self)
+    fn matches_label_calendar(
+        &self,
+        label: &alfars_diag::legacy::factor_evidence::FactorLabelEvidence,
+    ) -> bool {
+        FactorValueRecord::stable_input_version(self).calendar
+            == label.source_input_version.calendar
+    }
+    fn calendar_content_fingerprint(&self) -> &str {
+        &FactorValueRecord::stable_input_version(self)
+            .calendar
+            .content_fingerprint
     }
     fn lag_sessions(&self) -> u8 {
         FactorValueRecord::lag_sessions(self)
@@ -3325,7 +3334,7 @@ impl alfars_warehouse::W2FactorValueView for FactorValueRecord {
     }
 }
 
-impl alfars_warehouse::W2BacktestDeclarationView for FactorBacktestSpec {
+impl alfars_warehouse::legacy::w2_diag::W2BacktestDeclarationView for FactorBacktestSpec {
     fn validate_declaration(&self) -> Result<(), alfars_diag::DiagError> {
         self.validate()
             .map(|_| ())

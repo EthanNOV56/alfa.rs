@@ -1,45 +1,62 @@
-//! Immutable Phase Two family statistics (CR-074 W2).
+//! Immutable Phase Two family statistics (CR-074 W2 — policy-quarantined
+//! `allowlist = ["alfars-lab"]`).
 //!
-//! This module is deliberately measurement-only.  It consumes owner-valid
-//! Phase One evidence and produces stable family, attempt, multiple-testing,
-//! power, OOS, and similarity records.  It does not mutate Expr, Audit, Lab,
-//! or Persistence and cannot admit a factor.
+//! Confines 100% of `alfars_expr::legacy::factor_warehouse`,
+//! `alfars_diag::legacy::factor_evidence`, and `alfars_data::PanelWire` usage.
+//! Zero legacy `alfars-data` research imports; zero `sha2` (uses L0a `Sha256Sink`).
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Write;
 use std::sync::Arc;
 
-use serde::ser::SerializeSeq;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
-use crate::storage::{
-    FactorValueContentId, FactorValueId, PerformanceSnapshotId, PreparedArtifact,
-    WarehouseArtifactId,
+use alfars_contracts::domain_ids::diag::{
+    CohortAttemptLinkId, CohortId, FamilyAliasId, FamilyPolicyId, HypothesisAttemptId,
+    HypothesisFamilyId, MultipleTestingSnapshotId, OutOfSampleLedgerEntryId, SimilaritySnapshotId,
+    W2StatisticalRunId,
 };
 use alfars_contracts::domain_ids::expr::{
     FactorCandidateId, FactorDefinitionId, FactorEvaluationId, FactorReleaseId,
     FactorResearchScopeId,
 };
+use alfars_contracts::domain_ids::warehouse::{
+    FactorValueContentId, FactorValueId, PerformanceSnapshotId, WarehouseArtifactId,
+};
+use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, TradingDate};
-use alfars_expr::legacy::factor_warehouse::{FactorCandidate, FactorReleaseInput};
-
 use alfars_diag::DiagError;
 use alfars_diag::legacy::factor_evidence::{
     ChronologicalValidation, DatedRankIc, DatedRankIcState, EvidenceNotApplicableReason,
     EvidenceState, FactorLabelEvidence, InferenceDeclaration, InferenceEvidence, LabelCaliber,
-    LabelMissingReason, StrictFactorTestBinding, StrictFactorTestReport,
+    LabelMissingReason, LabelPanel, StrictFactorTestBinding, StrictFactorTestReport,
     factor_rank_ic_measurements, hac_inference,
+};
+use alfars_expr::legacy::factor_warehouse::{FactorCandidate, FactorReleaseInput};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Serialize};
+
+use crate::store::PreparedArtifact;
+use crate::types::{
+    AttemptNonEvaluationReason, AttemptPValue, FalseDiscoveryRateMethod, MultipleTestingTrigger,
+    OutOfSampleVerdict, PowerNotEvaluatedReason, PowerStatus, hex_digest, sha256_digest,
 };
 
 const FORMAT_VERSION: u16 = 1;
 const MIN_SIMILARITY_PAIRS: usize = 20;
 const MIN_VARIANCE: f64 = 1e-24;
-#[path = "diag_streamed.rs"]
+
 mod streamed;
-pub use streamed::*;
+pub use streamed::{
+    StreamedSimilarityInput, W2BacktestDeclarationView, W2CompactCandidate, W2CompactCompletion,
+    W2CompactPeer, W2CompactSelected, W2FactorValueView, W2FormationIncompleteInput,
+    W2PhaseOneLoader, W2ReplayedIncomplete, W2StreamedCohortResourcePlanInput,
+    compact_w2_candidate, compact_w2_formation_incomplete, compact_w2_peer,
+    derive_streamed_holdout_attempt, measure_streamed_factor_similarity,
+    plan_streamed_w2_cohort_resources, replay_streamed_holdout_from_committed_bound,
+    replay_streamed_incomplete_holdout, replay_w2_incomplete_owner, test_streamed_factor_cohort,
+    w2_prior_ledger_live_bytes,
+};
 
 #[derive(Default)]
 struct CountingWriter {
@@ -60,12 +77,11 @@ impl Write for CountingWriter {
     }
 }
 
-struct DigestWriter<'a>(&'a mut Sha256);
+struct DigestWriter<'a>(&'a mut Sha256Sink);
 
 impl Write for DigestWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
+        self.0.write(bytes)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -440,24 +456,11 @@ fn complete_payload_fingerprint<T: Serialize>(
 
 fn domain_payload_fingerprint(domain: &[u8], payload: &[u8]) -> Result<String, DiagError> {
     let payload_len = u64::try_from(payload.len()).map_err(|_| DiagError::ResourceLimit)?;
-    let mut digest = Sha256::new();
-    digest.update(domain);
-    digest.update(payload_len.to_be_bytes());
-    digest.update(payload);
-    Ok(format!("{:x}", digest.finalize()))
-}
-
-pub use alfars_contracts::domain_ids::diag::{
-    CohortAttemptLinkId, CohortId, FamilyAliasId, FamilyPolicyId, HypothesisAttemptId,
-    HypothesisFamilyId, MultipleTestingSnapshotId, OutOfSampleLedgerEntryId, SimilaritySnapshotId,
-    W2StatisticalRunId,
-};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum FalseDiscoveryRateMethod {
-    BenjaminiHochberg,
-    BenjaminiYekutieli,
+    let mut sink = Sha256Sink::new();
+    let _ = sink.write_all(domain);
+    let _ = sink.write_all(&payload_len.to_be_bytes());
+    let _ = sink.write_all(payload);
+    Ok(hex_digest(sink.finish().1))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1171,7 +1174,10 @@ pub struct FactorCohort {
 }
 
 impl FactorCohort {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserves CR-074 W2 canonical parameter list for quarantined diagnostics"
+    )]
     pub fn freeze(
         family: &FactorFamily,
         policy: &FactorFamilyPolicy,
@@ -1337,7 +1343,10 @@ pub struct CohortAttemptLink {
 }
 
 impl CohortAttemptLink {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserves CR-074 W2 canonical parameter list for quarantined diagnostics"
+    )]
     pub fn derive(
         cohort_id: CohortId,
         candidate_id: FactorCandidateId,
@@ -1361,7 +1370,10 @@ impl CohortAttemptLink {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserves CR-074 W2 canonical parameter list for quarantined diagnostics"
+    )]
     fn derive_with_provenance(
         cohort_id: CohortId,
         candidate_id: FactorCandidateId,
@@ -1448,21 +1460,6 @@ pub struct CohortTestInput<C = W2HoldoutCompletion> {
     pub prior_out_of_sample_entries: Vec<OutOfSampleLedgerEntry>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum AttemptNonEvaluationReason {
-    PhaseOneIncomplete,
-    HoldoutInferenceUnavailable,
-    HoldoutObservationReuse,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum AttemptPValue {
-    Evaluated { raw_two_sided_p_value: f64 },
-    NotEvaluated { reason: AttemptNonEvaluationReason },
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdjustedHypothesis {
@@ -1478,21 +1475,6 @@ pub struct AdjustedHypothesis {
     pub holdout_inference_fingerprint: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum PowerNotEvaluatedReason {
-    MissingStandardError,
-    NonPositiveStandardError,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum PowerStatus {
-    Adequate,
-    InadequateForDeclaredEffect,
-    NotEvaluated { reason: PowerNotEvaluatedReason },
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PowerEvidence {
@@ -1503,13 +1485,6 @@ pub struct PowerEvidence {
     pub conservative_family_alpha: f64,
     pub minimum_detectable_effect: Option<f64>,
     pub status: PowerStatus,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum MultipleTestingTrigger {
-    Cohort(CohortId),
-    PolicyRevision(FamilyPolicyId),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1528,13 +1503,6 @@ pub struct MultipleTestingSnapshot {
     pub powers: Vec<PowerEvidence>,
     pub bonferroni_selected: Vec<HypothesisAttemptId>,
     pub deterministic_fingerprint: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum OutOfSampleVerdict {
-    Fresh,
-    Reused,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3068,37 +3036,6 @@ pub fn stage_actual_fingerprint(
     Ok(canonical.finish())
 }
 
-// The approved Diag surface keeps the complete immutable submission identity
-// explicit at this boundary; collapsing it into a mutable options bag would
-// weaken call-site reviewability.
-#[allow(clippy::too_many_arguments)]
-pub fn freeze_factor_cohort(
-    family: &FactorFamily,
-    policy: &FactorFamilyPolicy,
-    ordered_candidate_ids: &[FactorCandidateId],
-    test_declaration_fingerprint: &str,
-    cutoff_fingerprint: &str,
-    generation: u64,
-    sequence: u64,
-    submitted_at_micros: u64,
-    submission_id: &str,
-    submission_fingerprint: &str,
-) -> Result<CohortId, DiagError> {
-    Ok(FactorCohort::freeze(
-        family,
-        policy,
-        ordered_candidate_ids.to_vec(),
-        test_declaration_fingerprint,
-        cutoff_fingerprint,
-        generation,
-        sequence,
-        submitted_at_micros,
-        submission_id,
-        submission_fingerprint,
-    )?
-    .id)
-}
-
 pub fn derive_holdout_attempt(
     execution: &mut W2ResourceExecution,
     input: HoldoutAttemptInput<'_>,
@@ -3761,7 +3698,10 @@ fn measure_factor_similarity_inner(
     Ok((measurement, actual))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preserves CR-074 W2 canonical parameter list for quarantined diagnostics"
+)]
 fn append_similarity_pairs(
     family: &FactorFamily,
     candidate: &W2SelectedSimilarityCandidate,
@@ -3781,7 +3721,7 @@ fn append_similarity_pairs(
     let aligned = align_similarity_cells(
         &candidate.value,
         &peer.value,
-        &candidate.strict_binding.label,
+        &candidate.strict_binding.label.panel,
         reference_window,
     )?;
     let mut correlation_cells = Vec::new();
@@ -3957,7 +3897,10 @@ impl W2ExactAliasDeclaration {
         &self.deterministic_fingerprint
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserves CR-074 W2 canonical parameter list for quarantined diagnostics"
+    )]
     fn derive(
         candidate_ordinal: u32,
         candidate_id: FactorCandidateId,
@@ -4592,7 +4535,10 @@ fn derive_alias_declarations(
     Ok(declarations)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preserves CR-074 W2 canonical parameter list for quarantined diagnostics"
+)]
 fn build_resource_plan(
     family: &FactorFamily,
     family_alias: &FactorFamilyAlias,
@@ -4660,7 +4606,10 @@ fn build_resource_plan(
     Ok(plan)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preserves CR-074 W2 canonical parameter list for quarantined diagnostics"
+)]
 fn resource_owner_input_fingerprint(
     family_id: &HypothesisFamilyId,
     family_alias_id: &FamilyAliasId,
@@ -4672,8 +4621,8 @@ fn resource_owner_input_fingerprint(
     alias_declarations: &[W2ExactAliasDeclaration],
     code_git_hash: &str,
 ) -> Result<String, DiagError> {
-    let mut digest = Sha256::new();
-    digest.update(b"alfars.w2-resource-plan-input\0");
+    let mut digest = Sha256Sink::new();
+    let _ = digest.write_all(b"alfars.w2-resource-plan-input\0");
     update_resource_input_digest(&mut digest, family_id)?;
     update_resource_input_digest(&mut digest, family_alias_id)?;
     update_resource_input_digest(&mut digest, family_alias_fingerprint)?;
@@ -4689,20 +4638,20 @@ fn resource_owner_input_fingerprint(
         update_resource_input_digest(&mut digest, alias)?;
     }
     update_resource_input_digest(&mut digest, code_git_hash)?;
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(hex_digest(digest.finish().1))
 }
 
 fn update_resource_input_digest<T: Serialize + ?Sized>(
-    digest: &mut Sha256,
+    digest: &mut Sha256Sink,
     value: &T,
 ) -> Result<(), DiagError> {
     // This permanent plan-input format predates the owner-wire envelope: every
-    // field is framed as u64_be(compact-json-len) || compact-json.  Keep the
+    // field is framed as u64_be(compact-json-len) || compact-json. Keep the
     // allocation-free two-pass writer byte-identical to that original format;
     // the parity anchor below rejects accidental migration to owner-wire bytes.
     let mut counter = CountingWriter::default();
     serde_json::to_writer(&mut counter, value).map_err(|_| DiagError::InvalidInput)?;
-    digest.update(counter.len.to_be_bytes());
+    let _ = digest.write_all(&counter.len.to_be_bytes());
     serde_json::to_writer(DigestWriter(digest), value).map_err(|_| DiagError::InvalidInput)?;
     Ok(())
 }
@@ -5042,30 +4991,6 @@ fn legacy_runtime_metadata_allowance(plan: &W2StatisticalResourcePlan) -> Result
             candidates.checked_mul(4).ok_or(DiagError::ResourceLimit)?,
         )?,
     ])
-}
-
-#[cfg(test)]
-pub fn verify_legacy_resource_cap(plan: &W2StatisticalResourcePlan) {
-    assert!(is_legacy_memory_formula(&plan.formula_version));
-    if legacy_runtime_metadata_allowance(plan).unwrap() == 0 {
-        // Policy-only replay has no enlarged candidate/link bodies.
-        return;
-    }
-    let mut tight = plan.clone();
-    tight.max_task_allocation_bytes = tight
-        .stages
-        .iter()
-        .map(|stage| stage.planned_peak_bytes)
-        .max()
-        .unwrap();
-    tight.deterministic_fingerprint = tight.computed_fingerprint().unwrap();
-    tight
-        .validate()
-        .expect("legacy saved-stage formula remains exact at its own peak");
-    assert!(matches!(
-        Arc::new(tight).begin_execution(),
-        Err(DiagError::ResourceLimit)
-    ));
 }
 
 fn resource_layout(
@@ -6309,7 +6234,7 @@ fn validate_sha256(value: &str) -> Result<(), DiagError> {
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex_digest(sha256_digest(bytes))
 }
 
 fn canonical_text(value: String) -> Result<String, DiagError> {
@@ -6411,7 +6336,10 @@ fn holdout_fingerprint(
     Ok(out.finish())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preserves CR-074 W2 canonical parameter list for quarantined diagnostics"
+)]
 fn cohort_id_preimage(
     family_id: &HypothesisFamilyId,
     policy_id: &FamilyPolicyId,
@@ -6537,50 +6465,6 @@ fn measured_rank_ic_points(series: &[DatedRankIc]) -> Result<Vec<DatedRankIc>, D
             .cloned(),
     );
     Ok(measured)
-}
-
-#[cfg(test)]
-pub fn verify_genuine_unmeasured_holdout(
-    factor: &alfars_data::PanelWire,
-    label: &alfars_diag::legacy::factor_evidence::LabelPanel,
-    calendar: &str,
-    start: TradingDate,
-    end: TradingDate,
-) {
-    let actual = factor_rank_ic_measurements(factor, label).expect("rank ic measurements"); // policy: allow-expect
-    let first = actual.series.partition_point(|p| p.date < start);
-    let last = actual.series.partition_point(|p| p.date <= end);
-    let states = &actual.series[first..last];
-    assert!(!states.is_empty());
-    assert!(
-        states
-            .iter()
-            .all(|p| matches!(p.state, DatedRankIcState::Unmeasured { .. }))
-    );
-    let incomplete = holdout_inference_from_states(states, calendar, 1, true, true).unwrap();
-    let complete_boundary =
-        holdout_inference_from_states(states, calendar, 1, false, true).unwrap();
-    let inspected: Vec<_> = states.iter().map(|p| p.date).collect();
-    assert_eq!(incomplete.factor_date_image.ordered_dates, inspected);
-    assert_eq!(
-        incomplete.label_observation_image,
-        complete_boundary.label_observation_image
-    );
-    assert_eq!(
-        incomplete.semantic_rank_ic_source_fingerprint,
-        complete_boundary.semantic_rank_ic_source_fingerprint
-    );
-    assert_ne!(
-        incomplete.inference.result,
-        complete_boundary.inference.result
-    );
-    assert_eq!(complete_boundary.inference, hac_inference(&[], 1));
-    assert!(holdout_inference_from_states(states, calendar, 1, true, false).is_err());
-    assert!(holdout_inference_from_states(&[], calendar, 1, true, true).is_err());
-    println!(
-        "genuine unmeasured holdout: {} inspected states, exact images, distinct complete/incomplete inference; legacy and absent history reject",
-        states.len()
-    );
 }
 
 fn rank_ic_subset_fingerprint(series: &[DatedRankIc]) -> Result<String, DiagError> {
@@ -6988,38 +6872,6 @@ fn classify_oos(
     Ok(output)
 }
 
-#[cfg(test)]
-pub fn verify_genuine_mixed_oos_images(
-    family: &HypothesisFamilyId,
-    cohort: &CohortId,
-    attempts: &[HypothesisAttempt],
-) {
-    assert_eq!(attempts.len(), 2);
-    assert_ne!(
-        attempts[0].label_observation_image,
-        attempts[1].label_observation_image
-    );
-    let fresh = classify_oos(family, cohort, attempts, &[]).unwrap();
-    assert!(
-        fresh
-            .iter()
-            .all(|row| row.verdict == OutOfSampleVerdict::Fresh)
-    );
-    // The actual inspected image remains exposure-bearing even when all its
-    // observations were unusable. No market row or IC is changed for this probe.
-    let replay = classify_oos(family, cohort, attempts, &fresh).unwrap();
-    assert!(
-        replay
-            .iter()
-            .all(|row| row.verdict == OutOfSampleVerdict::Reused)
-    );
-    println!(
-        "genuine different images: {} and {} dates; siblings fresh; subsequent overlap reused",
-        attempts[0].label_observation_image.ordered_dates.len(),
-        attempts[1].label_observation_image.ordered_dates.len()
-    );
-}
-
 fn observation_images_overlap(left: &ObservationDateImage, right: &ObservationDateImage) -> bool {
     let mut left_index = 0_usize;
     let mut right_index = 0_usize;
@@ -7033,7 +6885,10 @@ fn observation_images_overlap(left: &ObservationDateImage, right: &ObservationDa
     false
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preserves CR-074 W2 canonical parameter list for quarantined diagnostics"
+)]
 fn multiple_testing_snapshot(
     family: &FactorFamily,
     policy: &FactorFamilyPolicy,
@@ -7396,7 +7251,7 @@ struct AlignedSimilarity {
 fn align_similarity_cells(
     left: &SimilarityValuePanel,
     right: &SimilarityValuePanel,
-    label: &FactorLabelEvidence,
+    label_panel: &LabelPanel,
     window: DateRange,
 ) -> Result<AlignedSimilarity, DiagError> {
     let maximum_cells = left
@@ -7445,12 +7300,12 @@ fn align_similarity_cells(
         let Ok(right_t) = right.dates.binary_search(date) else {
             continue;
         };
-        let label_t = label.panel.dates.binary_search(date).ok();
+        let label_t = label_panel.dates.binary_search(date).ok();
         for (left_i, instrument) in left.instruments.iter().enumerate() {
             let Ok(right_i) = right.instruments.binary_search(instrument) else {
                 continue;
             };
-            let label_i = label.panel.instruments.binary_search(instrument).ok();
+            let label_i = label_panel.instruments.binary_search(instrument).ok();
             total_cells = total_cells.checked_add(1).ok_or(DiagError::ResourceLimit)?;
             let left_value = left.values[left_t * left.instruments.len() + left_i];
             let right_value = right.values[right_t * right.instruments.len() + right_i];
@@ -7459,7 +7314,7 @@ fn align_similarity_cells(
                 right.participation[right_t * right.instruments.len() + right_i];
             let label_value = match (label_t, label_i) {
                 (Some(label_t), Some(label_i)) => {
-                    label.panel.values[label_t * label.panel.instruments.len() + label_i]
+                    label_panel.values[label_t * label_panel.instruments.len() + label_i]
                 }
                 _ => None,
             };
@@ -7807,7 +7662,10 @@ fn similarity_key(
 }
 
 impl OutOfSampleLedgerEntry {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserves CR-074 W2 canonical parameter list for quarantined diagnostics"
+    )]
     fn derive(
         family_id: HypothesisFamilyId,
         cohort_id: CohortId,
@@ -8215,23 +8073,23 @@ impl Canonical {
 }
 
 /// Allocation-free twin of `Canonical` for preimages whose only consumer is
-/// SHA-256.  Each method feeds the exact bytes emitted by `Canonical`, so
+/// SHA-256. Each method feeds the exact bytes emitted by `Canonical`, so
 /// permanent ids and fingerprints retain their existing byte preimages.
-struct CanonicalDigest(Sha256);
+struct CanonicalDigest(Sha256Sink);
 
 impl CanonicalDigest {
     fn domain(domain: &[u8]) -> Self {
-        let mut digest = Sha256::new();
-        digest.update(domain);
-        Self(digest)
+        let mut sink = Sha256Sink::new();
+        let _ = sink.write_all(domain);
+        Self(sink)
     }
 
     fn u16(&mut self, value: u16) {
-        self.0.update(value.to_be_bytes());
+        let _ = self.0.write_all(&value.to_be_bytes());
     }
 
     fn u64(&mut self, value: u64) {
-        self.0.update(value.to_be_bytes());
+        let _ = self.0.write_all(&value.to_be_bytes());
     }
 
     fn finite_f64(&mut self, value: f64) -> Result<(), DiagError> {
@@ -8253,7 +8111,7 @@ impl CanonicalDigest {
 
     fn string(&mut self, value: &str) -> Result<(), DiagError> {
         self.len(value.len())?;
-        self.0.update(value.as_bytes());
+        let _ = self.0.write_all(value.as_bytes());
         Ok(())
     }
 
@@ -8271,39 +8129,43 @@ impl CanonicalDigest {
             }
         }
         self.len(digits.len() - cursor)?;
-        self.0.update(&digits[cursor..]);
+        let _ = self.0.write_all(&digits[cursor..]);
         Ok(())
     }
 
     fn bytes(&mut self, value: &[u8]) -> Result<(), DiagError> {
         self.len(value.len())?;
-        self.0.update(value);
+        let _ = self.0.write_all(value);
         Ok(())
     }
 
     fn option_u16(&mut self, value: Option<u16>) {
         match value {
             Some(value) => {
-                self.0.update([1]);
+                let _ = self.0.write_all(&[1]);
                 self.u16(value);
             }
-            None => self.0.update([0]),
+            None => {
+                let _ = self.0.write_all(&[0]);
+            }
         }
     }
 
     fn option_string(&mut self, value: Option<&str>) -> Result<(), DiagError> {
         match value {
             Some(value) => {
-                self.0.update([1]);
+                let _ = self.0.write_all(&[1]);
                 self.string(value)?;
             }
-            None => self.0.update([0]),
+            None => {
+                let _ = self.0.write_all(&[0]);
+            }
         }
         Ok(())
     }
 
     fn finish(self) -> String {
-        format!("{:x}", self.0.finalize())
+        hex_digest(self.0.finish().1)
     }
 }
 
@@ -8712,19 +8574,21 @@ mod tests {
     fn factor_warehouse_w2_resource_plan_input_streaming_byte_parity() {
         let value = family();
         let legacy_payload = serde_json::to_vec(&value).expect("legacy compact JSON");
-        let mut legacy = Sha256::new();
-        legacy.update(
-            u64::try_from(legacy_payload.len())
-                .expect("payload length")
-                .to_be_bytes(),
-        );
-        legacy.update(&legacy_payload);
+        let mut legacy = Sha256Sink::new();
+        legacy
+            .write_all(
+                &u64::try_from(legacy_payload.len())
+                    .expect("payload length")
+                    .to_be_bytes(),
+            )
+            .expect("write len");
+        legacy.write_all(&legacy_payload).expect("write payload");
 
-        let mut streaming = Sha256::new();
+        let mut streaming = Sha256Sink::new();
         update_resource_input_digest(&mut streaming, &value).expect("streaming plan input");
         assert_eq!(
-            format!("{:x}", streaming.finalize()),
-            format!("{:x}", legacy.finalize())
+            hex_digest(streaming.finish().1),
+            hex_digest(legacy.finish().1)
         );
     }
 
@@ -9191,7 +9055,7 @@ mod tests {
 
     #[test]
     fn factor_warehouse_owner_payload_fingerprint_all_kinds() {
-        let source = include_str!("diag.rs");
+        let source = include_str!("w2_diag.rs");
         for kind in [
             "factor-family",
             "factor-family-alias",
@@ -9340,7 +9204,7 @@ mod tests {
 
     #[test]
     fn factor_warehouse_holdout_completion_cohort_only_input() {
-        let source = include_str!("diag.rs");
+        let source = include_str!("w2_diag.rs");
         let start = source
             .find("pub struct CohortTestInput")
             .expect("cohort input");
@@ -9356,7 +9220,7 @@ mod tests {
 
     #[test]
     fn factor_warehouse_holdout_binding_is_sole_label_source() {
-        let source = include_str!("diag.rs");
+        let source = include_str!("w2_diag.rs");
         let start = source
             .find("pub struct HoldoutAttemptInput")
             .expect("holdout input");
@@ -9445,9 +9309,6 @@ mod tests {
 
     #[test]
     fn factor_warehouse_similarity_common_cell_different_outer_axes() {
-        use alfars_data::legacy::research::{
-            StableCalendarVersion, StablePanelVersion, StablePriceBasis,
-        };
         use alfars_diag::legacy::factor_evidence::LabelPanel;
 
         let scope = family().research_scope_id;
@@ -9507,49 +9368,18 @@ mod tests {
         }
         .seal_from_owner(&sha("outer-right-factor-value"))
         .expect("right source fingerprint");
-        let label = FactorLabelEvidence {
+        let label_panel = LabelPanel {
             schema_version: "unused-by-alignment".into(),
-            caliber: LabelCaliber::SameDateCloseOverExRightPrevClose,
-            panel: LabelPanel {
-                schema_version: "unused-by-alignment".into(),
-                dates: vec![TradingDate::from_days(2)],
-                instruments: vec![InstrumentId::new(2), InstrumentId::new(3)],
-                values: vec![Some(0.01), None],
-                missing: vec![None, Some(LabelMissingReason::CloseMissing)],
-                payload_fingerprint: sha("outer-label-panel"),
-            },
-            source_input_version: StablePanelVersion {
-                security_code_history: None,
-                schema_version: "unused-by-alignment".into(),
-                market: "CN".into(),
-                frequency_code: "1d".into(),
-                fields: Vec::new(),
-                dates: vec![TradingDate::from_days(2)],
-                instruments: vec![InstrumentId::new(2), InstrumentId::new(3)],
-                inputs: Vec::new(),
-                as_of_micros: 1,
-                calendar: StableCalendarVersion {
-                    source_name: "unused-by-alignment".into(),
-                    market: "CN".into(),
-                    calendar_kind: "unused-by-alignment".into(),
-                    version_code: "unused-by-alignment".into(),
-                    published_at_micros: 1,
-                    rule_schema: "unused-by-alignment".into(),
-                    content_fingerprint: sha("outer-calendar"),
-                },
-                universe: None,
-                participation_fingerprint: None,
-                price_basis: StablePriceBasis::Raw,
-                methodology_version: None,
-                fingerprint: sha("outer-label-version"),
-            },
-            source_payload_fingerprint: sha("outer-label-source"),
-            deterministic_fingerprint: sha("outer-label-evidence"),
+            dates: vec![TradingDate::from_days(2)],
+            instruments: vec![InstrumentId::new(2), InstrumentId::new(3)],
+            values: vec![Some(0.01), None],
+            missing: vec![None, Some(LabelMissingReason::CloseMissing)],
+            payload_fingerprint: sha("outer-label-panel"),
         };
         let aligned = align_similarity_cells(
             &left,
             &right,
-            &label,
+            &label_panel,
             DateRange::new(Date::from_days(1), Date::from_days(3)).expect("window"),
         )
         .expect("common-cell alignment");
@@ -9585,7 +9415,7 @@ mod tests {
         );
         assert_eq!(left.source_fingerprint, sha("outer-left-factor-value"));
         assert_eq!(right.source_fingerprint, sha("outer-right-factor-value"));
-        let source = include_str!("diag.rs");
+        let source = include_str!("w2_diag.rs");
         for retired in [
             ["alfars.similarity-value-panel-", "source"].concat(),
             ["alfars.similarity-value-common-", "dates"].concat(),
@@ -9626,7 +9456,7 @@ mod tests {
             .join("tests/golden/math_dossier/fdr_golden.json");
         let bytes = std::fs::read(path).expect("R p.adjust corpus");
         assert_eq!(
-            format!("{:x}", Sha256::digest(&bytes)),
+            hex_digest(sha256_digest(&bytes)),
             "0f3d1c38278f6e7daae30944e623f0de3a5516341558f0d454dd9631862229cf"
         );
         let golden: serde_json::Value = serde_json::from_slice(&bytes).expect("R p.adjust JSON");

@@ -13,7 +13,8 @@ use alfars_contracts::domain_ids::expr::{
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, TradingDate};
 use alfars_expr::OperatorRegistry;
-use alfars_warehouse::{FactorValueId, SimilarityMethod, SimilarityResult, SimilarityValuePanel};
+use alfars_warehouse::FactorValueId;
+use alfars_warehouse::legacy::w2_diag::{SimilarityMethod, SimilarityResult, SimilarityValuePanel};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct StratSelectedFactor {
@@ -128,8 +129,11 @@ fn pairwise(left: &[Cell], right: &[Cell]) -> Result<(SimilarityResult, usize), 
             }
         }
     }
-    let result = alfars_warehouse::correlation_result(&pairs, SimilarityMethod::SpearmanValue)
-        .map_err(|e| invalid(format!("pairwise correlation: {e:?}")))?;
+    let result = alfars_warehouse::legacy::w2_diag::correlation_result(
+        &pairs,
+        SimilarityMethod::SpearmanValue,
+    )
+    .map_err(|e| invalid(format!("pairwise correlation: {e:?}")))?;
     Ok((result, pairs.len()))
 }
 

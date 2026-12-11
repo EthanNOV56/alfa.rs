@@ -299,7 +299,8 @@ pub fn compact_w2_candidate(
 pub trait W2FactorValueView: Serialize {
     fn stable_release_id(&self) -> Option<&str>;
     fn deterministic_fingerprint(&self) -> &str;
-    fn stable_input_version(&self) -> &alfars_data::legacy::research::StablePanelVersion;
+    fn matches_label_calendar(&self, label: &FactorLabelEvidence) -> bool;
+    fn calendar_content_fingerprint(&self) -> &str;
     fn lag_sessions(&self) -> u8;
     fn panel_wire(&self) -> &alfars_data::PanelWire;
     fn mask_fingerprint(&self) -> Option<String>;
@@ -322,7 +323,7 @@ pub trait W2BacktestDeclarationView: Serialize {
 pub struct W2FormationIncompleteInput<'a, F: W2FactorValueView, D: W2BacktestDeclarationView> {
     pub candidate_id: &'a FactorCandidateId,
     pub release: &'a FactorReleaseInput,
-    pub value: &'a crate::storage::FactorValueManifest,
+    pub value: &'a crate::types::FactorValueManifest,
     pub factor: &'a F,
     pub label: &'a FactorLabelEvidence,
     pub declaration: &'a D,
@@ -354,7 +355,7 @@ fn incomplete_owner_statistics<F: W2FactorValueView, D: W2BacktestDeclarationVie
         || input.value.release_id.as_str() != input.release.release.id.as_str()
         || input.factor.stable_release_id() != Some(input.release.release.id.as_str())
         || input.factor.deterministic_fingerprint() != input.value.factor_value_fingerprint
-        || input.factor.stable_input_version().calendar != input.label.source_input_version.calendar
+        || !input.factor.matches_label_calendar(input.label)
         || input.factor.lag_sessions() != 1
     {
         return Err(DiagError::InvalidInput);
@@ -370,11 +371,7 @@ fn incomplete_owner_statistics<F: W2FactorValueView, D: W2BacktestDeclarationVie
     let points = &measured.series[first..end];
     let holdout_inference = holdout_inference_from_states(
         points,
-        &input
-            .factor
-            .stable_input_version()
-            .calendar
-            .content_fingerprint,
+        input.factor.calendar_content_fingerprint(),
         1,
         true,
         input.declaration_version == 2,
@@ -1068,249 +1065,4 @@ pub fn measure_streamed_factor_similarity(
         execution.poison();
     }
     result
-}
-
-#[cfg(test)]
-pub fn factor_library_onboarding_streamed_cohort_parity(input: &W2CohortResourcePlanInput<'_>) {
-    let candidates = input
-        .ordered_potential_candidates
-        .iter()
-        .enumerate()
-        .map(|(ordinal, owner)| compact_w2_candidate(input.family, ordinal as u32, owner).unwrap())
-        .collect::<Vec<_>>();
-    let peers = input
-        .potential_peers
-        .iter()
-        .map(|p| compact_w2_peer(input.family, p).unwrap())
-        .collect::<Vec<_>>();
-    let streamed_input = W2StreamedCohortResourcePlanInput {
-        family: input.family,
-        family_alias: input.family_alias,
-        policy: input.policy,
-        cohort: input.cohort,
-        ordered_candidates: &candidates,
-        prior_attempts: input.prior_attempts,
-        prior_links: input.prior_links,
-        prior_out_of_sample_entries: input.prior_out_of_sample_entries,
-        potential_peers: &peers,
-        reference_window: input.reference_window,
-        inference_declaration: input.inference_declaration,
-        max_task_allocation_bytes: input.max_task_allocation_bytes,
-        code_git_hash: input.code_git_hash,
-    };
-    let plan = plan_streamed_w2_cohort_resources(&streamed_input).unwrap();
-    let eager_plan = plan_w2_cohort_resources(input).unwrap();
-    assert!(eager_plan.streamed_allocation.is_none());
-    assert!(
-        !serde_json::to_value(&eager_plan)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .contains_key("streamed_allocation")
-    );
-    let old_bytes = eager_plan.encode_canonical().unwrap();
-    assert_eq!(
-        W2StatisticalResourcePlan::decode_canonical(&old_bytes)
-            .unwrap()
-            .encode_canonical()
-            .unwrap(),
-        old_bytes
-    );
-    let bytes = plan.encode_canonical().unwrap();
-    assert_eq!(
-        W2StatisticalResourcePlan::decode_canonical(&bytes).unwrap(),
-        plan
-    );
-    let mut wrong_mode = eager_plan.clone();
-    wrong_mode.streamed_allocation = plan.streamed_allocation.clone();
-    wrong_mode.deterministic_fingerprint = wrong_mode.computed_fingerprint().unwrap();
-    assert_eq!(wrong_mode.validate(), Err(DiagError::InvalidInput));
-    let mut missing_bound = plan.clone();
-    missing_bound.streamed_allocation = None;
-    missing_bound.deterministic_fingerprint = missing_bound.computed_fingerprint().unwrap();
-    assert_eq!(missing_bound.validate(), Err(DiagError::InvalidInput));
-    let mut enlarged_execution = Arc::new(plan.clone()).begin_execution().unwrap();
-    enlarged_execution
-        .bind_cohort_owner_inputs(input.family, input.family_alias, input.policy, input.cohort)
-        .unwrap();
-    let oversized_owner = candidates[0]
-        .clone()
-        .with_owner_loader_bound(
-            plan.streamed_allocation
-                .as_ref()
-                .unwrap()
-                .maximum_candidate_loader_bytes
-                + 1,
-        )
-        .unwrap();
-    assert!(matches!(
-        derive_streamed_holdout_attempt(&mut enlarged_execution, &oversized_owner),
-        Err(DiagError::ResourceLimit)
-    ));
-    factor_library_onboarding_allocation_bound(&streamed_input, &plan);
-    let mut streamed = Arc::new(plan).begin_execution().unwrap();
-    let mut eager = Arc::new(eager_plan).begin_execution().unwrap();
-    for execution in [&mut streamed, &mut eager] {
-        execution
-            .bind_cohort_owner_inputs(input.family, input.family_alias, input.policy, input.cohort)
-            .unwrap();
-    }
-    let mut compact_completions = Vec::new();
-    let mut eager_completions = Vec::new();
-    for (ordinal, (candidate, owner)) in candidates
-        .iter()
-        .zip(input.ordered_potential_candidates)
-        .enumerate()
-    {
-        if streamed
-            .plan
-            .requires_holdout(ordinal, &owner.candidate.id)
-            .unwrap()
-        {
-            compact_completions.push(
-                derive_streamed_holdout_attempt(&mut streamed, candidate)
-                    .unwrap()
-                    .completion,
-            );
-            eager_completions.push(
-                derive_holdout_attempt(
-                    &mut eager,
-                    HoldoutAttemptInput {
-                        candidate: owner.candidate.clone(),
-                        value: owner.value.clone(),
-                        report: owner.report,
-                        binding: owner.binding.clone(),
-                    },
-                )
-                .unwrap()
-                .completion,
-            );
-        } else {
-            streamed
-                .skip_exact_alias_holdout(&owner.candidate.id)
-                .unwrap();
-            eager.skip_exact_alias_holdout(&owner.candidate.id).unwrap();
-        }
-    }
-    let eager_result = test_factor_cohort(
-        &mut eager,
-        CohortTestInput {
-            family: input.family.clone(),
-            policy: input.policy.clone(),
-            cohort: input.cohort.clone(),
-            holdout_completions: eager_completions,
-            prior_attempts: input.prior_attempts.to_vec(),
-            prior_links: input.prior_links.to_vec(),
-            prior_out_of_sample_entries: input.prior_out_of_sample_entries.to_vec(),
-        },
-    )
-    .unwrap();
-    let compact_result = test_streamed_factor_cohort(
-        &mut streamed,
-        CohortTestInput {
-            family: input.family.clone(),
-            policy: input.policy.clone(),
-            cohort: input.cohort.clone(),
-            holdout_completions: compact_completions,
-            prior_attempts: input.prior_attempts.to_vec(),
-            prior_links: input.prior_links.to_vec(),
-            prior_out_of_sample_entries: input.prior_out_of_sample_entries.to_vec(),
-        },
-    )
-    .unwrap();
-    assert_eq!(eager_result.new_attempts, compact_result.new_attempts);
-    assert_eq!(eager_result.finalized_links, compact_result.finalized_links);
-    assert_eq!(
-        eager_result.out_of_sample_entries,
-        compact_result.out_of_sample_entries
-    );
-    assert_eq!(
-        eager_result.multiple_testing,
-        compact_result.multiple_testing
-    );
-    if !compact_result.selected_similarity_candidates.is_empty() {
-        struct RealOwnerLoader<'a>(&'a W2CohortResourcePlanInput<'a>);
-        impl W2PhaseOneLoader for RealOwnerLoader<'_> {
-            fn candidate(
-                &self,
-                id: &FactorCandidateId,
-                _: u64,
-            ) -> Result<(SimilarityValuePanel, StrictFactorTestBinding), DiagError> {
-                let owner = self
-                    .0
-                    .ordered_potential_candidates
-                    .iter()
-                    .find(|c| c.candidate.id == *id)
-                    .ok_or(DiagError::InvalidInput)?;
-                Ok((owner.value.clone(), owner.binding.clone()))
-            }
-            fn peer(&self, id: &FactorValueId, _: u64) -> Result<SimilarityValuePanel, DiagError> {
-                self.0
-                    .potential_peers
-                    .iter()
-                    .find(|p| p.value.value_id == *id)
-                    .map(|p| p.value.clone())
-                    .ok_or(DiagError::InvalidInput)
-            }
-        }
-        let a = measure_factor_similarity(
-            &mut eager,
-            SimilarityInput {
-                family: input.family.clone(),
-                cohort: input.cohort.clone(),
-                multiple_testing: eager_result.multiple_testing,
-                candidates: eager_result.selected_similarity_candidates,
-                peers: input.potential_peers.to_vec(),
-                reference_window: input.reference_window,
-                inference_declaration: input.inference_declaration.clone(),
-                code_git_hash: input.code_git_hash.to_string(),
-            },
-        )
-        .unwrap();
-        let b = measure_streamed_factor_similarity(
-            &mut streamed,
-            StreamedSimilarityInput {
-                family: input.family.clone(),
-                cohort: input.cohort.clone(),
-                multiple_testing: compact_result.multiple_testing,
-                candidates: compact_result.selected_similarity_candidates,
-                peers,
-                reference_window: input.reference_window,
-                inference_declaration: input.inference_declaration.clone(),
-                code_git_hash: input.code_git_hash.to_string(),
-            },
-            &RealOwnerLoader(input),
-        )
-        .unwrap();
-        assert_eq!(a.measurement, b.measurement);
-    }
-}
-
-#[cfg(test)]
-fn factor_library_onboarding_allocation_bound(
-    input: &W2StreamedCohortResourcePlanInput<'_>,
-    plan: &W2StatisticalResourcePlan,
-) {
-    assert_eq!(plan.formula_version, "w2-statistical-memory-streamed-2");
-    plan.validate().unwrap();
-    let peak = plan
-        .stages
-        .iter()
-        .map(|s| s.planned_peak_bytes)
-        .max()
-        .unwrap();
-    assert!(peak <= input.max_task_allocation_bytes);
-    let exact = W2StreamedCohortResourcePlanInput {
-        max_task_allocation_bytes: peak,
-        ..*input
-    };
-    plan_streamed_w2_cohort_resources(&exact).unwrap();
-    let below = W2StreamedCohortResourcePlanInput {
-        max_task_allocation_bytes: peak - 1,
-        ..*input
-    };
-    assert!(matches!(
-        plan_streamed_w2_cohort_resources(&below),
-        Err(DiagError::ResourceLimit)
-    ));
 }

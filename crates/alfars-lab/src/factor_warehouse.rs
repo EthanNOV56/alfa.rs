@@ -62,28 +62,30 @@ use alfars_expr::legacy::registry::{
 };
 use alfars_expr::{OperatorRegistry, parse_checked_program};
 use alfars_persistence::PersistenceError;
-use alfars_warehouse::storage::ARTIFACT_CHUNK_BYTES;
+use alfars_warehouse::legacy::w2_diag::{
+    AdjustedHypothesis, CohortAttemptLink, CohortTestInput, CohortTestOutput, FactorCohort,
+    FactorFamily, FactorFamilyAlias, FactorFamilyPolicy, HoldoutAttemptInput, HypothesisAttempt,
+    MultipleTestingSnapshot, OutOfSampleLedgerEntry, PeerSimilarityInput, PolicyRevisionTestInput,
+    PowerEvidence, SimilarityInput, SimilarityMeasurementSet, SimilarityValuePanel,
+    W2CandidateResourceBound, W2CohortResourcePlanInput, W2EvidenceArtifactRef,
+    W2OwnerEncodingInput, W2PeerResourceBound, W2PolicyResourcePlanInput, W2PreparedOwnerEncoding,
+    W2ResourceExecution, W2ResourceTrigger, W2StageOutcomeEvidence, W2StageReceipt,
+    W2StageSkipReason, W2StatisticalResourcePlan, W2StatisticalRunInput, W2StatisticalRunRecord,
+    W2StatisticalRunTrigger, W2StatisticalStage, derive_holdout_attempt, measure_factor_similarity,
+    plan_w2_cohort_resources, plan_w2_policy_resources, prepare_final_w2_statistical_run,
+    prepare_next_w2_owner_encoding, replay_holdout_from_committed_bound, stage_actual_fingerprint,
+    test_factor_cohort, test_factor_policy_revision,
+};
 use alfars_warehouse::{
-    AdjustedHypothesis, ArtifactWriteContext, CanonicalArtifactEncoder, CanonicalFactorValueInput,
-    CanonicalMissingReason, CohortAttemptLink, CohortTestInput, CohortTestOutput, FactorCohort,
-    FactorFamily, FactorFamilyAlias, FactorFamilyPolicy, FactorValueContentId, FactorValueId,
+    ARTIFACT_CHUNK_BYTES, ArtifactWriteContext, CanonicalArtifactEncoder,
+    CanonicalFactorValueInput, CanonicalMissingReason, FactorValueContentId, FactorValueId,
     FactorValueManifest, FactorWarehouseStore, FamilyQueryIndexEntry, FamilyQueryIndexKind,
-    FamilyQueryIndexValue, HoldoutAttemptInput, HypothesisAttempt, HypothesisFamilyId,
-    MultipleTestingSnapshot, NamespaceHeadRecord, OutOfSampleLedgerEntry, OutOfSampleVerdict,
-    PeerSimilarityInput, PerformanceSnapshot, PerformanceSnapshotId, PolicyRevisionTestInput,
-    PowerEvidence, PowerStatus, PreparedArtifact, PreparedFamilyProjectionDelta, SimilarityInput,
-    SimilarityMeasurementSet, SimilarityValuePanel, StablePanelVersion, W2CandidateResourceBound,
-    W2CohortResourcePlanInput, W2EvidenceArtifactRef, W2OwnerEncodingInput, W2PeerResourceBound,
-    W2PolicyResourcePlanInput, W2PreparedOwnerEncoding, W2ResourceExecution,
-    W2StageOutcomeEvidence, W2StageReceipt, W2StageSkipReason, W2StatisticalResourcePlan,
-    W2StatisticalRunInput, W2StatisticalRunRecord, W2StatisticalRunTrigger, W2StatisticalStage,
-    WarehouseArtifactId, WarehouseArtifactManifest, WarehouseBatchDraft, WarehouseBatchId,
-    WarehouseBatchTrigger, WarehouseDependencyEdge, WarehouseEntityKind, WarehouseForeignId,
-    WarehousePayloadRef, WarehouseQuery, WarehouseRow, derive_holdout_attempt,
-    measure_factor_similarity, plan_w2_cohort_resources, plan_w2_policy_resources,
-    prepare_final_w2_statistical_run, prepare_next_w2_owner_encoding,
-    replay_holdout_from_committed_bound, stage_actual_fingerprint, test_factor_cohort,
-    test_factor_policy_revision,
+    FamilyQueryIndexValue, HypothesisFamilyId, NamespaceHeadRecord, OutOfSampleVerdict,
+    PerformanceSnapshot, PerformanceSnapshotId, PowerStatus, PreparedArtifact,
+    PreparedFamilyProjectionDelta, StablePanelVersion, WarehouseArtifactId,
+    WarehouseArtifactManifest, WarehouseBatchDraft, WarehouseBatchId, WarehouseBatchTrigger,
+    WarehouseDependencyEdge, WarehouseEntityKind, WarehouseForeignId, WarehousePayloadRef,
+    WarehouseQuery, WarehouseRow,
 };
 
 #[path = "factor_warehouse_streamed.rs"]
@@ -112,17 +114,17 @@ pub struct PreparedPhaseOneArtifacts {
     pub performance_snapshot: PerformanceSnapshot,
     pub artifacts: Vec<PreparedArtifact>,
     release_input_fingerprint: String,
-    similarity_value: Arc<alfars_warehouse::SimilarityValuePanel>,
+    similarity_value: Arc<SimilarityValuePanel>,
     strict_report: Arc<StrictFactorTestReport>,
     strict_binding: Arc<StrictFactorTestBinding>,
 }
 
 impl PreparedPhaseOneArtifacts {
-    pub fn similarity_value(&self) -> &alfars_warehouse::SimilarityValuePanel {
+    pub fn similarity_value(&self) -> &SimilarityValuePanel {
         &self.similarity_value
     }
 
-    pub(super) fn shared_similarity_value(&self) -> Arc<alfars_warehouse::SimilarityValuePanel> {
+    pub(super) fn shared_similarity_value(&self) -> Arc<SimilarityValuePanel> {
         Arc::clone(&self.similarity_value)
     }
 
@@ -2002,10 +2004,7 @@ fn preflight_w2_publication(
         Ok(())
     };
 
-    if matches!(
-        plan.trigger,
-        alfars_warehouse::W2ResourceTrigger::Cohort { .. }
-    ) {
+    if matches!(plan.trigger, W2ResourceTrigger::Cohort { .. }) {
         if cohort.len() != plan.candidate_bounds.len() {
             return Err(owner_error(
                 "W2 publication preflight",
@@ -2135,7 +2134,7 @@ fn prospective_w2_dependency_count(plan: &W2StatisticalResourcePlan) -> Result<u
             detail: "W2 dependency ledger count overflow".to_string(),
         })?;
     match &plan.trigger {
-        alfars_warehouse::W2ResourceTrigger::Cohort { .. } => {
+        W2ResourceTrigger::Cohort { .. } => {
             let candidates = plan.candidate_bounds.len();
             let peers = plan.peer_bounds.len();
             let representatives = candidates
@@ -2158,7 +2157,7 @@ fn prospective_w2_dependency_count(plan: &W2StatisticalResourcePlan) -> Result<u
                     detail: "W2 cohort dependency count overflow".to_string(),
                 })
         }
-        alfars_warehouse::W2ResourceTrigger::PolicyRevision { .. } => 9_usize
+        W2ResourceTrigger::PolicyRevision { .. } => 9_usize
             .checked_add(plan.ledger_bound.ordered_prior_attempt_ids.len())
             .and_then(|value| {
                 value.checked_add(plan.ledger_bound.ordered_prior_oos_entry_ids.len())
@@ -4176,7 +4175,7 @@ fn validate_cohort_dependencies(
     let plan_source = &plan.deterministic_fingerprint;
     let (cohort_id, policy_id, similarity_ref) = match (&plan.trigger, &run.trigger) {
         (
-            alfars_warehouse::W2ResourceTrigger::Cohort {
+            W2ResourceTrigger::Cohort {
                 cohort_id,
                 policy_id,
                 ..
@@ -4341,7 +4340,7 @@ fn validate_policy_dependencies(
     let plan_id = run.resource_plan.artifact_id();
     let plan_source = &plan.deterministic_fingerprint;
     let (prior_policy_id, revised_policy_id) = match &plan.trigger {
-        alfars_warehouse::W2ResourceTrigger::PolicyRevision {
+        W2ResourceTrigger::PolicyRevision {
             prior_policy_id,
             revised_policy_id,
         } => (prior_policy_id, revised_policy_id),
@@ -4794,7 +4793,7 @@ pub fn replay_committed_w2_cohort_run(
     let (cohort_id, policy_id) = match (&run.trigger, &plan.trigger) {
         (
             W2StatisticalRunTrigger::Cohort { cohort_id, .. },
-            alfars_warehouse::W2ResourceTrigger::Cohort { policy_id, .. },
+            W2ResourceTrigger::Cohort { policy_id, .. },
         ) => (cohort_id, policy_id),
         _ => return Err(owner_error("W2 run", "run is not a cohort trigger")),
     };
@@ -5106,12 +5105,12 @@ pub fn replay_committed_w2_cohort_run(
             });
         }
         let (reference_window, inference_declaration) = match &plan.trigger {
-            alfars_warehouse::W2ResourceTrigger::Cohort {
+            W2ResourceTrigger::Cohort {
                 reference_window,
                 inference_declaration,
                 ..
             } => (*reference_window, inference_declaration.clone()),
-            alfars_warehouse::W2ResourceTrigger::PolicyRevision { .. } => {
+            W2ResourceTrigger::PolicyRevision { .. } => {
                 return Err(owner_error("W2 similarity replay", "cohort plan is absent"));
             }
         };
@@ -6504,7 +6503,7 @@ pub fn replay_committed_w2_policy_run(
     let (prior_policy_id, revised_policy_id) = match (&run.trigger, &plan.trigger) {
         (
             W2StatisticalRunTrigger::PolicyRevision { revised_policy_id },
-            alfars_warehouse::W2ResourceTrigger::PolicyRevision {
+            W2ResourceTrigger::PolicyRevision {
                 prior_policy_id,
                 revised_policy_id: planned,
             },
@@ -7830,7 +7829,7 @@ fn prepare_phase_one_artifacts_inner(
         .iter()
         .map(|reason| !matches!(reason, Some(MissingReason::NotInUniverse)))
         .collect::<Vec<_>>();
-    let similarity_value = alfars_warehouse::SimilarityValuePanel {
+    let similarity_value = SimilarityValuePanel {
         value_id: value_manifest.id.clone(),
         value_content_id: value_manifest.content_id.clone(),
         performance_id: performance_snapshot.id.clone(),

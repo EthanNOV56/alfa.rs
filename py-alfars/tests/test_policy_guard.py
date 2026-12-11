@@ -147,7 +147,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-lab",
         "alfars-mine",
         "alfars-py",
-        "alfars-warehouse",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::qcut"] == [
         "alfars-lab",
@@ -230,6 +229,14 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-lab",
         "alfars-py",
     ]
+    assert cfg["architecture"]["legacy_quarantine"][
+        "alfars_warehouse::legacy::execution_storage"
+    ] == [
+        "alfars-lab",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_warehouse::legacy::w2_diag"] == [
+        "alfars-lab",
+    ]
     for prefix in (
         "alfars_book::legacy::optimizer",
         "alfars_book::legacy::neutral_qp",
@@ -242,6 +249,8 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars_executor::legacy::lob_experiment",
         "alfars_diag::legacy::factor_evidence",
         "alfars_diag::legacy::screen",
+        "alfars_warehouse::legacy::execution_storage",
+        "alfars_warehouse::legacy::w2_diag",
     ):
         assert prefix not in cfg["architecture"].get("legacy_internal_seams", {})
     assert set(
@@ -385,6 +394,61 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "VolRegimeActiveRet",
         "YearlyRankIc",
     }
+    assert set(
+        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-warehouse/src/legacy"]
+    ) == {
+        "ArtifactWriteContext",
+        "AttemptNonEvaluationReason",
+        "AttemptPValue",
+        "BlobRetentionPolicy",
+        "FactorValueManifest",
+        "FactorWarehouseConfig",
+        "FactorWarehouseStore",
+        "FactorWarehouseView",
+        "FalseDiscoveryRateMethod",
+        "FamilyQueryIndexCursor",
+        "FamilyQueryIndexEntry",
+        "FamilyQueryIndexKind",
+        "FamilyQueryIndexNode",
+        "FamilyQueryIndexPage",
+        "FamilyQueryIndexValue",
+        "MultipleTestingTrigger",
+        "NamespaceHeadRecord",
+        "OutOfSampleVerdict",
+        "PerformanceSnapshot",
+        "PowerNotEvaluatedReason",
+        "PowerStatus",
+        "PreparedArtifact",
+        "PreparedFamilyProjectionDelta",
+        "PreparedWarehouseBatch",
+        "ResearchBlobPin",
+        "StablePanelVersion",
+        "WarehouseArtifactChunk",
+        "WarehouseArtifactManifest",
+        "WarehouseArtifactReader",
+        "WarehouseAuthorityLease",
+        "WarehouseBatch",
+        "WarehouseBatchCommit",
+        "WarehouseBatchDraft",
+        "WarehouseBatchTrigger",
+        "WarehouseBlobSweepOutcome",
+        "WarehouseCheckpoint",
+        "WarehouseCheckpointLease",
+        "WarehouseCursor",
+        "WarehouseDependencyEdge",
+        "WarehouseEntityKind",
+        "WarehouseOrphanAuditPage",
+        "WarehouseOrphanAuditSession",
+        "WarehouseOrphanBatchEntry",
+        "WarehouseOrphanBatchState",
+        "WarehouseOrphanObjectEntry",
+        "WarehouseOrphanObjectKind",
+        "WarehousePage",
+        "WarehousePayloadRef",
+        "WarehouseQuery",
+        "WarehouseQueryRoots",
+        "WarehouseRow",
+    }
     assert "crates/alfars-strat/src/lgbm/ffi.rs" in cfg["unsafe_audit"]["allowed_files"]
     assert "crates/alfars-strat/src/model/gbdt_blocks.rs" not in cfg["unsafe_audit"]["allowed_files"]
     assert "alfars_data::legacy::execution" not in cfg["architecture"].get(
@@ -392,7 +456,7 @@ def test_repo_policy_covers_all_21_crates() -> None:
     )
     assert cfg["architecture"]["legacy_quarantine"][
         "alfars_persistence::legacy::research_transfer"
-    ] == ["alfars-distributed", "alfars-warehouse"]
+    ] == ["alfars-distributed"]
     assert cfg["architecture"]["legacy_quarantine"][
         "alfars_persistence::legacy::worker_protocol"
     ] == ["alfars-distributed"]

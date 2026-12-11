@@ -9,6 +9,9 @@ use alfars_risk::{
     DailyStyleReport, compact_ledoit_wolf_from_view, projected_daily_styles,
     projected_pure_style_portfolios,
 };
+use alfars_warehouse::legacy::execution_storage::{
+    LegacyExecutionAllocationExt, LegacyExecutionStorageExt, WarehouseExecutionArtifactPlan,
+};
 use alfars_warehouse::{
     ArtifactWriteContext, FactorWarehouseStore, PreparedArtifact, WarehouseForeignId,
 };
@@ -76,7 +79,7 @@ pub(in crate::strat_lgbm_research::execution) fn execution_session(
 
 pub(in crate::strat_lgbm_research::execution) fn encode_execution_prices(
     prices: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
-    plan: &alfars_warehouse::WarehouseExecutionArtifactPlan<'_>,
+    plan: &WarehouseExecutionArtifactPlan<'_>,
 ) -> Result<Vec<u8>, LabError> {
     // Persistence admits the complete physical profile before E exists. Data
     // checks its exact W plus its separate 65,536-byte encoder scratch first.

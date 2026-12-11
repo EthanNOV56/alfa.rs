@@ -18,9 +18,12 @@ use alfars_core::time::{Date, DateRange, TradingDate};
 use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
 use alfars_expr::OperatorRegistry;
+use alfars_warehouse::legacy::w2_diag::{
+    FactorCohort, FactorEffectCaliber, FactorFamily, FactorFamilyAlias, FactorFamilyPolicy,
+    W2StreamedCohortResourcePlanInput,
+};
 use alfars_warehouse::{
-    ArtifactWriteContext, FactorCohort, FactorFamily, FactorFamilyAlias, FactorFamilyPolicy,
-    FactorWarehouseStore, WarehouseCheckpoint, WarehouseForeignId,
+    ArtifactWriteContext, FactorWarehouseStore, WarehouseCheckpoint, WarehouseForeignId,
 };
 
 #[cfg(test)]
@@ -1929,7 +1932,7 @@ impl AlfarsLab {
             operators: &operators,
             peers: &[],
         };
-        let input = alfars_warehouse::W2StreamedCohortResourcePlanInput {
+        let input = W2StreamedCohortResourcePlanInput {
             family: &frozen.family,
             family_alias: &frozen.family_alias,
             policy: &plan.policy,
@@ -2483,7 +2486,7 @@ impl AlfarsLab {
             store.config().research_namespace.clone(),
             scope,
             alfars_diag::legacy::factor_evidence::LabelCaliber::SameDateCloseOverExRightPrevClose,
-            alfars_warehouse::FactorEffectCaliber::PositiveMeanHoldoutRankIc,
+            FactorEffectCaliber::PositiveMeanHoldoutRankIc,
         )
         .map_err(|e| invalid(format!("family: {e:?}")))?;
         let active_key = key("active-family", family.id.as_str())?;

@@ -69,11 +69,9 @@ time = ["alfars-cli"]
     "alfars-lab",
     "alfars-mine",
     "alfars-py",
-    "alfars-warehouse",
 ]
 "alfars_persistence::legacy::research_transfer" = [
     "alfars-distributed",
-    "alfars-warehouse",
 ]
 "alfars_persistence::legacy::worker_protocol" = [
     "alfars-distributed",
@@ -148,6 +146,12 @@ time = ["alfars-cli"]
 "alfars_diag::legacy::screen" = [
     "alfars-lab",
     "alfars-py",
+]
+"alfars_warehouse::legacy::execution_storage" = [
+    "alfars-lab",
+]
+"alfars_warehouse::legacy::w2_diag" = [
+    "alfars-lab",
 ]
 
 # Pre-Stage-3 core-to-legacy internal seams inside `alfars-data` (shrink-only; 0 seams for `legacy::execution`).
@@ -347,6 +351,59 @@ time = ["alfars-cli"]
     "VolRegime",
     "VolRegimeActiveRet",
     "YearlyRankIc",
+]
+"crates/alfars-warehouse/src/legacy" = [
+    "ArtifactWriteContext",
+    "AttemptNonEvaluationReason",
+    "AttemptPValue",
+    "BlobRetentionPolicy",
+    "FactorValueManifest",
+    "FactorWarehouseConfig",
+    "FactorWarehouseStore",
+    "FactorWarehouseView",
+    "FalseDiscoveryRateMethod",
+    "FamilyQueryIndexCursor",
+    "FamilyQueryIndexEntry",
+    "FamilyQueryIndexKind",
+    "FamilyQueryIndexNode",
+    "FamilyQueryIndexPage",
+    "FamilyQueryIndexValue",
+    "MultipleTestingTrigger",
+    "NamespaceHeadRecord",
+    "OutOfSampleVerdict",
+    "PerformanceSnapshot",
+    "PowerNotEvaluatedReason",
+    "PowerStatus",
+    "PreparedArtifact",
+    "PreparedFamilyProjectionDelta",
+    "PreparedWarehouseBatch",
+    "ResearchBlobPin",
+    "StablePanelVersion",
+    "WarehouseArtifactChunk",
+    "WarehouseArtifactManifest",
+    "WarehouseArtifactReader",
+    "WarehouseAuthorityLease",
+    "WarehouseBatch",
+    "WarehouseBatchCommit",
+    "WarehouseBatchDraft",
+    "WarehouseBatchTrigger",
+    "WarehouseBlobSweepOutcome",
+    "WarehouseCheckpoint",
+    "WarehouseCheckpointLease",
+    "WarehouseCursor",
+    "WarehouseDependencyEdge",
+    "WarehouseEntityKind",
+    "WarehouseOrphanAuditPage",
+    "WarehouseOrphanAuditSession",
+    "WarehouseOrphanBatchEntry",
+    "WarehouseOrphanBatchState",
+    "WarehouseOrphanObjectEntry",
+    "WarehouseOrphanObjectKind",
+    "WarehousePage",
+    "WarehousePayloadRef",
+    "WarehouseQuery",
+    "WarehouseQueryRoots",
+    "WarehouseRow",
 ]
 
 [unsafe_audit]
