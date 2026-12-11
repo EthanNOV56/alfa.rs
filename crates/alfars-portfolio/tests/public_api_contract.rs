@@ -1,4 +1,4 @@
-//! External public-API contract tests for `alfars-portfolio` (ADR-014 Stage 1).
+//! External public-API contract tests for `alfars-portfolio` (ADR-014 Stages 1–2).
 //!
 //! Pure in-memory synthetic contract fixtures only (zero `std::fs`, zero `Command::new`).
 
@@ -9,10 +9,15 @@ use alfars_contracts::trading::account_snapshot::{PositionTier, TieredAccountSna
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, MarketTz, Timestamp};
 use alfars_portfolio::{
-    BlendedPortfolioTarget, LONG_ONLY_ZERO_TOL, OrderSide, ParentTargetDelta, PortfolioError,
-    PositionSemantics, PriceTiming, RebalancePlan, SemanticsKind, SettlementTiming,
-    SleeveAllocation, SleeveBlendConfig, SleeveBookSlice, TargetPosition, blend_sleeves,
-    plan_rebalance_from_snapshot, project_long_only_weights,
+    BlendedPortfolioTarget, DeadzoneSummary, FULL_EXIT_WEIGHT_EPS, IntegerParentIntent,
+    IntegerTargetPlan, LONG_ONLY_ZERO_TOL, LotRoundingPolicy, OrderIntentInput, OrderSide,
+    ParentTargetDelta, PlannedOrderIntent, PortfolioError, PositionSemantics, PriceTiming,
+    RebalancePlan, SemanticsKind, SettlementTiming, SleeveAllocation, SleeveBlendConfig,
+    SleeveBookSlice, TargetPosition, ValuationSummary, apply_weight_deadzone_into, blend_sleeves,
+    floor_integer_lots, floor_quantity, mark_to_market_into, max_lots_for_cap,
+    plan_integer_parent_intents, plan_order_intent, plan_rebalance_from_snapshot,
+    project_long_only_weights, round_order_qty, round_target_shares, round_to_board_lot,
+    strict_marked_nav, weights_to_target_positions,
 };
 
 #[test]
@@ -131,4 +136,125 @@ fn public_target_rebalance_and_snapshot_planning_contract() {
     assert_eq!(plan.sequence[1].quantity, 300.0);
     assert_eq!(plan.cash_chain[0].amount, 6_000.0);
     assert_eq!(plan.cash_chain[0].available_at, SettlementTiming::T0);
+}
+
+#[test]
+fn public_valuation_deadzone_rounding_and_planning_stage2_contract() {
+    // 1. Valuation + Deadzone pipeline.
+    let shares = [137.0, 200.0];
+    let prices = [10.0, f64::NAN];
+    let fallback = [10.0, 25.0];
+    let mut cur_vals = [0.0; 2];
+    let mut cur_weights = [0.0; 2];
+    let val: ValuationSummary = mark_to_market_into(
+        3_630.0,
+        &shares,
+        &prices,
+        Some(&fallback),
+        None,
+        false,
+        &mut cur_vals,
+        &mut cur_weights,
+    )
+    .unwrap();
+    assert_eq!(val.nav, 10_000.0);
+    assert_eq!(val.holdings_value, 6_370.0);
+    assert_eq!(val.active_holdings, 2);
+    assert!((val.cash_ratio - 0.363).abs() <= 1e-12);
+    assert_eq!(
+        strict_marked_nav(3_630.0, &[137.0, 200.0], &[10.0, 25.0]).unwrap(),
+        10_000.0
+    );
+
+    let mut target_vals = [0.0; 2];
+    let dz: DeadzoneSummary = apply_weight_deadzone_into(
+        val.nav,
+        &cur_vals,
+        &cur_weights,
+        &[0.0, 0.505],
+        0.02,
+        false,
+        None,
+        &mut target_vals,
+    )
+    .unwrap();
+    assert_eq!(FULL_EXIT_WEIGHT_EPS, 1e-12);
+    assert!(dz.any_trade);
+    assert_eq!(dz.full_exit_count, 1);
+    assert_eq!(dz.suppressed_count, 1);
+    assert_eq!(target_vals[0], 0.0);
+    assert_eq!(target_vals[1].to_bits(), cur_vals[1].to_bits());
+
+    // 2. Rounding primitives.
+    assert_eq!(
+        max_lots_for_cap(0.0, 0.3, 100.0, Some(0.03 * 100_000.0)),
+        Some(100.0)
+    );
+    assert_eq!(
+        round_order_qty(137.0, Some(100.0), LotRoundingPolicy::Floor, 137.0, true),
+        137.0
+    );
+    assert_eq!(
+        round_target_shares(-2_500.0, 10.0, Some(100.0), LotRoundingPolicy::Floor),
+        -200.0
+    );
+    assert_eq!(floor_quantity(237.5, 200.0, 1.0), 237.0);
+    assert_eq!(floor_integer_lots(257, 100).unwrap(), 200);
+    assert_eq!(round_to_board_lot(150.0, 100.0, OrderSide::Buy), 100.0);
+    assert_eq!(round_to_board_lot(150.0, 100.0, OrderSide::Sell), 200.0);
+
+    // 3. Planning primitives.
+    let intent: PlannedOrderIntent = plan_order_intent(&OrderIntentInput {
+        reference_price: 10.0,
+        contract_multiplier: 1.0,
+        current_shares: 137.0,
+        target_value: target_vals[0],
+        cap_value: None,
+        can_buy: true,
+        can_sell: true,
+        allow_short: false,
+        lot_size: Some(100.0),
+        lot_rounding: LotRoundingPolicy::Floor,
+        min_trade_notional: 1e-9,
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(intent.side, OrderSide::Sell);
+    assert_eq!(intent.quantity, 137.0);
+    assert!(intent.is_full_close);
+
+    let a = InstrumentId::new(1);
+    let b = InstrumentId::new(2);
+    let int_plan: IntegerTargetPlan = plan_integer_parent_intents(
+        10_000.0,
+        &[a, b],
+        &[0.5, 0.0],
+        &[0, 137],
+        &[10.0, 10.0],
+        &[100, 100],
+        &[true, true],
+    )
+    .unwrap();
+    let first: IntegerParentIntent = int_plan.intents[0];
+    assert_eq!(first.instrument, b);
+    assert_eq!(first.side, OrderSide::Sell);
+    assert_eq!(first.quantity, 137);
+    assert!(first.odd_lot_full_exit);
+
+    let targets = weights_to_target_positions(
+        &[a, b],
+        &[0.6, 0.4],
+        &[10.0, 20.0],
+        10_000.0,
+        Timestamp::from_micros(86_400_000_000),
+        PositionSemantics {
+            kind: SemanticsKind::Weight,
+            price_timing: PriceTiming::PrevClose,
+        },
+    )
+    .unwrap();
+    assert_eq!(targets[0].quantity(), 600.0);
+    assert_eq!(targets[0].value, 0.6);
+    assert_eq!(targets[1].quantity(), 200.0);
+    assert_eq!(targets[1].value, 0.4);
 }

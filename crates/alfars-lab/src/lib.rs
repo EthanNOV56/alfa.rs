@@ -2996,33 +2996,34 @@ impl AlfarsLab {
             .map_err(|e| LabError::Internal(format!("reference price unavailable: {e:?}")))?;
         let row = &weights[0];
         let at_micros = u64::from(window.start().days()) * 86_400_000_000;
-        let mut targets = Vec::new();
-        for (j, asset) in assets.iter().enumerate() {
-            let w = row.get(j).copied().unwrap_or(0.0);
-            let price = price_view
-                .prices
-                .get(j)
-                .copied()
-                .ok_or_else(|| LabError::Internal("missing reference price column".into()))?;
-            if !price.is_finite() || price <= 0.0 {
-                return Err(LabError::Internal(format!(
-                    "non-positive reference price for instrument {asset}"
-                )));
-            }
-            let value = w * capital;
-            let qty = value / price;
-            targets.push(crate::records::StoredTarget {
-                instrument: *asset,
-                quantity: qty,
-                at: at_micros,
-                value,
-            });
-        }
-        if targets.is_empty() {
-            return Err(LabError::Internal(
-                "plan must have at least one target".into(),
-            ));
-        }
+        let prices = price_view
+            .prices
+            .get(..instruments.len())
+            .ok_or_else(|| LabError::Internal("missing reference price column".into()))?;
+        let row_weights: Vec<f64> = (0..instruments.len())
+            .map(|j| row.get(j).copied().unwrap_or(0.0))
+            .collect();
+        let planned_targets = alfars_portfolio::weights_to_target_positions(
+            &instruments,
+            &row_weights,
+            prices,
+            capital,
+            Timestamp::from_micros(at_micros),
+            alfars_portfolio::PositionSemantics {
+                kind: alfars_portfolio::SemanticsKind::Amount,
+                price_timing: alfars_portfolio::PriceTiming::Latest,
+            },
+        )
+        .map_err(|e| LabError::Internal(format!("refresh target planning failed: {e}")))?;
+        let targets: Vec<crate::records::StoredTarget> = planned_targets
+            .into_iter()
+            .map(|t| crate::records::StoredTarget {
+                instrument: t.instrument().as_u64(),
+                quantity: t.quantity(),
+                at: t.at.0,
+                value: t.value,
+            })
+            .collect();
         let plan_id = PlanId(format!("plan-{}", self.next_plan));
         self.next_plan += 1;
         let stored = crate::records::StoredPlanJson {

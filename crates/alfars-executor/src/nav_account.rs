@@ -5,8 +5,15 @@
 //! optional square-root market-impact slippage, and closed-loop drifted-weight
 //! optimizer replay.
 
+use alfars_portfolio::{
+    DeadzoneSummary, ValuationSummary, apply_weight_deadzone_into, mark_to_market_into,
+    max_lots_for_cap, round_target_shares,
+};
+
 use crate::error::ExecError;
 use crate::serial_matrix::{MatrixCostDecl, RebalanceSchedule, TradableState};
+
+pub use alfars_portfolio::LotRoundingPolicy;
 
 /// Optional liquidity-tiered slippage model on top of base `buy_slippage` / `sell_slippage`.
 #[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
@@ -17,19 +24,6 @@ pub enum NavSlippageModel {
     Flat,
     /// Square-root market impact: `base_rate + impact_bps * 1e-4 * sqrt(clip(notional / max(adv, adv_floor), 0, 1))`.
     SqrtImpact { impact_bps: f64, adv_floor: f64 },
-}
-
-/// Integer-lot rounding policy for buy-side lot settlement (AF-103).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LotRoundingPolicy {
-    /// Pure floor to integer multiples of `lot_size` (legacy default; bit-exact backward compatibility).
-    #[default]
-    Floor,
-    /// Round buy lots to nearest integer lot while enforcing non-negative post-fee cash and optional caps.
-    Nearest,
-    /// Floor buys first, then greedily allocate 1-lot increments by descending positive weight deficit.
-    GreedyTopup,
 }
 
 /// Configuration for the compounding NAV account kernel.
@@ -606,18 +600,7 @@ fn settle_signed_lot_rebalance_step(
             continue;
         }
         let old_s = *s_slot;
-        let desired_shares = if tgt_val.abs() <= 1e-12 {
-            // Full liquidation clears any odd-lot residual cleanly for longs and shorts alike.
-            0.0
-        } else {
-            let raw_lots = tgt_val / (upx * lot);
-            let rounded_lots = match lot_rounding {
-                // Round toward zero so neither longs nor shorts overshoot target gross exposure.
-                LotRoundingPolicy::Floor | LotRoundingPolicy::GreedyTopup => raw_lots.trunc(),
-                LotRoundingPolicy::Nearest => raw_lots.round(),
-            };
-            rounded_lots * lot
-        };
+        let desired_shares = round_target_shares(tgt_val, upx, Some(lot), lot_rounding);
         let mut delta_shares = desired_shares - old_s;
         if !buy_ok && delta_shares > 0.0 {
             delta_shares = 0.0;
@@ -658,25 +641,6 @@ pub struct LotSettlement {
     pub new_cash: f64,
     pub total_traded: f64,
     pub total_fee: f64,
-}
-
-fn max_lots_for_cap(cur_shares: f64, px: f64, lot: f64, cap: Option<f64>) -> Option<f64> {
-    let cap_val = cap?;
-    if cap_val.is_infinite() && cap_val.is_sign_positive() {
-        return None;
-    }
-    if !cap_val.is_finite() {
-        return Some(0.0);
-    }
-    let headroom = cap_val + 1e-9 - cur_shares * px;
-    if headroom <= 0.0 {
-        return Some(0.0);
-    }
-    let mut max_lots = (headroom / (px * lot)).floor();
-    if max_lots >= 1.0 && (cur_shares + max_lots * lot) * px > cap_val + 1e-9 {
-        max_lots -= 1.0;
-    }
-    Some(max_lots.max(0.0))
 }
 
 /// Two-phase sell-then-buy settlement in integer multiples of `lot_size` shares,
@@ -1193,7 +1157,6 @@ where
 
     let mut can_buy = vec![false; n_assets];
     let mut can_sell = vec![false; n_assets];
-    let mut val_px = vec![0.0_f64; n_assets];
     let mut eff_exec_px = vec![0.0_f64; n_assets];
     let mut cur_vals = vec![0.0_f64; n_assets];
     let mut h_prev = vec![0.0_f64; n_assets];
@@ -1212,20 +1175,16 @@ where
             .ok_or_else(|| ExecError::Internal("nav_account: state row out of bounds".into()))?;
         let adv_row = adv.and_then(|a| a.get(row_off..row_off + n_assets));
 
-        for (i, (((&c_i, &x_i), &st_i), (lp_slot, ((cb_slot, cs_slot), (vp_slot, ep_slot))))) in
-            c_row
-                .iter()
-                .zip(x_row)
-                .zip(st_row)
-                .zip(
-                    last_px.iter_mut().zip(
-                        can_buy
-                            .iter_mut()
-                            .zip(&mut can_sell)
-                            .zip(val_px.iter_mut().zip(&mut eff_exec_px)),
-                    ),
-                )
-                .enumerate()
+        for (i, (((&c_i, &x_i), &st_i), (lp_slot, ((cb_slot, cs_slot), ep_slot)))) in c_row
+            .iter()
+            .zip(x_row)
+            .zip(st_row)
+            .zip(
+                last_px
+                    .iter_mut()
+                    .zip(can_buy.iter_mut().zip(&mut can_sell).zip(&mut eff_exec_px)),
+            )
+            .enumerate()
         {
             if c_i.is_finite() && c_i > 0.0 {
                 *lp_slot = c_i;
@@ -1247,7 +1206,6 @@ where
                         | TradableState::Delisted
                         | TradableState::OutsideParticipation
                 );
-            *vp_slot = if has_exec { x_i } else { *lp_slot };
             *ep_slot = if has_exec { x_i * mult_at(i) } else { x_i };
         }
 
@@ -1268,23 +1226,20 @@ where
         let skip_today = skip_slice.and_then(|s| s.get(t).copied()).unwrap_or(false);
 
         if t >= config.warmup_days && !skip_today {
-            let mut hold_sum = 0.0;
-            for (i, ((&s_i, &vp_i), cv_slot)) in
-                shares.iter().zip(&val_px).zip(&mut cur_vals).enumerate()
-            {
-                let has_pos = if config.allow_short {
-                    s_i.abs() > 1e-12
-                } else {
-                    s_i > 1e-12
-                };
-                if has_pos && vp_i.is_finite() && vp_i > 0.0 {
-                    *cv_slot = s_i * vp_i * mult_at(i);
-                    hold_sum += *cv_slot;
-                } else {
-                    *cv_slot = 0.0;
-                }
-            }
-            let tot_eq = cash + hold_sum;
+            let pre_val: ValuationSummary = mark_to_market_into(
+                cash,
+                &shares,
+                x_row,
+                Some(&last_px),
+                mults_slice,
+                config.allow_short,
+                &mut cur_vals,
+                &mut h_prev,
+            )
+            .map_err(|e| {
+                ExecError::Internal(format!("nav_account: pre-trade valuation failed: {e}"))
+            })?;
+            let tot_eq = pre_val.nav;
             if config.allow_short && tot_eq <= 0.0 {
                 // Bankruptcy / equity floor triggered intraday before rebalance.
                 bankrupt = true;
@@ -1300,10 +1255,6 @@ where
                 prev_nav = 0.0;
                 continue;
             }
-            let eq_denom = tot_eq.max(1e-12);
-            for (hp_slot, &cv_i) in h_prev.iter_mut().zip(&cur_vals) {
-                *hp_slot = cv_i / eq_denom;
-            }
 
             if let Some(h_tgt) = decide(t, &h_prev, &can_buy, &can_sell, tot_eq)? {
                 if h_tgt.len() != n_assets {
@@ -1314,40 +1265,19 @@ where
                 let day_cost = daily_costs.and_then(|dc| dc.get(t)).unwrap_or(cost);
                 let fee_params = NavFeeParams::from_day_cost(day_cost, config);
 
-                let mut any_trade = false;
-                for ((((&x_i, &ht_i), &hp_i), &cv_i), tv_slot) in x_row
-                    .iter()
-                    .zip(&h_tgt)
-                    .zip(&h_prev)
-                    .zip(&cur_vals)
-                    .zip(&mut target_vals)
-                {
-                    let has_exec = x_i.is_finite() && x_i > 0.0;
-                    let w_t = if config.allow_short {
-                        if ht_i.is_finite() { ht_i } else { 0.0 }
-                    } else {
-                        ht_i.max(0.0)
-                    };
-                    let dw = (w_t - hp_i).abs();
-                    let must_exit = if config.allow_short {
-                        w_t.abs() <= 1e-9 && hp_i.abs() > 1e-9
-                    } else {
-                        w_t <= 1e-9 && hp_i > 1e-9
-                    };
-                    let do_trade = if config.min_trade_delta > 0.0 {
-                        (dw >= config.min_trade_delta || must_exit) && has_exec
-                    } else {
-                        dw > 1e-12 && has_exec
-                    };
-                    if do_trade {
-                        *tv_slot = w_t * tot_eq;
-                        any_trade = true;
-                    } else {
-                        *tv_slot = cv_i;
-                    }
-                }
+                let dz: DeadzoneSummary = apply_weight_deadzone_into(
+                    tot_eq.max(0.0),
+                    &cur_vals,
+                    &h_prev,
+                    &h_tgt,
+                    config.min_trade_delta,
+                    config.allow_short,
+                    Some(x_row),
+                    &mut target_vals,
+                )
+                .map_err(|e| ExecError::Internal(format!("nav_account: deadzone failed: {e}")))?;
 
-                if any_trade {
+                if dz.any_trade {
                     let px_for_settle = if mults_slice.is_some() {
                         eff_exec_px.as_slice()
                     } else {
@@ -1434,40 +1364,25 @@ where
         }
 
         // EOD mark-to-market at close (fallback last_px).
-        let mut eod_hold = 0.0;
-        let mut active_cnt = 0usize;
         let rw_row = realized_weights
             .get_mut(row_off..row_off + n_assets)
             .ok_or_else(|| {
                 ExecError::Internal("nav_account: realized_weights row out of bounds".into())
             })?;
-        for (i, (((&s_i, &c_i), &lp_i), rw_slot)) in shares
-            .iter()
-            .zip(c_row)
-            .zip(&last_px)
-            .zip(rw_row.iter_mut())
-            .enumerate()
-        {
-            let has_pos = if config.allow_short {
-                s_i.abs() > 1e-12
-            } else {
-                s_i > 1e-12
-            };
-            if has_pos {
-                let mpx = if c_i.is_finite() && c_i > 0.0 {
-                    c_i
-                } else {
-                    lp_i
-                };
-                if mpx.is_finite() && mpx > 0.0 {
-                    let v = s_i * mpx * mult_at(i);
-                    eod_hold += v;
-                    active_cnt += 1;
-                    *rw_slot = v;
-                }
-            }
-        }
-        let mut eq_eod = cash + eod_hold;
+        let eod_val: ValuationSummary = mark_to_market_into(
+            cash,
+            &shares,
+            c_row,
+            Some(&last_px),
+            mults_slice,
+            config.allow_short,
+            &mut cur_vals,
+            rw_row,
+        )
+        .map_err(|e| ExecError::Internal(format!("nav_account: EOD valuation failed: {e}")))?;
+        let mut eq_eod = eod_val.nav;
+        let mut active_cnt = eod_val.active_holdings;
+        let mut cash_ratio_day = eod_val.cash_ratio;
         if config.allow_short && eq_eod <= 0.0 {
             // Bankruptcy / equity floor at EOD: freeze NAV at 0.0 and liquidate/halt.
             bankrupt = true;
@@ -1475,16 +1390,12 @@ where
             cash = 0.0;
             eq_eod = 0.0;
             active_cnt = 0;
+            cash_ratio_day = 0.0;
             rw_row.fill(0.0);
         }
         nav.push(eq_eod);
         n_holdings.push(active_cnt);
-        cash_ratio.push(if eq_eod > 1e-12 { cash / eq_eod } else { 0.0 });
-        if eq_eod > 1e-12 {
-            for v in rw_row.iter_mut() {
-                *v /= eq_eod;
-            }
-        }
+        cash_ratio.push(cash_ratio_day);
         pnl.push(eq_eod - prev_nav);
         ret.push(if prev_nav > 1e-12 {
             eq_eod / prev_nav - 1.0

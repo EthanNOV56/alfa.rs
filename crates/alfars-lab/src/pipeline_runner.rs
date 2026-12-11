@@ -35,8 +35,12 @@ use alfars_data::panel::dataspec::{
     naive_date_to_epoch_days,
 };
 use alfars_executor::{
-    LotRoundingPolicy, MatrixCostDecl, NavSlippageModel, compute_fill_cost,
-    settle_continuous_rebalance, settle_lot_rebalance_step,
+    MatrixCostDecl, NavSlippageModel, compute_fill_cost, settle_continuous_rebalance,
+    settle_lot_rebalance_step,
+};
+use alfars_portfolio::{
+    DeadzoneSummary, FULL_EXIT_WEIGHT_EPS, LotRoundingPolicy, ValuationSummary,
+    apply_weight_deadzone_into, mark_to_market_into, max_lots_for_cap, round_target_shares,
 };
 use alfars_strat::{
     FeatureTransformKind, FitMode, ImputePolicy, LinearModelKind, LiveRefitMode, MissingPolicy,
@@ -3186,16 +3190,7 @@ pub fn settle_signed_lot_pp(
             continue;
         }
         let old_s = *sh;
-        let desired_shares = if tgt_val.abs() <= 1e-12 {
-            0.0
-        } else {
-            let raw_lots = tgt_val / (upx * lot);
-            let rounded_lots = match lot_rounding {
-                LotRoundingPolicy::Floor | LotRoundingPolicy::GreedyTopup => raw_lots.trunc(),
-                LotRoundingPolicy::Nearest => raw_lots.round(),
-            };
-            rounded_lots * lot
-        };
+        let desired_shares = round_target_shares(tgt_val, upx, Some(lot), lot_rounding);
         let mut delta_shares = desired_shares - old_s;
         if !cb && delta_shares > 0.0 {
             delta_shares = 0.0;
@@ -3340,25 +3335,6 @@ pub fn settle_long_only_continuous_with_min_comm(
         new_cash = 0.0;
     }
     (new_cash, total_traded)
-}
-
-pub fn max_lots_for_cap_pp(cur_shares: f64, px: f64, lot: f64, cap: Option<f64>) -> Option<f64> {
-    let cap_val = cap?;
-    if cap_val.is_infinite() && cap_val.is_sign_positive() {
-        return None;
-    }
-    if !cap_val.is_finite() {
-        return Some(0.0);
-    }
-    let headroom = cap_val + 1e-9 - cur_shares * px;
-    if headroom <= 0.0 {
-        return Some(0.0);
-    }
-    let mut max_lots = (headroom / (px * lot)).floor();
-    if max_lots >= 1.0 && (cur_shares + max_lots * lot) * px > cap_val + 1e-9 {
-        max_lots -= 1.0;
-    }
-    Some(max_lots.max(0.0))
 }
 
 /// Long-only integer-lot settlement with brokerage-only minimum commission (`AF-134`, `AF-152`),
@@ -3515,7 +3491,7 @@ pub fn settle_long_only_lot_with_min_comm(
                 LotRoundingPolicy::Nearest => (scaled_val / (px * lot)).round(),
             };
             if let Some(caps) = max_vals
-                && let Some(cap_lots) = max_lots_for_cap_pp(*s_slot, px, lot, caps.get(i).copied())
+                && let Some(cap_lots) = max_lots_for_cap(*s_slot, px, lot, caps.get(i).copied())
             {
                 target_lots = target_lots.min(cap_lots);
             }
@@ -4876,6 +4852,13 @@ pub fn run_pseudo_prod_pure(
     let mut drift_has_rebalanced = false;
     let mut drift_days_since_rebalance: usize = 0;
     let mut drift_prev_eligible: Vec<bool> = vec![false; n_syms];
+    let mut prev_vals = vec![0.0_f64; n_syms];
+    let mut prev_weights = vec![0.0_f64; n_syms];
+    let mut exec_cur_vals = vec![0.0_f64; n_syms];
+    let mut exec_cur_weights = vec![0.0_f64; n_syms];
+    let mut target_vals = vec![0.0_f64; n_syms];
+    let mut eod_vals = vec![0.0_f64; n_syms];
+    let mut eod_weights = vec![0.0_f64; n_syms];
     for (day_step, t_exec) in (win_start_idx..=win_end_idx).enumerate() {
         let prev_idx = t_exec - 1;
         let as_of_idx = t_exec - 1 - extra_lag;
@@ -4895,17 +4878,14 @@ pub fn run_pseudo_prod_pure(
             drift_days_since_rebalance = drift_days_since_rebalance.saturating_add(1);
         }
 
-        let mut pos_val_prev = 0.0_f64;
         let mut px_prev = vec![0.0_f64; n_syms];
         let prev_close_slice = close_mat.get(prev_off..prev_off + n_syms).ok_or_else(|| {
             LabError::Internal("run_pseudo_prod prev close row out of bounds".into())
         })?;
-        for (i, (((&raw_c, lvc), px_dst), &sh)) in prev_close_slice
+        for ((&raw_c, lvc), px_dst) in prev_close_slice
             .iter()
             .zip(last_valid_close.iter_mut())
             .zip(px_prev.iter_mut())
-            .zip(shares.iter())
-            .enumerate()
         {
             let p = if raw_c.is_finite() && raw_c > 0.0 {
                 *lvc = raw_c;
@@ -4916,23 +4896,24 @@ pub fn run_pseudo_prod_pure(
                 0.0
             };
             *px_dst = p;
-            if sh.abs() > 1e-12 && p > 0.0 {
-                pos_val_prev += sh * p * mult_at(i);
-            }
         }
-        let tot_eq_prev = (cash + pos_val_prev).max(1e-12);
+        let _prev_val: ValuationSummary = mark_to_market_into(
+            cash,
+            &shares,
+            prev_close_slice,
+            Some(&last_valid_close),
+            mult_vec.as_deref(),
+            true,
+            &mut prev_vals,
+            &mut prev_weights,
+        )
+        .map_err(|e| {
+            LabError::Internal(format!(
+                "run_pseudo_prod pre-decision valuation failed: {e}"
+            ))
+        })?;
         let cur_w_canon: Vec<f64> = if use_drift_trigger {
-            (0..n_syms)
-                .map(|i| {
-                    let sh = shares.get(i).copied().unwrap_or(0.0);
-                    let p = px_prev.get(i).copied().unwrap_or(0.0);
-                    if sh.abs() > 1e-12 && p > 0.0 {
-                        (sh * p * mult_at(i)) / tot_eq_prev
-                    } else {
-                        0.0
-                    }
-                })
-                .collect()
+            prev_weights.clone()
         } else {
             Vec::new()
         };
@@ -4968,12 +4949,8 @@ pub fn run_pseudo_prod_pure(
                 .unwrap_or(as_of_idx);
             let mut cur_w_raw = vec![0.0_f64; ctx.codes.len()];
             for (dst, &canon_opt) in cur_w_raw.iter_mut().zip(ctx_to_canon.iter()) {
-                if let Some(ci) = canon_opt
-                    && let (Some(&sh), Some(&p)) = (shares.get(ci), px_prev.get(ci))
-                    && sh.abs() > 1e-12
-                    && p > 0.0
-                {
-                    *dst = (sh * p * mult_at(ci)) / tot_eq_prev;
+                if let Some(ci) = canon_opt {
+                    *dst = prev_weights.get(ci).copied().unwrap_or(0.0);
                 }
             }
             let step = evaluate_live_step_from_hoisted(
@@ -5115,8 +5092,8 @@ pub fn run_pseudo_prod_pure(
         });
 
         let day_allow_short = opt_allows_short
-            || day_target_w.iter().any(|&w| w < -1e-12)
-            || shares.iter().any(|&s| s < -1e-12);
+            || day_target_w.iter().any(|&w| w < -FULL_EXIT_WEIGHT_EPS)
+            || shares.iter().any(|&s| s < -FULL_EXIT_WEIGHT_EPS);
 
         let skip_settlement = bankrupt
             || (!has_contract_roll
@@ -5162,7 +5139,6 @@ pub fn run_pseudo_prod_pure(
 
             let mut can_buy = vec![false; n_syms];
             let mut can_sell = vec![false; n_syms];
-            let mut exec_pos_val = 0.0_f64;
             for i in 0..n_syms {
                 let px = exec_px_slice.get(i).copied().unwrap_or(f64::NAN);
                 let px_ok = px.is_finite() && px > 0.0;
@@ -5248,20 +5224,23 @@ pub fn run_pseudo_prod_pure(
                 if let Some(slot) = can_sell.get_mut(i) {
                     *slot = cs;
                 }
-                let lvc = last_valid_close.get(i).copied().unwrap_or(f64::NAN);
-                let mark_px = if px_ok {
-                    px
-                } else if lvc.is_finite() && lvc > 0.0 {
-                    lvc
-                } else {
-                    0.0
-                };
-                let sh = shares.get(i).copied().unwrap_or(0.0);
-                if sh.abs() > 1e-12 && mark_px > 0.0 {
-                    exec_pos_val += sh * mark_px * mult_at(i);
-                }
             }
-            let exec_eq_raw = cash + exec_pos_val;
+            let exec_val: ValuationSummary = mark_to_market_into(
+                cash,
+                &shares,
+                exec_px_slice,
+                Some(&last_valid_close),
+                mult_vec.as_deref(),
+                day_allow_short,
+                &mut exec_cur_vals,
+                &mut exec_cur_weights,
+            )
+            .map_err(|e| {
+                LabError::Internal(format!(
+                    "run_pseudo_prod pre-execution valuation failed: {e}"
+                ))
+            })?;
+            let exec_eq_raw = exec_val.nav;
             if day_allow_short && exec_eq_raw <= 0.0 {
                 bankrupt = true;
                 shares.fill(0.0);
@@ -5271,34 +5250,17 @@ pub fn run_pseudo_prod_pure(
             } else {
                 let exec_eq = exec_eq_raw.max(1e-12);
 
-                let mut target_vals = vec![0.0_f64; n_syms];
-                for (i, (((&px, &sh), &day_tw), tv_dst)) in exec_px_slice
-                    .iter()
-                    .zip(shares.iter())
-                    .zip(day_target_w.iter())
-                    .zip(target_vals.iter_mut())
-                    .enumerate()
-                {
-                    let cur_val = if px.is_finite() && px > 0.0 {
-                        sh * px * mult_at(i)
-                    } else {
-                        0.0
-                    };
-                    let cur_w = cur_val / exec_eq;
-                    let tgt_w = if day_allow_short {
-                        day_tw
-                    } else {
-                        day_tw.max(0.0)
-                    };
-                    if exec_spec.min_trade_delta > 0.0
-                        && tgt_w.abs() > 1e-12
-                        && (tgt_w - cur_w).abs() < exec_spec.min_trade_delta
-                    {
-                        *tv_dst = cur_val;
-                    } else {
-                        *tv_dst = tgt_w * exec_eq;
-                    }
-                }
+                let _dz: DeadzoneSummary = apply_weight_deadzone_into(
+                    exec_eq,
+                    &exec_cur_vals,
+                    &exec_cur_weights,
+                    &day_target_w,
+                    exec_spec.min_trade_delta,
+                    day_allow_short,
+                    Some(exec_px_slice),
+                    &mut target_vals,
+                )
+                .map_err(|e| LabError::Internal(format!("run_pseudo_prod deadzone failed: {e}")))?;
 
                 let max_vals: Option<Vec<f64>> = day_caps.as_ref().map(|caps| {
                     caps.iter()
@@ -5569,49 +5531,50 @@ pub fn run_pseudo_prod_pure(
         let close_t_slice = close_mat
             .get(exec_off..exec_off + n_syms)
             .ok_or_else(|| LabError::Internal("run_pseudo_prod close row out of bounds".into()))?;
-        let mut eod_pos_val = 0.0_f64;
-        let mut mtm_px = vec![0.0_f64; n_syms];
-        for (i, (((&c, lvc), mtm_dst), &sh)) in close_t_slice
-            .iter()
-            .zip(last_valid_close.iter_mut())
-            .zip(mtm_px.iter_mut())
-            .zip(shares.iter())
-            .enumerate()
-        {
-            let p = if c.is_finite() && c > 0.0 {
+        for (&c, lvc) in close_t_slice.iter().zip(last_valid_close.iter_mut()) {
+            if c.is_finite() && c > 0.0 {
                 *lvc = c;
-                c
-            } else if lvc.is_finite() && *lvc > 0.0 {
-                *lvc
-            } else {
-                0.0
-            };
-            *mtm_dst = p;
-            if sh.abs() > 1e-12 && p > 0.0 {
-                eod_pos_val += sh * p * mult_at(i);
             }
         }
-        let mut eod_nav = if bankrupt { 0.0 } else { cash + eod_pos_val };
-        if !bankrupt && day_allow_short && eod_nav <= 0.0 {
-            bankrupt = true;
-            shares.fill(0.0);
-            held_contract.fill(None);
-            cash = 0.0;
-            eod_nav = 0.0;
-        }
+        let (eod_nav, cash_ratio_t) = if bankrupt {
+            eod_weights.fill(0.0);
+            (0.0, 0.0)
+        } else {
+            let eod_val: ValuationSummary = mark_to_market_into(
+                cash,
+                &shares,
+                close_t_slice,
+                Some(&last_valid_close),
+                mult_vec.as_deref(),
+                day_allow_short,
+                &mut eod_vals,
+                &mut eod_weights,
+            )
+            .map_err(|e| {
+                LabError::Internal(format!("run_pseudo_prod EOD valuation failed: {e}"))
+            })?;
+            if day_allow_short && eod_val.nav <= 0.0 {
+                bankrupt = true;
+                shares.fill(0.0);
+                held_contract.fill(None);
+                cash = 0.0;
+                eod_weights.fill(0.0);
+                (0.0, 0.0)
+            } else {
+                let cr = if eod_val.nav > 1e-12 {
+                    eod_val.cash_ratio
+                } else {
+                    1.0
+                };
+                (eod_val.nav, cr)
+            }
+        };
         let daily_ret = if bankrupt {
             if prev_nav > 1e-12 { -1.0 } else { 0.0 }
         } else if prev_nav > 1e-12 {
             eod_nav / prev_nav - 1.0
         } else {
             0.0
-        };
-        let cash_ratio_t = if bankrupt {
-            0.0
-        } else if eod_nav.abs() > 1e-12 {
-            cash / eod_nav
-        } else {
-            1.0
         };
 
         out_dates.push(exec_date_str);
@@ -5621,14 +5584,7 @@ pub fn run_pseudo_prod_pure(
         out_cash_ratio.push(cash_ratio_t);
         out_turnover_1way.push(tv_1way);
         out_turnover_2way.push(tv_2way);
-        for (i, (&sh, &p)) in shares.iter().zip(mtm_px.iter()).enumerate() {
-            let rw = if !bankrupt && eod_nav.abs() > 1e-12 && sh.abs() > 1e-12 && p > 0.0 {
-                (sh * p * mult_at(i)) / eod_nav
-            } else {
-                0.0
-            };
-            out_realized_weights.push(rw);
-        }
+        out_realized_weights.extend_from_slice(&eod_weights);
         out_target_weights.extend_from_slice(&day_target_w);
         out_signals.extend_from_slice(&day_signal);
         out_solver_statuses.push(day_status);

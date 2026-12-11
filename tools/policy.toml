@@ -248,8 +248,14 @@ time = ["alfars-cli"]
 "crates/alfars-portfolio/src/legacy" = [
     "BlendedPortfolioTarget",
     "CashEvent",
+    "DeadzoneSummary",
     "ExecutionStep",
+    "IntegerParentIntent",
+    "IntegerTargetPlan",
+    "LotRoundingPolicy",
+    "OrderIntentInput",
     "ParentTargetDelta",
+    "PlannedOrderIntent",
     "PortfolioError",
     "PositionSemantics",
     "PriceTiming",
@@ -260,6 +266,7 @@ time = ["alfars-cli"]
     "SleeveBlendConfig",
     "SleeveBookSlice",
     "TargetPosition",
+    "ValuationSummary",
 ]
 
 [unsafe_audit]

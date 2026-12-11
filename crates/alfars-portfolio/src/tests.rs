@@ -20,6 +20,7 @@ use crate::blend::{
     LONG_ONLY_ZERO_TOL, SleeveAllocation, SleeveBlendConfig, SleeveBookSlice, blend_sleeves,
     project_long_only_weights,
 };
+use crate::deadzone::{DeadzoneSummary, FULL_EXIT_WEIGHT_EPS, apply_weight_deadzone_into};
 use crate::error::PortfolioError;
 use crate::legacy::t4::{
     PortfolioAllocationDecl, PortfolioBookBinding, PortfolioBookBindingInit,
@@ -30,10 +31,17 @@ use crate::legacy::t4::{
     build_portfolio_target, project_long_only_weights as t4_project_long_only_weights,
 };
 use crate::planning::{
-    build_rebalance_plan, compute_parent_target_deltas, plan_rebalance_from_snapshot,
+    OrderIntentInput, build_rebalance_plan, compute_parent_target_deltas,
+    plan_integer_parent_intents, plan_order_intent, plan_rebalance_from_snapshot,
+    weights_to_target_positions,
+};
+use crate::rounding::{
+    LotRoundingPolicy, floor_integer_lots, floor_quantity, max_lots_for_cap, round_order_qty,
+    round_target_shares, round_to_board_lot,
 };
 use crate::semantics::{PositionSemantics, PriceTiming, SemanticsKind};
 use crate::target::{OrderSide, RebalancePlan, SettlementTiming, TargetPosition};
+use crate::valuation::{mark_to_market_into, resolve_mark_price, strict_marked_nav};
 
 fn hash(byte: u8) -> String {
     format!("{byte:02x}").repeat(32)
@@ -712,4 +720,670 @@ fn legacy_t4_target_position_record_projection_exact() {
     position.validate_owner().unwrap();
     assert_eq!(position.plan_quantity(), 300.0);
     assert_eq!(position.value_cny(), 3_703.5);
+}
+
+// ---------------------------------------------------------------------------
+// Core `valuation` (Stage 2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn valuation_mark_to_market_into_handles_fallbacks_multipliers_shorts_and_bankruptcy() {
+    assert_eq!(resolve_mark_price(12.5, 10.0), 12.5);
+    assert_eq!(resolve_mark_price(f64::NAN, 10.0), 10.0);
+    assert_eq!(resolve_mark_price(-1.0, 0.0), 0.0);
+
+    // Long-only with primary price, fallback price, unpriced holding, dust position, and multipliers.
+    let shares = [100.0, 50.0, 20.0, 1e-13];
+    let prices = [10.0, f64::NAN, f64::NAN, 5.0];
+    let fallback = [9.0, 20.0, 0.0, 5.0];
+    let mults = [1.0, 10.0, 1.0, 1.0];
+    let mut vals = [0.0; 4];
+    let mut weights = [0.0; 4];
+    let summary = mark_to_market_into(
+        9_000.0,
+        &shares,
+        &prices,
+        Some(&fallback),
+        Some(&mults),
+        false,
+        &mut vals,
+        &mut weights,
+    )
+    .unwrap();
+    // Asset 0: 100 * 10 * 1 = 1_000; Asset 1: 50 * 20 * 10 = 10_000; Asset 2 unpriced; Asset 3 dust.
+    assert_eq!(summary.holdings_value, 11_000.0);
+    assert_eq!(summary.nav, 20_000.0);
+    assert_eq!(summary.active_holdings, 2);
+    assert!((summary.cash_ratio - 0.45).abs() <= 1e-15);
+    assert_eq!(vals, [1_000.0, 10_000.0, 0.0, 0.0]);
+    assert!((weights[0] - 0.05).abs() <= 1e-15);
+    assert!((weights[1] - 0.50).abs() <= 1e-15);
+    assert_eq!(weights[2], 0.0);
+    assert_eq!(weights[3], 0.0);
+    let partition: f64 = summary.cash_ratio + weights.iter().sum::<f64>();
+    assert!((partition - 1.0).abs() <= 1e-15);
+
+    // Signed short positions preserve signed values/weights and exact equity partition.
+    let short_shares = [10.0, -5.0];
+    let short_px = [100.0, 80.0];
+    let short_mults = [1.0, 300.0];
+    let mut s_vals = [0.0; 2];
+    let mut s_w = [0.0; 2];
+    let s_sum = mark_to_market_into(
+        150_000.0,
+        &short_shares,
+        &short_px,
+        None,
+        Some(&short_mults),
+        true,
+        &mut s_vals,
+        &mut s_w,
+    )
+    .unwrap();
+    assert_eq!(s_vals, [1_000.0, -120_000.0]);
+    assert_eq!(s_sum.holdings_value, -119_000.0);
+    assert_eq!(s_sum.nav, 31_000.0);
+    assert_eq!(s_sum.active_holdings, 2);
+    assert!((s_sum.cash_ratio + s_w[0] + s_w[1] - 1.0).abs() <= 1e-15);
+
+    // Bankruptcy (nav <= 0) returns raw negative NAV while zeroing weights and cash_ratio.
+    let mut b_vals = [99.0; 1];
+    let mut b_w = [99.0; 1];
+    let b_sum = mark_to_market_into(
+        500.0,
+        &[-10.0],
+        &[100.0],
+        None,
+        None,
+        true,
+        &mut b_vals,
+        &mut b_w,
+    )
+    .unwrap();
+    assert_eq!(b_sum.nav, -500.0);
+    assert_eq!(b_sum.cash_ratio, 0.0);
+    assert_eq!(b_w, [0.0]);
+
+    // Validation failures.
+    assert!(matches!(
+        mark_to_market_into(
+            f64::NAN,
+            &[1.0],
+            &[10.0],
+            None,
+            None,
+            false,
+            &mut b_vals,
+            &mut b_w
+        ),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        mark_to_market_into(
+            100.0,
+            &[f64::INFINITY],
+            &[10.0],
+            None,
+            None,
+            false,
+            &mut b_vals,
+            &mut b_w
+        ),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        mark_to_market_into(
+            100.0,
+            &[1.0],
+            &[10.0],
+            None,
+            Some(&[0.0]),
+            false,
+            &mut b_vals,
+            &mut b_w
+        ),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        mark_to_market_into(
+            100.0,
+            &[1.0, 2.0],
+            &[10.0],
+            None,
+            None,
+            false,
+            &mut b_vals,
+            &mut b_w
+        ),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+}
+
+#[test]
+fn valuation_strict_marked_nav_enforces_fail_closed_invariants() {
+    assert_eq!(strict_marked_nav(50_000.0, &[], &[]).unwrap(), 50_000.0);
+    assert_eq!(
+        strict_marked_nav(1_000.0, &[100.0, 200.0], &[12.5, 8.25]).unwrap(),
+        1_000.0 + 1_250.0 + 1_650.0
+    );
+
+    assert!(matches!(
+        strict_marked_nav(1_000.0, &[100.0], &[0.0]),
+        Err(PortfolioError::PriceUnavailable { .. })
+    ));
+    assert!(matches!(
+        strict_marked_nav(1_000.0, &[100.0], &[f64::NAN]),
+        Err(PortfolioError::PriceUnavailable { .. })
+    ));
+    assert!(matches!(
+        strict_marked_nav(0.0, &[], &[]),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        strict_marked_nav(1_000.0, &[100.0], &[10.0, 20.0]),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        strict_marked_nav(f64::NAN, &[100.0], &[10.0]),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Core `deadzone` (Stage 2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn deadzone_full_exit_bypass_zero_ulp_retention_and_threshold_unification() {
+    let nav = 100_000.333_333_333_3;
+    // Choose values where `cur_w * nav` has 1-ULP round-trip drift relative to `cur_val`.
+    let cur_vals = [12_345.678_901_234_56, 300.0, 200.0, 5_000.0, 1_500.0];
+    let cur_weights: Vec<f64> = cur_vals.iter().map(|v| v / nav).collect();
+    // Asset 0: tiny change within deadzone -> suppressed with bit-exact `cur_vals[0]`
+    // Asset 1: incumbent weight 0.003 < min_trade_delta (0.01), target 0.0 -> mandatory full exit!
+    // Asset 2: incumbent weight 0.002 < 0.01, target 5e-10 (in (1e-12, 1e-9)) -> unified 1e-12
+    //          threshold suppresses it rather than forcing exit!
+    // Asset 3: NaN target -> sanitized to 0.0 -> mandatory full exit!
+    // Asset 4: unpriced (exec_price = NaN) -> held at exact cur_vals[4], not counted as suppressed.
+    let targets = [cur_weights[0] + 0.004, 0.0, 5e-10, f64::NAN, 0.25];
+    let exec_px = [10.0, 10.0, 10.0, 10.0, f64::NAN];
+    let mut out = [0.0; 5];
+
+    let summary = apply_weight_deadzone_into(
+        nav,
+        &cur_vals,
+        &cur_weights,
+        &targets,
+        0.01,
+        false,
+        Some(&exec_px),
+        &mut out,
+    )
+    .unwrap();
+
+    assert_eq!(
+        summary,
+        DeadzoneSummary {
+            any_trade: true,
+            suppressed_count: 2, // asset 0 and asset 2
+            full_exit_count: 2,  // asset 1 and asset 3 (NaN -> 0.0)
+        }
+    );
+    // Exact bit-for-bit retention (0-ULP drift) on held/suppressed entries.
+    assert_eq!(out[0].to_bits(), cur_vals[0].to_bits());
+    assert_eq!(out[1], 0.0);
+    assert_eq!(out[2].to_bits(), cur_vals[2].to_bits());
+    assert_eq!(out[3], 0.0);
+    assert_eq!(out[4].to_bits(), cur_vals[4].to_bits());
+
+    // Zero-trade fixed point + signed short full-exit bypass.
+    let mut out_short = [0.0; 2];
+    let short_sum = apply_weight_deadzone_into(
+        10_000.0,
+        &[-50.0, 4_000.0],
+        &[-0.005, 0.40],
+        &[0.0, 0.40 + 0.5 * FULL_EXIT_WEIGHT_EPS],
+        0.02,
+        true,
+        None,
+        &mut out_short,
+    )
+    .unwrap();
+    assert_eq!(
+        short_sum,
+        DeadzoneSummary {
+            any_trade: true,
+            suppressed_count: 0,
+            full_exit_count: 1,
+        }
+    );
+    assert_eq!(out_short[0], 0.0);
+    assert_eq!(out_short[1].to_bits(), 4_000.0_f64.to_bits());
+
+    // Zero deadzone (`min_trade_delta == 0.0`) holds noise <= 1e-12 and trades > 1e-12.
+    let mut out_zero = [0.0; 2];
+    let zero_sum = apply_weight_deadzone_into(
+        10_000.0,
+        &[2_000.0, 3_000.0],
+        &[0.2, 0.3],
+        &[0.2 + 0.5 * FULL_EXIT_WEIGHT_EPS, 0.3],
+        0.0,
+        false,
+        None,
+        &mut out_zero,
+    )
+    .unwrap();
+    assert_eq!(
+        zero_sum,
+        DeadzoneSummary {
+            any_trade: false,
+            suppressed_count: 0,
+            full_exit_count: 0,
+        }
+    );
+    assert_eq!(out_zero, [2_000.0, 3_000.0]);
+
+    // Reject negative nav, negative deadzone, and length mismatch.
+    assert!(matches!(
+        apply_weight_deadzone_into(-1.0, &[0.0], &[0.0], &[0.0], 0.0, false, None, &mut [0.0]),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        apply_weight_deadzone_into(
+            100.0,
+            &[0.0],
+            &[0.0],
+            &[0.0],
+            -0.01,
+            false,
+            None,
+            &mut [0.0]
+        ),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        apply_weight_deadzone_into(
+            100.0,
+            &[0.0, 0.0],
+            &[0.0],
+            &[0.0],
+            0.0,
+            false,
+            None,
+            &mut [0.0]
+        ),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Core `rounding` (Stage 2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rounding_max_lots_for_cap_handles_exact_multiples_and_overshoot_guard() {
+    // Unbounded cases.
+    assert_eq!(max_lots_for_cap(0.0, 10.0, 100.0, None), None);
+    assert_eq!(
+        max_lots_for_cap(0.0, 10.0, 100.0, Some(f64::INFINITY)),
+        None
+    );
+
+    // Exact decimal/binary boundaries (`0.3 * 100`, `10.1 * 100`, `100.0 * 10.0`) must not drop a lot.
+    assert_eq!(
+        max_lots_for_cap(0.0, 0.3, 100.0, Some(0.03 * 100_000.0)),
+        Some(100.0)
+    );
+    assert_eq!(
+        max_lots_for_cap(100.0, 10.1, 100.0, Some(3_030.0)),
+        Some(2.0)
+    );
+    assert_eq!(
+        max_lots_for_cap(100.0, 10.0, 100.0, Some(10_000.0)),
+        Some(9.0)
+    );
+
+    // Post-floor overshoot guard: tight cap below 1 lot on tiny lot notional must not breach cap + 1e-9.
+    assert_eq!(
+        max_lots_for_cap(0.0, 1e-9, 1.0, Some(1.5e-9)),
+        Some(2.0) // 2.0 * 1e-9 = 2.0e-9 <= 1.5e-9 + 1e-9 = 2.5e-9
+    );
+    assert_eq!(
+        max_lots_for_cap(0.0, 1e-9, 1.0, Some(0.4e-9)),
+        Some(1.0) // 1.0 * 1e-9 <= 1.4e-9, whereas 2.0e-9 > 1.4e-9 -> decremented cleanly
+    );
+
+    // Fail-closed cases: NaN, -inf, already above cap, invalid price/lot.
+    assert_eq!(
+        max_lots_for_cap(0.0, 10.0, 100.0, Some(f64::NAN)),
+        Some(0.0)
+    );
+    assert_eq!(
+        max_lots_for_cap(0.0, 10.0, 100.0, Some(f64::NEG_INFINITY)),
+        Some(0.0)
+    );
+    assert_eq!(
+        max_lots_for_cap(500.0, 10.0, 100.0, Some(4_000.0)),
+        Some(0.0)
+    );
+    assert_eq!(max_lots_for_cap(0.0, 0.0, 100.0, Some(1_000.0)), Some(0.0));
+    assert_eq!(max_lots_for_cap(0.0, 10.0, 0.0, Some(1_000.0)), Some(0.0));
+}
+
+#[test]
+fn rounding_order_target_min_increment_integer_and_board_lot_rules() {
+    assert_eq!(LotRoundingPolicy::default(), LotRoundingPolicy::Floor);
+
+    // `round_order_qty`: Floor vs Nearest (half-away-from-zero) vs GreedyTopup + odd-lot full exit.
+    assert_eq!(
+        round_order_qty(250.0, Some(100.0), LotRoundingPolicy::Floor, 500.0, false),
+        200.0
+    );
+    assert_eq!(
+        round_order_qty(250.0, Some(100.0), LotRoundingPolicy::Nearest, 500.0, false),
+        300.0
+    );
+    assert_eq!(
+        round_order_qty(
+            250.0,
+            Some(100.0),
+            LotRoundingPolicy::GreedyTopup,
+            500.0,
+            false
+        ),
+        200.0
+    );
+    // Clamped to exact lot ceiling even when Nearest wants to round up.
+    assert_eq!(
+        round_order_qty(290.0, Some(100.0), LotRoundingPolicy::Nearest, 290.0, false),
+        200.0
+    );
+    // Odd-lot full exit bypasses lot quantization cleanly.
+    assert_eq!(
+        round_order_qty(137.0, Some(100.0), LotRoundingPolicy::Floor, 137.0, true),
+        137.0
+    );
+    // Continuous mode and NaN panic safety.
+    assert_eq!(
+        round_order_qty(137.5, None, LotRoundingPolicy::Floor, 200.0, false),
+        137.5
+    );
+    assert_eq!(
+        round_order_qty(
+            f64::NAN,
+            Some(100.0),
+            LotRoundingPolicy::Floor,
+            f64::NAN,
+            false
+        ),
+        0.0
+    );
+
+    // `round_target_shares`: signed truncation toward zero vs half-away-from-zero nearest.
+    assert_eq!(
+        round_target_shares(2_500.0, 10.0, Some(100.0), LotRoundingPolicy::Floor),
+        200.0
+    );
+    assert_eq!(
+        round_target_shares(-2_500.0, 10.0, Some(100.0), LotRoundingPolicy::Floor),
+        -200.0
+    );
+    assert_eq!(
+        round_target_shares(2_500.0, 10.0, Some(100.0), LotRoundingPolicy::Nearest),
+        300.0
+    );
+    assert_eq!(
+        round_target_shares(-2_500.0, 10.0, Some(100.0), LotRoundingPolicy::Nearest),
+        -300.0
+    );
+    let neg_zero_check = round_target_shares(-300.0, 10.0, Some(100.0), LotRoundingPolicy::Floor);
+    assert_eq!(neg_zero_check, 0.0);
+    assert!(!neg_zero_check.is_sign_negative());
+
+    // `floor_quantity`: STAR Market (200 / 1) vs Main Board (100 / 100).
+    assert_eq!(floor_quantity(199.0, 200.0, 1.0), 0.0);
+    assert_eq!(floor_quantity(199.999_999_999_999_97, 200.0, 1.0), 200.0);
+    assert_eq!(floor_quantity(237.9, 200.0, 1.0), 237.0);
+    assert_eq!(floor_quantity(99.0, 100.0, 100.0), 0.0);
+    assert_eq!(floor_quantity(299.0, 100.0, 100.0), 200.0);
+    assert_eq!(floor_quantity(200.0, 100.0, 0.0), 0.0);
+    assert_eq!(floor_quantity(f64::NAN, 100.0, 100.0), 0.0);
+
+    // `floor_integer_lots`.
+    assert_eq!(floor_integer_lots(257, 100).unwrap(), 200);
+    assert_eq!(floor_integer_lots(257, 1).unwrap(), 257);
+    assert_eq!(floor_integer_lots(99, 100).unwrap(), 0);
+    assert!(matches!(
+        floor_integer_lots(200, 0),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+
+    // `round_to_board_lot`: side-aware Buy floor vs Sell ceil.
+    assert_eq!(round_to_board_lot(150.0, 100.0, OrderSide::Buy), 100.0);
+    assert_eq!(round_to_board_lot(150.0, 100.0, OrderSide::Sell), 200.0);
+    assert_eq!(round_to_board_lot(200.0, 100.0, OrderSide::Buy), 200.0);
+    assert_eq!(round_to_board_lot(200.0, 100.0, OrderSide::Sell), 200.0);
+    assert_eq!(round_to_board_lot(150.0, 0.0, OrderSide::Buy), 150.0);
+}
+
+// ---------------------------------------------------------------------------
+// Core `planning` (Stage 2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn planning_order_intent_covers_long_only_odd_lot_exit_caps_and_shorts() {
+    // 1. Long-only odd-lot full liquidation bypasses 100-share lot size.
+    let exit = plan_order_intent(&OrderIntentInput {
+        reference_price: 10.0,
+        contract_multiplier: 1.0,
+        current_shares: 137.0,
+        target_value: 0.0,
+        cap_value: None,
+        can_buy: true,
+        can_sell: true,
+        allow_short: false,
+        lot_size: Some(100.0),
+        lot_rounding: LotRoundingPolicy::Floor,
+        min_trade_notional: 1e-9,
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(exit.side, OrderSide::Sell);
+    assert_eq!(exit.quantity, 137.0);
+    assert!(exit.is_full_close);
+
+    // 2. Long-only buy with cap_value clipping & Nearest lot rounding.
+    let capped_buy = plan_order_intent(&OrderIntentInput {
+        reference_price: 10.0,
+        contract_multiplier: 1.0,
+        current_shares: 100.0,
+        target_value: 5_000.0,
+        cap_value: Some(3_400.0),
+        can_buy: true,
+        can_sell: true,
+        allow_short: false,
+        lot_size: Some(100.0),
+        lot_rounding: LotRoundingPolicy::Nearest,
+        min_trade_notional: 1e-9,
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(capped_buy.side, OrderSide::Buy);
+    // Max additional buy value is 2400 -> 240 shares -> capped at 2 lots (200 shares) so total <= 3400.
+    assert_eq!(capped_buy.quantity, 200.0);
+    assert_eq!(capped_buy.effective_target_value, 3_400.0);
+    assert!(!capped_buy.is_full_close);
+
+    // 3. Tradability blocks trade cleanly (`Ok(None)`).
+    let blocked = plan_order_intent(&OrderIntentInput {
+        reference_price: 10.0,
+        contract_multiplier: 1.0,
+        current_shares: 0.0,
+        target_value: 5_000.0,
+        cap_value: None,
+        can_buy: false,
+        can_sell: true,
+        allow_short: false,
+        lot_size: Some(100.0),
+        lot_rounding: LotRoundingPolicy::Floor,
+        min_trade_notional: 1e-9,
+    })
+    .unwrap();
+    assert!(blocked.is_none());
+
+    // 4. Signed short full cover with futures contract multiplier.
+    let cover = plan_order_intent(&OrderIntentInput {
+        reference_price: 4_000.0,
+        contract_multiplier: 300.0,
+        current_shares: -2.0,
+        target_value: 0.0,
+        cap_value: None,
+        can_buy: true,
+        can_sell: true,
+        allow_short: true,
+        lot_size: Some(1.0),
+        lot_rounding: LotRoundingPolicy::Floor,
+        min_trade_notional: 1e-9,
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(cover.side, OrderSide::Buy);
+    assert_eq!(cover.quantity, 2.0);
+    assert!(cover.is_full_close);
+    assert_eq!(cover.current_value, -2_400_000.0);
+
+    // 5. Validation errors.
+    assert!(matches!(
+        plan_order_intent(&OrderIntentInput {
+            reference_price: 10.0,
+            contract_multiplier: 0.0,
+            current_shares: 0.0,
+            target_value: 1_000.0,
+            cap_value: None,
+            can_buy: true,
+            can_sell: true,
+            allow_short: false,
+            lot_size: None,
+            lot_rounding: LotRoundingPolicy::Floor,
+            min_trade_notional: 0.0,
+        }),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        plan_order_intent(&OrderIntentInput {
+            reference_price: 10.0,
+            contract_multiplier: 1.0,
+            current_shares: 0.0,
+            target_value: 1_000.0,
+            cap_value: Some(f64::NAN),
+            can_buy: true,
+            can_sell: true,
+            allow_short: false,
+            lot_size: None,
+            lot_rounding: LotRoundingPolicy::Floor,
+            min_trade_notional: 0.0,
+        }),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+}
+
+#[test]
+fn planning_integer_parent_intents_and_weights_to_target_positions() {
+    let i1 = InstrumentId::new(100);
+    let i2 = InstrumentId::new(200);
+    let i3 = InstrumentId::new(300);
+
+    // i1: held 0 -> target 0.5 * 100_000 / 25.0 = 2_000 (Buy 2_000)
+    // i2: held 137 -> target 0.0 (Sell 137, odd_lot_full_exit = true)
+    // i3: held 500 -> target 0.25 * 100_000 / 100.0 = 250 -> floor to 200 (Sell 300, not full exit)
+    let plan = plan_integer_parent_intents(
+        100_000.0,
+        &[i1, i2, i3],
+        &[0.5, 0.0, 0.25],
+        &[0, 137, 500],
+        &[25.0, 10.0, 100.0],
+        &[100, 100, 100],
+        &[true, true, true],
+    )
+    .unwrap();
+    assert_eq!(plan.desired_quantities, vec![2_000, 0, 200]);
+    assert_eq!(plan.intents.len(), 3);
+    // Sells first, ascending InstrumentId, then buys.
+    assert_eq!(plan.intents[0].instrument, i2);
+    assert_eq!(plan.intents[0].side, OrderSide::Sell);
+    assert_eq!(plan.intents[0].quantity, 137);
+    assert!(plan.intents[0].odd_lot_full_exit);
+
+    assert_eq!(plan.intents[1].instrument, i3);
+    assert_eq!(plan.intents[1].side, OrderSide::Sell);
+    assert_eq!(plan.intents[1].quantity, 300);
+    assert!(!plan.intents[1].odd_lot_full_exit);
+
+    assert_eq!(plan.intents[2].instrument, i1);
+    assert_eq!(plan.intents[2].side, OrderSide::Buy);
+    assert_eq!(plan.intents[2].quantity, 2_000);
+    assert!(!plan.intents[2].odd_lot_full_exit);
+
+    // Error paths for `plan_integer_parent_intents`.
+    assert!(matches!(
+        plan_integer_parent_intents(0.0, &[i1], &[1.0], &[0], &[10.0], &[100], &[false]),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        plan_integer_parent_intents(10_000.0, &[i1], &[-0.1], &[0], &[10.0], &[100], &[false]),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        plan_integer_parent_intents(10_000.0, &[i1], &[0.5], &[0], &[0.0], &[100], &[false]),
+        Err(PortfolioError::PriceUnavailable { .. })
+    ));
+    assert!(matches!(
+        plan_integer_parent_intents(10_000.0, &[i1], &[0.5], &[0], &[10.0], &[0], &[false]),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+
+    // `weights_to_target_positions`: Weight vs Amount semantics preservation.
+    let at = Timestamp::from_micros(86_400_000_000);
+    let weight_targets = weights_to_target_positions(
+        &[i1, i2],
+        &[0.6, 0.4],
+        &[20.0, 40.0],
+        100_000.0,
+        at,
+        PositionSemantics {
+            kind: SemanticsKind::Weight,
+            price_timing: PriceTiming::PrevClose,
+        },
+    )
+    .unwrap();
+    assert_eq!(weight_targets[0].quantity(), 3_000.0);
+    assert_eq!(weight_targets[0].value, 0.6); // Preserves `research.rs:1253` contract
+    assert_eq!(weight_targets[1].quantity(), 1_000.0);
+    assert_eq!(weight_targets[1].value, 0.4);
+
+    let amount_targets = weights_to_target_positions(
+        &[i1, i2],
+        &[0.6, 0.4],
+        &[20.0, 40.0],
+        100_000.0,
+        at,
+        PositionSemantics {
+            kind: SemanticsKind::Amount,
+            price_timing: PriceTiming::Latest,
+        },
+    )
+    .unwrap();
+    assert_eq!(amount_targets[0].quantity(), 3_000.0);
+    assert_eq!(amount_targets[0].value, 60_000.0); // Preserves `lib.rs::refresh` contract
+    assert_eq!(amount_targets[1].quantity(), 1_000.0);
+    assert_eq!(amount_targets[1].value, 40_000.0);
+
+    assert!(matches!(
+        weights_to_target_positions(&[], &[], &[], 100_000.0, at, semantics_shares()),
+        Err(PortfolioError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        weights_to_target_positions(&[i1], &[0.5], &[0.0], 100_000.0, at, semantics_shares()),
+        Err(PortfolioError::PriceUnavailable { .. })
+    ));
 }

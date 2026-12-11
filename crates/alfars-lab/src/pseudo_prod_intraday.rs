@@ -17,7 +17,11 @@ use alfars_data::panel::dataspec::table::{
     parse_date_str,
 };
 use alfars_data::storage::io::load_table_raw;
-use alfars_executor::{LotRoundingPolicy, compute_fill_cost};
+use alfars_executor::compute_fill_cost;
+use alfars_portfolio::{
+    DeadzoneSummary, LotRoundingPolicy, OrderIntentInput, OrderSide, PlannedOrderIntent,
+    ValuationSummary, apply_weight_deadzone_into, mark_to_market_into, plan_order_intent,
+};
 
 use crate::error::LabError;
 
@@ -3117,24 +3121,6 @@ fn finish_lob_after_injection(
 // Public Rebalance Step Entrypoint
 // ---------------------------------------------------------------------------
 
-fn round_order_qty(
-    raw_qty: f64,
-    lot_size: Option<f64>,
-    lot_rounding: LotRoundingPolicy,
-    max_qty: f64,
-) -> f64 {
-    let clamped = raw_qty.clamp(0.0, max_qty.max(0.0));
-    let Some(lot) = lot_size.filter(|l| l.is_finite() && *l > EPS) else {
-        return clamped;
-    };
-    let lots = match lot_rounding {
-        LotRoundingPolicy::Floor | LotRoundingPolicy::GreedyTopup => (clamped / lot).floor(),
-        LotRoundingPolicy::Nearest => (clamped / lot).round(),
-    };
-    let max_lots = ((max_qty.max(0.0) + 1e-9) / lot).floor();
-    lots.clamp(0.0, max_lots) * lot
-}
-
 fn session_ref_price(
     index: &IntradayMatchIndex,
     exec_ymd: i32,
@@ -3318,146 +3304,6 @@ fn apply_order_fill_to_acc(
     acc.weighted_spread += res.spread_bps * res.filled_notional;
     acc.weighted_impact += res.impact_bps * res.filled_notional;
     acc.weighted_total += res.total_bps * res.filled_notional;
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan_rebalance_order(
-    idx: usize,
-    route_sym: String,
-    has_session: bool,
-    ref_px: f64,
-    mult: f64,
-    cur_shares: f64,
-    tgt_val: f64,
-    cap_val: Option<f64>,
-    can_buy: bool,
-    can_sell: bool,
-    allow_short: bool,
-    lot_size: Option<f64>,
-    lot_rounding: LotRoundingPolicy,
-    sell_orders: &mut Vec<PlannedOrder>,
-    buy_orders: &mut Vec<PlannedOrder>,
-) {
-    let unit_px = ref_px * mult;
-    if !unit_px.is_finite() || unit_px <= EPS {
-        return;
-    }
-    let cur_val = cur_shares * unit_px;
-    let delta_val = tgt_val - cur_val;
-    if delta_val.abs() <= 1e-9 {
-        return;
-    }
-
-    if delta_val < 0.0 {
-        if !can_sell {
-            return;
-        }
-        if !allow_short && cur_shares <= EPS {
-            return;
-        }
-        let (qty, is_full_close) = if allow_short {
-            if tgt_val.abs() <= 1e-9 {
-                (cur_shares.max(0.0), true)
-            } else if let Some(lot) = lot_size.filter(|l| l.is_finite() && *l > EPS) {
-                let raw_tgt_lots = tgt_val / (unit_px * lot);
-                let rounded_lots = match lot_rounding {
-                    LotRoundingPolicy::Floor | LotRoundingPolicy::GreedyTopup => {
-                        raw_tgt_lots.trunc()
-                    }
-                    LotRoundingPolicy::Nearest => raw_tgt_lots.round(),
-                };
-                let tgt_shares = rounded_lots * lot;
-                let sell_q = (cur_shares - tgt_shares).max(0.0);
-                (sell_q, tgt_shares.abs() <= EPS)
-            } else {
-                (-delta_val / unit_px, false)
-            }
-        } else {
-            let raw_qty = (-delta_val / unit_px).min(cur_shares);
-            if tgt_val <= 1e-9 {
-                (cur_shares, true)
-            } else {
-                (
-                    round_order_qty(raw_qty, lot_size, lot_rounding, cur_shares),
-                    false,
-                )
-            }
-        };
-        if qty > EPS {
-            sell_orders.push(PlannedOrder {
-                idx,
-                route_sym,
-                has_session,
-                ref_px,
-                mult,
-                qty,
-                tgt_val,
-                cur_val,
-                cap_val,
-                is_full_close,
-            });
-        }
-    } else {
-        if !can_buy {
-            return;
-        }
-        let eff_tgt_val = match cap_val {
-            Some(cap) => {
-                if allow_short {
-                    tgt_val.min(cap)
-                } else {
-                    tgt_val.min(cap.max(0.0))
-                }
-            }
-            None => tgt_val,
-        };
-        let eff_delta_val = eff_tgt_val - cur_val;
-        if eff_delta_val <= 1e-9 {
-            return;
-        }
-        let (qty, is_full_close) = if allow_short {
-            if eff_tgt_val.abs() <= 1e-9 && cur_shares < -EPS {
-                (-cur_shares, true)
-            } else if let Some(lot) = lot_size.filter(|l| l.is_finite() && *l > EPS) {
-                let raw_tgt_lots = eff_tgt_val / (unit_px * lot);
-                let rounded_lots = match lot_rounding {
-                    LotRoundingPolicy::Floor | LotRoundingPolicy::GreedyTopup => {
-                        raw_tgt_lots.trunc()
-                    }
-                    LotRoundingPolicy::Nearest => raw_tgt_lots.round(),
-                };
-                let tgt_shares = rounded_lots * lot;
-                let buy_q = (tgt_shares - cur_shares).max(0.0);
-                (buy_q, tgt_shares.abs() <= EPS)
-            } else {
-                (eff_delta_val / unit_px, false)
-            }
-        } else {
-            let max_buy_qty = match cap_val {
-                Some(cap) => ((cap.max(0.0) + 1e-9 - cur_val).max(0.0)) / unit_px,
-                None => f64::INFINITY,
-            };
-            let raw_qty = eff_delta_val / unit_px;
-            (
-                round_order_qty(raw_qty, lot_size, lot_rounding, max_buy_qty),
-                false,
-            )
-        };
-        if qty > EPS {
-            buy_orders.push(PlannedOrder {
-                idx,
-                route_sym,
-                has_session,
-                ref_px,
-                mult,
-                qty,
-                tgt_val: eff_tgt_val,
-                cur_val,
-                cap_val,
-                is_full_close,
-            });
-        }
-    }
 }
 
 /// Execute a single day's rebalance against an immutable, cutoff-pruned [`IntradayMatchIndex`].
@@ -3754,23 +3600,39 @@ pub fn execute_intraday_rebalance_step_with_options(
             .and_then(|caps| caps.get(i).copied())
             .filter(|c| c.is_finite());
 
-        plan_rebalance_order(
-            i,
-            active_sym.clone(),
-            has_session,
-            ref_px,
-            mult,
-            eff_shares,
-            tgt_val,
-            cap_val,
-            req.can_buy.get(i).copied().unwrap_or(false),
-            req.can_sell.get(i).copied().unwrap_or(false),
+        if let Some(intent) = plan_order_intent(&OrderIntentInput {
+            reference_price: ref_px,
+            contract_multiplier: mult,
+            current_shares: eff_shares,
+            target_value: tgt_val,
+            cap_value: cap_val,
+            can_buy: req.can_buy.get(i).copied().unwrap_or(false),
+            can_sell: req.can_sell.get(i).copied().unwrap_or(false),
             allow_short,
-            req.lot_size,
-            req.lot_rounding,
-            &mut sell_orders,
-            &mut buy_orders,
-        );
+            lot_size: req.lot_size,
+            lot_rounding: req.lot_rounding,
+            min_trade_notional: 1e-9,
+        })
+        .map_err(|e| LabError::Internal(format!("execute_intraday_rebalance_step: {e}")))?
+        {
+            let intent: PlannedOrderIntent = intent;
+            let planned = PlannedOrder {
+                idx: i,
+                route_sym: active_sym.clone(),
+                has_session,
+                ref_px,
+                mult,
+                qty: intent.quantity,
+                tgt_val: intent.effective_target_value,
+                cur_val: intent.current_value,
+                cap_val,
+                is_full_close: intent.is_full_close,
+            };
+            match intent.side {
+                OrderSide::Sell => sell_orders.push(planned),
+                OrderSide::Buy => buy_orders.push(planned),
+            }
+        }
     }
 
     let run_sells = |sells: &[PlannedOrder], shares: &mut [f64], acc: &mut ExecStepAcc| {
@@ -4061,11 +3923,6 @@ pub fn run_intraday_replay(
         }
     }
 
-    let mult_at = |i: usize| -> f64 {
-        cfg.contract_multipliers
-            .and_then(|m| m.get(i).copied())
-            .unwrap_or(1.0)
-    };
     let mut shares = vec![0.0_f64; n_assets];
     let mut last_px = vec![f64::NAN; n_assets];
     let mut held_contract: Vec<Option<String>> = vec![None; n_assets];
@@ -4081,6 +3938,8 @@ pub fn run_intraday_replay(
     let mut n_holdings = Vec::with_capacity(n_dates);
     let mut realized_weights = vec![0.0_f64; cells];
     let mut attribution = IntradayExecutionAttribution::default();
+    let mut cur_vals = vec![0.0_f64; n_assets];
+    let mut cur_weights = vec![0.0_f64; n_assets];
     let mut target_vals = vec![0.0_f64; n_assets];
 
     for t in 0..n_dates {
@@ -4137,21 +3996,22 @@ pub fn run_intraday_replay(
         let mut traded_notional = 0.0_f64;
 
         if t >= cfg.warmup_days && !skip_today {
-            let mut pre_hold = 0.0_f64;
-            for (i, ((&fb_i, &lp_i), &sh_i)) in fb_row.iter().zip(&last_px).zip(&shares).enumerate()
-            {
-                let mark_px = if fb_i.is_finite() && fb_i > 0.0 {
-                    fb_i
-                } else if lp_i.is_finite() && lp_i > 0.0 {
-                    lp_i
-                } else {
-                    0.0
-                };
-                if sh_i.abs() > EPS && mark_px > 0.0 {
-                    pre_hold += sh_i * mark_px * mult_at(i);
-                }
-            }
-            let exec_eq = cash + pre_hold;
+            let pre_val: ValuationSummary = mark_to_market_into(
+                cash,
+                &shares,
+                fb_row,
+                Some(&last_px),
+                cfg.contract_multipliers,
+                cfg.allow_short,
+                &mut cur_vals,
+                &mut cur_weights,
+            )
+            .map_err(|e| {
+                LabError::Internal(format!(
+                    "run_intraday_replay: pre-rebalance valuation failed: {e}"
+                ))
+            })?;
+            let exec_eq = pre_val.nav;
             if exec_eq <= 0.0 {
                 bankrupt = true;
                 shares.fill(0.0);
@@ -4166,44 +4026,19 @@ pub fn run_intraday_replay(
                 prev_nav = 0.0;
                 continue;
             }
-            for (i, ((((&fb_i, &lp_i), &sh_i), &tw_i), tv_slot)) in fb_row
-                .iter()
-                .zip(&last_px)
-                .zip(&shares)
-                .zip(tw_row)
-                .zip(&mut target_vals)
-                .enumerate()
-            {
-                let mark_px = if fb_i.is_finite() && fb_i > 0.0 {
-                    fb_i
-                } else if lp_i.is_finite() && lp_i > 0.0 {
-                    lp_i
-                } else {
-                    0.0
-                };
-                let cur_val = if mark_px > 0.0 {
-                    sh_i * mark_px * mult_at(i)
-                } else {
-                    0.0
-                };
-                let cur_w = cur_val / exec_eq;
-                let tgt_w = if !tw_i.is_finite() {
-                    0.0
-                } else if cfg.allow_short {
-                    tw_i
-                } else {
-                    tw_i.max(0.0)
-                };
-                let must_exit = tgt_w.abs() <= EPS && cur_w.abs() > EPS;
-                if cfg.min_trade_delta > 0.0
-                    && !must_exit
-                    && (tgt_w - cur_w).abs() < cfg.min_trade_delta
-                {
-                    *tv_slot = cur_val;
-                } else {
-                    *tv_slot = tgt_w * exec_eq;
-                }
-            }
+            let _dz: DeadzoneSummary = apply_weight_deadzone_into(
+                exec_eq,
+                &cur_vals,
+                &cur_weights,
+                tw_row,
+                cfg.min_trade_delta,
+                cfg.allow_short,
+                None,
+                &mut target_vals,
+            )
+            .map_err(|e| {
+                LabError::Internal(format!("run_intraday_replay: deadzone failed: {e}"))
+            })?;
             let day_routing = cfg
                 .routing_symbols
                 .and_then(|rs| rs.get(row_off..row_off + n_assets));
@@ -4251,35 +4086,27 @@ pub fn run_intraday_replay(
         }
 
         // EOD mark-to-market: equity = cash + sum(shares[i] * close[i] * mult[i]).
-        let mut eod_hold = 0.0_f64;
-        let mut active_cnt = 0usize;
         let rw_row = realized_weights
             .get_mut(row_off..row_off + n_assets)
             .ok_or_else(|| {
                 LabError::Internal("run_intraday_replay: realized_weights row out of bounds".into())
             })?;
-        for (i, (((&sh_i, &c_i), &lp_i), rw_slot)) in shares
-            .iter()
-            .zip(c_row)
-            .zip(&last_px)
-            .zip(rw_row.iter_mut())
-            .enumerate()
-        {
-            if sh_i.abs() > EPS {
-                let mpx = if c_i.is_finite() && c_i > 0.0 {
-                    c_i
-                } else {
-                    lp_i
-                };
-                if mpx.is_finite() && mpx > 0.0 {
-                    let v = sh_i * mpx * mult_at(i);
-                    eod_hold += v;
-                    active_cnt += 1;
-                    *rw_slot = v;
-                }
-            }
-        }
-        let mut equity = cash + eod_hold;
+        let eod_val: ValuationSummary = mark_to_market_into(
+            cash,
+            &shares,
+            c_row,
+            Some(&last_px),
+            cfg.contract_multipliers,
+            cfg.allow_short,
+            &mut cur_vals,
+            rw_row,
+        )
+        .map_err(|e| {
+            LabError::Internal(format!("run_intraday_replay: EOD valuation failed: {e}"))
+        })?;
+        let mut equity = eod_val.nav;
+        let mut active_cnt = eod_val.active_holdings;
+        let mut cash_ratio_day = eod_val.cash_ratio;
         if equity <= 0.0 {
             bankrupt = true;
             shares.fill(0.0);
@@ -4287,15 +4114,12 @@ pub fn run_intraday_replay(
             cash = 0.0;
             equity = 0.0;
             active_cnt = 0;
+            cash_ratio_day = 0.0;
             rw_row.fill(0.0);
-        } else {
-            for rw in rw_row.iter_mut() {
-                *rw /= equity;
-            }
         }
         nav.push(equity);
         n_holdings.push(active_cnt);
-        cash_ratio.push(if equity > EPS { cash / equity } else { 0.0 });
+        cash_ratio.push(cash_ratio_day);
         pnl.push(equity - prev_nav);
         returns.push(if prev_nav > EPS {
             equity / prev_nav - 1.0

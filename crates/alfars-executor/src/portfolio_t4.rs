@@ -11,6 +11,10 @@ use alfars_portfolio::legacy::t4::{
     PortfolioPreparationRecord, PortfolioRejectReason, PortfolioRunRequest,
     PortfolioTargetPositionRecord, PortfolioTargetSnapshot, T4PortfolioError as PortfolioError,
 };
+use alfars_portfolio::{
+    IntegerParentIntent, IntegerTargetPlan, PortfolioError as CorePortfolioError,
+    floor_integer_lots, plan_integer_parent_intents, strict_marked_nav,
+};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
@@ -1699,7 +1703,11 @@ fn observed_auction_allowance(
         ));
     }
     let raw = (matched_quantity as f64 * max_ratio).floor() as u64;
-    Ok(raw / quantity_increment * quantity_increment)
+    floor_integer_lots(raw, quantity_increment).map_err(|_| {
+        invalid(
+            "observed-auction allowance requires positive source quantity, participation, and rule increment",
+        )
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1888,7 +1896,8 @@ fn activate_target(
             detail: format!("Portfolio target timestamp out of range: {e}"),
         })?;
     let current_positions = aggregate_positions(&account.lots)?;
-    let mut nav = account.cash_cny;
+    let mut held_qtys_f64 = Vec::with_capacity(current_positions.len());
+    let mut held_unit_prices = Vec::with_capacity(current_positions.len());
     for (instrument, quantity) in &current_positions {
         let instrument_ordinal = target
             .instruments()
@@ -1897,15 +1906,35 @@ fn activate_target(
                 detail: "Portfolio position is absent from the target instrument axis".into(),
             })?;
         let ticks = price.sizing_price_at(target_ordinal, instrument_ordinal)?;
-        nav += *quantity as f64 * ticks as f64 / price_scale as f64;
+        held_qtys_f64.push(*quantity as f64);
+        held_unit_prices.push(ticks as f64 / price_scale as f64);
     }
-    if !nav.is_finite() || nav <= 0.0 {
-        return Err(PortfolioError::OwnerConflict {
-            detail: "Portfolio target-time NAV is invalid".into(),
-        });
-    }
+    let nav =
+        strict_marked_nav(account.cash_cny, &held_qtys_f64, &held_unit_prices).map_err(|err| {
+            match err {
+                CorePortfolioError::PriceUnavailable { reason } => {
+                    PortfolioError::PriceUnavailable { reason }
+                }
+                _ => PortfolioError::OwnerConflict {
+                    detail: "Portfolio target-time NAV is invalid".into(),
+                },
+            }
+        })?;
     let date_binding_fingerprint = target.date_binding_fingerprint(target_ordinal)?;
     let row = target_weight_row(target, target_ordinal)?;
+    match request.execution().order_execution_model().sizing {
+        SizingPolicy::FixedAtDecision | SizingPolicy::ContinuousSizing => {}
+    }
+    let n_instruments = target.instruments().len();
+    let mut sizing_ticks_vec = Vec::with_capacity(n_instruments);
+    let mut unit_prices = Vec::with_capacity(n_instruments);
+    let mut held_quantities = Vec::with_capacity(n_instruments);
+    let mut quantity_increments = Vec::with_capacity(n_instruments);
+    let mut minimum_quantities = Vec::with_capacity(n_instruments);
+    let mut maximum_marketable_quantities = Vec::with_capacity(n_instruments);
+    let mut maximum_auction_quantities = Vec::with_capacity(n_instruments);
+    let mut odd_lot_flags = Vec::with_capacity(n_instruments);
+
     for (instrument_ordinal, instrument) in target.instruments().iter().copied().enumerate() {
         let rule = rules.rule_at(date, instrument)?;
         let increment = u64::from(rule.order_quantity_increment());
@@ -1915,16 +1944,47 @@ fn activate_target(
             });
         }
         let sizing_ticks = price.sizing_price_at(target_ordinal, instrument_ordinal)?;
-        let target_notional = nav * row[instrument_ordinal];
-        let raw_quantity = match request.execution().order_execution_model().sizing {
-            SizingPolicy::FixedAtDecision | SizingPolicy::ContinuousSizing => {
-                target_notional * price_scale as f64 / sizing_ticks as f64
-            }
-        };
-        if !raw_quantity.is_finite() || raw_quantity < 0.0 || raw_quantity > u64::MAX as f64 {
-            return Err(resource("Portfolio target-share sizing overflow"));
+        let held = current_positions
+            .binary_search_by_key(&instrument, |(held, _)| *held)
+            .ok()
+            .map(|index| current_positions[index].1)
+            .unwrap_or(0);
+        sizing_ticks_vec.push(sizing_ticks);
+        unit_prices.push(sizing_ticks as f64 / price_scale as f64);
+        held_quantities.push(held);
+        quantity_increments.push(increment);
+        minimum_quantities.push(u64::from(rule.minimum_order_quantity()));
+        maximum_marketable_quantities.push(u64::from(rule.maximum_marketable_order_quantity()));
+        maximum_auction_quantities.push(u64::from(rule.maximum_auction_order_quantity()));
+        odd_lot_flags.push(rule.odd_lot_sell_only_full_exit());
+    }
+
+    let target_plan: IntegerTargetPlan = plan_integer_parent_intents(
+        nav,
+        target.instruments(),
+        &row,
+        &held_quantities,
+        &unit_prices,
+        &quantity_increments,
+        &odd_lot_flags,
+    )
+    .map_err(|err| match err {
+        CorePortfolioError::ResourceLimit { .. } => {
+            resource("Portfolio target-share sizing overflow")
         }
-        let desired = (raw_quantity.floor() as u64 / increment) * increment;
+        CorePortfolioError::PriceUnavailable { reason } => {
+            PortfolioError::PriceUnavailable { reason }
+        }
+        CorePortfolioError::InvalidInput { detail } => PortfolioError::OwnerConflict { detail },
+        other => PortfolioError::from(other),
+    })?;
+
+    for ((&instrument, &desired), &sizing_ticks) in target
+        .instruments()
+        .iter()
+        .zip(&target_plan.desired_quantities)
+        .zip(&sizing_ticks_vec)
+    {
         target_positions.push(PortfolioTargetPositionRecord::new(
             target.id().clone(),
             at,
@@ -1939,21 +1999,15 @@ fn activate_target(
                 "Portfolio target-position projection exceeds its cap",
             ));
         }
-        let held = current_positions
-            .binary_search_by_key(&instrument, |(held, _)| *held)
-            .ok()
-            .map(|index| current_positions[index].1)
-            .unwrap_or(0);
-        let (side, quantity) = if desired > held {
-            (OrderSide::Buy, desired - held)
-        } else if held > desired {
-            (OrderSide::Sell, held - desired)
-        } else {
-            continue;
-        };
+    }
+
+    let prior_plans = plans.len();
+    for intent in target_plan.intents {
+        let intent: IntegerParentIntent = intent;
+        let idx = intent.instrument_ordinal;
         let parent = target_ordinal
-            .checked_mul(target.instruments().len())
-            .and_then(|base| base.checked_add(instrument_ordinal))
+            .checked_mul(n_instruments)
+            .and_then(|base| base.checked_add(idx))
             .ok_or_else(|| resource("Portfolio parent-order ordinal overflow"))?;
         let parent_ordinal = u32::try_from(parent)
             .map_err(|_| resource("Portfolio parent-order ordinal exceeds u32"))?;
@@ -1962,17 +2016,15 @@ fn activate_target(
             next_child_ordinal: 0,
             target_date: date,
             date_binding_fingerprint: date_binding_fingerprint.clone(),
-            instrument,
-            side,
-            total_quantity: quantity,
+            instrument: intent.instrument,
+            side: intent.side,
+            total_quantity: intent.quantity,
             scheduled_quantity: 0,
-            minimum_quantity: u64::from(rule.minimum_order_quantity()),
-            quantity_increment: increment,
-            maximum_marketable_quantity: u64::from(rule.maximum_marketable_order_quantity()),
-            maximum_auction_quantity: u64::from(rule.maximum_auction_order_quantity()),
-            odd_lot_full_exit: side == OrderSide::Sell
-                && desired == 0
-                && rule.odd_lot_sell_only_full_exit(),
+            minimum_quantity: minimum_quantities[idx],
+            quantity_increment: quantity_increments[idx],
+            maximum_marketable_quantity: maximum_marketable_quantities[idx],
+            maximum_auction_quantity: maximum_auction_quantities[idx],
+            odd_lot_full_exit: intent.odd_lot_full_exit,
         });
         if plans.len() > request.max_release_schedule_cells() || plans.len() > request.max_orders()
         {
@@ -1981,7 +2033,9 @@ fn activate_target(
             ));
         }
     }
-    plans.sort_by_key(|plan| (plan.side == OrderSide::Buy, plan.instrument));
+    if prior_plans > 0 {
+        plans.sort_by_key(|plan| (plan.side == OrderSide::Buy, plan.instrument));
+    }
     Ok(())
 }
 
@@ -2209,7 +2263,11 @@ fn cumulative_scheduled_quantity(
     let desired = if ratio.is_complete() || plan.odd_lot_full_exit {
         raw
     } else {
-        raw / plan.quantity_increment * plan.quantity_increment
+        floor_integer_lots(raw, plan.quantity_increment).map_err(|err| {
+            PortfolioError::OwnerConflict {
+                detail: err.to_string(),
+            }
+        })?
     };
     Ok(desired.min(plan.total_quantity))
 }
@@ -2219,7 +2277,7 @@ fn next_child_quantity(
     remaining: u64,
     maximum: u64,
 ) -> (u64, Option<PortfolioRejectReason>) {
-    let maximum_aligned = maximum / plan.quantity_increment * plan.quantity_increment;
+    let maximum_aligned = floor_integer_lots(maximum, plan.quantity_increment).unwrap_or(0);
     let odd_full_exit = plan.odd_lot_full_exit && remaining <= maximum;
     let standard_child = remaining.min(maximum_aligned);
     if maximum_aligned == 0 {
@@ -2661,7 +2719,8 @@ fn marked_nav(
     session_ordinal: usize,
     price_scale: i64,
 ) -> Result<f64, PortfolioError> {
-    let mut nav = cash_cny;
+    let mut quantities = Vec::with_capacity(positions.len());
+    let mut unit_prices = Vec::with_capacity(positions.len());
     for (instrument, quantity) in positions {
         let instrument_ordinal = price.instruments().binary_search(instrument).map_err(|_| {
             PortfolioError::SourceMismatch {
@@ -2673,14 +2732,17 @@ fn marked_nav(
             .ok_or_else(|| PortfolioError::PriceUnavailable {
                 reason: "Portfolio held position has no closing mark".into(),
             })?;
-        nav += *quantity as f64 * mark as f64 / price_scale as f64;
+        quantities.push(*quantity as f64);
+        unit_prices.push(mark as f64 / price_scale as f64);
     }
-    if !nav.is_finite() || nav <= 0.0 {
-        return Err(PortfolioError::OwnerConflict {
+    strict_marked_nav(cash_cny, &quantities, &unit_prices).map_err(|err| match err {
+        CorePortfolioError::PriceUnavailable { reason } => {
+            PortfolioError::PriceUnavailable { reason }
+        }
+        _ => PortfolioError::OwnerConflict {
             detail: "Portfolio daily marked NAV is invalid".into(),
-        });
-    }
-    Ok(nav)
+        },
+    })
 }
 
 fn resource(detail: impl Into<String>) -> PortfolioError {

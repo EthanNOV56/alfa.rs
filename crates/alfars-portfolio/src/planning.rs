@@ -1,9 +1,10 @@
-//! Parent-order rebalance planning against L0 `TieredAccountSnapshot`.
+//! Parent-order rebalance planning primitives (`alfars-portfolio`, ADR-014).
 //!
-//! Computes executable rebalance deltas by netting settled inventory + pending
-//! buys - pending sells (`net_effective_qty`) and optionally clamping sells to
-//! T+1 `remaining_sellable_qty`, with zero dependency on `alfars-executor` or
-//! `alfars-data`.
+//! Consolidates target-notional parent order intent planning ([`plan_order_intent`]),
+//! integer-share parent target activation ([`plan_integer_parent_intents`]), weight-to-target
+//! position conversion ([`weights_to_target_positions`]), and T+1 `TieredAccountSnapshot`
+//! netting ([`plan_rebalance_from_snapshot`]) with zero dependency on `alfars-executor`
+//! or `alfars-data`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,11 +13,429 @@ use alfars_core::ids::InstrumentId;
 use alfars_core::time::Timestamp;
 
 use crate::error::PortfolioError;
+use crate::rounding::{
+    LotRoundingPolicy, floor_integer_lots, round_order_qty, round_target_shares,
+};
+use crate::semantics::{PositionSemantics, SemanticsKind};
 use crate::target::{
     CashEvent, ExecutionStep, OrderSide, RebalancePlan, SettlementTiming, TargetPosition,
 };
+use crate::valuation::POSITION_EPS;
 
-const EPS: f64 = 1e-12;
+const EPS: f64 = POSITION_EPS;
+const NOTIONAL_EPS: f64 = 1e-9;
+
+fn invalid(detail: impl Into<String>) -> PortfolioError {
+    PortfolioError::InvalidInput {
+        detail: detail.into(),
+    }
+}
+
+/// Inputs for planning one asset's parent buy/sell order intent from a target notional.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrderIntentInput {
+    /// Reference share/contract price (positive finite; non-positive/non-finite yields `Ok(None)`).
+    pub reference_price: f64,
+    /// Per-share/contract notional multiplier (`1.0` for cash equities; must be finite `> 0.0`).
+    pub contract_multiplier: f64,
+    /// Current signed share/contract position.
+    pub current_shares: f64,
+    /// Target signed position notional (post-deadzone).
+    pub target_value: f64,
+    /// Optional single-asset maximum long notional cap applied on buys.
+    pub cap_value: Option<f64>,
+    /// Buy tradability permission (e.g., not suspended / not limit-up).
+    pub can_buy: bool,
+    /// Sell tradability permission (e.g., not suspended / not limit-down).
+    pub can_sell: bool,
+    /// Whether negative target/current share positions are permitted.
+    pub allow_short: bool,
+    /// Optional lot size (`None` = continuous share quantity).
+    pub lot_size: Option<f64>,
+    /// Lot quantization policy (`Floor`, `Nearest`, `GreedyTopup`).
+    pub lot_rounding: LotRoundingPolicy,
+    /// Minimum absolute notional delta required to emit an order (floored internally at `1e-9`).
+    pub min_trade_notional: f64,
+}
+
+/// Planned parent order intent emitted for one asset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlannedOrderIntent {
+    /// Index of the asset in the caller's dense slice (`0` for standalone [`plan_order_intent`]).
+    pub asset_index: usize,
+    pub side: OrderSide,
+    /// Positive order share/contract quantity (`> 1e-12`).
+    pub quantity: f64,
+    /// Effective target notional after applying any buy-side `cap_value`.
+    pub effective_target_value: f64,
+    /// Pre-trade marked notional `current_shares * reference_price * contract_multiplier`.
+    pub current_value: f64,
+    /// `true` when this order liquidates the position to zero (triggering odd-lot full-exit).
+    pub is_full_close: bool,
+}
+
+/// Plan a single asset's parent buy/sell order intent from target notional, tradability flags,
+/// cap ceiling, and lot rounding rules.
+///
+/// Rejects non-finite `current_shares`, non-finite `target_value`, non-finite/non-positive
+/// `contract_multiplier`, non-finite/negative `min_trade_notional`, or `NaN` `cap_value`
+/// with [`PortfolioError::InvalidInput`].
+pub fn plan_order_intent(
+    input: &OrderIntentInput,
+) -> Result<Option<PlannedOrderIntent>, PortfolioError> {
+    if !input.current_shares.is_finite() {
+        return Err(invalid(format!(
+            "order intent current_shares must be finite: {}",
+            input.current_shares
+        )));
+    }
+    if !input.target_value.is_finite() {
+        return Err(invalid(format!(
+            "order intent target_value must be finite: {}",
+            input.target_value
+        )));
+    }
+    if !input.contract_multiplier.is_finite() || input.contract_multiplier <= 0.0 {
+        return Err(invalid(format!(
+            "order intent contract_multiplier must be finite positive: {}",
+            input.contract_multiplier
+        )));
+    }
+    if !input.min_trade_notional.is_finite() || input.min_trade_notional < 0.0 {
+        return Err(invalid(format!(
+            "order intent min_trade_notional must be finite non-negative: {}",
+            input.min_trade_notional
+        )));
+    }
+    if input.cap_value.is_some_and(f64::is_nan) {
+        return Err(invalid("order intent cap_value must not be NaN"));
+    }
+
+    let unit_px = input.reference_price * input.contract_multiplier;
+    if !unit_px.is_finite() || unit_px <= EPS {
+        return Ok(None);
+    }
+    let cur_val = input.current_shares * unit_px;
+    let delta_val = input.target_value - cur_val;
+    let notional_eps = input.min_trade_notional.max(NOTIONAL_EPS);
+    if delta_val.abs() <= notional_eps {
+        return Ok(None);
+    }
+
+    if delta_val < 0.0 {
+        if !input.can_sell || (!input.allow_short && input.current_shares <= EPS) {
+            return Ok(None);
+        }
+        let (qty, is_full_close) = if input.allow_short {
+            if input.target_value.abs() <= NOTIONAL_EPS {
+                (input.current_shares.max(0.0), true)
+            } else if input.lot_size.is_some_and(|l| l.is_finite() && l > EPS) {
+                let tgt_shares = round_target_shares(
+                    input.target_value,
+                    unit_px,
+                    input.lot_size,
+                    input.lot_rounding,
+                );
+                (
+                    (input.current_shares - tgt_shares).max(0.0),
+                    tgt_shares.abs() <= EPS,
+                )
+            } else {
+                (-delta_val / unit_px, false)
+            }
+        } else if input.target_value <= NOTIONAL_EPS {
+            (
+                round_order_qty(
+                    input.current_shares,
+                    input.lot_size,
+                    input.lot_rounding,
+                    input.current_shares,
+                    true,
+                ),
+                true,
+            )
+        } else {
+            let raw_qty = (-delta_val / unit_px).min(input.current_shares);
+            (
+                round_order_qty(
+                    raw_qty,
+                    input.lot_size,
+                    input.lot_rounding,
+                    input.current_shares,
+                    false,
+                ),
+                false,
+            )
+        };
+        if qty > EPS {
+            Ok(Some(PlannedOrderIntent {
+                asset_index: 0,
+                side: OrderSide::Sell,
+                quantity: qty,
+                effective_target_value: input.target_value,
+                current_value: cur_val,
+                is_full_close,
+            }))
+        } else {
+            Ok(None)
+        }
+    } else {
+        if !input.can_buy {
+            return Ok(None);
+        }
+        let eff_tgt_val = match input.cap_value {
+            Some(cap) => {
+                if input.allow_short {
+                    input.target_value.min(cap)
+                } else {
+                    input.target_value.min(cap.max(0.0))
+                }
+            }
+            None => input.target_value,
+        };
+        let eff_delta_val = eff_tgt_val - cur_val;
+        if eff_delta_val <= notional_eps {
+            return Ok(None);
+        }
+        let (qty, is_full_close) = if input.allow_short {
+            if eff_tgt_val.abs() <= NOTIONAL_EPS && input.current_shares < -EPS {
+                (-input.current_shares, true)
+            } else if input.lot_size.is_some_and(|l| l.is_finite() && l > EPS) {
+                let tgt_shares =
+                    round_target_shares(eff_tgt_val, unit_px, input.lot_size, input.lot_rounding);
+                (
+                    (tgt_shares - input.current_shares).max(0.0),
+                    tgt_shares.abs() <= EPS,
+                )
+            } else {
+                (eff_delta_val / unit_px, false)
+            }
+        } else {
+            let max_buy_qty = match input.cap_value {
+                Some(cap) => ((cap.max(0.0) + NOTIONAL_EPS - cur_val).max(0.0)) / unit_px,
+                None => f64::INFINITY,
+            };
+            (
+                round_order_qty(
+                    eff_delta_val / unit_px,
+                    input.lot_size,
+                    input.lot_rounding,
+                    max_buy_qty,
+                    false,
+                ),
+                false,
+            )
+        };
+        if qty > EPS {
+            Ok(Some(PlannedOrderIntent {
+                asset_index: 0,
+                side: OrderSide::Buy,
+                quantity: qty,
+                effective_target_value: eff_tgt_val,
+                current_value: cur_val,
+                is_full_close,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// Integer-share parent trade intent produced by [`plan_integer_parent_intents`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntegerParentIntent {
+    /// Asset ordinal matching the caller's sorted `instruments` slice.
+    pub instrument_ordinal: usize,
+    pub instrument: InstrumentId,
+    pub side: OrderSide,
+    /// Positive integer share delta (`> 0`).
+    pub quantity: u64,
+    /// `true` iff `side == OrderSide::Sell && desired_quantity == 0 && odd_lot_sell_only_full_exit[i]`.
+    pub odd_lot_full_exit: bool,
+}
+
+/// Complete integer-share sizing and parent-intent output for one target activation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntegerTargetPlan {
+    /// Lot-floored desired total share count per instrument (aligned 1-to-1 with `instruments`).
+    pub desired_quantities: Vec<u64>,
+    /// Non-zero parent trade intents sorted sells-first, then buys, ascending `instrument`.
+    pub intents: Vec<IntegerParentIntent>,
+}
+
+/// Convert positive NAV and long-only target weights into increment-floored integer target
+/// share counts and sell-first parent trade intents.
+///
+/// Rejects `!nav.is_finite() || nav <= 0.0`, mismatched slice lengths, any `!w.is_finite() || w < 0.0`,
+/// any `!unit_price.is_finite() || unit_price <= 0.0` ([`PortfolioError::PriceUnavailable`]),
+/// any `increment == 0` ([`PortfolioError::InvalidInput`]), or raw quantity `> u64::MAX as f64`
+/// ([`PortfolioError::ResourceLimit`]).
+pub fn plan_integer_parent_intents(
+    nav: f64,
+    instruments: &[InstrumentId],
+    target_weights: &[f64],
+    held_quantities: &[u64],
+    unit_prices: &[f64],
+    quantity_increments: &[u64],
+    odd_lot_sell_only_full_exit: &[bool],
+) -> Result<IntegerTargetPlan, PortfolioError> {
+    if !nav.is_finite() || nav <= 0.0 {
+        return Err(invalid(format!(
+            "integer parent planning NAV must be finite positive: {nav}"
+        )));
+    }
+    let n = instruments.len();
+    if target_weights.len() != n
+        || held_quantities.len() != n
+        || unit_prices.len() != n
+        || quantity_increments.len() != n
+        || odd_lot_sell_only_full_exit.len() != n
+    {
+        return Err(invalid(format!(
+            "integer parent planning slice length mismatch: instruments={n}, target_weights={}, held_quantities={}, unit_prices={}, quantity_increments={}, odd_lot_sell_only_full_exit={}",
+            target_weights.len(),
+            held_quantities.len(),
+            unit_prices.len(),
+            quantity_increments.len(),
+            odd_lot_sell_only_full_exit.len()
+        )));
+    }
+
+    let mut desired_quantities = Vec::with_capacity(n);
+    let mut intents = Vec::new();
+    for (
+        instrument_ordinal,
+        (((((&instrument, &weight), &held), &unit_price), &increment), &allow_odd_exit),
+    ) in instruments
+        .iter()
+        .zip(target_weights)
+        .zip(held_quantities)
+        .zip(unit_prices)
+        .zip(quantity_increments)
+        .zip(odd_lot_sell_only_full_exit)
+        .enumerate()
+    {
+        if !weight.is_finite() || weight < 0.0 {
+            return Err(invalid(format!(
+                "integer parent planning target_weights[{instrument_ordinal}] must be finite non-negative: {weight}"
+            )));
+        }
+        if !unit_price.is_finite() || unit_price <= 0.0 {
+            return Err(PortfolioError::PriceUnavailable {
+                reason: format!(
+                    "integer parent planning unit_prices[{instrument_ordinal}] must be finite positive: {unit_price}"
+                ),
+            });
+        }
+        if increment == 0 {
+            return Err(invalid(format!(
+                "integer parent planning quantity_increments[{instrument_ordinal}] must be positive"
+            )));
+        }
+        let raw_qty = nav * weight / unit_price;
+        if !raw_qty.is_finite() || raw_qty < 0.0 || raw_qty > u64::MAX as f64 {
+            return Err(PortfolioError::ResourceLimit {
+                detail: format!(
+                    "integer parent planning target-share sizing overflow for instrument {}",
+                    instrument.as_u64()
+                ),
+            });
+        }
+        let desired = floor_integer_lots(raw_qty.floor() as u64, increment)?;
+        desired_quantities.push(desired);
+
+        if desired > held {
+            intents.push(IntegerParentIntent {
+                instrument_ordinal,
+                instrument,
+                side: OrderSide::Buy,
+                quantity: desired - held,
+                odd_lot_full_exit: false,
+            });
+        } else if held > desired {
+            intents.push(IntegerParentIntent {
+                instrument_ordinal,
+                instrument,
+                side: OrderSide::Sell,
+                quantity: held - desired,
+                odd_lot_full_exit: desired == 0 && allow_odd_exit,
+            });
+        }
+    }
+
+    intents.sort_by_key(|intent| (intent.side == OrderSide::Buy, intent.instrument));
+    Ok(IntegerTargetPlan {
+        desired_quantities,
+        intents,
+    })
+}
+
+/// Convert target weights at a rebalance instant into validated [`TargetPosition`] records
+/// using explicit `capital`, positive finite reference `prices`, and [`PositionSemantics`].
+///
+/// Sets `quantity = weights[i] * capital / prices[i]` and sets `value` to `weights[i]` when
+/// `semantics.kind == SemanticsKind::Weight` or `weights[i] * capital` for `Amount` / `Shares`.
+pub fn weights_to_target_positions(
+    instruments: &[InstrumentId],
+    weights: &[f64],
+    prices: &[f64],
+    capital: f64,
+    at: Timestamp,
+    semantics: PositionSemantics,
+) -> Result<Vec<TargetPosition>, PortfolioError> {
+    if instruments.is_empty() {
+        return Err(invalid(
+            "weights_to_target_positions requires at least one instrument",
+        ));
+    }
+    if instruments.len() != weights.len() || instruments.len() != prices.len() {
+        return Err(invalid(format!(
+            "weights_to_target_positions length mismatch: instruments={}, weights={}, prices={}",
+            instruments.len(),
+            weights.len(),
+            prices.len()
+        )));
+    }
+    if !capital.is_finite() || capital <= 0.0 {
+        return Err(invalid(format!(
+            "weights_to_target_positions capital must be finite positive: {capital}"
+        )));
+    }
+
+    let mut targets = Vec::with_capacity(instruments.len());
+    for ((&instrument, &weight), &price) in instruments.iter().zip(weights).zip(prices) {
+        if !weight.is_finite() {
+            return Err(invalid(format!(
+                "weights_to_target_positions weight must be finite for instrument {}: {weight}",
+                instrument.as_u64()
+            )));
+        }
+        if !price.is_finite() || price <= 0.0 {
+            return Err(PortfolioError::PriceUnavailable {
+                reason: format!(
+                    "non-positive or non-finite reference price {price} for instrument {}",
+                    instrument.as_u64()
+                ),
+            });
+        }
+        let notional = weight * capital;
+        let quantity = notional / price;
+        if !notional.is_finite() || !quantity.is_finite() {
+            return Err(invalid(format!(
+                "weights_to_target_positions overflowed target quantity for instrument {}",
+                instrument.as_u64()
+            )));
+        }
+        let value = match semantics.kind {
+            SemanticsKind::Weight => weight,
+            SemanticsKind::Amount | SemanticsKind::Shares => notional,
+        };
+        targets.push(TargetPosition::new(
+            instrument, quantity, semantics, at, value,
+        ));
+    }
+    Ok(targets)
+}
 
 /// Executable parent-order delta for one instrument against a [`TieredAccountSnapshot`].
 #[derive(Debug, Clone, PartialEq)]

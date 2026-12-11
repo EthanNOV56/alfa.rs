@@ -1328,16 +1328,6 @@ fn cost_quote(
     })
 }
 
-fn floor_quantity(quantity: f64, rule: &AccountExecutionRule) -> f64 {
-    let minimum = rule.minimum_order_quantity();
-    let increment = rule.order_quantity_increment();
-    if quantity + 1e-12 < minimum {
-        0.0
-    } else {
-        minimum + ((quantity - minimum) / increment).floor().max(0.0) * increment
-    }
-}
-
 fn daily_report(
     daily: &[AccountDailySnapshot],
     fills: &[AccountFillRecord],
@@ -1623,7 +1613,11 @@ pub fn run_account_matrix(
                 } else {
                     0.0
                 };
-                targets[asset] = floor_quantity(raw, rule);
+                targets[asset] = alfars_portfolio::floor_quantity(
+                    raw,
+                    rule.minimum_order_quantity(),
+                    rule.order_quantity_increment(),
+                );
             }
             active_book = Some(book);
             book_cursor += 1;
@@ -1703,14 +1697,27 @@ pub fn run_account_matrix(
                 continue;
             }
             let cap_raw = request.execution.maximum_participation * amount / vwap;
-            let cap = floor_quantity(cap_raw, rule);
+            let cap = alfars_portfolio::floor_quantity(
+                cap_raw,
+                rule.minimum_order_quantity(),
+                rule.order_quantity_increment(),
+            );
             let mut quantity = if full_exit && delta.abs() <= cap_raw + 1e-12 {
                 delta
             } else {
-                delta.signum() * floor_quantity(delta.abs().min(cap), rule)
+                delta.signum()
+                    * alfars_portfolio::floor_quantity(
+                        delta.abs().min(cap),
+                        rule.minimum_order_quantity(),
+                        rule.order_quantity_increment(),
+                    )
             };
             if delta < 0.0 && quantity.abs() > available[asset] {
-                quantity = -floor_quantity(available[asset], rule);
+                quantity = -alfars_portfolio::floor_quantity(
+                    available[asset],
+                    rule.minimum_order_quantity(),
+                    rule.order_quantity_increment(),
+                );
                 reasons[asset] = Some(AccountResidualReason::ResaleLocked);
             }
             if reasons[asset].is_none() && (quantity == 0.0 || quantity.abs() + 1e-12 < delta.abs())
@@ -1761,7 +1768,11 @@ pub fn run_account_matrix(
             for asset in 0..n {
                 if buy_quantities[asset] > 0.0 {
                     let rule = execution_rule_at(rules, date, assets[asset])?;
-                    let scaled = floor_quantity(buy_quantities[asset] * scale, rule);
+                    let scaled = alfars_portfolio::floor_quantity(
+                        buy_quantities[asset] * scale,
+                        rule.minimum_order_quantity(),
+                        rule.order_quantity_increment(),
+                    );
                     if scaled + 1e-12 < buy_quantities[asset] {
                         reasons[asset].get_or_insert(AccountResidualReason::InsufficientCash);
                     }
@@ -2574,8 +2585,22 @@ mod tests {
         let mut star = rules.rules[0].clone();
         star.minimum_order_quantity = 200;
         star.order_quantity_increment = 1;
-        assert_eq!(floor_quantity(199.0, &star), 0.0);
-        assert_eq!(floor_quantity(200.0, &star), 200.0);
+        assert_eq!(
+            alfars_portfolio::floor_quantity(
+                199.0,
+                star.minimum_order_quantity(),
+                star.order_quantity_increment()
+            ),
+            0.0
+        );
+        assert_eq!(
+            alfars_portfolio::floor_quantity(
+                200.0,
+                star.minimum_order_quantity(),
+                star.order_quantity_increment()
+            ),
+            200.0
+        );
     }
 
     #[test]

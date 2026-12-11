@@ -210,8 +210,14 @@ def test_repo_policy_covers_all_21_crates() -> None:
     ) == {
         "BlendedPortfolioTarget",
         "CashEvent",
+        "DeadzoneSummary",
         "ExecutionStep",
+        "IntegerParentIntent",
+        "IntegerTargetPlan",
+        "LotRoundingPolicy",
+        "OrderIntentInput",
         "ParentTargetDelta",
+        "PlannedOrderIntent",
         "PortfolioError",
         "PositionSemantics",
         "PriceTiming",
@@ -222,6 +228,7 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "SleeveBlendConfig",
         "SleeveBookSlice",
         "TargetPosition",
+        "ValuationSummary",
     }
     assert set(
         cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-book/src/legacy"]

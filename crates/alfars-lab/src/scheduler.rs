@@ -53,8 +53,7 @@ use super::records::{
     StoredPlanJson, WeightProvenanceWire, assemble_factor_weight_execution,
 };
 use alfars_contracts::alpha::signal::SignalMapping;
-use alfars_portfolio::PositionSemantics;
-use alfars_portfolio::{RebalancePlan, TargetPosition};
+use alfars_portfolio::{PositionSemantics, RebalancePlan};
 use alfars_strat::legacy::factor_warehouse::{LegacyStratContract, SynthesisMethod};
 
 use alfars_mine::{
@@ -4714,27 +4713,23 @@ pub fn run_backtest(inputs: &[String]) -> Result<String, LabError> {
             .position(|r| r.days() == *d)
             .ok_or_else(|| LabError::Internal(format!("rebalance date {d} not in data rows")))?;
         let price = close_col.1.get(row_idx).copied().unwrap_or(f64::NAN);
-        if !price.is_finite() || price <= 0.0 {
-            return Err(LabError::Internal(format!(
-                "non-positive/absent close price at rebalance date {d}"
-            )));
-        }
         let w = weights
             .get(i)
             .and_then(|row| row.first())
             .copied()
             .unwrap_or(0.0);
-        let qty = w * config.capital / price;
-        let targets = vec![TargetPosition::new(
-            InstrumentId::new(assets[0]),
-            qty,
+        let targets = alfars_portfolio::weights_to_target_positions(
+            &[InstrumentId::new(assets[0])],
+            &[w],
+            &[price],
+            config.capital,
+            Timestamp::from_micros(d * 86_400_000_000),
             PositionSemantics {
                 kind: alfars_portfolio::SemanticsKind::Weight,
                 price_timing: alfars_portfolio::PriceTiming::PrevClose,
             },
-            Timestamp::from_micros(d * 86_400_000_000),
-            w,
-        )];
+        )
+        .map_err(|e| LabError::Internal(format!("rebalance date {d}: {e}")))?;
         plans.push(
             RebalancePlan::new(targets)
                 .map_err(|e| LabError::Internal(format!("plan rejected: {e:?}")))?,

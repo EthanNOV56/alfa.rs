@@ -806,17 +806,7 @@ pub fn limit_move_gate(
 
 /// v3 A-06: round to the minimum trading unit (board lot). Buy rounds down
 /// (conservative, no over-buy), sell rounds up (full target reduction).
-#[allow(dead_code)] // DEBT-040: executor contract surface pending wiring (B5)
-pub fn round_to_board_lot(qty: f64, board_lot: f64, side: OrderSide) -> f64 {
-    if board_lot <= 0.0 {
-        return qty;
-    }
-    let lots = qty / board_lot;
-    match side {
-        OrderSide::Buy => lots.floor() * board_lot,
-        OrderSide::Sell => lots.ceil() * board_lot,
-    }
-}
+pub use alfars_portfolio::round_to_board_lot;
 
 /// v3 A-04: bar-path execution point. `BarClose` prices at the close input;
 /// `IntraBar`/`DeclaredPath` are research simplifications where the caller
