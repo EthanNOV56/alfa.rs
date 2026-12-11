@@ -241,28 +241,18 @@ fn result_provider_complete(
     let Some(profile) = &source.provider else {
         return Ok(());
     };
-    let prepared = alfars_mine::provider::prepare_provider_request(&source.request, profile)
-        .map_err(provider_error)?;
+    let expected_source = result.provider_source.as_ref().ok_or_else(|| {
+        invalid("named result differs from its durable completed provider response")
+    })?;
     let owner = source.fingerprint(plan)?;
-    let k = prepared.checkpoint_key(&owner).map_err(provider_error)?;
-    let bytes = ProviderCheckpointStore::load(store, &k)
-        .map_err(invalid)?
-        .ok_or_else(|| invalid("completed named source has no durable provider attempt"))?;
-    let checkpoint = alfars_mine::provider::ProviderRequestCheckpointV2::decode_canonical(&bytes)
-        .map_err(provider_error)?;
-    if checkpoint.owner != owner || checkpoint.plan != prepared.plan {
-        return Err(invalid("named provider checkpoint crossed owners"));
-    }
-    match checkpoint.state {
-        alfars_mine::provider::ProviderRequestStateV2::Completed { source_batch }
-            if result.provider_source.as_ref() == Some(source_batch.as_ref()) =>
-        {
-            Ok(())
-        }
-        _ => Err(invalid(
-            "named result differs from its durable completed provider response",
-        )),
-    }
+    alfars_mine::provider::verify_completed_provider_source(
+        store,
+        &owner,
+        &source.request,
+        profile,
+        expected_source,
+    )
+    .map_err(provider_error)
 }
 
 fn phase_incomplete(phase: &NamedMinePhaseV1) -> bool {
@@ -851,10 +841,14 @@ impl AlfarsLab {
                     if prepared.checkpoint_byte_cap() > plan.limits.max_checkpoint_bytes {
                         return Err(resource("named provider checkpoint exceeds frozen cap"));
                     }
-                    let key = prepared.checkpoint_key(&owner).map_err(provider_error)?;
-                    if ProviderCheckpointStore::load(journal, &key)
-                        .map_err(invalid)?
-                        .is_none()
+                    if alfars_mine::provider::inspect_provider_checkpoint(
+                        journal,
+                        &owner,
+                        &source.request,
+                        profile,
+                    )
+                    .map_err(provider_error)?
+                    .is_none()
                         && !allow_live_provider
                     {
                         return Err(invalid(
@@ -1000,19 +994,12 @@ impl AlfarsLab {
                     .checked_add(codec::retained(NamedCodecKind::Result, &result)?)
                     .ok_or_else(|| resource("roster source replay overlap overflow"))?,
             )?;
-            for (canonical, score) in &result.recommendations {
-                let expression = result
-                    .candidates
-                    .iter()
-                    .filter(|c| {
-                        &c.canonical_expression == canonical
-                            && c.validation
-                                .signed_score()
-                                .is_some_and(|v| v.to_bits() == score.to_bits())
-                    })
-                    .map(|c| c.expression.as_str())
-                    .min()
-                    .ok_or_else(|| invalid("recommendation original expression missing"))?;
+            for (canonical, expression, score) in alfars_mine::resolve_recommended_expressions(
+                &result.candidates,
+                &result.recommendations,
+            )
+            .map_err(|_| invalid("recommendation original expression missing"))?
+            {
                 crate::local_mine::insert_directed_definition(
                     &mut definitions,
                     expression,
@@ -1021,9 +1008,9 @@ impl AlfarsLab {
                 )?;
                 contributions.push(NamedMineContributionV1 {
                     result_owner: result.deterministic_fingerprint.clone(),
-                    canonical_key: canonical.clone(),
+                    canonical_key: canonical.to_string(),
                     original_expression: expression.into(),
-                    signed_validation_score: *score,
+                    signed_validation_score: score,
                 });
             }
             result_owners.push(result.deterministic_fingerprint);

@@ -69,6 +69,27 @@ pub enum MineProviderThinking {
     Disabled,
 }
 
+/// Named TOML profile selector for External LLM v2 providers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MineProviderSelection {
+    pub config_path: String,
+    pub profile_name: String,
+}
+
+impl MineProviderSelection {
+    /// Validates non-empty trimmed `config_path` and `profile_name`, then loads and validates
+    /// the selected [`MineProviderProfileV2`] via [`MineProviderProfileV2::from_config_file`].
+    pub fn load_profile(&self) -> Result<MineProviderProfileV2, ProviderError> {
+        if self.config_path.trim().is_empty() || self.profile_name.trim().is_empty() {
+            return Err(ProviderError::Invalid(
+                "invalid provider configuration selection",
+            ));
+        }
+        MineProviderProfileV2::from_config_file(Path::new(&self.config_path), &self.profile_name)
+    }
+}
+
 /// A frozen credential reference and request declaration, never a secret.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1038,14 +1059,54 @@ fn complete_provider_request_with_wire(
     observe_provider_checkpoint(store, &key, owner, request, prepared, &received_bytes)
 }
 
-fn observe_provider_checkpoint(
+/// Read-only inspection of a durable Provider V2 checkpoint for `(owner, request, profile)`.
+///
+/// Never writes to `store` and never initiates network traffic.
+pub fn inspect_provider_checkpoint(
     store: &dyn ProviderCheckpointStore,
-    key: &str,
     owner: &str,
     request: &MineRunRequest,
+    profile: &MineProviderProfileV2,
+) -> Result<Option<ProviderRequestCheckpointV2>, ProviderError> {
+    let prepared = prepare_provider_request(request, profile)?;
+    let key = prepared.checkpoint_key(owner)?;
+    let Some(bytes) = store.load(&key).map_err(ProviderError::Persistence)? else {
+        return Ok(None);
+    };
+    decode_verified_checkpoint(owner, &prepared, &bytes).map(Some)
+}
+
+/// Verifies that a durable Provider V2 checkpoint exists in `store` for `(owner, request, profile)`,
+/// is in [`ProviderRequestStateV2::Completed`], and matches `expected_source` byte-for-byte.
+///
+/// Never writes to `store` and never initiates network traffic.
+pub fn verify_completed_provider_source(
+    store: &dyn ProviderCheckpointStore,
+    owner: &str,
+    request: &MineRunRequest,
+    profile: &MineProviderProfileV2,
+    expected_source: &ProviderSourceBatchV2,
+) -> Result<(), ProviderError> {
+    expected_source.validate()?;
+    let checkpoint = inspect_provider_checkpoint(store, owner, request, profile)?
+        .ok_or(ProviderError::Invalid("completed provider attempt missing"))?;
+    match checkpoint.state {
+        ProviderRequestStateV2::Completed { source_batch }
+            if source_batch.as_ref() == expected_source =>
+        {
+            Ok(())
+        }
+        _ => Err(ProviderError::Invalid(
+            "completed provider source differs from durable provider response",
+        )),
+    }
+}
+
+fn decode_verified_checkpoint(
+    owner: &str,
     prepared: &PreparedProviderRequestV2,
     bytes: &[u8],
-) -> Result<ProviderSourceBatchV2, ProviderError> {
+) -> Result<ProviderRequestCheckpointV2, ProviderError> {
     let byte_len = u64::try_from(bytes.len())
         .map_err(|_| ProviderError::Resource("provider checkpoint exceeds declared bound"))?;
     if byte_len > prepared.checkpoint_byte_cap() {
@@ -1059,6 +1120,18 @@ fn observe_provider_checkpoint(
             "provider checkpoint execution owner mismatch",
         ));
     }
+    Ok(checkpoint)
+}
+
+fn observe_provider_checkpoint(
+    store: &dyn ProviderCheckpointStore,
+    key: &str,
+    owner: &str,
+    request: &MineRunRequest,
+    prepared: &PreparedProviderRequestV2,
+    bytes: &[u8],
+) -> Result<ProviderSourceBatchV2, ProviderError> {
+    let checkpoint = decode_verified_checkpoint(owner, prepared, bytes)?;
     let existing_completed = match &checkpoint.state {
         ProviderRequestStateV2::Running => {
             return Err(ProviderError::Ambiguous(key.into()));
@@ -1781,5 +1854,190 @@ thinking = "disabled"
             }
         }
         assert_eq!(wire.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn provider_selection_load_profile_validates_and_loads_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("providers.toml");
+        std::fs::write(&config_path, DEEPSEEK_CONFIG).unwrap();
+
+        let selection = MineProviderSelection {
+            config_path: config_path.to_str().unwrap().to_string(),
+            profile_name: "deepseek".into(),
+        };
+        let profile = selection.load_profile().unwrap();
+        assert_eq!(profile.name, "deepseek");
+        assert_eq!(profile.model, "deepseek-flash");
+
+        let blank_path = MineProviderSelection {
+            config_path: "   ".into(),
+            profile_name: "deepseek".into(),
+        };
+        assert!(matches!(
+            blank_path.load_profile(),
+            Err(ProviderError::Invalid(_))
+        ));
+
+        let blank_name = MineProviderSelection {
+            config_path: config_path.to_str().unwrap().to_string(),
+            profile_name: " ".into(),
+        };
+        assert!(matches!(
+            blank_name.load_profile(),
+            Err(ProviderError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn inspect_and_verify_completed_provider_source_are_read_only_and_fail_closed() {
+        // Synthetic protocol fixture verifying read-only checkpoint inspection and
+        // completed-source verification without performing any network or write I/O.
+        struct ReadOnlyStore {
+            inner: TestCheckpointStore,
+            writes: AtomicUsize,
+        }
+        impl ProviderCheckpointStore for ReadOnlyStore {
+            fn load(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+                self.inner.load(key)
+            }
+            fn insert_if_absent(&self, _key: &str, _bytes: &[u8]) -> Result<bool, String> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Err("read-only inspection must never write".into())
+            }
+            fn compare_exchange(
+                &self,
+                _key: &str,
+                _expected: &[u8],
+                _next: &[u8],
+            ) -> Result<bool, String> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Err("read-only inspection must never compare_exchange".into())
+            }
+        }
+
+        let profile = MineProviderProfileV2::from_toml(DEEPSEEK_CONFIG, "deepseek").unwrap();
+        let request = retained_declaration();
+        let prepared = prepare_provider_request(&request, &profile).unwrap();
+        let owner = "inspect-verify-owner";
+        let key = prepared.checkpoint_key(owner).unwrap();
+
+        let store = ReadOnlyStore {
+            inner: TestCheckpointStore::default(),
+            writes: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            inspect_provider_checkpoint(&store, owner, &request, &profile).unwrap(),
+            None
+        );
+
+        let running = ProviderRequestCheckpointV2 {
+            format_version: FORMAT,
+            owner: owner.into(),
+            plan: prepared.plan.clone(),
+            response: None,
+            state: ProviderRequestStateV2::Running,
+            deterministic_fingerprint: String::new(),
+        }
+        .seal()
+        .unwrap();
+        store
+            .inner
+            .0
+            .lock()
+            .unwrap()
+            .insert(key.clone(), running.encode_canonical().unwrap());
+        let observed = inspect_provider_checkpoint(&store, owner, &request, &profile)
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed, running);
+
+        // Synthetic protocol response matching profile.expected_returned_model.
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": "resp-synthetic-protocol",
+            "model": "deepseek-flash",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": "{\"candidates\":[{\"expression\":\"1d:close + 1d:volume\",\"rationale\":\"fixture\"}],\"error\":null}"
+                }
+            }],
+            "usage": null
+        }))
+        .unwrap();
+        let response = ProviderResponseV2 {
+            status: 200,
+            body,
+            body_complete: true,
+        };
+        let source = decode_provider_source(&response, &request, &prepared).unwrap();
+
+        // Running checkpoint must be rejected by verify_completed_provider_source.
+        assert!(matches!(
+            verify_completed_provider_source(&store, owner, &request, &profile, &source),
+            Err(ProviderError::Invalid(_))
+        ));
+
+        // Completed checkpoint matching source succeeds.
+        let completed = ProviderRequestCheckpointV2 {
+            format_version: FORMAT,
+            owner: owner.into(),
+            plan: prepared.plan.clone(),
+            response: Some(response),
+            state: ProviderRequestStateV2::Completed {
+                source_batch: Box::new(source.clone()),
+            },
+            deterministic_fingerprint: String::new(),
+        }
+        .seal()
+        .unwrap();
+        store
+            .inner
+            .0
+            .lock()
+            .unwrap()
+            .insert(key.clone(), completed.encode_canonical().unwrap());
+        assert_eq!(
+            inspect_provider_checkpoint(&store, owner, &request, &profile)
+                .unwrap()
+                .unwrap(),
+            completed
+        );
+        verify_completed_provider_source(&store, owner, &request, &profile, &source).unwrap();
+
+        // Tampered expected_source fails closed.
+        let mut altered_source = source.clone();
+        altered_source.provider_response_id = "resp-other".into();
+        let altered_source = altered_source.seal().unwrap();
+        assert!(matches!(
+            verify_completed_provider_source(&store, owner, &request, &profile, &altered_source),
+            Err(ProviderError::Invalid(_))
+        ));
+
+        // Tampered owner inside checkpoint fails closed.
+        let wrong_owner = ProviderRequestCheckpointV2 {
+            owner: "other-owner".into(),
+            deterministic_fingerprint: String::new(),
+            ..completed
+        }
+        .seal()
+        .unwrap();
+        store
+            .inner
+            .0
+            .lock()
+            .unwrap()
+            .insert(key, wrong_owner.encode_canonical().unwrap());
+        assert!(matches!(
+            inspect_provider_checkpoint(&store, owner, &request, &profile),
+            Err(ProviderError::Invalid(_))
+        ));
+        assert!(matches!(
+            verify_completed_provider_source(&store, owner, &request, &profile, &source),
+            Err(ProviderError::Invalid(_))
+        ));
+
+        // Zero writes ever attempted during inspection/verification.
+        assert_eq!(store.writes.load(Ordering::SeqCst), 0);
     }
 }

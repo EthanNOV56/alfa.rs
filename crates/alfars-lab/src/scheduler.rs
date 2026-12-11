@@ -62,9 +62,9 @@ use alfars_strat::legacy::factor_warehouse::{LegacyStratContract, SynthesisMetho
 
 use crate::mine_phase::{MineInputCheckpoint, MinePhaseInputRecord};
 use alfars_mine::{
-    MineExternalCompletionDecl, MineExternalSourceId, MinePhase, MineRunRecord, MineRunRequest,
-    MineRunSourceDecl, MineSourcePlanDecl, PanelFitnessEvaluator, PerturbationDecl, ProvenanceLog,
-    gp_execution_decl, run_external_search, run_gp_search,
+    MinePhase, MineRunRecord, MineRunRecordAssembly, MineRunRequest, MineRunSourceDecl,
+    MineSourcePlanDecl, PanelFitnessEvaluator, derive_gp_seed, gp_execution_decl,
+    mine_execution_fingerprint, run_external_search, run_gp_search, seal_mine_run_record,
 };
 
 // ---------------------------------------------------------------------------
@@ -1928,23 +1928,6 @@ fn mine_phase_evaluator_inputs(
     Ok((panel, returns, data_version))
 }
 
-/// Resolve the closed Expr/Data vocabulary before any panel capture,
-/// credential access, checkpoint write, or external request.
-pub(super) fn preflight_mine_operator_request(request: &MineRunRequest) -> Result<(), LabError> {
-    let operators = OperatorRegistry::platform();
-    if let Some(unknown) = request
-        .operators
-        .iter()
-        .find(|operator| operators.resolve(operator).is_none())
-    {
-        return Err(LabError::DependencyFailed {
-            task: "MineRun".into(),
-            reason: format!("unknown Expr operator {unknown:?}"),
-        });
-    }
-    Ok(())
-}
-
 pub(super) fn preflight_mine_data_request(
     request: &MineRunRequest,
     env: Option<&LabDataEnv>,
@@ -2302,7 +2285,12 @@ pub fn prepare_distributed_mine_seed(
             detail: "B24 workers execute the retained CPU GP source only".into(),
         });
     }
-    preflight_mine_operator_request(request)?;
+    request
+        .validate_operators()
+        .map_err(|reason| LabError::DependencyFailed {
+            task: "MineRun".into(),
+            reason,
+        })?;
     preflight_mine_data_request(request, Some(env))?;
     let request_fingerprint = request
         .deterministic_fingerprint()
@@ -2321,18 +2309,14 @@ pub fn prepare_distributed_mine_seed(
         env,
         research_ctx,
     )?;
-    let seed_hash = mine_hash(
-        b"alfars.mine-gp-seed\0",
-        &(
-            request_fingerprint.as_str(),
-            train.deterministic_fingerprint.as_str(),
-            validation.deterministic_fingerprint.as_str(),
-            train.cutoff_micros,
-            train.generation,
-        ),
-    )?;
-    let seed = u64::from_str_radix(&seed_hash[..16], 16)
-        .map_err(|_| LabError::Internal("Mine GP seed is malformed".into()))?;
+    let seed = derive_gp_seed(
+        &request_fingerprint,
+        &train.deterministic_fingerprint,
+        &validation.deterministic_fingerprint,
+        train.cutoff_micros,
+        train.generation,
+    )
+    .map_err(|_| LabError::Internal("Mine GP seed is malformed".into()))?;
     Ok((
         seed,
         train.deterministic_fingerprint,
@@ -2500,7 +2484,12 @@ fn run_mine_with_wire(
     }
     let request = MineRunRequest::decode_canonical(inputs[0].as_bytes())
         .map_err(|error| LabError::Internal(format!("MineRun request invalid: {error}")))?;
-    preflight_mine_operator_request(&request)?;
+    request
+        .validate_operators()
+        .map_err(|reason| LabError::DependencyFailed {
+            task: "MineRun".into(),
+            reason,
+        })?;
     let cutoff_date = match research_ctx.cutoff() {
         ResearchCutoff::Instant(value) => value
             .date_in(alfars_core::time::MarketTz::Utc)
@@ -2608,18 +2597,14 @@ fn run_mine_with_wire(
                 env,
                 research_ctx,
             )?;
-            let seed_hash = mine_hash(
-                b"alfars.mine-gp-seed\0",
-                &(
-                    request_fingerprint.as_str(),
-                    train.deterministic_fingerprint.as_str(),
-                    validation.deterministic_fingerprint.as_str(),
-                    train.cutoff_micros,
-                    train.generation,
-                ),
-            )?;
-            let seed = u64::from_str_radix(&seed_hash[..16], 16)
-                .map_err(|_| LabError::Internal("Mine GP seed is malformed".into()))?;
+            let seed = derive_gp_seed(
+                &request_fingerprint,
+                &train.deterministic_fingerprint,
+                &validation.deterministic_fingerprint,
+                train.cutoff_micros,
+                train.generation,
+            )
+            .map_err(|_| LabError::Internal("Mine GP seed is malformed".into()))?;
             let source_plan = match &request.source {
                 MineRunSourceDecl::Gp => {
                     MineSourcePlanDecl::Gp(gp_execution_decl(&request, seed).map_err(|error| {
@@ -2636,17 +2621,15 @@ fn run_mine_with_wire(
                         .clone(),
                 ),
             };
-            let execution_fingerprint = mine_hash(
-                b"alfars.mine-execution\0",
-                &(
-                    request_fingerprint.as_str(),
-                    train.deterministic_fingerprint.as_str(),
-                    validation.deterministic_fingerprint.as_str(),
-                    train.cutoff_micros,
-                    train.generation,
-                    &source_plan,
-                ),
-            )?;
+            let execution_fingerprint = mine_execution_fingerprint(
+                &request_fingerprint,
+                &train.deterministic_fingerprint,
+                &validation.deterministic_fingerprint,
+                train.cutoff_micros,
+                train.generation,
+                &source_plan,
+            )
+            .map_err(|error| LabError::Internal(format!("Mine execution identity: {error}")))?;
             let checkpoint = MineInputCheckpoint {
                 format_version: 1,
                 execution_instance_id: execution_instance_id.clone(),
@@ -2790,18 +2773,8 @@ fn run_mine_with_wire(
                         )),
                     }
                 })?;
-            let completion = MineExternalCompletionDecl {
-                source_batch_fingerprint: batch.deterministic_fingerprint.clone(),
-                provider_response_id: batch.provider_response_id.clone(),
-                returned_model: batch.returned_model.clone(),
-                finish_reason: batch.finish_reason.clone(),
-                accepted_candidates: batch.accepted_count,
-                rejected_candidates: batch.rejected_count,
-            };
-            let source_id = MineExternalSourceId {
-                role: "mine-source".into(),
-                payload_fingerprint: batch.deterministic_fingerprint.clone(),
-            };
+            let completion = batch.completion_decl();
+            let source_id = batch.source_id();
             (
                 search.candidates,
                 search.recommendations,
@@ -2818,59 +2791,28 @@ fn run_mine_with_wire(
             ));
         }
     };
-    let timestamp = Timestamp::from_micros(checkpoint.cutoff_micros);
-    let provenance = candidates
-        .iter()
-        .map(|candidate| candidate.provenance.clone())
-        .collect::<Vec<_>>();
-    let record = MineRunRecord {
-        format_version: 1,
+    let record = seal_mine_run_record(MineRunRecordAssembly {
         task_id: node_id.as_str().into(),
         request: request.clone(),
-        request_fingerprint: request_fingerprint.clone(),
-        execution_fingerprint: checkpoint.execution_fingerprint.clone(),
-        input_fingerprint: mine_hash(
-            b"alfars.mine-public-input\0",
-            &(
-                checkpoint.train.deterministic_fingerprint.as_str(),
-                checkpoint.validation.deterministic_fingerprint.as_str(),
-                checkpoint.request_fingerprint.as_str(),
-                checkpoint.source_plan.clone(),
-            ),
-        )?,
+        train_input_fingerprint: checkpoint.train.deterministic_fingerprint.clone(),
+        validation_input_fingerprint: checkpoint.validation.deterministic_fingerprint.clone(),
         cutoff_micros: checkpoint.cutoff_micros,
-        cutoff_fingerprint: mine_hash(
-            b"alfars.mine-cutoff\0",
-            &(checkpoint.cutoff_micros, checkpoint.generation),
-        )?,
         generation: checkpoint.generation,
-        test_declaration_fingerprint: mine_hash(b"alfars.mine-test-window\0", &request.test)?,
-        market: "CN".into(),
         calendar_fingerprint: checkpoint.calendar_fingerprint.clone(),
         source_plan: checkpoint.source_plan.clone(),
         source_completion,
         source_artifact,
-        train_input_fingerprint: checkpoint.train.deterministic_fingerprint.clone(),
-        validation_input_fingerprint: Some(checkpoint.validation.deterministic_fingerprint.clone()),
-        perturbation: PerturbationDecl {
-            perturbations: Vec::new(),
-            robustness_threshold: None,
-            at: timestamp,
-        },
-        provenance: ProvenanceLog {
-            task_id: node_id.as_str().into(),
-            entries: provenance,
-            at: timestamp,
-        },
         candidates,
         recommendations,
         train_evaluations,
         validation_evaluations,
-        budget_used: train_evaluations + validation_evaluations,
-        deterministic_fingerprint: String::new(),
-    }
-    .seal()
+    })
     .map_err(|error| LabError::Internal(format!("Mine result owner invalid: {error}")))?;
+    if record.execution_fingerprint != checkpoint.execution_fingerprint {
+        return Err(LabError::Internal(
+            "Mine checkpoint execution fingerprint mismatch".into(),
+        ));
+    }
     let run_bytes = record
         .encode_canonical()
         .map_err(|error| LabError::Internal(format!("Mine result encoding: {error}")))?;
@@ -2987,18 +2929,14 @@ pub fn replay_mine_artifacts(
     }
     let train = mine_phase_evaluator(&train_owner, registry)?;
     let validation = mine_phase_evaluator(&validation_owner, registry)?;
-    let seed_hash = mine_hash(
-        b"alfars.mine-gp-seed\0",
-        &(
-            request_fingerprint.as_str(),
-            train_owner.deterministic_fingerprint.as_str(),
-            validation_owner.deterministic_fingerprint.as_str(),
-            train_owner.cutoff_micros,
-            train_owner.generation,
-        ),
-    )?;
-    let seed = u64::from_str_radix(&seed_hash[..16], 16)
-        .map_err(|_| LabError::Internal("Mine GP replay seed is malformed".into()))?;
+    let seed = derive_gp_seed(
+        &request_fingerprint,
+        &train_owner.deterministic_fingerprint,
+        &validation_owner.deterministic_fingerprint,
+        train_owner.cutoff_micros,
+        train_owner.generation,
+    )
+    .map_err(|_| LabError::Internal("Mine GP replay seed is malformed".into()))?;
     let (
         source_plan,
         source_completion,
@@ -3048,18 +2986,8 @@ pub fn replay_mine_artifacts(
                 run_external_search(request, accepted, &train, &validation).map_err(|error| {
                     LabError::Internal(format!("Mine external replay failed: {error:?}"))
                 })?;
-            let completion = MineExternalCompletionDecl {
-                source_batch_fingerprint: source.deterministic_fingerprint.clone(),
-                provider_response_id: source.provider_response_id.clone(),
-                returned_model: source.returned_model.clone(),
-                finish_reason: source.finish_reason.clone(),
-                accepted_candidates: source.accepted_count,
-                rejected_candidates: source.rejected_count,
-            };
-            let source_id = MineExternalSourceId {
-                role: "mine-source".into(),
-                payload_fingerprint: source.deterministic_fingerprint.clone(),
-            };
+            let completion = source.completion_decl();
+            let source_id = source.source_id();
             (
                 MineSourcePlanDecl::ExternalModel(prepared.plan),
                 Some(completion),
@@ -3076,44 +3004,13 @@ pub fn replay_mine_artifacts(
             ));
         }
     };
-    let at = Timestamp::from_micros(train_owner.cutoff_micros);
-    let provenance = candidates
-        .iter()
-        .map(|candidate| candidate.provenance.clone())
-        .collect::<Vec<_>>();
-    let expected = MineRunRecord {
-        format_version: 1,
+    let expected = seal_mine_run_record(MineRunRecordAssembly {
         task_id: expected_task_id.as_str().into(),
         request: request.clone(),
-        request_fingerprint: request_fingerprint.clone(),
-        execution_fingerprint: mine_hash(
-            b"alfars.mine-execution\0",
-            &(
-                request_fingerprint.as_str(),
-                train_owner.deterministic_fingerprint.as_str(),
-                validation_owner.deterministic_fingerprint.as_str(),
-                train_owner.cutoff_micros,
-                train_owner.generation,
-                &source_plan,
-            ),
-        )?,
-        input_fingerprint: mine_hash(
-            b"alfars.mine-public-input\0",
-            &(
-                train_owner.deterministic_fingerprint.as_str(),
-                validation_owner.deterministic_fingerprint.as_str(),
-                request_fingerprint.as_str(),
-                source_plan.clone(),
-            ),
-        )?,
+        train_input_fingerprint: train_owner.deterministic_fingerprint.clone(),
+        validation_input_fingerprint: validation_owner.deterministic_fingerprint.clone(),
         cutoff_micros: train_owner.cutoff_micros,
-        cutoff_fingerprint: mine_hash(
-            b"alfars.mine-cutoff\0",
-            &(train_owner.cutoff_micros, train_owner.generation),
-        )?,
         generation: train_owner.generation,
-        test_declaration_fingerprint: mine_hash(b"alfars.mine-test-window\0", &request.test)?,
-        market: "CN".into(),
         calendar_fingerprint: train_owner
             .candidate_input_version
             .calendar
@@ -3122,26 +3019,11 @@ pub fn replay_mine_artifacts(
         source_plan,
         source_completion,
         source_artifact,
-        train_input_fingerprint: train_owner.deterministic_fingerprint.clone(),
-        validation_input_fingerprint: Some(validation_owner.deterministic_fingerprint.clone()),
-        perturbation: PerturbationDecl {
-            perturbations: Vec::new(),
-            robustness_threshold: None,
-            at,
-        },
-        provenance: ProvenanceLog {
-            task_id: expected_task_id.as_str().into(),
-            entries: provenance,
-            at,
-        },
         candidates,
         recommendations,
         train_evaluations,
         validation_evaluations,
-        budget_used: train_evaluations + validation_evaluations,
-        deterministic_fingerprint: String::new(),
-    }
-    .seal()
+    })
     .map_err(|error| LabError::Internal(format!("Mine replay owner invalid: {error}")))?;
     if expected != record {
         return Err(LabError::Internal(

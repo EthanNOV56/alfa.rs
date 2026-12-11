@@ -44,14 +44,17 @@ pub use grammar::{
     SimplifyDecl, SourceKind, SourceProvenance, classify_candidate, validate_checked_grammar,
 };
 pub use provider::{
-    MineProviderProfileV2, MineProviderThinking, MineProviderTransport, ProviderSourceBatchV2,
+    MineProviderProfileV2, MineProviderSelection, MineProviderThinking, MineProviderTransport,
+    ProviderSourceBatchV2,
 };
 pub use records::{
     MineCandidateScore, MineEquivalenceDisposition, MineEquivalenceEvidence,
     MineExternalCandidateEvidence, MineExternalCompletionDecl, MineExternalModelDecl,
     MineExternalRequestCheckpoint, MineExternalRequestPlan, MineExternalRequestState,
     MineExternalSourceBatch, MineExternalSourceId, MineGpExecutionDecl, MinePhase, MineRunRecord,
-    MineRunRequest, MineRunSourceDecl, MineScoreEvidence, MineScoreRejection, MineSourcePlanDecl,
-    MineTaskAllocationPlan, local_external_request_id, mine_task_allocation_plan,
+    MineRunRecordAssembly, MineRunRequest, MineRunSourceDecl, MineScoreEvidence,
+    MineScoreRejection, MineSourcePlanDecl, MineTaskAllocationPlan, derive_gp_seed,
+    local_external_request_id, mine_execution_fingerprint, mine_task_allocation_plan,
+    resolve_recommended_expressions, seal_mine_run_record,
 };
 pub use search::{ExternalSearchResult, GpSearchResult, run_external_search, run_gp_search};

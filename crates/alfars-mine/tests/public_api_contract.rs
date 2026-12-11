@@ -24,16 +24,22 @@ use alfars_data::{
 };
 use alfars_expr::{OperatorRegistry, parse_checked_expression};
 use alfars_mine::provider::{
-    MineProviderProfileV2, ProviderCheckpointStore, ProviderError, complete_provider_request,
-    prepare_provider_request,
+    MineProviderProfileV2, MineProviderSelection, ProviderCheckpointStore, ProviderError,
+    ProviderRequestCheckpointV2, ProviderRequestStateV2, ProviderResponseV2,
+    complete_provider_request, inspect_provider_checkpoint, prepare_provider_request,
+    verify_completed_provider_source,
 };
 use alfars_mine::{
     CandidateExpr, CheckedFitnessEvaluator, DistributedMineCheckpoint,
-    DistributedMineDiscoveryPayload, MAX_MINE_EXPR_DEPTH, MineEngine, MineEquivalenceDisposition,
-    MineError, MineExternalCandidateDisposition, MineExternalCandidateRejection, MineRunRequest,
-    MineRunSourceDecl, PanelFitnessEvaluator, PortableMiningPhase, SourceKind, SourceProvenance,
-    classify_candidate, correlation, gp_execution_decl, mine_task_allocation_plan,
-    run_external_search, run_gp_search, validate_checked_grammar, validate_distributed_mine_result,
+    DistributedMineDiscoveryPayload, MAX_MINE_EXPR_DEPTH, MineCandidateScore, MineEngine,
+    MineEquivalenceDisposition, MineEquivalenceEvidence, MineError,
+    MineExternalCandidateDisposition, MineExternalCandidateEvidence,
+    MineExternalCandidateRejection, MineExternalSourceBatch, MineRunRecordAssembly, MineRunRequest,
+    MineRunSourceDecl, MineScoreEvidence, MineSourcePlanDecl, PanelFitnessEvaluator,
+    PortableMiningPhase, SimplifyDecl, SourceKind, SourceProvenance, classify_candidate,
+    correlation, derive_gp_seed, gp_execution_decl, mine_execution_fingerprint,
+    mine_task_allocation_plan, resolve_recommended_expressions, run_external_search, run_gp_search,
+    seal_mine_run_record, validate_checked_grammar, validate_distributed_mine_result,
 };
 
 fn synthetic_version(tag: &str) -> DataVersion {
@@ -607,4 +613,322 @@ fn checked_candidate_boundary_zero_raw_parser_or_fitness_escapes() {
             "raw fitness escape in {path}"
         );
     }
+}
+
+#[test]
+fn stage2_absorbed_records_and_provider_inspection_public_contracts() {
+    // 1. MineRunRequest::validate_operators
+    let mut req = base_request();
+    assert!(req.validate_operators().is_ok());
+    req.operators.push("unknown_stage2_op".into());
+    assert_eq!(
+        req.validate_operators().unwrap_err(),
+        "unknown Expr operator \"unknown_stage2_op\""
+    );
+
+    // 2. derive_gp_seed, mine_execution_fingerprint, seal_mine_run_record golden SHA-256 parity
+    let golden_req = MineRunRequest {
+        objective: "rank_ic".into(),
+        universe: vec![1, 2, 3],
+        operators: vec!["add".into(), "ts_mean".into()],
+        fields: vec!["close".into(), "volume".into()],
+        train: DateRange::new(Date::from_days(1), Date::from_days(10)).expect("train"),
+        validation: DateRange::new(Date::from_days(11), Date::from_days(15)).expect("val"),
+        test: None,
+        budget: 20,
+        max_task_allocation_bytes: 1 << 20,
+        source: MineRunSourceDecl::Gp,
+    };
+    let req_fp = golden_req.deterministic_fingerprint().unwrap();
+    let train_fp = "a".repeat(64);
+    let val_fp = "b".repeat(64);
+    let cutoff = 1_700_000_000_000_000u64;
+    let generation = 7u64;
+    let seed = derive_gp_seed(&req_fp, &train_fp, &val_fp, cutoff, generation).unwrap();
+    assert_eq!(seed, 0xc573_892b_1d7e_6238);
+
+    let plan = MineSourcePlanDecl::Gp(gp_execution_decl(&golden_req, seed).unwrap());
+    let exec_fp =
+        mine_execution_fingerprint(&req_fp, &train_fp, &val_fp, cutoff, generation, &plan).unwrap();
+    assert_eq!(
+        exec_fp,
+        "f60e5170084f767a5e06c2c2fb32f875c2bc53e22f41d34760d5d7916b1074e2"
+    );
+
+    let sealed = seal_mine_run_record(MineRunRecordAssembly {
+        task_id: format!("mine-{req_fp}"),
+        request: golden_req,
+        train_input_fingerprint: train_fp,
+        validation_input_fingerprint: val_fp,
+        cutoff_micros: cutoff,
+        generation,
+        calendar_fingerprint: "c".repeat(64),
+        source_plan: plan,
+        source_completion: None,
+        source_artifact: None,
+        candidates: Vec::new(),
+        recommendations: Vec::new(),
+        train_evaluations: 4,
+        validation_evaluations: 2,
+    })
+    .unwrap();
+    assert_eq!(sealed.execution_fingerprint, exec_fp);
+    assert_eq!(
+        sealed.input_fingerprint,
+        "e7bc3e981af89a7a49998f01362e499ca0e2b9d2fcca5ac1096c340e17f546bb"
+    );
+    assert_eq!(
+        sealed.cutoff_fingerprint,
+        "a9e1911a3833852f7fb074bef562d37ddc82e1ae90594010642f67d78b06d370"
+    );
+    assert_eq!(
+        sealed.test_declaration_fingerprint,
+        "1e2a9e8829c8abe5d3edf91078e8359901f478a2e6369e2178bc342b47fa6012"
+    );
+    assert_eq!(sealed.budget_used, 6);
+    assert!(sealed.validate().is_ok());
+
+    // 3. MineExternalSourceBatch::{completion_decl, source_id}
+    let batch = MineExternalSourceBatch {
+        format_version: 1,
+        request_fingerprint: req_fp,
+        provider: "deepseek".into(),
+        requested_model: "deepseek-flash".into(),
+        provider_response_id: "resp-contract-1".into(),
+        returned_model: "deepseek-flash".into(),
+        finish_reason: "stop".into(),
+        prompt_hash: "d".repeat(64),
+        request_body_fingerprint: "e".repeat(64),
+        candidates: vec![MineExternalCandidateEvidence {
+            ordinal: 0,
+            expression: "1d:close".into(),
+            rationale: None,
+            disposition: MineExternalCandidateDisposition::Accepted {
+                canonical_expression: "1d:close".into(),
+            },
+        }],
+        accepted_count: 1,
+        rejected_count: 0,
+        deterministic_fingerprint: String::new(),
+    }
+    .seal()
+    .unwrap();
+    let completion = batch.completion_decl();
+    let source_id = batch.source_id();
+    assert_eq!(
+        completion.source_batch_fingerprint,
+        batch.deterministic_fingerprint
+    );
+    assert_eq!(source_id.role, "mine-source");
+    assert_eq!(
+        source_id.payload_fingerprint,
+        batch.deterministic_fingerprint
+    );
+
+    // 4. resolve_recommended_expressions bit-exactness and lexicographic selection
+    let prov = SourceProvenance {
+        source: SourceKind::Gp,
+        request_id: "gp-contract-0-0".into(),
+        model_version: None,
+        prompt_hash: None,
+        at: Timestamp::from_micros(0),
+    };
+    let make_score = |expr: &str, canonical: &str, val: f64| MineCandidateScore {
+        expression: expr.into(),
+        canonical_expression: canonical.into(),
+        provenance: prov.clone(),
+        generation: 0,
+        ordinal: 0,
+        train: MineScoreEvidence::Measured {
+            signed_mean_rank_ic: 0.2,
+            measured_dates: 4,
+        },
+        validation: MineScoreEvidence::Measured {
+            signed_mean_rank_ic: val,
+            measured_dates: 4,
+        },
+        equivalence: MineEquivalenceEvidence {
+            disposition: MineEquivalenceDisposition::Distinct,
+            canonical_representative: canonical.into(),
+            numeric_representative: None,
+            similarity: None,
+        },
+        simplification: SimplifyDecl {
+            rule: "none".into(),
+            domain_preserved: true,
+            nan_preserved: true,
+            boundary_preserved: true,
+        },
+        direction: None,
+        node_count: 1,
+    };
+    let cands = vec![
+        make_score("1d:volume + 1d:close", "add(1d:close,1d:volume)", 0.5),
+        make_score("1d:close + 1d:volume", "add(1d:close,1d:volume)", 0.5),
+    ];
+    let recs = vec![("add(1d:close,1d:volume)".into(), 0.5)];
+    let resolved = resolve_recommended_expressions(&cands, &recs).unwrap();
+    assert_eq!(
+        resolved,
+        vec![("add(1d:close,1d:volume)", "1d:close + 1d:volume", 0.5)]
+    );
+    assert_eq!(
+        resolve_recommended_expressions(&cands, &[("add(1d:close,1d:volume)".into(), -0.5)]),
+        Err(MineError::Internal)
+    );
+
+    // 5. MineProviderSelection, inspect_provider_checkpoint, verify_completed_provider_source
+    #[derive(Default)]
+    struct ReadOnlyMemStore(Mutex<BTreeMap<String, Vec<u8>>>);
+    impl ProviderCheckpointStore for ReadOnlyMemStore {
+        fn load(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.0.lock().unwrap().get(key).cloned())
+        }
+        fn insert_if_absent(&self, _key: &str, _bytes: &[u8]) -> Result<bool, String> {
+            Err("read-only inspection store forbids insert_if_absent".into())
+        }
+        fn compare_exchange(
+            &self,
+            _key: &str,
+            _expected: &[u8],
+            _next: &[u8],
+        ) -> Result<bool, String> {
+            Err("read-only inspection store forbids compare_exchange".into())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("providers.toml");
+    let toml_cfg = r#"
+[mine.providers.contract_profile]
+transport = "openai_json"
+endpoint = "https://api.example.com/v1/chat/completions"
+model = "contract-model"
+expected_returned_model = "contract-model"
+api_key_env = "ALFARS_CONTRACT_API_KEY"
+request_template = "Return factor expressions as JSON."
+max_candidates = 4
+timeout_micros = 30000000
+temperature = 0.0
+max_tokens = 512
+max_response_bytes = 65536
+max_requests = 1
+"#;
+    std::fs::write(&cfg_path, toml_cfg).unwrap();
+    let selection = MineProviderSelection {
+        config_path: cfg_path.to_str().unwrap().to_string(),
+        profile_name: "contract_profile".into(),
+    };
+    let profile = selection.load_profile().unwrap();
+    let base_req = base_request();
+    let store = ReadOnlyMemStore::default();
+    assert_eq!(
+        inspect_provider_checkpoint(&store, "contract-owner", &base_req, &profile).unwrap(),
+        None
+    );
+
+    // Prepare a synthetic Completed checkpoint via public decode/seal flow and verify read-only inspection.
+    let prepared = prepare_provider_request(&base_req, &profile).unwrap();
+    let key = prepared.checkpoint_key("contract-owner").unwrap();
+    let synthetic_resp = ProviderResponseV2 {
+        status: 200,
+        body: serde_json::to_vec(&serde_json::json!({
+            "id": "resp-stage2-contract",
+            "model": "contract-model",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": "{\"candidates\":[{\"expression\":\"1d:close + 1d:volume\",\"rationale\":\"contract\"}],\"error\":null}"
+                }
+            }],
+            "usage": null
+        }))
+        .unwrap(),
+        body_complete: true,
+    };
+    // Exercise complete_provider_request on a writable temp store pre-seeded with Received
+    // (never touches network), then copy the sealed Completed bytes to ReadOnlyMemStore.
+    #[derive(Default)]
+    struct WritableMemStore(Mutex<BTreeMap<String, Vec<u8>>>);
+    impl ProviderCheckpointStore for WritableMemStore {
+        fn load(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.0.lock().unwrap().get(key).cloned())
+        }
+        fn insert_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool, String> {
+            let mut map = self.0.lock().unwrap();
+            if map.contains_key(key) {
+                return Ok(false);
+            }
+            map.insert(key.into(), bytes.to_vec());
+            Ok(true)
+        }
+        fn compare_exchange(
+            &self,
+            key: &str,
+            expected: &[u8],
+            next: &[u8],
+        ) -> Result<bool, String> {
+            let mut map = self.0.lock().unwrap();
+            if map.get(key).map(Vec::as_slice) != Some(expected) {
+                return Ok(false);
+            }
+            map.insert(key.into(), next.to_vec());
+            Ok(true)
+        }
+    }
+    let writable = WritableMemStore::default();
+    // Build Received checkpoint through JSON+seal via complete_provider_request's replay path:
+    let received_unsigned = ProviderRequestCheckpointV2 {
+        format_version: 2,
+        owner: "contract-owner".into(),
+        plan: prepared.plan.clone(),
+        response: Some(synthetic_resp),
+        state: ProviderRequestStateV2::Received,
+        deterministic_fingerprint: String::new(),
+    };
+    let received_json = serde_json::to_vec(&received_unsigned).unwrap();
+    // Compute domain-framed SHA-256 via L0a Sha256Sink (same contract as provider.rs)
+    let mut sink = alfars_core::codec::canonical_json::Sha256Sink::new();
+    std::io::Write::write_all(&mut sink, b"alfars.mine.provider-checkpoint.v2\0").unwrap();
+    std::io::Write::write_all(&mut sink, &(received_json.len() as u64).to_be_bytes()).unwrap();
+    std::io::Write::write_all(&mut sink, &received_json).unwrap();
+    let (_, digest) = sink.finish();
+    let received = ProviderRequestCheckpointV2 {
+        deterministic_fingerprint: alfars_core::ids::Sha256Hex::<()>::from_bytes(digest)
+            .into_inner(),
+        ..received_unsigned
+    };
+    writable
+        .insert_if_absent(&key, &received.encode_canonical().unwrap())
+        .unwrap();
+    let completed_source =
+        complete_provider_request(&writable, "contract-owner", &base_req, &prepared, None).unwrap();
+    let completed_bytes = writable.load(&key).unwrap().unwrap();
+    store.0.lock().unwrap().insert(key, completed_bytes);
+
+    let inspected = inspect_provider_checkpoint(&store, "contract-owner", &base_req, &profile)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        inspected.state,
+        ProviderRequestStateV2::Completed { .. }
+    ));
+    verify_completed_provider_source(
+        &store,
+        "contract-owner",
+        &base_req,
+        &profile,
+        &completed_source,
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_completed_provider_source(
+            &store,
+            "wrong-owner",
+            &base_req,
+            &profile,
+            &completed_source,
+        ),
+        Err(ProviderError::Invalid(_))
+    ));
 }

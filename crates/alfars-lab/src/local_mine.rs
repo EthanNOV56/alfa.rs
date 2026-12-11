@@ -15,6 +15,7 @@ use crate::mine_phase::MinePhaseInputRecord;
 use alfars_core::time::{Frequency, Timestamp, TradingDate};
 use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
+pub use alfars_mine::provider::MineProviderSelection;
 use alfars_mine::provider::{MineProviderProfileV2, ProviderCheckpointStore};
 use alfars_mine::{MinePhase, MineRunRequest, MineRunSourceDecl};
 use alfars_warehouse::BytesArtifactEncoder;
@@ -245,12 +246,6 @@ pub struct MineWorkflowRequest {
 pub struct MineWorkflowDiscoveryRequest {
     pub request: MineRunRequest,
     pub provider: Option<MineProviderSelection>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MineProviderSelection {
-    pub config_path: String,
-    pub profile_name: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -705,10 +700,7 @@ impl AlfarsLab {
         request.discovery_requests[0]
             .provider
             .as_ref()
-            .map(|p| {
-                MineProviderProfileV2::from_config_file(Path::new(&p.config_path), &p.profile_name)
-                    .map_err(provider_error)
-            })
+            .map(|selection| selection.load_profile().map_err(provider_error))
             .transpose()
     }
     fn mine_preflight_resolved(
@@ -733,7 +725,12 @@ impl AlfarsLab {
         let mut peak = 0u64;
         let mut provider_count = 0u64;
         for fold in &request.discovery_requests {
-            super::scheduler::preflight_mine_operator_request(&fold.request)?;
+            fold.request
+                .validate_operators()
+                .map_err(|reason| LabError::DependencyFailed {
+                    task: "MineRun".into(),
+                    reason,
+                })?;
             super::scheduler::preflight_mine_data_fields(
                 &fold.request,
                 self.data_env
@@ -1017,23 +1014,14 @@ impl AlfarsLab {
         for (ordinal, fold) in plan.folds.iter().enumerate() {
             if let Some(profile) = &fold.provider {
                 let owner = hash(&(id, ordinal, fold))?;
-                let prepared =
-                    alfars_mine::provider::prepare_provider_request(&fold.request, profile)
-                        .map_err(provider_error)?;
-                let name = prepared
-                    .checkpoint_key(&owner)
-                    .map_err(|e| invalid(e.to_string()))?;
-                if let Some(bytes) =
-                    ProviderCheckpointStore::load(journal, &name).map_err(invalid)?
+                if let Some(checkpoint) = alfars_mine::provider::inspect_provider_checkpoint(
+                    journal,
+                    &owner,
+                    &fold.request,
+                    profile,
+                )
+                .map_err(provider_error)?
                 {
-                    let checkpoint =
-                        alfars_mine::provider::ProviderRequestCheckpointV2::decode_canonical(
-                            &bytes,
-                        )
-                        .map_err(|e| invalid(e.to_string()))?;
-                    if checkpoint.owner != owner || checkpoint.plan != prepared.plan {
-                        return Err(invalid("provider checkpoint identity differs"));
-                    }
                     status.provider_requests_used += 1;
                     if matches!(
                         checkpoint.state,
@@ -1215,36 +1203,16 @@ impl AlfarsLab {
             }
             match (&fold.provider, &result.provider_source) {
                 (Some(profile), Some(source)) => {
-                    source.validate().map_err(|e| invalid(e.to_string()))?;
-                    let prepared =
-                        alfars_mine::provider::prepare_provider_request(&fold.request, profile)
-                            .map_err(provider_error)?;
                     // Only a durable completed source is eligible for reuse.
                     // Missing checkpoints must never cause a network call here.
-                    let name = prepared
-                        .checkpoint_key(&owner)
-                        .map_err(|e| invalid(e.to_string()))?;
-                    let bytes = ProviderCheckpointStore::load(journal, &name)
-                        .map_err(invalid)?
-                        .ok_or_else(|| invalid("completed provider attempt missing"))?;
-                    let checkpoint =
-                        alfars_mine::provider::ProviderRequestCheckpointV2::decode_canonical(
-                            &bytes,
-                        )
-                        .map_err(|e| invalid(e.to_string()))?;
-                    if checkpoint.owner != owner || checkpoint.plan != prepared.plan {
-                        return Err(invalid("completed provider request differs"));
-                    }
-                    match checkpoint.state {
-                        alfars_mine::provider::ProviderRequestStateV2::Completed {
-                            source_batch,
-                        } if source_batch.as_ref() == source => {}
-                        _ => {
-                            return Err(invalid(
-                                "completed fold source differs from durable provider response",
-                            ));
-                        }
-                    }
+                    alfars_mine::provider::verify_completed_provider_source(
+                        journal,
+                        &owner,
+                        &fold.request,
+                        profile,
+                        source,
+                    )
+                    .map_err(provider_error)?;
                 }
                 (None, None) => {}
                 _ => {
@@ -1371,19 +1339,13 @@ impl AlfarsLab {
                     return Err(invalid("recommendation source mismatch"));
                 }
                 let owner = hash(&result)?;
-                for (canonical_expression, score) in &result.recommendations {
-                    let expression = result
-                        .candidates
-                        .iter()
-                        .filter(|candidate| {
-                            candidate.canonical_expression == *canonical_expression
-                                && candidate.validation.signed_score() == Some(*score)
-                        })
-                        .map(|candidate| candidate.expression.as_str())
-                        .min()
-                        .ok_or_else(|| {
-                            invalid("recommended Mine expression has no source-expression owner")
-                        })?;
+                for (_, expression, _) in alfars_mine::resolve_recommended_expressions(
+                    &result.candidates,
+                    &result.recommendations,
+                )
+                .map_err(|_| {
+                    invalid("recommended Mine expression has no source-expression owner")
+                })? {
                     insert_directed_definition(
                         &mut definitions,
                         expression,

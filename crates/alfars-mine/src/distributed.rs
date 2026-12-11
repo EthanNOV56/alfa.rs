@@ -10,16 +10,13 @@ use serde::{Deserialize, Serialize};
 use crate::error::MineError;
 use crate::evaluator::PanelFitnessEvaluator;
 use crate::gp::gp_execution_decl;
-use crate::grammar::{PerturbationDecl, ProvenanceLog, SourceKind};
-use crate::hash::{is_valid_digest, sha256_domain_json};
+use crate::grammar::SourceKind;
+use crate::hash::is_valid_digest;
 use crate::records::{
-    MineRunRecord, MineRunRequest, MineRunSourceDecl, MineSourcePlanDecl, mine_task_allocation_plan,
+    MineRunRecord, MineRunRecordAssembly, MineRunRequest, MineRunSourceDecl, MineSourcePlanDecl,
+    mine_task_allocation_plan, seal_mine_run_record,
 };
 use crate::search::run_gp_search;
-
-fn distributed_hash<T: Serialize>(domain: &[u8], value: &T) -> Result<String, MineError> {
-    sha256_domain_json(domain, value).map_err(|_| MineError::Internal)
-}
 
 /// Clean, legacy-free phase input carrier for distributed worker discovery.
 pub struct PortableMiningPhase {
@@ -231,83 +228,22 @@ impl MineEngine {
         if search.declaration != expected_plan {
             return Err(MineError::DistributedContractViolation);
         }
-        let request_fingerprint = payload
-            .request
-            .deterministic_fingerprint()
-            .map_err(|_| MineError::Internal)?;
-        let source_plan = MineSourcePlanDecl::Gp(search.declaration);
-        let execution_fingerprint = distributed_hash(
-            b"alfars.mine-execution\0",
-            &(
-                request_fingerprint.as_str(),
-                train.input_fingerprint.as_str(),
-                validation.input_fingerprint.as_str(),
-                train.cutoff_micros,
-                train.generation,
-                &source_plan,
-            ),
-        )?;
-        let timestamp = Timestamp::from_micros(train.cutoff_micros);
-        let provenance = search
-            .candidates
-            .iter()
-            .map(|candidate| candidate.provenance.clone())
-            .collect::<Vec<_>>();
-        let budget_used = search
-            .train_evaluations
-            .checked_add(search.validation_evaluations)
-            .ok_or(MineError::BudgetExceeded)?;
-        let record = MineRunRecord {
-            format_version: 1,
+        let record = seal_mine_run_record(MineRunRecordAssembly {
             task_id: payload.task_fingerprint.clone(),
             request: payload.request.clone(),
-            request_fingerprint: request_fingerprint.clone(),
-            execution_fingerprint,
-            input_fingerprint: distributed_hash(
-                b"alfars.mine-public-input\0",
-                &(
-                    train.input_fingerprint.as_str(),
-                    validation.input_fingerprint.as_str(),
-                    request_fingerprint.as_str(),
-                    &source_plan,
-                ),
-            )?,
+            train_input_fingerprint: train.input_fingerprint,
+            validation_input_fingerprint: validation.input_fingerprint,
             cutoff_micros: train.cutoff_micros,
-            cutoff_fingerprint: distributed_hash(
-                b"alfars.mine-cutoff\0",
-                &(train.cutoff_micros, train.generation),
-            )?,
             generation: train.generation,
-            test_declaration_fingerprint: distributed_hash(
-                b"alfars.mine-test-window\0",
-                &payload.request.test,
-            )?,
-            market: "CN".into(),
             calendar_fingerprint: train.calendar_fingerprint,
-            source_plan,
+            source_plan: MineSourcePlanDecl::Gp(search.declaration),
             source_completion: None,
             source_artifact: None,
-            train_input_fingerprint: train.input_fingerprint,
-            validation_input_fingerprint: Some(validation.input_fingerprint),
-            perturbation: PerturbationDecl {
-                perturbations: Vec::new(),
-                robustness_threshold: None,
-                at: timestamp,
-            },
-            provenance: ProvenanceLog {
-                task_id: payload.task_fingerprint.clone(),
-                entries: provenance,
-                at: timestamp,
-            },
             candidates: search.candidates,
             recommendations: search.recommendations,
             train_evaluations: search.train_evaluations,
             validation_evaluations: search.validation_evaluations,
-            budget_used,
-            deterministic_fingerprint: String::new(),
-        }
-        .seal()
-        .map_err(|_| MineError::Internal)?;
+        })?;
         validate_distributed_mine_result(payload, &record)?;
         Ok(record)
     }

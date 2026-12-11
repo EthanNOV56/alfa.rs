@@ -7,14 +7,15 @@ use std::hash::Hash;
 use serde::{Deserialize, Serialize};
 
 use alfars_contracts::domain_ids::expr::FactorDirection;
-use alfars_core::time::DateRange;
+use alfars_core::time::{DateRange, Timestamp};
 use alfars_expr::OperatorRegistry;
 
+use crate::error::MineError;
 use crate::grammar::{
     MAX_MINE_EXPR_DEPTH, MineExternalCandidateDisposition, PerturbationDecl, ProvenanceLog,
     SimplifyDecl, SourceProvenance,
 };
-use crate::hash::{is_valid_digest, sha256_domain_bytes, sha256_domain_slices};
+use crate::hash::{is_valid_digest, sha256_domain_bytes, sha256_domain_json, sha256_domain_slices};
 
 const RUN_FORMAT: u16 = 1;
 
@@ -153,6 +154,21 @@ impl MineRunRequest {
     pub fn deterministic_fingerprint(&self) -> Result<String, String> {
         let encoded = self.encode_canonical()?;
         sha256_domain_bytes(b"alfars.mine-run-request\0", &encoded).map_err(str::to_string)
+    }
+
+    /// Validates every operator in `self.operators` exists in `OperatorRegistry::platform()`.
+    ///
+    /// Returns `Err(format!("unknown Expr operator {unknown:?}"))` on the first unknown operator.
+    pub fn validate_operators(&self) -> Result<(), String> {
+        let operators = OperatorRegistry::platform();
+        if let Some(unknown) = self
+            .operators
+            .iter()
+            .find(|operator| operators.resolve(operator).is_none())
+        {
+            return Err(format!("unknown Expr operator {unknown:?}"));
+        }
+        Ok(())
     }
 }
 
@@ -756,6 +772,28 @@ impl MineExternalSourceBatch {
         }
         Ok(value)
     }
+
+    /// Builds the canonical external completion declaration from this sealed batch.
+    #[must_use]
+    pub fn completion_decl(&self) -> MineExternalCompletionDecl {
+        MineExternalCompletionDecl {
+            source_batch_fingerprint: self.deterministic_fingerprint.clone(),
+            provider_response_id: self.provider_response_id.clone(),
+            returned_model: self.returned_model.clone(),
+            finish_reason: self.finish_reason.clone(),
+            accepted_candidates: self.accepted_count,
+            rejected_candidates: self.rejected_count,
+        }
+    }
+
+    /// Builds the canonical external source artifact descriptor from this sealed batch.
+    #[must_use]
+    pub fn source_id(&self) -> MineExternalSourceId {
+        MineExternalSourceId {
+            role: "mine-source".into(),
+            payload_fingerprint: self.deterministic_fingerprint.clone(),
+        }
+    }
 }
 
 #[allow(
@@ -888,6 +926,191 @@ pub fn local_external_request_id(
 fn unique<T: Eq + Hash>(values: &[T]) -> bool {
     let mut seen = HashSet::with_capacity(values.len());
     values.iter().all(|value| seen.insert(value))
+}
+
+/// Deterministic 64-bit GP seed from domain `"alfars.mine-gp-seed\0"` over compact JSON
+/// `(request_fingerprint, train_input_fingerprint, validation_input_fingerprint, cutoff_micros, generation)`,
+/// parsing the leading 16 lowercase hex chars as big-endian `u64`.
+pub fn derive_gp_seed(
+    request_fingerprint: &str,
+    train_input_fingerprint: &str,
+    validation_input_fingerprint: &str,
+    cutoff_micros: u64,
+    generation: u64,
+) -> Result<u64, MineError> {
+    let seed_hash = sha256_domain_json(
+        b"alfars.mine-gp-seed\0",
+        &(
+            request_fingerprint,
+            train_input_fingerprint,
+            validation_input_fingerprint,
+            cutoff_micros,
+            generation,
+        ),
+    )
+    .map_err(|_| MineError::Internal)?;
+    let prefix = seed_hash.get(..16).ok_or(MineError::Internal)?;
+    u64::from_str_radix(prefix, 16).map_err(|_| MineError::Internal)
+}
+
+/// Canonical execution fingerprint from domain `"alfars.mine-execution\0"` over compact JSON
+/// `(request_fingerprint, train_input_fingerprint, validation_input_fingerprint, cutoff_micros, generation, source_plan)`.
+pub fn mine_execution_fingerprint(
+    request_fingerprint: &str,
+    train_input_fingerprint: &str,
+    validation_input_fingerprint: &str,
+    cutoff_micros: u64,
+    generation: u64,
+    source_plan: &MineSourcePlanDecl,
+) -> Result<String, MineError> {
+    sha256_domain_json(
+        b"alfars.mine-execution\0",
+        &(
+            request_fingerprint,
+            train_input_fingerprint,
+            validation_input_fingerprint,
+            cutoff_micros,
+            generation,
+            source_plan,
+        ),
+    )
+    .map_err(|_| MineError::Internal)
+}
+
+/// Typed input struct for [`seal_mine_run_record`].
+#[derive(Debug, Clone)]
+pub struct MineRunRecordAssembly {
+    pub task_id: String,
+    pub request: MineRunRequest,
+    pub train_input_fingerprint: String,
+    pub validation_input_fingerprint: String,
+    pub cutoff_micros: u64,
+    pub generation: u64,
+    pub calendar_fingerprint: String,
+    pub source_plan: MineSourcePlanDecl,
+    pub source_completion: Option<MineExternalCompletionDecl>,
+    pub source_artifact: Option<MineExternalSourceId>,
+    pub candidates: Vec<MineCandidateScore>,
+    pub recommendations: Vec<(String, f64)>,
+    pub train_evaluations: u64,
+    pub validation_evaluations: u64,
+}
+
+/// Assembles all derived domain digests (`request_fingerprint`, `execution_fingerprint`,
+/// `input_fingerprint`, `cutoff_fingerprint`, `test_declaration_fingerprint`), checked
+/// `budget_used = train_evaluations.checked_add(validation_evaluations)`, canonical empty
+/// `PerturbationDecl`, `ProvenanceLog`, and returns a sealed, validated [`MineRunRecord`].
+pub fn seal_mine_run_record(input: MineRunRecordAssembly) -> Result<MineRunRecord, MineError> {
+    let request_fingerprint = input
+        .request
+        .deterministic_fingerprint()
+        .map_err(|_| MineError::Internal)?;
+    let execution_fingerprint = mine_execution_fingerprint(
+        &request_fingerprint,
+        &input.train_input_fingerprint,
+        &input.validation_input_fingerprint,
+        input.cutoff_micros,
+        input.generation,
+        &input.source_plan,
+    )?;
+    let input_fingerprint = sha256_domain_json(
+        b"alfars.mine-public-input\0",
+        &(
+            input.train_input_fingerprint.as_str(),
+            input.validation_input_fingerprint.as_str(),
+            request_fingerprint.as_str(),
+            &input.source_plan,
+        ),
+    )
+    .map_err(|_| MineError::Internal)?;
+    let cutoff_fingerprint = sha256_domain_json(
+        b"alfars.mine-cutoff\0",
+        &(input.cutoff_micros, input.generation),
+    )
+    .map_err(|_| MineError::Internal)?;
+    let test_declaration_fingerprint =
+        sha256_domain_json(b"alfars.mine-test-window\0", &input.request.test)
+            .map_err(|_| MineError::Internal)?;
+    let budget_used = input
+        .train_evaluations
+        .checked_add(input.validation_evaluations)
+        .ok_or(MineError::BudgetExceeded)?;
+    let timestamp = Timestamp::from_micros(input.cutoff_micros);
+    let provenance = input
+        .candidates
+        .iter()
+        .map(|candidate| candidate.provenance.clone())
+        .collect::<Vec<_>>();
+    MineRunRecord {
+        format_version: RUN_FORMAT,
+        task_id: input.task_id.clone(),
+        request: input.request,
+        request_fingerprint,
+        execution_fingerprint,
+        input_fingerprint,
+        cutoff_micros: input.cutoff_micros,
+        cutoff_fingerprint,
+        generation: input.generation,
+        test_declaration_fingerprint,
+        market: "CN".into(),
+        calendar_fingerprint: input.calendar_fingerprint,
+        source_plan: input.source_plan,
+        source_completion: input.source_completion,
+        source_artifact: input.source_artifact,
+        train_input_fingerprint: input.train_input_fingerprint,
+        validation_input_fingerprint: Some(input.validation_input_fingerprint),
+        perturbation: PerturbationDecl {
+            perturbations: Vec::new(),
+            robustness_threshold: None,
+            at: timestamp,
+        },
+        provenance: ProvenanceLog {
+            task_id: input.task_id,
+            entries: provenance,
+            at: timestamp,
+        },
+        candidates: input.candidates,
+        recommendations: input.recommendations,
+        train_evaluations: input.train_evaluations,
+        validation_evaluations: input.validation_evaluations,
+        budget_used,
+        deterministic_fingerprint: String::new(),
+    }
+    .seal()
+    .map_err(|_| MineError::Internal)
+}
+
+/// Resolves each `(canonical_expression, signed_validation_score)` entry in `recommendations`
+/// to the lexicographically smallest original `candidate.expression` in `candidates` whose
+/// `canonical_expression` matches and whose `validation.signed_score()` matches bit-identically
+/// (`v.to_bits() == score.to_bits()`).
+///
+/// Returns `Vec<(canonical_expression, original_expression, score)>` in recommendation order,
+/// or `Err(MineError::Internal)` if any recommendation is non-finite or lacks a matching candidate.
+pub fn resolve_recommended_expressions<'a>(
+    candidates: &'a [MineCandidateScore],
+    recommendations: &'a [(String, f64)],
+) -> Result<Vec<(&'a str, &'a str, f64)>, MineError> {
+    let mut resolved = Vec::with_capacity(recommendations.len());
+    for (canonical_expression, score) in recommendations {
+        if !score.is_finite() {
+            return Err(MineError::Internal);
+        }
+        let original = candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.canonical_expression == *canonical_expression
+                    && candidate
+                        .validation
+                        .signed_score()
+                        .is_some_and(|value| value.to_bits() == score.to_bits())
+            })
+            .map(|candidate| candidate.expression.as_str())
+            .min()
+            .ok_or(MineError::Internal)?;
+        resolved.push((canonical_expression.as_str(), original, *score));
+    }
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -1117,5 +1340,223 @@ mod tests {
         ] {
             assert!(stub.contains(&format!("def {getter}(self)")));
         }
+    }
+
+    #[test]
+    fn mine_run_request_validate_operators_accepts_known_and_rejects_unknown() {
+        let valid = request();
+        assert!(valid.validate_operators().is_ok());
+
+        let mut invalid = valid;
+        invalid.operators.push("not_a_platform_operator".into());
+        let err = invalid.validate_operators().unwrap_err();
+        assert_eq!(err, "unknown Expr operator \"not_a_platform_operator\"");
+    }
+
+    #[test]
+    fn derive_gp_seed_and_seal_mine_run_record_match_sha256_golden_vectors() {
+        let req = request();
+        let req_fp = req.deterministic_fingerprint().unwrap();
+        assert_eq!(
+            req_fp,
+            "42acee827773960f1731095224c89b9433936296cd005b20e19fa90a91925288"
+        );
+        let train_fp = "a".repeat(64);
+        let val_fp = "b".repeat(64);
+        let cutoff = 1_700_000_000_000_000u64;
+        let generation = 7u64;
+
+        let seed = derive_gp_seed(&req_fp, &train_fp, &val_fp, cutoff, generation).unwrap();
+        assert_eq!(seed, 0xc573_892b_1d7e_6238);
+
+        let gp_decl = crate::gp::gp_execution_decl(&req, seed).unwrap();
+        let source_plan = MineSourcePlanDecl::Gp(gp_decl);
+        let exec_fp = mine_execution_fingerprint(
+            &req_fp,
+            &train_fp,
+            &val_fp,
+            cutoff,
+            generation,
+            &source_plan,
+        )
+        .unwrap();
+        assert_eq!(
+            exec_fp,
+            "f60e5170084f767a5e06c2c2fb32f875c2bc53e22f41d34760d5d7916b1074e2"
+        );
+
+        let record = seal_mine_run_record(MineRunRecordAssembly {
+            task_id: format!("mine-{req_fp}"),
+            request: req.clone(),
+            train_input_fingerprint: train_fp.clone(),
+            validation_input_fingerprint: val_fp.clone(),
+            cutoff_micros: cutoff,
+            generation,
+            calendar_fingerprint: "c".repeat(64),
+            source_plan: source_plan.clone(),
+            source_completion: None,
+            source_artifact: None,
+            candidates: Vec::new(),
+            recommendations: Vec::new(),
+            train_evaluations: 10,
+            validation_evaluations: 5,
+        })
+        .unwrap();
+        assert_eq!(record.request_fingerprint, req_fp);
+        assert_eq!(record.execution_fingerprint, exec_fp);
+        assert_eq!(
+            record.input_fingerprint,
+            "e7bc3e981af89a7a49998f01362e499ca0e2b9d2fcca5ac1096c340e17f546bb"
+        );
+        assert_eq!(
+            record.cutoff_fingerprint,
+            "a9e1911a3833852f7fb074bef562d37ddc82e1ae90594010642f67d78b06d370"
+        );
+        assert_eq!(
+            record.test_declaration_fingerprint,
+            "1e2a9e8829c8abe5d3edf91078e8359901f478a2e6369e2178bc342b47fa6012"
+        );
+        assert_eq!(record.budget_used, 15);
+        assert!(record.validate().is_ok());
+
+        // Checked arithmetic overflow fails closed with BudgetExceeded.
+        let overflow = seal_mine_run_record(MineRunRecordAssembly {
+            task_id: format!("mine-{req_fp}"),
+            request: req,
+            train_input_fingerprint: train_fp,
+            validation_input_fingerprint: val_fp,
+            cutoff_micros: cutoff,
+            generation,
+            calendar_fingerprint: "c".repeat(64),
+            source_plan,
+            source_completion: None,
+            source_artifact: None,
+            candidates: Vec::new(),
+            recommendations: Vec::new(),
+            train_evaluations: u64::MAX,
+            validation_evaluations: 1,
+        });
+        assert_eq!(overflow, Err(MineError::BudgetExceeded));
+    }
+
+    #[test]
+    fn external_source_batch_completion_and_source_id_builders_exact() {
+        let batch = MineExternalSourceBatch {
+            format_version: RUN_FORMAT,
+            request_fingerprint: "a".repeat(64),
+            provider: "deepseek".into(),
+            requested_model: "deepseek-v4-flash".into(),
+            provider_response_id: "resp-123".into(),
+            returned_model: "deepseek-v4-flash".into(),
+            finish_reason: "stop".into(),
+            prompt_hash: "b".repeat(64),
+            request_body_fingerprint: "c".repeat(64),
+            candidates: vec![MineExternalCandidateEvidence {
+                ordinal: 0,
+                expression: "1d:close".into(),
+                rationale: None,
+                disposition: MineExternalCandidateDisposition::Accepted {
+                    canonical_expression: "1d:close".into(),
+                },
+            }],
+            accepted_count: 1,
+            rejected_count: 0,
+            deterministic_fingerprint: String::new(),
+        }
+        .seal()
+        .unwrap();
+
+        let completion = batch.completion_decl();
+        assert_eq!(
+            completion.source_batch_fingerprint,
+            batch.deterministic_fingerprint
+        );
+        assert_eq!(completion.provider_response_id, "resp-123");
+        assert_eq!(completion.returned_model, "deepseek-v4-flash");
+        assert_eq!(completion.finish_reason, "stop");
+        assert_eq!(completion.accepted_candidates, 1);
+        assert_eq!(completion.rejected_candidates, 0);
+
+        let source_id = batch.source_id();
+        assert_eq!(source_id.role, "mine-source");
+        assert_eq!(
+            source_id.payload_fingerprint,
+            batch.deterministic_fingerprint
+        );
+    }
+
+    #[test]
+    fn resolve_recommended_expressions_is_bit_exact_and_lexicographic() {
+        let make_candidate = |expr: &str, canonical: &str, val_score: f64| MineCandidateScore {
+            expression: expr.into(),
+            canonical_expression: canonical.into(),
+            provenance: SourceProvenance {
+                source: crate::grammar::SourceKind::Gp,
+                request_id: "gp-req-0-0".into(),
+                model_version: None,
+                prompt_hash: None,
+                at: Timestamp::from_micros(0),
+            },
+            generation: 0,
+            ordinal: 0,
+            train: MineScoreEvidence::Measured {
+                signed_mean_rank_ic: 0.1,
+                measured_dates: 5,
+            },
+            validation: MineScoreEvidence::Measured {
+                signed_mean_rank_ic: val_score,
+                measured_dates: 5,
+            },
+            equivalence: MineEquivalenceEvidence {
+                disposition: MineEquivalenceDisposition::Distinct,
+                canonical_representative: canonical.into(),
+                numeric_representative: None,
+                similarity: None,
+            },
+            simplification: SimplifyDecl {
+                rule: "none".into(),
+                domain_preserved: true,
+                nan_preserved: true,
+                boundary_preserved: true,
+            },
+            direction: None,
+            node_count: 1,
+        };
+
+        let candidates = vec![
+            make_candidate("1d:volume + 1d:close", "add(1d:close,1d:volume)", 0.25),
+            make_candidate("1d:close + 1d:volume", "add(1d:close,1d:volume)", 0.25),
+            make_candidate("neg(1d:close)", "neg(1d:close)", -0.0),
+            make_candidate("1d:close", "1d:close", 0.0),
+        ];
+        let recs = vec![
+            ("add(1d:close,1d:volume)".into(), 0.25),
+            ("neg(1d:close)".into(), -0.0),
+            ("1d:close".into(), 0.0),
+        ];
+        let resolved = resolve_recommended_expressions(&candidates, &recs).unwrap();
+        assert_eq!(
+            resolved,
+            vec![
+                ("add(1d:close,1d:volume)", "1d:close + 1d:volume", 0.25),
+                ("neg(1d:close)", "neg(1d:close)", -0.0),
+                ("1d:close", "1d:close", 0.0),
+            ]
+        );
+        // Bit-exactness: +0.0 does not match -0.0 candidate.
+        assert_eq!(
+            resolve_recommended_expressions(&candidates, &[("neg(1d:close)".into(), 0.0)]),
+            Err(MineError::Internal)
+        );
+        // Non-finite score fails closed.
+        assert_eq!(
+            resolve_recommended_expressions(&candidates, &[("1d:close".into(), f64::NAN)]),
+            Err(MineError::Internal)
+        );
+        // Orphan recommendation fails closed.
+        assert_eq!(
+            resolve_recommended_expressions(&candidates, &[("1d:high".into(), 0.5)]),
+            Err(MineError::Internal)
+        );
     }
 }

@@ -587,16 +587,11 @@ impl NamedMineResultV1 {
             candidate.validate().map_err(invalid)?;
         }
         let mut recommended = BTreeSet::new();
-        for (canonical, score) in &self.recommendations {
-            if !score.is_finite()
-                || !recommended.insert(canonical)
-                || !self.candidates.iter().any(|c| {
-                    c.canonical_expression == *canonical
-                        && c.validation
-                            .signed_score()
-                            .is_some_and(|v| v.to_bits() == score.to_bits())
-                })
-            {
+        for (canonical, _, _) in
+            alfars_mine::resolve_recommended_expressions(&self.candidates, &self.recommendations)
+                .map_err(|_| invalid("named recommendation lacks its exact scored source"))?
+        {
+            if !recommended.insert(canonical) {
                 return Err(invalid(
                     "named recommendation lacks its exact scored source",
                 ));

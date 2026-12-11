@@ -55,7 +55,12 @@ pub(super) fn inspect_named_phases(
     {
         return Err(invalid("phase windows or declared task cap differ"));
     }
-    scheduler::preflight_mine_operator_request(request)?;
+    request
+        .validate_operators()
+        .map_err(|reason| LabError::DependencyFailed {
+            task: "MineRun".into(),
+            reason,
+        })?;
     let research = lab
         .research_ctx()
         .ok_or_else(|| invalid("explicit cutoff required"))?;

@@ -3933,22 +3933,16 @@ impl DistributedResearchCoordinator {
                     "discovery result request or owner identity drifted",
                 ));
             }
-            for (canonical_expression, score) in &record.recommendations {
-                let expression = record
-                    .candidates
-                    .iter()
-                    .filter(|candidate| {
-                        candidate.canonical_expression == *canonical_expression
-                            && candidate.validation.signed_score() == Some(*score)
-                    })
-                    .map(|candidate| candidate.expression.as_str())
-                    .min()
-                    .ok_or_else(|| {
-                        distributed_error(
-                            DistributedResearchErrorCode::Integrity,
-                            "recommended Mine expression has no source-expression owner",
-                        )
-                    })?;
+            for (_, expression, _) in alfars_mine::resolve_recommended_expressions(
+                &record.candidates,
+                &record.recommendations,
+            )
+            .map_err(|_| {
+                distributed_error(
+                    DistributedResearchErrorCode::Integrity,
+                    "recommended Mine expression has no source-expression owner",
+                )
+            })? {
                 insert_directed_definition(
                     &mut definitions,
                     expression,
