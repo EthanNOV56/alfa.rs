@@ -4,12 +4,12 @@ use crate::matching::LocalTimeOfDay as SessionTimeOfDay;
 use crate::order::OrderSide;
 use crate::{AuctionPhase, DeadlinePolicy, ExecutionBenchmark, ParticipationDecl, SizingPolicy};
 use alfars_core::time::{Timestamp, TradingDate};
-use alfars_portfolio::{
+use alfars_portfolio::legacy::t4::{
     PortfolioBookAction, PortfolioBookReconstructionDecl, PortfolioCancelReason, PortfolioCostDecl,
-    PortfolioDailySnapshot, PortfolioError, PortfolioExecutionRecord, PortfolioFillId,
-    PortfolioFillRecord, PortfolioLotRecord, PortfolioOrderDisposition, PortfolioOrderId,
-    PortfolioOrderRecord, PortfolioPreparationRecord, PortfolioRejectReason, PortfolioRunRequest,
-    PortfolioTargetPositionRecord, PortfolioTargetSnapshot,
+    PortfolioDailySnapshot, PortfolioExecutionRecord, PortfolioFillId, PortfolioFillRecord,
+    PortfolioLotRecord, PortfolioOrderDisposition, PortfolioOrderId, PortfolioOrderRecord,
+    PortfolioPreparationRecord, PortfolioRejectReason, PortfolioRunRequest,
+    PortfolioTargetPositionRecord, PortfolioTargetSnapshot, T4PortfolioError as PortfolioError,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -2745,11 +2745,11 @@ mod tests {
         test_observed_open_auction_event, test_source_sha256,
     };
     use alfars_data::legacy::execution::{SaleProceedsBuyingPower, SecurityResaleAvailability};
-    use alfars_portfolio::{
-        PortfolioAllocationDecl, PortfolioBookBinding, PortfolioBookReconstructionDecl,
-        PortfolioMarkPolicy, PortfolioMarketDataDecl, PortfolioReconstructionSegmentDecl,
-        PortfolioSizingSourceDecl, PortfolioSleeveInput, PortfolioT4Decl, ResolvedPortfolioBook,
-        build_portfolio_target,
+    use alfars_portfolio::legacy::t4::{
+        PortfolioAllocationDecl, PortfolioBookBinding, PortfolioBookBindingInit,
+        PortfolioBookReconstructionDecl, PortfolioMarkPolicy, PortfolioMarketDataDecl,
+        PortfolioReconstructionSegmentDecl, PortfolioRunLimits, PortfolioSizingSourceDecl,
+        PortfolioSleeveInput, PortfolioT4Decl, ResolvedPortfolioBook, build_portfolio_target,
     };
     use sha2::{Digest, Sha256};
 
@@ -2872,7 +2872,7 @@ mod tests {
             Timestamp::from_civil_utc(2025, 1, 3, 0, 0, 0, 0).unwrap(),
             data,
             execution,
-            alfars_portfolio::PortfolioRunLimits {
+            PortfolioRunLimits {
                 max_sleeves: 1,
                 max_input_books: 1,
                 max_rebalance_dates: 1,
@@ -3008,7 +3008,7 @@ mod tests {
                 10_000_000.0,
             )
             .unwrap(),
-            alfars_portfolio::PortfolioRunLimits {
+            PortfolioRunLimits {
                 max_sleeves: 1,
                 max_input_books: 1,
                 max_rebalance_dates: 1,
@@ -4390,7 +4390,7 @@ mod tests {
                 INITIAL_CASH,
             )
             .unwrap(),
-            alfars_portfolio::PortfolioRunLimits {
+            PortfolioRunLimits {
                 max_sleeves: 1,
                 max_input_books: 1,
                 max_rebalance_dates: 1,
@@ -4413,25 +4413,24 @@ mod tests {
             },
         )
         .unwrap();
-        let t4_binding =
-            PortfolioBookBinding::from_committed(alfars_portfolio::PortfolioBookBindingInit {
-                sleeve_ordinal: 0,
-                sleeve_name: "b21-seam".into(),
-                sleeve_book_ordinal: 0,
-                opt_run_id,
-                rebalance_at: event.at,
-                book_id: b21_book.book_fingerprint.clone(),
-                weight_artifact_id: b21_book.weight_artifact_id.clone(),
-                strat_run_id: execution_anchor_hash(84),
-                opt_source_commitment: execution_anchor_hash(85),
-                research_cutoff_micros: market.research_cutoff_micros,
-                research_scope_id: b21_book.research_scope_id.clone(),
-                market: "CN".into(),
-                calendar_fingerprint: market.calendar_fingerprint.clone(),
-                return_dataset_name: market.market_dataset.clone(),
-                source_name: market.source_name.clone(),
-                source_configuration_fingerprint: market.source_configuration_fingerprint.clone(),
-            });
+        let t4_binding = PortfolioBookBinding::from_committed(PortfolioBookBindingInit {
+            sleeve_ordinal: 0,
+            sleeve_name: "b21-seam".into(),
+            sleeve_book_ordinal: 0,
+            opt_run_id,
+            rebalance_at: event.at,
+            book_id: b21_book.book_fingerprint.clone(),
+            weight_artifact_id: b21_book.weight_artifact_id.clone(),
+            strat_run_id: execution_anchor_hash(84),
+            opt_source_commitment: execution_anchor_hash(85),
+            research_cutoff_micros: market.research_cutoff_micros,
+            research_scope_id: b21_book.research_scope_id.clone(),
+            market: "CN".into(),
+            calendar_fingerprint: market.calendar_fingerprint.clone(),
+            return_dataset_name: market.market_dataset.clone(),
+            source_name: market.source_name.clone(),
+            source_configuration_fingerprint: market.source_configuration_fingerprint.clone(),
+        });
         let target = build_portfolio_target(
             &t4_request,
             &[vec![ResolvedPortfolioBook::new(

@@ -2931,8 +2931,8 @@ pub enum StoredPlanSource {
     #[default]
     Legacy,
     PortfolioT4 {
-        portfolio_run_id: alfars_portfolio::PortfolioRunId,
-        target_id: alfars_portfolio::PortfolioTargetId,
+        portfolio_run_id: alfars_portfolio::legacy::t4::PortfolioRunId,
+        target_id: alfars_portfolio::legacy::t4::PortfolioTargetId,
         target_fingerprint: String,
         date_binding_fingerprint: String,
     },
@@ -3010,7 +3010,7 @@ fn stored_plan_sha256(value: &str) -> bool {
 #[cfg(test)]
 mod stored_plan_tests {
     use super::{StoredPlanJson, StoredPlanSource, StoredTarget};
-    use alfars_portfolio::{PortfolioRunId, PortfolioTargetId};
+    use alfars_portfolio::legacy::t4::{PortfolioRunId, PortfolioTargetId};
 
     #[test]
     fn portfolio_t4_refresh_legacy_plan_decode_exact() {

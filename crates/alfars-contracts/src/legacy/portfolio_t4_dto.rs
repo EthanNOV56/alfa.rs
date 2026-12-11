@@ -90,16 +90,11 @@ macro_rules! portfolio_id {
     };
 }
 
-portfolio_id!(PortfolioPreparationId);
 portfolio_id!(PortfolioTargetId);
 portfolio_id!(PortfolioMarketChunkId);
 portfolio_id!(PortfolioMarketReplayId);
 portfolio_id!(PortfolioPriceSnapshotId);
 portfolio_id!(PortfolioRuleSnapshotId);
-portfolio_id!(PortfolioExecutionId);
-portfolio_id!(PortfolioRunId);
-portfolio_id!(PortfolioOrderId);
-portfolio_id!(PortfolioFillId);
 
 fn invalid(detail: impl Into<String>) -> PortfolioError {
     PortfolioError::InvalidRequest {
@@ -1373,28 +1368,6 @@ impl PortfolioTargetSnapshot {
             });
         }
         Ok(())
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ResolvedPortfolioBook {
-    pub binding: PortfolioBookBinding,
-    pub instruments: Vec<InstrumentId>,
-    pub weights: Vec<f64>,
-}
-
-impl ResolvedPortfolioBook {
-    #[must_use]
-    pub const fn new(
-        binding: PortfolioBookBinding,
-        instruments: Vec<InstrumentId>,
-        weights: Vec<f64>,
-    ) -> Self {
-        Self {
-            binding,
-            instruments,
-            weights,
-        }
     }
 }
 

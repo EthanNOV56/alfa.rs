@@ -193,12 +193,36 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-lab",
         "alfars-py",
     ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_portfolio::legacy::t4"] == [
+        "alfars-executor",
+        "alfars-lab",
+        "alfars-py",
+    ]
     for prefix in (
         "alfars_risk::legacy::book_compat",
         "alfars_book::legacy::optimizer",
         "alfars_book::legacy::neutral_qp",
+        "alfars_portfolio::legacy::t4",
     ):
         assert prefix not in cfg["architecture"].get("legacy_internal_seams", {})
+    assert set(
+        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-portfolio/src/legacy"]
+    ) == {
+        "BlendedPortfolioTarget",
+        "CashEvent",
+        "ExecutionStep",
+        "ParentTargetDelta",
+        "PortfolioError",
+        "PositionSemantics",
+        "PriceTiming",
+        "RebalancePlan",
+        "SemanticsKind",
+        "SettlementTiming",
+        "SleeveAllocation",
+        "SleeveBlendConfig",
+        "SleeveBookSlice",
+        "TargetPosition",
+    }
     assert set(
         cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-book/src/legacy"]
     ) == {
@@ -647,6 +671,7 @@ def test_repo_strict_lint_ratchet_and_diff_guard_config() -> None:
         "crates/alfars-strat/src/lib.rs",
         "crates/alfars-risk/src/lib.rs",
         "crates/alfars-book/src/lib.rs",
+        "crates/alfars-portfolio/src/lib.rs",
     ]
     assert set(slr["required_lints"]) == {
         "unreachable_pub",

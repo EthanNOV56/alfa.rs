@@ -10,12 +10,15 @@ use alfars_data::legacy::execution::LegacyExecutionEnvExt;
 use alfars_data::legacy::execution::portfolio_pricing::PortfolioSizingPriceProjection;
 use alfars_executor::ExecutionBenchmark;
 use alfars_persistence::{Checkpoint, CheckpointInsert, PersistenceError};
-use alfars_portfolio::{
+use alfars_portfolio::legacy::t4::{
     PortfolioBookBinding, PortfolioBookBindingInit, PortfolioCommittedBookSource,
-    PortfolioDependencyEdge, PortfolioDependencyRole, PortfolioError, PortfolioExecutionRecord,
+    PortfolioDailySnapshot, PortfolioDependencyEdge, PortfolioDependencyRole,
+    PortfolioExecutionRecord, PortfolioFillRecord, PortfolioOrderRecord,
     PortfolioPreparationRecord, PortfolioResourceInputs, PortfolioResourcePlan, PortfolioRunId,
-    PortfolioRunRecord, PortfolioRunRequest, PortfolioTargetSnapshot, PreparedPortfolioRun,
-    ResolvedPortfolioBook, build_portfolio_target, project_long_only_weights,
+    PortfolioRunRecord, PortfolioRunRequest, PortfolioSizingSourceDecl,
+    PortfolioTargetPositionRecord, PortfolioTargetSnapshot, PreparedPortfolioRun,
+    ResolvedPortfolioBook, T4PortfolioError as PortfolioError, build_portfolio_target,
+    project_long_only_weights,
 };
 
 const OWNER_VERSION: u16 = 1;
@@ -35,7 +38,7 @@ pub fn portfolio_price_projection(
     request: &PortfolioRunRequest,
 ) -> Result<PortfolioSizingPriceProjection, LabError> {
     match request.execution().sizing_source() {
-        alfars_portfolio::PortfolioSizingSourceDecl::PreviousSessionCloseV1 => {
+        PortfolioSizingSourceDecl::PreviousSessionCloseV1 => {
             match request.execution().order_execution_model().benchmark {
                 ExecutionBenchmark::CanonicalDailyVwap
                 | ExecutionBenchmark::Open
@@ -46,7 +49,7 @@ pub fn portfolio_price_projection(
                 }
             }
         }
-        alfars_portfolio::PortfolioSizingSourceDecl::HistoricalReplayBenchmarkV1 => {
+        PortfolioSizingSourceDecl::HistoricalReplayBenchmarkV1 => {
             match request.execution().order_execution_model().benchmark {
                 ExecutionBenchmark::CanonicalDailyVwap => Ok(
                     PortfolioSizingPriceProjection::HistoricalReplayVolumeWeightedAll,
@@ -674,22 +677,22 @@ fn portfolio_preparation_record(
     let order_bytes = portfolio_checked_product(
         "Portfolio order capacity",
         request.max_orders(),
-        std::mem::size_of::<alfars_portfolio::PortfolioOrderRecord>() + 5 * 64,
+        std::mem::size_of::<PortfolioOrderRecord>() + 5 * 64,
     )?;
     let fill_bytes = portfolio_checked_product(
         "Portfolio fill capacity",
         request.max_fills(),
-        std::mem::size_of::<alfars_portfolio::PortfolioFillRecord>() + 3 * 64,
+        std::mem::size_of::<PortfolioFillRecord>() + 3 * 64,
     )?;
     let target_position_bytes = portfolio_checked_product(
         "Portfolio target-position capacity",
         request.max_target_cells(),
-        std::mem::size_of::<alfars_portfolio::PortfolioTargetPositionRecord>() + 3 * 64,
+        std::mem::size_of::<PortfolioTargetPositionRecord>() + 3 * 64,
     )?;
     let daily_bytes = portfolio_checked_product(
         "Portfolio daily capacity",
         resolved.price.mark_session_count(),
-        std::mem::size_of::<alfars_portfolio::PortfolioDailySnapshot>()
+        std::mem::size_of::<PortfolioDailySnapshot>()
             + portfolio_checked_product(
                 "Portfolio daily position capacity",
                 resolved.target.instruments().len(),
@@ -1765,7 +1768,7 @@ impl AlfarsLab {
     ) -> Result<ResolvedPortfolioPreparationInputs, LabError> {
         let target = self.resolve_portfolio_target(request)?;
         let data = self.data_env.as_ref().ok_or_else(|| {
-            LabError::Portfolio(alfars_portfolio::PortfolioError::SourceMismatch {
+            LabError::Portfolio(PortfolioError::SourceMismatch {
                 detail: "Portfolio T4 requires an assembled Data environment".into(),
             })
         })?;
@@ -1912,7 +1915,7 @@ impl AlfarsLab {
         resolved_sleeves
             .try_reserve_exact(request.sleeves().len())
             .map_err(|_| {
-                LabError::Portfolio(alfars_portfolio::PortfolioError::ResourceLimit {
+                LabError::Portfolio(PortfolioError::ResourceLimit {
                     detail: "unable to reserve resolved Portfolio sleeves".into(),
                 })
             })?;
@@ -1922,7 +1925,7 @@ impl AlfarsLab {
             resolved_books
                 .try_reserve_exact(sleeve.ordered_opt_runs().len())
                 .map_err(|_| {
-                    LabError::Portfolio(alfars_portfolio::PortfolioError::ResourceLimit {
+                    LabError::Portfolio(PortfolioError::ResourceLimit {
                         detail: "unable to reserve resolved Portfolio Books".into(),
                     })
                 })?;
@@ -1941,7 +1944,7 @@ impl AlfarsLab {
                         .book()
                         .neutral_rebalance_at()
                         .ok_or_else(|| {
-                            LabError::Portfolio(alfars_portfolio::PortfolioError::SourceMismatch {
+                            LabError::Portfolio(PortfolioError::SourceMismatch {
                                 detail: format!(
                                     "OptRun {} has no exact neutral rebalance instant",
                                     run_id.as_str()
@@ -1976,22 +1979,19 @@ impl AlfarsLab {
                         bytes.checked_add(effective.len().checked_mul(std::mem::size_of::<f64>())?)
                     })
                     .ok_or_else(|| {
-                        LabError::Portfolio(alfars_portfolio::PortfolioError::ResourceLimit {
+                        LabError::Portfolio(PortfolioError::ResourceLimit {
                             detail: "resolved Portfolio Book liveness overflow".into(),
                         })
                     })?;
                 retained_bytes = retained_bytes.checked_add(owner_bytes).ok_or_else(|| {
-                    LabError::Portfolio(alfars_portfolio::PortfolioError::ResourceLimit {
+                    LabError::Portfolio(PortfolioError::ResourceLimit {
                         detail: "resolved Portfolio retained liveness overflow".into(),
                     })
                 })?;
                 if retained_bytes > request.max_task_allocation_bytes() {
-                    return Err(LabError::Portfolio(
-                        alfars_portfolio::PortfolioError::ResourceLimit {
-                            detail: "resolved Portfolio Books exceed the task allocation cap"
-                                .into(),
-                        },
-                    ));
+                    return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+                        detail: "resolved Portfolio Books exceed the task allocation cap".into(),
+                    }));
                 }
                 resolved_books.push(ResolvedPortfolioBook::new(
                     binding,
@@ -2008,7 +2008,7 @@ impl AlfarsLab {
 fn portfolio_data_error(error: alfars_data::DataError) -> LabError {
     match error {
         alfars_data::DataError::ResourceLimit { detail } => LabError::ResourceLimit { detail },
-        other => LabError::Portfolio(alfars_portfolio::PortfolioError::SourceMismatch {
+        other => LabError::Portfolio(PortfolioError::SourceMismatch {
             detail: format!("Portfolio Data input failed: {other}"),
         }),
     }
@@ -2021,14 +2021,12 @@ fn portfolio_rule_maxima(
         ("SSE", "Main") | ("SZSE", "Main") => Ok((1_000_000, 1_000_000)),
         ("SSE", "STAR") => Ok((50_000, 100_000)),
         ("SZSE", "ChiNext") => Ok((150_000, 300_000)),
-        _ => Err(LabError::Portfolio(
-            alfars_portfolio::PortfolioError::UnsupportedCapability {
-                detail: format!(
-                    "no date-effective T4 order maximum for {}/{}",
-                    rule.venue, rule.board
-                ),
-            },
-        )),
+        _ => Err(LabError::Portfolio(PortfolioError::UnsupportedCapability {
+            detail: format!(
+                "no date-effective T4 order maximum for {}/{}",
+                rule.venue, rule.board
+            ),
+        })),
     }
 }
 
@@ -2042,12 +2040,13 @@ mod tests {
         ExecutionBenchmark, LimitMoveDecl, MatchMode, MatchingDecl, OrderExecutionModel,
         ParticipationDecl, QueueingDecl, ReopeningDecl, SizingPolicy, ZeroSharePolicy,
     };
-    use alfars_portfolio::{
+    use alfars_portfolio::legacy::t4::{
         PortfolioAllocationDecl, PortfolioBookBinding, PortfolioBookBindingInit,
-        PortfolioBookReconstructionDecl, PortfolioCostDecl, PortfolioError, PortfolioMarkPolicy,
+        PortfolioBookReconstructionDecl, PortfolioCostDecl, PortfolioMarkPolicy,
         PortfolioMarketDataDecl, PortfolioReconstructionSegmentDecl, PortfolioRunLimits,
         PortfolioRunRequest, PortfolioSizingSourceDecl, PortfolioSleeveInput, PortfolioT4Decl,
-        ResolvedPortfolioBook, build_portfolio_target, project_long_only_weights,
+        ResolvedPortfolioBook, T4PortfolioError as PortfolioError, build_portfolio_target,
+        project_long_only_weights,
     };
 
     fn matching() -> MatchingDecl {

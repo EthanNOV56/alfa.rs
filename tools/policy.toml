@@ -120,6 +120,11 @@ time = ["alfars-cli"]
     "alfars-lab",
     "alfars-py",
 ]
+"alfars_portfolio::legacy::t4" = [
+    "alfars-executor",
+    "alfars-lab",
+    "alfars-py",
+]
 
 # Pre-Stage-3 core-to-legacy internal seams inside `alfars-data` (shrink-only; 0 seams for `legacy::execution`).
 [architecture.legacy_internal_seams]
@@ -240,6 +245,22 @@ time = ["alfars-cli"]
     "SignalMatrixView",
     "SolveStatus",
 ]
+"crates/alfars-portfolio/src/legacy" = [
+    "BlendedPortfolioTarget",
+    "CashEvent",
+    "ExecutionStep",
+    "ParentTargetDelta",
+    "PortfolioError",
+    "PositionSemantics",
+    "PriceTiming",
+    "RebalancePlan",
+    "SemanticsKind",
+    "SettlementTiming",
+    "SleeveAllocation",
+    "SleeveBlendConfig",
+    "SleeveBookSlice",
+    "TargetPosition",
+]
 
 [unsafe_audit]
 forbid_crates = [
@@ -287,6 +308,7 @@ crates = [
     "crates/alfars-strat/src/lib.rs",
     "crates/alfars-risk/src/lib.rs",
     "crates/alfars-book/src/lib.rs",
+    "crates/alfars-portfolio/src/lib.rs",
 ]
 
 [diff_guard]

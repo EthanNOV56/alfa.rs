@@ -140,15 +140,19 @@ pub const PORTFOLIO_REQUEST_ENVELOPE_PREFIX: &str = "alfars-portfolio-request-v1
 const PORTFOLIO_REQUEST_MAX_CANONICAL_BYTES: usize = 1_048_576;
 
 fn portfolio_transport_format(found: impl Into<String>) -> LabError {
-    LabError::Portfolio(alfars_portfolio::PortfolioError::UnsupportedFormat {
-        found: found.into(),
-    })
+    LabError::Portfolio(
+        alfars_portfolio::legacy::t4::T4PortfolioError::UnsupportedFormat {
+            found: found.into(),
+        },
+    )
 }
 
 fn portfolio_transport_resource(detail: impl Into<String>) -> LabError {
-    LabError::Portfolio(alfars_portfolio::PortfolioError::ResourceLimit {
-        detail: detail.into(),
-    })
+    LabError::Portfolio(
+        alfars_portfolio::legacy::t4::T4PortfolioError::ResourceLimit {
+            detail: detail.into(),
+        },
+    )
 }
 
 fn base64url_value(byte: u8) -> Option<u8> {
@@ -297,14 +301,14 @@ fn decode_base64url_no_pad(encoded: &str, maximum_bytes: usize) -> Result<Vec<u8
 }
 
 pub fn encode_portfolio_request_envelope(
-    request: &alfars_portfolio::PortfolioRunRequest,
+    request: &alfars_portfolio::legacy::t4::PortfolioRunRequest,
 ) -> Result<String, LabError> {
     request.validate().map_err(LabError::Portfolio)?;
     let maximum_bytes = request
         .max_artifact_bytes()
         .min(PORTFOLIO_REQUEST_MAX_CANONICAL_BYTES);
     let canonical_len = alfars_core::codec::wire::canonical_wire_len(request).map_err(|error| {
-        LabError::Portfolio(alfars_portfolio::PortfolioError::Internal {
+        LabError::Portfolio(alfars_portfolio::legacy::t4::T4PortfolioError::Internal {
             reason: format!("Portfolio request canonical length failed: {error}"),
         })
     })?;
@@ -322,7 +326,7 @@ pub fn encode_portfolio_request_envelope(
     let canonical =
         alfars_core::codec::wire::canonical_wire_bounded(request, maximum_bytes.min(task_cap))
             .map_err(|error| {
-                LabError::Portfolio(alfars_portfolio::PortfolioError::Internal {
+                LabError::Portfolio(alfars_portfolio::legacy::t4::T4PortfolioError::Internal {
                     reason: format!("Portfolio request canonical encoding failed: {error}"),
                 })
             })?;
@@ -349,7 +353,7 @@ pub fn encode_portfolio_request_envelope(
 
 pub fn decode_portfolio_request_envelope(
     envelope: &str,
-) -> Result<alfars_portfolio::PortfolioRunRequest, LabError> {
+) -> Result<alfars_portfolio::legacy::t4::PortfolioRunRequest, LabError> {
     let payload = envelope
         .strip_prefix(PORTFOLIO_REQUEST_ENVELOPE_PREFIX)
         .ok_or_else(|| portfolio_transport_format("unknown Portfolio request envelope format"))?;
@@ -363,7 +367,7 @@ pub fn decode_portfolio_request_envelope(
         ));
     }
     let canonical = decode_base64url_no_pad(payload, PORTFOLIO_REQUEST_MAX_CANONICAL_BYTES)?;
-    let request: alfars_portfolio::PortfolioRunRequest =
+    let request: alfars_portfolio::legacy::t4::PortfolioRunRequest =
         alfars_core::codec::wire::decode_canonical_wire(&canonical).map_err(|_| {
             portfolio_transport_format("noncanonical alfars-portfolio-request-v1 owner wire")
         })?;
@@ -381,7 +385,7 @@ pub fn decode_portfolio_request_envelope(
 
 pub fn portfolio_request_from_task(
     spec: &TaskSpec,
-) -> Result<alfars_portfolio::PortfolioRunRequest, LabError> {
+) -> Result<alfars_portfolio::legacy::t4::PortfolioRunRequest, LabError> {
     if spec.kind != TaskKind::PortfolioRun || spec.inputs.len() != 1 {
         return Err(portfolio_transport_format(
             "PortfolioRun requires exactly one typed request envelope",
@@ -7155,17 +7159,18 @@ mod tests {
         assert!(decode_base64url_no_pad("Zg", 0).is_err());
     }
 
-    fn portfolio_transport_request(seed: u8) -> alfars_portfolio::PortfolioRunRequest {
+    fn portfolio_transport_request(seed: u8) -> alfars_portfolio::legacy::t4::PortfolioRunRequest {
         use alfars_executor::matching::{LocalTimeOfDay, SessionDecl, TriggerSemanticsDecl};
         use alfars_executor::{
             AuctionDecl, BarPathDecl, BlockBasketDecl, CrossBookDecl, DeadlinePolicy,
             ExecutionBenchmark, LimitMoveDecl, MatchMode, MatchingDecl, OrderExecutionModel,
             ParticipationDecl, QueueingDecl, ReopeningDecl, SizingPolicy, ZeroSharePolicy,
         };
-        use alfars_portfolio::{
+        use alfars_portfolio::legacy::t4::{
             PortfolioAllocationDecl, PortfolioBookReconstructionDecl, PortfolioCostDecl,
             PortfolioMarkPolicy, PortfolioMarketDataDecl, PortfolioReconstructionSegmentDecl,
-            PortfolioSizingSourceDecl, PortfolioSleeveInput, PortfolioT4Decl,
+            PortfolioRunLimits, PortfolioRunRequest, PortfolioSizingSourceDecl,
+            PortfolioSleeveInput, PortfolioT4Decl,
         };
 
         let start = Date::from_civil(2025, 12, 30).expect("start date");
@@ -7233,14 +7238,14 @@ mod tests {
             1_000_000.0,
         )
         .expect("valid T4 declaration");
-        alfars_portfolio::PortfolioRunRequest::new(
+        PortfolioRunRequest::new(
             sleeves,
             PortfolioAllocationDecl::Equal,
             window,
             Timestamp::from_micros((u64::from(end.days()) + 1) * 86_400_000_000 - 1),
             data,
             execution,
-            alfars_portfolio::PortfolioRunLimits {
+            PortfolioRunLimits {
                 max_sleeves: 4,
                 max_input_books: 16,
                 max_rebalance_dates: 16,
@@ -7324,7 +7329,7 @@ mod tests {
         assert!(matches!(
             portfolio_request_from_task(&malformed),
             Err(LabError::Portfolio(
-                alfars_portfolio::PortfolioError::UnsupportedFormat { .. }
+                alfars_portfolio::legacy::t4::T4PortfolioError::UnsupportedFormat { .. }
             ))
         ));
 

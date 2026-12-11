@@ -218,7 +218,7 @@ pub enum Report {
     Opt(crate::OptRunRecord),
     Book(crate::records::BookRecord),
     LegacyPortfolio(crate::records::PortfolioRecord),
-    Portfolio(alfars_portfolio::PortfolioRunRecord),
+    Portfolio(alfars_portfolio::legacy::t4::PortfolioRunRecord),
     FactorRun(crate::records::FactorValueRecord),
     Backtest(crate::records::BacktestRunRecord),
     AccountBacktest(alfars_executor::AccountBacktestRecord),
@@ -2327,12 +2327,14 @@ impl AlfarsLab {
                             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
                     {
                         return Err(LabError::Portfolio(
-                            alfars_portfolio::PortfolioError::UnsupportedFormat {
+                            alfars_portfolio::legacy::t4::T4PortfolioError::UnsupportedFormat {
                                 found: "invalid PortfolioRunId artifact".into(),
                             },
                         ));
                     }
-                    let id = alfars_portfolio::PortfolioRunId::from_digest(value.to_string());
+                    let id = alfars_portfolio::legacy::t4::PortfolioRunId::from_digest(
+                        value.to_string(),
+                    );
                     return self.get_portfolio(&id).map(Report::Portfolio);
                 }
                 if let Some(value) = artifact.strip_prefix("opt:") {
@@ -2624,12 +2626,12 @@ impl AlfarsLab {
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
             {
                 return Err(LabError::Portfolio(
-                    alfars_portfolio::PortfolioError::UnsupportedFormat {
+                    alfars_portfolio::legacy::t4::T4PortfolioError::UnsupportedFormat {
                         found: "invalid PortfolioRunId artifact".into(),
                     },
                 ));
             }
-            let id = alfars_portfolio::PortfolioRunId::from_digest(value.to_string());
+            let id = alfars_portfolio::legacy::t4::PortfolioRunId::from_digest(value.to_string());
             return self.get_portfolio(&id).map(Report::Portfolio).map(Some);
         }
         if artifact.starts_with("factorset:") {

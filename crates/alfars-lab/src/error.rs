@@ -32,7 +32,7 @@ pub enum LabError {
     /// Owner-complete Strat request/training/artifact failure.
     Strat(alfars_strat::StratError),
     /// Durable Portfolio/T4 request, source, owner, or execution failure.
-    Portfolio(alfars_portfolio::PortfolioError),
+    Portfolio(alfars_portfolio::legacy::t4::T4PortfolioError),
     /// Durable Linux/CPU ResearchBundle request, transport, or reopen failure.
     ResearchBundle(super::ResearchBundleError),
     /// Distributed research coordination failure with a stable wire code.

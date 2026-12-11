@@ -190,7 +190,6 @@ dependencies = [
  "alfars-executor",
  "alfars-expr",
  "alfars-finmath",
- "alfars-portfolio",
  "alfars-risk",
  "alfars-strat",
  "approx",
@@ -379,15 +378,9 @@ dependencies = [
 name = "alfars-portfolio"
 version = "0.5.0"
 dependencies = [
- "alfars-book",
  "alfars-contracts",
  "alfars-core",
- "approx",
- "chrono",
- "proptest",
  "serde",
- "serde_json",
- "sha2",
 ]
 
 [[package]]

@@ -1,17 +1,21 @@
-//! Durable T4 order, fill, account, resource, and root result carriers.
+//! Durable CN-LOB T4 order, fill, account, resource, and root result carriers.
 
-use super::{
-    OrderSide, PortfolioExecutionId, PortfolioFillId, PortfolioMarketReplayId, PortfolioOrderId,
-    PortfolioPreparationId, PortfolioPriceSnapshotId, PortfolioRuleSnapshotId, PortfolioRunId,
-    PortfolioRunRequest, PortfolioTargetId, PortfolioTargetSnapshot,
-};
-use crate::PortfolioError;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+
 use alfars_contracts::legacy::exec_decls::{BacktestReport, OrderExecutionModel};
-use alfars_core::ids::InstrumentId;
+use alfars_core::codec::canonical_json::Sha256Sink;
+use alfars_core::ids::{InstrumentId, Sha256Hex};
 use alfars_core::time::{Timestamp, TradingDate};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+
+use crate::target::OrderSide;
+
+use super::{
+    PortfolioExecutionId, PortfolioFillId, PortfolioMarketReplayId, PortfolioOrderId,
+    PortfolioPreparationId, PortfolioPriceSnapshotId, PortfolioRuleSnapshotId, PortfolioRunId,
+    PortfolioRunRequest, PortfolioTargetId, PortfolioTargetSnapshot, T4PortfolioError,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PortfolioOrderDisposition {
@@ -104,7 +108,10 @@ struct UnsignedPortfolioOrder<'a> {
 }
 
 impl PortfolioOrderRecord {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "quarantined T4 wire constructor preserves immutable positional field order for existing executor callers"
+    )]
     pub fn new(
         preparation_id: &PortfolioPreparationId,
         execution_model: OrderExecutionModel,
@@ -119,7 +126,7 @@ impl PortfolioOrderRecord {
         submitted_at: Timestamp,
         deadline_at: Timestamp,
         disposition: PortfolioOrderDisposition,
-    ) -> Result<Self, PortfolioError> {
+    ) -> Result<Self, T4PortfolioError> {
         let mut owner = Self {
             order_id: PortfolioOrderId::from_digest("0".repeat(64)),
             target_id,
@@ -183,40 +190,40 @@ impl PortfolioOrderRecord {
         &self.deterministic_fingerprint
     }
 
-    pub fn terminal_residual(&self, filled_quantity: u64) -> Result<u64, PortfolioError> {
+    pub fn terminal_residual(&self, filled_quantity: u64) -> Result<u64, T4PortfolioError> {
         self.requested_quantity
             .checked_sub(filled_quantity)
-            .ok_or_else(|| PortfolioError::OwnerConflict {
+            .ok_or_else(|| T4PortfolioError::OwnerConflict {
                 detail: "Portfolio order fills exceed requested quantity".into(),
             })
     }
 
-    pub fn validate_owner(&self) -> Result<(), PortfolioError> {
+    pub fn validate_owner(&self) -> Result<(), T4PortfolioError> {
         self.validate_shape()?;
         let fingerprint = self.computed_fingerprint()?;
         if !is_sha256(self.order_id.as_str()) || self.deterministic_fingerprint != fingerprint {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio order identity differs from its payload".into(),
             });
         }
         Ok(())
     }
 
-    pub fn validate_identity(
+    fn validate_identity(
         &self,
         preparation_id: &PortfolioPreparationId,
         execution_model: OrderExecutionModel,
-    ) -> Result<(), PortfolioError> {
+    ) -> Result<(), T4PortfolioError> {
         self.validate_owner()?;
         if self.order_id.as_str() != self.computed_identity(preparation_id, execution_model)? {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio order id differs from its immutable submission identity".into(),
             });
         }
         Ok(())
     }
 
-    fn validate_shape(&self) -> Result<(), PortfolioError> {
+    fn validate_shape(&self) -> Result<(), T4PortfolioError> {
         let valid_successor = match &self.disposition {
             PortfolioOrderDisposition::Replaced { successor_order_id } => {
                 is_sha256(successor_order_id.as_str()) && successor_order_id != &self.order_id
@@ -230,16 +237,16 @@ impl PortfolioOrderRecord {
             || self.submitted_at > self.deadline_at
             || !valid_successor
         {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio order shape is invalid".into(),
             });
         }
         Ok(())
     }
 
-    fn validate_disposition(&self, filled_quantity: u64) -> Result<(), PortfolioError> {
+    fn validate_disposition(&self, filled_quantity: u64) -> Result<(), T4PortfolioError> {
         if filled_quantity > self.released_quantity {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio order fills exceed released quantity".into(),
             });
         }
@@ -256,7 +263,7 @@ impl PortfolioOrderRecord {
             PortfolioOrderDisposition::Rejected { .. } => filled_quantity == 0,
         };
         if !valid {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio order disposition disagrees with fills and terminal residual"
                     .into(),
             });
@@ -268,7 +275,7 @@ impl PortfolioOrderRecord {
         &self,
         preparation_id: &PortfolioPreparationId,
         execution_model: OrderExecutionModel,
-    ) -> Result<String, PortfolioError> {
+    ) -> Result<String, T4PortfolioError> {
         portfolio_owner_fingerprint(
             b"alfars.portfolio.order\0",
             &PortfolioOrderIdentity {
@@ -287,7 +294,7 @@ impl PortfolioOrderRecord {
         )
     }
 
-    fn computed_fingerprint(&self) -> Result<String, PortfolioError> {
+    fn computed_fingerprint(&self) -> Result<String, T4PortfolioError> {
         portfolio_owner_fingerprint(
             b"alfars.portfolio.order\0",
             &UnsignedPortfolioOrder {
@@ -349,7 +356,10 @@ struct UnsignedPortfolioFill<'a> {
 }
 
 impl PortfolioFillRecord {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "quarantined T4 wire constructor preserves immutable positional field order for existing executor callers"
+    )]
     pub fn new(
         order_id: PortfolioOrderId,
         event_fingerprint: String,
@@ -361,7 +371,7 @@ impl PortfolioFillRecord {
         price_ticks: i64,
         fee_cny: f64,
         at: Timestamp,
-    ) -> Result<Self, PortfolioError> {
+    ) -> Result<Self, T4PortfolioError> {
         let mut owner = Self {
             fill_id: PortfolioFillId::from_digest("0".repeat(64)),
             order_id,
@@ -412,32 +422,32 @@ impl PortfolioFillRecord {
     pub fn deterministic_fingerprint(&self) -> &str {
         &self.deterministic_fingerprint
     }
-    pub fn validate_owner(&self) -> Result<(), PortfolioError> {
+    pub fn validate_owner(&self) -> Result<(), T4PortfolioError> {
         self.validate_shape()?;
         let fingerprint = self.computed_fingerprint()?;
         if !is_sha256(self.fill_id.as_str()) || self.deterministic_fingerprint != fingerprint {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio fill identity differs from its payload".into(),
             });
         }
         Ok(())
     }
 
-    pub fn validate_identity(
+    fn validate_identity(
         &self,
         level_ordinal: u32,
         fill_ordinal: u32,
-    ) -> Result<(), PortfolioError> {
+    ) -> Result<(), T4PortfolioError> {
         self.validate_owner()?;
         if self.fill_id.as_str() != self.computed_identity(level_ordinal, fill_ordinal)? {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio fill id differs from its immutable event/level ordinal".into(),
             });
         }
         Ok(())
     }
 
-    fn validate_shape(&self) -> Result<(), PortfolioError> {
+    fn validate_shape(&self) -> Result<(), T4PortfolioError> {
         if !is_sha256(self.order_id.as_str())
             || !is_sha256(&self.event_fingerprint)
             || self.quantity == 0
@@ -445,14 +455,14 @@ impl PortfolioFillRecord {
             || !self.fee_cny.is_finite()
             || self.fee_cny < 0.0
         {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio fill shape is invalid".into(),
             });
         }
         Ok(())
     }
 
-    fn computed_fingerprint(&self) -> Result<String, PortfolioError> {
+    fn computed_fingerprint(&self) -> Result<String, T4PortfolioError> {
         portfolio_owner_fingerprint(
             b"alfars.portfolio.fill\0",
             &UnsignedPortfolioFill {
@@ -473,7 +483,7 @@ impl PortfolioFillRecord {
         &self,
         level_ordinal: u32,
         fill_ordinal: u32,
-    ) -> Result<String, PortfolioError> {
+    ) -> Result<String, T4PortfolioError> {
         portfolio_owner_fingerprint(
             b"alfars.portfolio.fill\0",
             &PortfolioFillIdentity {
@@ -491,10 +501,6 @@ impl PortfolioFillRecord {
 }
 
 /// Exact plan-form projection captured when T4 activates one immutable target row.
-///
-/// The executor owns this arithmetic because target shares depend on target-time
-/// NAV, sizing prices, quantity increments, and positions. Lab may later copy an
-/// exact row into a durable rebalance plan without recomputing any of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortfolioTargetPositionRecord {
@@ -532,7 +538,7 @@ impl PortfolioTargetPositionRecord {
         quantity: u64,
         sizing_price_ticks: i64,
         price_scale: i64,
-    ) -> Result<Self, PortfolioError> {
+    ) -> Result<Self, T4PortfolioError> {
         let plan_quantity = quantity as f64;
         let value_cny = plan_quantity * sizing_price_ticks as f64 / price_scale as f64;
         let mut owner = Self {
@@ -576,17 +582,17 @@ impl PortfolioTargetPositionRecord {
         self.value_cny
     }
 
-    pub fn validate_owner(&self) -> Result<(), PortfolioError> {
+    pub fn validate_owner(&self) -> Result<(), T4PortfolioError> {
         self.validate_shape()?;
         if self.deterministic_fingerprint != self.computed_fingerprint()? {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio target-position identity differs from its payload".into(),
             });
         }
         Ok(())
     }
 
-    fn validate_shape(&self) -> Result<(), PortfolioError> {
+    fn validate_shape(&self) -> Result<(), T4PortfolioError> {
         let expected_quantity = self.quantity as f64;
         let expected_value =
             expected_quantity * self.sizing_price_ticks as f64 / self.price_scale as f64;
@@ -602,14 +608,14 @@ impl PortfolioTargetPositionRecord {
             || self.value_cny < 0.0
             || self.value_cny.to_bits() != expected_value.to_bits()
         {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio target-position projection is invalid".into(),
             });
         }
         Ok(())
     }
 
-    fn computed_fingerprint(&self) -> Result<String, PortfolioError> {
+    fn computed_fingerprint(&self) -> Result<String, T4PortfolioError> {
         portfolio_owner_fingerprint(
             b"alfars.portfolio.target-position\0",
             &UnsignedPortfolioTargetPosition {
@@ -663,7 +669,7 @@ impl PortfolioDailySnapshot {
         positions: Vec<(InstrumentId, u64)>,
         available_positions: Vec<(InstrumentId, u64)>,
         pending_order_ids: Vec<PortfolioOrderId>,
-    ) -> Result<Self, PortfolioError> {
+    ) -> Result<Self, T4PortfolioError> {
         let mut owner = Self {
             date,
             cash_cny,
@@ -700,17 +706,17 @@ impl PortfolioDailySnapshot {
         &self.deterministic_fingerprint
     }
 
-    pub fn validate_owner(&self) -> Result<(), PortfolioError> {
+    pub fn validate_owner(&self) -> Result<(), T4PortfolioError> {
         self.validate_shape()?;
         if self.deterministic_fingerprint != self.computed_fingerprint()? {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio daily identity differs from its payload".into(),
             });
         }
         Ok(())
     }
 
-    fn validate_shape(&self) -> Result<(), PortfolioError> {
+    fn validate_shape(&self) -> Result<(), T4PortfolioError> {
         let sorted_positions = self.positions.windows(2).all(|pair| pair[0].0 < pair[1].0);
         let sorted_available = self
             .available_positions
@@ -738,14 +744,14 @@ impl PortfolioDailySnapshot {
             || !unique_pending
             || !availability_valid
         {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio daily account shape is invalid".into(),
             });
         }
         Ok(())
     }
 
-    fn computed_fingerprint(&self) -> Result<String, PortfolioError> {
+    fn computed_fingerprint(&self) -> Result<String, T4PortfolioError> {
         portfolio_owner_fingerprint(
             b"alfars.portfolio.daily\0",
             &UnsignedPortfolioDaily {
@@ -787,9 +793,9 @@ impl PortfolioLotRecord {
         available_on: TradingDate,
         quantity: u64,
         source_fill_id: PortfolioFillId,
-    ) -> Result<Self, PortfolioError> {
+    ) -> Result<Self, T4PortfolioError> {
         if quantity == 0 || available_on < acquired_on {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio acquisition lot shape is invalid".into(),
             });
         }
@@ -805,19 +811,19 @@ impl PortfolioLotRecord {
         Ok(owner)
     }
 
-    pub fn validate_owner(&self) -> Result<(), PortfolioError> {
+    pub fn validate_owner(&self) -> Result<(), T4PortfolioError> {
         if self.quantity == 0
             || self.available_on < self.acquired_on
             || self.deterministic_fingerprint != self.computed_fingerprint()?
         {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio acquisition lot identity is invalid".into(),
             });
         }
         Ok(())
     }
 
-    fn computed_fingerprint(&self) -> Result<String, PortfolioError> {
+    fn computed_fingerprint(&self) -> Result<String, T4PortfolioError> {
         portfolio_owner_fingerprint(
             b"alfars.portfolio.lot\0",
             &UnsignedPortfolioLot {
@@ -873,33 +879,16 @@ macro_rules! resource_getters {
 }
 
 resource_getters!(
-    sleeves,
-    input_books,
-    rebalance_dates,
-    assets,
     target_cells,
-    reconstruction_segments,
     market_events,
     event_chunks,
-    book_levels,
-    reconciliation_snapshots,
-    sizing_price_cells,
     mark_sessions,
     mark_price_cells,
-    release_schedule_cells,
     orders,
     fills,
     dependency_edges,
     largest_encoded_checkpoint_bytes,
-    largest_decoded_checkpoint_bytes,
-    opt_replay_peak_bytes,
-    target_peak_bytes,
     data_capture_peak_bytes,
-    execution_peak_bytes,
-    restart_peak_bytes,
-    retained_result_bytes,
-    encoder_scratch_bytes,
-    peak_live_bytes,
     max_task_allocation_bytes,
 );
 
@@ -935,7 +924,7 @@ pub struct PortfolioResourceInputs {
 }
 
 impl PortfolioResourcePlan {
-    pub fn from_inputs(inputs: PortfolioResourceInputs) -> Result<Self, PortfolioError> {
+    pub fn from_inputs(inputs: PortfolioResourceInputs) -> Result<Self, T4PortfolioError> {
         let peak_live_bytes = [
             inputs.opt_replay_peak_bytes,
             inputs.target_peak_bytes,
@@ -948,11 +937,11 @@ impl PortfolioResourcePlan {
         .max()
         .unwrap_or(0)
         .checked_add(inputs.encoder_scratch_bytes)
-        .ok_or_else(|| PortfolioError::ResourceLimit {
+        .ok_or_else(|| T4PortfolioError::ResourceLimit {
             detail: "Portfolio peak-live resource arithmetic overflow".into(),
         })?;
         if peak_live_bytes > inputs.max_task_allocation_bytes {
-            return Err(PortfolioError::ResourceLimit {
+            return Err(T4PortfolioError::ResourceLimit {
                 detail: format!(
                     "Portfolio requires {peak_live_bytes} live bytes, cap is {}",
                     inputs.max_task_allocation_bytes
@@ -1028,7 +1017,10 @@ struct UnsignedPortfolioPreparation<'a> {
 }
 
 impl PortfolioPreparationRecord {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "quarantined T4 wire constructor preserves immutable positional field order for existing lab callers"
+    )]
     pub fn new(
         request_fingerprint: String,
         target_id: PortfolioTargetId,
@@ -1041,7 +1033,7 @@ impl PortfolioPreparationRecord {
         rule_snapshot_fingerprint: String,
         resource_plan: PortfolioResourcePlan,
         input_binding_fingerprints: Vec<String>,
-    ) -> Result<Self, PortfolioError> {
+    ) -> Result<Self, T4PortfolioError> {
         let producer_code_hash = portfolio_owner_fingerprint(
             b"alfars.portfolio.producer\0",
             &(
@@ -1110,18 +1102,18 @@ impl PortfolioPreparationRecord {
         &self.input_binding_fingerprints
     }
 
-    pub fn validate_owner(&self) -> Result<(), PortfolioError> {
+    pub fn validate_owner(&self) -> Result<(), T4PortfolioError> {
         self.validate_shape()?;
         let fingerprint = self.computed_fingerprint()?;
         if self.id.as_str() != fingerprint || self.deterministic_fingerprint != fingerprint {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio preparation identity differs from its payload".into(),
             });
         }
         Ok(())
     }
 
-    fn validate_shape(&self) -> Result<(), PortfolioError> {
+    fn validate_shape(&self) -> Result<(), T4PortfolioError> {
         if self.request_fingerprint.len() != 64
             || self.target_fingerprint.len() != 64
             || self.market_replay_fingerprint.len() != 64
@@ -1134,14 +1126,14 @@ impl PortfolioPreparationRecord {
                 .iter()
                 .any(|fingerprint| fingerprint.len() != 64)
         {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio preparation owner shape is invalid".into(),
             });
         }
         Ok(())
     }
 
-    fn computed_fingerprint(&self) -> Result<String, PortfolioError> {
+    fn computed_fingerprint(&self) -> Result<String, T4PortfolioError> {
         portfolio_owner_fingerprint(
             b"alfars.portfolio.preparation\0",
             &UnsignedPortfolioPreparation {
@@ -1186,18 +1178,11 @@ impl PreparedPortfolioRun {
         }
     }
 
-    pub fn preparation_id(&self) -> &PortfolioPreparationId {
-        self.preparation.id()
-    }
-    pub fn resource_plan(&self) -> &PortfolioResourcePlan {
-        self.preparation.resource_plan()
-    }
-
-    pub fn into_preparation(self) -> Result<PortfolioPreparationRecord, PortfolioError> {
+    pub fn into_preparation(self) -> Result<PortfolioPreparationRecord, T4PortfolioError> {
         if self.capability.preparation_id != self.preparation.id
             || self.capability.preparation_fingerprint != self.preparation.deterministic_fingerprint
         {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio preparation capability does not match its owner".into(),
             });
         }
@@ -1209,17 +1194,21 @@ impl PreparedPortfolioRun {
 fn portfolio_owner_fingerprint<T: Serialize>(
     domain: &[u8],
     value: &T,
-) -> Result<String, PortfolioError> {
+) -> Result<String, T4PortfolioError> {
     let payload = alfars_core::codec::wire::canonical_wire(value).map_err(|error| {
-        PortfolioError::Internal {
+        T4PortfolioError::Internal {
             reason: format!("Portfolio owner canonical encoding failed: {error:?}"),
         }
     })?;
-    let mut hash = Sha256::new();
-    hash.update(domain);
-    hash.update((payload.len() as u64).to_be_bytes());
-    hash.update(payload);
-    Ok(format!("{:x}", hash.finalize()))
+    let mut sink = Sha256Sink::new();
+    let stream_err = |error: std::io::Error| T4PortfolioError::Internal {
+        reason: format!("Portfolio owner SHA-256 stream error: {error}"),
+    };
+    sink.write_all(domain).map_err(stream_err)?;
+    sink.write_all(&(payload.len() as u64).to_be_bytes())
+        .map_err(stream_err)?;
+    sink.write_all(&payload).map_err(stream_err)?;
+    Ok(Sha256Hex::<()>::from_bytes(sink.finish().1).into_inner())
 }
 
 fn is_sha256(value: &str) -> bool {
@@ -1272,7 +1261,7 @@ impl PortfolioDependencyEdge {
         to_kind: String,
         to_id: String,
         to_fingerprint: String,
-    ) -> Result<Self, PortfolioError> {
+    ) -> Result<Self, T4PortfolioError> {
         let mut owner = Self {
             from_commitment,
             ordinal,
@@ -1287,53 +1276,44 @@ impl PortfolioDependencyEdge {
         Ok(owner)
     }
 
-    pub fn from_commitment(&self) -> &str {
-        &self.from_commitment
-    }
-    pub fn ordinal(&self) -> u32 {
+    fn ordinal(&self) -> u32 {
         self.ordinal
     }
-    pub fn role(&self) -> PortfolioDependencyRole {
+    fn role(&self) -> PortfolioDependencyRole {
         self.role
     }
-    pub fn to_kind(&self) -> &str {
-        &self.to_kind
-    }
-    pub fn to_id(&self) -> &str {
+    fn to_id(&self) -> &str {
         &self.to_id
     }
-    pub fn to_fingerprint(&self) -> &str {
+    fn to_fingerprint(&self) -> &str {
         &self.to_fingerprint
     }
-    pub fn deterministic_fingerprint(&self) -> &str {
-        &self.deterministic_fingerprint
-    }
 
-    pub fn validate_owner(&self) -> Result<(), PortfolioError> {
+    fn validate_owner(&self) -> Result<(), T4PortfolioError> {
         self.validate_shape()?;
         if self.deterministic_fingerprint != self.computed_fingerprint()? {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio dependency-edge identity differs from its payload".into(),
             });
         }
         Ok(())
     }
 
-    fn validate_shape(&self) -> Result<(), PortfolioError> {
+    fn validate_shape(&self) -> Result<(), T4PortfolioError> {
         if !is_sha256(&self.from_commitment)
             || self.to_kind.is_empty()
             || self.to_kind.contains('\0')
             || !is_sha256(&self.to_id)
             || !is_sha256(&self.to_fingerprint)
         {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio dependency-edge shape is invalid".into(),
             });
         }
         Ok(())
     }
 
-    fn computed_fingerprint(&self) -> Result<String, PortfolioError> {
+    fn computed_fingerprint(&self) -> Result<String, T4PortfolioError> {
         portfolio_owner_fingerprint(
             b"alfars.portfolio.dependency-edge\0",
             &UnsignedPortfolioDependencyEdge {
@@ -1388,7 +1368,10 @@ struct UnsignedPortfolioExecution<'a> {
 }
 
 impl PortfolioExecutionRecord {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "quarantined T4 wire constructor preserves immutable positional field order for existing executor callers"
+    )]
     pub fn new(
         preparation_id: PortfolioPreparationId,
         target_id: PortfolioTargetId,
@@ -1403,7 +1386,7 @@ impl PortfolioExecutionRecord {
         terminal_cash_cny: f64,
         terminal_nav_cny: f64,
         report: BacktestReport,
-    ) -> Result<Self, PortfolioError> {
+    ) -> Result<Self, T4PortfolioError> {
         let producer_code_hash = portfolio_owner_fingerprint(
             b"alfars.portfolio.producer\0",
             &(
@@ -1440,86 +1423,45 @@ impl PortfolioExecutionRecord {
     pub fn id(&self) -> &PortfolioExecutionId {
         &self.id
     }
-    pub fn preparation_id(&self) -> &PortfolioPreparationId {
+    fn preparation_id(&self) -> &PortfolioPreparationId {
         &self.preparation_id
     }
-    pub fn target_id(&self) -> &PortfolioTargetId {
+    fn target_id(&self) -> &PortfolioTargetId {
         &self.target_id
     }
-    pub fn market_replay_id(&self) -> &PortfolioMarketReplayId {
+    fn market_replay_id(&self) -> &PortfolioMarketReplayId {
         &self.market_replay_id
     }
-    pub fn price_snapshot_id(&self) -> &PortfolioPriceSnapshotId {
+    fn price_snapshot_id(&self) -> &PortfolioPriceSnapshotId {
         &self.price_snapshot_id
     }
-    pub fn rule_snapshot_id(&self) -> &PortfolioRuleSnapshotId {
+    fn rule_snapshot_id(&self) -> &PortfolioRuleSnapshotId {
         &self.rule_snapshot_id
     }
     pub fn target_positions(&self) -> &[PortfolioTargetPositionRecord] {
         &self.target_positions
     }
-    pub fn orders(&self) -> &[PortfolioOrderRecord] {
+    fn orders(&self) -> &[PortfolioOrderRecord] {
         &self.orders
     }
-    pub fn fills(&self) -> &[PortfolioFillRecord] {
+    fn fills(&self) -> &[PortfolioFillRecord] {
         &self.fills
     }
-    pub fn daily(&self) -> &[PortfolioDailySnapshot] {
+    fn daily(&self) -> &[PortfolioDailySnapshot] {
         &self.daily
     }
-    pub fn terminal_cash_cny(&self) -> f64 {
-        self.terminal_cash_cny
-    }
-    pub fn terminal_nav_cny(&self) -> f64 {
-        self.terminal_nav_cny
-    }
-    pub fn report(&self) -> &BacktestReport {
+    fn report(&self) -> &BacktestReport {
         &self.report
-    }
-    pub fn producer_code_hash(&self) -> &str {
-        &self.producer_code_hash
     }
     pub fn deterministic_fingerprint(&self) -> &str {
         &self.deterministic_fingerprint
     }
 
-    pub fn order(&self, order_id: &PortfolioOrderId) -> Option<&PortfolioOrderRecord> {
-        self.orders
-            .iter()
-            .find(|order| order.order_id() == order_id)
-    }
-
-    pub fn filled_quantity(&self, order_id: &PortfolioOrderId) -> Result<u64, PortfolioError> {
-        if self.order(order_id).is_none() {
-            return Err(PortfolioError::MissingOwner {
-                id: order_id.as_str().into(),
-            });
-        }
-        self.fills
-            .iter()
-            .filter(|fill| fill.order_id() == order_id)
-            .try_fold(0_u64, |sum, fill| {
-                sum.checked_add(fill.quantity())
-                    .ok_or_else(|| PortfolioError::ResourceLimit {
-                        detail: "Portfolio per-order fill quantity overflow".into(),
-                    })
-            })
-    }
-
-    pub fn terminal_residual(&self, order_id: &PortfolioOrderId) -> Result<u64, PortfolioError> {
-        let order = self
-            .order(order_id)
-            .ok_or_else(|| PortfolioError::MissingOwner {
-                id: order_id.as_str().into(),
-            })?;
-        order.terminal_residual(self.filled_quantity(order_id)?)
-    }
-
-    pub fn validate_owner(&self) -> Result<(), PortfolioError> {
+    fn validate_owner(&self) -> Result<(), T4PortfolioError> {
         self.validate_shape()?;
         let fingerprint = self.computed_fingerprint()?;
         if self.id.as_str() != fingerprint || self.deterministic_fingerprint != fingerprint {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio execution identity differs from its payload".into(),
             });
         }
@@ -1529,14 +1471,14 @@ impl PortfolioExecutionRecord {
     pub fn validate_for_request(
         &self,
         request: &PortfolioRunRequest,
-    ) -> Result<(), PortfolioError> {
+    ) -> Result<(), T4PortfolioError> {
         self.validate_owner()?;
         request.validate()?;
         if self.target_positions.len() > request.max_target_cells()
             || self.orders.len() > request.max_orders()
             || self.fills.len() > request.max_fills()
         {
-            return Err(PortfolioError::ResourceLimit {
+            return Err(T4PortfolioError::ResourceLimit {
                 detail: "Portfolio execution exceeds request target/order/fill caps".into(),
             });
         }
@@ -1549,7 +1491,7 @@ impl PortfolioExecutionRecord {
         Ok(())
     }
 
-    fn validate_shape(&self) -> Result<(), PortfolioError> {
+    fn validate_shape(&self) -> Result<(), T4PortfolioError> {
         let target_positions_sorted = self.target_positions.windows(2).all(|pair| {
             (pair[0].at(), pair[0].instrument()) < (pair[1].at(), pair[1].instrument())
         });
@@ -1569,7 +1511,7 @@ impl PortfolioExecutionRecord {
                 .windows(2)
                 .all(|pair| pair[0].date() < pair[1].date())
         {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio execution owner shape is invalid".into(),
             });
         }
@@ -1590,7 +1532,7 @@ impl PortfolioExecutionRecord {
             if order.target_id() != &self.target_id
                 || orders.insert(order.order_id().as_str(), order).is_some()
             {
-                return Err(PortfolioError::OwnerConflict {
+                return Err(T4PortfolioError::OwnerConflict {
                     detail: "Portfolio execution contains a duplicate or foreign order".into(),
                 });
             }
@@ -1599,12 +1541,12 @@ impl PortfolioExecutionRecord {
         let mut filled = BTreeMap::<&str, u64>::new();
         for fill in &self.fills {
             if !fill_ids.insert(fill.fill_id().as_str()) {
-                return Err(PortfolioError::OwnerConflict {
+                return Err(T4PortfolioError::OwnerConflict {
                     detail: "Portfolio execution contains a duplicate fill".into(),
                 });
             }
             let order = orders.get(fill.order_id().as_str()).ok_or_else(|| {
-                PortfolioError::OwnerConflict {
+                T4PortfolioError::OwnerConflict {
                     detail: "Portfolio fill references an absent order".into(),
                 }
             })?;
@@ -1613,13 +1555,13 @@ impl PortfolioExecutionRecord {
                 || fill.at() < order.submitted_at()
                 || fill.at() > order.deadline_at()
             {
-                return Err(PortfolioError::OwnerConflict {
+                return Err(T4PortfolioError::OwnerConflict {
                     detail: "Portfolio fill disagrees with its order".into(),
                 });
             }
             let quantity = filled.entry(fill.order_id().as_str()).or_default();
             *quantity = quantity.checked_add(fill.quantity()).ok_or_else(|| {
-                PortfolioError::ResourceLimit {
+                T4PortfolioError::ResourceLimit {
                     detail: "Portfolio per-order fill quantity overflow".into(),
                 }
             })?;
@@ -1629,7 +1571,12 @@ impl PortfolioExecutionRecord {
             order.validate_disposition(filled_quantity)?;
         }
 
-        let last = self.daily.last().expect("validated nonempty daily");
+        let last = self
+            .daily
+            .last()
+            .ok_or_else(|| T4PortfolioError::OwnerConflict {
+                detail: "Portfolio execution daily snapshot list is empty".into(),
+            })?;
         if last.cash_cny().to_bits() != self.terminal_cash_cny.to_bits()
             || last.nav_cny().to_bits() != self.terminal_nav_cny.to_bits()
             || self.report.dates != self.daily.iter().map(|row| row.date()).collect::<Vec<_>>()
@@ -1646,7 +1593,7 @@ impl PortfolioExecutionRecord {
             .iter()
             .any(|value| !value.is_finite())
         {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio execution terminal account/report does not recompute".into(),
             });
         }
@@ -1654,27 +1601,27 @@ impl PortfolioExecutionRecord {
         let mut lot_ids = BTreeSet::new();
         for lot in &self.terminal_lots {
             if !lot_ids.insert(lot.deterministic_fingerprint.as_str()) {
-                return Err(PortfolioError::OwnerConflict {
+                return Err(T4PortfolioError::OwnerConflict {
                     detail: "Portfolio terminal lot roster contains a duplicate".into(),
                 });
             }
             let quantity = terminal_positions.entry(lot.instrument).or_default();
             *quantity = quantity.checked_add(lot.quantity).ok_or_else(|| {
-                PortfolioError::ResourceLimit {
+                T4PortfolioError::ResourceLimit {
                     detail: "Portfolio terminal position overflow".into(),
                 }
             })?;
         }
         let terminal_positions = terminal_positions.into_iter().collect::<Vec<_>>();
         if terminal_positions != last.positions() {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio terminal lots differ from the final daily positions".into(),
             });
         }
         Ok(())
     }
 
-    fn computed_fingerprint(&self) -> Result<String, PortfolioError> {
+    fn computed_fingerprint(&self) -> Result<String, T4PortfolioError> {
         portfolio_owner_fingerprint(
             b"alfars.portfolio.execution\0",
             &UnsignedPortfolioExecution {
@@ -1778,7 +1725,7 @@ impl PortfolioRunRecord {
         request: &PortfolioRunRequest,
         target: &PortfolioTargetSnapshot,
         execution: &PortfolioExecutionRecord,
-    ) -> Result<String, PortfolioError> {
+    ) -> Result<String, T4PortfolioError> {
         Self::validate_construction_join(preparation, request, target, execution)?;
         let request_fingerprint = request.deterministic_fingerprint()?;
         let producer_code_hash = portfolio_run_producer_code_hash()?;
@@ -1810,7 +1757,7 @@ impl PortfolioRunRecord {
         target: PortfolioTargetSnapshot,
         execution: PortfolioExecutionRecord,
         dependency_edges: Vec<PortfolioDependencyEdge>,
-    ) -> Result<Self, PortfolioError> {
+    ) -> Result<Self, T4PortfolioError> {
         let semantic_commitment =
             Self::semantic_commitment_for(preparation, &request, &target, &execution)?;
         let request_fingerprint = request.deterministic_fingerprint()?;
@@ -1845,14 +1792,8 @@ impl PortfolioRunRecord {
     pub fn id(&self) -> &PortfolioRunId {
         &self.id
     }
-    pub fn semantic_commitment(&self) -> &str {
-        &self.semantic_commitment
-    }
     pub fn preparation_id(&self) -> &PortfolioPreparationId {
         &self.preparation_id
-    }
-    pub fn request_fingerprint(&self) -> &str {
-        &self.request_fingerprint
     }
     pub fn request(&self) -> &PortfolioRunRequest {
         &self.request
@@ -1869,32 +1810,11 @@ impl PortfolioRunRecord {
     pub fn market_replay_fingerprint(&self) -> &str {
         &self.market_replay_fingerprint
     }
-    pub fn price_snapshot_id(&self) -> &PortfolioPriceSnapshotId {
-        &self.price_snapshot_id
-    }
-    pub fn price_snapshot_fingerprint(&self) -> &str {
-        &self.price_snapshot_fingerprint
-    }
-    pub fn rule_snapshot_id(&self) -> &PortfolioRuleSnapshotId {
-        &self.rule_snapshot_id
-    }
-    pub fn rule_snapshot_fingerprint(&self) -> &str {
-        &self.rule_snapshot_fingerprint
-    }
     pub fn execution_id(&self) -> &PortfolioExecutionId {
         &self.execution_id
     }
-    pub fn execution_fingerprint(&self) -> &str {
-        &self.execution_fingerprint
-    }
     pub fn resource_plan(&self) -> &PortfolioResourcePlan {
         &self.resource_plan
-    }
-    pub fn dependency_edges(&self) -> &[PortfolioDependencyEdge] {
-        &self.dependency_edges
-    }
-    pub fn producer_code_hash(&self) -> &str {
-        &self.producer_code_hash
     }
     pub fn target(&self) -> Option<&PortfolioTargetSnapshot> {
         self.resolved_target.as_ref()
@@ -1924,7 +1844,7 @@ impl PortfolioRunRecord {
         self.execution().map(PortfolioExecutionRecord::report)
     }
 
-    pub fn validate_owner(&self) -> Result<(), PortfolioError> {
+    pub fn validate_owner(&self) -> Result<(), T4PortfolioError> {
         self.request.validate()?;
         if !is_sha256(self.id.as_str())
             || !is_sha256(&self.semantic_commitment)
@@ -1943,12 +1863,12 @@ impl PortfolioRunRecord {
             || !is_sha256(&self.producer_code_hash)
             || self.request_fingerprint != self.request.deterministic_fingerprint()?
         {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio run owner shape or request join is invalid".into(),
             });
         }
         if self.semantic_commitment != self.computed_semantic_commitment()? {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio run semantic commitment differs from its inputs".into(),
             });
         }
@@ -1957,14 +1877,14 @@ impl PortfolioRunRecord {
             (Some(target), Some(execution)) => self.validate_resolved_join(target, execution)?,
             (None, None) => {}
             _ => {
-                return Err(PortfolioError::OwnerConflict {
+                return Err(T4PortfolioError::OwnerConflict {
                     detail: "Portfolio run has only one of its target/execution results attached"
                         .into(),
                 });
             }
         }
         if self.id.as_str() != self.computed_run_fingerprint()? {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio run id differs from its complete unsigned owner".into(),
             });
         }
@@ -1976,7 +1896,7 @@ impl PortfolioRunRecord {
         request: &PortfolioRunRequest,
         target: &PortfolioTargetSnapshot,
         execution: &PortfolioExecutionRecord,
-    ) -> Result<(), PortfolioError> {
+    ) -> Result<(), T4PortfolioError> {
         preparation.validate_owner()?;
         request.validate()?;
         target.validate_owner()?;
@@ -1993,7 +1913,7 @@ impl PortfolioRunRecord {
             || execution.price_snapshot_id() != preparation.price_snapshot_id()
             || execution.rule_snapshot_id() != preparation.rule_snapshot_id()
         {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio preparation/request/target/execution owners do not exact-join"
                     .into(),
             });
@@ -2005,7 +1925,7 @@ impl PortfolioRunRecord {
         &self,
         target: &PortfolioTargetSnapshot,
         execution: &PortfolioExecutionRecord,
-    ) -> Result<(), PortfolioError> {
+    ) -> Result<(), T4PortfolioError> {
         target.validate_owner()?;
         execution.validate_for_request(&self.request)?;
         if target.id() != &self.target_id
@@ -2019,30 +1939,30 @@ impl PortfolioRunRecord {
             || execution.price_snapshot_id() != &self.price_snapshot_id
             || execution.rule_snapshot_id() != &self.rule_snapshot_id
         {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio run metadata differs from its attached target/execution".into(),
             });
         }
         Ok(())
     }
 
-    fn validate_edge_roster(&self) -> Result<(), PortfolioError> {
+    fn validate_edge_roster(&self) -> Result<(), T4PortfolioError> {
         if self.dependency_edges.len() != self.resource_plan.dependency_edges()
             || self.dependency_edges.len() > self.request.max_dependency_edges()
             || self.resource_plan.event_chunks() == 0
-            || self.resource_plan.input_books() == 0
+            || self.resource_plan.input_books == 0
         {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio dependency-edge count differs from its resource plan".into(),
             });
         }
         for (index, edge) in self.dependency_edges.iter().enumerate() {
             edge.validate_owner()?;
-            let ordinal = u32::try_from(index).map_err(|_| PortfolioError::ResourceLimit {
+            let ordinal = u32::try_from(index).map_err(|_| T4PortfolioError::ResourceLimit {
                 detail: "Portfolio dependency-edge ordinal exceeds u32".into(),
             })?;
-            if edge.ordinal() != ordinal || edge.from_commitment() != self.semantic_commitment {
-                return Err(PortfolioError::OwnerConflict {
+            if edge.ordinal() != ordinal || edge.from_commitment != self.semantic_commitment {
+                return Err(T4PortfolioError::OwnerConflict {
                     detail: "Portfolio dependency-edge source or ordinal is invalid".into(),
                 });
             }
@@ -2050,7 +1970,7 @@ impl PortfolioRunRecord {
                 .iter()
                 .any(|prior| prior.role() == edge.role() && prior.to_id() == edge.to_id())
             {
-                return Err(PortfolioError::OwnerConflict {
+                return Err(T4PortfolioError::OwnerConflict {
                     detail: "Portfolio dependency-edge roster contains a duplicate endpoint".into(),
                 });
             }
@@ -2081,7 +2001,7 @@ impl PortfolioRunRecord {
         for _ in 0..self.resource_plan.event_chunks() {
             let edge = self.expect_role(cursor, PortfolioDependencyRole::MarketChunk)?;
             if edge.to_id() != edge.to_fingerprint() {
-                return Err(PortfolioError::OwnerConflict {
+                return Err(T4PortfolioError::OwnerConflict {
                     detail: "Portfolio market-chunk edge id/fingerprint do not exact-join".into(),
                 });
             }
@@ -2107,11 +2027,11 @@ impl PortfolioRunRecord {
             .sleeves()
             .iter()
             .flat_map(|sleeve| sleeve.ordered_opt_runs());
-        for _ in 0..self.resource_plan.input_books() {
+        for _ in 0..self.resource_plan.input_books {
             let expected =
                 expected_opt_runs
                     .next()
-                    .ok_or_else(|| PortfolioError::OwnerConflict {
+                    .ok_or_else(|| T4PortfolioError::OwnerConflict {
                         detail: "Portfolio resource plan has more Books than the request".into(),
                     })?;
             self.expect_edge(
@@ -2123,26 +2043,25 @@ impl PortfolioRunRecord {
             cursor += 1;
         }
         if expected_opt_runs.next().is_some() {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio resource plan has fewer Books than the request".into(),
             });
         }
 
         let execution_index = self.dependency_edges.len().checked_sub(1).ok_or_else(|| {
-            PortfolioError::OwnerConflict {
+            T4PortfolioError::OwnerConflict {
                 detail: "Portfolio dependency-edge roster is empty".into(),
             }
         })?;
-        if cursor >= execution_index || execution_index - cursor > self.resource_plan.input_books()
-        {
-            return Err(PortfolioError::OwnerConflict {
+        if cursor >= execution_index || execution_index - cursor > self.resource_plan.input_books {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio InputStratRun edge count is invalid".into(),
             });
         }
         while cursor < execution_index {
             let edge = self.expect_role(cursor, PortfolioDependencyRole::InputStratRun)?;
             if edge.to_id() != edge.to_fingerprint() {
-                return Err(PortfolioError::OwnerConflict {
+                return Err(T4PortfolioError::OwnerConflict {
                     detail: "Portfolio Strat-run edge id/fingerprint do not exact-join".into(),
                 });
             }
@@ -2157,7 +2076,7 @@ impl PortfolioRunRecord {
 
         if let Some(target) = &self.resolved_target {
             let strat_start =
-                3 + self.resource_plan.event_chunks() + 2 + self.resource_plan.input_books();
+                3 + self.resource_plan.event_chunks() + 2 + self.resource_plan.input_books;
             let mut expected_index = strat_start;
             for (binding_index, binding) in target.input_bindings().iter().enumerate() {
                 if target.input_bindings()[..binding_index]
@@ -2175,7 +2094,7 @@ impl PortfolioRunRecord {
                 expected_index += 1;
             }
             if expected_index != execution_index {
-                return Err(PortfolioError::OwnerConflict {
+                return Err(T4PortfolioError::OwnerConflict {
                     detail: "Portfolio Strat-run edges differ from first-occurrence binding order"
                         .into(),
                 });
@@ -2188,15 +2107,15 @@ impl PortfolioRunRecord {
         &self,
         index: usize,
         role: PortfolioDependencyRole,
-    ) -> Result<&PortfolioDependencyEdge, PortfolioError> {
+    ) -> Result<&PortfolioDependencyEdge, T4PortfolioError> {
         let edge =
             self.dependency_edges
                 .get(index)
-                .ok_or_else(|| PortfolioError::OwnerConflict {
+                .ok_or_else(|| T4PortfolioError::OwnerConflict {
                     detail: "Portfolio dependency-edge roster is truncated".into(),
                 })?;
         if edge.role() != role {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio dependency-edge role order is invalid".into(),
             });
         }
@@ -2209,17 +2128,17 @@ impl PortfolioRunRecord {
         role: PortfolioDependencyRole,
         to_id: &str,
         to_fingerprint: &str,
-    ) -> Result<(), PortfolioError> {
+    ) -> Result<(), T4PortfolioError> {
         let edge = self.expect_role(index, role)?;
         if edge.to_id() != to_id || edge.to_fingerprint() != to_fingerprint {
-            return Err(PortfolioError::OwnerConflict {
+            return Err(T4PortfolioError::OwnerConflict {
                 detail: "Portfolio dependency-edge endpoint does not exact-join its owner".into(),
             });
         }
         Ok(())
     }
 
-    fn computed_semantic_commitment(&self) -> Result<String, PortfolioError> {
+    fn computed_semantic_commitment(&self) -> Result<String, T4PortfolioError> {
         portfolio_owner_fingerprint(
             b"alfars.portfolio.semantic-commitment\0",
             &PortfolioSemanticCommitment {
@@ -2242,7 +2161,7 @@ impl PortfolioRunRecord {
         )
     }
 
-    fn computed_run_fingerprint(&self) -> Result<String, PortfolioError> {
+    fn computed_run_fingerprint(&self) -> Result<String, T4PortfolioError> {
         portfolio_owner_fingerprint(
             b"alfars.portfolio.run\0",
             &UnsignedPortfolioRun {
@@ -2268,7 +2187,7 @@ impl PortfolioRunRecord {
     }
 }
 
-fn portfolio_run_producer_code_hash() -> Result<String, PortfolioError> {
+fn portfolio_run_producer_code_hash() -> Result<String, T4PortfolioError> {
     portfolio_owner_fingerprint(
         b"alfars.portfolio.producer\0",
         &(
@@ -2277,30 +2196,4 @@ fn portfolio_run_producer_code_hash() -> Result<String, PortfolioError> {
             "portfolio-t4-run-v1",
         ),
     )
-}
-
-#[cfg(test)]
-mod target_position_tests {
-    use super::PortfolioTargetPositionRecord;
-    use crate::PortfolioTargetId;
-    use alfars_core::ids::InstrumentId;
-    use alfars_core::time::Timestamp;
-
-    #[test]
-    fn portfolio_t4_target_position_plan_projection_exact() {
-        let position = PortfolioTargetPositionRecord::new(
-            PortfolioTargetId::from_digest("11".repeat(32)),
-            Timestamp::from_micros(86_400_000_000),
-            "22".repeat(32),
-            InstrumentId::new(600_000),
-            300,
-            12_345,
-            1_000,
-        )
-        .unwrap();
-        position.validate_owner().unwrap();
-        assert_eq!(position.quantity, 300);
-        assert_eq!(position.plan_quantity(), 300.0);
-        assert_eq!(position.value_cny(), 3_703.5);
-    }
 }

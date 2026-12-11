@@ -1,63 +1,45 @@
-//! Multi-sleeve portfolio book aggregation, alignment, and target position planning.
+//! L2 pure-compute multi-book portfolio construction & rebalance planning plane
+//! (`alfars-portfolio`, ADR-014).
+//!
+//! Strictly acyclic Rust 2024 core DAG (`error` & `semantics` pure leaves;
+//! `target` -> `{error, semantics}`; `blend` -> `error`; `planning` -> `{error, target}`;
+//! plus one-way policy-quarantined `legacy::t4 -> {blend, target, error}`),
+//! `#![forbid(unsafe_code)]`, 7/7 strict lint ratchet (`9/21` locked crates),
+//! minimal 3-prod / 0-dev Cargo dependency profile (zero `alfars-book`, zero L1 deps),
+//! and zero crate-root legacy re-exports.
 
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![deny(unreachable_pub, unused_crate_dependencies)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::unused_self,
+        clippy::allow_attributes_without_reason,
+    )
+)]
 
-mod align;
-mod alloc;
-mod deadzone;
-mod delta;
-mod error;
-mod merge;
-mod plan;
-mod semantics;
-mod t4;
-mod t4_records;
-mod t4_target;
-mod target;
-mod view;
+pub mod blend;
+pub mod error;
+pub mod legacy;
+pub mod planning;
+pub mod semantics;
+pub mod target;
 
-pub use align::{AlignedBook, AlignmentBasis, align_basis, align_books};
-pub use alloc::{
-    AllocationRounding, AllocationRule, AttributionCaliber, CapitalBudget, RemainderRule,
-    allocate_capital, assert_conservation, round_targets,
+pub use blend::{
+    BlendedPortfolioTarget, LONG_ONLY_ZERO_TOL, SleeveAllocation, SleeveBlendConfig,
+    SleeveBookSlice, blend_sleeves, project_long_only_weights,
 };
-pub use deadzone::{DeadZoneRule, UnadjustedDecl, filter_deadzone};
-pub use delta::{ParentTargetDelta, compute_parent_target_deltas, plan_rebalance_from_snapshot};
 pub use error::PortfolioError;
-pub use merge::{ConflictAction, MergeMode, MergeRule, NetInstruction, merge_net};
-pub use plan::{
-    CashEvent, ExecutionStep, OrderSide, RebalancePlan, SettlementTiming, chain_cash,
-    plan_rebalance,
+pub use planning::{ParentTargetDelta, plan_rebalance_from_snapshot};
+pub use semantics::{PositionSemantics, PriceTiming, SemanticsKind};
+pub use target::{
+    CashEvent, ExecutionStep, OrderSide, RebalancePlan, SettlementTiming, TargetPosition,
 };
-pub use semantics::{PositionSemantics, PriceTiming, SemanticsKind, normalize_positions};
-
-pub use t4::{
-    PortfolioAllocationDecl, PortfolioBookReconstructionDecl, PortfolioCostDecl,
-    PortfolioExecutionId, PortfolioFillId, PortfolioMarkPolicy, PortfolioMarketChunkId,
-    PortfolioMarketDataDecl, PortfolioMarketReplayId, PortfolioOrderId, PortfolioPreparationId,
-    PortfolioPriceSnapshotId, PortfolioReconstructionSegmentDecl, PortfolioRuleSnapshotId,
-    PortfolioRunId, PortfolioRunLimits, PortfolioRunRequest, PortfolioSizingSourceDecl,
-    PortfolioSleeveInput, PortfolioT4Decl, PortfolioTargetId, PortfolioTargetSnapshot,
-};
-pub use t4::{
-    PortfolioBookAction, PortfolioBookBinding, PortfolioBookBindingInit,
-    PortfolioCommittedBookSource, PortfolioDateBinding, PortfolioTargetInputs,
-    ResolvedPortfolioBook,
-};
-pub use t4_records::{
-    PortfolioCancelReason, PortfolioDailySnapshot, PortfolioDependencyEdge,
-    PortfolioDependencyRole, PortfolioExecutionRecord, PortfolioFillRecord,
-    PortfolioOrderDisposition, PortfolioOrderRecord, PortfolioRejectReason, PortfolioResourcePlan,
-    PortfolioRunRecord, PreparedPortfolioRun,
-};
-pub use t4_records::{
-    PortfolioLotRecord, PortfolioPreparationRecord, PortfolioResourceInputs,
-    PortfolioTargetPositionRecord,
-};
-pub use t4_target::{build_portfolio_target, project_long_only_weights};
-pub use target::TargetPosition;
-pub use view::{NetPositionView, aggregate};
 
 #[cfg(test)]
 mod tests;

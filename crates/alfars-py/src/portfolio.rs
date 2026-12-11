@@ -82,7 +82,7 @@ impl PyBook {
 #[pyclass(name = "PortfolioSleeve", from_py_object)]
 #[derive(Clone)]
 pub struct PyPortfolioSleeve {
-    pub(super) inner: alfars_portfolio::PortfolioSleeveInput,
+    pub(super) inner: alfars_portfolio::legacy::t4::PortfolioSleeveInput,
 }
 
 #[pymethods]
@@ -101,7 +101,7 @@ impl PyPortfolioSleeve {
             }
         }
         Ok(Self {
-            inner: alfars_portfolio::PortfolioSleeveInput::new(name, ordered_opt_runs)
+            inner: alfars_portfolio::legacy::t4::PortfolioSleeveInput::new(name, ordered_opt_runs)
                 .map_err(portfolio_err)?,
         })
     }
@@ -110,7 +110,7 @@ impl PyPortfolioSleeve {
 #[pyclass(name = "PortfolioReconstructionSegment", from_py_object)]
 #[derive(Clone)]
 pub struct PyPortfolioReconstructionSegment {
-    pub(super) inner: alfars_portfolio::PortfolioReconstructionSegmentDecl,
+    pub(super) inner: alfars_portfolio::legacy::t4::PortfolioReconstructionSegmentDecl,
 }
 
 #[pymethods]
@@ -129,9 +129,11 @@ impl PyPortfolioReconstructionSegment {
         .ok_or_else(|| PyValueError::new_err("window start must not exceed end"))?;
         let reconstruction = match mode.as_str() {
             "depth_snapshot_10" => {
-                alfars_portfolio::PortfolioBookReconstructionDecl::DepthSnapshot10
+                alfars_portfolio::legacy::t4::PortfolioBookReconstructionDecl::DepthSnapshot10
             }
-            "incremental_l2" => alfars_portfolio::PortfolioBookReconstructionDecl::IncrementalL2,
+            "incremental_l2" => {
+                alfars_portfolio::legacy::t4::PortfolioBookReconstructionDecl::IncrementalL2
+            }
             _ => {
                 return Err(PyValueError::new_err(
                     "mode must be 'depth_snapshot_10' or 'incremental_l2'",
@@ -139,7 +141,7 @@ impl PyPortfolioReconstructionSegment {
             }
         };
         Ok(Self {
-            inner: alfars_portfolio::PortfolioReconstructionSegmentDecl::new(
+            inner: alfars_portfolio::legacy::t4::PortfolioReconstructionSegmentDecl::new(
                 window,
                 reconstruction,
             )
@@ -355,7 +357,7 @@ pub(super) fn portfolio_execution_model(
 #[pyclass(name = "PortfolioConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyPortfolioConfig {
-    pub(super) inner: alfars_portfolio::PortfolioRunRequest,
+    pub(super) inner: alfars_portfolio::legacy::t4::PortfolioRunRequest,
 }
 
 #[pymethods]
@@ -425,19 +427,21 @@ impl PyPortfolioConfig {
                 Timestamp::from_micros(micros)
             };
         let allocation = match allocation.extract::<String>() {
-            Ok(value) if value == "equal" => alfars_portfolio::PortfolioAllocationDecl::Equal,
+            Ok(value) if value == "equal" => {
+                alfars_portfolio::legacy::t4::PortfolioAllocationDecl::Equal
+            }
             Ok(_) => {
                 return Err(PyValueError::new_err(
                     "allocation string must be exactly 'equal'",
                 ));
             }
-            Err(_) => alfars_portfolio::PortfolioAllocationDecl::Fixed {
+            Err(_) => alfars_portfolio::legacy::t4::PortfolioAllocationDecl::Fixed {
                 weights: allocation.extract::<Vec<f64>>().map_err(|_| {
                     PyTypeError::new_err("allocation must be 'equal' or a sequence of floats")
                 })?,
             },
         };
-        let data = alfars_portfolio::PortfolioMarketDataDecl::new(
+        let data = alfars_portfolio::legacy::t4::PortfolioMarketDataDecl::new(
             market_dataset,
             tick_dataset,
             rule_catalog,
@@ -449,10 +453,10 @@ impl PyPortfolioConfig {
         .map_err(portfolio_err)?;
         let sizing_source = match sizing_source.as_str() {
             "previous_session_close_v1" => {
-                alfars_portfolio::PortfolioSizingSourceDecl::PreviousSessionCloseV1
+                alfars_portfolio::legacy::t4::PortfolioSizingSourceDecl::PreviousSessionCloseV1
             }
             "historical_replay_benchmark_v1" => {
-                alfars_portfolio::PortfolioSizingSourceDecl::HistoricalReplayBenchmarkV1
+                alfars_portfolio::legacy::t4::PortfolioSizingSourceDecl::HistoricalReplayBenchmarkV1
             }
             _ => {
                 return Err(PyValueError::new_err(
@@ -462,30 +466,30 @@ impl PyPortfolioConfig {
         };
         let execution_model =
             portfolio_execution_model(&execution_benchmark, &sizing_policy, benchmark_window)?;
-        let cost = alfars_portfolio::PortfolioCostDecl::new(
+        let cost = alfars_portfolio::legacy::t4::PortfolioCostDecl::new(
             commission_rate,
             minimum_commission,
             fixed_fee_per_order,
             sell_stamp_rate,
         )
         .map_err(portfolio_err)?;
-        let execution = alfars_portfolio::PortfolioT4Decl::historical_cn_v1(
+        let execution = alfars_portfolio::legacy::t4::PortfolioT4Decl::historical_cn_v1(
             matching.inner,
             execution_model,
             sizing_source,
-            alfars_portfolio::PortfolioMarkPolicy::LastTradeOrObservedAuctionThenPreviousCloseV1,
+            alfars_portfolio::legacy::t4::PortfolioMarkPolicy::LastTradeOrObservedAuctionThenPreviousCloseV1,
             cost,
             initial_cash,
         )
         .map_err(portfolio_err)?;
-        let inner = alfars_portfolio::PortfolioRunRequest::new(
+        let inner = alfars_portfolio::legacy::t4::PortfolioRunRequest::new(
             sleeves.into_iter().map(|sleeve| sleeve.inner).collect(),
             allocation,
             window,
             research_cutoff,
             data,
             execution,
-            alfars_portfolio::PortfolioRunLimits {
+            alfars_portfolio::legacy::t4::PortfolioRunLimits {
                 max_sleeves,
                 max_input_books,
                 max_rebalance_dates,
@@ -542,23 +546,25 @@ pub(super) fn portfolio_side_name(side: alfars_portfolio::OrderSide) -> &'static
 }
 
 pub(super) fn portfolio_disposition_name(
-    disposition: &alfars_portfolio::PortfolioOrderDisposition,
+    disposition: &alfars_portfolio::legacy::t4::PortfolioOrderDisposition,
 ) -> &'static str {
     match disposition {
-        alfars_portfolio::PortfolioOrderDisposition::Pending => "pending",
-        alfars_portfolio::PortfolioOrderDisposition::Filled => "filled",
-        alfars_portfolio::PortfolioOrderDisposition::PartiallyFilled { .. } => "partially_filled",
-        alfars_portfolio::PortfolioOrderDisposition::Canceled { .. } => "canceled",
-        alfars_portfolio::PortfolioOrderDisposition::Expired => "expired",
-        alfars_portfolio::PortfolioOrderDisposition::Replaced { .. } => "replaced",
-        alfars_portfolio::PortfolioOrderDisposition::Rejected { .. } => "rejected",
+        alfars_portfolio::legacy::t4::PortfolioOrderDisposition::Pending => "pending",
+        alfars_portfolio::legacy::t4::PortfolioOrderDisposition::Filled => "filled",
+        alfars_portfolio::legacy::t4::PortfolioOrderDisposition::PartiallyFilled { .. } => {
+            "partially_filled"
+        }
+        alfars_portfolio::legacy::t4::PortfolioOrderDisposition::Canceled { .. } => "canceled",
+        alfars_portfolio::legacy::t4::PortfolioOrderDisposition::Expired => "expired",
+        alfars_portfolio::legacy::t4::PortfolioOrderDisposition::Replaced { .. } => "replaced",
+        alfars_portfolio::legacy::t4::PortfolioOrderDisposition::Rejected { .. } => "rejected",
     }
 }
 
 #[pyclass(name = "PortfolioOrder", from_py_object)]
 #[derive(Clone)]
 pub struct PyPortfolioOrder {
-    pub(super) inner: alfars_portfolio::PortfolioOrderRecord,
+    pub(super) inner: alfars_portfolio::legacy::t4::PortfolioOrderRecord,
     pub(super) filled_quantity: u64,
 }
 
@@ -645,7 +651,7 @@ impl PyPortfolioOrder {
 #[pyclass(name = "PortfolioFill", from_py_object)]
 #[derive(Clone)]
 pub struct PyPortfolioFill {
-    pub(super) inner: alfars_portfolio::PortfolioFillRecord,
+    pub(super) inner: alfars_portfolio::legacy::t4::PortfolioFillRecord,
 }
 
 #[pymethods]
@@ -704,7 +710,7 @@ impl PyPortfolioFill {
 #[pyclass(name = "PortfolioDailySnapshot", from_py_object)]
 #[derive(Clone)]
 pub struct PyPortfolioDailySnapshot {
-    pub(super) inner: alfars_portfolio::PortfolioDailySnapshot,
+    pub(super) inner: alfars_portfolio::legacy::t4::PortfolioDailySnapshot,
 }
 
 #[pymethods]
@@ -760,7 +766,7 @@ impl PyPortfolioDailySnapshot {
 #[pyclass(name = "Portfolio", from_py_object)]
 #[derive(Clone)]
 pub struct PyPortfolio {
-    pub(super) inner: alfars_portfolio::PortfolioRunRecord,
+    pub(super) inner: alfars_portfolio::legacy::t4::PortfolioRunRecord,
 }
 
 #[pymethods]

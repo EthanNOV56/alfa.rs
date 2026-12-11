@@ -568,7 +568,7 @@ impl DiagEngine {
     )]
     pub fn portfolio_cmp(
         &self,
-        _view: &alfars_portfolio::NetPositionView,
+        _view: &alfars_contracts::domain_ids::strat_risk::NetPositionView,
         _at: Timestamp,
     ) -> PortfolioCmpReport {
         todo!("DEBT-046: NetPositionView accessors pending")
@@ -728,7 +728,7 @@ pub enum MeasurementInput {
     Factor(alfars_expr::FactorValue),
     Signal(alfars_contracts::alpha::signal::SignalHealth),
     Book(alfars_book::BookId),
-    Portfolio(alfars_portfolio::NetPositionView),
+    Portfolio(alfars_contracts::domain_ids::strat_risk::NetPositionView),
     Exec(alfars_executor::ExecReport),
     Risk(alfars_risk::legacy::book_compat::RiskAssessment),
     Data(alfars_data::ColumnSlice),
@@ -1292,7 +1292,7 @@ pub struct StratCmpReport {
 pub use alfars_contracts::domain_ids::diag::OptCmpReport;
 
 pub struct PortfolioCmpReport {
-    pub view: alfars_portfolio::NetPositionView,
+    pub view: alfars_contracts::domain_ids::strat_risk::NetPositionView,
 }
 
 #[derive(Debug, Clone, PartialEq)]
