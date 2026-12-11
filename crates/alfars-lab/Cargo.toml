@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-gpu = ["alfars-executor/gpu", "alfars-mine/gpu"]
+gpu = ["alfars-executor/gpu"]
 test-support = ["alfars-data/test-support"]
 
 [dependencies]

@@ -58,7 +58,7 @@ fn factor_library_alpha190_frozen_inputs_diagnostic() {
         frozen.cohort.generation.try_into().unwrap(),
     );
     assert_eq!(
-        alfars_mine::source::simple_hash(&format!(
+        crate::mine_phase::simple_hash(&format!(
             "{:?}|{}",
             research.cutoff(),
             research.generation()
@@ -404,7 +404,7 @@ fn factor_library_signed_frozen_inputs_diagnostic() {
         frozen.cohort.generation.try_into().unwrap(),
     );
     assert_eq!(
-        alfars_mine::source::simple_hash(&format!(
+        crate::mine_phase::simple_hash(&format!(
             "{:?}|{}",
             research.cutoff(),
             research.generation()
@@ -801,7 +801,7 @@ fn factor_library_alpha190_extended_inputs_diagnostic() {
         frozen.cohort.generation.try_into().unwrap(),
     );
     assert_eq!(
-        alfars_mine::source::simple_hash(&format!(
+        crate::mine_phase::simple_hash(&format!(
             "{:?}|{}",
             research.cutoff(),
             research.generation()
@@ -1058,7 +1058,7 @@ fn factor_library_alpha190_domain_missing() {
         frozen.cohort.generation.try_into().unwrap(),
     );
     assert_eq!(
-        alfars_mine::source::simple_hash(&format!(
+        crate::mine_phase::simple_hash(&format!(
             "{:?}|{}",
             research.cutoff(),
             research.generation()

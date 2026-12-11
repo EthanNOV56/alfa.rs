@@ -1,86 +1,52 @@
-//! GP expression source (cr-041 A-29): deterministic evolutionary search.
-//! Independent GP source implementation (split out of source.rs) —
-//! source.rs keeps only source plumbing; GP hyperparameters live here
-//! (spec §7 grep_invert: GP hyperparameters must not leak into the MineTask/MineEngine public surface).
+//! Deterministic `xorshift64*` genetic-programming expression evolution (cr-041 A-29).
+
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use alfars_core::time::Timestamp;
 use alfars_expr::parser::parse_checked_expression;
-use alfars_expr::{CheckedExpr, Expr, Literal, OperatorContract, OperatorRegistry};
+use alfars_expr::{Expr, Literal, OperatorContract, OperatorRegistry};
 
-use super::source::SourceStateInner;
-use super::{
-    CandidateExpr, CheckedFitnessEvaluator, ExprSource, MineError, SourceCtx, SourceKind,
-    SourceProvenance, SourceState,
-};
+use crate::error::MineError;
+use crate::evaluator::CheckedFitnessEvaluator;
+use crate::grammar::{CandidateExpr, MAX_MINE_EXPR_DEPTH, SourceKind, SourceProvenance};
+use crate::records::{MineGpExecutionDecl, MineRunRequest};
 
-// ---------------------------------------------------------------------------
-// GP configuration (source implementation registry; non-core contract, cr-041 §2)
-// ---------------------------------------------------------------------------
+/// Non-zero fallback constant (`floor(2^64 / phi)`) preventing the zero-state fixed point.
+const XORSHIFT_ZERO_FALLBACK: u64 = 0x9E37_79B9_7F4A_7C15;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct GpSourceConfig {
-    pub population_size: usize,
-    pub max_generations: usize,
-    pub operators: Vec<String>,
-    pub terminals: Vec<String>,
-    pub max_depth: usize,
-    pub tournament_size: usize,
-    pub elitism: usize,
-    pub crossover_rate: f64,
-    pub mutation_rate: f64,
-    pub seed: Option<u64>,
-    pub stall_generations: usize,
-}
-
-impl Default for GpSourceConfig {
-    fn default() -> Self {
-        Self {
-            population_size: 50,
-            max_generations: 20,
-            operators: vec![
-                "add".to_string(),
-                "sub".to_string(),
-                "mul".to_string(),
-                "div".to_string(),
-                "ts_mean".to_string(),
-                "ts_delay".to_string(),
-            ],
-            terminals: vec![
-                "close".to_string(),
-                "high".to_string(),
-                "low".to_string(),
-                "open".to_string(),
-                "volume".to_string(),
-            ],
-            max_depth: 6,
-            tournament_size: 3,
-            elitism: 2,
-            crossover_rate: 0.8,
-            mutation_rate: 0.2,
-            seed: None,
-            stall_generations: 5,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// GP source (deterministic evolution; cr-041 A-29)
-// ---------------------------------------------------------------------------
-
-/// Deterministic RNG (xorshift64*).
-pub fn xorshift64(state: &mut u64) -> u64 {
-    let mut x = *state;
+/// Deterministic RNG (`xorshift64*`), bit-identical to baseline for every non-zero seed
+/// while guarding `state == 0` against collapsing to an all-zero stream.
+#[must_use]
+pub(crate) fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = if *state == 0 {
+        XORSHIFT_ZERO_FALLBACK
+    } else {
+        *state
+    };
     x ^= x >> 12;
     x ^= x << 25;
     x ^= x >> 27;
     *state = x;
-    x.wrapping_mul(0x2545F4914F6CDD1D)
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Individual {
+pub(crate) struct GpSourceConfig {
+    pub(crate) population_size: usize,
+    pub(crate) max_generations: usize,
+    pub(crate) operators: Vec<String>,
+    pub(crate) terminals: Vec<String>,
+    pub(crate) max_depth: usize,
+    pub(crate) tournament_size: usize,
+    pub(crate) elitism: usize,
+    pub(crate) crossover_rate: f64,
+    pub(crate) mutation_rate: f64,
+    pub(crate) stall_generations: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Individual {
     expression: String,
     tree: Expr,
     fitness: f64,
@@ -99,7 +65,7 @@ impl Individual {
     }
 }
 
-pub struct GpSource {
+pub(crate) struct GpSource {
     config: GpSourceConfig,
     task_id: String,
     rng: u64,
@@ -113,9 +79,9 @@ pub struct GpSource {
 
 impl GpSource {
     /// A-29.11 construction rejections: empty operator/terminal set,
-    /// max_depth < 1, population_size == 0 or > 64 (budget protection),
-    /// tournament_size == 0, elitism >= population_size, rates outside [0,1].
-    pub fn new(
+    /// `max_depth < 1`, `population_size == 0` or `> 64` (budget protection),
+    /// `tournament_size == 0`, `elitism >= population_size`, rates outside `[0, 1]`.
+    pub(crate) fn new(
         task_id: String,
         config: GpSourceConfig,
         seed: u64,
@@ -157,12 +123,69 @@ impl GpSource {
         })
     }
 
-    pub fn numeric_similarity(
-        &self,
-        left: &CheckedExpr,
-        right: &CheckedExpr,
-    ) -> Result<Option<f64>, MineError> {
-        self.evaluator.numeric_similarity(left, right)
+    pub(crate) fn evaluator(&self) -> &dyn CheckedFitnessEvaluator {
+        self.evaluator.as_ref()
+    }
+
+    pub(crate) fn next_generation(&mut self) -> Result<Vec<CandidateExpr>, MineError> {
+        if self.exhausted {
+            return Ok(Vec::new());
+        }
+        if self.generation >= self.config.max_generations {
+            self.exhausted = true;
+            return Ok(Vec::new());
+        }
+        if self.population.is_empty() {
+            self.population = self.initial_population()?;
+        }
+        let registry = OperatorRegistry::platform();
+        let trees = self
+            .population
+            .iter()
+            .map(|individual| parse_checked_expression(&individual.expression, &registry))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| MineError::Internal)?;
+        let scores = self.evaluator.fitness_evidence_batch(&trees)?;
+        for (ind, (score, _)) in self.population.iter_mut().zip(&scores) {
+            ind.fitness = *score;
+        }
+        let mut out = Vec::with_capacity(self.population.len());
+        for (i, (ind, (score, measured_dates))) in self.population.iter().zip(scores).enumerate() {
+            let request_id = format!("gp-{}-{}-{}", self.task_id, self.generation, i);
+            out.push(CandidateExpr {
+                expression: ind.expression.clone(),
+                provenance: SourceProvenance {
+                    source: SourceKind::Gp,
+                    request_id,
+                    model_version: None,
+                    prompt_hash: None,
+                    at: Timestamp(0),
+                },
+                metadata: vec![
+                    ("generation".to_string(), self.generation.to_string()),
+                    ("signed_train_rank_ic".to_string(), score.to_string()),
+                    ("measured_dates".to_string(), measured_dates.to_string()),
+                ],
+            });
+        }
+        let mut new_any = false;
+        for ind in &self.population {
+            if self.emitted.insert(ind.tree.canonical()) {
+                new_any = true;
+            }
+        }
+        self.stall = if new_any { 0 } else { self.stall + 1 };
+        self.generation += 1;
+        let stall_hit =
+            self.config.stall_generations > 0 && self.stall >= self.config.stall_generations;
+        if self.generation >= self.config.max_generations || stall_hit {
+            self.exhausted = true;
+        } else {
+            let pop = std::mem::take(&mut self.population);
+            let next = self.evolve(&pop)?;
+            self.population = next;
+        }
+        Ok(out)
     }
 
     fn initial_population(&mut self) -> Result<Vec<Individual>, MineError> {
@@ -286,9 +309,7 @@ impl GpSource {
                     let name = self.config.operators
                         [xorshift64(&mut self.rng) as usize % self.config.operators.len()]
                     .clone();
-                    let contract = registry
-                        .resolve(&name)
-                        .expect("GpSource::new validated operator resolution");
+                    let contract = registry.resolve(&name).ok_or(MineError::Internal)?;
                     tasks.push(Task::NextArg {
                         remaining_depth,
                         path_depth,
@@ -363,9 +384,7 @@ impl GpSource {
                     index,
                     mut args,
                 } => {
-                    let child = values
-                        .pop()
-                        .expect("build task schedules a child before resuming the call");
+                    let child = values.pop().ok_or(MineError::Internal)?;
                     args.push(Arc::new(child));
                     tasks.push(Task::NextArg {
                         remaining_depth,
@@ -378,9 +397,7 @@ impl GpSource {
                 }
             }
         }
-        let tree = values
-            .pop()
-            .expect("the expression build task produces exactly one root");
+        let tree = values.pop().ok_or(MineError::Internal)?;
         tree.admit().map_err(|_| MineError::BudgetExceeded)?;
         let generated = tree.render_source();
         parse_checked_expression(&generated, registry).map_err(|_| MineError::Internal)?;
@@ -455,7 +472,7 @@ impl GpSource {
         let sb = subtree_at(&b.tree, &pb);
         let c1 = replace(&a.tree, &pa, sb);
         let c2 = replace(&b.tree, &pb, sa);
-        // A-29.5: depth > max_depth → reject this crossover, fall back to
+        // A-29.5: depth > max_depth -> reject this crossover, fall back to
         // parent clones.
         if depth(&c1) > self.config.max_depth || depth(&c2) > self.config.max_depth {
             return Ok((a.clone(), b.clone()));
@@ -513,7 +530,7 @@ impl GpSource {
                 let fresh = self.random_tree(remaining, registry)?;
                 ind.tree = replace(&ind.tree, &path, fresh);
             }
-            // Window mutation (A-29.6): ±1..20 on integer parameters.
+            // Window mutation (A-29.6): +/-1..20 on integer parameters.
             (2, Expr::Literal(Literal::Integer(v))) => {
                 let delta = 1 + (xorshift64(&mut self.rng) % 20) as i64;
                 let sign = if xorshift64(&mut self.rng).is_multiple_of(2) {
@@ -541,109 +558,37 @@ impl GpSource {
     }
 }
 
-impl ExprSource for GpSource {
-    fn next_candidates(&mut self, _ctx: &SourceCtx) -> Result<Vec<CandidateExpr>, MineError> {
-        if self.exhausted {
-            return Ok(Vec::new());
-        }
-        if self.generation >= self.config.max_generations {
-            self.exhausted = true;
-            return Ok(Vec::new());
-        }
-        if self.population.is_empty() {
-            self.population = self.initial_population()?;
-        }
-        // A-29.3: fitness is search guidance, evaluated through the injected
-        // seam (real panel lands with T5 FactorRun; the MineRun production
-        // path fails explicitly with DependencyFailed until then).
-        let registry = OperatorRegistry::platform();
-        let trees = self
-            .population
-            .iter()
-            .map(|individual| parse_checked_expression(&individual.expression, &registry))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| MineError::Internal)?;
-        let scores = self.evaluator.fitness_evidence_batch(&trees)?;
-        for (ind, (score, _)) in self.population.iter_mut().zip(&scores) {
-            ind.fitness = *score;
-        }
-        let mut out = Vec::with_capacity(self.population.len());
-        for (i, (ind, (score, measured_dates))) in self.population.iter().zip(scores).enumerate() {
-            let request_id = format!("gp-{}-{}-{}", self.task_id, self.generation, i);
-            out.push(CandidateExpr {
-                expression: ind.expression.clone(),
-                provenance: SourceProvenance {
-                    source: SourceKind::Gp,
-                    request_id,
-                    model_version: None,
-                    prompt_hash: None,
-                    at: Timestamp(0),
-                },
-                metadata: vec![
-                    ("generation".to_string(), self.generation.to_string()),
-                    ("signed_train_rank_ic".to_string(), score.to_string()),
-                    ("measured_dates".to_string(), measured_dates.to_string()),
-                ],
-            });
-        }
-        // A-29.8 stall: no canonical-new candidates for stall_generations
-        // consecutive generations terminates the source. The source sees its
-        // own emitted set, not pool-level AdmissionResult::Added (MVP proxy;
-        // pool-feedback channel is a later-CR candidate).
-        let mut new_any = false;
-        for ind in &self.population {
-            if self.emitted.insert(ind.tree.canonical()) {
-                new_any = true;
-            }
-        }
-        self.stall = if new_any { 0 } else { self.stall + 1 };
-        self.generation += 1;
-        let stall_hit =
-            self.config.stall_generations > 0 && self.stall >= self.config.stall_generations;
-        if self.generation >= self.config.max_generations || stall_hit {
-            self.exhausted = true;
-        } else {
-            let pop = std::mem::take(&mut self.population);
-            let next = self.evolve(&pop)?;
-            self.population = next;
-        }
-        Ok(out)
+/// Derives the frozen canonical GP hyperparameter declaration for `(request, seed)`.
+pub fn gp_execution_decl(
+    request: &MineRunRequest,
+    seed: u64,
+) -> Result<MineGpExecutionDecl, MineError> {
+    request.validate().map_err(|_| MineError::Internal)?;
+    let budget = usize::try_from(request.budget).map_err(|_| MineError::BudgetExceeded)?;
+    let population = 50usize.min(budget / 2);
+    if population < 2 {
+        return Err(MineError::BudgetExceeded);
     }
-
-    fn snapshot(&self) -> SourceState {
-        SourceState {
-            inner: SourceStateInner::Gp {
-                generation: self.generation,
-                rng: self.rng,
-                population: self.population.clone(),
-                emitted: self.emitted.clone(),
-                stall: self.stall,
-            },
-        }
-    }
-
-    fn resume(&mut self, state: &SourceState) -> Result<(), MineError> {
-        match &state.inner {
-            SourceStateInner::Gp {
-                generation,
-                rng,
-                population,
-                emitted,
-                stall,
-            } => {
-                self.generation = *generation;
-                self.rng = *rng;
-                self.population = population.clone();
-                self.emitted = emitted.clone();
-                self.stall = *stall;
-                self.exhausted = self.generation >= self.config.max_generations
-                    || (self.config.stall_generations > 0
-                        && self.stall >= self.config.stall_generations);
-                Ok(())
-            }
-            _ => Err(MineError::CheckpointInvalid),
-        }
-    }
+    let generations = ((budget - population) / population).max(1);
+    let population_size = u64::try_from(population).map_err(|_| MineError::BudgetExceeded)?;
+    let max_generations = u64::try_from(generations).map_err(|_| MineError::BudgetExceeded)?;
+    let max_depth = u64::try_from(MAX_MINE_EXPR_DEPTH).map_err(|_| MineError::BudgetExceeded)?;
+    let elitism =
+        u64::try_from(2usize.min(population - 1)).map_err(|_| MineError::BudgetExceeded)?;
+    Ok(MineGpExecutionDecl {
+        algorithm: "alfars-gp-deterministic".into(),
+        population_size,
+        max_generations,
+        operators: request.operators.clone(),
+        terminals: request.fields.clone(),
+        max_depth,
+        tournament_size: 3,
+        elitism,
+        crossover_rate: 0.8,
+        mutation_rate: 0.2,
+        stall_generations: 5,
+        seed,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -824,8 +769,56 @@ fn compatible_operator_names(
 }
 
 #[cfg(test)]
-mod resource_tests {
+mod tests {
     use super::*;
+    use crate::grammar::{MineExternalCandidateDisposition, classify_candidate};
+
+    struct TrivialEvaluator;
+
+    impl CheckedFitnessEvaluator for TrivialEvaluator {
+        fn fitness(&self, _expr: &alfars_expr::CheckedExpr) -> Result<f64, MineError> {
+            Ok(1.0)
+        }
+
+        fn fitness_batch(&self, exprs: &[alfars_expr::CheckedExpr]) -> Result<Vec<f64>, MineError> {
+            Ok(vec![1.0; exprs.len()])
+        }
+    }
+
+    fn gp_config() -> GpSourceConfig {
+        GpSourceConfig {
+            population_size: 10,
+            max_generations: 3,
+            operators: vec!["ts_mean".to_string()],
+            terminals: vec!["close".to_string(), "high".to_string(), "low".to_string()],
+            max_depth: 6,
+            tournament_size: 3,
+            elitism: 2,
+            crossover_rate: 0.8,
+            mutation_rate: 0.2,
+            stall_generations: 5,
+        }
+    }
+
+    fn gp_source(task_id: &str, cfg: &GpSourceConfig, seed: u64) -> GpSource {
+        GpSource::new(
+            task_id.to_string(),
+            cfg.clone(),
+            seed,
+            Box::new(TrivialEvaluator),
+        )
+        .expect("valid gp config")
+    }
+
+    #[test]
+    fn xorshift64_zero_seed_guard_never_collapses() {
+        let mut state = 0u64;
+        let first = xorshift64(&mut state);
+        let second = xorshift64(&mut state);
+        assert_ne!(first, 0);
+        assert_ne!(state, 0);
+        assert_ne!(first, second);
+    }
 
     #[test]
     fn mine_checked_gp_invalid_parameter_rejected_before_fitness() {
@@ -867,5 +860,108 @@ mod resource_tests {
 
         let replaced = replace(&expression, &[0], Expr::Column("1d:close".to_string()));
         replaced.admit().expect("whole-Let replacement stays owned");
+    }
+
+    #[test]
+    fn lane2_mine_gp_deterministic_golden() {
+        let cfg = gp_config();
+        let mut a = gp_source("t", &cfg, 42);
+        let mut b = gp_source("t", &cfg, 42);
+        let mut seq_a = Vec::new();
+        loop {
+            let ca = a.next_generation().unwrap();
+            let cb = b.next_generation().unwrap();
+            assert_eq!(ca, cb, "same seed/config => bitwise identical batch");
+            if ca.is_empty() {
+                break;
+            }
+            seq_a.extend(ca);
+        }
+        assert_eq!(seq_a.len(), cfg.population_size * cfg.max_generations);
+        assert_eq!(
+            seq_a[0].expression,
+            "ts_mean(ts_mean(ts_mean(ts_mean(1d:high, 30, 13), 54, 60), 39, 23), 43, 21)"
+        );
+    }
+
+    #[test]
+    fn lane2_mine_gp_elitism_preserved() {
+        let cfg = GpSourceConfig {
+            crossover_rate: 0.0,
+            mutation_rate: 0.0,
+            ..gp_config()
+        };
+        let mut s = gp_source("t", &cfg, 42);
+        let g0 = s.next_generation().unwrap();
+        assert_eq!(g0.len(), cfg.population_size);
+        let elite: Vec<String> = g0[..cfg.elitism]
+            .iter()
+            .map(|c| c.expression.clone())
+            .collect();
+        let g1 = s.next_generation().unwrap();
+        for e in elite {
+            assert!(g1.iter().any(|c| c.expression == e), "elite {e} lost");
+        }
+    }
+
+    #[test]
+    fn lane2_mine_gp_depth_bound_invariants() {
+        let cfg = GpSourceConfig {
+            max_depth: 3,
+            max_generations: 4,
+            ..gp_config()
+        };
+        let registry = OperatorRegistry::platform();
+        let mut s = gp_source("t", &cfg, 7);
+        let mut total = 0usize;
+        loop {
+            let batch = s.next_generation().unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            for c in &batch {
+                assert!(
+                    matches!(
+                        classify_candidate(
+                            &c.expression,
+                            &cfg.operators,
+                            &cfg.terminals,
+                            3,
+                            &registry
+                        ),
+                        MineExternalCandidateDisposition::Accepted { .. }
+                    ),
+                    "depth/grammar violation: {}",
+                    c.expression
+                );
+            }
+            total += batch.len();
+        }
+        assert_eq!(total, cfg.population_size * cfg.max_generations);
+    }
+
+    #[test]
+    fn lane2_mine_gp_stall_terminates() {
+        let cfg = GpSourceConfig {
+            population_size: 8,
+            max_generations: 100,
+            crossover_rate: 0.0,
+            mutation_rate: 0.0,
+            elitism: 2,
+            stall_generations: 2,
+            ..gp_config()
+        };
+        let mut s = gp_source("t", &cfg, 1);
+        let mut batches = 0usize;
+        loop {
+            let b = s.next_generation().unwrap();
+            if b.is_empty() {
+                break;
+            }
+            batches += 1;
+            assert!(batches <= 5, "stall must terminate early");
+        }
+        // gen0 = new candidates; gen1/gen2 = no canonical-new -> stall=2 termination.
+        assert_eq!(batches, 3);
     }
 }

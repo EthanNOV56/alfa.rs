@@ -1,21 +1,28 @@
-//! Owner-complete records for the real Lab MineRun.
+//! Owner-complete canonical mining request, allocation preflight, score evidence,
+//! run record, and external source/checkpoint contracts.
 
 use std::collections::HashSet;
 use std::hash::Hash;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_core::time::DateRange;
-use alfars_data::PanelWire;
-use alfars_data::legacy::research::StablePanelVersion;
-use alfars_diag::legacy::factor_evidence::FactorLabelEvidence;
 use alfars_expr::OperatorRegistry;
 
-use super::{PerturbationDecl, ProvenanceLog, SimplifyDecl, SourceProvenance};
+use crate::grammar::{
+    MAX_MINE_EXPR_DEPTH, MineExternalCandidateDisposition, PerturbationDecl, ProvenanceLog,
+    SimplifyDecl, SourceProvenance,
+};
+use crate::hash::{is_valid_digest, sha256_domain_bytes, sha256_domain_slices};
 
 const RUN_FORMAT: u16 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MinePhase {
+    Train,
+    Validation,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,16 +151,18 @@ impl MineRunRequest {
     }
 
     pub fn deterministic_fingerprint(&self) -> Result<String, String> {
-        Ok(digest(
-            "alfars.mine-run-request\0",
-            &self.encode_canonical()?,
-        ))
+        let encoded = self.encode_canonical()?;
+        sha256_domain_bytes(b"alfars.mine-run-request\0", &encoded).map_err(str::to_string)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MineTaskAllocationPlan {
     pub planned_peak_bytes: u64,
+}
+
+fn allocation_u64(value: usize) -> Result<u64, String> {
+    u64::try_from(value).map_err(|_| "Mine allocation accounting overflow".into())
 }
 
 fn allocation_add(left: u64, right: u64) -> Result<u64, String> {
@@ -179,19 +188,23 @@ fn allocation_range_days(window: DateRange) -> Result<u64, String> {
 
 fn maximum_expression_bytes(request: &MineRunRequest) -> Result<u64, String> {
     let registry = OperatorRegistry::platform();
-    let mut current = request
-        .fields
-        .iter()
-        .map(|field| 3u64 + field.len() as u64)
-        .max()
-        .ok_or_else(|| "Mine allocation requires one terminal".to_string())?;
-    for _ in 1..6 {
+    let mut current = 0u64;
+    let mut has_field = false;
+    for field in &request.fields {
+        has_field = true;
+        let len = allocation_add(3, allocation_u64(field.len())?)?;
+        current = current.max(len);
+    }
+    if !has_field {
+        return Err("Mine allocation requires one terminal".to_string());
+    }
+    for _ in 1..MAX_MINE_EXPR_DEPTH {
         let mut next = current;
         for name in &request.operators {
             let contract = registry
                 .resolve(name)
                 .ok_or_else(|| format!("unknown Mine operator {name:?}"))?;
-            let mut rendered = name.len() as u64 + 2;
+            let mut rendered = allocation_add(allocation_u64(name.len())?, 2)?;
             for (ordinal, input) in contract.input_schema.iter().enumerate() {
                 if ordinal > 0 {
                     rendered = allocation_add(rendered, 2)?;
@@ -223,8 +236,8 @@ pub fn mine_task_allocation_plan(
     let train_days = allocation_range_days(request.train)?;
     let validation_days = allocation_range_days(request.validation)?;
     let maximum_days = train_days.max(validation_days);
-    let instruments = request.universe.len() as u64;
-    let candidate_fields = request.fields.len() as u64;
+    let instruments = allocation_u64(request.universe.len())?;
+    let candidate_fields = allocation_u64(request.fields.len())?;
     let candidate_cells =
         allocation_mul(allocation_mul(maximum_days, instruments)?, candidate_fields)?;
     let label_cells = allocation_mul(allocation_mul(maximum_days, instruments)?, 2)?;
@@ -233,25 +246,25 @@ pub fn mine_task_allocation_plan(
         allocation_mul(maximum_days, 8)?,
         allocation_mul(instruments, 8)?,
     )?;
-    let declaration_bytes = allocation_sum(
-        request
-            .fields
-            .iter()
-            .chain(&request.operators)
-            .map(|value| value.len() as u64),
-    )?;
+    let mut declaration_bytes = 0u64;
+    for value in request.fields.iter().chain(&request.operators) {
+        declaration_bytes = allocation_add(declaration_bytes, allocation_u64(value.len())?)?;
+    }
     // The cap value is itself serialized in the request. Reserve the closed
     // maximum u64 decimal width so the required peak is independent of the
     // cap being tested (and therefore has a stable exact-cap fixed point).
-    let encoded_request_bytes = request.encode_canonical()?.len() as u64;
-    let cap_digits = request.max_task_allocation_bytes.to_string().len() as u64;
+    let encoded_request_bytes = allocation_u64(request.encode_canonical()?.len())?;
+    let cap_digits = allocation_u64(request.max_task_allocation_bytes.to_string().len())?;
     let request_bytes = encoded_request_bytes
         .checked_sub(cap_digits)
         .and_then(|bytes| bytes.checked_add(20))
         .ok_or_else(|| "Mine request allocation accounting overflow".to_string())?;
-    let wire_cell_bytes = (std::mem::size_of::<f64>()
-        + std::mem::size_of::<Option<alfars_contracts::market::missing::MissingReason>>())
-        as u64;
+    let wire_cell_bytes = allocation_add(
+        allocation_u64(std::mem::size_of::<f64>())?,
+        allocation_u64(std::mem::size_of::<
+            Option<alfars_contracts::market::missing::MissingReason>,
+        >())?,
+    )?;
 
     // Pool panels and their independent persisted wires coexist while Diag
     // builds participation and label evidence.
@@ -282,7 +295,7 @@ pub fn mine_task_allocation_plan(
 
     let expression_bytes = maximum_expression_bytes(request)?;
     let candidate_owner_bytes = allocation_sum([
-        std::mem::size_of::<MineCandidateScore>() as u64,
+        allocation_u64(std::mem::size_of::<MineCandidateScore>())?,
         allocation_mul(expression_bytes, 8)?,
         4096,
     ])?;
@@ -300,11 +313,11 @@ pub fn mine_task_allocation_plan(
     let external_config_bytes = match &request.source {
         MineRunSourceDecl::Gp => 0,
         MineRunSourceDecl::ExternalModel(declaration) => allocation_sum([
-            declaration.provider.len() as u64,
-            declaration.model.len() as u64,
-            declaration.request_template.len() as u64,
-            declaration.endpoint.len() as u64,
-            declaration.api_key_file.len() as u64,
+            allocation_u64(declaration.provider.len())?,
+            allocation_u64(declaration.model.len())?,
+            allocation_u64(declaration.request_template.len())?,
+            allocation_u64(declaration.endpoint.len())?,
+            allocation_u64(declaration.api_key_file.len())?,
         ])?,
     };
     let external_candidates = match &request.source {
@@ -315,7 +328,7 @@ pub fn mine_task_allocation_plan(
         MineRunSourceDecl::Gp => 0,
         MineRunSourceDecl::ExternalModel(declaration) => declaration.max_response_bytes,
     };
-    let body_bytes = external_body_bytes.unwrap_or(0) as u64;
+    let body_bytes = allocation_u64(external_body_bytes.unwrap_or(0))?;
     let external_source_peak = allocation_sum([
         allocation_mul(body_bytes, 2)?,
         allocation_mul(response_bytes, 4)?,
@@ -333,12 +346,13 @@ pub fn mine_task_allocation_plan(
         allocation_mul(request_bytes, 2)?,
         OWNER_BASE,
     ])?;
+    let string_slot = allocation_add(allocation_u64(std::mem::size_of::<String>())?, 256)?;
     let publication_peak = allocation_sum([
         allocation_mul(phase_owner_bytes, 2)?,
         allocation_mul(candidate_owner_bytes, request.budget)?,
         allocation_mul(candidate_owner_bytes, request.budget)?,
         external_source_peak,
-        allocation_mul(std::mem::size_of::<String>() as u64 + 256, 4)?,
+        allocation_mul(string_slot, 4)?,
         OWNER_BASE,
     ])?;
     let planned_peak_bytes = [
@@ -419,6 +433,7 @@ pub enum MineScoreEvidence {
 }
 
 impl MineScoreEvidence {
+    #[must_use]
     pub fn signed_score(&self) -> Option<f64> {
         match self {
             Self::Measured {
@@ -454,250 +469,6 @@ pub struct MineEquivalenceEvidence {
     pub canonical_representative: String,
     pub numeric_representative: Option<String>,
     pub similarity: Option<f64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MinePhase {
-    Train,
-    Validation,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MinePhaseInputRecord {
-    pub format_version: u16,
-    pub phase: MinePhase,
-    pub window: DateRange,
-    pub request_fingerprint: String,
-    pub cutoff_micros: u64,
-    pub generation: u64,
-    pub candidate_input_version: StablePanelVersion,
-    pub candidate_panel: PanelWire,
-    pub label_input_version: StablePanelVersion,
-    pub label_evidence: FactorLabelEvidence,
-    pub deterministic_fingerprint: String,
-}
-
-struct UnsignedMinePhaseInput<'a>(&'a MinePhaseInputRecord);
-
-impl Serialize for UnsignedMinePhaseInput<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-
-        let value = self.0;
-        let mut state = serializer.serialize_struct("MinePhaseInputRecord", 11)?;
-        state.serialize_field("format_version", &value.format_version)?;
-        state.serialize_field("phase", &value.phase)?;
-        state.serialize_field("window", &value.window)?;
-        state.serialize_field("request_fingerprint", &value.request_fingerprint)?;
-        state.serialize_field("cutoff_micros", &value.cutoff_micros)?;
-        state.serialize_field("generation", &value.generation)?;
-        state.serialize_field("candidate_input_version", &value.candidate_input_version)?;
-        state.serialize_field("candidate_panel", &value.candidate_panel)?;
-        state.serialize_field("label_input_version", &value.label_input_version)?;
-        state.serialize_field("label_evidence", &value.label_evidence)?;
-        state.serialize_field("deterministic_fingerprint", "")?;
-        state.end()
-    }
-}
-
-impl MinePhaseInputRecord {
-    pub fn recompute_fingerprint(&self) -> Result<String, String> {
-        struct Writer(Sha256);
-        impl std::io::Write for Writer {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.update(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let unsigned = UnsignedMinePhaseInput(self);
-        let length = alfars_core::codec::canonical_json::canonical_json_exact_len(&unsigned)
-            .map_err(|error| error.to_string())?;
-        let mut writer = Writer(Sha256::new());
-        writer.0.update(b"alfars.mine-phase-input\0");
-        writer.0.update((length as u64).to_be_bytes());
-        serde_json::to_writer(&mut writer, &unsigned).map_err(|error| error.to_string())?;
-        Ok(format!("{:x}", writer.0.finalize()))
-    }
-
-    #[cfg(test)]
-    pub fn assert_legacy_fingerprint_parity_for_test(&self) -> Result<(), String> {
-        struct CompareWriter<'a> {
-            expected: &'a [u8],
-            position: usize,
-        }
-
-        impl std::io::Write for CompareWriter<'_> {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                let end = self
-                    .position
-                    .checked_add(bytes.len())
-                    .ok_or_else(|| std::io::Error::other("phase stream length overflow"))?;
-                if self.expected.get(self.position..end) != Some(bytes) {
-                    return Err(std::io::Error::other(
-                        "phase stream differs from legacy bytes",
-                    ));
-                }
-                self.position = end;
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut legacy = self.clone();
-        legacy.deterministic_fingerprint.clear();
-        let bytes = serde_json::to_vec(&legacy).map_err(|error| error.to_string())?;
-        let mut comparison = CompareWriter {
-            expected: &bytes,
-            position: 0,
-        };
-        serde_json::to_writer(&mut comparison, &UnsignedMinePhaseInput(self))
-            .map_err(|error| error.to_string())?;
-        assert_eq!(comparison.position, bytes.len());
-        assert_eq!(
-            alfars_core::codec::canonical_json::canonical_json_exact_len(&UnsignedMinePhaseInput(
-                self
-            ))
-            .map_err(|error| error.to_string())?,
-            bytes.len()
-        );
-        assert_eq!(
-            self.recompute_fingerprint()?,
-            digest("alfars.mine-phase-input\0", &bytes)
-        );
-        Ok(())
-    }
-
-    pub fn seal(mut self) -> Result<Self, String> {
-        self.deterministic_fingerprint = self.recompute_fingerprint()?;
-        self.validate()?;
-        Ok(self)
-    }
-
-    pub fn validate(&self) -> Result<(), String> {
-        self.label_evidence
-            .validate()
-            .map_err(|error| format!("invalid Mine label evidence: {error:?}"))?;
-        let cells = self
-            .candidate_panel
-            .dates
-            .len()
-            .checked_mul(self.candidate_panel.instruments.len())
-            .and_then(|cells| cells.checked_mul(self.candidate_panel.channel_count))
-            .ok_or_else(|| "Mine phase panel shape overflow".to_string())?;
-        if self.format_version != RUN_FORMAT
-            || self.request_fingerprint.is_empty()
-            || self.candidate_panel.channel_count == 0
-            || self.candidate_panel.values.len() != cells
-            || self.candidate_panel.missing.len() != cells
-            || self.candidate_panel.dates != self.label_evidence.panel.dates
-            || self.candidate_panel.instruments != self.label_evidence.panel.instruments
-            || self.candidate_input_version.dates != self.candidate_panel.dates
-            || self.candidate_input_version.instruments != self.candidate_panel.instruments
-            || self.label_input_version != self.label_evidence.source_input_version
-            || self.recompute_fingerprint()? != self.deterministic_fingerprint
-        {
-            return Err("invalid Mine phase input".into());
-        }
-        Ok(())
-    }
-
-    pub fn encode_canonical(&self) -> Result<Vec<u8>, String> {
-        self.validate()?;
-        serde_json::to_vec(self).map_err(|error| error.to_string())
-    }
-
-    pub fn decode_canonical(bytes: &[u8]) -> Result<Self, String> {
-        let value: Self = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-        value.validate()?;
-        if value.encode_canonical()? != bytes {
-            return Err("non-canonical Mine phase input".into());
-        }
-        Ok(value)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MineInputCheckpoint {
-    pub format_version: u16,
-    pub execution_instance_id: String,
-    pub stored_graph_id: String,
-    pub graph_submitted_at_micros: u64,
-    pub stored_node_task_id: String,
-    pub request_fingerprint: String,
-    pub execution_fingerprint: String,
-    pub cutoff_micros: u64,
-    pub generation: u64,
-    pub market: String,
-    pub calendar_fingerprint: String,
-    pub source_plan: MineSourcePlanDecl,
-    pub train: MinePhaseInputRecord,
-    pub validation: MinePhaseInputRecord,
-    pub deterministic_fingerprint: String,
-}
-
-impl MineInputCheckpoint {
-    pub fn recompute_fingerprint(&self) -> Result<String, String> {
-        let mut value = self.clone();
-        value.deterministic_fingerprint.clear();
-        let bytes = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
-        Ok(digest("alfars.mine-input-checkpoint\0", &bytes))
-    }
-
-    pub fn seal(mut self) -> Result<Self, String> {
-        self.deterministic_fingerprint = self.recompute_fingerprint()?;
-        self.validate()?;
-        Ok(self)
-    }
-
-    pub fn validate(&self) -> Result<(), String> {
-        self.train.validate()?;
-        self.validation.validate()?;
-        if self.format_version != RUN_FORMAT
-            || self.execution_instance_id.is_empty()
-            || self.stored_graph_id.is_empty()
-            || self.stored_node_task_id.is_empty()
-            || self.request_fingerprint.is_empty()
-            || self.execution_fingerprint.is_empty()
-            || self.market != "CN"
-            || self.calendar_fingerprint.is_empty()
-            || self.train.phase != MinePhase::Train
-            || self.validation.phase != MinePhase::Validation
-            || self.train.request_fingerprint != self.request_fingerprint
-            || self.validation.request_fingerprint != self.request_fingerprint
-            || self.train.cutoff_micros != self.cutoff_micros
-            || self.validation.cutoff_micros != self.cutoff_micros
-            || self.train.generation != self.generation
-            || self.validation.generation != self.generation
-            || self.recompute_fingerprint()? != self.deterministic_fingerprint
-        {
-            return Err("invalid Mine input checkpoint".into());
-        }
-        Ok(())
-    }
-
-    pub fn encode_canonical(&self) -> Result<Vec<u8>, String> {
-        self.validate()?;
-        serde_json::to_vec(self).map_err(|error| error.to_string())
-    }
-
-    pub fn decode_canonical(bytes: &[u8]) -> Result<Self, String> {
-        let value: Self = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-        value.validate()?;
-        if value.encode_canonical()? != bytes {
-            return Err("non-canonical Mine input checkpoint".into());
-        }
-        Ok(value)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -789,7 +560,7 @@ impl MineRunRecord {
         let mut value = self.clone();
         value.deterministic_fingerprint.clear();
         let bytes = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
-        Ok(digest("alfars.mine-run-record\0", &bytes))
+        sha256_domain_bytes(b"alfars.mine-run-record\0", &bytes).map_err(str::to_string)
     }
 
     pub fn seal(mut self) -> Result<Self, String> {
@@ -828,6 +599,10 @@ impl MineRunRecord {
                 }),
             _ => false,
         };
+        let total_evaluations = self
+            .train_evaluations
+            .checked_add(self.validation_evaluations)
+            .ok_or_else(|| "MineRun evaluation count overflow".to_string())?;
         if self.format_version != RUN_FORMAT
             || self.task_id.is_empty()
             || self.request_fingerprint != self.request.deterministic_fingerprint()?
@@ -841,7 +616,7 @@ impl MineRunRecord {
                 .validation_input_fingerprint
                 .as_ref()
                 .is_none_or(String::is_empty)
-            || self.budget_used != self.train_evaluations + self.validation_evaluations
+            || self.budget_used != total_evaluations
             || self.budget_used > self.request.budget
             || !source_valid
             || self
@@ -878,25 +653,6 @@ impl MineRunRecord {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MineExternalCandidateRejection {
-    ParseError,
-    OperatorNotAllowed,
-    FieldNotAllowed,
-    ComplexityLimitExceeded,
-    CanonicalizationError,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum MineExternalCandidateDisposition {
-    Accepted {
-        canonical_expression: String,
-    },
-    Rejected {
-        reason: MineExternalCandidateRejection,
-    },
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MineExternalCandidateEvidence {
@@ -929,7 +685,7 @@ impl MineExternalSourceBatch {
         let mut value = self.clone();
         value.deterministic_fingerprint.clear();
         let bytes = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
-        Ok(digest("alfars.mine-external-source-batch\0", &bytes))
+        sha256_domain_bytes(b"alfars.mine-external-source-batch\0", &bytes).map_err(str::to_string)
     }
 
     pub fn seal(mut self) -> Result<Self, String> {
@@ -939,16 +695,21 @@ impl MineExternalSourceBatch {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        let accepted = self
-            .candidates
-            .iter()
-            .filter(|candidate| {
-                matches!(
-                    candidate.disposition,
-                    MineExternalCandidateDisposition::Accepted { .. }
-                )
-            })
-            .count() as u64;
+        let total = allocation_u64(self.candidates.len())?;
+        let accepted = allocation_u64(
+            self.candidates
+                .iter()
+                .filter(|candidate| {
+                    matches!(
+                        candidate.disposition,
+                        MineExternalCandidateDisposition::Accepted { .. }
+                    )
+                })
+                .count(),
+        )?;
+        let expected_rejected = total
+            .checked_sub(accepted)
+            .ok_or_else(|| "invalid Mine external source batch".to_string())?;
         if self.format_version != RUN_FORMAT
             || self.request_fingerprint.is_empty()
             || self.provider.is_empty()
@@ -964,7 +725,7 @@ impl MineExternalSourceBatch {
                 .iter()
                 .enumerate()
                 .any(|(ordinal, candidate)| {
-                    candidate.ordinal != ordinal as u64
+                    u64::try_from(ordinal).ok() != Some(candidate.ordinal)
                         || candidate.expression.trim().is_empty()
                         || matches!(
                             &candidate.disposition,
@@ -974,7 +735,7 @@ impl MineExternalSourceBatch {
                         )
                 })
             || accepted != self.accepted_count
-            || self.candidates.len() as u64 - accepted != self.rejected_count
+            || expected_rejected != self.rejected_count
             || self.recompute_fingerprint()? != self.deterministic_fingerprint
         {
             return Err("invalid Mine external source batch".into());
@@ -997,9 +758,10 @@ impl MineExternalSourceBatch {
     }
 }
 
-// The persisted completed state intentionally owns its full source evidence;
-// boxing it would change the frozen public carrier for a cold-path size issue.
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Preserves frozen canonical JSON wire representation and downstream pattern matches on MineExternalRequestState::Completed"
+)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MineExternalRequestState {
     Running,
@@ -1029,7 +791,8 @@ impl MineExternalRequestCheckpoint {
         let mut value = self.clone();
         value.deterministic_fingerprint.clear();
         let bytes = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
-        Ok(digest("alfars.mine.external-request-checkpoint\0", &bytes))
+        sha256_domain_bytes(b"alfars.mine.external-request-checkpoint\0", &bytes)
+            .map_err(str::to_string)
     }
 
     pub fn seal(mut self) -> Result<Self, String> {
@@ -1042,16 +805,16 @@ impl MineExternalRequestCheckpoint {
         if self.format_version != RUN_FORMAT
             || self.graph_id.is_empty()
             || self.task_id.is_empty()
-            || self.execution_instance_id.len() != 64
-            || self.request_fingerprint.len() != 64
-            || self.local_request_id.len() != 64
+            || !is_valid_digest(&self.execution_instance_id)
+            || !is_valid_digest(&self.request_fingerprint)
+            || !is_valid_digest(&self.local_request_id)
             || self.source_batch_ordinal != 0
             || self.plan.provider.is_empty()
             || self.plan.endpoint.is_empty()
             || self.plan.model.is_empty()
             || self.plan.api_key_file.is_empty()
-            || self.plan.prompt_hash.len() != 64
-            || self.plan.request_body_fingerprint.len() != 64
+            || !is_valid_digest(&self.plan.prompt_hash)
+            || !is_valid_digest(&self.plan.request_body_fingerprint)
             || self.plan.max_candidates == 0
             || self.plan.max_response_bytes == 0
             || local_external_request_id(
@@ -1096,6 +859,7 @@ impl MineExternalRequestCheckpoint {
     }
 }
 
+#[must_use]
 pub fn local_external_request_id(
     graph_id: &str,
     task_id: &str,
@@ -1105,22 +869,20 @@ pub fn local_external_request_id(
     endpoint: &str,
     model: &str,
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"alfars.mine.external-request\0");
-    for value in [
-        graph_id,
-        task_id,
-        execution_instance_id,
-        request_fingerprint,
-        provider,
-        endpoint,
-        model,
-    ] {
-        hasher.update((value.len() as u64).to_be_bytes());
-        hasher.update(value.as_bytes());
-    }
-    hasher.update(0u64.to_be_bytes());
-    format!("{:x}", hasher.finalize())
+    sha256_domain_slices(
+        b"alfars.mine.external-request\0",
+        &[
+            graph_id.as_bytes(),
+            task_id.as_bytes(),
+            execution_instance_id.as_bytes(),
+            request_fingerprint.as_bytes(),
+            provider.as_bytes(),
+            endpoint.as_bytes(),
+            model.as_bytes(),
+        ],
+        Some(0),
+    )
+    .unwrap_or_default()
 }
 
 fn unique<T: Eq + Hash>(values: &[T]) -> bool {
@@ -1128,18 +890,10 @@ fn unique<T: Eq + Hash>(values: &[T]) -> bool {
     values.iter().all(|value| seen.insert(value))
 }
 
-fn digest(domain: &str, bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(domain.as_bytes());
-    hasher.update((bytes.len() as u64).to_be_bytes());
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_core::time::Date;
+    use alfars_core::time::{Date, Timestamp};
 
     fn request() -> MineRunRequest {
         MineRunRequest {
@@ -1300,5 +1054,68 @@ mod tests {
         let mut value = serde_json::to_value(&external).unwrap();
         value["source"] = serde_json::json!({"Manual": {}});
         assert!(serde_json::from_value::<MineRunRequest>(value).is_err());
+    }
+
+    #[test]
+    fn mine_run_record_rejects_u64_evaluation_overflow_without_panic() {
+        let req = request();
+        let fp = req.deterministic_fingerprint().unwrap();
+        let decl = crate::gp::gp_execution_decl(&req, 7).unwrap();
+        let record = MineRunRecord {
+            format_version: 1,
+            task_id: "overflow-check".into(),
+            request: req,
+            request_fingerprint: fp.clone(),
+            execution_fingerprint: fp.clone(),
+            input_fingerprint: fp.clone(),
+            cutoff_micros: 1,
+            cutoff_fingerprint: fp.clone(),
+            generation: 1,
+            test_declaration_fingerprint: fp.clone(),
+            market: "CN".into(),
+            calendar_fingerprint: fp.clone(),
+            source_plan: MineSourcePlanDecl::Gp(decl),
+            source_completion: None,
+            source_artifact: None,
+            train_input_fingerprint: fp.clone(),
+            validation_input_fingerprint: Some(fp),
+            perturbation: PerturbationDecl {
+                perturbations: Vec::new(),
+                robustness_threshold: None,
+                at: Timestamp::from_micros(1),
+            },
+            provenance: ProvenanceLog {
+                task_id: "overflow-check".into(),
+                entries: Vec::new(),
+                at: Timestamp::from_micros(1),
+            },
+            candidates: Vec::new(),
+            recommendations: Vec::new(),
+            train_evaluations: u64::MAX,
+            validation_evaluations: 1,
+            budget_used: 0,
+            deterministic_fingerprint: String::new(),
+        };
+        let err = record.validate().unwrap_err();
+        assert!(err.contains("overflow"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn mine_run_report_and_python_projection_exact() {
+        let binding = include_str!("../../alfars-py/src/mine.rs");
+        let stub = include_str!("../../../py-alfars/alfars/__init__.pyi");
+        assert!(binding.contains("#[pyclass(name = \"MineRecommendations\""));
+        for getter in [
+            "recommended",
+            "scores",
+            "confidence",
+            "request_fingerprint",
+            "execution_fingerprint",
+            "input_fingerprint",
+            "deterministic_fingerprint",
+            "valid",
+        ] {
+            assert!(stub.contains(&format!("def {getter}(self)")));
+        }
     }
 }

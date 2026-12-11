@@ -471,7 +471,7 @@ impl<'a> CatalogInputs<'a> {
         let context = lab
             .research_ctx()
             .ok_or_else(|| invalid("research cutoff is required"))?;
-        let fingerprint = alfars_mine::source::simple_hash(&format!(
+        let fingerprint = crate::mine_phase::simple_hash(&format!(
             "{:?}|{}",
             context.cutoff(),
             context.generation()
@@ -572,7 +572,7 @@ impl AlfarsLab {
             });
         }
         let generation = u64::from(context.generation());
-        let cutoff_fingerprint = alfars_mine::source::simple_hash(&format!(
+        let cutoff_fingerprint = crate::mine_phase::simple_hash(&format!(
             "{:?}|{}",
             context.cutoff(),
             context.generation()

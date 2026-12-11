@@ -2765,7 +2765,7 @@ impl MatrixScreenRecord {
         unhashed.deterministic_fingerprint.clear();
         let payload = serde_json::to_string(&unhashed)
             .map_err(|error| record_error(format!("matrix screen hash failed: {error}")))?;
-        Ok(alfars_mine::source::simple_hash(&payload).to_string())
+        Ok(crate::mine_phase::simple_hash(&payload).to_string())
     }
 
     pub fn decode(json: &str, registry: Option<&DatasetRegistry>) -> Result<Self, DataError> {

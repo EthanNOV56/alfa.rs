@@ -1374,7 +1374,7 @@ impl AlfarsLab {
         let research = self
             .research_ctx()
             .ok_or_else(|| invalid("research context is absent"))?;
-        let cutoff = alfars_mine::source::simple_hash(&format!(
+        let cutoff = crate::mine_phase::simple_hash(&format!(
             "{:?}|{}",
             research.cutoff(),
             research.generation()
@@ -1547,7 +1547,7 @@ impl AlfarsLab {
         let research = self
             .research_ctx()
             .ok_or_else(|| invalid("research context is absent"))?;
-        let cutoff = alfars_mine::source::simple_hash(&format!(
+        let cutoff = crate::mine_phase::simple_hash(&format!(
             "{:?}|{}",
             research.cutoff(),
             research.generation()
@@ -1703,7 +1703,7 @@ impl AlfarsLab {
         let research = self
             .research_ctx()
             .ok_or_else(|| invalid("research context is absent"))?;
-        let cutoff = alfars_mine::source::simple_hash(&format!(
+        let cutoff = crate::mine_phase::simple_hash(&format!(
             "{:?}|{}",
             research.cutoff(),
             research.generation()
@@ -2550,7 +2550,7 @@ impl AlfarsLab {
                 1,
             ),
         };
-        let cutoff = alfars_mine::source::simple_hash(&format!(
+        let cutoff = crate::mine_phase::simple_hash(&format!(
             "{:?}|{}",
             context.cutoff(),
             context.generation()

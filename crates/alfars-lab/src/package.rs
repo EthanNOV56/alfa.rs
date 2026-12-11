@@ -958,7 +958,7 @@ mod lane6_tests {
             "rebalance_dates": [1],
             "assets": [1],
             "source": "e2e",
-            "weights_artifact": alfars_mine::source::simple_hash(&weights_json).to_string(),
+            "weights_artifact": crate::mine_phase::simple_hash(&weights_json).to_string(),
             "weights": [[0.5]],
         })
         .to_string();
@@ -972,7 +972,7 @@ mod lane6_tests {
         // Single-book identity portfolio persisted (research-side refresh consumption channel).
         let pf_rec = crate::records::PortfolioRecord {
             book_fingerprint: book_fp.clone(),
-            snapshot_hash: alfars_mine::source::simple_hash(&book_fp).to_string(),
+            snapshot_hash: crate::mine_phase::simple_hash(&book_fp).to_string(),
             format_version: "v1".into(),
             at: 0,
         };
@@ -1008,7 +1008,7 @@ mod lane6_tests {
             opt_config: serde_json::json!({}),
             portfolio: crate::records::PortfolioRecord {
                 book_fingerprint: book_fp.clone(),
-                snapshot_hash: alfars_mine::source::simple_hash(&book_fp).to_string(),
+                snapshot_hash: crate::mine_phase::simple_hash(&book_fp).to_string(),
                 format_version: "v1".into(),
                 at: 0,
             },

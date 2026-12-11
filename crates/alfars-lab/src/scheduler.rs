@@ -60,11 +60,11 @@ use alfars_contracts::alpha::signal::SignalMapping;
 use alfars_portfolio::{PositionSemantics, RebalancePlan};
 use alfars_strat::legacy::factor_warehouse::{LegacyStratContract, SynthesisMethod};
 
+use crate::mine_phase::{MineInputCheckpoint, MinePhaseInputRecord};
 use alfars_mine::{
-    MineExternalCompletionDecl, MineExternalSourceId, MineInputCheckpoint, MinePhase,
-    MinePhaseInputRecord, MineRunRecord, MineRunRequest, MineRunSourceDecl, MineSourcePlanDecl,
-    PanelFitnessEvaluator, PerturbationDecl, ProvenanceLog, gp_execution_decl, run_external_search,
-    run_gp_search,
+    MineExternalCompletionDecl, MineExternalSourceId, MinePhase, MineRunRecord, MineRunRequest,
+    MineRunSourceDecl, MineSourcePlanDecl, PanelFitnessEvaluator, PerturbationDecl, ProvenanceLog,
+    gp_execution_decl, run_external_search, run_gp_search,
 };
 
 // ---------------------------------------------------------------------------
@@ -1153,7 +1153,7 @@ pub fn run_book(inputs: &[String]) -> Result<String, LabError> {
     // persisted as an artifact, and Book references weights_artifact (not part of the fingerprint).
     let weights_json = serde_json::to_string(&weights)
         .map_err(|e| LabError::Internal(format!("weights json invalid: {e}")))?;
-    let weights_artifact = alfars_mine::source::simple_hash(&weights_json).to_string();
+    let weights_artifact = crate::mine_phase::simple_hash(&weights_json).to_string();
     let artifact = serde_json::json!({
         "format_version": "v1",
         "fingerprint": book.fingerprint(),
@@ -1177,7 +1177,7 @@ pub fn run_portfolio(inputs: &[String]) -> Result<String, LabError> {
     let v: serde_json::Value = serde_json::from_str(&inputs[0])
         .map_err(|e| LabError::Internal(format!("book artifact json invalid: {e}")))?;
     let fingerprint = v["fingerprint"].as_str().unwrap_or("").to_string();
-    let snapshot_hash = alfars_mine::source::simple_hash(&fingerprint).to_string();
+    let snapshot_hash = crate::mine_phase::simple_hash(&fingerprint).to_string();
     let record = PortfolioRecord {
         book_fingerprint: fingerprint,
         snapshot_hash,
@@ -4651,7 +4651,7 @@ pub fn run_backtest(inputs: &[String]) -> Result<String, LabError> {
     }
     let weights: Vec<Vec<f64>> = serde_json::from_str(&inputs[1])
         .map_err(|e| LabError::Internal(format!("weights artifact json invalid: {e}")))?;
-    let weights_artifact_actual = alfars_mine::source::simple_hash(&inputs[1]).to_string();
+    let weights_artifact_actual = crate::mine_phase::simple_hash(&inputs[1]).to_string();
     if weights_artifact_decl != weights_artifact_actual {
         return Err(LabError::Internal(format!(
             "weights artifact hash mismatch: declared {weights_artifact_decl} vs actual {weights_artifact_actual}"
@@ -4768,7 +4768,7 @@ pub fn run_backtest(inputs: &[String]) -> Result<String, LabError> {
     };
     let payload = serde_json::to_string(&record)
         .map_err(|e| LabError::Internal(format!("backtest record json invalid: {e}")))?;
-    record.deterministic_fingerprint = alfars_mine::source::simple_hash(&payload).to_string();
+    record.deterministic_fingerprint = crate::mine_phase::simple_hash(&payload).to_string();
     let artifact = serde_json::to_string(&record)
         .map_err(|e| LabError::Internal(format!("backtest artifact json invalid: {e}")))?;
     Ok(format!("backtest:{artifact}"))
@@ -5736,7 +5736,7 @@ fn run_matrix_screen_t1(
     };
     let payload = serde_json::to_string(&record)
         .map_err(|error| LabError::Internal(format!("matrix record invalid: {error}")))?;
-    record.deterministic_fingerprint = alfars_mine::source::simple_hash(&payload).to_string();
+    record.deterministic_fingerprint = crate::mine_phase::simple_hash(&payload).to_string();
     let artifact = serde_json::to_string(&record)
         .map_err(|error| LabError::Internal(format!("matrix record invalid: {error}")))?;
     Ok(format!("matrixscreen:{artifact}"))
@@ -6817,7 +6817,7 @@ pub(super) fn assemble_factor_backtest_record(
         within_run_non_overlap,
         cross_run_reuse: CrossRunReuseRecord::NotEvaluatedWarehouseLedger,
     };
-    let cutoff_fingerprint = alfars_mine::source::simple_hash(&format!(
+    let cutoff_fingerprint = crate::mine_phase::simple_hash(&format!(
         "{:?}|{}",
         research_ctx.cutoff(),
         research_ctx.generation()
@@ -8389,7 +8389,7 @@ mod tests {
         assert_eq!(pref.book_fingerprint, rec.fingerprint);
         assert_eq!(
             pref.snapshot_hash,
-            alfars_mine::source::simple_hash(&rec.fingerprint).to_string()
+            crate::mine_phase::simple_hash(&rec.fingerprint).to_string()
         );
     }
 
@@ -8640,7 +8640,7 @@ mod tests {
             "rebalance_dates": [1],
             "assets": [1],
             "source": "test",
-            "weights_artifact": alfars_mine::source::simple_hash(&weights_json).to_string(),
+            "weights_artifact": crate::mine_phase::simple_hash(&weights_json).to_string(),
             "weights": weights,
         })
         .to_string();

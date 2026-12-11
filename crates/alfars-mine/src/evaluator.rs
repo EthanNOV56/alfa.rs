@@ -1,50 +1,59 @@
 //! Real-panel fitness evaluator (cr-044 mine I-22 / algo expr-core A-31):
-//! evaluates candidate expressions with `EvalEngine` on data-contract slices
-//! and scores the mean cross-sectional rank IC against the aligned return
-//! column. Fitness is search guidance only; conclusions belong to diag.
+//! evaluates checked expressions with clean core L2 `EvalEngine` on data-contract
+//! slices and scores mean cross-sectional rank IC against the aligned return
+//! column via L2 `alfars_diag`. Fitness is search guidance only; conclusions
+//! belong to diag.
 
-#[cfg(test)]
-use std::cell::Cell;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_core::ids::DataVersion;
 use alfars_data::{ColumnSlice, Panel};
-use alfars_expr::eval::{EvalEngine, ExprInput, PreparedEvalRequest};
-use alfars_expr::{Expr, OperatorRegistry};
+use alfars_expr::eval::{EvalEngine, ExprInput, Participation, PreparedEvalRequest};
+use alfars_expr::{CheckedExpr, OperatorRegistry};
+use serde::Serialize;
 
-use super::{CheckedFitnessEvaluator, MineError};
-// CR-100 batch one retains the raw diagnostic trait only as a 0.5.x
-// compatibility shim; production Mine evaluation uses CheckedFitnessEvaluator.
-#[allow(deprecated)]
-use super::FitnessEvaluator;
+use crate::error::MineError;
 
-/// Deterministic panel evaluator: `input` is the validated data Panel;
-/// `returns`
-/// carries the aligned return column per instrument. `data_version` is the
-/// bound snapshot version (mine I-15 snapshot binding).
-pub struct PanelFitnessEvaluator {
-    engine: EvalEngine,
-    operators: OperatorRegistry,
-    inputs: Arc<[ExprInput]>,
-    participation: Option<alfars_expr::eval::Participation>,
-    returns: Vec<ColumnSlice>,
-    market: String,
-    data_version: DataVersion,
-    // A cache never leaves this evaluator: its immutable Panel, labels,
-    // missing planes and DataVersion supply the phase part of every key.
-    cache: RefCell<PanelCache>,
-    #[cfg(test)]
-    evaluations: Cell<u64>,
-    #[cfg(test)]
-    cache_hits: Cell<u64>,
+/// Checked-expression fitness and pairwise similarity evaluator port.
+pub trait CheckedFitnessEvaluator {
+    fn fitness(&self, expr: &CheckedExpr) -> Result<f64, MineError>;
+
+    fn fitness_batch(&self, exprs: &[CheckedExpr]) -> Result<Vec<f64>, MineError> {
+        exprs
+            .iter()
+            .map(|expression| self.fitness(expression))
+            .collect()
+    }
+
+    fn fitness_evidence(&self, expr: &CheckedExpr) -> Result<(f64, usize), MineError> {
+        let value = self.fitness(expr)?;
+        Ok((value, usize::from(value.is_finite())))
+    }
+
+    fn fitness_evidence_batch(
+        &self,
+        exprs: &[CheckedExpr],
+    ) -> Result<Vec<(f64, usize)>, MineError> {
+        exprs
+            .iter()
+            .map(|expression| self.fitness_evidence(expression))
+            .collect()
+    }
+
+    fn numeric_similarity(
+        &self,
+        _left: &CheckedExpr,
+        _right: &CheckedExpr,
+    ) -> Result<Option<f64>, MineError> {
+        Ok(None)
+    }
 }
 
 /// Physical evaluation counters are diagnostic; they never consume or refund
 /// the source's logical evaluation budget.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct PanelCacheStats {
     pub evaluated_panels: u64,
     pub cache_hits: u64,
@@ -70,8 +79,10 @@ struct PanelCache {
 impl PanelCache {
     fn new(max_bytes: u64, cells: usize) -> Result<Self, MineError> {
         let plane_bytes = Self::plane_bytes(cells)?;
+        let entry_size = u64::try_from(std::mem::size_of::<CacheEntry>())
+            .map_err(|_| MineError::BudgetExceeded)?;
         let minimum_entry = plane_bytes
-            .checked_add(std::mem::size_of::<CacheEntry>() as u64)
+            .checked_add(entry_size)
             .and_then(|bytes| bytes.checked_add(1))
             .ok_or(MineError::BudgetExceeded)?;
         let max_entries = usize::try_from((max_bytes / minimum_entry).min(32))
@@ -80,8 +91,9 @@ impl PanelCache {
         entries
             .try_reserve_exact(max_entries)
             .map_err(|_| MineError::BudgetExceeded)?;
-        let allocated_bytes = (entries.capacity() as u64)
-            .checked_mul(std::mem::size_of::<CacheEntry>() as u64)
+        let capacity = u64::try_from(entries.capacity()).map_err(|_| MineError::BudgetExceeded)?;
+        let allocated_bytes = capacity
+            .checked_mul(entry_size)
             .ok_or(MineError::BudgetExceeded)?;
         if allocated_bytes > max_bytes {
             return Err(MineError::BudgetExceeded);
@@ -95,10 +107,17 @@ impl PanelCache {
     }
 
     fn plane_bytes(cells: usize) -> Result<u64, MineError> {
-        (cells as u64)
-            .checked_mul(std::mem::size_of::<Option<f64>>() as u64)
+        let cells_u64 = u64::try_from(cells).map_err(|_| MineError::BudgetExceeded)?;
+        let option_size = u64::try_from(std::mem::size_of::<Option<f64>>())
+            .map_err(|_| MineError::BudgetExceeded)?;
+        let arc_overhead = u64::try_from(std::mem::size_of::<usize>())
+            .ok()
+            .and_then(|size| size.checked_mul(2))
+            .ok_or(MineError::BudgetExceeded)?;
+        cells_u64
+            .checked_mul(option_size)
             // Arc's strong/weak counts belong to the retained allocation.
-            .and_then(|bytes| bytes.checked_add(2 * std::mem::size_of::<usize>() as u64))
+            .and_then(|bytes| bytes.checked_add(arc_overhead))
             .ok_or(MineError::BudgetExceeded)
     }
 
@@ -114,10 +133,17 @@ impl PanelCache {
             return Ok(());
         }
         let plane_bytes = Self::plane_bytes(values.len())?;
+        let canonical_len =
+            u64::try_from(canonical.len()).map_err(|_| MineError::BudgetExceeded)?;
         let minimum_bytes = plane_bytes
-            .checked_add(canonical.len() as u64)
+            .checked_add(canonical_len)
             .ok_or(MineError::BudgetExceeded)?;
-        let entry_slots = (self.entries.capacity() * std::mem::size_of::<CacheEntry>()) as u64;
+        let entry_slots = self
+            .entries
+            .capacity()
+            .checked_mul(std::mem::size_of::<CacheEntry>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(MineError::BudgetExceeded)?;
         if minimum_bytes > self.max_bytes.saturating_sub(entry_slots) {
             return Ok(());
         }
@@ -125,8 +151,9 @@ impl PanelCache {
         key.try_reserve_exact(canonical.len())
             .map_err(|_| MineError::BudgetExceeded)?;
         key.push_str(canonical);
+        let key_cap = u64::try_from(key.capacity()).map_err(|_| MineError::BudgetExceeded)?;
         let bytes = plane_bytes
-            .checked_add(key.capacity() as u64)
+            .checked_add(key_cap)
             .ok_or(MineError::BudgetExceeded)?;
         if bytes > self.max_bytes.saturating_sub(entry_slots) {
             return Ok(());
@@ -135,9 +162,12 @@ impl PanelCache {
             || bytes > self.max_bytes.saturating_sub(self.allocated_bytes)
         {
             let removed = self.entries.remove(0);
-            self.allocated_bytes -= removed.bytes;
+            self.allocated_bytes = self.allocated_bytes.saturating_sub(removed.bytes);
         }
-        self.allocated_bytes += bytes;
+        self.allocated_bytes = self
+            .allocated_bytes
+            .checked_add(bytes)
+            .ok_or(MineError::BudgetExceeded)?;
         self.entries.push(CacheEntry {
             canonical: key,
             values,
@@ -147,12 +177,29 @@ impl PanelCache {
     }
 }
 
+/// Deterministic panel evaluator: `input` is the validated data `Panel`;
+/// `returns` carries the aligned return column per instrument.
+pub struct PanelFitnessEvaluator {
+    engine: EvalEngine,
+    operators: OperatorRegistry,
+    inputs: Arc<[ExprInput]>,
+    participation: Option<Participation>,
+    returns: Vec<ColumnSlice>,
+    market: String,
+    // A cache never leaves this evaluator: its immutable Panel, labels,
+    // and missing planes supply the phase part of every key.
+    cache: RefCell<PanelCache>,
+    evaluations: Cell<u64>,
+    cache_hits: Cell<u64>,
+}
+
 impl PanelFitnessEvaluator {
+    #[must_use]
     pub fn new(
         input: Panel,
         returns: Vec<ColumnSlice>,
         market: impl Into<String>,
-        data_version: DataVersion,
+        _data_version: DataVersion,
     ) -> Self {
         let operators = OperatorRegistry::platform();
         Self {
@@ -162,34 +209,19 @@ impl PanelFitnessEvaluator {
             participation: None,
             returns,
             market: market.into(),
-            data_version,
             cache: RefCell::new(PanelCache::default()),
-            #[cfg(test)]
             evaluations: Cell::new(0),
-            #[cfg(test)]
             cache_hits: Cell::new(0),
         }
     }
 
-    pub fn new_with_cache_budget(
-        input: Panel,
-        returns: Vec<ColumnSlice>,
-        market: impl Into<String>,
-        data_version: DataVersion,
-        max_cache_bytes: u64,
-    ) -> Result<Self, MineError> {
-        Self::new(input, returns, market, data_version).with_cache_budget(max_cache_bytes)
-    }
-
-    /// The private named study binds its immutable Data participation before
-    /// any expression or cache entry is constructed. Legacy callers remain raw.
-    #[cfg(test)]
+    /// Constructs a participation-masked panel evaluator with an explicit cache budget.
     pub fn new_with_participation(
         input: Panel,
         returns: Vec<ColumnSlice>,
         market: impl Into<String>,
         data_version: DataVersion,
-        participation: alfars_expr::eval::Participation,
+        participation: Participation,
         max_cache_bytes: u64,
     ) -> Result<Self, MineError> {
         if input.dates().is_empty()
@@ -221,30 +253,26 @@ impl PanelFitnessEvaluator {
     /// Reconfiguration drops the previous cache before allocating entry slots.
     pub fn with_cache_budget(mut self, max_cache_bytes: u64) -> Result<Self, MineError> {
         self.cache = RefCell::new(PanelCache::default());
-        let cells = self
-            .input()
+        let panel = self.input().ok_or(MineError::Internal)?;
+        let cells = panel
             .dates()
             .len()
-            .checked_mul(self.input().instruments().len())
+            .checked_mul(panel.instruments().len())
             .ok_or(MineError::BudgetExceeded)?;
         self.cache = RefCell::new(PanelCache::new(max_cache_bytes, cells)?);
-        #[cfg(test)]
-        {
-            self.evaluations.set(0);
-            self.cache_hits.set(0);
-        }
+        self.evaluations.set(0);
+        self.cache_hits.set(0);
         Ok(self)
     }
 
-    fn input(&self) -> &Panel {
-        // This carrier is constructed once by new and is never mutable.
-        match &self.inputs[0] {
-            ExprInput::Panel(panel) => panel,
-            _ => unreachable!("PanelFitnessEvaluator owns one scalar Panel"),
+    fn input(&self) -> Option<&Panel> {
+        match self.inputs.first() {
+            Some(ExprInput::Panel(panel)) => Some(panel),
+            _ => None,
         }
     }
 
-    #[cfg(test)]
+    #[must_use]
     pub fn cache_stats(&self) -> PanelCacheStats {
         let cache = self.cache.borrow();
         PanelCacheStats {
@@ -256,10 +284,6 @@ impl PanelFitnessEvaluator {
         }
     }
 
-    pub fn data_version(&self) -> &DataVersion {
-        &self.data_version
-    }
-
     fn return_column(slice: &ColumnSlice) -> Option<&Vec<f64>> {
         slice
             .columns
@@ -268,22 +292,7 @@ impl PanelFitnessEvaluator {
             .map(|(_, v)| v)
     }
 
-    fn score(&self, expr: &Expr) -> (f64, usize) {
-        let expression = match self.operators.check_expr(expr.clone()) {
-            Ok(expression) => expression,
-            Err(_) => return (f64::NAN, 0),
-        };
-        let request = match self.checked_request(&expression) {
-            Ok(request) => request,
-            Err(_) => return (f64::NAN, 0),
-        };
-        self.score_prepared(&request).unwrap_or((f64::NAN, 0))
-    }
-
-    fn checked_request(
-        &self,
-        expr: &alfars_expr::CheckedExpr,
-    ) -> Result<PreparedEvalRequest, MineError> {
+    fn checked_request(&self, expr: &CheckedExpr) -> Result<PreparedEvalRequest, MineError> {
         PreparedEvalRequest::new_shared(
             FactorId::unassigned(),
             expr.clone(),
@@ -298,9 +307,8 @@ impl PanelFitnessEvaluator {
 
     fn score_prepared(&self, request: &PreparedEvalRequest) -> Result<(f64, usize), MineError> {
         if self.cache.borrow().max_entries == 0 {
-            // The legacy zero-cache path keeps its original transient planes;
-            // sharing inputs must not require a larger legacy allocation cap.
-            #[cfg(test)]
+            // The zero-cache path keeps its original transient planes;
+            // sharing inputs must not require a larger allocation cap.
             self.evaluations
                 .set(self.evaluations.get().saturating_add(1));
             let Ok(value) = self.engine.evaluate_batch(request) else {
@@ -311,29 +319,33 @@ impl PanelFitnessEvaluator {
                 return Ok((f64::NAN, 0));
             };
             return Ok(self.score_cells(|cell| {
-                lagged.missing[cell]
-                    .is_none()
-                    .then_some(lagged.values[cell])
+                lagged
+                    .missing
+                    .get(cell)
+                    .is_some_and(Option::is_none)
+                    .then(|| lagged.values.get(cell).copied().flatten())
                     .flatten()
             }));
         }
-        let lagged = match self.lagged_values_prepared(request)? {
-            Some(values) => values,
-            None => return Ok((f64::NAN, 0)),
+        let Some(lagged) = self.lagged_values_prepared(request)? else {
+            return Ok((f64::NAN, 0));
         };
         Ok(self.score_cells(|cell| lagged.get(cell).copied().flatten()))
     }
 
     fn score_cells(&self, factor_at: impl Fn(usize) -> Option<f64>) -> (f64, usize) {
-        let rows = self.input().dates().len();
-        let instruments = self.input().instruments().len();
+        let Some(panel) = self.input() else {
+            return (f64::NAN, 0);
+        };
+        let rows = panel.dates().len();
+        let instruments = panel.instruments().len();
         if rows == 0
             || instruments == 0
             || self.returns.len() != instruments
             || self
                 .returns
                 .iter()
-                .any(|slice| slice.rows.as_slice() != self.input().dates())
+                .any(|slice| slice.rows.as_slice() != panel.dates())
         {
             return (f64::NAN, 0);
         }
@@ -366,15 +378,9 @@ impl PanelFitnessEvaluator {
         }
     }
 
-    fn lagged_values(&self, expr: &Expr) -> Option<Arc<[Option<f64>]>> {
-        let expression = self.operators.check_expr(expr.clone()).ok()?;
-        let request = self.checked_request(&expression).ok()?;
-        self.lagged_values_prepared(&request).ok().flatten()
-    }
-
     pub fn lagged_panel_values(
         &self,
-        expression: &alfars_expr::CheckedExpr,
+        expression: &CheckedExpr,
     ) -> Result<Option<Arc<[Option<f64>]>>, MineError> {
         self.lagged_values_prepared(&self.checked_request(expression)?)
     }
@@ -385,11 +391,9 @@ impl PanelFitnessEvaluator {
     ) -> Result<Option<Arc<[Option<f64>]>>, MineError> {
         let canonical = request.expression().canonical();
         if let Some(values) = self.cache.borrow().get(canonical) {
-            #[cfg(test)]
             self.cache_hits.set(self.cache_hits.get().saturating_add(1));
             return Ok(Some(values));
         }
-        #[cfg(test)]
         self.evaluations
             .set(self.evaluations.get().saturating_add(1));
         let Ok(value) = self.engine.evaluate_batch(request) else {
@@ -412,57 +416,32 @@ impl PanelFitnessEvaluator {
     }
 }
 
+/// Pairwise Pearson correlation over aligned optional lagged panel values.
+/// Delegates directly to clean core L2 `alfars_diag::pearson_corr_opt`.
+#[must_use]
 pub fn correlation(left: &[Option<f64>], right: &[Option<f64>]) -> Option<f64> {
     alfars_diag::pearson_corr_opt(left, right)
 }
 
-#[allow(deprecated)]
-impl FitnessEvaluator for PanelFitnessEvaluator {
-    fn fitness(&self, expr: &Expr) -> f64 {
-        self.score(expr).0
-    }
-
-    fn fitness_batch(&self, exprs: &[Expr]) -> Vec<f64> {
-        exprs
-            .iter()
-            .map(|expression| self.score(expression).0)
-            .collect()
-    }
-
-    fn fitness_evidence(&self, expr: &Expr) -> (f64, usize) {
-        self.score(expr)
-    }
-
-    fn fitness_evidence_batch(&self, exprs: &[Expr]) -> Vec<(f64, usize)> {
-        exprs.iter().map(|expr| self.score(expr)).collect()
-    }
-
-    fn numeric_similarity(&self, left: &Expr, right: &Expr) -> Option<f64> {
-        let left = self.lagged_values(left)?;
-        let right = self.lagged_values(right)?;
-        correlation(&left, &right)
-    }
-}
-
 impl CheckedFitnessEvaluator for PanelFitnessEvaluator {
-    fn fitness(&self, expr: &alfars_expr::CheckedExpr) -> Result<f64, MineError> {
+    fn fitness(&self, expr: &CheckedExpr) -> Result<f64, MineError> {
         Ok(self.score_prepared(&self.checked_request(expr)?)?.0)
     }
 
-    fn fitness_batch(&self, exprs: &[alfars_expr::CheckedExpr]) -> Result<Vec<f64>, MineError> {
+    fn fitness_batch(&self, exprs: &[CheckedExpr]) -> Result<Vec<f64>, MineError> {
         exprs
             .iter()
             .map(|expression| CheckedFitnessEvaluator::fitness(self, expression))
             .collect()
     }
 
-    fn fitness_evidence(&self, expr: &alfars_expr::CheckedExpr) -> Result<(f64, usize), MineError> {
+    fn fitness_evidence(&self, expr: &CheckedExpr) -> Result<(f64, usize), MineError> {
         self.score_prepared(&self.checked_request(expr)?)
     }
 
     fn fitness_evidence_batch(
         &self,
-        exprs: &[alfars_expr::CheckedExpr],
+        exprs: &[CheckedExpr],
     ) -> Result<Vec<(f64, usize)>, MineError> {
         exprs
             .iter()
@@ -472,8 +451,8 @@ impl CheckedFitnessEvaluator for PanelFitnessEvaluator {
 
     fn numeric_similarity(
         &self,
-        left: &alfars_expr::CheckedExpr,
-        right: &alfars_expr::CheckedExpr,
+        left: &CheckedExpr,
+        right: &CheckedExpr,
     ) -> Result<Option<f64>, MineError> {
         let left = self.lagged_panel_values(left)?;
         let right = self.lagged_panel_values(right)?;
@@ -488,12 +467,16 @@ impl CheckedFitnessEvaluator for PanelFitnessEvaluator {
 mod lane5_tests {
     use super::*;
     use alfars_core::ids::{DatasetHandle, InstrumentId, SchemaVersion, SourceId, StorageHandle};
-    use alfars_core::time::Frequency;
-    use alfars_core::time::{CalendarDay, CalendarFacts, CalendarKind, CalendarVersion};
-    use alfars_core::time::{Date, DateRange, Timestamp, TradingDate};
+    use alfars_core::time::{
+        CalendarDay, CalendarFacts, CalendarKind, CalendarVersion, Date, DateRange, Frequency,
+        Timestamp, TradingDate,
+    };
     use alfars_data::{
-        AssetClass, BoundCalendar, CaliberDecl, DatasetDescriptor, DatasetRegistry, DisclosureDecl,
-        FieldName, PanelCore, PanelInputLineage, PanelPriceBasis, PanelVersion, PitRule,
+        AssetClass, BarCompositionRule, BarEndpoint, BoundCalendar, CaliberDecl, CoverageDecl,
+        DataContract, DatasetDescriptor, DatasetRegistry, DayPriceKind, DisclosureDecl, FieldDType,
+        FieldName, FieldSpec, FrequencySource, LimitBenchmark, MissingDecl, PanelCore,
+        PanelInputLineage, PanelPriceBasis, PanelVersion, PitRule, Precision, PriceBasisDecl,
+        RoundMethod, RoundingRule, SupplyStatus, TimestampSemantics, TradePhase, ZoneBasis,
     };
 
     fn version() -> DataVersion {
@@ -503,6 +486,49 @@ mod lane5_tests {
             fingerprint: "panel-v1".into(),
             created_at: Timestamp::from_micros(0),
             supersedes: None,
+        }
+    }
+
+    fn minimal_daily_contract() -> DataContract {
+        DataContract {
+            fields: vec![FieldSpec {
+                name: FieldName::new("close"),
+                dtype: FieldDType::Price,
+                unit: "CNY".to_string(),
+                range: None,
+            }],
+            timestamp: TimestampSemantics {
+                zone: ZoneBasis::ExchangeLocal,
+                bar_endpoint: BarEndpoint::Close,
+                precision: Precision::Micro,
+            },
+            missing: MissingDecl {
+                three_state: true,
+                max_consecutive_missing: 3,
+                min_coverage: 0.9,
+            },
+            cross_rules: vec![],
+            bar_composition: BarCompositionRule {
+                default_components: vec![TradePhase::Continuous],
+                allow_auction: false,
+                allow_after_hours: false,
+                block_isolated: true,
+            },
+            frequency_source: FrequencySource::Direct,
+            coverage: CoverageDecl {
+                start: None,
+                end: None,
+                gaps: vec![],
+            },
+            rounding: RoundingRule {
+                method: RoundMethod::HalfUp,
+                digits: 2,
+            },
+            supply: SupplyStatus::Active,
+            price_basis: PriceBasisDecl {
+                day_price: DayPriceKind::Close,
+                limit_benchmark: LimitBenchmark::PrevClose,
+            },
         }
     }
 
@@ -553,7 +579,7 @@ mod lane5_tests {
                     name: format!("mine-regression-{}", offset + 1),
                     market: "CN".to_string(),
                     asset_class: AssetClass::Equity,
-                    contract: alfars_data::testkit::tick_contract(),
+                    contract: minimal_daily_contract(),
                     caliber: CaliberDecl {
                         entries: Vec::new(),
                     },
@@ -584,7 +610,7 @@ mod lane5_tests {
         };
         let calendar = BoundCalendar::try_new(
             "mine-regression-calendar".to_string(),
-            std::sync::Arc::new(CalendarFacts {
+            Arc::new(CalendarFacts {
                 kind: CalendarKind::Trading,
                 version: CalendarVersion::Official,
                 market: "CN".to_string(),
@@ -622,8 +648,9 @@ mod lane5_tests {
         let b = panel_slice(vec![10.0, 20.0, 30.0, 40.0], vec![0.05, 0.06, 0.07, 0.08]);
         let input =
             regression_input_panel(vec![vec![1.0, 2.0, 3.0, 4.0], vec![10.0, 20.0, 30.0, 40.0]]);
-        let evaluator = PanelFitnessEvaluator::new(input, vec![a, b], "CN", version());
-        assert_eq!(evaluator.data_version().fingerprint, "panel-v1");
+        let evaluator = PanelFitnessEvaluator::new(input, vec![a, b], "CN", version())
+            .with_cache_budget(65_536)
+            .unwrap();
         let expr =
             alfars_expr::parse_checked_expression("close", &OperatorRegistry::platform()).unwrap();
         let f = CheckedFitnessEvaluator::fitness(&evaluator, &expr).unwrap();
@@ -636,5 +663,9 @@ mod lane5_tests {
             CheckedFitnessEvaluator::fitness(&evaluator, &expr).unwrap(),
             CheckedFitnessEvaluator::fitness(&evaluator, &expr).unwrap()
         );
+        let stats = evaluator.cache_stats();
+        assert_eq!(stats.evaluated_panels, 1);
+        assert_eq!(stats.cache_hits, 2);
+        assert_eq!(stats.entries, 1);
     }
 }

@@ -46,14 +46,14 @@ lightgbm3 = ["alfars-strat"]
 lightgbm3-sys = ["alfars-strat"]
 clarabel = ["alfars-book"]
 amd = ["alfars-book"]
-cudarc = ["alfars-executor", "alfars-mine"]
+cudarc = ["alfars-executor"]
 lz4 = ["alfars-persistence"]
 rustix = ["alfars-persistence", "alfars-data"]
 cap-std = ["alfars-persistence", "alfars-data"]
 cap-fs-ext = ["alfars-persistence", "alfars-data"]
 windows-permissions = ["alfars-persistence"]
 winsafe = ["alfars-persistence", "alfars-distributed"]
-zeroize = ["alfars-persistence", "alfars-distributed", "alfars-mine"]
+zeroize = ["alfars-persistence", "alfars-distributed"]
 tracing-appender = ["alfars-cli"]
 time = ["alfars-cli"]
 
@@ -67,7 +67,6 @@ time = ["alfars-cli"]
     "alfars-executor",
     "alfars-expr",
     "alfars-lab",
-    "alfars-mine",
     "alfars-py",
 ]
 "alfars_persistence::legacy::research_transfer" = [
@@ -82,14 +81,12 @@ time = ["alfars-cli"]
 "alfars_expr::legacy::factor_warehouse" = [
     "alfars-distributed",
     "alfars-lab",
-    "alfars-mine",
     "alfars-warehouse",
 ]
 "alfars_expr::legacy::registry" = [
     "alfars",
     "alfars-distributed",
     "alfars-lab",
-    "alfars-mine",
     "alfars-py",
 ]
 "alfars_expr::legacy::qcut" = [
@@ -139,7 +136,6 @@ time = ["alfars-cli"]
 ]
 "alfars_diag::legacy::factor_evidence" = [
     "alfars-lab",
-    "alfars-mine",
     "alfars-py",
     "alfars-warehouse",
 ]
@@ -450,6 +446,7 @@ forbid_crates = [
     "crates/alfars-portfolio/src/lib.rs",
     "crates/alfars-diag/src/lib.rs",
     "crates/alfars-warehouse/src/lib.rs",
+    "crates/alfars-mine/src/lib.rs",
     "crates/alfars-lab/src/lib.rs",
     "crates/alfars-distributed/src/lib.rs",
     "crates/alfars-server/src/main.rs",
@@ -460,7 +457,6 @@ forbid_crates = [
 "crates/alfars-strat/src/lgbm/ffi.rs" = "FFI: LightGBM C-API bridge with RAII handles"
 "crates/alfars-py/src/arrow_bridge.rs" = "FFI: Arrow C Stream PyCapsule ABI ownership transfer"
 "crates/alfars-executor/src/gpu_t1.rs" = "GPU: CUDA kernel launch via cudarc (optional feature)"
-"crates/alfars-mine/src/gpu_similarity.rs" = "GPU: CUDA kernel launch via cudarc (optional feature)"
 
 [strict_lint_ratchet]
 required_lints = [
@@ -486,6 +482,7 @@ crates = [
     "crates/alfars-diag/src/lib.rs",
     "crates/alfars-audit/src/lib.rs",
     "crates/alfars-warehouse/src/lib.rs",
+    "crates/alfars-mine/src/lib.rs",
 ]
 
 [diff_guard]

@@ -642,7 +642,7 @@ impl NamedMineEconomicRecordV1 {
             }
         }
         let report = &projection.strict_report;
-        let cutoff_fingerprint = alfars_mine::source::simple_hash(&format!(
+        let cutoff_fingerprint = crate::mine_phase::simple_hash(&format!(
             "{:?}|{}",
             alfars_core::time::ResearchCutoff::at(alfars_core::time::Timestamp::from_micros(
                 economic.cutoff_micros,

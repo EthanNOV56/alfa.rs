@@ -1,9 +1,10 @@
 //! Fresh-process planning delegates physical acquisition to Data and keeps
 //! the established Mine participation/label assembly in the scheduler.
+use crate::mine_phase::MinePhaseInputRecord;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::ResearchCtx;
 use alfars_data::legacy::research::LegacyResearchEnvExt;
-use alfars_mine::{MinePhase, MinePhaseInputRecord, MineRunRequest};
+use alfars_mine::{MinePhase, MineRunRequest};
 
 use super::LabError;
 use super::scheduler::{
@@ -161,7 +162,7 @@ mod tests {
                     assert_eq!(actual.0.to_bits(), expected.0.to_bits());
                 }
             }
-            let restored = alfars_mine::MinePhaseInputRecord::decode_canonical(
+            let restored = crate::mine_phase::MinePhaseInputRecord::decode_canonical(
                 &captured.encode_canonical().unwrap(),
             )
             .unwrap();

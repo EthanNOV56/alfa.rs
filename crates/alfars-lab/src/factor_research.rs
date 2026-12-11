@@ -348,13 +348,6 @@ mod w3_anchor_tests {
     }
 
     #[test]
-    fn factor_warehouse_mine_evidence_candidate_join_exact() {
-        let source = include_str!("../mine/tests.rs");
-        assert!(source.contains("factor_warehouse_mine_evidence_candidate_join_exact"));
-        assert!(source.contains("require_mine_admission"));
-    }
-
-    #[test]
     fn factor_research_frozen_property_roster_rust_pyo3_stub_runtime_exact() {
         let manifest = [
             FrozenClass {
@@ -2076,7 +2069,7 @@ impl super::AlfarsLab {
         let research = self
             .research_ctx()
             .ok_or_else(|| profile_error("research cutoff absent"))?;
-        let cutoff = alfars_mine::source::simple_hash(&format!(
+        let cutoff = crate::mine_phase::simple_hash(&format!(
             "{:?}|{}",
             research.cutoff(),
             research.generation()

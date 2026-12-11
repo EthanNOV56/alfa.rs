@@ -18,6 +18,18 @@ pub struct SecretBytes {
 }
 
 impl SecretBytes {
+    /// Wraps an owned secret byte vector in a redacted, automatically zeroized
+    /// [`SecretBytes`] buffer.
+    ///
+    /// Ownership of `bytes` moves into `Zeroizing<Vec<u8>>` without copying or
+    /// reallocating; every byte in the backing buffer is scrubbed on drop.
+    #[must_use]
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            inner: Zeroizing::new(bytes),
+        }
+    }
+
     /// Borrows the secret payload bytes.
     pub fn as_slice(&self) -> &[u8] {
         self.inner.as_slice()
@@ -204,6 +216,21 @@ fn read_bounded_secret<R: Read>(
         out.extend_from_slice(&chunk[..n]);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod from_bytes_tests {
+    use super::SecretBytes;
+
+    #[test]
+    fn secret_bytes_from_bytes_preserves_slice_and_redacts_debug() {
+        let secret = SecretBytes::from_bytes(b"ephemeral-bearer-token".to_vec());
+        assert_eq!(secret.as_slice(), b"ephemeral-bearer-token");
+        assert_eq!(secret.as_ref(), b"ephemeral-bearer-token");
+        let debug = format!("{secret:?}");
+        assert_eq!(debug, "SecretBytes([REDACTED])");
+        assert!(!debug.contains("ephemeral"));
+    }
 }
 
 #[cfg(test)]

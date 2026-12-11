@@ -27,6 +27,7 @@ mod gates;
 pub mod live_predict;
 mod local_mine;
 mod local_mine_inputs;
+pub(crate) mod mine_phase;
 pub mod ml_bundle;
 mod ops;
 mod opt_run;
@@ -1376,12 +1377,14 @@ impl AlfarsLab {
             let checkpoint_key = scheduler::mine_input_checkpoint_key(&execution_instance_id);
             match checkpoints.load(&checkpoint_key) {
                 Ok(bytes) => {
-                    let checkpoint = alfars_mine::MineInputCheckpoint::decode_canonical(&bytes)
-                        .map_err(|error| {
-                            LabError::Internal(format!(
-                                "persisted running MineRun checkpoint is invalid: {error}"
-                            ))
-                        })?;
+                    let checkpoint = crate::mine_phase::MineInputCheckpoint::decode_canonical(
+                        &bytes,
+                    )
+                    .map_err(|error| {
+                        LabError::Internal(format!(
+                            "persisted running MineRun checkpoint is invalid: {error}"
+                        ))
+                    })?;
                     if checkpoint.execution_instance_id != execution_instance_id
                         || checkpoint.stored_graph_id != task_id.as_str()
                         || checkpoint.stored_node_task_id != node.spec.id.as_str()

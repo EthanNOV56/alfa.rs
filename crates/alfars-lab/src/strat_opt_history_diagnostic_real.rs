@@ -42,7 +42,7 @@ fn first_opt_return_history_real() -> Result<(), Box<dyn std::error::Error>> {
         serde_json::from_reader(BufReader::new(File::open(&plan_path).unwrap())).unwrap();
     let mut lab = lab(&root);
     let context = lab.research_ctx().unwrap();
-    let cutoff_fingerprint = alfars_mine::source::simple_hash(&format!(
+    let cutoff_fingerprint = crate::mine_phase::simple_hash(&format!(
         "{:?}|{}",
         context.cutoff(),
         context.generation()

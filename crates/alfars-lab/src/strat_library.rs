@@ -145,7 +145,7 @@ impl AlfarsLab {
         let research = self
             .research_ctx()
             .ok_or_else(|| invalid("research cutoff is required"))?;
-        let cutoff = alfars_mine::source::simple_hash(&format!(
+        let cutoff = crate::mine_phase::simple_hash(&format!(
             "{:?}|{}",
             research.cutoff(),
             research.generation()

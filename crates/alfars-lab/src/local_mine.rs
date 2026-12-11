@@ -11,11 +11,12 @@ use sha2::{Digest, Sha256};
 
 use super::factor_research::FactorBatchTestRequest;
 use super::{AlfarsLab, FactorResearchProfile, LabError};
+use crate::mine_phase::MinePhaseInputRecord;
 use alfars_core::time::{Frequency, Timestamp, TradingDate};
 use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::factor_coverage::DailyFactorCoverage;
 use alfars_mine::provider::{MineProviderProfileV2, ProviderCheckpointStore};
-use alfars_mine::{MinePhase, MinePhaseInputRecord, MineRunRequest, MineRunSourceDecl};
+use alfars_mine::{MinePhase, MineRunRequest, MineRunSourceDecl};
 use alfars_warehouse::BytesArtifactEncoder;
 use alfars_warehouse::{ArtifactWriteContext, FactorWarehouseStore, WarehouseForeignId};
 

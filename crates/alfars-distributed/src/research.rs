@@ -1437,6 +1437,44 @@ pub fn execute_cached_research_task(
             format!("Mine checkpoint encoding failed: {error:?}"),
         )
     })?;
+    if data.permitted_date_image_count() != 2 {
+        return Err(distributed_error(
+            DistributedResearchErrorCode::InvalidResult,
+            "distributed Mine task requires exactly two permitted date images",
+        ));
+    }
+    let to_portable = |role: alfars_data::legacy::research::MiningDateImageRole,
+                       window: alfars_core::time::DateRange|
+     -> Result<alfars_mine::PortableMiningPhase, LabError> {
+        let phase = data
+            .portable_phase(role, window, &payload.request.fields)
+            .map_err(|error| match error {
+                alfars_data::DataError::ResourceLimit { .. } => distributed_error(
+                    DistributedResearchErrorCode::ResourceLimit,
+                    format!("distributed Mine phase resource limit: {error}"),
+                ),
+                other => distributed_error(
+                    DistributedResearchErrorCode::InvalidResult,
+                    format!("distributed Mine phase extraction failed: {other}"),
+                ),
+            })?;
+        Ok(alfars_mine::PortableMiningPhase {
+            panel: phase.panel,
+            returns: phase.returns,
+            input_fingerprint: phase.input_fingerprint,
+            cutoff_micros: phase.cutoff_micros,
+            generation: phase.generation,
+            calendar_fingerprint: phase.calendar_fingerprint,
+        })
+    };
+    let train_phase = to_portable(
+        alfars_data::legacy::research::MiningDateImageRole::Train,
+        payload.request.train,
+    )?;
+    let validation_phase = to_portable(
+        alfars_data::legacy::research::MiningDateImageRole::Validation,
+        payload.request.validation,
+    )?;
     let record = if let Some(bytes) = prior_checkpoint {
         let restored =
             alfars_mine::DistributedMineCheckpoint::decode_canonical(bytes).map_err(|error| {
@@ -1445,9 +1483,14 @@ pub fn execute_cached_research_task(
                     format!("Mine checkpoint replay failed: {error:?}"),
                 )
             })?;
-        alfars_mine::MineEngine::resume_distributed_task(&payload, &restored, &data)
+        alfars_mine::MineEngine::resume_distributed_task(
+            &payload,
+            &restored,
+            train_phase,
+            validation_phase,
+        )
     } else {
-        alfars_mine::MineEngine::execute_distributed_task(&payload, &data)
+        alfars_mine::MineEngine::execute_distributed_task(&payload, train_phase, validation_phase)
     }
     .map_err(|error| {
         distributed_error(

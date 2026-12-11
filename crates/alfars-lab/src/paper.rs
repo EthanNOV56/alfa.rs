@@ -434,7 +434,7 @@ mod lane5_tests {
             "rebalance_dates": [1],
             "assets": [asset],
             "source": "test",
-            "weights_artifact": alfars_mine::source::simple_hash(&weights_json).to_string(),
+            "weights_artifact": crate::mine_phase::simple_hash(&weights_json).to_string(),
             "weights": [[0.5]],
         })
         .to_string();
@@ -453,7 +453,7 @@ mod lane5_tests {
         // mode; cr-046 lib wiring follows the same path).
         let rec = crate::records::PortfolioRecord {
             book_fingerprint: fp.clone(),
-            snapshot_hash: alfars_mine::source::simple_hash(&fp).to_string(),
+            snapshot_hash: crate::mine_phase::simple_hash(&fp).to_string(),
             format_version: "v1".into(),
             at: 0,
         };

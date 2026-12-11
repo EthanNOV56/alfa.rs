@@ -1,23 +1,34 @@
 //! Mine-owned semantic payloads for CR-092 distributed discovery.
 //!
-//! Lease, worker and transport carriers deliberately do not appear here.
+//! Lease, worker, transport, and legacy `alfars-data` carriers deliberately do
+//! not appear here (ADR-019 Legacy Exit #4).
 
+use alfars_core::time::Timestamp;
+use alfars_data::{ColumnSlice, Panel};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use super::{
-    MineEngine, MineError, MineRunRecord, MineRunRequest, MineRunSourceDecl, MineSourcePlanDecl,
-    PanelFitnessEvaluator, PerturbationDecl, ProvenanceLog, gp_execution_decl,
-    mine_task_allocation_plan, run_gp_search,
+use crate::error::MineError;
+use crate::evaluator::PanelFitnessEvaluator;
+use crate::gp::gp_execution_decl;
+use crate::grammar::{PerturbationDecl, ProvenanceLog, SourceKind};
+use crate::hash::{is_valid_digest, sha256_domain_json};
+use crate::records::{
+    MineRunRecord, MineRunRequest, MineRunSourceDecl, MineSourcePlanDecl, mine_task_allocation_plan,
 };
+use crate::search::run_gp_search;
 
 fn distributed_hash<T: Serialize>(domain: &[u8], value: &T) -> Result<String, MineError> {
-    let bytes = serde_json::to_vec(value).map_err(|_| MineError::Internal)?;
-    let mut hash = Sha256::new();
-    hash.update(domain);
-    hash.update((bytes.len() as u64).to_be_bytes());
-    hash.update(bytes);
-    Ok(format!("{:x}", hash.finalize()))
+    sha256_domain_json(domain, value).map_err(|_| MineError::Internal)
+}
+
+/// Clean, legacy-free phase input carrier for distributed worker discovery.
+pub struct PortableMiningPhase {
+    pub panel: Panel,
+    pub returns: Vec<ColumnSlice>,
+    pub input_fingerprint: String,
+    pub cutoff_micros: u64,
+    pub generation: u64,
+    pub calendar_fingerprint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,8 +70,8 @@ impl DistributedMineCheckpoint {
     pub fn encode_canonical(&self) -> Result<Vec<u8>, MineError> {
         if self.format_version != 1
             || self.sequence != 1
-            || self.task_fingerprint.len() != 64
-            || self.request_fingerprint.len() != 64
+            || !is_valid_digest(&self.task_fingerprint)
+            || !is_valid_digest(&self.request_fingerprint)
         {
             return Err(MineError::CheckpointInvalid);
         }
@@ -88,11 +99,7 @@ impl DistributedMineDiscoveryPayload {
             .map_err(|_| MineError::DistributedContractViolation)?;
         if self.format_version != 1
             || self.request.test.is_some()
-            || self.task_fingerprint.len() != 64
-            || !self
-                .task_fingerprint
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || !is_valid_digest(&self.task_fingerprint)
             || self.max_task_allocation_bytes == 0
             || self.request.max_task_allocation_bytes
                 > u64::try_from(self.max_task_allocation_bytes).unwrap_or(u64::MAX)
@@ -130,7 +137,7 @@ pub fn validate_distributed_mine_result(
     let MineSourcePlanDecl::Gp(plan) = &record.source_plan else {
         return Err(MineError::DistributedContractViolation);
     };
-    let cutoff = alfars_core::time::Timestamp::from_micros(record.cutoff_micros);
+    let cutoff = Timestamp::from_micros(record.cutoff_micros);
     let provenance_matches = record.provenance.entries.len() == record.candidates.len()
         && record
             .provenance
@@ -147,7 +154,7 @@ pub fn validate_distributed_mine_result(
         };
         candidate.generation < plan.max_generations
             && local_ordinal < plan.population_size
-            && candidate.provenance.source == super::SourceKind::Gp
+            && candidate.provenance.source == SourceKind::Gp
             && candidate.provenance.request_id
                 == format!(
                     "gp-{}-{}-{}",
@@ -155,7 +162,7 @@ pub fn validate_distributed_mine_result(
                 )
             && candidate.provenance.model_version.is_none()
             && candidate.provenance.prompt_hash.is_none()
-            && candidate.provenance.at == alfars_core::time::Timestamp::from_micros(0)
+            && candidate.provenance.at == Timestamp::from_micros(0)
     });
     if record.task_id != payload.task_fingerprint
         || record.request != payload.request
@@ -173,39 +180,23 @@ pub fn validate_distributed_mine_result(
     Ok(())
 }
 
+/// Stateless unit struct hosting distributed discovery execution entrypoints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MineEngine;
+
 impl MineEngine {
     pub fn execute_distributed_task(
         payload: &DistributedMineDiscoveryPayload,
-        data: &alfars_data::legacy::research::MiningTaskDataView,
+        train: PortableMiningPhase,
+        validation: PortableMiningPhase,
     ) -> Result<MineRunRecord, MineError> {
         payload.validate()?;
         mine_task_allocation_plan(&payload.request, None).map_err(|_| MineError::BudgetExceeded)?;
         if !matches!(payload.request.source, MineRunSourceDecl::Gp)
-            || data.permitted_date_image_count() != 2
-        {
-            return Err(MineError::DistributedContractViolation);
-        }
-        let train = data
-            .portable_phase(
-                alfars_data::legacy::research::MiningDateImageRole::Train,
-                payload.request.train,
-                &payload.request.fields,
-            )
-            .map_err(|error| match error {
-                alfars_data::DataError::ResourceLimit { .. } => MineError::BudgetExceeded,
-                _ => MineError::DistributedContractViolation,
-            })?;
-        let validation = data
-            .portable_phase(
-                alfars_data::legacy::research::MiningDateImageRole::Validation,
-                payload.request.validation,
-                &payload.request.fields,
-            )
-            .map_err(|error| match error {
-                alfars_data::DataError::ResourceLimit { .. } => MineError::BudgetExceeded,
-                _ => MineError::DistributedContractViolation,
-            })?;
-        if train.cutoff_micros != validation.cutoff_micros
+            || train.input_fingerprint.is_empty()
+            || validation.input_fingerprint.is_empty()
+            || train.calendar_fingerprint.is_empty()
+            || train.cutoff_micros != validation.cutoff_micros
             || train.generation != validation.generation
             || train.calendar_fingerprint != validation.calendar_fingerprint
         {
@@ -256,7 +247,7 @@ impl MineEngine {
                 &source_plan,
             ),
         )?;
-        let timestamp = alfars_core::time::Timestamp::from_micros(train.cutoff_micros);
+        let timestamp = Timestamp::from_micros(train.cutoff_micros);
         let provenance = search
             .candidates
             .iter()
@@ -324,11 +315,12 @@ impl MineEngine {
     pub fn resume_distributed_task(
         payload: &DistributedMineDiscoveryPayload,
         checkpoint: &DistributedMineCheckpoint,
-        data: &alfars_data::legacy::research::MiningTaskDataView,
+        train: PortableMiningPhase,
+        validation: PortableMiningPhase,
     ) -> Result<MineRunRecord, MineError> {
         if !checkpoint.matches(payload)? {
             return Err(MineError::CheckpointInvalid);
         }
-        Self::execute_distributed_task(payload, data)
+        Self::execute_distributed_task(payload, train, validation)
     }
 }

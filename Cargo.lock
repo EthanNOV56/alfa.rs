@@ -305,29 +305,17 @@ dependencies = [
 name = "alfars-mine"
 version = "0.5.0"
 dependencies = [
- "alfars-audit",
  "alfars-contracts",
  "alfars-core",
  "alfars-data",
  "alfars-diag",
  "alfars-expr",
  "alfars-persistence",
- "alfars-warehouse",
- "approx",
- "chrono",
- "cudarc",
- "ndarray",
- "proptest",
- "rand 0.8.7",
- "rayon",
  "reqwest",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
- "tokio",
  "toml",
- "zeroize",
 ]
 
 [[package]]

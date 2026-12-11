@@ -1,31 +1,58 @@
-//! Named, versioned provider requests for the durable local mining workflow.
-//!
-//! Legacy MineRun and external-source records remain unchanged. The workflow
-//! owns the source declaration; its MineRunRequest is only a scoring adapter.
+//! Named, versioned provider requests (v2 protocol) for the durable local mining
+//! workflow over TOML profiles, L1-secured `.env` credentials, and 3-state CAS
+//! checkpoints (`Running -> Received -> Completed`).
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
-
-use alfars_core::time::Timestamp;
 use alfars_expr::OperatorRegistry;
+use alfars_persistence::fs::credential::SecretBytes;
+use serde::{Deserialize, Serialize};
 
-use super::{
-    CandidateExpr, MineExternalCandidateDisposition, MineExternalCandidateEvidence, MineRunRequest,
-    MineRunSourceDecl, SourceKind, SourceProvenance, mine_task_allocation_plan,
+pub use crate::error::ProviderError;
+use crate::external::{
+    BoundedReadError, CredentialLoadError, MAX_ENV_BYTES, SYSTEM_PROMPT,
+    accepted_candidates_to_exprs, bearer_authorization_header, build_blocking_client,
+    decode_chat_completion, read_bounded, read_private_credential_file,
+    secret_from_printable_ascii,
+};
+use crate::grammar::{
+    CandidateExpr, MAX_MINE_EXPR_DEPTH, MineExternalCandidateDisposition, classify_candidate,
+};
+use crate::hash::{
+    format_date_range_iso, is_valid_digest, sha256_domain_bytes, sha256_domain_json,
+};
+use crate::records::{
+    MineExternalCandidateEvidence, MineRunRequest, MineRunSourceDecl, mine_task_allocation_plan,
 };
 
 const FORMAT: u16 = 2;
 const MAX_RESPONSE_BYTES: u64 = 1_048_576;
 const MAX_CONFIG_BYTES: usize = 4_194_304;
-const MAX_ENV_BYTES: usize = 1_048_576;
-const MAX_SECRET_BYTES: usize = 16_384;
 const MAX_CHECKPOINT_BYTES: usize = 16 * MAX_RESPONSE_BYTES as usize + 65_536;
+
+fn map_bounded_read_error(error: BoundedReadError) -> ProviderError {
+    match error {
+        BoundedReadError::Overflow => ProviderError::Resource("provider bounded read overflow"),
+        BoundedReadError::AllocFailed => {
+            ProviderError::Resource("provider bounded read allocation failed")
+        }
+        BoundedReadError::ReadFailed => {
+            ProviderError::Invalid("provider bounded input read failed")
+        }
+        BoundedReadError::ExceededCap => {
+            ProviderError::Resource("provider bounded input exceeds cap")
+        }
+    }
+}
+
+fn map_credential_error(error: CredentialLoadError) -> ProviderError {
+    match error {
+        CredentialLoadError::Resource(detail) => ProviderError::Resource(detail),
+        CredentialLoadError::Invalid(detail) => ProviderError::Invalid(detail),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MineProviderTransport {
@@ -95,54 +122,11 @@ struct ProviderConfigEntry {
     reasoning_effort: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProviderError {
-    Invalid(&'static str),
-    Resource(&'static str),
-    Credential {
-        profile: String,
-        variable: String,
-        detail: &'static str,
-    },
-    Persistence(String),
-    Ambiguous(String),
-}
-
-impl fmt::Display for ProviderError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid(message) | Self::Resource(message) => formatter.write_str(message),
-            Self::Credential {
-                profile,
-                variable,
-                detail,
-            } => {
-                write!(
-                    formatter,
-                    "provider {profile}, credential variable {variable}: {detail}"
-                )
-            }
-            Self::Persistence(message) => write!(formatter, "provider persistence: {message}"),
-            Self::Ambiguous(key) => {
-                write!(formatter, "provider request requires reconciliation: {key}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ProviderError {}
-
-impl ProviderError {
-    pub fn requires_reconciliation(&self) -> bool {
-        matches!(self, Self::Ambiguous(_))
-    }
-}
-
 impl MineProviderProfileV2 {
     pub fn from_config_file(path: &Path, name: &str) -> Result<Self, ProviderError> {
         let file = std::fs::File::open(path)
             .map_err(|_| ProviderError::Invalid("provider configuration cannot be opened"))?;
-        let bytes = read_bounded(file, MAX_CONFIG_BYTES)?;
+        let bytes = read_bounded(file, MAX_CONFIG_BYTES).map_err(map_bounded_read_error)?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| ProviderError::Invalid("provider configuration must be UTF-8"))?;
         Self::from_toml(text, name)
@@ -245,7 +229,7 @@ impl MineProviderProfileV2 {
 
     pub fn deterministic_fingerprint(&self) -> Result<String, ProviderError> {
         self.validate()?;
-        fingerprint_value("alfars.mine.provider-profile.v2\0", self)
+        fingerprint_value(b"alfars.mine.provider-profile.v2\0", self)
     }
 }
 
@@ -294,16 +278,22 @@ impl PreparedProviderRequestV2 {
         }
         Ok(format!(
             "mine.provider.v2.{}",
-            fingerprint_value("alfars.mine.provider-owner.v2\0", &(owner, &self.plan))?
+            fingerprint_value(b"alfars.mine.provider-owner.v2\0", &(owner, &self.plan))?
         ))
     }
 
+    #[must_use]
     pub fn planned_peak_bytes(&self) -> u64 {
         self.plan.planned_peak_bytes
     }
 
+    #[must_use]
     pub fn checkpoint_byte_cap(&self) -> u64 {
-        self.plan.profile.max_response_bytes * 16 + 65_536
+        self.plan
+            .profile
+            .max_response_bytes
+            .saturating_mul(16)
+            .saturating_add(65_536)
     }
 }
 
@@ -366,20 +356,12 @@ pub fn prepare_provider_request(
             "provider scoring adapter must be neutral and exclude holdout",
         ));
     }
-    let dates = |range: alfars_core::time::DateRange| {
-        let fmt = |d: alfars_core::time::Date| {
-            chrono::NaiveDate::try_from(d)
-                .map(|nd| nd.to_string())
-                .unwrap_or_else(|_| format!("day-{}", d.days()))
-        };
-        (fmt(range.start()), fmt(range.end()))
-    };
     let user = serde_json::to_string(&ProviderPrompt {
         objective: &request.objective,
         fields: &request.fields,
         operators: &request.operators,
-        train_window: dates(request.train),
-        validation_window: dates(request.validation),
+        train_window: format_date_range_iso(request.train),
+        validation_window: format_date_range_iso(request.validation),
         budget: request.budget,
         max_candidates: profile.max_candidates,
         instruction: &profile.request_template,
@@ -390,7 +372,7 @@ pub fn prepare_provider_request(
         messages: [
             ProviderMessage {
                 role: "system",
-                content: super::llm::SYSTEM_PROMPT,
+                content: SYSTEM_PROMPT,
             },
             ProviderMessage {
                 role: "user",
@@ -412,13 +394,17 @@ pub fn prepare_provider_request(
     let baseline = mine_task_allocation_plan(request, Some(body.len()))
         .map_err(|_| ProviderError::Resource("provider scoring allocation exceeds cap"))?
         .planned_peak_bytes;
+    let body_len = u64::try_from(body.len())
+        .map_err(|_| ProviderError::Resource("provider allocation accounting overflow"))?;
+    let max_env_u64 = u64::try_from(MAX_ENV_BYTES)
+        .map_err(|_| ProviderError::Resource("provider allocation accounting overflow"))?;
     // Covers raw bytes, JSON byte-array expansion, both CAS owners, decoded
     // text/candidates and replay comparison, including cap+1 read detection.
     let planned_peak_bytes = profile
         .max_response_bytes
         .checked_mul(48)
-        .and_then(|value| value.checked_add((body.len() as u64).checked_mul(8)?))
-        .and_then(|value| value.checked_add(262_144 + MAX_ENV_BYTES as u64))
+        .and_then(|value| value.checked_add(body_len.checked_mul(8)?))
+        .and_then(|value| value.checked_add(262_144u64.checked_add(max_env_u64)?))
         .and_then(|value| value.checked_add(baseline))
         .ok_or(ProviderError::Resource(
             "provider allocation accounting overflow",
@@ -428,6 +414,8 @@ pub fn prepare_provider_request(
             "provider response/checkpoint allocation exceeds cap",
         ));
     }
+    let request_body_fingerprint = sha256_domain_bytes(b"alfars.mine.provider-body.v2\0", &body)
+        .map_err(|_| ProviderError::Invalid("provider body fingerprint failed"))?;
     Ok(PreparedProviderRequestV2 {
         plan: MineProviderRequestPlanV2 {
             format_version: FORMAT,
@@ -437,53 +425,20 @@ pub fn prepare_provider_request(
                 .deterministic_fingerprint()
                 .map_err(|_| ProviderError::Invalid("provider request identity failed"))?,
             prompt_hash: fingerprint_value(
-                "alfars.mine.provider-prompt.v2\0",
-                &(super::llm::SYSTEM_PROMPT, user),
+                b"alfars.mine.provider-prompt.v2\0",
+                &(SYSTEM_PROMPT, user),
             )?,
-            request_body_fingerprint: fingerprint("alfars.mine.provider-body.v2\0", &body),
+            request_body_fingerprint,
             planned_peak_bytes,
         },
         body,
     })
 }
 
-pub struct ProviderSecret(Zeroizing<Vec<u8>>);
-
-impl fmt::Debug for ProviderSecret {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ProviderSecret([REDACTED])")
-    }
-}
-
-impl ProviderSecret {
-    fn from_value(value: &str) -> Result<Self, ProviderError> {
-        let value = value.trim();
-        if value.is_empty()
-            || value.len() > MAX_SECRET_BYTES
-            || !value.bytes().all(|byte| (b'!'..=b'~').contains(&byte))
-        {
-            return Err(ProviderError::Invalid(
-                "selected provider credential is empty, oversized or invalid",
-            ));
-        }
-        Ok(Self(Zeroizing::new(value.as_bytes().to_vec())))
-    }
-
-    fn authorization_header(&self) -> Result<reqwest::header::HeaderValue, ProviderError> {
-        let mut bytes = Zeroizing::new(Vec::with_capacity(self.0.len() + 7));
-        bytes.extend_from_slice(b"Bearer ");
-        bytes.extend_from_slice(&self.0);
-        let mut header = reqwest::header::HeaderValue::from_bytes(&bytes)
-            .map_err(|_| ProviderError::Invalid("provider credential is not header-safe"))?;
-        header.set_sensitive(true);
-        Ok(header)
-    }
-}
-
 fn load_credential(
     profile: &MineProviderProfileV2,
     env_file: Option<&Path>,
-) -> Result<ProviderSecret, ProviderError> {
+) -> Result<SecretBytes, ProviderError> {
     resolve_credential(profile, env_file).map_err(|error| match error {
         ProviderError::Invalid(detail) => ProviderError::Credential {
             profile: profile.name.clone(),
@@ -497,9 +452,15 @@ fn load_credential(
 fn resolve_credential(
     profile: &MineProviderProfileV2,
     env_file: Option<&Path>,
-) -> Result<ProviderSecret, ProviderError> {
+) -> Result<SecretBytes, ProviderError> {
     match std::env::var(&profile.api_key_env) {
-        Ok(value) => return ProviderSecret::from_value(&Zeroizing::new(value)),
+        Ok(value) => {
+            let owned = SecretBytes::from_bytes(value.into_bytes());
+            let text = std::str::from_utf8(owned.as_slice()).map_err(|_| {
+                ProviderError::Invalid("selected provider credential is not Unicode")
+            })?;
+            return secret_from_printable_ascii(text).map_err(map_credential_error);
+        }
         Err(std::env::VarError::NotUnicode(_)) => {
             return Err(ProviderError::Invalid(
                 "selected provider credential is not Unicode",
@@ -510,15 +471,13 @@ fn resolve_credential(
     let path = env_file.ok_or(ProviderError::Invalid(
         "selected provider credential is unavailable",
     ))?;
-    let file = std::fs::File::open(path)
-        .map_err(|_| ProviderError::Invalid("explicit provider dotenv file cannot be opened"))?;
-    let bytes = Zeroizing::new(read_bounded(file, MAX_ENV_BYTES)?);
-    let text = std::str::from_utf8(&bytes)
+    let bytes = read_private_credential_file(path, MAX_ENV_BYTES).map_err(map_credential_error)?;
+    let text = std::str::from_utf8(bytes.as_slice())
         .map_err(|_| ProviderError::Invalid("provider dotenv file must be UTF-8"))?;
     parse_literal_credential(text, &profile.api_key_env)
 }
 
-fn parse_literal_credential(text: &str, name: &str) -> Result<ProviderSecret, ProviderError> {
+fn parse_literal_credential(text: &str, name: &str) -> Result<SecretBytes, ProviderError> {
     let mut selected = None;
     for raw in text.lines() {
         let line = raw.trim();
@@ -564,44 +523,15 @@ fn parse_literal_credential(text: &str, name: &str) -> Result<ProviderSecret, Pr
                 .map(|(value, _)| value)
                 .unwrap_or(value)
         };
-        selected = Some(ProviderSecret::from_value(literal)?);
+        selected = Some(secret_from_printable_ascii(literal).map_err(map_credential_error)?);
     }
     selected.ok_or(ProviderError::Invalid(
         "selected provider credential is absent from dotenv file",
     ))
 }
 
-fn read_bounded(reader: impl Read, cap: usize) -> Result<Vec<u8>, ProviderError> {
-    let maximum = cap
-        .checked_add(1)
-        .ok_or(ProviderError::Resource("provider bounded read overflow"))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(maximum)
-        .map_err(|_| ProviderError::Resource("provider bounded read allocation failed"))?;
-    reader
-        .take(maximum as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ProviderError::Invalid("provider bounded input read failed"))?;
-    if bytes.len() > cap {
-        return Err(ProviderError::Resource(
-            "provider bounded input exceeds cap",
-        ));
-    }
-    Ok(bytes)
-}
-
-fn fingerprint(domain: &str, bytes: &[u8]) -> String {
-    let mut digest = Sha256::new();
-    digest.update(domain.as_bytes());
-    digest.update((bytes.len() as u64).to_be_bytes());
-    digest.update(bytes);
-    format!("{:x}", digest.finalize())
-}
-
-fn fingerprint_value(domain: &str, value: &impl Serialize) -> Result<String, ProviderError> {
-    serde_json::to_vec(value)
-        .map(|bytes| fingerprint(domain, &bytes))
+fn fingerprint_value(domain: &[u8], value: &impl Serialize) -> Result<String, ProviderError> {
+    sha256_domain_json(domain, value)
         .map_err(|_| ProviderError::Invalid("provider owner serialization failed"))
 }
 
@@ -624,16 +554,16 @@ pub struct ProviderResponseV2 {
 
 impl ProviderResponseV2 {
     pub fn deterministic_fingerprint(&self) -> Result<String, ProviderError> {
-        fingerprint_value("alfars.mine.provider-response.v2\0", self)
+        fingerprint_value(b"alfars.mine.provider-response.v2\0", self)
     }
 }
 
-pub trait ProviderWire: Send + Sync {
+trait ProviderWire: Send + Sync {
     fn send_once(
         &self,
         profile: &MineProviderProfileV2,
         body: &[u8],
-        secret: &ProviderSecret,
+        secret: &SecretBytes,
     ) -> Result<ProviderResponseV2, ProviderError>;
 }
 
@@ -644,34 +574,32 @@ impl ProviderWire for ReqwestProviderWire {
         &self,
         profile: &MineProviderProfileV2,
         body: &[u8],
-        secret: &ProviderSecret,
+        secret: &SecretBytes,
     ) -> Result<ProviderResponseV2, ProviderError> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_micros(profile.timeout_micros))
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
+        let client = build_blocking_client(profile.timeout_micros)
             .map_err(|_| ProviderError::Invalid("provider HTTP client construction failed"))?;
+        let auth = bearer_authorization_header(secret).map_err(map_credential_error)?;
         let mut response = client
             .post(&profile.endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(
-                reqwest::header::AUTHORIZATION,
-                secret.authorization_header()?,
-            )
+            .header(reqwest::header::AUTHORIZATION, auth)
             .body(body.to_vec())
             .send()
             .map_err(|_| ProviderError::Invalid("provider HTTP outcome is unavailable"))?;
         let status = response.status().as_u16();
         let expected_length = response.content_length();
-        let cap = profile.max_response_bytes as usize;
+        let cap = usize::try_from(profile.max_response_bytes)
+            .map_err(|_| ProviderError::Resource("provider response cap overflow"))?;
+        let probe_cap = cap
+            .checked_add(1)
+            .ok_or(ProviderError::Resource("provider response cap overflow"))?;
         let mut bytes = Vec::new();
         bytes
-            .try_reserve_exact(cap + 1)
+            .try_reserve_exact(probe_cap)
             .map_err(|_| ProviderError::Resource("provider response allocation failed"))?;
         let mut buffer = [0u8; 8192];
         let mut body_complete = loop {
-            let remaining = cap + 1 - bytes.len();
+            let remaining = probe_cap - bytes.len();
             if remaining == 0 {
                 break false;
             }
@@ -682,7 +610,9 @@ impl ProviderWire for ReqwestProviderWire {
                 Err(_) => break false,
             }
         };
-        if bytes.len() > cap || expected_length.is_some_and(|length| length != bytes.len() as u64) {
+        let actual_len = u64::try_from(bytes.len())
+            .map_err(|_| ProviderError::Resource("provider response length overflow"))?;
+        if bytes.len() > cap || expected_length.is_some_and(|length| length != actual_len) {
             bytes.truncate(cap);
             body_complete = false;
         }
@@ -736,22 +666,29 @@ impl ProviderSourceBatchV2 {
     fn seal(mut self) -> Result<Self, ProviderError> {
         self.deterministic_fingerprint.clear();
         self.deterministic_fingerprint =
-            fingerprint_value("alfars.mine.provider-source.v2\0", &self)?;
+            fingerprint_value(b"alfars.mine.provider-source.v2\0", &self)?;
         self.validate()?;
         Ok(self)
     }
 
     pub fn validate(&self) -> Result<(), ProviderError> {
-        let accepted = self
-            .candidates
-            .iter()
-            .filter(|row| {
-                matches!(
-                    row.disposition,
-                    MineExternalCandidateDisposition::Accepted { .. }
-                )
-            })
-            .count() as u64;
+        let total = u64::try_from(self.candidates.len())
+            .map_err(|_| ProviderError::Invalid("invalid provider source owner"))?;
+        let accepted = u64::try_from(
+            self.candidates
+                .iter()
+                .filter(|row| {
+                    matches!(
+                        row.disposition,
+                        MineExternalCandidateDisposition::Accepted { .. }
+                    )
+                })
+                .count(),
+        )
+        .map_err(|_| ProviderError::Invalid("invalid provider source owner"))?;
+        let expected_rejected = total
+            .checked_sub(accepted)
+            .ok_or(ProviderError::Invalid("invalid provider source owner"))?;
         let mut unsigned = self.clone();
         unsigned.deterministic_fingerprint.clear();
         if self.format_version != FORMAT
@@ -761,17 +698,30 @@ impl ProviderSourceBatchV2 {
             || self.returned_model != self.expected_returned_model
             || !bounded_text(&self.provider_response_id, 4096)
             || self.finish_reason != "stop"
-            || [&self.request_fingerprint, &self.profile_fingerprint, &self.prompt_hash,
-                &self.request_body_fingerprint, &self.response_fingerprint].iter().any(|value| !is_digest(value))
+            || [
+                &self.request_fingerprint,
+                &self.profile_fingerprint,
+                &self.prompt_hash,
+                &self.request_body_fingerprint,
+                &self.response_fingerprint,
+            ]
+            .iter()
+            .any(|value| !is_valid_digest(value))
             || self.candidates.is_empty()
             || self.candidates.len() > 16
             || self.candidates.iter().enumerate().any(|(ordinal, row)| {
-                row.ordinal != ordinal as u64
-                    || matches!(&row.disposition, MineExternalCandidateDisposition::Accepted { canonical_expression } if canonical_expression.is_empty() || row.expression.trim().is_empty())
+                u64::try_from(ordinal).ok() != Some(row.ordinal)
+                    || matches!(
+                        &row.disposition,
+                        MineExternalCandidateDisposition::Accepted {
+                            canonical_expression
+                        } if canonical_expression.is_empty() || row.expression.trim().is_empty()
+                    )
             })
             || self.accepted_count != accepted
-            || self.rejected_count != self.candidates.len() as u64 - accepted
-            || self.deterministic_fingerprint != fingerprint_value("alfars.mine.provider-source.v2\0", &unsigned)?
+            || self.rejected_count != expected_rejected
+            || self.deterministic_fingerprint
+                != fingerprint_value(b"alfars.mine.provider-source.v2\0", &unsigned)?
         {
             return Err(ProviderError::Invalid("invalid provider source owner"));
         }
@@ -821,7 +771,7 @@ impl ProviderRequestCheckpointV2 {
     fn seal(mut self) -> Result<Self, ProviderError> {
         self.deterministic_fingerprint.clear();
         self.deterministic_fingerprint =
-            fingerprint_value("alfars.mine.provider-checkpoint.v2\0", &self)?;
+            fingerprint_value(b"alfars.mine.provider-checkpoint.v2\0", &self)?;
         self.validate()?;
         Ok(self)
     }
@@ -830,7 +780,8 @@ impl ProviderRequestCheckpointV2 {
         self.plan.profile.validate()?;
         let response_valid = self.response.as_ref().is_some_and(|response| {
             (100..=599).contains(&response.status)
-                && response.body.len() as u64 <= self.plan.profile.max_response_bytes
+                && u64::try_from(response.body.len())
+                    .is_ok_and(|len| len <= self.plan.profile.max_response_bytes)
         });
         let state_valid = match &self.state {
             ProviderRequestStateV2::Running => self.response.is_none(),
@@ -866,11 +817,11 @@ impl ProviderRequestCheckpointV2 {
                 &self.plan.request_body_fingerprint,
             ]
             .iter()
-            .any(|value| !is_digest(value))
+            .any(|value| !is_valid_digest(value))
             || self.plan.planned_peak_bytes == 0
             || !state_valid
             || self.deterministic_fingerprint
-                != fingerprint_value("alfars.mine.provider-checkpoint.v2\0", &unsigned)?
+                != fingerprint_value(b"alfars.mine.provider-checkpoint.v2\0", &unsigned)?
         {
             return Err(ProviderError::Invalid("invalid provider checkpoint owner"));
         }
@@ -881,7 +832,15 @@ impl ProviderRequestCheckpointV2 {
         self.validate()?;
         let bytes = serde_json::to_vec(self)
             .map_err(|_| ProviderError::Invalid("provider checkpoint encoding failed"))?;
-        if bytes.len() as u64 > self.plan.profile.max_response_bytes * 16 + 65_536 {
+        let byte_len = u64::try_from(bytes.len())
+            .map_err(|_| ProviderError::Resource("provider checkpoint exceeds bound"))?;
+        let bound = self
+            .plan
+            .profile
+            .max_response_bytes
+            .saturating_mul(16)
+            .saturating_add(65_536);
+        if byte_len > bound {
             return Err(ProviderError::Resource("provider checkpoint exceeds bound"));
         }
         Ok(bytes)
@@ -902,54 +861,15 @@ impl ProviderRequestCheckpointV2 {
     }
 }
 
-fn is_digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-#[derive(Deserialize)]
-struct ProviderChatResponse {
-    id: String,
-    model: String,
-    choices: Vec<ProviderChatChoice>,
-    usage: Option<ProviderTokenUsageV2>,
-}
-
-#[derive(Deserialize)]
-struct ProviderChatChoice {
-    finish_reason: String,
-    message: ProviderChatMessage,
-}
-
-#[derive(Deserialize)]
-struct ProviderChatMessage {
-    content: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProviderCandidateEnvelope {
-    candidates: Vec<ProviderRawCandidate>,
-    error: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProviderRawCandidate {
-    expression: String,
-    rationale: Option<String>,
-}
-
 fn decode_provider_source(
     response: &ProviderResponseV2,
     request: &MineRunRequest,
     prepared: &PreparedProviderRequestV2,
 ) -> Result<ProviderSourceBatchV2, ProviderError> {
-    if response.body.len() as u64 > prepared.plan.profile.max_response_bytes
-        || !response.body_complete
-    {
+    let body_len = u64::try_from(response.body.len()).map_err(|_| {
+        ProviderError::Resource("provider response body is incomplete or exceeds cap")
+    })?;
+    if body_len > prepared.plan.profile.max_response_bytes || !response.body_complete {
         return Err(ProviderError::Resource(
             "provider response body is incomplete or exceeds cap",
         ));
@@ -959,48 +879,51 @@ fn decode_provider_source(
             "provider returned non-success HTTP status",
         ));
     }
-    let outer: ProviderChatResponse = serde_json::from_slice(&response.body)
-        .map_err(|_| ProviderError::Invalid("provider response JSON or token usage is invalid"))?;
-    if !bounded_text(&outer.id, 4096)
-        || outer.model != prepared.plan.profile.expected_returned_model
-        || outer.choices.len() != 1
-        || outer.choices[0].finish_reason != "stop"
-    {
-        return Err(ProviderError::Invalid(
-            "provider response model, identity or finish contract mismatch",
-        ));
-    }
-    let inner: ProviderCandidateEnvelope = serde_json::from_str(&outer.choices[0].message.content)
-        .map_err(|_| ProviderError::Invalid("provider candidate JSON is invalid"))?;
-    if inner.error.is_some()
-        || inner.candidates.is_empty()
-        || inner.candidates.len() as u64 > prepared.plan.profile.max_candidates
-    {
-        return Err(ProviderError::Invalid(
-            "provider candidate envelope violates bounds",
-        ));
-    }
+    let decoded = decode_chat_completion::<ProviderTokenUsageV2>(
+        &response.body,
+        &prepared.plan.profile.expected_returned_model,
+        prepared.plan.profile.max_candidates,
+        true,
+    )
+    .map_err(ProviderError::Invalid)?;
     let registry = OperatorRegistry::platform();
-    let candidates = inner
-        .candidates
-        .into_iter()
-        .enumerate()
-        .map(|(ordinal, candidate)| MineExternalCandidateEvidence {
-            ordinal: ordinal as u64,
-            disposition: super::llm::classify_candidate(&candidate.expression, request, &registry),
+    let mut candidates = Vec::new();
+    candidates
+        .try_reserve_exact(decoded.candidates.len())
+        .map_err(|_| ProviderError::Resource("provider candidate allocation failed"))?;
+    for (ordinal, candidate) in decoded.candidates.into_iter().enumerate() {
+        let ordinal_u64 = u64::try_from(ordinal)
+            .map_err(|_| ProviderError::Resource("provider candidate ordinal overflow"))?;
+        candidates.push(MineExternalCandidateEvidence {
+            ordinal: ordinal_u64,
+            disposition: classify_candidate(
+                &candidate.expression,
+                &request.operators,
+                &request.fields,
+                MAX_MINE_EXPR_DEPTH,
+                &registry,
+            ),
             expression: candidate.expression,
             rationale: candidate.rationale,
-        })
-        .collect::<Vec<_>>();
-    let accepted_count = candidates
-        .iter()
-        .filter(|row| {
-            matches!(
-                row.disposition,
-                MineExternalCandidateDisposition::Accepted { .. }
-            )
-        })
-        .count() as u64;
+        });
+    }
+    let total = u64::try_from(candidates.len())
+        .map_err(|_| ProviderError::Resource("provider candidate count overflow"))?;
+    let accepted_count = u64::try_from(
+        candidates
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.disposition,
+                    MineExternalCandidateDisposition::Accepted { .. }
+                )
+            })
+            .count(),
+    )
+    .map_err(|_| ProviderError::Resource("provider accepted count overflow"))?;
+    let rejected_count = total
+        .checked_sub(accepted_count)
+        .ok_or(ProviderError::Invalid("invalid provider source owner"))?;
     ProviderSourceBatchV2 {
         format_version: FORMAT,
         request_fingerprint: prepared.plan.request_fingerprint.clone(),
@@ -1008,14 +931,14 @@ fn decode_provider_source(
         provider: prepared.plan.profile.name.clone(),
         requested_model: prepared.plan.profile.model.clone(),
         expected_returned_model: prepared.plan.profile.expected_returned_model.clone(),
-        returned_model: outer.model,
-        provider_response_id: outer.id,
-        finish_reason: outer.choices[0].finish_reason.clone(),
+        returned_model: decoded.model,
+        provider_response_id: decoded.id,
+        finish_reason: decoded.finish_reason,
         prompt_hash: prepared.plan.prompt_hash.clone(),
         request_body_fingerprint: prepared.plan.request_body_fingerprint.clone(),
         response_fingerprint: response.deterministic_fingerprint()?,
-        usage: outer.usage,
-        rejected_count: candidates.len() as u64 - accepted_count,
+        usage: decoded.usage,
+        rejected_count,
         accepted_count,
         candidates,
         deterministic_fingerprint: String::new(),
@@ -1023,25 +946,14 @@ fn decode_provider_source(
     .seal()
 }
 
+#[must_use]
 pub fn accepted_provider_candidates(source: &ProviderSourceBatchV2) -> Vec<CandidateExpr> {
-    source
-        .candidates
-        .iter()
-        .filter_map(|row| match &row.disposition {
-            MineExternalCandidateDisposition::Accepted { .. } => Some(CandidateExpr {
-                expression: row.expression.clone(),
-                provenance: SourceProvenance {
-                    source: SourceKind::ExternalModel,
-                    request_id: source.provider_response_id.clone(),
-                    model_version: Some(source.returned_model.clone()),
-                    prompt_hash: Some(source.prompt_hash.clone()),
-                    at: Timestamp::from_micros(0),
-                },
-                metadata: vec![("source_ordinal".into(), row.ordinal.to_string())],
-            }),
-            MineExternalCandidateDisposition::Rejected { .. } => None,
-        })
-        .collect()
+    accepted_candidates_to_exprs(
+        &source.candidates,
+        &source.provider_response_id,
+        &source.returned_model,
+        &source.prompt_hash,
+    )
 }
 
 pub fn complete_provider_request(
@@ -1061,7 +973,7 @@ pub fn complete_provider_request(
     )
 }
 
-pub fn complete_provider_request_with_wire(
+fn complete_provider_request_with_wire(
     store: &dyn ProviderCheckpointStore,
     owner: &str,
     request: &MineRunRequest,
@@ -1134,7 +1046,9 @@ fn observe_provider_checkpoint(
     prepared: &PreparedProviderRequestV2,
     bytes: &[u8],
 ) -> Result<ProviderSourceBatchV2, ProviderError> {
-    if bytes.len() as u64 > prepared.checkpoint_byte_cap() {
+    let byte_len = u64::try_from(bytes.len())
+        .map_err(|_| ProviderError::Resource("provider checkpoint exceeds declared bound"))?;
+    if byte_len > prepared.checkpoint_byte_cap() {
         return Err(ProviderError::Resource(
             "provider checkpoint exceeds declared bound",
         ));
@@ -1145,51 +1059,49 @@ fn observe_provider_checkpoint(
             "provider checkpoint execution owner mismatch",
         ));
     }
-    if checkpoint.state == ProviderRequestStateV2::Running {
-        return Err(ProviderError::Ambiguous(key.into()));
-    }
+    let existing_completed = match &checkpoint.state {
+        ProviderRequestStateV2::Running => {
+            return Err(ProviderError::Ambiguous(key.into()));
+        }
+        ProviderRequestStateV2::Received => None,
+        ProviderRequestStateV2::Completed { source_batch } => Some(source_batch.as_ref()),
+    };
     let response = checkpoint
         .response
         .as_ref()
         .ok_or(ProviderError::Invalid("provider receipt has no response"))?;
     let source = decode_provider_source(response, request, prepared)?;
-    match &checkpoint.state {
-        ProviderRequestStateV2::Completed { source_batch } => {
-            if **source_batch != source {
-                return Err(ProviderError::Invalid(
-                    "provider completed source differs from retained response",
+    if let Some(source_batch) = existing_completed {
+        if *source_batch != source {
+            return Err(ProviderError::Invalid(
+                "provider completed source differs from retained response",
+            ));
+        }
+    } else {
+        let completed = ProviderRequestCheckpointV2 {
+            state: ProviderRequestStateV2::Completed {
+                source_batch: Box::new(source.clone()),
+            },
+            deterministic_fingerprint: String::new(),
+            ..checkpoint
+        }
+        .seal()?;
+        let completed_bytes = completed.encode_canonical()?;
+        if !store
+            .compare_exchange(key, bytes, &completed_bytes)
+            .map_err(ProviderError::Persistence)?
+        {
+            // A concurrent owner may have completed the identical receipt.
+            if store
+                .load(key)
+                .map_err(ProviderError::Persistence)?
+                .as_deref()
+                != Some(completed_bytes.as_slice())
+            {
+                return Err(ProviderError::Persistence(
+                    "provider completion compare-exchange failed".into(),
                 ));
             }
-        }
-        ProviderRequestStateV2::Received => {
-            let completed = ProviderRequestCheckpointV2 {
-                state: ProviderRequestStateV2::Completed {
-                    source_batch: Box::new(source.clone()),
-                },
-                deterministic_fingerprint: String::new(),
-                ..checkpoint
-            }
-            .seal()?;
-            let completed_bytes = completed.encode_canonical()?;
-            if !store
-                .compare_exchange(key, bytes, &completed_bytes)
-                .map_err(ProviderError::Persistence)?
-            {
-                // A concurrent owner may have completed the identical receipt.
-                if store
-                    .load(key)
-                    .map_err(ProviderError::Persistence)?
-                    .as_deref()
-                    != Some(completed_bytes.as_slice())
-                {
-                    return Err(ProviderError::Persistence(
-                        "provider completion compare-exchange failed".into(),
-                    ));
-                }
-            }
-        }
-        ProviderRequestStateV2::Running => {
-            unreachable!("Running was rejected before response parsing")
         }
     }
     if source.accepted_count == 0 {
@@ -1201,5 +1113,673 @@ fn observe_provider_checkpoint(
 }
 
 #[cfg(test)]
-#[path = "provider_tests.rs"]
-mod tests;
+mod tests {
+    //! Configuration/control-plane regression anchors. No test fabricates market
+    //! observations or provider completions. Response tests require a live capture.
+
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use alfars_core::time::{Date, DateRange};
+
+    const DEEPSEEK_CONFIG: &str = r#"
+[mine.providers.deepseek]
+transport = "deepseek_json"
+endpoint = "https://api.deepseek.com/chat/completions"
+model = "deepseek-flash"
+expected_returned_model = "deepseek-flash"
+api_key_env = "DEEPSEEK_API_KEY"
+request_template = "Return distinct daily equity factor expressions as JSON using only the supplied fields and operators."
+max_candidates = 4
+timeout_micros = 60000000
+temperature = 0.0
+max_tokens = 2048
+max_response_bytes = 1048576
+max_requests = 1
+thinking = "disabled"
+"#;
+
+    fn write_private_env_file(path: &Path, contents: &str) {
+        std::fs::write(path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    /// The declaration of the retained 2024-06-12..19 real-lake case. This test
+    /// does not load, create, replace, or score any market observations.
+    fn retained_declaration() -> MineRunRequest {
+        let mut universe = ["000001.SZ", "000002.SZ"]
+            .iter()
+            .map(|symbol| alfars_data::storage::sources::stable_instrument_id(symbol).as_u64())
+            .collect::<Vec<_>>();
+        universe.sort_unstable();
+        MineRunRequest {
+            objective: "rank_ic".into(),
+            universe,
+            operators: vec!["add".into(), "sub".into(), "mul".into()],
+            fields: vec!["close".into(), "prev_close".into(), "volume".into()],
+            train: DateRange::new(
+                Date::from_civil(2024, 6, 12).unwrap(),
+                Date::from_civil(2024, 6, 14).unwrap(),
+            )
+            .unwrap(),
+            validation: DateRange::new(
+                Date::from_civil(2024, 6, 17).unwrap(),
+                Date::from_civil(2024, 6, 19).unwrap(),
+            )
+            .unwrap(),
+            test: None,
+            budget: 8,
+            max_task_allocation_bytes: 256 << 20,
+            source: MineRunSourceDecl::Gp,
+        }
+    }
+
+    #[derive(Default)]
+    struct TestCheckpointStore(Mutex<BTreeMap<String, Vec<u8>>>);
+
+    impl ProviderCheckpointStore for TestCheckpointStore {
+        fn load(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.0.lock().unwrap().get(key).cloned())
+        }
+        fn insert_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool, String> {
+            let mut values = self.0.lock().unwrap();
+            if values.contains_key(key) {
+                return Ok(false);
+            }
+            values.insert(key.into(), bytes.to_vec());
+            Ok(true)
+        }
+        fn compare_exchange(
+            &self,
+            key: &str,
+            expected: &[u8],
+            next: &[u8],
+        ) -> Result<bool, String> {
+            let mut values = self.0.lock().unwrap();
+            if values.get(key).map(Vec::as_slice) != Some(expected) {
+                return Ok(false);
+            }
+            values.insert(key.into(), next.to_vec());
+            Ok(true)
+        }
+    }
+
+    struct NoSend(AtomicUsize);
+
+    impl ProviderWire for NoSend {
+        fn send_once(
+            &self,
+            _: &MineProviderProfileV2,
+            _: &[u8],
+            _: &SecretBytes,
+        ) -> Result<ProviderResponseV2, ProviderError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(ProviderError::Invalid(
+                "replay must never call the provider wire",
+            ))
+        }
+    }
+
+    #[test]
+    fn local_mine_provider_profile_identity() {
+        let original = MineProviderProfileV2::from_toml(DEEPSEEK_CONFIG, "deepseek").unwrap();
+        let request = retained_declaration();
+        let prepared = prepare_provider_request(&request, &original).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&prepared.body).unwrap();
+        assert_eq!(body["model"], "deepseek-flash");
+        assert_eq!(body["response_format"]["type"], "json_object");
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert_eq!(body["stream"], false);
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(
+            !String::from_utf8(prepared.body.clone())
+                .unwrap()
+                .contains("holdout")
+        );
+        assert!(
+            !String::from_utf8(prepared.body.clone())
+                .unwrap()
+                .contains("DEEPSEEK_API_KEY")
+        );
+
+        let alternate_text = DEEPSEEK_CONFIG
+            .replace("providers.deepseek", "providers.deepseek_pro")
+            .replace("deepseek-flash", "deepseek-v4-pro");
+        let multiple = format!("{DEEPSEEK_CONFIG}\n{alternate_text}");
+        let alternate = MineProviderProfileV2::from_toml(&multiple, "deepseek_pro").unwrap();
+        assert_ne!(
+            original.deterministic_fingerprint().unwrap(),
+            alternate.deterministic_fingerprint().unwrap()
+        );
+        assert_eq!(
+            prepared.plan.profile, original,
+            "editing/selecting another profile cannot change a frozen declaration"
+        );
+        assert!(MineProviderProfileV2::from_toml(&multiple, "missing").is_err());
+        assert!(
+            MineProviderProfileV2::from_toml(
+                &format!("{DEEPSEEK_CONFIG}\napi_key = 'forbidden'"),
+                "deepseek"
+            )
+            .is_err()
+        );
+
+        let mut thinking = original.clone();
+        thinking.thinking = Some(MineProviderThinking::Enabled);
+        thinking.temperature = None;
+        thinking.reasoning_effort = Some("high".into());
+        let body: serde_json::Value =
+            serde_json::from_slice(&prepare_provider_request(&request, &thinking).unwrap().body)
+                .unwrap();
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["reasoning_effort"], "high");
+        thinking.temperature = Some(0.0);
+        assert!(
+            thinking.validate().is_err(),
+            "ignored temperature is rejected"
+        );
+        thinking = original.clone();
+        thinking.transport = MineProviderTransport::OpenAiJson;
+        assert!(
+            thinking.validate().is_err(),
+            "provider-specific option cannot leak into another transport"
+        );
+        thinking.thinking = None;
+        assert!(thinking.validate().is_ok());
+
+        let mut invalid = original.clone();
+        invalid.format_version = 3;
+        assert!(invalid.validate().is_err());
+        invalid = original.clone();
+        invalid.api_key_env = "key-value-is-not-an-environment-name".into();
+        assert!(invalid.validate().is_err());
+        invalid = original.clone();
+        invalid.max_requests = 2;
+        assert!(invalid.validate().is_err());
+        let mut over_budget = request.clone();
+        over_budget.budget = 6;
+        assert!(prepare_provider_request(&over_budget, &original).is_err());
+        let mut exact = request;
+        exact.max_task_allocation_bytes = prepared.planned_peak_bytes();
+        assert!(prepare_provider_request(&exact, &original).is_ok());
+        exact.max_task_allocation_bytes -= 1;
+        assert!(prepare_provider_request(&exact, &original).is_err());
+    }
+
+    #[test]
+    fn local_mine_provider_running_requires_reconciliation() {
+        let profile = MineProviderProfileV2::from_toml(DEEPSEEK_CONFIG, "deepseek").unwrap();
+        let request = retained_declaration();
+        let prepared = prepare_provider_request(&request, &profile).unwrap();
+        let owner = "local-mine-provider-running-regression";
+        let key = prepared.checkpoint_key(owner).unwrap();
+        let checkpoint = ProviderRequestCheckpointV2 {
+            format_version: FORMAT,
+            owner: owner.into(),
+            plan: prepared.plan.clone(),
+            response: None,
+            state: ProviderRequestStateV2::Running,
+            deterministic_fingerprint: String::new(),
+        }
+        .seal()
+        .unwrap();
+        let store = TestCheckpointStore::default();
+        assert!(
+            store
+                .insert_if_absent(&key, &checkpoint.encode_canonical().unwrap())
+                .unwrap()
+        );
+        let wire = NoSend(AtomicUsize::new(0));
+        let error =
+            complete_provider_request_with_wire(&store, owner, &request, &prepared, None, &wire)
+                .unwrap_err();
+        assert!(error.requires_reconciliation());
+        assert_eq!(wire.0.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            ProviderRequestCheckpointV2::decode_canonical(&store.load(&key).unwrap().unwrap())
+                .unwrap(),
+            checkpoint
+        );
+    }
+
+    #[test]
+    fn local_mine_provider_literal_credentials() {
+        // Platform metadata exercises credential syntax without reading a private
+        // key, inventing market data, or making a provider request.
+        let name = "ALFARS_PROVIDER_TEST_ARCHITECTURE";
+        let architecture = std::env::consts::ARCH;
+        for text in [
+            format!("{name}={architecture}\n"),
+            format!("export {name}='{architecture}' # literal\n"),
+            format!("{name} = \"{architecture}\"\n"),
+        ] {
+            let secret = parse_literal_credential(&text, name).unwrap();
+            assert_eq!(secret.as_slice(), architecture.as_bytes());
+            assert_eq!(format!("{secret:?}"), "SecretBytes([REDACTED])");
+            assert!(bearer_authorization_header(&secret).unwrap().is_sensitive());
+        }
+        for text in [
+            format!("{name}=\n"),
+            format!("{name}='{architecture}\n"),
+            format!("{name}='{architecture}' trailing\n"),
+            format!("{name}={architecture}\n{name}={architecture}\n"),
+            format!("{name} {architecture}\n"),
+        ] {
+            let error = parse_literal_credential(&text, name).unwrap_err();
+            assert!(!error.to_string().contains(architecture));
+        }
+    }
+
+    #[test]
+    fn local_mine_provider_environment_precedence() {
+        const CASE: &str = "ALFARS_PROVIDER_ENVIRONMENT_TEST_CASE";
+        const VALUE: &str = "ALFARS_PROVIDER_ENVIRONMENT_TEST_VALUE";
+        const FILE: &str = "ALFARS_PROVIDER_ENVIRONMENT_TEST_FILE";
+        if let Ok(case) = std::env::var(CASE) {
+            let mut profile =
+                MineProviderProfileV2::from_toml(DEEPSEEK_CONFIG, "deepseek").unwrap();
+            profile.api_key_env = VALUE.into();
+            let file = std::env::var_os(FILE).unwrap();
+            let result = load_credential(&profile, Some(Path::new(&file)));
+            match case.as_str() {
+                "present" => assert_eq!(
+                    result.unwrap().as_slice(),
+                    std::env::consts::ARCH.as_bytes()
+                ),
+                "absent" => assert_eq!(result.unwrap().as_slice(), std::env::consts::OS.as_bytes()),
+                "invalid" => assert!(matches!(result, Err(ProviderError::Credential { .. }))),
+                _ => panic!("unknown credential precedence test case"),
+            }
+            return;
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let file = temporary.path().join(".env");
+        write_private_env_file(&file, &format!("{VALUE}={}\n", std::env::consts::OS));
+        // Child-specific environment assignments avoid process-global mutation
+        // and parallel test races. Both values are real, nonsecret host metadata.
+        for case in ["present", "absent", "invalid"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "provider::tests::local_mine_provider_environment_precedence",
+                    "--nocapture",
+                ])
+                .env(CASE, case)
+                .env(FILE, &file);
+            match case {
+                "present" => {
+                    child.env(VALUE, std::env::consts::ARCH);
+                }
+                "absent" => {
+                    child.env_remove(VALUE);
+                }
+                "invalid" => {
+                    child.env(VALUE, "");
+                }
+                _ => unreachable!(),
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "credential precedence child failed: {stdout}"
+            );
+            assert!(
+                stdout.contains("1 passed; 0 failed"),
+                "expected 1 passed; 0 failed, got: {stdout}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_mine_provider_permissive_dotenv_rejected_before_running() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut profile = MineProviderProfileV2::from_toml(DEEPSEEK_CONFIG, "deepseek").unwrap();
+        profile.api_key_env = "ALFARS_LOCAL_MINE_ABSENT_CREDENTIAL_PERMISSIVE".into();
+        assert!(std::env::var_os(&profile.api_key_env).is_none());
+        let temporary = tempfile::tempdir().unwrap();
+        let env_file = temporary.path().join(".env");
+        std::fs::write(
+            &env_file,
+            format!("{}={}\n", profile.api_key_env, std::env::consts::ARCH),
+        )
+        .unwrap();
+        std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let request = retained_declaration();
+        let prepared = prepare_provider_request(&request, &profile).unwrap();
+        let store = TestCheckpointStore::default();
+        let wire = NoSend(AtomicUsize::new(0));
+        let error = complete_provider_request_with_wire(
+            &store,
+            "permissive-dotenv",
+            &request,
+            &prepared,
+            Some(&env_file),
+            &wire,
+        )
+        .unwrap_err();
+        assert!(matches!(error, ProviderError::Credential { .. }));
+        assert!(store.0.lock().unwrap().is_empty());
+        assert_eq!(wire.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn local_mine_provider_frozen_config_file() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("config.toml");
+        std::fs::write(&path, DEEPSEEK_CONFIG).unwrap();
+        let original = MineProviderProfileV2::from_config_file(&path, "deepseek").unwrap();
+        let request = retained_declaration();
+        let frozen = prepare_provider_request(&request, &original).unwrap();
+        let checkpoint = ProviderRequestCheckpointV2 {
+            format_version: FORMAT,
+            owner: "local-mine-provider-frozen-config".into(),
+            plan: frozen.plan.clone(),
+            response: None,
+            state: ProviderRequestStateV2::Running,
+            deterministic_fingerprint: String::new(),
+        }
+        .seal()
+        .unwrap();
+        let persisted = checkpoint.encode_canonical().unwrap();
+
+        std::fs::write(
+            &path,
+            DEEPSEEK_CONFIG.replace("max_tokens = 2048", "max_tokens = 1024"),
+        )
+        .unwrap();
+        let changed = MineProviderProfileV2::from_config_file(&path, "deepseek").unwrap();
+        let reloaded = prepare_provider_request(&request, &changed).unwrap();
+        assert_ne!(
+            frozen.plan.profile_fingerprint,
+            reloaded.plan.profile_fingerprint
+        );
+        assert_ne!(
+            frozen.plan.request_body_fingerprint,
+            reloaded.plan.request_body_fingerprint
+        );
+        assert_ne!(
+            frozen.checkpoint_key(&checkpoint.owner).unwrap(),
+            reloaded.checkpoint_key(&checkpoint.owner).unwrap()
+        );
+        let restored = ProviderRequestCheckpointV2::decode_canonical(&persisted).unwrap();
+        assert_eq!(restored.plan.profile, original);
+        assert_eq!(restored.plan, frozen.plan);
+        assert_eq!(restored.encode_canonical().unwrap(), persisted);
+    }
+
+    #[test]
+    fn local_mine_provider_missing_credentials_do_not_start_attempt() {
+        let mut profile = MineProviderProfileV2::from_toml(DEEPSEEK_CONFIG, "deepseek").unwrap();
+        profile.api_key_env = "ALFARS_LOCAL_MINE_ABSENT_CREDENTIAL_PREFLIGHT".into();
+        assert!(std::env::var_os(&profile.api_key_env).is_none());
+        let request = retained_declaration();
+        let prepared = prepare_provider_request(&request, &profile).unwrap();
+        let store = TestCheckpointStore::default();
+        let wire = NoSend(AtomicUsize::new(0));
+        let error = complete_provider_request_with_wire(
+            &store,
+            "missing-credential",
+            &request,
+            &prepared,
+            None,
+            &wire,
+        )
+        .unwrap_err();
+        assert!(matches!(error, ProviderError::Credential { .. }));
+        assert!(store.0.lock().unwrap().is_empty());
+        assert_eq!(wire.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn local_mine_provider_interrupted_send_is_durable_and_not_retried() {
+        struct InterruptedWire<'a> {
+            store: &'a TestCheckpointStore,
+            key: String,
+            attempts: AtomicUsize,
+            saw_running_before_send: std::sync::atomic::AtomicBool,
+        }
+        impl ProviderWire for InterruptedWire<'_> {
+            fn send_once(
+                &self,
+                _: &MineProviderProfileV2,
+                _: &[u8],
+                _: &SecretBytes,
+            ) -> Result<ProviderResponseV2, ProviderError> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                let durable = self
+                    .store
+                    .load(&self.key)
+                    .map_err(ProviderError::Persistence)?
+                    .ok_or(ProviderError::Invalid("attempt precedes send"))?;
+                let durable = ProviderRequestCheckpointV2::decode_canonical(&durable)?;
+                if durable.state == ProviderRequestStateV2::Running && durable.response.is_none() {
+                    self.saw_running_before_send.store(true, Ordering::SeqCst);
+                }
+                Err(ProviderError::Invalid(
+                    "interrupted transport has no response",
+                ))
+            }
+        }
+        let mut profile = MineProviderProfileV2::from_toml(DEEPSEEK_CONFIG, "deepseek").unwrap();
+        profile.api_key_env = "ALFARS_LOCAL_MINE_ABSENT_CREDENTIAL_INTERRUPT".into();
+        assert!(std::env::var_os(&profile.api_key_env).is_none());
+        let temporary = tempfile::tempdir().unwrap();
+        let env_file = temporary.path().join(".env");
+        // Real platform metadata exercises transport control flow; no API key or
+        // invented provider response is used and no network operation occurs.
+        write_private_env_file(
+            &env_file,
+            &format!("{}={}\n", profile.api_key_env, std::env::consts::ARCH),
+        );
+        let request = retained_declaration();
+        let prepared = prepare_provider_request(&request, &profile).unwrap();
+        let owner = "local-mine-provider-interrupted-send";
+        let store = TestCheckpointStore::default();
+        let wire = InterruptedWire {
+            store: &store,
+            key: prepared.checkpoint_key(owner).unwrap(),
+            attempts: AtomicUsize::new(0),
+            saw_running_before_send: std::sync::atomic::AtomicBool::new(false),
+        };
+        let error = complete_provider_request_with_wire(
+            &store,
+            owner,
+            &request,
+            &prepared,
+            Some(&env_file),
+            &wire,
+        )
+        .unwrap_err();
+        assert!(wire.saw_running_before_send.load(Ordering::SeqCst));
+        assert!(error.requires_reconciliation());
+        let persisted = store.load(&wire.key).unwrap().unwrap();
+        // Remove the runtime credential source before observing the durable attempt.
+        std::fs::remove_file(env_file).unwrap();
+        let error =
+            complete_provider_request_with_wire(&store, owner, &request, &prepared, None, &wire)
+                .unwrap_err();
+        assert!(error.requires_reconciliation());
+        assert_eq!(wire.attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(store.load(&wire.key).unwrap().unwrap(), persisted);
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AuthenticCapture {
+        request: MineRunRequest,
+        profile: MineProviderProfileV2,
+        response: ProviderResponseV2,
+    }
+
+    #[test]
+    #[ignore = "requires ALFARS_MINE_PROVIDER_CAPTURE from the single separately invoked live request"]
+    fn local_mine_provider_attempt_recovery() {
+        let path = std::env::var_os("ALFARS_MINE_PROVIDER_CAPTURE")
+            .expect("authentic capture path is explicit");
+        let bytes = read_bounded(std::fs::File::open(path).unwrap(), MAX_CHECKPOINT_BYTES).unwrap();
+        let mut capture: AuthenticCapture =
+            serde_json::from_slice(&bytes).expect("authentic capture envelope");
+        let actual = prepare_provider_request(&capture.request, &capture.profile).unwrap();
+        capture.profile.api_key_env = "ALFARS_LOCAL_MINE_ABSENT_CREDENTIAL_REPLAY".into();
+        assert!(std::env::var_os(&capture.profile.api_key_env).is_none());
+        let prepared = prepare_provider_request(&capture.request, &capture.profile).unwrap();
+        assert_eq!(actual.body, prepared.body);
+        assert_ne!(
+            actual.plan.profile_fingerprint,
+            prepared.plan.profile_fingerprint
+        );
+        let owner = "local-mine-provider-authentic-replay";
+        let key = prepared.checkpoint_key(owner).unwrap();
+        let store = TestCheckpointStore::default();
+        let received = ProviderRequestCheckpointV2 {
+            format_version: FORMAT,
+            owner: owner.into(),
+            plan: prepared.plan.clone(),
+            response: Some(capture.response.clone()),
+            state: ProviderRequestStateV2::Received,
+            deterministic_fingerprint: String::new(),
+        }
+        .seal()
+        .unwrap();
+        store
+            .insert_if_absent(&key, &received.encode_canonical().unwrap())
+            .unwrap();
+        let wire = NoSend(AtomicUsize::new(0));
+        let first = complete_provider_request_with_wire(
+            &store,
+            owner,
+            &capture.request,
+            &prepared,
+            None,
+            &wire,
+        )
+        .unwrap();
+        assert!(first.accepted_count > 0);
+        let completed_bytes = store.load(&key).unwrap().unwrap();
+        let replay = complete_provider_request_with_wire(
+            &store,
+            owner,
+            &capture.request,
+            &prepared,
+            None,
+            &wire,
+        )
+        .unwrap();
+        assert_eq!(first, replay);
+        assert_eq!(wire.0.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            first.response_fingerprint,
+            capture.response.deterministic_fingerprint().unwrap()
+        );
+        assert_eq!(
+            ProviderSourceBatchV2::decode_canonical(&first.encode_canonical().unwrap()).unwrap(),
+            first
+        );
+        let completed = ProviderRequestCheckpointV2::decode_canonical(&completed_bytes).unwrap();
+        assert_eq!(
+            completed.response.as_ref(),
+            Some(&capture.response),
+            "completed state retains exact authentic bytes"
+        );
+
+        let mut truncated = capture.response.clone();
+        truncated.body.truncate(truncated.body.len() / 2);
+        truncated.body_complete = false;
+        assert!(decode_provider_source(&truncated, &capture.request, &prepared).is_err());
+        let mut malformed = capture.response.clone();
+        malformed.body.pop();
+        assert!(decode_provider_source(&malformed, &capture.request, &prepared).is_err());
+        let mut mismatch = prepared.clone();
+        mismatch
+            .plan
+            .profile
+            .expected_returned_model
+            .push_str("-mismatch");
+        assert!(decode_provider_source(&capture.response, &capture.request, &mismatch).is_err());
+        let mut length = capture.response.clone();
+        let mut outer: serde_json::Value = serde_json::from_slice(&length.body).unwrap();
+        outer["choices"][0]["finish_reason"] = "length".into();
+        length.body = serde_json::to_vec(&outer).unwrap();
+        assert!(decode_provider_source(&length, &capture.request, &prepared).is_err());
+        outer["choices"][0]["finish_reason"] = "stop".into();
+        outer["usage"]["total_tokens"] = (-1).into();
+        length.body = serde_json::to_vec(&outer).unwrap();
+        assert!(decode_provider_source(&length, &capture.request, &prepared).is_err());
+
+        let mut failed_received = received;
+        failed_received.response = Some(malformed);
+        failed_received = failed_received.seal().unwrap();
+        let failed_bytes = failed_received.encode_canonical().unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .insert(key.clone(), failed_bytes.clone());
+        assert!(
+            complete_provider_request_with_wire(
+                &store,
+                owner,
+                &capture.request,
+                &prepared,
+                None,
+                &wire
+            )
+            .is_err()
+        );
+        assert_eq!(store.load(&key).unwrap().unwrap(), failed_bytes);
+        assert_eq!(wire.0.load(Ordering::SeqCst), 0);
+
+        for (ordinal, response, profile) in [
+            (0, truncated, capture.profile.clone()),
+            (1, capture.response.clone(), {
+                let mut profile = capture.profile.clone();
+                profile.expected_returned_model.push_str("-mismatch");
+                profile
+            }),
+            (2, length, capture.profile.clone()),
+        ] {
+            let prepared = prepare_provider_request(&capture.request, &profile).unwrap();
+            let owner = format!("local-mine-provider-invalid-receipt-{ordinal}");
+            let key = prepared.checkpoint_key(&owner).unwrap();
+            let received = ProviderRequestCheckpointV2 {
+                format_version: FORMAT,
+                owner: owner.clone(),
+                plan: prepared.plan.clone(),
+                response: Some(response),
+                state: ProviderRequestStateV2::Received,
+                deterministic_fingerprint: String::new(),
+            }
+            .seal()
+            .unwrap();
+            let bytes = received.encode_canonical().unwrap();
+            assert!(store.insert_if_absent(&key, &bytes).unwrap());
+            for _ in 0..2 {
+                let error = complete_provider_request_with_wire(
+                    &store,
+                    &owner,
+                    &capture.request,
+                    &prepared,
+                    None,
+                    &wire,
+                )
+                .unwrap_err();
+                assert!(
+                    !error.requires_reconciliation(),
+                    "received outcome is known"
+                );
+                assert_eq!(store.load(&key).unwrap().unwrap(), bytes);
+            }
+        }
+        assert_eq!(wire.0.load(Ordering::SeqCst), 0);
+    }
+}

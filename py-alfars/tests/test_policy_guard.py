@@ -138,6 +138,11 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-executor",
         "alfars-lab",
     ]
+    assert cfg["architecture"]["heavy_deps"]["cudarc"] == ["alfars-executor"]
+    assert cfg["architecture"]["heavy_deps"]["zeroize"] == [
+        "alfars-persistence",
+        "alfars-distributed",
+    ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_data::legacy::research"] == [
         "alfars-cli",
         "alfars-diag",
@@ -145,7 +150,17 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-executor",
         "alfars-expr",
         "alfars-lab",
-        "alfars-mine",
+        "alfars-py",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::factor_warehouse"] == [
+        "alfars-distributed",
+        "alfars-lab",
+        "alfars-warehouse",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::registry"] == [
+        "alfars",
+        "alfars-distributed",
+        "alfars-lab",
         "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::qcut"] == [
@@ -221,10 +236,20 @@ def test_repo_policy_covers_all_21_crates() -> None:
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_diag::legacy::factor_evidence"] == [
         "alfars-lab",
-        "alfars-mine",
         "alfars-py",
         "alfars-warehouse",
     ]
+    # ADR-019 milestone: alfars-mine is 100% legacy-free (0 consumed allowlists, 0 legacy module).
+    assert not any(
+        "alfars-mine" in allowlist
+        for allowlist in cfg["architecture"]["legacy_quarantine"].values()
+    )
+    assert not any(
+        k.startswith("alfars_mine::legacy") for k in cfg["architecture"]["legacy_quarantine"]
+    )
+    assert "crates/alfars-mine/src/legacy" not in cfg["architecture"]["legacy_forbid_inherent_impls"]
+    assert "crates/alfars-mine/src/lib.rs" in cfg["unsafe_audit"]["forbid_crates"]
+    assert "crates/alfars-mine/src/gpu_similarity.rs" not in cfg["unsafe_audit"]["allowed_files"]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_diag::legacy::screen"] == [
         "alfars-lab",
         "alfars-py",
@@ -873,6 +898,7 @@ def test_repo_strict_lint_ratchet_and_diff_guard_config() -> None:
         "crates/alfars-diag/src/lib.rs",
         "crates/alfars-audit/src/lib.rs",
         "crates/alfars-warehouse/src/lib.rs",
+        "crates/alfars-mine/src/lib.rs",
     ]
     assert set(slr["required_lints"]) == {
         "unreachable_pub",
