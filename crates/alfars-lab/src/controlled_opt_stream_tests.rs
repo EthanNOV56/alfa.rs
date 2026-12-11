@@ -105,7 +105,7 @@ fn controlled_opt_streamed_risk_real() {
         let input = history.input(t-1, grant-stream::covariance_workspace(m)?).unwrap();
         let day = stream::prepare(input, &p.axis, &declaration, grant)?;
         let old = &p.risk[t-1];
-        exact(&day.covariance.covariance.data, &old.covariance.covariance.data);
+        exact(day.covariance.covariance.as_slice(), old.covariance.covariance.as_slice());
         assert_eq!(day.covariance, old.covariance);
         assert_eq!(day.universe, old.universe);
         exact(day.returns.values(), old.returns.values());
@@ -120,7 +120,7 @@ fn controlled_opt_streamed_risk_real() {
                 "raw_scores":(0..m).map(|i| day.pure.styles().values()[i*7+3].unwrap()).collect::<Vec<_>>(),
                 "target_positions":&alphas[(t-1)*m..t*m], "benchmark":day.universe.benchmark().unit_weights(),
                 "industries":day.universe.industries().industries(), "styles":day.pure.styles().values(),
-                "covariance":day.covariance.covariance.data,"returns":day.returns.values(),
+                "covariance":day.covariance.covariance.as_slice(),"returns":day.returns.values(),
                 "return_dates":day.returns.dates().iter().map(|d| d.days()).collect::<Vec<_>>(),
             }));
         }

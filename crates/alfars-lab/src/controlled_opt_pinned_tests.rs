@@ -104,7 +104,7 @@ pub(super) fn replay(
         "missing_reasons":day.pure.styles().missing_reasons(), "supported":day.pure.supported_rows(),
         "industry":day.universe.industries().industries(), "benchmark":day.universe.benchmark().unit_weights(),
         "target_positions":&alphas[row*m..(row+1)*m], "raw_scores":(0..m).map(|i| day.pure.styles().values()[i*7+style].unwrap()).collect::<Vec<_>>(),
-        "covariance":day.covariance.covariance.data, "return_asset_keys":day.returns.asset_keys(),
+        "covariance":day.covariance.covariance.as_slice(), "return_asset_keys":day.returns.asset_keys(),
         "return_dates":day.returns.dates().iter().map(|d| d.days()).collect::<Vec<_>>(),
         "returns":day.returns.values(), "return_flags":day.returns.suspension_derived(),
         "upper":control.max_position,"turnover":control.one_way_turnover_limit,
@@ -351,8 +351,8 @@ fn controlled_opt_pinned_complete_parity_real() {
         for (name, a, b) in [
             (
                 "covariance",
-                &day.covariance.covariance.data[..],
-                &old.covariance.covariance.data[..],
+                day.covariance.covariance.as_slice(),
+                old.covariance.covariance.as_slice(),
             ),
             ("returns", day.returns.values(), old.returns.values()),
         ] {

@@ -185,13 +185,23 @@ fn validate(input: &ControlInput<'_>, supported: &[usize]) -> Result<(), Feasibi
     validate_controls(c, n, input.previous_weights)?;
     if let ControlCovariance::Dense(covariance) = input.covariance {
         for i in 0..supported.len() {
-            if covariance.covariance.at(i, i) < 0.0 {
+            let diag = covariance
+                .covariance
+                .get(i, i)
+                .ok_or_else(|| invalid("covariance index out of bounds"))?;
+            if diag < 0.0 {
                 return Err(invalid("negative covariance diagonal"));
             }
             for j in 0..i {
-                if (covariance.covariance.at(i, j) - covariance.covariance.at(j, i)).abs()
-                    > c.solver.tolerance
-                {
+                let cij = covariance
+                    .covariance
+                    .get(i, j)
+                    .ok_or_else(|| invalid("covariance index out of bounds"))?;
+                let cji = covariance
+                    .covariance
+                    .get(j, i)
+                    .ok_or_else(|| invalid("covariance index out of bounds"))?;
+                if (cij - cji).abs() > c.solver.tolerance {
                     return Err(invalid("asymmetric covariance"));
                 }
             }
@@ -502,9 +512,13 @@ fn solve_controls(
                 unreachable!()
             };
             for row in 0..=column {
+                let entry = covariance
+                    .covariance
+                    .get(row, column)
+                    .ok_or_else(|| invalid("covariance index out of bounds"))?;
                 p_rows.push(row);
                 p_values.push(
-                    c.risk_aversion * covariance.covariance.at(row, column)
+                    c.risk_aversion * entry
                         + if row == column {
                             c.position_tracking_penalty
                         } else {
@@ -519,9 +533,17 @@ fn solve_controls(
     q[ordinary_variables..].fill(0.0);
     for i in 0..n {
         let product = match input.covariance {
-            ControlCovariance::Dense(covariance) => (0..n)
-                .map(|j| covariance.covariance.at(i, j) * benchmark[supported[j]])
-                .sum::<f64>(),
+            ControlCovariance::Dense(covariance) => {
+                let mut acc = 0.0;
+                for j in 0..n {
+                    let entry = covariance
+                        .covariance
+                        .get(i, j)
+                        .ok_or_else(|| invalid("covariance index out of bounds"))?;
+                    acc += entry * benchmark[supported[j]];
+                }
+                acc
+            }
             ControlCovariance::Compact(owner) => owner.diagonal() * benchmark[supported[i]],
         };
         q[i] = -c.risk_aversion * product
@@ -874,18 +896,21 @@ fn weight_report(
                 .quadratic(&compact_active)
                 .map_err(|e| invalid(e.to_string()))?
         }
-        ControlCovariance::Dense(covariance) => supported
-            .iter()
-            .enumerate()
-            .map(|(row, &i)| {
-                active[i]
-                    * supported
-                        .iter()
-                        .enumerate()
-                        .map(|(column, &j)| covariance.covariance.at(row, column) * active[j])
-                        .sum::<f64>()
-            })
-            .sum(),
+        ControlCovariance::Dense(covariance) => {
+            let mut acc = 0.0;
+            for (row, &i) in supported.iter().enumerate() {
+                let mut inner = 0.0;
+                for (column, &j) in supported.iter().enumerate() {
+                    let entry = covariance
+                        .covariance
+                        .get(row, column)
+                        .ok_or_else(|| invalid("covariance index out of bounds"))?;
+                    inner += entry * active[j];
+                }
+                acc += active[i] * inner;
+            }
+            acc
+        }
     };
     let objective = 0.5 * c.risk_aversion * variance
         + 0.5
@@ -920,17 +945,49 @@ mod compact_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfars_core::time::{Date, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
+    use alfars_core::time::{
+        Date, MarketTz, ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx,
+    };
     use alfars_data::legacy::research::BenchmarkUniverseSnapshot;
     use alfars_data::legacy::research::universe::{UniverseDefinition, UniverseLake};
     use alfars_data::{Master, SyncMode};
     use alfars_risk::{
-        ExposurePreprocessDeclaration, LedoitWolfDeclaration, RiskService, StyleExposureInput,
-        StyleExposureView,
+        CovarianceMatrix, ExposurePreprocessDeclaration, LedoitWolfDeclaration, StyleExposureInput,
+        StyleExposureView, ledoit_wolf_from_view, pure_style_portfolios_with_pins, style_exposures,
     };
     use std::io::Write as _;
     use std::process::{Command, Stdio};
     use std::sync::OnceLock;
+
+    pub(crate) fn pinning_reference(request: &serde_json::Value, name: &str) {
+        let folder = std::path::Path::new(".artifacts/verification/style-benchmark-pinning");
+        std::fs::create_dir_all(folder).unwrap();
+        let bytes = serde_json::to_vec(request).unwrap();
+        std::fs::write(folder.join(format!("{name}-inputs.json")), &bytes).unwrap();
+        let mut child = Command::new(std::env::var("PYO3_PYTHON").unwrap())
+            .arg("tests/oracles/benchmark_pinning_reference.py")
+            .env("OMP_NUM_THREADS", "1")
+            .env("OPENBLAS_NUM_THREADS", "1")
+            .env("MKL_NUM_THREADS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::write(
+            folder.join(format!("{name}-reference.json")),
+            &output.stdout,
+        )
+        .unwrap();
+        println!("{name}: {}", String::from_utf8_lossy(&output.stdout));
+    }
 
     #[test]
     fn opt_benchmark_pinning_real_reference() {
@@ -939,29 +996,25 @@ mod tests {
         };
         use alfars_risk::DailyStyleDeclaration;
         let data = suspension_input();
-        let risk = RiskService::new();
         let declaration = DailyStyleDeclaration {
             verified_suspensions: true,
             ..Default::default()
         };
-        let support = risk
-            .pure_style_portfolios_with_pins(data, &declaration, CAP)
-            .unwrap();
+        let support = pure_style_portfolios_with_pins(data, &declaration, CAP).unwrap();
         let styles = support.supported_exposures().unwrap();
         let returns = data
             .daily_returns_for_assets(styles.asset_keys(), 60, 60, CAP)
             .unwrap();
         assert_eq!(returns.asset_keys(), styles.asset_keys());
-        let covariance = risk
-            .ledoit_wolf_covariance(
-                &LedoitWolfDeclaration {
-                    lookback_sessions: 60,
-                    minimum_observations: 60,
-                },
-                &returns,
-                data.at(),
-            )
-            .unwrap();
+        let covariance = ledoit_wolf_from_view(
+            &LedoitWolfDeclaration {
+                lookback_sessions: 60,
+                minimum_observations: 60,
+            },
+            &returns,
+            data.at(),
+        )
+        .unwrap();
         let scores: Vec<_> = support
             .styles()
             .values()
@@ -1013,7 +1066,7 @@ mod tests {
                 "asset_keys":input.asset_keys, "symbols":support.styles().symbols(),
                 "z":support.styles().values(), "missing_reasons":support.styles().missing_reasons(),
                 "supported":support.supported_rows(), "industry":support.industries(), "benchmark":benchmark,
-                "target_positions":scores, "covariance":covariance.covariance.data,
+                "target_positions":scores, "covariance":covariance.covariance.as_slice(),
                 "source":support.styles().input_fingerprint(), "support_fingerprint":support.fingerprint(),
                 "returns_fingerprint":returns.fingerprint(), "returns_parent":returns.parent_fingerprint(),
                 "return_dates":returns.dates(), "covariance_fingerprint":covariance.version,
@@ -1022,7 +1075,7 @@ mod tests {
                 "style_bound":c.style_active_bound, "risk":c.risk_aversion,
                 "rho":c.position_tracking_penalty, "penalty":c.turnover_penalty,
             });
-            alfars_risk::pinning_reference(&request, &format!("cr170-positions-{name}"));
+            pinning_reference(&request, &format!("cr170-positions-{name}"));
             let low = LongOnlyControlInput {
                 max_task_allocation_bytes: out.allocation_bytes - 1,
                 ..input
@@ -1067,9 +1120,9 @@ mod tests {
             .unwrap();
         assert_eq!(full.fingerprint(), projected.fingerprint());
         assert_eq!(full.values(), projected.values());
-        let complete_support = risk
-            .pure_style_portfolios_with_pins(complete, &DailyStyleDeclaration::default(), CAP)
-            .unwrap();
+        let complete_support =
+            pure_style_portfolios_with_pins(complete, &DailyStyleDeclaration::default(), CAP)
+                .unwrap();
         assert!(solve_long_only_controls_with_pins(&input, Some(&complete_support)).is_err());
         let mut capped = c.clone();
         capped.max_position = benchmark
@@ -1087,16 +1140,15 @@ mod tests {
         assert!(matches!(cap_error, FeasibilityError::InfeasibleSet { .. }));
         println!("Actual half-pin cap rejection: {cap_error:?}");
         let complete_styles = complete_support.supported_exposures().unwrap();
-        let complete_covariance = risk
-            .ledoit_wolf_covariance(
-                &LedoitWolfDeclaration {
-                    lookback_sessions: 2,
-                    minimum_observations: 2,
-                },
-                &full,
-                complete.at(),
-            )
-            .unwrap();
+        let complete_covariance = ledoit_wolf_from_view(
+            &LedoitWolfDeclaration {
+                lookback_sessions: 2,
+                minimum_observations: 2,
+            },
+            &full,
+            complete.at(),
+        )
+        .unwrap();
         let complete_scores: Vec<_> = complete_support
             .styles()
             .values()
@@ -1186,36 +1238,35 @@ mod tests {
             let returns = pool
                 .daily_simple_returns(&visibility, &fixture.table.1, &universe, at, 2, 2)
                 .expect("complete genuine return suffix; no covariance substitute");
-            let covariance = RiskService::new()
-                .ledoit_wolf_covariance(
-                    &LedoitWolfDeclaration {
-                        lookback_sessions: 2,
-                        minimum_observations: 2,
-                    },
-                    &returns,
-                    at,
-                )
-                .expect("Risk covariance from genuine returns");
+            let covariance = ledoit_wolf_from_view(
+                &LedoitWolfDeclaration {
+                    lookback_sessions: 2,
+                    minimum_observations: 2,
+                },
+                &returns,
+                at,
+            )
+            .expect("Risk covariance from genuine returns");
             let n = returns.asset_keys().len();
             let scores = returns.values()[returns.values().len() - n..].to_vec();
-            let styles = RiskService::new()
-                .style_exposures(
-                    StyleExposureInput::from_owner_values(
-                        alfars_data::legacy::research::universe::shanghai_trading_date(at).unwrap(),
-                        returns.asset_keys().to_vec(),
-                        vec!["real_last_return_plumbing_probe".into()],
-                        scores.clone(),
-                        vec![true; n],
-                        vec![returns.fingerprint().to_string()],
-                        vec![ExposurePreprocessDeclaration {
-                            winsorize_quantile: None,
-                            standardize: true,
-                        }],
-                    )
-                    .expect("real style projection"),
-                    at,
+            let styles = style_exposures(
+                StyleExposureInput::from_owner_values(
+                    alfars_data::legacy::research::universe::shanghai_trading_date(at).unwrap(),
+                    returns.asset_keys().to_vec(),
+                    vec!["real_last_return_plumbing_probe".into()],
+                    scores.clone(),
+                    vec![true; n],
+                    vec![returns.fingerprint().to_string()],
+                    vec![ExposurePreprocessDeclaration {
+                        winsorize_quantile: None,
+                        standardize: true,
+                    }],
                 )
-                .expect("standardized real style");
+                .expect("real style projection"),
+                at,
+                MarketTz::AsiaShanghai,
+            )
+            .expect("standardized real style");
             RealInputs {
                 universe,
                 covariance,
@@ -1274,7 +1325,7 @@ mod tests {
 
     fn reference_request(input: &LongOnlyControlInput<'_>) -> serde_json::Value {
         let c = input.controls;
-        serde_json::json!({"target_positions":input.target_positions,"covariance":input.covariance.covariance.data,
+        serde_json::json!({"target_positions":input.target_positions,"covariance":input.covariance.covariance.as_slice(),
             "benchmark":input.neutrality.benchmark.unit_weights(), "industries":input.neutrality.industries.industries(),
             "styles":input.neutrality.styles.values(),"style_count":input.neutrality.styles.names().len(),
             "previous":input.previous_weights,"upper":c.max_position,"turnover":c.one_way_turnover_limit,
@@ -1627,7 +1678,9 @@ mod tests {
         ));
         request.max_task_allocation_bytes = 256 * 1024 * 1024;
         let mut foreign = real.covariance.clone();
-        foreign.covariance.data[0] += 0.01;
+        let mut mutated = foreign.covariance.as_slice().to_vec();
+        mutated[0] += 0.01;
+        foreign.covariance = CovarianceMatrix::try_new(foreign.covariance.dim(), mutated).unwrap();
         request.covariance = &foreign;
         assert!(solve_long_only_controls(&request).is_err());
         request.covariance = &real.covariance;

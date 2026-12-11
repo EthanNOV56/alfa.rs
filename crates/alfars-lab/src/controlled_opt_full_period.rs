@@ -5,7 +5,10 @@ use alfars_data::legacy::research::{
     DailyStyleProjection, LegacyResearchEnvExt, ResearchBenchmarkDependencies,
     ShareExchangeSnapshot,
 };
-use alfars_risk::DailyStyleReport;
+use alfars_risk::{
+    DailyStyleReport, compact_ledoit_wolf_from_view, projected_daily_styles,
+    projected_pure_style_portfolios,
+};
 use alfars_warehouse::{
     ArtifactWriteContext, FactorWarehouseStore, PreparedArtifact, WarehouseForeignId,
 };
@@ -491,18 +494,14 @@ fn decision(
         positions[i] = *value;
     }
     let previous: Vec<_> = map.iter().map(|&i| previous[i]).collect();
-    let service = RiskService::new();
     let styles = Arc::new(
-        service
-            .projected_daily_styles(projection, declaration, cap)
-            .map_err(|e| invalid(e.to_string()))?,
+        projected_daily_styles(projection, declaration, cap).map_err(|e| invalid(e.to_string()))?,
     );
     let basis = styles
         .normalization_basis_fingerprint()
         .map_err(|e| invalid(e.to_string()))?;
     let styles_grant = grant(cap, styles.estimated_allocation_bytes(), "Opt styles")?;
-    let pure = service
-        .projected_pure_style_portfolios(projection, Arc::clone(&styles), styles_grant)
+    let pure = projected_pure_style_portfolios(projection, Arc::clone(&styles), styles_grant)
         .map_err(|e| invalid(e.to_string()))?;
     let mut pnl = [Some(0.0); 7];
     let mut unavailable_returns = vec![Vec::new(); 7];
@@ -547,17 +546,16 @@ fn decision(
             .map_err(|e| resource(e.to_string()))?,
         "Opt return owner",
     )?;
-    let covariance = service
-        .compact_ledoit_wolf_covariance(
-            &LedoitWolfDeclaration {
-                lookback_sessions: 60,
-                minimum_observations: 60,
-            },
-            &returns,
-            projection.observations().at(),
-            covariance_grant,
-        )
-        .map_err(|e| invalid(e.to_string()))?;
+    let covariance = compact_ledoit_wolf_from_view(
+        &LedoitWolfDeclaration {
+            lookback_sessions: 60,
+            minimum_observations: 60,
+        },
+        &returns,
+        projection.observations().at(),
+        covariance_grant,
+    )
+    .map_err(|e| invalid(e.to_string()))?;
     let solve_grant = grant(
         cap,
         alfars_core::codec::canonical_json::canonical_json_exact_len(&pure_diagnostic)
@@ -1182,17 +1180,16 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
             let projection = history
                 .projection(offset, &held, callback_cap)
                 .map_err(|e| invalid(e.to_string()))?;
-            let styles = RiskService::new()
-                .projected_daily_styles(
-                    &projection,
-                    &declaration,
-                    grant(
-                        callback_cap,
-                        projection.estimated_allocation_bytes(),
-                        "closing Opt projection",
-                    )?,
-                )
-                .map_err(|e| invalid(e.to_string()))?;
+            let styles = projected_daily_styles(
+                &projection,
+                &declaration,
+                grant(
+                    callback_cap,
+                    projection.estimated_allocation_bytes(),
+                    "closing Opt projection",
+                )?,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
             if styles
                 .normalization_basis_fingerprint()
                 .map_err(|e| invalid(e.to_string()))?

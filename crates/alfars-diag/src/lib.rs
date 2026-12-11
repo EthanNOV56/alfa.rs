@@ -730,7 +730,7 @@ pub enum MeasurementInput {
     Book(alfars_book::BookId),
     Portfolio(alfars_portfolio::NetPositionView),
     Exec(alfars_executor::ExecReport),
-    Risk(alfars_risk::RiskAssessment),
+    Risk(alfars_risk::legacy::book_compat::RiskAssessment),
     Data(alfars_data::ColumnSlice),
     /// cr-068 (spec diag-surface §1.1): research factor-test input — the
     /// factor panel product (date × instrument value plane + per-cell

@@ -201,7 +201,7 @@ pub fn check_violations(
     // no silence (transfer registered).
     let dummy = ConstraintSource {
         name: "synthetic".into(),
-        declaration: alfars_risk::ConstraintDeclId::new(0),
+        declaration: alfars_risk::legacy::book_compat::ConstraintDeclId::new(0),
         version: "0".into(),
     };
     if cons.long_only {
@@ -514,9 +514,17 @@ pub fn solve(
     sigma_override: Option<&Array2<f64>>,
 ) -> Result<SolveOutcome, FeasibilityError> {
     let n = mu.len();
-    let mut sigma = sigma_override
-        .cloned()
-        .unwrap_or_else(|| view.covariance.matrix().clone());
+    let mut sigma = match sigma_override {
+        Some(ov) => ov.clone(),
+        None => {
+            let dim = view.covariance.dim();
+            Array2::from_shape_vec((dim, dim), view.covariance.as_slice().to_vec()).map_err(
+                |e| FeasibilityError::Declaration {
+                    reason: format!("invalid covariance shape: {e}"),
+                },
+            )?
+        }
+    };
     // CovTreatment (A-07).
     match decl.covariance_treatment {
         CovTreatment::Shrinkage { intensity } => {
@@ -803,11 +811,14 @@ mod tests {
             covariance_treatment: CovTreatment::Shared,
             regularization: Regularization { l1: 0.0, l2: 0.0 },
         };
-        let sigma = Array2::from_diag(&ndarray::arr1(&[0.04, 0.04, 0.04]));
         let view = CovarianceView {
             model: RiskModelId::new(1),
             at: Timestamp::from_micros(0),
-            covariance: CovarianceMatrix::new(sigma),
+            covariance: CovarianceMatrix::try_new(
+                3,
+                vec![0.04, 0.0, 0.0, 0.0, 0.04, 0.0, 0.0, 0.0, 0.04],
+            )
+            .unwrap(),
             version: "v1".into(),
             asset_keys: Vec::new(),
             declaration: LedoitWolfDeclaration {

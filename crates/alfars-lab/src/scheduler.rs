@@ -1100,7 +1100,7 @@ pub fn run_book(inputs: &[String]) -> Result<String, LabError> {
         .map_err(|e| LabError::Internal(format!("constraints json invalid: {e}")))?;
     let covv: serde_json::Value = serde_json::from_str(&inputs[5])
         .map_err(|e| LabError::Internal(format!("cov json invalid: {e}")))?;
-    let model = alfars_risk::model::RiskModelId::new(covv["model"].as_u64().unwrap_or(0));
+    let model = alfars_risk::RiskModelId::new(covv["model"].as_u64().unwrap_or(0));
     let at = alfars_core::time::Timestamp::from_micros(covv["at"].as_u64().unwrap_or(0));
     let flat: Vec<f64> = covv["matrix"]
         .as_array()
@@ -1110,10 +1110,8 @@ pub fn run_book(inputs: &[String]) -> Result<String, LabError> {
     let cov = alfars_risk::CovarianceView {
         model,
         at,
-        covariance: alfars_risk::model::CovarianceMatrix::new(
-            ndarray::Array2::from_shape_vec((dim, dim), flat)
-                .map_err(|e| LabError::Internal(format!("cov matrix shape invalid: {e}")))?,
-        ),
+        covariance: alfars_risk::CovarianceMatrix::try_new(dim, flat)
+            .map_err(|e| LabError::Internal(format!("cov matrix shape invalid: {e}")))?,
         version: covv["version"].as_str().unwrap_or("v1").to_string(),
         asset_keys: Vec::new(),
         declaration: alfars_risk::LedoitWolfDeclaration {
@@ -8439,7 +8437,7 @@ mod tests {
     #[test]
     fn lane4_constraints_assembly_only() {
         // cr-042 lab I-25: constraints enter only via assemble_constraints.
-        use alfars_risk::{
+        use alfars_risk::legacy::book_compat::{
             ConstraintDecl, ConstraintDeclId, ConstraintKind, GroupDecl, PortfolioBudget,
         };
         let decl = ConstraintDecl {

@@ -17,7 +17,7 @@ use alfars_data::legacy::research::LegacyResearchPoolExt;
 use alfars_data::legacy::research::universe::UniverseLake;
 use alfars_diag::{DiagEngine, OptCmpReport};
 use alfars_persistence::{Checkpoint, CheckpointInsert};
-use alfars_risk::{RiskService, StyleExposureInput};
+use alfars_risk::{StyleExposureInput, ledoit_wolf_from_view, style_exposures};
 
 use super::{AlfarsLab, LabError};
 
@@ -1679,9 +1679,7 @@ impl AlfarsLab {
         )
         .map_err(|error| opt_error("Opt pre-allocation resource plan", error))?;
 
-        let risk = RiskService::new();
-        let covariance = risk
-            .ledoit_wolf_covariance(&request.covariance, &returns, request.rebalance_at)
+        let covariance = ledoit_wolf_from_view(&request.covariance, &returns, request.rebalance_at)
             .map_err(|error| opt_error("Ledoit-Wolf owner", error))?;
         let cells = n.checked_mul(k).ok_or_else(|| LabError::ResourceLimit {
             detail: "style exposure matrix shape overflow".into(),
@@ -1749,9 +1747,12 @@ impl AlfarsLab {
                 .collect(),
         )
         .map_err(|error| opt_error("style owner input", error))?;
-        let styles = risk
-            .style_exposures(style_input, request.rebalance_at)
-            .map_err(|error| opt_error("style owner view", error))?;
+        let styles = style_exposures(
+            style_input,
+            request.rebalance_at,
+            alfars_core::time::MarketTz::AsiaShanghai,
+        )
+        .map_err(|error| opt_error("style owner view", error))?;
         record
             .validate()
             .map_err(|error| opt_error("Strat owner validation failed", error))?;
@@ -2787,7 +2788,7 @@ pub mod tests {
         for owner_step in [
             "get_strat",
             "replay_strat_factor",
-            "ledoit_wolf_covariance",
+            "ledoit_wolf_from_view",
             "style_exposures",
             "optimize_neutral",
             "opt_cmp",

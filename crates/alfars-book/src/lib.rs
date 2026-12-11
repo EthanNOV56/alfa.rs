@@ -66,7 +66,8 @@ use alfars_contracts::alpha::signal::{
 use alfars_contracts::governance::decision_facts::{DecisionFact, RelaxDecisionFact};
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Timestamp, TradingDate};
-use alfars_risk::{ConstraintDecl, CovarianceView, PortfolioBudget, RiskModelId};
+use alfars_risk::legacy::book_compat::{ConstraintDecl, PortfolioBudget};
+use alfars_risk::{CovarianceView, RiskModelId};
 use std::cell::RefCell;
 
 /// BlackLitterman view input surface (cr-042 F-5e'): k views × n assets.

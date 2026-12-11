@@ -1,5 +1,7 @@
 //! Authentic returns, sklearn estimator and independently expanded quadratics.
 use super::*;
+use crate::cov::ledoit_wolf_from_view;
+use crate::styles::{DailyStyleDeclaration, pure_style_portfolios_with_pins};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -13,16 +15,15 @@ fn risk_compact_ledoit_wolf_real_reference() {
         .daily_returns_for_assets(&full.asset_keys()[..1], 2, 2, CAP)
         .unwrap();
     let suspended = alfars_data::legacy::research::daily_styles::tests::suspension_input();
-    let support = RiskService::new()
-        .pure_style_portfolios_with_pins(
-            suspended,
-            &crate::DailyStyleDeclaration {
-                verified_suspensions: true,
-                ..Default::default()
-            },
-            CAP,
-        )
-        .unwrap();
+    let support = pure_style_portfolios_with_pins(
+        suspended,
+        &DailyStyleDeclaration {
+            verified_suspensions: true,
+            ..Default::default()
+        },
+        CAP,
+    )
+    .unwrap();
     let keys = support.supported_exposures().unwrap();
     let long = suspended
         .daily_returns_for_assets(keys.asset_keys(), 60, 60, CAP)
@@ -33,13 +34,9 @@ fn risk_compact_ledoit_wolf_real_reference() {
             lookback_sessions: input.lookback_sessions(),
             minimum_observations: input.minimum_observations(),
         };
-        let risk = RiskService::new();
-        let mut owner = risk
-            .compact_ledoit_wolf_covariance(&declaration, input, input.rebalance_at(), CAP)
-            .unwrap();
-        let dense = risk
-            .ledoit_wolf_covariance(&declaration, input, input.rebalance_at())
-            .unwrap();
+        let mut owner =
+            compact_ledoit_wolf_from_view(&declaration, input, input.rebalance_at(), CAP).unwrap();
+        let dense = ledoit_wolf_from_view(&declaration, input, input.rebalance_at()).unwrap();
         assert_eq!(owner.asset_keys(), input.asset_keys());
         assert_eq!(owner.at(), input.rebalance_at());
         assert_eq!(owner.input_fingerprint(), input.fingerprint());
@@ -62,7 +59,7 @@ fn risk_compact_ledoit_wolf_real_reference() {
                 })
             })
             .collect();
-        for (a, b) in expanded.iter().zip(&dense.covariance.data) {
+        for (a, b) in expanded.iter().zip(dense.covariance.as_slice()) {
             assert!((a - b).abs() <= 1e-10);
         }
         // A genuine return row supplies the quadratic vector, not fake observations.
@@ -110,14 +107,10 @@ json.dump({'rows':p['rows'],'assets':p['cols'],'covariance_max_error':float(np.m
             "returns":input.fingerprint(),"compact":owner.version(),"dense":dense.version,
             "owner_bytes":owner.logical_owner_bytes().unwrap()}));
         assert!(
-            risk.compact_ledoit_wolf_covariance(&declaration, input, input.rebalance_at(), 1)
-                .is_err()
+            compact_ledoit_wolf_from_view(&declaration, input, input.rebalance_at(), 1).is_err()
         );
         let bad_time = Timestamp::from_micros(input.rebalance_at().micros() + 1);
-        assert!(
-            risk.compact_ledoit_wolf_covariance(&declaration, input, bad_time, CAP)
-                .is_err()
-        );
+        assert!(compact_ledoit_wolf_from_view(&declaration, input, bad_time, CAP).is_err());
         let old = owner.centered[0];
         owner.centered[0] = f64::NAN;
         assert!(owner.validate_owner().is_err());

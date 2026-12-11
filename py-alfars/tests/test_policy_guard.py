@@ -177,6 +177,32 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "StratError",
         "StratStage",
     }
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_risk::legacy::book_compat"] == [
+        "alfars",
+        "alfars-book",
+        "alfars-diag",
+        "alfars-lab",
+    ]
+    assert "alfars_risk::legacy::book_compat" not in cfg["architecture"].get(
+        "legacy_internal_seams", {}
+    )
+    assert set(
+        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-risk/src/legacy"]
+    ) == {
+        "CompactCovarianceView",
+        "CovarianceMatrix",
+        "CovarianceView",
+        "DailyStyleDeclaration",
+        "DailyStyleMissingReason",
+        "DailyStyleReport",
+        "ExposurePreprocessDeclaration",
+        "LedoitWolfDeclaration",
+        "PureStylePortfolioReport",
+        "RiskError",
+        "RiskModelId",
+        "StyleExposureInput",
+        "StyleExposureView",
+    }
     assert "crates/alfars-strat/src/lgbm/ffi.rs" in cfg["unsafe_audit"]["allowed_files"]
     assert "crates/alfars-strat/src/model/gbdt_blocks.rs" not in cfg["unsafe_audit"]["allowed_files"]
     assert "alfars_data::legacy::execution" not in cfg["architecture"].get(

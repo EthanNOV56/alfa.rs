@@ -1,406 +1,166 @@
-//! Risk-owned covariance and style-exposure inputs for neutral optimization.
-
-use sha2::{Digest, Sha256};
+//! Dense stateless covariance estimators (sealed Ledoit-Wolf view & NaN-safe slice kernels).
 
 use alfars_contracts::market::data_views::DailyReturnView;
-use alfars_core::time::{Timestamp, TradingDate};
+use alfars_core::codec::canonical_json::Sha256Sink;
+use alfars_core::time::Timestamp;
 
-use super::{CovarianceMatrix, CovarianceView, RiskError, RiskModelId, RiskService};
+use super::{
+    COVARIANCE_DOMAIN, CovarianceMatrix, CovarianceView, LedoitWolfDeclaration, digest_to_hex,
+    finish_digest, hash_bytes, hash_str, model_id_from_digest, producer_code_hash,
+};
+use crate::error::RiskError;
 
-const STYLE_INPUT_DOMAIN: &[u8] = b"alfars.opt-style-input\0";
-const STYLE_VIEW_DOMAIN: &[u8] = b"alfars.opt-style-view\0";
-const COVARIANCE_DOMAIN: &[u8] = b"alfars.opt-covariance\0";
-
-fn push_str(hash: &mut Sha256, value: &str) {
-    hash.update((value.len() as u64).to_be_bytes());
-    hash.update(value.as_bytes());
-}
-
-fn finish(hash: Sha256) -> String {
-    use std::fmt::Write as _;
-    hash.finalize()
-        .iter()
-        .fold(String::with_capacity(64), |mut output, byte| {
-            write!(&mut output, "{byte:02x}").expect("write to String");
-            output
-        })
-}
-
-pub(super) fn producer_code_hash() -> String {
-    let mut hash = Sha256::new();
-    hash.update(b"alfars.risk-producer\0");
-    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hash.update(alfars_core::provenance::git_hash().as_bytes());
-    finish(hash)
-}
-
-impl CovarianceView {
-    fn computed_owner_fingerprint(&self) -> String {
-        let mut hash = Sha256::new();
-        hash.update(COVARIANCE_DOMAIN);
-        push_str(&mut hash, &self.input_fingerprint);
-        hash.update(self.at.micros().to_be_bytes());
-        hash.update((self.declaration.lookback_sessions as u64).to_be_bytes());
-        hash.update((self.declaration.minimum_observations as u64).to_be_bytes());
-        hash.update(self.shrinkage.to_bits().to_be_bytes());
-        hash.update((self.asset_keys.len() as u64).to_be_bytes());
-        for asset_key in &self.asset_keys {
-            hash.update(asset_key.to_be_bytes());
-        }
-        for value in &self.covariance.data {
-            hash.update(value.to_bits().to_be_bytes());
-        }
-        push_str(&mut hash, &self.producer_code_hash);
-        finish(hash)
-    }
-
-    pub fn validate_owner(&self) -> Result<(), RiskError> {
-        let n = self.asset_keys.len();
-        let derived_model = self
-            .version
-            .get(..16)
-            .and_then(|prefix| u64::from_str_radix(prefix, 16).ok())
-            .map(RiskModelId::new);
-        if n == 0
-            || self.covariance.dim != n
-            || self.covariance.data.len() != n.saturating_mul(n)
-            || self.covariance.data.iter().any(|value| !value.is_finite())
-            || self.declaration.minimum_observations < 2
-            || self.declaration.lookback_sessions < self.declaration.minimum_observations
-            || self.input_fingerprint.is_empty()
-            || self.producer_code_hash.is_empty()
-            || !self.shrinkage.is_finite()
-            || !(0.0..=1.0).contains(&self.shrinkage)
-            || self.version != self.computed_owner_fingerprint()
-            || derived_model != Some(self.model)
-        {
-            return Err(RiskError::InvalidInput(
-                "covariance owner is incomplete or its fingerprint changed".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LedoitWolfDeclaration {
-    pub lookback_sessions: usize,
-    pub minimum_observations: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExposurePreprocessDeclaration {
-    pub winsorize_quantile: Option<f64>,
-    pub standardize: bool,
-}
-
-/// Crate-private construction prevents callers from injecting a style matrix
-/// without the exact Expr owner fingerprints that produced it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StyleExposureInput {
-    at: TradingDate,
-    asset_keys: Vec<u64>,
-    names: Vec<String>,
-    row_major_values: Vec<f64>,
-    participation: Vec<bool>,
-    source_fingerprints: Vec<String>,
-    preprocessing: Vec<ExposurePreprocessDeclaration>,
-    fingerprint: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct StyleExposureView {
-    at: TradingDate,
-    asset_keys: Vec<u64>,
-    names: Vec<String>,
-    row_major_values: Vec<f64>,
-    preprocessing: Vec<ExposurePreprocessDeclaration>,
-    source_fingerprints: Vec<String>,
-    input_fingerprint: String,
-    fingerprint: String,
-}
-
-impl StyleExposureInput {
-    pub fn from_owner_values(
-        at: TradingDate,
-        asset_keys: Vec<u64>,
-        names: Vec<String>,
-        row_major_values: Vec<f64>,
-        participation: Vec<bool>,
-        source_fingerprints: Vec<String>,
-        preprocessing: Vec<ExposurePreprocessDeclaration>,
-    ) -> Result<Self, RiskError> {
-        let cells = asset_keys
-            .len()
-            .checked_mul(names.len())
-            .ok_or_else(|| RiskError::InvalidInput("style matrix shape overflow".into()))?;
-        if asset_keys.is_empty()
-            || names.is_empty()
-            || row_major_values.len() != cells
-            || participation.len() != cells
-            || source_fingerprints.len() != names.len()
-            || preprocessing.len() != names.len()
-        {
-            return Err(RiskError::InvalidInput(
-                "style owner axes/value/mask/provenance shapes differ".into(),
-            ));
-        }
-        if !asset_keys.windows(2).all(|pair| pair[0] < pair[1]) {
-            return Err(RiskError::InvalidInput(
-                "style asset keys must be strictly increasing".into(),
-            ));
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for name in &names {
-            if name.trim().is_empty() || !seen.insert(name.as_str()) {
-                return Err(RiskError::InvalidInput(
-                    "style names must be nonempty and duplicate-free in declaration order".into(),
-                ));
-            }
-        }
-        if source_fingerprints
-            .iter()
-            .any(|value| value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        {
-            return Err(RiskError::InvalidInput(
-                "style source fingerprints must be 64 hex characters".into(),
-            ));
-        }
-        if participation.iter().any(|active| !*active) {
-            return Err(RiskError::InvalidInput(
-                "closed neutral style profile requires every exact-axis cell active".into(),
-            ));
-        }
-        for (value, active) in row_major_values.iter().zip(&participation) {
-            if *active && !value.is_finite() {
-                return Err(RiskError::InvalidInput(
-                    "active style cell is missing or nonfinite".into(),
-                ));
-            }
-        }
-        for declaration in &preprocessing {
-            if declaration
-                .winsorize_quantile
-                .is_some_and(|quantile| !quantile.is_finite() || quantile <= 0.0 || quantile >= 0.5)
-            {
-                return Err(RiskError::InvalidInput(
-                    "winsorize_quantile must lie in (0, 0.5)".into(),
-                ));
-            }
-        }
-        let mut hash = Sha256::new();
-        hash.update(STYLE_INPUT_DOMAIN);
-        hash.update(at.days().to_be_bytes());
-        for asset in &asset_keys {
-            hash.update(asset.to_be_bytes());
-        }
-        for name in &names {
-            push_str(&mut hash, name);
-        }
-        for value in &row_major_values {
-            hash.update(value.to_bits().to_be_bytes());
-        }
-        for active in &participation {
-            hash.update([u8::from(*active)]);
-        }
-        for source in &source_fingerprints {
-            push_str(&mut hash, source);
-        }
-        for declaration in &preprocessing {
-            hash.update(
-                declaration
-                    .winsorize_quantile
-                    .map(f64::to_bits)
-                    .unwrap_or(u64::MAX)
-                    .to_be_bytes(),
-            );
-            hash.update([u8::from(declaration.standardize)]);
-        }
-        Ok(Self {
-            at,
-            asset_keys,
-            names,
-            row_major_values,
-            participation,
-            source_fingerprints,
-            preprocessing,
-            fingerprint: finish(hash),
-        })
-    }
-}
-
-impl StyleExposureView {
-    pub fn at(&self) -> TradingDate {
-        self.at
-    }
-
-    pub fn asset_keys(&self) -> &[u64] {
-        &self.asset_keys
-    }
-
-    pub fn names(&self) -> &[String] {
-        &self.names
-    }
-
-    pub fn values(&self) -> &[f64] {
-        &self.row_major_values
-    }
-
-    pub fn preprocessing(&self) -> &[ExposurePreprocessDeclaration] {
-        &self.preprocessing
-    }
-
-    pub fn source_fingerprints(&self) -> &[String] {
-        &self.source_fingerprints
-    }
-
-    pub fn input_fingerprint(&self) -> &str {
-        &self.input_fingerprint
-    }
-
-    pub fn fingerprint(&self) -> &str {
-        &self.fingerprint
-    }
-}
-
-/// Fast dense Ledoit-Wolf shrinkage covariance estimator on a raw `(n_obs, n_assets)`
-/// row-major return matrix (decoupled from warehouse `DailyReturnSnapshot`, AF-023).
-///
-/// Exact match with `RiskService::ledoit_wolf_covariance` and `sklearn.covariance.LedoitWolf`:
-/// shrinks the MLE sample covariance `S = X_c^T X_c / T` toward `mu * I` where
-/// `mu = tr(S) / N`, using the O(T * N) identity `sum_{i,j,t} x_{t,i}^2 x_{t,j}^2 = sum_t (||x_t||_2^2)^2`.
-pub fn ledoit_wolf_dense(
-    returns_row_major: &[f64],
-    n_obs: usize,
-    n_assets: usize,
-) -> Result<(Vec<f64>, f64), RiskError> {
-    if n_assets == 0 || n_obs < 2 {
+/// Dense Ledoit-Wolf shrinkage covariance over a sealed L0b `DailyReturnView`.
+pub fn ledoit_wolf_from_view(
+    declaration: &LedoitWolfDeclaration,
+    input: &dyn DailyReturnView,
+    as_of: Timestamp,
+) -> Result<CovarianceView, RiskError> {
+    input
+        .validate_owner()
+        .map_err(|error| RiskError::InvalidInput(error.to_string()))?;
+    declaration.validate()?;
+    if declaration.lookback_sessions != input.lookback_sessions()
+        || declaration.minimum_observations != input.minimum_observations()
+    {
         return Err(RiskError::InvalidInput(
-            "Ledoit-Wolf requires n_assets >= 1 and n_obs >= 2".into(),
+            "lookback_sessions >= minimum_observations >= 2 required".into(),
         ));
     }
-    let expected_len = n_obs
-        .checked_mul(n_assets)
-        .ok_or_else(|| RiskError::InvalidInput("Ledoit-Wolf matrix size overflow".into()))?;
-    if returns_row_major.len() != expected_len {
-        return Err(RiskError::InvalidInput(format!(
-            "Ledoit-Wolf returns length {} != n_obs*n_assets ({expected_len})",
-            returns_row_major.len()
-        )));
-    }
-    if returns_row_major.iter().any(|v| !v.is_finite()) {
+    if input.rebalance_at() != as_of {
         return Err(RiskError::InvalidInput(
-            "Ledoit-Wolf returns contain non-finite values".into(),
+            "covariance timestamp differs from Data return owner".into(),
         ));
     }
-    let t = n_obs as f64;
-    let n = n_assets;
-    let mut means = vec![0.0_f64; n];
-    for row in returns_row_major.chunks_exact(n) {
-        for (m, &v) in means.iter_mut().zip(row) {
-            *m += v;
+    let n = input.asset_keys().len();
+    let t = input.dates().len();
+    if n == 0
+        || t < declaration.minimum_observations
+        || t > declaration.lookback_sessions
+        || input.values().len() != n.saturating_mul(t)
+        || input.values().iter().any(|value| !value.is_finite())
+    {
+        return Err(RiskError::InvalidInput(
+            "return owner does not satisfy the closed Ledoit-Wolf matrix".into(),
+        ));
+    }
+    let mut means = vec![0.0; n];
+    for row in input.values().chunks_exact(n) {
+        for (mean, value) in means.iter_mut().zip(row) {
+            *mean += *value;
         }
     }
-    for m in &mut means {
-        *m /= t;
+    for mean in &mut means {
+        *mean /= t as f64;
     }
-    let mut centered = vec![0.0_f64; expected_len];
-    let mut beta_raw = 0.0_f64;
-    for (r_idx, row) in returns_row_major.chunks_exact(n).enumerate() {
-        let dst = &mut centered[r_idx * n..(r_idx + 1) * n];
-        let mut row_sq_sum = 0.0_f64;
-        for i in 0..n {
-            let c = row[i] - means[i];
-            dst[i] = c;
-            row_sq_sum += c * c;
-        }
-        beta_raw += row_sq_sum * row_sq_sum;
-    }
-    let mut empirical = vec![0.0_f64; n * n];
-    for row in centered.chunks_exact(n) {
-        for i in 0..n {
-            let ri = row[i];
-            let emp_row = &mut empirical[i * n..(i + 1) * n];
-            for j in i..n {
-                emp_row[j] += ri * row[j];
-            }
+    let mut centered = Vec::with_capacity(t * n);
+    for row in input.values().chunks_exact(n) {
+        for (value, mean) in row.iter().zip(&means) {
+            centered.push(*value - *mean);
         }
     }
-    let mut e_sum = 0.0_f64;
-    let mut delta_raw = 0.0_f64;
+    let mut empirical = vec![0.0; n * n];
     for i in 0..n {
-        let diag = empirical[i * n + i] / t;
-        empirical[i * n + i] = diag;
-        e_sum += diag;
-        delta_raw += diag * diag;
-        for j in (i + 1)..n {
-            let cov = empirical[i * n + j] / t;
-            empirical[i * n + j] = cov;
-            empirical[j * n + i] = cov;
-            delta_raw += 2.0 * cov * cov;
+        for j in 0..n {
+            let mut cross = 0.0;
+            for row in centered.chunks_exact(n) {
+                cross += row[i] * row[j];
+            }
+            empirical[i * n + j] = cross / t as f64;
         }
     }
-    let mu = e_sum / (n as f64);
-    let delta = ((delta_raw - 2.0 * mu * e_sum + (n as f64) * mu * mu) / (n as f64)).max(0.0);
-    let beta_candidate = ((beta_raw / t - delta_raw) / ((n * n_obs) as f64)).max(0.0);
+    let mut e = vec![0.0; n];
+    for (j, diag_slot) in e.iter_mut().enumerate() {
+        let mut value = 0.0;
+        for row in centered.chunks_exact(n) {
+            value += row[j] * row[j];
+        }
+        *diag_slot = value / t as f64;
+    }
+    let e_sum = e.iter().sum::<f64>();
+    let mu = e_sum / n as f64;
+    let mut beta_raw = 0.0;
+    for i in 0..n {
+        for j in 0..n {
+            for row in centered.chunks_exact(n) {
+                beta_raw += row[i] * row[i] * row[j] * row[j];
+            }
+        }
+    }
+    let mut delta_raw = 0.0;
+    for value in &empirical {
+        delta_raw += value * value;
+    }
+    let delta = (delta_raw - 2.0 * mu * e_sum + n as f64 * mu * mu) / n as f64;
+    let beta_candidate = (beta_raw / t as f64 - delta_raw) / (n * t) as f64;
     let beta = beta_candidate.min(delta);
-    let shrinkage = if n == 1 || beta == 0.0 || delta <= 0.0 {
+    let shrinkage = if n == 1 || beta == 0.0 {
         0.0
     } else {
-        (beta / delta).clamp(0.0, 1.0)
+        if !delta.is_finite() || delta <= 0.0 {
+            return Err(RiskError::ComputationFailed(
+                "Ledoit-Wolf delta is not positive finite".into(),
+            ));
+        }
+        let value = beta / delta;
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(RiskError::ComputationFailed(format!(
+                "Ledoit-Wolf shrinkage {value} is outside [0,1]"
+            )));
+        }
+        value
     };
-    let mut covariance = vec![0.0_f64; n * n];
+    let mut covariance = vec![0.0; n * n];
     for i in 0..n {
         for j in 0..n {
             let target = if i == j { mu } else { 0.0 };
             covariance[i * n + j] = (1.0 - shrinkage) * empirical[i * n + j] + shrinkage * target;
         }
     }
-    Ok((covariance, shrinkage))
-}
-
-/// Fast diagonal variance estimator (`1/T` MLE variance per asset) on a `(n_obs, n_assets)` matrix.
-pub fn diagonal_variance_dense(
-    returns_row_major: &[f64],
-    n_obs: usize,
-    n_assets: usize,
-) -> Result<Vec<f64>, RiskError> {
-    if n_assets == 0 || n_obs < 2 {
-        return Err(RiskError::InvalidInput(
-            "diagonal variance requires n_assets >= 1 and n_obs >= 2".into(),
+    if covariance.iter().any(|value| !value.is_finite()) {
+        return Err(RiskError::ComputationFailed(
+            "Ledoit-Wolf covariance is nonfinite".into(),
         ));
     }
-    let expected_len = n_obs
-        .checked_mul(n_assets)
-        .ok_or_else(|| RiskError::InvalidInput("diagonal variance matrix size overflow".into()))?;
-    if returns_row_major.len() != expected_len {
-        return Err(RiskError::InvalidInput(
-            "diagonal variance matrix length mismatch".into(),
-        ));
+    let producer_code_hash = producer_code_hash()?;
+    let mut sink = Sha256Sink::new();
+    hash_bytes(&mut sink, COVARIANCE_DOMAIN)?;
+    hash_str(&mut sink, input.fingerprint())?;
+    hash_bytes(&mut sink, &as_of.micros().to_be_bytes())?;
+    hash_bytes(
+        &mut sink,
+        &(declaration.lookback_sessions as u64).to_be_bytes(),
+    )?;
+    hash_bytes(
+        &mut sink,
+        &(declaration.minimum_observations as u64).to_be_bytes(),
+    )?;
+    hash_bytes(&mut sink, &shrinkage.to_bits().to_be_bytes())?;
+    hash_bytes(&mut sink, &(input.asset_keys().len() as u64).to_be_bytes())?;
+    for asset_key in input.asset_keys() {
+        hash_bytes(&mut sink, &asset_key.to_be_bytes())?;
     }
-    let t = n_obs as f64;
-    let mut means = vec![0.0_f64; n_assets];
-    for row in returns_row_major.chunks_exact(n_assets) {
-        for (m, &v) in means.iter_mut().zip(row) {
-            *m += v;
-        }
+    for value in &covariance {
+        hash_bytes(&mut sink, &value.to_bits().to_be_bytes())?;
     }
-    for m in &mut means {
-        *m /= t;
-    }
-    let mut vars = vec![0.0_f64; n_assets];
-    for row in returns_row_major.chunks_exact(n_assets) {
-        for i in 0..n_assets {
-            let d = row[i] - means[i];
-            vars[i] += d * d;
-        }
-    }
-    for v in &mut vars {
-        *v /= t;
-    }
-    Ok(vars)
+    hash_str(&mut sink, &producer_code_hash)?;
+    let digest = finish_digest(sink);
+    let version = digest_to_hex(digest);
+    let model = model_id_from_digest(digest);
+    let matrix = CovarianceMatrix::try_new(n, covariance)?;
+    let owner = CovarianceView {
+        model,
+        at: as_of,
+        covariance: matrix,
+        version,
+        asset_keys: input.asset_keys().to_vec(),
+        declaration: declaration.clone(),
+        input_fingerprint: input.fingerprint().to_string(),
+        shrinkage,
+        producer_code_hash,
+    };
+    owner.validate_owner()?;
+    Ok(owner)
 }
 
 /// NaN-safe per-asset unbiased sample variance (`ddof = 1`) over finite entries of each
@@ -1007,257 +767,71 @@ pub fn ewma_covariance_pairwise_psd(
     Ok(covariance)
 }
 
-impl RiskService {
-    pub fn ledoit_wolf_covariance(
-        &self,
-        declaration: &LedoitWolfDeclaration,
-        input: &dyn DailyReturnView,
-        as_of: Timestamp,
-    ) -> Result<CovarianceView, RiskError> {
-        input
-            .validate_owner()
-            .map_err(|error| RiskError::InvalidInput(error.to_string()))?;
-        if declaration.minimum_observations < 2
-            || declaration.lookback_sessions < declaration.minimum_observations
-            || declaration.lookback_sessions != input.lookback_sessions()
-            || declaration.minimum_observations != input.minimum_observations()
-        {
-            return Err(RiskError::InvalidInput(
-                "lookback_sessions >= minimum_observations >= 2 required".into(),
-            ));
-        }
-        if input.rebalance_at() != as_of {
-            return Err(RiskError::InvalidInput(
-                "covariance timestamp differs from Data return owner".into(),
-            ));
-        }
-        let n = input.asset_keys().len();
-        let t = input.dates().len();
-        if n == 0
-            || t < declaration.minimum_observations
-            || t > declaration.lookback_sessions
-            || input.values().len() != n.saturating_mul(t)
-            || input.values().iter().any(|value| !value.is_finite())
-        {
-            return Err(RiskError::InvalidInput(
-                "return owner does not satisfy the closed Ledoit-Wolf matrix".into(),
-            ));
-        }
-        let mut means = vec![0.0; n];
-        for row in input.values().chunks_exact(n) {
-            for (mean, value) in means.iter_mut().zip(row) {
-                *mean += *value;
-            }
-        }
-        for mean in &mut means {
-            *mean /= t as f64;
-        }
-        let mut centered = Vec::with_capacity(t * n);
-        for row in input.values().chunks_exact(n) {
-            for (value, mean) in row.iter().zip(&means) {
-                centered.push(*value - *mean);
-            }
-        }
-        let mut empirical = vec![0.0; n * n];
-        for i in 0..n {
-            for j in 0..n {
-                let mut cross = 0.0;
-                for row in centered.chunks_exact(n) {
-                    cross += row[i] * row[j];
-                }
-                empirical[i * n + j] = cross / t as f64;
-            }
-        }
-        let mut e = vec![0.0; n];
-        for j in 0..n {
-            let mut value = 0.0;
-            for row in centered.chunks_exact(n) {
-                value += row[j] * row[j];
-            }
-            e[j] = value / t as f64;
-        }
-        let e_sum = e.iter().sum::<f64>();
-        let mu = e_sum / n as f64;
-        let mut beta_raw = 0.0;
-        for i in 0..n {
-            for j in 0..n {
-                for row in centered.chunks_exact(n) {
-                    beta_raw += row[i] * row[i] * row[j] * row[j];
-                }
-            }
-        }
-        let mut delta_raw = 0.0;
-        for value in &empirical {
-            delta_raw += value * value;
-        }
-        let delta = (delta_raw - 2.0 * mu * e_sum + n as f64 * mu * mu) / n as f64;
-        let beta_candidate = (beta_raw / t as f64 - delta_raw) / (n * t) as f64;
-        let beta = beta_candidate.min(delta);
-        let shrinkage = if n == 1 || beta == 0.0 {
-            0.0
-        } else {
-            if !delta.is_finite() || delta <= 0.0 {
-                return Err(RiskError::ComputationFailed(
-                    "Ledoit-Wolf delta is not positive finite".into(),
-                ));
-            }
-            let value = beta / delta;
-            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-                return Err(RiskError::ComputationFailed(format!(
-                    "Ledoit-Wolf shrinkage {value} is outside [0,1]"
-                )));
-            }
-            value
-        };
-        let mut covariance = vec![0.0; n * n];
-        for i in 0..n {
-            for j in 0..n {
-                let target = if i == j { mu } else { 0.0 };
-                covariance[i * n + j] =
-                    (1.0 - shrinkage) * empirical[i * n + j] + shrinkage * target;
-            }
-        }
-        if covariance.iter().any(|value| !value.is_finite()) {
-            return Err(RiskError::ComputationFailed(
-                "Ledoit-Wolf covariance is nonfinite".into(),
-            ));
-        }
-        let producer_code_hash = producer_code_hash();
-        let mut hash = Sha256::new();
-        hash.update(COVARIANCE_DOMAIN);
-        push_str(&mut hash, input.fingerprint());
-        hash.update(as_of.micros().to_be_bytes());
-        hash.update((declaration.lookback_sessions as u64).to_be_bytes());
-        hash.update((declaration.minimum_observations as u64).to_be_bytes());
-        hash.update(shrinkage.to_bits().to_be_bytes());
-        hash.update((input.asset_keys().len() as u64).to_be_bytes());
-        for asset_key in input.asset_keys() {
-            hash.update(asset_key.to_be_bytes());
-        }
-        for value in &covariance {
-            hash.update(value.to_bits().to_be_bytes());
-        }
-        push_str(&mut hash, &producer_code_hash);
-        let version = finish(hash);
-        let model =
-            RiskModelId::new(u64::from_str_radix(&version[..16], 16).expect("SHA-256 hex prefix"));
-        let matrix = ndarray::Array2::from_shape_vec((n, n), covariance)
-            .map_err(|error| RiskError::ComputationFailed(error.to_string()))?;
-        let owner = CovarianceView {
-            model,
-            at: as_of,
-            covariance: CovarianceMatrix::new(matrix),
-            version,
-            asset_keys: input.asset_keys().to_vec(),
-            declaration: declaration.clone(),
-            input_fingerprint: input.fingerprint().to_string(),
-            shrinkage,
-            producer_code_hash,
-        };
-        owner.validate_owner()?;
-        Ok(owner)
-    }
-
-    pub fn style_exposures(
-        &self,
-        input: StyleExposureInput,
-        at: Timestamp,
-    ) -> Result<StyleExposureView, RiskError> {
-        let requested_day = at
-            .trading_date_in(alfars_core::time::MarketTz::AsiaShanghai)
-            .map_err(|error| RiskError::InvalidInput(error.to_string()))?;
-        if input.at != requested_day {
-            return Err(RiskError::InvalidInput(
-                "style input date differs from requested Risk timestamp".into(),
-            ));
-        }
-        let n = input.asset_keys.len();
-        let k = input.names.len();
-        let mut output = input.row_major_values.clone();
-        for dimension in 0..k {
-            let active_indices: Vec<usize> = (0..n)
-                .filter(|asset| input.participation[asset * k + dimension])
-                .collect();
-            if active_indices.is_empty() {
-                return Err(RiskError::InvalidInput(format!(
-                    "style {:?} has no active cells",
-                    input.names[dimension]
-                )));
-            }
-            let declaration = &input.preprocessing[dimension];
-            if let Some(quantile) = declaration.winsorize_quantile {
-                let mut ordered: Vec<f64> = active_indices
-                    .iter()
-                    .map(|asset| output[asset * k + dimension])
-                    .collect();
-                ordered.sort_by(f64::total_cmp);
-                let last = ordered.len() - 1;
-                let lower = (quantile * last as f64).floor() as usize;
-                let upper = ((1.0 - quantile) * last as f64).ceil() as usize;
-                let (low, high) = (ordered[lower], ordered[upper]);
-                for asset in &active_indices {
-                    output[*asset * k + dimension] =
-                        output[*asset * k + dimension].clamp(low, high);
-                }
-            }
-            if declaration.standardize {
-                if active_indices.len() < 2 {
-                    return Err(RiskError::InvalidInput(format!(
-                        "style {:?} needs at least two cells to standardize",
-                        input.names[dimension]
-                    )));
-                }
-                let mean = active_indices
-                    .iter()
-                    .map(|asset| output[asset * k + dimension])
-                    .sum::<f64>()
-                    / active_indices.len() as f64;
-                let variance = active_indices
-                    .iter()
-                    .map(|asset| {
-                        let difference = output[asset * k + dimension] - mean;
-                        difference * difference
-                    })
-                    .sum::<f64>()
-                    / (active_indices.len() - 1) as f64;
-                let standard_deviation = variance.sqrt();
-                if !standard_deviation.is_finite() || standard_deviation <= 0.0 {
-                    return Err(RiskError::InvalidInput(format!(
-                        "style {:?} has nonpositive sample standard deviation",
-                        input.names[dimension]
-                    )));
-                }
-                for asset in &active_indices {
-                    output[*asset * k + dimension] =
-                        (output[*asset * k + dimension] - mean) / standard_deviation;
-                }
-            }
-        }
-        let mut hash = Sha256::new();
-        hash.update(STYLE_VIEW_DOMAIN);
-        push_str(&mut hash, &input.fingerprint);
-        for value in &output {
-            hash.update(value.to_bits().to_be_bytes());
-        }
-        Ok(StyleExposureView {
-            at: input.at,
-            asset_keys: input.asset_keys,
-            names: input.names,
-            row_major_values: output,
-            preprocessing: input.preprocessing,
-            source_fingerprints: input.source_fingerprints,
-            input_fingerprint: input.fingerprint,
-            fingerprint: finish(hash),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
     use super::*;
+    use crate::cov::RiskModelId;
+
+    #[test]
+    fn covariance_matrix_validated_construction_and_checked_indexing() {
+        let empty = CovarianceMatrix::try_new(0, vec![]).unwrap();
+        assert_eq!(empty.dim(), 0);
+        assert!(empty.as_slice().is_empty());
+        assert_eq!(empty.get(0, 0), None);
+
+        let mat = CovarianceMatrix::try_new(2, vec![1.0, 0.25, 0.25, 2.0]).unwrap();
+        assert_eq!(mat.dim(), 2);
+        assert_eq!(mat.as_slice(), &[1.0, 0.25, 0.25, 2.0]);
+        assert_eq!(mat.get(0, 0), Some(1.0));
+        assert_eq!(mat.get(0, 1), Some(0.25));
+        assert_eq!(mat.get(1, 0), Some(0.25));
+        assert_eq!(mat.get(1, 1), Some(2.0));
+        assert_eq!(mat.get(2, 0), None);
+        assert_eq!(mat.get(0, 2), None);
+
+        assert!(CovarianceMatrix::try_new(2, vec![1.0, 2.0, 3.0]).is_err());
+        assert!(CovarianceMatrix::try_new(usize::MAX, vec![]).is_err());
+        assert!(CovarianceMatrix::try_new(2, vec![1.0, f64::NAN, 0.0, 1.0]).is_err());
+        assert!(CovarianceMatrix::try_new(2, vec![1.0, f64::INFINITY, 0.0, 1.0]).is_err());
+    }
+
+    #[test]
+    fn ledoit_wolf_declaration_validation_and_digest_model_id_parity() {
+        assert!(
+            LedoitWolfDeclaration {
+                lookback_sessions: 60,
+                minimum_observations: 20,
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            LedoitWolfDeclaration {
+                lookback_sessions: 2,
+                minimum_observations: 1,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            LedoitWolfDeclaration {
+                lookback_sessions: 10,
+                minimum_observations: 20,
+            }
+            .validate()
+            .is_err()
+        );
+
+        let mut sink = Sha256Sink::new();
+        hash_bytes(&mut sink, b"alfars.risk.test-prefix\0").unwrap();
+        let digest = finish_digest(sink);
+        let hex = digest_to_hex(digest);
+        let parsed = RiskModelId::new(u64::from_str_radix(&hex[..16], 16).unwrap());
+        assert_eq!(model_id_from_digest(digest), parsed);
+    }
 
     #[test]
     fn risk_ledoit_wolf_sklearn_real_data() {
@@ -1268,8 +842,7 @@ mod tests {
             lookback_sessions: input.dates().len(),
             minimum_observations: 20,
         };
-        let actual = RiskService::new()
-            .ledoit_wolf_covariance(&declaration, &input, input.rebalance_at())
+        let actual = ledoit_wolf_from_view(&declaration, &input, input.rebalance_at())
             .expect("Rust Ledoit-Wolf over real Tushare returns");
         let request = serde_json::json!({
             "rows": input.dates().len(),
@@ -1313,8 +886,16 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
             .iter()
             .map(|value| value.as_f64().expect("finite covariance cell"))
             .collect();
-        assert_eq!(expected_covariance.len(), actual.covariance.data.len());
-        for (rust, python) in actual.covariance.data.iter().zip(&expected_covariance) {
+        assert_eq!(
+            expected_covariance.len(),
+            actual.covariance.as_slice().len()
+        );
+        for (rust, python) in actual
+            .covariance
+            .as_slice()
+            .iter()
+            .zip(&expected_covariance)
+        {
             assert!((rust - python).abs() <= 1e-10, "{rust} != {python}");
         }
         let expected_shrinkage = expected["shrinkage"].as_f64().expect("shrinkage");
@@ -1367,12 +948,11 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
             input.fingerprint(),
         )
         .expect("one-asset real return owner");
-        let covariance = RiskService::new()
-            .ledoit_wolf_covariance(&declaration, &one, one.rebalance_at())
+        let covariance = ledoit_wolf_from_view(&declaration, &one, one.rebalance_at())
             .expect("defined N=1 covariance");
         assert_eq!(covariance.shrinkage, 0.0);
-        assert_eq!(covariance.covariance.dim, 1);
-        assert!(covariance.covariance.at(0, 0).is_finite());
+        assert_eq!(covariance.covariance.dim(), 1);
+        assert!(covariance.covariance.get(0, 0).unwrap().is_finite());
 
         let zero = alfars_data::legacy::research::DailyReturnSnapshot::from_owner_values(
             input.dates().to_vec(),
@@ -1385,86 +965,20 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
             input.fingerprint(),
         )
         .expect("all-zero real-axis return owner");
-        let zero_covariance = RiskService::new()
-            .ledoit_wolf_covariance(&declaration, &zero, zero.rebalance_at())
+        let zero_covariance = ledoit_wolf_from_view(&declaration, &zero, zero.rebalance_at())
             .expect("all-zero covariance has exact shrinkage branch");
         assert_eq!(zero_covariance.shrinkage, 0.0);
         assert!(
             zero_covariance
                 .covariance
-                .data
+                .as_slice()
                 .iter()
                 .all(|value| value.to_bits() == 0.0f64.to_bits())
         );
     }
 
     #[test]
-    fn risk_expr_style_exposure_owner_join_real_data() {
-        let returns = alfars_data::testkit::tushare_daily_two_symbols_returns(
-            "risk_expr_style_exposure_owner_join_real_data",
-        );
-        let n = returns.asset_keys().len();
-        let values = returns.values()[returns.values().len() - n..].to_vec();
-        let declaration = ExposurePreprocessDeclaration {
-            winsorize_quantile: None,
-            standardize: true,
-        };
-        let at =
-            alfars_data::legacy::research::universe::shanghai_trading_date(returns.rebalance_at())
-                .expect("Asia/Shanghai owner date");
-        let owner = StyleExposureInput::from_owner_values(
-            at,
-            returns.asset_keys().to_vec(),
-            vec!["expr_style".into()],
-            values.clone(),
-            vec![true; n],
-            vec![returns.fingerprint().to_string()],
-            vec![declaration.clone()],
-        )
-        .expect("owner-derived style input");
-        let view = RiskService::new()
-            .style_exposures(owner, returns.rebalance_at())
-            .expect("owner-derived style view");
-        assert_eq!(view.asset_keys(), returns.asset_keys());
-        assert_eq!(view.source_fingerprints(), &[returns.fingerprint()]);
-        assert_eq!(view.values().len(), n);
-        assert!(view.values().iter().all(|value| value.is_finite()));
-
-        let missing = StyleExposureInput::from_owner_values(
-            at,
-            returns.asset_keys().to_vec(),
-            vec!["expr_style".into()],
-            vec![f64::NAN; n],
-            vec![true; n],
-            vec![returns.fingerprint().to_string()],
-            vec![declaration],
-        );
-        assert!(missing.is_err(), "active missing owner cells must reject");
-
-        let shrunk = StyleExposureInput::from_owner_values(
-            at,
-            returns.asset_keys().to_vec(),
-            vec!["expr_style".into()],
-            values,
-            vec![false; n],
-            vec![returns.fingerprint().to_string()],
-            vec![ExposurePreprocessDeclaration {
-                winsorize_quantile: None,
-                standardize: true,
-            }],
-        );
-        assert!(
-            shrunk.is_err(),
-            "exact benchmark axis cannot be mask-shrunk"
-        );
-    }
-
-    #[test]
     fn af115_staggered_listing_variance_no_collapse_and_min_obs_guard() {
-        // 250 sessions x 3 assets:
-        // - Asset 0: full 250 sessions alternating +0.02 / -0.02
-        // - Asset 1: unlisted (NaN) for first 230 sessions, active for last 20 sessions alternating +0.02 / -0.02
-        // - Asset 2: unlisted (NaN) for first 245 sessions, only 5 active sessions
         let t_rows = 250;
         let n_assets = 3;
         let mut returns = vec![f64::NAN; t_rows * n_assets];
@@ -1479,11 +993,9 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
             }
         }
 
-        // min_obs = 10 rejects asset 2 (only 5 finite obs)
         assert!(diagonal_variance_masked(&returns, t_rows, n_assets, 10).is_err());
         assert!(ledoit_wolf_pairwise_psd(&returns, t_rows, n_assets, 10).is_err());
 
-        // With 2 assets (both >= 20 obs), variance matches exact ddof=1 without NaN-to-zero collapse
         let mut ret2 = vec![f64::NAN; t_rows * 2];
         for t in 0..t_rows {
             let v = if t % 2 == 0 { 0.02 } else { -0.02 };
@@ -1505,36 +1017,26 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
 
     #[test]
     fn af115_ledoit_wolf_pairwise_psd_strictly_pd_under_non_psd_staggered_pattern() {
-        // Construct a classic 3-asset staggered-overlap pattern whose raw pairwise
-        // correlation matrix has a negative eigenvalue:
-        // (0,1) corr = +1.0 on rows 0..10, (1,2) corr = +1.0 on rows 10..20,
-        // (0,2) corr = -1.0 on rows 20..30 -> pairwise corr matrix [[1,1,-1],[1,1,1],[-1,1,1]]
-        // has eigenvalue -1.0!
         let t_rows = 30;
         let n = 3;
         let mut returns = vec![f64::NAN; t_rows * n];
         for k in 0..10 {
             let x = (k as f64 - 4.5) * 0.01;
-            // Overlap (0, 1): perfectly positively correlated
             returns[k * n] = x;
             returns[k * n + 1] = x;
-            // Overlap (1, 2): perfectly positively correlated
             returns[(10 + k) * n + 1] = x;
             returns[(10 + k) * n + 2] = x;
-            // Overlap (0, 2): perfectly negatively correlated
             returns[(20 + k) * n] = x;
             returns[(20 + k) * n + 2] = -x;
         }
 
         let cov = ledoit_wolf_pairwise_psd(&returns, t_rows, n, 10).unwrap();
         assert_eq!(cov.len(), n * n);
-        // Exact symmetry
         for i in 0..n {
             for j in 0..n {
                 assert_eq!(cov[i * n + j], cov[j * n + i], "symmetry at ({i},{j})");
             }
         }
-        // Strictly positive definite: all eigenvalues > 0 and v^T Sigma v > 0
         let mat = nalgebra::DMatrix::from_row_slice(n, n, &cov);
         let eig = mat.symmetric_eigen();
         for &lam in eig.eigenvalues.iter() {
@@ -1562,12 +1064,6 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
 
     #[test]
     fn af144_sample_covariance_complete_case_matches_analytical_np_cov_ddof1() {
-        // Complete rows:
-        //   r0 = [1.0, 2.0, -1.0]
-        //   r1 = [3.0, 5.0,  1.0]
-        //   r2 = [2.0, 4.0,  0.0]
-        //   r3 = [6.0, 9.0,  4.0]
-        // Plus two incomplete rows with NaNs that must be dropped.
         let returns = vec![
             1.0,
             2.0,
@@ -1588,19 +1084,6 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
             9.0,
             4.0,
         ];
-        // Means on complete rows: [3.0, 5.0, 1.0]
-        // Centered:
-        //   [-2, -3, -2]
-        //   [ 0,  0,  0]
-        //   [-1, -1, -1]
-        //   [ 3,  4,  3]
-        // Sum of outer products:
-        //   (0,0): 4+0+1+9 = 14     -> /3 = 14/3
-        //   (0,1): 6+0+1+12 = 19    -> /3 = 19/3
-        //   (0,2): 4+0+1+9 = 14     -> /3 = 14/3
-        //   (1,1): 9+0+1+16 = 26    -> /3 = 26/3
-        //   (1,2): 6+0+1+12 = 19    -> /3 = 19/3
-        //   (2,2): 4+0+1+9 = 14     -> /3 = 14/3
         let cov = sample_covariance_complete_case(&returns, 6, 3, 4).unwrap();
         let expected = [
             14.0 / 3.0,
@@ -1619,54 +1102,7 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
                 "complete-case cov mismatch at {idx}: got {a}, expected {e}"
             );
         }
-        // Requiring 5 complete rows fails cleanly when only 4 exist
         assert!(sample_covariance_complete_case(&returns, 6, 3, 5).is_err());
-    }
-
-    #[test]
-    fn af115_dense_equivalence_masked_vs_dense_estimators() {
-        let t_rows = 120;
-        let n = 5;
-        let mut state = 0xAF115u64;
-        let mut next_f = || -> f64 {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (((state >> 11) as f64) / ((1u64 << 53) as f64) - 0.5) * 0.04
-        };
-        let mut returns = vec![0.0_f64; t_rows * n];
-        for t in 0..t_rows {
-            let market = next_f();
-            for j in 0..n {
-                returns[t * n + j] = (0.4 + 0.1 * j as f64) * market + next_f();
-            }
-        }
-
-        // diagonal_variance_masked (ddof=1) == diagonal_variance_dense (ddof=0) * T / (T - 1)
-        let d_dense = diagonal_variance_dense(&returns, t_rows, n).unwrap();
-        let d_masked = diagonal_variance_masked(&returns, t_rows, n, 20).unwrap();
-        let scale = (t_rows as f64) / ((t_rows - 1) as f64);
-        for j in 0..n {
-            assert!(
-                (d_masked[j] - d_dense[j] * scale).abs() <= 1e-14,
-                "diag dense vs masked mismatch at {j}"
-            );
-        }
-
-        // ledoit_wolf_pairwise_psd closely matches ledoit_wolf_dense when dense
-        // (differences are purely O(1/T) from ddof=1 vs ddof=0 empirical scaling).
-        let (lw_dense, _) = ledoit_wolf_dense(&returns, t_rows, n).unwrap();
-        let lw_pair = ledoit_wolf_pairwise_psd(&returns, t_rows, n, 20).unwrap();
-        let max_rel = lw_dense
-            .iter()
-            .zip(&lw_pair)
-            .map(|(a, b)| (a * scale - b).abs())
-            .fold(0.0_f64, f64::max);
-        let max_entry = lw_dense.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        assert!(
-            max_rel <= 0.02 * max_entry,
-            "dense Ledoit-Wolf pairwise vs dense diverged: max_rel={max_rel}, max_entry={max_entry}"
-        );
     }
 
     #[test]
@@ -1689,7 +1125,6 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
             }
         }
 
-        // Exact manual unbiased EWMA covariance (pandas ewm(halflife=15, adjust=True).cov(bias=False))
         let lambda = 2.0_f64.powf(-1.0 / halflife);
         let weights: Vec<f64> = (0..t_rows)
             .map(|s| lambda.powi((t_rows - 1 - s) as i32))
@@ -1731,7 +1166,6 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
             }
         }
 
-        // N = 1 single-asset exact match
         let col0: Vec<f64> = (0..t_rows).map(|s| obs[s * n]).collect();
         let single = ewma_covariance_pairwise_psd(&col0, t_rows, 1, 10, halflife, 0.0).unwrap();
         assert_eq!(single.len(), 1);
@@ -1745,8 +1179,6 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
 
     #[test]
     fn af153_ewma_variance_preserving_diagonal_shrinkage_100x_variance_ratio() {
-        // Asset 0: China Treasury ETF (~2% annual vol -> daily var ~ 1.59e-6)
-        // Asset 1: Equity ETF (~20% annual vol -> daily var ~ 1.59e-4, 100x variance ratio)
         let t_rows = 120;
         let n = 2;
         let halflife = 20.0;
@@ -1755,7 +1187,6 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
 
         let mut state = 0xB0AD_E001_u64;
         let mut next_unit = || -> f64 {
-            // Sum of 6 uniforms centered to approximate unit-variance signal
             let mut acc = 0.0_f64;
             for _ in 0..6 {
                 state = state
@@ -1778,7 +1209,6 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
         let cov_shrunk = ewma_covariance_pairwise_psd(&obs, t_rows, n, 20, halflife, 0.10).unwrap();
         let cov_diag = ewma_covariance_pairwise_psd(&obs, t_rows, n, 20, halflife, 1.0).unwrap();
 
-        // Sanity check ~100x variance ratio (~1.59e-6 vs ~1.59e-4)
         assert!(
             cov_raw[0] > 1e-7 && cov_raw[0] < 1e-5,
             "bond var={}",
@@ -1790,7 +1220,6 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
             cov_raw[3] / cov_raw[0]
         );
 
-        // Diagonal variances 100% preserved under diag_shrink = 0.10 (NOT distorted by PSD floor or equity variance!)
         assert!(
             (cov_shrunk[0] - cov_raw[0]).abs() < 1e-12,
             "bond variance must be preserved: raw={}, shrunk={}",
@@ -1803,7 +1232,6 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
             cov_raw[3],
             cov_shrunk[3]
         );
-        // Off-diagonal scaled by exact (1.0 - 0.10) = 0.90
         assert!(
             (cov_shrunk[1] - 0.90 * cov_raw[1]).abs() < 1e-12,
             "off-diagonal must scale by 0.90: raw={}, shrunk={}",
@@ -1812,7 +1240,6 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
         );
         assert_eq!(cov_shrunk[1], cov_shrunk[2], "exact symmetry");
 
-        // Pure diagonal target (diag_shrink = 1.0)
         assert!((cov_diag[0] - cov_raw[0]).abs() < 1e-12);
         assert!((cov_diag[3] - cov_raw[3]).abs() < 1e-12);
         assert_eq!(cov_diag[1], 0.0);
@@ -1831,7 +1258,6 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
             (((state >> 11) as f64) / ((1u64 << 53) as f64) - 0.5) * 0.03
         };
 
-        // Asset 0: full 80 sessions; Asset 1: unlisted (NaN) for first 55 sessions, active on last 25
         let mature_series: Vec<f64> = (0..t_rows).map(|_| next_f()).collect();
         let mut obs2 = vec![f64::NAN; t_rows * 2];
         for s in 0..t_rows {
@@ -1845,7 +1271,6 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
             ewma_covariance_pairwise_psd(&mature_series, t_rows, 1, 20, halflife, 0.1).unwrap();
         let staggered = ewma_covariance_pairwise_psd(&obs2, t_rows, 2, 20, halflife, 0.1).unwrap();
 
-        // Mature asset variance is 100% invariant to newly listed asset's pre-listing NaNs
         assert!(
             (staggered[0] - standalone[0]).abs() < 1e-15,
             "mature asset variance drifted under staggered listing: standalone={}, staggered={}",
@@ -1861,7 +1286,6 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
             );
         }
 
-        // Classic 3-asset non-PSD staggered overlap (+1, +1, -1) -> PSD floor enforces strict PSD
         let t3 = 30;
         let n3 = 3;
         let mut obs3 = vec![f64::NAN; t3 * n3];
@@ -1892,21 +1316,17 @@ json.dump({"covariance": fit.covariance_.reshape(-1).tolist(), "shrinkage": floa
     #[test]
     fn af153_ewma_invalid_parameters_rejected() {
         let valid = vec![0.01, -0.02, 0.03, -0.01, 0.02, 0.01, -0.02, 0.02];
-        // Valid baseline succeeds
         assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 2, 5.0, 0.1).is_ok());
 
-        // Invalid halflife
         assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 2, 0.0, 0.1).is_err());
         assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 2, -5.0, 0.1).is_err());
         assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 2, f64::NAN, 0.1).is_err());
         assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 2, f64::INFINITY, 0.1).is_err());
 
-        // Invalid diag_shrink
         assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 2, 5.0, -0.01).is_err());
         assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 2, 5.0, 1.01).is_err());
         assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 2, 5.0, f64::NAN).is_err());
 
-        // Invalid shape / min_obs / insufficient observations
         assert!(ewma_covariance_pairwise_psd(&[], 4, 0, 2, 5.0, 0.1).is_err());
         assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 1, 5.0, 0.1).is_err());
         assert!(ewma_covariance_pairwise_psd(&valid, 4, 2, 5, 5.0, 0.1).is_err());

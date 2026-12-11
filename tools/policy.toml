@@ -111,6 +111,12 @@ time = ["alfars-cli"]
     "alfars-lab",
     "alfars-py",
 ]
+"alfars_risk::legacy::book_compat" = [
+    "alfars",
+    "alfars-book",
+    "alfars-diag",
+    "alfars-lab",
+]
 
 # Pre-Stage-3 core-to-legacy internal seams inside `alfars-data` (shrink-only; 0 seams for `legacy::execution`).
 [architecture.legacy_internal_seams]
@@ -176,6 +182,21 @@ time = ["alfars-cli"]
     "ResearchLgbmParams",
     "StratError",
     "StratStage",
+]
+"crates/alfars-risk/src/legacy" = [
+    "CompactCovarianceView",
+    "CovarianceMatrix",
+    "CovarianceView",
+    "DailyStyleDeclaration",
+    "DailyStyleMissingReason",
+    "DailyStyleReport",
+    "ExposurePreprocessDeclaration",
+    "LedoitWolfDeclaration",
+    "PureStylePortfolioReport",
+    "RiskError",
+    "RiskModelId",
+    "StyleExposureInput",
+    "StyleExposureView",
 ]
 
 [unsafe_audit]

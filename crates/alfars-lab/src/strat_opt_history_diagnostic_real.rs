@@ -2,7 +2,7 @@
 use super::*;
 use alfars_data::FieldName;
 use alfars_contracts::market::missing::MissingReason;
-use alfars_risk::{DailyStyleDeclaration, RiskService};
+use alfars_risk::{DailyStyleDeclaration, projected_daily_styles};
 use alfars_core::time::VisibilityCtx;
 
 const GRANT: usize = 9 * 1024 * 1024 * 1024;
@@ -85,9 +85,7 @@ fn first_opt_return_history_real() -> Result<(), Box<dyn std::error::Error>> {
     let style_grant = day_grant
         .checked_sub(projection.estimated_allocation_bytes())
         .unwrap();
-    let styles = RiskService::new()
-        .projected_daily_styles(&projection, &declaration, style_grant)
-        .unwrap();
+    let styles = projected_daily_styles(&projection, &declaration, style_grant)?;
     let residual = style_grant
         .checked_sub(styles.estimated_allocation_bytes())
         .unwrap();

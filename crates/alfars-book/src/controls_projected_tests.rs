@@ -4,7 +4,10 @@ use alfars_core::ids::InstrumentId;
 use alfars_core::time::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
 use alfars_data::Master;
 use alfars_data::legacy::research::{DailyReturnSnapshot, DailyStyleProjection};
-use alfars_risk::{DailyStyleDeclaration, LedoitWolfDeclaration, RiskService};
+use alfars_risk::{
+    DailyStyleDeclaration, LedoitWolfDeclaration, compact_ledoit_wolf_from_view,
+    projected_daily_styles,
+};
 use std::io::{BufWriter, Write};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -65,19 +68,17 @@ fn acquire(top: bool, age_filter: bool, modern: bool, held: &[InstrumentId]) -> 
         .projection(0, held, CAP - history.retained_budget())
         .unwrap();
     drop(history);
-    let risk = RiskService::new();
-    let styles = risk
-        .projected_daily_styles(
-            &projection,
-            &DailyStyleDeclaration {
-                verified_suspensions: true,
-                suspension_warmup_sessions: 252,
-                estimate_ipo_momentum: true,
-                ..Default::default()
-            },
-            CAP,
-        )
-        .unwrap();
+    let styles = projected_daily_styles(
+        &projection,
+        &DailyStyleDeclaration {
+            verified_suspensions: true,
+            suspension_warmup_sessions: 252,
+            estimate_ipo_momentum: true,
+            ..Default::default()
+        },
+        CAP,
+    )
+    .unwrap();
     let covariance_rows = styles.covariance_rows(&projection).unwrap();
     let keys: Vec<_> = covariance_rows
         .iter()
@@ -86,17 +87,16 @@ fn acquire(top: bool, age_filter: bool, modern: bool, held: &[InstrumentId]) -> 
     let returns = projection
         .daily_returns_for_assets(&keys, 60, 60, CAP)
         .unwrap();
-    let covariance = risk
-        .compact_ledoit_wolf_covariance(
-            &LedoitWolfDeclaration {
-                lookback_sessions: 60,
-                minimum_observations: 60,
-            },
-            &returns,
-            at,
-            CAP,
-        )
-        .unwrap();
+    let covariance = compact_ledoit_wolf_from_view(
+        &LedoitWolfDeclaration {
+            lookback_sessions: 60,
+            minimum_observations: 60,
+        },
+        &returns,
+        at,
+        CAP,
+    )
+    .unwrap();
     let n = styles.asset_keys().len();
     let channel = alfars_data::legacy::research::daily_styles::effective_channel(
         projection.observations(),

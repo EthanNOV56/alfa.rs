@@ -15,8 +15,10 @@ use alfars_executor::serial_matrix::{
 #[cfg(test)]
 use alfars_executor::serial_matrix::{ControlledMatrixTrace, SerialMatrixOutput};
 #[cfg(test)]
-use alfars_risk::{CovarianceView, PureStylePortfolioReport};
-use alfars_risk::{DailyStyleDeclaration, LedoitWolfDeclaration, RiskService};
+use alfars_risk::{
+    CovarianceView, PureStylePortfolioReport, ledoit_wolf_from_view, pure_style_portfolios,
+};
+use alfars_risk::{DailyStyleDeclaration, LedoitWolfDeclaration};
 
 #[cfg(test)]
 #[path = "controlled_opt_tests.rs"]
@@ -107,18 +109,16 @@ fn risk_days(
         let returns = input
             .daily_returns(60, 60, slice_grant)
             .map_err(|e| invalid(e.to_string()))?;
-        let covariance = RiskService::new()
-            .ledoit_wolf_covariance(
-                &LedoitWolfDeclaration {
-                    lookback_sessions: 60,
-                    minimum_observations: 60,
-                },
-                &returns,
-                input.at(),
-            )
-            .map_err(|e| invalid(e.to_string()))?;
-        let pure = RiskService::new()
-            .pure_style_portfolios(&input, &declaration, slice_grant)
+        let covariance = ledoit_wolf_from_view(
+            &LedoitWolfDeclaration {
+                lookback_sessions: 60,
+                minimum_observations: 60,
+            },
+            &returns,
+            input.at(),
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+        let pure = pure_style_portfolios(&input, &declaration, slice_grant)
             .map_err(|e| invalid(e.to_string()))?;
         days.push(RiskDay {
             benchmark_pins: false,

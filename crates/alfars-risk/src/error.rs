@@ -1,24 +1,23 @@
-//! Risk error type (risk-surface §1.1).
+//! Pure-compute risk error leaf (zero internal crate dependencies; ADR-012).
 
-#[derive(Debug, Clone, PartialEq)]
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RiskError {
+    /// Caller-supplied dimensions, axes, parameters, fingerprints, or budget caps are invalid.
     InvalidInput(String),
+    /// A numerical kernel encountered non-finite intermediates, singular/non-PSD failure,
+    /// or a broken postcondition during computation.
     ComputationFailed(String),
-    UnregisteredModel,
-    ApprovalRequired,
-    UnknownModel(crate::model::RiskModelId),
-    NoCoverage {
-        model: crate::model::RiskModelId,
-        at: alfars_core::time::Timestamp,
-    },
-    PriceUnavailable {
-        reason: String,
-    },
 }
 
-impl std::fmt::Display for RiskError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+impl fmt::Display for RiskError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(detail) => write!(f, "invalid risk input: {detail}"),
+            Self::ComputationFailed(detail) => write!(f, "risk computation failed: {detail}"),
+        }
     }
 }
+
 impl std::error::Error for RiskError {}

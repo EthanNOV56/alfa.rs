@@ -10,7 +10,6 @@ use alfars_contracts::governance::decision_facts::{DecisionFact, RelaxDecisionFa
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Timestamp, TradingDate};
 use alfars_risk::{CovarianceMatrix, CovarianceView, RiskModelId};
-use ndarray::Array2;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -47,19 +46,19 @@ fn signal(rows: usize, assets: usize, values: &[f64]) -> TestSignal {
 
 fn cov(diag: &[f64], off: f64) -> CovarianceView {
     let n = diag.len();
-    let mut m = Array2::zeros((n, n));
+    let mut data = vec![0.0; n * n];
     for i in 0..n {
-        m[[i, i]] = diag[i];
+        data[i * n + i] = diag[i];
         for j in 0..n {
             if i != j {
-                m[[i, j]] = off;
+                data[i * n + j] = off;
             }
         }
     }
     CovarianceView {
         model: RiskModelId::new(1),
         at: Timestamp::from_micros(0),
-        covariance: CovarianceMatrix::new(m),
+        covariance: CovarianceMatrix::try_new(n, data).unwrap(),
         version: "v1".into(),
         asset_keys: Vec::new(),
         declaration: alfars_risk::LedoitWolfDeclaration {
@@ -147,11 +146,11 @@ fn long_only_full() -> OptimizerConstraints {
 
 #[test]
 fn seam_covariance_new_matrix_roundtrip() {
-    let m = Array2::from_shape_vec((2, 2), vec![1.0, 0.5, 0.5, 2.0]).unwrap();
-    let cm = CovarianceMatrix::new(m.clone());
-    assert_eq!(cm.matrix(), m);
-    assert_eq!(cm.at(0, 1), 0.5);
-    assert_eq!(cm.dim, 2);
+    let raw = vec![1.0, 0.5, 0.5, 2.0];
+    let cm = CovarianceMatrix::try_new(2, raw.clone()).unwrap();
+    assert_eq!(cm.as_slice(), raw.as_slice());
+    assert_eq!(cm.get(0, 1), Some(0.5));
+    assert_eq!(cm.dim(), 2);
 }
 
 #[test]
@@ -220,7 +219,9 @@ fn lane3_relax_non_relaxable_untouched() {
 #[test]
 fn lane3_feasibility_long_only_market_neutral_conflict() {
     let mut opt = Optimizer::new();
-    use alfars_risk::{ConstraintDecl, ConstraintDeclId, ConstraintKind};
+    use alfars_risk::legacy::book_compat::{
+        ConstraintDecl, ConstraintDeclId, ConstraintKind, PortfolioBudget,
+    };
     let decls = vec![
         ConstraintDecl {
             id: ConstraintDeclId::new(1),
@@ -243,7 +244,7 @@ fn lane3_feasibility_long_only_market_neutral_conflict() {
             group: None,
         },
     ];
-    let budget = alfars_risk::PortfolioBudget {
+    let budget = PortfolioBudget {
         total: 1.0,
         allocations: vec![],
         leverage_limit: None,
@@ -377,12 +378,13 @@ fn lane3_covariance_sanity_conditioning() {
     let view = cov(&[1.0, 1.0], 0.0);
     let cov = view.clone();
     let got = cov.clone();
-    let m = got.covariance.matrix();
-    let n = m.nrows();
+    let n = got.covariance.dim();
     let mut asym: f64 = 0.0;
     for i in 0..n {
         for j in 0..n {
-            asym = asym.max((m[[i, j]] - m[[j, i]]).abs());
+            let a = got.covariance.get(i, j).unwrap();
+            let b = got.covariance.get(j, i).unwrap();
+            asym = asym.max((a - b).abs());
         }
     }
     assert!(asym <= 1e-12);
@@ -670,7 +672,7 @@ fn lane3_group_constraint_asset_axis_resolved() {
 #[test]
 fn lane3_full_investment_assembly_from_budget() {
     use super::constraints::assemble;
-    use alfars_risk::{ConstraintDeclId, PortfolioBudget};
+    use alfars_risk::legacy::book_compat::{ConstraintDeclId, PortfolioBudget};
     let budget_full = PortfolioBudget {
         total: 1.0,
         allocations: vec![],

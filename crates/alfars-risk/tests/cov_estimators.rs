@@ -1,6 +1,6 @@
 use alfars_risk::{
-    diagonal_variance_dense, diagonal_variance_masked, ewma_covariance_pairwise_psd,
-    ledoit_wolf_dense, ledoit_wolf_pairwise_psd, sample_covariance_complete_case,
+    diagonal_variance_masked, ewma_covariance_pairwise_psd, ledoit_wolf_pairwise_psd,
+    sample_covariance_complete_case,
 };
 
 #[test]
@@ -129,43 +129,6 @@ fn af144_sample_covariance_complete_case_matches_analytical_np_cov_ddof1() {
 }
 
 #[test]
-fn af115_dense_equivalence_masked_vs_dense_estimators() {
-    let t_rows = 120;
-    let n = 5;
-    let mut state = 0xAF115u64;
-    let mut next_f = || -> f64 {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (((state >> 11) as f64) / ((1u64 << 53) as f64) - 0.5) * 0.04
-    };
-    let mut returns = vec![0.0_f64; t_rows * n];
-    for t in 0..t_rows {
-        let market = next_f();
-        for j in 0..n {
-            returns[t * n + j] = (0.4 + 0.1 * j as f64) * market + next_f();
-        }
-    }
-
-    let d_dense = diagonal_variance_dense(&returns, t_rows, n).unwrap();
-    let d_masked = diagonal_variance_masked(&returns, t_rows, n, 20).unwrap();
-    let scale = (t_rows as f64) / ((t_rows - 1) as f64);
-    for j in 0..n {
-        assert!((d_masked[j] - d_dense[j] * scale).abs() <= 1e-14);
-    }
-
-    let (lw_dense, _) = ledoit_wolf_dense(&returns, t_rows, n).unwrap();
-    let lw_pair = ledoit_wolf_pairwise_psd(&returns, t_rows, n, 20).unwrap();
-    let max_rel = lw_dense
-        .iter()
-        .zip(&lw_pair)
-        .map(|(a, b)| (a * scale - b).abs())
-        .fold(0.0_f64, f64::max);
-    let max_entry = lw_dense.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    assert!(max_rel <= 0.02 * max_entry);
-}
-
-#[test]
 fn af153_ewma_complete_data_parity_against_manual_unbiased_formula() {
     let t_rows = 80;
     let n = 4;
@@ -238,7 +201,6 @@ fn af153_ewma_variance_preserving_diagonal_shrinkage_under_100x_ratio() {
         let common = next_u();
         let bond_idio = next_u();
         let eq_idio = next_u();
-        // Treasury bond (~2% ann vol) vs Equity (~20% ann vol): ~100x variance ratio
         returns[t * n] = bond_scale * (0.4 * common + 0.9 * bond_idio);
         returns[t * n + 1] = eq_scale * (0.4 * common + 0.9 * eq_idio);
     }
@@ -331,7 +293,6 @@ fn af153_ewma_staggered_listings_invariant_variance_and_symmetric_psd() {
         );
     }
 
-    // Non-PSD staggered pairwise pattern must still project to strictly symmetric PSD.
     let mut non_psd = vec![f64::NAN; 30 * 3];
     for k in 0..10 {
         let x = (k as f64 - 4.5) * 0.01;
@@ -360,19 +321,16 @@ fn af153_ewma_invalid_parameters_fail_closed() {
         .map(|i| if i % 2 == 0 { 0.01 } else { -0.01 })
         .collect();
 
-    // Invalid halflife
     assert!(ewma_covariance_pairwise_psd(&returns, 20, 2, 5, 0.0, 0.1).is_err());
     assert!(ewma_covariance_pairwise_psd(&returns, 20, 2, 5, -5.0, 0.1).is_err());
     assert!(ewma_covariance_pairwise_psd(&returns, 20, 2, 5, f64::NAN, 0.1).is_err());
     assert!(ewma_covariance_pairwise_psd(&returns, 20, 2, 5, f64::INFINITY, 0.1).is_err());
 
-    // Invalid diag_shrink
     assert!(ewma_covariance_pairwise_psd(&returns, 20, 2, 5, 20.0, -0.01).is_err());
     assert!(ewma_covariance_pairwise_psd(&returns, 20, 2, 5, 20.0, 1.01).is_err());
     assert!(ewma_covariance_pairwise_psd(&returns, 20, 2, 5, 20.0, f64::NAN).is_err());
     assert!(ewma_covariance_pairwise_psd(&returns, 20, 2, 5, 20.0, f64::INFINITY).is_err());
 
-    // Insufficient observations / bad shape
     assert!(ewma_covariance_pairwise_psd(&returns, 20, 2, 25, 20.0, 0.1).is_err());
     assert!(ewma_covariance_pairwise_psd(&returns, 20, 2, 1, 20.0, 0.1).is_err());
     assert!(ewma_covariance_pairwise_psd(&returns, 20, 0, 5, 20.0, 0.1).is_err());
@@ -382,6 +340,5 @@ fn af153_ewma_invalid_parameters_fail_closed() {
     for t in 0..16 {
         sparse[t * 2 + 1] = f64::NAN;
     }
-    // Asset 1 has only 4 finite observations (< min_obs=10)
     assert!(ewma_covariance_pairwise_psd(&sparse, 20, 2, 10, 20.0, 0.1).is_err());
 }

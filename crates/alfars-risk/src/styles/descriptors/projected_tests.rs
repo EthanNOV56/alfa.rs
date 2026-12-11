@@ -1,4 +1,5 @@
 use super::*;
+use crate::styles::projected_pure_style_portfolios;
 use alfars_data::legacy::research::daily_styles::effective_channel;
 use alfars_data::legacy::research::daily_styles::projection_tests::{CAP, real_projection};
 use std::io::{BufWriter, Write};
@@ -18,11 +19,7 @@ fn report(year: i32) -> Arc<DailyStyleReport> {
     static MODERN: OnceLock<Arc<DailyStyleReport>> = OnceLock::new();
     Arc::clone(
         (if year == 2010 { &EARLY } else { &MODERN }).get_or_init(|| {
-            Arc::new(
-                RiskService::new()
-                    .projected_daily_styles(real_projection(year), &declaration(), CAP)
-                    .unwrap(),
-            )
+            Arc::new(projected_daily_styles(real_projection(year), &declaration(), CAP).unwrap())
         }),
     )
 }
@@ -53,7 +50,6 @@ fn risk_normalization_basis_real() {
         Timestamp::from_civil_utc(2020, 1, 2, 1, 0, 0, 0).unwrap(),
         Timestamp::from_civil_utc(2020, 1, 3, 1, 0, 0, 0).unwrap(),
     ];
-    // Reserve a genuine B-only dependency through the existing producer.
     let registration = env
         .daily_style_projection_history(&pool, &visibility, &universe, &times, 253, &[], CAP)
         .unwrap();
@@ -86,22 +82,15 @@ fn risk_normalization_basis_real() {
     let empty = history.projection(0, &[], cap).unwrap();
     let carried = history.projection(0, &[held], cap).unwrap();
     assert_ne!(empty.fingerprint(), carried.fingerprint());
-    let risk = RiskService::new();
-    let a = risk
-        .projected_daily_styles(&empty, &declaration(), cap)
-        .unwrap();
-    let b = risk
-        .projected_daily_styles(&carried, &declaration(), cap)
-        .unwrap();
+    let a = projected_daily_styles(&empty, &declaration(), cap).unwrap();
+    let b = projected_daily_styles(&carried, &declaration(), cap).unwrap();
     assert_eq!(a.normalization_asset_keys(), b.normalization_asset_keys());
     assert_eq!(
         a.normalization_basis_fingerprint().unwrap(),
         b.normalization_basis_fingerprint().unwrap()
     );
     let later = history.projection(1, &[], cap).unwrap();
-    let later = risk
-        .projected_daily_styles(&later, &declaration(), cap)
-        .unwrap();
+    let later = projected_daily_styles(&later, &declaration(), cap).unwrap();
     assert_ne!(
         a.normalization_basis_fingerprint().unwrap(),
         later.normalization_basis_fingerprint().unwrap()
@@ -145,11 +134,8 @@ fn risk_zero_liquidity_clip_real() {
         clip_suspended_zero_liquidity: true,
         ..declaration()
     };
-    let service = RiskService::new();
-    let after = service
-        .projected_daily_styles(input, &declared, CAP)
-        .unwrap();
-    assert!(service.projected_daily_styles(input, &declared, 1).is_err());
+    let after = projected_daily_styles(input, &declared, CAP).unwrap();
+    assert!(projected_daily_styles(input, &declared, 1).is_err());
     for bad in [
         DailyStyleDeclaration {
             verified_suspensions: false,
@@ -240,23 +226,25 @@ fn directory() -> std::path::PathBuf {
 fn risk_projected_daily_styles_real_reference() {
     for year in [2010, 2020] {
         let input = real_projection(year);
-        assert!(
-            RiskService::new()
-                .projected_daily_styles(input, &DailyStyleDeclaration::default(), CAP)
-                .is_err()
-        );
-        assert!(
-            RiskService::new()
-                .projected_daily_styles(input, &declaration(), 1)
-                .is_err()
-        );
+        assert!(projected_daily_styles(input, &DailyStyleDeclaration::default(), CAP).is_err());
+        assert!(projected_daily_styles(input, &declaration(), 1).is_err());
         let report = report(year);
         let observations = input.observations();
         let support = observations.suspension_support().unwrap();
-        let fields: std::collections::BTreeMap<_, _> = observations.panel().fields().iter().map(|f| {
-            (f.as_str(), serde_json::json!({"values":observations.panel().field_values(f).unwrap(),
-                "missing":observations.panel().field_missing(f).unwrap().iter().map(Option::is_some).collect::<Vec<_>>()}))
-        }).collect();
+        let fields: std::collections::BTreeMap<_, _> = observations
+            .panel()
+            .fields()
+            .iter()
+            .map(|f| {
+                (
+                    f.as_str(),
+                    serde_json::json!({
+                        "values": observations.panel().field_values(f).unwrap(),
+                        "missing": observations.panel().field_missing(f).unwrap().iter().map(Option::is_some).collect::<Vec<_>>(),
+                    }),
+                )
+            })
+            .collect();
         let mut request = serde_json::json!({"fields":fields,"index":observations.index_close(),
             "dates":observations.panel().dates(),"symbols":report.symbols(),"asset_keys":report.asset_keys(),
             "declaration":report.declaration(),"raw":report.raw_values(),"values":report.values(),
@@ -268,8 +256,6 @@ fn risk_projected_daily_styles_real_reference() {
             "benchmark_keys":input.benchmark_universe().benchmark().asset_keys(),"benchmark_raw_weights":input.benchmark_universe().benchmark().raw_percent_weights(),
             "benchmark_weights":input.benchmark_weights(),"held_rows":input.held_rows(),"age_eligible":input.age_eligible(),
             "parent":input.fingerprint(),"report":report.fingerprint()});
-        // Exercise the strict return subset independently of style availability.
-        // This is a calculation witness, not a change to production C support.
         let channel =
             alfars_data::legacy::research::daily_styles::effective_channel(observations, "close")
                 .unwrap();
@@ -323,15 +309,30 @@ fn risk_projected_daily_styles_real_reference() {
                     .all(Option::is_some)
             })
             .count();
-        let unavailable: Vec<_> = benchmark_rows.iter().filter_map(|&i| {
-            let reasons = &report.missing_reasons()[i * 7..i * 7 + 7];
-            reasons.iter().any(Option::is_some).then(|| serde_json::json!({
-                "symbol":report.symbols()[i], "weight":input.benchmark_weights()[i], "reasons":reasons
+        let unavailable: Vec<_> = benchmark_rows
+            .iter()
+            .filter_map(|&i| {
+                let reasons = &report.missing_reasons()[i * 7..i * 7 + 7];
+                reasons.iter().any(Option::is_some).then(|| {
+                    serde_json::json!({
+                        "symbol": report.symbols()[i],
+                        "weight": input.benchmark_weights()[i],
+                        "reasons": reasons,
+                    })
+                })
+            })
+            .collect();
+        std::fs::write(
+            directory().join(format!("benchmark-{year}.json")),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "year": year,
+                "benchmark_rows": benchmark_rows.len(),
+                "complete_styles": complete,
+                "unavailable": unavailable,
             }))
-        }).collect();
-        std::fs::write(directory().join(format!("benchmark-{year}.json")), serde_json::to_vec_pretty(
-            &serde_json::json!({"year":year,"benchmark_rows":benchmark_rows.len(),"complete_styles":complete,"unavailable":unavailable})
-        ).unwrap()).unwrap();
+            .unwrap(),
+        )
+        .unwrap();
         println!(
             "HISTORICAL_BENCHMARK year={year} complete={complete}/{}",
             benchmark_rows.len()
@@ -339,7 +340,6 @@ fn risk_projected_daily_styles_real_reference() {
         println!("CR166_STYLE year={year} {result}");
     }
     assert!(report(2020).covariance_rows(real_projection(2010)).is_err());
-    // Same population is the existing ordinary Risk route's numerical lower bound.
     let (mut env, universe, _) =
         alfars_data::legacy::research::factor_coverage::tests::configured_fixture();
     let master = alfars_data::Master::new(&env.archive, &env.registry);
@@ -362,12 +362,9 @@ fn risk_projected_daily_styles_real_reference() {
         input.eligible_rows().len(),
         input.observations().symbols().len()
     );
-    let ordinary = RiskService::new()
-        .daily_styles_from_observations(input.observations(), &declaration(), CAP)
-        .unwrap();
-    let projected = RiskService::new()
-        .projected_daily_styles(&input, &declaration(), CAP)
-        .unwrap();
+    let ordinary =
+        daily_styles_from_observations(input.observations(), &declaration(), CAP).unwrap();
+    let projected = projected_daily_styles(&input, &declaration(), CAP).unwrap();
     assert_eq!(ordinary.raw_values(), projected.raw_values());
     assert_eq!(ordinary.values(), projected.values());
     assert_eq!(ordinary.missing_reasons(), projected.missing_reasons());
@@ -390,9 +387,7 @@ fn risk_projected_pure_styles_real_reference() {
     let input = real_projection(2020);
     let styles = report(2020);
     let covariance_rows = styles.covariance_rows(input).unwrap();
-    let pure = RiskService::new()
-        .projected_pure_style_portfolios(input, Arc::clone(&styles), CAP)
-        .unwrap();
+    let pure = projected_pure_style_portfolios(input, Arc::clone(&styles), CAP).unwrap();
     let pure_keys = pure.styles().asset_keys();
     assert_eq!(
         pure.styles().normalization_asset_keys(),
@@ -437,11 +432,7 @@ fn risk_projected_pure_styles_real_reference() {
         covariance_rows.len(),
         pure_keys.len()
     );
-    assert!(
-        RiskService::new()
-            .projected_pure_style_portfolios(real_projection(2010), styles, CAP)
-            .is_err()
-    );
+    assert!(projected_pure_style_portfolios(real_projection(2010), styles, CAP).is_err());
     let keys: Vec<_> = covariance_rows
         .iter()
         .map(|&i| report(2020).asset_keys()[i])

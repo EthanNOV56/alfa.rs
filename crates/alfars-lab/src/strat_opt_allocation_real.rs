@@ -6,7 +6,10 @@ use alfars_data::legacy::research::ShareExchangeSnapshot;
 use alfars_data::legacy::research::universe::UniverseDefinition;
 use alfars_data::{AssembledDataEnv, Master};
 use alfars_executor::serial_matrix::ControlledMatrixSession;
-use alfars_risk::{DailyStyleDeclaration, LedoitWolfDeclaration, RiskService};
+use alfars_risk::{
+    DailyStyleDeclaration, LedoitWolfDeclaration, compact_ledoit_wolf_from_view,
+    projected_daily_styles, projected_pure_style_portfolios,
+};
 use std::sync::Arc;
 
 fn save(report: &serde_json::Value) {
@@ -286,10 +289,9 @@ pub(super) fn verify(
             ])
             .unwrap();
             let styles_bound = add(projection_bound, scratch).unwrap();
-            let risk = RiskService::new();
             let styles = Arc::new(
-                risk.projected_daily_styles(&projection, &declaration, day_cap)
-                    .unwrap(),
+                projected_daily_styles(&projection, &declaration, day_cap)
+                    .expect("projected daily styles"), // policy: allow-expect
             );
             // The second industry snapshot and full symbol lookup are probe
             // owners; the other half of the 64 MiB reserve bounds report copies.
@@ -319,9 +321,9 @@ pub(super) fn verify(
             .unwrap();
             // Existing pure helper charges its styles parent a second time.
             assert!(add(styles_bound, pure_workspace).unwrap() <= styles_grant);
-            let pure = risk
-                .projected_pure_style_portfolios(&projection, Arc::clone(&styles), styles_grant)
-                .unwrap();
+            let pure =
+                projected_pure_style_portfolios(&projection, Arc::clone(&styles), styles_grant)
+                    .expect("projected pure style portfolios"); // policy: allow-expect
             let pure_diagnostic = serde_json::json!({"gross":pure.gross_weights(),
                 "max_exposure_error":pure.max_exposure_error(),"fingerprint":pure.fingerprint(),
                 "asset_keys":pure.styles().asset_keys(),"weights":pure.weights()});
@@ -355,17 +357,16 @@ pub(super) fn verify(
             )
             .unwrap();
             let covariance_grant = styles_grant.checked_sub(returns_bound).unwrap();
-            let covariance = risk
-                .compact_ledoit_wolf_covariance(
-                    &LedoitWolfDeclaration {
-                        lookback_sessions: 60,
-                        minimum_observations: 60,
-                    },
-                    &returns,
-                    projection.observations().at(),
-                    covariance_grant,
-                )
-                .unwrap();
+            let covariance = compact_ledoit_wolf_from_view(
+                &LedoitWolfDeclaration {
+                    lookback_sessions: 60,
+                    minimum_observations: 60,
+                },
+                &returns,
+                projection.observations().at(),
+                covariance_grant,
+            )
+            .expect("compact Ledoit-Wolf covariance"); // policy: allow-expect
             let covariance_bound = add(
                 covariance.logical_owner_bytes().unwrap(),
                 mul(extra, 61 * 8).unwrap(),

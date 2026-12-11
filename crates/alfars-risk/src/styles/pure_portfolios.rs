@@ -1,17 +1,22 @@
 //! Unit-exposure diagnostic holdings; Risk A-11. These are not trading Books.
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nalgebra::DMatrix;
-use sha2::{Digest, Sha256};
 
-use super::{
-    DailyStyleDeclaration, DailyStyleMissingReason, DailyStyleReport, RiskError, RiskService,
-    StyleExposureView,
-};
 use alfars_contracts::market::data_views::{
     DailyStyleInputView, DailyStyleProjectionView, IndustryMembershipView,
 };
+use alfars_core::codec::canonical_json::Sha256Sink;
+use alfars_core::time::MarketTz;
+
+use super::descriptors::{
+    DailyStyleDeclaration, DailyStyleMissingReason, DailyStyleReport, daily_styles,
+};
+use super::preprocess::StyleExposureView;
+use super::{finish_hex, hash_bytes, hash_canonical_json};
+use crate::error::RiskError;
 
 const K: usize = 7;
 const RANK_CUTOFF: f64 = 1e-12;
@@ -169,283 +174,287 @@ fn solve_weights(x: &DMatrix<f64>, q: &[f64]) -> Result<(Vec<f64>, Vec<f64>), Ri
     Ok((weights, singular_values))
 }
 
-impl RiskService {
-    pub fn projected_pure_style_portfolios(
-        &self,
-        input: &dyn DailyStyleProjectionView,
-        styles: Arc<DailyStyleReport>,
-        cap: usize,
-    ) -> Result<PureStylePortfolioReport, RiskError> {
-        if styles.estimated_allocation_bytes() > cap {
-            return Err(invalid("projected pure parent exceeds cap"));
-        }
-        let complete = styles.covariance_rows(input)?;
-        let rows: Vec<_> = input
-            .eligible_rows()
-            .iter()
-            .copied()
-            .filter(|i| complete.binary_search(i).is_ok())
-            .collect();
-        if rows.is_empty() {
-            return Err(invalid("empty projected pure support"));
-        }
-        let n = rows.len();
-        let p = input
-            .industries_view()
-            .industries()
-            .iter()
-            .collect::<BTreeSet<_>>()
-            .len()
-            .checked_add(K)
-            .ok_or_else(|| invalid("pure basis size overflow"))?;
-        let workspace = n
-            .checked_mul(p)
-            .and_then(|v| v.checked_add(p.checked_mul(p)?))
-            .and_then(|v| v.checked_add(n.checked_mul(K)?))
-            .and_then(|v| v.checked_mul(256))
-            .and_then(|v| v.checked_add(n.checked_mul(4096)?))
-            .and_then(|v| v.checked_add(65536))
-            .ok_or_else(|| invalid("projected pure allocation overflow"))?;
-        styles
-            .estimated_allocation_bytes()
-            .checked_add(workspace)
-            .filter(|v| *v <= cap)
-            .ok_or_else(|| invalid("projected pure workspace exceeds cap"))?;
-        let compact = styles.project_rows(&rows)?;
-        let membership = input
-            .industries_view()
-            .project_assets(compact.asset_keys())
-            .map_err(|e| invalid(e.to_string()))?;
-        Self::build_pure(compact, membership.as_ref(), workspace, false)
+/// Projected pure-style portfolios computed on the complete eligible intersection of a
+/// precomputed `DailyStyleReport`.
+pub fn projected_pure_style_portfolios(
+    input: &dyn DailyStyleProjectionView,
+    styles: Arc<DailyStyleReport>,
+    cap: usize,
+) -> Result<PureStylePortfolioReport, RiskError> {
+    if styles.estimated_allocation_bytes() > cap {
+        return Err(invalid("projected pure parent exceeds cap"));
     }
-
-    pub fn pure_style_portfolios(
-        &self,
-        input: &dyn DailyStyleInputView,
-        declaration: &DailyStyleDeclaration,
-        max_task_allocation_bytes: usize,
-    ) -> Result<PureStylePortfolioReport, RiskError> {
-        self.pure_style_portfolios_impl(input, declaration, max_task_allocation_bytes, false)
+    let complete = styles.covariance_rows(input)?;
+    let rows: Vec<_> = input
+        .eligible_rows()
+        .iter()
+        .copied()
+        .filter(|i| complete.binary_search(i).is_ok())
+        .collect();
+    if rows.is_empty() {
+        return Err(invalid("empty projected pure support"));
     }
+    let n = rows.len();
+    let p = input
+        .industries_view()
+        .industries()
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .len()
+        .checked_add(K)
+        .ok_or_else(|| invalid("pure basis size overflow"))?;
+    let workspace = n
+        .checked_mul(p)
+        .and_then(|v| v.checked_add(p.checked_mul(p)?))
+        .and_then(|v| v.checked_add(n.checked_mul(K)?))
+        .and_then(|v| v.checked_mul(256))
+        .and_then(|v| v.checked_add(n.checked_mul(4096)?))
+        .and_then(|v| v.checked_add(65536))
+        .ok_or_else(|| invalid("projected pure allocation overflow"))?;
+    styles
+        .estimated_allocation_bytes()
+        .checked_add(workspace)
+        .filter(|v| *v <= cap)
+        .ok_or_else(|| invalid("projected pure workspace exceeds cap"))?;
+    let compact = styles.project_rows(&rows)?;
+    let membership = input
+        .industries_view()
+        .project_assets(compact.asset_keys())
+        .map_err(|e| invalid(e.to_string()))?;
+    build_pure(compact, membership.as_ref(), workspace, false)
+}
 
-    pub fn pure_style_portfolios_with_pins(
-        &self,
-        input: &dyn DailyStyleInputView,
-        declaration: &DailyStyleDeclaration,
-        max_task_allocation_bytes: usize,
-    ) -> Result<PureStylePortfolioReport, RiskError> {
-        self.pure_style_portfolios_impl(input, declaration, max_task_allocation_bytes, true)
+/// Strict pure-style portfolios requiring complete finite styles for all assets.
+pub fn pure_style_portfolios(
+    input: &dyn DailyStyleInputView,
+    declaration: &DailyStyleDeclaration,
+    max_task_allocation_bytes: usize,
+) -> Result<PureStylePortfolioReport, RiskError> {
+    pure_style_portfolios_impl(input, declaration, max_task_allocation_bytes, false)
+}
+
+/// Pure-style portfolios allowing benchmark-pinned exclusion of
+/// `SourceMissing | InsufficientHistory` rows.
+pub fn pure_style_portfolios_with_pins(
+    input: &dyn DailyStyleInputView,
+    declaration: &DailyStyleDeclaration,
+    max_task_allocation_bytes: usize,
+) -> Result<PureStylePortfolioReport, RiskError> {
+    pure_style_portfolios_impl(input, declaration, max_task_allocation_bytes, true)
+}
+
+fn pure_style_portfolios_impl(
+    input: &dyn DailyStyleInputView,
+    declaration: &DailyStyleDeclaration,
+    max_task_allocation_bytes: usize,
+    allow_pins: bool,
+) -> Result<PureStylePortfolioReport, RiskError> {
+    let membership = input.industries_view();
+    let n = input.observations_view().instruments().len();
+    if !(1..=5000).contains(&n) || membership.industries().len() != n {
+        return Err(invalid("invalid input dimensions"));
     }
-
-    fn pure_style_portfolios_impl(
-        &self,
-        input: &dyn DailyStyleInputView,
-        declaration: &DailyStyleDeclaration,
-        max_task_allocation_bytes: usize,
-        allow_pins: bool,
-    ) -> Result<PureStylePortfolioReport, RiskError> {
-        let membership = input.industries_view();
-        let n = input.observations_view().instruments().len();
-        if !(1..=5000).contains(&n) || membership.industries().len() != n {
-            return Err(invalid("invalid input dimensions"));
-        }
-        // The estimate covers metadata before copying codes and then all
-        // coexisting matrices, thin SVD scratch, results and inspection copies.
-        let metadata = membership
-            .industries()
-            .iter()
-            .try_fold(0usize, |bytes, s| bytes.checked_add(s.len()))
-            .and_then(|bytes| bytes.checked_mul(4))
-            .and_then(|bytes| bytes.checked_add(n * 1024 + 16384))
-            .ok_or_else(|| invalid("allocation size overflow"))?;
-        if input
-            .estimated_allocation_bytes()
-            .checked_add(metadata)
-            .is_none_or(|v| v > max_task_allocation_bytes)
-        {
-            return Err(invalid("industry metadata exceeds allocation cap"));
-        }
-        let names: Vec<String> = membership
-            .industries()
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let p = names.len() + K;
-        if p > n {
-            return Err(invalid(
-                "insufficient assets for the full industry/style basis",
-            ));
-        }
-        let workspace = n
-            .checked_mul(p)
-            .and_then(|v| v.checked_add(p * p))
-            .and_then(|v| v.checked_add(n * K))
-            .and_then(|v| v.checked_mul(256))
-            .and_then(|v| v.checked_add(metadata))
-            .ok_or_else(|| invalid("allocation size overflow"))?;
-        let grant = max_task_allocation_bytes
-            .checked_sub(workspace)
-            .ok_or_else(|| invalid("matrix workspace exceeds allocation cap"))?;
-        let styles = self.daily_styles(input, declaration, grant)?;
-        Self::build_pure(styles, membership, workspace, allow_pins)
+    // The estimate covers metadata before copying codes and then all
+    // coexisting matrices, thin SVD scratch, results and inspection copies.
+    let metadata = membership
+        .industries()
+        .iter()
+        .try_fold(0usize, |bytes, s| bytes.checked_add(s.len()))
+        .and_then(|bytes| bytes.checked_mul(4))
+        .and_then(|bytes| bytes.checked_add(n * 1024 + 16384))
+        .ok_or_else(|| invalid("allocation size overflow"))?;
+    if input
+        .estimated_allocation_bytes()
+        .checked_add(metadata)
+        .is_none_or(|v| v > max_task_allocation_bytes)
+    {
+        return Err(invalid("industry metadata exceeds allocation cap"));
     }
+    let names: Vec<String> = membership
+        .industries()
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let p = names.len() + K;
+    if p > n {
+        return Err(invalid(
+            "insufficient assets for the full industry/style basis",
+        ));
+    }
+    let workspace = n
+        .checked_mul(p)
+        .and_then(|v| v.checked_add(p * p))
+        .and_then(|v| v.checked_add(n * K))
+        .and_then(|v| v.checked_mul(256))
+        .and_then(|v| v.checked_add(metadata))
+        .ok_or_else(|| invalid("allocation size overflow"))?;
+    let grant = max_task_allocation_bytes
+        .checked_sub(workspace)
+        .ok_or_else(|| invalid("matrix workspace exceeds allocation cap"))?;
+    let styles = daily_styles(input, declaration, grant)?;
+    build_pure(styles, membership, workspace, allow_pins)
+}
 
-    fn build_pure(
-        styles: DailyStyleReport,
-        membership: &dyn IndustryMembershipView,
-        workspace: usize,
-        allow_pins: bool,
-    ) -> Result<PureStylePortfolioReport, RiskError> {
-        let n = styles.asset_keys().len();
-        let names: Vec<_> = membership
-            .industries()
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let day = styles
-            .at()
-            .trading_date_in(alfars_core::time::MarketTz::AsiaShanghai)
-            .map_err(|e| invalid(e.to_string()))?;
-        if membership.asset_keys() != styles.asset_keys() || membership.as_of() != day {
-            return Err(invalid("industry/style date or asset axis differs"));
+fn build_pure(
+    styles: DailyStyleReport,
+    membership: &dyn IndustryMembershipView,
+    workspace: usize,
+    allow_pins: bool,
+) -> Result<PureStylePortfolioReport, RiskError> {
+    let n = styles.asset_keys().len();
+    let names: Vec<_> = membership
+        .industries()
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let day = styles
+        .at()
+        .trading_date_in(MarketTz::AsiaShanghai)
+        .map_err(|e| invalid(e.to_string()))?;
+    if membership.asset_keys() != styles.asset_keys() || membership.as_of() != day {
+        return Err(invalid("industry/style date or asset axis differs"));
+    }
+    let supported_rows = supported_rows(&styles, allow_pins)?;
+    let represented: Vec<_> = supported_rows
+        .iter()
+        .map(|&i| membership.industries()[i].clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let p = represented.len() + K;
+    let mut x = DMatrix::zeros(supported_rows.len(), p);
+    for (row, &i) in supported_rows.iter().enumerate() {
+        let industry = represented
+            .binary_search(&membership.industries()[i])
+            .map_err(|_| invalid("industry code absent from exact basis"))?;
+        x[(row, industry)] = 1.0;
+        for k in 0..K {
+            x[(row, represented.len() + k)] = styles.values()[i * K + k]
+                .ok_or_else(|| invalid("supported row missing style exposure"))?;
         }
-        let supported_rows = supported_rows(&styles, allow_pins)?;
-        let represented: Vec<_> = supported_rows
-            .iter()
-            .map(|&i| membership.industries()[i].clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let p = represented.len() + K;
-        let mut x = DMatrix::zeros(supported_rows.len(), p);
-        for (row, &i) in supported_rows.iter().enumerate() {
-            let industry = represented
-                .binary_search(&membership.industries()[i])
-                .map_err(|_| invalid("industry code absent from exact basis"))?;
-            x[(row, industry)] = 1.0;
-            for k in 0..K {
-                x[(row, represented.len() + k)] = styles.values()[i * K + k]
-                    .ok_or_else(|| invalid("supported row missing style exposure"))?;
+    }
+    // Raw size is log capitalization, before winsorization/standardization.
+    let mut raw_sizes = Vec::with_capacity(supported_rows.len());
+    let mut max_log_cap = f64::NEG_INFINITY;
+    for &i in &supported_rows {
+        let raw_size =
+            styles.raw_values()[i * K].ok_or_else(|| invalid("supported row missing raw size"))?;
+        max_log_cap = max_log_cap.max(raw_size);
+        raw_sizes.push(raw_size);
+    }
+    let mut q: Vec<_> = raw_sizes
+        .into_iter()
+        .map(|raw_size| (0.5 * (raw_size - max_log_cap)).exp())
+        .collect();
+    let total: f64 = q.iter().sum();
+    for v in &mut q {
+        *v /= total;
+    }
+    let (weights, singular_values) = solve_weights(&x, &q)?;
+    let mut achieved = vec![0.0; p * K];
+    let mut net = vec![0.0; K];
+    let mut gross = vec![0.0; K];
+    for i in 0..supported_rows.len() {
+        for k in 0..K {
+            let weight = weights[i * K + k];
+            net[k] += weight;
+            gross[k] += weight.abs();
+            for j in 0..p {
+                achieved[j * K + k] += x[(i, j)] * weight;
             }
         }
-        // Raw size is log capitalization, before winsorization/standardization.
-        let mut raw_sizes = Vec::with_capacity(supported_rows.len());
-        let mut max_log_cap = f64::NEG_INFINITY;
-        for &i in &supported_rows {
-            let raw_size = styles.raw_values()[i * K]
-                .ok_or_else(|| invalid("supported row missing raw size"))?;
-            max_log_cap = max_log_cap.max(raw_size);
-            raw_sizes.push(raw_size);
-        }
-        let mut q: Vec<_> = raw_sizes
-            .into_iter()
-            .map(|raw_size| (0.5 * (raw_size - max_log_cap)).exp())
-            .collect();
-        let total: f64 = q.iter().sum();
-        for v in &mut q {
-            *v /= total;
-        }
-        let (weights, singular_values) = solve_weights(&x, &q)?;
-        let mut achieved = vec![0.0; p * K];
-        let mut net = vec![0.0; K];
-        let mut gross = vec![0.0; K];
-        for i in 0..supported_rows.len() {
-            for k in 0..K {
-                let weight = weights[i * K + k];
-                net[k] += weight;
-                gross[k] += weight.abs();
-                for j in 0..p {
-                    achieved[j * K + k] += x[(i, j)] * weight;
-                }
-            }
-        }
-        let mut max_error: f64 = 0.0;
-        for j in 0..p {
-            for k in 0..K {
-                let target = if j == p - K + k { 1.0 } else { 0.0 };
-                max_error = max_error.max((achieved[j * K + k] - target).abs());
-            }
-        }
-        for v in &net {
-            max_error = max_error.max(v.abs());
-        }
-        if achieved
-            .iter()
-            .chain(&net)
-            .chain(&gross)
-            .any(|v| !v.is_finite())
-            || max_error > EXPOSURE_TOLERANCE
-        {
-            return Err(invalid(format!(
-                "exposure residual {max_error} exceeds tolerance"
-            )));
-        }
-        let style_exposures = achieved.split_off(represented.len() * K);
-        let mut industry_exposures = vec![0.0; names.len() * K];
-        for (row, name) in represented.iter().enumerate() {
-            let full = names
-                .binary_search(name)
-                .expect("represented industry belongs to full axis");
-            industry_exposures[full * K..full * K + K]
-                .copy_from_slice(&achieved[row * K..row * K + K]);
-        }
-        let mut full_weights = vec![0.0; n * K];
-        let mut full_q = vec![0.0; n];
-        for (row, &i) in supported_rows.iter().enumerate() {
-            full_weights[i * K..i * K + K].copy_from_slice(&weights[row * K..row * K + K]);
-            full_q[i] = q[row];
-        }
-        let weights = full_weights;
-        let q = full_q;
-        let achieved = industry_exposures;
-        let estimated_allocation_bytes = styles.estimated_allocation_bytes() + workspace;
-        let mut hash = Sha256::new();
-        hash.update(b"alfars.pure-style-portfolios.v1\0");
-        hash.update(alfars_core::provenance::source_build_id().as_bytes());
-        hash.update(styles.fingerprint().as_bytes());
-        hash.update(membership.fingerprint().as_bytes());
-        if allow_pins {
-            hash.update(b"benchmark-pins-source-or-history-v1\0");
-            for &row in &supported_rows {
-                hash.update((row as u64).to_be_bytes());
-            }
-        }
-        hash.update(
-            serde_json::to_vec(&(
-                &names,
-                &q,
-                &weights,
-                &style_exposures,
-                &achieved,
-                &net,
-                &gross,
-                &singular_values,
-                max_error,
-            ))
-            .map_err(|e| invalid(e.to_string()))?,
-        );
-        Ok(PureStylePortfolioReport {
-            styles: Arc::new(styles),
-            industries: membership.industries().to_vec(),
-            industry_names: names,
-            regression_weights: q,
-            weights,
-            style_exposures,
-            industry_exposures: achieved,
-            net_weights: net,
-            gross_weights: gross,
-            singular_values,
-            max_exposure_error: max_error,
-            fingerprint: format!("{:x}", hash.finalize()),
-            estimated_allocation_bytes,
-            supported_rows,
-            industry_fingerprint: membership.fingerprint().to_owned(),
-        })
     }
+    let mut max_error: f64 = 0.0;
+    for j in 0..p {
+        for k in 0..K {
+            let target = if j == p - K + k { 1.0 } else { 0.0 };
+            max_error = max_error.max((achieved[j * K + k] - target).abs());
+        }
+    }
+    for v in &net {
+        max_error = max_error.max(v.abs());
+    }
+    if achieved
+        .iter()
+        .chain(&net)
+        .chain(&gross)
+        .any(|v| !v.is_finite())
+        || max_error > EXPOSURE_TOLERANCE
+    {
+        return Err(invalid(format!(
+            "exposure residual {max_error} exceeds tolerance"
+        )));
+    }
+    let style_exposures = achieved.split_off(represented.len() * K);
+    let mut industry_exposures = vec![0.0; names.len() * K];
+    for (row, name) in represented.iter().enumerate() {
+        let full = names.binary_search(name).map_err(|_| {
+            RiskError::ComputationFailed(
+                "pure style portfolios: represented industry absent from full axis".into(),
+            )
+        })?;
+        industry_exposures[full * K..full * K + K].copy_from_slice(&achieved[row * K..row * K + K]);
+    }
+    let mut full_weights = vec![0.0; n * K];
+    let mut full_q = vec![0.0; n];
+    for (row, &i) in supported_rows.iter().enumerate() {
+        full_weights[i * K..i * K + K].copy_from_slice(&weights[row * K..row * K + K]);
+        full_q[i] = q[row];
+    }
+    let weights = full_weights;
+    let q = full_q;
+    let achieved = industry_exposures;
+    let estimated_allocation_bytes = styles.estimated_allocation_bytes() + workspace;
+    let mut sink = Sha256Sink::new();
+    hash_bytes(&mut sink, b"alfars.pure-style-portfolios.v1\0")?;
+    hash_bytes(
+        &mut sink,
+        alfars_core::provenance::source_build_id().as_bytes(),
+    )?;
+    hash_bytes(&mut sink, styles.fingerprint().as_bytes())?;
+    hash_bytes(&mut sink, membership.fingerprint().as_bytes())?;
+    if allow_pins {
+        hash_bytes(&mut sink, b"benchmark-pins-source-or-history-v1\0")?;
+        for &row in &supported_rows {
+            hash_bytes(&mut sink, &(row as u64).to_be_bytes())?;
+        }
+    }
+    hash_canonical_json(
+        &mut sink,
+        &(
+            &names,
+            &q,
+            &weights,
+            &style_exposures,
+            &achieved,
+            &net,
+            &gross,
+            &singular_values,
+            max_error,
+        ),
+        "pure style portfolios",
+    )?;
+    Ok(PureStylePortfolioReport {
+        styles: Arc::new(styles),
+        industries: membership.industries().to_vec(),
+        industry_names: names,
+        regression_weights: q,
+        weights,
+        style_exposures,
+        industry_exposures: achieved,
+        net_weights: net,
+        gross_weights: gross,
+        singular_values,
+        max_exposure_error: max_error,
+        fingerprint: finish_hex(sink),
+        estimated_allocation_bytes,
+        supported_rows,
+        industry_fingerprint: membership.fingerprint().to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -455,27 +464,48 @@ mod tests {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    fn local_pinning_reference(request: &serde_json::Value, name: &str) {
+        let folder = std::path::Path::new(".artifacts/verification/style-benchmark-pinning");
+        std::fs::create_dir_all(folder).unwrap();
+        let bytes = serde_json::to_vec(request).unwrap();
+        std::fs::write(folder.join(format!("{name}-inputs.json")), &bytes).unwrap();
+        let mut child = Command::new(std::env::var("PYO3_PYTHON").unwrap())
+            .arg("tests/oracles/benchmark_pinning_reference.py")
+            .env("OMP_NUM_THREADS", "1")
+            .env("OPENBLAS_NUM_THREADS", "1")
+            .env("MKL_NUM_THREADS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::write(
+            folder.join(format!("{name}-reference.json")),
+            &output.stdout,
+        )
+        .unwrap();
+        println!("{name}: {}", String::from_utf8_lossy(&output.stdout));
+    }
+
     #[test]
     fn risk_pure_style_portfolios_real_reference() {
         let input = real_input();
-        let risk = RiskService::new();
         let declaration = DailyStyleDeclaration::default();
-        let report = risk
-            .pure_style_portfolios(input, &declaration, CAP)
-            .unwrap();
-        let repeated = risk
-            .pure_style_portfolios(input, &declaration, CAP)
-            .unwrap();
+        let report = pure_style_portfolios(input, &declaration, CAP).unwrap();
+        let repeated = pure_style_portfolios(input, &declaration, CAP).unwrap();
         assert_eq!(report.fingerprint(), repeated.fingerprint());
         assert_eq!(report.weights(), repeated.weights());
         assert!(report.max_exposure_error() <= EXPOSURE_TOLERANCE);
         assert!(
-            risk.pure_style_portfolios(
-                input,
-                &declaration,
-                report.estimated_allocation_bytes() - 1
-            )
-            .is_err()
+            pure_style_portfolios(input, &declaration, report.estimated_allocation_bytes() - 1)
+                .is_err()
         );
         let request = serde_json::json!({
             "at":report.styles().at(), "observation_end":report.styles().observation_end(),
@@ -512,7 +542,6 @@ mod tests {
         );
         println!("{}", String::from_utf8_lossy(&output.stdout));
 
-        // Fault injection duplicates a real exposure column, not market data.
         let n = report.styles().asset_keys().len();
         let j = report.industry_names().len();
         let mut x = DMatrix::from_fn(n, j + K, |i, k| {
@@ -541,9 +570,7 @@ mod tests {
             verified_suspensions: true,
             ..Default::default()
         };
-        let error = RiskService::new()
-            .pure_style_portfolios(suspension_input(), &declaration, CAP)
-            .unwrap_err();
+        let error = pure_style_portfolios(suspension_input(), &declaration, CAP).unwrap_err();
         assert!(error.to_string().contains("incomplete styles"), "{error}");
         assert!(error.to_string().contains("InsufficientHistory"), "{error}");
         println!("Expected genuine incomplete input rejection: {error}");
@@ -551,14 +578,12 @@ mod tests {
 
     #[test]
     fn risk_pinned_style_portfolios_real_reference() {
-        let risk = RiskService::new();
         let declaration = DailyStyleDeclaration {
             verified_suspensions: true,
             ..Default::default()
         };
-        let report = risk
-            .pure_style_portfolios_with_pins(suspension_input(), &declaration, CAP)
-            .unwrap();
+        let report =
+            pure_style_portfolios_with_pins(suspension_input(), &declaration, CAP).unwrap();
         let n = report.styles().asset_keys().len();
         assert!(report.supported_rows().len() < n);
         assert!(report.styles().complete_exposures().is_err());
@@ -572,24 +597,22 @@ mod tests {
                 );
             }
         }
-        let repeated = risk
-            .pure_style_portfolios_with_pins(suspension_input(), &declaration, CAP)
-            .unwrap();
+        let repeated =
+            pure_style_portfolios_with_pins(suspension_input(), &declaration, CAP).unwrap();
         assert_eq!(report.fingerprint(), repeated.fingerprint());
         assert!(
-            risk.pure_style_portfolios_with_pins(
+            pure_style_portfolios_with_pins(
                 suspension_input(),
                 &declaration,
                 report.estimated_allocation_bytes() - 1
             )
             .is_err()
         );
-        let complete = risk
-            .pure_style_portfolios(real_input(), &DailyStyleDeclaration::default(), CAP)
-            .unwrap();
-        let complete_pins = risk
-            .pure_style_portfolios_with_pins(real_input(), &DailyStyleDeclaration::default(), CAP)
-            .unwrap();
+        let complete =
+            pure_style_portfolios(real_input(), &DailyStyleDeclaration::default(), CAP).unwrap();
+        let complete_pins =
+            pure_style_portfolios_with_pins(real_input(), &DailyStyleDeclaration::default(), CAP)
+                .unwrap();
         assert_eq!(complete.weights(), complete_pins.weights());
         assert_eq!(
             complete.supported_exposures().unwrap(),
@@ -607,7 +630,7 @@ mod tests {
             "weights":report.weights(), "style_exposures":report.style_exposures(),
             "industry_exposures":report.industry_exposures(), "net":report.net_weights(), "gross":report.gross_weights(),
         });
-        crate::pure_styles::pinning_reference(&request, "pure");
+        local_pinning_reference(&request, "pure");
     }
 
     #[test]
@@ -643,8 +666,7 @@ mod tests {
                     CAP,
                 )
                 .unwrap();
-            let result =
-                RiskService::new().pure_style_portfolios_with_pins(&input, &declaration, CAP);
+            let result = pure_style_portfolios_with_pins(&input, &declaration, CAP);
             if accepts {
                 let report = result.unwrap();
                 let i = report
@@ -673,37 +695,4 @@ mod tests {
             }
         }
     }
-}
-
-#[cfg(test)]
-pub fn pinning_reference(request: &serde_json::Value, name: &str) {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let folder = std::path::Path::new(".artifacts/verification/style-benchmark-pinning");
-    std::fs::create_dir_all(folder).unwrap();
-    let bytes = serde_json::to_vec(request).unwrap();
-    std::fs::write(folder.join(format!("{name}-inputs.json")), &bytes).unwrap();
-    let mut child = Command::new(std::env::var("PYO3_PYTHON").unwrap())
-        .arg("tests/oracles/benchmark_pinning_reference.py")
-        .env("OMP_NUM_THREADS", "1")
-        .env("OPENBLAS_NUM_THREADS", "1")
-        .env("MKL_NUM_THREADS", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(&bytes).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    std::fs::write(
-        folder.join(format!("{name}-reference.json")),
-        &output.stdout,
-    )
-    .unwrap();
-    println!("{name}: {}", String::from_utf8_lossy(&output.stdout));
 }

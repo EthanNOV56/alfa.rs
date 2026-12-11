@@ -1,6 +1,9 @@
 //! CR-155: one Risk date at a time; reports commit with the execution chunk.
 use super::*;
-use alfars_risk::CompactCovarianceView;
+use alfars_risk::{
+    CompactCovarianceView, compact_ledoit_wolf_from_view, ledoit_wolf_from_view,
+    pure_style_portfolios, pure_style_portfolios_with_pins,
+};
 
 pub(super) struct SolveInputs<'a> {
     asset_keys: &'a [u64],
@@ -44,16 +47,15 @@ impl StreamCovariance for CovarianceView {
         if expected > cap {
             return Err(resource("Opt dense covariance construction exceeds cap"));
         }
-        RiskService::new()
-            .ledoit_wolf_covariance(
-                &LedoitWolfDeclaration {
-                    lookback_sessions: 60,
-                    minimum_observations: 60,
-                },
-                returns,
-                at,
-            )
-            .map_err(|e| invalid(e.to_string()))
+        ledoit_wolf_from_view(
+            &LedoitWolfDeclaration {
+                lookback_sessions: 60,
+                minimum_observations: 60,
+            },
+            returns,
+            at,
+        )
+        .map_err(|e| invalid(e.to_string()))
     }
     fn solve(
         &self,
@@ -88,17 +90,16 @@ impl StreamCovariance for CompactCovarianceView {
             .map_err(|e| resource(e.to_string()))
     }
     fn build(returns: &DailyReturnSnapshot, at: Timestamp, cap: usize) -> Result<Self, LabError> {
-        let covariance = RiskService::new()
-            .compact_ledoit_wolf_covariance(
-                &LedoitWolfDeclaration {
-                    lookback_sessions: 60,
-                    minimum_observations: 60,
-                },
-                returns,
-                at,
-                cap,
-            )
-            .map_err(|e| invalid(e.to_string()))?;
+        let covariance = compact_ledoit_wolf_from_view(
+            &LedoitWolfDeclaration {
+                lookback_sessions: 60,
+                minimum_observations: 60,
+            },
+            returns,
+            at,
+            cap,
+        )
+        .map_err(|e| invalid(e.to_string()))?;
         if covariance.input_fingerprint() != returns.fingerprint() {
             return Err(invalid("compact covariance return lineage differs"));
         }
@@ -244,21 +245,19 @@ pub(super) fn prepare(
         .checked_add(return_bytes)
         .filter(|v| *v <= return_grant)
         .ok_or_else(|| resource("Opt input and returns exceed cap"))?;
-    let covariance = RiskService::new()
-        .ledoit_wolf_covariance(
-            &LedoitWolfDeclaration {
-                lookback_sessions: 60,
-                minimum_observations: 60,
-            },
-            &returns,
-            input.at(),
-        )
-        .map_err(|e| invalid(e.to_string()))?;
+    let covariance = ledoit_wolf_from_view(
+        &LedoitWolfDeclaration {
+            lookback_sessions: 60,
+            minimum_observations: 60,
+        },
+        &returns,
+        input.at(),
+    )
+    .map_err(|e| invalid(e.to_string()))?;
     let pure_grant = return_grant
         .checked_sub(return_bytes)
         .ok_or_else(|| resource("Opt pure portfolio workspace exceeds cap"))?;
-    let pure = RiskService::new()
-        .pure_style_portfolios(&input, declaration, pure_grant)
+    let pure = pure_style_portfolios(&input, declaration, pure_grant)
         .map_err(|e| invalid(e.to_string()))?;
     Ok(RiskDay {
         benchmark_pins: false,
@@ -309,8 +308,7 @@ fn prepare_pinned<C: StreamCovariance>(
         .checked_sub(covariance_reserve)
         .and_then(|v| v.checked_sub(universe_bytes))
         .ok_or_else(|| resource("Opt Risk date exceeds cap"))?;
-    let pure = RiskService::new()
-        .pure_style_portfolios_with_pins(input, declaration, pure_grant)
+    let pure = pure_style_portfolios_with_pins(input, declaration, pure_grant)
         .map_err(|e| invalid(e.to_string()))?;
     // Pure's conservative estimate already includes input and scratch. Keep it
     // reserved while Data creates the supported return owner and LW consumes it.

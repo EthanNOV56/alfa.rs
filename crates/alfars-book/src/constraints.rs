@@ -3,13 +3,15 @@
 use crate::error::FeasibilityError;
 use alfars_core::ids::InstrumentId;
 // DEBT-081: opt<->risk cycle — shared constraint/covariance decl types sink per ownership ruling.
-use alfars_risk::{ConstraintDecl, ConstraintKind, PortfolioBudget};
+use alfars_risk::legacy::book_compat::{
+    ConstraintDecl, ConstraintDeclId, ConstraintKind, Exposure, PortfolioBudget,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConstraintSource {
     pub name: String,
-    pub declaration: alfars_risk::ConstraintDeclId,
+    pub declaration: ConstraintDeclId,
     pub version: String,
 }
 
@@ -26,7 +28,7 @@ pub struct FactorExposureConstraint {
     pub name: String,
     pub target: f64,
     pub tolerance: f64,
-    pub dimension: alfars_risk::Exposure,
+    pub dimension: Exposure,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,7 +139,7 @@ pub fn assemble(
                     target: d.target,
                     tolerance: d.tolerance.unwrap_or(0.0),
                     // cr-047: risk-model id and time source await assembly (DEBT-050 formal channel; transfer registered)
-                    dimension: alfars_risk::Exposure {
+                    dimension: Exposure {
                         model: alfars_risk::RiskModelId::new(0),
                         dimension: d.source.clone(),
                         value: 0.0,
@@ -153,7 +155,7 @@ pub fn assemble(
             // cr-047: built-in conflict constraints have no external declaration source (formal channel follows the global-seam CR; transfer registered)
             source: ConstraintSource {
                 name: "long_only_market_neutral".into(),
-                declaration: alfars_risk::ConstraintDeclId::new(0),
+                declaration: ConstraintDeclId::new(0),
                 version: "0".into(),
             },
         });

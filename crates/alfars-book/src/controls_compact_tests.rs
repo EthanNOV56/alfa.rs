@@ -1,7 +1,11 @@
 //! Same genuine owners and control scenarios through both QP representations.
 use super::tests::controls;
 use super::*;
-use alfars_risk::{DailyStyleDeclaration, LedoitWolfDeclaration, RiskService};
+use alfars_core::time::MarketTz;
+use alfars_risk::{
+    DailyStyleDeclaration, LedoitWolfDeclaration, compact_ledoit_wolf_from_view,
+    ledoit_wolf_from_view, pure_style_portfolios_with_pins, style_exposures,
+};
 
 const CAP: usize = 8 * 1024 * 1024 * 1024;
 
@@ -11,17 +15,15 @@ fn compare(complete: bool) {
     } else {
         alfars_data::legacy::research::daily_styles::tests::suspension_input()
     };
-    let risk = RiskService::new();
-    let support = risk
-        .pure_style_portfolios_with_pins(
-            data,
-            &DailyStyleDeclaration {
-                verified_suspensions: !complete,
-                ..Default::default()
-            },
-            CAP,
-        )
-        .unwrap();
+    let support = pure_style_portfolios_with_pins(
+        data,
+        &DailyStyleDeclaration {
+            verified_suspensions: !complete,
+            ..Default::default()
+        },
+        CAP,
+    )
+    .unwrap();
     let styles = support.supported_exposures().unwrap();
     let t = if complete { 2 } else { 60 };
     let returns = data
@@ -31,12 +33,8 @@ fn compare(complete: bool) {
         lookback_sessions: t,
         minimum_observations: t,
     };
-    let dense = risk
-        .ledoit_wolf_covariance(&declaration, &returns, data.at())
-        .unwrap();
-    let compact = risk
-        .compact_ledoit_wolf_covariance(&declaration, &returns, data.at(), CAP)
-        .unwrap();
+    let dense = ledoit_wolf_from_view(&declaration, &returns, data.at()).unwrap();
+    let compact = compact_ledoit_wolf_from_view(&declaration, &returns, data.at(), CAP).unwrap();
     let scores: Vec<_> = support
         .styles()
         .values()
@@ -158,14 +156,14 @@ fn compare(complete: bool) {
             "carried_construction":"90% genuine benchmark + 10% genuine root-cap, or 95% benchmark and cash; not observed execution",
             "asset_keys":old.asset_keys,"symbols":support.styles().symbols(),"z":support.styles().values(),
             "missing_reasons":support.styles().missing_reasons(),"supported":support.supported_rows(),
-            "industry":support.industries(),"benchmark":benchmark,"target_positions":scores,"covariance":dense.covariance.data,
+            "industry":support.industries(),"benchmark":benchmark,"target_positions":scores,"covariance":dense.covariance.as_slice(),
             "source":support.styles().input_fingerprint(),"support_fingerprint":support.fingerprint(),
             "returns_fingerprint":returns.fingerprint(),"compact_covariance_fingerprint":compact.version(),
             "previous":previous,"weights":actual.weights,"objective":actual.objective,"one_way_turnover":actual.one_way_turnover,
             "upper":controls.max_position,"turnover":controls.one_way_turnover_limit,"industry_bound":controls.industry_active_bound,
             "style_bound":controls.style_active_bound,"risk":controls.risk_aversion,
             "rho":controls.position_tracking_penalty,"penalty":controls.turnover_penalty});
-        alfars_risk::pinning_reference(
+        super::tests::pinning_reference(
             &request,
             &format!("cr170-positions-compact-{complete}-{name}"),
         );
@@ -250,23 +248,20 @@ fn opt_compact_controls_real_reference() {
 #[test]
 fn opt_compact_controls_reject_foreign_real() {
     let data = alfars_data::legacy::research::daily_styles::tests::real_input();
-    let risk = RiskService::new();
-    let support = risk
-        .pure_style_portfolios_with_pins(data, &DailyStyleDeclaration::default(), CAP)
-        .unwrap();
+    let support =
+        pure_style_portfolios_with_pins(data, &DailyStyleDeclaration::default(), CAP).unwrap();
     let styles = support.supported_exposures().unwrap();
     let returns = data.daily_returns(2, 2, CAP).unwrap();
-    let covariance = risk
-        .compact_ledoit_wolf_covariance(
-            &LedoitWolfDeclaration {
-                lookback_sessions: 2,
-                minimum_observations: 2,
-            },
-            &returns,
-            data.at(),
-            CAP,
-        )
-        .unwrap();
+    let covariance = compact_ledoit_wolf_from_view(
+        &LedoitWolfDeclaration {
+            lookback_sessions: 2,
+            minimum_observations: 2,
+        },
+        &returns,
+        data.at(),
+        CAP,
+    )
+    .unwrap();
     let scores: Vec<_> = support
         .styles()
         .values()
@@ -370,35 +365,34 @@ fn opt_compact_controls_resource_real() {
     let scores = positions.as_slice();
     // This resource probe is labelled as a return exposure. It never replaces
     // any of the seven production styles or creates market observations.
-    let styles = RiskService::new()
-        .style_exposures(
-            StyleExposureInput::from_owner_values(
-                alfars_data::legacy::research::universe::shanghai_trading_date(at).unwrap(),
-                returns.asset_keys().to_vec(),
-                vec!["real_last_return_resource_probe".into()],
-                raw.to_vec(),
-                vec![true; n],
-                vec![returns.fingerprint().to_string()],
-                vec![ExposurePreprocessDeclaration {
-                    winsorize_quantile: None,
-                    standardize: true,
-                }],
-            )
-            .unwrap(),
-            at,
+    let styles = style_exposures(
+        StyleExposureInput::from_owner_values(
+            alfars_data::legacy::research::universe::shanghai_trading_date(at).unwrap(),
+            returns.asset_keys().to_vec(),
+            vec!["real_last_return_resource_probe".into()],
+            raw.to_vec(),
+            vec![true; n],
+            vec![returns.fingerprint().to_string()],
+            vec![ExposurePreprocessDeclaration {
+                winsorize_quantile: None,
+                standardize: true,
+            }],
         )
-        .unwrap();
-    let covariance = RiskService::new()
-        .compact_ledoit_wolf_covariance(
-            &LedoitWolfDeclaration {
-                lookback_sessions: 2,
-                minimum_observations: 2,
-            },
-            &returns,
-            at,
-            CAP,
-        )
-        .unwrap();
+        .unwrap(),
+        at,
+        MarketTz::AsiaShanghai,
+    )
+    .unwrap();
+    let covariance = compact_ledoit_wolf_from_view(
+        &LedoitWolfDeclaration {
+            lookback_sessions: 2,
+            minimum_observations: 2,
+        },
+        &returns,
+        at,
+        CAP,
+    )
+    .unwrap();
     let c = controls();
     let request = CompactLongOnlyControlInput {
         asset_keys: returns.asset_keys(),

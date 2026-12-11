@@ -160,11 +160,7 @@ impl OptRunRequest {
                     reason: "style names/releases must be nonempty and duplicate-free".into(),
                 });
             }
-            if dimension
-                .preprocess
-                .winsorize_quantile
-                .is_some_and(|value| !value.is_finite() || value <= 0.0 || value >= 0.5)
-            {
+            if dimension.preprocess.validate().is_err() {
                 return Err(FeasibilityError::Declaration {
                     reason: "style winsorize quantile must lie in (0,0.5)".into(),
                 });
@@ -203,9 +199,7 @@ impl OptRunRequest {
                 reason: "max_position must lie in (0,1]".into(),
             });
         }
-        if self.covariance.minimum_observations < 2
-            || self.covariance.lookback_sessions < self.covariance.minimum_observations
-        {
+        if self.covariance.validate().is_err() {
             return Err(FeasibilityError::Declaration {
                 reason: "invalid Ledoit-Wolf observation declaration".into(),
             });
@@ -1071,11 +1065,11 @@ impl Optimizer {
         input.request.validate()?;
         let n = input.asset_keys.len();
         if covariance.asset_keys != input.asset_keys
-            || covariance.covariance.dim != n
-            || covariance.covariance.data.len() != n.saturating_mul(n)
+            || covariance.covariance.dim() != n
+            || covariance.covariance.as_slice().len() != n.saturating_mul(n)
             || covariance
                 .covariance
-                .data
+                .as_slice()
                 .iter()
                 .any(|value| !value.is_finite())
             || neutrality.industries.asset_keys() != input.asset_keys
@@ -1166,7 +1160,12 @@ impl Optimizer {
                 } else {
                     0.0
                 };
-                let value = covariance.covariance.at(row, column) + diagonal;
+                let entry = covariance.covariance.get(row, column).ok_or_else(|| {
+                    FeasibilityError::Declaration {
+                        reason: "covariance index out of bounds".into(),
+                    }
+                })?;
+                let value = entry + diagonal;
                 if !value.is_finite() {
                     return Err(FeasibilityError::Declaration {
                         reason: "constructed Clarabel P contains a nonfinite coefficient".into(),
@@ -1387,7 +1386,12 @@ impl Optimizer {
             let mut risk = 0.0;
             for i in 0..n {
                 for j in 0..n {
-                    risk += 0.5 * weights[i] * covariance.covariance.at(i, j) * weights[j];
+                    let entry = covariance.covariance.get(i, j).ok_or_else(|| {
+                        FeasibilityError::Declaration {
+                            reason: "covariance index out of bounds".into(),
+                        }
+                    })?;
+                    risk += 0.5 * weights[i] * entry * weights[j];
                 }
             }
             let expected = -lambda
@@ -1455,10 +1459,12 @@ pub mod tests {
     use std::sync::Arc;
 
     use crate::diag::DiagEngine;
-    use alfars_core::time::{FrozenClock, ResearchCtx, ResearchCutoff, TradingDate, VisibilityCtx};
+    use alfars_core::time::{
+        FrozenClock, MarketTz, ResearchCtx, ResearchCutoff, TradingDate, VisibilityCtx,
+    };
     use alfars_data::legacy::research::universe::{UniverseDefinition, UniverseLake};
     use alfars_data::{Archive, DatasetRegistry, Master, Pool, Store};
-    use alfars_risk::{CovarianceMatrix, RiskModelId, RiskService, StyleExposureInput};
+    use alfars_risk::{CovarianceMatrix, RiskModelId, StyleExposureInput, style_exposures};
 
     use super::*;
 
@@ -1517,20 +1523,19 @@ pub mod tests {
             }],
         )
         .expect("real style input");
-        let styles = RiskService::new()
-            .style_exposures(style_input, at)
-            .expect("processed real style");
-        let mut covariance = ndarray::Array2::zeros((n, n));
+        let styles =
+            style_exposures(style_input, at, MarketTz::AsiaShanghai).expect("processed real style");
+        let mut covariance = vec![0.0; n * n];
         for asset in 0..n {
             // Positive diagonal derived from the real vendor weight.  This
             // anchor checks matrix/solver plumbing; Ledoit-Wolf correctness
             // is anchored independently against sklearn on real returns.
-            covariance[[asset, asset]] = benchmark.unit_weights()[asset] + 1e-6;
+            covariance[asset * n + asset] = benchmark.unit_weights()[asset] + 1e-6;
         }
         let covariance = CovarianceView {
             model: RiskModelId::new(83),
             at,
-            covariance: CovarianceMatrix::new(covariance),
+            covariance: CovarianceMatrix::try_new(n, covariance).expect("diagonal covariance"),
             version: "c".repeat(64),
             asset_keys: benchmark.asset_keys().to_vec(),
             declaration: alfars_risk::LedoitWolfDeclaration {
@@ -1796,7 +1801,7 @@ pub mod tests {
             .expect("Rust Clarabel solve");
         let request = serde_json::json!({
             "expected": input.expected_returns,
-            "covariance": covariance.covariance.data,
+            "covariance": covariance.covariance.as_slice(),
             "industries": industries.industries(),
             "benchmark": benchmark.unit_weights(),
             "styles": styles.values(),
@@ -1915,9 +1920,12 @@ json.dump({"status": str(solution.status), "weights": weights.tolist(), "objecti
             }],
         )
         .expect("well-shaped foreign style owner");
-        let styles = RiskService::new()
-            .style_exposures(foreign_input, input.request.rebalance_at)
-            .expect("well-shaped foreign style view");
+        let styles = style_exposures(
+            foreign_input,
+            input.request.rebalance_at,
+            MarketTz::AsiaShanghai,
+        )
+        .expect("well-shaped foreign style view");
         let plan = direct_resource_plan(&input, &industries, &styles).unwrap();
         let result = Optimizer::new().optimize_neutral(
             &input,

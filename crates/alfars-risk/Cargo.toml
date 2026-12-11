@@ -10,17 +10,12 @@ repository.workspace = true
 [dependencies]
 alfars-contracts.workspace = true
 alfars-core.workspace = true
-chrono.workspace = true
 nalgebra.workspace = true
-ndarray.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
 
 [dev-dependencies]
 alfars-data = { workspace = true, features = ["test-support"] }
-approx.workspace = true
-proptest.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -438,14 +438,9 @@ dependencies = [
  "alfars-contracts",
  "alfars-core",
  "alfars-data",
- "approx",
- "chrono",
  "nalgebra 0.34.2",
- "ndarray",
- "proptest",
  "serde",
  "serde_json",
- "sha2",
 ]
 
 [[package]]

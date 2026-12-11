@@ -357,7 +357,7 @@ fn controlled_opt_serial_witness() -> &'static serde_json::Value {
                     "t":t,"date":p.dates[t].days(),"raw_scores":raw_scores,"target_positions":scores,
                     "previous":(t>1).then_some(previous), "benchmark":risk.universe.benchmark().unit_weights(),
                     "industries":risk.universe.industries().industries(),"styles":risk.pure.styles().values(),
-                    "covariance":risk.covariance.covariance.data,"returns":risk.returns.values(),
+                    "covariance":risk.covariance.covariance.as_slice(),"returns":risk.returns.values(),
                     "error":format!("{e:?}"),"assets":p.axis,
                 }));
                 alfars_executor::ExecError::Internal(format!("day {t}: {e:?}"))
@@ -367,7 +367,7 @@ fn controlled_opt_serial_witness() -> &'static serde_json::Value {
                     "weights":solved.weights,"objective":solved.objective,
                     "benchmark":risk.universe.benchmark().unit_weights(),
                     "industries":risk.universe.industries().industries(),
-                    "styles":risk.pure.styles().values(), "covariance":risk.covariance.covariance.data,
+                    "styles":risk.pure.styles().values(), "covariance":risk.covariance.covariance.as_slice(),
                     "returns":risk.returns.values(), "return_dates":risk.returns.dates().iter().map(|d| d.days()).collect::<Vec<_>>() }));
             }
             assert!(solved.max_constraint_violation <= control.solver.tolerance);
@@ -539,7 +539,10 @@ fn opt_long_only_controls_numerical_zero_real_data() {
         assert!(retained.is_finite() && current.is_finite());
         assert!((retained - current).abs() <= 1e-10 + 1e-10 * retained.abs());
     }
-    assert_eq!(values(&qp["covariance"]), risk.covariance.covariance.data);
+    assert_eq!(
+        values(&qp["covariance"]),
+        risk.covariance.covariance.as_slice()
+    );
     assert_eq!(values(&qp["returns"]), risk.returns.values());
     assert_eq!(
         qp["industries"],

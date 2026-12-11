@@ -3,7 +3,8 @@ use super::{AlfarsLab, LabError};
 use alfars_core::time::{Timestamp, VisibilityCtx};
 use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_risk::{
-    DailyStyleDeclaration, DailyStyleReport, PureStylePortfolioReport, RiskError, RiskService,
+    DailyStyleDeclaration, DailyStyleReport, PureStylePortfolioReport, RiskError, daily_styles,
+    daily_styles_from_observations, pure_style_portfolios,
 };
 
 impl AlfarsLab {
@@ -72,11 +73,10 @@ impl AlfarsLab {
                 detail: "style history retained owners exceed cap".into(),
             })?;
         let mut reports = Vec::with_capacity(rebalance_at.len());
-        let risk = RiskService::new();
         for row in 0..rebalance_at.len() {
             let input = history.observations(row, grant).map_err(map_data_error)?;
             reports.push(
-                risk.daily_styles_from_observations(&input, declaration, grant)
+                daily_styles_from_observations(&input, declaration, grant)
                     .map_err(|e| LabError::Internal(e.to_string()))?,
             );
         }
@@ -110,7 +110,7 @@ impl AlfarsLab {
             rebalance_at,
             declaration,
             max_task_allocation_bytes,
-            |input| RiskService::new().daily_styles(input, declaration, max_task_allocation_bytes),
+            |input| daily_styles(input, declaration, max_task_allocation_bytes),
         )
     }
 
@@ -126,13 +126,7 @@ impl AlfarsLab {
             rebalance_at,
             declaration,
             max_task_allocation_bytes,
-            |input| {
-                RiskService::new().pure_style_portfolios(
-                    input,
-                    declaration,
-                    max_task_allocation_bytes,
-                )
-            },
+            |input| pure_style_portfolios(input, declaration, max_task_allocation_bytes),
         )
     }
 
