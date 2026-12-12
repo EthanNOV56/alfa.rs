@@ -2514,9 +2514,12 @@ fn expr_ast_production_consumer_inventory_no_recursion() {
 
     for required in [
         "src/ast.rs",
-        "src/checked.rs",
-        "src/eval.rs",
-        "src/parser.rs",
+        "src/checked/check.rs",
+        "src/checked/types.rs",
+        "src/eval/engine.rs",
+        "src/eval/types.rs",
+        "src/parser/expr.rs",
+        "src/parser/label.rs",
     ] {
         assert!(
             consumers.contains(required),
@@ -2607,12 +2610,12 @@ fn expr_checked_production_source_inventory() {
     sources.sort();
 
     // Production raw Expr construction is confined strictly to the AST/checker/parser
-    // and quarantined legacy codec owners inside alfars-expr.
+    // owners inside alfars-expr.
     let raw_owner_allowlist = [
         "src/ast.rs",
-        "src/checked.rs",
-        "src/parser.rs",
-        "src/legacy/factor_warehouse.rs",
+        "src/checked/check.rs",
+        "src/parser/expr.rs",
+        "src/parser/label.rs",
     ]
     .into_iter()
     .map(str::to_string)

@@ -15,10 +15,11 @@ use std::sync::Arc;
 
 use crate::error::PersistenceError;
 
-use super::{
-    WindowsExecutionError, WindowsExecutionPathShape, WindowsFileIdentity, WindowsNodeKind,
-    WindowsStableDirectory, execution_inspect_physical_object, inspect_physical_object,
+use super::identity::{
+    WindowsExecutionError, WindowsExecutionPathShape, WindowsStableDirectory,
+    execution_inspect_physical_object, inspect_physical_object,
 };
+use super::path::{WindowsFileIdentity, WindowsNodeKind};
 
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const READ_ATTRIBUTES: u32 = 0x80;

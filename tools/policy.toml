@@ -126,3 +126,9 @@ crates = [
 [diff_guard]
 # L4 public surface crates expose `pub` APIs consumed outside Rust (Python/HTTP/CLI/facade).
 skip_zero_caller_crates = ["alfars", "alfars-py", "alfars-cli", "alfars-server"]
+
+[structural_hygiene]
+# Permanent Rust 2024 granularity & layout invariants across all 21 crates (ADR-024 Stage 4):
+# zero `mod.rs`, zero `#[path = ...]`, zero production `pub use *`, zero single-file subdirs,
+# and every non-test production source file strictly bounded by `max_prod_loc`.
+max_prod_loc = 1550

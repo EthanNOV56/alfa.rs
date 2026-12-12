@@ -4,9 +4,9 @@
 //! `execution_price`, `tradable_state`), `MatrixCostDecl`, `RebalanceSchedule`,
 //! and `TradableState`.
 
+use super::types::RebalanceSchedule;
 use crate::cost::MatrixCostDecl;
 use crate::error::ExecError;
-use crate::nav_account::RebalanceSchedule;
 use crate::tradability::TradableState;
 
 /// ΣW = 1 assembly tolerance: relative 1e-6 against target 1.

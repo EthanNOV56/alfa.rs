@@ -2,14 +2,15 @@
 """Minimal workspace policy guard for `alfa.rs`.
 
 Standard checks (rustfmt, clippy, cargo-deny, ruff, pytest) run directly via
-Makefile and CI. This script enforces the five workspace-specific invariants
+Makefile and CI. This script enforces the six workspace-specific invariants
 that standard tools do not provide out of the box:
 
   1. arch                - Acyclic L0->L4 crate DAG, heavy-dep isolation & permanent zero-legacy guard
   2. unsafe-audit        - `#![forbid(unsafe_code)]` on pure-Rust crates & audited unsafe allowlist
   3. strict-lint-ratchet - Refactored-crate `#![cfg_attr(not(test), deny(...))]` strict lint lock
-  4. diff-guard          - Block newly added panics/unsafe, bare `#[allow(...)]`, and 0-caller `pub` symbols
-  5. hygiene             - OSS desensitization (personal paths, dangling internal refs, secrets, version parity)
+  4. structural-hygiene  - Rust 2024 layout (0 mod.rs, 0 #[path], 0 pub use *, 0 single-file dirs, max prod LOC)
+  5. diff-guard          - Block newly added panics/unsafe, bare `#[allow(...)]`, and 0-caller `pub` symbols
+  6. hygiene             - OSS desensitization (personal paths, dangling internal refs, secrets, version parity)
 
 Usage:
     uv run --project py-alfars --no-sync python tools/check_policy.py
@@ -53,6 +54,8 @@ RE_CRATE_DENY_CFG_NOT_TEST = re.compile(
     re.DOTALL,
 )
 RE_ZERO_LEGACY = re.compile(r"::legacy\b|\b(?:crate|super|self)::legacy\b|\bmod\s+legacy\b")
+RE_PATH_ATTR = re.compile(r"#!?\s*\[\s*path\s*=")
+RE_PUB_USE_GLOB = re.compile(r"\bpub(?:\s*\([^)]*\))?\s+use\s+[^;]*(?:::\s*\*|\{[^;]*\*\s*[,}])")
 FORBIDDEN_LEGACY_POLICY_TABLES = (
     "legacy_quarantine",
     "legacy_internal_seams",
@@ -403,6 +406,103 @@ def check_strict_lint_ratchet(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) 
     )
 
 
+def _is_cfg_test_only_file(src: str) -> bool:
+    """Return True if the first non-empty, non-comment line is `#![cfg(test)]`."""
+    for line in src.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        return stripped.startswith("#![cfg(test)]")
+    return False
+
+
+def check_structural_hygiene(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
+    """Enforce permanent Rust 2024 layout & file granularity invariants (ADR-024 Stage 4)."""
+    t0 = time.monotonic()
+    sh = cfg.get("structural_hygiene", {})
+    max_prod_loc = int(sh.get("max_prod_loc", 1550))
+    findings: list[str] = []
+
+    crates_dir = repo_root / "crates"
+    scanned_rs = 0
+    observed_max_prod_loc = 0
+
+    if crates_dir.is_dir():
+        # Rule 4: Zero single-file subdirectories under `crates/*/src/**`.
+        for crate_dir in sorted(p for p in crates_dir.iterdir() if p.is_dir()):
+            src_dir = crate_dir / "src"
+            if not src_dir.is_dir():
+                continue
+            for sub in sorted(p for p in src_dir.rglob("*") if p.is_dir()):
+                rs_children = [x for x in sub.iterdir() if x.is_file() and x.suffix == ".rs"]
+                dir_children = [x for x in sub.iterdir() if x.is_dir()]
+                if len(rs_children) == 1 and not dir_children:
+                    rel_dir = sub.relative_to(repo_root).as_posix()
+                    findings.append(
+                        f"{rel_dir}/: single-file subdirectory containing only `{rs_children[0].name}` "
+                        "(flatten into parent or split into >= 2 cohesive siblings)"
+                    )
+
+        for rs in sorted(crates_dir.rglob("*.rs")):
+            scanned_rs += 1
+            rel = rs.relative_to(repo_root).as_posix()
+            parts = rel.split("/")
+            in_src = len(parts) >= 4 and parts[0] == "crates" and parts[2] == "src"
+
+            # Rule 1: Zero `mod.rs` under `crates/*/src/**`.
+            if in_src and rs.name == "mod.rs":
+                findings.append(
+                    f"{rel}: forbidden `mod.rs` (use Rust 2024 `<name>.rs` + `<name>/*.rs` layout)"
+                )
+
+            src = rs.read_text(encoding="utf-8")
+            lines = src.splitlines()
+
+            # Rule 2: Zero `#[path = ...]` anywhere under `crates/**/*.rs`.
+            for lineno, line in enumerate(lines, start=1):
+                code = RE_STR_LITERAL.sub('""', line.split("//", 1)[0])
+                if RE_PATH_ATTR.search(code):
+                    findings.append(
+                        f"{rel}:{lineno}: forbidden `#[path = ...]` attribute"
+                    )
+
+            if not in_src or is_test_rs(rel) or _is_cfg_test_only_file(src):
+                continue
+
+            # Rules 3 & 5 apply strictly to production code prefix of non-test `crates/*/src/**/*.rs`.
+            prod_end = production_prefix_end_line(src)
+            prod_loc = prod_end - 1
+            if prod_loc > observed_max_prod_loc:
+                observed_max_prod_loc = prod_loc
+
+            # Rule 3: Zero production `pub use ...::*` glob re-exports.
+            prod_code = "\n".join(
+                RE_STR_LITERAL.sub('""', ln.split("//", 1)[0]) for ln in lines[:prod_loc]
+            )
+            for m in RE_PUB_USE_GLOB.finditer(prod_code):
+                lineno = prod_code.count("\n", 0, m.start()) + 1
+                findings.append(
+                    f"{rel}:{lineno}: forbidden production wildcard re-export (`pub use *`)"
+                )
+
+            # Rule 5: Max production LOC ceiling.
+            if prod_loc > max_prod_loc:
+                findings.append(
+                    f"{rel}: {prod_loc} prod LOC exceeds structural_hygiene.max_prod_loc ({max_prod_loc})"
+                )
+
+    return CheckResult(
+        "structural-hygiene",
+        not findings,
+        time.monotonic() - t0,
+        f"verified {scanned_rs} .rs file(s): 0 mod.rs, 0 #[path], 0 pub use *, 0 single-file dirs, "
+        f"max prod LOC {observed_max_prod_loc} <= {max_prod_loc}"
+        if not findings
+        else f"{len(findings)} structural-hygiene violation(s)",
+        findings,
+    )
+
+
 def _is_item_cfg_test(lines: list[str], lineno_1based: int) -> bool:
     """Return True if the item/attribute at `lineno_1based` is directly preceded by `#[cfg(test)]`."""
     idx = lineno_1based - 2
@@ -713,6 +813,7 @@ def main(argv: list[str] | None = None) -> int:
             check_arch(cfg, REPO_ROOT),
             check_unsafe_audit(cfg, REPO_ROOT),
             check_strict_lint_ratchet(cfg, REPO_ROOT),
+            check_structural_hygiene(cfg, REPO_ROOT),
             check_diff_guard(cfg, REPO_ROOT, args.base),
             check_hygiene(REPO_ROOT),
         ]

@@ -469,3 +469,73 @@ mod tests {
     assert ":6 " not in joined
     assert ":11 " not in joined
     assert ":14 " not in joined
+
+
+def test_repo_structural_hygiene_config_and_clean_workspace() -> None:
+    cfg = cp.load_config(REPO_ROOT / "tools" / "policy.toml")
+    assert cfg["structural_hygiene"]["max_prod_loc"] == 1550
+    res = cp.check_structural_hygiene(cfg, REPO_ROOT)
+    assert res.passed, res.findings
+
+
+def test_structural_hygiene_passes_clean_and_rejects_all_five_violations(tmp_path: Path) -> None:
+    def write(rel: str, body: str) -> None:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+
+    cfg = {"structural_hygiene": {"max_prod_loc": 20}}
+
+    # Clean Rust 2024 layout:
+    # - `<name>.rs` + `<name>/{a, b}.rs` (>= 2 siblings)
+    # - explicit `pub use` re-exports
+    # - comments/strings mentioning `#[path = ...]` or `pub use *` must not false-positive
+    # - `#[cfg(test)] mod tests { use super::*; ... }` tail exceeding max_prod_loc is exempt
+    # - `tests.rs` and `#![cfg(test)]` files exceeding max_prod_loc are exempt
+    write(
+        "crates/alfars-ok/src/lib.rs",
+        "pub mod engine;\n#[cfg(test)]\nmod tests;\n#[cfg(test)]\nmod extra_test_mod;\n",
+    )
+    write(
+        "crates/alfars-ok/src/engine.rs",
+        'mod a;\nmod b;\npub use a::alpha;\npub use b::beta;\n// pub use a::*;\nconst DOC: &str = "#[path = \\"ignored.rs\\"]";\n',
+    )
+    write(
+        "crates/alfars-ok/src/engine/a.rs",
+        "pub fn alpha() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    pub use super::*;\n"
+        + "    fn t() {}\n" * 25
+        + "}\n",
+    )
+    write("crates/alfars-ok/src/engine/b.rs", "pub fn beta() -> i32 { 2 }\n")
+    write("crates/alfars-ok/src/tests.rs", "fn big_test() {}\n" * 30)
+    write("crates/alfars-ok/src/extra_test_mod.rs", "#![cfg(test)]\n" + "fn t() {}\n" * 30)
+
+    clean_res = cp.check_structural_hygiene(cfg, tmp_path)
+    assert clean_res.passed, clean_res.findings
+
+    # Now introduce all 5 forbidden structural-hygiene violations:
+    # 1. `mod.rs` under `crates/*/src/**`
+    write("crates/alfars-bad/src/legacy_style/mod.rs", "pub fn a() {}\n")
+    write("crates/alfars-bad/src/legacy_style/other.rs", "pub fn b() {}\n")
+    # 2. `#[path = ...]` attribute in crates/**/*.rs
+    write("crates/alfars-bad/tests/custom.rs", '#[path = "shared.rs"]\nmod shared;\n')
+    # 3. Production `pub use *` glob re-export (single-line and braced)
+    write(
+        "crates/alfars-bad/src/facade.rs",
+        "mod sub;\npub use sub::*;\npub(crate) use sub::{foo, *};\n",
+    )
+    # 4. Single-file subdirectory (`only_one/` with 1 `.rs` and 0 subdirs)
+    write("crates/alfars-bad/src/only_one/lonely.rs", "pub fn alone() {}\n")
+    # 5. Non-test production file exceeding max_prod_loc (21 prod lines > 20)
+    write("crates/alfars-bad/src/monolith.rs", "pub fn f() {}\n" * 21)
+
+    bad_res = cp.check_structural_hygiene(cfg, tmp_path)
+    assert not bad_res.passed
+    joined = "\n".join(bad_res.findings)
+    assert "crates/alfars-bad/src/legacy_style/mod.rs: forbidden `mod.rs`" in joined
+    assert "crates/alfars-bad/tests/custom.rs:1: forbidden `#[path = ...]` attribute" in joined
+    assert "crates/alfars-bad/src/facade.rs:2: forbidden production wildcard re-export" in joined
+    assert "crates/alfars-bad/src/facade.rs:3: forbidden production wildcard re-export" in joined
+    assert "crates/alfars-bad/src/only_one/: single-file subdirectory containing only `lonely.rs`" in joined
+    assert "crates/alfars-bad/src/monolith.rs: 21 prod LOC exceeds structural_hygiene.max_prod_loc (20)" in joined
+    assert "alfars-ok" not in joined

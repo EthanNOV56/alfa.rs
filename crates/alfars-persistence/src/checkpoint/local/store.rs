@@ -1,0 +1,1631 @@
+//! Lifetime-locked durable research-local checkpoint store (CR-091; ADR-009 `ALFARS-CKPT-V2`).
+
+#[cfg(test)]
+use std::cell::Cell;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::StoreState;
+use crate::error::PersistenceError;
+use crate::fs::unix::{
+    UnixLockMode, UnixOpenFlags, UnixStat, current_euid, current_pid, flock_fd,
+    for_each_dir_entry_fd, fstat_fd, fsync_fd, is_lock_contended, mkdirat_fd, open_dir_nofollow,
+    openat_fd, renameat_fd, renameat_noreplace_fd, statat_nofollow_fd, unlinkat_fd,
+    validate_local_filesystem as validate_unix_local_filesystem,
+};
+
+use super::codec::{
+    PersistenceLimits, STATE_HEADER_BYTES, build_envelope, decode_envelope, decode_state,
+    encode_state, integrity, limit, recovery, research_io, state_retained_task_bytes, task_limit,
+    usize_u64,
+};
+
+const FORMAT_BYTES: &[u8] = b"alfars-checkpoint-local-v2";
+const STATE_FILE_NAME: &str = "state-v2.bin";
+const STATE_TEMP_PREFIX: &str = ".state-v2";
+const HEALTHY: u8 = 0;
+const RECOVERY_REQUIRED: u8 = 1;
+
+#[cfg(test)]
+thread_local! {
+    static DURABILITY_FAILPOINT: Cell<ResearchLocalDurabilityFailpoint> =
+        const { Cell::new(ResearchLocalDurabilityFailpoint::None) };
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResearchLocalDurabilityFailpoint {
+    None,
+    BeforeRename,
+    AfterRenameBeforeDirectoryFsync,
+    LostAcknowledgement,
+}
+
+/// Explicit caller-owned research-local root configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResearchLocalPersistenceConfig {
+    pub root: PathBuf,
+    pub limits: PersistenceLimits,
+}
+
+struct WriterLockGuard {
+    fd: OwnedFd,
+    opening_pid: i32,
+}
+
+impl Drop for WriterLockGuard {
+    fn drop(&mut self) {
+        if current_pid() == self.opening_pid {
+            let _ = flock_fd(&self.fd, UnixLockMode::Unlock);
+        }
+    }
+}
+
+struct ResearchLocalInner {
+    root: PathBuf,
+    schema: String,
+    root_fd: OwnedFd,
+    state_fd: OwnedFd,
+    state: Mutex<StoreState>,
+    state_live_bytes: AtomicUsize,
+    limits: PersistenceLimits,
+    opening_pid: i32,
+    health: AtomicU8,
+    temp_counter: AtomicU64,
+    _lock: WriterLockGuard,
+}
+
+/// Lifetime-locked, fully checked durable research-local persistence handle.
+#[derive(Clone)]
+pub struct ResearchLocalPersistenceStore {
+    inner: Arc<ResearchLocalInner>,
+}
+
+impl ResearchLocalPersistenceStore {
+    /// Open an already-created private root, completing only an admitted
+    /// monotonic bootstrap prefix.
+    pub fn open(
+        config: &ResearchLocalPersistenceConfig,
+        schema: String,
+    ) -> Result<Self, PersistenceError> {
+        validate_config(config, &schema)?;
+        let root_fd = open_normalized_root(&config.root)?;
+        let root_stat = validate_directory(&root_fd, 0o700, None, "root")?;
+        validate_unix_local_filesystem(&root_fd)
+            .map_err(|error| unsupported_fs(error.to_string()))?;
+
+        precheck_root_names(&root_fd, &config.limits)?;
+        ensure_directory(&root_fd, "locks", root_stat.dev)?;
+        let locks_fd = open_child_directory(&root_fd, "locks")?;
+        validate_directory(&locks_fd, 0o700, Some(root_stat.dev), "locks")?;
+        let lock_fd = open_or_create_lock(&locks_fd, root_stat.dev)?;
+        flock_fd(&lock_fd, UnixLockMode::ExclusiveNonBlocking).map_err(|error| {
+            if is_lock_contended(&error) {
+                PersistenceError::ResearchStoreBusy
+            } else {
+                research_io(format!("writer lock acquisition failed: {error}"))
+            }
+        })?;
+        let opening_pid = current_pid();
+        let lock = WriterLockGuard {
+            fd: lock_fd,
+            opening_pid,
+        };
+
+        // All cleanup and bootstrap completion occur only after the lifetime
+        // lock is held.
+        ensure_closed_lock_directory(&locks_fd, &config.limits, root_stat.dev)?;
+        ensure_directory(&root_fd, "state", root_stat.dev)?;
+        let state_fd = open_child_directory(&root_fd, "state")?;
+        validate_directory(&state_fd, 0o700, Some(root_stat.dev), "state")?;
+        cleanup_stale_temps(&root_fd, &state_fd, &config.limits, root_stat.dev)?;
+        validate_closed_tree(
+            &root_fd,
+            &locks_fd,
+            &state_fd,
+            &config.limits,
+            root_stat.dev,
+        )?;
+
+        let format_exists = entry_exists(&root_fd, "FORMAT")?;
+        let state_exists = entry_exists(&state_fd, STATE_FILE_NAME)?;
+        if format_exists && !state_exists {
+            return Err(recovery("FORMAT exists without the canonical state file"));
+        }
+
+        if !state_exists {
+            let empty = StoreState::new(schema.clone());
+            let body = encode_state(&empty, &config.limits, 0)?;
+            let envelope = build_envelope(&body, &config.limits, body.len())?;
+            publish_state_bootstrap(&state_fd, &envelope, &config.limits)?;
+        }
+
+        if !format_exists {
+            // Missing FORMAT is recoverable only when the state is the exact
+            // canonical empty state for this supplied schema.
+            let state = load_state(&state_fd, &config.limits)?;
+            let expected = StoreState::new(schema.clone());
+            let actual_body = encode_state(&state, &config.limits, 0)?;
+            let expected_body = encode_state(&expected, &config.limits, actual_body.len())?;
+            if actual_body != expected_body {
+                return Err(recovery(
+                    "missing FORMAT accompanies a nonempty or foreign state",
+                ));
+            }
+            publish_format(&root_fd)?;
+        }
+
+        validate_format(&root_fd, root_stat.dev)?;
+        let state = load_state(&state_fd, &config.limits)?;
+        if state.schema != schema {
+            return Err(PersistenceError::ResearchConflict(
+                "supplied schema differs from persisted schema".into(),
+            ));
+        }
+        validate_closed_tree(
+            &root_fd,
+            &locks_fd,
+            &state_fd,
+            &config.limits,
+            root_stat.dev,
+        )?;
+
+        let state_live_bytes = state_retained_task_bytes(&state, &config.limits)?;
+        Ok(Self {
+            inner: Arc::new(ResearchLocalInner {
+                root: config.root.clone(),
+                schema,
+                root_fd,
+                state_fd,
+                state: Mutex::new(state),
+                state_live_bytes: AtomicUsize::new(state_live_bytes),
+                limits: config.limits.clone(),
+                opening_pid,
+                health: AtomicU8::new(HEALTHY),
+                temp_counter: AtomicU64::new(0),
+                _lock: lock,
+            }),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.inner.root
+    }
+
+    pub fn schema(&self) -> &str {
+        &self.inner.schema
+    }
+
+    /// Run one checked observation while retaining the state lock.
+    pub fn observe<R>(
+        &self,
+        operation: impl FnOnce(&StoreState, &PersistenceLimits) -> Result<R, PersistenceError>,
+    ) -> Result<R, PersistenceError> {
+        self.observe_with_task_limit(self.inner.limits.max_task_allocation_bytes, operation)
+    }
+
+    /// Run one observation under a caller-tightened allocation ceiling. The
+    /// returned carrier allowance is what remains after the retained durable
+    /// state, so narrower batch caps apply in addition to the configured cap.
+    pub fn observe_with_task_limit<R>(
+        &self,
+        max_task_allocation_bytes: usize,
+        operation: impl FnOnce(&StoreState, &PersistenceLimits) -> Result<R, PersistenceError>,
+    ) -> Result<R, PersistenceError> {
+        self.check_health()?;
+        let state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| recovery("research-local state mutex is poisoned"))?;
+        self.check_health()?;
+        let state_live_bytes = self.inner.state_live_bytes.load(Ordering::Acquire);
+        let mut effective_limits = self.inner.limits.clone();
+        effective_limits.max_task_allocation_bytes = effective_limits
+            .max_task_allocation_bytes
+            .min(max_task_allocation_bytes);
+        effective_limits.max_task_allocation_bytes = effective_limits
+            .max_task_allocation_bytes
+            .checked_sub(state_live_bytes)
+            .ok_or_else(|| {
+                limit(
+                    "state_observation_task",
+                    usize_u64(state_live_bytes),
+                    task_limit(&effective_limits),
+                )
+            })?;
+        operation(&state, &effective_limits)
+    }
+
+    /// Run one complete-state transaction. The candidate is never visible in
+    /// memory before its file and containing directory are durably published.
+    pub fn transaction<R>(
+        &self,
+        operation: impl FnOnce(&mut StoreState, &PersistenceLimits) -> Result<R, PersistenceError>,
+    ) -> Result<R, PersistenceError> {
+        self.transaction_with_task_limit(self.inner.limits.max_task_allocation_bytes, operation)
+    }
+
+    /// Run one complete-state transaction under a caller-tightened allocation
+    /// ceiling. This composes a higher-layer retained baseline with the
+    /// durable clone/encode/publication plane instead of independently giving
+    /// both planes the full configured task allowance.
+    pub fn transaction_with_task_limit<R>(
+        &self,
+        max_task_allocation_bytes: usize,
+        operation: impl FnOnce(&mut StoreState, &PersistenceLimits) -> Result<R, PersistenceError>,
+    ) -> Result<R, PersistenceError> {
+        if max_task_allocation_bytes == 0 {
+            return Err(limit("transaction_task_allocation_bytes", 1, 0));
+        }
+        let mut effective_limits = self.inner.limits.clone();
+        effective_limits.max_task_allocation_bytes = effective_limits
+            .max_task_allocation_bytes
+            .min(max_task_allocation_bytes);
+        self.check_health()?;
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| recovery("research-local state mutex is poisoned"))?;
+        self.check_health()?;
+
+        let current_live_bytes = self.inner.state_live_bytes.load(Ordering::Acquire);
+        if current_live_bytes > effective_limits.max_task_allocation_bytes {
+            return Err(limit(
+                "transaction_current_state",
+                usize_u64(current_live_bytes),
+                task_limit(&effective_limits),
+            ));
+        }
+
+        // Canonical encode/decode is the fallible bounded clone path; it avoids
+        // an unaccounted infallible `StoreState::clone` allocation plane.
+        let predecessor_body = encode_state(&state, &effective_limits, current_live_bytes)?;
+        let clone_initial = current_live_bytes
+            .checked_add(predecessor_body.capacity())
+            .ok_or_else(|| {
+                limit(
+                    "transaction_clone_task",
+                    u64::MAX,
+                    task_limit(&effective_limits),
+                )
+            })?;
+        let (mut candidate, decoded_task) =
+            decode_state(&predecessor_body, &effective_limits, clone_initial)?;
+        let candidate_live_before = state_retained_task_bytes(&candidate, &effective_limits)?;
+        let expected_decoded_task = clone_initial
+            .checked_add(candidate_live_before)
+            .ok_or_else(|| {
+                limit(
+                    "transaction_clone_task",
+                    u64::MAX,
+                    task_limit(&effective_limits),
+                )
+            })?;
+        if decoded_task != expected_decoded_task {
+            return Err(integrity(format!(
+                "state decoder retained allocation accounting differs: decoded {decoded_task}, expected {expected_decoded_task}"
+            )));
+        }
+        drop(predecessor_body);
+        let retained_clone_bytes = current_live_bytes
+            .checked_add(candidate_live_before)
+            .ok_or_else(|| {
+                limit(
+                    "transaction_clone_task",
+                    u64::MAX,
+                    task_limit(&effective_limits),
+                )
+            })?;
+        let operation_allowance = effective_limits
+            .max_task_allocation_bytes
+            .checked_sub(retained_clone_bytes)
+            .ok_or_else(|| {
+                limit(
+                    "transaction_clone_task",
+                    usize_u64(retained_clone_bytes),
+                    task_limit(&effective_limits),
+                )
+            })?;
+        let mut operation_limits = effective_limits.clone();
+        operation_limits.max_task_allocation_bytes = operation_allowance;
+        let receipt = operation(&mut candidate, &operation_limits)?;
+        let candidate_live_after = state_retained_task_bytes(&candidate, &effective_limits)?;
+        let successor_initial = current_live_bytes
+            .checked_add(candidate_live_after)
+            .ok_or_else(|| {
+                limit(
+                    "transaction_successor_task",
+                    u64::MAX,
+                    task_limit(&effective_limits),
+                )
+            })?;
+        if successor_initial > effective_limits.max_task_allocation_bytes {
+            return Err(limit(
+                "transaction_successor_task",
+                usize_u64(successor_initial),
+                task_limit(&effective_limits),
+            ));
+        }
+        let successor_body = encode_state(&candidate, &effective_limits, successor_initial)?;
+        let envelope_initial = successor_initial
+            .checked_add(successor_body.capacity())
+            .ok_or_else(|| {
+                limit(
+                    "transaction_envelope",
+                    u64::MAX,
+                    task_limit(&effective_limits),
+                )
+            })?;
+        let envelope = build_envelope(&successor_body, &effective_limits, envelope_initial)?;
+        self.publish_successor(&envelope)?;
+        *state = candidate;
+        self.inner
+            .state_live_bytes
+            .store(candidate_live_after, Ordering::Release);
+        Ok(receipt)
+    }
+
+    fn publish_successor(&self, envelope: &[u8]) -> Result<(), PersistenceError> {
+        let name = temp_name(
+            STATE_TEMP_PREFIX,
+            self.inner.opening_pid,
+            self.inner.temp_counter.fetch_add(1, Ordering::Relaxed),
+        );
+        let file_fd = create_private_file(&self.inner.state_fd, &name)?;
+        let mut file = File::from(file_fd);
+        if let Err(error) = file.write_all(envelope).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = unlinkat_fd(&self.inner.state_fd, name.as_str(), false);
+            return Err(research_io(format!(
+                "state temp write/fsync failed: {error}"
+            )));
+        }
+        drop(file);
+        #[cfg(test)]
+        if research_local_durability_failpoint() == ResearchLocalDurabilityFailpoint::BeforeRename {
+            let _ = unlinkat_fd(&self.inner.state_fd, name.as_str(), false);
+            return Err(research_io("injected state failure before atomic rename"));
+        }
+        if let Err(error) = renameat_fd(
+            &self.inner.state_fd,
+            name.as_str(),
+            &self.inner.state_fd,
+            STATE_FILE_NAME,
+        ) {
+            let _ = unlinkat_fd(&self.inner.state_fd, name.as_str(), false);
+            return Err(research_io(format!("state rename failed: {error}")));
+        }
+        #[cfg(test)]
+        if research_local_durability_failpoint()
+            == ResearchLocalDurabilityFailpoint::AfterRenameBeforeDirectoryFsync
+        {
+            self.inner
+                .health
+                .store(RECOVERY_REQUIRED, Ordering::Release);
+            return Err(PersistenceError::ResearchWriteIndeterminate(
+                "injected state failure after rename and before directory fsync".into(),
+            ));
+        }
+        if let Err(error) = fsync_fd(&self.inner.state_fd) {
+            self.inner
+                .health
+                .store(RECOVERY_REQUIRED, Ordering::Release);
+            return Err(PersistenceError::ResearchWriteIndeterminate(format!(
+                "state rename succeeded but directory fsync failed: {error}"
+            )));
+        }
+        #[cfg(test)]
+        if research_local_durability_failpoint()
+            == ResearchLocalDurabilityFailpoint::LostAcknowledgement
+        {
+            self.inner
+                .health
+                .store(RECOVERY_REQUIRED, Ordering::Release);
+            return Err(PersistenceError::ResearchWriteIndeterminate(
+                "injected acknowledgement loss after durable state publication".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_health(&self) -> Result<(), PersistenceError> {
+        let current_pid = current_pid();
+        if current_pid != self.inner.opening_pid {
+            return Err(recovery("research-local handle was inherited across fork"));
+        }
+        if self.inner.health.load(Ordering::Acquire) != HEALTHY {
+            return Err(recovery(
+                "a prior write outcome is indeterminate; drop all clones and reopen",
+            ));
+        }
+        // Retaining the root descriptor in the shared owner is intentional:
+        // it anchors the admitted inode even if an external actor renames a
+        // path component after open.
+        let _ = &self.inner.root_fd;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn set_research_local_durability_failpoint(failpoint: ResearchLocalDurabilityFailpoint) {
+    DURABILITY_FAILPOINT.with(|current| current.set(failpoint));
+}
+
+#[cfg(test)]
+fn research_local_durability_failpoint() -> ResearchLocalDurabilityFailpoint {
+    DURABILITY_FAILPOINT.with(Cell::get)
+}
+
+fn validate_config(
+    config: &ResearchLocalPersistenceConfig,
+    schema: &str,
+) -> Result<(), PersistenceError> {
+    if schema.is_empty() {
+        return Err(invalid_config("schema must be nonempty"));
+    }
+    let limits = &config.limits;
+    if limits.max_key_bytes == 0
+        || limits.max_record_bytes == 0
+        || limits.max_records == 0
+        || limits.max_state_bytes == 0
+        || limits.max_stale_tmp_entries == 0
+        || limits.max_task_allocation_bytes == 0
+    {
+        return Err(invalid_config("all six limits must be strictly positive"));
+    }
+    let root = config.root.as_os_str().as_bytes();
+    if root == b"/"
+        || !root.starts_with(b"/")
+        || root.ends_with(b"/")
+        || root.windows(2).any(|pair| pair == b"//")
+    {
+        return Err(invalid_config(
+            "root must be an absolute normalized non-root Linux path",
+        ));
+    }
+    if config
+        .root
+        .components()
+        .any(|component| !matches!(component, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(invalid_config(
+            "root contains an empty, current, parent, or non-Linux component",
+        ));
+    }
+    Ok(())
+}
+
+fn open_normalized_root(path: &Path) -> Result<OwnedFd, PersistenceError> {
+    let mut current = open_dir_nofollow("/")
+        .map_err(|error| research_io(format!("root anchor open failed: {error}")))?;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                current = openat_fd(&current, name, UnixOpenFlags::DIR_NOFOLLOW, 0)
+                    .map_err(|error| research_io(format!("root component open failed: {error}")))?;
+            }
+            _ => return Err(invalid_config("root is not lexically normalized")),
+        }
+    }
+    Ok(current)
+}
+
+fn ensure_directory(
+    parent: &OwnedFd,
+    name: &str,
+    expected_device: u64,
+) -> Result<(), PersistenceError> {
+    match mkdirat_fd(parent, name, 0o700) {
+        Ok(()) => fsync_fd(parent)
+            .map_err(|error| research_io(format!("directory bootstrap fsync failed: {error}")))?,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(research_io(format!(
+                "could not create bootstrap directory {name}: {error}"
+            )));
+        }
+    }
+    let child = open_child_directory(parent, name)?;
+    validate_directory(&child, 0o700, Some(expected_device), name)?;
+    Ok(())
+}
+
+fn open_child_directory(parent: &OwnedFd, name: &str) -> Result<OwnedFd, PersistenceError> {
+    openat_fd(parent, name, UnixOpenFlags::DIR_NOFOLLOW, 0)
+        .map_err(|error| research_io(format!("directory {name} open failed: {error}")))
+}
+
+fn open_or_create_lock(
+    locks_fd: &OwnedFd,
+    expected_device: u64,
+) -> Result<OwnedFd, PersistenceError> {
+    let create_flags = UnixOpenFlags::RDWR
+        | UnixOpenFlags::CREATE
+        | UnixOpenFlags::EXCL
+        | UnixOpenFlags::NOFOLLOW
+        | UnixOpenFlags::CLOEXEC;
+    let fd = match openat_fd(locks_fd, "writer.lock", create_flags, 0o600) {
+        Ok(fd) => {
+            fsync_fd(locks_fd)
+                .map_err(|error| research_io(format!("lock directory fsync failed: {error}")))?;
+            fd
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => openat_fd(
+            locks_fd,
+            "writer.lock",
+            UnixOpenFlags::RDWR | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+            0,
+        )
+        .map_err(|error| research_io(format!("writer lock open failed: {error}")))?,
+        Err(error) => return Err(research_io(format!("writer lock creation failed: {error}"))),
+    };
+    validate_regular(&fd, 0o600, Some(expected_device), Some(0), "writer.lock")?;
+    Ok(fd)
+}
+
+fn precheck_root_names(
+    root_fd: &OwnedFd,
+    limits: &PersistenceLimits,
+) -> Result<(), PersistenceError> {
+    let names = read_names(
+        root_fd,
+        limits.max_stale_tmp_entries.saturating_add(4),
+        "root_entries",
+        limits,
+    )?;
+    for name in names {
+        if matches!(name.as_str(), "FORMAT" | "locks" | "state")
+            || valid_temp_name(&name, ".FORMAT")
+        {
+            continue;
+        }
+        return Err(integrity(format!("foreign root entry {name:?}")));
+    }
+    Ok(())
+}
+
+fn ensure_closed_lock_directory(
+    locks_fd: &OwnedFd,
+    limits: &PersistenceLimits,
+    device: u64,
+) -> Result<(), PersistenceError> {
+    let names = read_names(locks_fd, 2, "lock_entries", limits)?;
+    if names.as_slice() != ["writer.lock"] {
+        return Err(integrity("locks directory must contain only writer.lock"));
+    }
+    let fd = openat_fd(
+        locks_fd,
+        "writer.lock",
+        UnixOpenFlags::RDWR | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+        0,
+    )
+    .map_err(|error| research_io(format!("writer lock revalidation failed: {error}")))?;
+    validate_regular(&fd, 0o600, Some(device), Some(0), "writer.lock")?;
+    Ok(())
+}
+
+fn cleanup_stale_temps(
+    root_fd: &OwnedFd,
+    state_fd: &OwnedFd,
+    limits: &PersistenceLimits,
+    device: u64,
+) -> Result<(), PersistenceError> {
+    let root_names = read_names(
+        root_fd,
+        limits.max_stale_tmp_entries.saturating_add(4),
+        "root_entries",
+        limits,
+    )?;
+    let state_names = read_names(
+        state_fd,
+        limits.max_stale_tmp_entries.saturating_add(2),
+        "state_entries",
+        limits,
+    )?;
+    let mut stale: Vec<(&OwnedFd, String)> = Vec::new();
+    stale
+        .try_reserve_exact(
+            limits
+                .max_stale_tmp_entries
+                .min(root_names.len() + state_names.len()),
+        )
+        .map_err(|_| limit("stale_temp_roster", u64::MAX, task_limit(limits)))?;
+    for name in root_names {
+        if matches!(name.as_str(), "FORMAT" | "locks" | "state") {
+            continue;
+        }
+        if !valid_temp_name(&name, ".FORMAT") {
+            return Err(integrity(format!("unknown root temp shape {name:?}")));
+        }
+        stale.push((root_fd, name));
+    }
+    for name in state_names {
+        if name == STATE_FILE_NAME {
+            continue;
+        }
+        if !valid_temp_name(&name, STATE_TEMP_PREFIX) {
+            return Err(integrity(format!("unknown state temp shape {name:?}")));
+        }
+        stale.push((state_fd, name));
+    }
+    if stale.len() > limits.max_stale_tmp_entries {
+        return Err(limit(
+            "stale_tmp_entries",
+            usize_u64(stale.len()),
+            usize_u64(limits.max_stale_tmp_entries),
+        ));
+    }
+
+    // Validate the complete cleanup roster before the first unlink.
+    for (directory, name) in &stale {
+        let stat = statat_nofollow_fd(directory, name.as_str())
+            .map_err(|error| research_io(format!("stale temp stat failed: {error}")))?;
+        validate_regular_stat(
+            &stat,
+            0o600,
+            Some(device),
+            Some(limits.max_state_bytes),
+            name,
+        )?;
+    }
+    let mut root_changed = false;
+    let mut state_changed = false;
+    for (directory, name) in stale {
+        unlinkat_fd(directory, name.as_str(), false)
+            .map_err(|error| research_io(format!("stale temp unlink failed: {error}")))?;
+        root_changed |= std::ptr::eq(directory, root_fd);
+        state_changed |= std::ptr::eq(directory, state_fd);
+    }
+    if root_changed {
+        fsync_fd(root_fd)
+            .map_err(|error| research_io(format!("root cleanup fsync failed: {error}")))?;
+    }
+    if state_changed {
+        fsync_fd(state_fd)
+            .map_err(|error| research_io(format!("state cleanup fsync failed: {error}")))?;
+    }
+    Ok(())
+}
+
+fn validate_closed_tree(
+    root_fd: &OwnedFd,
+    locks_fd: &OwnedFd,
+    state_fd: &OwnedFd,
+    limits: &PersistenceLimits,
+    device: u64,
+) -> Result<(), PersistenceError> {
+    let mut root = read_names(root_fd, 4, "root_entries", limits)?;
+    root.sort();
+    for name in &root {
+        if !matches!(name.as_str(), "FORMAT" | "locks" | "state") {
+            return Err(integrity(format!("foreign stable root entry {name:?}")));
+        }
+    }
+    let locks = read_names(locks_fd, 2, "lock_entries", limits)?;
+    if locks.as_slice() != ["writer.lock"] {
+        return Err(integrity("foreign stable lock entry"));
+    }
+    let state = read_names(state_fd, 2, "state_entries", limits)?;
+    if state.iter().any(|name| name != STATE_FILE_NAME) {
+        return Err(integrity("foreign stable state entry"));
+    }
+    validate_entry_shape(root_fd, "locks", true, 0o700, device, None)?;
+    validate_entry_shape(root_fd, "state", true, 0o700, device, None)?;
+    validate_entry_shape(locks_fd, "writer.lock", false, 0o600, device, Some(0))?;
+    if entry_exists(root_fd, "FORMAT")? {
+        validate_entry_shape(
+            root_fd,
+            "FORMAT",
+            false,
+            0o600,
+            device,
+            Some(FORMAT_BYTES.len() as u64),
+        )?;
+    }
+    if entry_exists(state_fd, STATE_FILE_NAME)? {
+        validate_entry_shape(
+            state_fd,
+            STATE_FILE_NAME,
+            false,
+            0o600,
+            device,
+            Some(limits.max_state_bytes),
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_entry_shape(
+    directory: &OwnedFd,
+    name: &str,
+    is_directory: bool,
+    mode: u32,
+    device: u64,
+    maximum_size: Option<u64>,
+) -> Result<(), PersistenceError> {
+    let stat = statat_nofollow_fd(directory, name)
+        .map_err(|error| research_io(format!("entry {name} stat failed: {error}")))?;
+    if is_directory {
+        validate_directory_stat(&stat, mode, Some(device), name)
+    } else {
+        validate_regular_stat(&stat, mode, Some(device), maximum_size, name)
+    }
+}
+
+fn validate_directory(
+    fd: &OwnedFd,
+    mode: u32,
+    device: Option<u64>,
+    label: &str,
+) -> Result<UnixStat, PersistenceError> {
+    let stat =
+        fstat_fd(fd).map_err(|error| research_io(format!("{label} stat failed: {error}")))?;
+    validate_directory_stat(&stat, mode, device, label)?;
+    Ok(stat)
+}
+
+fn validate_directory_stat(
+    stat: &UnixStat,
+    mode: u32,
+    device: Option<u64>,
+    label: &str,
+) -> Result<(), PersistenceError> {
+    if !stat.is_dir {
+        return Err(integrity(format!("{label} is not a directory")));
+    }
+    validate_owner_mode_device(stat, mode, device, label)
+}
+
+fn validate_regular(
+    fd: &OwnedFd,
+    mode: u32,
+    device: Option<u64>,
+    exact_size: Option<u64>,
+    label: &str,
+) -> Result<(), PersistenceError> {
+    let stat =
+        fstat_fd(fd).map_err(|error| research_io(format!("{label} stat failed: {error}")))?;
+    validate_regular_stat(&stat, mode, device, exact_size, label)
+}
+
+fn validate_regular_stat(
+    stat: &UnixStat,
+    mode: u32,
+    device: Option<u64>,
+    maximum_or_exact_size: Option<u64>,
+    label: &str,
+) -> Result<(), PersistenceError> {
+    if !stat.is_file || stat.nlink != 1 {
+        return Err(integrity(format!(
+            "{label} is not a single-link regular file"
+        )));
+    }
+    validate_owner_mode_device(stat, mode, device, label)?;
+    let size =
+        u64::try_from(stat.size).map_err(|_| integrity(format!("{label} has a negative size")))?;
+    if let Some(bound) = maximum_or_exact_size
+        && size > bound
+    {
+        return Err(limit("file_bytes", size, bound));
+    }
+    Ok(())
+}
+
+fn validate_owner_mode_device(
+    stat: &UnixStat,
+    expected_mode: u32,
+    expected_device: Option<u64>,
+    label: &str,
+) -> Result<(), PersistenceError> {
+    let actual_mode = stat.mode & 0o7777;
+    if actual_mode != expected_mode {
+        return Err(integrity(format!(
+            "{label} mode is {actual_mode:o}, expected {expected_mode:o}"
+        )));
+    }
+    if stat.uid != current_euid() {
+        return Err(integrity(format!("{label} is owned by another uid")));
+    }
+    if expected_device.is_some_and(|device| stat.dev != device) {
+        return Err(unsupported_fs(format!(
+            "{label} crosses the admitted root device"
+        )));
+    }
+    Ok(())
+}
+
+fn read_names(
+    directory: &OwnedFd,
+    maximum: usize,
+    stage: &str,
+    limits: &PersistenceLimits,
+) -> Result<Vec<String>, PersistenceError> {
+    let mut names = Vec::new();
+    names
+        .try_reserve_exact(maximum.min(limits.max_stale_tmp_entries.saturating_add(4)))
+        .map_err(|_| limit(stage, u64::MAX, task_limit(limits)))?;
+    for_each_dir_entry_fd(
+        directory,
+        |error| research_io(format!("directory entry read failed: {error}")),
+        |raw| {
+            let name = raw
+                .to_str()
+                .map_err(|_| integrity("directory entry name is not UTF-8"))?;
+            if names.len() == maximum {
+                return Err(limit(
+                    stage,
+                    usize_u64(maximum.saturating_add(1)),
+                    usize_u64(maximum),
+                ));
+            }
+            let mut owned = String::new();
+            owned
+                .try_reserve_exact(name.len())
+                .map_err(|_| limit(stage, usize_u64(name.len()), task_limit(limits)))?;
+            owned.push_str(name);
+            names.push(owned);
+            Ok(())
+        },
+    )?;
+    names.sort();
+    Ok(names)
+}
+
+fn valid_temp_name(name: &str, prefix: &str) -> bool {
+    let Some(body) = name
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let mut parts = body.split('.');
+    let (Some(pid), Some(counter), Some(nonce), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    canonical_decimal(pid)
+        && canonical_decimal(counter)
+        && nonce.len() == 32
+        && nonce
+            .as_bytes()
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+}
+
+fn canonical_decimal(value: &str) -> bool {
+    !value.is_empty()
+        && value.as_bytes().iter().all(u8::is_ascii_digit)
+        && (value == "0" || !value.starts_with('0'))
+        && value.parse::<u64>().is_ok()
+}
+
+fn entry_exists(directory: &OwnedFd, name: &str) -> Result<bool, PersistenceError> {
+    match statat_nofollow_fd(directory, name) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(research_io(format!(
+            "entry existence check failed: {error}"
+        ))),
+    }
+}
+
+fn create_private_file(directory: &OwnedFd, name: &str) -> Result<OwnedFd, PersistenceError> {
+    openat_fd(
+        directory,
+        name,
+        UnixOpenFlags::WRONLY
+            | UnixOpenFlags::CREATE
+            | UnixOpenFlags::EXCL
+            | UnixOpenFlags::NOFOLLOW
+            | UnixOpenFlags::CLOEXEC,
+        0o600,
+    )
+    .map_err(|error| research_io(format!("exclusive temp creation failed: {error}")))
+}
+
+fn publish_state_bootstrap(
+    state_fd: &OwnedFd,
+    envelope: &[u8],
+    limits: &PersistenceLimits,
+) -> Result<(), PersistenceError> {
+    let name = temp_name(STATE_TEMP_PREFIX, current_pid(), 0);
+    let file_fd = create_private_file(state_fd, &name)?;
+    let mut file = File::from(file_fd);
+    if let Err(error) = file.write_all(envelope).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = unlinkat_fd(state_fd, name.as_str(), false);
+        return Err(research_io(format!(
+            "bootstrap state write failed: {error}"
+        )));
+    }
+    drop(file);
+    renameat_fd(state_fd, name.as_str(), state_fd, STATE_FILE_NAME)
+        .map_err(|error| research_io(format!("bootstrap state rename failed: {error}")))?;
+    fsync_fd(state_fd)
+        .map_err(|error| recovery(format!("bootstrap state fsync failed: {error}")))?;
+    validate_entry_shape(
+        state_fd,
+        STATE_FILE_NAME,
+        false,
+        0o600,
+        fstat_fd(state_fd)
+            .map_err(|error| research_io(format!("state device stat failed: {error}")))?
+            .dev,
+        Some(limits.max_state_bytes),
+    )
+}
+
+fn publish_format(root_fd: &OwnedFd) -> Result<(), PersistenceError> {
+    let name = temp_name(".FORMAT", current_pid(), 0);
+    let file_fd = create_private_file(root_fd, &name)?;
+    let mut file = File::from(file_fd);
+    if let Err(error) = file.write_all(FORMAT_BYTES).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = unlinkat_fd(root_fd, name.as_str(), false);
+        return Err(research_io(format!("FORMAT temp write failed: {error}")));
+    }
+    drop(file);
+    renameat_noreplace_fd(root_fd, name.as_str(), root_fd, "FORMAT")
+        .map_err(|error| research_io(format!("FORMAT no-clobber install failed: {error}")))?;
+    fsync_fd(root_fd).map_err(|error| recovery(format!("FORMAT install fsync failed: {error}")))
+}
+
+fn validate_format(root_fd: &OwnedFd, device: u64) -> Result<(), PersistenceError> {
+    let fd = openat_fd(
+        root_fd,
+        "FORMAT",
+        UnixOpenFlags::RDONLY | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+        0,
+    )
+    .map_err(|error| research_io(format!("FORMAT open failed: {error}")))?;
+    validate_regular(
+        &fd,
+        0o600,
+        Some(device),
+        Some(FORMAT_BYTES.len() as u64),
+        "FORMAT",
+    )?;
+    let mut bytes = [0u8; FORMAT_BYTES.len()];
+    File::from(fd)
+        .read_exact(&mut bytes)
+        .map_err(|error| research_io(format!("FORMAT read failed: {error}")))?;
+    if bytes != FORMAT_BYTES {
+        return Err(PersistenceError::ResearchUnsupportedFormat(
+            "FORMAT bytes are not alfars-checkpoint-local-v2".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn temp_name(prefix: &str, pid: i32, counter: u64) -> String {
+    format!(
+        "{prefix}.{pid}.{counter}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn invalid_config(reason: impl Into<String>) -> PersistenceError {
+    PersistenceError::InvalidResearchConfig(reason.into())
+}
+
+fn unsupported_fs(reason: impl Into<String>) -> PersistenceError {
+    PersistenceError::ResearchUnsupportedFilesystem(reason.into())
+}
+
+fn load_state(
+    state_fd: &OwnedFd,
+    limits: &PersistenceLimits,
+) -> Result<StoreState, PersistenceError> {
+    let fd = openat_fd(
+        state_fd,
+        STATE_FILE_NAME,
+        UnixOpenFlags::RDONLY | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+        0,
+    )
+    .map_err(|error| research_io(format!("state file open failed: {error}")))?;
+    let stat =
+        fstat_fd(&fd).map_err(|error| research_io(format!("state file stat failed: {error}")))?;
+    validate_regular_stat(
+        &stat,
+        0o600,
+        Some(
+            fstat_fd(state_fd)
+                .map_err(|error| research_io(format!("state directory stat failed: {error}")))?
+                .dev,
+        ),
+        Some(limits.max_state_bytes),
+        STATE_FILE_NAME,
+    )?;
+    let length = usize::try_from(stat.size)
+        .map_err(|_| limit("state_file_bytes", u64::MAX, limits.max_state_bytes))?;
+    if length < STATE_HEADER_BYTES {
+        return Err(integrity("state envelope is shorter than its fixed header"));
+    }
+    if length > limits.max_task_allocation_bytes {
+        return Err(limit(
+            "state_read_task",
+            usize_u64(length),
+            task_limit(limits),
+        ));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| limit("state_read_reserve", usize_u64(length), task_limit(limits)))?;
+    bytes.resize(length, 0);
+    let mut file = File::from(fd);
+    file.read_exact(&mut bytes)
+        .map_err(|error| research_io(format!("state file read failed: {error}")))?;
+    let mut trailing = [0u8; 1];
+    if file
+        .read(&mut trailing)
+        .map_err(|error| research_io(format!("state EOF check failed: {error}")))?
+        != 0
+    {
+        return Err(integrity("state file grew during bounded read"));
+    }
+    decode_envelope(&bytes, bytes.capacity(), limits)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::fs::unix::dup_fd;
+
+    const CHILD_ACTION_ENV: &str = "ALFARS_RLOCAL_TEST_CHILD_ACTION";
+    const CHILD_ANCHOR_ENV: &str = "ALFARS_RLOCAL_TEST_CHILD_ANCHOR";
+    const CHILD_GENERATION_ENV: &str = "ALFARS_RLOCAL_TEST_GENERATION";
+    const CHILD_ROOT_ENV: &str = "ALFARS_RLOCAL_TEST_ROOT";
+    const INFRASTRUCTURE_SCHEMA: &str = "alfars-checkpoint-local-infrastructure-v2";
+
+    fn config(root: PathBuf) -> ResearchLocalPersistenceConfig {
+        ResearchLocalPersistenceConfig {
+            root,
+            limits: PersistenceLimits {
+                max_key_bytes: 4 * 1024,
+                max_record_bytes: 64 * 1024,
+                max_records: 1024,
+                max_state_bytes: 1024 * 1024,
+                max_stale_tmp_entries: 32,
+                max_task_allocation_bytes: 1024 * 1024,
+            },
+        }
+    }
+
+    fn admitted_root() -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("create caller-owned persistence root");
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("set exact admitted root mode");
+        root
+    }
+
+    /// Infrastructure-only state containing strictly opaque checkpoint bytes.
+    fn infrastructure_state(generation: u64) -> StoreState {
+        StoreState {
+            schema: INFRASTRUCTURE_SCHEMA.into(),
+            checkpoints: HashMap::from([
+                (
+                    format!("checkpoint.alpha.{generation}"),
+                    format!("persistence-infrastructure-alpha-{generation}").into_bytes(),
+                ),
+                (
+                    format!("checkpoint.beta.{generation}"),
+                    format!("persistence-infrastructure-beta-{generation}").into_bytes(),
+                ),
+                (
+                    "checkpoint.generation".into(),
+                    generation.to_be_bytes().to_vec(),
+                ),
+            ]),
+        }
+    }
+
+    fn assert_infrastructure_state(state: &StoreState, generation: u64) {
+        let expected = infrastructure_state(generation);
+        assert_eq!(state.schema, expected.schema);
+        assert_eq!(state.checkpoints, expected.checkpoints);
+    }
+
+    fn child_seed_full(root: PathBuf, generation: u64) {
+        let store =
+            ResearchLocalPersistenceStore::open(&config(root), INFRASTRUCTURE_SCHEMA.into())
+                .expect("fresh child opens research-local infrastructure store");
+        store
+            .transaction(|state, _| {
+                *state = infrastructure_state(generation);
+                Ok(())
+            })
+            .expect("fresh child publishes ALFARS-CKPT-V2 checkpoints");
+    }
+
+    fn child_verify_full(root: PathBuf, generation: u64) {
+        let store =
+            ResearchLocalPersistenceStore::open(&config(root), INFRASTRUCTURE_SCHEMA.into())
+                .expect("genuinely fresh child reopens research-local infrastructure store");
+        store
+            .observe(|state, _| {
+                assert_infrastructure_state(state, generation);
+                Ok(())
+            })
+            .expect("fresh child verifies ALFARS-CKPT-V2 checkpoints");
+    }
+
+    fn child_mutate_with_failpoint(
+        root: PathBuf,
+        successor_generation: u64,
+        failpoint: ResearchLocalDurabilityFailpoint,
+    ) {
+        let store =
+            ResearchLocalPersistenceStore::open(&config(root), INFRASTRUCTURE_SCHEMA.into())
+                .expect("fresh child opens predecessor");
+        let shared_clone = store.clone();
+        set_research_local_durability_failpoint(failpoint);
+        let result = store.transaction(|state, _| {
+            *state = infrastructure_state(successor_generation);
+            Ok(())
+        });
+        set_research_local_durability_failpoint(ResearchLocalDurabilityFailpoint::None);
+
+        match failpoint {
+            ResearchLocalDurabilityFailpoint::BeforeRename => {
+                assert!(matches!(result, Err(PersistenceError::ResearchIo(_))));
+                for handle in [&store, &shared_clone] {
+                    handle
+                        .observe(|state, _| {
+                            assert_infrastructure_state(state, successor_generation - 1);
+                            Ok(())
+                        })
+                        .expect("pre-rename failure leaves each clone on the predecessor");
+                }
+            }
+            ResearchLocalDurabilityFailpoint::AfterRenameBeforeDirectoryFsync
+            | ResearchLocalDurabilityFailpoint::LostAcknowledgement => {
+                assert!(matches!(
+                    result,
+                    Err(PersistenceError::ResearchWriteIndeterminate(_))
+                ));
+                for handle in [&store, &shared_clone] {
+                    assert!(matches!(
+                        handle.observe(|_, _| Ok(())),
+                        Err(PersistenceError::ResearchRecoveryRequired(_))
+                    ));
+                }
+            }
+            ResearchLocalDurabilityFailpoint::None => {
+                panic!("mutation child requires an injected durability failure")
+            }
+        }
+    }
+
+    fn child_verify_predecessor_or_successor(root: PathBuf, successor_generation: u64) {
+        let store =
+            ResearchLocalPersistenceStore::open(&config(root), INFRASTRUCTURE_SCHEMA.into())
+                .expect("fresh child recovers after the indeterminate writer exits");
+        store
+            .observe(|state, _| {
+                let predecessor_generation = successor_generation - 1;
+                let observed = state
+                    .checkpoints
+                    .get("checkpoint.generation")
+                    .expect("generation marker present");
+                if observed.as_slice() == predecessor_generation.to_be_bytes() {
+                    assert_infrastructure_state(state, predecessor_generation);
+                } else {
+                    assert_eq!(observed.as_slice(), successor_generation.to_be_bytes());
+                    assert_infrastructure_state(state, successor_generation);
+                }
+                Ok(())
+            })
+            .expect("fresh child sees only a complete predecessor or successor");
+    }
+
+    fn run_child_action(anchor: &str) -> bool {
+        let Some(action) = std::env::var_os(CHILD_ACTION_ENV) else {
+            return false;
+        };
+        assert_eq!(
+            std::env::var(CHILD_ANCHOR_ENV).expect("child anchor environment"),
+            anchor
+        );
+        let root = PathBuf::from(std::env::var_os(CHILD_ROOT_ENV).expect("child root environment"));
+        let generation = std::env::var(CHILD_GENERATION_ENV)
+            .expect("child generation environment")
+            .parse::<u64>()
+            .expect("child generation is a u64");
+        let action = action.to_string_lossy();
+        match action.as_ref() {
+            "seed-full" => child_seed_full(root, generation),
+            "verify-full" => child_verify_full(root, generation),
+            "mutate-before-rename" => child_mutate_with_failpoint(
+                root,
+                generation,
+                ResearchLocalDurabilityFailpoint::BeforeRename,
+            ),
+            "mutate-after-rename" => child_mutate_with_failpoint(
+                root,
+                generation,
+                ResearchLocalDurabilityFailpoint::AfterRenameBeforeDirectoryFsync,
+            ),
+            "mutate-lost-ack" => child_mutate_with_failpoint(
+                root,
+                generation,
+                ResearchLocalDurabilityFailpoint::LostAcknowledgement,
+            ),
+            "verify-either" => child_verify_predecessor_or_successor(root, generation),
+            unknown => panic!("unknown research-local child action {unknown}"),
+        }
+        eprintln!("ALFARS_RLOCAL_CHILD_OK:{anchor}:{action}");
+        true
+    }
+
+    fn spawn_fresh_child(anchor: &str, root: &Path, action: &str, generation: u64) {
+        let exact_name = format!("checkpoint::local::store::tests::{anchor}");
+        let output = Command::new(std::env::current_exe().expect("locate current test binary"))
+            .arg("--exact")
+            .arg(&exact_name)
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(CHILD_ACTION_ENV, action)
+            .env(CHILD_ANCHOR_ENV, anchor)
+            .env(CHILD_GENERATION_ENV, generation.to_string())
+            .env(CHILD_ROOT_ENV, root)
+            .output()
+            .expect("spawn genuinely fresh OS test child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "fresh child {action} failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let marker = format!("ALFARS_RLOCAL_CHILD_OK:{anchor}:{action}");
+        assert!(
+            stdout.contains(&marker) || stderr.contains(&marker),
+            "fresh child did not execute exact anchor {exact_name}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    fn assert_closed_state_directory(root: &Path) {
+        let mut state_names: Vec<_> = std::fs::read_dir(root.join("state"))
+            .expect("enumerate state directory")
+            .map(|entry| entry.expect("read state entry").file_name())
+            .collect();
+        state_names.sort();
+        assert_eq!(state_names, [STATE_FILE_NAME]);
+    }
+
+    #[test]
+    fn persistence_disk_backend_atomic_write() {
+        if run_child_action("persistence_disk_backend_atomic_write") {
+            return;
+        }
+        let root = admitted_root();
+        let config = config(root.path().to_path_buf());
+        let store = ResearchLocalPersistenceStore::open(&config, INFRASTRUCTURE_SCHEMA.into())
+            .expect("open research-local store");
+        assert!(matches!(
+            ResearchLocalPersistenceStore::open(&config, INFRASTRUCTURE_SCHEMA.into()),
+            Err(PersistenceError::ResearchStoreBusy)
+        ));
+        drop(store);
+
+        spawn_fresh_child(
+            "persistence_disk_backend_atomic_write",
+            root.path(),
+            "seed-full",
+            1,
+        );
+        spawn_fresh_child(
+            "persistence_disk_backend_atomic_write",
+            root.path(),
+            "verify-full",
+            1,
+        );
+        spawn_fresh_child(
+            "persistence_disk_backend_atomic_write",
+            root.path(),
+            "mutate-before-rename",
+            2,
+        );
+        spawn_fresh_child(
+            "persistence_disk_backend_atomic_write",
+            root.path(),
+            "verify-full",
+            1,
+        );
+        assert_closed_state_directory(root.path());
+
+        let post_rename_root = admitted_root();
+        spawn_fresh_child(
+            "persistence_disk_backend_atomic_write",
+            post_rename_root.path(),
+            "seed-full",
+            1,
+        );
+        spawn_fresh_child(
+            "persistence_disk_backend_atomic_write",
+            post_rename_root.path(),
+            "mutate-after-rename",
+            2,
+        );
+        spawn_fresh_child(
+            "persistence_disk_backend_atomic_write",
+            post_rename_root.path(),
+            "verify-either",
+            2,
+        );
+        assert_closed_state_directory(post_rename_root.path());
+
+        let lost_ack_root = admitted_root();
+        spawn_fresh_child(
+            "persistence_disk_backend_atomic_write",
+            lost_ack_root.path(),
+            "seed-full",
+            1,
+        );
+        spawn_fresh_child(
+            "persistence_disk_backend_atomic_write",
+            lost_ack_root.path(),
+            "mutate-lost-ack",
+            2,
+        );
+        spawn_fresh_child(
+            "persistence_disk_backend_atomic_write",
+            lost_ack_root.path(),
+            "verify-full",
+            2,
+        );
+        assert_closed_state_directory(lost_ack_root.path());
+    }
+
+    #[test]
+    fn persistence_disk_restart_resume() {
+        if run_child_action("persistence_disk_restart_resume") {
+            return;
+        }
+        let root = admitted_root();
+        spawn_fresh_child(
+            "persistence_disk_restart_resume",
+            root.path(),
+            "seed-full",
+            1,
+        );
+        spawn_fresh_child(
+            "persistence_disk_restart_resume",
+            root.path(),
+            "verify-full",
+            1,
+        );
+        assert_closed_state_directory(root.path());
+    }
+
+    #[test]
+    fn persistence_disk_full_state_roundtrip() {
+        if run_child_action("persistence_disk_full_state_roundtrip") {
+            return;
+        }
+        let golden_root = admitted_root();
+        let config = config(golden_root.path().to_path_buf());
+        let schema = "alfars-checkpoint-local-v2-golden";
+        {
+            let store = ResearchLocalPersistenceStore::open(&config, schema.into())
+                .expect("bootstrap canonical empty ALFARS-CKPT-V2 persistence state");
+            store
+                .observe(|state, _| {
+                    assert_eq!(state.schema, schema);
+                    assert!(state.checkpoints.is_empty());
+                    Ok(())
+                })
+                .expect("observe canonical empty state");
+        }
+        let format_before = std::fs::read(golden_root.path().join("FORMAT")).expect("read FORMAT");
+        let state_before = std::fs::read(golden_root.path().join("state").join(STATE_FILE_NAME))
+            .expect("read canonical V2 state");
+
+        // Verify exact ALFARS-CKPT-V2 empty wire layout byte-for-byte.
+        let mut expected_body = Vec::new();
+        expected_body.extend_from_slice(&(schema.len() as u32).to_be_bytes());
+        expected_body.extend_from_slice(schema.as_bytes());
+        expected_body.extend_from_slice(&0u64.to_be_bytes());
+        let mut expected_envelope = Vec::new();
+        expected_envelope.extend_from_slice(b"ALFARS-CKPT-V2\0\0");
+        expected_envelope.extend_from_slice(&2u16.to_be_bytes());
+        expected_envelope.extend_from_slice(&0u16.to_be_bytes());
+        expected_envelope.extend_from_slice(&(expected_body.len() as u64).to_be_bytes());
+        expected_envelope.extend_from_slice(&Sha256::digest(&expected_body));
+        expected_envelope.extend_from_slice(&expected_body);
+
+        assert_eq!(format_before, b"alfars-checkpoint-local-v2");
+        assert_eq!(state_before, expected_envelope);
+
+        let reopened = ResearchLocalPersistenceStore::open(&config, schema.into())
+            .expect("reopen canonical empty state");
+        drop(reopened);
+        assert_eq!(
+            format_before,
+            std::fs::read(golden_root.path().join("FORMAT")).expect("reread FORMAT")
+        );
+        assert_eq!(
+            state_before,
+            std::fs::read(golden_root.path().join("state").join(STATE_FILE_NAME))
+                .expect("reread canonical V2 state")
+        );
+        assert_closed_state_directory(golden_root.path());
+
+        let full_root = admitted_root();
+        spawn_fresh_child(
+            "persistence_disk_full_state_roundtrip",
+            full_root.path(),
+            "seed-full",
+            1,
+        );
+        spawn_fresh_child(
+            "persistence_disk_full_state_roundtrip",
+            full_root.path(),
+            "verify-full",
+            1,
+        );
+        assert_closed_state_directory(full_root.path());
+    }
+
+    #[test]
+    fn ckpt_v2_wire_format_rejects_corruption_and_noncanonical_order() {
+        let root = admitted_root();
+        let cfg = config(root.path().to_path_buf());
+        let schema = "ckpt-v2-validation";
+        {
+            let store = ResearchLocalPersistenceStore::open(&cfg, schema.into())
+                .expect("open store for wire format tests");
+            store
+                .transaction(|state, _| {
+                    state.checkpoints.insert("b".into(), b"second".to_vec());
+                    state.checkpoints.insert("a".into(), b"first".to_vec());
+                    Ok(())
+                })
+                .expect("write two checkpoints");
+        }
+        let state_path = root.path().join("state").join(STATE_FILE_NAME);
+        let original = std::fs::read(&state_path).expect("read state-v2.bin");
+
+        // Verify keys are encoded in strictly ascending order ("a" before "b").
+        let body = &original[STATE_HEADER_BYTES..];
+        let mut expected_body = Vec::new();
+        expected_body.extend_from_slice(&(schema.len() as u32).to_be_bytes());
+        expected_body.extend_from_slice(schema.as_bytes());
+        expected_body.extend_from_slice(&2u64.to_be_bytes());
+        for (k, v) in [("a", b"first".as_slice()), ("b", b"second".as_slice())] {
+            expected_body.extend_from_slice(&(k.len() as u32).to_be_bytes());
+            expected_body.extend_from_slice(k.as_bytes());
+            expected_body.extend_from_slice(&(v.len() as u64).to_be_bytes());
+            expected_body.extend_from_slice(v);
+        }
+        assert_eq!(body, expected_body.as_slice());
+
+        // 1. Old v1 magic rejected as UnsupportedFormat.
+        let mut bad_magic = original.clone();
+        bad_magic[..16].copy_from_slice(b"ALFARS-RLOCAL1\0\0");
+        std::fs::write(&state_path, &bad_magic).unwrap();
+        assert!(matches!(
+            ResearchLocalPersistenceStore::open(&cfg, schema.into()),
+            Err(PersistenceError::ResearchUnsupportedFormat(_))
+        ));
+
+        // 2. Wrong wire version rejected as UnsupportedFormat.
+        let mut bad_ver = original.clone();
+        bad_ver[16..18].copy_from_slice(&1u16.to_be_bytes());
+        std::fs::write(&state_path, &bad_ver).unwrap();
+        assert!(matches!(
+            ResearchLocalPersistenceStore::open(&cfg, schema.into()),
+            Err(PersistenceError::ResearchUnsupportedFormat(_))
+        ));
+
+        // 3. Non-zero reserved flags rejected as UnsupportedFormat.
+        let mut bad_flags = original.clone();
+        bad_flags[18..20].copy_from_slice(&1u16.to_be_bytes());
+        std::fs::write(&state_path, &bad_flags).unwrap();
+        assert!(matches!(
+            ResearchLocalPersistenceStore::open(&cfg, schema.into()),
+            Err(PersistenceError::ResearchUnsupportedFormat(_))
+        ));
+
+        // 4. SHA-256 bit flip rejected as Integrity.
+        let mut bad_sha = original.clone();
+        bad_sha[STATE_HEADER_BYTES] ^= 0xff;
+        std::fs::write(&state_path, &bad_sha).unwrap();
+        assert!(matches!(
+            ResearchLocalPersistenceStore::open(&cfg, schema.into()),
+            Err(PersistenceError::ResearchIntegrity(_))
+        ));
+
+        // 5. Unsorted body ("b" before "a") with valid SHA-256 rejected as Integrity.
+        let mut unsorted_body = Vec::new();
+        unsorted_body.extend_from_slice(&(schema.len() as u32).to_be_bytes());
+        unsorted_body.extend_from_slice(schema.as_bytes());
+        unsorted_body.extend_from_slice(&2u64.to_be_bytes());
+        for (k, v) in [("b", b"second".as_slice()), ("a", b"first".as_slice())] {
+            unsorted_body.extend_from_slice(&(k.len() as u32).to_be_bytes());
+            unsorted_body.extend_from_slice(k.as_bytes());
+            unsorted_body.extend_from_slice(&(v.len() as u64).to_be_bytes());
+            unsorted_body.extend_from_slice(v);
+        }
+        let unsorted_env = build_envelope(&unsorted_body, &cfg.limits, 0).unwrap();
+        std::fs::write(&state_path, &unsorted_env).unwrap();
+        assert!(matches!(
+            ResearchLocalPersistenceStore::open(&cfg, schema.into()),
+            Err(PersistenceError::ResearchIntegrity(_))
+        ));
+
+        // 6. Trailing byte in body with valid SHA-256 rejected as Integrity.
+        let mut trailing_body = expected_body.clone();
+        trailing_body.push(0x00);
+        let trailing_env = build_envelope(&trailing_body, &cfg.limits, 0).unwrap();
+        std::fs::write(&state_path, &trailing_env).unwrap();
+        assert!(matches!(
+            ResearchLocalPersistenceStore::open(&cfg, schema.into()),
+            Err(PersistenceError::ResearchIntegrity(_))
+        ));
+
+        // Restore valid state and confirm reopen succeeds.
+        std::fs::write(&state_path, &original).unwrap();
+        let reopened = ResearchLocalPersistenceStore::open(&cfg, schema.into()).unwrap();
+        reopened
+            .observe(|st, _| {
+                assert_eq!(
+                    st.checkpoints.get("a").map(Vec::as_slice),
+                    Some(b"first".as_slice())
+                );
+                assert_eq!(
+                    st.checkpoints.get("b").map(Vec::as_slice),
+                    Some(b"second".as_slice())
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn writer_lock_guard_explicitly_unlocks_ofd_on_drop_and_open_error() {
+        let root = admitted_root();
+        let cfg = config(root.path().to_path_buf());
+        let schema = "ofd-unlock-regression-v2";
+
+        let store = ResearchLocalPersistenceStore::open(&cfg, schema.into())
+            .expect("open research-local store");
+        // Simulate a concurrent fork() child briefly holding a duplicate fd to the
+        // same Open File Description before execve() closes O_CLOEXEC descriptors.
+        let inherited_ofd_dup = dup_fd(&store.inner._lock.fd).expect("dup writer lock fd");
+        drop(store);
+
+        // Explicit flock(LOCK_UN) on drop must release the OFD immediately even
+        // while `inherited_ofd_dup` remains open.
+        let reopened = ResearchLocalPersistenceStore::open(&cfg, schema.into())
+            .expect("reopen must succeed despite live dup of prior OFD");
+        drop(inherited_ofd_dup);
+        drop(reopened);
+
+        // Early Err return inside open() after acquiring flock must also unlock cleanly.
+        assert!(matches!(
+            ResearchLocalPersistenceStore::open(&cfg, "foreign-schema".into()),
+            Err(PersistenceError::ResearchConflict(_))
+        ));
+        let final_open = ResearchLocalPersistenceStore::open(&cfg, schema.into())
+            .expect("reopen after early open() error must succeed");
+        drop(final_open);
+    }
+}

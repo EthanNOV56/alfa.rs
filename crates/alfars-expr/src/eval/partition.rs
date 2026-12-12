@@ -5,10 +5,8 @@ use std::collections::HashMap;
 
 use ndarray::Array2;
 
-use super::{
-    EvalCtx, EvalEngine, FactorValue, PreparedEvalRequest, ensure_composed_scalar_missing_reasons,
-    ensure_daily_leaves,
-};
+use super::factor_value::{FactorValue, ensure_composed_scalar_missing_reasons};
+use super::types::{EvalCtx, EvalEngine, PreparedEvalRequest, ensure_daily_leaves};
 use crate::ast::Expr;
 use crate::checked::{CheckedExpr, NodeSupport, compute_node_supports};
 use crate::error::FactorError;
