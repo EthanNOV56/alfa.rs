@@ -13,23 +13,27 @@ use alfars_data::storage::sources::tushare::hive::{
     EMPTY_PART, archive_pit_version, batches_equal, bucket_indices, canonical_partition_value,
     checked_partition_file, concat_batches, count_rows, full_logical_path, partition_logical_path,
     pit_version_file, pit_versions, publish_file_versioned, read_parquet,
-    seed_current_batch_version, validate_date_component, validate_logical_path,
-    validate_path_component, write_parquet,
+    seed_current_batch_version, validate_logical_path, validate_path_component,
 };
-use alfars_data::storage::sources::tushare::source::required_date_text;
+use alfars_persistence::PersistenceError;
+use alfars_persistence::atomic::{AtomicWriteOptions, publish_bytes_no_replace};
+use alfars_persistence::fs::sync_directory;
 use anyhow::{Context, Result, bail};
 use arrow::array::{
     Array, ArrayRef, BooleanArray, BooleanBuilder, Float64Array, Float64Builder, Int64Array,
-    Int64Builder, LargeStringArray, NullArray, StringArray, StringBuilder,
+    Int64Builder, NullArray, StringArray, StringBuilder,
 };
 use arrow::compute;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::Compression;
+use parquet::file::properties::WriterProperties;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -462,13 +466,28 @@ pub(crate) fn seed_observed_empty_version(
     let empty = RecordBatch::new_empty(read_schema(schema_source)?);
     let final_path = pit_version_file(pit, table, logical, observed_at)?;
     if !final_path.exists() {
-        let parent = final_path
-            .parent()
-            .context("empty PIT baseline has no parent")?;
-        std::fs::create_dir_all(parent)?;
-        let temporary = parent.join(format!("data.parquet.tmp-{}", std::process::id()));
-        write_parquet(&temporary, &empty)?;
-        std::fs::rename(temporary, final_path)?;
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, empty.schema(), Some(props))
+            .context("cannot encode empty PIT parquet")?;
+        writer
+            .write(&empty)
+            .context("empty PIT parquet write failed")?;
+        writer.close().context("empty PIT parquet close failed")?;
+        let opts = AtomicWriteOptions {
+            create_parents: true,
+            unix_mode: Some(0o600),
+            sync_parent: true,
+        };
+        match publish_bytes_no_replace(&final_path, &bytes, &opts) {
+            Ok(()) | Err(PersistenceError::AlreadyExists(_)) => {}
+            Err(err) => bail!(
+                "cannot publish empty PIT baseline {}: {err}",
+                final_path.display()
+            ),
+        }
     }
     Ok(())
 }
@@ -605,10 +624,34 @@ pub(crate) fn write_partition(
     publish_file_versioned(&final_path, pit, table, &logical, observed_at, &stripped)
 }
 
+fn reject_symlink(path: &Path, label: &str) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!("{label} {} must not be a symlink", path.display())
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("cannot stat {label} {}", path.display())),
+    }
+}
+
+fn sync_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        sync_directory(parent)
+            .with_context(|| format!("cannot sync parent directory {}", parent.display()))?;
+    }
+    Ok(())
+}
+
 /// Promote a fully verified staging directory while keeping recovery files
 /// outside the hive tree. If a previous process stopped after moving the old
 /// table aside, restore it before starting a new swap.
 pub(crate) fn atomic_swap_table(staging: &Path, hive_dir: &Path, backup: &Path) -> Result<()> {
+    reject_symlink(staging, "staging directory")?;
+    reject_symlink(hive_dir, "hive directory")?;
+    reject_symlink(backup, "backup directory")?;
     if let Some(parent) = hive_dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -623,6 +666,8 @@ pub(crate) fn atomic_swap_table(staging: &Path, hive_dir: &Path, backup: &Path) 
                     backup.display()
                 )
             })?;
+            sync_parent_dir(hive_dir)?;
+            sync_parent_dir(backup)?;
         }
     }
     if let Some(parent) = backup.parent() {
@@ -630,10 +675,12 @@ pub(crate) fn atomic_swap_table(staging: &Path, hive_dir: &Path, backup: &Path) 
     }
     if hive_dir.exists() {
         std::fs::rename(hive_dir, backup)?;
+        sync_parent_dir(backup)?;
     }
     if let Err(error) = std::fs::rename(staging, hive_dir) {
         if backup.exists() && !hive_dir.exists() {
             let _ = std::fs::rename(backup, hive_dir);
+            let _ = sync_parent_dir(hive_dir);
         }
         return Err(error).with_context(|| {
             format!(
@@ -643,8 +690,10 @@ pub(crate) fn atomic_swap_table(staging: &Path, hive_dir: &Path, backup: &Path) 
             )
         });
     }
+    sync_parent_dir(hive_dir)?;
     if backup.exists() {
         std::fs::remove_dir_all(backup)?;
+        sync_parent_dir(backup)?;
     }
     Ok(())
 }
@@ -836,302 +885,12 @@ pub(crate) fn col_min_max_str(batch: &RecordBatch, col: &str) -> Result<Option<(
     Ok(bounds.map(|(lo, hi)| (lo.to_string(), hi.to_string())))
 }
 
-// ---------------------------------------------------------------------------
-// Write-side `bak_basic` backup-listing publication (relocated from L1 legacy)
-// ---------------------------------------------------------------------------
-
-const BAK_BASIC_TABLE: &str = "bak_basic";
-const BAK_MAX_DATES: usize = 64;
-const BAK_MAX_VERSIONS: usize = 256;
-const BAK_WORKSPACE: usize = 512 * 1024 + (7000 + 5000) * 256;
-const BAK_PUBLISH_CAP: usize = 64 * 1024 * 1024;
-const BAK_MAX_PATH_BYTES: usize = 4096;
-
-fn check_bak_path_bound(path: &Path) -> Result<()> {
-    if path.as_os_str().len() > BAK_MAX_PATH_BYTES {
-        bail!("historical style listings: path exceeds {BAK_MAX_PATH_BYTES} bytes");
-    }
-    Ok(())
-}
-
-fn check_bak_timestamp(value: &str) -> Result<()> {
-    let parsed = chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S%fZ")
-        .with_context(|| format!("historical style listings: invalid timestamp {value:?}"))?;
-    if parsed.format("%Y%m%dT%H%M%S%fZ").to_string() != value {
-        bail!("historical style listings: noncanonical observation timestamp");
-    }
-    Ok(())
-}
-
-fn bak_read_dir_regular(path: &Path) -> Result<Option<std::fs::ReadDir>> {
-    check_bak_path_bound(path)?;
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("historical style listings: {}", path.display())),
-        Ok(meta) if !meta.file_type().is_dir() => {
-            bail!("historical style listings: expected a regular directory")
-        }
-        Ok(_) => std::fs::read_dir(path)
-            .map(Some)
-            .with_context(|| format!("historical style listings: {}", path.display())),
-    }
-}
-
-fn bak_only_child(parent: &Path, expected: &str, is_dir: bool) -> Result<PathBuf> {
-    let mut entries = bak_read_dir_regular(parent)?
-        .context("historical style listings: missing PIT directory")?;
-    let entry = entries
-        .next()
-        .transpose()?
-        .context("historical style listings: incomplete PIT revision")?;
-    let kind = entry.file_type()?;
-    let kind_ok = if is_dir {
-        kind.is_dir()
-    } else {
-        kind.is_file()
-    };
-    if entry.file_name() != expected || !kind_ok || entries.next().transpose()?.is_some() {
-        bail!("historical style listings: unexpected or incomplete PIT layout");
-    }
-    let path = entry.path();
-    check_bak_path_bound(&path)?;
-    Ok(path)
-}
-
-fn bak_partitions(root: &Path, cap: usize) -> Result<Vec<String>> {
-    if cap < BAK_WORKSPACE {
-        bail!("historical style listings: metadata workspace exceeds grant");
-    }
-    let mut dates = Vec::new();
-    if let Some(entries) = bak_read_dir_regular(&root.join("pit").join(BAK_BASIC_TABLE))? {
-        for entry in entries {
-            if dates.len() == BAK_MAX_DATES {
-                bail!("historical style listings: more than {BAK_MAX_DATES} snapshot dates");
-            }
-            let entry = entry?;
-            check_bak_path_bound(&entry.path())?;
-            if !entry.file_type()?.is_dir() {
-                bail!("historical style listings: snapshot date is not a regular directory");
-            }
-            let name = entry.file_name();
-            let day = name
-                .to_str()
-                .and_then(|s| s.strip_prefix("trade_date="))
-                .context("historical style listings: invalid snapshot partition")?;
-            validate_date_component("listing date", day)?;
-            dates.push(day.to_owned());
-        }
-    }
-    dates.sort();
-    Ok(dates)
-}
-
-fn bak_latest_revision(
-    root: &Path,
-    day: &str,
-    cutoff: &str,
-    cap: usize,
-) -> Result<(Option<(String, PathBuf)>, usize)> {
-    if cap < BAK_WORKSPACE {
-        bail!("historical style listings: metadata workspace exceeds grant");
-    }
-    validate_date_component("listing date", day)?;
-    check_bak_timestamp(cutoff)?;
-    let parent = root
-        .join("pit")
-        .join(BAK_BASIC_TABLE)
-        .join(format!("trade_date={day}"));
-    if bak_read_dir_regular(&parent)?.is_none() {
-        return Ok((None, 0));
-    }
-    let version_root = bak_only_child(&parent, &format!("_file={day}.parquet"), true)?;
-    let mut chosen: Option<(String, PathBuf)> = None;
-    let mut count = 0usize;
-    for entry in bak_read_dir_regular(&version_root)?
-        .context("historical style listings: missing version directory")?
-    {
-        if count == BAK_MAX_VERSIONS {
-            bail!("historical style listings: more than {BAK_MAX_VERSIONS} PIT revisions");
-        }
-        count += 1;
-        let entry = entry?;
-        check_bak_path_bound(&entry.path())?;
-        if !entry.file_type()?.is_dir() {
-            bail!("historical style listings: PIT revision is not a regular directory");
-        }
-        let name = entry.file_name();
-        let observed = name
-            .to_str()
-            .and_then(|s| s.strip_prefix("observed_at="))
-            .context("historical style listings: invalid PIT revision name")?;
-        check_bak_timestamp(observed)?;
-        let file = bak_only_child(&entry.path(), "data.parquet", false)?;
-        if observed <= cutoff
-            && chosen
-                .as_ref()
-                .is_none_or(|(prior, _)| observed > prior.as_str())
-        {
-            chosen = Some((observed.to_owned(), file));
-        }
-    }
-    if count == 0 {
-        bail!("historical style listings: empty PIT revision directory");
-    }
-    Ok((chosen, count))
-}
-
-fn bak_cell_str(batch: &RecordBatch, name: &str, row: usize) -> Option<String> {
-    let array = batch.column_by_name(name)?;
-    if array.is_null(row) {
-        return None;
-    }
-    if let Some(a) = array.as_any().downcast_ref::<StringArray>() {
-        return Some(a.value(row).to_string());
-    }
-    if let Some(a) = array.as_any().downcast_ref::<LargeStringArray>() {
-        return Some(a.value(row).to_string());
-    }
-    None
-}
-
-fn validate_backup_listing_batch(batch: &RecordBatch, day: &str) -> Result<BTreeMap<String, i64>> {
-    validate_date_component("listing date", day)?;
-    if batch.num_rows() == 0 || batch.num_rows() >= 7000 {
-        bail!("historical style listings: empty or possibly truncated backup listing response");
-    }
-    let mut rows = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    for row in 0..batch.num_rows() {
-        let symbol = bak_cell_str(batch, "ts_code", row)
-            .context("historical style listings: listing row lacks symbol")?;
-        if symbol.len() != 9
-            || !symbol.as_bytes()[..6].iter().all(u8::is_ascii_digit)
-            || ![".SH", ".SZ", ".BJ"].iter().any(|s| symbol.ends_with(s))
-        {
-            bail!("historical style listings: invalid listing symbol");
-        }
-        let observed = required_date_text(batch, "trade_date", row)
-            .map_err(|detail| anyhow::anyhow!("historical style listings: {detail}"))?;
-        if observed != day || !seen.insert(symbol.clone()) {
-            bail!(
-                "historical style listings: inconsistent snapshot date or duplicate listing symbol"
-            );
-        }
-        if bak_cell_str(batch, "list_date", row).as_deref() == Some("0") {
-            continue;
-        }
-        let listed = required_date_text(batch, "list_date", row)
-            .map_err(|detail| anyhow::anyhow!("historical style listings: {detail}"))?;
-        if listed.as_str() > day {
-            bail!("historical style listings: listing or snapshot date is inconsistent");
-        }
-        let listed_i64: i64 = listed
-            .parse()
-            .context("historical style listings: invalid listing date integer")?;
-        rows.insert(symbol, listed_i64);
-    }
-    Ok(rows)
-}
-
-fn read_bak_bounded(path: &Path, cap: usize, sink: &mut Sha256Sink) -> Result<RecordBatch> {
-    check_bak_path_bound(path)?;
-    let meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("historical style listings: {}", path.display()))?;
-    if !meta.file_type().is_file() {
-        bail!("historical style listings: snapshot is not a regular file");
-    }
-    let grant = cap
-        .checked_sub(BAK_WORKSPACE)
-        .context("historical style listings: metadata exceeds grant")?;
-    if meta.len() > grant as u64 {
-        bail!("historical style listings: snapshot file exceeds grant");
-    }
-    let mut file = File::open(path)?;
-    let mut buf = [0u8; 65_536];
-    let mut total = 0u64;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        total = total
-            .checked_add(n as u64)
-            .context("historical style listings: file length overflow")?;
-        if total > grant as u64 {
-            bail!("historical style listings: snapshot file exceeded grant while reading");
-        }
-        sink.write_all(&buf[..n])?;
-    }
-    let metadata = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
-    let rows = metadata.metadata().file_metadata().num_rows();
-    if !(1..7000).contains(&rows) {
-        bail!("historical style listings: snapshot row count outside 1..7000 before decode");
-    }
-    drop(metadata);
-    read_parquet(path)
-}
-
-/// Publish one validated `bak_basic` historical listing snapshot into Hive and PIT.
-pub(crate) fn publish_backup_listing(
-    root: &Path,
-    day: &str,
-    observed: &str,
-    batch: &RecordBatch,
-) -> Result<()> {
-    check_bak_timestamp(observed)?;
-    validate_backup_listing_batch(batch, day)?;
-    let dates = bak_partitions(root, BAK_PUBLISH_CAP)?;
-    if !dates.iter().any(|date| date == day) && dates.len() == BAK_MAX_DATES {
-        bail!("historical style listings: new snapshot would exceed {BAK_MAX_DATES} dates");
-    }
-    let (latest, count) =
-        bak_latest_revision(root, day, "99991231T235959999999999Z", BAK_PUBLISH_CAP)?;
-    let current = checked_partition_file(&root.join("hive"), BAK_BASIC_TABLE, "trade_date", day)?;
-    let logical = partition_logical_path("trade_date", day)?;
-    let mut sink = Sha256Sink::new();
-    let prior = latest
-        .as_ref()
-        .map(|(_, path)| read_bak_bounded(path, BAK_PUBLISH_CAP / 2, &mut sink))
-        .transpose()?;
-    if let Some(prior) = &prior {
-        validate_backup_listing_batch(prior, day)?;
-    }
-    if current.exists() {
-        let existing = read_bak_bounded(&current, BAK_PUBLISH_CAP / 2, &mut sink)?;
-        if prior.as_ref() != Some(&existing) {
-            bail!("historical style listings: current backup listing differs from latest PIT");
-        }
-    }
-    let _ = sink.finish();
-    if prior.as_ref() != Some(batch) {
-        if latest
-            .as_ref()
-            .is_some_and(|(at, _)| observed <= at.as_str())
-        {
-            bail!("historical style listings: changed observation timestamp must increase");
-        }
-        if count == BAK_MAX_VERSIONS {
-            bail!(
-                "historical style listings: new observation would exceed {BAK_MAX_VERSIONS} revisions"
-            );
-        }
-    }
-    publish_file_versioned(
-        &current,
-        &root.join("pit"),
-        BAK_BASIC_TABLE,
-        &logical,
-        observed,
-        batch,
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use alfars_data::storage::sources::tushare::hive::{
-        delete_file_versioned, partition_file, read_pit_as_of,
+        delete_file_versioned, partition_file, read_pit_as_of, validate_date_component,
+        write_parquet,
     };
 
     fn pit_batch(value: i64) -> RecordBatch {
@@ -1433,54 +1192,23 @@ mod tests {
         assert!(deleted.is_deleted);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn publish_backup_listing_enforces_schema_and_monotonic_timestamp_synthetic() {
-        let dir = tempfile::tempdir().unwrap();
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("trade_date", DataType::Utf8, false),
-            Field::new("ts_code", DataType::Utf8, false),
-            Field::new("name", DataType::Utf8, false),
-            Field::new("list_date", DataType::Utf8, false),
-        ]));
-        let batch_a = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(StringArray::from(vec!["20180102", "20180102"])),
-                Arc::new(StringArray::from(vec!["000001.SZ", "603161.SH"])),
-                Arc::new(StringArray::from(vec!["SYNTH_A", "SYNTH_B"])),
-                Arc::new(StringArray::from(vec!["19910403", "0"])),
-            ],
-        )
-        .unwrap();
-        let batch_b = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(vec!["20180102"])),
-                Arc::new(StringArray::from(vec!["000001.SZ"])),
-                Arc::new(StringArray::from(vec!["SYNTH_A"])),
-                Arc::new(StringArray::from(vec!["19910403"])),
-            ],
-        )
-        .unwrap();
+    fn tushare_atomic_swap_rejects_symlink_targets() {
+        use std::os::unix::fs::symlink;
 
-        let t1 = "20261001T010000000000000Z";
-        let t2 = "20261002T010000000000000Z";
-        publish_backup_listing(dir.path(), "20180102", t1, &batch_a).unwrap();
-        // Unchanged content with earlier timestamp is idempotent.
-        publish_backup_listing(
-            dir.path(),
-            "20180102",
-            "20260930T010000000000000Z",
-            &batch_a,
-        )
-        .unwrap();
-        // Changed content with non-increasing timestamp fails closed.
-        assert!(publish_backup_listing(dir.path(), "20180102", t1, &batch_b).is_err());
-        // Changed content with strictly increasing timestamp succeeds.
-        publish_backup_listing(dir.path(), "20180102", t2, &batch_b).unwrap();
-        // Noncanonical timestamp rejected.
-        assert!(
-            publish_backup_listing(dir.path(), "20180102", "20261003T0100002Z", &batch_b).is_err()
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let hive_link = dir.path().join("hive_link");
+        symlink(&real, &hive_link).unwrap();
+        let backup = dir.path().join("backup");
+
+        let err = atomic_swap_table(&staging, &hive_link, &backup)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("symlink"), "expected symlink rejection: {err}");
     }
 }

@@ -113,16 +113,22 @@ impl WritableFetchState {
             serde_json::to_vec_pretty(&Value::Object(obj)).context("state serialization failed")?;
         bytes.push(b'\n');
 
-        let options = AtomicWriteOptions {
-            create_parents: true,
-            unix_mode: Some(0o600),
-            sync_parent: true,
-        };
-        write_bytes_atomic(path, &bytes, &options).map_err(|err| {
-            anyhow::anyhow!("state atomic publish failed for {}: {err}", path.display())
-        })?;
+        write_atomic_0600(path, &bytes)
+            .with_context(|| format!("state atomic publish failed for {}", path.display()))?;
         Ok(())
     }
+}
+
+/// Atomically publish `bytes` to `path` with `0o600` permissions, parent
+/// directory creation, and parent `fsync` via L1 `alfars-persistence`.
+pub(crate) fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    let options = AtomicWriteOptions {
+        create_parents: true,
+        unix_mode: Some(0o600),
+        sync_parent: true,
+    };
+    write_bytes_atomic(path, bytes, &options)
+        .map_err(|err| anyhow::anyhow!("cannot atomically write {}: {err}", path.display()))
 }
 
 fn acquire_state_lock(lock_path: &Path) -> Result<ExclusiveFileLock> {

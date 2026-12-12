@@ -7,14 +7,14 @@ use crate::ingest::tushare::fetch::trade_dates_static;
 use crate::ingest::tushare::hive_write::{read_schema, schema_hash_of, walkdir_parquet};
 use crate::ingest::tushare::state::{
     self as state, FetchState, count_failures_24h_for, get_bool, get_str, get_str_list, get_u64,
-    instances,
+    instances, write_atomic_0600,
 };
 use crate::ingest::tushare::table::{FullRefreshSchedule, TABLES, TableKind, TableSpec};
 use alfars_data::storage::sources::tushare::hive::{
     EMPTY_PART, canonical_partition_value, checked_join_component, checked_partition_exists,
     count_rows, full_product,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -54,6 +54,11 @@ impl TableHealth {
     }
 }
 
+/// Evaluate lake health across all registered tables without acquiring run
+/// locks, atomically publish `_health.json` (mode `0o600` via L1
+/// `alfars-persistence`), and return the structured [`HealthReport`].
+///
+/// Printing the report to stdout is the caller binary's responsibility.
 pub fn run_health(cfg: &TushareConfig, state: &FetchState) -> Result<HealthReport> {
     let mut report = HealthReport {
         generated_at: state::now_iso(),
@@ -85,9 +90,7 @@ pub fn run_health(cfg: &TushareConfig, state: &FetchState) -> Result<HealthRepor
             .push("one or more tables degraded; status != ok".to_string());
     }
     let text = serde_json::to_string_pretty(&report)?;
-    std::fs::write(cfg.health_path(), format!("{text}\n"))
-        .with_context(|| format!("cannot write {}", cfg.health_path().display()))?;
-    println!("{text}");
+    write_atomic_0600(&cfg.health_path(), format!("{text}\n").as_bytes())?;
     tracing::info!(health = %text, "health report");
     Ok(report)
 }
@@ -207,7 +210,10 @@ fn check_date(
             .take(7)
             .map(|date| (date, actual.get(date), trusted.contains(date)))
             .collect();
-        eprintln!(
+        tracing::warn!(
+            table = spec.name,
+            median_30d = ?median,
+            recent = ?recent,
             "[health:{}] row-count alert: median_30d={median:?}, recent(date, rows, trusted_empty)={recent:?}; threshold=50%",
             spec.name
         );
@@ -390,5 +396,44 @@ mod tests {
         assert!(weekly_fresh("20260807", "20260814"));
         assert!(!weekly_fresh("20260806", "20260814"));
         assert!(!weekly_fresh("20200101", "20260814"));
+    }
+
+    #[test]
+    fn tushare_run_health_writes_atomic_health_json_without_stdout() {
+        use crate::ingest::tushare::hive_write::rows_to_batch;
+        use alfars_data::storage::sources::tushare::hive::write_parquet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = TushareConfig {
+            endpoint: crate::ingest::tushare::config::DEFAULT_ENDPOINT.to_string(),
+            token: None,
+            save_dir: dir.path().join("lake"),
+            config_path: None,
+        };
+        let cal = rows_to_batch(
+            vec!["cal_date".into(), "is_open".into()],
+            vec![vec![Value::String("20260814".into()), Value::from(1)]],
+            None,
+        )
+        .unwrap();
+        write_parquet(&full_product(&cfg.hive_dir(), "trade_cal"), &cal).unwrap();
+        let state = FetchState::default();
+        let report = run_health(&cfg, &state).unwrap();
+        assert_eq!(report.tables.len(), TABLES.len());
+        let health_path = cfg.health_path();
+        assert!(health_path.is_file());
+        let raw = std::fs::read_to_string(&health_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["status"], report.status);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&health_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "_health.json must be written with 0o600 mode");
+        }
     }
 }

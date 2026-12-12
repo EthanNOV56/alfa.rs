@@ -1,11 +1,11 @@
 # `alfars-cli` Architecture
 
-> Layer: **L4 Surface / Write-Side Ingest, Lake Migration & Distributed Cluster CLIs (`alfars-cli` · 100% Legacy-Free Target)** · Governing ADR: [ADR-022](../../../decisions/ADR-022-l4-facade-server-and-cli-decomposition.md) (**Accepted — Phase 0A Planned · 19th / 21 7/7 `[strict_lint_ratchet]` Target**)
-> Scope: **Target living architecture & boundaries (ADR-022 Stages 2–3)** contrasted against the verified pre-ADR-022 baseline (`f1b09cf`). Behavioral specifications and ingest/security design notes are authored in Phase 0B after architecture lock.
+> Layer: **L4 Surface / Write-Side Ingest, Lake Migration & Distributed Cluster CLIs (`alfars-cli` · 100% Legacy-Free)** · Governing ADR: [ADR-022](../../../decisions/ADR-022-l4-facade-server-and-cli-decomposition.md) (**Accepted / Implemented — Stages 1–3 Complete · 19th / 21 7/7 `[strict_lint_ratchet]` Crate**)
+> Scope: **Implemented living architecture & boundaries (ADR-022 Stages 2–3 Complete)** contrasted against the verified pre-ADR-022 baseline (`f1b09cf`). Behavioral specifications live in [`specifications/l4/alfars-cli.md`](../../../specifications/l4/alfars-cli.md).
 
 ## Purpose & Responsibility Boundaries
 
-- **Owns (Target — ADR-022 Stages 2–3)**:
+- **Owns (Implemented — ADR-022 Stages 2–3 Complete)**:
   - **Five hardened pure-Rust operational binaries (`#![forbid(unsafe_code)]` + 6-lint strict deny on every bin root)** over a balanced internal library:
     - `alfars` (`bin/alfars.rs`): Project CLI (`alfars init [--config PATH]`) writing the starter config atomically with `0o600` + `O_EXCL` create-new semantics.
     - `alfars-coordinator` (`bin/alfars_coordinator.rs`) & `alfars-worker` (`bin/alfars_worker.rs`): Thin signal-coordinated wrappers over shared `alfars_cli::cluster`, owning `tokio::signal` (`SIGINT`/`SIGTERM`) shutdown over synchronous L3 [`alfars-distributed`](../l3/alfars-distributed.md) runtimes.
@@ -22,17 +22,17 @@
   - **Distributed coordination state machines & HTTP control-plane** → owned strictly by L3 [`alfars-distributed`](../l3/alfars-distributed.md) (CLI owns only arg parsing and OS signal loops).
   - **Axum HTTP serving & PyO3 bindings** → owned strictly by sibling L4 [`alfars-server`](alfars-server.md) and `alfars-py`.
 
-## Pre-ADR-022 Baseline (`f1b09cf`) vs. Target Architecture (ADR-022 Stages 2–3)
+## Pre-ADR-022 Baseline (`f1b09cf`) vs. Implemented Architecture (ADR-022 Stages 2–3 Complete)
 
-> **Status**: `ADR-022` is **Accepted (Phase 0A — Planned)**. The left column records the verified baseline (`crates/alfars-cli` at commit `f1b09cf`); the right column records the target architecture implemented across Stages 2–3.
+> **Status**: `ADR-022` is **Accepted / Implemented (Stages 1–3 Complete)**. The left column records the verified baseline (`crates/alfars-cli` at commit `f1b09cf`); the right column records the verified implemented architecture.
 
-| Dimension | Pre-ADR-022 Baseline (Verified, `f1b09cf`) | Target Architecture (ADR-022 Stages 2–3) |
+| Dimension | Pre-ADR-022 Baseline (Verified, `f1b09cf`) | Implemented Architecture (ADR-022 Stages 2–3 Complete) |
 |---|---|---|
-| **Crate Footprint & Monoliths** | `20` `.rs` files (`13,386` LOC: `9,203` prod / `4,183` test; `7` bins + `13` lib files); `fetch.rs` (`3,431` prod / `6,008` total LOC) & `hive_write.rs` (`1,348` prod / `1,660` total LOC) monoliths; `1` `#[path = "targeted_tests.rs"]`; `1,191` LOC dead/private-`.7z` `lob_*` files; duplicated cluster CLI arg parsing. | **Balanced acyclic Rust 2024 layout** (`5` thin bin roots + clean lib with `cluster.rs`, `ingest/migrate.rs`, `ingest/tushare/{config, table, state, logging, client, health}.rs`, `hive_write.rs` + `hive_write/{schema, publish, migrate}.rs`, `fetch.rs` + `fetch/{full_and_date, entity, classify_and_rc}.rs`; max prod `≤ ~1,150` LOC, `0` single-file dirs, `0` `mod.rs`, `0` `#[path]`, `0` cycles). |
-| **Domino Deletion & Legacy Quarantine** | Consumes **`3`** allowlists — **SOLE** workspace consumer of `alfars_executor::legacy::lob_experiment` (`2,728` LOC), plus `alfars_data::legacy::{execution, research}` (keeping `tushare/source.rs` on `legacy_internal_seams`). | **100% legacy-free (`3 → 0` allowlists)** + **Domino Deletion of `alfars_executor::legacy::lob_experiment` (`-3,919` total LOB LOC)** (`26 → 25` workspace quarantine rules); read-only `FetchState` + `RETIRED_SW2014_L2_CODES` promoted to clean L1 `alfars_data::storage::sources::tushare`; write-side `FetchLocks`/`save`/`publish_backup_listing` owned in `alfars-cli` over L1 `ExclusiveFileLock` + `write_bytes_atomic`. |
+| **Crate Footprint & Monoliths** | `20` `.rs` files (`13,386` LOC: `9,203` prod / `4,183` test; `7` bins + `13` lib files); `fetch.rs` (`3,431` prod / `6,008` total LOC) & `hive_write.rs` (`1,348` prod / `1,660` total LOC) monoliths; `1` `#[path = "targeted_tests.rs"]`; `1,191` LOC dead/private-`.7z` `lob_*` files; duplicated cluster CLI arg parsing. | **`26` `.rs` files (`14,263` LOC: `9,466` prod / `4,797` test; `5` thin bin roots + `21` lib files)**: `cluster.rs`, `ingest/migrate.rs`, `ingest/tushare/{config, table, state, logging, client, hive_write, hive_migrate, health}.rs`, `fetch.rs` + `7` acyclic `fetch/*` submodules; max prod `table.rs` **`1,027 ≤ 1,150` LOC**, `0` single-file dirs, `0` `mod.rs`, `0` `#[path]`, `0` cycles. |
+| **Domino Deletion & Legacy Quarantine** | Consumes **`3`** allowlists — **SOLE** workspace consumer of `alfars_executor::legacy::lob_experiment` (`2,728` LOC), plus `alfars_data::legacy::{execution, research}` (keeping `tushare/source.rs` on `legacy_internal_seams`). | **100% legacy-free (`3 → 0` allowlists)** + **Domino Deletion of `alfars_executor::legacy::lob_experiment` (`-3,919` total LOB LOC)** (`26 → 25` workspace quarantine rules); read-only `FetchState` + `RETIRED_SW2014_L2_CODES` promoted to clean L1 `alfars_data::storage::sources::tushare::state`; write-side `FetchLocks`/`WritableFetchState`/`publish_backup_listing` owned in `alfars-cli` over L1 `ExclusiveFileLock` + `write_bytes_atomic`. |
 | **Cargo Dependency Profile** | **`24` prod / `1` dev deps**: dead `dotenv`, direct `sha2`, LOB-only `alfars-executor`/`csv`/`encoding_rs`, test-only `tempfile` in `[dependencies]`, unused dev `alfars-data[test-support]`. | **`18` prod / `1` dev deps** (`-6` prod): dropped `dotenv`, `sha2` (→ L0a `Sha256Sink`), `alfars-executor`, `csv`, `encoding_rs`, and dev `alfars-data[test-support]`; demoted `tempfile` → `[dev-dependencies]`; `cluster.rs` genuinely uses `alfars-distributed` & `tokio` in `lib.rs`. |
-| **Security, Raw-FS, HTTP & CLI UX** | Plaintext `token` in `TushareConfig` `Debug`; raw `fs::write` (`9`), `fs::rename` (`7`), `fs::copy` (`1`); `alfars init` lacks `0o600`/`O_EXCL`; `--years ../../foo` traversal & arbitrary `remove_dir_all` + zip-bomb in `migrate.rs`; unhardened `reqwest` redirects/status/body-cap; `hive_write.rs` `FULL_DAILY`/`DATE_KIND_NAMES` registry drift; missing `--help`/`--version` & `BrokenPipe` panics; `5/7` bins missing `#![forbid(unsafe_code)]`. | All defects closed: redacted L1 `SecretBytes` token, `O_NOFOLLOW` bounded `.env`/TOML, `0o600` `O_EXCL` `alfars init`, strict 4-digit `--years` + zip-bomb extraction cap, hardened `reqwest` (no redirects, status check, body cap), L1 atomic writes & `ExclusiveFileLock`, single-source `TableSpec` metadata, `--help`/`--version`, `writeln!` stdout/stderr (`BrokenPipe`-safe). |
-| **Lint Ratchet & CI Revival** | `lib.rs` NOT on `[strict_lint_ratchet]`; `5/7` bins missing `#![forbid(unsafe_code)]`; `0/102` tests in CI (`14` offline failures: `4` rotted manifest counts, `3` local-fixture `migrate`, `7` local-lake `targeted_tests`). | **`19th / 21` 7/7 `[strict_lint_ratchet]` crate** (`crates/alfars-cli/src/lib.rs`) + **`#![forbid(unsafe_code)]` & 6-lint strict deny on all `5` bin roots**; `4` rotted + `3` syntheticized `migrate` tests fixed, `7` real-lake tests gated cleanly, security/CLI regressions added, and `cargo test -p alfars-cli --lib --bins` (`93+` offline tests) enrolled in `Makefile` & CI. |
+| **Security, Raw-FS, HTTP & CLI UX** | Plaintext `token` in `TushareConfig` `Debug`; raw `fs::write` (`9`), `fs::rename` (`7`), `fs::copy` (`1`); `alfars init` lacks `0o600`/`O_EXCL`; `--years ../../foo` traversal & arbitrary `remove_dir_all` + zip-bomb in `migrate.rs`; unhardened `reqwest` redirects/status/body-cap; `hive_write.rs` `FULL_DAILY`/`DATE_KIND_NAMES` registry drift; missing `--help`/`--version` & `BrokenPipe` panics; `5/7` bins missing `#![forbid(unsafe_code)]`. | All defects closed: redacted L1 `SecretBytes` token, `O_NOFOLLOW` bounded `.env`/TOML, `0o600` `publish_bytes_no_replace` `alfars init`, strict 4-digit `validate_year` + zip-bomb extraction cap + guarded `secs > 0.0`, hardened `reqwest` (no redirects, 5s connect timeout, status check, 64 MiB cap, fail-closed `Mutex`), L1 atomic writes & `ExclusiveFileLock` + `sync_directory` swaps, single-source `TableSpec::refresh_schedule`, `--help`/`--version`, `BrokenPipe`-safe `write_stdout_line`/`write_stderr_line`. |
+| **Lint Ratchet & CI Revival** | `lib.rs` NOT on `[strict_lint_ratchet]`; `5/7` bins missing `#![forbid(unsafe_code)]`; `0/102` tests in CI (`14` offline failures: `4` rotted manifest counts, `3` local-fixture `migrate`, `7` local-lake `targeted_tests`). | **`19th / 21` 7/7 `[strict_lint_ratchet]` crate** (`crates/alfars-cli/src/lib.rs`) + **`#![forbid(unsafe_code)]` (in `[unsafe_audit].forbid_crates`) & 6-lint strict deny on all `5` bin roots**; `4` rotted + `3` syntheticized `migrate` tests fixed, `7` real-lake tests cleanly `#[ignore]`d, security/HTTP/FS/CLI regressions added, and `cargo test -p alfars-cli --lib --bins` (**`118` offline passing tests**: `113` lib + `5` bin) enrolled in `Makefile` & CI. |
 
 ## Cross-Layer Seam: L4 Operational CLIs (`alfars-cli` ↔ L0/L1/L3)
 
@@ -60,11 +60,11 @@
                                  alfars-core        (Sha256Sink · Time)
 ```
 
-## Target Module Topology (Rust 2024 Edition — ADR-022 Stages 2–3)
+## Implemented Module Topology (Rust 2024 Edition — ADR-022 Stages 2–3 Complete)
 
 ```mermaid
 flowchart TB
-    subgraph BINS["5 Hardened Binary Roots (#![forbid(unsafe_code)] · 6-Lint Strict Deny · --help/--version · writeln!)"]
+    subgraph BINS["5 Hardened Binary Roots (#![forbid(unsafe_code)] · 6-Lint Strict Deny · --help/--version · BrokenPipe-safe IO)"]
         b_alf["bin/alfars.rs (alfars init · 0o600 O_EXCL)"]
         b_crd["bin/alfars_coordinator.rs (Coordinator Signal Loop)"]
         b_wrk["bin/alfars_worker.rs (Worker Runner)"]
@@ -73,17 +73,17 @@ flowchart TB
     end
 
     subgraph LIB["L4 · crates/alfars-cli Library (7/7 [strict_lint_ratchet] 19th/21 · Zero Legacy · Zero #[path])"]
-        cls["cluster.rs (Shared CliAction · parse_args · run_coordinator_with_signals · run_worker)"]
-        mig["ingest/migrate.rs (4-Digit Years · Bounded Zip Extract · Atomic Copy · Value Gate)"]
+        cls["cluster.rs (Shared CliAction · parse_config_cli_args · Coordinator/Worker Runners · BrokenPipe-safe IO)"]
+        mig["ingest/migrate.rs (4-Digit validate_year · Bounded Zip Extract · L1 Atomic Copy · Value Gate)"]
 
-        t_cfg["ingest/tushare/config.rs (SecretBytes Token · O_NOFOLLOW TOML/.env · 0o600 init_config)"]
-        t_tbl["ingest/tushare/table.rs (Single-Source TABLES · Groups · Refresh Schedule Metadata)"]
-        t_stt["ingest/tushare/state.rs (FetchLocks over L1 ExclusiveFileLock · Atomic Save · Fail Log)"]
+        t_cfg["ingest/tushare/config.rs (SecretBytes Token · O_NOFOLLOW TOML/.env · 0o600 publish_bytes_no_replace)"]
+        t_tbl["ingest/tushare/table.rs (Single-Source TABLES · Groups · FullRefreshSchedule Metadata)"]
+        t_stt["ingest/tushare/state.rs (FetchLocks over L1 ExclusiveFileLock · WritableFetchState · write_atomic_0600 · Fail Log)"]
         t_log["ingest/tushare/logging.rs (Daily Rolling tracing-appender)"]
-        t_cli["ingest/tushare/client.rs (Hardened reqwest · No Redirects · Body Cap · L1 LZ4 Archive)"]
-        t_hw["ingest/tushare/hive_write.rs + hive_write/{schema, publish, migrate}.rs (L0a Sha256Sink)"]
-        t_fch["ingest/tushare/fetch.rs + fetch/{full_and_date, entity, classify_and_rc}.rs"]
-        t_hlt["ingest/tushare/health.rs (Read-Only Lake Health Diagnostics)"]
+        t_cli["ingest/tushare/client.rs (Hardened reqwest · No Redirects · 64 MiB Cap · Fail-Closed Mutex · L1 LZ4 Archive)"]
+        t_hw["ingest/tushare/{hive_write, hive_migrate}.rs (L0a Sha256Sink · L1 Atomic Swap & Empty PIT Seed · TableSpec Migration)"]
+        t_fch["ingest/tushare/fetch.rs + 7 fetch/* Modules (state · pit · compact · runners · index_weight · report_rc · dispatch)"]
+        t_hlt["ingest/tushare/health.rs (Read-Only Lake Health Diagnostics · Atomic _health.json · tracing::warn!)"]
 
         t_stt --> t_cfg
         t_cli --> t_cfg
@@ -103,49 +103,53 @@ flowchart TB
         t_hlt --> t_fch
     end
 
+    b_alf --> cls
     b_alf --> t_cfg
     b_crd --> cls
     b_wrk --> cls
+    b_fch --> cls
     b_fch --> t_cfg
     b_fch --> t_stt
     b_fch --> t_log
     b_fch --> t_cli
     b_fch --> t_fch
     b_fch --> t_hlt
+    b_mig --> cls
     b_mig --> mig
 ```
 
 ```text
-crates/alfars-cli/src/                 # Balanced Acyclic Rust 2024 Layout (0 single-file dirs · 0 mod.rs · 0 #[path] · 0 cycles · max prod <= ~1,150 LOC)
+crates/alfars-cli/src/                 # Balanced Acyclic Rust 2024 Layout (26 files · 0 single-file dirs · 0 mod.rs · 0 #[path] · 0 cycles · max prod 1,027 <= 1,150 LOC)
 ├── lib.rs                             # `#![forbid(unsafe_code)]`, 7/7 `[strict_lint_ratchet]` (19th / 21), `pub mod cluster; pub mod ingest;`
-├── cluster.rs                         # Shared `CliAction`, `parse_args`, `non_empty_path`, `run_coordinator_with_signals` (`tokio::signal`), `run_worker`
+├── cluster.rs                         # Shared `CliAction`, `parse_config_cli_args`, `run_coordinator_with_signals`, `run_worker`, `write_stdout_line`, `write_stderr_line`
 ├── ingest.rs                          # `pub mod migrate; pub mod tushare;`
 ├── ingest/
-│   ├── migrate.rs                     # Strict 4-digit `--years`, zip-bomb extraction cap, L1 atomic publication, exact Arrow batch value-level gate
+│   ├── migrate.rs                     # Strict 4-digit `validate_year`, zip-bomb caps, L1 `write_with_atomic`, exact Arrow batch value-level gate
 │   ├── tushare.rs                     # Facade module exporting Tushare acquisition submodules
 │   └── tushare/
-│       ├── config.rs                  # Redacted `SecretBytes` token, `O_NOFOLLOW` bounded `.env`/TOML reader, `0o600` `O_EXCL` `init_config`
-│       ├── table.rs                   # Single-source `TABLES` manifest (including refresh schedule & kind metadata; eliminates `hive_write` drift)
-│       ├── state.rs                   # Write-side `FetchLocks` (L1 `ExclusiveFileLock`), atomic `FetchState` save & mutators, fail log, date helpers
+│       ├── config.rs                  # Redacted `SecretBytes` token, `O_NOFOLLOW` bounded `.env`/TOML reader, `0o600` `publish_bytes_no_replace` `init_config`
+│       ├── table.rs                   # Single-source `TABLES` manifest (`FullRefreshSchedule::{Daily, Weekly}` eliminates `hive_write` drift)
+│       ├── state.rs                   # Write-side `FetchLocks` (L1 `ExclusiveFileLock`), `WritableFetchState`, `write_atomic_0600`, fail log, date helpers
 │       ├── logging.rs                 # Exclusive `tracing-appender` / `time` rolling file logger
-│       ├── client.rs                  # Hardened blocking `reqwest` (no redirects, status & response size caps), rate limiter, L1 `Lz4StreamEncoder` raw archive
-│       ├── hive_write.rs              # Facade & re-exports for Hive/PIT publication
-│       ├── hive_write/                # 3 cohesive subfiles (0 single-file dirs)
-│       │   ├── schema.rs              # `pyarrow_type_name`, `schema_hash` (L0a `Sha256Sink`), `rows_to_batch`, schema unification & normalization
-│       │   ├── publish.rs             # Canonical partition checks, PIT change-set archival, L1 atomic swap & `publish_backup_listing`
-│       │   └── migrate.rs             # `migrate_table` / `verify_table` reading schedule & kind metadata directly from `table::TableSpec`
-│       ├── fetch.rs                   # Facade & dispatcher (`RunOptions`, `resolve_names`, `run_target`, `universe_codes`, `trade_dates`)
-│       ├── fetch/                     # 3 cohesive subfiles (0 single-file dirs, max prod <= ~1,150 LOC)
-│       │   ├── full_and_date.rs       # `run_full`, `run_date`, atomic pending/empty marker helpers
-│       │   ├── entity.rs              # `run_index`, `run_stock`, `compact_shards_to_hive`, `refresh_index_weight_code`, `refresh_backup_listing_date`
-│       │   └── classify_and_rc.rs     # `run_index_weight`, `run_classify` (clean L1 `RETIRED_SW2014_L2_CODES`), `run_report_rc`, raw-only & sample runners
-│       └── health.rs                  # Read-only `--health` diagnostics & atomic health report write
-└── bin/                               # 5 hardened binary roots (all `#![forbid(unsafe_code)]` + 6-lint strict deny; `lob_core` & `lob_experiment` deleted)
-    ├── alfars.rs                      # `alfars init [--config PATH]` (`--help`, `--version`, `writeln!`)
+│       ├── client.rs                  # Hardened blocking `reqwest` (no redirects, 5s connect timeout, status & 64 MiB cap, fail-closed Mutex), L1 LZ4 archive
+│       ├── hive_write.rs              # Schema hash (L0a `Sha256Sink`), `rows_to_batch`, PIT archival, `publish_bytes_no_replace` empty seed, `sync_directory` table swap
+│       ├── hive_migrate.rs            # `migrate_table` / `verify_table` reading schedule & kind directly from `table::TableSpec`
+│       ├── fetch.rs                   # Thin facade re-exporting public `fetch::*` API
+│       ├── fetch/                     # 7 cohesive acyclic sibling subfiles (0 single-file dirs, max prod 1,009 LOC)
+│       │   ├── state.rs               #   [Depth 0] Pending-run lifecycle, L1 atomic refresh/empty markers, schema promotion guard, window helpers
+│       │   ├── pit.rs                 #   [Depth 1] `ensure_pit_baseline`, `run_full`, `bootstrap_full_prerequisite`, `universe_codes`, `trade_dates`
+│       │   ├── compact.rs             #   [Depth 2] `compact_shards_to_hive`, atomic `prune_stale_checkpoints`, stock page merge/trim
+│       │   ├── runners.rs             #   [Depth 3] `run_date`, `run_index`, `run_stock`, `run_classify` (clean L1 `RETIRED_SW2014_L2_CODES`)
+│       │   ├── index_weight.rs        #   [Depth 3] `run_index_weight`, `refresh_index_weight_code`, `refresh_backup_listing_date`, `publish_backup_listing`
+│       │   ├── report_rc.rs           #   [Depth 3] `run_report_rc`, atomic `save_report_quota`, raw/sample helpers
+│       │   └── dispatch.rs            #   [Depth 4] `resolve_names`, `run_target`, `run_resolved_targets`, `run_raw_only`, `run_sample`
+│       └── health.rs                  # Read-only `--health` diagnostics, L1 atomic `_health.json`, `tracing::warn!` alerts
+└── bin/                               # 5 hardened binary roots (all in `[unsafe_audit].forbid_crates` + 6-lint strict deny; `lob_*` deleted)
+    ├── alfars.rs                      # `alfars init [--config PATH]` (`-h/--help`, `-V/--version`, `BrokenPipe`-safe IO)
     ├── alfars_coordinator.rs          # Thin wrapper over `alfars_cli::cluster`
     ├── alfars_worker.rs               # Thin wrapper over `alfars_cli::cluster`
-    ├── fetch_tushare.rs               # Tushare acquisition & health CLI (`--help`, `--version`, `writeln!`)
-    └── migrate_lake.rs                # Hive migration CLI (`--help`, `--version`, strict 4-digit `--years`, `writeln!`)
+    ├── fetch_tushare.rs               # Tushare acquisition & health CLI (`-h/--help`, `-V/--version`, `cb` support, `BrokenPipe`-safe IO)
+    └── migrate_lake.rs                # Hive migration CLI (`-h/--help`, `-V/--version`, strict 4-digit `--years`, guarded `secs > 0.0`, `BrokenPipe`-safe IO)
 ```
 
 ### Internal Acyclic Dependency Rules
@@ -194,4 +198,4 @@ crates/alfars-cli/src/                 # Balanced Acyclic Rust 2024 Layout (0 si
 - **Clean Manifest (`18` Prod / `1` Dev) & Zero Direct L2 Deps**: `dotenv`, `sha2`, `alfars-executor`, `csv`, `encoding_rs`, and dev `alfars-data[test-support]` are permanently removed; `tempfile` is dev-only; `tracing-appender` and `time` remain exclusively isolated to `alfars-cli`.
 - **Balanced Acyclic Rust 2024 Layout**: `0` single-file subdirectories, `0` `mod.rs`, `0` `#[path]`, `0` internal cycles, max prod file `≤ ~1,150` LOC, shared `cluster.rs` genuinely consumed by `lib.rs` and both cluster binaries.
 - **Zero Unremediated Security, Raw-FS, HTTP & CLI Defects**: Redacted `SecretBytes` token, `O_NOFOLLOW` bounded `.env`/TOML, `0o600` `O_EXCL` `alfars init`, strict 4-digit `--years`, zip-bomb extraction cap, hardened no-redirect/bounded `reqwest`, L1 atomic writes & `ExclusiveFileLock`, single-source `TableSpec` metadata, `--help`/`--version`, and `BrokenPipe`-safe `writeln!`.
-- **19th 7/7 `[strict_lint_ratchet]` Crate, Bin Safety & Offline CI**: `crates/alfars-cli/src/lib.rs` locked on 7/7 `[strict_lint_ratchet]`, all `5` bin roots locked on `#![forbid(unsafe_code)]` + 6-lint strict deny, and `93+` offline `--lib --bins` tests green in `Makefile` and `.github/workflows/ci.yml`.
+- **19th 7/7 `[strict_lint_ratchet]` Crate, Bin Safety & Offline CI**: `crates/alfars-cli/src/lib.rs` locked on 7/7 `[strict_lint_ratchet]`, all `5` bin roots locked in `[unsafe_audit].forbid_crates` + 6-lint strict deny, and `118` offline `--lib --bins` tests (`113` lib + `5` bin, plus `7` cleanly `#[ignore]`d) green in `Makefile` and `.github/workflows/ci.yml`.

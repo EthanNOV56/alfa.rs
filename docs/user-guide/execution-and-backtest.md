@@ -17,7 +17,7 @@ Under [ADR-015](../developer/decisions/ADR-015-l2-pure-compute-execution-simulat
 4. **Quarantined Legacy Backtest Tiers (`legacy/*`)**:
    - **Legacy T2 Date-Serial Matrix (`legacy/serial_matrix.rs`)**: historical `FactorWeightMatrix` date-serial backtest & share-exchange / corporate-action absorption accounting.
    - **Legacy T3 Daily Account (`legacy/account_matrix.rs`)**: historical daily account matrix replay with `AccountMarketSnapshot` / `AccountRuleSnapshot` validation.
-   - **Legacy T4 Multi-Sleeve Tick-LOB (`legacy/portfolio_t4.rs`, `legacy/lob_experiment.rs`)**: multi-sleeve tick/incremental LOB replay and experimental CN L2 reconstruction/matching (see [developer/reference/lob-experiment.md](../developer/reference/lob-experiment.md) for matching assumptions).
+   - **Legacy T4 Multi-Sleeve Tick-LOB (`legacy/portfolio_t4.rs`)**: multi-sleeve tick/incremental LOB replay (note: experimental `legacy/lob_experiment.rs` was retired and deleted in [ADR-022](../developer/decisions/ADR-022-l4-facade-server-and-cli-decomposition.md) Stage 2; see [developer/reference/lob-experiment.md](../developer/reference/lob-experiment.md) for historical matching notes).
 
 ## Stateless Python Execution APIs (`alfars.evaluate_t1_nav` & `alfars.simulate_nav_backtest`)
 

@@ -15,7 +15,7 @@ use crate::ingest::tushare::hive_write::{
 };
 use crate::ingest::tushare::state::{
     self as tstate, WritableFetchState, get_str, get_str_list, log_fail, set_bool, set_str,
-    set_str_list, set_u64,
+    set_str_list, set_u64, write_atomic_0600,
 };
 use crate::ingest::tushare::table::TableSpec;
 use alfars_data::storage::sources::tushare::hive::{
@@ -273,10 +273,10 @@ fn load_report_quota(path: &Path, today: &str) -> Result<u64> {
 
 fn save_report_quota(path: &Path, today: &str, calls: u64) -> Result<()> {
     let value = serde_json::json!({"date": today, "calls": calls});
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, format!("{}\n", serde_json::to_string(&value)?))?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    write_atomic_0600(
+        path,
+        format!("{}\n", serde_json::to_string(&value)?).as_bytes(),
+    )
 }
 
 pub(super) fn run_report_rc_raw(client: &TushareClient, mut dates: Vec<String>) -> Result<()> {

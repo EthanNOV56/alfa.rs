@@ -33,7 +33,9 @@ fn file_appender(logs_dir: &Path) -> Result<RollingFileAppender> {
 pub fn init(logs_dir: &Path) -> Result<PathBuf> {
     let file_appender = file_appender(logs_dir)?;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new("warn,alfars_cli::ingest=info,alfars::data::tushare=info,fetch_tushare=info")
+        EnvFilter::new(
+            "warn,alfars_cli::ingest=info,alfars_data::storage::sources::tushare=info,fetch_tushare=info",
+        )
     });
     let stderr_timer = log_timer()?;
     let file_timer = log_timer()?;

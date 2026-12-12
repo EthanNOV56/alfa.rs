@@ -8,7 +8,7 @@ use crate::ingest::tushare::hive_write::{
     archive_table_change_set, atomic_swap_table, count_rows_tree, normalize_partition_col,
     normalize_to_schema, schema_hash_of, strip_partition_key, unify_shard_schema,
 };
-use crate::ingest::tushare::state::{WritableFetchState, set_str, set_u64};
+use crate::ingest::tushare::state::{WritableFetchState, set_str, set_u64, write_atomic_0600};
 use crate::ingest::tushare::table::{TableSpec, partition_key};
 use alfars_data::storage::sources::tushare::hive::{
     bucket_indices, canonical_partition_value, checked_join_component, checkpoint_logical_path,
@@ -138,7 +138,7 @@ pub(super) fn prune_stale_checkpoints(
             false
         };
         if !independently_confirmed {
-            std::fs::write(&pending, format!("{source_observed_at}\n"))?;
+            write_atomic_0600(&pending, format!("{source_observed_at}\n").as_bytes())?;
             fully_confirmed = false;
             continue;
         }
@@ -522,7 +522,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = TushareConfig {
             endpoint: "http://unused".to_string(),
-            token: Some("test-token".to_string()),
+            token: Some(alfars_persistence::fs::credential::SecretBytes::from_bytes(
+                b"test-token".to_vec(),
+            )),
             save_dir: dir.path().join("data"),
             config_path: None,
         };

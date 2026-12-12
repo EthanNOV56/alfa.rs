@@ -1,11 +1,11 @@
 # `alfars` Architecture
 
-> Layer: **L4 Surface / Pure-Rust Workspace Facade (`alfars` · 100% Legacy-Free Target)** · Governing ADR: [ADR-022](../../../decisions/ADR-022-l4-facade-server-and-cli-decomposition.md) (**Accepted — Phase 0A Planned · 17th / 21 7/7 `[strict_lint_ratchet]` Target**)
-> Scope: **Target living architecture & boundaries (ADR-022 Stage 1)** contrasted against the verified pre-ADR-022 baseline (`f1b09cf`). Behavioral specifications and verification contracts are authored in Phase 0B after architecture lock.
+> Layer: **L4 Surface / Pure-Rust Workspace Facade (`alfars` · 100% Legacy-Free)** · Governing ADR: [ADR-022](../../../decisions/ADR-022-l4-facade-server-and-cli-decomposition.md) (**Accepted / Implemented — Stages 1–3 Complete · 17th / 21 7/7 `[strict_lint_ratchet]` Crate**)
+> Scope: **Implemented living architecture & boundaries (ADR-022 Stage 1 Complete)** contrasted against the verified pre-ADR-022 baseline (`f1b09cf`). Behavioral specifications live in [`specifications/l4/alfars-facade-and-server.md`](../../../specifications/l4/alfars-facade-and-server.md).
 
 ## Purpose & Responsibility Boundaries
 
-- **Owns (Target — ADR-022 Stage 1)**:
+- **Owns (Implemented — ADR-022 Stage 1 Complete)**:
   - **Complete, zero-logic pure-Rust facade over all `17` L0–L3 domain crates**:
     - Re-exports all three L0 crates cleanly: `alfars_core::{codec, ids, provenance, time}`, `alfars_contracts as contracts`, and `alfars_finmath as finmath`.
     - Re-exports both L1 crates: `alfars_data as data` and `alfars_persistence as persistence` (plus clean core convenience re-exports `PersistenceLimits`, `ResearchLocalPersistenceConfig`, `ResearchLocalPersistenceStore`).
@@ -24,16 +24,16 @@
   - **Quarantined legacy APIs (`*::legacy::*`)** → never re-exported from `crates/alfars/src/lib.rs` and never imported by `crates/alfars` tests or benches; `tools/check_policy.py` enforces that `alfars::<subcrate>::legacy::*` aliases cannot bypass `[architecture.legacy_quarantine]`.
   - **Internal L2 kernel white-box tests** → owned strictly by each L2 crate's own `--lib` unit test suite (never included via `#[path = "../../alfars-expr/src/..."]`).
 
-## Pre-ADR-022 Baseline (`f1b09cf`) vs. Target Architecture (ADR-022 Stage 1)
+## Pre-ADR-022 Baseline (`f1b09cf`) vs. Implemented Architecture (ADR-022 Stage 1 Complete)
 
-> **Status**: `ADR-022` is **Accepted (Phase 0A — Planned)**. The left column records the verified baseline (`crates/alfars` at commit `f1b09cf`); the right column records the target architecture implemented in Stage 1.
+> **Status**: `ADR-022` is **Accepted / Implemented (Stages 1–3 Complete)**. The left column records the verified baseline (`crates/alfars` at commit `f1b09cf`); the right column records the verified implemented architecture.
 
-| Dimension | Pre-ADR-022 Baseline (Verified, `f1b09cf`) | Target Architecture (ADR-022 Stage 1) |
+| Dimension | Pre-ADR-022 Baseline (Verified, `f1b09cf`) | Implemented Architecture (ADR-022 Stage 1 Complete) |
 |---|---|---|
-| **Crate Footprint & Root Surface** | `17` `.rs` files (`4,240` LOC: `38` prod in `src/lib.rs` + `4,202` test/bench); re-exports only `15/17` L0–L3 crates (missing `contracts`, `finmath`, and `core::ids`); exports `22` zero-caller `lab::legacy::research_bundle_legacy` root symbols (`src/lib.rs:25–34`); inline `b23`/`b24` `include_str!` hacks (`src/lib.rs:39–170`). | Thin `#![forbid(unsafe_code)]` `src/lib.rs` re-exporting all **`17/17` L0–L3 core crates** (`contracts`, `finmath`, and `core::ids` added; `22` zero-caller `research_bundle_legacy` root exports and `b23`/`b24` `include_str!` hacks deleted), paired with clean offline facade unit tests. |
-| **Legacy Quarantine & Policy Guard** | Consumes **`9`** `[architecture.legacy_quarantine]` allowlists (incl. stale `alfars_book::legacy::neutral_qp`) + **`1` unallowlisted facade-alias bypass** (`alfars::executor::legacy::research` in `tests/e2e_full_flow.rs:215–216`) missed by `tools/check_policy.py`. | **100% legacy-free (`9 → 0` allowlists, zero `legacy::*` anywhere)**; `tools/check_policy.py` extended to detect `alfars::<subcrate>::legacy::*` facade aliases workspace-wide. |
-| **Cargo Dependency Profile** | **`15` prod / `12` dev deps**: `6` unused dev deps (`approx`, `flate2`, `proptest`, `rand`, workspace-dead `rand_distr`, `alfars-data[test-support]`) + `3` indirect `num-*` (`num-bigint`, `num-integer`, `num-traits`) via obsolete `#[path]` hack in `expr_operator_expansion.rs`. | **`17` prod (all L0–L3 workspace crates, `0` external prod deps) / `2–3` dev deps** (`criterion`, `parquet` for `data_slice` bench, optional `tempfile`); `9` dev-deps dropped and workspace-dead `rand_distr` removed from root `Cargo.toml`. |
-| **Integration Tests & Benchmarks** | `10` integration tests (`9/10` excluded from CI): `expr_operator_expansion.rs` uses obsolete `#[path]` kernel hack; `t2_weights_pit.rs` imports `executor::legacy::serial_matrix`; `e2e_full_flow.rs`, `e2e_paper_dual_control.rs`, `data_q1_dataset.rs` hard-panic on missing local data; `account_backtest_vectorbt.rs` & `factor_backtest_vectorbt.rs` shell out to external pytest. | `0` `#[path]` hacks (`expr_operator_expansion.rs` tests public `OperatorRegistry` surface cleanly); `t2_weights_pit.rs` migrated to clean core `alfars::executor`; `e2e_paper_dual_control.rs` & `data_q1_dataset.rs` deleted; `e2e_full_flow.rs` replaced with clean offline synthetic L0–L3 core E2E; `data_q1_core`, `data_q1_engine`, `strat_public_api` enrolled; external VectorBT wrappers `#[ignore]`-gated. |
+| **Crate Footprint & Root Surface** | `17` `.rs` files (`4,240` LOC: `38` prod in `src/lib.rs` + `4,202` test/bench); re-exports only `15/17` L0–L3 crates (missing `contracts`, `finmath`, and `core::ids`); exports `22` zero-caller `lab::legacy::research_bundle_legacy` root symbols (`src/lib.rs:25–34`); inline `b23`/`b24` `include_str!` hacks (`src/lib.rs:39–170`). | `15` `.rs` files (`3,339` LOC: `44` prod + `65` inline test in `src/lib.rs` + `1,218` integration + `2,012` bench; `-901` LOC); thin `#![forbid(unsafe_code)]` `src/lib.rs` re-exporting all **`17/17` L0–L3 core crates** (`contracts`, `finmath`, and `core::ids` added; `22` zero-caller `research_bundle_legacy` root exports and `b23`/`b24` `include_str!` hacks deleted). |
+| **Legacy Quarantine & Policy Guard** | Consumes **`9`** `[architecture.legacy_quarantine]` allowlists (incl. stale `alfars_book::legacy::neutral_qp`) + **`1` unallowlisted facade-alias bypass** (`alfars::executor::legacy::research` in `tests/e2e_full_flow.rs:215–216`) missed by `tools/check_policy.py`. | **100% legacy-free (`9 → 0` allowlists, zero `legacy::*` anywhere)**; `tools/check_policy.py` extended to detect `alfars::<subcrate>::legacy::*` facade aliases workspace-wide (`test_policy_guard.py` verified). |
+| **Cargo Dependency Profile** | **`15` prod / `12` dev deps**: `6` unused dev deps (`approx`, `flate2`, `proptest`, `rand`, workspace-dead `rand_distr`, `alfars-data[test-support]`) + `3` indirect `num-*` (`num-bigint`, `num-integer`, `num-traits`) via obsolete `#[path]` hack in `expr_operator_expansion.rs`. | **`17` prod (all L0–L3 workspace crates, `0` external prod deps) / `2` dev deps** (`criterion`, `parquet` for `data_slice` bench); `9` dev-deps dropped and workspace-dead `rand_distr` & `flate2` removed from root `Cargo.toml`. |
+| **Integration Tests & Benchmarks** | `10` integration tests (`9/10` excluded from CI): `expr_operator_expansion.rs` uses obsolete `#[path]` kernel hack; `t2_weights_pit.rs` imports `executor::legacy::serial_matrix`; `e2e_full_flow.rs`, `e2e_paper_dual_control.rs`, `data_q1_dataset.rs` hard-panic on missing local data; `account_backtest_vectorbt.rs` & `factor_backtest_vectorbt.rs` shell out to external pytest. | `0` `#[path]` hacks (`expr_operator_expansion.rs` tests public `OperatorRegistry` surface cleanly); `t2_weights_pit.rs` migrated to clean core `alfars::executor`; `e2e_paper_dual_control.rs` & `data_q1_dataset.rs` deleted; `e2e_full_flow.rs` replaced with clean offline synthetic L0–L3 core E2E; `data_q1_core`, `data_q1_engine`, `strat_public_api` enrolled; external VectorBT wrappers `#[ignore]`-gated (`2` lib + `11` integration + `2` ignored). |
 | **Lint Ratchet & CI Enrollment** | `#![forbid(unsafe_code)]` active, NOT on `[strict_lint_ratchet]`; `.github/workflows/ci.yml:47` omits `-p alfars --lib`; only `expr_operator_expansion` runs in CI. | Locked as **`17th / 21` 7/7 `[strict_lint_ratchet]` crate**; `cargo test -p alfars --lib` and `cargo test -p alfars --test '*'` enrolled in both `Makefile` and `.github/workflows/ci.yml`. |
 
 ## Cross-Layer Seam: L4 Pure-Rust Facade (`alfars` ↔ L0–L3)
@@ -59,7 +59,7 @@
       alfars-finmath   (100% Legacy-Free)
 ```
 
-## Target Topology (Rust 2024 Edition — ADR-022 Stage 1)
+## Implemented Topology (Rust 2024 Edition — ADR-022 Stage 1 Complete)
 
 ```mermaid
 flowchart TB
@@ -89,7 +89,7 @@ flowchart TB
 
 ```text
 crates/alfars/
-├── Cargo.toml                           # 17 L0-L3 workspace prod deps (0 external) · 2-3 dev deps (criterion, parquet, optional tempfile) · gpu feature
+├── Cargo.toml                           # 17 L0-L3 workspace prod deps (0 external) · 2 dev deps (criterion, parquet) · gpu feature
 ├── src/
 │   └── lib.rs                           # `#![forbid(unsafe_code)]`, 7/7 `[strict_lint_ratchet]` (17th / 21), complete L0-L3 facade + offline surface unit tests
 ├── tests/                               # Offline core integration suites wired into Makefile & CI (`--test '*'`)
@@ -120,13 +120,13 @@ crates/alfars/
 | **9** | `alfars_lab::legacy::research_bundle_legacy` | `src/lib.rs:25–34` (0-caller root re-exports) & `src/lib.rs:44, 81` | Delete 0-caller root re-exports & `b23` hack → **exited** |
 | **Bypass** | `alfars::executor::legacy::research` *(unallowlisted!)* | `tests/e2e_full_flow.rs:215–216` (missed by `check_policy.py`) | Replace `e2e_full_flow.rs` AND harden `tools/check_policy.py` to detect `alfars::<subcrate>::legacy::*` aliases workspace-wide |
 
-### Dependency Diet (`15 prod / 12 dev` → `17 prod / 2–3 dev`)
+### Dependency Diet (`15 prod / 12 dev` → `17 prod / 2 dev`)
 
-| Dependency Group | Pre-ADR-022 Baseline (`f1b09cf`) | Target State (ADR-022 Stage 1) |
+| Dependency Group | Pre-ADR-022 Baseline (`f1b09cf`) | Implemented State (ADR-022 Stage 1 Complete) |
 |---|---|---|
 | **Workspace Production Dependencies (`15 → 17`)** | `15` crates (omits `alfars-contracts`, `alfars-finmath`) | **All `17` L0–L3 crates** (`+alfars-contracts`, `+alfars-finmath`; `0` external prod deps) |
-| **Retained Dev Dependencies (`2–3`)** | `criterion`, `parquet` | `criterion`, `parquet` (for `benches/data_slice.rs`), optional `tempfile` (if needed by offline synthetic E2E) |
-| **Dropped Dev Dependencies (`9–10`)** | `alfars-contracts` (promoted to prod), `alfars-data[test-support]`, `approx`, `flate2`, `num-bigint`, `num-integer`, `num-traits`, `proptest`, `rand`, workspace-dead `rand_distr` | **All dropped** (`rand_distr` also deleted from workspace root `Cargo.toml`) |
+| **Retained Dev Dependencies (`2`)** | `criterion`, `parquet` | `criterion`, `parquet` (for `benches/data_slice.rs`) |
+| **Dropped Dev Dependencies (`10`)** | `alfars-contracts` (promoted to prod), `alfars-data[test-support]`, `approx`, `flate2`, `num-bigint`, `num-integer`, `num-traits`, `proptest`, `rand`, workspace-dead `rand_distr` | **All dropped** (`rand_distr` and `flate2` also deleted from workspace root `Cargo.toml`) |
 
 ## Architectural Invariants
 

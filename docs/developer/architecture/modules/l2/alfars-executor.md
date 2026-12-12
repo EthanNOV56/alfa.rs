@@ -1,6 +1,6 @@
 # `alfars-executor` Architecture
 
-> Layer: **L2 Pure-Compute Execution Simulation, Settlement & Matching Plane (`alfars-executor`, Depth 3 Allocation Pipeline)** · Governing ADR: [ADR-015](../../../decisions/ADR-015-l2-pure-compute-execution-simulation-plane-decomposition.md) (**Accepted / Implemented — Stages 1a–3 Complete**)
+> Layer: **L2 Pure-Compute Execution Simulation, Settlement & Matching Plane (`alfars-executor`, Depth 3 Allocation Pipeline)** · Governing ADR: [ADR-015](../../../decisions/ADR-015-l2-pure-compute-execution-simulation-plane-decomposition.md) (**Accepted / Implemented — Stages 1a–3 Complete**; amended by [ADR-022](../../../decisions/ADR-022-l4-facade-server-and-cli-decomposition.md) Stage 2 Domino Deletion of `legacy::lob_experiment`)
 > Scope: **Living implemented architecture & boundaries (Stages 1a–3 Complete)** contrasted against the verified pre-ADR-015 baseline (`80fc9d9`). Behavioral specifications live in [`specifications/l2/alfars-executor/`](../../../specifications/l2/alfars-executor/core-cost-tradability-and-account.md) and algorithm design notes live in [`algorithms/l2/alfars-executor/`](../../../algorithms/l2/alfars-executor/t1-nav-settlement-and-costs.md).
 
 ## Purpose & Responsibility Boundaries
@@ -23,7 +23,7 @@
   - **Ex-post performance analytics, `summarize_backtest*`, quantile spreads, IC/HAC/FDR/DSR/PBO, or attribution** → owned strictly by Depth-4 `alfars-diag` (ADR-016); execution simulation never depends on ex-post diagnostics.
   - **Arrow/Parquet intraday data loading, L3 cache orchestration, research session cutoffs, or workflow drivers** → owned by L3 `alfars-lab` (`pseudo_prod_intraday.rs:338–1887` `load_intraday_match_index`, `pipeline_runner.rs` cache, `account_backtest.rs`, `portfolio_run.rs`, `paper.rs`, `scheduler.rs`).
   - **Physical Parquet/Arrow market-replay scans & T4 replay capture** → owned by L1 `alfars-data` ([ADR-008](../../../decisions/ADR-008-l1-data-plane-decomposition.md); `account_market.rs`, `lob_replay.rs`, `portfolio_pricing.rs`); zero `alfars-data`, `parquet`, or `std::fs` may enter core `alfars-executor`.
-  - **Raw vendor `.7z`/`tar`/GBK archive extraction** → owned by L4 `alfars-cli` (absorbing the `572` LOC archive reader out of `alfars-data::legacy::execution::lob_experiment.rs`).
+  - **Raw vendor `.7z`/`tar`/GBK archive extraction** → retired workspace-wide in [ADR-022](../../../decisions/ADR-022-l4-facade-server-and-cli-decomposition.md) Stage 2 alongside `legacy::lob_experiment` (`-3,919` total LOB LOC across `alfars-cli` & `alfars-executor`).
   - **SHA-256 canonical hashing** → owned by L0a `alfars-core` (`alfars_core::codec::canonical_json::Sha256Sink`), eliminating direct `sha2`.
   - **Live brokerage order routing, unused venue adapters, or speculative order-management shells** → deleted directly (`algo.rs`, `broker.rs`, `facts.rs`, `lob.rs`, `reconcile.rs`, and `OrderManager`).
   - **Reserved for Future ADRs (Explicitly Deferred)**:
@@ -213,7 +213,7 @@ crates/alfars-executor/tests/        # 4 external suites · 2,230 LOC · 26 test
 | `alfars_executor::legacy::serial_matrix` | Date-serial matrix & controlled/share-exchange harnesses (standard Rust 2024 children, `0` `#[path]`, `0` `alfars-expr`, L0b `ShareExchangeTerms`) | Policy-allowlisted; delegates core cost/tradability/T1 math to core | Retire when L3 factor screening converges on core kernels |
 | `alfars_executor::legacy::account_matrix` | Account backtest durable records & L1-bound matrix drivers | Policy-allowlisted; delegates settlement math to core `nav_account` | Retire with L3 `account_backtest.rs` refactor |
 | `alfars_executor::legacy::portfolio_t4` | T4 LOB execution harness + absorbed `457` LOC `execution_rules.rs` (`6` dead internal `pub` structs pruned) | Policy-allowlisted; delegates valuation/rounding/planning to `alfars-portfolio` | Retire with L3 `portfolio_run.rs` & T4 replay capture decoupling |
-| `alfars_executor::legacy::lob_experiment` | LOB experiment harness + acyclic `lob_engine` children + absorbed `200` LOC pure DTOs (`run_case_with_limits`/`run_matching` deleted) | Policy-allowlisted (`alfars-cli` / active callers only); zero `{lob_engine, lob_experiment}` cycle | Retire once CLI LOB experiments migrate to core `intraday` |
+| `alfars_executor::legacy::lob_experiment` | **Deleted in [ADR-022](../../../decisions/ADR-022-l4-facade-server-and-cli-decomposition.md) Stage 2** (`6` files, `-2,728` LOC) alongside sole consumer `alfars-cli/src/{lob_archive, bin/lob_*}.rs` (`-1,191` LOC; `-3,919` total) | Removed permanently from `tools/policy.toml [architecture.legacy_quarantine]` (`26 → 25` workspace rules) | **Retired (Deleted)** |
 
 ## Cross-Workspace Primitive Absorption (Replace-Don't-Append)
 

@@ -123,7 +123,7 @@ fn run_table_with_context(
     raw_context: &mut RawOnlyContext,
 ) -> Result<()> {
     let spec = lookup(name).with_context(|| format!("unknown table {name}"))?;
-    client.set_min_interval(spec.min_interval.unwrap_or(DEFAULT_SLEEP));
+    client.set_min_interval(spec.min_interval.unwrap_or(DEFAULT_SLEEP))?;
     tracing::info!(
         "\n===== {name} (group={}, kind={:?}) =====",
         spec.group.as_str(),
@@ -446,7 +446,18 @@ mod tests {
         resolve_names(target)
             .unwrap()
             .into_iter()
-            .filter(|name| !matches!(*name, "index_classify_sw2014" | "index_member"))
+            .filter(|name| {
+                let Some(spec) = lookup(name) else {
+                    return false;
+                };
+                !matches!(
+                    spec.group,
+                    Group::Etf | Group::Commodity | Group::Option | Group::Cb
+                ) && !matches!(
+                    *name,
+                    "index_classify_sw2014" | "index_member" | "moneyflow"
+                )
+            })
             .collect()
     }
 
@@ -603,7 +614,9 @@ mod tests {
     fn test_config(root: &Path, endpoint: &str) -> TushareConfig {
         TushareConfig {
             endpoint: endpoint.to_string(),
-            token: Some("test-token".to_string()),
+            token: Some(alfars_persistence::fs::credential::SecretBytes::from_bytes(
+                b"test-token".to_vec(),
+            )),
             save_dir: root.join("data"),
             config_path: None,
         }
@@ -657,8 +670,8 @@ mod tests {
         std::fs::write(pending_marker(&pending), "").unwrap();
 
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_min_interval(0.0);
-        client.set_raw_dir(cfg.raw_dir());
+        client.set_min_interval(0.0).unwrap();
+        client.set_raw_dir(cfg.raw_dir()).unwrap();
         let mut state = WritableFetchState::default();
         set_str(
             state.entry("stock_basic"),
@@ -719,8 +732,8 @@ mod tests {
         std::fs::write(pending_marker(&shard), "").unwrap();
 
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_min_interval(0.0);
-        client.set_raw_dir(cfg.raw_dir());
+        client.set_min_interval(0.0).unwrap();
+        client.set_raw_dir(cfg.raw_dir()).unwrap();
         let mut state = WritableFetchState::default();
         set_str(
             state.entry("stock_basic"),
@@ -809,8 +822,8 @@ mod tests {
         std::fs::write(&unsupported, "").unwrap();
 
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_min_interval(0.0);
-        client.set_raw_dir(cfg.raw_dir());
+        client.set_min_interval(0.0).unwrap();
+        client.set_raw_dir(cfg.raw_dir()).unwrap();
         let mut state = WritableFetchState::default();
         set_str(
             state.entry("index_basic"),
@@ -885,8 +898,8 @@ mod tests {
         std::fs::write(pending_marker(&pending), "").unwrap();
 
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_min_interval(0.0);
-        client.set_raw_dir(cfg.raw_dir());
+        client.set_min_interval(0.0).unwrap();
+        client.set_raw_dir(cfg.raw_dir()).unwrap();
         let mut state = WritableFetchState::default();
         set_str(
             state.entry("index_classify"),
@@ -927,7 +940,7 @@ mod tests {
         let (endpoint, server) = spawn_all_tables_server(8, true, None, None);
         let cfg = test_config(dir.path(), &endpoint);
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_raw_dir(cfg.raw_dir());
+        client.set_raw_dir(cfg.raw_dir()).unwrap();
 
         write_parquet(
             &full_product(&cfg.hive_dir(), "stock_basic"),
@@ -986,10 +999,10 @@ mod tests {
 
     #[test]
     fn tushare_resolve_names() {
-        assert_eq!(resolve_names("all").unwrap().len(), 66);
+        assert_eq!(resolve_names("all").unwrap().len(), 79);
         assert_eq!(
             resolve_names("market").unwrap(),
-            vec!["daily", "adj_factor", "daily_basic"]
+            vec!["daily", "adj_factor", "daily_basic", "moneyflow"]
         );
         assert_eq!(resolve_names("fina").unwrap().len(), 10);
         assert_eq!(resolve_names("macro").unwrap(), vec!["shibor"]);
@@ -1003,6 +1016,9 @@ mod tests {
                 "fund_daily",
                 "fund_adj",
                 "fund_share",
+                "fund_nav",
+                "fund_portfolio",
+                "fund_div",
             ]
         );
         assert_eq!(
@@ -1013,6 +1029,8 @@ mod tests {
                 "fut_daily",
                 "fut_mapping",
                 "fut_settle",
+                "fut_holding",
+                "fut_wsr",
                 "ft_limit",
                 "sge_basic",
                 "sge_daily",
@@ -1022,8 +1040,21 @@ mod tests {
             resolve_names("option").unwrap(),
             vec!["trade_cal", "opt_basic", "opt_daily"]
         );
+        assert_eq!(
+            resolve_names("cb").unwrap(),
+            vec![
+                "trade_cal",
+                "cb_basic",
+                "cb_issue",
+                "cb_daily",
+                "cb_call",
+                "cb_price_chg",
+                "cb_rate",
+                "cb_share",
+            ]
+        );
         let stock = resolve_names("stock").unwrap();
-        assert_eq!(stock.len(), 51);
+        assert_eq!(stock.len(), 52);
         assert!(stock.contains(&"trade_cal") && stock.contains(&"daily"));
         assert!(!stock.contains(&"fund_daily") && !stock.contains(&"fut_daily"));
         assert!(resolve_names("nope").is_err());
@@ -1035,8 +1066,8 @@ mod tests {
         let (endpoint, calls, server) = spawn_tushare_server(vec![shibor_response("1.2300")]);
         let cfg = test_config(dir.path(), &endpoint);
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_min_interval(0.0);
-        client.set_raw_dir(cfg.raw_dir());
+        client.set_min_interval(0.0).unwrap();
+        client.set_raw_dir(cfg.raw_dir()).unwrap();
 
         let mut interrupted_state = WritableFetchState::default();
         run_table(
@@ -1078,7 +1109,7 @@ mod tests {
         let (endpoint, calls, server) = spawn_tushare_server(vec![response]);
         let cfg = test_config(dir.path(), &endpoint);
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_raw_dir(cfg.raw_dir());
+        client.set_raw_dir(cfg.raw_dir()).unwrap();
         let mut state = WritableFetchState::default();
 
         run_target(&cfg, &client, "shibor", &RunOptions::default(), &mut state).unwrap();
@@ -1101,7 +1132,7 @@ mod tests {
             spawn_tushare_server(vec![shibor_response("1.2300"), revised.clone(), revised]);
         let cfg = test_config(dir.path(), &endpoint);
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_raw_dir(cfg.raw_dir());
+        client.set_raw_dir(cfg.raw_dir()).unwrap();
         let mut state = WritableFetchState::default();
 
         run_target(&cfg, &client, "shibor", &RunOptions::default(), &mut state).unwrap();
@@ -1164,7 +1195,7 @@ mod tests {
             spawn_all_tables_server(baseline_calls, true, None, None);
         let cfg = test_config(dir.path(), &baseline_endpoint);
         let baseline_client = TushareClient::new(&baseline_endpoint, "test-token").unwrap();
-        baseline_client.set_raw_dir(cfg.raw_dir());
+        baseline_client.set_raw_dir(cfg.raw_dir()).unwrap();
         let mut state = WritableFetchState::default();
         run_resolved_targets(
             &cfg,
@@ -1180,7 +1211,7 @@ mod tests {
         let (failure_endpoint, failure_server) =
             spawn_all_tables_server(interrupted_calls, true, Some(interrupted_calls), None);
         let failure_client = TushareClient::new(&failure_endpoint, "test-token").unwrap();
-        failure_client.set_raw_dir(cfg.raw_dir());
+        failure_client.set_raw_dir(cfg.raw_dir()).unwrap();
         let requested = RunOptions {
             force: true,
             incremental: true,
@@ -1207,7 +1238,7 @@ mod tests {
         let (resume_endpoint, resume_server) =
             spawn_all_tables_server(resume_calls, true, None, None);
         let resume_client = TushareClient::new(&resume_endpoint, "test-token").unwrap();
-        resume_client.set_raw_dir(cfg.raw_dir());
+        resume_client.set_raw_dir(cfg.raw_dir()).unwrap();
         run_resolved_targets(
             &cfg,
             &resume_client,
@@ -1230,8 +1261,8 @@ mod tests {
         let (endpoint, calls, server) = spawn_tushare_server(vec![body.clone(), body]);
         let cfg = test_config(dir.path(), &endpoint);
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_min_interval(0.0);
-        client.set_raw_dir(cfg.raw_dir());
+        client.set_min_interval(0.0).unwrap();
+        client.set_raw_dir(cfg.raw_dir()).unwrap();
         let mut state = WritableFetchState::default();
 
         run_table(&cfg, &client, "shibor", &RunOptions::default(), &mut state).unwrap();
@@ -1264,8 +1295,8 @@ mod tests {
         let (endpoint, calls, server) = spawn_tushare_server(vec![shibor_response("1.2300")]);
         let cfg = test_config(dir.path(), &endpoint);
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_min_interval(0.0);
-        client.set_raw_dir(cfg.raw_dir());
+        client.set_min_interval(0.0).unwrap();
+        client.set_raw_dir(cfg.raw_dir()).unwrap();
         let product = full_product(&cfg.hive_dir(), "shibor");
         write_parquet(
             &product,
@@ -1323,7 +1354,7 @@ mod tests {
         let occupied = dir.path().join("raw-is-a-file");
         std::fs::write(&occupied, b"not a directory").unwrap();
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_raw_dir(occupied);
+        client.set_raw_dir(occupied).unwrap();
         let mut state = WritableFetchState::default();
 
         let error =
@@ -1382,7 +1413,7 @@ mod tests {
         .unwrap();
 
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_raw_dir(cfg.raw_dir());
+        client.set_raw_dir(cfg.raw_dir()).unwrap();
         let mut state = WritableFetchState::default();
         let error = run_target(
             &cfg,
@@ -1415,7 +1446,7 @@ mod tests {
         let (endpoint, server) = spawn_all_tables_server(EXPECTED_CALLS, false, None, None);
         let cfg = test_config(dir.path(), &endpoint);
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_raw_dir(cfg.raw_dir());
+        client.set_raw_dir(cfg.raw_dir()).unwrap();
         let mut state = WritableFetchState::default();
 
         run_resolved_targets(
@@ -1454,7 +1485,7 @@ mod tests {
             spawn_all_tables_server(STOCK_BASIC_CALLS, false, None, Some("stock_basic"));
         let cfg = test_config(dir.path(), &endpoint);
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_raw_dir(cfg.raw_dir());
+        client.set_raw_dir(cfg.raw_dir()).unwrap();
         let mut state = WritableFetchState::default();
 
         let error = run_target(
@@ -1547,7 +1578,7 @@ mod tests {
         )
         .unwrap();
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
-        client.set_raw_dir(cfg.raw_dir());
+        client.set_raw_dir(cfg.raw_dir()).unwrap();
         let mut state = WritableFetchState::default();
 
         run_target(

@@ -1072,14 +1072,14 @@ mod tests {
     #[test]
     fn tushare_sw2014_manifest() {
         let all = crate::ingest::tushare::fetch::resolve_names("all").unwrap();
-        assert_eq!(all.len(), 74);
+        assert_eq!(all.len(), 79);
         assert!(all.contains(&"index_member") && all.contains(&"index_classify_sw2014"));
         assert_eq!(
             all.iter()
                 .map(|name| lookup(name).unwrap().api_name())
                 .collect::<std::collections::BTreeSet<_>>()
                 .len(),
-            73
+            78
         );
         let spec = lookup("index_classify_sw2014").unwrap();
         assert_eq!(spec.api_name(), "index_classify");

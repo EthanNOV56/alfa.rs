@@ -39,9 +39,9 @@ check: fmt lint deny policy
 	cargo check -p alfars --benches
 
 test-rust:
-	cargo test -p alfars-core -p alfars-contracts -p alfars-finmath -p alfars-persistence -p alfars-audit -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book -p alfars-portfolio -p alfars-executor -p alfars-diag -p alfars-warehouse -p alfars-mine -p alfars-lab -p alfars-distributed -p alfars --lib
+	cargo test -p alfars-core -p alfars-contracts -p alfars-finmath -p alfars-persistence -p alfars-audit -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book -p alfars-portfolio -p alfars-executor -p alfars-diag -p alfars-warehouse -p alfars-mine -p alfars-lab -p alfars-distributed -p alfars -p alfars-cli --lib
 	cargo test -p alfars-data -p alfars-persistence -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book -p alfars-portfolio -p alfars-executor -p alfars-diag -p alfars-audit -p alfars-warehouse -p alfars-mine -p alfars-lab -p alfars-distributed -p alfars --test '*'
-	cargo test -p alfars-server --bins
+	cargo test -p alfars-server -p alfars-cli --bins
 
 test-py:
 	cd py-alfars && uv run --no-sync pytest \

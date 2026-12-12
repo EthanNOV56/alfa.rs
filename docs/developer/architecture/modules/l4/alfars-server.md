@@ -1,11 +1,11 @@
 # `alfars-server` Architecture
 
-> Layer: **L4 Surface / Axum HTTP Operational Control Plane (`alfars-server` · 100% Legacy-Free Target)** · Governing ADR: [ADR-022](../../../decisions/ADR-022-l4-facade-server-and-cli-decomposition.md) (**Accepted — Phase 0A Planned · 18th / 21 7/7 `[strict_lint_ratchet]` Target**)
-> Scope: **Target living architecture & boundaries (ADR-022 Stage 1)** contrasted against the verified pre-ADR-022 baseline (`f1b09cf`). Behavioral specifications and security/protocol notes are authored in Phase 0B after architecture lock.
+> Layer: **L4 Surface / Axum HTTP Operational Control Plane (`alfars-server` · 100% Legacy-Free)** · Governing ADR: [ADR-022](../../../decisions/ADR-022-l4-facade-server-and-cli-decomposition.md) (**Accepted / Implemented — Stages 1–3 Complete · 18th / 21 7/7 `[strict_lint_ratchet]` Crate**)
+> Scope: **Implemented living architecture & boundaries (ADR-022 Stage 1 Complete)** contrasted against the verified pre-ADR-022 baseline (`f1b09cf`). Behavioral specifications live in [`specifications/l4/alfars-facade-and-server.md`](../../../specifications/l4/alfars-facade-and-server.md).
 
 ## Purpose & Responsibility Boundaries
 
-- **Owns (Target — ADR-022 Stage 1)**:
+- **Owns (Implemented — ADR-022 Stage 1 Complete)**:
   - **Hardened Axum HTTP/1.1 operational control plane** isolating `axum` exclusively within the workspace (`heavy_deps.axum = ["alfars-server"]`) and projecting **clean core L3 operational, governance, and read-only registry APIs**:
     - **Health & operational telemetry**: `GET /health`, `GET /api/watchdog`, `GET /api/telemetry?limit=...` (explicitly bounded query limit).
     - **Core `AlfarsLab` governance & release workflows**: `POST /api/gate`, `POST /api/deploy`, `POST /api/rollback`, `POST /api/incident`.
@@ -24,17 +24,17 @@
   - **Bounded JSON decoding (`deserialize_json_bounded`) & time/calendar primitives** → owned strictly by L0a [`alfars-core`](../l0/README.md).
   - **Warehouse mutation/promotion or audit WAL storage internals** → owned strictly by L3 [`alfars-warehouse`](../l3/alfars-warehouse.md) and [`alfars-audit`](../l3/alfars-audit.md).
 
-## Pre-ADR-022 Baseline (`f1b09cf`) vs. Target Architecture (ADR-022 Stage 1)
+## Pre-ADR-022 Baseline (`f1b09cf`) vs. Implemented Architecture (ADR-022 Stage 1 Complete)
 
-> **Status**: `ADR-022` is **Accepted (Phase 0A — Planned)**. The left column records the verified baseline (`crates/alfars-server` at commit `f1b09cf`); the right column records the target architecture implemented in Stage 1.
+> **Status**: `ADR-022` is **Accepted / Implemented (Stages 1–3 Complete)**. The left column records the verified baseline (`crates/alfars-server` at commit `f1b09cf`); the right column records the verified implemented architecture.
 
-| Dimension | Pre-ADR-022 Baseline (Verified, `f1b09cf`) | Target Architecture (ADR-022 Stage 1) |
+| Dimension | Pre-ADR-022 Baseline (Verified, `f1b09cf`) | Implemented Architecture (ADR-022 Stage 1 Complete) |
 |---|---|---|
-| **Crate Footprint & Layout** | Single `src/main.rs` monolith (`623` LOC: `554` prod / `69` test); `0` submodules. | **Balanced `5`-file flat Rust 2024 layout** (`main.rs`, `config.rs`, `error.rs`, `middleware.rs`, `routes.rs`; `0` single-file dirs, `0` cycles, max prod `≤ 500` LOC). |
+| **Crate Footprint & Layout** | Single `src/main.rs` monolith (`623` LOC: `554` prod / `69` test); `0` submodules. | **Balanced `5`-file flat Rust 2024 layout** (`1,446` prod / `769` test = `2,215` LOC: `main.rs`, `config.rs`, `error.rs`, `middleware.rs`, `routes.rs`; `0` single-file dirs, `0` cycles, max prod `routes.rs` `492 ≤ 500` LOC). |
 | **Legacy Quarantine & Policy** | Consumes **`2`** allowlists (`alfars_lab::legacy::{task_graph, execution_legacy}`) for `6` legacy routes; stale `tower-http = ["alfars-server"]` rule in `tools/policy.toml:44`. | **100% legacy-free (`2 → 0` allowlists, zero `legacy/` module)**; `/api/{submit, cancel, rerun, publish, approve, pull}` retired; stale `tower-http` rule deleted from `tools/policy.toml`. |
 | **Cargo Dependency Profile** | `10` prod / `0` dev deps (`alfars-audit`, `alfars-contracts`, `alfars-core`, `alfars-lab`, `alfars-persistence`, `axum`, `serde`, `serde_json`, `tokio`, `tracing`). | `11` prod (`+tracing-subscriber` for active structured logging) / `1` dev (`tempfile` for warehouse/WAL integration tests); `axum` remains isolated strictly to `alfars-server`. |
-| **Security, Concurrency & API Defects** | **`9` audited defects**: zero auth + unchecked `ALFARS_HOST`, no `Host` DNS-rebinding guard, no body/JSON/concurrency/timeout/shutdown controls, blocking `std::sync::Mutex` on Tokio workers, broken `/api/submit` (`400 GateBlocked`), raw `Debug`/error leaks + `400` vs `409`, dropped `tracing::info!`, unbounded `/api/telemetry`, `0/4` tests in CI. | **All `9/9` defects closed** with deterministic unit & loopback HTTP integration tests: `IpAddr` + mandatory non-loopback `SecretBytes` Bearer auth, RFC 9112 `Host` guard, `DefaultBodyLimit` + L0a `deserialize_json_bounded`, `Semaphore`, timeout, `spawn_blocking`, `with_graceful_shutdown`, sanitized JSON errors + `409 Conflict` + security headers, `tracing_subscriber`, bounded `?limit=` telemetry. |
-| **Lint Ratchet & CI Coverage** | `#![forbid(unsafe_code)]` active, NOT on `[strict_lint_ratchet]` (missing `unreachable_pub`, `unused_crate_dependencies`, `unused_self`, `allow_attributes_without_reason`); `cargo test -p alfars-server` omitted from `Makefile` & CI. | Locked as **`18th / 21` 7/7 `[strict_lint_ratchet]` crate** (`crates/alfars-server/src/main.rs`); `cargo test -p alfars-server` enrolled in both `Makefile` and `.github/workflows/ci.yml`. |
+| **Security, Concurrency & API Defects** | **`9` audited defects**: zero auth + unchecked `ALFARS_HOST`, no `Host` DNS-rebinding guard, no body/JSON/concurrency/timeout/shutdown controls, blocking `std::sync::Mutex` on Tokio workers, broken `/api/submit` (`400 GateBlocked`), raw `Debug`/error leaks + `400` vs `409`, dropped `tracing::info!`, unbounded `/api/telemetry`, `0/4` tests in CI. | **All `9/9` defects closed** with `9/9` deterministic loopback TCP HTTP/1.1 integration tests: `IpAddr` + mandatory non-loopback `SecretBytes` Bearer auth, RFC 9112 `Host` guard, `DefaultBodyLimit` + L0a `deserialize_json_bounded`, `Semaphore(64)`, `30s` timeout, `spawn_blocking`, `with_graceful_shutdown`, sanitized JSON errors + `409 Conflict` + security headers, `tracing_subscriber`, bounded `?limit=` telemetry. |
+| **Lint Ratchet & CI Coverage** | `#![forbid(unsafe_code)]` active, NOT on `[strict_lint_ratchet]` (missing `unreachable_pub`, `unused_crate_dependencies`, `unused_self`, `allow_attributes_without_reason`); `cargo test -p alfars-server` omitted from `Makefile` & CI. | Locked as **`18th / 21` 7/7 `[strict_lint_ratchet]` crate** (`crates/alfars-server/src/main.rs`); `cargo test -p alfars-server --bins` enrolled in both `Makefile` and `.github/workflows/ci.yml`. |
 
 ## Cross-Layer Seam: L4 Axum Control Plane (`alfars-server` ↔ L0/L1/L3)
 
@@ -61,7 +61,7 @@
   alfars-audit (WAL Verify)      alfars-contracts   (ArchiveId & Domain Contracts)
 ```
 
-## Target Module Topology (Rust 2024 Edition — ADR-022 Stage 1)
+## Implemented Module Topology (Rust 2024 Edition — ADR-022 Stage 1 Complete)
 
 ```mermaid
 flowchart TB

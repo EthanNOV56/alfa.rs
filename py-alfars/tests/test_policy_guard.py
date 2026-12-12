@@ -274,12 +274,21 @@ def test_repo_policy_covers_all_21_crates() -> None:
     ] == [
         "alfars-py",
     ]
-    # ADR-022 Stages 1-2 milestone: alfars, alfars-server & alfars-cli are 100% legacy-free (0 consumed allowlists).
+    # ADR-022 Stages 1-3 milestone: alfars, alfars-server & alfars-cli are 100% legacy-free (0 consumed allowlists)
+    # and all 5 alfars-cli binary roots are locked under `#![forbid(unsafe_code)]`.
     for clean_l4 in ("alfars", "alfars-server", "alfars-cli"):
         assert not any(
             clean_l4 in allowlist
             for allowlist in cfg["architecture"]["legacy_quarantine"].values()
         )
+    for cli_bin in (
+        "crates/alfars-cli/src/bin/alfars.rs",
+        "crates/alfars-cli/src/bin/alfars_coordinator.rs",
+        "crates/alfars-cli/src/bin/alfars_worker.rs",
+        "crates/alfars-cli/src/bin/fetch_tushare.rs",
+        "crates/alfars-cli/src/bin/migrate_lake.rs",
+    ):
+        assert cli_bin in cfg["unsafe_audit"]["forbid_crates"]
     for prefix in (
         "alfars_book::legacy::neutral_qp",
         "alfars_portfolio::legacy::t4",
@@ -962,6 +971,7 @@ def test_repo_strict_lint_ratchet_and_diff_guard_config() -> None:
         "crates/alfars-distributed/src/lib.rs",
         "crates/alfars/src/lib.rs",
         "crates/alfars-server/src/main.rs",
+        "crates/alfars-cli/src/lib.rs",
     ]
     assert set(slr["required_lints"]) == {
         "unreachable_pub",

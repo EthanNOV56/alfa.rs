@@ -7,7 +7,7 @@ use crate::ingest::tushare::hive_write::{
     read_schema, schema_hash_of, strip_partition_key, walkdir_parquet,
 };
 use crate::ingest::tushare::state::{
-    self as tstate, WritableFetchState, get_bool, get_str, set_bool, set_str,
+    self as tstate, WritableFetchState, get_bool, get_str, set_bool, set_str, write_atomic_0600,
 };
 use crate::ingest::tushare::table::TableSpec;
 use alfars_data::storage::sources::tushare::hive::{
@@ -146,12 +146,7 @@ pub(super) fn checkpoint_path(root: &Path, unit: &str, extension: &str) -> Resul
 }
 
 pub(super) fn mark_refresh_unit(path: &Path) -> Result<()> {
-    let parent = path.parent().context("refresh marker parent missing")?;
-    std::fs::create_dir_all(parent)?;
-    let temporary = path.with_extension("done.tmp");
-    std::fs::write(&temporary, b"complete\n")?;
-    std::fs::rename(temporary, path)?;
-    Ok(())
+    write_atomic_0600(path, b"complete\n")
 }
 
 pub(super) fn record_partition_schema(
@@ -309,7 +304,7 @@ pub(super) fn confirm_checkpoint_empty(shard: &Path, empty: &Path) -> Result<boo
     if pending.exists() {
         return Ok(true);
     }
-    std::fs::write(pending, "")?;
+    write_atomic_0600(&pending, b"")?;
     Ok(false)
 }
 
@@ -317,7 +312,7 @@ pub(super) fn finalize_checkpoint_empty(shard: &Path, empty: &Path) -> Result<()
     if shard.exists() {
         std::fs::remove_file(shard)?;
     }
-    std::fs::write(empty, "")?;
+    write_atomic_0600(empty, b"")?;
     clear_checkpoint_empty(shard)
 }
 
@@ -453,7 +448,9 @@ mod tests {
     fn test_config(root: &Path) -> TushareConfig {
         TushareConfig {
             endpoint: "http://unused".to_string(),
-            token: Some("test-token".to_string()),
+            token: Some(alfars_persistence::fs::credential::SecretBytes::from_bytes(
+                b"test-token".to_vec(),
+            )),
             save_dir: root.join("data"),
             config_path: None,
         }
@@ -994,5 +991,40 @@ mod tests {
         let (preexisting, registered) = prepare_pending_runs(&names, &mut state, &opts);
         assert!(!registered);
         assert_eq!(preexisting, BTreeSet::from(["shibor"]));
+    }
+
+    #[test]
+    fn tushare_atomic_markers_create_0600_files_without_stray_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("refresh/run1/20260814.done");
+        mark_refresh_unit(&marker).unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "complete\n");
+
+        let shard = dir.path().join("checkpoints/000001.SZ.parquet");
+        let empty = dir.path().join("checkpoints/000001.SZ.empty");
+        assert!(!confirm_checkpoint_empty(&shard, &empty).unwrap());
+        assert!(pending_marker(&shard).is_file());
+        finalize_checkpoint_empty(&shard, &empty).unwrap();
+        assert!(empty.is_file());
+        assert!(!pending_marker(&shard).exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&marker, &empty] {
+                let mode = std::fs::symlink_metadata(path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "marker {} must be 0o600", path.display());
+            }
+        }
+        // Verify no leftover temp files remain in the marker parent directory.
+        let entries: Vec<_> = std::fs::read_dir(marker.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["20260814.done"]);
     }
 }

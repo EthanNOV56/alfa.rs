@@ -645,6 +645,11 @@ forbid_crates = [
     "crates/alfars-distributed/src/lib.rs",
     "crates/alfars-server/src/main.rs",
     "crates/alfars-cli/src/lib.rs",
+    "crates/alfars-cli/src/bin/alfars.rs",
+    "crates/alfars-cli/src/bin/alfars_coordinator.rs",
+    "crates/alfars-cli/src/bin/alfars_worker.rs",
+    "crates/alfars-cli/src/bin/fetch_tushare.rs",
+    "crates/alfars-cli/src/bin/migrate_lake.rs",
 ]
 
 [unsafe_audit.allowed_files]
@@ -681,6 +686,7 @@ crates = [
     "crates/alfars-distributed/src/lib.rs",
     "crates/alfars/src/lib.rs",
     "crates/alfars-server/src/main.rs",
+    "crates/alfars-cli/src/lib.rs",
 ]
 
 [diff_guard]

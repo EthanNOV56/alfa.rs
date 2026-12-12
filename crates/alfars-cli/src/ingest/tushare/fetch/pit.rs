@@ -247,13 +247,13 @@ pub(super) fn bootstrap_full_prerequisite(
         }
         table_opts = pending;
     }
-    let prev_interval = client.min_interval();
-    client.set_min_interval(spec.min_interval.unwrap_or(DEFAULT_SLEEP));
+    let prev_interval = client.min_interval()?;
+    client.set_min_interval(spec.min_interval.unwrap_or(DEFAULT_SLEEP))?;
     let outcome = (|| -> Result<bool> {
         ensure_pit_baseline(cfg, spec, state)?;
         run_full(cfg, client, spec, &table_opts, state)
     })();
-    client.set_min_interval(prev_interval);
+    client.set_min_interval(prev_interval)?;
     let complete = outcome?;
     set_bool(state.entry(name), "last_run_complete", complete);
     finish_tracked_table(cfg, state, name)
@@ -596,7 +596,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = TushareConfig {
             endpoint: "http://unused".to_string(),
-            token: Some("test-token".to_string()),
+            token: Some(alfars_persistence::fs::credential::SecretBytes::from_bytes(
+                b"test-token".to_vec(),
+            )),
             save_dir: dir.path().join("data"),
             config_path: None,
         };

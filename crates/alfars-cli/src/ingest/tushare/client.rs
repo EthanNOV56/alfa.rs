@@ -11,23 +11,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fmt;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-
-fn lock_infallible<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
-    lock.lock().unwrap_or_else(PoisonError::into_inner) // prod-check: allow-poison-recover
-}
 use std::time::{Duration, Instant};
 
 use alfars_data::storage::sources::tushare::hive::validate_path_component;
 use alfars_persistence::PersistenceError;
 use alfars_persistence::atomic::{AtomicWriteOptions, write_with_atomic};
 use alfars_persistence::compress::{CompressionLevel, Lz4StreamEncoder};
+use alfars_persistence::fs::credential::SecretBytes;
 
 pub(crate) const RETRIES: usize = 3;
 pub(crate) const DEFAULT_SLEEP: f64 = 0.13;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum TushareError {
@@ -135,7 +134,9 @@ struct RawEnvelope<'a> {
 pub struct TushareClient {
     http: reqwest::blocking::Client,
     endpoint: String,
-    token: String,
+    token: SecretBytes,
+    max_response_bytes: usize,
+    retry_sleep_scale: f64,
     last_call: Mutex<Instant>,
     min_interval: Mutex<f64>,
     real_calls: AtomicU64,
@@ -143,16 +144,31 @@ pub struct TushareClient {
     raw_dir: Mutex<Option<PathBuf>>,
 }
 
+impl fmt::Debug for TushareClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TushareClient")
+            .field("endpoint", &self.endpoint)
+            .field("token", &"<redacted>")
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("real_calls", &self.real_calls.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
 impl TushareClient {
     pub fn new(endpoint: &str, token: &str) -> Result<TushareClient> {
         let http = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| TushareError::Http(e.to_string()))?;
         Ok(TushareClient {
             http,
             endpoint: endpoint.to_string(),
-            token: token.to_string(),
+            token: SecretBytes::from_bytes(token.as_bytes().to_vec()),
+            max_response_bytes: MAX_RESPONSE_BYTES,
+            retry_sleep_scale: 1.0,
             // Seed "last call was an hour ago" so the first call never waits.
             // Windows Instant starts near boot: on a freshly booted machine
             // (uptime < 1h) plain subtraction underflows and panics.
@@ -168,22 +184,60 @@ impl TushareClient {
         })
     }
 
-    pub(crate) fn set_min_interval(&self, secs: f64) {
-        *lock_infallible(&self.min_interval) = secs;
+    #[cfg(test)]
+    pub(crate) fn with_max_response_bytes(mut self, limit: usize) -> Self {
+        self.max_response_bytes = limit;
+        self
     }
 
-    pub(crate) fn min_interval(&self) -> f64 {
-        *lock_infallible(&self.min_interval)
+    #[cfg(test)]
+    pub(crate) fn without_retry_sleep(mut self) -> Self {
+        self.retry_sleep_scale = 0.0;
+        self
     }
 
-    pub fn set_fail_log(&self, path: PathBuf) {
-        *lock_infallible(&self.fail_log) = Some(path);
+    fn sleep_backoff(&self, secs: f64) {
+        let delay = secs * self.retry_sleep_scale;
+        if delay > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(delay));
+        }
+    }
+
+    fn token_str(&self) -> Result<&str, TushareError> {
+        std::str::from_utf8(self.token.as_slice())
+            .map_err(|_| TushareError::InvalidRequest("API token is not valid UTF-8".to_string()))
+    }
+
+    pub(crate) fn set_min_interval(&self, secs: f64) -> Result<(), TushareError> {
+        *self.min_interval.lock().map_err(|_| {
+            TushareError::Raw("rate-limit min_interval lock poisoned".to_string())
+        })? = secs;
+        Ok(())
+    }
+
+    pub(crate) fn min_interval(&self) -> Result<f64, TushareError> {
+        Ok(*self
+            .min_interval
+            .lock()
+            .map_err(|_| TushareError::Raw("rate-limit min_interval lock poisoned".to_string()))?)
+    }
+
+    pub fn set_fail_log(&self, path: PathBuf) -> Result<(), TushareError> {
+        *self
+            .fail_log
+            .lock()
+            .map_err(|_| TushareError::Raw("fail_log lock poisoned".to_string()))? = Some(path);
+        Ok(())
     }
 
     /// Enable immutable raw-response archival. The token is intentionally not
     /// part of the archived request metadata.
-    pub fn set_raw_dir(&self, path: PathBuf) {
-        *lock_infallible(&self.raw_dir) = Some(path);
+    pub fn set_raw_dir(&self, path: PathBuf) -> Result<(), TushareError> {
+        *self
+            .raw_dir
+            .lock()
+            .map_err(|_| TushareError::Raw("raw_dir lock poisoned".to_string()))? = Some(path);
+        Ok(())
     }
 
     /// Actual HTTP calls made (including retries) — quota accounting for
@@ -202,82 +256,19 @@ impl TushareClient {
         fields: Option<&str>,
     ) -> Result<TableData, TushareError> {
         validate_request(api, &params)?;
+        let token = self.token_str()?;
         let mut last_err: Option<TushareError> = None;
         for attempt in 0..RETRIES {
             self.rate_limit_sleep()?;
             let body = Req {
                 api_name: api,
-                token: &self.token,
+                token,
                 params: &params,
                 fields,
             };
             let call_id = self.real_calls.fetch_add(1, Ordering::Relaxed) + 1;
-            let res = self
-                .http
-                .post(&self.endpoint)
-                .json(&body)
-                .send()
-                .and_then(|r| r.text());
-            match res {
-                Ok(text) => {
-                    self.reject_token_echo(&text)?;
-                    let response: Value = match serde_json::from_str(&text) {
-                        Ok(response) => response,
-                        Err(e) => {
-                            let err = TushareError::Http(format!("invalid JSON response: {e}"));
-                            if attempt == RETRIES - 1 {
-                                return Err(err);
-                            }
-                            last_err = Some(err);
-                            let wait = 2f64.powi((attempt + 1) as i32);
-                            std::thread::sleep(Duration::from_secs_f64(wait));
-                            continue;
-                        }
-                    };
-                    let r: Resp = match serde_json::from_value(response) {
-                        Ok(response) => response,
-                        Err(e) => {
-                            let err =
-                                TushareError::Http(format!("invalid Tushare response shape: {e}"));
-                            if attempt == RETRIES - 1 {
-                                return Err(err);
-                            }
-                            last_err = Some(err);
-                            let wait = 2f64.powi((attempt + 1) as i32);
-                            std::thread::sleep(Duration::from_secs_f64(wait));
-                            continue;
-                        }
-                    };
-                    if r.code != 0 {
-                        let msg = r.msg.unwrap_or_default();
-                        let err = TushareError::Api {
-                            code: r.code,
-                            msg: msg.clone(),
-                        };
-                        if attempt == RETRIES - 1 {
-                            return Err(err);
-                        }
-                        last_err = Some(err);
-                        let wait = retry_wait(&msg, attempt);
-                        let preview = message_preview(&msg, 80);
-                        tracing::warn!(
-                            "  [retry] {api} attempt {}: {} -> sleep {wait:.0}s",
-                            attempt + 1,
-                            preview
-                        );
-                        std::thread::sleep(Duration::from_secs_f64(wait));
-                        continue;
-                    }
-                    self.archive_raw(api, &params, fields, &text, call_id)?;
-                    let data = r.data.unwrap_or(RespData {
-                        fields: Vec::new(),
-                        items: Vec::new(),
-                    });
-                    return Ok(TableData {
-                        fields: data.fields,
-                        rows: data.items,
-                    });
-                }
+            let resp = match self.http.post(&self.endpoint).json(&body).send() {
+                Ok(resp) => resp,
                 Err(e) => {
                     let message = e.to_string();
                     let err = TushareError::Http(message.clone());
@@ -292,9 +283,90 @@ impl TushareClient {
                         attempt + 1,
                         preview
                     );
-                    std::thread::sleep(Duration::from_secs_f64(wait));
+                    self.sleep_backoff(wait);
+                    continue;
                 }
+            };
+            let status = resp.status();
+            if status.is_redirection() || (status.is_client_error() && status.as_u16() != 429) {
+                return Err(TushareError::Http(format!(
+                    "HTTP status {} (redirects/client errors not retried)",
+                    status.as_u16()
+                )));
             }
+            if !status.is_success() {
+                let message = format!("HTTP status {}", status.as_u16());
+                let err = TushareError::Http(message.clone());
+                if attempt == RETRIES - 1 {
+                    return Err(err);
+                }
+                last_err = Some(err);
+                let wait = 2f64.powi((attempt + 1) as i32);
+                tracing::warn!(
+                    "  [retry] {api} attempt {}: {} -> sleep {wait:.0}s",
+                    attempt + 1,
+                    message
+                );
+                self.sleep_backoff(wait);
+                continue;
+            }
+            let text = read_response_bounded(resp, self.max_response_bytes)?;
+            self.reject_token_echo(&text)?;
+            let response: Value = match serde_json::from_str(&text) {
+                Ok(response) => response,
+                Err(e) => {
+                    let err = TushareError::Http(format!("invalid JSON response: {e}"));
+                    if attempt == RETRIES - 1 {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                    let wait = 2f64.powi((attempt + 1) as i32);
+                    self.sleep_backoff(wait);
+                    continue;
+                }
+            };
+            let r: Resp = match serde_json::from_value(response) {
+                Ok(response) => response,
+                Err(e) => {
+                    let err = TushareError::Http(format!("invalid Tushare response shape: {e}"));
+                    if attempt == RETRIES - 1 {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                    let wait = 2f64.powi((attempt + 1) as i32);
+                    self.sleep_backoff(wait);
+                    continue;
+                }
+            };
+            if r.code != 0 {
+                let msg = r.msg.unwrap_or_default();
+                let err = TushareError::Api {
+                    code: r.code,
+                    msg: msg.clone(),
+                };
+                if attempt == RETRIES - 1 {
+                    return Err(err);
+                }
+                last_err = Some(err);
+                let wait = retry_wait(&msg, attempt);
+                let preview = message_preview(&msg, 80);
+                tracing::warn!(
+                    "  [retry] {api} attempt {}: {} -> sleep {wait:.0}s",
+                    attempt + 1,
+                    preview
+                );
+                self.sleep_backoff(wait);
+                continue;
+            }
+            self.archive_raw(api, &params, fields, &text, call_id)?;
+            let data = r.data.unwrap_or(RespData {
+                fields: Vec::new(),
+                items: Vec::new(),
+            });
+            return Ok(TableData {
+                fields: data.fields,
+                rows: data.items,
+            });
         }
         Err(last_err
             .unwrap_or_else(|| TushareError::Http("retry loop ended without response".to_string())))
@@ -343,7 +415,8 @@ impl TushareClient {
     }
 
     fn reject_token_echo(&self, response_body: &str) -> Result<(), TushareError> {
-        if !self.token.is_empty() && response_body.contains(&self.token) {
+        let token = self.token_str()?;
+        if !token.is_empty() && response_body.contains(token) {
             return Err(TushareError::Raw(
                 "response contains the API token; refusing to log, archive, or publish".to_string(),
             ));
@@ -417,6 +490,36 @@ impl TushareClient {
         *last = Instant::now();
         Ok(())
     }
+}
+
+fn read_response_bounded(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> Result<String, TushareError> {
+    let mut limited = resp.take((max_bytes as u64).saturating_add(1));
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8_192];
+    loop {
+        match limited.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if bytes.len().saturating_add(read) > max_bytes {
+                    return Err(TushareError::Http(format!(
+                        "response body exceeds {max_bytes}-byte limit"
+                    )));
+                }
+                bytes.extend_from_slice(&chunk[..read]);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(TushareError::Http(format!(
+                    "failed reading response body: {err}"
+                )));
+            }
+        }
+    }
+    String::from_utf8(bytes)
+        .map_err(|err| TushareError::Http(format!("response body is not valid UTF-8: {err}")))
 }
 
 fn validate_request(api: &str, params: &Map<String, Value>) -> Result<(), TushareError> {
@@ -561,7 +664,7 @@ mod tests {
     fn tushare_raw_archive_preserves_source_format_and_excludes_token() {
         let dir = tempfile::tempdir().unwrap();
         let client = TushareClient::new("http://unused", "secret-token").unwrap();
-        client.set_raw_dir(dir.path().join("raw"));
+        client.set_raw_dir(dir.path().join("raw")).unwrap();
         let mut params = Map::new();
         params.insert("date".into(), Value::String("20260815".into()));
         let body = r#"{"code":0,"msg":null,"data":{"fields":["date","on"],"items":[["20260815",1.2300],["20260814",null]]}}"#;
@@ -600,7 +703,7 @@ mod tests {
         let occupied = dir.path().join("occupied");
         std::fs::write(&occupied, "not a directory").unwrap();
         let client = TushareClient::new("http://unused", "token").unwrap();
-        client.set_raw_dir(occupied);
+        client.set_raw_dir(occupied).unwrap();
         let error = client
             .archive_raw("shibor", &Map::new(), None, r#"{"code":0}"#, 1)
             .unwrap_err();
@@ -632,7 +735,7 @@ mod tests {
     fn tushare_raw_archive_refuses_response_that_echoes_token() {
         let dir = tempfile::tempdir().unwrap();
         let client = TushareClient::new("http://unused", "secret-token").unwrap();
-        client.set_raw_dir(dir.path().join("raw"));
+        client.set_raw_dir(dir.path().join("raw")).unwrap();
         let error = client
             .archive_raw(
                 "daily",
@@ -644,5 +747,136 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, TushareError::Raw(_)));
         assert!(!dir.path().join("raw").exists());
+    }
+
+    fn spawn_raw_http_server(
+        responses: Vec<String>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let thread_calls = Arc::clone(&calls);
+        let handle = std::thread::spawn(move || {
+            for raw_reply in responses {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).unwrap();
+                reader.get_mut().write_all(raw_reply.as_bytes()).unwrap();
+                reader.get_mut().flush().unwrap();
+                thread_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        (format!("http://{addr}"), calls, handle)
+    }
+
+    #[test]
+    fn tushare_client_debug_redacts_secret_token() {
+        let client = TushareClient::new("http://unused", "top-secret-token").unwrap();
+        let debug = format!("{client:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("top-secret-token"));
+    }
+
+    #[test]
+    fn tushare_client_refuses_redirects_and_4xx_without_retry() {
+        let (endpoint, calls, server) = spawn_raw_http_server(vec![
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        ]);
+        let client = TushareClient::new(&endpoint, "secret-token")
+            .unwrap()
+            .without_retry_sleep();
+        client.set_min_interval(0.0).unwrap();
+        let err = client.query("shibor", Map::new(), None).unwrap_err();
+        assert!(
+            matches!(err, TushareError::Http(ref msg) if msg.contains("302")),
+            "expected HTTP 302 fail-closed error, got {err:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.join().unwrap();
+
+        let (endpoint403, calls403, server403) = spawn_raw_http_server(vec![
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        ]);
+        let client403 = TushareClient::new(&endpoint403, "secret-token")
+            .unwrap()
+            .without_retry_sleep();
+        client403.set_min_interval(0.0).unwrap();
+        let err403 = client403.query("shibor", Map::new(), None).unwrap_err();
+        assert!(
+            matches!(err403, TushareError::Http(ref msg) if msg.contains("403")),
+            "expected HTTP 403 fail-closed error, got {err403:?}"
+        );
+        assert_eq!(calls403.load(Ordering::SeqCst), 1);
+        server403.join().unwrap();
+    }
+
+    #[test]
+    fn tushare_client_retries_500_and_fails_closed() {
+        let reply =
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string();
+        let (endpoint, calls, server) =
+            spawn_raw_http_server(vec![reply.clone(), reply.clone(), reply]);
+        let client = TushareClient::new(&endpoint, "secret-token")
+            .unwrap()
+            .without_retry_sleep();
+        client.set_min_interval(0.0).unwrap();
+        let err = client.query("shibor", Map::new(), None).unwrap_err();
+        assert!(
+            matches!(err, TushareError::Http(ref msg) if msg.contains("500")),
+            "expected HTTP 500 failure, got {err:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), RETRIES);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn tushare_client_rejects_oversize_response_body() {
+        let payload = format!(
+            "{{\"code\":0,\"msg\":null,\"data\":{{\"fields\":[\"x\"],\"items\":[[\"{}\"]]}}}}",
+            "x".repeat(2048)
+        );
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let (endpoint, calls, server) = spawn_raw_http_server(vec![reply]);
+        let client = TushareClient::new(&endpoint, "secret-token")
+            .unwrap()
+            .with_max_response_bytes(512)
+            .without_retry_sleep();
+        client.set_min_interval(0.0).unwrap();
+        let err = client.query("shibor", Map::new(), None).unwrap_err();
+        assert!(
+            matches!(err, TushareError::Http(ref msg) if msg.contains("exceeds 512-byte limit")),
+            "expected oversize body failure, got {err:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.join().unwrap();
     }
 }
