@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use chrono::NaiveDate;
@@ -87,13 +87,18 @@ pub struct PyLab {
     pub(crate) instance_id: u64,
     pub(crate) inner: Arc<Mutex<AlfarsLab>>,
     pub(crate) distributed: Arc<Mutex<Option<alfars_distributed::DistributedResearchCoordinator>>>,
-    pub(crate) research_server: Arc<Mutex<Option<ResearchServer>>>,
+    pub(crate) research_server: Arc<Mutex<Option<alfars_distributed::CoordinatorServerHandle>>>,
     pub(crate) session: Arc<Mutex<LabSessionState>>,
 }
 
-pub(crate) struct ResearchServer {
-    pub(crate) stop: Arc<AtomicBool>,
-    pub(crate) thread: std::thread::JoinHandle<Result<(), LabError>>,
+impl Drop for PyLab {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.research_server.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.stop_and_join();
+        }
+    }
 }
 
 /// All namespaces and verbs use this shared gate, including handles retained after close.
@@ -312,42 +317,54 @@ impl PyLab {
     // Lifecycle & Context Manager
     // -----------------------------------------------------------------------
 
-    fn close(&self, _py: Python<'_>) -> PyResult<()> {
-        let server = self
-            .research_server
-            .try_lock()
-            .map_err(|error| match error {
-                TryLockError::WouldBlock => PyRuntimeError::new_err("Lab is busy"),
-                TryLockError::Poisoned(_) => PyRuntimeError::new_err("Lab server lock is poisoned"),
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        enum CloseError {
+            Runtime(&'static str),
+            Lab(LabError),
+        }
+
+        let research_server = Arc::clone(&self.research_server);
+        let inner = Arc::clone(&self.inner);
+        let distributed = Arc::clone(&self.distributed);
+        py.detach(move || {
+            let server = research_server.try_lock().map_err(|error| match error {
+                TryLockError::WouldBlock => CloseError::Runtime("Lab is busy"),
+                TryLockError::Poisoned(_) => CloseError::Runtime("Lab server lock is poisoned"),
             })?;
-        if server.is_some() {
-            return Err(PyRuntimeError::new_err(
-                "stop the research coordinator before closing Lab",
-            ));
-        }
-        let mut lab = self.inner.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => PyRuntimeError::new_err("Lab is busy"),
-            TryLockError::Poisoned(_) => PyRuntimeError::new_err("Lab resource lock is poisoned"),
-        })?;
-        let mut distributed = self.distributed.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => PyRuntimeError::new_err("Lab is busy"),
-            TryLockError::Poisoned(_) => {
-                PyRuntimeError::new_err("Lab distributed coordinator lock is poisoned")
+            if server.is_some() {
+                return Err(CloseError::Runtime(
+                    "stop the research coordinator before closing Lab",
+                ));
             }
+            let mut lab = inner.try_lock().map_err(|error| match error {
+                TryLockError::WouldBlock => CloseError::Runtime("Lab is busy"),
+                TryLockError::Poisoned(_) => CloseError::Runtime("Lab resource lock is poisoned"),
+            })?;
+            let mut distributed = distributed.try_lock().map_err(|error| match error {
+                TryLockError::WouldBlock => CloseError::Runtime("Lab is busy"),
+                TryLockError::Poisoned(_) => {
+                    CloseError::Runtime("Lab distributed coordinator lock is poisoned")
+                }
+            })?;
+            if distributed
+                .as_ref()
+                .is_some_and(alfars_distributed::DistributedResearchCoordinator::is_running)
+            {
+                return Err(CloseError::Runtime(
+                    "stop the research coordinator before closing Lab",
+                ));
+            }
+            *distributed = None;
+            lab.close().map_err(CloseError::Lab)
+        })
+        .map_err(|error| match error {
+            CloseError::Runtime(msg) => PyRuntimeError::new_err(msg),
+            CloseError::Lab(err) => lab_err(err),
         })?;
-        if distributed
-            .as_ref()
-            .is_some_and(alfars_distributed::DistributedResearchCoordinator::is_running)
-        {
-            return Err(PyRuntimeError::new_err(
-                "stop the research coordinator before closing Lab",
-            ));
-        }
-        *distributed = None;
         if let Ok(mut sess) = self.session.try_lock() {
             sess.default_mask = None;
         }
-        lab.close().map_err(lab_err)
+        Ok(())
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
@@ -510,30 +527,15 @@ impl PyLab {
             ));
         }
         let expanded = expand_tilde(path.extract::<PathBuf>()?);
-        let distributed =
-            alfars_distributed::load_distributed_research_config(&expanded).map_err(lab_err)?;
+        if let Some((lab, coordinator)) =
+            alfars_distributed::open_distributed_coordinator_from_toml(&expanded)
+                .map_err(lab_err)?
+        {
+            return Ok(Self::from_inner_distributed(lab, coordinator));
+        }
         let env = alfars_data::from_config(&expanded)
             .map_err(|e| PyValueError::new_err(format!("config startup failed: {e:?}")))?;
         let factor_warehouse = load_factor_warehouse_config(&expanded).map_err(lab_err)?;
-        if let Some(launch) = distributed {
-            let (factor_warehouse, profile) = factor_warehouse.ok_or_else(|| {
-                PyValueError::new_err(
-                    "[distributed_research] requires [factor_warehouse] and its profile",
-                )
-            })?;
-            let clock: Box<dyn Clock> = Box::new(SystemClock::new());
-            let audit = AuditEngine::new(clock.as_ref(), SignerHandle::new(), StorageHandle(0));
-            let (lab, coordinator) = alfars_distributed::from_distributed_config(
-                clock,
-                launch,
-                env,
-                factor_warehouse,
-                profile,
-                audit,
-            )
-            .map_err(lab_err)?;
-            return Ok(Self::from_inner_distributed(lab, coordinator));
-        }
         let mut lab = from_env_inner();
         let route_1d = env
             .routes

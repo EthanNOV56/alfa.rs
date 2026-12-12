@@ -220,6 +220,14 @@ where
         })
 }
 
+fn invalid_req(detail: impl Into<String>) -> LabError {
+    wire_error(DistributedResearchErrorCode::InvalidRequest, detail)
+}
+
+fn limit_err(detail: impl Into<String>) -> LabError {
+    wire_error(DistributedResearchErrorCode::ResourceLimit, detail)
+}
+
 fn error_status(code: DistributedResearchErrorCode) -> u16 {
     match code {
         DistributedResearchErrorCode::InvalidRequest
@@ -431,22 +439,21 @@ fn write_stream_response(
         ("X-Alfars-Media-Type", descriptor.media_type.as_str()),
     ];
     let head = format_response_head(200, "application/octet-stream", &extra, descriptor.byte_len);
+    let unavailable = |stage: &'static str| {
+        move |error: io::Error| {
+            wire_error(
+                DistributedResearchErrorCode::CoordinatorUnavailable,
+                format!("blob response {stage} failed: {error}"),
+            )
+        }
+    };
     *headers_sent = true;
-    write_all_deadline(stream, &head, deadline, Some(stop)).map_err(|error| {
-        wire_error(
-            DistributedResearchErrorCode::CoordinatorUnavailable,
-            format!("blob response header failed: {error}"),
-        )
-    })?;
+    write_all_deadline(stream, &head, deadline, Some(stop)).map_err(unavailable("header"))?;
     let mut remaining = descriptor.byte_len;
     let mut buffer = [0u8; 65_536];
     while remaining != 0 {
-        let maximum = usize::try_from(remaining.min(buffer.len() as u64)).map_err(|_| {
-            wire_error(
-                DistributedResearchErrorCode::ResourceLimit,
-                "blob response chunk exceeds host width",
-            )
-        })?;
+        let maximum = usize::try_from(remaining.min(buffer.len() as u64))
+            .map_err(|_| limit_err("blob response chunk exceeds host width"))?;
         let read = loop {
             match file.read(&mut buffer[..maximum]) {
                 Ok(n) => break n,
@@ -465,20 +472,11 @@ fn write_stream_response(
                 "blob response ended before its declared length",
             ));
         }
-        write_all_deadline(stream, &buffer[..read], deadline, Some(stop)).map_err(|error| {
-            wire_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                format!("blob response write failed: {error}"),
-            )
-        })?;
+        write_all_deadline(stream, &buffer[..read], deadline, Some(stop))
+            .map_err(unavailable("write"))?;
         remaining -= read as u64;
     }
-    flush_deadline(stream, deadline, Some(stop)).map_err(|error| {
-        wire_error(
-            DistributedResearchErrorCode::CoordinatorUnavailable,
-            format!("blob response flush failed: {error}"),
-        )
-    })
+    flush_deadline(stream, deadline, Some(stop)).map_err(unavailable("flush"))
 }
 
 fn encode_json<T: Serialize>(value: &T) -> Result<Vec<u8>, LabError> {
@@ -603,39 +601,22 @@ fn read_request_head(
 
 fn read_request_head_from(stream: &mut impl Read) -> Result<Request, LabError> {
     let mut raw = Vec::new();
-    raw.try_reserve_exact(HEADER_BUFFER_BYTES).map_err(|_| {
-        wire_error(
-            DistributedResearchErrorCode::ResourceLimit,
-            "HTTP header reservation failed",
-        )
-    })?;
+    raw.try_reserve_exact(HEADER_BUFFER_BYTES)
+        .map_err(|_| limit_err("HTTP header reservation failed"))?;
     raw.resize(HEADER_BUFFER_BYTES, 0);
     let mut header = SecretBytes::from_bytes(raw);
     let mut header_len = 0usize;
     let end = loop {
         let remaining_cap = HEADER_BUFFER_BYTES - header_len;
         if remaining_cap == 0 {
-            return Err(wire_error(
-                DistributedResearchErrorCode::ResourceLimit,
-                "HTTP header exceeds the fixed pre-parser buffer",
-            ));
+            return Err(limit_err("HTTP header exceeds the fixed pre-parser buffer"));
         }
         let to_read = HEADER_READ_CHUNK_BYTES.min(remaining_cap);
         let read = match stream.read(&mut header.as_mut_slice()[header_len..header_len + to_read]) {
-            Ok(0) => {
-                return Err(wire_error(
-                    DistributedResearchErrorCode::InvalidRequest,
-                    "HTTP request ended before its header",
-                ));
-            }
+            Ok(0) => return Err(invalid_req("HTTP request ended before its header")),
             Ok(n) => n,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => {
-                return Err(wire_error(
-                    DistributedResearchErrorCode::InvalidRequest,
-                    format!("HTTP header read failed: {error}"),
-                ));
-            }
+            Err(error) => return Err(invalid_req(format!("HTTP header read failed: {error}"))),
         };
         let prev_len = header_len;
         header_len += read;
@@ -647,24 +628,14 @@ fn read_request_head_from(stream: &mut impl Read) -> Result<Request, LabError> {
             break scan_start + rel + 4;
         }
     };
-    let text = std::str::from_utf8(&header.as_slice()[..end]).map_err(|_| {
-        wire_error(
-            DistributedResearchErrorCode::InvalidRequest,
-            "HTTP header is not UTF-8 ASCII",
-        )
-    })?;
+    let text = std::str::from_utf8(&header.as_slice()[..end])
+        .map_err(|_| invalid_req("HTTP header is not UTF-8 ASCII"))?;
     let mut lines = text[..text.len() - 4].split("\r\n");
-    let start = lines.next().ok_or_else(|| {
-        wire_error(
-            DistributedResearchErrorCode::InvalidRequest,
-            "HTTP start line is absent",
-        )
-    })?;
+    let start = lines
+        .next()
+        .ok_or_else(|| invalid_req("HTTP start line is absent"))?;
     if start.len() > START_LINE_BYTES || !start.is_ascii() {
-        return Err(wire_error(
-            DistributedResearchErrorCode::ResourceLimit,
-            "HTTP start line exceeds its bound",
-        ));
+        return Err(limit_err("HTTP start line exceeds its bound"));
     }
     let mut start_parts = start.split(' ');
     let method = start_parts.next().unwrap_or_default();
@@ -675,40 +646,23 @@ fn read_request_head_from(stream: &mut impl Read) -> Result<Request, LabError> {
         || !path.starts_with('/')
         || version != "HTTP/1.1"
     {
-        return Err(wire_error(
-            DistributedResearchErrorCode::InvalidRequest,
-            "unsupported HTTP start line",
-        ));
+        return Err(invalid_req("unsupported HTTP start line"));
     }
     let mut headers = RequestHeaders::default();
     let mut serialized_headers = 2usize;
     for line in lines {
         serialized_headers = serialized_headers
             .checked_add(line.len() + 2)
-            .ok_or_else(|| {
-                wire_error(
-                    DistributedResearchErrorCode::ResourceLimit,
-                    "HTTP header length overflow",
-                )
-            })?;
+            .ok_or_else(|| limit_err("HTTP header length overflow"))?;
         if headers.len() == MAX_HEADER_FIELDS || serialized_headers > HEADER_SECTION_BYTES {
-            return Err(wire_error(
-                DistributedResearchErrorCode::ResourceLimit,
-                "HTTP header section exceeds its bound",
-            ));
+            return Err(limit_err("HTTP header section exceeds its bound"));
         }
-        let (name, value) = line.split_once(':').ok_or_else(|| {
-            wire_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "malformed HTTP header",
-            )
-        })?;
-        let value = value.strip_prefix(' ').ok_or_else(|| {
-            wire_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "HTTP header requires one separator space",
-            )
-        })?;
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| invalid_req("malformed HTTP header"))?;
+        let value = value
+            .strip_prefix(' ')
+            .ok_or_else(|| invalid_req("HTTP header requires one separator space"))?;
         if name.is_empty()
             || name.len() > MAX_HEADER_NAME_BYTES
             || value.len() > MAX_HEADER_VALUE_BYTES
@@ -716,17 +670,11 @@ fn read_request_head_from(stream: &mut impl Read) -> Result<Request, LabError> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         {
-            return Err(wire_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "HTTP header violates the closed ASCII grammar",
-            ));
+            return Err(invalid_req("HTTP header violates the closed ASCII grammar"));
         }
         if name.eq_ignore_ascii_case("authorization") {
             if headers.contains_key("authorization") {
-                return Err(wire_error(
-                    DistributedResearchErrorCode::InvalidRequest,
-                    "duplicate HTTP header",
-                ));
+                return Err(invalid_req("duplicate HTTP header"));
             }
             let raw_bytes = value.as_bytes();
             if raw_bytes.len() != 50
@@ -744,17 +692,11 @@ fn read_request_head_from(stream: &mut impl Read) -> Result<Request, LabError> {
             continue;
         }
         if !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
-            return Err(wire_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "HTTP header violates the closed ASCII grammar",
-            ));
+            return Err(invalid_req("HTTP header violates the closed ASCII grammar"));
         }
         let lower = name.to_ascii_lowercase();
         if headers.contains_key(&lower) {
-            return Err(wire_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "duplicate HTTP header",
-            ));
+            return Err(invalid_req("duplicate HTTP header"));
         }
         headers.insert_header(lower, value);
     }
@@ -767,23 +709,14 @@ fn read_request_head_from(stream: &mut impl Read) -> Result<Request, LabError> {
     let content_length = headers
         .get("content-length")
         .and_then(|value| value.parse::<usize>().ok())
-        .ok_or_else(|| {
-            wire_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "Content-Length is missing or invalid",
-            )
-        })?;
+        .ok_or_else(|| invalid_req("Content-Length is missing or invalid"))?;
     let (body_cap, _, _) = route.spec();
     if content_length > body_cap {
-        return Err(wire_error(
-            DistributedResearchErrorCode::ResourceLimit,
-            "HTTP body exceeds its endpoint cap",
-        ));
+        return Err(limit_err("HTTP body exceeds its endpoint cap"));
     }
     let body_prefix = header.as_slice()[end..header_len].to_vec();
     if body_prefix.len() > content_length {
-        return Err(wire_error(
-            DistributedResearchErrorCode::InvalidRequest,
+        return Err(invalid_req(
             "HTTP request contains trailing bytes past Content-Length",
         ));
     }
@@ -1330,7 +1263,7 @@ fn serve_research_listener_with_limits(
     }
 }
 
-pub fn serve_research_listener(
+pub(crate) fn serve_research_listener(
     lab: Arc<Mutex<AlfarsLab>>,
     distributed: Arc<Mutex<Option<DistributedResearchCoordinator>>>,
     listener: TcpListener,
@@ -1344,6 +1277,92 @@ pub fn serve_research_listener(
         MAX_IN_FLIGHT_CONNECTIONS,
         HEAD_DEADLINE,
     )
+}
+
+/// Owning, joinable handle to a running loopback HTTP/1.1 coordinator listener
+/// and its tracked connection worker pool.
+pub struct CoordinatorServerHandle {
+    endpoint: String,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<Result<(), LabError>>>,
+}
+
+impl CoordinatorServerHandle {
+    /// Spawns the hardened HTTP/1.1 accept loop on a named OS thread
+    /// (`"alfars-research-accept"`), binding it to `stop` so external callers
+    /// can trigger deterministic shutdown.
+    pub fn spawn(
+        lab: Arc<Mutex<AlfarsLab>>,
+        distributed: Arc<Mutex<Option<DistributedResearchCoordinator>>>,
+        listener: TcpListener,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self, LabError> {
+        let endpoint = listener
+            .local_addr()
+            .map_err(|error| {
+                wire_error(
+                    DistributedResearchErrorCode::Internal,
+                    format!("coordinator listener identity failed: {error}"),
+                )
+            })?
+            .to_string();
+        let thread_stop = Arc::clone(&stop);
+        let accept_thread = std::thread::Builder::new()
+            .name("alfars-research-accept".to_string())
+            .spawn(move || serve_research_listener(lab, distributed, listener, thread_stop))
+            .map_err(|error| {
+                wire_error(
+                    DistributedResearchErrorCode::CoordinatorUnavailable,
+                    format!("coordinator accept thread spawn failed: {error}"),
+                )
+            })?;
+        Ok(Self {
+            endpoint,
+            stop,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    /// Returns the bound `host:port` endpoint string (e.g. `"127.0.0.1:41234"`).
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Signals stop, joins the accept thread, and waits for every in-flight
+    /// connection handler thread to finish before returning the accept loop's status.
+    pub fn stop_and_join(mut self) -> Result<(), LabError> {
+        self.stop.store(true, Ordering::Release);
+        self.join_accept_thread()
+    }
+
+    /// Blocks until the accept thread exits (when an external signal flips `stop`
+    /// or a fatal accept error occurs) and joins every in-flight connection handler.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wait_until_stopped(mut self) -> Result<(), LabError> {
+        self.join_accept_thread()
+    }
+
+    fn join_accept_thread(&mut self) -> Result<(), LabError> {
+        let Some(thread) = self.accept_thread.take() else {
+            return Ok(());
+        };
+        thread.join().map_err(|_| {
+            wire_error(
+                DistributedResearchErrorCode::Internal,
+                "research coordinator accept thread panicked",
+            )
+        })?
+    }
+}
+
+impl Drop for CoordinatorServerHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.accept_thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 #[cfg(test)]

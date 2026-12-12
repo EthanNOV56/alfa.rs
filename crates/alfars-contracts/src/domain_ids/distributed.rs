@@ -28,6 +28,34 @@ pub enum DistributedResearchErrorCode {
     Internal,
 }
 
+impl DistributedResearchErrorCode {
+    /// Returns the wire-canonical `snake_case` string matching `#[serde(rename_all = "snake_case")]`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::UnsupportedVersion => "unsupported_version",
+            Self::UnsupportedCapability => "unsupported_capability",
+            Self::AuthenticationFailed => "authentication_failed",
+            Self::ScopeMismatch => "scope_mismatch",
+            Self::NotFound => "not_found",
+            Self::Integrity => "integrity",
+            Self::ResourceLimit => "resource_limit",
+            Self::AuthorityBusy => "authority_busy",
+            Self::AuthorityBindingMismatch => "authority_binding_mismatch",
+            Self::CoordinatorUnavailable => "coordinator_unavailable",
+            Self::LeaseExpired => "lease_expired",
+            Self::StaleSession => "stale_session",
+            Self::StaleGeneration => "stale_generation",
+            Self::StaleFence => "stale_fence",
+            Self::InvalidResult => "invalid_result",
+            Self::NondeterministicResult => "nondeterministic_result",
+            Self::Conflict => "conflict",
+            Self::Internal => "internal",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DistributedIdError {
     pub code: DistributedResearchErrorCode,
@@ -135,5 +163,45 @@ mod tests {
         assert_eq!(journal.as_str(), "22".repeat(32));
         assert!(ResearchCoordinatorAuthorityId::parse("ZZ".repeat(32)).is_err());
         assert!(ResearchCoordinatorJournalId::parse("short").is_err());
+    }
+
+    #[test]
+    fn distributed_error_code_as_str_matches_serde_wire_values() {
+        let all = [
+            DistributedResearchErrorCode::InvalidRequest,
+            DistributedResearchErrorCode::UnsupportedVersion,
+            DistributedResearchErrorCode::UnsupportedCapability,
+            DistributedResearchErrorCode::AuthenticationFailed,
+            DistributedResearchErrorCode::ScopeMismatch,
+            DistributedResearchErrorCode::NotFound,
+            DistributedResearchErrorCode::Integrity,
+            DistributedResearchErrorCode::ResourceLimit,
+            DistributedResearchErrorCode::AuthorityBusy,
+            DistributedResearchErrorCode::AuthorityBindingMismatch,
+            DistributedResearchErrorCode::CoordinatorUnavailable,
+            DistributedResearchErrorCode::LeaseExpired,
+            DistributedResearchErrorCode::StaleSession,
+            DistributedResearchErrorCode::StaleGeneration,
+            DistributedResearchErrorCode::StaleFence,
+            DistributedResearchErrorCode::InvalidResult,
+            DistributedResearchErrorCode::NondeterministicResult,
+            DistributedResearchErrorCode::Conflict,
+            DistributedResearchErrorCode::Internal,
+        ];
+        for code in all {
+            let wire = serde_json::to_string(&code).expect("serialize error code");
+            assert_eq!(wire, format!("\"{}\"", code.as_str()));
+            let roundtrip: DistributedResearchErrorCode =
+                serde_json::from_str(&wire).expect("deserialize error code");
+            assert_eq!(roundtrip, code);
+        }
+        assert_eq!(
+            DistributedResearchErrorCode::NondeterministicResult.as_str(),
+            "nondeterministic_result"
+        );
+        assert_eq!(
+            DistributedResearchErrorCode::AuthorityBusy.as_str(),
+            "authority_busy"
+        );
     }
 }

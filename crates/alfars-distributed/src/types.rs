@@ -174,6 +174,40 @@ struct MiningWaveSpecIdentity<'a> {
 }
 
 impl MiningWaveSpec {
+    /// Parses raw lowercase SHA-256 `research_scope_id` and `data_snapshot_id` strings
+    /// and constructs a validated, content-addressed `MiningWaveSpec`.
+    pub fn from_raw_ids(
+        research_namespace: String,
+        profile: FactorResearchProfile,
+        research_scope_id: impl Into<String>,
+        data_snapshot_id: impl Into<String>,
+        discovery_requests: Vec<MineRunRequest>,
+        limits: DistributedTaskLimits,
+    ) -> Result<Self, LabError> {
+        let research_scope_id =
+            FactorResearchScopeId::parse(research_scope_id.into()).map_err(|error| {
+                distributed_error(
+                    DistributedResearchErrorCode::InvalidRequest,
+                    format!("invalid research scope: {error:?}"),
+                )
+            })?;
+        let data_snapshot_id =
+            MiningDataSnapshotId::parse(data_snapshot_id.into()).map_err(|error| {
+                distributed_error(
+                    DistributedResearchErrorCode::InvalidRequest,
+                    error.to_string(),
+                )
+            })?;
+        Self::new(
+            research_namespace,
+            profile,
+            research_scope_id,
+            data_snapshot_id,
+            discovery_requests,
+            limits,
+        )
+    }
+
     pub fn new(
         research_namespace: String,
         profile: FactorResearchProfile,
@@ -285,6 +319,21 @@ pub enum MiningWaveState {
     Aborted,
 }
 
+impl MiningWaveState {
+    /// Returns the wire-canonical `snake_case` state string matching serde serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Discovering => "discovering",
+            Self::DiscoveryClosed => "discovery_closed",
+            Self::Admitting => "admitting",
+            Self::Published => "published",
+            Self::Aborted => "aborted",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MiningWave {
@@ -319,10 +368,31 @@ pub enum ResearchWorkerOperatingSystem {
     Windows,
 }
 
+impl ResearchWorkerOperatingSystem {
+    /// Returns the wire-canonical `snake_case` operating system string matching serde serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResearchWorkerArchitecture {
     X86_64,
+}
+
+impl ResearchWorkerArchitecture {
+    /// Returns the wire-canonical `snake_case` architecture string matching serde serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -331,10 +401,30 @@ pub enum ResearchWorkerCompute {
     Cpu,
 }
 
+impl ResearchWorkerCompute {
+    /// Returns the wire-canonical `snake_case` compute string matching serde serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResearchWorkerCapability {
     CpuMineDataCacheV1,
+}
+
+impl ResearchWorkerCapability {
+    /// Returns the wire-canonical `snake_case` capability string matching serde serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CpuMineDataCacheV1 => "cpu_mine_data_cache_v1",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -484,6 +574,18 @@ pub enum ResearchWorkerState {
     Active,
     Draining,
     Offline,
+}
+
+impl ResearchWorkerState {
+    /// Returns the wire-canonical `snake_case` worker state string matching serde serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Draining => "draining",
+            Self::Offline => "offline",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,15 +1,16 @@
 //! Native Rust `ClusterNS` (`lab.cluster` and `lab.mine.cluster`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use alfars_distributed::{
-    DistributedResearchCoordinator, DistributedResearchErrorCode, MiningWaveId, ResearchWorkerId,
+    CoordinatorServerHandle, DistributedResearchCoordinator, DistributedResearchErrorCode,
+    MiningWaveId, ResearchWorkerId,
 };
-use alfars_lab::LabError;
+use alfars_lab::{AlfarsLab, LabError};
 
 use crate::cluster_warehouse::{
     PyDistributedTaskLimits, PyFactorResearchProfile, PyMiningWave, PyMiningWaveSpec,
@@ -17,21 +18,47 @@ use crate::cluster_warehouse::{
 };
 use crate::conversions::{lab_err, positive_usize_arg};
 use crate::factor_warehouse::PyFactorBatchReport;
-use crate::lab::{PyLab, ResearchServer, checked_lab};
+use crate::lab::PyLab;
+
+enum ClusterOpError {
+    Runtime(&'static str),
+    Lab(LabError),
+}
+
+impl ClusterOpError {
+    fn into_py_err(self) -> PyErr {
+        match self {
+            Self::Runtime(msg) => PyRuntimeError::new_err(msg),
+            Self::Lab(err) => lab_err(err),
+        }
+    }
+}
+
+fn checked_lab_detached(
+    owner: &Mutex<AlfarsLab>,
+) -> Result<MutexGuard<'_, AlfarsLab>, ClusterOpError> {
+    let guard = owner
+        .lock()
+        .map_err(|_| ClusterOpError::Runtime("Lab resource lock is poisoned"))?;
+    if guard.is_closed() {
+        return Err(ClusterOpError::Runtime("Lab is closed"));
+    }
+    Ok(guard)
+}
 
 fn lock_distributed(
     distributed: &Mutex<Option<DistributedResearchCoordinator>>,
-) -> PyResult<MutexGuard<'_, Option<DistributedResearchCoordinator>>> {
+) -> Result<MutexGuard<'_, Option<DistributedResearchCoordinator>>, ClusterOpError> {
     distributed
         .lock()
-        .map_err(|_| PyRuntimeError::new_err("distributed coordinator lock is poisoned"))
+        .map_err(|_| ClusterOpError::Runtime("distributed coordinator lock is poisoned"))
 }
 
 fn require_coordinator(
     guard: &Option<DistributedResearchCoordinator>,
-) -> PyResult<&DistributedResearchCoordinator> {
+) -> Result<&DistributedResearchCoordinator, ClusterOpError> {
     guard.as_ref().ok_or_else(|| {
-        lab_err(LabError::DistributedResearch {
+        ClusterOpError::Lab(LabError::DistributedResearch {
             code: DistributedResearchErrorCode::CoordinatorUnavailable,
             detail: "Lab was not opened from a distributed research config".into(),
         })
@@ -40,9 +67,9 @@ fn require_coordinator(
 
 fn require_coordinator_mut(
     guard: &mut Option<DistributedResearchCoordinator>,
-) -> PyResult<&mut DistributedResearchCoordinator> {
+) -> Result<&mut DistributedResearchCoordinator, ClusterOpError> {
     guard.as_mut().ok_or_else(|| {
-        lab_err(LabError::DistributedResearch {
+        ClusterOpError::Lab(LabError::DistributedResearch {
             code: DistributedResearchErrorCode::CoordinatorUnavailable,
             detail: "Lab was not opened from a distributed research config".into(),
         })
@@ -53,6 +80,43 @@ fn require_coordinator_mut(
 #[pyclass(name = "ClusterNS")]
 pub struct PyClusterNS {
     pub(crate) lab: Py<PyLab>,
+}
+
+impl PyClusterNS {
+    fn with_coordinator<T, F>(&self, py: Python<'_>, op: F) -> PyResult<T>
+    where
+        T: Send,
+        F: FnOnce(&DistributedResearchCoordinator) -> Result<T, LabError> + Send,
+    {
+        let (inner, distributed) = {
+            let lab_ref = self.lab.borrow(py);
+            (Arc::clone(&lab_ref.inner), Arc::clone(&lab_ref.distributed))
+        };
+        py.detach(move || {
+            let _lab = checked_lab_detached(&inner)?;
+            let distributed = lock_distributed(&distributed)?;
+            op(require_coordinator(&distributed)?).map_err(ClusterOpError::Lab)
+        })
+        .map_err(ClusterOpError::into_py_err)
+    }
+
+    fn with_coordinator_mut<T, F>(&self, py: Python<'_>, op: F) -> PyResult<T>
+    where
+        T: Send,
+        F: FnOnce(&mut AlfarsLab, &mut DistributedResearchCoordinator) -> Result<T, LabError>
+            + Send,
+    {
+        let (inner, distributed) = {
+            let lab_ref = self.lab.borrow(py);
+            (Arc::clone(&lab_ref.inner), Arc::clone(&lab_ref.distributed))
+        };
+        py.detach(move || {
+            let mut lab = checked_lab_detached(&inner)?;
+            let mut distributed = lock_distributed(&distributed)?;
+            op(&mut lab, require_coordinator_mut(&mut distributed)?).map_err(ClusterOpError::Lab)
+        })
+        .map_err(ClusterOpError::into_py_err)
+    }
 }
 
 #[pymethods]
@@ -68,12 +132,11 @@ impl PyClusterNS {
         if dataset.trim().is_empty() {
             return Err(PyValueError::new_err("dataset must be non-empty"));
         }
-        let lab_ref = self.lab.borrow(py);
-        let mut lab = checked_lab(&lab_ref.inner)?;
-        let mut distributed = lock_distributed(&lab_ref.distributed)?;
-        let (snapshot, scope, instruments) = require_coordinator_mut(&mut distributed)?
-            .create_mining_snapshot(&mut lab, dataset, &profile.inner, &limits.inner)
-            .map_err(lab_err)?;
+        let dataset = dataset.to_string();
+        let (snapshot, scope, instruments) =
+            self.with_coordinator_mut(py, move |lab, coordinator| {
+                coordinator.create_mining_snapshot(lab, &dataset, &profile.inner, &limits.inner)
+            })?;
         Ok((
             snapshot.as_str().to_string(),
             scope.as_str().to_string(),
@@ -83,103 +146,110 @@ impl PyClusterNS {
 
     /// Start the distributed research coordinator HTTP listener and return its bound endpoint.
     fn start(&self, py: Python<'_>) -> PyResult<String> {
-        let lab_ref = self.lab.borrow(py);
-        let mut server = lab_ref
-            .research_server
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("research server lock poisoned"))?;
-        if server.is_some() {
-            let _lab = checked_lab(&lab_ref.inner)?;
-            let distributed = lock_distributed(&lab_ref.distributed)?;
-            return require_coordinator(&distributed)?
-                .research_coordinator_endpoint()
-                .map_err(lab_err);
-        }
-        let (endpoint, listener) = {
-            let mut lab = checked_lab(&lab_ref.inner)?;
-            let mut distributed = lock_distributed(&lab_ref.distributed)?;
-            let coordinator = require_coordinator_mut(&mut distributed)?;
-            let endpoint = coordinator
-                .start_research_coordinator(&mut lab)
-                .map_err(lab_err)?;
-            let listener = coordinator.research_listener_clone().map_err(lab_err)?;
-            (endpoint, listener)
-        };
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_lab = Arc::clone(&lab_ref.inner);
-        let thread_distributed = Arc::clone(&lab_ref.distributed);
-        let thread_stop = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || {
-            alfars_distributed::serve_research_listener(
-                thread_lab,
-                thread_distributed,
-                listener,
-                thread_stop,
+        let (inner, distributed, research_server) = {
+            let lab_ref = self.lab.borrow(py);
+            (
+                Arc::clone(&lab_ref.inner),
+                Arc::clone(&lab_ref.distributed),
+                Arc::clone(&lab_ref.research_server),
             )
-        });
-        *server = Some(ResearchServer { stop, thread });
-        Ok(endpoint)
+        };
+        py.detach(move || -> Result<String, ClusterOpError> {
+            let mut server = research_server
+                .lock()
+                .map_err(|_| ClusterOpError::Runtime("research server lock poisoned"))?;
+            if let Some(handle) = server.as_ref() {
+                let _lab = checked_lab_detached(&inner)?;
+                let distributed = lock_distributed(&distributed)?;
+                let _ = require_coordinator(&distributed)?;
+                return Ok(handle.endpoint().to_string());
+            }
+            let listener = {
+                let mut lab = checked_lab_detached(&inner)?;
+                let mut distributed = lock_distributed(&distributed)?;
+                let coordinator = require_coordinator_mut(&mut distributed)?;
+                let _ = coordinator
+                    .start_research_coordinator(&mut lab)
+                    .map_err(ClusterOpError::Lab)?;
+                coordinator
+                    .research_listener_clone()
+                    .map_err(ClusterOpError::Lab)?
+            };
+            let handle = match CoordinatorServerHandle::spawn(
+                Arc::clone(&inner),
+                Arc::clone(&distributed),
+                listener,
+                Arc::new(AtomicBool::new(false)),
+            ) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    if let Ok(mut guard) = distributed.lock()
+                        && let Some(coordinator) = guard.as_mut()
+                    {
+                        let _ = coordinator.stop_research_coordinator();
+                    }
+                    return Err(ClusterOpError::Lab(error));
+                }
+            };
+            let endpoint = handle.endpoint().to_string();
+            *server = Some(handle);
+            Ok(endpoint)
+        })
+        .map_err(ClusterOpError::into_py_err)
     }
 
     /// Stop the distributed research coordinator HTTP listener and join its server thread.
     fn stop(&self, py: Python<'_>) -> PyResult<()> {
-        let lab_ref = self.lab.borrow(py);
-        {
-            let _lab = checked_lab(&lab_ref.inner)?;
-            let mut distributed = lock_distributed(&lab_ref.distributed)?;
-            require_coordinator_mut(&mut distributed)?
-                .stop_research_coordinator()
-                .map_err(lab_err)?;
-        }
-        if let Some(server) = lab_ref
-            .research_server
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("research server lock poisoned"))?
-            .take()
-        {
-            server.stop.store(true, Ordering::Release);
-            server
-                .thread
-                .join()
-                .map_err(|_| PyRuntimeError::new_err("research coordinator thread panicked"))?
-                .map_err(lab_err)?;
-        }
-        Ok(())
+        let (inner, distributed, research_server) = {
+            let lab_ref = self.lab.borrow(py);
+            (
+                Arc::clone(&lab_ref.inner),
+                Arc::clone(&lab_ref.distributed),
+                Arc::clone(&lab_ref.research_server),
+            )
+        };
+        py.detach(move || -> Result<(), ClusterOpError> {
+            {
+                let _lab = checked_lab_detached(&inner)?;
+                let mut distributed = lock_distributed(&distributed)?;
+                require_coordinator_mut(&mut distributed)?
+                    .stop_research_coordinator()
+                    .map_err(ClusterOpError::Lab)?;
+            }
+            let handle = research_server
+                .lock()
+                .map_err(|_| ClusterOpError::Runtime("research server lock poisoned"))?
+                .take();
+            if let Some(handle) = handle {
+                handle.stop_and_join().map_err(ClusterOpError::Lab)?;
+            }
+            Ok(())
+        })
+        .map_err(ClusterOpError::into_py_err)
     }
 
     /// Register a new content-addressed distributed mining wave from ``spec``.
     fn create(&self, py: Python<'_>, spec: PyMiningWaveSpec) -> PyResult<PyMiningWave> {
-        let lab_ref = self.lab.borrow(py);
-        let mut lab = checked_lab(&lab_ref.inner)?;
-        let mut distributed = lock_distributed(&lab_ref.distributed)?;
-        require_coordinator_mut(&mut distributed)?
-            .create_mining_wave(&mut lab, &spec.inner)
-            .map(|inner| PyMiningWave { inner })
-            .map_err(lab_err)
+        self.with_coordinator_mut(py, move |lab, coordinator| {
+            coordinator.create_mining_wave(lab, &spec.inner)
+        })
+        .map(|inner| PyMiningWave { inner })
     }
 
     /// Fetch the current durable state snapshot for ``wave_id``.
     fn wave(&self, py: Python<'_>, wave_id: String) -> PyResult<PyMiningWave> {
         let id = MiningWaveId::parse(wave_id).map_err(lab_err)?;
-        let lab_ref = self.lab.borrow(py);
-        let _lab = checked_lab(&lab_ref.inner)?;
-        let distributed = lock_distributed(&lab_ref.distributed)?;
-        require_coordinator(&distributed)?
-            .mining_wave(&id)
+        self.with_coordinator(py, move |coordinator| coordinator.mining_wave(&id))
             .map(|inner| PyMiningWave { inner })
-            .map_err(lab_err)
     }
 
     /// Transition a draft mining wave into active worker discovery.
     fn start_discovery(&self, py: Python<'_>, wave_id: String) -> PyResult<PyMiningWave> {
         let id = MiningWaveId::parse(wave_id).map_err(lab_err)?;
-        let lab_ref = self.lab.borrow(py);
-        let mut lab = checked_lab(&lab_ref.inner)?;
-        let mut distributed = lock_distributed(&lab_ref.distributed)?;
-        require_coordinator_mut(&mut distributed)?
-            .start_mining_discovery(&mut lab, &id)
-            .map(|inner| PyMiningWave { inner })
-            .map_err(lab_err)
+        self.with_coordinator_mut(py, move |lab, coordinator| {
+            coordinator.start_mining_discovery(lab, &id)
+        })
+        .map(|inner| PyMiningWave { inner })
     }
 
     /// List up to ``maximum`` registered distributed research worker sessions.
@@ -190,54 +260,40 @@ impl PyClusterNS {
         maximum: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<PyResearchWorkerSession>> {
         let maximum = positive_usize_arg("maximum", maximum)?;
-        let lab_ref = self.lab.borrow(py);
-        let _lab = checked_lab(&lab_ref.inner)?;
-        let distributed = lock_distributed(&lab_ref.distributed)?;
-        require_coordinator(&distributed)?
-            .research_workers(maximum)
+        self.with_coordinator(py, move |coordinator| coordinator.research_workers(maximum))
             .map(|workers| {
                 workers
                     .into_iter()
                     .map(|inner| PyResearchWorkerSession { inner })
                     .collect()
             })
-            .map_err(lab_err)
     }
 
     /// Gracefully drain a registered worker and release its active leases.
     fn drain(&self, py: Python<'_>, worker_id: String) -> PyResult<PyResearchWorkerDrainReceipt> {
         let id = ResearchWorkerId::parse(worker_id).map_err(lab_err)?;
-        let lab_ref = self.lab.borrow(py);
-        let mut lab = checked_lab(&lab_ref.inner)?;
-        let mut distributed = lock_distributed(&lab_ref.distributed)?;
-        require_coordinator_mut(&mut distributed)?
-            .drain_research_worker(&mut lab, &id)
-            .map(|inner| PyResearchWorkerDrainReceipt { inner })
-            .map_err(lab_err)
+        self.with_coordinator_mut(py, move |lab, coordinator| {
+            coordinator.drain_research_worker(lab, &id)
+        })
+        .map(|inner| PyResearchWorkerDrainReceipt { inner })
     }
 
     /// Close worker discovery for ``wave_id`` and freeze completed candidate records.
     fn close_discovery(&self, py: Python<'_>, wave_id: String) -> PyResult<PyMiningWave> {
         let id = MiningWaveId::parse(wave_id).map_err(lab_err)?;
-        let lab_ref = self.lab.borrow(py);
-        let mut lab = checked_lab(&lab_ref.inner)?;
-        let mut distributed = lock_distributed(&lab_ref.distributed)?;
-        require_coordinator_mut(&mut distributed)?
-            .close_mining_discovery(&mut lab, &id)
-            .map(|inner| PyMiningWave { inner })
-            .map_err(lab_err)
+        self.with_coordinator_mut(py, move |lab, coordinator| {
+            coordinator.close_mining_discovery(lab, &id)
+        })
+        .map(|inner| PyMiningWave { inner })
     }
 
     /// Admit a closed discovery wave through factor-batch evaluation and warehouse governance.
     fn admit(&self, py: Python<'_>, wave_id: String) -> PyResult<PyFactorBatchReport> {
         let id = MiningWaveId::parse(wave_id).map_err(lab_err)?;
-        let lab_ref = self.lab.borrow(py);
-        let mut lab = checked_lab(&lab_ref.inner)?;
-        let mut distributed = lock_distributed(&lab_ref.distributed)?;
-        require_coordinator_mut(&mut distributed)?
-            .admit_mining_wave(&mut lab, &id)
-            .map(|inner| PyFactorBatchReport { inner })
-            .map_err(lab_err)
+        self.with_coordinator_mut(py, move |lab, coordinator| {
+            coordinator.admit_mining_wave(lab, &id)
+        })
+        .map(|inner| PyFactorBatchReport { inner })
     }
 
     fn __repr__(&self) -> &'static str {

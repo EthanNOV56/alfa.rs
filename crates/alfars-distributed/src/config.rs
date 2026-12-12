@@ -302,7 +302,7 @@ pub(crate) struct ResearchWorkerCredentialAdmission {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DistributedResearchLaunchConfig {
+pub(crate) struct DistributedResearchLaunchConfig {
     pub(crate) format_version: u16,
     pub(crate) listen: String,
     pub(crate) journal_schema: String,
@@ -504,7 +504,7 @@ impl DistributedResearchLaunchConfig {
     }
 }
 
-pub fn load_distributed_research_config(
+pub(crate) fn load_distributed_research_config(
     path: &Path,
 ) -> Result<Option<DistributedResearchLaunchConfig>, LabError> {
     let text = read_toml_file_bounded(path, "distributed config")?;

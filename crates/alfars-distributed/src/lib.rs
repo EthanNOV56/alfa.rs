@@ -36,10 +36,9 @@ pub use alfars_contracts::domain_ids::distributed::{
     DistributedResearchErrorCode, MiningWaveId, MiningWaveSpecId, ResearchWorkerId,
     ResearchWorkerSessionId,
 };
-pub use config::{DistributedResearchLaunchConfig, load_distributed_research_config};
 pub use coordinator::DistributedResearchCoordinator;
-pub use http::serve_research_listener;
-pub use runtime::{from_distributed_config, run_research_coordinator_until};
+pub use http::CoordinatorServerHandle;
+pub use runtime::{open_distributed_coordinator_from_toml, run_research_coordinator_until};
 pub use types::{
     DistributedTaskLimits, MiningWave, MiningWaveSpec, MiningWaveState, ResearchWorkerArchitecture,
     ResearchWorkerBuild, ResearchWorkerCapability, ResearchWorkerCompute,

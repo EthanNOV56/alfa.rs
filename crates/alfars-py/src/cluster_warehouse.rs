@@ -278,18 +278,11 @@ impl PyMiningWaveSpec {
         discovery_requests: Vec<PyMineConfig>,
         limits: PyDistributedTaskLimits,
     ) -> PyResult<Self> {
-        let scope =
-            alfars_contracts::domain_ids::expr::FactorResearchScopeId::parse(research_scope_id)
-                .map_err(|error| {
-                    PyValueError::new_err(format!("invalid research scope: {error:?}"))
-                })?;
-        let snapshot = alfars_data::legacy::research::MiningDataSnapshotId::parse(data_snapshot_id)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        alfars_distributed::MiningWaveSpec::new(
+        alfars_distributed::MiningWaveSpec::from_raw_ids(
             research_namespace,
             profile.inner,
-            scope,
-            snapshot,
+            research_scope_id,
+            data_snapshot_id,
             discovery_requests
                 .into_iter()
                 .map(|request| request.inner)
@@ -360,17 +353,6 @@ pub struct PyMiningWave {
     pub(super) inner: alfars_distributed::MiningWave,
 }
 
-pub(super) fn wave_state(value: alfars_distributed::MiningWaveState) -> &'static str {
-    match value {
-        alfars_distributed::MiningWaveState::Draft => "draft",
-        alfars_distributed::MiningWaveState::Discovering => "discovering",
-        alfars_distributed::MiningWaveState::DiscoveryClosed => "discovery_closed",
-        alfars_distributed::MiningWaveState::Admitting => "admitting",
-        alfars_distributed::MiningWaveState::Published => "published",
-        alfars_distributed::MiningWaveState::Aborted => "aborted",
-    }
-}
-
 #[pymethods]
 impl PyMiningWave {
     #[getter]
@@ -391,7 +373,7 @@ impl PyMiningWave {
     }
     #[getter]
     fn state(&self) -> &'static str {
-        wave_state(self.inner.state)
+        self.inner.state.as_str()
     }
     #[getter]
     fn coordinator_generation(&self) -> u64 {
@@ -425,7 +407,7 @@ impl PyMiningWave {
     fn terminal_error(&self) -> Option<String> {
         self.inner
             .terminal_error
-            .map(|value| format!("{value:?}").to_ascii_lowercase())
+            .map(|value| value.as_str().to_string())
     }
     #[getter]
     fn warehouse_batch_id(&self) -> Option<String> {
@@ -448,7 +430,7 @@ impl PyMiningWave {
             "MiningWave(id={:?}, sequence={}, state={:?}, completed_tasks={}/{})",
             self.inner.id.as_str(),
             self.inner.sequence,
-            wave_state(self.inner.state),
+            self.inner.state.as_str(),
             self.inner.discovery_completed_task_count,
             self.inner.discovery_task_count,
         )
@@ -460,14 +442,6 @@ impl PyMiningWave {
 #[derive(Clone)]
 pub struct PyResearchWorkerSession {
     pub(super) inner: alfars_distributed::ResearchWorkerSession,
-}
-
-pub(super) fn worker_state(value: alfars_distributed::ResearchWorkerState) -> &'static str {
-    match value {
-        alfars_distributed::ResearchWorkerState::Active => "active",
-        alfars_distributed::ResearchWorkerState::Draining => "draining",
-        alfars_distributed::ResearchWorkerState::Offline => "offline",
-    }
 }
 
 #[pymethods]
@@ -494,7 +468,7 @@ impl PyResearchWorkerSession {
     }
     #[getter]
     fn state(&self) -> &'static str {
-        worker_state(self.inner.state)
+        self.inner.state.as_str()
     }
     #[getter]
     fn code_git_hash(&self) -> String {
@@ -518,14 +492,11 @@ impl PyResearchWorkerSession {
     }
     #[getter]
     fn operating_system(&self) -> &'static str {
-        match self.inner.platform.operating_system {
-            alfars_distributed::ResearchWorkerOperatingSystem::Linux => "linux",
-            alfars_distributed::ResearchWorkerOperatingSystem::Windows => "windows",
-        }
+        self.inner.platform.operating_system.as_str()
     }
     #[getter]
     fn architecture(&self) -> &'static str {
-        "x86_64"
+        self.inner.platform.architecture.as_str()
     }
     #[getter]
     fn pointer_width(&self) -> u8 {
@@ -533,14 +504,14 @@ impl PyResearchWorkerSession {
     }
     #[getter]
     fn compute(&self) -> &'static str {
-        "cpu"
+        self.inner.platform.compute.as_str()
     }
     #[getter]
     fn capabilities(&self) -> Vec<String> {
         self.inner
             .capabilities
             .iter()
-            .map(|_| "cpu_mine_data_cache_v1".to_string())
+            .map(|cap| cap.as_str().to_string())
             .collect()
     }
     #[getter]
@@ -553,7 +524,7 @@ impl PyResearchWorkerSession {
             "ResearchWorkerSession(worker_id={:?}, node_name={:?}, state={:?}, coordinator_generation={})",
             self.inner.worker_id.as_str(),
             self.inner.node_name,
-            worker_state(self.inner.state),
+            self.inner.state.as_str(),
             self.inner.coordinator_generation,
         )
     }
@@ -582,7 +553,7 @@ impl PyResearchWorkerDrainReceipt {
     }
     #[getter]
     fn state(&self) -> &'static str {
-        worker_state(self.inner.state)
+        self.inner.state.as_str()
     }
     #[getter]
     fn active_task_count(&self) -> usize {
@@ -601,7 +572,7 @@ impl PyResearchWorkerDrainReceipt {
         format!(
             "ResearchWorkerDrainReceipt(worker_id={:?}, state={:?}, active_tasks={}, released_tasks={})",
             self.inner.worker_id.as_str(),
-            worker_state(self.inner.state),
+            self.inner.state.as_str(),
             self.inner.active_task_count,
             self.inner.released_task_count,
         )

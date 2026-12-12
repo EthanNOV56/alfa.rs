@@ -14,37 +14,24 @@ use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
 use alfars_core::ids::StorageHandle;
 #[cfg(target_os = "linux")]
 use alfars_core::time::{Clock, SystemClock, Timestamp};
-use alfars_lab::legacy::factor_warehouse::FactorResearchProfile;
 #[cfg(target_os = "linux")]
-use alfars_lab::legacy::factor_warehouse::{LegacyLabWarehouseExt, load_factor_warehouse_config};
+use alfars_lab::legacy::factor_warehouse::{
+    FactorResearchProfile, LegacyLabWarehouseExt, load_factor_warehouse_config,
+};
 #[cfg(target_os = "linux")]
 use alfars_lab::legacy::task_graph::LegacyLabDataExt;
 use alfars_lab::{AlfarsLab, LabError};
 
-use crate::config::DistributedResearchLaunchConfig;
 #[cfg(target_os = "linux")]
+use crate::config::DistributedResearchLaunchConfig;
 use crate::config::load_distributed_research_config;
 use crate::coordinator::DistributedResearchCoordinator;
 use crate::error::distributed_error;
-
-#[cfg(not(target_os = "linux"))]
-pub fn from_distributed_config(
-    clock: Box<dyn alfars_core::time::Clock>,
-    launch: DistributedResearchLaunchConfig,
-    data_env: alfars_data::AssembledDataEnv,
-    factor_warehouse: alfars_warehouse::FactorWarehouseConfig,
-    profile: FactorResearchProfile,
-    audit: alfars_audit::AuditEngine,
-) -> Result<(AlfarsLab, DistributedResearchCoordinator), LabError> {
-    let _ = (clock, launch, data_env, factor_warehouse, profile, audit);
-    Err(distributed_error(
-        DistributedResearchErrorCode::UnsupportedCapability,
-        "research coordinator authority requires Linux",
-    ))
-}
+#[cfg(target_os = "linux")]
+use crate::http::CoordinatorServerHandle;
 
 #[cfg(target_os = "linux")]
-pub fn from_distributed_config(
+fn from_distributed_config(
     clock: Box<dyn Clock>,
     mut launch: DistributedResearchLaunchConfig,
     data_env: alfars_data::AssembledDataEnv,
@@ -88,6 +75,49 @@ pub fn from_distributed_config(
     Ok((lab, coordinator))
 }
 
+/// Loads `config_path` via bounded `O_NOFOLLOW` TOML parsing and opens
+/// `(AlfarsLab, DistributedResearchCoordinator)` when `[distributed_research]` is present.
+///
+/// Returns `Ok(None)` for valid `version = 1` shared configs without a
+/// `[distributed_research]` table so callers such as `AlfarsLab.from_config` can fall
+/// through to non-distributed lab initialization.
+pub fn open_distributed_coordinator_from_toml(
+    config_path: &Path,
+) -> Result<Option<(AlfarsLab, DistributedResearchCoordinator)>, LabError> {
+    let Some(launch) = load_distributed_research_config(config_path)? else {
+        return Ok(None);
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = launch;
+        return Err(distributed_error(
+            DistributedResearchErrorCode::UnsupportedCapability,
+            "research coordinator authority requires Linux",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let data_env = alfars_data::from_config(config_path).map_err(|error| {
+            distributed_error(
+                DistributedResearchErrorCode::InvalidRequest,
+                format!("coordinator Data startup failed: {error:?}"),
+            )
+        })?;
+        let (factor_warehouse, profile) =
+            load_factor_warehouse_config(config_path)?.ok_or_else(|| {
+                distributed_error(
+                    DistributedResearchErrorCode::InvalidRequest,
+                    "[distributed_research] requires [factor_warehouse] and its profile",
+                )
+            })?;
+        let clock: Box<dyn Clock> = Box::new(SystemClock::new());
+        let audit = AuditEngine::new(clock.as_ref(), SignerHandle::new(), StorageHandle::new(0));
+        let opened =
+            from_distributed_config(clock, launch, data_env, factor_warehouse, profile, audit)?;
+        Ok(Some(opened))
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn run_research_coordinator_until(
     config_path: &Path,
@@ -102,41 +132,40 @@ pub fn run_research_coordinator_until(
 
 /// Opens and serves the Linux single-authority research coordinator synchronously
 /// until `stop` transitions to `true` (or a fatal listener error occurs), then
-/// shuts down the coordinator cleanly.
+/// joins all active HTTP handler threads and shuts down the coordinator cleanly.
 #[cfg(target_os = "linux")]
 pub fn run_research_coordinator_until(
     config_path: &Path,
     stop: Arc<AtomicBool>,
 ) -> Result<(), LabError> {
-    let launch = load_distributed_research_config(config_path)?.ok_or_else(|| {
-        distributed_error(
+    let Some((mut lab, mut coordinator)) = open_distributed_coordinator_from_toml(config_path)?
+    else {
+        return Err(distributed_error(
             DistributedResearchErrorCode::InvalidRequest,
             "alfars-coordinator requires a [distributed_research] table",
-        )
-    })?;
-    let data_env = alfars_data::from_config(config_path).map_err(|error| {
-        distributed_error(
-            DistributedResearchErrorCode::InvalidRequest,
-            format!("coordinator Data startup failed: {error:?}"),
-        )
-    })?;
-    let (factor_warehouse, profile) =
-        load_factor_warehouse_config(config_path)?.ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "alfars-coordinator requires [factor_warehouse] and its profile",
-            )
-        })?;
-    let clock: Box<dyn Clock> = Box::new(SystemClock::new());
-    let audit = AuditEngine::new(clock.as_ref(), SignerHandle::new(), StorageHandle::new(0));
-    let (mut lab, mut coordinator) =
-        from_distributed_config(clock, launch, data_env, factor_warehouse, profile, audit)?;
+        ));
+    };
     coordinator.start_research_coordinator(&mut lab)?;
     let listener = coordinator.research_listener_clone()?;
     let lab = Arc::new(Mutex::new(lab));
     let distributed = Arc::new(Mutex::new(Some(coordinator)));
-    let serve_result =
-        crate::http::serve_research_listener(lab, Arc::clone(&distributed), listener, stop);
+    let handle = match CoordinatorServerHandle::spawn(
+        Arc::clone(&lab),
+        Arc::clone(&distributed),
+        listener,
+        stop,
+    ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            if let Ok(mut guard) = distributed.lock()
+                && let Some(coordinator) = guard.as_mut()
+            {
+                coordinator.force_close_listener();
+            }
+            return Err(error);
+        }
+    };
+    let serve_result = handle.wait_until_stopped();
     let mut guard = distributed.lock().map_err(|_| {
         distributed_error(
             DistributedResearchErrorCode::Internal,

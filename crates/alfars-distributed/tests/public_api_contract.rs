@@ -26,8 +26,10 @@ use alfars_distributed::coordination_audit::{
     replay_research_coordination,
 };
 use alfars_distributed::{
-    DistributedTaskLimits, MiningWaveSpec, load_distributed_research_config,
-    run_research_coordinator_until, serve_research_listener,
+    CoordinatorServerHandle, DistributedTaskLimits, MiningWaveSpec, MiningWaveState,
+    ResearchWorkerArchitecture, ResearchWorkerCapability, ResearchWorkerCompute,
+    ResearchWorkerOperatingSystem, ResearchWorkerState, open_distributed_coordinator_from_toml,
+    run_research_coordinator_until,
 };
 use alfars_lab::legacy::factor_warehouse::FactorResearchProfile;
 use alfars_lab::legacy::task_graph::records::{ChronologicalFold, FactorDateRange};
@@ -141,14 +143,14 @@ fn toml_path(path: &std::path::Path) -> String {
 }
 
 #[test]
-fn loopback_config_validation_and_bounded_toml_reads() {
+fn open_distributed_coordinator_from_toml_and_bounded_reads() {
     let dir = tempfile::tempdir().expect("tempdir");
 
     // 1. Valid version = 1 config without [distributed_research] returns Ok(None).
     let minimal = dir.path().join("minimal.toml");
     std::fs::write(&minimal, "version = 1\n[env]\n[data]\n").expect("write minimal");
     assert!(
-        load_distributed_research_config(&minimal)
+        open_distributed_coordinator_from_toml(&minimal)
             .expect("minimal config")
             .is_none()
     );
@@ -157,11 +159,15 @@ fn loopback_config_validation_and_bounded_toml_reads() {
     let bad_ver = dir.path().join("bad_ver.toml");
     std::fs::write(&bad_ver, "version = 2\n[env]\n[data]\n").expect("write bad_ver");
     assert_code(
-        load_distributed_research_config(&bad_ver).expect_err("bad version"),
+        open_distributed_coordinator_from_toml(&bad_ver)
+            .err()
+            .expect("bad version"),
         DistributedResearchErrorCode::UnsupportedVersion,
     );
 
-    // 3. Valid loopback [distributed_research] succeeds; non-loopback & duplicate credentials fail.
+    // 3. Valid loopback [distributed_research] advances past config validation (failing on
+    // incomplete [data]/[factor_warehouse] on Linux or UnsupportedCapability on non-Linux);
+    // non-loopback & duplicate credentials fail closed at config validation.
     let journal = dir.path().join("journal");
     let transfer = dir.path().join("transfer");
     let make_cfg = |listen: &str, roster: &str| {
@@ -212,17 +218,21 @@ allowed_binaries = [
         "c".repeat(64)
     );
     std::fs::write(&valid_path, make_cfg("127.0.0.1:0", &single_roster)).expect("write valid");
-    assert!(
-        load_distributed_research_config(&valid_path)
-            .expect("valid loopback config")
-            .is_some()
-    );
+    let err = open_distributed_coordinator_from_toml(&valid_path)
+        .err()
+        .expect("missing [data]/[factor_warehouse] details must fail closed");
+    #[cfg(target_os = "linux")]
+    assert_code(err, DistributedResearchErrorCode::InvalidRequest);
+    #[cfg(not(target_os = "linux"))]
+    assert_code(err, DistributedResearchErrorCode::UnsupportedCapability);
 
     let non_loopback = dir.path().join("non_loopback.toml");
     std::fs::write(&non_loopback, make_cfg("0.0.0.0:8080", &single_roster))
         .expect("write non-loopback");
     assert_code(
-        load_distributed_research_config(&non_loopback).expect_err("non-loopback rejected"),
+        open_distributed_coordinator_from_toml(&non_loopback)
+            .err()
+            .expect("non-loopback rejected"),
         DistributedResearchErrorCode::InvalidRequest,
     );
 
@@ -234,7 +244,9 @@ allowed_binaries = [
     );
     std::fs::write(&dup_cred, make_cfg("127.0.0.1:0", &dup_roster)).expect("write dup_cred");
     assert_code(
-        load_distributed_research_config(&dup_cred).expect_err("duplicate digest rejected"),
+        open_distributed_coordinator_from_toml(&dup_cred)
+            .err()
+            .expect("duplicate digest rejected"),
         DistributedResearchErrorCode::InvalidRequest,
     );
 
@@ -242,7 +254,9 @@ allowed_binaries = [
     let huge = dir.path().join("huge.toml");
     std::fs::write(&huge, vec![b' '; 1_048_577]).expect("write huge");
     assert_code(
-        load_distributed_research_config(&huge).expect_err("oversize rejected"),
+        open_distributed_coordinator_from_toml(&huge)
+            .err()
+            .expect("oversize rejected"),
         DistributedResearchErrorCode::ResourceLimit,
     );
 
@@ -252,7 +266,9 @@ allowed_binaries = [
         let link = dir.path().join("link.toml");
         std::os::unix::fs::symlink(&valid_path, &link).expect("symlink");
         assert_code(
-            load_distributed_research_config(&link).expect_err("symlink rejected"),
+            open_distributed_coordinator_from_toml(&link)
+                .err()
+                .expect("symlink rejected"),
             DistributedResearchErrorCode::InvalidRequest,
         );
     }
@@ -365,18 +381,55 @@ fn mining_wave_spec_validation_and_deterministic_identity() {
     );
 
     // Mixed universe across folds rejected.
-    let mut mixed = requests;
+    let mut mixed = requests.clone();
     mixed[1].universe.push(99);
     assert_code(
         MiningWaveSpec::new(
             "synthetic-ns".into(),
-            profile,
+            profile.clone(),
             scope_id,
             snap_id,
             mixed,
-            limits,
+            limits.clone(),
         )
         .expect_err("mixed universe"),
+        DistributedResearchErrorCode::InvalidRequest,
+    );
+
+    let spec_raw = MiningWaveSpec::from_raw_ids(
+        "synthetic-ns".into(),
+        profile.clone(),
+        "1".repeat(64),
+        "2".repeat(64),
+        requests.clone(),
+        limits.clone(),
+    )
+    .expect("from_raw_ids valid spec");
+    assert_eq!(spec_a.spec_id, spec_raw.spec_id);
+
+    // Invalid raw research_scope_id and data_snapshot_id fail closed with InvalidRequest.
+    assert_code(
+        MiningWaveSpec::from_raw_ids(
+            "synthetic-ns".into(),
+            profile.clone(),
+            "UPPERCASE_INVALID",
+            "2".repeat(64),
+            requests.clone(),
+            limits.clone(),
+        )
+        .expect_err("invalid raw scope rejected"),
+        DistributedResearchErrorCode::InvalidRequest,
+    );
+    assert_code(
+        MiningWaveSpec::from_raw_ids(
+            "synthetic-ns".into(),
+            profile.clone(),
+            "1".repeat(64),
+            "short_snapshot",
+            requests.clone(),
+            limits.clone(),
+        )
+        .expect_err("invalid raw snapshot rejected"),
         DistributedResearchErrorCode::InvalidRequest,
     );
 
@@ -386,6 +439,92 @@ fn mining_wave_spec_validation_and_deterministic_identity() {
     assert_code(
         tampered.validate().expect_err("tampered spec_id"),
         DistributedResearchErrorCode::InvalidRequest,
+    );
+}
+
+#[test]
+fn exhaustive_enum_as_str_matches_serde_json_wire_values() {
+    fn assert_wire<
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    >(
+        value: T,
+        as_str: &str,
+    ) {
+        let encoded = serde_json::to_string(&value).expect("serialize enum");
+        assert_eq!(encoded, format!("\"{as_str}\""));
+        let decoded: T = serde_json::from_str(&encoded).expect("deserialize enum");
+        assert_eq!(decoded, value);
+    }
+
+    for code in [
+        DistributedResearchErrorCode::InvalidRequest,
+        DistributedResearchErrorCode::UnsupportedVersion,
+        DistributedResearchErrorCode::UnsupportedCapability,
+        DistributedResearchErrorCode::AuthenticationFailed,
+        DistributedResearchErrorCode::ScopeMismatch,
+        DistributedResearchErrorCode::NotFound,
+        DistributedResearchErrorCode::Integrity,
+        DistributedResearchErrorCode::ResourceLimit,
+        DistributedResearchErrorCode::AuthorityBusy,
+        DistributedResearchErrorCode::AuthorityBindingMismatch,
+        DistributedResearchErrorCode::CoordinatorUnavailable,
+        DistributedResearchErrorCode::LeaseExpired,
+        DistributedResearchErrorCode::StaleSession,
+        DistributedResearchErrorCode::StaleGeneration,
+        DistributedResearchErrorCode::StaleFence,
+        DistributedResearchErrorCode::InvalidResult,
+        DistributedResearchErrorCode::NondeterministicResult,
+        DistributedResearchErrorCode::Conflict,
+        DistributedResearchErrorCode::Internal,
+    ] {
+        assert_wire(code, code.as_str());
+    }
+    assert_eq!(
+        DistributedResearchErrorCode::NondeterministicResult.as_str(),
+        "nondeterministic_result"
+    );
+    assert_eq!(
+        DistributedResearchErrorCode::AuthorityBusy.as_str(),
+        "authority_busy"
+    );
+
+    for state in [
+        MiningWaveState::Draft,
+        MiningWaveState::Discovering,
+        MiningWaveState::DiscoveryClosed,
+        MiningWaveState::Admitting,
+        MiningWaveState::Published,
+        MiningWaveState::Aborted,
+    ] {
+        assert_wire(state, state.as_str());
+    }
+
+    for state in [
+        ResearchWorkerState::Active,
+        ResearchWorkerState::Draining,
+        ResearchWorkerState::Offline,
+    ] {
+        assert_wire(state, state.as_str());
+    }
+
+    for os in [
+        ResearchWorkerOperatingSystem::Linux,
+        ResearchWorkerOperatingSystem::Windows,
+    ] {
+        assert_wire(os, os.as_str());
+    }
+
+    assert_wire(
+        ResearchWorkerArchitecture::X86_64,
+        ResearchWorkerArchitecture::X86_64.as_str(),
+    );
+    assert_wire(
+        ResearchWorkerCompute::Cpu,
+        ResearchWorkerCompute::Cpu.as_str(),
+    );
+    assert_wire(
+        ResearchWorkerCapability::CpuMineDataCacheV1,
+        ResearchWorkerCapability::CpuMineDataCacheV1.as_str(),
     );
 }
 
@@ -496,26 +635,28 @@ fn coordination_audit_replay_enforces_monotonicity_authority_and_uniqueness() {
 }
 
 #[test]
-fn loopback_http_security_and_clean_shutdown_contract() {
-    let clock = FrozenClock::new(Timestamp::from_micros(1));
-    let audit = AuditEngine::new(&clock, SignerHandle::new(), StorageHandle::new(1));
-    let lab = AlfarsLab::new(
-        Box::new(clock),
-        PersistenceStore::new(StorageHandle::new(1), "contract-http".into()),
-        audit,
-    );
+fn coordinator_server_handle_security_stop_and_drop_teardown_contract() {
+    fn dummy_lab() -> AlfarsLab {
+        let clock = FrozenClock::new(Timestamp::from_micros(1));
+        let audit = AuditEngine::new(&clock, SignerHandle::new(), StorageHandle::new(1));
+        AlfarsLab::new(
+            Box::new(clock),
+            PersistenceStore::new(StorageHandle::new(1), "contract-http".into()),
+            audit,
+        )
+    }
+
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let addr = listener.local_addr().expect("local_addr");
     let stop = Arc::new(AtomicBool::new(false));
-    let server_stop = Arc::clone(&stop);
-    let server = std::thread::spawn(move || {
-        serve_research_listener(
-            Arc::new(Mutex::new(lab)),
-            Arc::new(Mutex::new(None)),
-            listener,
-            server_stop,
-        )
-    });
+    let handle = CoordinatorServerHandle::spawn(
+        Arc::new(Mutex::new(dummy_lab())),
+        Arc::new(Mutex::new(None)),
+        listener,
+        Arc::clone(&stop),
+    )
+    .expect("spawn coordinator server handle");
+    assert_eq!(handle.endpoint(), addr.to_string());
 
     // Unknown POST route rejected 404 before reading 16 MiB body.
     let token = "A".repeat(43);
@@ -557,14 +698,42 @@ fn loopback_http_security_and_clean_shutdown_contract() {
         assert!(resp.contains("Connection: close\r\n"), "{resp}");
     }
 
-    // Stop flag cleanly terminates accept loop and joins handler pool.
+    // stop_and_join cleanly signals stop, terminates accept loop, and joins handler pool.
     let t0 = Instant::now();
-    stop.store(true, Ordering::Release);
-    server
-        .join()
-        .expect("server thread joined")
-        .expect("clean stop");
+    handle.stop_and_join().expect("clean stop_and_join");
+    assert!(stop.load(Ordering::Acquire));
     assert!(t0.elapsed() < StdDuration::from_secs(2));
+    assert!(TcpStream::connect(addr).is_err());
+
+    // Dropping CoordinatorServerHandle without calling stop_and_join must also stop & join cleanly.
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind loopback 2");
+    let addr2 = listener2.local_addr().expect("local_addr 2");
+    let stop2 = Arc::new(AtomicBool::new(false));
+    {
+        let handle2 = CoordinatorServerHandle::spawn(
+            Arc::new(Mutex::new(dummy_lab())),
+            Arc::new(Mutex::new(None)),
+            listener2,
+            Arc::clone(&stop2),
+        )
+        .expect("spawn coordinator server handle 2");
+        assert_eq!(handle2.endpoint(), addr2.to_string());
+        let mut client = TcpStream::connect(addr2).expect("connect 2");
+        client
+            .set_read_timeout(Some(StdDuration::from_secs(2)))
+            .expect("timeout 2");
+        let req = format!(
+            "POST /v1/nonexistent HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nContent-Type: application/json\r\nHost: {addr2}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).expect("write 2");
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).expect("read 2");
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found\r\n"), "{resp}");
+        assert!(!stop2.load(Ordering::Acquire));
+        // Drop handle2 at end of scope without calling stop_and_join().
+    }
+    assert!(stop2.load(Ordering::Acquire));
+    assert!(TcpStream::connect(addr2).is_err());
 
     // run_research_coordinator_until rejects missing config cleanly.
     let dir = tempfile::tempdir().expect("tempdir");

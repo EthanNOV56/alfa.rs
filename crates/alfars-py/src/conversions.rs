@@ -113,33 +113,6 @@ pub(super) fn disposition_from_str(s: &str) -> PyResult<ErrorDisposition> {
     }
 }
 
-pub(super) fn distributed_error_code(
-    code: alfars_lab::DistributedResearchErrorCode,
-) -> &'static str {
-    use alfars_lab::DistributedResearchErrorCode as Code;
-    match code {
-        Code::InvalidRequest => "invalid_request",
-        Code::UnsupportedVersion => "unsupported_version",
-        Code::UnsupportedCapability => "unsupported_capability",
-        Code::AuthenticationFailed => "authentication_failed",
-        Code::ScopeMismatch => "scope_mismatch",
-        Code::NotFound => "not_found",
-        Code::Integrity => "integrity",
-        Code::ResourceLimit => "resource_limit",
-        Code::AuthorityBusy => "authority_busy",
-        Code::AuthorityBindingMismatch => "authority_binding_mismatch",
-        Code::CoordinatorUnavailable => "coordinator_unavailable",
-        Code::LeaseExpired => "lease_expired",
-        Code::StaleSession => "stale_session",
-        Code::StaleGeneration => "stale_generation",
-        Code::StaleFence => "stale_fence",
-        Code::InvalidResult => "invalid_result",
-        Code::NondeterministicResult => "nondeterministic_result",
-        Code::Conflict => "conflict",
-        Code::Internal => "internal",
-    }
-}
-
 pub(super) fn distributed_py_err(
     code: alfars_lab::DistributedResearchErrorCode,
     detail: String,
@@ -166,14 +139,9 @@ pub(super) fn distributed_py_err(
         | Code::Conflict
         | Code::Internal => PyRuntimeError::new_err(detail),
     };
-    Python::attach(|py| {
-        match error
-            .value(py)
-            .setattr("code", distributed_error_code(code))
-        {
-            Ok(()) => error,
-            Err(attribute_error) => attribute_error,
-        }
+    Python::attach(|py| match error.value(py).setattr("code", code.as_str()) {
+        Ok(()) => error,
+        Err(attribute_error) => attribute_error,
     })
 }
 
