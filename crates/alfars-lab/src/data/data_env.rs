@@ -321,15 +321,17 @@ pub fn materialize_dataset_columns_on_demand(
             required_columns.to_vec()
         }
     } else {
-        required_columns
-            .iter()
-            .filter(|col| {
-                !env.pool
-                    .missing_dates_for_columns(&handle, &[(*col).clone()], &expected_dates)
-                    .is_empty()
-            })
-            .cloned()
-            .collect()
+        let mut missing = Vec::new();
+        for col in required_columns {
+            let missing_for_col = env
+                .pool
+                .missing_dates_for_columns(&handle, std::slice::from_ref(col), &expected_dates)
+                .map_err(|e| LabError::Internal(format!("pool missing_dates failed: {e}")))?;
+            if !missing_for_col.is_empty() {
+                missing.push(col.clone());
+            }
+        }
+        missing
     };
     if missing_cols.is_empty() && has_version {
         return Ok(());
@@ -344,6 +346,7 @@ pub fn materialize_dataset_columns_on_demand(
     } else {
         env.pool
             .missing_dates_for_columns(&handle, &cols_to_sync, &expected_dates)
+            .map_err(|e| LabError::Internal(format!("pool missing_dates failed: {e}")))?
     };
     let started_unmaterialized = !has_version;
     let mut workers = crate::parallel::Workers::resolve(max_threads, true)?;
@@ -431,7 +434,7 @@ pub fn materialize_dataset_columns_on_demand(
         }
         Err(error) => {
             if started_unmaterialized && env.env.archive.try_current_version(&handle).is_some() {
-                env.pool.clear_rows(&handle);
+                let _ = env.pool.clear_rows(&handle);
                 let _ = env.env.archive.discard_dataset_versions(&handle);
             }
             Err(error)

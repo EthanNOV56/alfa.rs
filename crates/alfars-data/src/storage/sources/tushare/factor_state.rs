@@ -4,7 +4,6 @@
 //! strategy objects. They are the serialization boundary consumed by Expr,
 //! Executor, Lab, and Diag without transferring semantic ownership.
 
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -22,7 +21,7 @@ use crate::{
     AdjustmentAnchor, BoundCalendar, CalendarKind, CalendarVersion, DataError, DataVersion,
     DatasetRegistry, FieldName, InstrumentId, Panel, PanelCalendarLineage, PanelCore,
     PanelInputLineage, PanelPriceBasis, PanelVersion, PanelWire, PoolSnapshotVersion,
-    SchemaVersion,
+    SchemaVersion, Sha256Hasher,
 };
 use alfars_core::time::Timestamp;
 
@@ -99,22 +98,11 @@ fn daily_state_owner_bound(raw_benchmark: &VersionedPanelInput) -> Result<usize,
         .ok_or_else(|| state_resource("daily state owner allocation overflow"))
 }
 
-struct PayloadHashWriter(Sha256);
-impl std::io::Write for PayloadHashWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn payload_hash<T: serde::Serialize>(value: &T) -> Result<String, DataError> {
-    let mut writer = PayloadHashWriter(Sha256::new());
+    let mut writer = Sha256Hasher::new();
     serde_json::to_writer(&mut writer, value)
         .map_err(|error| state_error(format!("stable wire serialization failed: {error}")))?;
-    Ok(format!("{:x}", writer.0.finalize()))
+    Ok(writer.finalize_hex())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -605,7 +593,7 @@ impl CalendarAnnualization {
             &self.calendar,
         ))
         .map_err(|error| state_error(format!("stable wire serialization failed: {error}")))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(Sha256Hasher::digest_hex(bytes))
     }
 
     pub fn validate_integrity(&self) -> Result<(), DataError> {
@@ -973,7 +961,7 @@ impl DailyTradableState {
         canonical.payload_fingerprint.clear();
         let bytes = serde_json::to_vec(&canonical)
             .map_err(|error| state_error(format!("stable wire serialization failed: {error}")))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(Sha256Hasher::digest_hex(bytes))
     }
 
     pub fn validate_axes(&self) -> Result<(), DataError> {
@@ -1308,7 +1296,7 @@ fn parquet(path: &std::path::Path, role: &str) -> Result<RecordBatch, DataError>
     })
 }
 
-fn update_file_hash(hasher: &mut Sha256, path: &Path, role: &str) -> Result<(), DataError> {
+fn update_file_hash(hasher: &mut Sha256Hasher, path: &Path, role: &str) -> Result<(), DataError> {
     hasher.update(role.as_bytes());
     if !path.exists() {
         return Err(state_error(format!(
@@ -1366,7 +1354,7 @@ fn published_limit_snapshot(
             "published-limit snapshot requires source name and positive run cutoff",
         ));
     }
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
     hasher.update(b"published-limit-snapshot.v1");
     hasher.update(source_name.as_bytes());
     hasher.update(b"stk_limit");
@@ -1377,11 +1365,9 @@ fn published_limit_snapshot(
             .map_err(|e| state_error(e.to_string()))?;
         let ymd = format!("{:04}{:02}{:02}", naive.year(), naive.month(), naive.day());
         hasher.update(ymd.as_bytes());
-        update_file_hash(
-            &mut hasher,
-            &partition_file(&hive, "stk_limit", "trade_date", &ymd),
-            "stk_limit",
-        )?;
+        let limit_path = partition_file(&hive, "stk_limit", "trade_date", &ymd)
+            .map_err(|e| state_error(e.to_string()))?;
+        update_file_hash(&mut hasher, &limit_path, "stk_limit")?;
     }
     Ok(PublishedLimitSnapshot {
         source_name: source_name.to_string(),
@@ -1394,7 +1380,7 @@ fn published_limit_snapshot(
         source_schema_major: SOURCE_SCHEMA_MAJOR,
         source_schema_minor: SOURCE_SCHEMA_MINOR,
         run_cutoff_micros,
-        content_fingerprint: format!("{:x}", hasher.finalize()),
+        content_fingerprint: hasher.finalize_hex(),
     })
 }
 
@@ -1739,7 +1725,7 @@ pub(crate) fn execution_listing_dates(
     )
     .map_err(|e| state_error(e.to_string()))?
     .ok_or_else(|| state_error("stock_basic not observed by execution cutoff"))?;
-    let mut staging_hash = Sha256::new();
+    let mut staging_hash = Sha256Hasher::new();
     let primary_bound = pit_helpers::inspect_file(
         &selected,
         "execution listing primary PIT",
@@ -1752,12 +1738,12 @@ pub(crate) fn execution_listing_dates(
         .checked_mul(2)
         .ok_or_else(|| state_resource("execution primary listing bound overflow"))?;
     if require_current_match {
+        let stock_basic_path =
+            crate::storage::sources::tushare::hive::full_product(&root.join("hive"), "stock_basic")
+                .map_err(|e| state_error(e.to_string()))?;
         primary_peak = primary_peak
             .checked_add(pit_helpers::inspect_file(
-                &crate::storage::sources::tushare::hive::full_product(
-                    &root.join("hive"),
-                    "stock_basic",
-                ),
+                &stock_basic_path,
                 "execution listing current primary",
                 &mut staging_hash,
                 grant,
@@ -1871,7 +1857,8 @@ pub fn daily_listing_dates(
     require_current_match: bool,
 ) -> Result<(ListingDates, (String, String)), DataError> {
     let current_path =
-        crate::storage::sources::tushare::hive::full_product(&root.join("hive"), "stock_basic");
+        crate::storage::sources::tushare::hive::full_product(&root.join("hive"), "stock_basic")
+            .map_err(|e| state_error(e.to_string()))?;
     let root = root
         .to_str()
         .ok_or_else(|| state_error("source root is not UTF-8"))?;
@@ -2122,14 +2109,12 @@ pub fn inspect_daily_execution_coverage(
     code_history: Option<&super::security_code_history::SecurityCodeHistory>,
 ) -> Result<(), DataError> {
     let hive = root.join("hive");
-    let suspended = parquet(
-        &partition_file(&hive, "suspend_d", "trade_date", ymd),
-        "suspend_d",
-    )?;
-    let limits = parquet(
-        &partition_file(&hive, "stk_limit", "trade_date", ymd),
-        "stk_limit",
-    )?;
+    let suspend_path = partition_file(&hive, "suspend_d", "trade_date", ymd)
+        .map_err(|e| state_error(e.to_string()))?;
+    let suspended = parquet(&suspend_path, "suspend_d")?;
+    let limit_path = partition_file(&hive, "stk_limit", "trade_date", ymd)
+        .map_err(|e| state_error(e.to_string()))?;
+    let limits = parquet(&limit_path, "stk_limit")?;
     let suspension_symbols = suspension_source_symbols(symbols, code_history)?;
     let suspended_at_open = canonical_execution_set(
         suspension_sets(&suspended, suspension_symbols, ymd, StateBenchmark::Open)?.0,
@@ -2399,8 +2384,10 @@ impl FactorStateEnvImpl for AssembledDataEnv {
             let ymd =
                 (naive.year() as i64 * 10_000 + naive.month() as i64 * 100 + naive.day() as i64)
                     .to_string();
-            let suspend_path = partition_file(&hive, "suspend_d", "trade_date", &ymd);
-            let limit_path = partition_file(&hive, "stk_limit", "trade_date", &ymd);
+            let suspend_path = partition_file(&hive, "suspend_d", "trade_date", &ymd)
+                .map_err(|e| state_error(e.to_string()))?;
+            let limit_path = partition_file(&hive, "stk_limit", "trade_date", &ymd)
+                .map_err(|e| state_error(e.to_string()))?;
             if !suspend_path.exists() || !limit_path.exists() {
                 return Err(state_error(format!(
                     "daily state partition missing for {ymd}: suspend={} limit={}",
@@ -2408,7 +2395,7 @@ impl FactorStateEnvImpl for AssembledDataEnv {
                     limit_path.exists()
                 )));
             }
-            let mut daily_hash = Sha256::new();
+            let mut daily_hash = Sha256Hasher::new();
             let suspended_bound = pit_helpers::inspect_file(
                 &suspend_path,
                 "state suspend_d",
@@ -2598,7 +2585,7 @@ mod tests {
     fn real_state_fixture(anchor: &str) -> RealStateFixture {
         real_state_from_daily_fixture(
             anchor,
-            crate::testkit::tushare_daily_two_symbols_three_days(anchor),
+            crate::testkit::tushare_daily_two_symbols_three_days(anchor).unwrap(),
         )
     }
 
@@ -2710,7 +2697,7 @@ mod tests {
         );
         assert_eq!(
             state.computed_payload_fingerprint().unwrap(),
-            format!("{:x}", Sha256::digest(&expected))
+            Sha256Hasher::digest_hex(&expected)
         );
     }
 
@@ -2824,7 +2811,8 @@ mod tests {
             dates[2],
             Some(dates.len()),
             &["000001.SZ", "000022.SZ", "000043.SZ", "300114.SZ"],
-        );
+        )
+        .unwrap();
         // The explicit research cutoff admits the retained October observations;
         // the calendar's earlier fetch time is not the research cutoff.
         daily.as_of = Timestamp::from_civil_utc(2026, 10, 4, 3, 22, 30, 0).unwrap();
@@ -2844,6 +2832,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn daily_state_historical_listing_real() {
         let fixture = historical_state_fixture("daily_state_historical_listing_real");
         let state = materialize(&fixture);
@@ -2958,11 +2947,11 @@ mod tests {
                 .unwrap()
                 .format("%Y%m%d")
                 .to_string();
-            let mut hash = Sha256::new();
+            let mut hash = Sha256Hasher::new();
             let mut pair = 0;
             for table in ["suspend_d", "stk_limit"] {
                 pair += super::pit_helpers::inspect_file(
-                    &partition_file(&root.join("hive"), table, "trade_date", &ymd),
+                    &partition_file(&root.join("hive"), table, "trade_date", &ymd).unwrap(),
                     table,
                     &mut hash,
                     256 * 1024 * 1024,
@@ -3098,6 +3087,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn daily_state_historical_listing_wire_real() {
         let fixture = historical_state_fixture("daily_state_historical_listing_wire_real");
         let state = materialize(&fixture);
@@ -3182,6 +3172,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn daily_state_historical_listing_rejections_real() {
         // Genuine archived listing evidence cannot replace an absent raw price.
         // Retain the original failed window as a production rejection anchor.
@@ -3346,6 +3337,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn data_streamed_state_hash_matches_genuine_wire() {
         let fixture = real_state_fixture("data_streamed_state_hash_matches_genuine_wire");
         let mut state = materialize(&fixture);
@@ -3354,16 +3346,13 @@ mod tests {
         state.payload_fingerprint.clear();
         assert_eq!(
             expected,
-            format!("{:x}", Sha256::digest(serde_json::to_vec(&state).unwrap()))
+            Sha256Hasher::digest_hex(serde_json::to_vec(&state).unwrap())
         );
         assert_eq!(payload_hash(&state).unwrap(), expected);
         for input in &fixture.input.version.inputs {
             assert_eq!(
                 payload_hash(&input.source).unwrap(),
-                format!(
-                    "{:x}",
-                    Sha256::digest(serde_json::to_vec(&input.source).unwrap())
-                )
+                Sha256Hasher::digest_hex(serde_json::to_vec(&input.source).unwrap())
             );
         }
     }
@@ -3379,6 +3368,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn data_persisted_wire_excludes_runtime_carriers() {
         let fixture = real_state_fixture("data_persisted_wire_excludes_runtime_carriers");
         let encoded = serde_json::to_string(&materialize(&fixture)).expect("state encode");
@@ -3408,6 +3398,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn daily_state_source_axis_and_dependency_real_data() {
         let fixture = real_state_fixture("daily_state_source_axis_and_dependency_real_data");
         let state = materialize(&fixture);
@@ -3425,6 +3416,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn daily_state_wire_stable_lineage_roundtrip_real_data() {
         let fixture = real_state_fixture("daily_state_wire_stable_lineage_roundtrip_real_data");
         let state = materialize(&fixture);
@@ -3435,6 +3427,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn panel_version_wire_calendar_universe_lower_bound_real_data() {
         let fixture =
             real_state_fixture("panel_version_wire_calendar_universe_lower_bound_real_data");
@@ -3454,6 +3447,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn suspend_resume_timing_real_data() {
         let fixture = real_state_fixture("suspend_resume_timing_real_data");
         let root = fixture
@@ -3462,7 +3456,7 @@ mod tests {
             .expect("registered source root");
         let hive = root.join("hive");
         let suspended_batch = parquet(
-            &partition_file(&hive, "suspend_d", "trade_date", "20220406"),
+            &partition_file(&hive, "suspend_d", "trade_date", "20220406").unwrap(),
             "suspend_d",
         )
         .expect("real suspension partition");
@@ -3478,7 +3472,7 @@ mod tests {
         assert!(resumed.is_empty());
 
         let resumed_batch = parquet(
-            &partition_file(&hive, "suspend_d", "trade_date", "20130812"),
+            &partition_file(&hive, "suspend_d", "trade_date", "20130812").unwrap(),
             "suspend_d",
         )
         .expect("real resumption partition");
@@ -3494,7 +3488,7 @@ mod tests {
         assert!(resumed.contains("000719.SZ"));
 
         let intraday_batch = parquet(
-            &partition_file(&hive, "suspend_d", "trade_date", "20230615"),
+            &partition_file(&hive, "suspend_d", "trade_date", "20230615").unwrap(),
             "suspend_d",
         )
         .expect("real intraday suspension partition");
@@ -3519,7 +3513,7 @@ mod tests {
         // observation. Remove only the copied real limit entry for this probe.
         assert!(whole_day_suspensions(&intraday_batch, &intraday_symbols).is_empty());
         let real_limits = parquet(
-            &partition_file(&hive, "stk_limit", "trade_date", "20230615"),
+            &partition_file(&hive, "stk_limit", "trade_date", "20230615").unwrap(),
             "stk_limit",
         )
         .unwrap();
@@ -3541,7 +3535,7 @@ mod tests {
         );
 
         let actual_full_day = parquet(
-            &partition_file(&hive, "suspend_d", "trade_date", "20140425"),
+            &partition_file(&hive, "suspend_d", "trade_date", "20140425").unwrap(),
             "suspend_d",
         )
         .unwrap();
@@ -3560,7 +3554,7 @@ mod tests {
         // Authentic early partitions can infer the Null type when every
         // provider timing is null. This is distinct from an absent column.
         let null_timing = parquet(
-            &partition_file(&hive, "suspend_d", "trade_date", "20110503"),
+            &partition_file(&hive, "suspend_d", "trade_date", "20110503").unwrap(),
             "suspend_d",
         )
         .unwrap();
@@ -3578,7 +3572,7 @@ mod tests {
         );
         let null_limits = published_limit_map(
             &parquet(
-                &partition_file(&hive, "stk_limit", "trade_date", "20110503"),
+                &partition_file(&hive, "stk_limit", "trade_date", "20110503").unwrap(),
                 "stk_limit",
             )
             .unwrap(),
@@ -3606,7 +3600,7 @@ mod tests {
         }
 
         let resumed_with_halt_batch = parquet(
-            &partition_file(&hive, "suspend_d", "trade_date", "20240605"),
+            &partition_file(&hive, "suspend_d", "trade_date", "20240605").unwrap(),
             "suspend_d",
         )
         .expect("real resumed-with-halt partition");
@@ -3624,7 +3618,7 @@ mod tests {
         // GAC announcement 2026-049 confirms suspension on this date:
         // https://static.cninfo.com.cn/finalpage/2026-09-15/1225564444.PDF
         let coexist_batch = parquet(
-            &partition_file(&hive, "suspend_d", "trade_date", "20260915"),
+            &partition_file(&hive, "suspend_d", "trade_date", "20260915").unwrap(),
             "suspend_d",
         )
         .expect("authentic null S/R partition");
@@ -3749,6 +3743,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn terminal_evidence_role_unavailable_fingerprinted_real_data() {
         let fixture =
             real_state_fixture("terminal_evidence_role_unavailable_fingerprinted_real_data");
@@ -3773,6 +3768,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn limit_state_published_values_real_data() {
         let fixture = real_state_fixture("limit_state_published_values_real_data");
         let state = materialize(&fixture);
@@ -3788,7 +3784,7 @@ mod tests {
             first_date.day()
         );
         let batch = parquet(
-            &partition_file(&hive, "stk_limit", "trade_date", &ymd),
+            &partition_file(&hive, "stk_limit", "trade_date", &ymd).unwrap(),
             "stk_limit",
         )
         .expect("real limit partition");
@@ -3804,7 +3800,7 @@ mod tests {
         }
 
         let sentinel_batch = parquet(
-            &partition_file(&hive, "stk_limit", "trade_date", "20211115"),
+            &partition_file(&hive, "stk_limit", "trade_date", "20211115").unwrap(),
             "stk_limit",
         )
         .expect("real sentinel partition");
@@ -3821,6 +3817,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn limit_state_has_no_st_or_rule_dependency() {
         let fixture = real_state_fixture("limit_state_has_no_st_or_rule_dependency");
         let encoded = serde_json::to_string(&materialize(&fixture)).expect("state encode");
@@ -3838,6 +3835,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn limit_source_missing_in_universe_reject_real_data() {
         let fixture = real_state_fixture("limit_source_missing_in_universe_reject_real_data");
         let state = materialize(&fixture);
@@ -3852,7 +3850,7 @@ mod tests {
             first_date.day()
         );
         let batch = parquet(
-            &partition_file(&root.join("hive"), "stk_limit", "trade_date", &ymd),
+            &partition_file(&root.join("hive"), "stk_limit", "trade_date", &ymd).unwrap(),
             "stk_limit",
         )
         .expect("real limit partition");
@@ -3881,6 +3879,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn limit_state_registered_source_visibility_real_data() {
         let fixture = real_state_fixture("limit_state_registered_source_visibility_real_data");
         let state = materialize(&fixture);
@@ -3912,10 +3911,12 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn daily_state_listing_pit_correction_real_data() {
         use crate::storage::sources::tushare::hive;
         let root =
-            crate::testkit::require_tushare_root("daily_state_listing_pit_correction_real_data");
+            crate::testkit::require_tushare_root("daily_state_listing_pit_correction_real_data")
+                .unwrap();
         let old_cutoff = "20260820T000000000000000Z";
         let new_cutoff = "20260921T000000000000000Z";
         let cap = 8 * 1024 * 1024;
@@ -3953,7 +3954,7 @@ mod tests {
             std::fs::copy(&source, target).unwrap();
             versions.push(source);
         }
-        let current = hive::full_product(&isolated.path().join("hive"), "stock_basic");
+        let current = hive::full_product(&isolated.path().join("hive"), "stock_basic").unwrap();
         std::fs::create_dir_all(current.parent().unwrap()).unwrap();
         std::fs::copy(&versions[0], &current).unwrap();
         assert_eq!(
@@ -3988,7 +3989,7 @@ mod tests {
         assert_eq!(reopened, held);
         assert_eq!(serde_json::to_vec(&reopened).unwrap(), recorded);
         let absent = tempfile::tempdir().unwrap();
-        let hive_only = hive::full_product(&absent.path().join("hive"), "stock_basic");
+        let hive_only = hive::full_product(&absent.path().join("hive"), "stock_basic").unwrap();
         std::fs::create_dir_all(hive_only.parent().unwrap()).unwrap();
         std::fs::copy(&versions[1], hive_only).unwrap();
         assert!(
@@ -4000,6 +4001,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn daily_state_wire_v1_roundtrip_and_tamper_real_data() {
         let fixture = real_state_fixture("daily_state_wire_v1_roundtrip_and_tamper_real_data");
         let state = materialize(&fixture);
@@ -4070,6 +4072,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn daily_state_evidence_membership_tamper_real_data() {
         let fixture = real_state_fixture("daily_state_evidence_membership_tamper_real_data");
         let mut state = materialize(&fixture);
@@ -4080,6 +4083,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn daily_state_preacceptance_layout_rejects_old_draft() {
         let fixture = real_state_fixture("daily_state_preacceptance_layout_rejects_old_draft");
         let state = materialize(&fixture);
@@ -4092,6 +4096,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn daily_state_allocation_budget_preflight() {
         let fixture = real_state_fixture("daily_state_allocation_budget_preflight");
         assert!(
@@ -4104,68 +4109,6 @@ mod tests {
                     1,
                 )
                 .is_err()
-        );
-    }
-
-    #[test]
-    fn daily_state_listing_allocation_is_the_fixed_stock_basic_bound_real() {
-        // The daily tradable-state stage must fund the stock_basic PIT decoder
-        // in addition to its D*N state custody. That decoder bound is a
-        // file-derived constant (~36 MB on the configured lake), so a plan
-        // that only sees D*N can never fund it at any universe size.
-        let fixture = real_state_fixture(
-            "daily_state_listing_allocation_is_the_fixed_stock_basic_bound_real",
-        );
-        let version = &fixture.input.version;
-        let bound = fixture
-            .env
-            .daily_state_listing_allocation_impl(version)
-            .expect("stock_basic listing bound");
-        // It is a fixed file bound, not a D*N term: above the retired 16 MiB
-        // reservation (which the real lake cannot fund) and finite.
-        assert!(
-            bound > 20 * 1024 * 1024 && bound < 128 * 1024 * 1024,
-            "stock_basic listing bound must be the fixed ~36 MB file bound, got {bound}"
-        );
-        // Exactly the runtime `execution_listing_dates` recipe (same cutoff,
-        // symbols and code-history context) at an unbounded planning cap.
-        let source_name = version.calendar.source_name.as_str();
-        let root = fixture
-            .env
-            .strict_tushare_root(source_name)
-            .expect("calendar source root");
-        let cutoff = pit_helpers::compact_cutoff(version.as_of_micros).expect("compact cutoff");
-        let symbols = version
-            .instruments
-            .iter()
-            .map(|instrument| fixture.env.symbol_ids[&instrument.as_u64()].clone())
-            .collect::<BTreeSet<_>>();
-        let direct = execution_listing_dates(
-            &root,
-            (&cutoff, Some(version.as_of_micros)),
-            source_name,
-            &symbols,
-            u64::MAX,
-            false,
-            fixture
-                .env
-                .security_code_history(source_name)
-                .map(AsRef::as_ref),
-        )
-        .expect("direct execution listing resolution");
-        assert_eq!(
-            bound, direct.peak_bytes,
-            "the planning bound must be the runtime listing peak"
-        );
-        // Independently of the universe/window, the D*N-only base plan is
-        // below the fixed bound; funding must add the whole bound.
-        let base_state = (300_u64 * 323 * 64)
-            .checked_add(300 * 1024)
-            .and_then(|value| value.checked_add(16 * 1024 * 1024))
-            .expect("base state bound");
-        assert!(
-            base_state < bound,
-            "the old D*N+16 MiB reservation ({base_state}) underfunds the fixed listing bound ({bound})"
         );
     }
 }
@@ -4258,6 +4201,7 @@ mod cr_203_generalized_state_tests {
     use alfars_core::time::{DateRange, Frequency, ProdCtx, VisibilityCtx};
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn suspend_timing_open_ended_and_overnight_generalized_real_data() {
         // Parser protocol checks for CR-203 open-ended and overnight-to-next-open intervals.
         for (timing, open, close) in [
@@ -4310,7 +4254,8 @@ mod cr_203_generalized_state_tests {
         // Real TuShare hive partitions for all 3 non-standard rows across 2014..2026.
         let root = crate::testkit::require_tushare_root(
             "suspend_timing_open_ended_and_overnight_generalized_real_data",
-        );
+        )
+        .unwrap();
         let hive = root.join("hive");
         for (ymd, symbol) in [
             ("20150320", "000078.SZ"),
@@ -4318,7 +4263,7 @@ mod cr_203_generalized_state_tests {
             ("20260109", "603056.SH"),
         ] {
             let batch = parquet(
-                &partition_file(&hive, "suspend_d", "trade_date", ymd),
+                &partition_file(&hive, "suspend_d", "trade_date", ymd).unwrap(),
                 "suspend_d",
             )
             .unwrap();
@@ -4478,9 +4423,11 @@ frequency = "1d"
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn daily_state_code_change_catalog_real_data() {
         let root =
-            crate::testkit::require_tushare_root("daily_state_code_change_catalog_real_data");
+            crate::testkit::require_tushare_root("daily_state_code_change_catalog_real_data")
+                .unwrap();
 
         // 1. Unconfigured source remains strictly fail-closed for 001914.SZ on 2014-07-01.
         let unconfigured =

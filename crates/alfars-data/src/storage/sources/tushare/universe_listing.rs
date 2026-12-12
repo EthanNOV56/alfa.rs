@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use alfars_core::time::{Date, Timestamp};
-use sha2::{Digest, Sha256};
+
+use crate::Sha256Hasher;
 
 use super::pit_helpers::{
     FetchLock, compact_cutoff, file_allocation, inspect_file, observed_at_micros,
@@ -113,7 +114,7 @@ impl ListingContext {
             return Err(error("listing workspace needs at least 8 MiB"));
         }
         let cutoff = compact_cutoff(as_of.micros()).map_err(error)?;
-        let mut hash = Sha256::new();
+        let mut hash = Sha256Hasher::new();
         hash.update(b"alfars.universe-listing.v1\0");
         hash.update(as_of.micros().to_le_bytes());
         let logical = hive::full_logical_path("stock_basic").map_err(error)?;
@@ -128,8 +129,9 @@ impl ListingContext {
             (if planned { cap } else { cap / 2 }) as u64,
         )
         .map_err(error)?;
+        let trade_cal_path = hive::full_product(&root.join("hive"), "trade_cal").map_err(error)?;
         let calendar_bytes = inspect_file(
-            &hive::full_product(&root.join("hive"), "trade_cal"),
+            &trade_cal_path,
             "trade_cal",
             &mut hash,
             (if planned { cap } else { cap / 2 }) as u64,
@@ -187,7 +189,7 @@ impl ListingContext {
             supplementary,
             source: ListingSource {
                 as_of,
-                fingerprint: format!("{:x}", hash.finalize()),
+                fingerprint: hash.finalize_hex(),
                 latest_observation_micros: latest,
             },
             retained_bytes,
@@ -213,12 +215,10 @@ impl UniverseLake {
                 .ok_or_else(|| error("stock_basic not observed by cutoff"))?;
         let (_, primary) =
             file_allocation(&path, "stock_basic listing", cap as u64).map_err(error)?;
-        let (_, calendar) = file_allocation(
-            &hive::full_product(&self.root.join("hive"), "trade_cal"),
-            "trade_cal",
-            cap as u64,
-        )
-        .map_err(error)?;
+        let trade_cal_path =
+            hive::full_product(&self.root.join("hive"), "trade_cal").map_err(error)?;
+        let (_, calendar) =
+            file_allocation(&trade_cal_path, "trade_cal", cap as u64).map_err(error)?;
         let (backup_retained, backup_peak) =
             backup_listings::listing_workspace(&self.root, &cutoff, None, cap).map_err(error)?;
         let base = primary

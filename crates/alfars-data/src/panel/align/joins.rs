@@ -199,17 +199,16 @@ pub(in crate::panel) fn execute_joins_with_full_calendar(
                         }
                     }
                     None => {
-                        exec_single_join(
-                            &mut table,
-                            j_spec,
+                        let ctx = SingleJoinCtx {
                             key_col,
                             date_col,
-                            &primary_dates,
+                            primary_dates: &primary_dates,
                             primary_min_dt,
                             cutoff,
-                            &cal_i32,
-                            &full_cal_i32,
-                        )?;
+                            cal_i32: &cal_i32,
+                            full_cal_i32: &full_cal_i32,
+                        };
+                        exec_single_join(&mut table, j_spec, &ctx)?;
                     }
                 }
             }
@@ -217,78 +216,109 @@ pub(in crate::panel) fn execute_joins_with_full_calendar(
             continue;
         }
 
-        exec_single_join(
-            &mut table,
-            &joins[idx],
+        let ctx = SingleJoinCtx {
             key_col,
             date_col,
-            &primary_dates,
+            primary_dates: &primary_dates,
             primary_min_dt,
             cutoff,
-            &cal_i32,
-            &full_cal_i32,
-        )?;
+            cal_i32: &cal_i32,
+            full_cal_i32: &full_cal_i32,
+        };
+        exec_single_join(&mut table, &joins[idx], &ctx)?;
         idx += 1;
     }
 
     Ok((table, primary_dates))
 }
 
-#[allow(clippy::too_many_arguments)]
+struct SingleJoinCtx<'a> {
+    key_col: &'a str,
+    date_col: &'a str,
+    primary_dates: &'a (Vec<i32>, Vec<u8>),
+    primary_min_dt: Option<NaiveDate>,
+    cutoff: Option<NaiveDate>,
+    cal_i32: &'a [i32],
+    full_cal_i32: &'a [i32],
+}
+
 fn exec_single_join(
     table: &mut DataTable,
     join: &JoinSpec,
-    key_col: &str,
-    date_col: &str,
-    primary_dates: &(Vec<i32>, Vec<u8>),
-    primary_min_dt: Option<NaiveDate>,
-    cutoff: Option<NaiveDate>,
-    cal_i32: &[i32],
-    full_cal_i32: &[i32],
+    ctx: &SingleJoinCtx<'_>,
 ) -> Result<(), DataError> {
     match join {
-        JoinSpec::Static(j) => exec_static_join(table, j, key_col),
+        JoinSpec::Static(j) => exec_static_join(table, j, ctx.key_col),
         JoinSpec::Table(j) => exec_table_join(
             table,
             j,
-            key_col,
-            date_col,
-            primary_dates,
-            primary_min_dt,
-            cutoff,
+            ctx.key_col,
+            ctx.date_col,
+            ctx.primary_dates,
+            ctx.primary_min_dt,
+            ctx.cutoff,
         ),
-        JoinSpec::Asof(j) => exec_asof_join(table, j, key_col, primary_dates, cutoff, cal_i32),
-        JoinSpec::DateAsof(j) => exec_date_asof_join(table, j, primary_dates, cutoff),
+        JoinSpec::Asof(j) => exec_asof_join(
+            table,
+            j,
+            ctx.key_col,
+            ctx.primary_dates,
+            ctx.cutoff,
+            ctx.cal_i32,
+        ),
+        JoinSpec::DateAsof(j) => exec_date_asof_join(table, j, ctx.primary_dates, ctx.cutoff),
         JoinSpec::EventTrigger(j) => {
-            exec_event_trigger_join(table, j, key_col, primary_dates, cutoff)
+            exec_event_trigger_join(table, j, ctx.key_col, ctx.primary_dates, ctx.cutoff)
         }
         JoinSpec::EventCount(j) => exec_event_count_join(
             table,
             j,
-            key_col,
-            primary_dates,
-            primary_min_dt,
-            cutoff,
-            cal_i32,
+            ctx.key_col,
+            ctx.primary_dates,
+            ctx.primary_min_dt,
+            ctx.cutoff,
+            ctx.cal_i32,
         ),
-        JoinSpec::Interval(j) => exec_interval_join(table, j, key_col, primary_dates, cutoff),
-        JoinSpec::EventAgg(j) => {
-            exec_event_agg_join(table, j, key_col, primary_dates, primary_min_dt, cutoff)
+        JoinSpec::Interval(j) => {
+            exec_interval_join(table, j, ctx.key_col, ctx.primary_dates, ctx.cutoff)
         }
-        JoinSpec::FundamentalAsof(j) => {
-            exec_fundamental_asof_join(table, j, key_col, primary_dates, cutoff, cal_i32)
-        }
-        JoinSpec::EventState(j) => {
-            exec_event_state_join(table, j, key_col, primary_dates, cutoff, cal_i32)
-        }
-        JoinSpec::IntradayRollup(j) => {
-            exec_intraday_rollup_join(table, j, key_col, primary_dates, cutoff, full_cal_i32)
-        }
+        JoinSpec::EventAgg(j) => exec_event_agg_join(
+            table,
+            j,
+            ctx.key_col,
+            ctx.primary_dates,
+            ctx.primary_min_dt,
+            ctx.cutoff,
+        ),
+        JoinSpec::FundamentalAsof(j) => exec_fundamental_asof_join(
+            table,
+            j,
+            ctx.key_col,
+            ctx.primary_dates,
+            ctx.cutoff,
+            ctx.cal_i32,
+        ),
+        JoinSpec::EventState(j) => exec_event_state_join(
+            table,
+            j,
+            ctx.key_col,
+            ctx.primary_dates,
+            ctx.cutoff,
+            ctx.cal_i32,
+        ),
+        JoinSpec::IntradayRollup(j) => exec_intraday_rollup_join(
+            table,
+            j,
+            ctx.key_col,
+            ctx.primary_dates,
+            ctx.cutoff,
+            ctx.full_cal_i32,
+        ),
         JoinSpec::FuturesRoll(j) => {
-            exec_futures_roll_join(table, j, key_col, primary_dates, cutoff)
+            exec_futures_roll_join(table, j, ctx.key_col, ctx.primary_dates, ctx.cutoff)
         }
         JoinSpec::OptionSurface(j) => {
-            exec_option_surface_join(table, j, key_col, primary_dates, cutoff)
+            exec_option_surface_join(table, j, ctx.key_col, ctx.primary_dates, ctx.cutoff)
         }
     }
 }

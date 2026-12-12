@@ -1080,7 +1080,7 @@ mod tests {
             .unwrap()
         );
 
-        let current = partition_file(&hive, "daily", "trade_date", "20240102");
+        let current = partition_file(&hive, "daily", "trade_date", "20240102").unwrap();
         assert!(delete_file_versioned(&current, &pit, "daily", logical, t4).unwrap());
         assert!(!current.exists());
         assert_eq!(pit_versions(&pit, "daily", logical).unwrap().len(), 3);
@@ -1117,7 +1117,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hive = dir.path().join("hive");
         let pit = dir.path().join("pit");
-        let current = partition_file(&hive, "daily", "trade_date", "20240102");
+        let current = partition_file(&hive, "daily", "trade_date", "20240102").unwrap();
         let old = strip_partition_key(&pit_batch(10), "trade_date").unwrap();
         write_parquet(&current, &old).unwrap();
         let baseline_at = "20240103T020000000000000Z";

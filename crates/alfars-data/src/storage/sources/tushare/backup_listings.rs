@@ -4,12 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use arrow::record_batch::RecordBatch;
-use sha2::{Digest, Sha256};
 
 use super::hive;
 use super::pit_helpers::{file_allocation, inspect_file, observed_at_micros};
 use super::universe;
-use crate::DataError;
+use crate::{DataError, Sha256Hasher};
 
 const TABLE: &str = "bak_basic";
 const MAX_DATES: usize = 64;
@@ -205,7 +204,7 @@ pub fn validate_batch(batch: &RecordBatch, day: &str) -> Result<BTreeMap<String,
 fn read_bounded(
     path: &Path,
     cap: usize,
-    hash: &mut Sha256,
+    hash: &mut Sha256Hasher,
 ) -> Result<(RecordBatch, usize), DataError> {
     path_bound(path)?;
     if !std::fs::symlink_metadata(path)
@@ -266,7 +265,7 @@ pub(crate) fn scan_listing_dates(
 ) -> Result<(BTreeMap<String, i64>, String, usize, u64), DataError> {
     timestamp(cutoff)?;
     let mut found = BTreeMap::new();
-    let mut hash = Sha256::new();
+    let mut hash = Sha256Hasher::new();
     hash.update(b"alfars.style-backup-listing.v1\0");
     let mut peak = WORKSPACE;
     let mut latest = 0;
@@ -303,7 +302,7 @@ pub(crate) fn scan_listing_dates(
         }
     }
     hash.update(serde_json::to_vec(&found).map_err(invalid)?);
-    Ok((found, format!("{:x}", hash.finalize()), peak, latest))
+    Ok((found, hash.finalize_hex(), peak, latest))
 }
 
 // Use the same bounded date/revision selectors as the real scan, retaining

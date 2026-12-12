@@ -680,12 +680,12 @@ mod tests {
             config_path: None,
         };
         write_parquet(
-            &partition_file(&cfg.hive_dir(), "daily_basic", "trade_date", "19901219"),
+            &partition_file(&cfg.hive_dir(), "daily_basic", "trade_date", "19901219").unwrap(),
             &first_product,
         )
         .unwrap();
         write_parquet(
-            &partition_file(&cfg.hive_dir(), "daily_basic", "trade_date", "19901220"),
+            &partition_file(&cfg.hive_dir(), "daily_basic", "trade_date", "19901220").unwrap(),
             &second_product,
         )
         .unwrap();
@@ -734,7 +734,7 @@ mod tests {
         .unwrap();
         let sparse_product = strip_partition_key(&sparse, key).unwrap();
         write_parquet(
-            &partition_file(&cfg.hive_dir(), "report_rc", key, "20260814"),
+            &partition_file(&cfg.hive_dir(), "report_rc", key, "20260814").unwrap(),
             &sparse_product,
         )
         .unwrap();
@@ -763,7 +763,7 @@ mod tests {
         .unwrap();
         current_schema = Some(strip_partition_key(&promoted, key).unwrap().schema());
         write_parquet(
-            &partition_file(&cfg.hive_dir(), "report_rc", key, "20260811"),
+            &partition_file(&cfg.hive_dir(), "report_rc", key, "20260811").unwrap(),
             &strip_partition_key(&promoted, key).unwrap(),
         )
         .unwrap();

@@ -10,10 +10,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::Sha256Hasher;
 use ahash::AHashMap;
 use arrow::array::Array;
 use chrono::NaiveDate;
-use sha2::{Digest, Sha256};
 
 use alfars_core::time::{Date, DateRange, Frequency, Timestamp};
 
@@ -450,7 +450,10 @@ impl DataSource for InMemoryTableSource {
             let col = self
                 .table
                 .column(&phys)
-                .expect("column presence validated above");
+                .ok_or_else(|| DataError::UnknownReference {
+                    kind: ReferenceKind::Field,
+                    key: phys.clone(),
+                })?;
             let vals = extract_column_as_f64_rows(col, &keep_rows, all_kept, out_len);
             out_cols.push((canon, vals));
         }
@@ -654,7 +657,7 @@ pub fn load_bound_calendar_from_path(
 /// Compute a fast deterministic 16-hex-char content fingerprint of an in-memory `DataTable`
 /// so `t2_weights` market caches never collide across distinct in-memory tables.
 pub fn fingerprint_data_table(table: &DataTable) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
     hasher.update(b"alfars.mem_table.v1:");
     hasher.update((table.num_rows() as u64).to_le_bytes());
     hasher.update((table.num_cols() as u64).to_le_bytes());
@@ -715,12 +718,8 @@ pub fn fingerprint_data_table(table: &DataTable) -> String {
             }
         }
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(16);
-    for byte in &digest[..8] {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
+    let mut hex = hasher.finalize_hex();
+    hex.truncate(16);
     hex
 }
 
@@ -1090,9 +1089,9 @@ pub fn assemble_in_memory_env(
             reason: format!("in-memory source id drift: expected {source_id:?}, got {actual_id:?}"),
         });
     }
-    let archive = feed
-        .archive_arc()
-        .expect("feed was just constructed with an archive");
+    let archive = feed.archive_arc().ok_or_else(|| DataError::Internal {
+        reason: "in-memory feed missing attached archive".to_string(),
+    })?;
 
     // 7) Routes, market_inputs, instruments, symbol_ids
     let mut routes = BTreeMap::new();
@@ -1136,23 +1135,23 @@ pub fn assemble_in_memory_env(
     let mut dataset_sources = BTreeMap::new();
     dataset_sources.insert(ds_name.clone(), src_name.clone());
 
-    let env = AssembledDataEnv::new_in_memory(
-        opts.scope.clone(),
+    let env = AssembledDataEnv::new_in_memory(crate::storage::config::InMemoryDataEnvInit {
+        scope: opts.scope.clone(),
         registry,
         feed,
         archive,
-        Some(bound_calendar),
+        bound_calendar: Some(bound_calendar),
         routes,
         market_inputs,
         instruments,
         symbol_ids,
-        vec![(src_name, actual_id)],
+        sources: vec![(src_name, actual_id)],
         source_schema_maps,
         source_derive,
         source_layouts,
-        vec![(ds_name, ds_handle)],
+        datasets: vec![(ds_name, ds_handle)],
         dataset_sources,
-    );
+    });
 
     let meta = InMemoryEnvMeta {
         physical_date_col,

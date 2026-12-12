@@ -7,14 +7,10 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
-
-use crate::DataError;
+use crate::{DataError, Sha256Hasher};
 use alfars_core::time::Date;
 
 pub const BUILTIN_CN_ASHARE_V1: &str = "cn_ashare_v1";
@@ -87,39 +83,19 @@ impl CodeChangeCatalog {
             return Self::parse_csv(BUILTIN_CN_ASHARE_V1_CSV.as_bytes()).map(Arc::new);
         }
         let path = Path::new(spec);
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|error| catalog_error(format!("cannot stat {}: {error}", path.display())))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(catalog_error(format!(
-                "{} must be a regular non-symlink file",
-                path.display()
-            )));
-        }
-        if meta.len() == 0 || meta.len() > MAX_CATALOG_BYTES {
+        let bytes =
+            crate::storage::fs_read::read_regular_nofollow(path, MAX_CATALOG_BYTES as usize)
+                .map_err(|error| match error {
+                    DataError::ResourceLimit { .. } => error,
+                    other => catalog_error(format!("cannot read {}: {other}", path.display())),
+                })?;
+        if bytes.is_empty() {
             return Err(DataError::ResourceLimit {
                 detail: format!(
-                    "code change catalog {} size {} bytes is outside 1..={MAX_CATALOG_BYTES}",
+                    "code change catalog {} size 0 bytes is outside 1..={MAX_CATALOG_BYTES}",
                     path.display(),
-                    meta.len()
                 ),
             });
-        }
-        let file = File::open(path)
-            .map_err(|error| catalog_error(format!("cannot open {}: {error}", path.display())))?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(meta.len() as usize)
-            .map_err(|_| DataError::ResourceLimit {
-                detail: "code change catalog allocation failed".into(),
-            })?;
-        file.take(MAX_CATALOG_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| catalog_error(format!("cannot read {}: {error}", path.display())))?;
-        if bytes.len() as u64 != meta.len() {
-            return Err(catalog_error(format!(
-                "{} changed while reading",
-                path.display()
-            )));
         }
         Self::parse_csv(&bytes).map(Arc::new)
     }
@@ -222,7 +198,7 @@ impl CodeChangeCatalog {
             });
         }
 
-        let content_sha256 = format!("{:x}", Sha256::digest(bytes));
+        let content_sha256 = Sha256Hasher::digest_hex(bytes);
         Ok(Self {
             by_canonical,
             previous_to_canonical,
@@ -615,10 +591,12 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn universe_and_tushare_source_five_table_code_change_catalog_real_data() {
         let root = crate::testkit::require_tushare_root(
             "universe_and_tushare_source_five_table_code_change_catalog_real_data",
-        );
+        )
+        .unwrap();
         let cat = CodeChangeCatalog::load(BUILTIN_CN_ASHARE_V1).unwrap();
 
         // 1. UniverseLake with CodeChangeCatalog deduplicates retired codes even WITHOUT listed_lt.

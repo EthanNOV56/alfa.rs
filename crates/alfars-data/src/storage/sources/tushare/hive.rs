@@ -140,19 +140,14 @@ pub fn checked_join_component(root: &Path, label: &str, component: &str) -> Resu
 }
 
 /// Product file for full tables: `hive/<table>/<table>.parquet`.
-pub fn full_product(hive: &Path, name: &str) -> PathBuf {
-    checked_full_product(hive, name).expect("invalid Tushare full-product path component") // policy: allow-expect
+pub fn full_product(hive: &Path, name: &str) -> Result<PathBuf> {
+    checked_full_product(hive, name)
 }
 
 pub fn checked_full_product(hive: &Path, name: &str) -> Result<PathBuf> {
     validate_path_component("table", name)?;
     let table_dir = checked_join_component(hive, "table", name)?;
     checked_join_component(&table_dir, "full product file", &format!("{name}.parquet"))
-}
-
-pub fn partition_dir(hive: &Path, table: &str, key: &str, value: &str) -> PathBuf {
-    checked_partition_dir(hive, table, key, value)
-        .expect("invalid Tushare partition-directory path component") // policy: allow-expect
 }
 
 pub fn checked_partition_dir(hive: &Path, table: &str, key: &str, value: &str) -> Result<PathBuf> {
@@ -163,19 +158,14 @@ pub fn checked_partition_dir(hive: &Path, table: &str, key: &str, value: &str) -
     checked_join_component(&table_dir, "partition directory", &format!("{key}={value}"))
 }
 
-pub fn partition_file(hive: &Path, table: &str, key: &str, value: &str) -> PathBuf {
+pub fn partition_file(hive: &Path, table: &str, key: &str, value: &str) -> Result<PathBuf> {
     checked_partition_file(hive, table, key, value)
-        .expect("invalid Tushare partition-file path component") // policy: allow-expect
 }
 
 pub fn checked_partition_file(hive: &Path, table: &str, key: &str, value: &str) -> Result<PathBuf> {
     let value = canonical_partition_value(key, value)?;
     let directory = checked_partition_dir(hive, table, key, &value)?;
     checked_join_component(&directory, "partition file", &format!("{value}.parquet"))
-}
-
-pub fn partition_exists(hive: &Path, table: &str, key: &str, value: &str) -> bool {
-    partition_file(hive, table, key, value).exists()
 }
 
 pub fn checked_partition_exists(hive: &Path, table: &str, key: &str, value: &str) -> Result<bool> {
@@ -214,24 +204,43 @@ pub fn pit_observed_at() -> String {
 // parquet read/write
 // ---------------------------------------------------------------------------
 
-pub fn write_parquet(path: &Path, batch: &RecordBatch) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
-    }
+fn write_parquet_atomic(path: &Path, stem: &str, batch: &RecordBatch) -> Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("cannot create {}", parent.display()))?;
     let props = WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
         .build();
-    let file = File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
+    let (file, guard) =
+        crate::storage::fs_read::create_exclusive_temp(parent, stem, "tushare.hive")
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let tmp_display = guard.path().display().to_string();
     let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))
-        .with_context(|| format!("cannot open parquet writer {}", path.display()))?;
+        .with_context(|| format!("cannot open parquet writer {tmp_display}"))?;
     writer
         .write(batch)
-        .with_context(|| format!("parquet write failed {}", path.display()))?;
-    writer
-        .close()
-        .with_context(|| format!("parquet close failed {}", path.display()))?;
+        .with_context(|| format!("parquet write failed {tmp_display}"))?;
+    let file = writer
+        .into_inner()
+        .with_context(|| format!("parquet close failed {tmp_display}"))?;
+    file.sync_all()
+        .with_context(|| format!("parquet sync failed {tmp_display}"))?;
+    drop(file);
+    guard
+        .persist(path, "tushare.hive")
+        .map_err(|e| anyhow::anyhow!("cannot publish parquet {}: {e}", path.display()))?;
     Ok(())
+}
+
+pub fn write_parquet(path: &Path, batch: &RecordBatch) -> Result<()> {
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("data.parquet");
+    write_parquet_atomic(path, stem, batch)
 }
 
 pub fn read_parquet(path: &Path) -> Result<RecordBatch> {
@@ -392,16 +401,7 @@ pub fn archive_pit_version(
             logical.display()
         )
     }
-    let parent = final_path
-        .parent()
-        .context("PIT version path has no parent")?;
-    std::fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!("data.parquet.tmp-{}", std::process::id()));
-    if tmp.exists() {
-        std::fs::remove_file(&tmp)?;
-    }
-    write_parquet(&tmp, batch)?;
-    std::fs::rename(&tmp, &final_path)
+    write_parquet_atomic(&final_path, "data.parquet", batch)
         .with_context(|| format!("cannot publish PIT version {}", final_path.display()))?;
     Ok(true)
 }
@@ -454,23 +454,11 @@ pub fn publish_file_versioned(
             return Ok(changed);
         }
     }
-    let parent = current
-        .parent()
-        .context("current product path has no parent")?;
-    std::fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(
-        "{}.tmp-{}",
-        current
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("data.parquet"),
-        std::process::id()
-    ));
-    if tmp.exists() {
-        std::fs::remove_file(&tmp)?;
-    }
-    write_parquet(&tmp, batch)?;
-    std::fs::rename(&tmp, current)
+    let stem = current
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("data.parquet");
+    write_parquet_atomic(current, stem, batch)
         .with_context(|| format!("cannot publish current product {}", current.display()))?;
     Ok(changed)
 }

@@ -101,7 +101,18 @@ fn check_full(
     entry: &serde_json::Map<String, Value>,
     failures_24h: u64,
 ) -> TableHealth {
-    let product = full_product(&cfg.hive_dir(), spec.name);
+    let Ok(product) = full_product(&cfg.hive_dir(), spec.name) else {
+        return TableHealth {
+            status: "degraded".to_string(),
+            expected_last: None,
+            actual_last: None,
+            missing_dates: Vec::new(),
+            schema_ok: false,
+            rows_7d_ok: false,
+            failures_24h,
+            last_full_refresh: None,
+        };
+    };
     let exists = product.exists();
     let rows_ok = match count_rows(&product) {
         Ok(n) => get_u64(entry, "rows_total")
@@ -416,7 +427,7 @@ mod tests {
             None,
         )
         .unwrap();
-        write_parquet(&full_product(&cfg.hive_dir(), "trade_cal"), &cal).unwrap();
+        write_parquet(&full_product(&cfg.hive_dir(), "trade_cal").unwrap(), &cal).unwrap();
         let state = FetchState::default();
         let report = run_health(&cfg, &state).unwrap();
         assert_eq!(report.tables.len(), TABLES.len());

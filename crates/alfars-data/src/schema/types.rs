@@ -342,14 +342,12 @@ impl FeedStream {
         }
     }
 
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
     pub fn push(&self, event: FeedEvent) {
         if let Ok(mut q) = self.inner.lock() {
             q.push_back(event);
         }
     }
 
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
     pub fn pop(&self) -> Option<FeedEvent> {
         self.inner.lock().ok()?.pop_front()
     }
@@ -357,12 +355,10 @@ impl FeedStream {
     /// cr-051: watermark consumption (executor tick face) — inspect the
     /// front event without consuming it; events beyond the consumer's
     /// watermark stay queued for the next batch.
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
     pub fn peek(&self) -> Option<FeedEvent> {
         self.inner.lock().ok()?.front().cloned()
     }
 
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
     pub fn len(&self) -> usize {
         self.inner.lock().map(|q| q.len()).unwrap_or(0)
     }
@@ -521,7 +517,6 @@ pub trait DataSource: Send {
     /// Optional direct columnar scan for single-file `1d_panel` sources.
     /// Returns `Ok(None)` when the source does not support columnar fast path
     /// (caller falls back to the row-based `pull_batch_projected` path).
-    #[allow(clippy::too_many_arguments)]
     fn pull_columnar_projected(
         &mut self,
         _dataset: &DatasetHandle,
@@ -1340,7 +1335,7 @@ fn canonical_pool_contract(contract: &PoolContract) -> Result<Vec<u8>, DataError
 
 /// Compute the canonical SHA-256 fingerprint of a [`PoolContract`].
 pub fn pool_contract_fingerprint(contract: &PoolContract) -> Result<String, DataError> {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(canonical_pool_contract(contract)?);
-    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(crate::Sha256Hasher::digest_hex(canonical_pool_contract(
+        contract,
+    )?))
 }

@@ -851,7 +851,7 @@ pub(super) fn run_classify(
         );
     }
     let prerequisite = classification_source(spec);
-    let f = full_product(&cfg.hive_dir(), prerequisite);
+    let f = full_product(&cfg.hive_dir(), prerequisite)?;
     if !f.exists() {
         tracing::info!("[bootstrap] {prerequisite} missing -> fetching full prerequisite first");
         bootstrap_full_prerequisite(cfg, client, prerequisite, &RunOptions::default(), state)?;

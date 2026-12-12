@@ -32,22 +32,22 @@ pub struct FetchState {
     pub tables: BTreeMap<String, Map<String, Value>>,
 }
 
+const MAX_FETCH_STATE_BYTES: usize = 64 * 1024 * 1024;
+
 impl FetchState {
     /// Load `_fetch_state.json`. A missing file yields an empty v2 state; a
     /// present file is decoded fail-closed via [`Self::from_bytes`].
     pub fn load(path: &Path) -> Result<FetchState> {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(FetchState {
-                    version: 2,
-                    tables: BTreeMap::new(),
-                });
-            }
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("state file {} unreadable", path.display()));
-            }
+        let Some(bytes) =
+            crate::storage::fs_read::read_regular_nofollow_opt(path, MAX_FETCH_STATE_BYTES)
+                .map_err(|err| {
+                    anyhow::anyhow!("state file {} unreadable: {err}", path.display())
+                })?
+        else {
+            return Ok(FetchState {
+                version: 2,
+                tables: BTreeMap::new(),
+            });
         };
         Self::from_bytes(&bytes).with_context(|| format!("state file {} corrupt", path.display()))
     }

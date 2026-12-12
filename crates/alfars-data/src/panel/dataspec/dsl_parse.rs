@@ -596,7 +596,7 @@ pub fn foreign_asset_output_columns(
 }
 
 /// Ordered `(column_name, dsl_expr)` derived column list.
-pub type DerivedExprList = Vec<(String, String)>;
+pub(crate) type DerivedExprList = Vec<(String, String)>;
 
 /// Split `spec.derived` into `(pre_foreign, post_foreign)` preserving chained insertion order (AF-037).
 pub fn partition_derived_expressions(

@@ -156,10 +156,18 @@ impl DistributedResearchCoordinator {
                 }
             }
         }
-        data_env.pool.bind_panel_authority(
-            data_env.env.bound_calendar.clone(),
-            data_env.env.symbol_ids.clone(),
-        );
+        data_env
+            .pool
+            .bind_panel_authority(
+                data_env.env.bound_calendar.clone(),
+                data_env.env.symbol_ids.clone(),
+            )
+            .map_err(|error| {
+                distributed_error(
+                    DistributedResearchErrorCode::InvalidRequest,
+                    format!("binding panel authority failed: {error}"),
+                )
+            })?;
         if data_env
             .env
             .archive

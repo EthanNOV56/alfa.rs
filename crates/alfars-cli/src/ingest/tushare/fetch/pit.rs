@@ -155,7 +155,7 @@ pub(super) fn run_full(
     state: &mut WritableFetchState,
 ) -> Result<bool> {
     let today = tstate::today_yyyymmdd();
-    let out = full_product(&cfg.hive_dir(), spec.name);
+    let out = full_product(&cfg.hive_dir(), spec.name)?;
     let entry = state.entry(spec.name);
     if !full_should_fetch(opts, entry, spec, out.exists(), &today) {
         if out.exists() {
@@ -329,7 +329,7 @@ pub(super) fn universe_codes(
     client: &TushareClient,
     state: &mut WritableFetchState,
 ) -> Result<Vec<String>> {
-    let hive_f = full_product(&cfg.hive_dir(), "stock_basic");
+    let hive_f = full_product(&cfg.hive_dir(), "stock_basic")?;
     let flat_f = cfg.save_dir.join("stock_basic.parquet");
     let path = if hive_f.exists() {
         hive_f
@@ -338,7 +338,7 @@ pub(super) fn universe_codes(
     } else {
         tracing::info!("[bootstrap] stock_basic missing -> fetching full stock_basic first");
         bootstrap_full_prerequisite(cfg, client, "stock_basic", &RunOptions::default(), state)?;
-        full_product(&cfg.hive_dir(), "stock_basic")
+        full_product(&cfg.hive_dir(), "stock_basic")?
     };
     let codes = read_str_col(&path, "ts_code")?;
     if codes.is_empty() {
@@ -351,7 +351,7 @@ pub(super) fn universe_codes(
 }
 
 pub(super) fn universe_codes_static(cfg: &TushareConfig) -> Result<Vec<String>> {
-    let hive_f = full_product(&cfg.hive_dir(), "stock_basic");
+    let hive_f = full_product(&cfg.hive_dir(), "stock_basic")?;
     let flat_f = cfg.save_dir.join("stock_basic.parquet");
     let path = if hive_f.exists() {
         hive_f
@@ -364,7 +364,7 @@ pub(super) fn universe_codes_static(cfg: &TushareConfig) -> Result<Vec<String>> 
 }
 
 pub(super) fn full_or_flat_path(cfg: &TushareConfig, name: &str) -> Result<PathBuf> {
-    let hive_f = full_product(&cfg.hive_dir(), name);
+    let hive_f = full_product(&cfg.hive_dir(), name)?;
     let flat_f = checked_join_component(
         &cfg.save_dir,
         "flat product file",
@@ -400,7 +400,7 @@ pub(crate) fn trade_dates_static(
     start: &str,
     end: &str,
 ) -> Result<Vec<String>> {
-    let hive_f = full_product(&cfg.hive_dir(), "trade_cal");
+    let hive_f = full_product(&cfg.hive_dir(), "trade_cal")?;
     let flat_f = cfg.save_dir.join("trade_cal.parquet");
     let path = if hive_f.exists() { hive_f } else { flat_f };
     let batch = read_parquet(&path)?;
@@ -433,7 +433,7 @@ fn ensure_calendar(
     client: &TushareClient,
     state: &mut WritableFetchState,
 ) -> Result<()> {
-    let hive_f = full_product(&cfg.hive_dir(), "trade_cal");
+    let hive_f = full_product(&cfg.hive_dir(), "trade_cal")?;
     if !hive_f.exists() && !cfg.save_dir.join("trade_cal.parquet").exists() {
         tracing::info!("[bootstrap] trade_cal missing -> fetching full trade_cal first");
         bootstrap_full_prerequisite(cfg, client, "trade_cal", &RunOptions::default(), state)?;
@@ -603,7 +603,7 @@ mod tests {
             config_path: None,
         };
         let spec = lookup("shibor").unwrap();
-        let product = full_product(&cfg.hive_dir(), spec.name);
+        let product = full_product(&cfg.hive_dir(), spec.name).unwrap();
         let observed_at = "20200102T030405000000000Z";
         let batch = rows_to_batch(
             vec!["date".into(), "on".into()],

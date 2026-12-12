@@ -2,11 +2,9 @@
 //! (promoted & slimmed from legacy `factor_coverage`/`factor_inputs` in ADR-024 Stage 1).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use arrow::record_batch::RecordBatch;
-use sha2::{Digest, Sha256};
 
 use alfars_core::time::{Date, DateRange, Frequency, Timestamp, TradingDate, VisibilityCtx};
 
@@ -29,7 +27,7 @@ use crate::{
     AssembledDataEnv, CleanRows, DataError, DataVersion, DatasetDescriptor, DatasetRegistry,
     FieldDType, FieldName, InstrumentId, MissingReason, Panel, PanelCore, PanelInputLineage,
     PanelPriceBasis, PanelVersion, Permission, PitRule, PoolBase, PoolContract,
-    PoolSnapshotVersion, SchemaVersion, SourceCapabilities, TypedValue, ZoneBasis,
+    PoolSnapshotVersion, SchemaVersion, Sha256Hasher, SourceCapabilities, TypedValue, ZoneBasis,
 };
 
 fn coverage_err(message: impl Into<String>) -> DataError {
@@ -41,19 +39,6 @@ fn coverage_err(message: impl Into<String>) -> DataError {
 fn input_err(reason: impl Into<String>) -> DataError {
     DataError::Internal {
         reason: format!("bounded factor inputs: {}", reason.into()),
-    }
-}
-
-struct CoverageHashWriter<'a>(&'a mut Sha256);
-
-impl Write for CoverageHashWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 
@@ -73,13 +58,14 @@ pub(crate) fn ranked_members_budget(
         .ok_or_else(|| DataError::ResourceLimit {
             detail: "rank membership owner exceeds cap".into(),
         })?;
-    let mut digest = Sha256::new();
+    let mut digest = Sha256Hasher::new();
     for day in dates {
         let ymd = chrono::NaiveDate::try_from(*day)
             .map_err(|e| coverage_err(e.to_string()))?
             .format("%Y%m%d")
             .to_string();
-        let path = partition_file(&root.join("hive"), "daily_basic", "trade_date", &ymd);
+        let path = partition_file(&root.join("hive"), "daily_basic", "trade_date", &ymd)
+            .map_err(|e| coverage_err(e.to_string()))?;
         inspect_file(&path, "rank daily_basic", &mut digest, available)?;
         let batch = read_parquet(&path).map_err(|e| coverage_err(e.to_string()))?;
         validate_rank_partition(&batch, &ymd)?;
@@ -224,7 +210,7 @@ fn selected_index_path(root: &Path) -> Result<(String, PathBuf), DataError> {
 
 fn selected_index_snapshot(root: &Path, cap: u64) -> Result<(String, String, u64), DataError> {
     let (observed, version) = selected_index_path(root)?;
-    let mut digest = Sha256::new();
+    let mut digest = Sha256Hasher::new();
     digest.update(observed.as_bytes());
     let file_grant = cap / 2;
     let retained_bytes = inspect_file(&version, "selected index PIT", &mut digest, file_grant)?;
@@ -244,7 +230,7 @@ fn selected_index_snapshot(root: &Path, cap: u64) -> Result<(String, String, u64
     }
     Ok((
         observed,
-        format!("{:x}", digest.finalize()),
+        digest.finalize_hex(),
         retained_bytes + current_bytes,
     ))
 }
@@ -377,7 +363,7 @@ fn inspect_style_coverage(
     }
     let dataset = env.market_input("CN", Frequency::D1)?.dataset();
     let handle = env.registry.resolve(dataset)?;
-    let descriptor = env.registry.descriptor(&handle);
+    let descriptor = env.registry.descriptor(&handle)?;
     let source_name = env
         .dataset_sources
         .get(dataset)
@@ -482,7 +468,7 @@ fn inspect_style_coverage(
     let index_snapshot = selected_index_snapshot(root, max_allocation_bytes / 4)?;
     observation_versions.insert("index_weight/000300.SH".into(), index_snapshot.0.clone());
     let read = source.begin_bounded_read(window)?;
-    let mut digest = Sha256::new();
+    let mut digest = Sha256Hasher::new();
     digest.update(b"alfars.daily-factor-coverage.v1\0");
     hash_context(
         &mut digest,
@@ -508,12 +494,9 @@ fn inspect_style_coverage(
     let grant = max_allocation_bytes / 8;
     let mut largest = index_snapshot.2;
     for table in ["stock_basic", "trade_cal"] {
-        largest = largest.max(inspect_file(
-            &full_product(&root.join("hive"), table),
-            table,
-            &mut digest,
-            grant,
-        )?);
+        let table_path =
+            full_product(&root.join("hive"), table).map_err(|e| coverage_err(e.to_string()))?;
+        largest = largest.max(inspect_file(&table_path, table, &mut digest, grant)?);
     }
     largest = largest.max(inspect_file(
         &root.join("index_weight").join("000300.SH.parquet"),
@@ -612,8 +595,7 @@ fn inspect_style_coverage(
             .map_err(|e| coverage_err(e.to_string()))?,
     );
     if let Some(historical) = &execution_listings.historical {
-        serde_json::to_writer(&mut CoverageHashWriter(&mut digest), historical)
-            .map_err(|e| coverage_err(e.to_string()))?;
+        serde_json::to_writer(&mut digest, historical).map_err(|e| coverage_err(e.to_string()))?;
     }
     let execution_grant = grant
         .checked_sub(execution_listings.retained_bytes)
@@ -642,8 +624,10 @@ fn inspect_style_coverage(
             .chain(basic.then_some("daily_basic"))
         {
             let role = format!("{table}/{ymd}");
+            let part_path = partition_file(&root.join("hive"), table, "trade_date", ymd)
+                .map_err(|e| coverage_err(e.to_string()))?;
             largest = largest.max(inspect_file(
-                &partition_file(&root.join("hive"), table, "trade_date", ymd),
+                &part_path,
                 &role,
                 &mut digest,
                 execution_grant,
@@ -765,7 +749,7 @@ fn inspect_style_coverage(
         listing_source,
         security_code_history,
         fingerprint_version,
-        content_fingerprint: format!("{:x}", digest.finalize()),
+        content_fingerprint: digest.finalize_hex(),
         calendar_fingerprint: calendar.lineage().content_fingerprint().into(),
         universe: universe.clone(),
         symbols: symbols.into_iter().collect(),
@@ -1449,7 +1433,7 @@ pub(super) fn materialize_style_inputs(
     let mut values = vec![f64::NAN; cells * fields.len()];
     let mut missing = vec![Some(MissingReason::Missing); cells * fields.len()];
     let handle = env.registry.resolve(&coverage.dataset)?;
-    let descriptor = env.registry.descriptor(&handle);
+    let descriptor = env.registry.descriptor(&handle)?;
     let capabilities = env.feed.inspect_source_capabilities(descriptor.source)?;
     let source = TushareHiveSource::new(descriptor.source, &root)
         .for_factor_history()

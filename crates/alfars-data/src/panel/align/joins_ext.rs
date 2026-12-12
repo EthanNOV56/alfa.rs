@@ -140,7 +140,6 @@ fn quarter_num_from_date(d: NaiveDate) -> Option<u8> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_kept_stream_outputs(
     kept: &[FundRow],
     ytd_cols: &[(Vec<f64>, Vec<u8>)],

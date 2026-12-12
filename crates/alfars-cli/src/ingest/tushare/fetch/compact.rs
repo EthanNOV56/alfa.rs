@@ -543,7 +543,8 @@ mod tests {
 
         let mut state = WritableFetchState::default();
         compact_shards_to_hive(&cfg, spec, &mut state).unwrap();
-        let product = partition_file(&cfg.hive_dir(), "stock_company", "ts_code", "000001.SZ");
+        let product =
+            partition_file(&cfg.hive_dir(), "stock_company", "ts_code", "000001.SZ").unwrap();
         assert!(product.exists());
         assert_eq!(read_parquet(&product).unwrap().num_rows(), 1);
     }

@@ -3,8 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use sha2::{Digest, Sha256};
-
 use alfars_core::time::{Date, DateRange, ResearchCutoff, Timestamp, TradingDate, VisibilityCtx};
 
 use super::daily_styles::{
@@ -24,7 +22,7 @@ use super::universe::{
 use super::{PitQuery, hive, legacy_industry};
 use crate::{
     AdjustmentAnchor, AssembledDataEnv, DataError, FieldName, InstrumentId, MissingReason,
-    PanelPriceBasis, Pool,
+    PanelPriceBasis, Pool, Sha256Hasher,
 };
 
 pub struct DailyStyleHistory<'a> {
@@ -67,7 +65,7 @@ pub(crate) fn benchmark_budget(
     if budget > cap {
         return Err(limited("benchmark source workspace exceeds cap"));
     }
-    let mut hash = Sha256::new();
+    let mut hash = Sha256Hasher::new();
     let mut inspect = |table: &str, logical: std::path::PathBuf| -> Result<(), DataError> {
         let (_, path) = hive::pit_file_as_of(&cfg.join("pit"), table, &logical, &cutoff)
             .map_err(|e| invalid(e.to_string()))?
@@ -640,7 +638,7 @@ impl DailyStyleHistory<'_> {
                     known.push(original.known[i]);
                 }
             }
-            let mut hash = Sha256::new();
+            let mut hash = Sha256Hasher::new();
             hash.update(original.fingerprint.as_bytes());
             hash.update(panel.version().fingerprint().as_bytes());
             estimated_allocation_bytes += bytes;
@@ -648,14 +646,14 @@ impl DailyStyleHistory<'_> {
                 whole_day,
                 before_listing,
                 known,
-                fingerprint: format!("{:x}", hash.finalize()),
+                fingerprint: hash.finalize_hex(),
                 allocation_bytes: bytes,
                 security_code_history: original.security_code_history.clone(),
             })
         } else {
             None
         };
-        let mut hash = Sha256::new();
+        let mut hash = Sha256Hasher::new();
         if benchmark.is_some() {
             hash.update(b"alfars.daily-style-history-slice.v1\0");
         } else {
@@ -699,7 +697,7 @@ impl DailyStyleHistory<'_> {
             panel,
             symbols,
             index_close: self.index.close[range].to_vec(),
-            fingerprint: format!("{:x}", hash.finalize()),
+            fingerprint: hash.finalize_hex(),
             estimated_allocation_bytes,
             suspension_support: support,
             security_code_history: self.inputs.security_code_history().cloned(),

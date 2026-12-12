@@ -3,9 +3,17 @@
 // ---------------------------------------------------------------------------
 
 use super::*;
+use crate::schema::canonical::{CanonicalFieldCatalog, derive_canonical_fields};
+use crate::schema::types::*;
+use crate::storage::archive;
+use crate::storage::config::{
+    SourceDecl, SourceKind, assemble_schema_map, derive_dataset_contract,
+};
+use crate::storage::sources;
+use crate::storage::sources::tushare;
 use alfars_core::time::{
-    CalendarSemantics, CalendarSet, Date, DateRange, Duration, Frequency, Timestamp, TradingDate,
-    VisibilityCtx,
+    CalendarDay, CalendarFacts, CalendarKind, CalendarVersion, Date, DateRange, Duration,
+    Frequency, MarketTz, Timestamp, TradingDate, VisibilityCtx,
 };
 use std::sync::Arc;
 
@@ -80,9 +88,7 @@ fn expr_reference_intraday_source_catalog_preflight() {
 #[test]
 #[ignore = "bounded existing ClickHouse presence preflight; run explicitly once"]
 fn expr_reference_clickhouse_longer_presence() {
-    use super::canonical::{CanonicalFieldCatalog, derive_canonical_fields};
-    use super::config::{SourceDecl, SourceKind, assemble_schema_map, derive_dataset_contract};
-    use super::sources::ClickHouseBatchSource;
+    use crate::storage::sources::ClickHouseBatchSource;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
 
     fn at_stage<T, E>(result: Result<T, E>, stage: &str) -> T {
@@ -377,18 +383,10 @@ fn expr_reference_trend13_support_preflight() {
         "trend13 stage=roster_validation category=width_or_order"
     );
     let borrowed: Vec<&str> = symbols.iter().map(String::as_str).collect();
-    // The legacy fixture reports detailed errors through panic. Suppress
-    // that hook only during this one fixture call, restoring it before any
-    // result is handled; no panic payload or raw configuration is printed.
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let fixture = std::panic::catch_unwind(|| {
-        testkit::tushare_daily_ohlc_symbols_window(anchor, start, end, &borrowed)
-    });
-    std::panic::set_hook(hook);
-    let mut fixture = fixture.unwrap_or_else(|_| {
-        panic!("trend13 stage=fixture category=fixture_panic; details suppressed")
-    });
+    let mut fixture = data_stage(
+        testkit::tushare_daily_ohlc_symbols_window(anchor, start, end, &borrowed),
+        "fixture",
+    );
     assert!(
         fixture.symbols == symbols,
         "trend13 stage=fixture_axis category=roster_drift"
@@ -454,8 +452,14 @@ fn expr_reference_trend13_support_preflight() {
     expected_ids.sort_unstable();
     assert!(
         panel.dates().len() == ROWS
-            && panel.dates().first().is_some_and(|d| d.date() == start)
-            && panel.dates().last().is_some_and(|d| d.date() == end)
+            && panel
+                .dates()
+                .first()
+                .is_some_and(|d| Date::try_from(*d).ok() == Some(start))
+            && panel
+                .dates()
+                .last()
+                .is_some_and(|d| Date::try_from(*d).ok() == Some(end))
             && panel.dates() == fixture.calendar.semantics().trading_days_in(fixture.window)
             && panel.instruments() == expected_ids,
         "trend13 stage=panel_axes category=calendar_or_roster_drift"
@@ -561,19 +565,15 @@ fn expr_reference_trend_complete_case_support_preflight() {
     let start = Date::from_civil(2010, 1, 4).unwrap();
     let end = Date::from_civil(2024, 6, 14).unwrap();
     let borrowed: Vec<&str> = symbols.iter().map(String::as_str).collect();
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let fixture = std::panic::catch_unwind(|| {
+    let mut fixture = data_stage(
         testkit::tushare_daily_ohlc_symbols_window(
             "trend complete-case support",
             start,
             end,
             &borrowed,
-        )
-    });
-    std::panic::set_hook(hook);
-    let mut fixture =
-        fixture.unwrap_or_else(|_| panic!("trend12 fixture read failed; details suppressed"));
+        ),
+        "fixture",
+    );
     assert_eq!(fixture.symbols, symbols);
     let master = Master::new(&fixture.env.archive, &fixture.env.registry);
     let pool = fixture.env.pool(&master);
@@ -636,8 +636,14 @@ fn expr_reference_trend_complete_case_support_preflight() {
     expected_ids.sort_unstable();
     assert!(
         panel.dates().len() == ROWS
-            && panel.dates().first().is_some_and(|d| d.date() == start)
-            && panel.dates().last().is_some_and(|d| d.date() == end)
+            && panel
+                .dates()
+                .first()
+                .is_some_and(|d| Date::try_from(*d).ok() == Some(start))
+            && panel
+                .dates()
+                .last()
+                .is_some_and(|d| Date::try_from(*d).ok() == Some(end))
             && panel.dates() == fixture.calendar.semantics().trading_days_in(fixture.window)
             && panel.instruments() == expected_ids,
         "trend13 stage=panel_axes category=calendar_or_roster_drift"
@@ -796,27 +802,6 @@ fn panel_descriptor(name: &str, _symbol: &str) -> DatasetDescriptor {
     descriptor
 }
 
-/// cr-054 disclosure-chain fixture: one Macro("gdp") fact dated 2024-01-01,
-/// version/knowability set by the caller.
-fn dated_fact(
-    dataset: DatasetHandle,
-    stage: DisclosureStage,
-    revision: u32,
-    knowable_at: u64,
-) -> DatedFact {
-    DatedFact {
-        dataset,
-        entity: FactEntity::Macro("gdp".to_string()),
-        fact_date: Date::from_civil(2024, 1, 1).unwrap(),
-        knowable_at: Timestamp::from_micros(knowable_at),
-        chain_version: ChainVersion { stage, revision },
-        payload: FactPayload {
-            fields: vec![],
-            qualifiers: vec![],
-        },
-    }
-}
-
 fn test_version(dataset: DatasetHandle) -> DataVersion {
     DataVersion {
         dataset,
@@ -850,7 +835,7 @@ fn lane1_unknown_frequency_prefix_hard_error() {
 fn lane1_registry_register_descriptor() {
     let mut reg = DatasetRegistry::new();
     let h = reg.register(test_descriptor("bars")).unwrap();
-    assert_eq!(reg.descriptor(&h).name, "bars");
+    assert_eq!(reg.descriptor(&h).unwrap().name, "bars");
     assert!(reg.register(test_descriptor("bars")).is_err());
 }
 
@@ -871,7 +856,7 @@ fn lane1_correction_appends_never_overwrites() {
     assert!(v2.supersedes.is_some());
     assert_eq!(v2.supersedes.unwrap().dataset, dataset);
     assert_eq!(
-        archive.current_version(&dataset).fingerprint,
+        archive.current_version(&dataset).unwrap().fingerprint,
         v2.fingerprint
     );
     let _ = v1;
@@ -964,7 +949,7 @@ fn lane1_archive_retains_compact_marker_not_debug_blob() {
     );
     assert_eq!(stored, version.fingerprint.as_bytes());
     assert_eq!(
-        archive.current_version(&dataset).fingerprint,
+        archive.current_version(&dataset).unwrap().fingerprint,
         version.fingerprint
     );
     // Fail-closed rollback used by cap rejection: everything this append
@@ -1053,12 +1038,6 @@ fn trading_calendar() -> CalendarFacts {
         }],
         published_at: morning_open,
     }
-}
-
-fn calendar_semantics(facts: CalendarFacts) -> CalendarSemantics {
-    let mut set = CalendarSet::new();
-    set.insert(Arc::new(facts));
-    CalendarSemantics::new(&set).unwrap()
 }
 
 fn bound_calendar(facts: CalendarFacts) -> BoundCalendar {
@@ -1372,289 +1351,6 @@ fn lane1_param_value_as_of_effective_time() {
 }
 
 #[test]
-fn lane1_reference_price_single_source_consistent() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let reg = DatasetRegistry::new();
-    let master = Master::new(&archive, &reg);
-    let adj = Adjustment::new(&archive, &master);
-    let id = InstrumentId(1);
-    let d = Date::from_civil(2024, 6, 14).unwrap();
-    adj.insert_reference_price(id, d, 9.0);
-    // cr-057: fixture knowable_at = the ex day 00:00 UTC (conservative,
-    // same-day as the factor).
-    adj.insert_factor(
-        id,
-        d,
-        1.0,
-        Timestamp::from_micros(d.days() as u64 * 86_400_000_000),
-    );
-    assert_eq!(
-        adj.reference_price(&no_boundary(), &id, d).unwrap(),
-        Some(9.0)
-    );
-    let series = adj
-        .factor_series(
-            &no_boundary(),
-            &id,
-            DateRange::new(d, d).unwrap(),
-            Usage::Research,
-        )
-        .unwrap();
-    assert_eq!(series.factors.len(), 1);
-}
-
-#[test]
-fn lane1_no_final_value_backfill() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let mut reg = DatasetRegistry::new();
-    // cr-054: query-time dispatch requires a registered dataset (unregistered
-    // handle = explicit Err, see pit_facts_unregistered_dataset_err).
-    let ds = reg
-        .register(test_descriptor_pit("macro-gdp", PitRule::DisclosureChain))
-        .unwrap();
-    let pit = Pit::new(&archive, &reg);
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Final, 1, 100));
-    let early = pit
-        .facts(&no_boundary(), &ds, Timestamp::from_micros(50))
-        .unwrap();
-    let late = pit
-        .facts(&no_boundary(), &ds, Timestamp::from_micros(150))
-        .unwrap();
-    assert!(early.is_empty());
-    assert_eq!(late.len(), 1);
-}
-
-// ---------------------------------------------------------------------------
-// cr-054 disclosure-chain merge + pit_rule dispatch (spec I-11/I-NN, §3.6)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn disclosure_chain_merge_three_version_chain() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let mut reg = DatasetRegistry::new();
-    let ds = reg
-        .register(test_descriptor_pit("macro-gdp", PitRule::DisclosureChain))
-        .unwrap();
-    let pit = Pit::new(&archive, &reg);
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Forecast, 1, 100));
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Express, 1, 200));
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Final, 1, 300));
-    assert!(
-        pit.facts(&no_boundary(), &ds, Timestamp::from_micros(50))
-            .unwrap()
-            .is_empty()
-    );
-    let at = |t| {
-        pit.facts(&no_boundary(), &ds, Timestamp::from_micros(t))
-            .unwrap()
-    };
-    assert_eq!(at(150).len(), 1);
-    assert_eq!(at(150)[0].chain_version.stage, DisclosureStage::Forecast);
-    assert_eq!(at(250)[0].chain_version.stage, DisclosureStage::Express);
-    assert_eq!(at(300)[0].chain_version.stage, DisclosureStage::Final);
-}
-
-#[test]
-fn disclosure_chain_merge_revision_wins() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let mut reg = DatasetRegistry::new();
-    let ds = reg
-        .register(test_descriptor_pit("macro-gdp", PitRule::DisclosureChain))
-        .unwrap();
-    let pit = Pit::new(&archive, &reg);
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Final, 1, 100));
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Final, 2, 200));
-    let at = |t| {
-        pit.facts(&no_boundary(), &ds, Timestamp::from_micros(t))
-            .unwrap()
-    };
-    assert_eq!(at(150)[0].chain_version.revision, 1);
-    assert_eq!(at(300).len(), 1);
-    assert_eq!(at(300)[0].chain_version.revision, 2);
-}
-
-#[test]
-fn disclosure_chain_merge_tie_err() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let mut reg = DatasetRegistry::new();
-    let ds = reg
-        .register(test_descriptor_pit("macro-gdp", PitRule::DisclosureChain))
-        .unwrap();
-    let pit = Pit::new(&archive, &reg);
-    // Same stage + same revision twice with identical payload (idempotent
-    // redelivery): still a data-integrity error, never a silent pick.
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Final, 1, 100));
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Final, 1, 100));
-    assert!(matches!(
-        pit.facts(&no_boundary(), &ds, Timestamp::from_micros(150)),
-        Err(DataError::Internal { .. })
-    ));
-}
-
-#[test]
-fn disclosure_chain_merge_cross_family_err() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let mut reg = DatasetRegistry::new();
-    let ds = reg
-        .register(test_descriptor_pit("macro-gdp", PitRule::DisclosureChain))
-        .unwrap();
-    let pit = Pit::new(&archive, &reg);
-    // Financial-chain stage and macro-chain stage in one merge group: the two
-    // families are independently ordered, so coexistence = integrity error.
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Final, 1, 100));
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Initial, 1, 200));
-    // Only one version visible -> single-version group, no error.
-    assert_eq!(
-        pit.facts(&no_boundary(), &ds, Timestamp::from_micros(150))
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(matches!(
-        pit.facts(&no_boundary(), &ds, Timestamp::from_micros(300)),
-        Err(DataError::Internal { .. })
-    ));
-}
-
-#[test]
-fn pit_facts_unregistered_dataset_err() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let reg = DatasetRegistry::new();
-    let pit = Pit::new(&archive, &reg);
-    assert!(matches!(
-        pit.facts(
-            &no_boundary(),
-            &DatasetHandle(1),
-            Timestamp::from_micros(150)
-        ),
-        Err(DataError::UnknownReference {
-            kind: ReferenceKind::Dataset,
-            ..
-        })
-    ));
-}
-
-#[test]
-fn pit_rule_earliest_knowable_skips_merge() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let mut reg = DatasetRegistry::new();
-    let ds = reg
-        .register(test_descriptor_pit(
-            "macro-gdp-raw",
-            PitRule::EarliestKnowable,
-        ))
-        .unwrap();
-    let pit = Pit::new(&archive, &reg);
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Forecast, 1, 100));
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Final, 1, 200));
-    // EarliestKnowable = time filter only: versions are returned unmerged.
-    let late = pit
-        .facts(&no_boundary(), &ds, Timestamp::from_micros(300))
-        .unwrap();
-    assert_eq!(late.len(), 2);
-    assert!(
-        pit.facts(&no_boundary(), &ds, Timestamp::from_micros(50))
-            .unwrap()
-            .is_empty()
-    );
-}
-
-// ---------------------------------------------------------------------------
-// cr-054 acceptance-review coverage anchors (review N-1~N-5)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn disclosure_chain_merge_macro_family_order() {
-    // N-1: the macro family is independently ordered — Initial < Revised.
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let mut reg = DatasetRegistry::new();
-    let ds = reg
-        .register(test_descriptor_pit("macro-gdp", PitRule::DisclosureChain))
-        .unwrap();
-    let pit = Pit::new(&archive, &reg);
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Initial, 1, 100));
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Revised, 1, 200));
-    let at = |t| {
-        pit.facts(&no_boundary(), &ds, Timestamp::from_micros(t))
-            .unwrap()
-    };
-    assert_eq!(at(150)[0].chain_version.stage, DisclosureStage::Initial);
-    assert_eq!(at(300).len(), 1);
-    assert_eq!(at(300)[0].chain_version.stage, DisclosureStage::Revised);
-}
-
-#[test]
-fn disclosure_chain_merge_stage_beats_revision() {
-    // N-2: stage outranks revision — Express rev5 loses to Final rev1.
-    // N-5: the winner's payload travels whole-package with it.
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let mut reg = DatasetRegistry::new();
-    let ds = reg
-        .register(test_descriptor_pit("macro-gdp", PitRule::DisclosureChain))
-        .unwrap();
-    let pit = Pit::new(&archive, &reg);
-    let mut express = dated_fact(ds, DisclosureStage::Express, 5, 100);
-    express.payload.fields = vec![(FieldName::new("1d:close"), 1.0)];
-    let mut final_v = dated_fact(ds, DisclosureStage::Final, 1, 200);
-    final_v.payload.fields = vec![(FieldName::new("1d:close"), 2.0)];
-    pit.insert_fact(express);
-    pit.insert_fact(final_v);
-    let late = pit
-        .facts(&no_boundary(), &ds, Timestamp::from_micros(300))
-        .unwrap();
-    assert_eq!(late.len(), 1);
-    assert_eq!(late[0].chain_version.stage, DisclosureStage::Final);
-    assert_eq!(
-        late[0].payload.fields,
-        vec![(FieldName::new("1d:close"), 2.0)]
-    );
-}
-
-#[test]
-fn disclosure_chain_merge_multi_group_order() {
-    // N-3: independent groups merge separately; output follows
-    // first-occurrence group order.
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let mut reg = DatasetRegistry::new();
-    let ds = reg
-        .register(test_descriptor_pit("macro-gdp", PitRule::DisclosureChain))
-        .unwrap();
-    let pit = Pit::new(&archive, &reg);
-    let mut q2 = dated_fact(ds, DisclosureStage::Express, 1, 150);
-    q2.fact_date = Date::from_civil(2024, 4, 1).unwrap();
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Final, 1, 100)); // group A (2024-01-01)
-    pit.insert_fact(q2); // group B (2024-04-01)
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Forecast, 1, 120)); // group A, older version
-    let late = pit
-        .facts(&no_boundary(), &ds, Timestamp::from_micros(300))
-        .unwrap();
-    assert_eq!(late.len(), 2);
-    assert_eq!(late[0].fact_date, Date::from_civil(2024, 1, 1).unwrap());
-    assert_eq!(late[0].chain_version.stage, DisclosureStage::Final);
-    assert_eq!(late[1].fact_date, Date::from_civil(2024, 4, 1).unwrap());
-    assert_eq!(late[1].chain_version.stage, DisclosureStage::Express);
-}
-
-#[test]
-fn disclosure_chain_merge_tie_err_out_of_order() {
-    // N-4: tie detection is insertion-order independent (seen-set, not
-    // adjacent compare) — r1, r2, r1 must still Err.
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let mut reg = DatasetRegistry::new();
-    let ds = reg
-        .register(test_descriptor_pit("macro-gdp", PitRule::DisclosureChain))
-        .unwrap();
-    let pit = Pit::new(&archive, &reg);
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Final, 1, 100));
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Final, 2, 200));
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Final, 1, 300));
-    assert!(matches!(
-        pit.facts(&no_boundary(), &ds, Timestamp::from_micros(400)),
-        Err(DataError::Internal { .. })
-    ));
-}
-
-#[test]
 fn lane1_snapshot_is_point_in_time_and_frozen() {
     let archive = Arc::new(Archive::new(&Store::new()));
     let reg = DatasetRegistry::new();
@@ -1680,24 +1376,6 @@ fn lane1_snapshot_is_point_in_time_and_frozen() {
     let snap = pool.snapshot(&no_boundary(), at, &contract).unwrap();
     assert_eq!(snap.members.len(), 2);
     assert_eq!(snap.taken_at, at);
-}
-
-#[test]
-fn lane1_calendar_facts_carry_no_semantics() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let svc = CalendarService::new(&archive);
-    let facts = Arc::new(CalendarFacts {
-        kind: CalendarKind::Trading,
-        version: CalendarVersion::Official,
-        market: "CN".to_string(),
-        days: vec![],
-        published_at: Timestamp::from_micros(0),
-    });
-    svc.insert_facts(facts.clone());
-    let got = svc
-        .calendar(CalendarKind::Trading, "CN", CalendarVersion::Official)
-        .unwrap();
-    assert!(Arc::ptr_eq(&got, &facts));
 }
 
 #[test]
@@ -1730,7 +1408,8 @@ fn lane1_vector_dim_strict() {
             values: vec![vec![1.0]],
             missing: vec![],
         },
-    );
+    )
+    .unwrap();
     let err = pool
         .vector_slice(
             &ds,
@@ -1758,7 +1437,8 @@ fn lane1_scalar_vector_channel_separated() {
         sy(),
         vec![(FieldName::new("1d:close"), 1.0)],
         vec![],
-    );
+    )
+    .unwrap();
     let slice = pool
         .slice(
             &no_boundary(),
@@ -1790,7 +1470,8 @@ fn lane1_neighbor_view_ragged() {
             peer: InstrumentId(2),
             weight: None,
         }],
-    );
+    )
+    .unwrap();
     pool.insert_neighbors(
         ds,
         InstrumentId(3),
@@ -1804,7 +1485,8 @@ fn lane1_neighbor_view_ragged() {
                 weight: None,
             },
         ],
-    );
+    )
+    .unwrap();
     let view = pool
         .neighbor_view(
             &RelationSpec {
@@ -1834,7 +1516,8 @@ fn lane1_panel_aligns_consumes_temporal() {
         sy(),
         vec![],
         vec![],
-    );
+    )
+    .unwrap();
     let calendar = bound_calendar(trading_calendar());
     let symbol_ids = [(InstrumentId(1).as_u64(), "000001.SZ".to_string())]
         .into_iter()
@@ -1898,7 +1581,8 @@ fn lane1_event_view_readonly_query() {
                 mark: None,
             }],
         )],
-    );
+    )
+    .unwrap();
     let view = pool
         .event_view(
             &no_boundary(),
@@ -1937,7 +1621,7 @@ fn lane1_schema_map_unknown_column_hard_error() {
         encoding_applied: true,
     };
     let map = SourceSchemaMap { entries: vec![] };
-    let err = apply_schema_map(raw, &test_contract(), &map).unwrap_err();
+    let err = archive::apply_schema_map(raw, &test_contract(), &map).unwrap_err();
     assert!(matches!(
         err,
         DataError::UnknownReference {
@@ -1966,7 +1650,7 @@ fn lane1_schema_map_unit_conversion_hard_error() {
             tz_from: None,
         }],
     };
-    let err = apply_schema_map(raw, &test_contract(), &map).unwrap_err();
+    let err = archive::apply_schema_map(raw, &test_contract(), &map).unwrap_err();
     assert!(matches!(err, DataError::Internal { .. }));
 }
 
@@ -2156,36 +1840,6 @@ fn lane1_unclosed_bar_invisible_to_consumers() {
 }
 #[test]
 #[should_panic(expected = "DEBT-038")]
-fn lane1_unimplemented_calendar_changes() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let svc = CalendarService::new(&archive);
-    let _ = svc.changes("CN", Timestamp::from_micros(0));
-}
-
-#[test]
-#[should_panic(expected = "DEBT-038")]
-fn lane1_unimplemented_adjustment_disclosure_chain() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let reg = DatasetRegistry::new();
-    let master = Master::new(&archive, &reg);
-    let adj = Adjustment::new(&archive, &master);
-    let window = DateRange::new(
-        Date::from_civil(2020, 1, 1).unwrap(),
-        Date::from_civil(2020, 12, 31).unwrap(),
-    )
-    .unwrap();
-    let _ = adj.disclosure_chain(&InstrumentId(1), window);
-}
-
-#[test]
-#[should_panic(expected = "DEBT-038")]
-fn lane1_unimplemented_registry_supply_changes() {
-    let reg = DatasetRegistry::new();
-    let _ = reg.supply_changes(Timestamp::from_micros(0));
-}
-
-#[test]
-#[should_panic(expected = "DEBT-038")]
 fn lane1_unimplemented_feed_input_view() {
     let reg = DatasetRegistry::new();
     let feed = Feed::new(&reg, &Gateway::new());
@@ -2198,27 +1852,6 @@ fn lane1_unimplemented_feed_subscription_states() {
     let reg = DatasetRegistry::new();
     let feed = Feed::new(&reg, &Gateway::new());
     let _ = feed.subscription_states();
-}
-
-#[test]
-#[should_panic(expected = "DEBT-038")]
-fn lane1_unimplemented_master_submit_correction() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let reg = DatasetRegistry::new();
-    let master = Master::new(&archive, &reg);
-    let req = CorrectionRequest {
-        target: CorrectionTarget {
-            kind: TargetKind::AdjustmentFactor,
-            instrument: Some(InstrumentId(1)),
-            key: "k".to_string(),
-        },
-        old_value: "1.0".to_string(),
-        new_value: "2.0".to_string(),
-        reason: "r".to_string(),
-        evidence: "e".to_string(),
-        applicant: "a".to_string(),
-    };
-    let _ = master.submit_correction(req);
 }
 
 // ------------------------------------------------------------------
@@ -2319,7 +1952,8 @@ fn lane_archive_tick_roundtrip() {
         marks: vec![],
         verdict: Disposition::Pass,
     };
-    let events = clean_rows_to_trade_events(&clean, SourceId(7), None).expect("trade events");
+    let events = crate::feed::stream::clean_rows_to_trade_events(&clean, SourceId(7), None)
+        .expect("trade events");
     assert_eq!(events.len(), 3);
     let mut prev = 0u64;
     for e in &events {
@@ -2413,13 +2047,14 @@ fn lane_event_stream_window_filtered_and_out_of_order() {
 }
 
 #[test]
+#[ignore = "requires local Tushare lake or live ClickHouse server"]
 fn lane_cr050_real_tick_archive_e2e() {
     use crate::storage::sources::{
         ParquetFileSource, raw_batch_to_quote_events, raw_batch_to_trade_events,
     };
     // cr-057beta batch 6: hard-fail gate (cr-057alpha T-6 discipline) —
     // a missing real root panics naming the anchor + the data source.
-    let root = crate::testkit::require_tick_root("lane_cr050_real_tick_archive_e2e");
+    let root = crate::testkit::require_tick_root("lane_cr050_real_tick_archive_e2e").unwrap();
     let root = root.to_str().expect("tick root is utf-8");
     let window = DateRange::new(
         Date::from_civil(2025, 12, 31).unwrap(),
@@ -2469,7 +2104,9 @@ fn lane_cr050_real_tick_archive_e2e() {
     // `at.date() == trade date` holds under true UTC.
     let day = Date::from_civil(2025, 12, 31).unwrap();
     assert!(
-        golden.iter().all(|e| event_timestamp(e).date() == day),
+        golden
+            .iter()
+            .all(|e| event_timestamp(e).date_in(MarketTz::Utc).unwrap() == day),
         "true-UTC rebasing must keep CN ticks on their trade date"
     );
     // DEBT-038 G3: every instrument resolves from the partition symbol
@@ -2607,7 +2244,7 @@ fn lane_cr050_real_tick_archive_e2e() {
     desc.contract = tick_contract;
     let ds = reg.register(desc).unwrap();
     // Isolation control: a second symbol-bound dataset that never syncs.
-    let mut desc2 = test_descriptor("tick-000001.SZ");
+    let desc2 = test_descriptor("tick-000001.SZ");
     let ds2 = reg.register(desc2).unwrap();
     let gateway = Gateway::new();
     let mut feed = Feed::new(&reg, &gateway).with_archive(archive);
@@ -2734,14 +2371,16 @@ fn two_day_pool(
         sy(),
         vec![(FieldName::new("1d:close"), 1.0)],
         vec![],
-    );
+    )
+    .unwrap();
     pool.insert_row(
         ds,
         Date::from_civil(2024, 1, 3).unwrap(),
         sy(),
         vec![(FieldName::new("1d:close"), 2.0)],
         vec![],
-    );
+    )
+    .unwrap();
     let symbol_ids = [(InstrumentId(1).as_u64(), "000001.SZ".to_string())]
         .into_iter()
         .collect();
@@ -2975,7 +2614,8 @@ fn lane1_visibility_event_view_query_point() {
                 mark: None,
             }],
         )],
-    );
+    )
+    .unwrap();
     // Query point beyond the research cutoff → explicit Err.
     let rc = research_at(Timestamp::from_micros(500));
     assert!(matches!(
@@ -3002,50 +2642,6 @@ fn lane1_visibility_event_view_query_point() {
         )
         .unwrap();
     assert_eq!(view.events[0].1.len(), 1);
-}
-
-#[test]
-fn lane1_visibility_facts_dispatch_and_query_point() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let mut reg = DatasetRegistry::new();
-    let ds = reg
-        .register(test_descriptor_pit("macro-gdp", PitRule::EarliestKnowable))
-        .unwrap();
-    let pit = Pit::new(&archive, &reg);
-    pit.insert_fact(dated_fact(ds, DisclosureStage::Final, 1, 100));
-    // PseudoProd water 150: as_of 150 (inclusive) → the fact is visible;
-    // as_of 200 → explicit Err.
-    let pp = pseudo_prod_at(Timestamp::from_micros(150));
-    assert_eq!(
-        pit.facts(&pp, &ds, Timestamp::from_micros(150))
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(matches!(
-        pit.facts(&pp, &ds, Timestamp::from_micros(200)),
-        Err(DataError::VisibilityBreach { .. })
-    ));
-    // Research Instant cutoff 150 (strict): as_of 150 → Err; as_of 100 →
-    // Ok and the knowable_at ≤ as_of row filter behaves as before.
-    let rc = research_at(Timestamp::from_micros(150));
-    assert!(matches!(
-        pit.facts(&rc, &ds, Timestamp::from_micros(150)),
-        Err(DataError::VisibilityBreach { .. })
-    ));
-    assert_eq!(
-        pit.facts(&rc, &ds, Timestamp::from_micros(100))
-            .unwrap()
-            .len(),
-        1
-    );
-    // Prod: no boundary.
-    assert_eq!(
-        pit.facts(&no_boundary(), &ds, Timestamp::from_micros(200))
-            .unwrap()
-            .len(),
-        1
-    );
 }
 
 #[test]
@@ -3166,331 +2762,4 @@ fn lane1_visibility_lane_equivalence_same_query_code() {
         query(&research_on(Date::from_civil(2024, 1, 3).unwrap())),
         query(&pseudo_prod_at(civil(2024, 1, 4, 0, 0))),
     );
-}
-
-// ---------------------------------------------------------------------------
-// cr-057 adjustment factor PIT + usage dispatch (spec §3.5/I-41; algo A-04)
-// ---------------------------------------------------------------------------
-
-/// Pinned fixture knowable_at construction rule (cr-057): the ex day
-/// 00:00 UTC of the factor's own date (conservative same-day value).
-fn knowable_at_ex_day(date: Date) -> Timestamp {
-    Timestamp::from_micros(date.days() as u64 * 86_400_000_000)
-}
-
-/// Adjustment fixture with the three June-2024 ex days registered.
-fn three_day_adjustment() -> (Adjustment, InstrumentId, Date, Date, Date) {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let reg = DatasetRegistry::new();
-    let master = Master::new(&archive, &reg);
-    let adj = Adjustment::new(&archive, &master);
-    let id = InstrumentId(1);
-    let d1 = Date::from_civil(2024, 6, 12).unwrap();
-    let d2 = Date::from_civil(2024, 6, 13).unwrap();
-    let d3 = Date::from_civil(2024, 6, 14).unwrap();
-    for (d, f) in [(d1, 1.0), (d2, 0.9), (d3, 0.8)] {
-        adj.insert_factor(id, d, f, knowable_at_ex_day(d));
-    }
-    (adj, id, d1, d2, d3)
-}
-
-#[test]
-fn lane1_factor_series_visibility_dispatch() {
-    let (adj, id, d1, d2, d3) = three_day_adjustment();
-    // Research cutoff on d2 with window landing d2: this branch pins the
-    // window × cutoff combination (the window ends at the cutoff day, so
-    // the delivery set is the joint product of window filtering and the
-    // landing-day admission) — the knowable_at mechanical filter itself is
-    // locked separately by lane1_factor_knowable_at_filter{,_pseudo_prod}.
-    let series = adj
-        .factor_series(
-            &research_on(d2),
-            &id,
-            DateRange::new(d1, d2).unwrap(),
-            Usage::Research,
-        )
-        .unwrap();
-    assert_eq!(series.factors.len(), 2, "window x cutoff combination");
-    // PseudoProd water mid-d3, window.end = d3 = the water's own day →
-    // explicit Err (cr-057 day-row rule applied to the landing day).
-    assert!(matches!(
-        adj.factor_series(
-            &pseudo_prod_at(civil(2024, 6, 14, 12, 0)),
-            &id,
-            DateRange::new(d1, d3).unwrap(),
-            Usage::Research,
-        ),
-        Err(DataError::VisibilityBreach { .. })
-    ));
-    // PseudoProd water ≥ d3+1 00:00 UTC: d3 fully below the water — all
-    // three delivered.
-    let series = adj
-        .factor_series(
-            &pseudo_prod_at(civil(2024, 6, 15, 0, 0)),
-            &id,
-            DateRange::new(d1, d3).unwrap(),
-            Usage::Research,
-        )
-        .unwrap();
-    assert_eq!(series.factors.len(), 3, "water past d3 admits all");
-    // Prod: no boundary — all three.
-    let series = adj
-        .factor_series(
-            &no_boundary(),
-            &id,
-            DateRange::new(d1, d3).unwrap(),
-            Usage::Research,
-        )
-        .unwrap();
-    assert_eq!(series.factors.len(), 3, "prod has no research boundary");
-}
-
-#[test]
-fn lane1_factor_series_window_end_beyond_ctx_err() {
-    let (adj, id, d1, d2, d3) = three_day_adjustment();
-    // Research cutoff on d2 with window.end = d3 → explicit Err (fail-closed,
-    // never a silent truncation to d2).
-    assert!(matches!(
-        adj.factor_series(
-            &research_on(d2),
-            &id,
-            DateRange::new(d1, d3).unwrap(),
-            Usage::Research,
-        ),
-        Err(DataError::VisibilityBreach { .. })
-    ));
-    // PseudoProd water mid-d3 with window.end = d3 (the water's own day) →
-    // explicit Err.
-    assert!(matches!(
-        adj.factor_series(
-            &pseudo_prod_at(civil(2024, 6, 14, 12, 0)),
-            &id,
-            DateRange::new(d1, d3).unwrap(),
-            Usage::Research,
-        ),
-        Err(DataError::VisibilityBreach { .. })
-    ));
-}
-
-#[test]
-fn lane1_factor_knowable_at_filter() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let reg = DatasetRegistry::new();
-    let master = Master::new(&archive, &reg);
-    let adj = Adjustment::new(&archive, &master);
-    let id = InstrumentId(1);
-    let d = Date::from_civil(2024, 6, 14).unwrap();
-    let d_next = Date::from_civil(2024, 6, 15).unwrap();
-    // Ex day 2024-06-14, announced only at 2024-06-15 00:00 UTC.
-    adj.insert_factor(id, d, 0.8, civil(2024, 6, 15, 0, 0));
-    let window = DateRange::new(d, d).unwrap();
-    // Research cutoff on the ex day: ex day ≤ cutoff but knowable_at >
-    // cutoff → the factor is NOT visible.
-    let series = adj
-        .factor_series(&research_on(d), &id, window, Usage::Research)
-        .unwrap();
-    assert!(
-        series.factors.is_empty(),
-        "knowable_at beyond the cutoff is filtered"
-    );
-    // Research cutoff on the next day: knowable_at ≤ cutoff → visible.
-    let series = adj
-        .factor_series(&research_on(d_next), &id, window, Usage::Research)
-        .unwrap();
-    assert_eq!(series.factors.len(), 1);
-    assert_eq!(series.factors[0].factor, 0.8);
-}
-
-#[test]
-fn lane1_factor_merge_amended_latest_wins() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let reg = DatasetRegistry::new();
-    let master = Master::new(&archive, &reg);
-    let adj = Adjustment::new(&archive, &master);
-    let id = InstrumentId(1);
-    let d = Date::from_civil(2024, 6, 14).unwrap();
-    // Amended announcement: two knowable_at versions of the same
-    // (instrument, date) — the latest knowable_at wins.
-    adj.insert_factor(id, d, 0.9, civil(2024, 6, 10, 9, 0));
-    adj.insert_factor(id, d, 0.8, civil(2024, 6, 12, 9, 0));
-    let series = adj
-        .factor_series(
-            &no_boundary(),
-            &id,
-            DateRange::new(d, d).unwrap(),
-            Usage::Research,
-        )
-        .unwrap();
-    assert_eq!(series.factors.len(), 1);
-    assert_eq!(series.factors[0].factor, 0.8, "amended latest wins");
-    assert_eq!(series.factors[0].knowable_at, civil(2024, 6, 12, 9, 0));
-}
-
-#[test]
-fn lane1_factor_merge_tie_err() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let reg = DatasetRegistry::new();
-    let master = Master::new(&archive, &reg);
-    let adj = Adjustment::new(&archive, &master);
-    let id = InstrumentId(1);
-    let d = Date::from_civil(2024, 6, 14).unwrap();
-    // Same (instrument, date) with a tied knowable_at → explicit Err
-    // (transitional fail-closed, DEBT-035).
-    adj.insert_factor(id, d, 0.9, civil(2024, 6, 10, 9, 0));
-    adj.insert_factor(id, d, 0.8, civil(2024, 6, 10, 9, 0));
-    assert!(matches!(
-        adj.factor_series(
-            &no_boundary(),
-            &id,
-            DateRange::new(d, d).unwrap(),
-            Usage::Research,
-        ),
-        Err(DataError::Internal { .. })
-    ));
-}
-
-#[test]
-fn lane1_factor_execution_unit_factors() {
-    let (adj, id, d1, d2, _d3) = three_day_adjustment();
-    let window = DateRange::new(d1, d2).unwrap();
-    // Execution usage: the same merged date set, factors mechanically
-    // dispatched to 1.0, knowable_at retained.
-    let exec = adj
-        .factor_series(&research_on(d2), &id, window, Usage::Execution)
-        .unwrap();
-    assert_eq!(exec.factors.len(), 2);
-    assert!(
-        exec.factors.iter().all(|p| p.factor == 1.0),
-        "execution = unit-factor sequence"
-    );
-    assert_eq!(exec.factors[1].knowable_at, knowable_at_ex_day(d2));
-    // Research usage: the true factors.
-    let research = adj
-        .factor_series(&research_on(d2), &id, window, Usage::Research)
-        .unwrap();
-    assert_eq!(research.factors[1].factor, 0.9, "research = true factors");
-}
-
-#[test]
-fn lane1_reference_price_beyond_ctx_err() {
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let reg = DatasetRegistry::new();
-    let master = Master::new(&archive, &reg);
-    let adj = Adjustment::new(&archive, &master);
-    let id = InstrumentId(1);
-    let d = Date::from_civil(2024, 6, 14).unwrap();
-    let d_prev = Date::from_civil(2024, 6, 13).unwrap();
-    adj.insert_reference_price(id, d, 9.0);
-    // date beyond the ctx (Research cutoff on d_prev, asking d) → explicit
-    // Err — signature-level distinct from `Ok(None)`.
-    assert!(matches!(
-        adj.reference_price(&research_on(d_prev), &id, d),
-        Err(DataError::VisibilityBreach { .. })
-    ));
-    // PseudoProd water mid-d, asking the water's own day → explicit Err.
-    assert!(matches!(
-        adj.reference_price(&pseudo_prod_at(civil(2024, 6, 14, 12, 0)), &id, d),
-        Err(DataError::VisibilityBreach { .. })
-    ));
-    // Within the ctx, genuinely no price that day → Ok(None).
-    assert_eq!(
-        adj.reference_price(&research_on(d), &id, d_prev).unwrap(),
-        None
-    );
-    // Within the ctx, priced → Ok(Some).
-    assert_eq!(
-        adj.reference_price(&research_on(d), &id, d).unwrap(),
-        Some(9.0)
-    );
-}
-
-#[test]
-fn lane1_factor_knowable_at_filter_pseudo_prod() {
-    // cr-057: the knowable_at mechanical filter executes on the PseudoProd
-    // lane too — water ≥ D+1 00:00 UTC admits the day row (landing), but a
-    // factor whose knowable_at > water stays invisible.
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let reg = DatasetRegistry::new();
-    let master = Master::new(&archive, &reg);
-    let adj = Adjustment::new(&archive, &master);
-    let id = InstrumentId(1);
-    let d = Date::from_civil(2024, 6, 14).unwrap();
-    // Two announcement versions of the same (instrument, date).
-    adj.insert_factor(id, d, 0.9, civil(2024, 6, 14, 9, 0));
-    adj.insert_factor(id, d, 0.8, civil(2024, 6, 15, 18, 0));
-    let window = DateRange::new(d, d).unwrap();
-    // Water mid 2024-06-15 (≥ d+1 00:00): the day row is admitted, but the
-    // amendment (knowable_at 06-15 18:00 > water) is filtered — the original
-    // version is delivered.
-    let series = adj
-        .factor_series(
-            &pseudo_prod_at(civil(2024, 6, 15, 12, 0)),
-            &id,
-            window,
-            Usage::Research,
-        )
-        .unwrap();
-    assert_eq!(series.factors.len(), 1);
-    assert_eq!(
-        series.factors[0].factor, 0.9,
-        "knowable_at beyond the water is filtered"
-    );
-    // Water past the amendment: the amended latest wins (merge monotonic).
-    let series = adj
-        .factor_series(
-            &pseudo_prod_at(civil(2024, 6, 16, 0, 0)),
-            &id,
-            window,
-            Usage::Research,
-        )
-        .unwrap();
-    assert_eq!(series.factors[0].factor, 0.8);
-}
-
-#[test]
-fn lane1_factor_merge_sorted_output() {
-    // cr-057: merge output is date-ascending regardless of insertion order
-    // (pins the `sort_by_key` in merge_factor_points — deleting it turns
-    // this anchor red).
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let reg = DatasetRegistry::new();
-    let master = Master::new(&archive, &reg);
-    let adj = Adjustment::new(&archive, &master);
-    let id = InstrumentId(1);
-    let d1 = Date::from_civil(2024, 6, 12).unwrap();
-    let d2 = Date::from_civil(2024, 6, 13).unwrap();
-    let d3 = Date::from_civil(2024, 6, 14).unwrap();
-    // Scrambled insertion order.
-    for (d, f) in [(d3, 0.8), (d1, 1.0), (d2, 0.9)] {
-        adj.insert_factor(id, d, f, knowable_at_ex_day(d));
-    }
-    let series = adj
-        .factor_series(
-            &no_boundary(),
-            &id,
-            DateRange::new(d1, d3).unwrap(),
-            Usage::Research,
-        )
-        .unwrap();
-    let dates: Vec<Date> = series.factors.iter().map(|p| p.date).collect();
-    assert_eq!(dates, vec![d1, d2, d3], "merge output is date-ascending");
-}
-
-#[test]
-fn lane1_reference_price_pseudo_prod_ok() {
-    // cr-057: reference_price success paths on the PseudoProd lane — water
-    // ≥ D+1 00:00 UTC admits day D: priced → Ok(Some); genuinely unpriced
-    // within the bound → Ok(None). (The beyond-Err branch is locked by
-    // lane1_reference_price_beyond_ctx_err.)
-    let archive = Arc::new(Archive::new(&Store::new()));
-    let reg = DatasetRegistry::new();
-    let master = Master::new(&archive, &reg);
-    let adj = Adjustment::new(&archive, &master);
-    let id = InstrumentId(1);
-    let d = Date::from_civil(2024, 6, 14).unwrap();
-    let d_prev = Date::from_civil(2024, 6, 13).unwrap();
-    adj.insert_reference_price(id, d, 9.0);
-    let pp = pseudo_prod_at(civil(2024, 6, 15, 0, 0));
-    assert_eq!(adj.reference_price(&pp, &id, d).unwrap(), Some(9.0));
-    assert_eq!(adj.reference_price(&pp, &id, d_prev).unwrap(), None);
 }

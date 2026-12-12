@@ -104,7 +104,13 @@ pub struct TickFeedFixture {
     pub instrument: InstrumentId,
 }
 
-pub fn tick_feed(root: &str, symbol: &str) -> TickFeedFixture {
+fn testkit_err(detail: impl Into<String>) -> DataError {
+    DataError::Contract {
+        detail: detail.into(),
+    }
+}
+
+pub fn tick_feed(root: &str, symbol: &str) -> Result<TickFeedFixture, DataError> {
     let store = Store::new();
     let archive = Archive::new(&store);
     let mut reg = DatasetRegistry::new();
@@ -122,79 +128,79 @@ pub fn tick_feed(root: &str, symbol: &str) -> TickFeedFixture {
         source: SourceId(1),
         storage: StorageHandle(1),
     };
-    let dataset = reg.register(desc).unwrap();
+    let dataset = reg.register(desc)?;
     let gateway = Gateway::new();
     let mut feed = Feed::new(&reg, &gateway).with_archive(archive);
-    let source = feed
-        .register_source(Box::new(
-            sources::ParquetFileSource::new(SourceId(1), root).with_symbol(symbol),
-        ))
-        .unwrap();
-    TickFeedFixture {
+    let source = feed.register_source(Box::new(
+        sources::ParquetFileSource::new(SourceId(1), root).with_symbol(symbol),
+    ))?;
+    Ok(TickFeedFixture {
         feed,
         source,
         dataset,
         instrument: sources::stable_instrument_id(symbol),
+    })
+}
+
+fn env_data_root(var: &str, source_desc: &str) -> Result<std::path::PathBuf, DataError> {
+    let raw = std::env::var(var).map_err(|_| {
+        testkit_err(format!(
+            "real-data fixture requires explicit env var {var} (data source: {source_desc})"
+        ))
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(testkit_err(format!(
+            "real-data fixture env var {var} is empty (data source: {source_desc})"
+        )));
     }
+    Ok(std::path::PathBuf::from(trimmed))
 }
 
-// ---------------------------------------------------------------------------
-// cr-057beta batch 6 (review-1 T-5): path-injection seams for the real
-// data roots. Roots resolve via env override, defaulting to the real
-// locations; negative tests inject a guaranteed-nonexistent path. Tests
-// NEVER rename/mutate the shared real roots (parallel-test stomping +
-// non-restoration risk; "real data always present on this machine" is an
-// environment assumption, not test semantics).
-// ---------------------------------------------------------------------------
+/// Real tick parquet root, explicitly gated behind `ALFARS_TEST_TICK_ROOT`.
+pub fn tick_root() -> Result<std::path::PathBuf, DataError> {
+    env_data_root("ALFARS_TEST_TICK_ROOT", "real tick parquet tree")
+}
 
-/// The real tick parquet root (`.data/tick`). Env override:
-/// `ALFARS_TEST_TICK_ROOT`.
-pub fn tick_root() -> std::path::PathBuf {
-    match std::env::var("ALFARS_TEST_TICK_ROOT") {
-        Ok(p) => std::path::PathBuf::from(p),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".data/tick"),
+/// Real GBK tick CSV root, explicitly gated behind `ALFARS_TEST_CSV_ROOT`.
+pub fn csv_root() -> Result<std::path::PathBuf, DataError> {
+    env_data_root("ALFARS_TEST_CSV_ROOT", "real GBK tick CSV tree")
+}
+
+/// Fail-closed root verification naming the anchor, path, and data source.
+pub fn require_root(
+    anchor: &str,
+    root: &std::path::Path,
+    source_desc: &str,
+) -> Result<(), DataError> {
+    if !root.is_dir() {
+        return Err(testkit_err(format!(
+            "{anchor}: real data root missing at {root:?} (data source: {source_desc})"
+        )));
     }
+    Ok(())
 }
 
-/// The GBK tick csv root. Env override: `ALFARS_TEST_CSV_ROOT`.
-pub fn csv_root() -> std::path::PathBuf {
-    match std::env::var("ALFARS_TEST_CSV_ROOT") {
-        Ok(p) => std::path::PathBuf::from(p),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".data/stock_tick"),
-    }
-}
-
-/// Hard-fail gate (cr-057alpha T-1/T-6 discipline): a missing
-/// prerequisite panics naming the anchor + the data source — no skip
-/// form, no synthetic data; a green run proves the real-data path
-/// actually executed.
-pub fn require_root(anchor: &str, root: &std::path::Path, source_desc: &str) {
-    assert!(
-        root.is_dir(),
-        "{anchor}: real data root missing at {root:?} (data source: {source_desc})"
-    );
-}
-
-/// `require_root` over the real tick root; returns the root on success.
-pub fn require_tick_root(anchor: &str) -> std::path::PathBuf {
-    let root = tick_root();
+/// `require_root` over `ALFARS_TEST_TICK_ROOT`; returns the verified root on success.
+pub fn require_tick_root(anchor: &str) -> Result<std::path::PathBuf, DataError> {
+    let root = tick_root()?;
     require_root(
         anchor,
         &root,
-        ".data/tick real tick parquet tree (env override: ALFARS_TEST_TICK_ROOT)",
-    );
-    root
+        "real tick parquet tree (env: ALFARS_TEST_TICK_ROOT)",
+    )?;
+    Ok(root)
 }
 
-/// `require_root` over the real csv root; returns the root on success.
-pub fn require_csv_root(anchor: &str) -> std::path::PathBuf {
-    let root = csv_root();
+/// `require_root` over `ALFARS_TEST_CSV_ROOT`; returns the verified root on success.
+pub fn require_csv_root(anchor: &str) -> Result<std::path::PathBuf, DataError> {
+    let root = csv_root()?;
     require_root(
         anchor,
         &root,
-        ".data/stock_tick GBK csv tree (env override: ALFARS_TEST_CSV_ROOT)",
-    );
-    root
+        "real GBK tick CSV tree (env: ALFARS_TEST_CSV_ROOT)",
+    )?;
+    Ok(root)
 }
 
 // ---------------------------------------------------------------------------
@@ -219,44 +225,49 @@ pub struct TushareDailyFixture {
     pub as_of: Timestamp,
 }
 
-/// Configured real Tushare root. Tests may inject another real lake through
-/// `ALFARS_TEST_TUSHARE_ROOT`; absence is a hard failure, never a skip.
-pub fn tushare_root() -> std::path::PathBuf {
-    match std::env::var("ALFARS_TEST_TUSHARE_ROOT") {
-        Ok(path) => std::path::PathBuf::from(path),
-        Err(_) => {
-            crate::storage::sources::tushare::default_save_dir()
-                .expect("real Tushare config is required") // policy: allow-expect
-        }
-    }
+/// Real Tushare lake root, explicitly gated behind `ALFARS_TEST_TUSHARE_ROOT`.
+pub fn tushare_root() -> Result<std::path::PathBuf, DataError> {
+    env_data_root("ALFARS_TEST_TUSHARE_ROOT", "real Tushare lake")
 }
 
-pub fn require_tushare_root(anchor: &str) -> std::path::PathBuf {
-    let root = tushare_root();
+pub fn require_tushare_root(anchor: &str) -> Result<std::path::PathBuf, DataError> {
+    let root = tushare_root()?;
     require_root(
         anchor,
         &root,
-        "configured real Tushare lake (env override: ALFARS_TEST_TUSHARE_ROOT)",
-    );
-    root
+        "real Tushare lake (env: ALFARS_TEST_TUSHARE_ROOT)",
+    )?;
+    Ok(root)
 }
 
-pub fn tushare_daily_two_symbols_three_days(anchor: &str) -> TushareDailyFixture {
+fn civil_date(year: i32, month: u8, day: u8) -> Result<Date, DataError> {
+    Date::from_civil(year, month, day).ok_or_else(|| {
+        testkit_err(format!(
+            "invalid fixture date {year:04}-{month:02}-{day:02}"
+        ))
+    })
+}
+
+pub fn tushare_daily_two_symbols_three_days(
+    anchor: &str,
+) -> Result<TushareDailyFixture, DataError> {
     tushare_daily_two_symbols_window(
         anchor,
-        Date::from_civil(2024, 6, 12).expect("valid real fixture start"),
-        Date::from_civil(2024, 6, 14).expect("valid real fixture end"),
+        civil_date(2024, 6, 12)?,
+        civil_date(2024, 6, 14)?,
         Some(3),
     )
 }
 
 /// Opt in to the existing raw high/low columns for reference arithmetic.
 /// Other fixtures retain their original source schema and version inputs.
-pub fn tushare_daily_ohlc_two_symbols_three_days(anchor: &str) -> TushareDailyFixture {
+pub fn tushare_daily_ohlc_two_symbols_three_days(
+    anchor: &str,
+) -> Result<TushareDailyFixture, DataError> {
     tushare_daily_symbols_window_with_extrema(
         anchor,
-        Date::from_civil(2024, 6, 12).expect("valid real fixture start"),
-        Date::from_civil(2024, 6, 14).expect("valid real fixture end"),
+        civil_date(2024, 6, 12)?,
+        civil_date(2024, 6, 14)?,
         Some(3),
         &["000001.SZ", "000002.SZ"],
         true,
@@ -269,7 +280,7 @@ pub fn tushare_daily_ohlc_two_symbols_window(
     start: Date,
     end: Date,
     expected_sessions: Option<usize>,
-) -> TushareDailyFixture {
+) -> Result<TushareDailyFixture, DataError> {
     tushare_daily_symbols_window_with_extrema(
         anchor,
         start,
@@ -286,7 +297,7 @@ pub fn tushare_daily_ohlc_symbols_window(
     start: Date,
     end: Date,
     symbols: &[&str],
-) -> TushareDailyFixture {
+) -> Result<TushareDailyFixture, DataError> {
     tushare_daily_symbols_window_with_extrema(anchor, start, end, None, symbols, true)
 }
 
@@ -298,7 +309,7 @@ pub fn tushare_daily_two_symbols_window(
     start: Date,
     end: Date,
     expected_sessions: Option<usize>,
-) -> TushareDailyFixture {
+) -> Result<TushareDailyFixture, DataError> {
     tushare_daily_symbols_window(
         anchor,
         start,
@@ -314,7 +325,7 @@ pub fn tushare_daily_symbols_window(
     end: Date,
     expected_sessions: Option<usize>,
     symbols: &[&str],
-) -> TushareDailyFixture {
+) -> Result<TushareDailyFixture, DataError> {
     tushare_daily_symbols_window_with_extrema(anchor, start, end, expected_sessions, symbols, false)
 }
 
@@ -325,7 +336,7 @@ fn tushare_daily_symbols_window_with_extrema(
     expected_sessions: Option<usize>,
     symbols: &[&str],
     include_extrema: bool,
-) -> TushareDailyFixture {
+) -> Result<TushareDailyFixture, DataError> {
     tushare_daily_symbols_window_with_scope(
         anchor,
         start,
@@ -345,7 +356,7 @@ pub fn tushare_daily_historical_symbols_window(
     end: Date,
     expected_sessions: Option<usize>,
     symbols: &[&str],
-) -> TushareDailyFixture {
+) -> Result<TushareDailyFixture, DataError> {
     tushare_daily_symbols_window_with_scope(
         anchor,
         start,
@@ -365,18 +376,21 @@ fn tushare_daily_symbols_window_with_scope(
     symbols: &[&str],
     include_extrema: bool,
     declare_symbols: bool,
-) -> TushareDailyFixture {
-    assert!(!symbols.is_empty(), "{anchor}: real symbol axis is empty");
-    let root = require_tushare_root(anchor);
+) -> Result<TushareDailyFixture, DataError> {
+    if symbols.is_empty() {
+        return Err(testkit_err(format!("{anchor}: real symbol axis is empty")));
+    }
+    let root = require_tushare_root(anchor)?;
     let root_text = root
         .to_str()
-        .expect("Tushare root must be UTF-8")
+        .ok_or_else(|| testkit_err(format!("{anchor}: Tushare root must be UTF-8")))?
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
-    let rule_root_text = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("assets/rules/cn_cash_equity_v1")
+    let rule_root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/rules/cn_cash_equity_v1");
+    let rule_root_text = rule_root
         .to_str()
-        .expect("repository rule root must be UTF-8")
+        .ok_or_else(|| testkit_err(format!("{anchor}: repository rule root must be UTF-8")))?
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
     let instrument_declarations = symbols
@@ -457,24 +471,25 @@ relative_path = "documents/szse_rules_2026_citation.txt"
 "#
     );
     let parsed = crate::storage::config::parse_config(&config)
-        .unwrap_or_else(|error| panic!("{anchor}: real Tushare config failed: {error:?}"));
-    let mut env = assemble(&parsed)
-        .unwrap_or_else(|error| panic!("{anchor}: real Tushare assembly failed: {error:?}"));
+        .map_err(|error| testkit_err(format!("{anchor}: real Tushare config failed: {error:?}")))?;
+    let mut env = assemble(&parsed).map_err(|error| {
+        testkit_err(format!("{anchor}: real Tushare assembly failed: {error:?}"))
+    })?;
     let source = env
         .sources
         .iter()
         .find(|(name, _)| name == "tushare_daily")
         .map(|(_, id)| *id)
-        .unwrap_or_else(|| panic!("{anchor}: Tushare source was not assembled"));
-    let resolve_table = |name: &str| {
+        .ok_or_else(|| testkit_err(format!("{anchor}: Tushare source was not assembled")))?;
+    let resolve_table = |name: &str| -> Result<(String, DatasetHandle), DataError> {
         env.datasets
             .iter()
             .find(|(candidate, _)| candidate == name)
             .map(|(_, handle)| (name.to_string(), *handle))
-            .unwrap_or_else(|| panic!("{anchor}: dataset {name:?} was not assembled"))
+            .ok_or_else(|| testkit_err(format!("{anchor}: dataset {name:?} was not assembled")))
     };
-    let table = resolve_table("stock_1d");
-    let factor_table = resolve_table("factor_1d");
+    let table = resolve_table("stock_1d")?;
+    let factor_table = resolve_table("factor_1d")?;
     let symbols = if declare_symbols {
         env.instruments
             .iter()
@@ -490,46 +505,54 @@ relative_path = "documents/szse_rules_2026_citation.txt"
                 )
             })
             .collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(
-            bindings.len(),
-            symbols.len(),
-            "{anchor}: historical symbol IDs collide"
-        );
-        assert!(
-            bindings
-                .iter()
-                .all(|(id, symbol)| env.symbol_ids.get(id).is_none_or(|prior| prior == symbol)),
-            "{anchor}: historical symbol conflicts with existing binding"
-        );
+        if bindings.len() != symbols.len() {
+            return Err(testkit_err(format!(
+                "{anchor}: historical symbol IDs collide"
+            )));
+        }
+        if !bindings
+            .iter()
+            .all(|(id, symbol)| env.symbol_ids.get(id).is_none_or(|prior| prior == symbol))
+        {
+            return Err(testkit_err(format!(
+                "{anchor}: historical symbol conflicts with existing binding"
+            )));
+        }
         env.symbol_ids.extend(bindings);
         symbols.iter().map(|symbol| symbol.to_string()).collect()
     };
-    let window = DateRange::new(start, end).expect("ordered real fixture window");
+    let window = DateRange::new(start, end).ok_or_else(|| {
+        testkit_err(format!(
+            "{anchor}: invalid fixture window {start:?}..{end:?}"
+        ))
+    })?;
     let (dates, _, as_of) = tushare_source::real_calendar_snapshot(&root, window)
-        .unwrap_or_else(|error| panic!("{anchor}: real trade_cal read failed: {error:?}"));
+        .map_err(|error| testkit_err(format!("{anchor}: real trade_cal read failed: {error:?}")))?;
     if let Some(expected) = expected_sessions {
-        assert_eq!(
-            dates.len(),
-            expected,
-            "{anchor}: real trade_cal session count"
-        );
-    } else {
-        assert!(!dates.is_empty(), "{anchor}: real trade_cal is empty");
+        if dates.len() != expected {
+            return Err(testkit_err(format!(
+                "{anchor}: real trade_cal session count {} != expected {expected}",
+                dates.len()
+            )));
+        }
+    } else if dates.is_empty() {
+        return Err(testkit_err(format!("{anchor}: real trade_cal is empty")));
     }
 
     let calendar = env
         .bound_calendar()
-        .unwrap_or_else(|error| panic!("{anchor}: real bound calendar failed: {error:?}"));
-    assert_eq!(
-        calendar.semantics().trading_days_in(window),
-        dates
-            .into_iter()
-            .map(|date| TradingDate::from_days(date.days() as u64))
-            .collect::<Vec<_>>(),
-        "{anchor}: BoundCalendar days must come from the same real trade_cal observation"
-    );
+        .map_err(|error| testkit_err(format!("{anchor}: real bound calendar failed: {error:?}")))?;
+    let expected_days = dates
+        .into_iter()
+        .map(|date| TradingDate::from_days(date.days() as u64))
+        .collect::<Vec<_>>();
+    if calendar.semantics().trading_days_in(window) != expected_days {
+        return Err(testkit_err(format!(
+            "{anchor}: BoundCalendar days must come from the same real trade_cal observation"
+        )));
+    }
 
-    TushareDailyFixture {
+    Ok(TushareDailyFixture {
         env,
         source,
         table,
@@ -538,27 +561,30 @@ relative_path = "documents/szse_rules_2026_citation.txt"
         window,
         calendar,
         as_of,
-    }
+    })
 }
 
 pub fn tushare_daily_two_symbols_returns(
     anchor: &str,
-) -> crate::storage::sources::tushare::DailyReturnSnapshot {
-    tushare_daily_two_symbols_returns_with_expected(anchor).0
+) -> Result<crate::storage::sources::tushare::DailyReturnSnapshot, DataError> {
+    tushare_daily_two_symbols_returns_with_expected(anchor).map(|(owner, _)| owner)
 }
 
 pub fn tushare_daily_two_symbols_returns_with_expected(
     anchor: &str,
-) -> (
-    crate::storage::sources::tushare::DailyReturnSnapshot,
-    Vec<f64>,
-) {
+) -> Result<
+    (
+        crate::storage::sources::tushare::DailyReturnSnapshot,
+        Vec<f64>,
+    ),
+    DataError,
+> {
     let mut fixture = tushare_daily_two_symbols_window(
         anchor,
-        Date::from_civil(2024, 1, 2).expect("valid real fixture start"),
-        Date::from_civil(2024, 6, 14).expect("valid real fixture end"),
+        civil_date(2024, 1, 2)?,
+        civil_date(2024, 6, 14)?,
         None,
-    );
+    )?;
     let master = Master::new(&fixture.env.archive, &fixture.env.registry);
     let pool = fixture.env.pool(&master);
     fixture
@@ -571,21 +597,23 @@ pub fn tushare_daily_two_symbols_returns_with_expected(
             SyncMode::FullBaseline,
             Some(fixture.window),
         )
-        .unwrap_or_else(|error| panic!("{anchor}: real Tushare sync failed: {error:?}"));
+        .map_err(|error| testkit_err(format!("{anchor}: real Tushare sync failed: {error:?}")))?;
     let mut axis: Vec<u64> = fixture
         .symbols
         .iter()
         .map(|symbol| crate::storage::sources::stable_instrument_id(symbol).as_u64())
         .collect();
     axis.sort_unstable();
-    let at =
-        Timestamp::from_civil_utc(2024, 6, 17, 7, 0, 0, 0).expect("2024-06-17 15:00 Asia/Shanghai");
+    let at = Timestamp::from_civil_utc(2024, 6, 17, 7, 0, 0, 0)
+        .ok_or_else(|| testkit_err("invalid 2024-06-17 15:00 Asia/Shanghai timestamp"))?;
+    let cutoff_micros = at
+        .micros()
+        .checked_add(1)
+        .ok_or_else(|| testkit_err("successor cutoff overflow"))?;
     let owner = pool
         .daily_simple_returns_for_axis(
             &VisibilityCtx::Research(ResearchCtx::new(
-                ResearchCutoff::at(Timestamp::from_micros(
-                    at.micros().checked_add(1).expect("successor cutoff"),
-                )),
+                ResearchCutoff::at(Timestamp::from_micros(cutoff_micros)),
                 0,
             )),
             &fixture.table.1,
@@ -595,11 +623,11 @@ pub fn tushare_daily_two_symbols_returns_with_expected(
             100,
             20,
         )
-        .unwrap_or_else(|error| panic!("{anchor}: Data return owner failed: {error:?}"));
+        .map_err(|error| testkit_err(format!("{anchor}: Data return owner failed: {error:?}")))?;
     let close_field = FieldName::new("close");
     let adjustment_field = FieldName::new("adj_factor");
     let mut adjusted = std::collections::BTreeMap::new();
-    for (date, instrument, fields, missing) in pool.column_rows(&fixture.table.1) {
+    for (date, instrument, fields, missing) in pool.column_rows(&fixture.table.1)? {
         if axis.binary_search(&instrument.as_u64()).is_err()
             || missing
                 .iter()
@@ -617,33 +645,46 @@ pub fn tushare_daily_two_symbols_returns_with_expected(
             adjusted.insert((date, instrument.as_u64()), close * adjustment);
         }
     }
-    let first = Date::try_from(owner.dates()[0]).expect("valid trading date"); // policy: allow-expect
+    let first_td = owner
+        .dates()
+        .first()
+        .copied()
+        .ok_or_else(|| testkit_err("daily return owner has no trading dates"))?;
+    let first = Date::try_from(first_td)
+        .map_err(|error| testkit_err(format!("invalid trading date: {error}")))?;
     let previous = adjusted
         .keys()
         .filter_map(|(date, asset)| {
             (axis.binary_search(asset).is_ok() && *date < first).then_some(*date)
         })
         .max()
-        .expect("real adjusted-close predecessor"); // policy: allow-expect
+        .ok_or_else(|| testkit_err("real adjusted-close predecessor missing"))?;
     let mut expected = Vec::with_capacity(owner.values().len());
     let mut previous_date = previous;
     for &date in owner.dates() {
-        let civil_date = Date::try_from(date).expect("valid trading date"); // policy: allow-expect
+        let civil_date = Date::try_from(date)
+            .map_err(|error| testkit_err(format!("invalid trading date: {error}")))?;
         for asset in &axis {
-            let prior = adjusted[&(previous_date, *asset)];
-            let current = adjusted[&(civil_date, *asset)];
+            let prior = adjusted.get(&(previous_date, *asset)).ok_or_else(|| {
+                testkit_err(format!(
+                    "missing prior adjusted close for {asset} on {previous_date:?}"
+                ))
+            })?;
+            let current = adjusted.get(&(civil_date, *asset)).ok_or_else(|| {
+                testkit_err(format!(
+                    "missing adjusted close for {asset} on {civil_date:?}"
+                ))
+            })?;
             expected.push(current / prior - 1.0);
         }
         previous_date = civil_date;
     }
-    (owner, expected)
+    Ok((owner, expected))
 }
 
 #[cfg(test)]
 mod seam_tests {
     use super::*;
-    use crate::storage::sources;
-    use crate::storage::sources::tushare::source as tushare_source;
     use crate::storage::sources::{CsvFileSource, ParquetFileSource};
     use crate::{DataSource, DatasetHandle, SourceId};
     use alfars_core::time::{Date, DateRange};
@@ -673,30 +714,24 @@ mod seam_tests {
     #[test]
     fn require_root_missing_path_hard_fails() {
         let bogus = bogus_root();
-        let hit = std::panic::catch_unwind(|| {
-            require_root(
-                "require_root_missing_path_hard_fails",
-                &bogus,
-                "negative seam probe (no real data expected)",
-            );
-        });
-        let payload = hit.expect_err("a missing root must hard-fail, never skip");
-        let msg = payload
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
-            .unwrap_or_default();
+        let err = require_root(
+            "require_root_missing_path_hard_fails",
+            &bogus,
+            "negative seam probe (no real data expected)",
+        )
+        .expect_err("a missing root must hard-fail, never skip");
+        let msg = err.to_string();
         assert!(
             msg.contains("require_root_missing_path_hard_fails"),
-            "the panic names the anchor: {msg}"
+            "the error names the anchor: {msg}"
         );
         assert!(
             msg.contains("data source"),
-            "the panic names the data source: {msg}"
+            "the error names the data source: {msg}"
         );
         assert!(
             msg.contains("cr057beta_batch6_guaranteed_nonexistent_root"),
-            "the panic names the expected real data path: {msg}"
+            "the error names the expected real data path: {msg}"
         );
     }
 
@@ -826,25 +861,8 @@ fn norris_fixed_parent() -> Result<std::path::PathBuf, String> {
 }
 
 fn norris_bounded_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let info = std::fs::symlink_metadata(path).map_err(|e| format!("Norris file {path:?}: {e}"))?;
-    if !info.is_file() || info.file_type().is_symlink() || info.len() > NORRIS_BODY_LIMIT {
-        return Err(format!(
-            "Norris file is not a bounded regular file: {path:?}"
-        ));
-    }
-    let mut raw = Vec::new();
-    std::fs::File::open(path)
-        .map_err(|e| e.to_string())?
-        .take(NORRIS_BODY_LIMIT + 1)
-        .read_to_end(&mut raw)
-        .map_err(|e| e.to_string())?;
-    if raw.len() as u64 > NORRIS_BODY_LIMIT || raw.len() as u64 != info.len() {
-        return Err(format!(
-            "Norris file changed or exceeded its bound: {path:?}"
-        ));
-    }
-    Ok(raw)
+    crate::storage::fs_read::read_regular_nofollow(path, NORRIS_BODY_LIMIT as usize)
+        .map_err(|e| format!("Norris file {path:?}: {e}"))
 }
 
 fn norris_decimal(token: &str) -> Result<f64, String> {
@@ -1064,168 +1082,178 @@ pub fn nist_norris_fixture() -> Result<MeasuredPairFixture, String> {
     norris_read_directory(&resolved)
 }
 
-#[test]
-#[ignore = "Explicit CR-107 acquisition of fixed NIST observed evidence; ordinary tests are offline"]
-fn acquire_nist_norris_fixture() -> Result<(), String> {
-    use std::io::{Read, Write};
-    let parent = norris_fixed_parent()?;
-    let destination = parent.join("nist_norris_observed_v1");
-    if destination.try_exists().map_err(|e| e.to_string())? {
-        return Err("Never overwrite a published Norris fixture".into());
-    }
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_nanos();
-    let staging = parent.join(format!(".nist_norris_observed_v1-staging-{nonce}"));
-    std::fs::create_dir(&staging).map_err(|e| e.to_string())?;
-    let resolved = staging.canonicalize().map_err(|e| e.to_string())?;
-    if resolved != staging || resolved.parent() != Some(parent.as_path()) {
-        return Err("Norris staging escaped its verified parent".into());
-    }
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(40))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut responses = Vec::new();
-    for (name, url) in NORRIS_RESPONSES {
-        let response = client
-            .get(url)
-            .send()
-            .map_err(|e| format!("Norris {url}: {e}"))?;
-        let status = response.status().as_u16();
-        if status != 200 || response.url().as_str() != url {
-            return Err(format!(
-                "Norris response status/URL differs: {url} status={status}"
-            ));
+#[cfg(test)]
+mod norris_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "Explicit CR-107 acquisition of fixed NIST observed evidence; ordinary tests are offline"]
+    fn acquire_nist_norris_fixture() -> Result<(), String> {
+        use std::io::{Read, Write};
+        let parent = norris_fixed_parent()?;
+        let destination = parent.join("nist_norris_observed_v1");
+        if destination.try_exists().map_err(|e| e.to_string())? {
+            return Err("Never overwrite a published Norris fixture".into());
         }
-        if response
-            .content_length()
-            .is_some_and(|size| size > NORRIS_BODY_LIMIT)
-        {
-            return Err(format!("Norris response exceeds bound: {url}"));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let staging = parent.join(format!(".nist_norris_observed_v1-staging-{nonce}"));
+        std::fs::create_dir(&staging).map_err(|e| e.to_string())?;
+        let resolved = staging.canonicalize().map_err(|e| e.to_string())?;
+        if resolved != staging || resolved.parent() != Some(parent.as_path()) {
+            return Err("Norris staging escaped its verified parent".into());
         }
-        let mut raw = Vec::new();
-        response
-            .take(NORRIS_BODY_LIMIT + 1)
-            .read_to_end(&mut raw)
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(40))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
             .map_err(|e| e.to_string())?;
+        let mut responses = Vec::new();
+        for (name, url) in NORRIS_RESPONSES {
+            let response = client
+                .get(url)
+                .send()
+                .map_err(|e| format!("Norris {url}: {e}"))?;
+            let status = response.status().as_u16();
+            if status != 200 || response.url().as_str() != url {
+                return Err(format!(
+                    "Norris response status/URL differs: {url} status={status}"
+                ));
+            }
+            if response
+                .content_length()
+                .is_some_and(|size| size > NORRIS_BODY_LIMIT)
+            {
+                return Err(format!("Norris response exceeds bound: {url}"));
+            }
+            let mut raw = Vec::new();
+            response
+                .take(NORRIS_BODY_LIMIT + 1)
+                .read_to_end(&mut raw)
+                .map_err(|e| e.to_string())?;
+            if raw.len() as u64 > NORRIS_BODY_LIMIT {
+                return Err(format!("Norris response exceeds bound: {url}"));
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(staging.join(name))
+                .map_err(|e| e.to_string())?
+                .write_all(&raw)
+                .map_err(|e| e.to_string())?;
+            responses.push(MeasuredResponseReceipt {
+                filename: name.into(),
+                url: url.into(),
+                status,
+                byte_count: raw.len(),
+                retrieved_utc: chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            });
+        }
+        let source = norris_bounded_file(&staging.join("Norris.dat"))?;
+        let receipt = MeasuredPairAcquisition {
+            schema: "nist-norris-observed-acquisition-v1".into(),
+            orientation: NORRIS_ORIENTATION.into(),
+            observation_count: 36,
+            responses,
+            ordered_observation_identity: norris_source_observations(&source)?,
+        };
+        let raw = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
         if raw.len() as u64 > NORRIS_BODY_LIMIT {
-            return Err(format!("Norris response exceeds bound: {url}"));
+            return Err("Norris acquisition receipt exceeds bound".into());
         }
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(staging.join(name))
+            .open(staging.join("acquisition.json"))
             .map_err(|e| e.to_string())?
             .write_all(&raw)
             .map_err(|e| e.to_string())?;
-        responses.push(MeasuredResponseReceipt {
-            filename: name.into(),
-            url: url.into(),
-            status,
-            byte_count: raw.len(),
-            retrieved_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        });
+        let validated = norris_read_directory(&staging)?;
+        if destination.try_exists().map_err(|e| e.to_string())? {
+            return Err("Norris fixture appeared during acquisition; staging retained".into());
+        }
+        std::fs::rename(&staging, &destination).map_err(|e| e.to_string())?;
+        let reopened = nist_norris_fixture()?;
+        assert_eq!(validated.source_bytes, reopened.source_bytes);
+        println!(
+            "NIST_NORRIS_ACQUIRED={} observations={}",
+            destination.display(),
+            reopened.observations.len()
+        );
+        Ok(())
     }
-    let source = norris_bounded_file(&staging.join("Norris.dat"))?;
-    let receipt = MeasuredPairAcquisition {
-        schema: "nist-norris-observed-acquisition-v1".into(),
-        orientation: NORRIS_ORIENTATION.into(),
-        observation_count: 36,
-        responses,
-        ordered_observation_identity: norris_source_observations(&source)?,
-    };
-    let raw = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
-    if raw.len() as u64 > NORRIS_BODY_LIMIT {
-        return Err("Norris acquisition receipt exceeds bound".into());
-    }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(staging.join("acquisition.json"))
-        .map_err(|e| e.to_string())?
-        .write_all(&raw)
-        .map_err(|e| e.to_string())?;
-    let validated = norris_read_directory(&staging)?;
-    if destination.try_exists().map_err(|e| e.to_string())? {
-        return Err("Norris fixture appeared during acquisition; staging retained".into());
-    }
-    std::fs::rename(&staging, &destination).map_err(|e| e.to_string())?;
-    let reopened = nist_norris_fixture()?;
-    assert_eq!(validated.source_bytes, reopened.source_bytes);
-    println!(
-        "NIST_NORRIS_ACQUIRED={} observations={}",
-        destination.display(),
-        reopened.observations.len()
-    );
-    Ok(())
-}
 
-#[test]
-fn export_nist_norris_fixture() {
-    let fixture =
-        nist_norris_fixture().expect("CR-107 measured evidence must be acquired explicitly");
-    println!(
-        "NIST_NORRIS_FIXTURE_JSON={}",
-        serde_json::to_string(&fixture).expect("finite observed evidence")
-    );
-}
+    #[test]
+    #[ignore = "requires local NIST Norris golden fixture"]
+    fn export_nist_norris_fixture() {
+        let fixture =
+            nist_norris_fixture().expect("CR-107 measured evidence must be acquired explicitly");
+        println!(
+            "NIST_NORRIS_FIXTURE_JSON={}",
+            serde_json::to_string(&fixture).expect("finite observed evidence")
+        );
+    }
 
-#[test]
-fn nist_norris_fixture_rejects_corrupt_evidence() {
-    let fixture = nist_norris_fixture().expect("CR-107 observed fixture");
-    let mut bodies = fixture.provenance_bytes;
-    bodies.insert("Norris.dat".into(), fixture.source_bytes);
-    let receipt_bytes = norris_bounded_file(
-        &norris_fixed_parent()
-            .unwrap()
-            .join("nist_norris_observed_v1/acquisition.json"),
-    )
-    .unwrap();
-    let receipt = || serde_json::from_slice::<MeasuredPairAcquisition>(&receipt_bytes).unwrap();
-    let mut duplicated = receipt();
-    duplicated.ordered_observation_identity[1].ordinal = 1;
-    assert!(
-        norris_validate_evidence(bodies.clone(), duplicated)
-            .unwrap_err()
-            .contains("identity/order")
-    );
-    let mut swapped = receipt();
-    swapped.ordered_observation_identity.swap(0, 1);
-    assert!(
-        norris_validate_evidence(bodies.clone(), swapped)
-            .unwrap_err()
-            .contains("identity/order")
-    );
-    let mut reversed_roles = receipt();
-    reversed_roles.orientation = "response_x;predictor_y".into();
-    assert!(
-        norris_validate_evidence(bodies.clone(), reversed_roles)
-            .unwrap_err()
-            .contains("orientation")
-    );
-    let mut corrupt = bodies.clone();
-    corrupt.get_mut("Norris.dat").unwrap().pop();
-    assert!(
-        norris_validate_evidence(corrupt, receipt())
-            .unwrap_err()
-            .contains("receipt differs")
-    );
-    let mut changed = receipt();
-    changed.ordered_observation_identity[0].response_decimal = "NaN".into();
-    assert!(
-        norris_validate_evidence(bodies.clone(), changed)
-            .unwrap_err()
-            .contains("identity/order")
-    );
-    let admitted = norris_validate_evidence(bodies, receipt()).unwrap();
-    assert_eq!(admitted.observations.len(), 36);
-    // Equal predictor values in the actual observations keep distinct source ordinals.
-    assert!(
-        admitted.observations.windows(2).any(
-            |pair| pair[0].predictor == pair[1].predictor && pair[0].ordinal != pair[1].ordinal
+    #[test]
+    #[ignore = "requires local NIST Norris golden fixture"]
+    fn nist_norris_fixture_rejects_corrupt_evidence() {
+        let fixture = nist_norris_fixture().expect("CR-107 observed fixture");
+        let mut bodies = fixture.provenance_bytes;
+        bodies.insert("Norris.dat".into(), fixture.source_bytes);
+        let receipt_bytes = norris_bounded_file(
+            &norris_fixed_parent()
+                .unwrap()
+                .join("nist_norris_observed_v1/acquisition.json"),
         )
-    );
+        .unwrap();
+        let receipt = || serde_json::from_slice::<MeasuredPairAcquisition>(&receipt_bytes).unwrap();
+        let mut duplicated = receipt();
+        duplicated.ordered_observation_identity[1].ordinal = 1;
+        assert!(
+            norris_validate_evidence(bodies.clone(), duplicated)
+                .unwrap_err()
+                .contains("identity/order")
+        );
+        let mut swapped = receipt();
+        swapped.ordered_observation_identity.swap(0, 1);
+        assert!(
+            norris_validate_evidence(bodies.clone(), swapped)
+                .unwrap_err()
+                .contains("identity/order")
+        );
+        let mut reversed_roles = receipt();
+        reversed_roles.orientation = "response_x;predictor_y".into();
+        assert!(
+            norris_validate_evidence(bodies.clone(), reversed_roles)
+                .unwrap_err()
+                .contains("orientation")
+        );
+        let mut corrupt = bodies.clone();
+        corrupt.get_mut("Norris.dat").unwrap().pop();
+        assert!(
+            norris_validate_evidence(corrupt, receipt())
+                .unwrap_err()
+                .contains("receipt differs")
+        );
+        let mut changed = receipt();
+        changed.ordered_observation_identity[0].response_decimal = "NaN".into();
+        assert!(
+            norris_validate_evidence(bodies.clone(), changed)
+                .unwrap_err()
+                .contains("identity/order")
+        );
+        let admitted = norris_validate_evidence(bodies, receipt()).unwrap();
+        assert_eq!(admitted.observations.len(), 36);
+        // Equal predictor values in the actual observations keep distinct source ordinals.
+        assert!(
+            admitted
+                .observations
+                .windows(2)
+                .any(|pair| pair[0].predictor == pair[1].predictor
+                    && pair[0].ordinal != pair[1].ordinal)
+        );
+    }
 }

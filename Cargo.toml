@@ -61,7 +61,6 @@ time = { version = "=0.3.55", features = ["formatting"] }
 rustix = { version = "1.1.4", features = ["fs", "process"] }
 uuid = { version = "1.0", features = ["v4"] }
 toml = "0.8"
-dotenv = "0.15"
 anyhow = "1.0.102"
 tracing = "=0.1.44"
 tracing-appender = "=0.2.5"

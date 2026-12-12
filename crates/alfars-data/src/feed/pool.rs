@@ -6,18 +6,21 @@ use alfars_core::time::{
     Date, DateRange, Duration, Frequency, Timestamp, TradingDate, VisibilityCtx,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-// Note (ADR-008 Stage 3): Every fallible `Result<_, DataError>` query/mutation
-// path in `Pool` fails closed on lock poison (`map_err(|_| DataError::Internal)`).
-// `read_infallible`/`write_infallible` are retained strictly for infallible
-// ingestion/accounting signatures (`insert_*`, `retained_data_bytes`, etc.).
-fn read_infallible<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(PoisonError::into_inner) // prod-check: allow-poison-recover
+fn read_lock<'a, T>(lock: &'a RwLock<T>, name: &str) -> Result<RwLockReadGuard<'a, T>, DataError> {
+    lock.read().map_err(|_| DataError::Internal {
+        reason: format!("pool {name} lock poisoned"),
+    })
 }
 
-fn write_infallible<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(PoisonError::into_inner) // prod-check: allow-poison-recover
+fn write_lock<'a, T>(
+    lock: &'a RwLock<T>,
+    name: &str,
+) -> Result<RwLockWriteGuard<'a, T>, DataError> {
+    lock.write().map_err(|_| DataError::Internal {
+        reason: format!("pool {name} lock poisoned"),
+    })
 }
 
 // cr-064: rows are date × instrument standard-table rows (the cr-057beta
@@ -782,33 +785,44 @@ impl Pool {
         Ok(())
     }
 
+    pub fn with_panel_authority(
+        mut self,
+        calendar: Option<Arc<BoundCalendar>>,
+        symbol_ids: BTreeMap<u64, String>,
+    ) -> Self {
+        self.bound_calendar = RwLock::new(calendar);
+        self.symbol_ids = RwLock::new(symbol_ids);
+        self
+    }
+
     pub fn bind_panel_authority(
         &self,
         calendar: Option<Arc<BoundCalendar>>,
         symbol_ids: BTreeMap<u64, String>,
-    ) {
-        *write_infallible(&self.bound_calendar) = calendar;
-        *write_infallible(&self.symbol_ids) = symbol_ids;
+    ) -> Result<(), DataError> {
+        *write_lock(&self.bound_calendar, "bound_calendar")? = calendar;
+        *write_lock(&self.symbol_ids, "symbol_ids")? = symbol_ids;
+        Ok(())
     }
 
     pub fn bound_panel_calendar(&self) -> Option<Arc<BoundCalendar>> {
         self.bound_calendar.read().ok()?.clone()
     }
 
-    pub fn bound_symbol_ids(&self) -> BTreeMap<u64, String> {
-        let mut symbols = read_infallible(&self.symbol_ids).clone();
+    pub fn bound_symbol_ids(&self) -> Result<BTreeMap<u64, String>, DataError> {
+        let mut symbols = read_lock(&self.symbol_ids, "symbol_ids")?.clone();
         // File-backed sources discover instruments while DataSync
         // materializes rows, after the startup registry snapshot was bound.
         // Merge those Data-owned row identities so derived Panel owners do
         // not reject a legitimate post-startup instrument as caller-unknown.
-        for table in read_infallible(&self.columns).values() {
+        for table in read_lock(&self.columns, "columns")?.values() {
             for &instrument in &table.instruments {
                 symbols
                     .entry(instrument.as_u64())
                     .or_insert_with(|| format!("instrument-{}", instrument.as_u64()));
             }
         }
-        symbols
+        Ok(symbols)
     }
 
     pub fn panel_registry(&self) -> &DatasetRegistry {
@@ -882,11 +896,12 @@ impl Pool {
         instrument: InstrumentId,
         fields: Vec<(FieldName, f64)>,
         missing: Vec<(FieldName, MissingReason)>,
-    ) {
-        write_infallible(&self.columns)
+    ) -> Result<(), DataError> {
+        write_lock(&self.columns, "columns")?
             .entry(dataset)
             .or_default()
             .push_row(date, instrument, fields, missing);
+        Ok(())
     }
 
     pub fn insert_rows_batch(
@@ -894,11 +909,12 @@ impl Pool {
         dataset: DatasetHandle,
         rows: ColumnRows,
         mark_columns: Option<&[String]>,
-    ) {
-        write_infallible(&self.columns)
+    ) -> Result<(), DataError> {
+        write_lock(&self.columns, "columns")?
             .entry(dataset)
             .or_default()
             .push_rows_batch(rows, mark_columns);
+        Ok(())
     }
 
     pub fn merge_projected_rows(
@@ -907,11 +923,12 @@ impl Pool {
         pulled_dates: &HashSet<Date>,
         rows: ColumnRows,
         projected_columns: &[String],
-    ) {
-        write_infallible(&self.columns)
+    ) -> Result<(), DataError> {
+        write_lock(&self.columns, "columns")?
             .entry(dataset)
             .or_default()
             .merge_projected_rows(pulled_dates, rows, projected_columns);
+        Ok(())
     }
 
     pub fn merge_projected_columnar(
@@ -919,11 +936,12 @@ impl Pool {
         dataset: DatasetHandle,
         batch: ColumnarBatch,
         mark_columns: Option<&[String]>,
-    ) {
-        write_infallible(&self.columns)
+    ) -> Result<(), DataError> {
+        write_lock(&self.columns, "columns")?
             .entry(dataset)
             .or_default()
             .merge_projected_columnar(batch, mark_columns);
+        Ok(())
     }
 
     pub fn replace_columnar(
@@ -931,11 +949,12 @@ impl Pool {
         dataset: DatasetHandle,
         batch: ColumnarBatch,
         mark_columns: Option<&[String]>,
-    ) {
-        let mut guard = write_infallible(&self.columns);
+    ) -> Result<(), DataError> {
+        let mut guard = write_lock(&self.columns, "columns")?;
         let table = guard.entry(dataset).or_default();
         *table = ColumnarTable::default();
         table.merge_projected_columnar(batch, mark_columns);
+        Ok(())
     }
 
     /// Return the subset of `expected_dates` for which at least one column in
@@ -945,15 +964,15 @@ impl Pool {
         dataset: &DatasetHandle,
         required_columns: &[String],
         expected_dates: &[Date],
-    ) -> Vec<Date> {
-        let columns = read_infallible(&self.columns);
+    ) -> Result<Vec<Date>, DataError> {
+        let columns = read_lock(&self.columns, "columns")?;
         let Some(table) = columns.get(dataset) else {
-            return expected_dates.to_vec();
+            return Ok(expected_dates.to_vec());
         };
         if required_columns.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        expected_dates
+        Ok(expected_dates
             .iter()
             .copied()
             .filter(|d| {
@@ -964,42 +983,50 @@ impl Pool {
                         .is_none_or(|dates| !dates.contains(d))
                 })
             })
-            .collect()
+            .collect())
     }
 
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
-    pub fn insert_vector(&self, dataset: DatasetHandle, field: VectorField) {
-        write_infallible(&self.vectors)
+    pub fn insert_vector(
+        &self,
+        dataset: DatasetHandle,
+        field: VectorField,
+    ) -> Result<(), DataError> {
+        write_lock(&self.vectors, "vectors")?
             .entry(dataset)
             .or_default()
             .push(field);
+        Ok(())
     }
 
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
     pub fn insert_neighbors(
         &self,
         dataset: DatasetHandle,
         key: InstrumentId,
         entries: Vec<NeighborEntry>,
-    ) {
-        write_infallible(&self.neighbors)
+    ) -> Result<(), DataError> {
+        write_lock(&self.neighbors, "neighbors")?
             .entry(dataset)
             .or_default()
             .push((key, entries));
+        Ok(())
     }
 
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
     pub fn insert_events(
         &self,
         dataset: DatasetHandle,
         events: Vec<(InstrumentId, Vec<FeedEvent>)>,
-    ) {
-        write_infallible(&self.events).insert(dataset, events);
+    ) -> Result<(), DataError> {
+        write_lock(&self.events, "events")?.insert(dataset, events);
+        Ok(())
     }
 
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
-    pub fn insert_coverage(&self, dataset: DatasetHandle, decl: CoverageDecl) {
-        write_infallible(&self.coverage).insert(dataset, decl);
+    pub fn insert_coverage(
+        &self,
+        dataset: DatasetHandle,
+        decl: CoverageDecl,
+    ) -> Result<(), DataError> {
+        write_lock(&self.coverage, "coverage")?.insert(dataset, decl);
+        Ok(())
     }
 
     /// cr-057alpha §B: mark a handle as composite — `Pool::new` pre-marks
@@ -1009,18 +1036,19 @@ impl Pool {
     /// The slice composite branch keys off this set (a never-stitched
     /// composite still resolves here, so its query is `Unmaterialized`,
     /// not an empty physical slice).
-    pub fn mark_composite(&self, dataset: DatasetHandle) {
-        write_infallible(&self.composites).insert(dataset);
+    pub fn mark_composite(&self, dataset: DatasetHandle) -> Result<(), DataError> {
+        write_lock(&self.composites, "composites")?.insert(dataset);
+        Ok(())
     }
 
     /// cr-057alpha §B: raw columnar rows of a dataset — stitch reads member
     /// rows through this channel (the archive intentionally has no data
     /// read face, review-2 F-9).
-    pub fn column_rows(&self, dataset: &DatasetHandle) -> ColumnRows {
-        read_infallible(&self.columns)
+    pub fn column_rows(&self, dataset: &DatasetHandle) -> Result<ColumnRows, DataError> {
+        Ok(read_lock(&self.columns, "columns")?
             .get(dataset)
             .map(|table| (0..table.len()).map(|i| table.materialize_row(i)).collect())
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     /// Incremental-sync rollback snapshot: only the rows whose dates the pull
@@ -1031,8 +1059,8 @@ impl Pool {
         &self,
         dataset: &DatasetHandle,
         dates: &HashSet<Date>,
-    ) -> ColumnRows {
-        read_infallible(&self.columns)
+    ) -> Result<ColumnRows, DataError> {
+        Ok(read_lock(&self.columns, "columns")?
             .get(dataset)
             .map(|table| {
                 table
@@ -1043,13 +1071,13 @@ impl Pool {
                     .map(|(i, _)| table.materialize_row(i))
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     /// Conservative retained-bytes accounting for the columnar Pool plus the
     /// archive's compact physical entries. Charges actual Vec capacities across
     /// dates, instruments, dense f64/u8 columns, interned field metadata, and
-    /// coverage sets.
+    /// coverage sets. Fails closed (`u64::MAX`) if the columns lock is poisoned.
     pub fn versions_compatible_under_projection(
         &self,
         dataset_name: &str,
@@ -1064,7 +1092,9 @@ impl Pool {
     }
 
     pub fn retained_data_bytes(&self) -> u64 {
-        let columns = read_infallible(&self.columns);
+        let Ok(columns) = self.columns.read() else {
+            return u64::MAX;
+        };
         let mut bytes = 0_u64;
         for table in columns.values() {
             bytes = bytes.saturating_add(table.retained_bytes());
@@ -1075,18 +1105,24 @@ impl Pool {
     /// cr-057alpha §B: drop all columnar rows of a dataset — stitch
     /// re-materialization replaces rows wholesale, and the append-failure
     /// rollback restores the prior rows after clearing.
-    pub fn clear_rows(&self, dataset: &DatasetHandle) {
-        write_infallible(&self.columns).remove(dataset);
+    pub fn clear_rows(&self, dataset: &DatasetHandle) -> Result<(), DataError> {
+        write_lock(&self.columns, "columns")?.remove(dataset);
+        Ok(())
     }
 
     /// cr-057beta §A-ter: per-date replacement for incremental sync reload
     /// — drop the dataset's rows whose date is in `dates` (ONLY the dates
     /// the pull actually returned; unpulled window dates stay untouched,
     /// review-3 F-8).
-    pub fn remove_dates(&self, dataset: &DatasetHandle, dates: &HashSet<Date>) {
-        if let Some(table) = write_infallible(&self.columns).get_mut(dataset) {
+    pub fn remove_dates(
+        &self,
+        dataset: &DatasetHandle,
+        dates: &HashSet<Date>,
+    ) -> Result<(), DataError> {
+        if let Some(table) = write_lock(&self.columns, "columns")?.get_mut(dataset) {
             table.remove_dates(dates);
         }
+        Ok(())
     }
 }
 
@@ -1433,15 +1469,15 @@ impl Pool {
         }
     }
 
-    pub fn coverage(&self, dataset: &DatasetHandle) -> CoverageDecl {
-        read_infallible(&self.coverage)
+    pub fn coverage(&self, dataset: &DatasetHandle) -> Result<CoverageDecl, DataError> {
+        Ok(read_lock(&self.coverage, "coverage")?
             .get(dataset)
             .cloned()
             .unwrap_or(CoverageDecl {
                 start: None,
                 end: None,
                 gaps: vec![],
-            })
+            }))
     }
 
     // DEBT-060: no VisibilityCtx / query-point check; `values` are not
@@ -2056,7 +2092,9 @@ impl Pool {
             }
             let version = dataset_versions
                 .get(&input.dataset)
-                .expect("dataset version validated above")
+                .ok_or_else(|| DataError::Unmaterialized {
+                    dataset: format!("{:?}", input.dataset),
+                })?
                 .clone();
             lineages.push(PanelInputLineage::new(
                 input.instrument,
@@ -2246,11 +2284,11 @@ mod tests {
         crate::storage::sources::stable_instrument_id("600731.SH")
     }
 
-    use super::super::feed::Feed;
-    use super::super::gateway::Gateway;
-    use super::super::registry::{CompositeDatasetDecl, CompositeField, DatasetRegistry};
-    use super::super::store::Store;
     use super::*;
+    use crate::Gateway;
+    use crate::feed::Feed;
+    use crate::schema::registry::{CompositeDatasetDecl, CompositeField, DatasetRegistry};
+    use crate::storage::store::Store;
     use alfars_core::time::Frequency;
 
     fn d(day: u8) -> Date {
@@ -2439,7 +2477,8 @@ mod tests {
                 (FieldName::new("close"), 2.0),
             ],
             vec![],
-        );
+        )
+        .unwrap();
         pool.insert_row(
             ch,
             d(3),
@@ -2449,7 +2488,8 @@ mod tests {
                 (FieldName::new("amount"), 1000.0),
             ],
             vec![],
-        );
+        )
+        .unwrap();
         archive.append(member_batch(pq, 1.0)).unwrap();
         archive.append(member_batch(ch, 2.0)).unwrap();
         let receipt = feed.stitch_composite(&pool, &composite, None).unwrap();
@@ -2493,7 +2533,8 @@ mod tests {
             sy(),
             vec![(FieldName::new("open"), 9.0)],
             vec![],
-        );
+        )
+        .unwrap();
         let slice = pool
             .slice(&no_boundary(), &physical, sy(), wide_window(), &cols)
             .unwrap();
@@ -2634,12 +2675,15 @@ pub fn apply_panel_price_basis(
                 .enumerate()
                 .filter(|(_, field)| matches!(field.as_str(), "close" | "vwap"))
                 .map(|(output, field)| {
-                    let input = *field_indices
-                        .get(field.as_str())
-                        .expect("output field is an input field");
-                    (output, input)
+                    let input = *field_indices.get(field.as_str()).ok_or_else(|| {
+                        DataError::UnknownReference {
+                            kind: ReferenceKind::Field,
+                            key: field.as_str().to_string(),
+                        }
+                    })?;
+                    Ok((output, input))
                 })
-                .collect();
+                .collect::<Result<Vec<_>, DataError>>()?;
             if price_channels.is_empty() {
                 return Err(DataError::Internal {
                     reason: "BackwardAdjusted Panel requires close or vwap".to_string(),
@@ -2777,7 +2821,11 @@ pub fn apply_panel_price_basis(
                 if !is_price && !is_volume {
                     continue;
                 }
-                let adj_channel = adjustment_channel.expect("needs_adj checked above");
+                let adj_channel =
+                    adjustment_channel.ok_or_else(|| DataError::UnknownReference {
+                        kind: ReferenceKind::Field,
+                        key: "adj_factor".to_string(),
+                    })?;
                 for (date_index, date) in dates.iter().enumerate() {
                     for (instrument_index, instrument) in instruments.iter().enumerate() {
                         let cell_index = date_index * instruments.len() + instrument_index;

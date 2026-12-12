@@ -367,10 +367,13 @@ impl DatasetRegistry {
         })
     }
 
-    pub fn descriptor(&self, handle: &DatasetHandle) -> &DatasetDescriptor {
+    pub fn descriptor(&self, handle: &DatasetHandle) -> Result<&DatasetDescriptor, DataError> {
         self.descriptors
             .get(handle)
-            .expect("unknown dataset handle; prefer DatasetRegistry::find") // prod-check: allow-expect
+            .ok_or_else(|| DataError::UnknownReference {
+                kind: ReferenceKind::Dataset,
+                key: format!("{handle:?}"),
+            })
     }
 
     /// Non-panicking lookup (cr-054): query-time dispatch must turn an

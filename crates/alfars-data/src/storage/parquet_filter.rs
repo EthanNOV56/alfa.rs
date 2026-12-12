@@ -631,22 +631,21 @@ pub fn filter_parquet_physically_with_options(
         });
     }
 
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| DataError::Storage {
-            stage: "parquet_filter".into(),
-            reason: format!("failed to create output dir {}: {e}", parent.display()),
-        })?;
-    }
-
-    let out_file = File::create(out_path).map_err(|e| DataError::Storage {
+    let parent = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent).map_err(|e| DataError::Storage {
         stage: "parquet_filter".into(),
-        reason: format!(
-            "failed to create output parquet {}: {e}",
-            out_path.display()
-        ),
+        reason: format!("failed to create output dir {}: {e}", parent.display()),
     })?;
+
+    let stem = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("filtered.parquet");
+    let (out_file, guard) =
+        crate::storage::fs_read::create_exclusive_temp(parent, stem, "parquet_filter")?;
     let mut writer = ArrowWriter::try_new(out_file, out_schema.clone(), None).map_err(|e| {
         DataError::Storage {
             stage: "parquet_filter".into(),
@@ -667,10 +666,16 @@ pub fn filter_parquet_physically_with_options(
             })?;
         }
     }
-    writer.close().map_err(|e| DataError::Storage {
+    let out_file = writer.into_inner().map_err(|e| DataError::Storage {
         stage: "parquet_filter".into(),
         reason: format!("failed to finalize output parquet: {e}"),
     })?;
+    out_file.sync_all().map_err(|e| DataError::Storage {
+        stage: "parquet_filter".into(),
+        reason: format!("failed to sync output parquet: {e}"),
+    })?;
+    drop(out_file);
+    guard.persist(out_path, "parquet_filter")?;
 
     Ok(total_rows)
 }

@@ -157,7 +157,13 @@ fn materialize_physical_on_demand_key(
     cap: Option<u64>,
     chunk_sessions: usize,
 ) -> Result<(), LabError> {
-    let name = env.env.registry.descriptor(handle).name.clone();
+    let name = env
+        .env
+        .registry
+        .descriptor(handle)
+        .map_err(|e| LabError::Internal(format!("dataset descriptor lookup failed: {e}")))?
+        .name
+        .clone();
     let started_unmaterialized = env.env.archive.try_current_version(handle).is_none();
     let chunks = materialization_chunks_for_env(env, window, chunk_sessions);
     let outcome = (|| -> Result<DataVersion, LabError> {
@@ -199,7 +205,7 @@ fn materialize_physical_on_demand_key(
         Ok(version) => audit_materialization_key(audit, audit_key, &name, window, &version),
         Err(error) => {
             if started_unmaterialized && env.env.archive.try_current_version(handle).is_some() {
-                env.pool.clear_rows(handle);
+                let _ = env.pool.clear_rows(handle);
                 let _ = env.env.archive.discard_dataset_versions(handle);
             }
             Err(error)

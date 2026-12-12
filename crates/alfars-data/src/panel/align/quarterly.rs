@@ -21,10 +21,7 @@
 //! authorities (CR-201 plan §4.9).
 //!
 //! P1 lands this Data owner before its consumer: P2 dispatches
-//! `LabDataEnv::factor_panel` here. Until that call site exists the public
-//! entry has no in-tree non-test caller, hence the module-level dead-code
-//! allowance (the tests below exercise every branch).
-#![allow(dead_code)]
+//! `LabDataEnv::factor_panel` here.
 
 use crate::schema::registry::DatasetRegistry;
 use crate::schema::types::*;
@@ -1398,19 +1395,21 @@ pub fn merge_q1_asof_d1_panel(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::schema::canonical::CanonicalFieldCatalog;
     use crate::schema::registry::DatasetRegistry;
-    use crate::schema::types::*;
     use crate::storage::config::AssembledDataEnv;
     use crate::storage::config::default_contract;
     use crate::storage::sources::stable_instrument_id;
     use crate::testkit;
-    use crate::{DataVersion, DatasetHandle, InstrumentId, MissingReason};
+    use crate::{Archive, DataVersion, DatasetHandle, Feed, Gateway, Store};
     use alfars_core::time::{CalendarFacts, CalendarVersion, ResearchCtx, ResearchCutoff};
     use arrow::array::ArrayRef;
     use arrow::datatypes::{Field, Schema};
     use arrow::record_batch::RecordBatch;
     use parquet::arrow::ArrowWriter;
+    use std::fs::File;
+    use std::path::Path;
     use std::sync::Arc;
 
     const Q1_FIELDS: [&str; 2] = ["total_assets", "total_hldr_eqy_exc_min_int"];
@@ -1535,33 +1534,6 @@ mod tests {
                     pit_rule: PitRule::DisclosureChain,
                 },
                 frequency: Frequency::Q1,
-                source,
-                storage: StorageHandle::new(1),
-            })
-            .unwrap();
-        (registry, handle)
-    }
-
-    fn d1_fixture_registry(name: &str, source: SourceId) -> (DatasetRegistry, DatasetHandle) {
-        let mut registry = DatasetRegistry::new();
-        let catalog = CanonicalFieldCatalog::seed();
-        let fields = vec![
-            catalog.lookup("1d", "symbol").unwrap().clone(),
-            catalog.lookup("1d", "trade_date").unwrap().clone(),
-            catalog.lookup("1d", "close").unwrap().clone(),
-        ];
-        let handle = registry
-            .register(DatasetDescriptor {
-                name: name.to_string(),
-                market: "CN".to_string(),
-                asset_class: AssetClass::Equity,
-                contract: default_contract(fields),
-                caliber: CaliberDecl { entries: vec![] },
-                disclosure: DisclosureDecl {
-                    ready_by: "18:00".to_string(),
-                    pit_rule: PitRule::EarliestKnowable,
-                },
-                frequency: Frequency::D1,
                 source,
                 storage: StorageHandle::new(1),
             })
@@ -2633,8 +2605,10 @@ dataset = "cn_equity_financials_q1"
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn q1_real_panel_cutoff_ladder_matches_plan_reference() {
-        let _ = testkit::require_tushare_root("q1_real_panel_cutoff_ladder_matches_plan_reference");
+        let _ = testkit::require_tushare_root("q1_real_panel_cutoff_ladder_matches_plan_reference")
+            .unwrap();
         let (env, calendar) = real_q1_env();
         let dataset = env
             .registry

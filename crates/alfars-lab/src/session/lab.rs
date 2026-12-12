@@ -724,7 +724,9 @@ impl AlfarsLab {
             } else {
                 let mut covering: Vec<&str> = Vec::new();
                 for handle in env.env.registry.q1_asof_handles() {
-                    let descriptor = env.env.registry.descriptor(&handle);
+                    let descriptor = env.env.registry.descriptor(&handle).map_err(|e| {
+                        LabError::Internal(format!("q1_asof descriptor lookup failed: {e}"))
+                    })?;
                     let covers = asof_columns.iter().all(|column| {
                         descriptor
                             .contract

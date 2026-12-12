@@ -51,12 +51,11 @@ use arrow::array::{Array, Int32Array, Int64Array, LargeStringArray, StringArray}
 use arrow::record_batch::RecordBatch;
 use arrow::util::display::array_value_to_string;
 use chrono::{Datelike, TimeZone, Utc};
-use sha2::{Digest, Sha256};
 
-use crate::InstrumentId;
 use crate::storage::sources::tushare::hive::{
     count_rows, full_product, partition_file, read_parquet, validate_path_component,
 };
+use crate::{InstrumentId, Sha256Hasher};
 use alfars_core::time::{Date, TradingDate};
 
 use super::universe_listing as listing;
@@ -744,7 +743,7 @@ impl UniverseLake {
                 .map_err(|error| UniverseError::Coverage {
                     detail: format!("explicit benchmark PoolSnapshot failed: {error}"),
                 })?;
-        let mut selection_hash = Sha256::new();
+        let mut selection_hash = Sha256Hasher::new();
         selection_hash.update(b"alfars.opt-resolved-universe-selection\0");
         selection_hash.update((selection.resolved_base().len() as u64).to_be_bytes());
         selection_hash.update(selection.resolved_base().as_bytes());
@@ -752,20 +751,12 @@ impl UniverseLake {
             selection_hash.update((exclusion.len() as u64).to_be_bytes());
             selection_hash.update(exclusion.as_bytes());
         }
-        let selection_fingerprint = selection_hash
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let selection_fingerprint = selection_hash.finalize_hex();
         let root = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
-        let mut root_hash = Sha256::new();
+        let mut root_hash = Sha256Hasher::new();
         root_hash.update(b"alfars.opt-data-root\0");
         root_hash.update(root.to_string_lossy().as_bytes());
-        let root_fingerprint = root_hash
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let root_fingerprint = root_hash.finalize_hex();
         super::pit_neutral_snapshots::BenchmarkUniverseSnapshot::from_owner_parts(
             pool_snapshot,
             industries,
@@ -1257,12 +1248,12 @@ impl UniverseLake {
     ) -> Result<ShenwanIndustryPanel, UniverseError> {
         self.code_history_visibility(ctx)?;
         if dates.is_empty() || symbols.is_empty() {
-            let mut h = Sha256::new();
+            let mut h = Sha256Hasher::new();
             h.update(b"pit-shenwan-source-digest.v1\0empty");
             return Ok(ShenwanIndustryPanel {
                 codes: vec![-1_i16; dates.len() * symbols.len()],
                 labels: Vec::new(),
-                source_digest: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+                source_digest: h.finalize_hex(),
             });
         }
         let last_at = alfars_core::time::Timestamp::from_micros(
@@ -1294,7 +1285,7 @@ impl UniverseLake {
         let need_sw2014 = date_ymds.iter().any(|&y| y < SW2021_START_YMD);
         let need_sw2021 = date_ymds.iter().any(|&y| y >= SW2021_START_YMD);
 
-        let mut source_hasher = Sha256::new();
+        let mut source_hasher = Sha256Hasher::new();
         source_hasher.update(b"pit-shenwan-source-digest.v2\0");
         source_hasher.update(match level {
             ShenwanLevel::L1 => b"L1\0".as_slice(),
@@ -1583,11 +1574,7 @@ impl UniverseLake {
             }
         }
 
-        let source_digest: String = source_hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let source_digest: String = source_hasher.finalize_hex();
         Ok(ShenwanIndustryPanel {
             codes,
             labels,
@@ -1607,9 +1594,9 @@ impl UniverseLake {
     ) -> Result<String, UniverseError> {
         self.code_history_visibility(ctx)?;
         if dates.is_empty() {
-            let mut h = Sha256::new();
+            let mut h = Sha256Hasher::new();
             h.update(b"pit-shenwan-source-digest.v1\0empty");
-            return Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect());
+            return Ok(h.finalize_hex());
         }
         let last_at = alfars_core::time::Timestamp::from_micros(
             dates[dates.len() - 1].days().saturating_mul(86_400_000_000),
@@ -1639,7 +1626,7 @@ impl UniverseLake {
         let need_sw2014 = date_ymds.iter().any(|&y| y < SW2021_START_YMD);
         let need_sw2021 = date_ymds.iter().any(|&y| y >= SW2021_START_YMD);
 
-        let mut source_hasher = Sha256::new();
+        let mut source_hasher = Sha256Hasher::new();
         source_hasher.update(b"pit-shenwan-source-digest.v2\0");
         source_hasher.update(match level {
             ShenwanLevel::L1 => b"L1\0".as_slice(),
@@ -1747,11 +1734,7 @@ impl UniverseLake {
             }
         }
 
-        Ok(source_hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect())
+        Ok(source_hasher.finalize_hex())
     }
 
     fn hive(&self) -> PathBuf {
@@ -1774,10 +1757,11 @@ impl UniverseLake {
         {
             return Ok(batch.clone());
         }
-        let batch = std::sync::Arc::new(read_batch(
-            &full_product(&self.hive(), "stock_basic"),
-            "stock_basic",
-        )?);
+        let stock_basic_path =
+            full_product(&self.hive(), "stock_basic").map_err(|e| UniverseError::Coverage {
+                detail: format!("invalid stock_basic path: {e}"),
+            })?;
+        let batch = std::sync::Arc::new(read_batch(&stock_basic_path, "stock_basic")?);
         if let Some(context) = &self.security_code_history {
             let mut dates = BTreeMap::new();
             for row in 0..batch.num_rows() {
@@ -1822,10 +1806,11 @@ impl UniverseLake {
         {
             return Ok(batch.clone());
         }
-        let batch = std::sync::Arc::new(read_batch(
-            &full_product(&self.hive(), "trade_cal"),
-            "trade_cal",
-        )?);
+        let trade_cal_path =
+            full_product(&self.hive(), "trade_cal").map_err(|e| UniverseError::Coverage {
+                detail: format!("invalid trade_cal path: {e}"),
+            })?;
+        let batch = std::sync::Arc::new(read_batch(&trade_cal_path, "trade_cal")?);
         *self
             .trade_cal_cache
             .write()
@@ -1963,7 +1948,10 @@ impl UniverseLake {
         // Exact index_basic name match (both exchanges publish the CSI
         // cross-market indices; prefer the SSE row, ambiguity without an
         // SSE row = explicit Err).
-        let index_basic_path = full_product(&self.hive(), "index_basic");
+        let index_basic_path =
+            full_product(&self.hive(), "index_basic").map_err(|e| UniverseError::Coverage {
+                detail: format!("invalid index_basic path: {e}"),
+            })?;
         if !index_basic_path.is_file() {
             return Err(UniverseError::vocabulary(format!(
                 "unknown base {declared:?}: not a built-in alias ({:?}), not a rank base \
@@ -2243,7 +2231,11 @@ impl UniverseLake {
     fn suspended_set(&self, day: Date) -> Result<BTreeSet<String>, UniverseError> {
         let day_ymd = date_to_ymd(day);
         let ymd = day_ymd.to_string();
-        let path = partition_file(&self.hive(), "suspend_d", "trade_date", &ymd);
+        let path = partition_file(&self.hive(), "suspend_d", "trade_date", &ymd).map_err(|e| {
+            UniverseError::Coverage {
+                detail: format!("invalid suspend_d path: {e}"),
+            }
+        })?;
         if !path.exists() {
             return Err(UniverseError::IngredientMissing {
                 what: format!("suspend_d partition for trading day {ymd}"),
@@ -2427,7 +2419,12 @@ impl UniverseLake {
         min_price: f64,
     ) -> Result<BTreeSet<String>, UniverseError> {
         let ymd = date_to_ymd(day);
-        let path = partition_file(&self.hive(), "daily", "trade_date", &ymd.to_string());
+        let path =
+            partition_file(&self.hive(), "daily", "trade_date", &ymd.to_string()).map_err(|e| {
+                UniverseError::Coverage {
+                    detail: format!("invalid daily path: {e}"),
+                }
+            })?;
         let batch = read_batch(&path, "daily").map_err(|e| match &e {
             UniverseError::Coverage { .. } => UniverseError::Coverage {
                 detail: format!(
@@ -2492,7 +2489,10 @@ impl UniverseLake {
         day: Date,
     ) -> Result<(Vec<String>, RecordBatch), UniverseError> {
         let ymd = date_to_ymd(day);
-        let path = partition_file(&self.hive(), "daily_basic", "trade_date", &ymd.to_string());
+        let path = partition_file(&self.hive(), "daily_basic", "trade_date", &ymd.to_string())
+            .map_err(|e| UniverseError::Coverage {
+                detail: format!("invalid daily_basic path: {e}"),
+            })?;
         let batch = read_batch(&path, "daily_basic").map_err(|e| {
             // Surface a missing partition as the same fail-closed family
             // the suspended layer uses (a pull gap, not an empty pool).
@@ -2833,8 +2833,7 @@ impl UniverseLake {
         I: IntoIterator<Item = (Date, M)>,
         M: IntoIterator<Item = &'a str>,
     {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         let mut count = 0;
         hasher.update(base.as_bytes());
         for e in excludes {
@@ -2849,7 +2848,7 @@ impl UniverseLake {
                 hasher.update(symbol.as_bytes());
             }
         }
-        format!("n={count}:h={:x}", hasher.finalize())
+        format!("n={count}:h={}", hasher.finalize_hex())
     }
 
     pub fn ingredient_fingerprints(
@@ -3065,6 +3064,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn universe_axis_total_sorted_real_lake() {
         let axis = lake().axis().expect("axis");
         assert!(
@@ -3077,7 +3077,29 @@ mod tests {
 
     #[test]
     fn universe_base_resolution_closed_vocabulary() {
-        let lake = lake();
+        use arrow::array::StringArray;
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let index_basic = RecordBatch::try_new(
+            std::sync::Arc::new(Schema::new(vec![
+                Field::new("ts_code", DataType::Utf8, false),
+                Field::new("name", DataType::Utf8, false),
+                Field::new("market", DataType::Utf8, false),
+            ])),
+            vec![
+                std::sync::Arc::new(StringArray::from(vec!["000300.SH", "399300.SZ"])),
+                std::sync::Arc::new(StringArray::from(vec!["沪深300", "沪深300"])),
+                std::sync::Arc::new(StringArray::from(vec!["SSE", "SZSE"])),
+            ],
+        )
+        .unwrap();
+        crate::storage::sources::tushare::hive::write_parquet(
+            &dir.path().join("hive/index_basic/index_basic.parquet"),
+            &index_basic,
+        )
+        .unwrap();
+        let lake = UniverseLake::from_root(dir.path().to_path_buf());
         assert_eq!(lake.resolve_base("hs300").unwrap(), "000300.SH");
         assert_eq!(lake.resolve_base("000905.SH").unwrap(), "000905.SH");
         assert_eq!(lake.resolve_base("沪深300").unwrap(), "000300.SH");
@@ -3088,6 +3110,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn universe_members_hs300_real_count_deterministic() {
         // External anchor: CSI publishes 沪深300 as exactly 300 constituents
         // (csindex.com.cn, index code 000300) — base-only membership must
@@ -3104,6 +3127,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn universe_members_excludes_apply_real_lake() {
         // 2018-06-01 is a probed date where all three exclusions bite on
         // real hs300 membership (stock_st ∩ hs300 = 2, suspended = 15,
@@ -3162,6 +3186,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn universe_members_trading_day_and_coverage_fail_closed() {
         let lake = lake();
         assert!(matches!(
@@ -3188,27 +3213,43 @@ mod tests {
     /// deleted — the real lake has 0 gaps (8705/8705).
     #[test]
     fn universe_rank_base_missing_partition_fail_closed() {
-        let root = crate::testkit::require_tushare_root(
-            "universe_rank_base_missing_partition_fail_closed",
-        );
-        let fixture = std::env::temp_dir().join(format!("cr065_rank_gap_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&fixture);
-        std::fs::create_dir_all(fixture.join("hive")).unwrap();
-        // Copy only trade_cal + stock_basic (the members() prerequisites
-        // before the rank pool read); the daily_basic tree is absent ⇒
-        // the probe day has no partition.
-        for table in ["trade_cal", "stock_basic"] {
-            let src = root.join("hive").join(table);
-            let dst = fixture.join("hive").join(table);
-            std::fs::create_dir_all(&dst).unwrap();
-            for entry in std::fs::read_dir(&src).unwrap().flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    std::fs::copy(&path, dst.join(entry.file_name())).unwrap();
-                }
-            }
-        }
-        let lake = UniverseLake::from_root(fixture.clone());
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let trade_cal = RecordBatch::try_new(
+            std::sync::Arc::new(Schema::new(vec![
+                Field::new("cal_date", DataType::Int64, false),
+                Field::new("is_open", DataType::Int64, false),
+            ])),
+            vec![
+                std::sync::Arc::new(Int64Array::from(vec![20_240_603])),
+                std::sync::Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        crate::storage::sources::tushare::hive::write_parquet(
+            &fixture.path().join("hive/trade_cal/trade_cal.parquet"),
+            &trade_cal,
+        )
+        .unwrap();
+        let stock_basic = RecordBatch::try_new(
+            std::sync::Arc::new(Schema::new(vec![
+                Field::new("ts_code", DataType::Utf8, false),
+                Field::new("list_date", DataType::Int64, false),
+            ])),
+            vec![
+                std::sync::Arc::new(StringArray::from(vec!["000001.SZ"])),
+                std::sync::Arc::new(Int64Array::from(vec![19_910_403])),
+            ],
+        )
+        .unwrap();
+        crate::storage::sources::tushare::hive::write_parquet(
+            &fixture.path().join("hive/stock_basic/stock_basic.parquet"),
+            &stock_basic,
+        )
+        .unwrap();
+        let lake = UniverseLake::from_root(fixture.path().to_path_buf());
         let err = lake
             .members("cap_top(400)", &[], day(2024, 6, 3))
             .expect_err("missing partition must fail closed");
@@ -3224,10 +3265,10 @@ mod tests {
             text.contains("fail-closed") || text.contains("IngredientMissing"),
             "error must be a fail-closed variant, got {text}"
         );
-        let _ = std::fs::remove_dir_all(&fixture);
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn universe_cap_top_4000_real_data() {
         let lake = UniverseLake::from_config_root().expect("organ");
         let day = day(2024, 6, 3);
@@ -3252,6 +3293,7 @@ mod tests {
     /// metric (NO free <= circ assertion — the lake has 214/5341 rows the
     /// other way, free_share basis).
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn universe_free_float_cap_top_real_data() {
         let lake = UniverseLake::from_config_root().expect("organ");
         let day = day(2024, 6, 3);
@@ -3282,8 +3324,60 @@ mod tests {
     /// existing cr-061 sub-new anchors).
     #[test]
     fn universe_listed_lt_2y_boundary() {
-        let lake = UniverseLake::from_config_root().expect("organ");
-        // A genuinely old symbol is inside 2y; a 2023 IPO is outside.
+        use arrow::array::{Float64Array, Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let trade_cal = RecordBatch::try_new(
+            std::sync::Arc::new(Schema::new(vec![
+                Field::new("cal_date", DataType::Int64, false),
+                Field::new("is_open", DataType::Int64, false),
+            ])),
+            vec![
+                std::sync::Arc::new(Int64Array::from(vec![20_240_603])),
+                std::sync::Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        crate::storage::sources::tushare::hive::write_parquet(
+            &dir.path().join("hive/trade_cal/trade_cal.parquet"),
+            &trade_cal,
+        )
+        .unwrap();
+        let stock_basic = RecordBatch::try_new(
+            std::sync::Arc::new(Schema::new(vec![
+                Field::new("ts_code", DataType::Utf8, false),
+                Field::new("list_date", DataType::Int64, false),
+            ])),
+            vec![
+                std::sync::Arc::new(StringArray::from(vec!["000001.SZ", "301234.SZ"])),
+                std::sync::Arc::new(Int64Array::from(vec![19_910_403, 20_230_601])),
+            ],
+        )
+        .unwrap();
+        crate::storage::sources::tushare::hive::write_parquet(
+            &dir.path().join("hive/stock_basic/stock_basic.parquet"),
+            &stock_basic,
+        )
+        .unwrap();
+        let daily_basic = RecordBatch::try_new(
+            std::sync::Arc::new(Schema::new(vec![
+                Field::new("ts_code", DataType::Utf8, false),
+                Field::new("total_mv", DataType::Float64, false),
+            ])),
+            vec![
+                std::sync::Arc::new(StringArray::from(vec!["000001.SZ", "301234.SZ"])),
+                std::sync::Arc::new(Float64Array::from(vec![200_000.0, 100_000.0])),
+            ],
+        )
+        .unwrap();
+        crate::storage::sources::tushare::hive::write_parquet(
+            &dir.path()
+                .join("hive/daily_basic/trade_date=20240603/20240603.parquet"),
+            &daily_basic,
+        )
+        .unwrap();
+        let lake = UniverseLake::from_root(dir.path().to_path_buf());
         let day_2024 = day(2024, 6, 3);
         let inside = lake
             .members("cap_top(50)", &["listed_lt:2y".to_string()], day_2024)
@@ -3291,10 +3385,8 @@ mod tests {
         let no_rule = lake
             .members("cap_top(50)", &[], day_2024)
             .expect("no-exclude membership");
-        assert!(
-            inside.len() <= no_rule.len(),
-            "the 2y layer only removes, never adds"
-        );
+        assert_eq!(no_rule, vec!["000001.SZ", "301234.SZ"]);
+        assert_eq!(inside, vec!["000001.SZ"]);
         // Vocabulary: parameterized family accepted, garbage rejected.
         assert!(super::exclude_is_valid("listed_lt:2y"));
         assert!(super::exclude_is_valid("listed_lt:1y"));
@@ -3304,7 +3396,8 @@ mod tests {
 
     #[test]
     fn static_list_universe_rejected_as_timeline_guidance() {
-        let lake = UniverseLake::from_config_root().expect("organ");
+        let dir = tempfile::tempdir().unwrap();
+        let lake = UniverseLake::from_root(dir.path().to_path_buf());
         for list_form in ["600731.SH,000001.SZ", "600731.SH 000001.SZ"] {
             let err = lake
                 .members(list_form, &[], Date::from_days(19000))
@@ -3319,19 +3412,36 @@ mod tests {
 
     #[test]
     fn universe_missing_namechange_file_means_no_records() {
-        // review-2 anchor: a symbol with NO per-symbol namechange file is
-        // treated as "no name-change records ever" — never ST, never an
-        // error (the documented silent edge; incidence on the real lake =
-        // delisted symbols never covered by the per-symbol fetch, e.g.
-        // T600018.SH — which itself appears in no index_weight file, so
-        // this path is exercised here with a lake-absent probe symbol).
-        let lake = lake();
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let stock_basic = RecordBatch::try_new(
+            std::sync::Arc::new(Schema::new(vec![
+                Field::new("ts_code", DataType::Utf8, false),
+                Field::new("list_date", DataType::Int64, false),
+                Field::new("delist_date", DataType::Int64, true),
+            ])),
+            vec![
+                std::sync::Arc::new(StringArray::from(vec!["000001.SZ"])),
+                std::sync::Arc::new(Int64Array::from(vec![19_910_403])),
+                std::sync::Arc::new(Int64Array::from(vec![None])),
+            ],
+        )
+        .unwrap();
+        crate::storage::sources::tushare::hive::write_parquet(
+            &dir.path().join("hive/stock_basic/stock_basic.parquet"),
+            &stock_basic,
+        )
+        .unwrap();
+        let lake = UniverseLake::from_root(dir.path().to_path_buf());
         let candidates: BTreeSet<String> = ["T999999.SH".to_string()].into_iter().collect();
         let st = lake.st_set(&candidates, day(2024, 6, 3)).unwrap();
         assert!(st.is_empty(), "absent file = no records, not ST");
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn universe_st_namechange_vs_stock_st_overlap_agree() {
         // 2016+ overlap cross-check: the namechange authority and the
         // stock_st table must agree on ST status for symbols both cover
@@ -3349,7 +3459,7 @@ mod tests {
         let st = lake.st_set(&base, d).unwrap();
         let ymd = date_to_ymd(d).to_string();
         let batch = read_batch(
-            &partition_file(&lake.hive(), "stock_st", "trade_date", &ymd),
+            &partition_file(&lake.hive(), "stock_st", "trade_date", &ymd).unwrap(),
             "stock_st partition",
         )
         .expect("stock_st partition");
@@ -3391,6 +3501,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn cr204_prev_close_lt_and_parallel_participation_real_lake() {
         let lake = lake();
         let days = [day(2024, 6, 3), day(2024, 6, 4), day(2024, 6, 5)];
@@ -3420,7 +3531,7 @@ mod tests {
         assert!(m0.iter().all(|s| !s.ends_with(".BJ")));
         let ymd = date_to_ymd(d0).to_string();
         let batch = read_batch(
-            &partition_file(&lake.hive(), "daily", "trade_date", &ymd),
+            &partition_file(&lake.hive(), "daily", "trade_date", &ymd).unwrap(),
             "daily",
         )
         .expect("daily partition");

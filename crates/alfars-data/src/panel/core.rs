@@ -1,3 +1,4 @@
+use crate::Sha256Hasher;
 use crate::schema::canonical::catalog_frequency_label;
 pub use crate::schema::master::{PANEL_CALENDAR_RULE_SCHEMA, cn_equity_sessions};
 use crate::schema::registry::DatasetRegistry;
@@ -7,7 +8,6 @@ use alfars_core::time::{
 };
 use serde::Serialize;
 use serde::ser::{SerializeSeq, Serializer};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -105,12 +105,8 @@ fn strictly_increasing<T: PartialOrd>(axis: &[T]) -> bool {
     axis.windows(2).all(|pair| pair[0] < pair[1])
 }
 
-fn digest_hex(hasher: Sha256) -> String {
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+fn digest_hex(hasher: Sha256Hasher) -> String {
+    hasher.finalize_hex()
 }
 
 fn calendar_content_fingerprint(days: &[CalendarDay]) -> Result<String, DataError> {
@@ -122,7 +118,7 @@ fn calendar_content_fingerprint(days: &[CalendarDay]) -> Result<String, DataErro
             "BoundCalendar dates must be strictly increasing and unique",
         ));
     }
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
     hash_len_prefixed(&mut hasher, PANEL_CALENDAR_CONTENT_SCHEMA.as_bytes());
     hasher.update((days.len() as u64).to_be_bytes());
     for day in days {
@@ -553,7 +549,7 @@ impl PanelCore {
     }
 }
 
-fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+fn hash_len_prefixed(hasher: &mut Sha256Hasher, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
 }
@@ -626,7 +622,7 @@ fn push_data_version(bytes: &mut Vec<u8>, dataset_name: &str, version: &DataVers
     }
 }
 
-fn hash_data_version(hasher: &mut Sha256, dataset_name: &str, version: &DataVersion) {
+fn hash_data_version(hasher: &mut Sha256Hasher, dataset_name: &str, version: &DataVersion) {
     let mut bytes = Vec::new();
     push_data_version(&mut bytes, dataset_name, version);
     hash_len_prefixed(hasher, &bytes);
@@ -673,7 +669,10 @@ impl PanelInputLineage {
 impl PanelVersion {
     // The version identity is validated atomically from its full semantic
     // bundle; setters would admit partial or fingerprint-inconsistent states.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "public PanelVersion::try_new constructor mirrors explicit lineage contract fields"
+    )]
     pub fn try_new(
         registry: &DatasetRegistry,
         fields: Vec<FieldName>,
@@ -704,7 +703,10 @@ impl PanelVersion {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "public PanelVersion::try_new_for_axes constructor mirrors explicit lineage axes"
+    )]
     pub fn try_new_for_axes(
         registry: &DatasetRegistry,
         fields: Vec<FieldName>,
@@ -730,7 +732,10 @@ impl PanelVersion {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "public PanelVersion::try_new_for_axes_with_code_history preserves explicit code-history lineage"
+    )]
     pub fn try_new_for_axes_with_code_history(
         registry: &DatasetRegistry,
         fields: Vec<FieldName>,
@@ -985,7 +990,7 @@ impl PanelVersion {
             _ => {}
         }
 
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         hash_len_prefixed(&mut hasher, PANEL_VERSION_SCHEMA.as_bytes());
         hash_len_prefixed(&mut hasher, PANEL_LAYOUT.as_bytes());
         // CR-201: the Q1-only suffix commits the panel frequency and the v1
@@ -1255,7 +1260,7 @@ impl Panel {
                 ));
             }
         }
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         hash_len_prefixed(&mut hasher, b"ephemeral-panel.v1");
         hash_len_prefixed(&mut hasher, market.as_bytes());
         hasher.update((fields.len() as u64).to_be_bytes());
@@ -1466,7 +1471,7 @@ impl Panel {
             }
         }
 
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         hash_len_prefixed(&mut hasher, b"panel-derived-channels.v1");
         hash_len_prefixed(&mut hasher, self.version.fingerprint.as_bytes());
         hasher.update((channels.len() as u64).to_be_bytes());
@@ -1548,7 +1553,10 @@ impl PanelInput {
 impl PanelSpec {
     // PanelSpec is an immutable, validated query contract. Keeping the full
     // request at one boundary prevents partially validated specs.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "public PanelSpec::try_new validates all orthogonal panel specification fields together"
+    )]
     pub fn try_new(
         registry: &DatasetRegistry,
         symbol_ids: &BTreeMap<u64, String>,
@@ -1753,17 +1761,13 @@ impl PanelSpec {
                 )));
             }
         }
-        inputs.sort_by(|left, right| {
-            let left_name = registry
-                .panel_metadata(&left.dataset)
-                .expect("PanelInput dataset validated above")
-                .name;
-            let right_name = registry
-                .panel_metadata(&right.dataset)
-                .expect("PanelInput dataset validated above")
-                .name;
-            (left.instrument.as_u64(), left_name).cmp(&(right.instrument.as_u64(), right_name))
-        });
+        let mut keyed_inputs: Vec<((u64, String), PanelInput)> = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let name = registry.panel_metadata(&input.dataset)?.name.to_string();
+            keyed_inputs.push(((input.instrument.as_u64(), name), input));
+        }
+        keyed_inputs.sort_by(|left, right| left.0.cmp(&right.0));
+        let inputs: Vec<PanelInput> = keyed_inputs.into_iter().map(|(_, input)| input).collect();
         Ok(Self {
             market,
             inputs,
@@ -1780,15 +1784,11 @@ impl PanelSpec {
 
 #[cfg(test)]
 mod tests {
-    fn sy() -> crate::schema::types::InstrumentId {
-        crate::storage::sources::stable_instrument_id("600731.SH")
-    }
-
     use super::*;
     use crate::{
         AssembledDataEnv, DatasetHandle, Master, Permission, Pool, PoolBase, SourceId, SyncMode,
     };
-    use alfars_core::time::{ProdCtx, VisibilityCtx};
+    use alfars_core::time::{Date, ProdCtx, VisibilityCtx};
     use std::sync::Arc;
 
     struct RealPanelFixture {
@@ -1805,7 +1805,7 @@ mod tests {
     fn real_panel_fixture(anchor: &str) -> RealPanelFixture {
         panel_fixture_from_source(
             anchor,
-            crate::testkit::tushare_daily_two_symbols_three_days(anchor),
+            crate::testkit::tushare_daily_two_symbols_three_days(anchor).unwrap(),
         )
     }
 
@@ -1916,9 +1916,136 @@ mod tests {
             .expect("real Pool::panel must assemble")
     }
 
+    fn synthetic_panel_fixture() -> RealPanelFixture {
+        use crate::schema::types::{CleanBatch, CleanRow, CleanRows};
+        use crate::{Archive, Feed, Gateway, Store};
+        use alfars_core::time::{CalendarDay, CalendarFacts, CalendarKind, CalendarVersion};
+
+        let mut registry = DatasetRegistry::new();
+        let catalog = registry.catalog().clone();
+        let fields: Vec<FieldSpec> = [
+            "symbol",
+            "trade_date",
+            "open",
+            "high",
+            "low",
+            "close",
+            "vwap",
+            "volume",
+            "amount",
+            "adj_factor",
+        ]
+        .into_iter()
+        .map(|name| catalog.lookup("1d", name).unwrap().clone())
+        .collect();
+        let source = SourceId(1);
+        let dataset = registry
+            .register(DatasetDescriptor {
+                name: "synthetic_daily".to_string(),
+                market: "CN".to_string(),
+                asset_class: AssetClass::Equity,
+                contract: crate::storage::config::default_contract(fields),
+                caliber: CaliberDecl { entries: vec![] },
+                disclosure: DisclosureDecl {
+                    ready_by: "18:00".to_string(),
+                    pit_rule: PitRule::EarliestKnowable,
+                },
+                frequency: Frequency::D1,
+                source,
+                storage: StorageHandle::new(1),
+            })
+            .unwrap();
+        let store = Store::with_fingerprint_enabled(true);
+        let archive = Arc::new(Archive::new(&store));
+        let feed = Feed::new(&registry, &Gateway::new());
+        let mut env = AssembledDataEnv::legacy_test_parts(registry, feed, archive);
+        let symbols = vec!["000001.SZ".to_string(), "000002.SZ".to_string()];
+        env.symbol_ids = symbols
+            .iter()
+            .map(|s| {
+                (
+                    crate::storage::sources::stable_instrument_id(s).as_u64(),
+                    s.clone(),
+                )
+            })
+            .collect();
+        let days = [
+            Date::from_civil(2024, 6, 12).unwrap(),
+            Date::from_civil(2024, 6, 13).unwrap(),
+            Date::from_civil(2024, 6, 14).unwrap(),
+        ];
+        let as_of = Timestamp::from_civil_utc(2024, 6, 14, 15, 0, 0, 0).unwrap();
+        let cal_days = days
+            .iter()
+            .map(|&d| CalendarDay {
+                date: d,
+                sessions: crate::panel::cn_equity_sessions(d).unwrap(),
+                tags: Vec::new(),
+            })
+            .collect();
+        let calendar = Arc::new(
+            BoundCalendar::try_new(
+                "synthetic_cal".to_string(),
+                Arc::new(CalendarFacts {
+                    kind: CalendarKind::Trading,
+                    version: CalendarVersion::Official,
+                    market: "CN".to_string(),
+                    days: cal_days,
+                    published_at: as_of,
+                }),
+            )
+            .unwrap(),
+        );
+        env.bound_calendar = Some(calendar.clone());
+        let master = Master::new(&env.archive, &env.registry);
+        let pool = env.pool(&master);
+        let mut clean_rows = Vec::new();
+        for (di, &day) in days.iter().enumerate() {
+            for (si, sym) in symbols.iter().enumerate() {
+                let id = crate::storage::sources::stable_instrument_id(sym);
+                let base = 10.0 + (si as f64) * 5.0 + (di as f64);
+                let row_fields = vec![
+                    (FieldName::new("open"), base),
+                    (FieldName::new("high"), base + 0.5),
+                    (FieldName::new("low"), base - 0.5),
+                    (FieldName::new("close"), base + 0.2),
+                    (FieldName::new("vwap"), base + 0.1),
+                    (FieldName::new("volume"), 1_000.0),
+                    (FieldName::new("amount"), (base + 0.1) * 1_000.0),
+                    (FieldName::new("adj_factor"), 1.0 + (di as f64) * 0.05),
+                ];
+                pool.insert_row(dataset, day, id, row_fields.clone(), vec![])
+                    .unwrap();
+                clean_rows.push(CleanRow {
+                    instrument: id,
+                    fields: row_fields,
+                    missing: None,
+                });
+            }
+        }
+        env.archive
+            .append(CleanBatch {
+                raw_version: DataVersion::new(dataset, "", as_of),
+                rows: CleanRows::Numeric(clean_rows),
+                marks: Vec::new(),
+                verdict: Disposition::Pass,
+            })
+            .unwrap();
+        RealPanelFixture {
+            env,
+            pool,
+            source,
+            table: ("synthetic_daily".to_string(), dataset),
+            symbols,
+            window: DateRange::new(days[0], days[2]).unwrap(),
+            calendar,
+            as_of,
+        }
+    }
+
     #[test]
     fn panel_core_layout_and_axis_validation() {
-        let fixture = real_panel_fixture("panel_core_layout_and_axis_validation");
+        let fixture = synthetic_panel_fixture();
         let panel = make_panel(
             &fixture,
             &["close", "vwap", "amount"],
@@ -1949,14 +2076,14 @@ mod tests {
 
     #[test]
     fn panel_domain_semantics_do_not_extend_canonical_catalog() {
-        let fixture = real_panel_fixture("panel_domain_semantics_do_not_extend_canonical_catalog");
-        let catalog = fixture.env.registry.catalog();
+        let catalog = crate::schema::canonical::CanonicalFieldCatalog::seed();
         for derived in ["factor_value", "weight", "exec_price"] {
             assert!(catalog.lookup("1d", derived).is_none());
         }
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn panel_missing_and_version_roundtrip_real_data() {
         let fixture = real_panel_fixture("panel_missing_and_version_roundtrip_real_data");
         let panel = make_panel(
@@ -1976,6 +2103,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn panel_lineage_mapping_and_fingerprint_real_data() {
         let mut fixture = real_panel_fixture("panel_lineage_mapping_and_fingerprint_real_data");
         let first = make_panel(
@@ -2058,7 +2186,7 @@ mod tests {
 
     #[test]
     fn panel_spec_registry_and_market_gate() {
-        let fixture = real_panel_fixture("panel_spec_registry_and_market_gate");
+        let fixture = synthetic_panel_fixture();
         let fields = vec![FieldName::new("close")];
         let error = PanelSpec::try_new(
             &fixture.env.registry,
@@ -2079,6 +2207,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn panel_window_and_universe_real_data() {
         let fixture = real_panel_fixture("panel_window_and_universe_real_data");
         let selected = instrument_at(&fixture, 1);
@@ -2141,6 +2270,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn panel_snapshot_as_of_version_gate_real_data() {
         let fixture = real_panel_fixture("panel_snapshot_as_of_version_gate_real_data");
         let version = fixture
@@ -2175,6 +2305,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn snapshot_contract_isolation_latest_at_or_before_real_data() {
         let fixture =
             real_panel_fixture("snapshot_contract_isolation_latest_at_or_before_real_data");
@@ -2240,11 +2371,12 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn panel_latest_index_snapshot_real_data() {
         use crate::storage::sources::tushare::hive::{
             checkpoint_logical_path, latest_pit_observed_at, pit_version_file, read_parquet,
         };
-        use crate::universe::{cell_f64, cell_str};
+        use crate::storage::sources::tushare::universe::{cell_f64, cell_str};
 
         let anchor = "panel_latest_index_snapshot_real_data";
         let day = Date::from_civil(2025, 5, 30).unwrap();
@@ -2254,13 +2386,15 @@ mod tests {
             day,
             Some(1),
             &["001391.SZ", "002007.SZ"],
-        );
+        )
+        .unwrap();
         // Membership versions belong to their own registered dataset, never
         // to the price bars used below. All rows remain authentic provider rows.
         let mut descriptor = source_fixture
             .env
             .registry
             .descriptor(&source_fixture.table.1)
+            .unwrap()
             .clone();
         descriptor.name = "hs300_index_weight".into();
         descriptor.contract.fields = [
@@ -2279,7 +2413,7 @@ mod tests {
         .collect();
         let membership_dataset = source_fixture.env.registry.register(descriptor).unwrap();
         let fixture = panel_fixture_from_source(anchor, source_fixture);
-        let root = crate::testkit::require_tushare_root(anchor);
+        let root = crate::testkit::require_tushare_root(anchor).unwrap();
         let logical = checkpoint_logical_path("000300.SH").unwrap();
         let observed = latest_pit_observed_at(&root.join("pit"), "index_weight", &logical)
             .unwrap()
@@ -2459,6 +2593,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn panel_price_basis_version_and_value_real_data() {
         let fixture = real_panel_fixture("panel_price_basis_version_and_value_real_data");
         let raw = make_panel(
@@ -2623,6 +2758,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn panel_cumulative_adjusted_and_raw_fields_real_data() {
         let fixture = real_panel_fixture("panel_cumulative_adjusted_and_raw_fields_real_data");
         let raw = make_panel(
@@ -2704,8 +2840,7 @@ mod tests {
 
     #[test]
     fn panel_cumulative_rejects_invalid_adj_and_illegal_raw_basis() {
-        let fixture =
-            real_panel_fixture("panel_cumulative_rejects_invalid_adj_and_illegal_raw_basis");
+        let fixture = synthetic_panel_fixture();
         let raw_close = vec![FieldName::new("raw_close")];
         // `raw_*` fields are forbidden under `Raw`, `FirstValid`, and `Execution`.
         for (usage, basis) in [

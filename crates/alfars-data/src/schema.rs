@@ -2,7 +2,7 @@
 //! dataset/composite registry, ingestion quality gate, and trimmed master metadata.
 //!
 //! Leaf invariant (ADR-008): depends strictly on L0 (`alfars-core`, `alfars-contracts`)
-//! and `std`/`serde`/`sha2`/`chrono` — zero Arrow, Parquet, HTTP, ClickHouse, or OS I/O.
+//! and `std`/`serde`/`chrono` — zero Arrow, Parquet, HTTP, ClickHouse, or OS I/O.
 
 pub mod canonical;
 pub mod gateway;

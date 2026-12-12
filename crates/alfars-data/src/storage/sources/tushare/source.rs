@@ -503,7 +503,8 @@ impl TushareHiveSource {
         if self.product == TushareProduct::Calendar {
             let state = self.load_state()?;
             self.observed_at(&state, "trade_cal")?;
-            let path = full_product(&self.hive_dir(), "trade_cal");
+            let path = full_product(&self.hive_dir(), "trade_cal")
+                .map_err(|e| self.source_error(e.to_string()))?;
             if !path.is_file() {
                 return Err(self.source_error(format!(
                     "Tushare prerequisite product {} is missing",
@@ -522,7 +523,8 @@ impl TushareHiveSource {
         let daily_table = self.product.daily_table();
         let adj_table = self.product.adj_table();
         let hive = self.hive_dir();
-        let cal_path = full_product(&hive, "trade_cal");
+        let cal_path =
+            full_product(&hive, "trade_cal").map_err(|e| self.source_error(e.to_string()))?;
         if !cal_path.is_file() {
             return Err(self.source_error(format!(
                 "Tushare prerequisite product {} is missing",
@@ -558,7 +560,8 @@ impl TushareHiveSource {
 
         // Stock and Fund strictly require their basic table; Cb validates against
         // optional cb_basic when present; Index requires only trade_cal + index_daily.
-        let basic_path = full_product(&hive, basic_table);
+        let basic_path =
+            full_product(&hive, basic_table).map_err(|e| self.source_error(e.to_string()))?;
         let require_basic = matches!(self.product, TushareProduct::Stock | TushareProduct::Fund);
         let check_optional_basic = self.product == TushareProduct::Cb
             && basic_path.is_file()
@@ -779,7 +782,8 @@ impl TushareHiveSource {
     }
 
     fn open_dates(&self, window: Option<DateRange>) -> Result<Vec<String>, DataError> {
-        let path = full_product(&self.hive_dir(), "trade_cal");
+        let path = full_product(&self.hive_dir(), "trade_cal")
+            .map_err(|e| self.source_error(e.to_string()))?;
         let calendar = read_parquet(&path).map_err(|error| {
             self.source_error(format!(
                 "cannot read Tushare trade_cal {}: {error:#}",
@@ -813,7 +817,8 @@ impl TushareHiveSource {
     pub fn bound_calendar(&self, source_name: &str) -> Result<BoundCalendar, DataError> {
         let state = self.load_state()?;
         let (observed_text, published_at) = self.observed_at(&state, "trade_cal")?;
-        let path = full_product(&self.hive_dir(), "trade_cal");
+        let path = full_product(&self.hive_dir(), "trade_cal")
+            .map_err(|e| self.source_error(e.to_string()))?;
         if !path.is_file() {
             return Err(self.source_error(format!(
                 "Tushare trade calendar product {} is missing",
@@ -1075,7 +1080,8 @@ impl TushareHiveSource {
         let cb_basic_sidecar = if self.product == TushareProduct::Cb
             && (requested.contains("issue_size") || requested.contains("conv_price"))
         {
-            let basic_path = full_product(&hive, "cb_basic");
+            let basic_path =
+                full_product(&hive, "cb_basic").map_err(|e| self.source_error(e.to_string()))?;
             if basic_path.is_file() {
                 let batch = read_parquet(&basic_path).map_err(|error| {
                     self.source_error(format!(
@@ -1420,13 +1426,13 @@ fn required_text(batch: &RecordBatch, name: &str, row: usize) -> Result<String, 
         DataType::Utf8 => Ok(array
             .as_any()
             .downcast_ref::<StringArray>()
-            .expect("Utf8 downcast")
+            .ok_or_else(|| format!("column {name:?} Utf8 downcast failed"))?
             .value(row)
             .to_string()),
         DataType::LargeUtf8 => Ok(array
             .as_any()
             .downcast_ref::<LargeStringArray>()
-            .expect("LargeUtf8 downcast")
+            .ok_or_else(|| format!("column {name:?} LargeUtf8 downcast failed"))?
             .value(row)
             .to_string()),
         other => Err(format!("column {name:?} has type {other:?}, expected Utf8")),
@@ -1443,25 +1449,25 @@ pub fn required_date_text(batch: &RecordBatch, name: &str, row: usize) -> Result
         DataType::Int64 => array
             .as_any()
             .downcast_ref::<Int64Array>()
-            .expect("Int64 downcast")
+            .ok_or_else(|| format!("column {name:?} Int64 downcast failed"))?
             .value(row)
             .to_string(),
         DataType::Int32 => array
             .as_any()
             .downcast_ref::<Int32Array>()
-            .expect("Int32 downcast")
+            .ok_or_else(|| format!("column {name:?} Int32 downcast failed"))?
             .value(row)
             .to_string(),
         DataType::UInt64 => array
             .as_any()
             .downcast_ref::<UInt64Array>()
-            .expect("UInt64 downcast")
+            .ok_or_else(|| format!("column {name:?} UInt64 downcast failed"))?
             .value(row)
             .to_string(),
         DataType::UInt32 => array
             .as_any()
             .downcast_ref::<UInt32Array>()
-            .expect("UInt32 downcast")
+            .ok_or_else(|| format!("column {name:?} UInt32 downcast failed"))?
             .value(row)
             .to_string(),
         other => {
@@ -1516,37 +1522,37 @@ fn optional_number(batch: &RecordBatch, name: &str, row: usize) -> Result<Option
         DataType::Float64 => array
             .as_any()
             .downcast_ref::<Float64Array>()
-            .expect("Float64 downcast")
+            .ok_or_else(|| format!("column {name:?} Float64 downcast failed"))?
             .value(row),
         DataType::Float32 => f64::from(
             array
                 .as_any()
                 .downcast_ref::<Float32Array>()
-                .expect("Float32 downcast")
+                .ok_or_else(|| format!("column {name:?} Float32 downcast failed"))?
                 .value(row),
         ),
         DataType::Int64 => array
             .as_any()
             .downcast_ref::<Int64Array>()
-            .expect("Int64 downcast")
+            .ok_or_else(|| format!("column {name:?} Int64 downcast failed"))?
             .value(row) as f64,
         DataType::Int32 => f64::from(
             array
                 .as_any()
                 .downcast_ref::<Int32Array>()
-                .expect("Int32 downcast")
+                .ok_or_else(|| format!("column {name:?} Int32 downcast failed"))?
                 .value(row),
         ),
         DataType::UInt64 => array
             .as_any()
             .downcast_ref::<UInt64Array>()
-            .expect("UInt64 downcast")
+            .ok_or_else(|| format!("column {name:?} UInt64 downcast failed"))?
             .value(row) as f64,
         DataType::UInt32 => f64::from(
             array
                 .as_any()
                 .downcast_ref::<UInt32Array>()
-                .expect("UInt32 downcast")
+                .ok_or_else(|| format!("column {name:?} UInt32 downcast failed"))?
                 .value(row),
         ),
         DataType::Utf8 | DataType::LargeUtf8 => required_text(batch, name, row)?
@@ -1599,10 +1605,6 @@ fn push_number(
 
 #[cfg(test)]
 mod tests {
-    fn sy() -> crate::schema::types::InstrumentId {
-        crate::storage::sources::stable_instrument_id("600731.SH")
-    }
-
     use super::*;
     use crate::{Master, SyncMode, assemble};
     use alfars_core::time::{ProdCtx, VisibilityCtx};
@@ -1693,16 +1695,36 @@ mod tests {
 
         // Two SH/SZ securities plus two BSE securities; the BSE rows have no
         // daily_basic partner, which must not fail the strict join.
+        let make_daily = |syms: &[&str]| {
+            let n = syms.len();
+            let ones = vec![10.0; n];
+            let vols = vec![100.0; n];
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("ts_code", DataType::Utf8, false),
+                    Field::new("open", DataType::Float64, false),
+                    Field::new("high", DataType::Float64, false),
+                    Field::new("low", DataType::Float64, false),
+                    Field::new("close", DataType::Float64, false),
+                    Field::new("pre_close", DataType::Float64, false),
+                    Field::new("vol", DataType::Float64, false),
+                    Field::new("amount", DataType::Float64, false),
+                ])),
+                vec![
+                    codes(syms),
+                    floats(&ones),
+                    floats(&ones),
+                    floats(&ones),
+                    floats(&ones),
+                    floats(&ones),
+                    floats(&vols),
+                    floats(&vols),
+                ],
+            )
+            .unwrap()
+        };
         let symbols = ["600001.SH", "000001.SZ", "430047.BJ", "920001.BJ"];
-        let daily = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new(
-                "ts_code",
-                DataType::Utf8,
-                false,
-            )])),
-            vec![codes(&symbols)],
-        )
-        .unwrap();
+        let daily = make_daily(&symbols);
         write("daily", &daily);
         let adjustment = RecordBatch::try_new(
             Arc::new(Schema::new(vec![
@@ -1777,15 +1799,7 @@ mod tests {
         );
 
         // A partition holding only BSE rows needs no partner at all.
-        let bse_daily = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new(
-                "ts_code",
-                DataType::Utf8,
-                false,
-            )])),
-            vec![codes(&["430047.BJ", "920001.BJ"])],
-        )
-        .unwrap();
+        let bse_daily = make_daily(&["430047.BJ", "920001.BJ"]);
         write("daily", &bse_daily);
         write("daily_basic", &complete.slice(0, 0));
         assert!(source.rows_for_date(date, &requested).unwrap().is_empty());
@@ -1806,10 +1820,12 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn tushare_real_valuation_source_dependencies_and_invalid_joins() {
         let root = crate::testkit::require_tushare_root(
             "tushare_real_valuation_source_dependencies_and_invalid_joins",
-        );
+        )
+        .unwrap();
         let temporary = tempfile::tempdir().unwrap();
         let date = "20240614";
         let source = valuation_source(temporary.path());
@@ -1924,11 +1940,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn factor_library_binding_partial_history_keeps_raw_and_rejects_adjustment() {
         use crate::{AdjustmentAnchor, CleanRows, MissingReason, PanelPriceBasis};
         let root = crate::testkit::require_tushare_root(
             "factor_library_binding_partial_history_keeps_raw_and_rejects_adjustment",
-        );
+        )
+        .unwrap();
         let root_text = serde_json::to_string(root.to_str().unwrap()).unwrap();
         let config = crate::storage::config::parse_config(&format!(
             r#"
@@ -1957,7 +1975,7 @@ dataset = "daily"
         .unwrap();
         let env = crate::storage::config::assemble(&config).unwrap();
         let dataset = env.registry.resolve("daily").unwrap();
-        let id = env.registry.descriptor(&dataset).source;
+        let id = env.registry.descriptor(&dataset).unwrap().source;
         let capabilities = env.feed.inspect_source_capabilities(id).unwrap();
         let make_source = || {
             TushareHiveSource::new(id, &root)
@@ -2018,9 +2036,8 @@ dataset = "daily"
         assert_eq!(rows[0].missing, Some(MissingReason::Missing));
         let fields = ["adj_factor", "close"].map(FieldName::new);
         let day = Date::from_civil(2005, 7, 5).unwrap();
-        let dates = env
-            .bound_calendar()
-            .unwrap()
+        let cal = env.bound_calendar().unwrap();
+        let dates = cal
             .semantics()
             .trading_days_in(DateRange::new(day, day).unwrap());
         let values = vec![actual("adj_factor"), actual("close")];
@@ -2090,10 +2107,12 @@ dataset = "daily"
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn tushare_real_valuation_data_api_preserves_values_and_nulls() {
         let root = crate::testkit::require_tushare_root(
             "tushare_real_valuation_data_api_preserves_values_and_nulls",
-        );
+        )
+        .unwrap();
         let basic =
             read_parquet(&root.join("hive/daily_basic/trade_date=20240614/20240614.parquet"))
                 .unwrap();
@@ -2211,10 +2230,12 @@ frequency = "1d"
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn factor_library_binding_daily_basic_units_and_nulls() {
         let root = crate::testkit::require_tushare_root(
             "factor_library_binding_daily_basic_units_and_nulls",
-        );
+        )
+        .unwrap();
         let basic =
             read_parquet(&root.join("hive/daily_basic/trade_date=20240614/20240614.parquet"))
                 .unwrap();
@@ -2351,10 +2372,12 @@ frequency = "1d"
     /// fallback, ignore flag, or environment-based skip. The configured
     /// Tushare lake must contain both symbols and all three trading days.
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn tushare_real_canonical_data_api_two_symbols_three_days() {
         let root = crate::testkit::require_tushare_root(
             "tushare_real_canonical_data_api_two_symbols_three_days",
         )
+        .unwrap()
         .to_str()
         .expect("Tushare save_dir must be UTF-8")
         .replace('\\', "\\\\")

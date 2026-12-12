@@ -1,5 +1,18 @@
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(
+        unreachable_pub,
+        unused_crate_dependencies,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::unused_self,
+        clippy::allow_attributes_without_reason,
+    )
+)]
 
 //! Point-in-Time L1 Market Data-Plane (`alfars-data`, ADR-008):
 //!
@@ -63,3 +76,45 @@ pub use storage::{
     configured_tushare_dataset_root, credential_like_key, default_contract, from_config,
     load_config, parse_config,
 };
+
+/// Crate-internal streaming SHA-256 wrapper delegating strictly to L0a `Sha256Sink`
+/// and `Sha256Hex` (ADR-024 Stage 3a: eliminates direct `sha2` dependency from `alfars-data`).
+pub(crate) struct Sha256Hasher(alfars_core::codec::canonical_json::Sha256Sink);
+
+impl Sha256Hasher {
+    pub(crate) fn new() -> Self {
+        Self(alfars_core::codec::canonical_json::Sha256Sink::new())
+    }
+
+    pub(crate) fn update(&mut self, bytes: impl AsRef<[u8]>) {
+        let _ = std::io::Write::write_all(&mut self.0, bytes.as_ref());
+    }
+
+    pub(crate) fn finalize(self) -> [u8; 32] {
+        self.0.finish().1
+    }
+
+    pub(crate) fn finalize_hex(self) -> String {
+        alfars_core::ids::Sha256Hex::<()>::from_bytes(self.finalize()).into_inner()
+    }
+
+    pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> [u8; 32] {
+        let mut h = Self::new();
+        h.update(bytes);
+        h.finalize()
+    }
+
+    pub(crate) fn digest_hex(bytes: impl AsRef<[u8]>) -> String {
+        alfars_core::ids::Sha256Hex::<()>::from_bytes(Self::digest(bytes)).into_inner()
+    }
+}
+
+impl std::io::Write for Sha256Hasher {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}

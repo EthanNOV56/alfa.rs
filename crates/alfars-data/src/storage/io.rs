@@ -365,7 +365,6 @@ fn stat_file_entry(path: &Path) -> Result<(u64, i128), DataError> {
 /// optionally filtered by `glob_filter`, pruning `year=`, `trade_date=`, `<date_col>=`, `YYYYMMDD`, and
 /// `YYYY` filename tokens outside `[min_date, cutoff]` (with `[min_date.year - 1, cutoff.year]` for `YYYY`)
 /// in deterministic sorted order.
-#[allow(clippy::too_many_arguments)]
 fn resolve_source_path_with_glob(
     path: &Path,
     glob_filter: Option<&str>,
@@ -821,18 +820,28 @@ fn filter_table_date_bounds(
     }
 }
 
-/// Read a single Parquet file with optional column projection and Hive partition column injection.
-#[allow(clippy::too_many_arguments)]
-fn read_parquet_file_chunk(
-    root: &Path,
-    file_path: &Path,
+struct ParquetChunkReadOptions<'a> {
+    root: &'a Path,
     is_hive: bool,
-    needed_cols: Option<&HashSet<String>>,
-    date_col: Option<&str>,
+    needed_cols: Option<&'a HashSet<String>>,
+    date_col: Option<&'a str>,
     min_date: Option<NaiveDate>,
     cutoff: Option<NaiveDate>,
     apply_row_date_filter: bool,
+}
+
+/// Read a single Parquet file with optional column projection and Hive partition column injection.
+fn read_parquet_file_chunk(
+    file_path: &Path,
+    opts: &ParquetChunkReadOptions<'_>,
 ) -> Result<DataTable, DataError> {
+    let root = opts.root;
+    let is_hive = opts.is_hive;
+    let needed_cols = opts.needed_cols;
+    let date_col = opts.date_col;
+    let min_date = opts.min_date;
+    let cutoff = opts.cutoff;
+    let apply_row_date_filter = opts.apply_row_date_filter;
     let file = File::open(file_path).map_err(|e| DataError::Storage {
         stage: "dataspec.io".into(),
         reason: format!("failed to open parquet {}: {e}", file_path.display()),
@@ -997,35 +1006,25 @@ pub fn load_table_raw(
                 }
             });
 
-            let root = &resolved.root;
-            let is_hive = resolved.is_hive;
+            let chunk_opts = ParquetChunkReadOptions {
+                root: &resolved.root,
+                is_hive: resolved.is_hive,
+                needed_cols: needed_set.as_ref(),
+                date_col: eff_date_col,
+                min_date,
+                cutoff,
+                apply_row_date_filter: apply_row_filter,
+            };
             let tables: Result<Vec<DataTable>, DataError> = if resolved.files.len() == 1 {
                 Ok(vec![read_parquet_file_chunk(
-                    root,
                     &resolved.files[0],
-                    is_hive,
-                    needed_set.as_ref(),
-                    eff_date_col,
-                    min_date,
-                    cutoff,
-                    apply_row_filter,
+                    &chunk_opts,
                 )?])
             } else {
                 resolved
                     .files
                     .par_iter()
-                    .map(|f| {
-                        read_parquet_file_chunk(
-                            root,
-                            f,
-                            is_hive,
-                            needed_set.as_ref(),
-                            eff_date_col,
-                            min_date,
-                            cutoff,
-                            apply_row_filter,
-                        )
-                    })
+                    .map(|f| read_parquet_file_chunk(f, &chunk_opts))
                     .collect()
             };
             DataTable::concat_tables(tables?)?
@@ -1143,21 +1142,19 @@ pub fn load_calendar_dates(
             if resolved.files.is_empty() {
                 return Ok(Vec::new());
             }
+            let chunk_opts = ParquetChunkReadOptions {
+                root: &resolved.root,
+                is_hive: resolved.is_hive,
+                needed_cols: None,
+                date_col: None,
+                min_date: None,
+                cutoff: None,
+                apply_row_date_filter: false,
+            };
             let tables: Result<Vec<DataTable>, DataError> = resolved
                 .files
                 .par_iter()
-                .map(|f| {
-                    read_parquet_file_chunk(
-                        &resolved.root,
-                        f,
-                        resolved.is_hive,
-                        None,
-                        None,
-                        None,
-                        None,
-                        false,
-                    )
-                })
+                .map(|f| read_parquet_file_chunk(f, &chunk_opts))
                 .collect();
             DataTable::concat_tables(tables?)?
         }
@@ -1208,7 +1205,9 @@ pub fn load_calendar_dates(
 
     let (days, valid) = cal_df
         .column(&cal_col)
-        .expect("cal_col verified present")
+        .ok_or_else(|| DataError::Internal {
+            reason: format!("calendar column {cal_col:?} missing after selection"),
+        })?
         .to_date32();
     let hi_day = cutoff.map(naive_date_to_epoch_days);
     let mut uniq_days: Vec<i32> = Vec::with_capacity(days.len());
@@ -1300,25 +1299,28 @@ pub fn fingerprint_source(
     }
 }
 
-/// Write a `DataTable` to a Parquet file (LZ4 compressed when `compress` is true, else uncompressed).
+/// Write a `DataTable` atomically to a Parquet file via `O_EXCL` temp file + `sync_all()` +
+/// rename (LZ4 compressed when `compress` is true, else uncompressed).
 pub fn write_table_parquet(
     table: &DataTable,
     path: &Path,
     compress: bool,
 ) -> Result<(), DataError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| DataError::Storage {
-            stage: "dataspec.io".into(),
-            reason: format!("failed to create directory {}: {e}", parent.display()),
-        })?;
-    }
-    let batch = table.to_record_batch()?;
-    let file = File::create(path).map_err(|e| DataError::Storage {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent).map_err(|e| DataError::Storage {
         stage: "dataspec.io".into(),
-        reason: format!("failed to create parquet {}: {e}", path.display()),
+        reason: format!("failed to create directory {}: {e}", parent.display()),
     })?;
+    let batch = table.to_record_batch()?;
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("table.parquet");
+    let (file, guard) =
+        crate::storage::fs_read::create_exclusive_temp(parent, stem, "dataspec.io")?;
     let props = WriterProperties::builder()
         .set_compression(if compress {
             Compression::LZ4_RAW
@@ -1336,11 +1338,16 @@ pub fn write_table_parquet(
         stage: "dataspec.io".into(),
         reason: format!("failed to write parquet {}: {e}", path.display()),
     })?;
-    writer.close().map_err(|e| DataError::Storage {
+    let file = writer.into_inner().map_err(|e| DataError::Storage {
         stage: "dataspec.io".into(),
         reason: format!("failed to close parquet {}: {e}", path.display()),
     })?;
-    Ok(())
+    file.sync_all().map_err(|e| DataError::Storage {
+        stage: "dataspec.io".into(),
+        reason: format!("failed to sync parquet {}: {e}", path.display()),
+    })?;
+    drop(file);
+    guard.persist(path, "dataspec.io")
 }
 
 /// Read a single Parquet file into a `DataTable`.
@@ -1349,21 +1356,24 @@ pub fn read_table_parquet(path: &Path) -> Result<DataTable, DataError> {
     load_table_raw(&src, None, None, None, None, None)
 }
 
-/// Write a `DataTable` to an Arrow IPC file (fast cache format).
+/// Write a `DataTable` atomically to an Arrow IPC file via `O_EXCL` temp file + `sync_all()` +
+/// rename (fast cache format).
 pub fn write_table_ipc(table: &DataTable, path: &Path) -> Result<(), DataError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| DataError::Storage {
-            stage: "dataspec.io".into(),
-            reason: format!("failed to create directory {}: {e}", parent.display()),
-        })?;
-    }
-    let batch = table.to_record_batch()?;
-    let file = File::create(path).map_err(|e| DataError::Storage {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent).map_err(|e| DataError::Storage {
         stage: "dataspec.io".into(),
-        reason: format!("failed to create IPC file {}: {e}", path.display()),
+        reason: format!("failed to create directory {}: {e}", parent.display()),
     })?;
+    let batch = table.to_record_batch()?;
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("table.ipc");
+    let (file, guard) =
+        crate::storage::fs_read::create_exclusive_temp(parent, stem, "dataspec.io")?;
     let mut writer =
         IpcFileWriter::try_new(file, &batch.schema()).map_err(|e| DataError::Storage {
             stage: "dataspec.io".into(),
@@ -1377,7 +1387,16 @@ pub fn write_table_ipc(table: &DataTable, path: &Path) -> Result<(), DataError> 
         stage: "dataspec.io".into(),
         reason: format!("failed to finish IPC file {}: {e}", path.display()),
     })?;
-    Ok(())
+    let file = writer.into_inner().map_err(|e| DataError::Storage {
+        stage: "dataspec.io".into(),
+        reason: format!("failed to finalize IPC file {}: {e}", path.display()),
+    })?;
+    file.sync_all().map_err(|e| DataError::Storage {
+        stage: "dataspec.io".into(),
+        reason: format!("failed to sync IPC file {}: {e}", path.display()),
+    })?;
+    drop(file);
+    guard.persist(path, "dataspec.io")
 }
 
 /// Read an Arrow IPC file into a `DataTable`.

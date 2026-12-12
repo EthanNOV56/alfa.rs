@@ -12,9 +12,8 @@ use std::sync::Arc;
 use arrow::record_batch::RecordBatch;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
-use crate::DataError;
+use crate::{DataError, Sha256Hasher};
 use alfars_core::time::{Date, SessionWindow, Timestamp};
 
 /// Expand leading `~` and canonicalize `path` when it exists on disk (falling back to
@@ -55,14 +54,7 @@ pub fn path_to_posix(path: &Path) -> String {
 
 /// Compute lowercase hex SHA-256 truncated to `hex_len` characters.
 pub fn sha256_hex_prefix(bytes: &[u8], hex_len: usize) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(hex_len);
-    for byte in digest {
-        if out.len() >= hex_len {
-            break;
-        }
-        out.push_str(&format!("{byte:02x}"));
-    }
+    let mut out = Sha256Hasher::digest_hex(bytes);
     out.truncate(hex_len);
     out
 }
@@ -393,7 +385,10 @@ impl ClickHouseTableSpec {
 /// Backing data source: a Parquet file / Hive directory / glob path, an explicit file list,
 /// an in-memory Arrow `RecordBatch`, or a declarative read-only ClickHouse table (AF-147).
 #[derive(Debug, Clone)]
-#[allow(clippy::large_enum_variant)] // Cold metadata enum (<20 instances per DataSpec); keeps flat SourceRef::ClickHouse(ClickHouseTableSpec) ergonomics
+#[allow(
+    clippy::large_enum_variant,
+    reason = "cold metadata enum (<20 instances per DataSpec); preserves flat SourceRef::ClickHouse ergonomics"
+)]
 pub enum SourceRef {
     Path(PathBuf),
     Files(Vec<PathBuf>),
@@ -2836,31 +2831,31 @@ mod session_window_tests {
 
         let eq = SessionClock::CnEquity.session_window(d).unwrap();
         assert_eq!(
-            eq.open,
+            eq.open(),
             Timestamp::from_civil_utc(2024, 5, 6, 1, 30, 0, 0).unwrap()
         );
         assert_eq!(
-            eq.close,
+            eq.close(),
             Timestamp::from_civil_utc(2024, 5, 6, 7, 0, 0, 0).unwrap()
         );
 
         let fut = SessionClock::CnFutures.session_window(d).unwrap();
         assert_eq!(
-            fut.open,
+            fut.open(),
             Timestamp::from_civil_utc(2024, 5, 5, 12, 0, 0, 0).unwrap()
         );
         assert_eq!(
-            fut.close,
+            fut.close(),
             Timestamp::from_civil_utc(2024, 5, 6, 7, 0, 0, 0).unwrap()
         );
 
         let utc = SessionClock::Utc24x7.session_window(d).unwrap();
         assert_eq!(
-            utc.open,
+            utc.open(),
             Timestamp::from_civil_utc(2024, 5, 6, 0, 0, 0, 0).unwrap()
         );
         assert_eq!(
-            utc.close,
+            utc.close(),
             Timestamp::from_civil_utc(2024, 5, 6, 23, 59, 59, 999_999).unwrap()
         );
 
@@ -2871,11 +2866,11 @@ mod session_window_tests {
         .session_window(d)
         .unwrap();
         assert_eq!(
-            custom.open,
+            custom.open(),
             Timestamp::from_civil_utc(2024, 5, 5, 20, 0, 0, 0).unwrap()
         );
         assert_eq!(
-            custom.close,
+            custom.close(),
             Timestamp::from_civil_utc(2024, 5, 6, 2, 0, 0, 0).unwrap()
         );
 

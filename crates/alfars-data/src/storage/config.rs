@@ -826,13 +826,20 @@ pub fn parse_config(text: &str) -> Result<StartupConfig, DataError> {
     })
 }
 
+const MAX_STARTUP_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
 /// Load the startup config from an explicit path (no directory convention).
 pub fn load_config(path: impl AsRef<Path>) -> Result<StartupConfig, DataError> {
-    let text = std::fs::read_to_string(path.as_ref()).map_err(|e| {
-        config_err(format!(
-            "config file {} unreadable: {e}",
+    let text = crate::storage::fs_read::read_regular_nofollow_string(
+        path.as_ref(),
+        MAX_STARTUP_CONFIG_BYTES,
+    )
+    .map_err(|e| match e {
+        DataError::ResourceLimit { .. } => e,
+        other => config_err(format!(
+            "config file {} unreadable: {other}",
             path.as_ref().display()
-        ))
+        )),
     })?;
     let mut config = parse_config(&text)?;
     let base = path.as_ref().parent().unwrap_or_else(|| Path::new("."));
@@ -940,49 +947,50 @@ pub fn configured_tushare_dataset_root<'a>(
     tushare_roots.get(source_name).map(String::as_str)
 }
 
+pub(crate) struct InMemoryDataEnvInit {
+    pub(crate) scope: String,
+    pub(crate) registry: DatasetRegistry,
+    pub(crate) feed: Feed,
+    pub(crate) archive: Arc<Archive>,
+    pub(crate) bound_calendar: Option<Arc<BoundCalendar>>,
+    pub(crate) routes: BTreeMap<String, String>,
+    pub(crate) market_inputs: Vec<MarketInputBinding>,
+    pub(crate) instruments: Vec<InstrumentSymbol>,
+    pub(crate) symbol_ids: BTreeMap<u64, String>,
+    pub(crate) sources: Vec<(String, SourceId)>,
+    pub(crate) source_schema_maps: BTreeMap<String, SourceSchemaMap>,
+    pub(crate) source_derive: BTreeMap<String, Vec<String>>,
+    pub(crate) source_layouts: BTreeMap<String, Option<String>>,
+    pub(crate) datasets: Vec<(String, DatasetHandle)>,
+    pub(crate) dataset_sources: BTreeMap<String, String>,
+}
+
 impl AssembledDataEnv {
     /// Construct an `AssembledDataEnv` backed directly by an in-memory `DataSource`
     /// (zero temporary Parquet / TOML files).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_in_memory(
-        scope: String,
-        registry: DatasetRegistry,
-        feed: Feed,
-        archive: Arc<Archive>,
-        bound_calendar: Option<Arc<BoundCalendar>>,
-        routes: BTreeMap<String, String>,
-        market_inputs: Vec<MarketInputBinding>,
-        instruments: Vec<InstrumentSymbol>,
-        symbol_ids: BTreeMap<u64, String>,
-        sources: Vec<(String, SourceId)>,
-        source_schema_maps: BTreeMap<String, SourceSchemaMap>,
-        source_derive: BTreeMap<String, Vec<String>>,
-        source_layouts: BTreeMap<String, Option<String>>,
-        datasets: Vec<(String, DatasetHandle)>,
-        dataset_sources: BTreeMap<String, String>,
-    ) -> Self {
+    pub(crate) fn new_in_memory(init: InMemoryDataEnvInit) -> Self {
         Self {
-            scope,
-            registry,
-            feed,
-            archive,
-            bound_calendar,
-            routes,
-            market_inputs,
+            scope: init.scope,
+            registry: init.registry,
+            feed: init.feed,
+            archive: init.archive,
+            bound_calendar: init.bound_calendar,
+            routes: init.routes,
+            market_inputs: init.market_inputs,
             master_source: None,
-            instruments,
-            symbol_ids,
-            sources,
+            instruments: init.instruments,
+            symbol_ids: init.symbol_ids,
+            sources: init.sources,
             source_roots: BTreeMap::new(),
-            source_schema_maps,
-            source_derive,
-            source_layouts,
+            source_schema_maps: init.source_schema_maps,
+            source_derive: init.source_derive,
+            source_layouts: init.source_layouts,
             tushare_roots: BTreeMap::new(),
             tushare_products: BTreeMap::new(),
             security_code_histories: BTreeMap::new(),
             code_change_catalogs: BTreeMap::new(),
-            datasets,
-            dataset_sources,
+            datasets: init.datasets,
+            dataset_sources: init.dataset_sources,
             composites: Vec::new(),
             partition_keys: BTreeMap::new(),
             rule_catalogs: BTreeMap::new(),
@@ -1176,9 +1184,8 @@ impl AssembledDataEnv {
     /// `mark_composite` pairing required), so a declared-but-never-stitched
     /// composite query is `Unmaterialized`, never an empty physical slice.
     pub fn pool(&self, master: &Master) -> Pool {
-        let pool = Pool::new(self.archive.clone(), master, &self.registry);
-        pool.bind_panel_authority(self.bound_calendar.clone(), self.symbol_ids.clone());
-        pool
+        Pool::new(self.archive.clone(), master, &self.registry)
+            .with_panel_authority(self.bound_calendar.clone(), self.symbol_ids.clone())
     }
 
     pub fn bound_calendar(&self) -> Result<Arc<BoundCalendar>, DataError> {
@@ -1754,7 +1761,10 @@ pub fn assemble(config: &StartupConfig) -> Result<AssembledDataEnv, DataError> {
             .sources
             .iter()
             .find(|source| source.name == dataset.source)
-            .expect("dataset.source validated above");
+            .ok_or_else(|| DataError::UnknownReference {
+                kind: ReferenceKind::Instrument,
+                key: format!("dataset {:?} source {:?}", dataset.name, dataset.source),
+            })?;
         let layout = source.params.get("layout").map(String::as_str);
         let panel_file = layout == Some("panel_file");
         let q1_asof = layout == Some("q1_asof");
@@ -1919,7 +1929,10 @@ pub fn assemble(config: &StartupConfig) -> Result<AssembledDataEnv, DataError> {
             .sources
             .iter()
             .find(|s| s.name == dataset.source)
-            .expect("dataset.source validated above");
+            .ok_or_else(|| DataError::UnknownReference {
+                kind: ReferenceKind::Instrument,
+                key: format!("dataset {:?} source {:?}", dataset.name, dataset.source),
+            })?;
         let q1_asof_layout = source.params.get("layout").map(String::as_str) == Some("q1_asof");
         let rename = &source.rename;
         let derived = &source.derive;
@@ -2216,11 +2229,11 @@ pub fn assemble(config: &StartupConfig) -> Result<AssembledDataEnv, DataError> {
             .iter()
             .filter(|d| d.source == source.name)
             .map(|d| {
-                &registry
-                    .descriptor(&dataset_handles[d.name.as_str()])
-                    .contract
+                Ok(&registry
+                    .descriptor(&dataset_handles[d.name.as_str()])?
+                    .contract)
             })
-            .collect();
+            .collect::<Result<Vec<_>, DataError>>()?;
         let schema_map = if source.params.get("layout").map(String::as_str) == Some("q1_asof") {
             assemble_q1_asof_schema_map(source, &catalog, &contracts)?
         } else {
@@ -2240,7 +2253,7 @@ pub fn assemble(config: &StartupConfig) -> Result<AssembledDataEnv, DataError> {
                         source.params.get("host").map(String::as_str),
                         source.params.get("port").map(String::as_str),
                         source.params.get("database").map(String::as_str),
-                    )
+                    )?
                     .with_schema_map(schema_map);
                 if !supply_scope.is_empty() {
                     // Ingest supply scope (review-1 F-4): the declared
@@ -2366,9 +2379,9 @@ pub fn assemble(config: &StartupConfig) -> Result<AssembledDataEnv, DataError> {
         registered_sources.push((source.name.clone(), actual));
     }
 
-    let archive = feed
-        .archive_arc()
-        .expect("feed was just constructed with an archive");
+    let archive = feed.archive_arc().ok_or_else(|| DataError::Internal {
+        reason: "assembled feed missing attached archive".to_string(),
+    })?;
     Ok(AssembledDataEnv {
         security_code_histories,
         code_change_catalogs,
@@ -2487,7 +2500,13 @@ mod tests {
 
     #[test]
     fn config_physical_tick_owns_complete_canonical_contract() {
-        const TICK: &str = r#"
+        let dir = tempfile::tempdir().unwrap();
+        let sym_dir = dir.path().join("20251231/600731.SH");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        std::fs::write(sym_dir.join("trades.parquet"), b"x").unwrap();
+        let root_escaped = dir.path().to_string_lossy().replace('\\', "/");
+        let tick = format!(
+            r#"
 version = 1
 
 [env]
@@ -2500,15 +2519,16 @@ tick = "stock_tick"
 name = "tick_parquet"
 kind = "parquet"
 transport = "FileScan"
-params = { root = ".data/tick" }
+params = {{ root = "{root_escaped}" }}
 
 [[data.datasets]]
 name = "stock_tick"
 source = "tick_parquet"
 frequency = "tick"
-"#;
+"#
+        );
 
-        let parsed = parse_config(TICK).expect("physical tick config parses");
+        let parsed = parse_config(&tick).expect("physical tick config parses");
         assert_eq!(parsed.datasets[0].family, DatasetFamily::Tick);
         assert_eq!(parsed.datasets[0].frequency, Frequency::D1);
         assert!(parsed.datasets[0].partition_keys.is_empty());
@@ -2532,18 +2552,18 @@ frequency = "tick"
         );
         assert!(!env.partition_keys.contains_key("stock_tick"));
 
-        let bar_route_to_tick = TICK.replace("tick = \"stock_tick\"", "\"1d\" = \"stock_tick\"");
+        let bar_route_to_tick = tick.replace("tick = \"stock_tick\"", "\"1d\" = \"stock_tick\"");
         assert!(matches!(
             assemble(&parse_config(&bar_route_to_tick).expect("tick dataset still parses")),
             Err(DataError::Internal { .. })
         ));
-        let tick_route_to_bar = TICK.replace("frequency = \"tick\"", "frequency = \"1d\"");
+        let tick_route_to_bar = tick.replace("frequency = \"tick\"", "frequency = \"1d\"");
         assert!(matches!(
             assemble(&parse_config(&tick_route_to_bar).expect("bar dataset still parses")),
             Err(DataError::Internal { .. })
         ));
 
-        let partitioned = TICK.replace(
+        let partitioned = tick.replace(
             "frequency = \"tick\"",
             "frequency = \"tick\"\npartition_keys = [\"trade_date\"]",
         );
@@ -2552,7 +2572,7 @@ frequency = "tick"
             Err(DataError::Internal { .. })
         ));
 
-        let composite_tick = TICK.replace(
+        let composite_tick = tick.replace(
             "frequency = \"tick\"",
             "frequency = \"1d\"\n\n[[data.composites]]\nname = \"tick_comp\"\nfrequency = \"tick\"\nrule_version = \"v1\"\nfields = { close = \"stock_tick\" }",
         );
@@ -2561,7 +2581,7 @@ frequency = "tick"
             Err(DataError::UnsupportedFrequency { .. })
         ));
 
-        let market_input_tick = TICK.replace(
+        let market_input_tick = tick.replace(
             "frequency = \"tick\"",
             "frequency = \"1d\"\n\n[[data.market_inputs]]\nmarket = \"CN\"\nfrequency = \"tick\"\ndataset = \"stock_tick\"",
         );
@@ -2728,58 +2748,43 @@ fields = { close = "stock_1d_pq", open = "stock_1d_pq", high = "stock_1d_pq", lo
            pe = "stock_1d_ch", pb = "stock_1d_ch" }
 "##;
 
-    fn anchor_dir() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/cr057alpha_config_anchor")
-    }
+    fn synthetic_hive_lake() -> tempfile::TempDir {
+        use arrow::array::{Float64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
 
-    /// Extract the 2011 parquet lake archive (configured via `ALFARS_TEST_LAKE_ZIP`).
-    fn real_lake() -> std::path::PathBuf {
-        let lake = anchor_dir().join("lake");
-        if lake.join("20110104.parquet").is_file() {
-            return lake;
-        }
-        std::fs::create_dir_all(&lake).unwrap();
-        let zip = std::env::var("ALFARS_TEST_LAKE_ZIP")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::path::PathBuf::from("data/daily_1d/2011.zip"));
-        assert!(zip.is_file(), "real parquet lake zip missing: {zip:?}");
-        let status = std::process::Command::new("unzip")
-            .args(["-q", "-o"])
-            .arg(&zip)
-            .arg("-d")
-            .arg(&lake)
-            .status()
-            .unwrap();
-        assert!(status.success(), "unzip failed for {zip:?}");
-        lake
-    }
-
-    /// cr-057alpha §D batch 4: the spec sample declares
-    /// `partition_keys = ["trade_date"]` for `stock_1d_pq`, so its root must
-    /// be a HIVE layout root (batch 3 pointed it at the positional extracted
-    /// lake as a stopgap, before the engine wiring landed). Fixture = a few
-    /// REAL day files copied into `trade_date=YYYYMMDD/` dirs (copies of
-    /// real data, never synthesized values).
-    fn hive_lake() -> std::path::PathBuf {
-        let hive = anchor_dir().join("hive_lake");
-        let days = ["20110104", "20110105", "20110106"];
-        if days
-            .iter()
-            .all(|d| hive.join(format!("trade_date={d}/{d}.parquet")).is_file())
-        {
-            return hive;
-        }
-        let lake = real_lake();
-        for day in days {
-            let dir = hive.join(format!("trade_date={day}"));
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::copy(
-                lake.join(format!("{day}.parquet")),
-                dir.join(format!("{day}.parquet")),
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("code", DataType::Utf8, false),
+            Field::new("date", DataType::Utf8, false),
+            Field::new("open", DataType::Float64, false),
+            Field::new("high", DataType::Float64, false),
+            Field::new("low", DataType::Float64, false),
+            Field::new("close", DataType::Float64, false),
+            Field::new("pre_close", DataType::Float64, false),
+            Field::new("vwap", DataType::Float64, false),
+            Field::new("vol", DataType::Float64, false),
+        ]));
+        for day in ["20110104", "20110105", "20110106"] {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(vec!["600731.SH"])),
+                    Arc::new(StringArray::from(vec![day])),
+                    Arc::new(Float64Array::from(vec![10.0])),
+                    Arc::new(Float64Array::from(vec![10.5])),
+                    Arc::new(Float64Array::from(vec![9.8])),
+                    Arc::new(Float64Array::from(vec![10.2])),
+                    Arc::new(Float64Array::from(vec![10.0])),
+                    Arc::new(Float64Array::from(vec![10.1])),
+                    Arc::new(Float64Array::from(vec![1000.0])),
+                ],
             )
             .unwrap();
+            let file_path = dir.path().join(format!("trade_date={day}/{day}.parquet"));
+            crate::storage::sources::tushare::hive::write_parquet(&file_path, &batch).unwrap();
         }
-        hive
+        dir
     }
 
     /// Happy-path anchor (F-10/F-11 Q13 probe): the spec §C sample boots
@@ -2789,11 +2794,15 @@ fields = { close = "stock_1d_pq", open = "stock_1d_pq", high = "stock_1d_pq", lo
     /// never-stitched composite query is `Unmaterialized`, batch-1 #7).
     #[test]
     fn config_startup_spec_sample_boots() {
-        let lake = hive_lake();
+        let lake = synthetic_hive_lake();
         let text = SPEC_SAMPLE
-            .replace("/data/alfars/stock_1d", &lake.to_string_lossy())
+            .replace(
+                "/data/alfars/stock_1d",
+                &lake.path().to_string_lossy().replace('\\', "/"),
+            )
             .replace(",\n           ", ", ");
-        let path = anchor_dir().join("config.toml");
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let path = cfg_dir.path().join("config.toml");
         std::fs::write(&path, &text).unwrap();
         let env = from_config(&path).unwrap();
 
@@ -3132,7 +3141,52 @@ frequency = "1d"
 
     #[test]
     fn config_tushare_fund_product_validation() {
-        let base = r#"version = 1
+        use arrow::array::StringArray;
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hive = dir.path().join("hive");
+        std::fs::create_dir_all(hive.join("fund_daily")).unwrap();
+        std::fs::create_dir_all(hive.join("fund_adj")).unwrap();
+        let fund_basic = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "ts_code",
+                DataType::Utf8,
+                false,
+            )])),
+            vec![Arc::new(StringArray::from(vec!["510300.SH"]))],
+        )
+        .unwrap();
+        crate::storage::sources::tushare::hive::write_parquet(
+            &hive.join("fund_basic/fund_basic.parquet"),
+            &fund_basic,
+        )
+        .unwrap();
+        let trade_cal = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("cal_date", DataType::Utf8, false),
+                Field::new("is_open", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["20240614"])),
+                Arc::new(StringArray::from(vec!["1"])),
+            ],
+        )
+        .unwrap();
+        crate::storage::sources::tushare::hive::write_parquet(
+            &hive.join("trade_cal/trade_cal.parquet"),
+            &trade_cal,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("_fetch_state.json"),
+            r#"{"version":2,"tables":{"fund_basic":{"last_observed_at":"20260815T010000000000000Z"},"trade_cal":{"last_observed_at":"20260815T010000000000000Z"},"fund_daily":{"last_observed_at":"20260815T010000000000000Z"},"fund_adj":{"last_observed_at":"20260815T010000000000000Z"}}}"#,
+        )
+        .unwrap();
+        let root_escaped = dir.path().to_string_lossy().replace('\\', "/");
+        let base = format!(
+            r#"version = 1
 
 [env]
 scope = "research"
@@ -3150,7 +3204,7 @@ asset_class = "fund"
 name = "tushare_etf"
 kind = "tushare"
 transport = "FileScan"
-params = { root = "/nonexistent/lake", product = "fund" }
+params = {{ root = "{root_escaped}", product = "fund" }}
 derive = ["vwap"]
 
 [data.sources.rename]
@@ -3169,8 +3223,9 @@ adj_factor = "adj_factor"
 name = "etf_daily"
 source = "tushare_etf"
 frequency = "1d"
-"#;
-        let assembled = try_boot(base).unwrap();
+"#
+        );
+        let assembled = try_boot(&base).unwrap();
         assert_eq!(
             assembled.tushare_dataset_product("etf_daily"),
             Some(TushareProduct::Fund)

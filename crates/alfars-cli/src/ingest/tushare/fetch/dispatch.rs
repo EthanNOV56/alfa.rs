@@ -641,7 +641,7 @@ mod tests {
         let (endpoint, server) = spawn_all_tables_server(5, true, None, Some("income"));
         let cfg = test_config(dir.path(), &endpoint);
         write_parquet(
-            &full_product(&cfg.hive_dir(), "stock_basic"),
+            &full_product(&cfg.hive_dir(), "stock_basic").unwrap(),
             &rows_to_batch(
                 vec!["ts_code".into()],
                 vec![
@@ -706,7 +706,7 @@ mod tests {
         let (endpoint, server) = spawn_all_tables_server(5, true, None, None);
         let cfg = test_config(dir.path(), &endpoint);
         write_parquet(
-            &full_product(&cfg.hive_dir(), "stock_basic"),
+            &full_product(&cfg.hive_dir(), "stock_basic").unwrap(),
             &rows_to_batch(
                 vec!["ts_code".into()],
                 vec![vec![Value::String("000001.SZ".into())]],
@@ -777,7 +777,7 @@ mod tests {
         let (endpoint, server) = spawn_all_tables_server(1, true, None, Some("index_weight"));
         let cfg = test_config(dir.path(), &endpoint);
         write_parquet(
-            &full_product(&cfg.hive_dir(), "index_basic"),
+            &full_product(&cfg.hive_dir(), "index_basic").unwrap(),
             &rows_to_batch(
                 vec!["ts_code".into()],
                 vec![
@@ -846,7 +846,7 @@ mod tests {
         assert!(checkpoint_root.join("000001.SH.empty").exists());
         assert!(!unsupported.exists());
         assert!(complete.exists());
-        assert!(!full_product(&cfg.hive_dir(), "trade_cal").exists());
+        assert!(!full_product(&cfg.hive_dir(), "trade_cal").unwrap().exists());
         assert!(cfg.hive_dir().join("index_weight").exists());
         assert!(!state.tables["index_weight"].contains_key("pending_run"));
     }
@@ -857,7 +857,7 @@ mod tests {
         let (endpoint, server) = spawn_all_tables_server(1, true, None, Some("index_member_all"));
         let cfg = test_config(dir.path(), &endpoint);
         write_parquet(
-            &full_product(&cfg.hive_dir(), "index_classify"),
+            &full_product(&cfg.hive_dir(), "index_classify").unwrap(),
             &rows_to_batch(
                 vec!["level".into(), "index_code".into()],
                 vec![vec![
@@ -943,7 +943,7 @@ mod tests {
         client.set_raw_dir(cfg.raw_dir()).unwrap();
 
         write_parquet(
-            &full_product(&cfg.hive_dir(), "stock_basic"),
+            &full_product(&cfg.hive_dir(), "stock_basic").unwrap(),
             &rows_to_batch(
                 vec!["ts_code".into()],
                 vec![vec![Value::String("000002.SZ".into())]],
@@ -1078,7 +1078,7 @@ mod tests {
             &mut interrupted_state,
         )
         .unwrap();
-        let product = full_product(&cfg.hive_dir(), "shibor");
+        let product = full_product(&cfg.hive_dir(), "shibor").unwrap();
         assert_eq!(read_parquet(&product).unwrap().num_rows(), 1);
         assert_eq!(file_count(&cfg.raw_dir().join("shibor")), 1);
 
@@ -1113,7 +1113,7 @@ mod tests {
         let mut state = WritableFetchState::default();
 
         run_target(&cfg, &client, "shibor", &RunOptions::default(), &mut state).unwrap();
-        assert!(!full_product(&cfg.hive_dir(), "shibor").exists());
+        assert!(!full_product(&cfg.hive_dir(), "shibor").unwrap().exists());
         assert!(!cfg.pit_dir().join("shibor").exists());
         assert!(
             FetchState::load(&cfg.state_path()).unwrap().tables["shibor"]
@@ -1149,7 +1149,7 @@ mod tests {
         state.save(&cfg.state_path()).unwrap();
         run_table(&cfg, &client, "shibor", &force, &mut state).unwrap();
         assert_eq!(
-            read_parquet(&full_product(&cfg.hive_dir(), "shibor"))
+            read_parquet(&full_product(&cfg.hive_dir(), "shibor").unwrap())
                 .unwrap()
                 .num_rows(),
             2
@@ -1278,7 +1278,7 @@ mod tests {
         )
         .unwrap();
 
-        let product = full_product(&cfg.hive_dir(), "shibor");
+        let product = full_product(&cfg.hive_dir(), "shibor").unwrap();
         assert_eq!(read_parquet(&product).unwrap().num_rows(), 1);
         assert_eq!(
             get_u64(state.tables.get("shibor").unwrap(), "rows_total"),
@@ -1297,7 +1297,7 @@ mod tests {
         let client = TushareClient::new(&endpoint, "test-token").unwrap();
         client.set_min_interval(0.0).unwrap();
         client.set_raw_dir(cfg.raw_dir()).unwrap();
-        let product = full_product(&cfg.hive_dir(), "shibor");
+        let product = full_product(&cfg.hive_dir(), "shibor").unwrap();
         write_parquet(
             &product,
             &rows_to_batch(
@@ -1349,7 +1349,11 @@ mod tests {
             None,
         )
         .unwrap();
-        write_parquet(&full_product(&cfg.hive_dir(), "trade_cal"), &calendar).unwrap();
+        write_parquet(
+            &full_product(&cfg.hive_dir(), "trade_cal").unwrap(),
+            &calendar,
+        )
+        .unwrap();
 
         let occupied = dir.path().join("raw-is-a-file");
         std::fs::write(&occupied, b"not a directory").unwrap();
@@ -1374,7 +1378,7 @@ mod tests {
         let (endpoint, server) = spawn_all_tables_server(1, true, Some(1), None);
         let cfg = test_config(dir.path(), &endpoint);
         write_parquet(
-            &full_product(&cfg.hive_dir(), "index_basic"),
+            &full_product(&cfg.hive_dir(), "index_basic").unwrap(),
             &rows_to_batch(
                 vec!["ts_code".into()],
                 vec![
@@ -1387,7 +1391,7 @@ mod tests {
         )
         .unwrap();
         write_parquet(
-            &full_product(&cfg.hive_dir(), "trade_cal"),
+            &full_product(&cfg.hive_dir(), "trade_cal").unwrap(),
             &rows_to_batch(
                 vec!["cal_date".into(), "is_open".into()],
                 vec![vec![Value::String("20260814".into()), Value::from(1)]],
@@ -1568,7 +1572,7 @@ mod tests {
             spawn_all_tables_server(INDEX_CODES, true, None, Some("index_dailybasic"));
         let cfg = test_config(dir.path(), &endpoint);
         write_parquet(
-            &full_product(&cfg.hive_dir(), "trade_cal"),
+            &full_product(&cfg.hive_dir(), "trade_cal").unwrap(),
             &rows_to_batch(
                 vec!["cal_date".into(), "is_open".into()],
                 vec![vec![Value::String("20260814".into()), Value::from(1)]],

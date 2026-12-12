@@ -91,14 +91,19 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+const MAX_ROOT_CONFIG_BYTES: usize = 1024 * 1024;
+
 /// Read-only default Tushare lake root resolution:
 /// `~/.alfars/config.toml` `[paths].save_dir` > `<cwd>/.data/tushare`.
 ///
 /// Does not load credentials, API endpoints, or `.env` secrets.
 pub fn default_save_dir() -> Result<PathBuf> {
     let cand = home_dir().join(".alfars/config.toml");
-    let save_dir = match std::fs::read_to_string(&cand) {
-        Ok(text) => {
+    let save_dir = match crate::storage::fs_read::read_regular_nofollow_string_opt(
+        &cand,
+        MAX_ROOT_CONFIG_BYTES,
+    ) {
+        Ok(Some(text)) => {
             let raw: MinimalRootConfig = toml::from_str(&text)
                 .with_context(|| format!("config TOML parse failed for {}", cand.display()))?;
             if raw.version != 1 {
@@ -112,7 +117,10 @@ pub fn default_save_dir() -> Result<PathBuf> {
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
         }
-        Err(_) => None,
+        Ok(None) => None,
+        Err(err) => {
+            bail!("config file {} unreadable: {err}", cand.display());
+        }
     };
     match save_dir {
         Some(dir) => Ok(dir),

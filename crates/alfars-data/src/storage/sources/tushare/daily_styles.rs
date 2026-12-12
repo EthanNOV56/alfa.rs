@@ -4,7 +4,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Datelike;
-use sha2::{Digest, Sha256};
 
 use alfars_contracts::market::data_views::{
     DailyStyleInputView, DailyStyleObservationsView, DataViewError, EffectiveChannelView,
@@ -27,7 +26,7 @@ use super::universe::{UniverseDefinition, shanghai_trading_date};
 use super::{PitQuery, SUSPEND_D_SUPPORT_START};
 use crate::{
     AdjustmentAnchor, AssembledDataEnv, DataError, FieldName, InstrumentId, MissingReason, Panel,
-    PanelPriceBasis, Pool,
+    PanelPriceBasis, Pool, Sha256Hasher,
 };
 
 pub use alfars_contracts::market::data_views::EffectiveChannelView as EffectiveChannel;
@@ -133,7 +132,7 @@ pub(crate) fn style_suspension_support(
         });
     }
     let cfg = pit_config(root.to_str().ok_or_else(|| invalid("non-UTF8 Data root"))?);
-    let mut hash = Sha256::new();
+    let mut hash = Sha256Hasher::new();
     hash.update(b"alfars.daily-style-suspensions.v1\0");
     hash_context(
         &mut hash,
@@ -146,25 +145,27 @@ pub(crate) fn style_suspension_support(
         hash.update(b"qualified-before-table-start.v1\0");
         hash.update(support_start.to_le_bytes());
     }
-    let preflight =
-        |table: &str, logical: &std::path::Path, digest: &mut Sha256| -> Result<usize, DataError> {
-            let (_, path) = hive::pit_file_as_of(&cfg.join("pit"), table, logical, &cutoff)
-                .map_err(|e| invalid(e.to_string()))?
-                .ok_or_else(|| {
-                    let logical = logical.to_string_lossy();
-                    let mut detail = String::with_capacity(diagnostic_text_bytes);
-                    detail.push_str("daily styles: ");
-                    detail.push_str(table);
-                    detail.push_str(" source not observed by cutoff; logical=");
-                    detail.push_str(&logical);
-                    detail.push_str("; cutoff=");
-                    detail.push_str(&cutoff);
-                    detail.push_str("; resolver=None");
-                    DataError::Contract { detail }
-                })?;
-            let bound = inspect_file(&path, table, digest, (cap - bytes) as u64)?;
-            usize::try_from(bound).map_err(|e| invalid(e.to_string()))
-        };
+    let preflight = |table: &str,
+                     logical: &std::path::Path,
+                     digest: &mut Sha256Hasher|
+     -> Result<usize, DataError> {
+        let (_, path) = hive::pit_file_as_of(&cfg.join("pit"), table, logical, &cutoff)
+            .map_err(|e| invalid(e.to_string()))?
+            .ok_or_else(|| {
+                let logical = logical.to_string_lossy();
+                let mut detail = String::with_capacity(diagnostic_text_bytes);
+                detail.push_str("daily styles: ");
+                detail.push_str(table);
+                detail.push_str(" source not observed by cutoff; logical=");
+                detail.push_str(&logical);
+                detail.push_str("; cutoff=");
+                detail.push_str(&cutoff);
+                detail.push_str("; resolver=None");
+                DataError::Contract { detail }
+            })?;
+        let bound = inspect_file(&path, table, digest, (cap - bytes) as u64)?;
+        usize::try_from(bound).map_err(|e| invalid(e.to_string()))
+    };
     let listing_logical =
         hive::full_logical_path("stock_basic").map_err(|e| invalid(e.to_string()))?;
     let mut peak = preflight("stock_basic", &listing_logical, &mut hash)?;
@@ -282,7 +283,7 @@ pub(crate) fn style_suspension_support(
         whole_day,
         before_listing,
         known,
-        fingerprint: format!("{:x}", hash.finalize()),
+        fingerprint: hash.finalize_hex(),
         allocation_bytes: bytes + peak,
         security_code_history,
     })
@@ -527,7 +528,7 @@ pub(super) fn daily_style_input_impl(
     } else {
         None
     };
-    let mut hash = Sha256::new();
+    let mut hash = Sha256Hasher::new();
     hash.update(b"alfars.daily-style-input.v1\0");
     let security_code_history = inputs.security_code_history().cloned();
     if benchmark_universe.security_code_history() != security_code_history.as_ref()
@@ -557,7 +558,7 @@ pub(super) fn daily_style_input_impl(
             panel,
             symbols,
             index_close: index.close,
-            fingerprint: format!("{:x}", hash.finalize()),
+            fingerprint: hash.finalize_hex(),
             estimated_allocation_bytes,
             suspension_support,
             security_code_history,

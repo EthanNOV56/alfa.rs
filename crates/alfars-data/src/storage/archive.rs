@@ -1,8 +1,8 @@
 use super::store::Store;
+use crate::Sha256Hasher;
 use crate::schema::canonical::{convert_text_unit, convert_typed_unit};
 use crate::schema::types::*;
 use alfars_core::time::{DateRange, Timestamp, VisibilityCtx};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::{RwLock, RwLockWriteGuard};
 
@@ -73,7 +73,7 @@ impl Archive {
         let fingerprint = if self.store.fingerprint_enabled() {
             let mut parts = clean_rows_to_strings(&batch.rows);
             parts.sort();
-            let mut hasher = Sha256::new();
+            let mut hasher = Sha256Hasher::new();
             for part in &parts {
                 update_clean_row_fingerprint(&mut hasher, part);
             }
@@ -475,9 +475,11 @@ impl Archive {
         Ok(stream)
     }
 
-    pub fn current_version(&self, dataset: &DatasetHandle) -> DataVersion {
+    pub fn current_version(&self, dataset: &DatasetHandle) -> Result<DataVersion, DataError> {
         self.try_current_version(dataset)
-            .expect("no version for dataset; prefer Archive::try_current_version") // prod-check: allow-expect
+            .ok_or_else(|| DataError::Unmaterialized {
+                dataset: format!("{dataset:?}"),
+            })
     }
 
     /// cr-052: non-panicking variant — the single-source version lookup for
@@ -825,15 +827,11 @@ pub fn clean_row_fingerprint_part(row: &CleanRow) -> String {
     format!("{row:?}")
 }
 
-pub fn update_clean_row_fingerprint(hasher: &mut Sha256, part: &str) {
+fn update_clean_row_fingerprint(hasher: &mut Sha256Hasher, part: &str) {
     hasher.update(part.as_bytes());
     hasher.update(b"\x00");
 }
 
-pub fn finish_clean_row_fingerprint(hasher: Sha256) -> String {
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+fn finish_clean_row_fingerprint(hasher: Sha256Hasher) -> String {
+    hasher.finalize_hex()
 }

@@ -4,12 +4,11 @@ use std::path::Path;
 
 use arrow::array::{Array, Float64Array, StringArray};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use super::hive;
 use super::pit_helpers::inspect_file;
 use super::state::FetchState;
-use crate::{AssembledDataEnv, DataError};
+use crate::{AssembledDataEnv, DataError, Sha256Hasher};
 use alfars_core::time::{Timestamp, TradingDate};
 
 #[derive(Debug, Serialize)]
@@ -96,7 +95,7 @@ pub(crate) fn read_index_close(
     }
     // Authenticate the current publication separately; a genuine later revision
     // does not replace the retained observation selected by the model cutoff.
-    let mut current_digest = Sha256::new();
+    let mut current_digest = Sha256Hasher::new();
     inspect_file(
         &current_path,
         "index_daily current",
@@ -117,7 +116,7 @@ pub(crate) fn read_index_close(
         ));
     }
     drop((published, latest_batch));
-    let mut digest = Sha256::new();
+    let mut digest = Sha256Hasher::new();
     digest.update(source.as_bytes());
     digest.update(observed.as_bytes());
     inspect_file(&retained_path, "index_daily selected", &mut digest, cap / 2)?;
@@ -172,7 +171,7 @@ pub(crate) fn read_index_close(
         code: "000300.SH".into(),
         source: source.into(),
         observed_at: observed,
-        content_fingerprint: format!("{:x}", digest.finalize()),
+        content_fingerprint: digest.finalize_hex(),
         calendar_fingerprint: calendar.lineage().content_fingerprint().into(),
         dates: dates.to_vec(),
         close,

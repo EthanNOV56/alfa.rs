@@ -19,9 +19,8 @@ use chrono::NaiveDate;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use regex::Regex;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
-use crate::DataError;
+use crate::{DataError, Sha256Hasher};
 
 use crate::panel::dataspec::spec::ClickHouseTableSpec;
 use crate::panel::dataspec::table::{
@@ -40,6 +39,10 @@ pub const DEFAULT_CH_DATABASE_ENV: &str = "ALFARS_CH_DATABASE";
 pub const DEFAULT_CH_CACHE_DIR_ENV: &str = "ALFARS_CH_CACHE_DIR";
 /// Default HTTP query timeout in seconds.
 pub const DEFAULT_CH_TIMEOUT_SECS: u64 = 120;
+/// Maximum ClickHouse HTTP response body size in bytes (`256 MiB`).
+const MAX_CLICKHOUSE_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CH_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_CH_CONNECT_TIMEOUT_SECS: u64 = 30;
 
 const MAX_IDENT_LEN: usize = 128;
 
@@ -523,12 +526,7 @@ pub fn compute_clickhouse_cache_key(
         "where_clause": spec.where_clause,
     });
     let raw = serde_json::to_string(&payload).unwrap_or_default();
-    let digest = Sha256::digest(raw.as_bytes());
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+    Sha256Hasher::digest_hex(raw.as_bytes())
 }
 
 /// Redact URLs, hostnames/IPs, query credentials, authorization headers, and explicit
@@ -686,9 +684,12 @@ fn execute_http_post(
     timeout_secs: u64,
     secrets: Vec<String>,
 ) -> Result<Vec<u8>, DataError> {
+    let timeout_secs = timeout_secs.max(1);
+    let connect_timeout_secs = timeout_secs.min(MAX_CH_CONNECT_TIMEOUT_SECS);
     run_async_isolated(async move {
         let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(connect_timeout_secs))
             .timeout(Duration::from_secs(timeout_secs))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -707,7 +708,7 @@ fn execute_http_post(
             req = req.basic_auth(u, password.as_deref());
         }
 
-        let resp = req.send().await.map_err(|e| DataError::Storage {
+        let mut resp = req.send().await.map_err(|e| DataError::Storage {
             stage: "dataspec.clickhouse".into(),
             reason: redact_sensitive(
                 &format!("ClickHouse HTTP request failed: {e}"),
@@ -715,15 +716,26 @@ fn execute_http_post(
             ),
         })?;
         let status = resp.status();
-        let body = resp.bytes().await.map_err(|e| DataError::Storage {
-            stage: "dataspec.clickhouse".into(),
-            reason: redact_sensitive(
-                &format!("failed to read ClickHouse HTTP response body: {e}"),
-                &secret_refs,
-            ),
-        })?;
         if !status.is_success() {
-            let err_snippet = String::from_utf8_lossy(&body);
+            let mut err_body = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| DataError::Storage {
+                stage: "dataspec.clickhouse".into(),
+                reason: redact_sensitive(
+                    &format!("failed to read ClickHouse HTTP error body: {e}"),
+                    &secret_refs,
+                ),
+            })? {
+                let remaining = MAX_CH_ERROR_BODY_BYTES.saturating_sub(err_body.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = chunk.len().min(remaining);
+                err_body.extend_from_slice(&chunk[..take]);
+                if err_body.len() >= MAX_CH_ERROR_BODY_BYTES {
+                    break;
+                }
+            }
+            let err_snippet = String::from_utf8_lossy(&err_body);
             let truncated: String = err_snippet.chars().take(512).collect();
             return Err(DataError::Storage {
                 stage: "dataspec.clickhouse".into(),
@@ -733,7 +745,34 @@ fn execute_http_post(
                 ),
             });
         }
-        Ok(body.to_vec())
+
+        if let Some(content_len) = resp.content_length()
+            && content_len > MAX_CLICKHOUSE_RESPONSE_BYTES as u64
+        {
+            return Err(DataError::ResourceLimit {
+                detail: format!(
+                    "ClickHouse HTTP response Content-Length {content_len} bytes exceeds {MAX_CLICKHOUSE_RESPONSE_BYTES}-byte cap"
+                ),
+            });
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| DataError::Storage {
+            stage: "dataspec.clickhouse".into(),
+            reason: redact_sensitive(
+                &format!("failed to read ClickHouse HTTP response body: {e}"),
+                &secret_refs,
+            ),
+        })? {
+            if body.len().saturating_add(chunk.len()) > MAX_CLICKHOUSE_RESPONSE_BYTES {
+                return Err(DataError::ResourceLimit {
+                    detail: format!(
+                        "ClickHouse HTTP response body exceeded {MAX_CLICKHOUSE_RESPONSE_BYTES}-byte cap"
+                    ),
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     })
 }
 
@@ -746,6 +785,8 @@ fn probe_date_column_format(
     timeout_secs: u64,
     secrets: &[String],
 ) -> Result<ClickHouseDateFormat, DataError> {
+    validate_ch_table_ident(qualified_table)?;
+    validate_ch_ident(date_col, "date_col")?;
     let probe_sql = format!("DESCRIBE TABLE {qualified_table} FORMAT TabSeparated");
     let raw = execute_http_post(
         endpoint.to_string(),
@@ -800,25 +841,17 @@ where
     })
 }
 
-fn write_cache_bytes_atomic(cache_dir: &PathBuf, cache_key: &str, payload: &[u8]) {
+fn write_cache_bytes_atomic(cache_dir: &std::path::Path, cache_key: &str, payload: &[u8]) {
     if payload.is_empty() {
         return;
     }
-    if std::fs::create_dir_all(cache_dir).is_err() {
-        return;
-    }
     let final_path = cache_dir.join(format!("ch_{cache_key}.parquet"));
-    let tmp_path = cache_dir.join(format!(
-        ".tmp_ch_{cache_key}_{}.parquet",
-        uuid::Uuid::new_v4()
-    ));
-    if std::fs::write(&tmp_path, payload).is_ok() {
-        if std::fs::rename(&tmp_path, &final_path).is_err() {
-            let _removed = std::fs::remove_file(&tmp_path).is_ok();
-        }
-    } else {
-        let _removed = std::fs::remove_file(&tmp_path).is_ok();
-    }
+    let _ = crate::storage::fs_read::write_bytes_atomic(
+        &final_path,
+        &format!("ch_{cache_key}"),
+        payload,
+        "dataspec.clickhouse",
+    );
 }
 
 /// AF-151: Strictly verify that a decoded ClickHouse table contains no rows beyond `cutoff`.
@@ -937,11 +970,10 @@ where
     // 1) Local Parquet disk cache lookup (offline-friendly, credential-free cache key)
     if let Some(ref dir) = cache_dir {
         let cached_path = dir.join(format!("ch_{cache_key}.parquet"));
-        if cached_path.is_file() {
-            let bytes = std::fs::read(&cached_path).map_err(|e| DataError::Storage {
-                stage: "dataspec.clickhouse".into(),
-                reason: format!("failed to read cached ClickHouse Parquet file: {e}"),
-            })?;
+        if let Some(bytes) = crate::storage::fs_read::read_regular_nofollow_opt(
+            &cached_path,
+            MAX_CLICKHOUSE_RESPONSE_BYTES,
+        )? {
             let mut tbl = read_parquet_bytes_to_table(&bytes)?;
             if let (Some(dc), Some(c)) = (eff_date_col, cutoff) {
                 verify_table_cutoff_strict(&tbl, dc, c)?;

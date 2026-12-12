@@ -14,9 +14,8 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use crate::DataError;
+use crate::{DataError, Sha256Hasher};
 use alfars_core::time::{Date, ResearchCutoff, Timestamp, VisibilityCtx};
 
 const AUTHORITY_URL: &str = "https://static.cninfo.com.cn/finalpage/2019-12-16/1207164397.PDF";
@@ -277,7 +276,7 @@ impl TryFrom<SecurityCodeHistoryIssuerWire> for SecurityCodeHistoryIssuerSnapsho
     }
 }
 
-fn hash_text(hash: &mut Sha256, text: &str) {
+fn hash_text(hash: &mut Sha256Hasher, text: &str) {
     hash.update((text.len() as u64).to_le_bytes());
     hash.update(text.as_bytes());
 }
@@ -304,7 +303,7 @@ impl SecurityCodeHistoryIssuerSnapshot {
     }
 
     fn computed_fingerprint(&self) -> String {
-        let mut hash = Sha256::new();
+        let mut hash = Sha256Hasher::new();
         hash_text(&mut hash, "security-code-history-snapshot.v1");
         for text in [
             &self.schema_version,
@@ -322,7 +321,7 @@ impl SecurityCodeHistoryIssuerSnapshot {
         hash.update(self.authority_observed_at_micros.to_le_bytes());
         hash_text(&mut hash, &self.manifest_sha256);
         hash.update(self.run_cutoff_micros.to_le_bytes());
-        format!("{:x}", hash.finalize())
+        hash.finalize_hex()
     }
 
     /// Heap capacities only; the enclosing enum charges inline storage once.
@@ -548,7 +547,7 @@ impl SecurityCodeHistoryPairSnapshot {
     }
 
     fn computed_fingerprint(&self) -> String {
-        let mut hash = Sha256::new();
+        let mut hash = Sha256Hasher::new();
         hash_text(&mut hash, "security-code-history-context.v2");
         hash_text(&mut hash, &self.schema_version);
         hash_text(&mut hash, &self.source_name);
@@ -556,7 +555,7 @@ impl SecurityCodeHistoryPairSnapshot {
         for profile in &self.profiles {
             hash_text(&mut hash, &profile.content_fingerprint);
         }
-        format!("{:x}", hash.finalize())
+        hash.finalize_hex()
     }
 }
 
@@ -735,8 +734,8 @@ pub const SNAPSHOT_OWNER_MAX_BYTES: usize = std::mem::size_of::<SecurityCodeHist
 pub const SNAPSHOT_DECODE_BYTES: usize = 8 * SNAPSHOT_OWNER_MAX_BYTES + (5 + 2 * 13) * 128;
 
 /// Preserve every historical no-context preimage without an empty extension.
-pub fn hash_context(
-    digest: &mut Sha256,
+pub(crate) fn hash_context(
+    digest: &mut Sha256Hasher,
     domain: &str,
     snapshot: Option<&SecurityCodeHistorySnapshot>,
 ) -> Result<(), DataError> {
@@ -1008,7 +1007,7 @@ fn read_pinned_json<T: serde::de::DeserializeOwned>(
         return Err(invalid("evidence JSON changed while reading"));
     }
     let bytes = &bytes[..length as usize];
-    if format!("{:x}", Sha256::digest(bytes)) != expected_sha256 {
+    if Sha256Hasher::digest_hex(bytes) != expected_sha256 {
         return Err(invalid("evidence JSON digest is not the reviewed digest"));
     }
     serde_json::from_slice(bytes).map_err(invalid)
@@ -1306,7 +1305,7 @@ fn write_json<T: Serialize>(destination: &Path, value: &T) -> Result<String, Dat
     if bytes.len() > JSON_LIMIT {
         return Err(limited("receipt or manifest exceeds 64 KiB"));
     }
-    let hash = format!("{:x}", Sha256::digest(&bytes));
+    let hash = Sha256Hasher::digest_hex(&bytes);
     let (partial, mut file) = create_partial(destination)?;
     file.write_all(&bytes).map_err(invalid)?;
     file.sync_all().map_err(invalid)?;
@@ -1322,7 +1321,7 @@ fn hash_pdf(path: &Path) -> Result<(String, u64), DataError> {
     }
     let mut file = File::open(path).map_err(invalid)?;
     let mut bytes = buffer(CHUNK)?;
-    let mut hash = Sha256::new();
+    let mut hash = Sha256Hasher::new();
     let mut total = 0_u64;
     let mut header = [0_u8; 5];
     file.read_exact(&mut header).map_err(invalid)?;
@@ -1347,7 +1346,7 @@ fn hash_pdf(path: &Path) -> Result<(String, u64), DataError> {
     if total != metadata.len() || ordinary_path(path, false)?.len() != total {
         return Err(invalid("issuer file size changed while hashing"));
     }
-    Ok((format!("{:x}", hash.finalize()), total))
+    Ok((hash.finalize_hex(), total))
 }
 
 #[cfg(test)]
@@ -1391,7 +1390,7 @@ fn import_security_code_history_authority(
     let (partial, mut file) = create_partial(&pdf)?;
     let mut bytes = buffer(CHUNK)?;
     let mut total = 0_u64;
-    let mut hash = Sha256::new();
+    let mut hash = Sha256Hasher::new();
     loop {
         let count = response.read(&mut bytes).map_err(invalid)?;
         if count == 0 {
@@ -1418,7 +1417,7 @@ fn import_security_code_history_authority(
     drop(client);
     file.sync_all().map_err(invalid)?;
     drop(file);
-    let authority_sha256 = format!("{:x}", hash.finalize());
+    let authority_sha256 = hash.finalize_hex();
     if hash_pdf(&partial)? != (authority_sha256.clone(), total) {
         return Err(invalid("saved issuer bytes differ from received bytes"));
     }
@@ -1673,9 +1672,9 @@ mod tests {
         }
         let canonical = [SECOND_CANONICAL.to_string(), CANONICAL.to_string()];
         validate_context_symbols(Some(&snapshot), &canonical)?;
-        let mut unchanged = Sha256::new();
+        let mut unchanged = Sha256Hasher::new();
         unchanged.update(b"existing-unextended-preimage");
-        let before = unchanged.clone().finalize();
+        let before = Sha256Hasher::digest(b"existing-unextended-preimage");
         hash_context(&mut unchanged, "existing-domain", None)?;
         assert_eq!(before, unchanged.finalize());
         owner.validate_sources()?;

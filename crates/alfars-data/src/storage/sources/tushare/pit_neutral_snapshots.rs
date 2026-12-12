@@ -4,15 +4,13 @@
 //! optimizer may borrow their axes and numeric values, but it cannot assemble
 //! a benchmark, an industry map, or a return matrix from unrelated inputs.
 
-use sha2::{Digest, Sha256};
-
 use alfars_core::time::{DateRange, Frequency, Timestamp, TradingDate, VisibilityCtx};
 
 use super::universe::UniverseError;
 use crate::schema::PoolSnapshot;
 use crate::{
     AdjustmentAnchor, DataError, DatasetHandle, FieldName, InstrumentId, PanelInput,
-    PanelPriceBasis, PanelSpec, Permission, Pool, PoolBase, PoolContract, Usage,
+    PanelPriceBasis, PanelSpec, Permission, Pool, PoolBase, PoolContract, Sha256Hasher, Usage,
 };
 
 const MEMBERSHIP_DOMAIN: &[u8] = b"alfars.opt-sw-l2-membership\0";
@@ -82,13 +80,13 @@ impl PitSourceIdentity {
                 })?;
         }
         let schema_fingerprint = finish({
-            let mut hash = Sha256::new();
+            let mut hash = Sha256Hasher::new();
             hash.update(b"alfars.opt-pit-schema\0");
             push_str(&mut hash, &schema);
             hash
         });
         let content_fingerprint = finish({
-            let mut hash = Sha256::new();
+            let mut hash = Sha256Hasher::new();
             hash.update(b"alfars.opt-pit-content\0");
             push_bytes(&mut hash, &bytes);
             hash
@@ -102,7 +100,7 @@ impl PitSourceIdentity {
         })
     }
 
-    fn hash_into(&self, hash: &mut Sha256) {
+    fn hash_into(&self, hash: &mut Sha256Hasher) {
         push_str(hash, &self.logical_path);
         push_str(hash, &self.observed_at);
         push_str(hash, &self.schema_fingerprint);
@@ -111,17 +109,17 @@ impl PitSourceIdentity {
     }
 }
 
-fn push_bytes(hasher: &mut Sha256, value: &[u8]) {
+fn push_bytes(hasher: &mut Sha256Hasher, value: &[u8]) {
     hasher.update((value.len() as u64).to_be_bytes());
     hasher.update(value);
 }
 
-fn push_str(hasher: &mut Sha256, value: &str) {
+fn push_str(hasher: &mut Sha256Hasher, value: &str) {
     push_bytes(hasher, value.as_bytes());
 }
 
-fn finish(hasher: Sha256) -> String {
-    format!("{:x}", hasher.finalize())
+fn finish(hasher: Sha256Hasher) -> String {
+    hasher.finalize_hex()
 }
 
 /// One exact source-qualified SW level-two industry per benchmark asset.
@@ -270,7 +268,7 @@ impl IndustryMembershipSnapshot {
             });
         }
 
-        let mut hash = Sha256::new();
+        let mut hash = Sha256Hasher::new();
         hash.update(MEMBERSHIP_DOMAIN);
         push_str(&mut hash, "SW");
         push_str(&mut hash, source_revision);
@@ -323,7 +321,7 @@ impl IndustryMembershipSnapshot {
                 detail: "invalid official supplementation provenance".into(),
             });
         }
-        let mut hash = Sha256::new();
+        let mut hash = Sha256Hasher::new();
         hash.update(b"alfars.industry-official-supplement-v1\0");
         push_str(&mut hash, &self.fingerprint);
         for asset in &assets {
@@ -512,7 +510,7 @@ impl BenchmarkWeightSnapshot {
         }
         let reconciled_asset = asset_keys.last().copied().unwrap_or_default();
 
-        let mut hash = Sha256::new();
+        let mut hash = Sha256Hasher::new();
         hash.update(BENCHMARK_DOMAIN);
         push_str(&mut hash, &resolved_base);
         push_str(&mut hash, "tushare-index-weight-percent-v1");
@@ -657,7 +655,7 @@ impl BenchmarkUniverseSnapshot {
                 detail: "pool, benchmark and SW2021-L2 axes differ".into(),
             });
         }
-        let mut hash = Sha256::new();
+        let mut hash = Sha256Hasher::new();
         hash.update(b"alfars.opt-benchmark-universe\0");
         hash.update(pool_snapshot.taken_at.micros().to_be_bytes());
         push_str(
@@ -875,7 +873,7 @@ impl DailyReturnSnapshot {
                 reason: "daily return owner axes/values/declaration are invalid".into(),
             });
         }
-        let mut hash = Sha256::new();
+        let mut hash = Sha256Hasher::new();
         hash.update(RETURNS_DOMAIN);
         hash.update(rebalance_at.micros().to_be_bytes());
         hash.update((available_count as u64).to_be_bytes());
@@ -1060,7 +1058,7 @@ impl DailyReturnSnapshot {
                 reason: "daily return owner is incomplete".into(),
             });
         }
-        let mut hash = Sha256::new();
+        let mut hash = Sha256Hasher::new();
         hash.update(RETURNS_DOMAIN);
         hash.update(self.rebalance_at.micros().to_be_bytes());
         hash.update((self.available_count as u64).to_be_bytes());
@@ -1127,8 +1125,8 @@ impl DailyReturnSnapshot {
         Ok(())
     }
 
-    fn qualified_hash(&self, base: String, flags: &[bool]) -> Sha256 {
-        let mut hash = Sha256::new();
+    fn qualified_hash(&self, base: String, flags: &[bool]) -> Sha256Hasher {
+        let mut hash = Sha256Hasher::new();
         hash.update(b"alfars.style-qualified-returns.v1\0");
         push_str(&mut hash, &base);
         push_str(&mut hash, self.parent_fingerprint.as_deref().unwrap_or(""));
@@ -1494,7 +1492,7 @@ impl Pool {
                 reason: "daily return owner requires the Data-bound SSE calendar".into(),
             })?;
         let earliest = self
-            .column_rows(dataset)
+            .column_rows(dataset)?
             .into_iter()
             .filter(|(_, instrument, _, _)| axis.binary_search(&instrument.as_u64()).is_ok())
             .map(|(date, _, _, _)| date)
@@ -1518,7 +1516,7 @@ impl Pool {
         let close_field = FieldName::new("close");
         let adjustment_field = FieldName::new("adj_factor");
         let mut row_complete = std::collections::BTreeMap::new();
-        for (date, instrument, fields, missing) in self.column_rows(dataset) {
+        for (date, instrument, fields, missing) in self.column_rows(dataset)? {
             let asset = instrument.as_u64();
             if date > last_day || axis.binary_search(&asset).is_err() {
                 continue;
@@ -1559,7 +1557,7 @@ impl Pool {
             });
         }
         let selected_prices = &all_sessions[all_sessions.len() - selected_returns - 1..];
-        let symbol_ids = self.bound_symbol_ids();
+        let symbol_ids = self.bound_symbol_ids()?;
         let fields = vec![FieldName::new("close"), FieldName::new("adj_factor")];
         let inputs = axis
             .iter()
@@ -1704,10 +1702,12 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn opt_shenwan_l2_membership_and_benchmark_real_data() {
         let root = crate::testkit::require_tushare_root(
             "opt_shenwan_l2_membership_and_benchmark_real_data",
-        );
+        )
+        .unwrap();
         let lake = super::super::universe::UniverseLake::from_root(root);
         let definition = UniverseDefinition {
             name: "b19-hs300".into(),
@@ -1828,11 +1828,13 @@ json.dump({
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake or live ClickHouse server"]
     fn risk_daily_return_snapshot_owner_real_data() {
         let (owner, independently_computed) =
             crate::testkit::tushare_daily_two_symbols_returns_with_expected(
                 "risk_daily_return_snapshot_owner_real_data",
-            );
+            )
+            .unwrap();
         assert_eq!(owner.asset_keys().len(), 2);
         assert_eq!(owner.dates().len(), 100);
         assert_eq!(owner.values().len(), 200);

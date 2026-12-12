@@ -50,7 +50,7 @@ pub fn refresh_index_weight_code(
     code: &str,
 ) -> Result<()> {
     validate_path_component("index code", code)?;
-    let metadata = full_product(&cfg.hive_dir(), "index_basic");
+    let metadata = full_product(&cfg.hive_dir(), "index_basic")?;
     if !metadata.exists() {
         bail!("local index_basic is missing; fetch index_basic before using --index-code");
     }
@@ -265,7 +265,7 @@ pub(super) fn run_index_weight(
             has_pending_confirmation
         );
     }
-    let f = full_product(&cfg.hive_dir(), "index_basic");
+    let f = full_product(&cfg.hive_dir(), "index_basic")?;
     if !f.exists() {
         tracing::info!("[bootstrap] index_basic missing -> fetching full index_basic first");
         bootstrap_full_prerequisite(cfg, client, "index_basic", &RunOptions::default(), state)?;

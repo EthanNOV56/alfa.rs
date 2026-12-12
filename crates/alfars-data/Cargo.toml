@@ -22,7 +22,6 @@ calamine.workspace = true
 chrono.workspace = true
 clickhouse.workspace = true
 csv.workspace = true
-dotenv.workspace = true
 encoding_rs.workspace = true
 parquet.workspace = true
 rayon.workspace = true
@@ -31,10 +30,8 @@ reqwest.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tokio.workspace = true
 toml.workspace = true
-uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 cap-fs-ext.workspace = true

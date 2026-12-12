@@ -1,10 +1,15 @@
-//! Bounded, symlink-refusing regular-file readers for L1 `alfars-data`
-//! (ADR-024 Stage 1; preserves `alfars-data ⊥ alfars-persistence` sibling independence).
+//! Bounded, symlink-refusing regular-file readers and `O_EXCL` atomic temp-file
+//! publication helpers for L1 `alfars-data`
+//! (ADR-024 Stage 1 & 3a; preserves `alfars-data ⊥ alfars-persistence` sibling independence).
 
-use std::io::Read;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::DataError;
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn fs_read_error(reason: impl Into<String>) -> DataError {
     DataError::Internal {
@@ -14,19 +19,31 @@ fn fs_read_error(reason: impl Into<String>) -> DataError {
 
 /// Read a regular file at `path` without following a trailing symlink (`O_NOFOLLOW` on Unix;
 /// `FollowSymlinks::No` via `cap-std`/`cap-fs-ext` on Windows), failing closed if the file
-/// is not a regular file or exceeds `max_bytes`.
+/// is not a regular file or exceeds `max_bytes`. Returns `Ok(None)` strictly when the file
+/// does not exist (`ENOENT` / `ErrorKind::NotFound`).
 #[cfg(not(windows))]
-pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, DataError> {
+pub(crate) fn read_regular_nofollow_opt(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, DataError> {
     use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
-    use std::fs::File;
+    use rustix::io::Errno;
 
-    let fd = openat(
+    let fd = match openat(
         rustix::fs::CWD,
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
-    )
-    .map_err(|error| fs_read_error(format!("open {} failed: {error}", path.display())))?;
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(error) => {
+            return Err(fs_read_error(format!(
+                "open {} failed: {error}",
+                path.display()
+            )));
+        }
+    };
     let stat = fstat(&fd)
         .map_err(|error| fs_read_error(format!("stat {} failed: {error}", path.display())))?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
@@ -64,18 +81,23 @@ pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> Result<Vec
             ),
         });
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 /// Read a regular file at `path` without following a trailing symlink (`FollowSymlinks::No`
 /// via `cap-std`/`cap-fs-ext`), failing closed if not a regular file or exceeding `max_bytes`.
+/// Returns `Ok(None)` strictly when the parent directory or file does not exist (`NotFound`).
 #[cfg(windows)]
-pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, DataError> {
+pub(crate) fn read_regular_nofollow_opt(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, DataError> {
     use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
     use cap_std::{
         ambient_authority,
-        fs::{Dir, OpenOptions},
+        fs::{Dir, OpenOptions as CapOpenOptions},
     };
+    use std::io::ErrorKind;
     use std::path::Component;
 
     let Some(Component::Normal(file_name)) = path.components().next_back() else {
@@ -96,14 +118,28 @@ pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> Result<Vec
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let dir = Dir::open_ambient_dir(parent, ambient_authority()).map_err(|error| {
-        fs_read_error(format!("parent open {} failed: {error}", parent.display()))
-    })?;
-    let mut options = OpenOptions::new();
+    let dir = match Dir::open_ambient_dir(parent, ambient_authority()) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(fs_read_error(format!(
+                "parent open {} failed: {error}",
+                parent.display()
+            )));
+        }
+    };
+    let mut options = CapOpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
-    let file = dir
-        .open_with(name, &options)
-        .map_err(|error| fs_read_error(format!("open {} failed: {error}", path.display())))?;
+    let file = match dir.open_with(name, &options) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(fs_read_error(format!(
+                "open {} failed: {error}",
+                path.display()
+            )));
+        }
+    };
     let meta = file
         .metadata()
         .map_err(|error| fs_read_error(format!("stat {} failed: {error}", path.display())))?;
@@ -141,5 +177,198 @@ pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> Result<Vec
             ),
         });
     }
-    Ok(bytes)
+    Ok(Some(bytes))
+}
+
+/// Read an existing regular file at `path` without following a trailing symlink, failing closed
+/// if missing, non-regular, symlink, or exceeding `max_bytes`.
+pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, DataError> {
+    read_regular_nofollow_opt(path, max_bytes)?
+        .ok_or_else(|| fs_read_error(format!("open {} failed: file not found", path.display())))
+}
+
+/// Read an existing regular UTF-8 text file without following a trailing symlink, capped at
+/// `max_bytes`.
+pub(crate) fn read_regular_nofollow_string(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, DataError> {
+    let bytes = read_regular_nofollow(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|error| fs_read_error(format!("{} is not valid UTF-8: {error}", path.display())))
+}
+
+/// Read an optional regular UTF-8 text file without following a trailing symlink, capped at
+/// `max_bytes`. Returns `Ok(None)` strictly when the file does not exist.
+pub(crate) fn read_regular_nofollow_string_opt(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<String>, DataError> {
+    let Some(bytes) = read_regular_nofollow_opt(path, max_bytes)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes).map_err(|error| {
+        fs_read_error(format!("{} is not valid UTF-8: {error}", path.display()))
+    })?;
+    Ok(Some(text))
+}
+
+/// Build a process- and thread-unique temporary path under `parent` using `(pid, atomic seq)`.
+pub(crate) fn unique_temp_path(parent: &Path, stem: &str) -> PathBuf {
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{stem}.tmp.{pid}.{seq}"))
+}
+
+/// RAII cleanup guard for an exclusively created temporary file; deletes the file on drop
+/// unless [`Self::persist`] succeeds.
+pub(crate) struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn persist(mut self, target: &Path, stage: &str) -> Result<(), DataError> {
+        std::fs::rename(&self.path, target).map_err(|error| DataError::Storage {
+            stage: stage.to_string(),
+            reason: format!(
+                "atomic rename {} -> {} failed: {error}",
+                self.path.display(),
+                target.display()
+            ),
+        })?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Create a brand-new exclusive (`O_EXCL` / `create_new(true)`) temporary file under `parent`
+/// with a `(pid, AtomicU64)` suffix and an RAII cleanup guard.
+pub(crate) fn create_exclusive_temp(
+    parent: &Path,
+    stem: &str,
+    stage: &str,
+) -> Result<(File, TempFileGuard), DataError> {
+    for _ in 0..16 {
+        let tmp = unique_temp_path(parent, stem);
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((file, TempFileGuard::new(tmp))),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(DataError::Storage {
+                    stage: stage.to_string(),
+                    reason: format!("failed to create temp file {}: {error}", tmp.display()),
+                });
+            }
+        }
+    }
+    Err(DataError::Storage {
+        stage: stage.to_string(),
+        reason: format!(
+            "exhausted unique temp file candidates under {} for {stem}",
+            parent.display()
+        ),
+    })
+}
+
+/// Atomically publish `bytes` to `target` via an `O_EXCL` temp file, `sync_all()`,
+/// RAII error cleanup, and `std::fs::rename`.
+pub(crate) fn write_bytes_atomic(
+    target: &Path,
+    stem: &str,
+    bytes: &[u8],
+    stage: &str,
+) -> Result<(), DataError> {
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent).map_err(|error| DataError::Storage {
+        stage: stage.to_string(),
+        reason: format!("failed to create directory {}: {error}", parent.display()),
+    })?;
+    let (mut file, guard) = create_exclusive_temp(parent, stem, stage)?;
+    file.write_all(bytes).map_err(|error| DataError::Storage {
+        stage: stage.to_string(),
+        reason: format!(
+            "failed to write temp file {}: {error}",
+            guard.path().display()
+        ),
+    })?;
+    file.sync_all().map_err(|error| DataError::Storage {
+        stage: stage.to_string(),
+        reason: format!(
+            "failed to sync temp file {}: {error}",
+            guard.path().display()
+        ),
+    })?;
+    drop(file);
+    guard.persist(target, stage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_regular_nofollow_enforces_cap_and_missing_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.toml");
+        assert!(read_regular_nofollow_opt(&missing, 64).unwrap().is_none());
+        assert!(read_regular_nofollow(&missing, 64).is_err());
+
+        let file = dir.path().join("sample.txt");
+        write_bytes_atomic(&file, "sample", b"hello world", "test").unwrap();
+        assert_eq!(
+            read_regular_nofollow_string(&file, 64).unwrap(),
+            "hello world"
+        );
+        let err = read_regular_nofollow(&file, 4).unwrap_err();
+        assert!(matches!(err, DataError::ResourceLimit { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_regular_nofollow_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&real, b"secret").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_regular_nofollow(&link, 64).is_err());
+        assert!(read_regular_nofollow_opt(&link, 64).is_err());
+    }
+
+    #[test]
+    fn temp_guard_cleans_up_on_drop_and_persist_atomically_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaked_path = {
+            let (_file, guard) = create_exclusive_temp(dir.path(), "drop_test", "test").unwrap();
+            let path = guard.path().to_path_buf();
+            assert!(path.exists());
+            path
+        };
+        assert!(!leaked_path.exists());
+
+        let target = dir.path().join("out.bin");
+        write_bytes_atomic(&target, "out", b"v1", "test").unwrap();
+        write_bytes_atomic(&target, "out", b"v2", "test").unwrap();
+        assert_eq!(read_regular_nofollow(&target, 64).unwrap(), b"v2");
+    }
 }

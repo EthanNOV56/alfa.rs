@@ -19,14 +19,13 @@ use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{
     AssembledDataEnv, AssetClass, CalendarKind, CalendarVersion, CaliberDecl, ColumnSlice,
     DataError, DataVersion, DatasetDescriptor, DatasetHandle, DatasetRegistry, DisclosureDecl,
     FieldName, InstrumentId, MissingReason, Panel, PanelCalendarLineage, PanelCore,
     PanelInputLineage, PanelPriceBasis, PanelVersion, PitRule, PoolSnapshotVersion, SchemaVersion,
-    SourceId, StorageHandle, configured_tushare_dataset_root,
+    Sha256Hasher, SourceId, StorageHandle, configured_tushare_dataset_root,
 };
 use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
 use alfars_core::time::{
@@ -111,15 +110,15 @@ fn resource_error(detail: impl Into<String>) -> DataError {
 }
 
 fn domain_sha256(domain: &[u8], payload: &[u8]) -> String {
-    let mut digest = Sha256::new();
+    let mut digest = Sha256Hasher::new();
     digest.update(domain);
     digest.update([0]);
     digest.update(payload);
-    format!("{:x}", digest.finalize())
+    digest.finalize_hex()
 }
 
 fn raw_sha256(payload: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(payload))
+    Sha256Hasher::digest_hex(payload)
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -594,7 +593,7 @@ fn hash_regular_file(path: &Path) -> Result<(u64, String), DataError> {
     }
     let mut file = File::open(path)
         .map_err(|error| data_contract_error(format!("snapshot member open failed: {error}")))?;
-    let mut digest = Sha256::new();
+    let mut digest = Sha256Hasher::new();
     let mut observed = 0u64;
     let mut buffer = [0u8; 65_536];
     loop {
@@ -612,7 +611,7 @@ fn hash_regular_file(path: &Path) -> Result<(u64, String), DataError> {
     if observed != metadata.len() {
         return Err(data_contract_error("snapshot member changed while hashing"));
     }
-    Ok((observed, format!("{:x}", digest.finalize())))
+    Ok((observed, digest.finalize_hex()))
 }
 
 fn snapshot_member_path(root: &Path, relative_name: &str) -> Result<PathBuf, DataError> {
@@ -628,7 +627,7 @@ fn member_roster_fingerprint(
     generation: u64,
     calendar_fingerprint: &str,
 ) -> String {
-    let mut digest = Sha256::new();
+    let mut digest = Sha256Hasher::new();
     digest.update(b"alfars.mining-data-version.v1\0");
     digest.update(cutoff.micros().to_be_bytes());
     digest.update(generation.to_be_bytes());
@@ -641,7 +640,7 @@ fn member_roster_fingerprint(
         digest.update(member.sha256.as_bytes());
         digest.update(member.date_image_ordinal.to_be_bytes());
     }
-    format!("{:x}", digest.finalize())
+    digest.finalize_hex()
 }
 
 pub(crate) trait MiningSnapshotEnvImpl {

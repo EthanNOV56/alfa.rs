@@ -1,17 +1,16 @@
 //! Clean core PIT snapshot, fetch-lock, and bounded Parquet file-allocation
 //! helpers for Tushare-lake readers (promoted from legacy in ADR-024 Stage 1).
 
-use std::io::{self, Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result as AnyhowResult};
 use arrow::record_batch::RecordBatch;
 use chrono::{NaiveDateTime, TimeZone, Utc};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use sha2::{Digest, Sha256};
 
 use super::{PitQuery, PitSnapshot};
-use crate::DataError;
+use crate::{DataError, Sha256Hasher};
 
 /// Configuration root path for Tushare PIT snapshot queries.
 pub(crate) type PitSnapshotConfig = PathBuf;
@@ -25,19 +24,6 @@ fn pit_error(reason: impl Into<String>) -> DataError {
 fn coverage_error(message: impl Into<String>) -> DataError {
     DataError::Contract {
         detail: format!("factor coverage: {}", message.into()),
-    }
-}
-
-struct DigestWriter<'a>(&'a mut Sha256);
-
-impl Write for DigestWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -69,7 +55,7 @@ fn pit_content_fingerprint(
     logical_path: &str,
     snapshot: &PitSnapshot,
 ) -> Result<String, DataError> {
-    fn update_bytes(hash: &mut Sha256, bytes: &[u8]) -> Result<(), DataError> {
+    fn update_bytes(hash: &mut Sha256Hasher, bytes: &[u8]) -> Result<(), DataError> {
         hash.update(
             u64::try_from(bytes.len())
                 .map_err(|_| pit_error("PIT fingerprint field exceeds u64"))?
@@ -79,7 +65,7 @@ fn pit_content_fingerprint(
         Ok(())
     }
 
-    let mut hash = Sha256::new();
+    let mut hash = Sha256Hasher::new();
     hash.update(b"alfars-account-pit-source-v1\0");
     update_bytes(&mut hash, logical_path.as_bytes())?;
     update_bytes(&mut hash, snapshot.observed_at.as_bytes())?;
@@ -89,17 +75,15 @@ fn pit_content_fingerprint(
         format!("{:?}", snapshot.batch.schema()).as_bytes(),
     )?;
     {
-        let mut writer = arrow::ipc::writer::StreamWriter::try_new(
-            DigestWriter(&mut hash),
-            snapshot.batch.schema().as_ref(),
-        )
-        .map_err(|error| pit_error(format!("PIT schema encoding failed: {error}")))?;
+        let mut writer =
+            arrow::ipc::writer::StreamWriter::try_new(&mut hash, snapshot.batch.schema().as_ref())
+                .map_err(|error| pit_error(format!("PIT schema encoding failed: {error}")))?;
         writer
             .write(&snapshot.batch)
             .and_then(|_| writer.finish())
             .map_err(|error| pit_error(format!("PIT content encoding failed: {error}")))?;
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hash.finalize_hex())
 }
 
 /// Execute a required PIT query and return `(batch, (logical@observed_at, fingerprint), observed_micros)`.
@@ -180,7 +164,7 @@ pub(crate) fn file_allocation(path: &Path, role: &str, cap: u64) -> Result<(u64,
 pub(crate) fn inspect_file(
     path: &Path,
     role: &str,
-    digest: &mut Sha256,
+    digest: &mut Sha256Hasher,
     cap: u64,
 ) -> Result<u64, DataError> {
     digest.update((role.len() as u64).to_le_bytes());

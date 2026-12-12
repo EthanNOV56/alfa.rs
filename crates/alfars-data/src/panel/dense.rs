@@ -56,7 +56,10 @@ impl<'a> EphemeralChannel<'a> {
 /// - `channels`: physical columns (numeric `f64` with `NaN` for null, or dictionary-encoded strings).
 /// - `extra_raw_fields`: optional nominal escape-hatch fields (e.g. `raw_close`) to materialize from their physical counterparts before adjustment.
 /// - `apply_cumulative_adj`: when `true` and `"adj_factor"` is present in `channels`, applies the exact same cumulative backward adjustment (`price * adj_factor`, `volume / adj_factor`) as `Pool::panel`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "public dense panel scatter-gather entry point takes flat orthogonal Arrow/NumPy slices"
+)]
 pub fn build_ephemeral_panel(
     dates_days: &[i32],
     symbols: &[String],
@@ -263,9 +266,11 @@ pub fn build_ephemeral_panel(
                     }
                 }
                 EphemeralChannel::Category { codes, .. } => {
-                    let hashes = category_hashes[src_idx]
-                        .as_ref()
-                        .expect("category hashes prepared");
+                    let Some(hashes) = category_hashes[src_idx].as_ref() else {
+                        plane_v.fill(f64::NAN);
+                        plane_m.fill(Some(MissingReason::Missing));
+                        return;
+                    };
                     for r in 0..n_rows_in {
                         let cell = row_cells[r];
                         if cell == usize::MAX {
@@ -292,7 +297,10 @@ pub fn build_ephemeral_panel(
     let price_basis = if needs_adj {
         let adj_out_ch = out_plan
             .binary_search_by(|(nm, _)| nm.as_str().cmp("adj_factor"))
-            .expect("adj_factor present in out_plan");
+            .map_err(|_| DataError::UnknownReference {
+                kind: crate::ReferenceKind::Field,
+                key: "adj_factor".to_string(),
+            })?;
         let adj_start = adj_out_ch * plane_len;
         let adj_vals = values[adj_start..adj_start + plane_len].to_vec();
         let adj_miss = missing[adj_start..adj_start + plane_len].to_vec();

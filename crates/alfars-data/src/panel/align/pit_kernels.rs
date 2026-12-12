@@ -143,11 +143,11 @@ fn read_f64_at(col: &dyn Array, row: usize) -> Option<f64> {
 }
 
 /// Output of one column produced by `pit_table_join_parquet`.
-pub struct DenseJoinColumn {
-    pub name: String,
-    pub values: Vec<f64>,
+pub(crate) struct DenseJoinColumn {
+    pub(crate) name: String,
+    pub(crate) values: Vec<f64>,
     /// `1` if matched and non-null in source, `0` if unmatched or null in source.
-    pub valid: Vec<u8>,
+    pub(crate) valid: Vec<u8>,
 }
 
 struct FileSparseChunk {
@@ -163,8 +163,7 @@ struct FileSparseChunk {
 ///
 /// Returns `Ok(None)` when any requested value column is non-numeric/unsupported
 /// so the caller can fall back to the general Polars join path.
-#[allow(clippy::too_many_arguments)]
-pub fn pit_table_join_parquet<P: AsRef<Path> + Sync>(
+pub(crate) fn pit_table_join_parquet<P: AsRef<Path> + Sync>(
     files: &[P],
     sym_col_candidates: &[String],
     date_col_candidates: &[String],
@@ -287,13 +286,28 @@ pub fn pit_table_join_parquet<P: AsRef<Path> + Sync>(
             proj_roots.dedup();
             let proj_sym = proj_roots
                 .binary_search(&sym_idx)
-                .expect("sym in proj_roots");
-            let proj_date =
-                date_idx.map(|di| proj_roots.binary_search(&di).expect("date in proj_roots"));
+                .map_err(|_| DataError::Internal {
+                    reason: "symbol projection index missing from proj_roots".into(),
+                })?;
+            let proj_date = date_idx
+                .map(|di| {
+                    proj_roots
+                        .binary_search(&di)
+                        .map_err(|_| DataError::Internal {
+                            reason: "date projection index missing from proj_roots".into(),
+                        })
+                })
+                .transpose()?;
             let proj_vals: Vec<usize> = val_schema_indices
                 .iter()
-                .map(|vi| proj_roots.binary_search(vi).expect("val in proj_roots"))
-                .collect();
+                .map(|vi| {
+                    proj_roots
+                        .binary_search(vi)
+                        .map_err(|_| DataError::Internal {
+                            reason: "value projection index missing from proj_roots".into(),
+                        })
+                })
+                .collect::<Result<Vec<_>, DataError>>()?;
 
             let mask = ProjectionMask::roots(&parquet_schema, proj_roots);
             let reader = builder
@@ -337,7 +351,9 @@ pub fn pit_table_join_parquet<P: AsRef<Path> + Sync>(
                     let did = if let Some(hd) = hive_did {
                         hd
                     } else {
-                        let d_arr = date_arr.expect("date_arr present");
+                        let Some(d_arr) = date_arr else {
+                            continue;
+                        };
                         if d_arr.is_null(r) {
                             continue;
                         }
@@ -475,7 +491,7 @@ pub fn pit_table_join_parquet<P: AsRef<Path> + Sync>(
 
 /// Rayon-parallel dense 2D `IntervalJoin`: paints `[i0, i1)` intervals onto a
 /// `(n_s, n_d)` bool grid and gathers `l_idx` into `f64` (`0.0` / `1.0`).
-pub fn pit_interval_join_dense(
+pub(crate) fn pit_interval_join_dense(
     n_s: usize,
     n_d: usize,
     l_idx: &[i64],
@@ -523,7 +539,7 @@ pub fn pit_interval_join_dense(
 /// Rayon-parallel dense 2D `EventCountJoin`: computes trailing `window_td`
 /// trading-day event counts over a compact `[lo_bound..=hi_bound]` window and
 /// gathers `l_idx` into `f64`.
-pub fn pit_event_count_join_dense(
+pub(crate) fn pit_event_count_join_dense(
     n_s: usize,
     n_d: usize,
     l_idx: &[i64],

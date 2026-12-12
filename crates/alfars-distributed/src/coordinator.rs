@@ -123,7 +123,8 @@ mod tests {
                     Date::from_civil(2024, 6, 12).unwrap(),
                     Date::from_civil(2024, 6, 19).unwrap(),
                     None,
-                );
+                )
+                .expect("real Tushare two-symbol window fixture");
                 let mut instrument_ids = fixture
                     .symbols
                     .iter()

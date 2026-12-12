@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 use calamine::{Data, DataType, Reader, Xls};
 use chrono::{Datelike, NaiveDateTime};
-use sha2::{Digest, Sha256};
 
 use super::pit_neutral_snapshots::PitSourceIdentity;
 use super::universe::UniverseError;
+use crate::Sha256Hasher;
 
 const URL: &str = "https://www.swsresearch.com/swindex/pdf/SwClass2021/StockClassifyUse_stock.xls";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -119,7 +119,7 @@ fn parse(bytes: &[u8], observed_at: String) -> Result<OfficialHistory, UniverseE
     Ok(OfficialHistory {
         records,
         observed_at,
-        content_fingerprint: format!("{:x}", Sha256::digest(bytes)),
+        content_fingerprint: Sha256Hasher::digest_hex(bytes),
     })
 }
 

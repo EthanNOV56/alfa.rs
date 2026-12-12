@@ -345,7 +345,8 @@ fn archive_and_pool_debt062_filter_unclosed_bars_under_research_and_pseudoprod()
     archive
         .append_events(&ds, events.clone(), SourceId(1))
         .expect("append_events");
-    pool.insert_events(ds, vec![(inst, events)]);
+    pool.insert_events(ds, vec![(inst, events)])
+        .expect("insert_events");
 
     let window = DateRange::new(day, day).expect("window");
     let research_ctx = VisibilityCtx::Research(ResearchCtx::new(

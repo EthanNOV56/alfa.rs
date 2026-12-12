@@ -44,7 +44,6 @@ yanked = "deny"
 # unmaintained, or yanked crate immediately fails `prod-check`.
 ignore = [
     # --- Direct dependencies under tracked migration watch ---
-    { id = "RUSTSEC-2021-0141", reason = "Baseline direct dep `dotenv 0.15` (used only for local .env loading); tracked for migration to `dotenvy`." },
     { id = "RUSTSEC-2026-0543", reason = "Baseline direct dep `chrono 0.4` (also pulled by calamine/arrow/datafusion); tracked for ecosystem migration to `jiff`/`time`." },
     { id = "RUSTSEC-2026-0436", reason = "Baseline direct dep `calamine 0.36.1`; only reads trusted local Excel research files, not untrusted external input." },
     { id = "RUSTSEC-2026-0628", reason = "Sibling advisory to RUSTSEC-2026-0436 in `calamine` (.xls/.xlsb/.ods DoS, no upstream fix yet); only reads trusted local Excel research files." },

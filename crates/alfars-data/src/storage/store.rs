@@ -23,7 +23,6 @@ impl Store {
         Self::default()
     }
 
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
     pub fn with_fingerprint_enabled(enabled: bool) -> Self {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
@@ -33,7 +32,6 @@ impl Store {
         }
     }
 
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         self.inner.read().ok()?.get(key).cloned()
     }
@@ -88,7 +86,6 @@ impl Store {
         self.fail_puts.store(fail, AtomicOrdering::SeqCst);
     }
 
-    #[allow(dead_code)] // DEBT-040: data contract surface pending wiring (B5, DEBT-032/034/035 family)
     pub fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
         let Ok(map) = self.inner.read() else {
             return Vec::new();
