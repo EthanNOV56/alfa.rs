@@ -6,7 +6,6 @@
 //! never import from this tree.
 
 pub mod account_matrix;
-pub mod lob_experiment;
 pub mod matching;
 pub mod portfolio_t4;
 pub mod research;

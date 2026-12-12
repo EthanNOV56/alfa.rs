@@ -7,7 +7,7 @@
 //! canonical pipeline owns all transforms.
 
 use super::hive::{checked_partition_file, full_product, read_parquet, validate_date_component};
-use crate::legacy::research::lake_lock::{FetchState, get_str};
+use super::state::{FetchState, get_str};
 use crate::schema::master::cn_equity_sessions;
 use crate::{
     BoundCalendar, CalendarDay, CalendarFacts, CalendarKind, CalendarVersion, Capability,
@@ -1616,36 +1616,56 @@ mod tests {
         assert_eq!(parsed.micros(), 1_786_762_553_211_334);
     }
 
+    fn write_test_fetch_state(path: &std::path::Path, state: &FetchState) {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "version".to_string(),
+            serde_json::Value::Number(state.version.max(2).into()),
+        );
+        let tables = state
+            .tables
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::Object(v.clone())))
+            .collect();
+        obj.insert("tables".to_string(), serde_json::Value::Object(tables));
+        let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj)).unwrap();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
     #[test]
     fn tushare_source_rejects_prerequisite_change_during_read() {
         let dir = tempfile::tempdir().unwrap();
         let source = TushareHiveSource::new(SourceId(1), dir.path());
-        let mut state = FetchState::default();
+        let mut state = FetchState {
+            version: 2,
+            tables: BTreeMap::new(),
+        };
         for table in PREREQUISITES {
-            super::super::state::set_str(
-                state.entry(table),
-                "last_observed_at",
-                "20260815T010000000000000Z",
+            state.tables.entry(table.to_string()).or_default().insert(
+                "last_observed_at".to_string(),
+                serde_json::Value::String("20260815T010000000000000Z".to_string()),
             );
         }
-        state.save(&source.state_path()).unwrap();
+        write_test_fetch_state(&source.state_path(), &state);
         let snapshot = source.observation_snapshot(&state).unwrap();
         source.verify_observation_snapshot(&snapshot).unwrap();
 
-        super::super::state::set_str(
-            state.entry("daily"),
-            "last_observed_at",
-            "20260815T020000000000000Z",
+        state.tables.entry("daily".to_string()).or_default().insert(
+            "last_observed_at".to_string(),
+            serde_json::Value::String("20260815T020000000000000Z".to_string()),
         );
-        state.save(&source.state_path()).unwrap();
+        write_test_fetch_state(&source.state_path(), &state);
         let error = source.verify_observation_snapshot(&snapshot).unwrap_err();
         assert!(format!("{error:?}").contains("changed during read"));
 
-        state.entry("daily").insert(
+        state.tables.entry("daily".to_string()).or_default().insert(
             "pending_run".to_string(),
             serde_json::json!({"run_id": "concurrent"}),
         );
-        state.save(&source.state_path()).unwrap();
+        write_test_fetch_state(&source.state_path(), &state);
         let error = source.verify_observation_snapshot(&snapshot).unwrap_err();
         assert!(format!("{error:?}").contains("durable pending run"));
     }
@@ -1797,7 +1817,7 @@ mod tests {
         let date = "20240614";
         let source = valuation_source(temporary.path());
         let mut state = FetchState::load(&root.join("_fetch_state.json")).unwrap();
-        state.save(&source.state_path()).unwrap();
+        write_test_fetch_state(&source.state_path(), &state);
         let snapshot = source.observation_snapshot(&state).unwrap();
         assert_eq!(snapshot.len(), 5);
         let price_source = TushareHiveSource::new(SourceId(2), temporary.path());
@@ -1807,7 +1827,7 @@ mod tests {
 
         // Remove authentic metadata rather than inventing a source observation.
         state.tables.remove("daily_basic");
-        state.save(&source.state_path()).unwrap();
+        write_test_fetch_state(&source.state_path(), &state);
         assert!(source.verify_observation_snapshot(&snapshot).is_err());
         price_source
             .verify_observation_snapshot(&price_snapshot)

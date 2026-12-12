@@ -1,16 +1,16 @@
 //! Read-side Tushare Hive/PIT source adapter.
 //!
-//! Per ADR-008, write-side acquisition (`fetch`, `client`, `config`, `health`,
-//! `logging`, `table`) and lake layout migration (`migrate`) live in L4
-//! `alfars-cli` (`alfars_cli::ingest`), and the `FetchLock`/`FetchState`
-//! coordination seam lives in `alfars_data::legacy::research::lake_lock`.
-//! L1 `alfars_data::storage::sources::tushare` retains only read-side `source`,
-//! `hive`, `pit_contracts`, and `code_change`.
+//! Per ADR-008 and ADR-022, write-side acquisition (`fetch`, `client`, `config`,
+//! `health`, `logging`, `table`, write-side `state`) and lake layout migration
+//! (`migrate`) live in L4 `alfars-cli` (`alfars_cli::ingest`). L1
+//! `alfars_data::storage::sources::tushare` retains strictly read-side `source`,
+//! `hive`, `pit_contracts`, `code_change`, and read-only `state`.
 
 pub mod code_change;
 pub mod hive;
 pub mod pit_contracts;
 pub mod source;
+pub mod state;
 
 pub use code_change::CodeChangeCatalog;
 pub use hive::PitSnapshot;
@@ -20,6 +20,7 @@ pub use pit_contracts::{
     validate_opt_contract_adj_columns,
 };
 pub use source::{TushareHiveSource, TushareProduct, derive_call_last_trading_date};
+pub use state::{FetchState, RETIRED_SW2014_L2_CODES};
 
 /// External anchor (`https://tushare.pro/document/2?doc_id=214`): earliest
 /// registered historical date supported by `suspend_d`.

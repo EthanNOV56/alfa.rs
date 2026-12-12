@@ -133,14 +133,12 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-portfolio",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_data::legacy::execution"] == [
-        "alfars-cli",
         "alfars-executor",
         "alfars-lab",
     ]
     assert cfg["architecture"]["heavy_deps"]["cudarc"] == ["alfars-executor"]
     assert cfg["architecture"]["heavy_deps"]["zeroize"] == ["alfars-persistence"]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_data::legacy::research"] == [
-        "alfars-cli",
         "alfars-diag",
         "alfars-distributed",
         "alfars-executor",
@@ -220,9 +218,8 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::portfolio_t4"] == [
         "alfars-lab",
     ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::lob_experiment"] == [
-        "alfars-cli",
-    ]
+    # ADR-022 Stage 2 domino deletion: alfars_executor::legacy::lob_experiment retired workspace-wide.
+    assert "alfars_executor::legacy::lob_experiment" not in cfg["architecture"]["legacy_quarantine"]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_diag::legacy::factor_evidence"] == [
         "alfars-lab",
         "alfars-py",
@@ -277,8 +274,8 @@ def test_repo_policy_covers_all_21_crates() -> None:
     ] == [
         "alfars-py",
     ]
-    # ADR-022 Stage 1 milestone: alfars & alfars-server are 100% legacy-free (0 consumed allowlists).
-    for clean_l4 in ("alfars", "alfars-server"):
+    # ADR-022 Stages 1-2 milestone: alfars, alfars-server & alfars-cli are 100% legacy-free (0 consumed allowlists).
+    for clean_l4 in ("alfars", "alfars-server", "alfars-cli"):
         assert not any(
             clean_l4 in allowlist
             for allowlist in cfg["architecture"]["legacy_quarantine"].values()

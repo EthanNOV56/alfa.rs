@@ -6,7 +6,7 @@
 use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Group {
+pub(crate) enum Group {
     Universe,
     Market,
     Fina,
@@ -23,7 +23,7 @@ pub enum Group {
 }
 
 impl Group {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Group::Universe => "universe",
             Group::Market => "market",
@@ -41,7 +41,7 @@ impl Group {
         }
     }
 
-    pub fn parse(s: &str) -> Option<Group> {
+    pub(crate) fn parse(s: &str) -> Option<Group> {
         Some(match s {
             "universe" => Group::Universe,
             "market" => Group::Market,
@@ -61,26 +61,10 @@ impl Group {
     }
 }
 
-pub const GROUPS: [Group; 13] = [
-    Group::Universe,
-    Group::Market,
-    Group::Fina,
-    Group::Events,
-    Group::Tradability,
-    Group::Margin,
-    Group::Index,
-    Group::Sellside,
-    Group::Macro,
-    Group::Etf,
-    Group::Commodity,
-    Group::Option,
-    Group::Cb,
-];
-
 /// Asset-class fetch target. Each target includes the shared `trade_cal`
 /// calendar plus every table required for that underlying asset class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AssetTarget {
+pub(crate) enum AssetTarget {
     Stock,
     Etf,
     Commodity,
@@ -89,17 +73,7 @@ pub enum AssetTarget {
 }
 
 impl AssetTarget {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AssetTarget::Stock => "stock",
-            AssetTarget::Etf => "etf",
-            AssetTarget::Commodity => "commodity",
-            AssetTarget::Option => "option",
-            AssetTarget::Cb => "cb",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<AssetTarget> {
+    pub(crate) fn parse(s: &str) -> Option<AssetTarget> {
         Some(match s {
             "stock" => AssetTarget::Stock,
             "etf" => AssetTarget::Etf,
@@ -111,7 +85,7 @@ impl AssetTarget {
     }
 
     /// Resolve all table names for this asset class in canonical `TABLES` order.
-    pub fn tables(self) -> Vec<&'static str> {
+    pub(crate) fn tables(self) -> Vec<&'static str> {
         TABLES
             .iter()
             .filter(|t| match self {
@@ -137,7 +111,7 @@ impl AssetTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TableKind {
+pub(crate) enum TableKind {
     /// Whole-table single call set -> single file (hive/<t>/<t>.parquet).
     Full,
     /// Per-stock loops; partitioned by end_date/ann_date/ts_code.
@@ -154,18 +128,34 @@ pub enum TableKind {
     Sellside,
 }
 
+/// Authoritative refresh cadence for [`TableKind::Full`] products (replaces the
+/// drifted hardcoded `FULL_DAILY`/`FULL_WEEKLY` arrays in `hive_write.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FullRefreshSchedule {
+    Daily,
+    Weekly,
+}
+
+impl FullRefreshSchedule {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Daily => "daily",
+            Self::Weekly => "weekly",
+        }
+    }
+}
+
 /// A single API call's parameters (full tables). `params` is a const
 /// slice; runtime clones happen in `full_calls`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Call {
-    pub params: &'static [(&'static str, CallValue)],
-    pub fields: Option<&'static str>,
+pub(crate) struct Call {
+    pub(crate) params: &'static [(&'static str, CallValue)],
+    pub(crate) fields: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum CallValue {
+pub(crate) enum CallValue {
     Str(&'static str),
-    Int(i64),
     /// Replaced with the current date in YYYYMMDD form.
     Today,
 }
@@ -207,33 +197,35 @@ macro_rules! call3 {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct TableSpec {
-    pub name: &'static str,
-    pub group: Group,
-    pub kind: TableKind,
+pub(crate) struct TableSpec {
+    pub(crate) name: &'static str,
+    pub(crate) group: Group,
+    pub(crate) kind: TableKind,
+    /// Refresh cadence for `TableKind::Full` tables (`None` for all other kinds).
+    pub(crate) refresh_schedule: Option<FullRefreshSchedule>,
     /// Page size for offset/limit pagination.
-    pub page: Option<usize>,
+    pub(crate) page: Option<usize>,
     /// Row-count cap guard: a result of exactly `cap` rows is treated as
     /// possibly-truncated and not written.
-    pub cap: Option<usize>,
+    pub(crate) cap: Option<usize>,
     /// Date-kind start / end (YYYYMMDD).
-    pub start: Option<&'static str>,
-    pub end: Option<&'static str>,
+    pub(crate) start: Option<&'static str>,
+    pub(crate) end: Option<&'static str>,
     /// Parameter name carrying the date unit for date-kind tables.
-    pub date_param: Option<&'static str>,
+    pub(crate) date_param: Option<&'static str>,
     /// Fixed unit list (index_daily/index_dailybasic codes).
-    pub codes: Option<&'static [&'static str]>,
+    pub(crate) codes: Option<&'static [&'static str]>,
     /// Hive partition key (None = single-file or state-only).
-    pub partition_key: Option<&'static str>,
+    pub(crate) partition_key: Option<&'static str>,
     /// Per-table rate limit override (seconds between calls).
-    pub min_interval: Option<f64>,
+    pub(crate) min_interval: Option<f64>,
     /// Full-table call list.
-    pub calls: &'static [Call],
+    pub(crate) calls: &'static [Call],
 }
 
 impl TableSpec {
     /// Keep historical taxonomy products separate while using TuShare's API.
-    pub fn api_name(&self) -> &'static str {
+    pub(crate) fn api_name(&self) -> &'static str {
         match self.name {
             "index_classify_sw2014" => "index_classify",
             name => name,
@@ -253,13 +245,19 @@ macro_rules! sw2014_call {
     };
 }
 
-const fn full_spec(name: &'static str, page: usize, calls: &'static [Call]) -> TableSpec {
-    full_group_spec(name, Group::Universe, page, calls)
+const fn full_spec(
+    name: &'static str,
+    refresh_schedule: FullRefreshSchedule,
+    page: usize,
+    calls: &'static [Call],
+) -> TableSpec {
+    full_group_spec(name, Group::Universe, refresh_schedule, page, calls)
 }
 
 const fn full_group_spec(
     name: &'static str,
     group: Group,
+    refresh_schedule: FullRefreshSchedule,
     page: usize,
     calls: &'static [Call],
 ) -> TableSpec {
@@ -267,6 +265,7 @@ const fn full_group_spec(
         name,
         group,
         kind: TableKind::Full,
+        refresh_schedule: Some(refresh_schedule),
         page: Some(page),
         cap: None,
         start: None,
@@ -289,6 +288,7 @@ const fn stock_spec(
         name,
         group,
         kind: TableKind::Stock,
+        refresh_schedule: None,
         page,
         cap,
         start: None,
@@ -305,22 +305,22 @@ const fn stock_spec(
 /// `income`/`balancesheet`/`cashflow`. Types 6–12 (parent-only) are not
 /// fetched in v1. Types 1/4/5 are the cumulative classes; 2/3 are
 /// single-quarter rows retained for cross-check only.
-pub const STATEMENT_REPORT_TYPES: [i64; 5] = [1, 2, 3, 4, 5];
+const STATEMENT_REPORT_TYPES: [i64; 5] = [1, 2, 3, 4, 5];
 
 /// Stock-family tables whose fetch scope is one call per consolidated report
 /// type. Every other stock table keeps the single `ts_code` call.
-pub fn is_statement_table(name: &str) -> bool {
+pub(crate) fn is_statement_table(name: &str) -> bool {
     matches!(name, "income" | "balancesheet" | "cashflow")
 }
 
-pub fn statement_report_types() -> &'static [i64] {
+pub(crate) fn statement_report_types() -> &'static [i64] {
     &STATEMENT_REPORT_TYPES
 }
 
 /// Parameter sets for one stock unit. Statement tables issue one call per
 /// `report_type` in declaration order; every other stock table (including
 /// `fina_indicator`) keeps exactly one `ts_code`-only call.
-pub fn stock_calls(name: &str, ts_code: &str) -> Vec<Map<String, Value>> {
+pub(crate) fn stock_calls(name: &str, ts_code: &str) -> Vec<Map<String, Value>> {
     let mut base = Map::new();
     base.insert("ts_code".to_string(), Value::String(ts_code.to_string()));
     if !is_statement_table(name) {
@@ -351,6 +351,7 @@ const fn date_spec(
         name,
         group,
         kind: TableKind::Date,
+        refresh_schedule: None,
         page,
         cap: None,
         start: Some(start),
@@ -367,31 +368,44 @@ const fn date_spec(
 /// `trade_date`; 6000 is the documented per-call ceiling, so pagination and
 /// the client's duplicate-page truncation guard stay enabled.
 const fn market_date_spec(name: &'static str, start: &'static str) -> TableSpec {
+    partitioned_date_spec(name, Group::Market, "trade_date", start, 6000)
+}
+
+const fn partitioned_date_spec(
+    name: &'static str,
+    group: Group,
+    date_param: &'static str,
+    start: &'static str,
+    page: usize,
+) -> TableSpec {
     TableSpec {
         name,
-        group: Group::Market,
+        group,
         kind: TableKind::Date,
-        page: Some(6000),
+        refresh_schedule: None,
+        page: Some(page),
         cap: None,
         start: Some(start),
         end: None,
-        date_param: Some("trade_date"),
+        date_param: Some(date_param),
         codes: None,
-        partition_key: Some("trade_date"),
+        partition_key: Some(date_param),
         min_interval: None,
         calls: &[],
     }
 }
 
-pub const TABLES: &[TableSpec] = &[
+pub(crate) const TABLES: &[TableSpec] = &[
     // universe (full)
     full_spec(
         "stock_basic",
+        FullRefreshSchedule::Daily,
         5000,
         &[call1!("list_status", CallValue::Str("L"))],
     ),
     full_spec(
         "trade_cal",
+        FullRefreshSchedule::Daily,
         5000,
         &[
             call3!(
@@ -408,15 +422,22 @@ pub const TABLES: &[TableSpec] = &[
     ),
     full_spec(
         "new_share",
+        FullRefreshSchedule::Weekly,
         2000,
         &[call2!(
             ("start_date", CallValue::Str("19900101")),
             ("end_date", CallValue::Today),
         )],
     ),
-    full_spec("index_basic", 8000, &[call0!()]),
+    full_spec(
+        "index_basic",
+        FullRefreshSchedule::Weekly,
+        8000,
+        &[call0!()],
+    ),
     full_spec(
         "index_classify",
+        FullRefreshSchedule::Weekly,
         2000,
         &[
             call2!(
@@ -435,10 +456,16 @@ pub const TABLES: &[TableSpec] = &[
     ),
     full_spec(
         "index_classify_sw2014",
+        FullRefreshSchedule::Weekly,
         2000,
         &[sw2014_call!("L1"), sw2014_call!("L2"), sw2014_call!("L3")],
     ),
-    full_spec("bse_mapping", 1000, &[call0!()]),
+    full_spec(
+        "bse_mapping",
+        FullRefreshSchedule::Weekly,
+        1000,
+        &[call0!()],
+    ),
     // A-share daily market data (whole-market cross-section by trade date).
     market_date_spec("daily", "19901219"),
     market_date_spec("adj_factor", "19901219"),
@@ -595,6 +622,7 @@ pub const TABLES: &[TableSpec] = &[
         name: "index_weight",
         group: Group::Index,
         kind: TableKind::IndexWeight,
+        refresh_schedule: None,
         page: None,
         cap: None,
         start: None,
@@ -609,6 +637,7 @@ pub const TABLES: &[TableSpec] = &[
         name: "index_member_all",
         group: Group::Index,
         kind: TableKind::Classify,
+        refresh_schedule: None,
         page: None,
         cap: None,
         start: None,
@@ -623,6 +652,7 @@ pub const TABLES: &[TableSpec] = &[
         name: "index_member",
         group: Group::Index,
         kind: TableKind::Classify,
+        refresh_schedule: None,
         page: Some(2000),
         cap: None,
         start: None,
@@ -637,6 +667,7 @@ pub const TABLES: &[TableSpec] = &[
         name: "index_daily",
         group: Group::Index,
         kind: TableKind::Index,
+        refresh_schedule: None,
         page: Some(2500),
         cap: None,
         start: None,
@@ -651,6 +682,7 @@ pub const TABLES: &[TableSpec] = &[
         name: "index_dailybasic",
         group: Group::Index,
         kind: TableKind::Index,
+        refresh_schedule: None,
         page: Some(2500),
         cap: None,
         start: None,
@@ -673,6 +705,7 @@ pub const TABLES: &[TableSpec] = &[
         name: "report_rc",
         group: Group::Sellside,
         kind: TableKind::Sellside,
+        refresh_schedule: None,
         page: Some(3000),
         cap: None,
         start: Some("20100101"),
@@ -690,6 +723,7 @@ pub const TABLES: &[TableSpec] = &[
     full_group_spec(
         "shibor",
         Group::Macro,
+        FullRefreshSchedule::Daily,
         2000,
         &[call2!(
             ("start_date", CallValue::Str("20060101")),
@@ -700,6 +734,7 @@ pub const TABLES: &[TableSpec] = &[
     full_group_spec(
         "fund_basic",
         Group::Etf,
+        FullRefreshSchedule::Daily,
         5000,
         &[
             call2!(
@@ -719,6 +754,7 @@ pub const TABLES: &[TableSpec] = &[
     full_group_spec(
         "etf_basic",
         Group::Etf,
+        FullRefreshSchedule::Daily,
         5000,
         &[
             call1!("list_status", CallValue::Str("L")),
@@ -726,94 +762,17 @@ pub const TABLES: &[TableSpec] = &[
             call1!("list_status", CallValue::Str("P")),
         ],
     ),
-    TableSpec {
-        name: "fund_daily",
-        group: Group::Etf,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20050223"),
-        end: None,
-        date_param: Some("trade_date"),
-        codes: None,
-        partition_key: Some("trade_date"),
-        min_interval: None,
-        calls: &[],
-    },
-    TableSpec {
-        name: "fund_adj",
-        group: Group::Etf,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20050223"),
-        end: None,
-        date_param: Some("trade_date"),
-        codes: None,
-        partition_key: Some("trade_date"),
-        min_interval: None,
-        calls: &[],
-    },
-    TableSpec {
-        name: "fund_share",
-        group: Group::Etf,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20050223"),
-        end: None,
-        date_param: Some("trade_date"),
-        codes: None,
-        partition_key: Some("trade_date"),
-        min_interval: None,
-        calls: &[],
-    },
-    TableSpec {
-        name: "fund_nav",
-        group: Group::Etf,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20010921"),
-        end: None,
-        date_param: Some("nav_date"),
-        codes: None,
-        partition_key: Some("nav_date"),
-        min_interval: None,
-        calls: &[],
-    },
-    TableSpec {
-        name: "fund_portfolio",
-        group: Group::Etf,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20010930"),
-        end: None,
-        date_param: Some("ann_date"),
-        codes: None,
-        partition_key: Some("ann_date"),
-        min_interval: None,
-        calls: &[],
-    },
-    TableSpec {
-        name: "fund_div",
-        group: Group::Etf,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20010921"),
-        end: None,
-        date_param: Some("ann_date"),
-        codes: None,
-        partition_key: Some("ann_date"),
-        min_interval: None,
-        calls: &[],
-    },
+    partitioned_date_spec("fund_daily", Group::Etf, "trade_date", "20050223", 2000),
+    partitioned_date_spec("fund_adj", Group::Etf, "trade_date", "20050223", 2000),
+    partitioned_date_spec("fund_share", Group::Etf, "trade_date", "20050223", 2000),
+    partitioned_date_spec("fund_nav", Group::Etf, "nav_date", "20010921", 2000),
+    partitioned_date_spec("fund_portfolio", Group::Etf, "ann_date", "20010930", 2000),
+    partitioned_date_spec("fund_div", Group::Etf, "ann_date", "20010921", 2000),
     // Commodity & financial futures + SGE spot (CN onshore exchanges).
     full_group_spec(
         "fut_basic",
         Group::Commodity,
+        FullRefreshSchedule::Daily,
         2000,
         &[
             call1!("exchange", CallValue::Str("CFFEX")),
@@ -824,109 +783,55 @@ pub const TABLES: &[TableSpec] = &[
             call1!("exchange", CallValue::Str("GFEX")),
         ],
     ),
-    TableSpec {
-        name: "fut_daily",
-        group: Group::Commodity,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20050104"),
-        end: None,
-        date_param: Some("trade_date"),
-        codes: None,
-        partition_key: Some("trade_date"),
-        min_interval: None,
-        calls: &[],
-    },
-    TableSpec {
-        name: "fut_mapping",
-        group: Group::Commodity,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20050104"),
-        end: None,
-        date_param: Some("trade_date"),
-        codes: None,
-        partition_key: Some("trade_date"),
-        min_interval: None,
-        calls: &[],
-    },
-    TableSpec {
-        name: "fut_settle",
-        group: Group::Commodity,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20120104"),
-        end: None,
-        date_param: Some("trade_date"),
-        codes: None,
-        partition_key: Some("trade_date"),
-        min_interval: None,
-        calls: &[],
-    },
-    TableSpec {
-        name: "fut_holding",
-        group: Group::Commodity,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20050104"),
-        end: None,
-        date_param: Some("trade_date"),
-        codes: None,
-        partition_key: Some("trade_date"),
-        min_interval: None,
-        calls: &[],
-    },
-    TableSpec {
-        name: "fut_wsr",
-        group: Group::Commodity,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20060101"),
-        end: None,
-        date_param: Some("trade_date"),
-        codes: None,
-        partition_key: Some("trade_date"),
-        min_interval: None,
-        calls: &[],
-    },
-    TableSpec {
-        name: "ft_limit",
-        group: Group::Commodity,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20050104"),
-        end: None,
-        date_param: Some("trade_date"),
-        codes: None,
-        partition_key: Some("trade_date"),
-        min_interval: None,
-        calls: &[],
-    },
-    full_group_spec("sge_basic", Group::Commodity, 2000, &[call0!()]),
-    TableSpec {
-        name: "sge_daily",
-        group: Group::Commodity,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20021030"),
-        end: None,
-        date_param: Some("trade_date"),
-        codes: None,
-        partition_key: Some("trade_date"),
-        min_interval: None,
-        calls: &[],
-    },
+    partitioned_date_spec(
+        "fut_daily",
+        Group::Commodity,
+        "trade_date",
+        "20050104",
+        2000,
+    ),
+    partitioned_date_spec(
+        "fut_mapping",
+        Group::Commodity,
+        "trade_date",
+        "20050104",
+        2000,
+    ),
+    partitioned_date_spec(
+        "fut_settle",
+        Group::Commodity,
+        "trade_date",
+        "20120104",
+        2000,
+    ),
+    partitioned_date_spec(
+        "fut_holding",
+        Group::Commodity,
+        "trade_date",
+        "20050104",
+        2000,
+    ),
+    partitioned_date_spec("fut_wsr", Group::Commodity, "trade_date", "20060101", 2000),
+    partitioned_date_spec("ft_limit", Group::Commodity, "trade_date", "20050104", 2000),
+    full_group_spec(
+        "sge_basic",
+        Group::Commodity,
+        FullRefreshSchedule::Weekly,
+        2000,
+        &[call0!()],
+    ),
+    partitioned_date_spec(
+        "sge_daily",
+        Group::Commodity,
+        "trade_date",
+        "20021030",
+        2000,
+    ),
     // Exchange-traded options (ETF, index, and commodity options).
     full_group_spec(
         "opt_basic",
         Group::Option,
+        FullRefreshSchedule::Daily,
         5000,
         &[
             call1!("exchange", CallValue::Str("SSE")),
@@ -939,41 +844,51 @@ pub const TABLES: &[TableSpec] = &[
             call1!("exchange", CallValue::Str("GFEX")),
         ],
     ),
-    TableSpec {
-        name: "opt_daily",
-        group: Group::Option,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20150209"),
-        end: None,
-        date_param: Some("trade_date"),
-        codes: None,
-        partition_key: Some("trade_date"),
-        min_interval: None,
-        calls: &[],
-    },
+    partitioned_date_spec("opt_daily", Group::Option, "trade_date", "20150209", 2000),
     // Convertible bonds (AF-079/AF-080): canonical Tushare Pro CB family.
-    full_group_spec("cb_basic", Group::Cb, 2000, &[call0!()]),
-    full_group_spec("cb_issue", Group::Cb, 2000, &[call0!()]),
-    TableSpec {
-        name: "cb_daily",
-        group: Group::Cb,
-        kind: TableKind::Date,
-        page: Some(2000),
-        cap: None,
-        start: Some("20180101"),
-        end: None,
-        date_param: Some("trade_date"),
-        codes: None,
-        partition_key: Some("trade_date"),
-        min_interval: None,
-        calls: &[],
-    },
-    full_group_spec("cb_call", Group::Cb, 2000, &[call0!()]),
-    full_group_spec("cb_price_chg", Group::Cb, 2000, &[call0!()]),
-    full_group_spec("cb_rate", Group::Cb, 2000, &[call0!()]),
-    full_group_spec("cb_share", Group::Cb, 2000, &[call0!()]),
+    full_group_spec(
+        "cb_basic",
+        Group::Cb,
+        FullRefreshSchedule::Daily,
+        2000,
+        &[call0!()],
+    ),
+    full_group_spec(
+        "cb_issue",
+        Group::Cb,
+        FullRefreshSchedule::Weekly,
+        2000,
+        &[call0!()],
+    ),
+    partitioned_date_spec("cb_daily", Group::Cb, "trade_date", "20180101", 2000),
+    full_group_spec(
+        "cb_call",
+        Group::Cb,
+        FullRefreshSchedule::Daily,
+        2000,
+        &[call0!()],
+    ),
+    full_group_spec(
+        "cb_price_chg",
+        Group::Cb,
+        FullRefreshSchedule::Daily,
+        2000,
+        &[call0!()],
+    ),
+    full_group_spec(
+        "cb_rate",
+        Group::Cb,
+        FullRefreshSchedule::Daily,
+        2000,
+        &[call0!()],
+    ),
+    full_group_spec(
+        "cb_share",
+        Group::Cb,
+        FullRefreshSchedule::Daily,
+        2000,
+        &[call0!()],
+    ),
 ];
 
 /// Index codes a research lake needs first: the `cr-061` named-universe bases
@@ -986,7 +901,7 @@ pub const TABLES: &[TableSpec] = &[
 /// of after the whole index catalog (12.6k codes, hours). This is an ordering
 /// decision only — every `index_basic` row is still fetched, and an already
 /// completed checkpoint is skipped by the same predicate as before.
-pub const PRIORITY_INDEX_CODES: &[&str] = &[
+const PRIORITY_INDEX_CODES: &[&str] = &[
     // named universe bases (cr-061 BASE_ALIASES)
     "000300.SH",
     "000905.SH",
@@ -1015,7 +930,7 @@ pub const PRIORITY_INDEX_CODES: &[&str] = &[
 /// from `codes` is skipped, and a duplicate input code appears once (its
 /// first occurrence wins, so a priority code cannot be displaced by a later
 /// duplicate).
-pub fn prioritized_index_codes(codes: &[String]) -> Vec<String> {
+pub(crate) fn prioritized_index_codes(codes: &[String]) -> Vec<String> {
     let mut seen: std::collections::HashSet<&str> =
         std::collections::HashSet::with_capacity(codes.len());
     let mut ordered = Vec::with_capacity(codes.len());
@@ -1032,13 +947,13 @@ pub fn prioritized_index_codes(codes: &[String]) -> Vec<String> {
     ordered
 }
 
-pub fn lookup(name: &str) -> Option<&'static TableSpec> {
+pub(crate) fn lookup(name: &str) -> Option<&'static TableSpec> {
     TABLES.iter().find(|t| t.name == name)
 }
 
 /// Partition key per design 08 v5.2 §4 (Python `HIVE_PARTITION_KEY`):
 /// explicit key from the registry, plus the stock-family fallbacks.
-pub fn partition_key(name: &str) -> Option<&'static str> {
+pub(crate) fn partition_key(name: &str) -> Option<&'static str> {
     // Targeted historical listing snapshots do not join bulk-fetch groups.
     if name == "bak_basic" {
         return Some("trade_date");
@@ -1072,7 +987,7 @@ pub fn partition_key(name: &str) -> Option<&'static str> {
 /// Resolve full-table calls with today substitution. `stock_basic` expands
 /// its L/D/P list_status loop with the reviewed field list. Returns
 /// `(params, optional fields)` pairs ready for the client.
-pub fn full_calls(
+pub(crate) fn full_calls(
     spec: &TableSpec,
     today: &str,
 ) -> Vec<(Map<String, Value>, Option<&'static str>)> {
@@ -1101,7 +1016,6 @@ pub fn full_calls(
                     (*k).to_string(),
                     match v {
                         CallValue::Str(s) => Value::String((*s).to_string()),
-                        CallValue::Int(i) => Value::Number((*i).into()),
                         CallValue::Today => Value::String(today.to_string()),
                     },
                 );
@@ -1114,6 +1028,22 @@ pub fn full_calls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GROUPS: [Group; 13] = [
+        Group::Universe,
+        Group::Market,
+        Group::Fina,
+        Group::Events,
+        Group::Tradability,
+        Group::Margin,
+        Group::Index,
+        Group::Sellside,
+        Group::Macro,
+        Group::Etf,
+        Group::Commodity,
+        Group::Option,
+        Group::Cb,
+    ];
 
     #[test]
     fn prioritized_index_codes_front_loads_benchmarks_without_losing_rows() {
@@ -1518,5 +1448,39 @@ mod tests {
             alfars_data::storage::sources::tushare::SUSPEND_D_SUPPORT_START,
             20000103
         );
+    }
+
+    #[test]
+    fn tushare_full_refresh_schedule_matches_full_kind_exclusively() {
+        let mut daily = 0usize;
+        let mut weekly = 0usize;
+        for spec in TABLES {
+            assert_eq!(
+                spec.refresh_schedule.is_some(),
+                spec.kind == TableKind::Full,
+                "table {} refresh_schedule must be Some iff kind == Full",
+                spec.name
+            );
+            match spec.refresh_schedule {
+                Some(FullRefreshSchedule::Daily) => daily += 1,
+                Some(FullRefreshSchedule::Weekly) => weekly += 1,
+                None => {}
+            }
+        }
+        assert_eq!(daily, 12);
+        assert_eq!(weekly, 7);
+        for name in [
+            "cb_daily",
+            "moneyflow",
+            "fut_holding",
+            "fut_wsr",
+            "fund_nav",
+            "fund_portfolio",
+            "fund_div",
+            "report_rc",
+        ] {
+            let spec = lookup(name).expect("date/sellside table exists");
+            assert!(matches!(spec.kind, TableKind::Date | TableKind::Sellside));
+        }
     }
 }

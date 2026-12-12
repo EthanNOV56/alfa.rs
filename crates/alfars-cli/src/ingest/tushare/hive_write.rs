@@ -1,39 +1,41 @@
 //! Write-side Tushare Hive/PIT mutators, JSON-to-Arrow ingestion, schema-hash
-//! calculation, atomic table swaps, and bootstrap migration helpers.
+//! calculation (via L0a `Sha256Sink`), atomic table swaps, and `bak_basic`
+//! backup-listing publication.
 //!
 //! Read-only Hive/PIT path validation, `read_parquet`, `count_rows`, and
-//! `read_pit_as_of` remain in L1 `alfars_data::storage::sources::tushare::hive`.
+//! `read_pit_as_of` live in L1 `alfars_data::storage::sources::tushare::hive`.
+//! Bootstrap migration and table verification live in sibling `hive_migrate`.
 
-use crate::ingest::tushare::config::TushareConfig;
-use crate::ingest::tushare::table::{TableKind, TableSpec, lookup, partition_key};
-use alfars_data::legacy::research::lake_lock::{
-    self as state, FetchState, get_u64, set_bool, set_str, set_str_list, set_u64,
-};
+use crate::ingest::tushare::table::partition_key;
+use alfars_core::codec::canonical_json::Sha256Sink;
+use alfars_core::ids::Sha256Hex;
 use alfars_data::storage::sources::tushare::hive::{
     EMPTY_PART, archive_pit_version, batches_equal, bucket_indices, canonical_partition_value,
-    checked_full_product, checked_join_component, checked_partition_file, checkpoint_logical_path,
-    concat_batches, count_rows, full_logical_path, partition_logical_path, pit_observed_at,
+    checked_partition_file, concat_batches, count_rows, full_logical_path, partition_logical_path,
     pit_version_file, pit_versions, publish_file_versioned, read_parquet,
-    seed_current_batch_version, select_rows, validate_logical_path, validate_path_component,
-    write_parquet,
+    seed_current_batch_version, validate_date_component, validate_logical_path,
+    validate_path_component, write_parquet,
 };
+use alfars_data::storage::sources::tushare::source::required_date_text;
 use anyhow::{Context, Result, bail};
 use arrow::array::{
     Array, ArrayRef, BooleanArray, BooleanBuilder, Float64Array, Float64Builder, Int64Array,
-    Int64Builder, NullArray, StringArray, StringBuilder,
+    Int64Builder, LargeStringArray, NullArray, StringArray, StringBuilder,
 };
 use arrow::compute;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub fn partition_layout_is_canonical(root: &Path, key: &str) -> Result<bool> {
+struct SchemaHashTag;
+
+pub(crate) fn partition_layout_is_canonical(root: &Path, key: &str) -> Result<bool> {
     if !root.is_dir() {
         return Ok(false);
     }
@@ -95,7 +97,7 @@ pub fn partition_layout_is_canonical(root: &Path, key: &str) -> Result<bool> {
 }
 
 /// pyarrow-style type name (Python `_schema_hash` parity).
-pub fn pyarrow_type_name(dt: &DataType) -> String {
+pub(crate) fn pyarrow_type_name(dt: &DataType) -> String {
     match dt {
         DataType::Null => "null".to_string(),
         DataType::Boolean => "bool".to_string(),
@@ -131,7 +133,7 @@ pub fn pyarrow_type_name(dt: &DataType) -> String {
 }
 
 /// sha256 hex prefix 16 of `[["col","type"],...]` (Python `_schema_hash`).
-pub fn schema_hash(fields: &[(String, DataType)]) -> String {
+pub(crate) fn schema_hash(fields: &[(String, DataType)]) -> String {
     // Python reference uses json.dumps(..., ensure_ascii=False,
     // sort_keys=True) with the default separators, including `, ` spaces.
     // Compact serde_json output hashes to a different value.
@@ -147,11 +149,13 @@ pub fn schema_hash(fields: &[(String, DataType)]) -> String {
         json.push(']');
     }
     json.push(']');
-    let digest = Sha256::digest(json.as_bytes());
-    format!("{:x}", digest)[..16].to_string()
+    let mut sink = Sha256Sink::new();
+    let _ = sink.write_all(json.as_bytes());
+    let (_, digest) = sink.finish();
+    Sha256Hex::<SchemaHashTag>::from_bytes(digest).as_str()[..16].to_string()
 }
 
-pub fn schema_hash_of(schema: &SchemaRef) -> String {
+pub(crate) fn schema_hash_of(schema: &SchemaRef) -> String {
     schema_hash(
         &schema
             .fields()
@@ -266,7 +270,7 @@ fn build_col(values: &[&Value], ty: ColType) -> ArrayRef {
 /// the column falls back to value inference. Name-based matching also lets a
 /// hive part schema omit its partition key while still anchoring every other
 /// fetched column to the established Python-compatible types.
-pub fn rows_to_batch(
+pub(crate) fn rows_to_batch(
     fields: Vec<String>,
     rows: Vec<Vec<Value>>,
     reference: Option<&SchemaRef>,
@@ -340,7 +344,7 @@ fn value_convertible(v: &Value, ty: ColType) -> bool {
 // parquet metadata & tree traversal (write/health/migrate)
 // ---------------------------------------------------------------------------
 
-pub fn read_schema(path: &Path) -> Result<SchemaRef> {
+pub(crate) fn read_schema(path: &Path) -> Result<SchemaRef> {
     let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)
         .with_context(|| format!("cannot read parquet {}", path.display()))?;
@@ -349,7 +353,7 @@ pub fn read_schema(path: &Path) -> Result<SchemaRef> {
 
 /// Recursively count rows across all `*.parquet` under a directory
 /// (hive tree; never follows staging since staging lives outside hive).
-pub fn count_rows_tree(root: &Path) -> Result<u64> {
+pub(crate) fn count_rows_tree(root: &Path) -> Result<u64> {
     let mut total = 0u64;
     for entry in walkdir_parquet(root) {
         total += count_rows(&entry)?;
@@ -357,7 +361,7 @@ pub fn count_rows_tree(root: &Path) -> Result<u64> {
     Ok(total)
 }
 
-pub fn walkdir_parquet(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn walkdir_parquet(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if !root.is_dir() {
         return out;
@@ -441,7 +445,7 @@ fn canonical_archive_logical_path(table: &str, logical: &Path) -> Result<PathBuf
 /// Bootstrap a previously confirmed empty checkpoint into PIT using the
 /// table's real observed schema. This is a migration/fetch operation, not a
 /// query fallback: runtime PIT consumers still reject an absent version.
-pub fn seed_observed_empty_version(
+pub(crate) fn seed_observed_empty_version(
     pit: &Path,
     table: &str,
     logical: &Path,
@@ -471,7 +475,7 @@ pub fn seed_observed_empty_version(
 
 /// Capture all changed/new/deleted logical files before an atomic table
 /// replacement. All files in one compaction share the same observation time.
-pub fn archive_table_change_set(
+pub(crate) fn archive_table_change_set(
     pit: &Path,
     table: &str,
     current_root: &Path,
@@ -575,7 +579,7 @@ pub fn archive_table_change_set(
 /// Write one hive partition atomically: partition key column is stripped
 /// from the file (design 08 F4); value lives only in the path. Null/empty
 /// key values land in `__empty__` (F18).
-pub fn write_partition(
+pub(crate) fn write_partition(
     hive: &Path,
     pit: &Path,
     table: &str,
@@ -604,7 +608,7 @@ pub fn write_partition(
 /// Promote a fully verified staging directory while keeping recovery files
 /// outside the hive tree. If a previous process stopped after moving the old
 /// table aside, restore it before starting a new swap.
-pub fn atomic_swap_table(staging: &Path, hive_dir: &Path, backup: &Path) -> Result<()> {
+pub(crate) fn atomic_swap_table(staging: &Path, hive_dir: &Path, backup: &Path) -> Result<()> {
     if let Some(parent) = hive_dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -645,7 +649,7 @@ pub fn atomic_swap_table(staging: &Path, hive_dir: &Path, backup: &Path) -> Resu
     Ok(())
 }
 
-pub fn strip_partition_key(batch: &RecordBatch, key: &str) -> Result<RecordBatch> {
+pub(crate) fn strip_partition_key(batch: &RecordBatch, key: &str) -> Result<RecordBatch> {
     let Some(idx) = batch.schema().index_of(key).ok() else {
         return Ok(batch.clone());
     };
@@ -670,7 +674,7 @@ pub fn strip_partition_key(batch: &RecordBatch, key: &str) -> Result<RecordBatch
 }
 
 // ---------------------------------------------------------------------------
-// schema unification (bootstrap migrate)
+// schema unification & normalization
 // ---------------------------------------------------------------------------
 
 fn common_type(types: &[DataType]) -> DataType {
@@ -705,7 +709,7 @@ fn common_type(types: &[DataType]) -> DataType {
     }
 }
 
-pub fn unify_shard_schema(shards: &[PathBuf]) -> Result<SchemaRef> {
+pub(crate) fn unify_shard_schema(shards: &[PathBuf]) -> Result<SchemaRef> {
     let mut order: Vec<String> = Vec::new();
     let mut types: BTreeMap<String, Vec<DataType>> = BTreeMap::new();
     for s in shards {
@@ -734,7 +738,7 @@ pub fn unify_shard_schema(shards: &[PathBuf]) -> Result<SchemaRef> {
     )))
 }
 
-pub fn normalize_to_schema(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
+pub(crate) fn normalize_to_schema(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
     let mut cols = Vec::with_capacity(target.fields().len());
     for f in target.fields() {
         if let Ok(idx) = batch.schema().index_of(f.name()) {
@@ -767,7 +771,7 @@ fn null_array_of(dt: &DataType, len: usize) -> ArrayRef {
 /// NaN values produce `__empty__`; a literal vendor `__empty__` is rejected
 /// so it cannot collide with that generated sentinel. Date keys additionally
 /// canonicalize the two approved vendor shapes to valid `YYYYMMDD`.
-pub fn normalize_partition_col(batch: &RecordBatch, key: &str) -> Result<RecordBatch> {
+pub(crate) fn normalize_partition_col(batch: &RecordBatch, key: &str) -> Result<RecordBatch> {
     validate_path_component("partition key", key)?;
     let nulls = Arc::new(StringArray::from(vec!["__empty__"; batch.num_rows()]));
     let Ok(idx) = batch.schema().index_of(key) else {
@@ -810,547 +814,324 @@ pub fn normalize_partition_col(batch: &RecordBatch, key: &str) -> Result<RecordB
         .context("normalized partition batch failed")
 }
 
-// ---------------------------------------------------------------------------
-// bootstrap migrate + verify (Phase 0)
-// ---------------------------------------------------------------------------
-
-pub const FULL_DAILY: [&str; 7] = [
-    "trade_cal",
-    "stock_basic",
-    "shibor",
-    "fund_basic",
-    "etf_basic",
-    "fut_basic",
-    "opt_basic",
-];
-pub const FULL_WEEKLY: [&str; 6] = [
-    "index_basic",
-    "index_classify",
-    "index_classify_sw2014",
-    "bse_mapping",
-    "new_share",
-    "sge_basic",
-];
-pub const DATE_KIND_NAMES: [&str; 27] = [
-    "daily",
-    "adj_factor",
-    "daily_basic",
-    "top_list",
-    "top_inst",
-    "limit_list_d",
-    "stk_limit",
-    "suspend_d",
-    "stock_st",
-    "hsgt_top10",
-    "ggt_top10",
-    "hk_hold",
-    "margin",
-    "margin_detail",
-    "margin_secs",
-    "block_trade",
-    "repurchase",
-    "report_rc",
-    "fund_daily",
-    "fund_adj",
-    "fund_share",
-    "fut_daily",
-    "fut_mapping",
-    "fut_settle",
-    "ft_limit",
-    "sge_daily",
-    "opt_daily",
-];
-
-/// Phase 0: build `hive/<table>` from shards/flat, update state. Local-only.
-pub fn migrate_table(cfg: &TushareConfig, name: &str, state: &mut FetchState) -> Result<()> {
-    validate_path_component("table", name)?;
-    let spec = lookup(name).context("unknown table")?;
-    let source_exists = match spec.kind {
-        TableKind::Full => checked_join_component(
-            &cfg.save_dir,
-            "flat product file",
-            &format!("{name}.parquet"),
-        )?
-        .exists(),
-        _ => std::fs::read_dir(checked_join_component(&cfg.save_dir, "table", name)?)
-            .map(|rd| {
-                rd.flatten().any(|e| {
-                    e.path()
-                        .extension()
-                        .map(|x| x == "parquet")
-                        .unwrap_or(false)
-                })
-            })
-            .unwrap_or(false),
-    };
-    if !source_exists {
-        tracing::info!("[{name}] migration source missing, skip");
-        return Ok(());
-    }
-    let entry = state.entry(name);
-    set_str(entry, "kind", kind_name(spec.kind));
-    set_str(entry, "last_run", &state::now_iso());
-    match spec.kind {
-        TableKind::Full => migrate_full(cfg, spec, entry),
-        TableKind::Classify => migrate_classify(cfg, spec, entry),
-        _ => migrate_partitioned(cfg, spec, entry),
-    }
-}
-
-fn kind_name(k: TableKind) -> &'static str {
-    match k {
-        TableKind::Full => "full",
-        TableKind::Stock => "stock",
-        TableKind::Date => "date",
-        TableKind::Index => "index",
-        TableKind::Classify => "classify",
-        TableKind::IndexWeight => "index_weight",
-        TableKind::Sellside => "date",
-    }
-}
-
-fn migrate_full(
-    cfg: &TushareConfig,
-    spec: &TableSpec,
-    entry: &mut serde_json::Map<String, Value>,
-) -> Result<()> {
-    let src = checked_join_component(
-        &cfg.save_dir,
-        "flat product file",
-        &format!("{}.parquet", spec.name),
-    )?;
-    if !src.exists() {
-        tracing::info!("[{}] flat missing, skip", spec.name);
-        return Ok(());
-    }
-    let out = checked_full_product(&cfg.hive_dir(), spec.name)?;
-    if out.exists() {
-        let baseline_at = pit_observed_at();
-        let current_root = out
-            .parent()
-            .context("full product has no table directory")?;
-        archive_table_change_set(
-            &cfg.pit_dir(),
-            spec.name,
-            current_root,
-            current_root,
-            &baseline_at,
-        )?;
-    }
-    let batch = read_parquet(&src)?;
-    let observed_at = pit_observed_at();
-    publish_file_versioned(
-        &out,
-        &cfg.pit_dir(),
-        spec.name,
-        &full_logical_path(spec.name)?,
-        &observed_at,
-        &batch,
-    )?;
-    let sch = read_schema(&out)?;
-    let rows = count_rows(&out)?;
-    set_str(
-        entry,
-        "refresh_schedule",
-        if FULL_DAILY.contains(&spec.name) {
-            "daily"
-        } else {
-            "weekly"
-        },
-    );
-    set_str(entry, "last_refresh", &state::today_yyyymmdd());
-    set_str(entry, "schema_hash", &schema_hash_of(&sch));
-    set_str(entry, "schema_hash_base", "product_file_schema");
-    set_str(entry, "pit_policy", "immutable_partition_snapshots");
-    set_bool(entry, "pit_bootstrapped", true);
-    set_str(entry, "last_observed_at", &observed_at);
-    set_u64(entry, "rows_total", rows);
-    tracing::info!(
-        "[{}] hive full -> {} ({} rows)",
-        spec.name,
-        out.display(),
-        rows
-    );
-    Ok(())
-}
-
-fn migrate_classify(
-    cfg: &TushareConfig,
-    spec: &TableSpec,
-    entry: &mut serde_json::Map<String, Value>,
-) -> Result<()> {
-    let observed_at = pit_observed_at();
-    let checkpoint_root = checked_join_component(&cfg.save_dir, "table", spec.name)?;
-    for current in walkdir_parquet(&checkpoint_root) {
-        let Some(stem) = current.file_stem().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let logical = checkpoint_logical_path(stem)?;
-        let batch = read_parquet(&current)?;
-        publish_file_versioned(
-            &current,
-            &cfg.pit_dir(),
-            spec.name,
-            &logical,
-            &observed_at,
-            &batch,
-        )?;
-    }
-    set_str(entry, "kind", "classify");
-    set_str(entry, "last_full_refresh", &state::today_yyyymmdd());
-    set_str(entry, "pit_policy", "immutable_partition_snapshots");
-    set_bool(entry, "pit_bootstrapped", true);
-    set_str(entry, "last_observed_at", &observed_at);
-    Ok(())
-}
-
-fn migrate_partitioned(
-    cfg: &TushareConfig,
-    spec: &TableSpec,
-    entry: &mut serde_json::Map<String, Value>,
-) -> Result<()> {
-    let d = checked_join_component(&cfg.save_dir, "table", spec.name)?;
-    let mut shards: Vec<PathBuf> = std::fs::read_dir(&d)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().map(|x| x == "parquet").unwrap_or(false))
-                .collect()
-        })
-        .unwrap_or_default();
-    if shards.is_empty() {
-        tracing::info!("[{}] no shards, skip", spec.name);
-        return Ok(());
-    }
-    shards.sort();
-    let key = partition_key(spec.name).context("partition key pending (Phase 3), state only")?;
-    // Already migrated and verified -> skip (unless stale schema_hash base).
-    let hive_dir = checked_join_component(&cfg.hive_dir(), "table", spec.name)?;
-    if hive_dir.exists() {
-        let baseline_at = pit_observed_at();
-        archive_table_change_set(
-            &cfg.pit_dir(),
-            spec.name,
-            &hive_dir,
-            &hive_dir,
-            &baseline_at,
-        )?;
-    }
-    let partition_key_leaked = walkdir_parquet(&hive_dir)
-        .first()
-        .and_then(|path| read_schema(path).ok())
-        .is_some_and(|schema| schema.index_of(key).is_ok());
-    if hive_dir.exists()
-        && !partition_key_leaked
-        && partition_layout_is_canonical(&hive_dir, key)?
-        && let Ok(n) = count_rows_tree(&hive_dir)
-        && get_u64(entry, "rows_total") == Some(n)
-    {
-        let observed_at = pit_observed_at();
-        set_str(entry, "pit_policy", "immutable_partition_snapshots");
-        set_bool(entry, "pit_bootstrapped", true);
-        set_str(entry, "last_observed_at", &observed_at);
-        // Recompute even when the base label is already correct: older Rust
-        // builds serialized the signature as compact JSON, which never
-        // matched Python's json.dumps byte representation.
-        refresh_hash_from_parts(entry, &hive_dir, key)?;
-        tracing::info!("[{}] hive already migrated & verified, skip", spec.name);
-        return Ok(());
-    }
-    let unified = unify_shard_schema(&shards)?;
-    let file_schema = if unified.index_of(key).is_ok() {
-        Arc::new(Schema::new(
-            unified
-                .fields()
-                .iter()
-                .filter(|f| f.name() != key)
-                .cloned()
-                .collect::<Vec<_>>(),
-        ))
-    } else {
-        unified.clone()
-    };
-    let sig_hash = schema_hash_of(&file_schema);
-    let staging =
-        checked_join_component(&cfg.save_dir.join("_staging/migrate"), "table", spec.name)?;
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging)?;
-    }
-    let mut total_rows = 0u64;
-    let mut inst_stats: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for shard in &shards {
-        let shard_name = shard
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("checkpoint file name must be UTF-8")?;
-        validate_path_component("checkpoint file", shard_name)?;
-        let batch = read_parquet(shard)?;
-        total_rows += batch.num_rows() as u64;
-        let batch = normalize_to_schema(&batch, &unified)?;
-        let batch = normalize_partition_col(&batch, key)?;
-        if spec.kind == TableKind::Index
-            && let (Ok(Some(lo)), Ok(Some(hi))) = (
-                min_str_col(&batch, "trade_date"),
-                max_str_col(&batch, "trade_date"),
-            )
-        {
-            let stem = shard
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            validate_path_component("checkpoint unit", &stem)?;
-            inst_stats.insert(stem, (lo, hi));
-        }
-        for (value, idxs) in bucket_indices(&batch, key)? {
-            let part = strip_partition_key(&select_rows(&batch, &idxs)?, key)?;
-            let dir =
-                checked_join_component(&staging, "partition directory", &format!("{key}={value}"))?;
-            let stem = shard
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            validate_path_component("checkpoint unit", &stem)?;
-            let temporary_name = format!("{stem}-{}.parquet", std::process::id());
-            write_parquet(
-                &checked_join_component(&dir, "staging partition file", &temporary_name)?,
-                &part,
-            )?;
-        }
-    }
-    // Compact per partition: {value}.parquet (one file per partition).
-    let mut partitions = 0u64;
-    let mut max_date = String::new();
-    for part_dir in std::fs::read_dir(&staging)? {
-        let part_dir = part_dir?.path();
-        if !part_dir.is_dir() {
-            continue;
-        }
-        let value = part_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.split_once('=').map(|(_, v)| v.to_string()))
-            .unwrap_or_default();
-        let value = canonical_partition_value(key, &value)?;
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&part_dir)?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().map(|x| x == "parquet").unwrap_or(false))
-            .collect();
-        files.sort();
-        let batches: Vec<RecordBatch> = files
-            .iter()
-            .map(|f| read_parquet(f))
-            .collect::<Result<_>>()?;
-        let merged = concat_batches(&batches)?;
-        write_parquet(
-            &checked_join_component(&part_dir, "partition file", &format!("{value}.parquet"))?,
-            &merged,
-        )?;
-        for f in files {
-            let _ = std::fs::remove_file(f);
-        }
-        partitions += 1;
-        if value != EMPTY_PART
-            && value.len() == 8
-            && value.chars().all(|c| c.is_ascii_digit())
-            && value > max_date
-        {
-            max_date = value.clone();
-        }
-    }
-    // Fail-closed row-count check before touching the old hive.
-    let stage_rows = count_rows_tree(&staging)?;
-    if stage_rows != total_rows {
-        bail!(
-            "[{}] verify mismatch: staging={} source={}; old hive untouched, state NOT written",
-            spec.name,
-            stage_rows,
-            total_rows
-        );
-    }
-    let observed_at = pit_observed_at();
-    archive_table_change_set(&cfg.pit_dir(), spec.name, &hive_dir, &staging, &observed_at)?;
-    // Atomic swap; recovery artifacts stay outside the hive tree.
-    let hive_root = cfg.hive_dir();
-    std::fs::create_dir_all(&hive_root)?;
-    let old_dir = checked_join_component(
-        &cfg.save_dir.join("_staging/migrate"),
-        "migration backup",
-        &format!(".old-{}", spec.name),
-    )?;
-    atomic_swap_table(&staging, &hive_dir, &old_dir)?;
-    set_str(entry, "schema_hash", &sig_hash);
-    set_str(entry, "schema_hash_base", "part_file_schema");
-    set_u64(entry, "rows_total", total_rows);
-    set_u64(entry, "partitions_total", partitions);
-    set_str(entry, "pit_policy", "immutable_partition_snapshots");
-    set_bool(entry, "pit_bootstrapped", true);
-    set_str(entry, "last_observed_at", &observed_at);
-    if spec.kind == TableKind::Index {
-        set_str(entry, "kind", "index_date");
-        let insts = inst_stats
-            .iter()
-            .map(|(code, (lo, hi))| {
-                let mut m = serde_json::Map::new();
-                set_str(&mut m, "start", lo);
-                set_str(&mut m, "merged_until", hi);
-                set_str_list(&mut m, "empty_dates", &[]);
-                set_str_list(&mut m, "trusted_empty_dates", &[]);
-                (code.clone(), Value::Object(m))
-            })
-            .collect();
-        entry.insert("instances".to_string(), Value::Object(insts));
-        set_str(entry, "hive_partition_key", key);
-    } else if DATE_KIND_NAMES.contains(&spec.name) {
-        set_str(entry, "kind", "date");
-        set_str(
-            entry,
-            "start",
-            spec.start.unwrap_or(if spec.name == "report_rc" {
-                "20100101"
-            } else {
-                "19700101"
-            }),
-        );
-        set_str(entry, "end_date", spec.end.unwrap_or(""));
-        let daily_expected = spec.name != "hk_hold";
-        set_bool(entry, "daily_expected", daily_expected);
-        set_str(entry, "merged_until", max_date.as_str());
-        set_u64(entry, "lookback_days", 7);
-        set_str(entry, "hive_partition_key", key);
-        let trusted: Vec<String> = std::fs::read_dir(&d)
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().map(|x| x == "empty").unwrap_or(false))
-                    .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
-                    .filter(|s| s.len() == 8 && s.chars().all(|c| c.is_ascii_digit()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        set_str_list(entry, "trusted_empty_dates", &trusted);
-        set_str_list(entry, "empty_dates", &[]);
-        if spec.name == "hk_hold" {
-            set_str(entry, "last_disclosure_date", &max_date);
-        }
-    } else if spec.kind == TableKind::Stock {
-        set_str(entry, "refresh_strategy", "monthly_full");
-        set_str(entry, "last_full_refresh", &state::today_yyyymmdd());
-        set_str(entry, "hive_partition_key", key);
-    } else if spec.kind == TableKind::IndexWeight {
-        set_str(entry, "kind", "index_weight");
-        set_str(entry, "last_full_refresh", &state::today_yyyymmdd());
-        entry.insert("recent_refresh_until".to_string(), Value::Null);
-        set_str(entry, "hive_partition_key", key);
-    }
-    tracing::info!(
-        "[{}] hive {} partitions, {} rows -> {}",
-        spec.name,
-        partitions,
-        total_rows,
-        hive_dir.display()
-    );
-    Ok(())
-}
-
-fn refresh_hash_from_parts(
-    entry: &mut serde_json::Map<String, Value>,
-    hive_dir: &Path,
-    key: &str,
-) -> Result<()> {
-    let parts: Vec<PathBuf> = walkdir_parquet(hive_dir);
-    let sample = parts.first().context("no part files for hash refresh")?;
-    let sch = read_schema(sample)?;
-    let file_schema = if sch.index_of(key).is_ok() {
-        Arc::new(Schema::new(
-            sch.fields()
-                .iter()
-                .filter(|f| f.name() != key)
-                .cloned()
-                .collect::<Vec<_>>(),
-        ))
-    } else {
-        sch
-    };
-    set_str(entry, "schema_hash", &schema_hash_of(&file_schema));
-    set_str(entry, "schema_hash_base", "part_file_schema");
-    Ok(())
-}
-
-fn min_str_col(batch: &RecordBatch, col: &str) -> Result<Option<String>> {
-    let idx = batch.schema().index_of(col)?;
-    let arr = compute::cast(batch.column(idx).as_ref(), &DataType::Utf8)?;
-    let arr = arr
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .context("utf8 cast did not produce StringArray")?;
-    Ok((0..arr.len())
-        .filter(|i| !arr.is_null(*i))
-        .map(|i| arr.value(i))
-        .min()
-        .map(String::from))
-}
-
-fn max_str_col(batch: &RecordBatch, col: &str) -> Result<Option<String>> {
-    let idx = batch.schema().index_of(col)?;
-    let arr = compute::cast(batch.column(idx).as_ref(), &DataType::Utf8)?;
-    let arr = arr
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .context("utf8 cast did not produce StringArray")?;
-    Ok((0..arr.len())
-        .filter(|i| !arr.is_null(*i))
-        .map(|i| arr.value(i))
-        .max()
-        .map(String::from))
-}
-
 /// Min/max string column values (e.g., trade_date bounds for instances).
-pub fn col_min_max_str(batch: &RecordBatch, col: &str) -> Result<Option<(String, String)>> {
-    let lo = min_str_col(batch, col)?;
-    let hi = max_str_col(batch, col)?;
-    Ok(match (lo, hi) {
-        (Some(lo), Some(hi)) => Some((lo, hi)),
-        _ => None,
-    })
+pub(crate) fn col_min_max_str(batch: &RecordBatch, col: &str) -> Result<Option<(String, String)>> {
+    let idx = batch.schema().index_of(col)?;
+    let arr = compute::cast(batch.column(idx).as_ref(), &DataType::Utf8)?;
+    let arr = arr
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .context("utf8 cast did not produce StringArray")?;
+    let mut bounds: Option<(&str, &str)> = None;
+    for i in 0..arr.len() {
+        if arr.is_null(i) {
+            continue;
+        }
+        let v = arr.value(i);
+        bounds = Some(match bounds {
+            Some((lo, hi)) => (lo.min(v), hi.max(v)),
+            None => (v, v),
+        });
+    }
+    Ok(bounds.map(|(lo, hi)| (lo.to_string(), hi.to_string())))
 }
 
-/// Mechanical check: hive row count == state `rows_total`.
-pub fn verify_table(cfg: &TushareConfig, name: &str, state: &FetchState) -> Result<u64> {
-    let spec = lookup(name).context("unknown table")?;
-    let hive_dir = checked_join_component(&cfg.hive_dir(), "table", name)?;
-    if !hive_dir.exists() {
-        tracing::info!("[{}] no hive dir, verify skipped", name);
-        return Ok(0);
+// ---------------------------------------------------------------------------
+// Write-side `bak_basic` backup-listing publication (relocated from L1 legacy)
+// ---------------------------------------------------------------------------
+
+const BAK_BASIC_TABLE: &str = "bak_basic";
+const BAK_MAX_DATES: usize = 64;
+const BAK_MAX_VERSIONS: usize = 256;
+const BAK_WORKSPACE: usize = 512 * 1024 + (7000 + 5000) * 256;
+const BAK_PUBLISH_CAP: usize = 64 * 1024 * 1024;
+const BAK_MAX_PATH_BYTES: usize = 4096;
+
+fn check_bak_path_bound(path: &Path) -> Result<()> {
+    if path.as_os_str().len() > BAK_MAX_PATH_BYTES {
+        bail!("historical style listings: path exceeds {BAK_MAX_PATH_BYTES} bytes");
     }
-    let n = count_rows_tree(&hive_dir)?;
-    let entry = state.tables.get(name).cloned().unwrap_or_default();
-    let expect = get_u64(&entry, "rows_total");
-    let ok = expect == Some(n);
-    tracing::info!(
-        "[{}] verify hive rows={} state={:?} match={}",
-        name,
-        n,
-        expect,
-        ok
-    );
-    if !ok {
-        bail!("[{}] verify mismatch: hive={} state={:?}", name, n, expect);
+    Ok(())
+}
+
+fn check_bak_timestamp(value: &str) -> Result<()> {
+    let parsed = chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S%fZ")
+        .with_context(|| format!("historical style listings: invalid timestamp {value:?}"))?;
+    if parsed.format("%Y%m%dT%H%M%S%fZ").to_string() != value {
+        bail!("historical style listings: noncanonical observation timestamp");
     }
-    // Read-check: every part parses as parquet (read_parquet already did).
-    if spec.kind == TableKind::Full {
-        let _ = read_schema(&checked_full_product(&cfg.hive_dir(), name)?)?;
+    Ok(())
+}
+
+fn bak_read_dir_regular(path: &Path) -> Result<Option<std::fs::ReadDir>> {
+    check_bak_path_bound(path)?;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("historical style listings: {}", path.display())),
+        Ok(meta) if !meta.file_type().is_dir() => {
+            bail!("historical style listings: expected a regular directory")
+        }
+        Ok(_) => std::fs::read_dir(path)
+            .map(Some)
+            .with_context(|| format!("historical style listings: {}", path.display())),
     }
-    Ok(n)
+}
+
+fn bak_only_child(parent: &Path, expected: &str, is_dir: bool) -> Result<PathBuf> {
+    let mut entries = bak_read_dir_regular(parent)?
+        .context("historical style listings: missing PIT directory")?;
+    let entry = entries
+        .next()
+        .transpose()?
+        .context("historical style listings: incomplete PIT revision")?;
+    let kind = entry.file_type()?;
+    let kind_ok = if is_dir {
+        kind.is_dir()
+    } else {
+        kind.is_file()
+    };
+    if entry.file_name() != expected || !kind_ok || entries.next().transpose()?.is_some() {
+        bail!("historical style listings: unexpected or incomplete PIT layout");
+    }
+    let path = entry.path();
+    check_bak_path_bound(&path)?;
+    Ok(path)
+}
+
+fn bak_partitions(root: &Path, cap: usize) -> Result<Vec<String>> {
+    if cap < BAK_WORKSPACE {
+        bail!("historical style listings: metadata workspace exceeds grant");
+    }
+    let mut dates = Vec::new();
+    if let Some(entries) = bak_read_dir_regular(&root.join("pit").join(BAK_BASIC_TABLE))? {
+        for entry in entries {
+            if dates.len() == BAK_MAX_DATES {
+                bail!("historical style listings: more than {BAK_MAX_DATES} snapshot dates");
+            }
+            let entry = entry?;
+            check_bak_path_bound(&entry.path())?;
+            if !entry.file_type()?.is_dir() {
+                bail!("historical style listings: snapshot date is not a regular directory");
+            }
+            let name = entry.file_name();
+            let day = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("trade_date="))
+                .context("historical style listings: invalid snapshot partition")?;
+            validate_date_component("listing date", day)?;
+            dates.push(day.to_owned());
+        }
+    }
+    dates.sort();
+    Ok(dates)
+}
+
+fn bak_latest_revision(
+    root: &Path,
+    day: &str,
+    cutoff: &str,
+    cap: usize,
+) -> Result<(Option<(String, PathBuf)>, usize)> {
+    if cap < BAK_WORKSPACE {
+        bail!("historical style listings: metadata workspace exceeds grant");
+    }
+    validate_date_component("listing date", day)?;
+    check_bak_timestamp(cutoff)?;
+    let parent = root
+        .join("pit")
+        .join(BAK_BASIC_TABLE)
+        .join(format!("trade_date={day}"));
+    if bak_read_dir_regular(&parent)?.is_none() {
+        return Ok((None, 0));
+    }
+    let version_root = bak_only_child(&parent, &format!("_file={day}.parquet"), true)?;
+    let mut chosen: Option<(String, PathBuf)> = None;
+    let mut count = 0usize;
+    for entry in bak_read_dir_regular(&version_root)?
+        .context("historical style listings: missing version directory")?
+    {
+        if count == BAK_MAX_VERSIONS {
+            bail!("historical style listings: more than {BAK_MAX_VERSIONS} PIT revisions");
+        }
+        count += 1;
+        let entry = entry?;
+        check_bak_path_bound(&entry.path())?;
+        if !entry.file_type()?.is_dir() {
+            bail!("historical style listings: PIT revision is not a regular directory");
+        }
+        let name = entry.file_name();
+        let observed = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("observed_at="))
+            .context("historical style listings: invalid PIT revision name")?;
+        check_bak_timestamp(observed)?;
+        let file = bak_only_child(&entry.path(), "data.parquet", false)?;
+        if observed <= cutoff
+            && chosen
+                .as_ref()
+                .is_none_or(|(prior, _)| observed > prior.as_str())
+        {
+            chosen = Some((observed.to_owned(), file));
+        }
+    }
+    if count == 0 {
+        bail!("historical style listings: empty PIT revision directory");
+    }
+    Ok((chosen, count))
+}
+
+fn bak_cell_str(batch: &RecordBatch, name: &str, row: usize) -> Option<String> {
+    let array = batch.column_by_name(name)?;
+    if array.is_null(row) {
+        return None;
+    }
+    if let Some(a) = array.as_any().downcast_ref::<StringArray>() {
+        return Some(a.value(row).to_string());
+    }
+    if let Some(a) = array.as_any().downcast_ref::<LargeStringArray>() {
+        return Some(a.value(row).to_string());
+    }
+    None
+}
+
+fn validate_backup_listing_batch(batch: &RecordBatch, day: &str) -> Result<BTreeMap<String, i64>> {
+    validate_date_component("listing date", day)?;
+    if batch.num_rows() == 0 || batch.num_rows() >= 7000 {
+        bail!("historical style listings: empty or possibly truncated backup listing response");
+    }
+    let mut rows = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for row in 0..batch.num_rows() {
+        let symbol = bak_cell_str(batch, "ts_code", row)
+            .context("historical style listings: listing row lacks symbol")?;
+        if symbol.len() != 9
+            || !symbol.as_bytes()[..6].iter().all(u8::is_ascii_digit)
+            || ![".SH", ".SZ", ".BJ"].iter().any(|s| symbol.ends_with(s))
+        {
+            bail!("historical style listings: invalid listing symbol");
+        }
+        let observed = required_date_text(batch, "trade_date", row)
+            .map_err(|detail| anyhow::anyhow!("historical style listings: {detail}"))?;
+        if observed != day || !seen.insert(symbol.clone()) {
+            bail!(
+                "historical style listings: inconsistent snapshot date or duplicate listing symbol"
+            );
+        }
+        if bak_cell_str(batch, "list_date", row).as_deref() == Some("0") {
+            continue;
+        }
+        let listed = required_date_text(batch, "list_date", row)
+            .map_err(|detail| anyhow::anyhow!("historical style listings: {detail}"))?;
+        if listed.as_str() > day {
+            bail!("historical style listings: listing or snapshot date is inconsistent");
+        }
+        let listed_i64: i64 = listed
+            .parse()
+            .context("historical style listings: invalid listing date integer")?;
+        rows.insert(symbol, listed_i64);
+    }
+    Ok(rows)
+}
+
+fn read_bak_bounded(path: &Path, cap: usize, sink: &mut Sha256Sink) -> Result<RecordBatch> {
+    check_bak_path_bound(path)?;
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("historical style listings: {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("historical style listings: snapshot is not a regular file");
+    }
+    let grant = cap
+        .checked_sub(BAK_WORKSPACE)
+        .context("historical style listings: metadata exceeds grant")?;
+    if meta.len() > grant as u64 {
+        bail!("historical style listings: snapshot file exceeds grant");
+    }
+    let mut file = File::open(path)?;
+    let mut buf = [0u8; 65_536];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .context("historical style listings: file length overflow")?;
+        if total > grant as u64 {
+            bail!("historical style listings: snapshot file exceeded grant while reading");
+        }
+        sink.write_all(&buf[..n])?;
+    }
+    let metadata = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+    let rows = metadata.metadata().file_metadata().num_rows();
+    if !(1..7000).contains(&rows) {
+        bail!("historical style listings: snapshot row count outside 1..7000 before decode");
+    }
+    drop(metadata);
+    read_parquet(path)
+}
+
+/// Publish one validated `bak_basic` historical listing snapshot into Hive and PIT.
+pub(crate) fn publish_backup_listing(
+    root: &Path,
+    day: &str,
+    observed: &str,
+    batch: &RecordBatch,
+) -> Result<()> {
+    check_bak_timestamp(observed)?;
+    validate_backup_listing_batch(batch, day)?;
+    let dates = bak_partitions(root, BAK_PUBLISH_CAP)?;
+    if !dates.iter().any(|date| date == day) && dates.len() == BAK_MAX_DATES {
+        bail!("historical style listings: new snapshot would exceed {BAK_MAX_DATES} dates");
+    }
+    let (latest, count) =
+        bak_latest_revision(root, day, "99991231T235959999999999Z", BAK_PUBLISH_CAP)?;
+    let current = checked_partition_file(&root.join("hive"), BAK_BASIC_TABLE, "trade_date", day)?;
+    let logical = partition_logical_path("trade_date", day)?;
+    let mut sink = Sha256Sink::new();
+    let prior = latest
+        .as_ref()
+        .map(|(_, path)| read_bak_bounded(path, BAK_PUBLISH_CAP / 2, &mut sink))
+        .transpose()?;
+    if let Some(prior) = &prior {
+        validate_backup_listing_batch(prior, day)?;
+    }
+    if current.exists() {
+        let existing = read_bak_bounded(&current, BAK_PUBLISH_CAP / 2, &mut sink)?;
+        if prior.as_ref() != Some(&existing) {
+            bail!("historical style listings: current backup listing differs from latest PIT");
+        }
+    }
+    let _ = sink.finish();
+    if prior.as_ref() != Some(batch) {
+        if latest
+            .as_ref()
+            .is_some_and(|(at, _)| observed <= at.as_str())
+        {
+            bail!("historical style listings: changed observation timestamp must increase");
+        }
+        if count == BAK_MAX_VERSIONS {
+            bail!(
+                "historical style listings: new observation would exceed {BAK_MAX_VERSIONS} revisions"
+            );
+        }
+    }
+    publish_file_versioned(
+        &current,
+        &root.join("pit"),
+        BAK_BASIC_TABLE,
+        &logical,
+        observed,
+        batch,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alfars_data::storage::sources::tushare::hive::{
-        delete_file_versioned, partition_file, read_pit_as_of, validate_date_component,
+        delete_file_versioned, partition_file, read_pit_as_of,
     };
 
     fn pit_batch(value: i64) -> RecordBatch {
@@ -1414,9 +1195,6 @@ mod tests {
 
     #[test]
     fn tushare_date_partition_real_observation_contract() {
-        // Real retained stk_holdernumber observation from the 2026-08-20
-        // checkpoint corpus; this is the vendor literal that triggered
-        // Windows ERROR_INVALID_NAME during compaction.
         let observed = "2025-05-12 15:09:08";
         assert_eq!(
             canonical_partition_value("ann_date", observed).unwrap(),
@@ -1492,9 +1270,6 @@ mod tests {
             ("end_date".to_string(), DataType::Utf8),
             ("revenue".to_string(), DataType::Float64),
         ];
-        // Parity anchor with the retired Python prototype's `_schema_hash`
-        // semantics (69951d9:scripts/tushare_fetch.py):
-        // json.dumps(sig, ensure_ascii=False, sort_keys=True).
         assert_eq!(schema_hash(&fields), "b46d2ddfde2dbf05");
     }
 
@@ -1647,7 +1422,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            archive_table_change_set(&pit, "income", &current_root, &staging_root, observed_at,)
+            archive_table_change_set(&pit, "income", &current_root, &staging_root, observed_at)
                 .unwrap(),
             1
         );
@@ -1656,5 +1431,56 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(deleted.is_deleted);
+    }
+
+    #[test]
+    fn publish_backup_listing_enforces_schema_and_monotonic_timestamp_synthetic() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("trade_date", DataType::Utf8, false),
+            Field::new("ts_code", DataType::Utf8, false),
+            Field::new("name", DataType::Utf8, false),
+            Field::new("list_date", DataType::Utf8, false),
+        ]));
+        let batch_a = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["20180102", "20180102"])),
+                Arc::new(StringArray::from(vec!["000001.SZ", "603161.SH"])),
+                Arc::new(StringArray::from(vec!["SYNTH_A", "SYNTH_B"])),
+                Arc::new(StringArray::from(vec!["19910403", "0"])),
+            ],
+        )
+        .unwrap();
+        let batch_b = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["20180102"])),
+                Arc::new(StringArray::from(vec!["000001.SZ"])),
+                Arc::new(StringArray::from(vec!["SYNTH_A"])),
+                Arc::new(StringArray::from(vec!["19910403"])),
+            ],
+        )
+        .unwrap();
+
+        let t1 = "20261001T010000000000000Z";
+        let t2 = "20261002T010000000000000Z";
+        publish_backup_listing(dir.path(), "20180102", t1, &batch_a).unwrap();
+        // Unchanged content with earlier timestamp is idempotent.
+        publish_backup_listing(
+            dir.path(),
+            "20180102",
+            "20260930T010000000000000Z",
+            &batch_a,
+        )
+        .unwrap();
+        // Changed content with non-increasing timestamp fails closed.
+        assert!(publish_backup_listing(dir.path(), "20180102", t1, &batch_b).is_err());
+        // Changed content with strictly increasing timestamp succeeds.
+        publish_backup_listing(dir.path(), "20180102", t2, &batch_b).unwrap();
+        // Noncanonical timestamp rejected.
+        assert!(
+            publish_backup_listing(dir.path(), "20180102", "20261003T0100002Z", &batch_b).is_err()
+        );
     }
 }

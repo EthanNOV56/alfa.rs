@@ -15,6 +15,7 @@ const MAX_DATES: usize = 64;
 const MAX_VERSIONS: usize = 256;
 // Date/revision paths, strings, directory scratch and one decoded listing map.
 const WORKSPACE: usize = 512 * 1024 + (7000 + 5000) * 256;
+#[cfg(test)]
 const PUBLISH_CAP: usize = 64 * 1024 * 1024;
 
 fn invalid(detail: impl std::fmt::Display) -> DataError {
@@ -350,12 +351,8 @@ pub(crate) fn listing_workspace(
     Ok((retained, peak))
 }
 
-pub fn publish(
-    root: &Path,
-    day: &str,
-    observed: &str,
-    batch: &RecordBatch,
-) -> Result<(), DataError> {
+#[cfg(test)]
+fn publish(root: &Path, day: &str, observed: &str, batch: &RecordBatch) -> Result<(), DataError> {
     timestamp(observed)?;
     validate_batch(batch, day)?;
     let dates = partitions(root, PUBLISH_CAP)?;

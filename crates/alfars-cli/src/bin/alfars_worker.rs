@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
-use std::ffi::OsString;
-use std::path::PathBuf;
 use std::process::ExitCode;
+
+use alfars_cli::cluster::{
+    CliAction, parse_config_cli_args, run_worker, write_stderr_line, write_stdout_line,
+};
 
 const USAGE: &str = "usage: alfars-worker --config <absolute-worker.toml>\n\
 options:\n\
@@ -10,61 +12,25 @@ options:\n\
   -h, --help                        Print this help message and exit\n\
   -V, --version                     Print version information and exit";
 
-#[derive(Debug, PartialEq, Eq)]
-enum CliAction {
-    Help,
-    Version,
-    Run(PathBuf),
-}
-
-fn non_empty_path(raw: OsString) -> Result<PathBuf, String> {
-    if raw.is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
-        return Err("config path must not be empty".to_string());
-    }
-    Ok(PathBuf::from(raw))
-}
-
-fn parse_args<I>(args: I) -> Result<CliAction, String>
-where
-    I: IntoIterator<Item = OsString>,
-{
-    let mut iter = args.into_iter();
-    match (iter.next(), iter.next(), iter.next()) {
-        (Some(arg), None, None) if arg == "--help" || arg == "-h" => Ok(CliAction::Help),
-        (Some(arg), None, None) if arg == "--version" || arg == "-V" => Ok(CliAction::Version),
-        (Some(arg), None, None) => {
-            if let Some(raw) = arg.to_str().and_then(|s| s.strip_prefix("--config=")) {
-                non_empty_path(OsString::from(raw)).map(CliAction::Run)
-            } else {
-                Err(USAGE.to_string())
-            }
-        }
-        (Some(flag), Some(path), None) if flag == "--config" => {
-            non_empty_path(path).map(CliAction::Run)
-        }
-        _ => Err(USAGE.to_string()),
-    }
-}
-
 fn main() -> ExitCode {
-    match parse_args(std::env::args_os().skip(1)) {
+    match parse_config_cli_args(std::env::args_os().skip(1), USAGE) {
         Ok(CliAction::Help) => {
-            println!("{USAGE}");
+            let _ = write_stdout_line(USAGE);
             ExitCode::SUCCESS
         }
         Ok(CliAction::Version) => {
-            println!("alfars-worker {}", env!("CARGO_PKG_VERSION"));
+            let _ = write_stdout_line(&format!("alfars-worker {}", env!("CARGO_PKG_VERSION")));
             ExitCode::SUCCESS
         }
-        Ok(CliAction::Run(path)) => match alfars_distributed::run_research_worker(&path) {
+        Ok(CliAction::Run(path)) => match run_worker(&path) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("alfars-worker: {error}");
+                let _ = write_stderr_line(&format!("alfars-worker: {error}"));
                 ExitCode::FAILURE
             }
         },
         Err(error) => {
-            eprintln!("alfars-worker: {error}");
+            let _ = write_stderr_line(&format!("alfars-worker: {error}"));
             ExitCode::FAILURE
         }
     }
@@ -73,6 +39,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
@@ -80,23 +48,35 @@ mod tests {
 
     #[test]
     fn worker_cli_parses_help_version_and_config_forms() {
-        assert_eq!(parse_args(os(&["--help"])), Ok(CliAction::Help));
-        assert_eq!(parse_args(os(&["-h"])), Ok(CliAction::Help));
-        assert_eq!(parse_args(os(&["--version"])), Ok(CliAction::Version));
-        assert_eq!(parse_args(os(&["-V"])), Ok(CliAction::Version));
         assert_eq!(
-            parse_args(os(&["--config", "/tmp/worker.toml"])),
+            parse_config_cli_args(os(&["--help"]), USAGE),
+            Ok(CliAction::Help)
+        );
+        assert_eq!(
+            parse_config_cli_args(os(&["-h"]), USAGE),
+            Ok(CliAction::Help)
+        );
+        assert_eq!(
+            parse_config_cli_args(os(&["--version"]), USAGE),
+            Ok(CliAction::Version)
+        );
+        assert_eq!(
+            parse_config_cli_args(os(&["-V"]), USAGE),
+            Ok(CliAction::Version)
+        );
+        assert_eq!(
+            parse_config_cli_args(os(&["--config", "/tmp/worker.toml"]), USAGE),
             Ok(CliAction::Run(PathBuf::from("/tmp/worker.toml")))
         );
         assert_eq!(
-            parse_args(os(&["--config=/tmp/worker.toml"])),
+            parse_config_cli_args(os(&["--config=/tmp/worker.toml"]), USAGE),
             Ok(CliAction::Run(PathBuf::from("/tmp/worker.toml")))
         );
-        assert!(parse_args(os(&["--config", ""])).is_err());
-        assert!(parse_args(os(&["--config", "   "])).is_err());
-        assert!(parse_args(os(&["--config="])).is_err());
-        assert!(parse_args(os(&[])).is_err());
-        assert!(parse_args(os(&["--config=/tmp/a.toml", "extra"])).is_err());
-        assert!(parse_args(os(&["--unknown"])).is_err());
+        assert!(parse_config_cli_args(os(&["--config", ""]), USAGE).is_err());
+        assert!(parse_config_cli_args(os(&["--config", "   "]), USAGE).is_err());
+        assert!(parse_config_cli_args(os(&["--config="]), USAGE).is_err());
+        assert!(parse_config_cli_args(os(&[]), USAGE).is_err());
+        assert!(parse_config_cli_args(os(&["--config=/tmp/a.toml", "extra"]), USAGE).is_err());
+        assert!(parse_config_cli_args(os(&["--unknown"]), USAGE).is_err());
     }
 }

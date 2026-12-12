@@ -26,8 +26,8 @@ use alfars_persistence::PersistenceError;
 use alfars_persistence::atomic::{AtomicWriteOptions, write_with_atomic};
 use alfars_persistence::compress::{CompressionLevel, Lz4StreamEncoder};
 
-pub const RETRIES: usize = 3;
-pub const DEFAULT_SLEEP: f64 = 0.13;
+pub(crate) const RETRIES: usize = 3;
+pub(crate) const DEFAULT_SLEEP: f64 = 0.13;
 
 #[derive(Debug, Clone)]
 pub enum TushareError {
@@ -58,21 +58,21 @@ impl fmt::Display for TushareError {
 impl std::error::Error for TushareError {}
 
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct TableData {
-    pub fields: Vec<String>,
-    pub rows: Vec<Vec<Value>>,
+pub(crate) struct TableData {
+    pub(crate) fields: Vec<String>,
+    pub(crate) rows: Vec<Vec<Value>>,
 }
 
 impl TableData {
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.rows.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
 
-    pub fn dedup(self) -> TableData {
+    pub(crate) fn dedup(self) -> TableData {
         let mut seen = HashSet::new();
         let mut rows = Vec::with_capacity(self.rows.len());
         for r in self.rows {
@@ -86,7 +86,7 @@ impl TableData {
         }
     }
 
-    pub fn concat(frames: Vec<TableData>) -> TableData {
+    pub(crate) fn concat(frames: Vec<TableData>) -> TableData {
         let fields = frames.first().map(|f| f.fields.clone()).unwrap_or_default();
         let mut rows = Vec::new();
         for f in frames {
@@ -168,11 +168,11 @@ impl TushareClient {
         })
     }
 
-    pub fn set_min_interval(&self, secs: f64) {
+    pub(crate) fn set_min_interval(&self, secs: f64) {
         *lock_infallible(&self.min_interval) = secs;
     }
 
-    pub fn min_interval(&self) -> f64 {
+    pub(crate) fn min_interval(&self) -> f64 {
         *lock_infallible(&self.min_interval)
     }
 
@@ -188,14 +188,14 @@ impl TushareClient {
 
     /// Actual HTTP calls made (including retries) — quota accounting for
     /// report_rc must count retries.
-    pub fn real_calls(&self) -> u64 {
+    pub(crate) fn real_calls(&self) -> u64 {
         self.real_calls.load(Ordering::Relaxed)
     }
 
     /// Single call with rate limiting + retry/backoff. Never crashes a long
     /// run: the last attempt's error is returned to the caller, which logs
     /// it and moves on.
-    pub fn query(
+    pub(crate) fn query(
         &self,
         api: &str,
         params: Map<String, Value>,
@@ -354,7 +354,7 @@ impl TushareClient {
     /// Offset/limit pagination with duplicate-page guard (tushare silently
     /// ignores offset on some endpoints; a repeated first page must never be
     /// written as a complete result).
-    pub fn call(
+    pub(crate) fn call(
         &self,
         api: &str,
         params: Map<String, Value>,
@@ -386,12 +386,7 @@ impl TushareClient {
                     .map_err(|_| TushareError::Raw("fail_log lock poisoned".to_string()))?
                     .clone();
                 if let Some(log) = fail_log {
-                    let _ = alfars_data::legacy::research::lake_lock::log_fail(
-                        &log,
-                        api,
-                        &params_json,
-                        &err,
-                    );
+                    let _ = crate::ingest::tushare::state::log_fail(&log, api, &params_json, &err);
                 }
                 return Err(err);
             }
@@ -484,7 +479,7 @@ fn message_preview(message: &str, max_chars: usize) -> String {
 
 /// Backoff: minute-level frequency caps need the full minute window;
 /// anything else uses exponential backoff (review-004 §8.3).
-pub fn retry_wait(msg: &str, attempt: usize) -> f64 {
+pub(crate) fn retry_wait(msg: &str, attempt: usize) -> f64 {
     if msg.contains("频率") || msg.contains("超限") {
         61.0
     } else {

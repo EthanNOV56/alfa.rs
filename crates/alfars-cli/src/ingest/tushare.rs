@@ -1,16 +1,18 @@
 //! Tushare Pro write-side acquisition, archival, Hive migration, health check,
 //! and CLI logging (L4 `alfars-cli`).
 //!
-//! Coordinates with L1 `alfars_data::storage::sources::tushare` read-side Hive/PIT helpers and
-//! `FetchLock`/`FetchState` seams.
+//! Coordinates with clean L1 `alfars_data::storage::sources::tushare` read-side
+//! Hive/PIT helpers and read-only `FetchState` schemas.
 
 pub mod client;
 pub mod config;
 pub mod fetch;
 pub mod health;
-pub mod hive_write;
+pub(crate) mod hive_migrate;
+pub(crate) mod hive_write;
 pub mod logging;
-pub mod table;
+pub mod state;
+pub(crate) mod table;
 
 pub use client::{TushareClient, TushareError};
 pub use config::TushareConfig;

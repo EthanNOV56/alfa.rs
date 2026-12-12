@@ -32,7 +32,6 @@ use alfars_core::time::{DateRange, Timestamp, TradingDate, VisibilityCtx};
 
 use crate::{AssembledDataEnv, DataError, InstrumentId, Panel, Pool};
 
-pub use backup_listings::publish as publish_backup_listing;
 pub use daily_styles::{
     DailyStyleHistory, DailyStyleInput, DailyStyleObservations, DailyStyleProjection,
     DailyStyleSuspensions, ResearchBenchmarkDependencies,
@@ -50,7 +49,7 @@ pub use factor_state::{
     is_delisted_on,
 };
 pub use label_evidence::{FactorLabelEvidence, LabelCaliber, LabelMissingReason, LabelPanel};
-pub use lake_lock::{FetchLock, FetchLocks, FetchState, LegacyResearchTushareSourceExt};
+pub use lake_lock::{FetchLock, FetchState, LegacyResearchTushareSourceExt};
 pub use legacy_industry::{
     RETIRED_L2_CODES as LEGACY_RETIRED_L2_CODES, extend_codes as extend_legacy_industry_codes,
 };

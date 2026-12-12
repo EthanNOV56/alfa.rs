@@ -22,7 +22,7 @@ use alfars_cli::ingest::tushare::fetch::{
     RunOptions, refresh_backup_listing_date, refresh_index_weight_code, resolve_names, run_target,
 };
 use alfars_cli::ingest::tushare::health::run_health;
-use alfars_data::legacy::research::lake_lock::{FetchLocks, FetchState};
+use alfars_cli::ingest::tushare::state::{FetchLocks, FetchState, WritableFetchState};
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -223,9 +223,9 @@ fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let mut state = if sample.is_some() || raw_only {
-        FetchState::default()
+        WritableFetchState::default()
     } else {
-        FetchState::load(&cfg.state_path())?
+        WritableFetchState::load(&cfg.state_path())?
     };
     let opts = RunOptions {
         sample,

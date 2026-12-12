@@ -58,9 +58,8 @@ time = ["alfars-cli"]
 
 [architecture.legacy_quarantine]
 "alfars_contracts::legacy" = ["alfars-data", "alfars-executor", "alfars-portfolio"]
-"alfars_data::legacy::execution" = ["alfars-cli", "alfars-executor", "alfars-lab"]
+"alfars_data::legacy::execution" = ["alfars-executor", "alfars-lab"]
 "alfars_data::legacy::research" = [
-    "alfars-cli",
     "alfars-diag",
     "alfars-distributed",
     "alfars-executor",
@@ -111,9 +110,6 @@ time = ["alfars-cli"]
 ]
 "alfars_executor::legacy::portfolio_t4" = [
     "alfars-lab",
-]
-"alfars_executor::legacy::lob_experiment" = [
-    "alfars-cli",
 ]
 "alfars_diag::legacy::factor_evidence" = [
     "alfars-lab",

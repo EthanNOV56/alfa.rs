@@ -4,13 +4,12 @@
 
 use crate::ingest::tushare::config::TushareConfig;
 use crate::ingest::tushare::fetch::trade_dates_static;
-use crate::ingest::tushare::hive_write::{
-    FULL_DAILY, read_schema, schema_hash_of, walkdir_parquet,
-};
-use crate::ingest::tushare::table::{TABLES, TableKind, TableSpec};
-use alfars_data::legacy::research::lake_lock::{
+use crate::ingest::tushare::hive_write::{read_schema, schema_hash_of, walkdir_parquet};
+use crate::ingest::tushare::state::{
     self as state, FetchState, count_failures_24h_for, get_bool, get_str, get_str_list, get_u64,
+    instances,
 };
+use crate::ingest::tushare::table::{FullRefreshSchedule, TABLES, TableKind, TableSpec};
 use alfars_data::storage::sources::tushare::hive::{
     EMPTY_PART, canonical_partition_value, checked_join_component, checked_partition_exists,
     count_rows, full_product,
@@ -116,10 +115,9 @@ fn check_full(
         .unwrap_or(false);
     let last = state::norm_yyyymmdd(&get_str(entry, "last_refresh").unwrap_or_default());
     let today = state::today_yyyymmdd();
-    let fresh = if FULL_DAILY.contains(&spec.name) {
-        last == today
-    } else {
-        weekly_fresh(&last, &today)
+    let fresh = match spec.refresh_schedule {
+        Some(FullRefreshSchedule::Daily) => last == today,
+        Some(FullRefreshSchedule::Weekly) | None => weekly_fresh(&last, &today),
     };
     let ok = exists && rows_ok && schema_ok && fresh && failures_24h == 0;
     TableHealth {
@@ -249,7 +247,7 @@ fn check_index_date(
 ) -> Result<TableHealth> {
     let today = state::today_yyyymmdd();
     let key = "trade_date";
-    let insts = alfars_data::legacy::research::lake_lock::instances(entry);
+    let insts = instances(entry);
     let mut missing = Vec::new();
     let mut actual_last = String::new();
     let mut expected_last = String::new();

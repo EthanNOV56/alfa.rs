@@ -3,19 +3,7 @@
 use std::collections::BTreeSet;
 
 pub const REVISION: &str = "SW2014-retired-L2-index-member-inclusive-v2";
-pub const RETIRED_L2_CODES: [&str; 11] = [
-    "801031.SI",
-    "801052.SI",
-    "801061.SI",
-    "801062.SI",
-    "801071.SI",
-    "801091.SI",
-    "801121.SI",
-    "801122.SI",
-    "801201.SI",
-    "801221.SI",
-    "801224.SI",
-];
+pub use crate::storage::sources::tushare::state::RETIRED_SW2014_L2_CODES as RETIRED_L2_CODES;
 
 pub fn extend_codes(codes: &mut BTreeSet<String>) {
     codes.extend(RETIRED_L2_CODES.into_iter().map(str::to_owned));

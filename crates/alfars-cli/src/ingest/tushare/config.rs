@@ -51,11 +51,10 @@ struct RawPaths {
     save_dir: Option<String>,
 }
 
-pub const DEFAULT_ENDPOINT: &str = "http://api.tushare.pro";
+pub(crate) const DEFAULT_ENDPOINT: &str = "http://api.tushare.pro";
 
 /// Embedded template (single source of truth with `examples/configs/config.example.toml`).
-pub const EXAMPLE_CONFIG: &str =
-    include_str!("../../../../../examples/configs/config.example.toml");
+const EXAMPLE_CONFIG: &str = include_str!("../../../../../examples/configs/config.example.toml");
 
 /// User home directory: `$HOME` on Unix and Git Bash, `%USERPROFILE%` on
 /// native Windows shells (cmd/PowerShell do not set HOME); last resort "."
@@ -164,10 +163,6 @@ impl TushareConfig {
         self.save_dir.join("_report_rc_state.json")
     }
 
-    pub fn lock_path(&self) -> PathBuf {
-        self.save_dir.join("_fetch.lock")
-    }
-
     pub fn health_path(&self) -> PathBuf {
         self.save_dir.join("_health.json")
     }
@@ -198,7 +193,7 @@ pub fn init_config(dest: &Path) -> Result<PathBuf> {
 
 /// Token precedence: config file > `TUSHARE_API_KEY` env > project `.env`
 /// (line `TUSHARE_API_KEY=...`, quotes stripped). Never printed/logged.
-pub fn resolve_token(
+pub(crate) fn resolve_token(
     config_token: Option<String>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
     cwd: Option<&Path>,
