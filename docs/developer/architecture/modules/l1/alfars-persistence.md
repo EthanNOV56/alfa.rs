@@ -1,6 +1,6 @@
 # `alfars-persistence` Architecture
 
-> Layer: **L1 Control-Plane (`alfars-persistence`)** · Governing ADR: [ADR-009](../../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md) (Stages 1–4 Complete)
+> Layer: **L1 Control-Plane (`alfars-persistence` · 100% Legacy-Free)** · Governing ADRs: [ADR-009](../../../decisions/ADR-009-l1-control-plane-persistence-decomposition.md) (Stages 1–4 Complete), amended by [ADR-020](../../../decisions/ADR-020-l3-session-orchestrator-lab-decomposition.md) Stage 1a & [ADR-021](../../../decisions/ADR-021-l3-distributed-coordination-decomposition.md) Stage 1a (**1st 100% Legacy-Free L1 Crate**)
 > Scope: **Living architecture & boundaries** — see detailed contracts under [`specifications/l1/alfars-persistence/`](../../../specifications/l1/alfars-persistence/fs-and-compress.md) and algorithms under [`algorithms/l1/alfars-persistence/`](../../../algorithms/l1/alfars-persistence/secure-fs-and-atomic-durability.md).
 
 ## Purpose & Responsibility Boundaries
@@ -18,7 +18,7 @@
   - **Container, archive & columnar file formats (`zip`, `crc32fast`, `flate2`, `arrow`, `parquet`)** → `alfars-persistence` provides pure byte-level `lz4` compression only and remains strictly **container-format agnostic**. Stored-ZIP research bundle layouts belong in L3 `alfars-lab`, one-off lake migration archive unpacking belongs in L4 `alfars-cli`, and Parquet columnar encoding belongs in L1 `alfars-data`.
   - **GC retention policies** → reachability calculation, pinning, and retention windows belong in L3 (`alfars-warehouse`, `alfars-lab`); L1 provides physical reclamation mechanisms only (no standalone top-level `gc/` shell).
   - **Market Data-Plane columnar I/O, Parquet/Arrow scans, or frozen DataSpec disk caches** → owned by independent L1 sibling `alfars-data` (`io.rs`, `assemble.rs`, `clickhouse.rs`, `tushare/hive.rs`, `store.rs`); `alfars-data ⊥ alfars-persistence` is bidirectionally enforced.
-  - **Host hardware telemetry** → Windows hardware inventory via `winsafe` stays in L3 `alfars-distributed` (not persistence).
+  - **Distributed coordination transfer/authority protocols & worker provisioning** → owned by L3 `alfars-distributed` (`transfer.rs`, `worker.rs`) over clean L1 `blob` and `fs::{credential, windows}` (both `legacy::research_transfer` and `legacy::worker_protocol` were 100% deleted in [ADR-021](../../../decisions/ADR-021-l3-distributed-coordination-decomposition.md) Stage 1a, leaving `alfars-persistence` as sole workspace owner of `winsafe` and `zeroize`).
   - **Warehouse Parquet leaf readers & manifest protocols** → `parquet::ChunkReader` adapters and `FactorValueManifest` domain protocols belong in L3 `alfars-warehouse`.
   - **Unconsumed placeholder subsystems** → no standalone `gc/` domain and no speculative `cache/`, `chunk/`, `config/`, or `experiment/` domains.
 
@@ -70,28 +70,20 @@ flowchart TB
         wal --> comp
         wal --> err
     end
-
-    subgraph LEGACY["alfars-persistence::legacy (Policy-Quarantined · Allowlisted · Zero Core Back-Edges)"]
-        leg_rt["legacy::research_transfer (distributed · warehouse · audit)"]
-        leg_wp["legacy::worker_protocol (distributed)"]
-        leg_lc["legacy::lab_compat (lab · audit)"]
-    end
-
-    LEGACY --> CORE
 ```
 
 ```text
-crates/alfars-persistence/src/       # 20 files / 16,823 LOC (16 core / 14,082 LOC · 4 legacy / 2,741 LOC)
-├── lib.rs                           # `#![forbid(unsafe_code)]`, explicit exports (zero `pub use *`), zero `mod.rs`
-├── error.rs                         # [Leaf] Pure physical storage, OS FS & compression error taxonomy (zero `alfars-contracts`)
+crates/alfars-persistence/src/       # 16 core files / 14,123 LOC (11,286 prod / 2,837 test · 0 legacy files — 100% Legacy-Free!)
+├── lib.rs                           # `#![forbid(unsafe_code)]`, 7/7 `[strict_lint_ratchet]`, explicit exports (zero `pub use *`), zero `mod.rs`, zero `legacy/`
+├── error.rs                         # [Leaf] Pure physical storage, OS FS & compression error taxonomy (zero `alfars-contracts`; `TransferIntegrity`/`TransferLimit` deleted in ADR-021 Stage 1a)
 ├── fs.rs                            # [Base Support] Cross-platform OS secure filesystem primitives:
 ├── fs/                              #   `CorpusDirectory`, `sync_directory`, `rename_no_replace`
 │   ├── unix.rs                      #   `#[cfg(unix)]` (sole `rustix` file in crate): 6 pub types (`UnixDirectoryChain`, `UnixBoundLockFile`, `UnixStat`, `UnixFsStat`, `UnixOpenFlags`, `UnixLockMode`), 38 zero-leak `pub fn` (`*_fd`/`*_cstr`), crate-internal `UnixStableDirectory`
-│   ├── windows.rs                   #   `#[cfg(any(windows, test))]` (`cap-std`/`cap-fs-ext`/`winsafe`/`windows-permissions`/`zeroize`):
+│   ├── windows.rs                   #   `#[cfg(any(windows, test))]` (sole workspace `winsafe` + `windows-permissions` owner; `rand` dropped in ADR-021 Stage 1a):
 │   │                                #   NTFS volume checks, `WindowsStableDirectory`, `WindowsCacheContext`, CR-183a bounded exec paths, protected DACLs
 │   ├── windows/
 │   │   └── storage.rs               #   `WindowsStableFile`, verified atomic replace (`move_verified_file` / `execution_move_verified_file`), NTFS volume & `windows_wide_string_size_bytes`
-│   ├── credential.rs                #   Unified read-only secret credential open (`SecretBytes`, `CredentialReadPolicy`, `read_secret_bytes`)
+│   ├── credential.rs                #   Unified read-only secret credential open (`SecretBytes` [sole workspace `zeroize` owner], `CredentialReadPolicy`, `read_secret_bytes`)
 │   └── scratch.rs                   #   Path-hijack-resistant anonymous sandbox temp dirs (`ScratchDirectory`, zero direct `rustix::`)
 ├── compress.rs                      # [Base Support] Exclusive `lz4` byte-level primitives (`compress_block`, `decompress_block_exact`, `Lz4StreamEncoder`, `read_stream_bounded`; zero OS deps)
 ├── atomic.rs                        # [Composition] Atomic publication, locking & crash-residual temp cleanup:
@@ -102,12 +94,7 @@ crates/alfars-persistence/src/       # 20 files / 16,823 LOC (16 core / 14,082 L
 ├── checkpoint/
 │   ├── local.rs                     #   Linux durable `ALFARS-CKPT-V2` local checkpoint store (`ResearchLocalPersistenceStore`; routes 100% of syscalls through `fs::unix`, zero direct `rustix::`)
 │   └── local_unsupported.rs         #   Non-Linux fail-closed typed boundary
-├── wal.rs                           # [Engine] Append-only hash-chained byte-frame WAL (`WalStore`, `fsync`, crash tail recovery, replay)
-├── legacy.rs                        # [Quarantine] Policy-guarded sink; zero core back-edges; zero inherent core impls (24 protected types)
-└── legacy/
-    ├── research_transfer.rs         # Allowlist: `alfars-distributed`, `alfars-warehouse`, `alfars-audit` (thin wrapper delegating 100% of CAS to `crate::blob::BlobStore`)
-    ├── worker_protocol.rs           # Allowlist: `alfars-distributed`
-    └── lab_compat.rs                # Allowlist: `alfars-lab`, `alfars-audit`
+└── wal.rs                           # [Engine] Append-only hash-chained byte-frame WAL (`WalStore`, `fsync`, crash tail recovery, replay)
 ```
 
 ### Internal Acyclic Dependency Rules
@@ -122,9 +109,8 @@ crates/alfars-persistence/src/       # 20 files / 16,823 LOC (16 core / 14,082 L
   - `checkpoint` → `{atomic, fs, compress, error}` (memory-budgeted `Memory` / `LocalFile` atomic KV/snapshot store).
   - `wal` → `{atomic, fs, compress, error}` (append-only hash-chained byte-frame log with crash tail-truncation recovery and replay).
   - **`blob ⊥ checkpoint ⊥ wal`**: The three top-level durability engines are strictly orthogonal siblings and must **never** import one another.
-- **One-Way Legacy Isolation**:
-  - `legacy` → Core domains only. No module in `{error, fs, compress, atomic, blob, checkpoint, wal}` may import `crate::legacy::*`.
-  - `legacy/` modules are forbidden from writing inherent `impl` blocks for core types.
+- **100% Legacy-Free Core (Historic L1 Milestone)**:
+  - All three temporary `legacy/` submodules (`lab_compat`, `research_transfer`, `worker_protocol`) were permanently deleted across [ADR-020](../../../decisions/ADR-020-l3-session-orchestrator-lab-decomposition.md) Stage 1a and [ADR-021](../../../decisions/ADR-021-l3-distributed-coordination-decomposition.md) Stage 1a — making `alfars-persistence` the workspace's **first 100% legacy-free L1 crate** (**4th** 100% legacy-free L1–L3 crate overall).
 
 ## Domain Boundaries & Negative Rules
 
@@ -158,15 +144,15 @@ crates/alfars-persistence/src/       # 20 files / 16,823 LOC (16 core / 14,082 L
 - `alfars-persistence::compress` is the **sole workspace owner of `lz4`** (`lz4-sys` C-FFI), exposing safe block/bounded-decompress and streaming byte primitives so L2/L3/L4 crates never depend directly on compression crates.
 - `alfars-persistence` remains strictly **container-format agnostic** (zero `zip`, `crc32fast`, `flate2`, `arrow`, `parquet`): Stored-ZIP research bundle layouts remain in L3 `alfars-lab`, one-off lake migration archive unpacking remains in L4 `alfars-cli`, and Parquet columnar encoding remains in L1 `alfars-data`.
 
-## Policy-Quarantined `legacy/` Boundaries
+## Retired `legacy/` Quarantine (100% Deleted — Historic L1 Milestone)
 
-Misplaced upper-layer protocols that still have active external callers are isolated behind `tools/policy.toml` allowlists rather than polluting core domains:
+All three temporary ADR-009 `legacy/` submodules (`legacy.rs` + `legacy/{lab_compat, research_transfer, worker_protocol}.rs`) have been **100% deleted** along with their `tools/policy.toml` allowlists and `24`-type `legacy_forbid_inherent_impls` block (see historical tombstone record in [`specifications/l1/alfars-persistence/legacy.md`](../../../specifications/l1/alfars-persistence/legacy.md)):
 
-| Legacy Submodule | Policy Allowlist | Quarantined Responsibility | Exit Direction |
-|---|---|---|---|
-| `legacy::research_transfer` | `alfars-distributed`, `alfars-warehouse`, `alfars-audit` | `ResearchTransferMediaType`, `ResearchCoordinatorAuthorityId`, `ResearchCoordinatorJournalId`, `ResearchCoordinatorAuthorityBinding`, `ResearchCoordinatorAuthorityBindingInput`, and transfer protocol wrappers | Move DTOs & protocol wrappers to L3 `alfars-distributed` / `alfars-warehouse` over `blob` |
-| `legacy::worker_protocol` | `alfars-distributed` | `provision_worker_credential` (43-byte base64url + `"credential"` filename), `seal_worker_root`, `inspect_pe_shape` | Move worker provisioning & PE checks to L3 `alfars-distributed` over `fs::windows` + `fs::credential` |
-| `legacy::lab_compat` | `alfars-lab`, `alfars-audit` | Thin `exchange` prefix forwarding helpers + `AUDIT_PREFIX`, and read-only `event_log` (`EventLogStore::read` + `Offset`) | Retire directly in `alfars-lab` / `alfars-audit` once migrated onto `wal` |
+| Retired Submodule | Deletion Milestone | Resolution |
+|---|---|---|
+| `legacy::lab_compat` (`-134` LOC) | [ADR-017](../../../decisions/ADR-017-l3-governance-audit-plane-decomposition.md) / [ADR-020](../../../decisions/ADR-020-l3-session-orchestrator-lab-decomposition.md) Stage 1a | `alfars-audit` migrated onto core `wal::WalStore` & exited in ADR-017; `alfars-lab` inlined exchange prefixes over core `CheckpointStore` & deleted `legacy/lab_compat.rs` in ADR-020 Stage 1a. |
+| `legacy::research_transfer` (`-663` LOC) | [ADR-017](../../../decisions/ADR-017-l3-governance-audit-plane-decomposition.md) / [ADR-018](../../../decisions/ADR-018-l3-research-artifact-registry-warehouse-decomposition.md) / [ADR-021](../../../decisions/ADR-021-l3-distributed-coordination-decomposition.md) Stage 1a | `alfars-audit` & `alfars-warehouse` exited in ADR-017/018; ADR-021 Stage 1a promoted `ResearchCoordinatorAuthorityId`/`ResearchCoordinatorJournalId` to L0b `alfars-contracts::domain_ids::distributed`, absorbed thin `transfer.rs` over core `BlobStore` in `alfars-distributed`, and deleted `legacy/research_transfer.rs` + dead `PersistenceError::{TransferIntegrity, TransferLimit}`. |
+| `legacy::worker_protocol` (`-1,933` LOC) + `legacy.rs` (`-9` LOC) | [ADR-021](../../../decisions/ADR-021-l3-distributed-coordination-decomposition.md) Stage 1a | Deleted alongside dead `golden4_worker.rs`; dropped Windows `rand` (`6 → 5` Windows deps, `12` prod / `1` dev total) and narrowed/pruned ~37 Windows `pub(crate)` items in `fs/windows.rs`. |
 
 ## Cross-Workspace Absorption Map & L1 Sibling Preservation
 
@@ -194,8 +180,9 @@ Physical OS filesystem, byte-compression, atomic publication, and reclamation pr
 |---|---|---|
 | `lz4` (`lz4-sys`) | 2 upper-layer crates (`alfars-lab`, `alfars-cli`) | Strictly `["alfars-persistence"]` (**exclusive**) |
 | `rustix` | 8 crates (`persistence`, `data`, `expr`, `strat`, `mine`, `distributed`, `lab`, `warehouse`) | Strictly `["alfars-persistence", "alfars-data"]` (dropping to `["alfars-persistence"]` after `alfars-data::legacy` exits L1) |
-| `winsafe` | 3 crates (`persistence`, `warehouse`, `distributed`) | Strictly `["alfars-persistence", "alfars-distributed"]` (`distributed` host hardware telemetry only) |
-| `windows-permissions` | `alfars-persistence` (exclusive) | `alfars-persistence` (exclusive) |
+| `winsafe` | 3 crates (`persistence`, `warehouse`, `distributed`) | Strictly `["alfars-persistence"]` (**exclusive** — locked `2 → 1` in ADR-021 Stage 1a) |
+| `zeroize` | 3 crates (`persistence`, `mine`, `distributed`) | Strictly `["alfars-persistence"]` (**exclusive** — converged onto `fs::credential::SecretBytes`, locked `3 → 2` in ADR-019 and `2 → 1` in ADR-021 Stage 1a) |
+| `windows-permissions` | `alfars-persistence` (exclusive) | `alfars-persistence` (exclusive; Windows `rand` dropped in ADR-021 Stage 1a → `12 prod / 1 dev`) |
 | `alfars-contracts` in `alfars-persistence` | Coupled via 0-caller `ExecutionSnapshot` & `From<WarehouseIdError>` | **Removed** (L0a `alfars-core` sole workspace dep) |
 | Forbidden in `alfars-persistence` | Already absent | Permanently forbidden: `alfars-data`, `alfars-contracts`, `arrow`, `parquet`, `datafusion`, `tokio`, `zip`, `crc32fast`, `flate2` |
 
@@ -204,13 +191,13 @@ Physical OS filesystem, byte-compression, atomic publication, and reclamation pr
 | Category | Modules / Items | Action | Rationale |
 |---|---|---|---|
 | **Direct Delete** (0 external callers) | `artifact`, `cache`, `chunk`, `config`, fake `gc.rs` (185 LOC in-memory stub), `keys` (1,128 LOC total); `experiment.rs` (344 LOC, after direct-cutting `alfars-lab::code_git_hash` → `alfars_core::provenance::git_hash`); `checkpoint::{ConsumerOffset, BatchSnapshot, CacheInvalidation, BatchPublisher}`; `exchange::{ExecutionSnapshot, latest_staging_version}`; `event_log::{BackpressureMode, BackpressureDecl, append}`; 14 zombie `StoreState` fields & ~1,360 LOC `research_local` serialization | Delete directly | Zero external callers; removes pure in-memory prototypes and pre-release serialization dead weight without legacy baggage. |
-| **Quarantine (`legacy/`)** | `legacy::research_transfer`, `legacy::worker_protocol`, `legacy::lab_compat` | Quarantine + allowlist | Misplaced L3/domain protocols with active external callers; mechanically isolated via `tools/policy.toml` with zero core back-edges. |
+| **Quarantined & 100% Retired (`legacy/`)** | `legacy::lab_compat` (deleted ADR-020 Stage 1a), `legacy::research_transfer` & `legacy::worker_protocol` (deleted ADR-021 Stage 1a) | **100% Deleted** (`-2,813` LOC cumulative) | All external callers migrated to clean core `CheckpointStore`, `WalStore`, `BlobStore`, `fs::credential`, and `fs::windows`; `alfars-persistence` is now **100% legacy-free**. |
 | **Core L1 (`error` ← `{fs, compress}` ← `atomic` ← `{blob, checkpoint, wal}`)** | `error`, `fs` (`unix`, `windows`, `credential`, `scratch`), `compress` (exclusive `lz4`), `atomic` (`lock`, stale-temp cleanup), `blob` (+ physical Sweep), `checkpoint`, `wal` | Restructure into Rust 2024 DAG + build `compress`/WAL/sweep + absorb P0/P1 | Domain-neutral, container-format-agnostic, panic-safe Control-Plane durability and single authoritative home for workspace OS FS, byte-level `lz4`, atomic publication, reclamation, and WAL primitives. |
 
 ## Architectural Invariants
 
-- **Strict Acyclic Core & Sibling Orthogonality**: `error` ← `{fs, compress}` ← `atomic` ← `{blob, checkpoint, wal}` with `fs ⊥ compress`, `blob ⊥ checkpoint ⊥ wal`, zero `core → legacy/` back-edges, and zero edges between `alfars-data` and `alfars-persistence`.
-- **Heavy/C-FFI Encapsulation & Container Agnosticism**: `alfars-persistence::compress` exclusively owns `lz4` (`lz4-sys`) with bounded decompression protection; upper layers never depend directly on `lz4`, and L1 never imports container/columnar crates (`zip`, `crc32fast`, `flate2`, `arrow`, `parquet`).
+- **Strict Acyclic 100% Legacy-Free Core & Sibling Orthogonality**: `error` ← `{fs, compress}` ← `atomic` ← `{blob, checkpoint, wal}` with `fs ⊥ compress`, `blob ⊥ checkpoint ⊥ wal`, **zero `legacy/` module**, and zero edges between `alfars-data` and `alfars-persistence`.
+- **Heavy/C-FFI Encapsulation & Container Agnosticism**: `alfars-persistence` exclusively owns `lz4` (`lz4-sys`), `winsafe`, `zeroize`, and `windows-permissions`; upper layers never depend directly on those crates, and L1 never imports container/columnar crates (`zip`, `crc32fast`, `flate2`, `arrow`, `parquet`).
 - **Policy vs. Mechanism Separation**: L1 executes physical stale-temp cleanup, CAS sweeping, and opaque-byte persistence only; retention policies belong exclusively in L3.
 - **Zero Unconsumed Placeholder Domains**: No standalone `gc/` shell and no speculative `cache/`, `chunk/`, `config/`, or `experiment/` modules; `compress` and `wal` ship with verified L3/L4 consumers.
 - **L0a-Only Domain Neutrality**: Core domains contain zero financial DTOs (`alfars-contracts`), zero L3 business vocabularies, and zero hardcoded upper-layer crate names in error formatting.

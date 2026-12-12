@@ -2,16 +2,22 @@ use std::path::PathBuf;
 
 use pyo3::exceptions::{PyFileNotFoundError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyString};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyList, PyString};
 
 use alfars_audit::{
     AUDIT_WAL_FORMAT_VERSION, AuditEngine, AuditError, AuditQuery, AuditWalConfig,
     DEFAULT_AUDIT_MAX_FILE_BYTES, DEFAULT_AUDIT_MAX_FRAME_BYTES, DEFAULT_AUDIT_MAX_JSON_DEPTH,
-    PlanTargetRef, SignerHandle, reconcile_plan_fills as audit_reconcile_plan_fills,
+    PlanTargetRef, SignedAuditEvent, SignerHandle,
+    reconcile_plan_fills as audit_reconcile_plan_fills,
 };
+use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
 use alfars_contracts::trading::exec::{Fill, FillStatus, OrderId, PartialReason, RejectReason};
+use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
 use alfars_core::ids::{InstrumentId, Sha256Hex};
 use alfars_core::time::{FrozenClock, Timestamp};
+use alfars_distributed::coordination_audit::{
+    ResearchCoordinationAuditKind, replay_research_coordination,
+};
 use alfars_persistence::PersistenceError;
 use alfars_persistence::wal::{WalConfig, WalOpenMode, WalSyncPolicy};
 
@@ -365,5 +371,149 @@ pub fn verify_audit_wal<'py>(
     out.set_item("first_event_at", first_event_at)?;
     out.set_item("last_event_at", last_event_at)?;
     out.set_item("query_at", query_res.query_at.0)?;
+    Ok(out)
+}
+
+const MAX_REPLAY_COORDINATION_AUDIT_BYTES: i64 = 67_108_864;
+
+fn strict_replay_max_bytes_arg(obj: &Bound<'_, PyAny>) -> PyResult<i64> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyValueError::new_err(format!(
+            "max_bytes must be an integer in 1..={MAX_REPLAY_COORDINATION_AUDIT_BYTES}, not bool"
+        )));
+    }
+    obj.extract::<i64>().map_err(|_| {
+        PyValueError::new_err(format!(
+            "max_bytes must be an integer in 1..={MAX_REPLAY_COORDINATION_AUDIT_BYTES}"
+        ))
+    })
+}
+
+const fn coordination_audit_kind_as_str(kind: ResearchCoordinationAuditKind) -> &'static str {
+    match kind {
+        ResearchCoordinationAuditKind::AuthorityOpened => "AuthorityOpened",
+        ResearchCoordinationAuditKind::AuthorityRejected => "AuthorityRejected",
+        ResearchCoordinationAuditKind::WaveTransition => "WaveTransition",
+        ResearchCoordinationAuditKind::WorkerRegistered => "WorkerRegistered",
+        ResearchCoordinationAuditKind::WorkerDraining => "WorkerDraining",
+        ResearchCoordinationAuditKind::WorkerOffline => "WorkerOffline",
+        ResearchCoordinationAuditKind::LeaseGranted => "LeaseGranted",
+        ResearchCoordinationAuditKind::LeaseRenewed => "LeaseRenewed",
+        ResearchCoordinationAuditKind::LeaseExpired => "LeaseExpired",
+        ResearchCoordinationAuditKind::LeaseReassigned => "LeaseReassigned",
+        ResearchCoordinationAuditKind::CheckpointCommitted => "CheckpointCommitted",
+        ResearchCoordinationAuditKind::ResultCommitted => "ResultCommitted",
+        ResearchCoordinationAuditKind::ResultReplay => "ResultReplay",
+        ResearchCoordinationAuditKind::ResultNondeterministic => "ResultNondeterministic",
+        ResearchCoordinationAuditKind::ResultInvalid => "ResultInvalid",
+        ResearchCoordinationAuditKind::AdmissionCommitted => "AdmissionCommitted",
+    }
+}
+
+/// Deterministically replay and validate a signed distributed coordination audit chain.
+///
+/// Each entry in ``events`` must follow the ``SignedAuditEvent`` schema
+/// (``event_id``, ``kind``, ``at``, ``actor``, ``payload``, ``signature``, ``prev``).
+/// Non-coordination events are chain-checked and skipped; coordination events
+/// are validated fail-closed for canonical JSON, single authority, monotonic
+/// ``coordinator_generation``, sorted deduplicated ``owner_ids``, per-kind
+/// exact field shapes, and unique transition tuples.
+#[pyfunction]
+#[pyo3(signature = (events, *, max_bytes = 16_777_216))]
+pub fn replay_coordination_audit<'py>(
+    py: Python<'py>,
+    events: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = strict_replay_max_bytes_arg)] max_bytes: i64,
+) -> PyResult<Bound<'py, PyList>> {
+    if events.is_instance_of::<PyString>()
+        || events.is_instance_of::<PyBytes>()
+        || events.is_instance_of::<PyByteArray>()
+        || events.is_instance_of::<PyDict>()
+        || (events.hasattr("keys")? && events.hasattr("__getitem__")?)
+    {
+        return Err(PyTypeError::new_err(
+            "events must be a sequence of SignedAuditEvent mappings",
+        ));
+    }
+    if !(1..=MAX_REPLAY_COORDINATION_AUDIT_BYTES).contains(&max_bytes) {
+        return Err(PyValueError::new_err(format!(
+            "max_bytes must be in 1..={MAX_REPLAY_COORDINATION_AUDIT_BYTES} (got {max_bytes})"
+        )));
+    }
+    let max_bytes_usize = usize::try_from(max_bytes)
+        .map_err(|_| PyValueError::new_err(format!("max_bytes out of range (got {max_bytes})")))?;
+
+    let iter = events.try_iter().map_err(|_| {
+        PyTypeError::new_err("events must be a sequence of SignedAuditEvent mappings")
+    })?;
+    let normalized = PyList::empty(py);
+    let dict_ctor = py.import("builtins")?.getattr("dict")?;
+    for item in iter {
+        let entry = item?;
+        if entry.is_instance_of::<PyDict>() {
+            normalized.append(entry)?;
+        } else if !entry.is_instance_of::<PyString>()
+            && !entry.is_instance_of::<PyBytes>()
+            && !entry.is_instance_of::<PyByteArray>()
+            && entry.hasattr("keys")?
+            && entry.hasattr("__getitem__")?
+        {
+            normalized.append(dict_ctor.call1((entry,))?)?;
+        } else {
+            return Err(PyTypeError::new_err(
+                "events entries must be SignedAuditEvent mappings",
+            ));
+        }
+    }
+
+    let json_mod = py.import("json")?;
+    let dumps_kwargs = PyDict::new(py);
+    dumps_kwargs.set_item("allow_nan", false)?;
+    dumps_kwargs.set_item("separators", (",", ":"))?;
+    let encoded: String = json_mod
+        .call_method("dumps", (&normalized,), Some(&dumps_kwargs))
+        .map_err(|err| PyValueError::new_err(format!("events JSON serialization failed: {err}")))?
+        .extract()?;
+
+    if encoded.len() > max_bytes_usize {
+        return Err(PyValueError::new_err(format!(
+            "encoded events size ({} bytes) exceeds max_bytes ({max_bytes_usize})",
+            encoded.len()
+        )));
+    }
+
+    let signed_events: Vec<SignedAuditEvent> =
+        deserialize_json_bounded(encoded.as_bytes(), JsonLimits::new(max_bytes_usize, 128))
+            .map_err(|err| {
+                PyValueError::new_err(format!("invalid SignedAuditEvent payload: {err}"))
+            })?;
+
+    let replayed = replay_research_coordination(&signed_events).map_err(|err| match err {
+        AuditError::ValidationFailed => {
+            AlfarsError::new_err("distributed coordination audit replay validation failed")
+        }
+        AuditError::Internal(msg) => AlfarsError::new_err(msg),
+        other => AlfarsError::new_err(other.to_string()),
+    })?;
+
+    let out = PyList::empty(py);
+    for entry in replayed {
+        let row = PyDict::new(py);
+        row.set_item("format_version", entry.format_version)?;
+        row.set_item("kind", coordination_audit_kind_as_str(entry.kind))?;
+        row.set_item("authority_id", entry.authority_id.as_str())?;
+        row.set_item("coordinator_generation", entry.coordinator_generation)?;
+        row.set_item("wave_id", entry.wave_id.as_ref().map(|v| v.as_str()))?;
+        row.set_item("worker_id", entry.worker_id.as_ref().map(|v| v.as_str()))?;
+        row.set_item("session_id", entry.session_id.as_ref().map(|v| v.as_str()))?;
+        row.set_item("task_id", entry.task_id.as_ref().map(|v| v.as_str()))?;
+        row.set_item("fencing_epoch", entry.fencing_epoch)?;
+        row.set_item("owner_ids", entry.owner_ids)?;
+        row.set_item(
+            "error",
+            entry.error.map(DistributedResearchErrorCode::as_str),
+        )?;
+        out.append(row)?;
+    }
     Ok(out)
 }

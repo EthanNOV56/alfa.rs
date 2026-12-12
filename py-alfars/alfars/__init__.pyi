@@ -1399,7 +1399,32 @@ class MiningWave:
     @property
     def directed_candidate_count(self) -> int: ...
     @property
-    def terminal_error(self) -> str | None: ...
+    def terminal_error(
+        self,
+    ) -> (
+        Literal[
+            "invalid_request",
+            "unsupported_version",
+            "unsupported_capability",
+            "authentication_failed",
+            "scope_mismatch",
+            "not_found",
+            "integrity",
+            "resource_limit",
+            "authority_busy",
+            "authority_binding_mismatch",
+            "coordinator_unavailable",
+            "lease_expired",
+            "stale_session",
+            "stale_generation",
+            "stale_fence",
+            "invalid_result",
+            "nondeterministic_result",
+            "conflict",
+            "internal",
+        ]
+        | None
+    ): ...
     @property
     def warehouse_batch_id(self) -> str | None: ...
     @property
@@ -1420,7 +1445,7 @@ class ResearchWorkerSession:
     @property
     def coordinator_generation(self) -> int: ...
     @property
-    def state(self) -> str: ...
+    def state(self) -> Literal["active", "draining", "offline"]: ...
     @property
     def code_git_hash(self) -> str: ...
     @property
@@ -1432,15 +1457,15 @@ class ResearchWorkerSession:
     @property
     def binary_sha256(self) -> str: ...
     @property
-    def operating_system(self) -> str: ...
+    def operating_system(self) -> Literal["linux", "windows"]: ...
     @property
-    def architecture(self) -> str: ...
+    def architecture(self) -> Literal["x86_64"]: ...
     @property
     def pointer_width(self) -> int: ...
     @property
-    def compute(self) -> str: ...
+    def compute(self) -> Literal["cpu"]: ...
     @property
-    def capabilities(self) -> list[str]: ...
+    def capabilities(self) -> list[Literal["cpu_mine_data_cache_v1"]]: ...
     @property
     def registered_at(self) -> datetime: ...
 
@@ -1453,7 +1478,7 @@ class ResearchWorkerDrainReceipt:
     @property
     def session_id(self) -> str: ...
     @property
-    def state(self) -> str: ...
+    def state(self) -> Literal["active", "draining", "offline"]: ...
     @property
     def active_task_count(self) -> int: ...
     @property
@@ -6066,6 +6091,21 @@ def verify_audit_wal(
     torn tail, or logical chain discontinuity.
     """
 
+def replay_coordination_audit(
+    events: Sequence[Mapping[str, object]],
+    *,
+    max_bytes: int = 16_777_216,
+) -> list[dict[str, object]]:
+    """Deterministically replay and validate a signed distributed coordination audit chain.
+
+    Each entry in ``events`` must follow the ``SignedAuditEvent`` schema
+    (``event_id``, ``kind``, ``at``, ``actor``, ``payload``, ``signature``, ``prev``).
+    Non-coordination events are chain-checked and skipped; coordination events
+    are validated fail-closed for canonical JSON, single authority, monotonic
+    ``coordinator_generation``, sorted deduplicated ``owner_ids``, per-kind
+    exact field shapes, and unique transition tuples.
+    """
+
 def verify_artifact_closure(
     closure: str | bytes | Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -6326,6 +6366,7 @@ __all__ = [
     "plan_portfolio_rebalance",
     "promote_warehouse_closure",
     "reconcile_plan_fills",
+    "replay_coordination_audit",
     "run_gp_mine",
     "simulate_nav_backtest",
     "solve_kkt",

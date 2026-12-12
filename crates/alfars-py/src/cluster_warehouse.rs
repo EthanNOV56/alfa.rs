@@ -149,6 +149,7 @@ pub struct PyDistributedTaskLimits {
 
 #[pymethods]
 impl PyDistributedTaskLimits {
+    /// Construct validated v1 resource ceilings for distributed research waves and workers.
     #[new]
     #[allow(
         clippy::too_many_arguments,
@@ -269,6 +270,7 @@ pub struct PyMiningWaveSpec {
 
 #[pymethods]
 impl PyMiningWaveSpec {
+    /// Construct a validated, content-addressed distributed mining wave specification from raw SHA-256 IDs.
     #[new]
     fn new(
         research_namespace: String,
@@ -581,6 +583,7 @@ impl PyResearchWorkerDrainReceipt {
 
 #[pymethods]
 impl PyFactorResearch {
+    /// Return the factor library catalog metadata, optionally filtered by ``readiness``.
     #[pyo3(signature = (*, readiness=None))]
     pub(crate) fn catalog(&self, py: Python<'_>, readiness: Option<&str>) -> PyResult<Py<PyAny>> {
         let catalog = checked_lab(&self.lab)?
@@ -589,6 +592,7 @@ impl PyFactorResearch {
         serde_to_py_dict(py, &catalog)
     }
 
+    /// Fetch the full canonical definition record for library factor ``id``.
     pub(crate) fn definition(&self, py: Python<'_>, id: &str) -> PyResult<Py<PyAny>> {
         let definition = checked_lab(&self.lab)?
             .factor_definition(id)
@@ -596,6 +600,7 @@ impl PyFactorResearch {
         serde_to_py_dict(py, &definition)
     }
 
+    /// Materialize a governed ``FactorCandidate`` from library factor ``id``, ``universe``, and ``direction``.
     #[pyo3(signature = (id, *, universe, direction))]
     pub(crate) fn candidate(
         &self,
@@ -623,6 +628,7 @@ impl PyFactorResearch {
         })
     }
 
+    /// Plan a chunked factor library onboarding run with explicit allocation and evaluation policy.
     #[pyo3(signature = (ids=None, *, chunk_size=1, max_allocation_bytes=4_294_967_296, evaluation="daily_library", share_exchange_catalog=None))]
     pub(crate) fn plan_onboarding(
         &self,
@@ -654,6 +660,7 @@ impl PyFactorResearch {
         serde_to_py_dict(py, &plan)
     }
 
+    /// Update chunk size and allocation ceiling on an existing onboarding plan.
     #[pyo3(signature = (plan_id, *, chunk_size, max_allocation_bytes))]
     pub(crate) fn revise_onboarding_resources(
         &self,
@@ -668,6 +675,7 @@ impl PyFactorResearch {
         serde_to_py_dict(py, &plan)
     }
 
+    /// Repair declaration metadata for onboarding plan ``plan_id``.
     pub(crate) fn repair_onboarding_declaration(
         &self,
         py: Python<'_>,
@@ -679,6 +687,7 @@ impl PyFactorResearch {
         serde_to_py_dict(py, &plan)
     }
 
+    /// Repair failed or incomplete execution state for onboarding plan ``plan_id``.
     pub(crate) fn repair_onboarding_execution(
         &self,
         py: Python<'_>,
@@ -690,6 +699,7 @@ impl PyFactorResearch {
         serde_to_py_dict(py, &plan)
     }
 
+    /// Execute onboarding plan ``plan_id`` and return the updated onboarding status record.
     pub(crate) fn onboard(&self, py: Python<'_>, plan_id: &str) -> PyResult<Py<PyAny>> {
         let status = checked_lab(&self.lab)?
             .onboard_factors(plan_id)
@@ -697,6 +707,7 @@ impl PyFactorResearch {
         serde_to_py_dict(py, &status)
     }
 
+    /// Query current progress and completion status for onboarding plan ``plan_id``.
     pub(crate) fn onboarding_status(&self, py: Python<'_>, plan_id: &str) -> PyResult<Py<PyAny>> {
         let status = checked_lab(&self.lab)?
             .factor_onboarding_status(plan_id)
@@ -704,12 +715,14 @@ impl PyFactorResearch {
         serde_to_py_dict(py, &status)
     }
 
+    /// Return the frozen ``FactorResearchProfile`` bound to the active lab session.
     pub(crate) fn profile(&self) -> PyResult<PyFactorResearchProfile> {
         let lab = checked_lab(&self.lab)?;
         let inner = lab.factor_research_profile().map_err(lab_err)?;
         Ok(PyFactorResearchProfile { inner })
     }
 
+    /// Reserve a candidate factor identity in the warehouse and return its ``FactorReservation``.
     pub(crate) fn reserve(&self, candidate: PyFactorCandidate) -> PyResult<PyFactorReservation> {
         let config = PyFactorReserveConfig::new(candidate);
         let spec = config.to_spec()?;
@@ -729,6 +742,7 @@ impl PyFactorResearch {
         }
     }
 
+    /// Evaluate a governed cohort of factor candidates under the active research profile.
     #[pyo3(signature = (candidates, *, fdr_alpha=None, reason=None))]
     pub(crate) fn test_batch(
         &self,
@@ -763,6 +777,7 @@ impl PyFactorResearch {
         }
     }
 
+    /// Submit an audited hypothesis-family policy revision for ``family_id``.
     #[pyo3(signature = (
         family_id,
         *,
@@ -826,6 +841,7 @@ impl PyFactorResearch {
         }
     }
 
+    /// Retrieve the current ``FactorWarehouseRecord`` for ``release_id``.
     pub(crate) fn get(&self, release_id: String) -> PyResult<PyFactorWarehouseRecord> {
         let release_id = alfars_contracts::domain_ids::expr::FactorReleaseId::parse(release_id)
             .map_err(|error| PyValueError::new_err(format!("invalid release_id: {error:?}")))?;
@@ -835,6 +851,7 @@ impl PyFactorResearch {
         })
     }
 
+    /// Fetch paginated decision-event history for ``release_id``.
     #[pyo3(signature = (release_id, after_event_id=None, limit=100))]
     pub(crate) fn history(
         &self,
@@ -856,6 +873,7 @@ impl PyFactorResearch {
         })
     }
 
+    /// List candidate aliases associated with ``release_id``.
     #[pyo3(signature = (release_id, after_candidate_id=None, limit=100))]
     pub(crate) fn aliases(
         &self,
@@ -885,6 +903,7 @@ impl PyFactorResearch {
             .collect())
     }
 
+    /// Query paginated warehouse factor records filtered by lifecycle, freshness, family, and tags.
     #[pyo3(signature = (
         status="registered",
         freshness="valid",

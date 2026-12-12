@@ -292,6 +292,7 @@ impl PyLab {
         Ok(PyBundleNS { lab: py_lab })
     }
 
+    /// Single-authority distributed discovery control namespace (`ClusterNS`).
     #[getter]
     fn cluster(slf: PyRef<'_, Self>, py: Python<'_>) -> PyResult<PyClusterNS> {
         drop(checked_lab(&slf.inner)?);

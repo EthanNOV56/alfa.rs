@@ -97,6 +97,7 @@ jobs:
             tests/test_dataspec_pit_joins.py \
             tests/test_declarative_factor_warehouse.py \
             tests/test_diag_core.py \
+            tests/test_distributed_core.py \
             tests/test_executor_core.py \
             tests/test_factor_board_server.py \
             tests/test_intraday_bar_and_futures_contracts.py \
