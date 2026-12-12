@@ -348,6 +348,43 @@ def test_akshare_benchmark_index_and_industry_asof_causal_joins(tmp_path: Path) 
         assert audit.passed, audit.per_date
         assert audit.max_abs_diff == 0.0
 
+    # Verify explicit `benchmark_lag=1` shifts benchmark alignment causally by 1 calendar day
+    spec_lag = lake.data_spec(
+        "stock",
+        benchmark_index="000300.SH",
+        benchmark_lag=1,
+        symbols=stocks,
+    )
+    with al.AlfarsLab.from_data_spec(
+        spec_lag,
+        cutoff=dates[-1],
+        warmup_start=dates[0],
+        data_range=(dates[0], dates[-1]),
+    ) as lab_lag:
+        raw_lag = lab_lag.factor.eval_many_raw(
+            {"bench_open": "benchmark_open", "bench_close": "benchmark_close"}
+        )
+        assert raw_lag["failed"] == 0, raw_lag["failures"]
+        bo_lag = raw_lag["values"]["bench_open"]
+        bc_lag = raw_lag["values"]["bench_close"]
+        # Day 0 has no prior trading day <= dates[0] - 1d -> NaN
+        assert np.all(np.isnan(bo_lag[0, :]))
+        assert np.all(np.isnan(bc_lag[0, :]))
+        # Day t >= 1 sees the prior trading day's 000300.SH bar
+        for t in range(1, len(dates)):
+            expected_open = 3500.0 + 5.0 * (t - 1)
+            expected_close = expected_open + 12.0
+            np.testing.assert_allclose(bo_lag[t, :], expected_open, rtol=0.0, atol=1e-9)
+            np.testing.assert_allclose(bc_lag[t, :], expected_close, rtol=0.0, atol=1e-9)
+
+        pipe_lag = al.Pipeline(
+            factors={"rel_strength_lag": "div(close, benchmark_close)"},
+            optimizer=al.BookSpec(solver="kkt", max_weight=0.5),
+        )
+        audit_lag = lab_lag.audit_truncation(pipe_lag, trunc_dates=[dates[15], dates[25]], tol=0.0)
+        assert audit_lag.passed, audit_lag.per_date
+        assert audit_lag.max_abs_diff == 0.0
+
 
 def test_akshare_from_config_valuations_same_date_only_and_etf_index_products(
     tmp_path: Path,
@@ -415,6 +452,10 @@ def test_akshare_lake_validation_and_code_normalization(tmp_path: Path) -> None:
         lake.data_spec("calendar")
     with pytest.raises(ValueError, match="Invalid benchmark_index"):
         lake.data_spec("stock", benchmark_index="000300.SH' or '1'=='1")
+    with pytest.raises(ValueError, match="benchmark_lag"):
+        lake.data_spec("stock", benchmark_index="000300.SH", benchmark_lag=-1)
+    with pytest.raises(ValueError, match="benchmark_lag"):
+        lake.data_spec("stock", benchmark_index="000300.SH", benchmark_lag=True)
     with pytest.raises(ValueError, match="include_valuations"):
         lake.render_config_toml("etf", include_valuations=True)
 

@@ -126,17 +126,66 @@ pub(super) fn try_eval_fast_ts_op(
             }
             Some(out)
         }
-        "ts_slope" | "ts_rsquare" | "ts_resi" if args.len() == 2 => {
+        "ts_decay_exp" => {
+            let x = arg_view(arg_panels, 0, name)?;
+            let w = positive_window(args, 1, name)?;
+            let decay = finite_parameter(args, 2, name)?;
+            if !(decay.is_finite() && decay > 0.0 && decay <= 1.0) {
+                return Err(FactorError::ContractViolation {
+                    detail: format!(
+                        "operator '{name}' parameter 'decay' must be in (0,1], got {decay}"
+                    ),
+                });
+            }
+            let min_samples = if args.len() > 3 {
+                positive_window(args, 3, name)?
+            } else {
+                1
+            };
+            Some(kernels::panel_ts_decay_exp(x, w, decay, min_samples))
+        }
+        "ts_slope" if args.len() == 2 => {
             let (x, w) = (
                 arg_view(arg_panels, 0, name)?,
                 positive_window(args, 1, name)?,
             );
-            let kind = match name {
-                "ts_slope" => kernels::TsRegKind::Slope,
-                "ts_rsquare" => kernels::TsRegKind::Rsquare,
-                _ => kernels::TsRegKind::Resi,
+            Some(kernels::panel_ts_regression(
+                x,
+                w,
+                kernels::TsRegKind::Slope,
+            ))
+        }
+        "ts_resi" => {
+            let (x, w) = (
+                arg_view(arg_panels, 0, name)?,
+                positive_window(args, 1, name)?,
+            );
+            let min_samples = if args.len() > 2 {
+                Some(positive_window(args, 2, name)?.max(2))
+            } else {
+                None
             };
-            Some(kernels::panel_ts_regression(x, w, kind))
+            let mut out = kernels::panel_ts_regression(x, w, kernels::TsRegKind::Resi);
+            if let Some(mp) = min_samples {
+                kernels::apply_min_samples_unary(&mut out, x, w, mp);
+            }
+            Some(out)
+        }
+        "ts_rsquare" if !crate::checked::is_ts_rsquare_bivariate(args) => {
+            let (x, w) = (
+                arg_view(arg_panels, 0, name)?,
+                positive_window(args, 1, name)?,
+            );
+            let min_samples = if args.len() > 2 {
+                Some(positive_window(args, 2, name)?.max(2))
+            } else {
+                None
+            };
+            let mut out = kernels::panel_ts_regression(x, w, kernels::TsRegKind::Rsquare);
+            if let Some(mp) = min_samples {
+                kernels::apply_min_samples_unary(&mut out, x, w, mp);
+            }
+            Some(out)
         }
 
         _ => None,
@@ -324,7 +373,7 @@ pub(super) fn try_eval_ts_op(
                 }
             }
         }
-        "ts_rsquare" if args.len() >= 3 => {
+        "ts_rsquare" if crate::checked::is_ts_rsquare_bivariate(args) => {
             let w = positive_window(args, 2, name)?;
             let min_samples = if args.len() > 3 {
                 positive_window(args, 3, name)?.max(2)

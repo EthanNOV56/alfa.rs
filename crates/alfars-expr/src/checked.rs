@@ -4,7 +4,7 @@ mod check;
 mod normalize;
 mod types;
 
-pub(crate) use normalize::{ParameterLiteral, evaluate_parameter_literal};
+pub(crate) use normalize::{ParameterLiteral, evaluate_parameter_literal, is_ts_rsquare_bivariate};
 pub use types::{
     CheckedExpr, ExprStructuralStats, OperatorConstructionClosureEntry, WarmupRequirements,
 };

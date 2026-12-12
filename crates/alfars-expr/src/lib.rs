@@ -17,6 +17,7 @@
 )]
 
 pub mod ast;
+pub mod catalog;
 pub mod checked;
 pub mod error;
 pub mod eval;

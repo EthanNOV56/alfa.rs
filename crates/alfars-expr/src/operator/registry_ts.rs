@@ -67,6 +67,8 @@ pub(super) fn register_ts_core(registry: &mut OperatorRegistry) {
                 | "ts_rank"
                 | "ts_product"
                 | "ts_slope"
+                | "ts_rsquare"
+                | "ts_resi"
                 | "ts_decay_linear"
                 | "ts_wma"
         );
@@ -854,4 +856,26 @@ pub(super) fn register_ts_cond_and_multi_ols(registry: &mut OperatorRegistry) {
             r_avg.clone(),
         );
     }
+}
+
+pub(super) fn register_ts_v014(registry: &mut OperatorRegistry) {
+    use ValueDomain::Numeric;
+    use ValueType::Scalar;
+
+    let sem = platform_semantics();
+    registry.add_platform_op(
+        "ts_decay_exp",
+        &[],
+        &[
+            ("x", Scalar, false, false),
+            ("w", Scalar, true, false),
+            ("decay", Scalar, true, false),
+            ("min_samples", Scalar, true, true),
+        ],
+        Scalar,
+        Numeric,
+        sem.b_window,
+        sem.d_general,
+        sem.r_avg,
+    );
 }

@@ -169,6 +169,7 @@ class AkShareLake:
         product: str = "stock",
         *,
         benchmark_index: str | None = None,
+        benchmark_lag: int = 0,
         include_industry_asof: bool = False,
         include_static_meta: bool = False,
         symbols: Sequence[str] | None = None,
@@ -182,7 +183,8 @@ class AkShareLake:
           matching L1 ``SourceKind::AkShare`` with ``derive = ["vwap"]`` bit-for-bit.
         - When ``benchmark_index`` (e.g. ``"000300.SH"``) is supplied, attaches
           ``hive/index_daily`` via a causal ``DateAsofJoin`` exposing ``benchmark_close``
-          and ``benchmark_open`` for cross-market/Alpha191 expressions.
+          and ``benchmark_open`` for cross-market/Alpha191 expressions, delayed by
+          ``benchmark_lag`` calendar days (default ``0`` for same-exchange indices).
         - When ``include_industry_asof=True``, attaches ``hive/industry_snapshot`` via a
           causal ``AsofJoin`` (never leaking future industry/valuation snapshots).
         """
@@ -190,6 +192,8 @@ class AkShareLake:
             raise ValueError(
                 f"data_spec requires a daily bar product (stock|etf|index), got {product!r}"
             )
+        if isinstance(benchmark_lag, bool) or not isinstance(benchmark_lag, int) or benchmark_lag < 0:
+            raise ValueError(f"benchmark_lag must be an integer >= 0, got {benchmark_lag!r}")
         joins: list[Any] = []
         if benchmark_index is not None:
             idx_code = benchmark_index.strip().upper()
@@ -201,6 +205,7 @@ class AkShareLake:
                     event_date="trade_date",
                     filter=f"eq(ts_code, '{idx_code}')",
                     fields={"close": "benchmark_close", "open": "benchmark_open"},
+                    date_offset_days=benchmark_lag,
                 )
             )
         if include_industry_asof:

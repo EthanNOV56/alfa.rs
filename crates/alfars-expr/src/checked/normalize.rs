@@ -9,6 +9,17 @@ use crate::ast::{Expr, Literal, parse_freq};
 use crate::error::FactorError;
 use crate::operator::ConstructionDomain;
 
+/// Disambiguate bivariate `ts_rsquare(y, x, w[, min_samples])` from univariate
+/// `ts_rsquare(x, w[, min_samples])`: 4 args is always bivariate, while 3 args is
+/// bivariate iff arg 2 (`args[1]`) is a data operand rather than a window literal.
+pub(crate) fn is_ts_rsquare_bivariate(args: &[Arc<Expr>]) -> bool {
+    args.len() == 4
+        || (args.len() == 3
+            && args
+                .get(1)
+                .is_none_or(|arg| evaluate_parameter_literal(arg.as_ref()).is_none()))
+}
+
 pub(super) fn validate_cross_parameters(
     operator: &str,
     args: &[Arc<Expr>],

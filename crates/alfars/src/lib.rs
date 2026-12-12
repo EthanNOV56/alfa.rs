@@ -28,6 +28,13 @@ pub use alfars_diag as diag;
 pub use alfars_distributed as distributed;
 pub use alfars_executor as executor;
 pub use alfars_expr as expr;
+pub use alfars_expr::catalog::{
+    ALPHA101_INDUSTRY_EXPRESSIONS, ALPHA101_PRICE_VOLUME_EXPRESSIONS, ALPHA158_EXPRESSIONS,
+    ALPHA191_BENCHMARK_EXPRESSIONS, ALPHA191_PRICE_VOLUME_EXPRESSIONS, alpha101_catalog,
+    alpha101_expressions, alpha101_industry_catalog, alpha101_price_volume_catalog,
+    alpha158_catalog, alpha191_benchmark_catalog, alpha191_catalog, alpha191_expressions,
+    alpha191_price_volume_catalog,
+};
 pub use alfars_finmath as finmath;
 pub use alfars_lab as lab;
 pub use alfars_mine as mine;
@@ -75,6 +82,9 @@ mod facade_surface_tests {
         // L2 (`expr`, `risk`, `strat`, `book`, `portfolio`, `executor`, `diag`)
         let registry = crate::expr::OperatorRegistry::platform();
         assert!(!registry.list().is_empty());
+        assert_eq!(crate::alpha158_catalog().len(), 158);
+        assert_eq!(crate::alpha101_catalog().len(), 101);
+        assert_eq!(crate::alpha191_catalog().len(), 191);
         let _risk_id = crate::risk::RiskModelId::new(1);
         assert!(!crate::strat::NATIVE_LGBM_PACKAGE_VERSION.is_empty());
         let _book_mode = crate::book::PortfolioMode::LongOnly;

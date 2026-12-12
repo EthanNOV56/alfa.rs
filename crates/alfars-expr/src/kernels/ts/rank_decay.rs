@@ -902,3 +902,73 @@ pub(crate) fn ts_rankcorr(y: &[f64], x: &[f64], w: usize, min_samples: usize) ->
     }
     out
 }
+
+/// Row-major exponentially decayed moving average over trailing window `[t - w + 1 ..= t]`:
+///
+/// ```text
+/// ts_decay_exp(x, w, d)_t = sum_{k=0}^{min(t, w-1)} d^k * x_{t-k} * 1_{finite(x_{t-k})}
+///                         / sum_{k=0}^{min(t, w-1)} d^k * 1_{finite(x_{t-k})}
+/// ```
+///
+/// With `d = 0.9` this matches Guotai Junan Alpha191 `WMA(A, n)` verbatim; with `d = 1.0`
+/// it matches `ts_mean(x, w, min_samples)`. Zero per-cell heap allocations.
+pub(crate) fn panel_ts_decay_exp(
+    x: ArrayView2<'_, f64>,
+    w: usize,
+    decay: f64,
+    min_samples: usize,
+) -> Array2<f64> {
+    let (n_rows, n_instr) = x.dim();
+    if n_rows == 0 || n_instr == 0 {
+        return shape_panel(n_rows, n_instr, Vec::new());
+    }
+    let mut out = vec![f64::NAN; n_rows * n_instr];
+    if !decay.is_finite() || decay <= 0.0 || decay > 1.0 || w == 0 {
+        return shape_panel(n_rows, n_instr, out);
+    }
+    let data = contiguous_row_major(x);
+    let eff_w = w.min(n_rows);
+    let min_n = min_samples.max(1);
+
+    let mut weights = Vec::with_capacity(eff_w);
+    for k in 0..eff_w {
+        let wk = match i32::try_from(k) {
+            Ok(ki) => decay.powi(ki),
+            Err(_) => decay.powf(k as f64),
+        };
+        weights.push(wk);
+    }
+
+    let mut num = vec![0.0_f64; n_instr];
+    let mut den = vec![0.0_f64; n_instr];
+    let mut cnt = vec![0_usize; n_instr];
+
+    for r in 0..n_rows {
+        num.fill(0.0);
+        den.fill(0.0);
+        cnt.fill(0);
+        let m = eff_w.min(r + 1);
+        for k in 0..m {
+            let wk = weights[k];
+            let src_row = &data[(r - k) * n_instr..(r - k + 1) * n_instr];
+            for i in 0..n_instr {
+                let v = src_row[i];
+                if v.is_finite() {
+                    num[i] += wk * v;
+                    den[i] += wk;
+                    cnt[i] += 1;
+                }
+            }
+        }
+        let dst_row = &mut out[r * n_instr..(r + 1) * n_instr];
+        for i in 0..n_instr {
+            if cnt[i] >= min_n && den[i] > 0.0 {
+                let val = num[i] / den[i];
+                if val.is_finite() {
+                    dst_row[i] = val;
+                }
+            }
+        }
+    }
+    shape_panel(n_rows, n_instr, out)
+}

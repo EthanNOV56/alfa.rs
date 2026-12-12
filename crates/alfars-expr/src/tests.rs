@@ -888,11 +888,11 @@ fn lane2_platform_operator_roster_metadata_and_parse_closure() {
         );
     }
 
-    // Pin the post-AF-004/ADR-010 platform operator metadata manifest (including
-    // optional `min_samples` rolling parameters) so silent contract drift fails CI.
+    // Pin the post-AF-004/ADR-010/v0.14 platform operator metadata manifest (including
+    // optional `min_samples` rolling parameters on `ts_rsquare`/`ts_resi`) so silent contract drift fails CI.
     let contract_manifest_sha = crate::error::sha256_hex(existing_manifest.as_bytes());
     assert_eq!(
-        contract_manifest_sha, "74da9ff99ff08ec42bf42f2c3455e6a5100da004e707e49b636ffe93915a7663",
+        contract_manifest_sha, "73f5d014115e619982998f5865434d7dae022e7edfa69511a42d196b23e9c1e1",
         "platform aliases/arity/dtype/parameter/output/boundary/domain/rank manifest drifted"
     );
     assert_eq!(
@@ -3652,4 +3652,155 @@ fn expr_mass_selection_synthetic_parameters_and_boundaries() {
     .unwrap();
     let value = engine.evaluate_batch(&request).unwrap();
     assert!(value.values()[3].is_finite());
+}
+
+#[test]
+fn expr_ts_decay_exp_gtja_wma_nan_gaps_min_samples_and_mean_boundary() {
+    let registry = platform();
+    let engine = EvalEngine::new(&registry);
+
+    // Parameter validation: w >= 1, 0.0 < decay <= 1.0, min_samples >= 1
+    for bad in [
+        "ts_decay_exp(1d:close, 0, 0.9)",
+        "ts_decay_exp(1d:close, -2, 0.9)",
+        "ts_decay_exp(1d:close, 4, 0.0)",
+        "ts_decay_exp(1d:close, 4, -0.5)",
+        "ts_decay_exp(1d:close, 4, 1.01)",
+        "ts_decay_exp(1d:close, 4, 0.9, 0)",
+        "ts_decay_exp(1d:close, 4, 1d:open)",
+    ] {
+        assert!(
+            parse_checked_expression(bad, &registry).is_err(),
+            "expected error for invalid ts_decay_exp: {bad}"
+        );
+    }
+
+    // Warmup requirements: w=5 -> minimum_observations=5, non-recursive
+    let checked_w5 = parse_checked_expression("ts_decay_exp(1d:close, 5, 0.9)", &registry).unwrap();
+    let warmup = checked_w5.warmup_requirements(&registry).unwrap();
+    assert_eq!(warmup.minimum_observations, 5);
+    assert!(!warmup.all_available_history);
+
+    // Synthetic series with interior NaN gap: [10, 20, NaN, 40, 50, 60]
+    let panel = regression_panel(vec![(
+        "close",
+        vec![vec![10.0, 20.0, f64::NAN, 40.0, 50.0, 60.0]],
+    )]);
+
+    let eval_one = |src: &str| -> Vec<f64> {
+        let expr = parse_checked_expression(src, &registry).unwrap();
+        let req = super::eval::PreparedEvalRequest::new(
+            FactorId::new(9_200),
+            expr,
+            vec![ExprInput::panel(panel.clone())],
+            "CN".to_string(),
+            None,
+            None,
+            &registry,
+        )
+        .unwrap();
+        engine.evaluate_batch(&req).unwrap().values().to_vec()
+    };
+
+    // 1. decay = 0.9, w = 4, default min_samples = 1
+    let d09 = eval_one("ts_decay_exp(1d:close, 4, 0.9)");
+    assert!((d09[0] - 10.0).abs() < 1e-12);
+    // t=1: (1.0*20 + 0.9*10) / (1.0 + 0.9) = 29 / 1.9
+    assert!((d09[1] - (20.0 + 0.9 * 10.0) / (1.0 + 0.9)).abs() < 1e-12);
+    // t=2: x[2]=NaN -> (0.9*20 + 0.81*10) / (0.9 + 0.81) = 26.1 / 1.71
+    assert!((d09[2] - (0.9 * 20.0 + 0.81 * 10.0) / (0.9 + 0.81)).abs() < 1e-12);
+    // t=3: [10(k=3), 20(k=2), NaN(k=1), 40(k=0)] -> (1*40 + 0.81*20 + 0.729*10)/(1+0.81+0.729)
+    let exp3 = (40.0 + 0.81 * 20.0 + 0.729 * 10.0) / (1.0 + 0.81 + 0.729);
+    assert!((d09[3] - exp3).abs() < 1e-12);
+    // t=4: [20(k=3), NaN(k=2), 40(k=1), 50(k=0)]
+    let exp4 = (50.0 + 0.9 * 40.0 + 0.729 * 20.0) / (1.0 + 0.9 + 0.729);
+    assert!((d09[4] - exp4).abs() < 1e-12);
+
+    // 2. min_samples = 3 -> t=0,1,2 have <3 finite values -> NaN; t=3,4,5 finite
+    let d09_ms3 = eval_one("ts_decay_exp(1d:close, 4, 0.9, 3)");
+    assert!(d09_ms3[0].is_nan());
+    assert!(d09_ms3[1].is_nan());
+    assert!(d09_ms3[2].is_nan());
+    assert!((d09_ms3[3] - d09[3]).abs() < 1e-12);
+    assert!((d09_ms3[4] - d09[4]).abs() < 1e-12);
+    assert!((d09_ms3[5] - d09[5]).abs() < 1e-12);
+
+    // 3. Boundary decay = 1.0 matches ts_mean verbatim
+    let d10 = eval_one("ts_decay_exp(1d:close, 4, 1.0, 2)");
+    let mean4 = eval_one("ts_mean(1d:close, 4, 2)");
+    for r in 0..6 {
+        if mean4[r].is_nan() {
+            assert!(d10[r].is_nan(), "row {r}: expected NaN");
+        } else {
+            assert!(
+                (d10[r] - mean4[r]).abs() < 1e-12,
+                "row {r}: ts_decay_exp(decay=1.0)={} != ts_mean={}",
+                d10[r],
+                mean4[r]
+            );
+        }
+    }
+}
+
+#[test]
+fn expr_ts_rsquare_and_ts_resi_univariate_min_samples_and_bivariate_disambiguation() {
+    let registry = platform();
+    let engine = EvalEngine::new(&registry);
+
+    // Linear ramp with an interior NaN at t=2: exact line y = 2*t + 1 => R^2 = 1.0, resi = 0.0
+    let panel = regression_panel(vec![
+        ("close", vec![vec![1.0, 3.0, f64::NAN, 7.0, 9.0, 11.0]]),
+        ("open", vec![vec![2.0, 5.0, 8.0, 14.0, 18.0, 22.0]]),
+    ]);
+    let eval_one = |src: &str| -> Vec<f64> {
+        let expr = parse_checked_expression(src, &registry).unwrap();
+        let req = super::eval::PreparedEvalRequest::new(
+            FactorId::new(9_201),
+            expr,
+            vec![ExprInput::panel(panel.clone())],
+            "CN".to_string(),
+            None,
+            None,
+            &registry,
+        )
+        .unwrap();
+        engine.evaluate_batch(&req).unwrap().values().to_vec()
+    };
+
+    // Univariate ts_rsquare(close, 4, 3): t=0,1,2 have <=2 finite values -> NaN; t=3,4,5 have 3 finite -> 1.0
+    let r2_ms3 = eval_one("ts_rsquare(1d:close, 4, 3)");
+    assert!(r2_ms3[0].is_nan());
+    assert!(r2_ms3[1].is_nan());
+    assert!(r2_ms3[2].is_nan());
+    assert!((r2_ms3[3] - 1.0).abs() < 1e-12);
+    assert!((r2_ms3[4] - 1.0).abs() < 1e-12);
+    assert!((r2_ms3[5] - 1.0).abs() < 1e-12);
+
+    // Univariate ts_resi(close, 4, 3): t=0,1,2 -> NaN; t=3,4,5 -> 0.0
+    let resi_ms3 = eval_one("ts_resi(1d:close, 4, 3)");
+    assert!(resi_ms3[0].is_nan());
+    assert!(resi_ms3[1].is_nan());
+    assert!(resi_ms3[2].is_nan());
+    assert!(resi_ms3[3].abs() < 1e-12);
+    assert!(resi_ms3[4].abs() < 1e-12);
+    assert!(resi_ms3[5].abs() < 1e-12);
+
+    // Bivariate 3-arg ts_rsquare(close, open, 4) & 4-arg ts_rsquare(close, open, 4, 3) still work!
+    let bi3 = eval_one("ts_rsquare(1d:close, 1d:open, 4)");
+    let bi4 = eval_one("ts_rsquare(1d:close, 1d:open, 4, 3)");
+    assert!(bi3[1].is_finite());
+    assert!(bi4[1].is_nan());
+    assert!(bi4[3].is_finite());
+
+    // Warmup check: univariate 3-arg uses arg[1] (w=5 -> obs=5), bivariate 3-arg uses arg[2] (w=7 -> obs=7)
+    let w_uni = parse_checked_expression("ts_rsquare(1d:close, 5, 3)", &registry)
+        .unwrap()
+        .warmup_requirements(&registry)
+        .unwrap();
+    assert_eq!(w_uni.minimum_observations, 5);
+    let w_bi = parse_checked_expression("ts_rsquare(1d:close, 1d:open, 7)", &registry)
+        .unwrap()
+        .warmup_requirements(&registry)
+        .unwrap();
+    assert_eq!(w_bi.minimum_observations, 7);
 }

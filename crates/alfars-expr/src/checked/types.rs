@@ -13,7 +13,9 @@ use crate::operator::{
     OperatorVersion,
 };
 
-use super::normalize::{ParameterLiteral, contract, evaluate_parameter_literal, node_ptr};
+use super::normalize::{
+    ParameterLiteral, contract, evaluate_parameter_literal, is_ts_rsquare_bivariate, node_ptr,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExprStructuralStats {
@@ -342,7 +344,7 @@ pub(crate) fn compute_node_supports(
                     let Expr::Call { args, .. } = node else {
                         return Err(err("window kernel requires Call syntax".into()));
                     };
-                    let position = if args.len() >= 3 { 2 } else { 1 };
+                    let position = if is_ts_rsquare_bivariate(args) { 2 } else { 1 };
                     positive_window_literal(args, position, name)? - 1
                 }
                 "ts_mean"
@@ -356,6 +358,7 @@ pub(crate) fn compute_node_supports(
                 | "ts_delay"
                 | "ts_delta"
                 | "ts_decay_linear"
+                | "ts_decay_exp"
                 | "ts_wma"
                 | "ts_mad"
                 | "ts_argmax"

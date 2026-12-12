@@ -25,8 +25,8 @@ pub(crate) use ols::{
 #[cfg(test)]
 pub(crate) use rank_decay::ts_product_sliding_reference;
 pub(crate) use rank_decay::{
-    ema, finite_product, panel_ts_decay_linear, sma, sma_with_min_samples, source_ewm_mean,
-    ts_mass_selection, ts_product, ts_rank, ts_rankcorr,
+    ema, finite_product, panel_ts_decay_exp, panel_ts_decay_linear, sma, sma_with_min_samples,
+    source_ewm_mean, ts_mass_selection, ts_product, ts_rank, ts_rankcorr,
 };
 pub(crate) use rolling::{
     apply_min_samples_bivariate, apply_min_samples_unary, cumulative_sum, ffill, nanmax, nanmean,

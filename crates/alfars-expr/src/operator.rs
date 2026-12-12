@@ -29,6 +29,7 @@ impl OperatorRegistry {
         registry_cs::register_cs_multi_ols(&mut r);
         registry_math::register_tail_and_microstructure(&mut r);
         registry_cs::register_cs_v013(&mut r);
+        registry_ts::register_ts_v014(&mut r);
         r
     }
 }

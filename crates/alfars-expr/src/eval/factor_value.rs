@@ -745,11 +745,12 @@ pub(super) fn max_ts_window(expr: &Expr) -> Option<usize> {
         }
         match node {
             Expr::Call { name, args } => {
-                let win_idx = if name == "ts_rsquare" && args.len() >= 3 {
-                    2
-                } else {
-                    ts_window_argument_index(name)
-                };
+                let win_idx =
+                    if name == "ts_rsquare" && crate::checked::is_ts_rsquare_bivariate(args) {
+                        2
+                    } else {
+                        ts_window_argument_index(name)
+                    };
                 if (name.starts_with("ts_")
                     || name == "sma"
                     || matches!(

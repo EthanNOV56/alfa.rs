@@ -308,6 +308,7 @@ fn construction_domain(operator: &str, argument: &str, is_parameter: bool) -> Co
         | ("cs_winsorize_q", "lo" | "hi")
         | ("ts_ema_var", "alpha") => ConstructionDomain::ClosedUnitInterval,
         ("ts_ewm_mean", "alpha")
+        | ("ts_decay_exp", "decay")
         | ("ts_hill" | "ts_gpd_gamma", "tail_frac")
         | ("ts_es", "alpha") => ConstructionDomain::PositiveUnitInterval,
         ("cs_winsor", "n")

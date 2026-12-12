@@ -15,8 +15,9 @@ use crate::operator::{
 };
 
 use super::normalize::{
-    contract, evaluate_parameter_literal, merge_frequency, node_ptr, parse, resource,
-    validate_cross_parameters, validate_field, validate_identifier, validate_parameter,
+    contract, evaluate_parameter_literal, is_ts_rsquare_bivariate, merge_frequency, node_ptr,
+    parse, resource, validate_cross_parameters, validate_field, validate_identifier,
+    validate_parameter,
 };
 use super::types::{CheckedExpr, ExprStructuralStats, OperatorConstructionClosureEntry};
 
@@ -525,7 +526,7 @@ fn validate_node(
         Expr::Call { name, args } => {
             let descriptor = require_canonical_descriptor(registry, name, descriptors)?;
             require_syntax(descriptor, OperatorSyntax::Call)?;
-            if name == "ts_rsquare" && (args.len() == 3 || args.len() == 4) {
+            if name == "ts_rsquare" && is_ts_rsquare_bivariate(args) {
                 for index in 0..2 {
                     let arg_meta = child(index)?;
                     if arg_meta.dtype != ValueType::Scalar {
