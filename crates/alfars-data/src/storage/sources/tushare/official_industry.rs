@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use calamine::{Data, DataType, Reader, Xls};
 use chrono::{Datelike, NaiveDateTime};
 
-use super::pit_neutral_snapshots::PitSourceIdentity;
-use super::universe::UniverseError;
+use super::pit_neutral_snapshots::types::PitSourceIdentity;
+use super::universe::types::UniverseError;
 use crate::Sha256Hasher;
 
 const URL: &str = "https://www.swsresearch.com/swindex/pdf/SwClass2021/StockClassifyUse_stock.xls";

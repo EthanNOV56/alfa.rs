@@ -4,12 +4,13 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result as AnyhowResult};
+use anyhow::{Context, Result as AnyhowResult, bail};
 use arrow::record_batch::RecordBatch;
 use chrono::{NaiveDateTime, TimeZone, Utc};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use serde::Deserialize;
 
-use super::{PitQuery, PitSnapshot};
+use super::hive::{self, PitSnapshot};
 use crate::{DataError, Sha256Hasher};
 
 /// Configuration root path for Tushare PIT snapshot queries.
@@ -247,6 +248,121 @@ impl FetchLock {
 impl Drop for FetchLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
+    }
+}
+
+/// External anchor (`https://tushare.pro/document/2?doc_id=214`): earliest
+/// registered historical date supported by `suspend_d`.
+pub const SUSPEND_D_SUPPORT_START: i64 = 20000103;
+
+#[derive(Debug, Deserialize)]
+struct MinimalRootConfig {
+    version: u32,
+    #[serde(default)]
+    paths: Option<MinimalPaths>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct MinimalPaths {
+    save_dir: Option<String>,
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+const MAX_ROOT_CONFIG_BYTES: usize = 1024 * 1024;
+
+/// Read-only default Tushare lake root resolution:
+/// `~/.alfars/config.toml` `[paths].save_dir` > `<cwd>/.data/tushare`.
+///
+/// Does not load credentials, API endpoints, or `.env` secrets.
+pub fn default_save_dir() -> AnyhowResult<PathBuf> {
+    let cand = home_dir().join(".alfars/config.toml");
+    let save_dir = match crate::storage::fs_read::read_regular_nofollow_string_opt(
+        &cand,
+        MAX_ROOT_CONFIG_BYTES,
+    ) {
+        Ok(Some(text)) => {
+            let raw: MinimalRootConfig = toml::from_str(&text)
+                .with_context(|| format!("config TOML parse failed for {}", cand.display()))?;
+            if raw.version != 1 {
+                bail!(
+                    "config version {} unsupported (only version = 1)",
+                    raw.version
+                );
+            }
+            raw.paths
+                .and_then(|p| p.save_dir)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        }
+        Ok(None) => None,
+        Err(err) => {
+            bail!("config file {} unreadable: {err}", cand.display());
+        }
+    };
+    match save_dir {
+        Some(dir) => Ok(dir),
+        None => Ok(std::env::current_dir()
+            .context("cannot resolve current dir for default save_dir")?
+            .join(".data/tushare")),
+    }
+}
+
+/// Unified point-in-time query for a full product or one Hive partition.
+#[derive(Debug, Clone)]
+pub struct PitQuery {
+    table: String,
+    logical: PathBuf,
+    cutoff: String,
+}
+
+impl PitQuery {
+    /// Query a whole-table product as observed at a compact UTC cutoff
+    /// (`YYYYMMDDTHHMMSSfffffffffZ`).
+    pub fn full(table: &str, cutoff: &str) -> AnyhowResult<PitQuery> {
+        Ok(PitQuery {
+            table: table.to_string(),
+            logical: hive::full_logical_path(table)?,
+            cutoff: cutoff.to_string(),
+        })
+    }
+
+    /// Query one partition as observed at a compact UTC cutoff
+    /// (`YYYYMMDDTHHMMSSfffffffffZ`).
+    pub fn partition(table: &str, key: &str, value: &str, cutoff: &str) -> AnyhowResult<PitQuery> {
+        hive::validate_path_component("PIT table", table)?;
+        Ok(PitQuery {
+            table: table.to_string(),
+            logical: hive::partition_logical_path(key, value)?,
+            cutoff: cutoff.to_string(),
+        })
+    }
+
+    /// Query one checkpoint-backed unit, currently used by classification
+    /// tables that do not yet expose a regular Hive partition key.
+    pub fn checkpoint(table: &str, unit: &str, cutoff: &str) -> AnyhowResult<PitQuery> {
+        hive::validate_path_component("PIT table", table)?;
+        Ok(PitQuery {
+            table: table.to_string(),
+            logical: hive::checkpoint_logical_path(unit)?,
+            cutoff: cutoff.to_string(),
+        })
+    }
+
+    /// Relative logical path within the table's PIT directory.
+    pub fn logical_path(&self) -> &Path {
+        &self.logical
+    }
+
+    /// Execute the as-of query against a Tushare lake root (`<root>/pit`).
+    pub fn run(&self, root: &Path) -> AnyhowResult<Option<PitSnapshot>> {
+        hive::read_pit_as_of(&root.join("pit"), &self.table, &self.logical, &self.cutoff)
     }
 }
 

@@ -13,11 +13,15 @@
 pub mod assemble;
 pub mod dsl;
 mod dsl_ops;
+mod dsl_ops_window;
 pub(in crate::panel) mod dsl_parse;
 pub mod memory_env;
 pub mod spec;
+mod spec_joins;
+pub(crate) mod spec_types;
 pub mod table;
 mod table_arrow;
+mod table_types;
 
 pub use crate::panel::align::{execute_joins, parse_contract_expiry_date};
 pub use crate::storage::io::{

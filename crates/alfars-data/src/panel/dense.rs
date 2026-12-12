@@ -8,11 +8,11 @@
 use alfars_core::time::TradingDate;
 use rayon::prelude::*;
 
-use crate::panel::{
+use crate::panel::core::{
     is_cumulative_adjusted_field, is_cumulative_adjusted_price_field,
     is_cumulative_adjusted_volume_field, raw_escape_hatch_physical_field,
 };
-use crate::storage::sources::{stable_category_hash_i64, stable_instrument_id};
+use crate::schema::master::{stable_category_hash_i64, stable_instrument_id};
 use crate::{
     AdjustmentAnchor, DataError, FieldName, InstrumentId, MissingReason, Panel, PanelCore,
     PanelPriceBasis,

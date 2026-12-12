@@ -14,7 +14,9 @@ use arrow::datatypes::{DataType, TimeUnit};
 
 use crate::DataError;
 
-use super::table::{ColumnData, ColumnKind, DataTable, epoch_days_to_iso};
+use crate::schema::time_util::epoch_days_to_iso;
+
+use super::table_types::{ColumnData, ColumnKind, DataTable};
 
 impl ColumnData {
     /// Convert to an Arrow `ArrayRef`.

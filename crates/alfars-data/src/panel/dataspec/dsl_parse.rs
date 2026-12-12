@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::DataError;
 
-use super::spec::ForeignAsset;
+use super::spec_types::ForeignAsset;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {

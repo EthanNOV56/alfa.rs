@@ -12,18 +12,17 @@ use alfars_contracts::market::data_views::{
 use alfars_core::time::{Date, DateRange, ResearchCutoff, Timestamp, TradingDate, VisibilityCtx};
 
 use super::backup_listings;
-use super::daily_style_history::benchmark_budget;
 use super::factor_state::{
     StateBenchmark, canonical_execution_set, daily_listing_dates, suspension_sets,
     suspension_source_symbols, whole_day_suspensions,
 };
-use super::hive;
+use super::pit_helpers::{PitQuery, SUSPEND_D_SUPPORT_START};
 use super::pit_helpers::{compact_cutoff, inspect_file, pit_config, required_pit_snapshot};
 use super::pit_neutral_snapshots::BenchmarkUniverseSnapshot;
 use super::security_code_history::{SecurityCodeHistorySnapshot, hash_context, snapshot_bytes};
 use super::style_inputs::{acquire_style_coverage, materialize_style_inputs};
 use super::universe::{UniverseDefinition, shanghai_trading_date};
-use super::{PitQuery, SUSPEND_D_SUPPORT_START};
+use super::{hive, legacy_industry};
 use crate::{
     AdjustmentAnchor, AssembledDataEnv, DataError, FieldName, InstrumentId, MissingReason, Panel,
     PanelPriceBasis, Pool, Sha256Hasher,
@@ -703,4 +702,271 @@ pub fn effective_channel<'a>(
         }
     }
     Ok(result)
+}
+
+fn limited(detail: impl Into<String>) -> DataError {
+    DataError::ResourceLimit {
+        detail: detail.into(),
+    }
+}
+
+/// Account for decoded benchmark sources before entering the benchmark owner constructor.
+pub(crate) fn benchmark_budget(
+    env: &AssembledDataEnv,
+    source: &str,
+    as_of: Timestamp,
+    dates: &[TradingDate],
+    cap: usize,
+) -> Result<usize, DataError> {
+    let root = env.strict_tushare_root(source)?;
+    let cutoff = compact_cutoff(as_of.micros())?;
+    let cfg = pit_config(root.to_str().ok_or_else(|| invalid("non-UTF8 root"))?);
+    let mut budget =
+        512 * 1024 * 1024usize + env.code_history_budget(source, 4, cap as u64)? as usize;
+    if budget > cap {
+        return Err(limited("benchmark source workspace exceeds cap"));
+    }
+    let mut hash = Sha256Hasher::new();
+    let mut inspect = |table: &str, logical: std::path::PathBuf| -> Result<(), DataError> {
+        let (_, path) = hive::pit_file_as_of(&cfg.join("pit"), table, &logical, &cutoff)
+            .map_err(|e| invalid(e.to_string()))?
+            .ok_or_else(|| invalid(format!("missing benchmark source {table}/{logical:?}")))?;
+        let bound = inspect_file(&path, table, &mut hash, (cap - budget) as u64)?;
+        budget = budget
+            .checked_add(usize::try_from(bound).map_err(|e| limited(e.to_string()))?)
+            .filter(|b| *b <= cap)
+            .ok_or_else(|| limited("benchmark source workspace exceeds cap"))?;
+        Ok(())
+    };
+    inspect(
+        "index_weight",
+        hive::checkpoint_logical_path("000300.SH").map_err(|e| invalid(e.to_string()))?,
+    )?;
+    let sw2021_cutoff =
+        Date::from_civil(2021, 7, 30).ok_or_else(|| invalid("invalid SW2021 cutoff date"))?;
+    for (is_sw2014, taxonomy, table, src) in [
+        (true, "index_classify_sw2014", "index_member", "SW2014"),
+        (false, "index_classify", "index_member_all", "SW2021"),
+    ] {
+        if !dates
+            .iter()
+            .any(|day| (*day < TradingDate::from(sw2021_cutoff)) == is_sw2014)
+        {
+            continue;
+        }
+        inspect(
+            taxonomy,
+            hive::full_logical_path(taxonomy).map_err(|e| invalid(e.to_string()))?,
+        )?;
+        let snapshot = PitQuery::full(taxonomy, &cutoff)
+            .map_err(|e| invalid(e.to_string()))?
+            .run(&cfg)
+            .map_err(|e| invalid(e.to_string()))?
+            .ok_or_else(|| invalid("missing taxonomy"))?;
+        let level_rows = hive::bucket_indices(&snapshot.batch, "level")
+            .map_err(|e| invalid(e.to_string()))?
+            .into_iter()
+            .filter(|(level, _)| level.eq_ignore_ascii_case("L2"))
+            .flat_map(|(_, rows)| rows)
+            .collect::<BTreeSet<_>>();
+        let source_rows = hive::bucket_indices(&snapshot.batch, "src")
+            .map_err(|e| invalid(e.to_string()))?
+            .into_iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(src))
+            .flat_map(|(_, rows)| rows)
+            .collect::<BTreeSet<_>>();
+        let mut codes = BTreeSet::new();
+        for (code, rows) in hive::bucket_indices(&snapshot.batch, "index_code")
+            .map_err(|e| invalid(e.to_string()))?
+        {
+            if !rows
+                .iter()
+                .any(|row| level_rows.contains(row) && source_rows.contains(row))
+            {
+                continue;
+            }
+            codes.insert(code);
+        }
+        if is_sw2014 {
+            legacy_industry::extend_codes(&mut codes);
+        }
+        for code in codes {
+            for status in ["N", "Y"] {
+                inspect(
+                    table,
+                    hive::checkpoint_logical_path(&format!("l2_{code}_{status}"))
+                        .map_err(|e| invalid(e.to_string()))?,
+                )?;
+            }
+        }
+    }
+    Ok(budget)
+}
+
+impl DailyStyleInput {
+    pub fn daily_returns(
+        &self,
+        lookback: usize,
+        minimum: usize,
+        cap: usize,
+    ) -> Result<super::pit_neutral_snapshots::DailyReturnSnapshot, DataError> {
+        check_style_return_budget(self.observations(), self.estimated_allocation_bytes(), cap)?;
+        let assets: Vec<_> = self
+            .panel()
+            .instruments()
+            .iter()
+            .map(|id| id.as_u64())
+            .collect();
+        self.daily_returns_for_assets(&assets, lookback, minimum, cap)
+    }
+    pub fn daily_returns_for_assets(
+        &self,
+        assets: &[u64],
+        lookback: usize,
+        minimum: usize,
+        cap: usize,
+    ) -> Result<super::pit_neutral_snapshots::DailyReturnSnapshot, DataError> {
+        style_returns_for_assets(
+            self.observations(),
+            self.fingerprint(),
+            self.benchmark_universe().fingerprint(),
+            self.estimated_allocation_bytes(),
+            assets,
+            lookback,
+            minimum,
+            cap,
+        )
+    }
+}
+
+fn check_style_return_budget(
+    input: &DailyStyleObservations,
+    owner_bytes: usize,
+    cap: usize,
+) -> Result<(), DataError> {
+    let n = input.panel().instruments().len();
+    let bytes = input
+        .panel()
+        .dates()
+        .len()
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(64))
+        .and_then(|v| v.checked_add(n.checked_mul(2 * size_of::<u64>())?))
+        .and_then(|v| v.checked_add(owner_bytes))
+        .ok_or_else(|| DataError::ResourceLimit {
+            detail: "style-return allocation overflow".into(),
+        })?;
+    if bytes > cap {
+        return Err(DataError::ResourceLimit {
+            detail: "style-return owners exceed cap".into(),
+        });
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PIT neutral snapshot owner boundary requires complete explicit lineage parameters"
+)]
+pub(crate) fn style_returns_for_assets(
+    input: &DailyStyleObservations,
+    parent_fingerprint: &str,
+    universe_fingerprint: &str,
+    owner_bytes: usize,
+    assets: &[u64],
+    lookback: usize,
+    minimum: usize,
+    cap: usize,
+) -> Result<super::pit_neutral_snapshots::DailyReturnSnapshot, DataError> {
+    let invalid = |reason: &str| DataError::PriceUnavailable {
+        reason: reason.into(),
+    };
+    let panel = input.panel();
+    let n = panel.instruments().len();
+    let h = panel.dates().len();
+    check_style_return_budget(input, owner_bytes, cap)?;
+    if assets.is_empty() || !assets.windows(2).all(|p| p[0] < p[1]) {
+        return Err(invalid(
+            "style return subset must be nonempty and strictly ordered",
+        ));
+    }
+    let selected = assets
+        .iter()
+        .map(|key| {
+            panel
+                .instruments()
+                .binary_search_by_key(key, |id| id.as_u64())
+                .map_err(|_| invalid("style return asset is absent from its Data owner"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if minimum < 2 || minimum != lookback || lookback > 1250 || h <= lookback || n == 0 {
+        return Err(invalid(
+            "style returns require a complete declared prior window",
+        ));
+    }
+    let at_day = shanghai_trading_date(input.at()).map_err(|e| invalid(&e.to_string()))?;
+    if panel.dates().last().is_none_or(|d| *d >= at_day) {
+        return Err(invalid("style return observations must precede decision"));
+    }
+    let channel = effective_channel(input, "close")?;
+    let complete = |t: usize| {
+        selected.iter().all(|&i| {
+            let j = t * n + i;
+            channel.missing[j].is_none() && channel.values[j].is_finite() && channel.values[j] > 0.0
+        })
+    };
+    let available = (1..h)
+        .rev()
+        .take_while(|&t| complete(t) && complete(t - 1))
+        .count();
+    if available < lookback {
+        return Err(invalid(&format!(
+            "insufficient consecutive complete effective returns: available={available}, required={lookback}"
+        )));
+    }
+    let start = h - lookback;
+    let mut values = Vec::with_capacity(lookback * selected.len());
+    let mut flags = Vec::with_capacity(lookback * selected.len());
+    for t in start..h {
+        for &i in &selected {
+            let j = t * n + i;
+            values.push(channel.values[j] / channel.values[j - n] - 1.0);
+            flags.push(
+                !channel.derived.is_empty() && (channel.derived[j] || channel.derived[j - n]),
+            );
+        }
+    }
+    let lineage = panel
+        .version()
+        .inputs()
+        .first()
+        .ok_or_else(|| invalid("empty return source lineage"))?;
+    if panel
+        .version()
+        .inputs()
+        .iter()
+        .any(|v| v.version().dataset != lineage.version().dataset)
+    {
+        return Err(invalid("style returns require a single authentic dataset"));
+    }
+    let mut owner =
+        super::pit_neutral_snapshots::DailyReturnSnapshot::from_owner_values_with_lineage(
+            panel.dates()[start..].to_vec(),
+            assets.to_vec(),
+            values,
+            input.at(),
+            available,
+            lookback,
+            minimum,
+            universe_fingerprint,
+            lineage.version().dataset,
+            &lineage.version().fingerprint,
+            universe_fingerprint,
+            &panel.version().as_of().micros().to_string(),
+            panel.version().fingerprint(),
+            panel.version().calendar().content_fingerprint(),
+            input.security_code_history().cloned(),
+        )?;
+    owner.with_style_suspension_lineage(parent_fingerprint, flags)?;
+    Ok(owner)
 }

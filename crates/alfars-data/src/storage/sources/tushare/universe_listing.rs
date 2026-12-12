@@ -1,5 +1,5 @@
-//! PIT listing-age evidence for Tushare universes. This context is not execution-state authority.
-use std::collections::{BTreeMap, BTreeSet};
+//! PIT listing-age evidence loader for Tushare universes. This context is not execution-state authority.
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use alfars_core::time::{Date, Timestamp};
@@ -9,100 +9,13 @@ use crate::Sha256Hasher;
 use super::pit_helpers::{
     FetchLock, compact_cutoff, file_allocation, inspect_file, observed_at_micros,
 };
-use super::universe::{UniverseError, UniverseLake, add_civil_years, ymd_to_date};
+pub use super::universe::types::ListingSource;
+use super::universe::types::{
+    ListingContext, UniverseError, UniverseLake, listing_error as error, validate_excludes,
+};
 use super::{backup_listings, factor_state, hive};
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ListingSource {
-    pub as_of: Timestamp,
-    pub fingerprint: String,
-    pub latest_observation_micros: u64,
-}
-
-pub(super) struct ListingContext {
-    dates: BTreeMap<String, (i64, Option<i64>)>,
-    supplementary: BTreeMap<String, i64>,
-    source: ListingSource,
-    retained_bytes: usize,
-    cap: usize,
-    // Public construction owns the lease. Internal construction borrows the
-    // enclosing acquisition's lifetime, which already owns this same lock.
-    lease: Option<FetchLock>,
-}
-
-impl std::fmt::Debug for ListingContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ListingContext")
-            .field("source", &self.source)
-            .field("retained_bytes", &self.retained_bytes)
-            .field("owns_lease", &self.lease.is_some())
-            .finish()
-    }
-}
-
-pub(super) fn error(detail: impl std::fmt::Display) -> UniverseError {
-    UniverseError::Coverage {
-        detail: format!("listing-age context: {detail}"),
-    }
-}
-
-pub(super) fn validate_excludes(excludes: &[String]) -> Result<(), UniverseError> {
-    let mut age = None;
-    for entry in excludes {
-        let years = entry
-            .strip_prefix("listed_lt:")
-            .and_then(|s| s.strip_suffix('y'))
-            .and_then(|s| s.parse::<i32>().ok())
-            .filter(|n| *n > 0)
-            .ok_or_else(|| {
-                UniverseError::vocabulary(
-                    "bounded research supports one valid listed_lt:Ny exclusion",
-                )
-            })?;
-        if age.is_some_and(|prior| prior != years) {
-            return Err(UniverseError::vocabulary(
-                "different listing-age exclusions are ambiguous",
-            ));
-        }
-        age = Some(years);
-    }
-    Ok(())
-}
-
 impl ListingContext {
-    pub(super) fn membership_grant(&self) -> usize {
-        self.cap - self.retained_bytes
-    }
-
-    pub(super) fn subnew(
-        &self,
-        candidates: &BTreeSet<String>,
-        day: Date,
-        years: i32,
-    ) -> Result<BTreeSet<String>, UniverseError> {
-        let mut young = BTreeSet::new();
-        for code in candidates {
-            let listed = self
-                .dates
-                .get(code)
-                .map(|d| d.0)
-                .or_else(|| self.supplementary.get(code).copied())
-                .ok_or_else(|| {
-                    error(format!(
-                        "stock_basic and bak_basic lack listing date for {code}"
-                    ))
-                })?;
-            let anniversary = ymd_to_date(listed)
-                .and_then(|d| add_civil_years(d, years))
-                .ok_or_else(|| error(format!("invalid listing anniversary for {code}")))?;
-            if day < anniversary {
-                young.insert(code.clone());
-            }
-        }
-        Ok(young)
-    }
-
     fn load(
         root: &Path,
         as_of: Timestamp,

@@ -1229,7 +1229,7 @@ pub struct PanelVersion {
     pub frequency: Frequency,
     pub q1: Option<Q1PanelAudit>,
     pub security_code_history: Option<
-        crate::storage::sources::tushare::security_code_history::SecurityCodeHistorySnapshot,
+        crate::storage::sources::tushare::security_code_history::types::SecurityCodeHistorySnapshot,
     >,
     pub fingerprint: String,
 }

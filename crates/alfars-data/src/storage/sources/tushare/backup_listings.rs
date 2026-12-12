@@ -7,7 +7,7 @@ use arrow::record_batch::RecordBatch;
 
 use super::hive;
 use super::pit_helpers::{file_allocation, inspect_file, observed_at_micros};
-use super::universe;
+use super::universe::types as universe;
 use crate::{DataError, Sha256Hasher};
 
 const TABLE: &str = "bak_basic";

@@ -6,10 +6,10 @@ use std::ops::Range;
 use alfars_core::time::{Date, DateRange, ResearchCutoff, Timestamp, TradingDate, VisibilityCtx};
 
 use super::daily_styles::{
-    DailyStyleInput, DailyStyleObservations, DailyStyleSuspensions, invalid,
+    DailyStyleInput, DailyStyleObservations, DailyStyleSuspensions, benchmark_budget, invalid,
     style_suspension_support,
 };
-use super::pit_helpers::{FetchLock, compact_cutoff, inspect_file, pit_config};
+use super::pit_helpers::FetchLock;
 use super::pit_neutral_snapshots::BenchmarkUniverseSnapshot;
 use super::research_index::ResearchIndexClose;
 use super::security_code_history::{hash_context, snapshot_bytes};
@@ -19,7 +19,6 @@ use super::style_inputs::{
 use super::universe::{
     ResolvedUniverseSelection, UniverseDefinition, UniverseLake, shanghai_trading_date,
 };
-use super::{PitQuery, hive, legacy_industry};
 use crate::{
     AdjustmentAnchor, AssembledDataEnv, DataError, FieldName, InstrumentId, MissingReason,
     PanelPriceBasis, Pool, Sha256Hasher,
@@ -47,99 +46,6 @@ fn limited(detail: impl Into<String>) -> DataError {
     DataError::ResourceLimit {
         detail: detail.into(),
     }
-}
-
-/// Account for decoded benchmark sources before entering the benchmark owner constructor.
-pub(crate) fn benchmark_budget(
-    env: &AssembledDataEnv,
-    source: &str,
-    as_of: Timestamp,
-    dates: &[TradingDate],
-    cap: usize,
-) -> Result<usize, DataError> {
-    let root = env.strict_tushare_root(source)?;
-    let cutoff = compact_cutoff(as_of.micros())?;
-    let cfg = pit_config(root.to_str().ok_or_else(|| invalid("non-UTF8 root"))?);
-    let mut budget =
-        512 * 1024 * 1024usize + env.code_history_budget(source, 4, cap as u64)? as usize;
-    if budget > cap {
-        return Err(limited("benchmark source workspace exceeds cap"));
-    }
-    let mut hash = Sha256Hasher::new();
-    let mut inspect = |table: &str, logical: std::path::PathBuf| -> Result<(), DataError> {
-        let (_, path) = hive::pit_file_as_of(&cfg.join("pit"), table, &logical, &cutoff)
-            .map_err(|e| invalid(e.to_string()))?
-            .ok_or_else(|| invalid(format!("missing benchmark source {table}/{logical:?}")))?;
-        let bound = inspect_file(&path, table, &mut hash, (cap - budget) as u64)?;
-        budget = budget
-            .checked_add(usize::try_from(bound).map_err(|e| limited(e.to_string()))?)
-            .filter(|b| *b <= cap)
-            .ok_or_else(|| limited("benchmark source workspace exceeds cap"))?;
-        Ok(())
-    };
-    inspect(
-        "index_weight",
-        hive::checkpoint_logical_path("000300.SH").map_err(|e| invalid(e.to_string()))?,
-    )?;
-    let sw2021_cutoff =
-        Date::from_civil(2021, 7, 30).ok_or_else(|| invalid("invalid SW2021 cutoff date"))?;
-    for (is_sw2014, taxonomy, table, src) in [
-        (true, "index_classify_sw2014", "index_member", "SW2014"),
-        (false, "index_classify", "index_member_all", "SW2021"),
-    ] {
-        if !dates
-            .iter()
-            .any(|day| (*day < TradingDate::from(sw2021_cutoff)) == is_sw2014)
-        {
-            continue;
-        }
-        inspect(
-            taxonomy,
-            hive::full_logical_path(taxonomy).map_err(|e| invalid(e.to_string()))?,
-        )?;
-        let snapshot = PitQuery::full(taxonomy, &cutoff)
-            .map_err(|e| invalid(e.to_string()))?
-            .run(&cfg)
-            .map_err(|e| invalid(e.to_string()))?
-            .ok_or_else(|| invalid("missing taxonomy"))?;
-        let level_rows = hive::bucket_indices(&snapshot.batch, "level")
-            .map_err(|e| invalid(e.to_string()))?
-            .into_iter()
-            .filter(|(level, _)| level.eq_ignore_ascii_case("L2"))
-            .flat_map(|(_, rows)| rows)
-            .collect::<BTreeSet<_>>();
-        let source_rows = hive::bucket_indices(&snapshot.batch, "src")
-            .map_err(|e| invalid(e.to_string()))?
-            .into_iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case(src))
-            .flat_map(|(_, rows)| rows)
-            .collect::<BTreeSet<_>>();
-        let mut codes = BTreeSet::new();
-        for (code, rows) in hive::bucket_indices(&snapshot.batch, "index_code")
-            .map_err(|e| invalid(e.to_string()))?
-        {
-            if !rows
-                .iter()
-                .any(|row| level_rows.contains(row) && source_rows.contains(row))
-            {
-                continue;
-            }
-            codes.insert(code);
-        }
-        if is_sw2014 {
-            legacy_industry::extend_codes(&mut codes);
-        }
-        for code in codes {
-            for status in ["N", "Y"] {
-                inspect(
-                    table,
-                    hive::checkpoint_logical_path(&format!("l2_{code}_{status}"))
-                        .map_err(|e| invalid(e.to_string()))?,
-                )?;
-            }
-        }
-    }
-    Ok(budget)
 }
 
 #[allow(

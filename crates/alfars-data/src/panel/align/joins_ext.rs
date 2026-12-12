@@ -8,7 +8,7 @@ use chrono::{Datelike, NaiveDate};
 
 use crate::DataError;
 
-use super::joins::apply_join_filter;
+use super::common::apply_join_filter;
 use crate::panel::dataspec::dsl::{DslEvalContext, eval_dsl_bool_mask};
 use crate::panel::dataspec::spec::{
     EventStateJoinSpec, FundamentalAsofJoinSpec, FundamentalDedupMode,
