@@ -28,6 +28,7 @@ Append-only timeline of durable records explaining **why** non-trivial trade-off
 | [ADR-020](ADR-020-l3-session-orchestrator-lab-decomposition.md) | First-Principles L3 Session & Workflow Orchestrator (`alfars-lab`) Decomposition, Double Upstream Domino Deletion, SCC Dissolution, Concurrency/HTTP/FS Hardening, 15th Strict Lint Ratchet & Cross-Workspace Absorption | Accepted / Implemented (Stages 1a–3 Complete) |
 | [ADR-021](ADR-021-l3-distributed-coordination-decomposition.md) | First-Principles L3 Distributed Coordination Plane (`alfars-distributed`) Decomposition, Historic L1 `alfars-persistence::legacy` Domino Deletion, Golden-4 Harness Pruning, Concurrency/HTTP/Auth Hardening, 16th Strict Lint Ratchet (100% L3 Complete) & Cross-Workspace Absorption | Accepted / Implemented (Stages 1a–3 Complete) |
 | [ADR-022](ADR-022-l4-facade-server-and-cli-decomposition.md) | First-Principles L4 Part 1 (`alfars`, `alfars-server`, `alfars-cli`) Decomposition, 100% Legacy Drainage, `lob_experiment` Domino Deletion, Security/Concurrency/CLI Hardening & 17th–19th Strict Lint Ratchets | Accepted / Implemented (Stages 1–3 Complete) |
+| [ADR-023](ADR-023-l4-alfars-py-abi3-and-legacy-exit.md) | First-Principles L4 Part 2 (`alfars-py` & `py-alfars/`) — `abi3-py311` Single-Wheel Release, 100% Legacy Exit, Push-Down Thinning, Balanced Rust 2024 Decomposition & 20th Strict Lint Ratchet | Accepted (Phase 0A — Planned) |
 
 ## Format
 
