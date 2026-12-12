@@ -16,10 +16,12 @@ use crate::conversions::{
 };
 use crate::factor::PyFactor;
 use crate::lab::{PyLab, checked_lab};
-use crate::lab_backtest::backtest_impl;
+use crate::lab_backtest::{BacktestArgs, backtest_impl};
 use crate::ns::PyOnlineExpertResult;
-use crate::ns::factor::eval_factor_inner;
-use crate::opt::{PyDailyStyleDeclaration, PyDailyStyleReport, PyPureStylePortfolioReport};
+use crate::ns::factor_ops::{EvalFactorArgs, eval_factor_inner};
+use crate::opt::{
+    PyDailyStyleDeclaration, PyDailyStyleReport, PyPureStylePortfolioReport, SolveKktArgs,
+};
 use crate::opt_spec::{PyBookSpec, PyOptResult};
 use crate::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
 
@@ -47,7 +49,7 @@ fn is_mapping_or_series(obj: &Bound<'_, PyAny>) -> bool {
 /// Decoupled portfolio optimization (KKT & Clarabel QP), closed-loop account
 /// backtesting, and daily style diagnostics (`lab.opt`).
 #[pyclass(name = "OptNS")]
-pub struct PyOptNS {
+pub(crate) struct PyOptNS {
     pub(crate) lab: Py<PyLab>,
 }
 
@@ -166,17 +168,19 @@ impl PyOptNS {
         drop(checked_lab(&self.lab.borrow(py).inner)?);
         crate::opt::solve_kkt_py_impl(
             py,
-            alpha,
-            h_prev,
-            lb,
-            ub,
-            gamma,
-            turnover_l1,
-            group_ids,
-            max_group_weight,
-            max_turnover_1way,
-            min_pos_weight,
-            target_sum,
+            SolveKktArgs {
+                alpha,
+                h_prev,
+                lb,
+                ub,
+                gamma,
+                turnover_l1,
+                group_ids,
+                max_group_weight,
+                max_turnover_1way,
+                min_pos_weight,
+                target_sum,
+            },
         )
     }
 
@@ -390,17 +394,17 @@ impl PyOptNS {
                 .as_ref()
                 .and_then(|m| m.bind(py).extract::<String>().ok());
             let lab_ref = self.lab.borrow(py);
-            let fac = eval_factor_inner(
-                &lab_ref,
-                expr_str,
-                "long",
-                None,
-                mask_str,
-                "CN",
-                None,
+            let fac = eval_factor_inner(EvalFactorArgs {
+                lab_ref: &lab_ref,
+                expression: expr_str,
+                direction: "long",
+                universe: None,
+                mask: mask_str,
+                market: "CN",
+                max_bytes: None,
                 max_threads,
-                None,
-            )?;
+                cache_dir: None,
+            })?;
             Bound::new(py, fac)?.into_any()
         } else {
             target.clone()
@@ -612,50 +616,52 @@ impl PyOptNS {
         if research.extract::<PyRef<'_, PyOptResult>>().is_ok() {
             let res = backtest_impl(
                 py,
-                &lab_ref,
-                research,
-                None,
-                None,
-                None,
-                None,
-                win_tuple.as_ref().map(|t| t.as_any()),
-                None,
-                None,
-                1,
-                1,
-                None,
-                None,
-                OptArg::Unset,
-                "auto",
-                OptArg::Set(execution.to_string()),
-                OptArg::Set(fee),
-                OptArg::Set(slippage),
-                OptArg::Set(buy_fee),
-                OptArg::Set(sell_fee),
-                OptArg::Set(buy_slippage),
-                OptArg::Set(sell_slippage),
-                OptArg::Set(fee_schedule.map(str::to_string)),
-                OptArg::Set(booksize),
-                OptArg::Set(Some("nav".to_string())),
-                OptArg::Set(true),
-                OptArg::Set(tradable),
-                OptArg::Set(limit_rule.to_string()),
-                OptArg::Set(lot_size),
-                OptArg::Set(slippage_model.to_string()),
-                OptArg::Set(impact_bps),
-                OptArg::Set(adv_floor),
-                OptArg::Set(adv_field),
-                OptArg::Unset,
-                None,
-                None,
-                cutoff,
-                Some(eff_bytes),
-                max_threads,
-                cache_dir,
-                eff_lot_rounding,
-                extra_lag_sessions,
-                OptArg::Unset,
-                OptArg::Unset,
+                BacktestArgs {
+                    lab_ref: &lab_ref,
+                    target: research,
+                    dates: None,
+                    codes: None,
+                    optimizer: None,
+                    exec: None,
+                    window: win_tuple.as_ref().map(|t| t.as_any()),
+                    top_k: None,
+                    top_hold: None,
+                    rebalance_every: 1,
+                    warmup: 1,
+                    min_score: None,
+                    fallback: None,
+                    tier: OptArg::Unset,
+                    mode: "auto",
+                    execution: OptArg::Set(execution.to_string()),
+                    fee: OptArg::Set(fee),
+                    slippage: OptArg::Set(slippage),
+                    buy_fee: OptArg::Set(buy_fee),
+                    sell_fee: OptArg::Set(sell_fee),
+                    buy_slippage: OptArg::Set(buy_slippage),
+                    sell_slippage: OptArg::Set(sell_slippage),
+                    fee_schedule: OptArg::Set(fee_schedule.map(str::to_string)),
+                    booksize: OptArg::Set(booksize),
+                    sizing: OptArg::Set(Some("nav".to_string())),
+                    allow_cash: OptArg::Set(true),
+                    tradable: OptArg::Set(tradable),
+                    limit_rule: OptArg::Set(limit_rule.to_string()),
+                    lot_size: OptArg::Set(lot_size),
+                    slippage_model: OptArg::Set(slippage_model.to_string()),
+                    impact_bps: OptArg::Set(impact_bps),
+                    adv_floor: OptArg::Set(adv_floor),
+                    adv_field: OptArg::Set(adv_field),
+                    min_trade_delta: OptArg::Unset,
+                    outside_participation: None,
+                    universe: None,
+                    cutoff,
+                    max_bytes: Some(eff_bytes),
+                    max_threads,
+                    cache_dir,
+                    lot_rounding: eff_lot_rounding,
+                    extra_lag_sessions,
+                    contract_multiplier: OptArg::Unset,
+                    min_commission: OptArg::Unset,
+                },
             )?;
             return Ok(res.into_any().unbind());
         }
@@ -736,55 +742,57 @@ impl PyOptNS {
 
         let res = backtest_impl(
             py,
-            &lab_ref,
-            research,
-            None,
-            None,
-            opt_arg,
-            None,
-            win_tuple.as_ref().map(|t| t.as_any()),
-            None,
-            None,
-            1,
-            1,
-            None,
-            None,
-            OptArg::Unset,
-            "auto",
-            OptArg::Set(execution.to_string()),
-            OptArg::Set(fee),
-            OptArg::Set(slippage),
-            OptArg::Set(buy_fee),
-            OptArg::Set(sell_fee),
-            OptArg::Set(buy_slippage),
-            OptArg::Set(sell_slippage),
-            OptArg::Set(fee_schedule.map(str::to_string)),
-            OptArg::Set(booksize),
-            OptArg::Set(Some("nav".to_string())),
-            OptArg::Unset,
-            OptArg::Set(tradable),
-            OptArg::Set(limit_rule.to_string()),
-            OptArg::Set(lot_size),
-            OptArg::Set(slippage_model.to_string()),
-            OptArg::Set(impact_bps),
-            OptArg::Set(adv_floor),
-            OptArg::Set(adv_field),
-            OptArg::Set(min_trade_delta),
-            None,
-            None,
-            cutoff,
-            Some(eff_bytes),
-            max_threads,
-            cache_dir,
-            eff_lot_rounding,
-            extra_lag_sessions,
-            OptArg::Unset,
-            OptArg::Unset,
+            BacktestArgs {
+                lab_ref: &lab_ref,
+                target: research,
+                dates: None,
+                codes: None,
+                optimizer: opt_arg,
+                exec: None,
+                window: win_tuple.as_ref().map(|t| t.as_any()),
+                top_k: None,
+                top_hold: None,
+                rebalance_every: 1,
+                warmup: 1,
+                min_score: None,
+                fallback: None,
+                tier: OptArg::Unset,
+                mode: "auto",
+                execution: OptArg::Set(execution.to_string()),
+                fee: OptArg::Set(fee),
+                slippage: OptArg::Set(slippage),
+                buy_fee: OptArg::Set(buy_fee),
+                sell_fee: OptArg::Set(sell_fee),
+                buy_slippage: OptArg::Set(buy_slippage),
+                sell_slippage: OptArg::Set(sell_slippage),
+                fee_schedule: OptArg::Set(fee_schedule.map(str::to_string)),
+                booksize: OptArg::Set(booksize),
+                sizing: OptArg::Set(Some("nav".to_string())),
+                allow_cash: OptArg::Unset,
+                tradable: OptArg::Set(tradable),
+                limit_rule: OptArg::Set(limit_rule.to_string()),
+                lot_size: OptArg::Set(lot_size),
+                slippage_model: OptArg::Set(slippage_model.to_string()),
+                impact_bps: OptArg::Set(impact_bps),
+                adv_floor: OptArg::Set(adv_floor),
+                adv_field: OptArg::Set(adv_field),
+                min_trade_delta: OptArg::Set(min_trade_delta),
+                outside_participation: None,
+                universe: None,
+                cutoff,
+                max_bytes: Some(eff_bytes),
+                max_threads,
+                cache_dir,
+                lot_rounding: eff_lot_rounding,
+                extra_lag_sessions,
+                contract_multiplier: OptArg::Unset,
+                min_commission: OptArg::Unset,
+            },
         )?;
         Ok(res.into_any().unbind())
     }
 
-    fn __repr__(&self) -> &'static str {
+    fn __repr__(_slf: &Bound<'_, Self>) -> &'static str {
         "OptNS()"
     }
 }

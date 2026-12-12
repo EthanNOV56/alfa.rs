@@ -510,7 +510,7 @@ fn map_audit_py_err(err: AuditError) -> PyErr {
 /// unknown field, invalid JSON, or unsorted/duplicate ``dependency_ids``.
 #[pyfunction]
 #[pyo3(signature = (closure))]
-pub fn verify_artifact_closure<'py>(
+pub(crate) fn verify_artifact_closure<'py>(
     py: Python<'py>,
     closure: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -574,7 +574,7 @@ pub fn verify_artifact_closure<'py>(
     clippy::too_many_arguments,
     reason = "Matches ADR-018 Stage 3 stateless promotion and read-only admission entrypoint signature"
 )]
-pub fn promote_warehouse_closure<'py>(
+pub(crate) fn promote_warehouse_closure<'py>(
     py: Python<'py>,
     source_root: &Bound<'py, PyAny>,
     checkpoint_root: &Bound<'py, PyAny>,
@@ -736,7 +736,7 @@ pub fn promote_warehouse_closure<'py>(
     clippy::too_many_arguments,
     reason = "Matches ADR-018 Stage 3 stateless L3 Mark + L1 Sweep blob retention entrypoint signature"
 )]
-pub fn sweep_warehouse_blobs<'py>(
+pub(crate) fn sweep_warehouse_blobs<'py>(
     py: Python<'py>,
     warehouse_root: &Bound<'py, PyAny>,
     blob_root: &Bound<'py, PyAny>,

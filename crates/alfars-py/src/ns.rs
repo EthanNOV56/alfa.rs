@@ -6,7 +6,7 @@ pub(crate) mod cluster;
 pub(crate) mod data;
 pub(crate) mod factor;
 pub(crate) mod factor_ops;
-pub mod ml;
+pub(crate) mod ml;
 pub(crate) mod opt;
 pub(crate) mod strat;
 pub(crate) mod universe;

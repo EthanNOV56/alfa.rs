@@ -672,6 +672,7 @@ crates = [
     "crates/alfars/src/lib.rs",
     "crates/alfars-server/src/main.rs",
     "crates/alfars-cli/src/lib.rs",
+    "crates/alfars-py/src/lib.rs",
 ]
 
 [diff_guard]

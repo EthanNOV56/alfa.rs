@@ -142,7 +142,7 @@ fn yearly_ic_to_py<'py>(
 /// fails closed on non-positive long-run variance or insufficient observations.
 #[pyfunction]
 #[pyo3(signature = (factor, forward_returns, *, lag=0, horizon=1, oos_start=None, dates=None))]
-pub fn evaluate_rank_ic<'py>(
+pub(crate) fn evaluate_rank_ic<'py>(
     py: Python<'py>,
     factor: &Bound<'py, PyAny>,
     forward_returns: &Bound<'py, PyAny>,
@@ -355,7 +355,7 @@ pub fn evaluate_rank_ic<'py>(
     clippy::too_many_arguments,
     reason = "Top-level stateless PyO3 multiple-testing entrypoint spans FDR, DSR, and CSCV-PBO options"
 )]
-pub fn evaluate_multiple_testing<'py>(
+pub(crate) fn evaluate_multiple_testing<'py>(
     py: Python<'py>,
     pvalues: Option<&Bound<'py, PyAny>>,
     method: &str,

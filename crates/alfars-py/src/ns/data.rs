@@ -16,25 +16,38 @@ use crate::conversions::{
 };
 use crate::lab::{PyLab, checked_lab};
 
+/// Typed argument bundle for `load_market_panel_py`.
+pub(crate) struct LoadMarketPanelArgs<'a, 'py> {
+    pub(crate) inner: &'a Mutex<AlfarsLab>,
+    pub(crate) codes: Option<&'a Bound<'py, PyAny>>,
+    pub(crate) fields: Option<&'a Bound<'py, PyAny>>,
+    pub(crate) window: Option<&'a Bound<'py, PyAny>>,
+    pub(crate) start: Option<&'a Bound<'py, PyAny>>,
+    pub(crate) end: Option<&'a Bound<'py, PyAny>>,
+    pub(crate) cutoff: Option<&'a Bound<'py, PyAny>>,
+    pub(crate) adjusted: bool,
+    pub(crate) max_bytes: Option<u64>,
+    pub(crate) max_threads: Option<usize>,
+}
+
 /// Shared cutoff-enforced, calendar-aligned market panel loader backing both
 /// `lab.data.panel(...)` and the top-level alias `lab.panel(...)` (AF-063).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "shared panel loader mirrors public Python DataNS.panel / AlfarsLab.panel keyword signature"
-)]
 pub(crate) fn load_market_panel_py(
     py: Python<'_>,
-    inner: &Mutex<AlfarsLab>,
-    codes: Option<&Bound<'_, PyAny>>,
-    fields: Option<&Bound<'_, PyAny>>,
-    window: Option<&Bound<'_, PyAny>>,
-    start: Option<&Bound<'_, PyAny>>,
-    end: Option<&Bound<'_, PyAny>>,
-    cutoff: Option<&Bound<'_, PyAny>>,
-    adjusted: bool,
-    max_bytes: Option<u64>,
-    max_threads: Option<usize>,
+    args: LoadMarketPanelArgs<'_, '_>,
 ) -> PyResult<Py<PyAny>> {
+    let LoadMarketPanelArgs {
+        inner,
+        codes,
+        fields,
+        window,
+        start,
+        end,
+        cutoff,
+        adjusted,
+        max_bytes,
+        max_threads,
+    } = args;
     let code_list: Option<Vec<String>> = match codes {
         None => None,
         Some(c) if c.is_none() => None,
@@ -141,7 +154,7 @@ pub(crate) fn load_market_panel_py(
 
 /// `lab.data` namespace: `panel`, `attach`, `string_columns`, and `string_panel`.
 #[pyclass(name = "DataNS")]
-pub struct PyDataNS {
+pub(crate) struct PyDataNS {
     pub(crate) lab: Py<PyLab>,
 }
 
@@ -167,16 +180,18 @@ impl PyDataNS {
         let lab_ref = self.lab.borrow(py);
         load_market_panel_py(
             py,
-            &lab_ref.inner,
-            codes,
-            fields,
-            window,
-            None,
-            None,
-            cutoff,
-            adjusted,
-            max_bytes,
-            max_threads,
+            LoadMarketPanelArgs {
+                inner: &lab_ref.inner,
+                codes,
+                fields,
+                window,
+                start: None,
+                end: None,
+                cutoff,
+                adjusted,
+                max_bytes,
+                max_threads,
+            },
         )
     }
 
@@ -363,7 +378,7 @@ impl PyDataNS {
         Ok(dict.unbind())
     }
 
-    fn __repr__(&self) -> &'static str {
+    fn __repr__(_slf: &Bound<'_, Self>) -> &'static str {
         "DataNS()"
     }
 }

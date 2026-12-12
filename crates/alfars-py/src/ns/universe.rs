@@ -18,7 +18,7 @@ use crate::lab::{PyLab, checked_lab};
 /// Handle returned by `lab.universe.define`: carries the persisted definition
 /// and delegates `members(day)` directly to the lab (single epoch authority).
 #[pyclass(name = "_UniverseHandle")]
-pub struct PyUniverseHandle {
+pub(crate) struct PyUniverseHandle {
     pub(crate) lab: Py<PyLab>,
     pub(crate) def: PitUniverseSummary,
 }
@@ -64,7 +64,7 @@ impl PyUniverseHandle {
 /// `lab.universe` workstation namespace: named PIT universes, dynamic field/Expr
 /// masks, cascading `UniverseSpec` registration, member counts, and query-time filter.
 #[pyclass(name = "UniverseNS")]
-pub struct PyUniverseNS {
+pub(crate) struct PyUniverseNS {
     pub(crate) lab: Py<PyLab>,
 }
 
@@ -320,7 +320,7 @@ impl PyUniverseNS {
         Ok(lab.universe())
     }
 
-    fn __repr__(&self) -> &'static str {
+    fn __repr__(_slf: &Bound<'_, Self>) -> &'static str {
         "UniverseNS()"
     }
 }

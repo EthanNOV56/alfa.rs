@@ -24,7 +24,9 @@ use crate::conversions::{
 };
 use crate::factor::PyFactor;
 use crate::lab::{PyLab, checked_lab};
-use crate::ns::factor_ops::{eval_factors_inner, factor_from_matrix_raw};
+use crate::ns::factor_ops::{
+    EvalFactorsArgs, FactorFromMatrixArgs, eval_factors_inner, factor_from_matrix_raw,
+};
 
 fn is_mapping(obj: &Bound<'_, PyAny>) -> bool {
     if obj.cast::<PyDict>().is_ok() {
@@ -155,7 +157,7 @@ def _post_bundle(url, zip_bytes, headers, timeout_secs, verify_tls, allow_redire
 /// zero-PII `DesensitizedBundle` (`AF-148`).
 #[pyclass(name = "RemoteHttpBackend", from_py_object)]
 #[derive(Debug, Clone)]
-pub struct PyRemoteHttpBackend {
+pub(crate) struct PyRemoteHttpBackend {
     url: Option<String>,
     url_env: String,
     token_env: Option<String>,
@@ -424,8 +426,21 @@ fn resolve_bundle_factors<'py>(
         let inner_arc = Arc::clone(&lab_py.borrow(py).inner);
         let batch_sz = Some(expr_items.len().max(1));
         let many_py = eval_factors_inner(
-            py, inner_arc, expr_items, "long", None, mask_str, "CN", None, batch_sz, None, None,
-            None, true,
+            py,
+            EvalFactorsArgs {
+                inner_arc,
+                items: expr_items,
+                direction: "long",
+                universe: None,
+                mask: mask_str,
+                market: "CN",
+                on_result: None,
+                batch_size: batch_sz,
+                max_bytes: None,
+                max_threads: None,
+                cache_dir: None,
+                strict: true,
+            },
         )?;
         let many_dict = many_py.bind(py).cast::<PyDict>()?;
         let evaluated = many_dict
@@ -459,7 +474,7 @@ fn resolve_bundle_factors<'py>(
 
 /// `lab.ml` namespace: zero-PII desensitized ML bundle export and verified prediction import (`AF-146`).
 #[pyclass(name = "MlNS")]
-pub struct PyMlNS {
+pub(crate) struct PyMlNS {
     pub(crate) lab: Py<PyLab>,
 }
 
@@ -605,18 +620,18 @@ impl PyMlNS {
         let n_dates = imported.dates.len();
         let n_codes = imported.codes.len();
         let lab_ref = self.lab.borrow(py);
-        factor_from_matrix_raw(
-            &lab_ref,
-            imported.dates,
-            imported.codes,
-            imported.values,
+        factor_from_matrix_raw(FactorFromMatrixArgs {
+            lab_ref: &lab_ref,
+            date_strs: imported.dates,
+            codes: imported.codes,
+            values: imported.values,
             n_dates,
             n_codes,
             name,
-            "long",
+            direction: "long",
             already_lagged,
-            "CN",
-        )
+            market: "CN",
+        })
     }
 
     /// Verify a desensitized bundle directory, package ONLY the verified zero-PII files into an
@@ -832,18 +847,18 @@ impl PyMlNS {
         let n_dates = imported.dates.len();
         let n_codes = imported.codes.len();
         let lab_ref = self.lab.borrow(py);
-        factor_from_matrix_raw(
-            &lab_ref,
-            imported.dates,
-            imported.codes,
-            imported.values,
+        factor_from_matrix_raw(FactorFromMatrixArgs {
+            lab_ref: &lab_ref,
+            date_strs: imported.dates,
+            codes: imported.codes,
+            values: imported.values,
             n_dates,
             n_codes,
             name,
-            "long",
+            direction: "long",
             already_lagged,
-            "CN",
-        )
+            market: "CN",
+        })
     }
 
     /// One-shot convenience wrapper: export a zero-PII desensitized bundle (into isolated
@@ -962,7 +977,7 @@ impl PyMlNS {
         )
     }
 
-    fn __repr__(&self) -> &'static str {
+    fn __repr__(_slf: &Bound<'_, Self>) -> &'static str {
         "MlNS()"
     }
 }

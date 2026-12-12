@@ -46,7 +46,7 @@ fn disposition_name(disposition: ErrorDisposition) -> &'static str {
 /// Operational governance gate evaluation request specifying a gate kind and input keys.
 #[pyclass(name = "GateRequest", from_py_object)]
 #[derive(Clone)]
-pub struct PyGateRequest {
+pub(crate) struct PyGateRequest {
     pub(super) inner: GateRequest,
 }
 
@@ -86,7 +86,7 @@ impl PyGateRequest {
 /// Deterministic verdict and check breakdown emitted by `AlfarsLab.gate`.
 #[pyclass(name = "GateReport", from_py_object)]
 #[derive(Clone)]
-pub struct PyGateReport {
+pub(crate) struct PyGateReport {
     pub(super) inner: GateReport,
 }
 
@@ -134,7 +134,7 @@ impl PyGateReport {
 /// Single named pass/warn/fail check entry inside a gate or watchdog report.
 #[pyclass(name = "PreflightCheck", from_py_object)]
 #[derive(Clone)]
-pub struct PyPreflightCheck {
+pub(crate) struct PyPreflightCheck {
     pub(super) inner: PreflightCheck,
 }
 
@@ -171,7 +171,7 @@ impl PyPreflightCheck {
 /// Version-bound deployment plan binding release/config versions, window, steps, and rollback.
 #[pyclass(name = "ReleasePlan", from_py_object)]
 #[derive(Clone)]
-pub struct PyReleasePlan {
+pub(crate) struct PyReleasePlan {
     pub(super) inner: ReleasePlan,
 }
 
@@ -339,7 +339,7 @@ impl PyReleasePlan {
 /// Immutable audited deployment or rollback record emitted by `AlfarsLab.deploy` / `rollback`.
 #[pyclass(name = "DeploymentRecord", from_py_object)]
 #[derive(Clone)]
-pub struct PyDeploymentRecord {
+pub(crate) struct PyDeploymentRecord {
     pub(super) inner: DeploymentRecord,
 }
 
@@ -386,7 +386,7 @@ impl PyDeploymentRecord {
 /// Liveness health report emitted by `AlfarsLab.watchdog`.
 #[pyclass(name = "WatchdogReport", from_py_object)]
 #[derive(Clone)]
-pub struct PyWatchdogReport {
+pub(crate) struct PyWatchdogReport {
     pub(super) inner: WatchdogReport,
 }
 
@@ -426,7 +426,7 @@ impl PyWatchdogReport {
 /// Timestamped operational telemetry metric sample emitted by `AlfarsLab.telemetry`.
 #[pyclass(name = "TelemetryEvent", from_py_object)]
 #[derive(Clone)]
-pub struct PyTelemetryEvent {
+pub(crate) struct PyTelemetryEvent {
     pub(super) inner: TelemetryEvent,
 }
 
@@ -478,7 +478,7 @@ impl PyTelemetryEvent {
 /// Mid-session incident response protocol recorded via `AlfarsLab.incident`.
 #[pyclass(name = "IncidentProtocol", from_py_object)]
 #[derive(Clone)]
-pub struct PyIncidentProtocol {
+pub(crate) struct PyIncidentProtocol {
     pub(super) inner: IncidentProtocol,
 }
 

@@ -46,7 +46,7 @@ struct OwnedBookSlice {
     clippy::too_many_arguments,
     reason = "Top-level stateless PyO3 entry point mirrors SleeveBlendConfig parameters"
 )]
-pub fn blend_sleeves<'py>(
+pub(crate) fn blend_sleeves<'py>(
     py: Python<'py>,
     sleeves: &Bound<'py, PyAny>,
     allocation: Option<&Bound<'py, PyAny>>,
@@ -237,7 +237,7 @@ pub fn blend_sleeves<'py>(
     clippy::too_many_arguments,
     reason = "Top-level stateless PyO3 entry point mirrors PortfolioRebalanceConfig and dense market inputs"
 )]
-pub fn plan_portfolio_rebalance<'py>(
+pub(crate) fn plan_portfolio_rebalance<'py>(
     py: Python<'py>,
     cash: f64,
     current_shares: &Bound<'py, PyAny>,

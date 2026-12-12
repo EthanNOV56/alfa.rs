@@ -77,7 +77,7 @@ fn require_coordinator_mut(
 
 /// Single-authority distributed discovery control surface (`lab.cluster`).
 #[pyclass(name = "ClusterNS")]
-pub struct PyClusterNS {
+pub(crate) struct PyClusterNS {
     pub(crate) lab: Py<PyLab>,
 }
 
@@ -314,7 +314,7 @@ impl PyClusterNS {
         serde_to_py_dict(py, &summary)
     }
 
-    fn __repr__(&self) -> &'static str {
+    fn __repr__(_slf: &Bound<'_, Self>) -> &'static str {
         "ClusterNS()"
     }
 }

@@ -42,7 +42,7 @@ use super::conversions::{
     clippy::too_many_arguments,
     reason = "Top-level stateless PyO3 entrypoint mirrors t1_nav_flat_core and T1CostDecl parameters"
 )]
-pub fn evaluate_t1_nav<'py>(
+pub(crate) fn evaluate_t1_nav<'py>(
     py: Python<'py>,
     weights: &Bound<'py, PyAny>,
     exec_prices: &Bound<'py, PyAny>,
@@ -166,7 +166,7 @@ pub fn evaluate_t1_nav<'py>(
     clippy::too_many_arguments,
     reason = "Top-level stateless PyO3 entrypoint mirrors NavAccountConfig and market-plane inputs"
 )]
-pub fn simulate_nav_backtest<'py>(
+pub(crate) fn simulate_nav_backtest<'py>(
     py: Python<'py>,
     weights: &Bound<'py, PyAny>,
     exec_prices: &Bound<'py, PyAny>,

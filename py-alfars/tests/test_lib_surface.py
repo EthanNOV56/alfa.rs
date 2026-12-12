@@ -161,7 +161,7 @@ def _registered_pyclasses() -> set[str]:
         rust_type: public_name
         for public_name, rust_type in re.findall(
             r'#\[pyclass\(name = "([^"]+)"[^\]]*\)\]\s*'
-            r"(?:#\[[^\]]+\]\s*)*(?:pub\s+)?struct\s+(\w+)",
+            r"(?:#\[[^\]]+\]\s*)*(?:pub(?:\([^)]+\))?\s+)?struct\s+(\w+)",
             source,
         )
     }

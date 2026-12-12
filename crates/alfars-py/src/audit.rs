@@ -27,7 +27,7 @@ use super::conversions::nonnegative_u64_arg;
 /// Execution reconciliation summary comparing expected vs. realized fill quantities and slippage.
 #[pyclass(name = "ExecutionReconcileReport", from_py_object)]
 #[derive(Clone)]
-pub struct PyExecutionReconcileReport {
+pub(crate) struct PyExecutionReconcileReport {
     pub inner: alfars_audit::recon::ExecutionReconcileReport,
 }
 
@@ -76,7 +76,7 @@ impl PyExecutionReconcileReport {
 /// Executed paper/simulation fill entry carrying instrument id, quantity, fill price, and fees.
 #[pyclass(name = "Fill", from_py_object)]
 #[derive(Clone)]
-pub struct PyFill {
+pub(crate) struct PyFill {
     pub inner: alfars_executor::Fill,
 }
 
@@ -291,7 +291,7 @@ fn map_audit_wal_py_err(err: AuditError) -> PyErr {
 /// (default ``0``), and ``at`` (default ``at``).
 #[pyfunction]
 #[pyo3(signature = (plan_id, targets, fills, *, format_version="v1", at=0))]
-pub fn reconcile_plan_fills(
+pub(crate) fn reconcile_plan_fills(
     plan_id: String,
     targets: &Bound<'_, PyAny>,
     fills: &Bound<'_, PyAny>,
@@ -341,7 +341,7 @@ pub fn reconcile_plan_fills(
     max_file_bytes = 67_108_864,
     max_json_depth = 64,
 ))]
-pub fn verify_audit_wal<'py>(
+pub(crate) fn verify_audit_wal<'py>(
     py: Python<'py>,
     path: &Bound<'py, PyAny>,
     max_frame_bytes: i64,
@@ -504,7 +504,7 @@ const fn coordination_audit_kind_as_str(kind: ResearchCoordinationAuditKind) -> 
 /// exact field shapes, and unique transition tuples.
 #[pyfunction]
 #[pyo3(signature = (events, *, max_bytes = 16_777_216))]
-pub fn replay_coordination_audit<'py>(
+pub(crate) fn replay_coordination_audit<'py>(
     py: Python<'py>,
     events: &Bound<'py, PyAny>,
     #[pyo3(from_py_with = strict_replay_max_bytes_arg)] max_bytes: i64,

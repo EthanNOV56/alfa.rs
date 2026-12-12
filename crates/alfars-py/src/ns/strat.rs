@@ -19,7 +19,7 @@ use crate::conversions::{
 };
 use crate::factor::PyFactor;
 use crate::lab::{PyLab, checked_lab};
-use crate::ns::factor::eval_factors_inner;
+use crate::ns::factor_ops::{EvalFactorsArgs, eval_factors_inner};
 use crate::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
 
 fn is_mapping(obj: &Bound<'_, PyAny>) -> bool {
@@ -122,18 +122,20 @@ fn resolve_features<'py>(
     let batch_sz = Some(expr_items.len().max(1));
     let many_py = eval_factors_inner(
         py,
-        inner_arc,
-        expr_items,
-        "long",
-        None,
-        mask_str,
-        "CN",
-        None,
-        batch_sz,
-        None,
-        max_threads,
-        None,
-        false,
+        EvalFactorsArgs {
+            inner_arc,
+            items: expr_items,
+            direction: "long",
+            universe: None,
+            mask: mask_str,
+            market: "CN",
+            on_result: None,
+            batch_size: batch_sz,
+            max_bytes: None,
+            max_threads,
+            cache_dir: None,
+            strict: false,
+        },
     )?;
     let many_dict = many_py.bind(py).cast::<PyDict>()?;
     let failed_count: usize = many_dict
@@ -172,7 +174,7 @@ fn resolve_features<'py>(
 
 /// Strictly causal PIT Online Expert Stacking result returned by `lab.strat.research_online` (`AF-132`).
 #[pyclass(name = "OnlineExpertResult", frozen)]
-pub struct PyOnlineExpertResult {
+pub(crate) struct PyOnlineExpertResult {
     pub(crate) inner: alfars_lab::OnlineExpertResearchResult,
     pub(crate) symbols: Option<Vec<String>>,
 }
@@ -324,7 +326,7 @@ impl PyOnlineExpertResult {
 
 /// Owner-backed multi-factor synthesis with Rust-owned native fitting (`lab.strat`).
 #[pyclass(name = "StratNS")]
-pub struct PyStratNS {
+pub(crate) struct PyStratNS {
     pub(crate) lab: Py<PyLab>,
 }
 
@@ -887,7 +889,7 @@ impl PyStratNS {
         })
     }
 
-    fn __repr__(&self) -> &'static str {
+    fn __repr__(_slf: &Bound<'_, Self>) -> &'static str {
         "StratNS()"
     }
 }

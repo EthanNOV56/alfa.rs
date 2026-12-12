@@ -56,7 +56,7 @@ pub(crate) fn parse_mode(raw: &str) -> PyResult<TrialLedgerMode> {
 ///   any Train/Val write exceeding this date fails closed with `LookaheadError`.
 #[pyclass(name = "TrialLedgerConfig", from_py_object, frozen)]
 #[derive(Debug, Clone)]
-pub struct PyTrialLedgerConfig {
+pub(crate) struct PyTrialLedgerConfig {
     pub(crate) inner: TrialLedgerConfig,
 }
 
@@ -202,36 +202,36 @@ pub(crate) fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal builder mirrors FactorTrialRecord fields recorded into TrialLedger"
-)]
-pub(crate) fn build_factor_trial_record(
-    scope_window: (String, String),
-    label_spec: String,
-    expr_hash: String,
-    factor_name: String,
-    mean_ic: f64,
-    hac_t: f64,
-    p_value: f64,
-    dataset_fingerprint: Option<String>,
-) -> FactorTrialRecord {
+pub(crate) struct FactorTrialRecordArgs {
+    pub(crate) scope_window: (String, String),
+    pub(crate) label_spec: String,
+    pub(crate) expr_hash: String,
+    pub(crate) factor_name: String,
+    pub(crate) mean_ic: f64,
+    pub(crate) hac_t: f64,
+    pub(crate) p_value: f64,
+    pub(crate) dataset_fingerprint: Option<String>,
+}
+
+pub(crate) fn build_factor_trial_record(args: FactorTrialRecordArgs) -> FactorTrialRecord {
     FactorTrialRecord {
-        dataset_fingerprint: dataset_fingerprint.unwrap_or_else(|| "default".to_string()),
-        eval_window: scope_window,
-        label_spec,
-        canonical_expr_ast_hash: expr_hash,
-        factor_name,
-        mean_ic,
-        hac_t,
-        p_value,
+        dataset_fingerprint: args
+            .dataset_fingerprint
+            .unwrap_or_else(|| "default".to_string()),
+        eval_window: args.scope_window,
+        label_spec: args.label_spec,
+        canonical_expr_ast_hash: args.expr_hash,
+        factor_name: args.factor_name,
+        mean_ic: args.mean_ic,
+        hac_t: args.hac_t,
+        p_value: args.p_value,
         recorded_at: now_rfc3339(),
     }
 }
 
 /// Typed Factor Ledger query report (read-only `Mapping` with `.to_polars()`, `.to_pandas()`, `.summary_table()`, `AF-099`).
 #[pyclass(name = "FactorLedgerReport", mapping)]
-pub struct PyFactorLedgerReport {
+pub(crate) struct PyFactorLedgerReport {
     data: Py<PyDict>,
 }
 
@@ -337,7 +337,7 @@ impl PyFactorLedgerReport {
 
 /// Typed Strategy Ledger query report (read-only `Mapping` with `.to_polars()`, `.to_pandas()`, `.summary_table()`, `AF-099`).
 #[pyclass(name = "StrategyLedgerReport", mapping)]
-pub struct PyStrategyLedgerReport {
+pub(crate) struct PyStrategyLedgerReport {
     data: Py<PyDict>,
 }
 
@@ -547,22 +547,34 @@ pub(crate) fn factor_summary_to_py<'py>(
     )
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal builder mirrors StrategyTrialRecord fields recorded into TrialLedger"
-)]
+pub(crate) struct StrategyTrialRecordArgs<'a, 'py> {
+    pub(crate) scope_window: (String, String),
+    pub(crate) pipeline_fingerprint: String,
+    pub(crate) exec_fingerprint: String,
+    pub(crate) strategy_name: String,
+    pub(crate) sharpe_ann: f64,
+    pub(crate) daily_dates_obj: &'a Bound<'py, PyAny>,
+    pub(crate) daily_returns_obj: &'a Bound<'py, PyAny>,
+    pub(crate) skewness: f64,
+    pub(crate) excess_kurtosis: f64,
+    pub(crate) dataset_fingerprint: Option<String>,
+}
+
 pub(crate) fn build_strategy_trial_record(
-    scope_window: (String, String),
-    pipeline_fingerprint: String,
-    exec_fingerprint: String,
-    strategy_name: String,
-    sharpe_ann: f64,
-    daily_dates_obj: &Bound<'_, PyAny>,
-    daily_returns_obj: &Bound<'_, PyAny>,
-    skewness: f64,
-    excess_kurtosis: f64,
-    dataset_fingerprint: Option<String>,
+    args: StrategyTrialRecordArgs<'_, '_>,
 ) -> PyResult<StrategyTrialRecord> {
+    let StrategyTrialRecordArgs {
+        scope_window,
+        pipeline_fingerprint,
+        exec_fingerprint,
+        strategy_name,
+        sharpe_ann,
+        daily_dates_obj,
+        daily_returns_obj,
+        skewness,
+        excess_kurtosis,
+        dataset_fingerprint,
+    } = args;
     let mut daily_dates = Vec::new();
     for item in daily_dates_obj.try_iter()? {
         daily_dates.push(

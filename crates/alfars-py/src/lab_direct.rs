@@ -301,28 +301,45 @@ fn detect_physical_date_col(
 // Direct Factory Implementations called by PyLab
 // ---------------------------------------------------------------------------
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "PyO3 direct-boot bridge mirrors public Python AlfarsLab.from_{parquet,dataframe,data_spec} keyword arguments"
-)]
+pub(super) struct FromParquetDirectArgs<'a, 'py> {
+    pub(super) path: &'a Bound<'py, PyAny>,
+    pub(super) symbols: Option<&'a Bound<'py, PyAny>>,
+    pub(super) fields: Option<&'a Bound<'py, PyAny>>,
+    pub(super) rename: Option<&'a Bound<'py, PyAny>>,
+    pub(super) aliases: Option<&'a Bound<'py, PyAny>>,
+    pub(super) sidecars: Option<&'a Bound<'py, PyAny>>,
+    pub(super) calendar_source: Option<&'a Bound<'py, PyAny>>,
+    pub(super) partition_keys: Option<&'a Bound<'py, PyAny>>,
+    pub(super) custom_fields: Option<&'a Bound<'py, PyAny>>,
+    pub(super) allow_custom_fields: bool,
+    pub(super) cutoff: Option<&'a Bound<'py, PyAny>>,
+    pub(super) warmup_start: Option<&'a Bound<'py, PyAny>>,
+    pub(super) data_range: Option<&'a Bound<'py, PyAny>>,
+    pub(super) market: String,
+    pub(super) scope: String,
+}
+
 pub(super) fn from_parquet_direct_impl(
     py: Python<'_>,
-    path: &Bound<'_, PyAny>,
-    symbols: Option<&Bound<'_, PyAny>>,
-    fields: Option<&Bound<'_, PyAny>>,
-    rename: Option<&Bound<'_, PyAny>>,
-    aliases: Option<&Bound<'_, PyAny>>,
-    sidecars: Option<&Bound<'_, PyAny>>,
-    calendar_source: Option<&Bound<'_, PyAny>>,
-    partition_keys: Option<&Bound<'_, PyAny>>,
-    custom_fields: Option<&Bound<'_, PyAny>>,
-    allow_custom_fields: bool,
-    cutoff: Option<&Bound<'_, PyAny>>,
-    warmup_start: Option<&Bound<'_, PyAny>>,
-    data_range: Option<&Bound<'_, PyAny>>,
-    market: String,
-    scope: String,
+    args: FromParquetDirectArgs<'_, '_>,
 ) -> PyResult<PyLab> {
+    let FromParquetDirectArgs {
+        path,
+        symbols,
+        fields,
+        rename,
+        aliases,
+        sidecars,
+        calendar_source,
+        partition_keys,
+        custom_fields,
+        allow_custom_fields,
+        cutoff,
+        warmup_start,
+        data_range,
+        market,
+        scope,
+    } = args;
     let rename_map = extract_opt_str_map(rename, "rename")?;
     let aliases_map = extract_opt_str_map(aliases, "aliases")?;
     if rename_map.is_some() && aliases_map.is_some() {
@@ -415,26 +432,41 @@ pub(super) fn from_parquet_direct_impl(
     Ok(PyLab::from_inner_with_session(built.lab, session))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "PyO3 direct-boot bridge mirrors public Python AlfarsLab.from_{parquet,dataframe,data_spec} keyword arguments"
-)]
+pub(super) struct FromDataFrameDirectArgs<'a, 'py> {
+    pub(super) df: &'a Bound<'py, PyAny>,
+    pub(super) symbols: Option<&'a Bound<'py, PyAny>>,
+    pub(super) calendar_dates: Option<&'a Bound<'py, PyAny>>,
+    pub(super) rename: Option<&'a Bound<'py, PyAny>>,
+    pub(super) aliases: Option<&'a Bound<'py, PyAny>>,
+    pub(super) sidecars: Option<&'a Bound<'py, PyAny>>,
+    pub(super) custom_fields: Option<&'a Bound<'py, PyAny>>,
+    pub(super) allow_custom_fields: bool,
+    pub(super) cutoff: Option<&'a Bound<'py, PyAny>>,
+    pub(super) warmup_start: Option<&'a Bound<'py, PyAny>>,
+    pub(super) data_range: Option<&'a Bound<'py, PyAny>>,
+    pub(super) market: String,
+    pub(super) scope: String,
+}
+
 pub(super) fn from_dataframe_direct_impl(
     py: Python<'_>,
-    df: &Bound<'_, PyAny>,
-    symbols: Option<&Bound<'_, PyAny>>,
-    calendar_dates: Option<&Bound<'_, PyAny>>,
-    rename: Option<&Bound<'_, PyAny>>,
-    aliases: Option<&Bound<'_, PyAny>>,
-    sidecars: Option<&Bound<'_, PyAny>>,
-    custom_fields: Option<&Bound<'_, PyAny>>,
-    allow_custom_fields: bool,
-    cutoff: Option<&Bound<'_, PyAny>>,
-    warmup_start: Option<&Bound<'_, PyAny>>,
-    data_range: Option<&Bound<'_, PyAny>>,
-    market: String,
-    scope: String,
+    args: FromDataFrameDirectArgs<'_, '_>,
 ) -> PyResult<PyLab> {
+    let FromDataFrameDirectArgs {
+        df,
+        symbols,
+        calendar_dates,
+        rename,
+        aliases,
+        sidecars,
+        custom_fields,
+        allow_custom_fields,
+        cutoff,
+        warmup_start,
+        data_range,
+        market,
+        scope,
+    } = args;
     let rename_map = extract_opt_str_map(rename, "rename")?;
     let aliases_map = extract_opt_str_map(aliases, "aliases")?;
     if rename_map.is_some() && aliases_map.is_some() {
@@ -548,20 +580,29 @@ pub(super) fn from_dataframe_direct_impl(
     Ok(PyLab::from_inner_with_session(built.lab, session))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "PyO3 direct-boot bridge mirrors public Python AlfarsLab.from_{parquet,dataframe,data_spec} keyword arguments"
-)]
+pub(super) struct FromDataSpecDirectArgs<'a, 'py> {
+    pub(super) spec: &'a Bound<'py, PyAny>,
+    pub(super) cutoff: Option<&'a Bound<'py, PyAny>>,
+    pub(super) warmup_start: Option<&'a Bound<'py, PyAny>>,
+    pub(super) data_range: Option<&'a Bound<'py, PyAny>>,
+    pub(super) cache_dir: Option<&'a Bound<'py, PyAny>>,
+    pub(super) market: String,
+    pub(super) scope: String,
+}
+
 pub(super) fn from_data_spec_direct_impl(
     py: Python<'_>,
-    spec: &Bound<'_, PyAny>,
-    cutoff: Option<&Bound<'_, PyAny>>,
-    warmup_start: Option<&Bound<'_, PyAny>>,
-    data_range: Option<&Bound<'_, PyAny>>,
-    cache_dir: Option<&Bound<'_, PyAny>>,
-    market: String,
-    scope: String,
+    args: FromDataSpecDirectArgs<'_, '_>,
 ) -> PyResult<PyLab> {
+    let FromDataSpecDirectArgs {
+        spec,
+        cutoff,
+        warmup_start,
+        data_range,
+        cache_dir,
+        market,
+        scope,
+    } = args;
     let py_spec = spec.extract::<PyRef<'_, PyDataSpec>>().map_err(|_| {
         PyTypeError::new_err(format!(
             "from_data_spec expects a DataSpec (got {})",

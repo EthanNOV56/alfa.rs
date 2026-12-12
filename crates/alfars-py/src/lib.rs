@@ -1,6 +1,20 @@
 //! `alfars-py` — dedicated L4 Python/PyO3 extension surface (`alfars._core`).
 
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic))]
+#![deny(unsafe_code)]
+#![deny(unreachable_pub)]
+#![cfg_attr(
+    not(test),
+    deny(
+        unused_crate_dependencies,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::unused_self,
+        clippy::allow_attributes_without_reason,
+    )
+)]
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;

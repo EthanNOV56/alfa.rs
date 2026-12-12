@@ -9,7 +9,7 @@ use super::mine::PyMineConfig;
 /// Frozen research-family policy, walk-forward fold, and capacity profile for factor evaluation.
 #[pyclass(name = "FactorResearchProfile", from_py_object)]
 #[derive(Clone)]
-pub struct PyFactorResearchProfile {
+pub(crate) struct PyFactorResearchProfile {
     pub(super) inner: FactorResearchProfile,
 }
 
@@ -121,7 +121,7 @@ impl PyFactorResearchProfile {
 /// Explicit memory, payload, worker, and batch resource ceilings for distributed research waves.
 #[pyclass(name = "DistributedTaskLimits", from_py_object)]
 #[derive(Clone)]
-pub struct PyDistributedTaskLimits {
+pub(crate) struct PyDistributedTaskLimits {
     pub(super) inner: alfars_distributed::DistributedTaskLimits,
 }
 
@@ -242,7 +242,7 @@ impl PyDistributedTaskLimits {
 /// Content-addressed specification for a distributed factor-mining wave.
 #[pyclass(name = "MiningWaveSpec", from_py_object)]
 #[derive(Clone)]
-pub struct PyMiningWaveSpec {
+pub(crate) struct PyMiningWaveSpec {
     pub(super) inner: alfars_distributed::MiningWaveSpec,
 }
 
@@ -329,7 +329,7 @@ impl PyMiningWaveSpec {
 /// Live or completed distributed factor-mining wave state snapshot.
 #[pyclass(name = "MiningWave", from_py_object)]
 #[derive(Clone)]
-pub struct PyMiningWave {
+pub(crate) struct PyMiningWave {
     pub(super) inner: alfars_distributed::MiningWave,
 }
 
@@ -420,7 +420,7 @@ impl PyMiningWave {
 /// Registered distributed research worker session and build-provenance record.
 #[pyclass(name = "ResearchWorkerSession", from_py_object)]
 #[derive(Clone)]
-pub struct PyResearchWorkerSession {
+pub(crate) struct PyResearchWorkerSession {
     pub(super) inner: alfars_distributed::ResearchWorkerSession,
 }
 
@@ -513,7 +513,7 @@ impl PyResearchWorkerSession {
 /// Receipt confirming graceful task drain and state transition for a research worker session.
 #[pyclass(name = "ResearchWorkerDrainReceipt", from_py_object)]
 #[derive(Clone)]
-pub struct PyResearchWorkerDrainReceipt {
+pub(crate) struct PyResearchWorkerDrainReceipt {
     pub(super) inner: alfars_distributed::ResearchWorkerDrainReceipt,
 }
 

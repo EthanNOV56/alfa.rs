@@ -13,14 +13,14 @@ use super::factor::PyFactor;
 
 /// Lightweight in-memory multi-factor blend preview signal (`lab.strat.preview`).
 #[pyclass(name = "StratPreview", frozen)]
-pub struct PyStratPreview {
+pub(crate) struct PyStratPreview {
     pub(super) inner: alfars_lab::StratPreview,
     pub(super) symbols: Option<Vec<String>>,
 }
 
 /// Walk-forward LightGBM alpha research output carrying out-of-sample predictions, windows, and feature importances.
 #[pyclass(name = "StratLgbmResearch", frozen)]
-pub struct PyStratLgbmResearch {
+pub(crate) struct PyStratLgbmResearch {
     pub(super) inner: alfars_lab::StratLgbmResearch,
     pub(super) symbols: Option<Vec<String>>,
 }
@@ -310,7 +310,7 @@ impl PyStratLgbmResearch {
 
 /// Walk-forward linear alpha research output (`OLS`/`Ridge`/`Lasso`/`ElasticNet`) carrying predictions and window weights.
 #[pyclass(name = "StratLinearResearch", frozen)]
-pub struct PyStratLinearResearch {
+pub(crate) struct PyStratLinearResearch {
     pub(super) inner: alfars_lab::StratLinearResearch,
     pub(super) symbols: Option<Vec<String>>,
 }

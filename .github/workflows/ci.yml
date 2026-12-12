@@ -100,10 +100,13 @@ jobs:
             tests/test_distributed_core.py \
             tests/test_executor_core.py \
             tests/test_factor_board_server.py \
+            tests/test_factor_cache.py \
+            tests/test_factor_postprocess.py \
             tests/test_intraday_bar_and_futures_contracts.py \
             tests/test_intraday_snapshot_and_lob.py \
             tests/test_lab_core.py \
             tests/test_lab_workflow_regressions.py \
+            tests/test_lib_surface.py \
             tests/test_opt_portfolio_v1.py \
             tests/test_execution_and_audit_contracts.py \
             tests/test_live_predict_and_hysteresis.py \
@@ -117,8 +120,6 @@ jobs:
             tests/test_research_ergonomics.py \
             tests/test_strat_and_risk_contracts.py \
             tests/test_warehouse_core.py -q
-          uv run --no-sync pytest tests/test_lib_surface.py \
-            -k "test_three_place_sync or test_stub_member_and_signature_sync" -q
 
       - name: Offline public showcase smoke test (synthetic fixture)
         run: |

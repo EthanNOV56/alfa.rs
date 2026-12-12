@@ -1,11 +1,11 @@
 # `alfars-py` Architecture
 
-> Layer: **L4 Surface / Python & PyO3 Extension Module (`crates/alfars-py` + `py-alfars/` · Target 100% Legacy-Free · `abi3-py311`)** · Governing ADR: [ADR-023](../../../decisions/ADR-023-l4-alfars-py-abi3-and-legacy-exit.md) (**Accepted — Phase 0A Planned · Target 20th / 21 7/7 `[strict_lint_ratchet]` Crate**)
-> Scope: **Target living architecture & boundaries (ADR-023 Stages 1–3 Planned)** contrasted against the verified pre-ADR-023 baseline (`f7170dd`). Phase 0B behavioral specifications will live in `docs/developer/specifications/l4/alfars-py.md`.
+> Layer: **L4 Surface / Python & PyO3 Extension Module (`crates/alfars-py` + `py-alfars/` · 100% Legacy-Free · `cp311-abi3`)** · Governing ADR: [ADR-023](../../../decisions/ADR-023-l4-alfars-py-abi3-and-legacy-exit.md) (**Implemented — Stages 1–3 Complete · 20th / 21 7/7 `[strict_lint_ratchet]` Crate · All 4/4 L4 Crates 100% Legacy-Free**)
+> Scope: **Implemented living architecture & boundaries (ADR-023 Stages 1–3 Complete)** contrasted against the verified pre-ADR-023 baseline (`f7170dd`). Behavioral specifications live in [`docs/developer/specifications/l4/alfars-py.md`](../../../specifications/l4/alfars-py.md).
 
 ## Purpose & Responsibility Boundaries
 
-- **Owns (Target — ADR-023 Stages 1–3)**:
+- **Owns (Implemented — ADR-023 Stages 1–3)**:
   - **Native Python extension module (`alfars._core`) & thin Python package surface (`py-alfars/`)**:
     - Exclusively isolates `pyo3` and `numpy` within the workspace (`tools/policy.toml [architecture.heavy_deps]`) and builds **`cp311-abi3` Limited-API wheels** (`pyo3/abi3-py311` + `pyo3/extension-module`), supporting Python `3.11`, `3.12`, `3.13`, `3.14` (and future minor versions) from a single wheel per OS/arch.
     - Enforces strict **three-place surface synchronization** across `crates/alfars-py/src/lib.rs`, `py-alfars/alfars/__init__.py`, and `py-alfars/alfars/__init__.pyi` (plus `py.typed` and the `python -m alfars board` entrypoint in `py-alfars/alfars/__main__.py`).
@@ -23,17 +23,17 @@
   - **Portfolio weight/trade transforms & T+1 executed turnover math** → owned strictly by L2 [`alfars-book`](../l2/alfars-book.md) / [`alfars-portfolio`](../l2/alfars-portfolio.md) / [`alfars-executor`](../l2/alfars-executor.md) (never reimplemented in L4 wrappers).
   - **Pure-Rust workspace facade, Axum HTTP control plane & operational CLIs** → owned strictly by sibling L4 [`alfars`](alfars.md), [`alfars-server`](alfars-server.md), and [`alfars-cli`](alfars-cli.md).
 
-## Pre-ADR-023 Baseline (`f7170dd`) vs. Target Architecture (ADR-023 Stages 1–3 Planned)
+## Pre-ADR-023 Baseline (`f7170dd`) vs. Implemented Architecture (ADR-023 Stages 1–3 Complete)
 
-> **Status**: `ADR-023` is **Accepted (Phase 0A — Planned)**. The left column records the verified baseline (`crates/alfars-py` + `py-alfars/` at commit `f7170dd`); the right column records the target architecture across Stages 1–3.
+> **Status**: `ADR-023` is **Implemented (Stages 1–3 Complete)**. The left column records the verified baseline (`crates/alfars-py` + `py-alfars/` at commit `f7170dd`); the right column records the verified post-Stage-3 implementation.
 
-| Dimension | Pre-ADR-023 Baseline (Verified, `f7170dd`) | Target Architecture (ADR-023 Stages 1–3 Planned) |
+| Dimension | Pre-ADR-023 Baseline (Verified, `f7170dd`) | Implemented Architecture (ADR-023 Stages 1–3 Complete) |
 |---|---|---|
-| **Wheel ABI & Release Matrix** | `6` `extends = PyDict` classes block `pyo3/abi3-py311` (PEP 697 requires Python `3.12+`); `.github/workflows/release.yml` compiles **`8` wheels** (`4` Linux + `4` parallel `macos-15` matrix jobs). | **`0` `extends = PyDict` classes** (`6` typed `Mapping` classes + `Mapping.register` + `.pyi` `Mapping[...]`); **`pyo3/abi3-py311`** enabled; **`2` wheels total** (`1` Linux + `1` macOS arm64 `cp311-abi3`), smoke-tested on Python `3.11`–`3.14` (~75% macOS CI cost reduction). |
-| **Crate Footprint & Monoliths** | `39` `.rs` files (`46,079` LOC: `46,012` prod / `67` dead `#[cfg(test)]` helpers in `strat.rs:722–788`, `0` `#[test]` fns); `1` `mod.rs` (`ns/mod.rs`); **`16` monoliths `>1,200` prod LOC** (max `pipeline.rs` `5,283`, `dataspec.rs` `3,727`, `reports.rs` `3,339`). | Balanced acyclic Rust 2024 layout: **`0` `mod.rs`** (`ns.rs`), **`0` single-file dirs**, **`0` `#[path]`**, **`0` `pub use *`**, `0` cycles; `~9,460` prod LOC of legacy wrappers deleted + all **`9` surviving monoliths** split into `~300–1,050` prod LOC sibling files (**max prod `≤ ~1,100` LOC**). |
-| **Public Python Surface & Legacy Quarantine** | `__all__ = 174` (`155` classes = `82` core + `2` dual-used + `71` legacy-only; `2` exceptions; `17` fns); consumes **`18 / 25`** workspace legacy allowlists (sole consumer of `4` `alfars_lab::legacy::*` subtrees); `11` legacy-only non-CI Python suites. | **100% legacy-free (`18 → 0` allowlists, zero `legacy/` module)**; `~71` legacy classes & `11` legacy-only test suites retired; all **`9` Category (B) clean seams** preserved (`FactorCandidate`/`FactorReservation`, `bind_data_env`, `resolve_outside_participation`, `ClusterNS`, `audit.rs`, `governance.rs`, `DataSource`/`DataEnv`); `4` `alfars_lab::legacy::*` subtrees freed for ADR-024. |
-| **Thinness & Cargo Dependencies** | **`26` prod / `0` dev deps** (`16` workspace + `10` external incl. dead `uuid`, direct `sha2`, direct `ndarray`, `tempfile`); raw `std::fs` in `warehouse.rs` & `ns/factor.rs`, `TrialLedger` hashing/auto-record, 6× symbol permutation, `OptResult` & T1 turnover math in L4. | **`22` prod / `0` dev deps** (`16` workspace + `6` external: `arrow`, `chrono`, `numpy`, `pyo3`, `serde`, `serde_json`; dropped `uuid`, `sha2`, `ndarray`, `tempfile`); all raw FS, hashing, permutation, and domain math pushed down to L0–L3. |
-| **Strict-Lint Ratchet, `unsafe` & CI** | Outside `[strict_lint_ratchet]` (`19/21` locked); `1` audited `unsafe` (`arrow_bridge.rs:91`); `229` `unreachable_pub`, `1` unused dep (`uuid`), `29` `unused_self`, `11` dead test `.unwrap()`, `25` internal `too_many_arguments`; CI filters `test_lib_surface.py` and skips `test_factor_cache.py`/`test_factor_postprocess.py`. | **`20th / 21` 7/7 `[strict_lint_ratchet]` crate** under `#![deny(unsafe_code)]` (sole audited `arrow_bridge.rs:91`); `0` `unreachable_pub`, `0` unused deps, `0` `unused_self`, `0` dead test unwraps, `0` internal `too_many_arguments`; full unfiltered `test_lib_surface.py` + `test_factor_cache.py` + `test_factor_postprocess.py` enrolled in CI. |
+| **Wheel ABI & Release Matrix** | `6` `extends = PyDict` classes block `pyo3/abi3-py311` (PEP 697 requires Python `3.12+`); `.github/workflows/release.yml` compiles **`8` wheels** (`4` Linux + `4` parallel `macos-15` matrix jobs). | **`0` `extends = PyDict` classes** (`6` typed `Mapping` classes + `Mapping.register` + `.pyi` `Mapping[...]`); **`pyo3/abi3-py311`** enabled (`_core.abi3.so`); **`2` wheels total** (`1` Linux + `1` single-job `macos-15` arm64 `cp311-abi3`), smoke-tested on Python `3.11`–`3.14` (~75% macOS CI cost reduction). |
+| **Crate Footprint & Monoliths** | `39` `.rs` files (`46,079` LOC: `46,012` prod / `67` dead `#[cfg(test)]` helpers in `strat.rs:722–788`, `0` `#[test]` fns); `1` `mod.rs` (`ns/mod.rs`); **`16` monoliths `>1,200` prod LOC** (max `pipeline.rs` `5,283`, `dataspec.rs` `3,727`, `reports.rs` `3,339`). | **`75` balanced Rust 2024 files (`38,218` prod / `0` test LOC; `-7,861` net LOC vs. baseline)**: **`0` `mod.rs`** (`ns.rs`), **`0` single-file dirs**, **`0` `#[path]`**, **`0` `pub use *`**, `0` cycles; all **`9` surviving monoliths** split (**max prod `lab.rs` `1,129` LOC**, `74/75` files `≤ 992` LOC). |
+| **Public Python Surface & Legacy Quarantine** | `__all__ = 174` (`155` classes = `82` core + `2` dual-used + `71` legacy-only; `2` exceptions; `17` fns); consumes **`18 / 25`** workspace legacy allowlists (sole consumer of `4` `alfars_lab::legacy::*` subtrees); `11` legacy-only non-CI Python suites. | **100% legacy-free (`18 → 0` allowlists, `0` `::legacy::`, `0` `legacy/` module — all `4/4` L4 crates legacy-free)**; `__all__ = 103` (`84` classes + `17` fns + `2` exceptions; `71` legacy classes & `11` legacy-only suites retired); all **`9` Category (B) clean seams** preserved; `4` `alfars_lab::legacy::*` subtrees drained to `[]` for ADR-024. |
+| **Thinness & Cargo Dependencies** | **`26` prod / `0` dev deps** (`16` workspace + `10` external incl. dead `uuid`, direct `sha2`, direct `ndarray`, `tempfile`); raw `std::fs` in `warehouse.rs` & `ns/factor.rs`, `TrialLedger` hashing/auto-record, 6× symbol permutation, `OptResult` & T1 turnover math in L4. | **`22` prod / `0` dev deps** (`16` workspace + `6` external: `arrow`, `chrono`, `numpy`, `pyo3`, `serde`, `serde_json`; dropped `uuid`, `sha2`, `ndarray`, `tempfile`); `0` raw `std::fs`; all `24/24` caller-backed L1–L3 push-down/seam APIs wired (`0` zero-caller `pub`). |
+| **Strict-Lint Ratchet, `unsafe` & CI** | Outside `[strict_lint_ratchet]` (`19/21` locked); `1` audited `unsafe` (`arrow_bridge.rs:91`); `229` `unreachable_pub`, `1` unused dep (`uuid`), `29` `unused_self`, `11` dead test `.unwrap()`, `25` internal `too_many_arguments`; CI filters `test_lib_surface.py` and skips `test_factor_cache.py`/`test_factor_postprocess.py`. | **`20th / 21` 7/7 `[strict_lint_ratchet]` crate** under `#![deny(unsafe_code, unreachable_pub)]` (sole audited `arrow_bridge.rs:91`); `0` `unreachable_pub`, `0` unused deps, `0` `unused_self`, `0` dead test unwraps, `0` internal `too_many_arguments`, `0` banned allows; unfiltered `test_lib_surface.py` + `test_factor_cache.py` + `test_factor_postprocess.py` enrolled (**`32` CI Python suites, `378 passed, 2 skipped`** offline). |
 
 ## Cross-Layer Seam: L4 Python Extension Surface (`py-alfars/` ↔ `alfars-py` ↔ L0–L3)
 
@@ -72,7 +72,7 @@
                                       alfars-contracts (domain IDs & DTOs)
 ```
 
-## Target Module Topology (Rust 2024 Edition — ADR-023 Stages 1–3 Planned)
+## Implemented Module Topology (Rust 2024 Edition — ADR-023 Stages 1–3 Complete)
 
 ```mermaid
 flowchart TB
@@ -111,15 +111,19 @@ flowchart TB
 ```
 
 ```text
-crates/alfars-py/src/                  # Target Acyclic Rust 2024 Layout (0 mod.rs · 0 single-file dirs · 0 #[path] · 0 pub use * · max prod <= ~1,100 LOC)
-├── lib.rs                             # `#![deny(unsafe_code)]`, 7/7 `[strict_lint_ratchet]` (20th / 21), `alfars._core` registration, `AlfarsError`/`LookaheadError`
+crates/alfars-py/src/                  # Implemented Acyclic Rust 2024 Layout (75 files · 38,218 prod LOC · 0 mod.rs · 0 single-file dirs · 0 #[path] · 0 pub use * · max prod 1,129 LOC)
+├── lib.rs                             # `#![deny(unsafe_code, unreachable_pub)]`, 7/7 `[strict_lint_ratchet]` (20th / 21), `alfars._core` registration, `AlfarsError`/`LookaheadError`
 ├── arrow_bridge.rs                    # [Depth 0] Arrow C Stream PyCapsule bridge (sole audited `unsafe` at line 91, allowlisted in `tools/policy.toml`)
-├── conversions.rs + conversions/*     # [Depth 0] Split from 2,141 LOC monolith: date/scalar/matrix codecs, single canonical symbol perm, `LabError` mapping
+├── conversions.rs + conversions/{errors, time, arrays, domain}.rs
+│                                      # [Depth 0] Split from 2,141 LOC monolith: `LabError` mapping, date/window codecs, single `canonical_symbol_perm`, domain structs
 ├── data_env.rs                        # [Depth 0] Clean `DataSource` & `DataEnv` (legacy `DataSyncConfig`/`UniverseDefinition` deleted)
-├── dataspec.rs + dataspec/*           # [Depth 1] Split from 3,727 LOC monolith: `DataSpec`, `UniverseSpec`, `SessionClock`, `TableSource`, PIT join specs
-├── reports.rs + reports/*             # [Depth 1] Split from 3,339 LOC monolith: `ExecutionSpec`, `BacktestSpec`, `Tearsheet`, `EpochView`, 4 `Mapping` reports
+├── dataspec.rs + dataspec/{extract, sources, event_joins, asof_joins, market_joins, spec}.rs
+│                                      # [Depth 1] Split from 3,727 LOC monolith: `DataSpec`, `UniverseSpec`, `SessionClock`, `TableSource`, PIT join specs
+├── reports.rs + reports/{mapping, specs, quantile, backtest_helpers, backtest, comparison}.rs
+│                                      # [Depth 1] Split from 3,339 LOC monolith: shared 11-fn read-only `Mapping` primitives, `ExecutionSpec`, `BacktestSpec`, `Tearsheet`, `EpochView`, 4 `Mapping` reports
 ├── trial_ledger.rs                    # [Depth 1] `TrialLedgerConfig` + 2 `Mapping` reports (`FactorLedgerReport`, `StrategyLedgerReport`)
-├── opt_spec.rs + opt_spec/*           # [Depth 1] Split from 1,503 LOC monolith: `BookSpec`, `OptResult` (trade/weight math pushed down to L2/L3)
+├── opt_spec.rs + opt_spec/{parse, book_spec, opt_result}.rs
+│                                      # [Depth 1] Split from 1,503 LOC monolith: `BookSpec`, `OptResult` (trade/weight math pushed down to L3 `alfars-lab`)
 ├── audit.rs                           # [Depth 2] Audit functions + relocated clean `ExecutionReconcileReport` & `Fill` (from retired `backtest_records.rs`)
 ├── governance.rs                      # [Depth 2] Clean core ops-governance classes relocated from retired `tasks.rs` (`Gate*`, `ReleasePlan`, `DeploymentRecord`, `WatchdogReport`, `TelemetryEvent`, `IncidentProtocol`, `PreflightCheck`)
 ├── diag.rs                            # [Depth 2] Lean clean `evaluate_rank_ic` & `evaluate_multiple_testing` (legacy `DiagConfig`/`FactorTestReport` retired)
@@ -127,26 +131,29 @@ crates/alfars-py/src/                  # Target Acyclic Rust 2024 Layout (0 mod.
 ├── factor.rs                          # [Depth 2] Lean core `PyFactor` (legacy screen/backtest wrappers retired)
 ├── mine.rs                            # [Depth 2] Lean clean mining config & `validate_mine_grammar`/`plan_mine_allocation`/`run_gp_mine` (`to_spec()` deleted)
 ├── opt.rs                             # [Depth 2] Lean clean `estimate_covariance`, `solve_kkt`, and core style/risk declarations (legacy neutral-QP retired)
-├── portfolio.rs                       # [Depth 2] Lean core `PyBook`, `blend_sleeves`, `plan_portfolio_rebalance` (legacy T4 classes retired)
+├── portfolio.rs                       # [Depth 2] Lean core `blend_sleeves`, `plan_portfolio_rebalance` (legacy T4 classes retired)
 ├── strat.rs                           # [Depth 2] Lean core strat wrappers (legacy synthesis/research wrappers & dead 67-LOC `#[cfg(test)]` block deleted)
 ├── warehouse.rs                       # [Depth 2] Thin `verify_artifact_closure`/`promote_warehouse_closure`/`sweep_warehouse_blobs` (raw `std::fs` pushed down)
-├── declarative_warehouse.rs + declarative_warehouse/*
+├── declarative_warehouse.rs + declarative_warehouse/{candidate, records, reports, client}.rs
 │                                      # [Depth 2] Split from 2,132 LOC monolith: `FactorWarehouse`, `FactorBoardServer`, declarative records + re-backed `FactorCandidate`/`FactorReservation`
-├── cluster_warehouse.rs               # [Depth 2] Clean distributed cluster handles (`DistributedTaskLimits`, `MiningWave*`, `ResearchWorker*`; decoupled from legacy profile/batch)
-├── lab.rs + lab/*                     # [Depth 3] Split from 2,055 LOC monolith: `AlfarsLab` lifecycle, core ops-governance, promoted `bind_data_env`/`resolve_outside_participation`, namespace accessors
-├── lab_direct.rs                      # [Depth 3] Direct declarative lab constructors
-├── lab_quantiles.rs                   # [Depth 3] Thin quantile evaluation bridge (`TrialLedger` hashing & auto-record pushed down to L0a/L3)
-├── lab_backtest.rs + lab_backtest/*   # [Depth 3] Split from 1,600 LOC monolith: clean declarative backtest orchestration
-├── pipeline.rs + pipeline/*           # [Depth 3] Split from 5,283 LOC monolith: `Pipeline`, `LinearSpec`, `LgbmSpec`, `OnlineExpertSpec`, `BlendSpec`, replay/live/audit results
+├── cluster_warehouse.rs               # [Depth 2] Clean distributed cluster handles (`FactorResearchProfile`, `DistributedTaskLimits`, `MiningWave*`, `ResearchWorker*`)
+├── lab.rs + lab/{state, lifecycle}.rs # [Depth 3] Split from 2,055 LOC monolith: `AlfarsLab` single `#[pymethods]` facade (1,129 LOC), lifecycle, ops-governance, namespace accessors
+├── lab_direct.rs                      # [Depth 3] Direct declarative lab constructors (`From*DirectArgs`)
+├── lab_quantiles.rs                   # [Depth 3] Thin quantile evaluation bridge (`BacktestQuantiles*Args`; `TrialLedger` hashing & auto-record pushed down to L0a/L3)
+├── lab_backtest.rs + lab_backtest/{parse, single, batch}.rs
+│                                      # [Depth 3] Split from 1,600 LOC monolith: clean declarative backtest & benchmark orchestration
+├── pipeline.rs + pipeline/{helpers, live_prediction, model_specs, ensemble_specs, spec, results, run, audit, live, pseudo_prod}.rs
+│                                      # [Depth 3] Split from 5,283 LOC monolith: acyclic 10-sibling DAG (`LivePrediction` leaf breaks `spec ↔ live` cycle), `Pipeline`, specs, replay/live/audit bridges
 └── ns.rs + ns/                        # [Depth 4] Rust 2024 `ns.rs` replacing `ns/mod.rs` (`bundle.rs` & `mine.rs` retired)
-    ├── cluster.rs                     #   Clean `ClusterNS` decoupled from legacy `FactorResearchProfile`/`FactorBatchReport`
-    ├── data.rs                        #   Clean `DataNS`
-    ├── factor.rs + factor/*           #   Split from 2,062 LOC monolith: `FactorNS` & `FactorCorrMatrix` (`export_catalog` raw FS pushed down)
-    ├── factor_ops.rs                  #   Shared factor evaluation bridge helpers
-    ├── ml.rs                          #   Clean `MlNS` & `RemoteHttpBackend` (L1 `ScratchDirectory` / `alfars-lab` replacing `tempfile`)
+    ├── cluster.rs                     #   Clean `ClusterNS` decoupled from legacy profile/batch
+    ├── data.rs                        #   Clean `DataNS` (`LoadMarketPanelArgs`)
+    ├── factor.rs + factor/{corr, eval, warehouse}.rs
+    │                                  #   Split from 2,062 LOC monolith: `FactorNS` & `FactorCorrMatrix` (`export_catalog` raw FS pushed down)
+    ├── factor_ops.rs                  #   Shared factor evaluation bridge helpers (incl. streaming `ResourceLimit` 1-by-1 chunk fallback)
+    ├── ml.rs                          #   Clean `MlNS` & `RemoteHttpBackend` (L1 `ScratchDirectory` replacing `tempfile`)
     ├── opt.rs                         #   Clean `OptNS`
     ├── strat.rs                       #   Lean clean `StratNS` & `OnlineExpertResult` (legacy `strat_legacy` methods retired)
-    └── universe.rs                    #   Clean `UniverseNS` & `UniverseHandle`
+    └── universe.rs                    #   Clean `UniverseNS`
 ```
 
 *(Retired completely in Stage 2: `bundle.rs`, `tasks.rs`, `backtest_records.rs`, `factor_warehouse.rs`, `ns/bundle.rs`, `ns/mine.rs`, and `ns/mod.rs`.)*
@@ -160,7 +167,7 @@ crates/alfars-py/src/                  # Target Acyclic Rust 2024 Layout (0 mod.
   - **Depth 3 (`lab/*`, `lab_direct`, `lab_quantiles`, `lab_backtest/*`, `pipeline/*`)**: Session-level orchestration over Depth 0–2.
   - **Depth 4 (`ns.rs` + `ns/*`)**: Namespace handles returned by `AlfarsLab` properties (`lab.data`, `lab.universe`, `lab.factor`, `lab.strat`, `lab.opt`, `lab.ml`, `lab.cluster`).
   - **Depth 5 (`lib.rs`)**: Extension module registration root (`#[pymodule] fn _core`) with zero business logic.
-- **No Monoliths & Exact Split Cap**: Every surviving monolith (`9` files `>1,200` prod LOC after Stage 2 legacy removal) splits into cohesive `~300–1,050` prod LOC sibling files (`max prod ≤ ~1,100` LOC).
+- **No Monoliths & Exact Split Cap**: All `9` surviving monoliths (`>1,200` prod LOC after Stage 2 legacy removal) are split into cohesive balanced sibling files (`75` total files, **max prod `lab.rs` `1,129` LOC**, `74/75` files `≤ 992` LOC).
 
 ## `abi3-py311` Limited-API Architecture & Release Wheel Matrix
 
@@ -237,26 +244,23 @@ Under PyO3 `0.28.3`, subclassing a CPython builtin type (`#[pyclass(..., extends
 | `ns/ml.rs:886, 906` `tempfile::tempdir()` HTTP/zip scratch helper | L1 `alfars-persistence::ScratchDirectory` / `alfars-lab` | Drops **`tempfile`** from `crates/alfars-py/Cargo.toml` |
 | Direct `ndarray::Array2` imports (`executor.rs`, `factor.rs`, `lab_backtest.rs`, `portfolio.rs`, `strat.rs`) + dead `uuid` | `numpy::ndarray` re-export; direct deletion of `uuid` (`0` uses) | Drops **`ndarray`** and **`uuid`** (`26 → 22` prod / `0` dev deps) |
 
-## Strict-Lint Ratchet (`20th / 21`), `unsafe` Audit & CI Enrollment Plan
+## Strict-Lint Ratchet (`20th / 21`), `unsafe` Audit & CI Verification (Complete)
 
 - **20th / 21 7/7 `[strict_lint_ratchet]` Crate (`crates/alfars-py/src/lib.rs`)**:
-  - Locks `#![deny(unsafe_code)]` + all `7` required lints (`unreachable_pub`, `unused_crate_dependencies`, `clippy::expect_used`, `clippy::print_stdout`, `clippy::print_stderr`, `clippy::unused_self`, `clippy::allow_attributes_without_reason`), leaving only L1 `alfars-data` for ADR-024 (`21/21`).
-  - **Audited `unsafe` boundary**: `crates/alfars-py/src/arrow_bridge.rs:91` (`std::ptr::replace(ptr.as_ptr(), FFI_ArrowArrayStream::empty())`) remains the **sole** `unsafe` block in `alfars-py`, already documented with `// SAFETY:` and locked in `tools/policy.toml [unsafe_audit.allowed_files]`.
+  - Locked under `#![deny(unsafe_code, unreachable_pub)]` + all `7` required lints (`unreachable_pub`, `unused_crate_dependencies`, `clippy::expect_used`, `clippy::print_stdout`, `clippy::print_stderr`, `clippy::unused_self`, `clippy::allow_attributes_without_reason`), leaving only L1 `alfars-data` for ADR-024 (`21/21`).
+  - **Audited `unsafe` boundary**: `crates/alfars-py/src/arrow_bridge.rs:91` (`std::ptr::replace(ptr.as_ptr(), FFI_ArrowArrayStream::empty())`) remains the **sole** `unsafe` block in `alfars-py`, documented with `// SAFETY:` and locked in `tools/policy.toml [unsafe_audit.allowed_files]`.
   - **Honest Debt Resolution (Zero Suppressions)**:
-    - `229` `unreachable_pub` → narrowed to `pub(crate)` (only `register` / `#[pymodule]` entrypoints stay `pub`).
-    - `1` `unused_crate_dependencies` → dead `uuid` removed from `Cargo.toml`.
-    - `29` `clippy::unused_self` → fixed honestly via `_slf: &Bound<'_, Self>` on PyO3 methods.
-    - `11` dead test `.unwrap()` calls → deleted alongside the `67`-line dead `#[cfg(test)]` block in `strat.rs:722–788`.
-    - `25` internal non-PyO3 helpers with `#[allow(clippy::too_many_arguments)]` → refactored into cohesive internal parameter structs (retaining reasoned `#[allow(clippy::too_many_arguments, reason = "...")]` strictly where required to mirror public Python keyword signatures on `#[pymethods]`/`#[pyfunction]`).
-- **Python Test & CI Surface Alignment**:
-  - Because `crates/alfars-py` builds as a Python extension (`cdylib` + `pyo3/extension-module`), Rust linting runs via `cargo clippy -p alfars-py --lib --no-deps -- -D warnings` while runtime behavior, ABI compatibility, and three-place sync are verified via `maturin` + `pytest`.
-  - Prune the `11` legacy-only non-CI test files under `py-alfars/tests/` and trim legacy-only assertions inside existing CI suites.
-  - Enroll **unfiltered** `tests/test_lib_surface.py` (removing `-k "test_three_place_sync or test_stub_member_and_signature_sync"` in `.github/workflows/ci.yml:120–121`), plus `tests/test_factor_cache.py` and `tests/test_factor_postprocess.py`, in both `Makefile` and `.github/workflows/ci.yml`.
+    - All `unreachable_pub` items narrowed to `pub(crate)` (keeping only `lib.rs::register` `pub`).
+    - `unused_crate_dependencies` cleared by removing dead `uuid` (+ `sha2`/`ndarray`/`tempfile`, `26 → 22` prod deps).
+    - All `clippy::unused_self` items fixed honestly via `_slf: &Bound<'_, Self>` (zero `let _ = self;`, zero fake allows).
+    - Dead `67`-line `#[cfg(test)]` block in `strat.rs` (`11` `.unwrap()`s) deleted.
+    - All internal non-PyO3 helpers carrying `clippy::too_many_arguments` refactored into typed internal `*Args` structs (retaining reasoned `#[allow(clippy::too_many_arguments, reason = "...")]` strictly on `#[pymethods]`/`#[pyfunction]` Python boundary signatures).
+- **CI Enrollment**: `Makefile` and `.github/workflows/ci.yml` run `cargo clippy -p alfars-py --lib --no-deps -- -D warnings` (21/21 crate coverage) and build `_core.abi3.so` via `maturin develop --release`, followed by unfiltered `tests/test_lib_surface.py` (`11/11`), `tests/test_factor_cache.py` (`2/2`), and `tests/test_factor_postprocess.py` (`1/1`) alongside the existing `29` suites (**`32` full CI Python suites**, `378 passed, 2 skipped` offline under isolated `HOME` and optional-dep blocker).
 
 ## Architectural Invariants
 
 - **`abi3-py311` Single-Wheel Release**: Zero `extends = PyDict` classes; all `6` report classes implement the complete read-only `Mapping` protocol + `Mapping.register` + `.pyi` `Mapping[...]` bases; `.github/workflows/release.yml` produces exactly `2` `cp311-abi3` wheels (`1` Linux + `1` macOS arm64) smoke-tested across Python `3.11`–`3.14`.
 - **100% Legacy-Free `alfars-py` & Layer 4**: `crates/alfars-py` consumes **`0`** `[architecture.legacy_quarantine]` allowlists (`18 → 0`), defines **`0`** `legacy/` modules, preserves all `9` Category (B) clean seams, and frees the `4` sole-consumer `alfars_lab::legacy::*` subtrees for ADR-024.
 - **Thin Boundary & Clean Manifest (`22` Prod / `0` Dev)**: Zero raw `std::fs` mutations, zero direct `uuid`/`sha2`/`ndarray`/`tempfile`, zero duplicated symbol-permutation or L2/L3 math logic inside `alfars-py`, and exclusive workspace ownership of `pyo3` and `numpy`.
-- **Balanced Acyclic Rust 2024 Layout**: `0` `mod.rs` (`ns.rs`), `0` single-file dirs, `0` `#[path]`, `0` `pub use *`, `0` internal cycles, and max production file size `≤ ~1,100` LOC across all split monoliths.
-- **20th / 21 7/7 `[strict_lint_ratchet]` Crate & Unfiltered Surface CI**: `#![deny(unsafe_code)]` with sole audited `arrow_bridge.rs:91`, 7/7 strict lints locked in `tools/policy.toml`, and unfiltered `test_lib_surface.py` + `test_factor_cache.py` + `test_factor_postprocess.py` green in `Makefile` and `.github/workflows/ci.yml`.
+- **Balanced Acyclic Rust 2024 Layout**: `75` files (`38,218` prod LOC), `0` `mod.rs` (`ns.rs`), `0` single-file dirs, `0` `#[path]`, `0` `pub use *`, `0` internal cycles, and max production file size `1,129 ≤ 1,150` LOC (`74/75` files `≤ 992` LOC).
+- **20th / 21 7/7 `[strict_lint_ratchet]` Crate & Unfiltered Surface CI**: `#![deny(unsafe_code, unreachable_pub)]` with sole audited `arrow_bridge.rs:91`, 7/7 strict lints locked in `tools/policy.toml`, and unfiltered `test_lib_surface.py` + `test_factor_cache.py` + `test_factor_postprocess.py` green in `Makefile` and `.github/workflows/ci.yml`.

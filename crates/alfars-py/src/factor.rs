@@ -11,7 +11,7 @@ use super::conversions::{canonical_symbol_perm, fmt_trading_day};
 /// Evaluated point-in-time factor panel carrying causal values, provenance, and canonical symbol axes.
 #[pyclass(name = "Factor", from_py_object)]
 #[derive(Clone)]
-pub struct PyFactor {
+pub(crate) struct PyFactor {
     pub inner: FactorValueRecord,
     pub symbols: Option<Vec<String>>,
 }

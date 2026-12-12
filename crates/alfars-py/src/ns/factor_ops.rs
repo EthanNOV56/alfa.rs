@@ -15,22 +15,31 @@ use crate::conversions::lab_err;
 use crate::factor::PyFactor;
 use crate::lab::{PyLab, checked_lab};
 
+pub(crate) struct EvalFactorArgs<'a> {
+    pub(crate) lab_ref: &'a PyLab,
+    pub(crate) expression: String,
+    pub(crate) direction: &'a str,
+    pub(crate) universe: Option<String>,
+    pub(crate) mask: Option<String>,
+    pub(crate) market: &'a str,
+    pub(crate) max_bytes: Option<u64>,
+    pub(crate) max_threads: Option<usize>,
+    pub(crate) cache_dir: Option<PathBuf>,
+}
+
 /// Shared internal helper: evaluate a single Expr DSL expression into a lagged `PyFactor`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "PyO3 factor evaluation bridge forwards public Python FactorNS keyword arguments"
-)]
-pub(crate) fn eval_factor_inner(
-    lab_ref: &PyLab,
-    expression: String,
-    direction: &str,
-    universe: Option<String>,
-    mask: Option<String>,
-    market: &str,
-    max_bytes: Option<u64>,
-    max_threads: Option<usize>,
-    cache_dir: Option<PathBuf>,
-) -> PyResult<PyFactor> {
+pub(crate) fn eval_factor_inner(args: EvalFactorArgs<'_>) -> PyResult<PyFactor> {
+    let EvalFactorArgs {
+        lab_ref,
+        expression,
+        direction,
+        universe,
+        mask,
+        market,
+        max_bytes,
+        max_threads,
+        cache_dir,
+    } = args;
     alfars_lab::factors::matrix::reject_label_only_ops(&expression).map_err(lab_err)?;
     let mut lab = checked_lab(&lab_ref.inner)?;
     let eff_bytes = max_bytes
@@ -95,28 +104,67 @@ fn map_factor_matrix_err(err: LabError) -> PyErr {
     }
 }
 
+pub(crate) struct EvalFactorsArgs<'a> {
+    pub(crate) inner_arc: Arc<Mutex<alfars_lab::AlfarsLab>>,
+    pub(crate) items: Vec<(String, String)>,
+    pub(crate) direction: &'a str,
+    pub(crate) universe: Option<String>,
+    pub(crate) mask: Option<String>,
+    pub(crate) market: &'a str,
+    pub(crate) on_result: Option<Py<PyAny>>,
+    pub(crate) batch_size: Option<usize>,
+    pub(crate) max_bytes: Option<u64>,
+    pub(crate) max_threads: Option<usize>,
+    pub(crate) cache_dir: Option<PathBuf>,
+    pub(crate) strict: bool,
+}
+
+fn emit_stream_batch(
+    py: Python<'_>,
+    cb: &Py<PyAny>,
+    failures_dict: &Bound<'_, PyDict>,
+    batch: ChunkedEvalBatch,
+    succeeded: &mut usize,
+    failed: &mut usize,
+) -> PyResult<()> {
+    let (chunk_out, produced) = batch;
+    for (key, record, syms) in produced {
+        *succeeded += 1;
+        let py_fac = Py::new(
+            py,
+            PyFactor {
+                inner: record,
+                symbols: syms,
+            },
+        )?;
+        cb.call1(py, (key, py_fac, py.None()))?;
+    }
+    for (key, err_msg) in chunk_out.failures {
+        *failed += 1;
+        failures_dict.set_item(&key, &err_msg)?;
+        cb.call1(py, (key, py.None(), err_msg))?;
+    }
+    Ok(())
+}
+
 /// Shared internal helper: evaluate many Expr DSL expressions in field-subset chunks,
 /// delegating budget-aware chunk planning & fault-isolation retry to
 /// `AlfarsLab::eval_factors_chunked`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "PyO3 factor evaluation bridge forwards public Python FactorNS keyword arguments"
-)]
-pub(crate) fn eval_factors_inner(
-    py: Python<'_>,
-    inner_arc: Arc<Mutex<alfars_lab::AlfarsLab>>,
-    items: Vec<(String, String)>,
-    direction: &str,
-    universe: Option<String>,
-    mask: Option<String>,
-    market: &str,
-    on_result: Option<Py<PyAny>>,
-    batch_size: Option<usize>,
-    max_bytes: Option<u64>,
-    max_threads: Option<usize>,
-    cache_dir: Option<PathBuf>,
-    strict: bool,
-) -> PyResult<Py<PyAny>> {
+pub(crate) fn eval_factors_inner(py: Python<'_>, args: EvalFactorsArgs<'_>) -> PyResult<Py<PyAny>> {
+    let EvalFactorsArgs {
+        inner_arc,
+        items,
+        direction,
+        universe,
+        mask,
+        market,
+        on_result,
+        batch_size,
+        max_bytes,
+        max_threads,
+        cache_dir,
+        strict,
+    } = args;
     if items.is_empty() {
         drop(checked_lab(&inner_arc)?);
         let out = PyDict::new(py);
@@ -181,33 +229,68 @@ pub(crate) fn eval_factors_inner(
                 strict,
             };
             let inner = Arc::clone(&inner_arc);
-            let (chunk_out, produced): ChunkedEvalBatch = py.detach(|| -> PyResult<_> {
+            let chunk_res: PyResult<Result<ChunkedEvalBatch, LabError>> = py.detach(|| {
                 let mut lab = checked_lab(&inner)?;
                 let mut records = Vec::with_capacity(chunk.len());
-                let out = lab
-                    .eval_factors_chunked(&chunk, &chunk_opts, &mut |key, record, syms| {
-                        let bytes = record.estimated_heap_bytes();
-                        records.push((key, record, syms));
-                        Ok(bytes)
-                    })
-                    .map_err(map_factor_matrix_err)?;
-                Ok((out, records))
-            })?;
-            for (key, record, syms) in produced {
-                succeeded += 1;
-                let py_fac = Py::new(
-                    py,
-                    PyFactor {
-                        inner: record,
-                        symbols: syms,
-                    },
-                )?;
-                cb.call1(py, (key, py_fac, py.None()))?;
-            }
-            for (key, err_msg) in chunk_out.failures {
-                failed += 1;
-                failures_dict.set_item(&key, &err_msg)?;
-                cb.call1(py, (key, py.None(), err_msg))?;
+                match lab.eval_factors_chunked(&chunk, &chunk_opts, &mut |key, record, syms| {
+                    let bytes = record.estimated_heap_bytes();
+                    records.push((key, record, syms));
+                    Ok(bytes)
+                }) {
+                    Ok(out) => Ok(Ok((out, records))),
+                    Err(err) => Ok(Err(err)),
+                }
+            });
+            match chunk_res? {
+                Ok(batch) => {
+                    emit_stream_batch(py, &cb, &failures_dict, batch, &mut succeeded, &mut failed)?;
+                }
+                Err(LabError::ResourceLimit { .. }) if chunk.len() > 1 => {
+                    // Multi-candidate streaming chunk exceeded `max_bytes` while buffering the
+                    // whole chunk in RAM; stream candidates one-by-one so each `PyFactor` is
+                    // released to `cb` before loading the next. If a single candidate still
+                    // exceeds `max_bytes`, propagate `MemoryError`.
+                    for cand in chunk {
+                        let single = [cand];
+                        let single_opts = alfars_lab::ChunkedFactorEvalOptions {
+                            universe: universe.as_deref(),
+                            mask: mask.as_deref(),
+                            market,
+                            frequency: alfars_core::time::Frequency::D1,
+                            max_bytes: eff_bytes,
+                            max_threads: eff_threads,
+                            cache_dir: cache_dir.as_deref(),
+                            batch_size: Some(1),
+                            strict,
+                        };
+                        let inner_one = Arc::clone(&inner_arc);
+                        let batch: ChunkedEvalBatch = py.detach(|| -> PyResult<_> {
+                            let mut lab = checked_lab(&inner_one)?;
+                            let mut records = Vec::with_capacity(1);
+                            let out = lab
+                                .eval_factors_chunked(
+                                    &single,
+                                    &single_opts,
+                                    &mut |key, record, syms| {
+                                        let bytes = record.estimated_heap_bytes();
+                                        records.push((key, record, syms));
+                                        Ok(bytes)
+                                    },
+                                )
+                                .map_err(map_factor_matrix_err)?;
+                            Ok((out, records))
+                        })?;
+                        emit_stream_batch(
+                            py,
+                            &cb,
+                            &failures_dict,
+                            batch,
+                            &mut succeeded,
+                            &mut failed,
+                        )?;
+                    }
+                }
+                Err(err) => return Err(map_factor_matrix_err(err)),
             }
         }
 
@@ -269,22 +352,32 @@ pub(crate) fn eval_factors_inner(
     Ok(out.into_any().unbind())
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "PyO3 factor evaluation bridge forwards public Python FactorNS keyword arguments"
-)]
-pub(crate) fn factor_from_matrix_raw(
-    lab_ref: &PyLab,
-    date_strs: Vec<String>,
-    codes: Vec<String>,
-    values: Vec<f64>,
-    n_dates: usize,
-    n_codes: usize,
-    name: &str,
-    direction: &str,
-    already_lagged: bool,
-    market: &str,
-) -> PyResult<PyFactor> {
+pub(crate) struct FactorFromMatrixArgs<'a> {
+    pub(crate) lab_ref: &'a PyLab,
+    pub(crate) date_strs: Vec<String>,
+    pub(crate) codes: Vec<String>,
+    pub(crate) values: Vec<f64>,
+    pub(crate) n_dates: usize,
+    pub(crate) n_codes: usize,
+    pub(crate) name: &'a str,
+    pub(crate) direction: &'a str,
+    pub(crate) already_lagged: bool,
+    pub(crate) market: &'a str,
+}
+
+pub(crate) fn factor_from_matrix_raw(args: FactorFromMatrixArgs<'_>) -> PyResult<PyFactor> {
+    let FactorFromMatrixArgs {
+        lab_ref,
+        date_strs,
+        codes,
+        values,
+        n_dates,
+        n_codes,
+        name,
+        direction,
+        already_lagged,
+        market,
+    } = args;
     if date_strs.len() != n_dates || codes.len() != n_codes || values.len() != n_dates * n_codes {
         return Err(PyValueError::new_err(format!(
             "values shape ({n_dates}, {n_codes}) does not match dates({}) x codes({})",

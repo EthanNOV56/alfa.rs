@@ -102,7 +102,7 @@ fn risk_err_to_py(err: alfars_risk::RiskError) -> PyErr {
 /// - `"diagonal"`: masked per-asset unbiased sample variance (`ddof=1`) expanded to a diagonal matrix.
 #[pyfunction]
 #[pyo3(signature = (returns, method = "ledoit_wolf", min_obs = 2, halflife = 20.0, diag_shrink = 0.0))]
-pub fn estimate_covariance<'py>(
+pub(crate) fn estimate_covariance<'py>(
     py: Python<'py>,
     returns: &Bound<'py, PyAny>,
     method: &str,
@@ -176,24 +176,38 @@ pub fn estimate_covariance<'py>(
         .into_pyarray(py))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Shared PyO3 helper mirrors the exact keyword-only signature of alfars.solve_kkt and OptNS.solve_kkt"
-)]
+/// Typed argument bundle for `solve_kkt_py_impl`.
+pub(crate) struct SolveKktArgs<'a, 'py> {
+    pub(crate) alpha: &'a Bound<'py, PyAny>,
+    pub(crate) h_prev: &'a Bound<'py, PyAny>,
+    pub(crate) lb: &'a Bound<'py, PyAny>,
+    pub(crate) ub: &'a Bound<'py, PyAny>,
+    pub(crate) gamma: f64,
+    pub(crate) turnover_l1: f64,
+    pub(crate) group_ids: Option<&'a Bound<'py, PyAny>>,
+    pub(crate) max_group_weight: Option<f64>,
+    pub(crate) max_turnover_1way: Option<f64>,
+    pub(crate) min_pos_weight: f64,
+    pub(crate) target_sum: f64,
+}
+
 pub(crate) fn solve_kkt_py_impl<'py>(
     py: Python<'py>,
-    alpha: &Bound<'_, PyAny>,
-    h_prev: &Bound<'_, PyAny>,
-    lb: &Bound<'_, PyAny>,
-    ub: &Bound<'_, PyAny>,
-    gamma: f64,
-    turnover_l1: f64,
-    group_ids: Option<&Bound<'_, PyAny>>,
-    max_group_weight: Option<f64>,
-    max_turnover_1way: Option<f64>,
-    min_pos_weight: f64,
-    target_sum: f64,
+    args: SolveKktArgs<'_, '_>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let SolveKktArgs {
+        alpha,
+        h_prev,
+        lb,
+        ub,
+        gamma,
+        turnover_l1,
+        group_ids,
+        max_group_weight,
+        max_turnover_1way,
+        min_pos_weight,
+        target_sum,
+    } = args;
     let a_v = extract_1d_f64(alpha, "alpha")?;
     let hp_v = extract_1d_f64(h_prev, "h_prev")?;
     let lb_v = extract_1d_f64(lb, "lb")?;
@@ -245,7 +259,7 @@ pub(crate) fn solve_kkt_py_impl<'py>(
     clippy::too_many_arguments,
     reason = "Top-level stateless PyO3 entry point mirrors OptNS.solve_kkt keyword parameters"
 )]
-pub fn solve_kkt<'py>(
+pub(crate) fn solve_kkt<'py>(
     py: Python<'py>,
     alpha: &Bound<'_, PyAny>,
     h_prev: &Bound<'_, PyAny>,
@@ -261,17 +275,19 @@ pub fn solve_kkt<'py>(
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     solve_kkt_py_impl(
         py,
-        alpha,
-        h_prev,
-        lb,
-        ub,
-        gamma,
-        turnover_l1,
-        group_ids,
-        max_group_weight,
-        max_turnover_1way,
-        min_pos_weight,
-        target_sum,
+        SolveKktArgs {
+            alpha,
+            h_prev,
+            lb,
+            ub,
+            gamma,
+            turnover_l1,
+            group_ids,
+            max_group_weight,
+            max_turnover_1way,
+            min_pos_weight,
+            target_sum,
+        },
     )
 }
 
@@ -282,7 +298,7 @@ pub fn solve_kkt<'py>(
 /// Cross-sectional preprocessing declaration for style exposure dimensions (winsorization and standardization).
 #[pyclass(name = "ExposurePreprocessDeclaration", from_py_object)]
 #[derive(Clone)]
-pub struct PyExposurePreprocessDeclaration {
+pub(crate) struct PyExposurePreprocessDeclaration {
     pub(super) inner: alfars_risk::ExposurePreprocessDeclaration,
 }
 
@@ -319,7 +335,7 @@ impl PyExposurePreprocessDeclaration {
 /// Ledoit-Wolf shrinkage covariance estimator declaration (trailing lookback and minimum observation count).
 #[pyclass(name = "LedoitWolfDeclaration", from_py_object)]
 #[derive(Clone)]
-pub struct PyLedoitWolfDeclaration {
+pub(crate) struct PyLedoitWolfDeclaration {
     pub(super) inner: alfars_risk::LedoitWolfDeclaration,
 }
 
@@ -353,7 +369,7 @@ impl PyLedoitWolfDeclaration {
 /// Clarabel interior-point linearly constrained convex QP solver tolerance and maximum iteration declaration.
 #[pyclass(name = "ClarabelSolverDeclaration", from_py_object)]
 #[derive(Clone)]
-pub struct PyClarabelSolverDeclaration {
+pub(crate) struct PyClarabelSolverDeclaration {
     pub(super) inner: alfars_book::ClarabelSolverDeclaration,
 }
 
@@ -389,7 +405,7 @@ impl PyClarabelSolverDeclaration {
 /// Configurable cross-sectional daily style calculation parameters (defaults to the AsiaBarra7 preset).
 #[pyclass(name = "DailyStyleDeclaration", from_py_object)]
 #[derive(Clone)]
-pub struct PyDailyStyleDeclaration {
+pub(crate) struct PyDailyStyleDeclaration {
     pub(super) inner: alfars_risk::DailyStyleDeclaration,
 }
 
@@ -524,7 +540,7 @@ impl PyDailyStyleDeclaration {
 /// Cross-sectional daily style exposure report for a single rebalance date.
 #[pyclass(name = "DailyStyleReport", from_py_object)]
 #[derive(Clone)]
-pub struct PyDailyStyleReport {
+pub(crate) struct PyDailyStyleReport {
     pub(super) inner: Arc<alfars_risk::DailyStyleReport>,
 }
 
@@ -665,7 +681,7 @@ impl PyDailyStyleReport {
 /// Unit-style, industry-neutral pure style diagnostic portfolio report.
 #[pyclass(name = "PureStylePortfolioReport", from_py_object)]
 #[derive(Clone)]
-pub struct PyPureStylePortfolioReport {
+pub(crate) struct PyPureStylePortfolioReport {
     pub(super) inner: Arc<alfars_risk::PureStylePortfolioReport>,
 }
 

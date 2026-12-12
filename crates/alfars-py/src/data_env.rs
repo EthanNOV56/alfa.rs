@@ -8,11 +8,10 @@ use pyo3::prelude::*;
 /// Declarative market data source specification rejecting credential-like parameter keys (`I-14`).
 #[pyclass(name = "DataSource", from_py_object)]
 #[derive(Clone)]
-pub struct PyDataSource {
+pub(crate) struct PyDataSource {
     pub name: String,
     pub kind: String,
     pub capabilities: Vec<String>,
-    pub params: std::collections::HashMap<String, String>,
 }
 
 #[pymethods]
@@ -39,7 +38,6 @@ impl PyDataSource {
             name,
             kind,
             capabilities,
-            params,
         })
     }
     #[getter]
@@ -65,7 +63,7 @@ impl PyDataSource {
 /// Session data-environment declaration mapping research/production scope, sources, calendars, and frequency routes.
 #[pyclass(name = "DataEnv", from_py_object)]
 #[derive(Clone)]
-pub struct PyDataEnv {
+pub(crate) struct PyDataEnv {
     pub scope: String,
     /// Declared sources remain retrievable after construction.
     pub sources: Vec<PyDataSource>,

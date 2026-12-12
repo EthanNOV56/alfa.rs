@@ -324,7 +324,7 @@ fn map_mine_error(err: alfars_mine::MineError) -> PyErr {
 /// Canonical expression-mining run request (`MineRunRequest`) for GP or external model search.
 #[pyclass(name = "MineConfig", from_py_object)]
 #[derive(Clone)]
-pub struct PyMineConfig {
+pub(crate) struct PyMineConfig {
     pub inner: alfars_mine::MineRunRequest,
 }
 
@@ -481,7 +481,7 @@ impl PyMineConfig {
 /// Sealed validation-ranked expression recommendations produced by a mining run.
 #[pyclass(name = "MineRecommendations", from_py_object)]
 #[derive(Clone)]
-pub struct PyMineRecommendations {
+pub(crate) struct PyMineRecommendations {
     pub inner: alfars_mine::MineRunRecord,
 }
 
@@ -546,7 +546,7 @@ impl PyMineRecommendations {
 /// reason, and structural AST telemetry (``node_count``, ``depth``, ``operators_used``, ``fields_used``).
 #[pyfunction]
 #[pyo3(signature = (expression, operators, fields, *, max_depth=OptArg::Unset))]
-pub fn validate_mine_grammar<'py>(
+pub(crate) fn validate_mine_grammar<'py>(
     py: Python<'py>,
     expression: &str,
     operators: &Bound<'py, PyAny>,
@@ -638,7 +638,7 @@ pub fn validate_mine_grammar<'py>(
 /// canonical SHA-256 request fingerprint, and GP population/generation limits when ``source == 'gp'``.
 #[pyfunction]
 #[pyo3(signature = (config, *, external_body_bytes=None))]
-pub fn plan_mine_allocation<'py>(
+pub(crate) fn plan_mine_allocation<'py>(
     py: Python<'py>,
     config: PyRef<'py, PyMineConfig>,
     external_body_bytes: Option<&Bound<'py, PyAny>>,
@@ -724,7 +724,7 @@ pub fn plan_mine_allocation<'py>(
     clippy::too_many_arguments,
     reason = "Matches ADR-019 Stage 3 stateless core GP mining entrypoint signature"
 )]
-pub fn run_gp_mine<'py>(
+pub(crate) fn run_gp_mine<'py>(
     py: Python<'py>,
     train_fields: &Bound<'py, PyAny>,
     train_returns: &Bound<'py, PyAny>,
