@@ -171,7 +171,13 @@ fn extract_zip_with_limits(
             path: zip_path.to_path_buf(),
             reason: e.to_string(),
         })?;
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|e| MigrateError::Zip {
+                path: zip_path.to_path_buf(),
+                reason: e.to_string(),
+            })?
+            .into_owned();
         if name.contains('/') || name.contains('\\') || name.contains("..") || name.contains('\0') {
             return Err(MigrateError::Zip {
                 path: zip_path.to_path_buf(),

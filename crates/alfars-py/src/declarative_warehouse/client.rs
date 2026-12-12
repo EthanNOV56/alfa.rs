@@ -30,7 +30,7 @@ use crate::ns::PyFactorCorrMatrix;
 ///
 /// Supports context-manager usage (``with FactorWarehouse.serve(..., background=True) as srv:``)
 /// and cleanly shuts down its background listener thread on ``stop()`` or drop.
-#[pyclass(name = "FactorBoardServer", skip_from_py_object)]
+#[pyclass(name = "FactorBoardServer")]
 pub(crate) struct PyFactorBoardServer {
     inner: Mutex<Option<FactorBoardServer>>,
     host: String,
@@ -137,7 +137,7 @@ impl PyFactorBoardServer {
 /// Opens persisted warehouse JSON artifacts directly without instantiating ``AlfarsLab``
 /// or touching raw market Parquet data. Write operations (``reserve``, ``test_batch``,
 /// ``revise_policy``) are intentionally absent.
-#[pyclass(name = "FactorWarehouse", skip_from_py_object)]
+#[pyclass(name = "FactorWarehouse")]
 pub(crate) struct PyFactorWarehouse {
     inner: DeclarativeFactorWarehouse,
 }

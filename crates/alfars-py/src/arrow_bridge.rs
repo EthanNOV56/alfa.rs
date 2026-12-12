@@ -1,13 +1,11 @@
 //! Zero-copy Arrow C Data Interface bridge (`__arrow_c_stream__` / `__arrow_c_schema__`)
-//! using `arrow = { version = "58", features = ["ffi"] }` and `PyCapsule`.
+//! using `arrow = { version = "60", features = ["ffi"] }` and `PyCapsule`.
 //!
 //! Exports Rust `arrow::record_batch::RecordBatch` objects to Polars (`polars.DataFrame`)
 //! and Pandas (`pyarrow.table(...).to_pandas()`, with Polars and pure-Pandas fallbacks
 //! if `pyarrow` is absent), and imports any Python DataFrame / Arrow object
 //! (Polars `DataFrame`/`LazyFrame`, PyArrow `Table`/`RecordBatch`, DuckDB, Pandas)
 //! zero-copy via the standard Arrow PyCapsule Interface (`__arrow_c_stream__`).
-
-use std::ffi::CString;
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, BooleanBuilder, Float64Array, Float64Builder, Int64Array,
@@ -16,9 +14,9 @@ use arrow::array::{
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::ffi::FFI_ArrowSchema;
-use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow::record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyCapsule, PyDict, PyFloat, PyInt, PyList};
 
@@ -36,9 +34,7 @@ impl ArrowStreamExport {
     fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
         let ffi_schema = FFI_ArrowSchema::try_from(self.batch.schema().as_ref())
             .map_err(|e| PyRuntimeError::new_err(format!("Arrow FFI schema export failed: {e}")))?;
-        let name = CString::new("arrow_schema")
-            .map_err(|e| PyValueError::new_err(format!("invalid capsule name: {e}")))?;
-        PyCapsule::new(py, ffi_schema, Some(name))
+        PyCapsule::new_with_value(py, ffi_schema, c"arrow_schema")
     }
 
     #[pyo3(signature = (requested_schema=None))]
@@ -51,9 +47,7 @@ impl ArrowStreamExport {
         let schema = self.batch.schema();
         let reader = RecordBatchIterator::new(vec![Ok(self.batch.clone())].into_iter(), schema);
         let stream = FFI_ArrowArrayStream::new(Box::new(reader));
-        let name = CString::new("arrow_array_stream")
-            .map_err(|e| PyValueError::new_err(format!("invalid capsule name: {e}")))?;
-        PyCapsule::new(py, stream, Some(name))
+        PyCapsule::new_with_value(py, stream, c"arrow_array_stream")
     }
 
     fn __repr__(&self) -> String {
@@ -86,11 +80,11 @@ fn import_from_arrow_c_stream(obj: &Bound<'_, PyAny>) -> PyResult<Option<RecordB
     // SAFETY: Required by the Arrow C Stream PyCapsule ABI specification.
     // `pointer_checked(Some(c"arrow_array_stream"))` verified both non-null pointer and exact
     // capsule name. Moving the `FFI_ArrowArrayStream` out via `ptr::replace(..., empty())`
-    // transfers ownership to `ArrowArrayStreamReader` and sets the capsule's `release`
+    // transfers ownership to `RecordBatchStreamReader` and sets the capsule's `release`
     // callback to NULL so Python GC performs a safe no-op without double-freeing.
     let ffi_stream = unsafe { std::ptr::replace(ptr.as_ptr(), FFI_ArrowArrayStream::empty()) };
 
-    let reader = ArrowArrayStreamReader::try_new(ffi_stream)
+    let reader = RecordBatchStreamReader::try_new(ffi_stream)
         .map_err(|e| PyRuntimeError::new_err(format!("Arrow C stream reader init failed: {e}")))?;
     let schema = reader.schema();
     let mut batches: Vec<RecordBatch> = Vec::new();

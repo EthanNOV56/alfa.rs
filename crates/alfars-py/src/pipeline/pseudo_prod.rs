@@ -45,7 +45,7 @@ use crate::reports::PyExecutionSpec;
 /// fill-rate, unfilled-ratio, spread-cost, market-impact, and total-slippage bps
 /// attribution when `matching` is `"snapshot"` or `"lob"`), and
 /// `compare_matrix(...)` Matrix-vs-Pseudo-Prod parity diagnostics.
-#[pyclass(name = "PseudoProdResult", frozen, skip_from_py_object)]
+#[pyclass(name = "PseudoProdResult", frozen)]
 #[derive(Debug, Clone)]
 pub(crate) struct PyPseudoProdResult {
     pub(crate) inner: PseudoProdOutcome,

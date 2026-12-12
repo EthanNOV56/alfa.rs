@@ -39,38 +39,11 @@ ignore = true
 # ---------------------------------------------------------------------------
 [advisories]
 yanked = "deny"
-# Every entry below is an audited baseline exception (primarily transitive
-# upstream dependencies or pinned research-stack crates). Any NEW CVE, unsound,
-# unmaintained, or yanked crate immediately fails `prod-check`.
+# Only one unavoidable upstream informational exception remains (zero security/unsound CVEs).
+# Any NEW CVE, unsound, unmaintained, or yanked crate immediately fails CI and `make check`.
 ignore = [
-    # --- Direct dependencies under tracked migration watch ---
-    { id = "RUSTSEC-2026-0543", reason = "Baseline direct dep `chrono 0.4` (also pulled by calamine/arrow/datafusion); tracked for ecosystem migration to `jiff`/`time`." },
-    { id = "RUSTSEC-2026-0436", reason = "Baseline direct dep `calamine 0.36.1`; only reads trusted local Excel research files, not untrusted external input." },
-    { id = "RUSTSEC-2026-0628", reason = "Sibling advisory to RUSTSEC-2026-0436 in `calamine` (.xls/.xlsb/.ods DoS, no upstream fix yet); only reads trusted local Excel research files." },
-    { id = "RUSTSEC-2026-0386", reason = "Baseline `tokio 1.53.1` AsyncFd::new I/O-safety advisory; workspace does not call `AsyncFd::new`." },
-    { id = "RUSTSEC-2026-0486", reason = "Baseline `rustix 1.1.4` xattr zero-length buffer advisory; workspace does not use xattr APIs." },
-    { id = "RUSTSEC-2026-0176", reason = "Pinned `pyo3 0.28.3` (constrained by `numpy 0.28.0`); `alfars-py` never calls `PyList`/`PyTuple` `Iterator::nth`/`nth_back`; upgrade to `pyo3 0.29` once `rust-numpy 0.29` lands." },
-    { id = "RUSTSEC-2026-0177", reason = "Pinned `pyo3 0.28.3` (constrained by `numpy 0.28.0`); `alfars-py` never calls `PyCFunction::new_closure`; upgrade to `pyo3 0.29` once `rust-numpy 0.29` lands." },
-
-    # --- Transitive upstream dependencies (DataFusion / Arrow / Parquet / Reqwest / Calamine) ---
-    { id = "RUSTSEC-2026-0595", reason = "Transitive `parquet 58.4.0` encrypted-Parquet bloom filter advisory; workspace does not write encrypted Parquet." },
-    { id = "RUSTSEC-2026-0435", reason = "Transitive `thrift 0.17.0` via `parquet`; reads trusted local Parquet files only." },
-    { id = "RUSTSEC-2026-0391", reason = "Transitive `zstd 0.13.3` via `parquet`/`datafusion`; await upstream arrow/parquet bump." },
-    { id = "RUSTSEC-2026-0398", reason = "Transitive `zstd-safe 7.2.4` Seekable::decompress; workspace does not use seekable zstd." },
-    { id = "RUSTSEC-2026-0403", reason = "Transitive `zstd-safe 7.2.4` legacy frame streaming; trusted local Parquet only." },
-    { id = "RUSTSEC-2026-0410", reason = "Transitive `zstd-sys` WebAssembly allocator shim; workspace targets native Linux/Windows, not wasm32." },
-    { id = "RUSTSEC-2026-0592", reason = "Transitive `url 2.5.8` nested `blob:` origin stack overflow; workspace does not parse untrusted `blob:` URLs." },
-
-    # --- `zip` (v2.4.2 direct + v8.6.0 via calamine): extraction/symlink CVEs ---
-    # Workspace never invokes `ZipArchive::extract` / `ZipStreamReader::extract` on untrusted archives.
-    { id = "RUSTSEC-2026-0367", reason = "Zip extraction SUID/SGID advisory; workspace does not call `extract()` on untrusted archives." },
-    { id = "RUSTSEC-2026-0368", reason = "Zip symlink extraction advisory; workspace does not call `ZipArchive::extract()`." },
-    { id = "RUSTSEC-2026-0369", reason = "Zip symlink permission advisory; workspace does not call `extract()`." },
-    { id = "RUSTSEC-2026-0429", reason = "Zip symlink size abort advisory; workspace does not call `ZipArchive::extract()`." },
-    { id = "RUSTSEC-2026-0545", reason = "Zip AES auth advisory; workspace uses deflate-only archives, not AES-encrypted zip." },
-    { id = "RUSTSEC-2026-0546", reason = "Zip chained symlink advisory; workspace does not call `ZipArchive::extract()`." },
-    { id = "RUSTSEC-2026-0547", reason = "Zip legacy Shrink/Reduce/Implode advisory; deflate-only feature enabled." },
-    { id = "RUSTSEC-2026-0548", reason = "ZipStreamReader local-header advisory; workspace does not use `ZipStreamReader`." },
+    # --- Unavoidable upstream informational notice (zero security vulnerability) ---
+    { id = "RUSTSEC-2026-0543", reason = "Upstream unmaintained notice for `chrono 0.4` (transitively required by `arrow 60.2.0` / `parquet 60.2.0` and `calamine 0.40.0`; zero security vulnerability); tracked for ecosystem migration to `jiff`/`time`." },
 ]
 
 # ---------------------------------------------------------------------------
